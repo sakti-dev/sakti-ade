@@ -95,6 +95,9 @@ pub(crate) struct Client {
     pub(crate) thread: Option<String>,
     models: Vec<Value>,
     pub(crate) usage: Option<Value>,
+    pub(super) continuity: bool,
+    pub(super) compaction_id: Option<String>,
+    pub(super) completed_turn: Option<String>,
 }
 
 fn token(id: &Value) -> Result<&str, E> {
@@ -131,6 +134,9 @@ impl Client {
             thread: None,
             models: Vec::new(),
             usage: None,
+            continuity: false,
+            compaction_id: None,
+            completed_turn: None,
         }
     }
 
@@ -385,7 +391,12 @@ impl Client {
         let reply = self
             .call(io, "account/read", json!({"refreshToken":false}))
             .await?;
-        if !self.owner.matches(&reply) {
+        if !self.owner.matches(&reply)
+            || self.continuity
+                && reply["workspaceRouting"]["chatgptAccountId"]
+                    .as_str()
+                    .is_none()
+        {
             return Err(E::AuthRequired);
         }
         self.authenticated = true;
@@ -538,6 +549,15 @@ impl Client {
     // a durable accepted boundary; still require complete, nonempty, idle
     // public turn headers with no duplicate IDs or unfinished predecessor.
     pub(crate) async fn history(&mut self, io: &mut Wire<'_>, tid: &str) -> Result<(), E> {
+        self.history_at(io, tid, None).await
+    }
+
+    pub(super) async fn history_at(
+        &mut self,
+        io: &mut Wire<'_>,
+        tid: &str,
+        latest: Option<&str>,
+    ) -> Result<(), E> {
         if self.thread.as_deref() != Some(tid) {
             return Err(E::Protocol);
         }
@@ -561,7 +581,8 @@ impl Client {
                 .ok_or(E::PolicyUnsupported)?;
             for item in rows {
                 let id = token(&item["id"])?;
-                if !seen.insert(id.to_owned())
+                if seen.is_empty() && latest.is_some_and(|expected| id != expected)
+                    || !seen.insert(id.to_owned())
                     || item["status"] != "completed"
                     || !item["error"].is_null()
                 {

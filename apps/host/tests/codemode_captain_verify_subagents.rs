@@ -496,3 +496,38 @@ return "checked frozen candidate";
         Some(lifecycle_contract::ReviewVerdict::Passed { .. })
     ));
 }
+
+#[tokio::test]
+async fn renewed_captain_grant_uses_only_its_current_physical_attempt_and_frozen_handoffs() {
+    let _suite = SUITE.lock().await;
+    let f = Fixture::new();
+    let c = f.db();
+    let logical = &f.turn.request_id;
+    let next = id();
+    let selection = serde_json::to_string(&selection()).unwrap();
+    // Unknown or superseded grants must not become live even under the same
+    // logical UUID, unchanged model and still-running logical turn.
+    c.execute(
+        "INSERT INTO captain_attempts(logical_id,attempt_id,handoffs,registry_revision)
+         VALUES(?,?,'[\"one\"]','not-the-current-mount-revision')",
+        (logical, &next),
+    )
+    .unwrap();
+    assert!(!plan::codemode::grant_current(&c, logical, &selection).unwrap());
+    assert!(!plan::codemode::grant_current(&c, &next, &selection).unwrap());
+    assert_eq!(
+        plan::codemode::frozen_handoff_ids(&c, &next).unwrap(),
+        vec![String::from("one")]
+    );
+    assert!(plan::codemode::frozen_handoff_ids(&c, logical).is_err());
+    c.execute(
+        "INSERT INTO projects VALUES(?1,'API',?2,?3)",
+        params![
+            id(),
+            f.repo.to_str().unwrap(),
+            f.repo.join(".git").to_str().unwrap()
+        ],
+    )
+    .unwrap();
+    assert!(!plan::codemode::grant_current(&c, &next, &selection).unwrap());
+}

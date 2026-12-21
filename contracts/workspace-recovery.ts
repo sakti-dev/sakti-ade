@@ -1,6 +1,6 @@
 // Local Host HTTP v1. IDs are canonical lowercase UUID v4s; eligibility is Host-owned.
 export interface RecoveryTarget {
-  scope: "onboarding";
+  scope: "onboarding" | "captain" | "leader";
   mission_id: string;
   attempt_id: string;
 }

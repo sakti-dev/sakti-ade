@@ -163,14 +163,32 @@ impl Evidence {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Target {
-    scope: String,
-    mission_id: String,
-    attempt_id: String,
+pub(crate) use crate::db::plan::RecoveryTarget as Target;
+pub(crate) type RecoveryFuture<T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = std::result::Result<T, String>> + Send>>;
+#[derive(Clone)]
+pub(crate) struct RoleRecovery {
+    pub captain_list: std::sync::Arc<dyn Fn() -> RecoveryFuture<Vec<Value>> + Send + Sync>,
+    pub captain_resume:
+        std::sync::Arc<dyn Fn(String, Target) -> RecoveryFuture<Value> + Send + Sync>,
+    pub leader_list: std::sync::Arc<dyn Fn() -> RecoveryFuture<Vec<Value>> + Send + Sync>,
+    pub leader_resume:
+        std::sync::Arc<dyn Fn(String, Target) -> RecoveryFuture<Value> + Send + Sync>,
 }
-
+fn scope(s: &str) -> bool {
+    matches!(s, "onboarding" | "captain" | "leader")
+}
+fn valid_row(row: &Value, expected: &str) -> bool {
+    row["scope"] == expected
+        && row["mission_id"].as_str().is_some_and(valid_id)
+        && row["attempt_id"].as_str().is_some_and(valid_id)
+        && row["title"].as_str().is_some_and(|s| !s.trim().is_empty())
+        && match row["state"].as_str() {
+            Some("resumable") => row.get("reason").is_some_and(Value::is_null),
+            Some("blocked") => row["reason"].as_str().is_some_and(|s| !s.trim().is_empty()),
+            _ => false,
+        }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Submission {
@@ -265,6 +283,14 @@ fn reason(conn: &Connection, root: &Path, mission: &str, s: &Session) -> Result<
     if last.selection.as_ref() != Some(&seal.selection) || seal.mode != s.permission_mode {
         return Ok(Some(DRAFT.into()));
     }
+    if let Some(cp) = &s.pi_checkpoint
+        && (s.position.is_none() || cp.runtime.as_deref() == Some("pi-native-rpc-v1"))
+    {
+        return Ok(Some(
+            "This older Pi checkpoint lacks verified conversation coverage or executable identity."
+                .into(),
+        ));
+    }
     if let Err(code) = witness.validate(root, seal.selection.configuration.model.as_deref()) {
         return Ok(Some(
             match code {
@@ -294,41 +320,66 @@ async fn list(State(service): State<Service>) -> Response {
         .keys()
         .cloned()
         .collect::<std::collections::HashSet<_>>();
-    response(
-        blocking(move || {
-            let conn = db::open(service.root.join("host.sqlite3"), db::Policy::Observation)?;
-            let mut rows = conn.prepare(
-                "SELECT m.mission_id,p.project_id,p.name FROM onboarding_missions m
+    let roles = service.role_recovery.clone();
+    let rows = blocking(move || {
+        let conn = db::open(service.root.join("host.sqlite3"), db::Policy::Observation)?;
+        let mut rows = conn.prepare(
+            "SELECT m.mission_id,p.project_id,p.name FROM onboarding_missions m
             JOIN projects p USING(project_id) JOIN project_onboarding o USING(project_id)
             WHERE json_extract(o.document,'$.state')='failed' ORDER BY m.mission_id",
-            )?;
-            let mut items = vec![];
-            for row in rows.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })? {
-                let (mission, project, name) = row?;
-                if active.contains(&project) || !valid_id(&mission) {
-                    continue;
-                }
-                let Some(s) = load(&conn, &project)? else {
-                    continue;
-                };
-                if !candidate(&s) || !valid_id(&s.attempt) {
-                    continue;
-                }
-                let blocker = reason(&conn, &service.root, &mission, &s)?;
-                items.push(
-                    json!({"scope":"onboarding","mission_id":mission,"attempt_id":s.attempt,
+        )?;
+        let mut items = vec![];
+        for row in rows.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (mission, project, name) = row?;
+            if active.contains(&project) || !valid_id(&mission) {
+                continue;
+            }
+            let Some(s) = load(&conn, &project)? else {
+                continue;
+            };
+            if !candidate(&s) || !valid_id(&s.attempt) {
+                continue;
+            }
+            let blocker = reason(&conn, &service.root, &mission, &s)?;
+            items.push(
+                json!({"scope":"onboarding","mission_id":mission,"attempt_id":s.attempt,
                 "title":if name.trim().is_empty() {"Project onboarding"} else {&name},
                 "state":if blocker.is_some() {"blocked"} else {"resumable"}, "reason":blocker}),
-                );
+            );
+        }
+        Ok(items)
+    })
+    .await;
+    response(
+        async {
+            let mut items = rows?;
+            if let Some(roles) = roles {
+                for (role, list) in [
+                    ("captain", roles.captain_list),
+                    ("leader", roles.leader_list),
+                ] {
+                    let more = list().await.map_err(|_| Error::Store)?;
+                    if more.iter().any(|r| !valid_row(r, role)) {
+                        return Err(Error::Store);
+                    }
+                    items.extend(more);
+                }
+            }
+            items.sort_by(|a, b| a["mission_id"].as_str().cmp(&b["mission_id"].as_str()));
+            if items
+                .windows(2)
+                .any(|p| p[0]["mission_id"] == p[1]["mission_id"])
+            {
+                return Err(Error::Store);
             }
             Ok(json!({"items":items}))
-        })
+        }
         .await,
     )
 }
@@ -344,7 +395,10 @@ async fn resume(
     if !valid_id(&sub.request_id)
         || sub.items.is_empty()
         || sub.items.iter().any(|t| {
-            t.scope != "onboarding" || !valid_id(&t.mission_id) || !valid_id(&t.attempt_id)
+            !scope(&t.scope)
+                || (t.scope != "onboarding" && service.role_recovery.is_none())
+                || !valid_id(&t.mission_id)
+                || !valid_id(&t.attempt_id)
         })
         || sub
             .items
@@ -394,7 +448,34 @@ async fn process(service: Service, sub: Submission) -> Result<Value> {
     .await?;
     let mut results = Vec::new();
     for target in sub.items {
-        results.push(one(&service, sub.request_id.clone(), target).await?);
+        let result = match target.scope.as_str() {
+            "onboarding" => one(&service, sub.request_id.clone(), target.clone()).await?,
+            role => {
+                let hooks = service.role_recovery.as_ref().ok_or(Error::Store)?;
+                let hook = match role {
+                    "captain" => &hooks.captain_resume,
+                    "leader" => &hooks.leader_resume,
+                    _ => return Err(Error::Invalid),
+                };
+                hook(sub.request_id.clone(), target.clone())
+                    .await
+                    .map_err(|_| Error::Store)?
+            }
+        };
+        if result["scope"] != target.scope
+            || result["mission_id"] != target.mission_id
+            || result["attempt_id"] != target.attempt_id
+            || !match result["outcome"].as_str() {
+                Some("resumed") => result.get("reason").is_some_and(Value::is_null),
+                Some("blocked" | "stale") => result["reason"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty()),
+                _ => false,
+            }
+        {
+            return Err(Error::Store);
+        }
+        results.push(result);
     }
     Ok(json!({"request_id":sub.request_id, "results":results}))
 }

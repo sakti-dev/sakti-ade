@@ -40,4 +40,57 @@ pub(crate) struct NativePlan {
     pub required_onboarding_identity: Option<PiPreOffer>,
     pub previous: Option<Arc<Checkpoint>>,
     pub completed: Arc<OnceLock<Checkpoint>>,
+    pub delivery: Option<InstructionDelivery>,
+    pub turn_context: Option<String>,
+    pub refresh_reason: Option<String>,
+    pub observation: Arc<OnceLock<TurnObservation>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct SessionPosition {
+    pub role: String,
+    pub conversation_id: String,
+    pub authority_revision: String,
+    pub instructions_revision: String,
+    pub context_revision: String,
+    pub covered_exchange: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub(crate) struct ContinuityState {
+    pub refresh_pending: bool,
+    pub refresh_reason: Option<String>,
+    pub seen_compaction: Option<String>,
+    pub usage: Option<UsageSample>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct UsageSample {
+    pub basis: String,
+    pub occupied_tokens: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TurnObservation {
+    pub compaction_id: Option<String>,
+    pub usage: Option<UsageSample>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstructionDelivery {
+    Native,
+    FallbackInitial,
+    FallbackRefresh,
+    Retained,
+}
+
+impl InstructionDelivery {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::FallbackInitial => "fallback_initial",
+            Self::FallbackRefresh => "fallback_refresh",
+            Self::Retained => "retained",
+        }
+    }
 }

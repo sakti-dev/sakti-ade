@@ -37,6 +37,8 @@ struct Active<'a> {
     saw_codemode_tool: bool,
     text: String,
     summary_bytes: usize,
+    continuity: bool,
+    compaction: Option<String>,
 }
 
 impl Active<'_> {
@@ -49,10 +51,30 @@ impl Active<'_> {
         Ok(())
     }
 
+    fn check(&mut self, item: &Value, policy: Policy, completed: bool) -> Result<bool, E> {
+        if self.continuity && item["type"] == "contextCompaction" {
+            let id = token(&item["id"])?;
+            // A completed metadata item is not a tool and grants no authority.
+            if completed {
+                let turn = self.id.as_deref().ok_or(E::Protocol)?;
+                use sha2::{Digest, Sha256};
+                self.compaction = Some(format!(
+                    "{:x}",
+                    Sha256::digest(
+                        serde_json::to_vec(&(self.thread, turn, id)).map_err(|_| E::Protocol)?
+                    )
+                ));
+            }
+            return Ok(false);
+        }
+        check_item(item, policy)
+    }
+
     fn items(&mut self, turn: &Value, policy: Policy) -> Result<(), E> {
         if let Some(items) = turn.get("items") {
             for item in items.as_array().ok_or(E::Protocol)? {
-                self.saw_codemode_tool |= check_item(item, policy)?;
+                let tool = self.check(item, policy, turn["status"] == "completed")?;
+                self.saw_codemode_tool |= tool;
             }
         }
         Ok(())
@@ -134,7 +156,8 @@ impl Active<'_> {
                 }
             }
             "item/started" | "item/completed" => {
-                self.saw_codemode_tool |= check_item(&p["item"], client.policy)?;
+                let tool = self.check(&p["item"], client.policy, method == "item/completed")?;
+                self.saw_codemode_tool |= tool;
             }
             "item/agentMessage/delta" => {
                 token(&p["itemId"])?;
@@ -273,6 +296,8 @@ impl Client {
             saw_codemode_tool: false,
             text: String::new(),
             summary_bytes: 0,
+            continuity: self.continuity,
+            compaction: None,
         };
         loop {
             match self.next_in_turn(io).await? {
@@ -315,9 +340,8 @@ impl Client {
                             .id
                             .as_deref()
                             .is_some_and(|id| params["turnId"] == id)
-                        && let Some(usage) = codex_usage(&params["tokenUsage"])
                     {
-                        self.usage = Some(usage);
+                        self.usage = codex_usage(&params["tokenUsage"]);
                     }
                 }
                 Frame::Request(_) => return Err(E::Protocol),
@@ -338,6 +362,10 @@ impl Client {
                 // pinned owner again before any authoritative completion.
                 self.account(io).await?;
                 self.finish(io).await?;
+                if self.continuity {
+                    self.compaction_id = active.compaction;
+                    self.completed_turn = active.id;
+                }
                 return Ok(active.text);
             }
         }

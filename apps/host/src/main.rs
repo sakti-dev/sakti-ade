@@ -115,11 +115,34 @@ async fn run(data_dir: PathBuf) -> Result<(), String> {
             publish_hub.publish(scope, id, turn_id, event);
         }));
     let stop = host.stop.clone();
-    let onboarding = onboarding::router(
+    let captain = host.plan.clone();
+    let captain_resume = captain.clone();
+    let leader = services.specify.clone();
+    let leader_resume = leader.clone();
+    let recovery = onboarding::recovery::RoleRecovery {
+        captain_list: std::sync::Arc::new(move || {
+            let role = captain.clone();
+            Box::pin(async move { role.list_workspace_recovery().await })
+        }),
+        captain_resume: std::sync::Arc::new(move |id, target| {
+            let role = captain_resume.clone();
+            Box::pin(async move { role.resume_workspace_recovery(id, target).await })
+        }),
+        leader_list: std::sync::Arc::new(move || {
+            let role = leader.clone();
+            Box::pin(async move { role.list_workspace_recovery().await })
+        }),
+        leader_resume: std::sync::Arc::new(move |id, target| {
+            let role = leader_resume.clone();
+            Box::pin(async move { role.resume_workspace_recovery(id, target).await })
+        }),
+    };
+    let onboarding = onboarding::router_with_recovery(
         data_dir.clone(),
         services.agents.clone(),
         host.harnesses.clone(),
         stop.subscribe(),
+        recovery,
     );
     let router = http::router(host.plan.clone())
         .merge(ws::router(ws_hub))

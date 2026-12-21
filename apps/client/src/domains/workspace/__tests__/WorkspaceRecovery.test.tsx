@@ -20,8 +20,8 @@ const row = (n: number, title: string): RecoveryItem => ({
   reason: null,
 });
 const first = row(1, "API setup");
-const second = row(2, "Desktop setup");
-const third = row(3, "CLI setup");
+const second = { ...row(2, "Captain"), scope: "captain" as const };
+const third = { ...row(3, "Mission leader"), scope: "leader" as const };
 const blocked: RecoveryItem = {
   ...row(4, "Mobile setup"),
   state: "blocked",
@@ -74,8 +74,13 @@ test("workspace recovery freezes the observed targets across navigation, loss an
               request_id: request.request_id,
               results: [
                 { ...target(1), outcome: "resumed", reason: null },
-                { ...target(2), outcome: "stale", reason: "Attempt changed." },
-                { ...target(3), outcome: "blocked", reason: "Credentials expired." },
+                { ...target(2), scope: "captain", outcome: "stale", reason: "Attempt changed." },
+                {
+                  ...target(3),
+                  scope: "leader",
+                  outcome: "blocked",
+                  reason: "Credentials expired.",
+                },
               ],
             },
           };
@@ -108,7 +113,7 @@ test("workspace recovery freezes the observed targets across navigation, loss an
   expect(uuid(submitted.request_id)).toBe(true);
   expect(submitted).toEqual({
     request_id: submitted.request_id,
-    items: [target(1), target(2), target(3)],
+    items: [target(1), { ...target(2), scope: "captain" }, { ...target(3), scope: "leader" }],
   });
   app.dispose();
 
@@ -187,6 +192,13 @@ test("workspace recovery keeps mismatched receipts and 503 unconfirmed; a valid 
             },
           };
         if (bodies.length === 4) return { body: { request_id: request.request_id, results: [] } };
+        if (bodies.length === 5)
+          return {
+            body: {
+              request_id: request.request_id,
+              results: [{ ...target(1), scope: "leader", outcome: "resumed", reason: null }],
+            },
+          };
         cleared = true;
         return { status: 409, body: { message: "Different targets already recorded." } };
       },
@@ -194,7 +206,7 @@ test("workspace recovery keeps mismatched receipts and 503 unconfirmed; a valid 
   });
   await app.waitFor("Workspace recovery · 1 eligible");
   await app.press("Resume All");
-  for (let n = 1; n <= 4; n++) {
+  for (let n = 1; n <= 5; n++) {
     await app.waitFor("Retry same request");
     expect(app.storage()[key]).toBe(bodies[0]);
     expect(bodies.length).toBe(n);

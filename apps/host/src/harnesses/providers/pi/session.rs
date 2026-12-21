@@ -6,7 +6,9 @@ use super::super::super::{
     turn::{self, Input, Ready},
 };
 use super::{self as pi, config, wire as pi_wire};
-use crate::plan::native::PiPreOffer;
+use crate::plan::native::{
+    InstructionDelivery, NativePlan, PiPreOffer, TurnObservation, UsageSample,
+};
 use sakti_protocol::{AgentAvailability, AgentDescriptor, AgentModel, AgentOption};
 use sakti_runtime_contract::{RunCompletion, RunErrorCode as E, RunFailure};
 use serde_json::{Value, json};
@@ -46,16 +48,58 @@ fn profile_id(model: Option<&config::Model>, salt: &str, keys: &ProviderKeys) ->
     Ok(format!("{:x}", h.finalize()))
 }
 
+// Re-bind the exact private launch profile, not a second invocation of a
+// mutable ambient command. Neither key set nor private paths enter receipts.
+fn same_profile(
+    command: &Command,
+    selected: Option<&str>,
+    fresh: (&str, &str),
+    prior: (&str, &str),
+) -> Result<bool, E> {
+    if fresh.1 == prior.1 {
+        return Ok(fresh.0 == prior.0);
+    }
+    let model = configured(selected)?;
+    let keys = command
+        .as_std()
+        .get_envs()
+        .filter_map(|(key, value)| {
+            if pi::PROVIDER_KEYS.iter().any(|name| key == *name) {
+                value.map(|v| (key.to_owned(), v.to_owned()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    Ok(profile_id(model.as_ref(), fresh.1, &keys)? == fresh.0
+        && profile_id(model.as_ref(), prior.1, &keys)? == prior.0)
+}
+
 impl PiPreOffer {
     /// Read local runtime/profile bindings only. No process, provider probe,
     /// session preparation or credential material leaves this check.
     pub(crate) fn validate(&self, root: &Path, model: Option<&str>) -> Result<(), E> {
+        self.validate_role(root, model, "onboarding")
+    }
+
+    pub(crate) fn validate_role(
+        &self,
+        root: &Path,
+        model: Option<&str>,
+        role: &str,
+    ) -> Result<(), E> {
+        let route = match role {
+            "onboarding" => Some(roles::Route::Onboarding),
+            "captain" => Some(roles::Route::Plan),
+            "leader" => None,
+            _ => return Err(E::PolicyUnsupported),
+        };
         let record = super::super::super::registry::get("pi").ok_or(E::Unavailable)?;
-        let exe = roles::candidates(root, record, Some(roles::Route::Onboarding))?
+        let exe = roles::candidates(root, record, route)?
             .into_iter()
             .next()
             .ok_or(E::Unavailable)?;
-        if roles::runtime(record, &[&exe])? != self.runtime {
+        if witness_runtime(role, &roles::runtime(record, &[&exe])?) != self.runtime {
             return Err(E::Unavailable);
         }
         let keys = pi::PROVIDER_KEYS
@@ -67,6 +111,114 @@ impl PiPreOffer {
         }
         Ok(())
     }
+}
+
+// Wave 1's Onboarding stamp remains valid. New role witnesses are disjoint.
+fn witness_runtime(role: &str, stamp: &str) -> String {
+    if role == "onboarding" {
+        stamp.to_owned()
+    } else {
+        format!("pi:{role}:v1:{stamp}")
+    }
+}
+
+fn native_prompt(input: &Value, plan: &NativePlan, resumed: bool) -> Result<(String, bool), E> {
+    let [_, completed, current] = input.as_array().map(Vec::as_slice).ok_or(E::Protocol)? else {
+        return Err(E::Protocol);
+    };
+    let user: String = serde_json::from_str(
+        current["text"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("Current user message (JSON string): "))
+            .ok_or(E::Protocol)?,
+    )
+    .map_err(|_| E::Protocol)?;
+    let history = completed["text"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("Completed Host exchanges (JSON): "))
+        .ok_or(E::Protocol)?;
+    let seed = !resumed && history != "[]";
+    let mut prompt = String::new();
+    if seed {
+        prompt.push_str("Previously completed Host exchanges (JSON): ");
+        prompt.push_str(history);
+        prompt.push_str("\n\n");
+    }
+    if let Some(context) = plan.turn_context.as_deref().filter(|s| !s.is_empty()) {
+        if context.len() > 128 * 1024 {
+            return Err(E::ReplyTooLarge);
+        }
+        prompt.push_str("Current turn context (JSON string): ");
+        prompt.push_str(&json!(context).to_string());
+        prompt.push_str("\n\n");
+    }
+    if !prompt.is_empty() || user.trim_start().starts_with(['/', '!', '@']) {
+        prompt.push_str("Current user message\n");
+    }
+    prompt.push_str(&user);
+    Ok((prompt, seed))
+}
+
+fn compacted(event: &Value) -> bool {
+    event["type"] == "compaction_end"
+        && event["aborted"] == false
+        && event["errorMessage"].is_null()
+        && event["result"].is_object()
+        && event["result"]["firstKeptEntryId"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+}
+
+// Pi checks whether it needs to compact *before* it emits the correlated
+// prompt-acceptance response. These progress events are not acceptance and
+// must not trigger notification receipts. Never swallow tool/message frames.
+fn compaction_progress(frame: &Value, started: &mut bool) -> bool {
+    if frame.get("id").is_some() {
+        return false;
+    }
+    match frame["type"].as_str() {
+        Some("compaction_start") => {
+            *started = true;
+            true
+        }
+        Some("compaction_end") => {
+            *started = false;
+            true
+        }
+        Some("summarization_retry_attempt_start") => *started && frame["source"] == "compaction",
+        Some("summarization_retry_scheduled" | "summarization_retry_finished") => *started,
+        _ => false,
+    }
+}
+
+fn occupancy(data: &Value, state: &Value, session: &str, stamp: &str) -> Option<UsageSample> {
+    let window = data["contextUsage"]["contextWindow"].as_u64()?;
+    let occupied_tokens = data["contextUsage"]["tokens"].as_u64()?;
+    if data["sessionId"].as_str() != Some(session)
+        || state["sessionId"].as_str() != Some(session)
+        || window == 0
+        || occupied_tokens > window
+        || state["model"]["contextWindow"]
+            .as_u64()
+            .is_some_and(|n| n != window)
+    {
+        return None;
+    }
+    use sha2::{Digest, Sha256};
+    let measured = json!([
+        "pi.context_usage.v1",
+        session,
+        stamp,
+        state["model"]["provider"].as_str()?,
+        state["model"]["id"].as_str()?,
+        state["thinkingLevel"],
+        window
+    ]);
+    let basis = format!("pi:contextUsage:{:x}", Sha256::digest(measured.to_string()));
+    Some(UsageSample {
+        basis,
+        occupied_tokens,
+    })
 }
 
 /// Call after private home/socket preparation; no other extensions or native tools.
@@ -105,6 +257,8 @@ struct Rpc {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     budget: pi_wire::Budget,
+    persistent: bool,
+    compaction: bool,
 }
 
 impl Rpc {
@@ -118,7 +272,18 @@ impl Rpc {
         value["id"] = json!(id);
         value["type"] = json!(command);
         pi_wire::send(&mut self.input, &value).await?;
-        let mut reply = self.read().await?;
+        let mut preflight_compacting = false;
+        let mut reply = loop {
+            let frame = self.read().await?;
+            if self.persistent
+                && command == "prompt"
+                && compaction_progress(&frame, &mut preflight_compacting)
+            {
+                self.compaction |= compacted(&frame);
+                continue;
+            }
+            break frame;
+        };
         if reply["type"] != "response" || reply["id"] != id || reply["command"] != command {
             return Err(E::Protocol);
         }
@@ -138,7 +303,8 @@ impl Rpc {
     ) -> Result<(), E> {
         let response = self.call("prompt", json!({"message":prompt})).await?;
         let explicit_settle = match response["disposition"].as_str() {
-            None => false,
+            None if !self.persistent => false,
+            None => return Err(E::Protocol),
             Some("started") => true,
             Some(_) => return Err(E::Protocol),
         };
@@ -169,6 +335,9 @@ impl Rpc {
                 return Err(E::PolicyUnsupported);
             }
             match event["type"].as_str() {
+                Some("compaction_end") if self.persistent && compacted(&event) => {
+                    self.compaction = true;
+                }
                 Some("message_start") if event["message"]["role"] == "assistant" => {
                     streamed.clear();
                 }
@@ -330,7 +499,7 @@ async fn describe(rpc: &mut Rpc, record: &Record) -> Result<AgentDescriptor, E> 
 
 async fn configure(rpc: &mut Rpc, input: &Input<'_>) -> Result<Value, E> {
     rpc.call("set_auto_retry", json!({"enabled":false})).await?;
-    rpc.call("set_auto_compaction", json!({"enabled":false}))
+    rpc.call("set_auto_compaction", json!({"enabled":rpc.persistent}))
         .await?;
     if let Some(model) = input.config.model.as_deref() {
         let (provider, id) = config::model(model).ok_or(E::UnsupportedConfiguration)?;
@@ -356,7 +525,8 @@ async fn configure(rpc: &mut Rpc, input: &Input<'_>) -> Result<Value, E> {
     let state = rpc.call("get_state", json!({})).await?;
     let provider = required_string(&state["model"]["provider"])?;
     let model = required_string(&state["model"]["id"])?;
-    if state["isStreaming"] != false
+    if (rpc.persistent && state["autoCompactionEnabled"] != true)
+        || state["isStreaming"] != false
         || state["isCompacting"] != false
         || state["pendingMessageCount"] != 0
         || level.is_some_and(|value| state["thinkingLevel"] != value)
@@ -447,9 +617,25 @@ async fn exchange_inner(
         other => other,
     };
     let native = grant.and_then(|grant| grant.native_plan());
-    let previous = native.and_then(|(_, plan)| plan.previous.as_deref());
-    let pi_onboarding = grant.is_some_and(|g| g.is_pi_onboarding());
-    if previous.is_some_and(|prior| prior.vibe_session.is_some()) {
+    let requested_previous = native.and_then(|(_, plan)| plan.previous.as_deref());
+    let legacy_onboarding = grant.is_some_and(|g| g.is_pi_onboarding());
+    let opted_in = native.is_some_and(|(_, p)| p.delivery.is_some());
+    use toolkits::codemode::roles::CodemodeRole::*;
+    let scope = match grant.and_then(|g| g.codemode_role()) {
+        Some(ProjectOnboarding) => Some("onboarding"),
+        Some(Captain) => Some("captain"),
+        Some(LeaderSpecify | LeaderBuild | LeaderDone) => Some("leader"),
+        _ => None,
+    };
+    if opted_in
+        && (!code_only
+            || scope.is_none()
+            || native.and_then(|(_, p)| p.delivery) != Some(InstructionDelivery::Native))
+    {
+        return Err(pre(E::PolicyUnsupported));
+    }
+    let persistent = legacy_onboarding || opted_in;
+    if requested_previous.is_some_and(|prior| prior.vibe_session.is_some()) {
         return Err(pre(E::PolicyUnsupported));
     }
     let bootstrap = input
@@ -459,16 +645,41 @@ async fn exchange_inner(
     let selected = input
         .and_then(|input| input.config.model.as_deref())
         .or_else(|| bootstrap.as_ref().map(|model| model.model_id.as_str()));
+    let stamp = if opted_in {
+        Some(roles::runtime(record, &[executable]).map_err(pre)?)
+    } else {
+        None
+    };
+    // An old generic tag is not an executable stamp. Never replace a session
+    // during recovery of an exact interrupted exchange.
+    let previous = if opted_in {
+        requested_previous.filter(|p| {
+            p.runtime.as_deref() == stamp.as_deref()
+                && native.is_some_and(|(s, _)| s == &p.selection)
+                && p.effective_model.is_some()
+                && selected.is_none_or(|s| p.effective_model.as_deref() == Some(s))
+        })
+    } else {
+        requested_previous
+    };
+    let replacing = requested_previous.is_some() && previous.is_none();
+    if replacing && native.is_some_and(|(_, p)| p.required_onboarding_identity.is_some()) {
+        return Err(pre(E::PolicyUnsupported));
+    }
+    let mut for_launch = native.map(|(_, plan)| plan.clone());
+    if replacing && let Some(plan) = for_launch.as_mut() {
+        plan.previous = None;
+    }
     let mut command = Command::new(executable);
     command.current_dir(cwd);
-    let session = pi::prepare_role(
+    let mut session = pi::prepare_role(
         &mut command,
         root,
         cwd,
         record,
         executable,
-        (selected, native.map(|(_, plan)| plan)),
-        if pi_onboarding {
+        (selected, for_launch.as_ref()),
+        if persistent {
             pi::LaunchMode::OnboardingRpc
         } else {
             pi::LaunchMode::NativeRpc
@@ -476,11 +687,38 @@ async fn exchange_inner(
     )
     .map_err(pre)?
     .ok_or_else(|| pre(E::PolicyUnsupported))?;
+    if let Some(stamp) = &stamp {
+        session.runtime.clone_from(stamp);
+    }
+    if replacing {
+        let prior = requested_previous.ok_or_else(|| pre(E::Protocol))?;
+        let (fresh, salt) = session
+            .profile
+            .as_ref()
+            .ok_or_else(|| pre(E::AuthRequired))?;
+        if !same_profile(
+            &command,
+            selected,
+            (fresh, salt),
+            (&prior.profile, &prior.binding_salt),
+        )
+        .map_err(pre)?
+        {
+            return Err(pre(E::AuthRequired));
+        }
+    }
     let mut pre_offer = None;
-    if pi_onboarding {
+    if persistent {
+        let role = scope.ok_or_else(|| pre(E::PolicyUnsupported))?;
         let proof = native.and_then(|(_, p)| p.required_onboarding_identity.as_ref());
         if let Some((profile, salt)) = &session.profile {
-            let stamp = roles::runtime(record, &[executable]);
+            let stamp = roles::runtime(record, &[executable]).and_then(|actual| {
+                if opted_in && actual != session.runtime {
+                    Err(E::PolicyUnsupported)
+                } else {
+                    Ok(witness_runtime(role, &actual))
+                }
+            });
             if let Some(old) = proof {
                 if stamp.as_ref().ok() != Some(&old.runtime) {
                     return Err(pre(E::PolicyUnsupported));
@@ -488,25 +726,14 @@ async fn exchange_inner(
                 // prepare_role generated a fresh salt for a replacement without
                 // a checkpoint. Bind the *same* loaded credential profile under
                 // the original salt, without exposing either key in a receipt.
-                let matches = if salt == &old.salt {
-                    profile == &old.profile
-                } else {
-                    let model = configured(selected).map_err(pre)?;
-                    let keys = command
-                        .as_std()
-                        .get_envs()
-                        .filter_map(|(key, value)| {
-                            if pi::PROVIDER_KEYS.iter().any(|name| key == *name) {
-                                value.map(|v| (key.to_owned(), v.to_owned()))
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    profile_id(model.as_ref(), salt, &keys).map_err(pre)? == *profile
-                        && profile_id(model.as_ref(), &old.salt, &keys).map_err(pre)? == old.profile
-                };
-                if !matches {
+                if !same_profile(
+                    &command,
+                    selected,
+                    (profile, salt),
+                    (&old.profile, &old.salt),
+                )
+                .map_err(pre)?
+                {
                     return Err(pre(E::AuthRequired));
                 }
             }
@@ -589,6 +816,8 @@ async fn exchange_inner(
         input: tree.child.stdin.take().expect("piped stdin"),
         output: BufReader::new(tree.child.stdout.take().expect("piped stdout")),
         budget: pi_wire::Budget::default(),
+        persistent: opted_in,
+        compaction: false,
     };
     if let Some(bridge) = &bridge {
         bridge.bind(tree.child.id().ok_or_else(|| pre(E::Protocol))?);
@@ -596,6 +825,8 @@ async fn exchange_inner(
     let mut sent = false;
     let mut offered_tools = false;
     let mut effective_model = None;
+    let mut rendered = None;
+    let mut observation = TurnObservation::default();
     let result = tokio::select! {
         biased;
         _ = turn::stopped(cancellation.0) => Err(E::Cancelled),
@@ -611,10 +842,20 @@ async fn exchange_inner(
             let state = timeout(Duration::from_secs(15), configure(&mut rpc, input))
                 .await.map_err(|_| E::Timeout)??;
             let id = required_string(&state["sessionId"])?;
+            if opted_in && state["sessionFile"].as_str().map(Path::new) != Some(session.session().as_path()) {
+                return Err(E::PolicyUnsupported);
+            }
             if previous.is_some_and(|prior| prior.session_id != id) {
                 return Err(E::PolicyUnsupported);
             }
-            let mut prompt = if pi_onboarding {
+            let mut seeded = false;
+            let mut prompt = if opted_in {
+                let (_, plan) = native.ok_or(E::Protocol)?;
+                let (actual, seed) = native_prompt(&input.prompt, plan, previous.is_some())?;
+                if replacing && !seed { return Err(E::PolicyUnsupported); }
+                seeded = seed;
+                actual
+            } else if legacy_onboarding {
                 input.prompt[1]["text"].as_str().ok_or(E::Protocol)?.to_owned()
             } else {
                 input.prompt.as_array().ok_or(E::Protocol)?.iter()
@@ -635,8 +876,10 @@ async fn exchange_inner(
                 }
                 grant.confirm_index().await?;
                 grant.worker_gate(None).await?;
-                offered_tools = true;
-                bridge.arm();
+                if !opted_in {
+                    offered_tools = true;
+                    bridge.arm();
+                }
             } else {
                 prompt.push_str("\n\n");
                 prompt.push_str(turn::NO_SAKTI_TOOLS);
@@ -652,14 +895,27 @@ async fn exchange_inner(
             if previous.and_then(|p|p.effective_model.as_ref()).is_some_and(|prior|prior != &model) {
                 return Err(E::UnsupportedConfiguration);
             }
-            if !grant.is_some_and(|g|g.private_instructions()){
-                let capture = if pi_onboarding {
+            if opted_in && roles::runtime(record, &[executable])? != session.runtime {
+                return Err(E::PolicyUnsupported);
+            }
+            if opted_in && !grant.is_some_and(|g| g.private_instructions()) {
+                let transition = if previous.is_some() { "continued" } else if seeded || replacing { "replacement" } else { "started" };
+                input.record_continuity(root, &json!({"type":"prompt","message":&prompt}), Some(&model),
+                    input.prompt[0]["text"].as_str(), InstructionDelivery::Native, None, transition).await;
+            } else if !grant.is_some_and(|g|g.private_instructions()){
+                let capture = if legacy_onboarding {
                     json!({"instruction_delivery":"pi_system_prompt","session":if previous.is_some() {"resumed"} else {"new"},"prompt":prompt})
                 } else {
                     json!(prompt)
                 };
                 input.record(root, &capture, Some(&model)).await;
             }
+            if opted_in {
+                let bridge = bridge.as_ref().ok_or(E::PolicyUnsupported)?;
+                offered_tools = true;
+                bridge.arm();
+            }
+            if persistent { rendered = Some(prompt.clone()); }
             sent = true;
             let mut usage = None;
             let outcome = rpc.run(input, &state, prompt, active_grant.map(Arc::as_ref), &mut usage).await;
@@ -667,11 +923,22 @@ async fn exchange_inner(
                 crate::db::conversation_context::usage(root, operation, usage).await;
             }
             outcome?;
-            if pi_onboarding {
-                effective_model = Some(model);
-            }
             if let Some(bridge) = &bridge {
                 bridge.finish().await;
+            }
+            if opted_in {
+                // Only current contextUsage, never cumulative tokens or cache totals.
+                let stats = timeout(Duration::from_secs(2), rpc.call("get_session_stats", json!({}))).await;
+                if let Ok(Ok(stats)) = stats {
+                    observation.usage = occupancy(&stats, &state, id, &session.runtime);
+                }
+                if rpc.compaction {
+                    let (operation, _) = input.capture.ok_or(E::Protocol)?;
+                    observation.compaction_id = Some(format!("pi:{id}:{operation}"));
+                }
+            }
+            if persistent {
+                effective_model = Some(model);
             }
             if grant.is_some_and(|grant| grant.snapshot_rejected()) {
                 return Err(E::Protocol);
@@ -697,7 +964,7 @@ async fn exchange_inner(
         }
         return Err(turn::fail(error, sent));
     }
-    if pi_onboarding
+    if persistent
         && result.is_err()
         && !sent
         && !offered_tools
@@ -716,18 +983,21 @@ async fn exchange_inner(
             .checkpoint(cwd, id, selection)
             .map_err(|error| turn::fail(error, sent))?
     {
-        if pi_onboarding
-            && !input
-                .and_then(|input| input.prompt[1]["text"].as_str())
-                .is_some_and(|prompt| {
-                    onboarding_checkpoint_advanced(
-                        &checkpoint.history,
-                        previous.map(|p| p.history.as_str()),
-                        prompt,
-                    )
-                })
+        if persistent
+            && !rendered.as_deref().is_some_and(|prompt| {
+                onboarding_checkpoint_advanced(
+                    &checkpoint.history,
+                    previous.map(|p| p.history.as_str()),
+                    prompt,
+                )
+            })
         {
             return Err(turn::fail(E::Protocol, sent));
+        }
+        if opted_in {
+            plan.observation
+                .set(observation)
+                .map_err(|_| turn::fail(E::Protocol, sent))?;
         }
         checkpoint.effective_model = effective_model;
         plan.completed
@@ -740,6 +1010,72 @@ async fn exchange_inner(
 #[cfg(test)]
 mod tests {
     use super::onboarding_checkpoint_advanced;
+
+    #[test]
+    fn native_prompt_decodes_one_message_without_instructions_or_replayed_history() {
+        use serde_json::json;
+        let payload = json!([
+            {"text":"DO NOT echo these standing instructions."},
+            {"text":"Completed Host exchanges (JSON): [{\"user\":\"old\",\"assistant\":\"answer\"}]"},
+            {"text":format!("Current user message (JSON string): {}", json!("which \"API\"?"))}
+        ]);
+        let mut plan = super::NativePlan::default();
+        let (followup, seed) = super::native_prompt(&payload, &plan, true).unwrap();
+        assert_eq!(followup, "which \"API\"?");
+        assert!(!seed);
+        let (first, seed) = super::native_prompt(&payload, &plan, false).unwrap();
+        assert!(seed && first.contains("answer") && !first.contains("DO NOT"));
+        plan.turn_context = Some("Project B".into());
+        let (changed, seed) = super::native_prompt(&payload, &plan, true).unwrap();
+        assert!(!seed && changed.contains("Project B") && !changed.contains("answer"));
+        let mut command = payload;
+        command[2]["text"] = json!("Current user message (JSON string): \"/compact\"");
+        let (safe, _) =
+            super::native_prompt(&command, &super::NativePlan::default(), true).unwrap();
+        assert_eq!(safe, "Current user message\n/compact");
+    }
+
+    #[test]
+    fn observes_successful_compaction_and_same_session_window_not_cache_billing() {
+        use serde_json::json;
+        let state = json!({"sessionId":"a","model":{"provider":"p","id":"m","contextWindow":8000}});
+        let mut stats = json!({"sessionId":"a","contextUsage":{"tokens":4000,"contextWindow":8000},
+            "tokens":{"total":12345,"cacheRead":8192}});
+        let a = super::occupancy(&stats, &state, "a", "stamp").unwrap();
+        stats["tokens"]["cacheRead"] = json!(1);
+        assert_eq!(
+            super::occupancy(&stats, &state, "a", "stamp")
+                .unwrap()
+                .occupied_tokens,
+            a.occupied_tokens
+        );
+        stats["contextUsage"]["tokens"] = serde_json::Value::Null;
+        assert!(super::occupancy(&stats, &state, "a", "stamp").is_none());
+        stats["contextUsage"]["tokens"] = json!(0);
+        assert!(super::occupancy(&stats, &state, "b", "stamp").is_none());
+        let mut event =
+            json!({"type":"compaction_end","aborted":false,"result":{"firstKeptEntryId":"123"}});
+        let mut started = false;
+        assert!(super::compaction_progress(&event, &mut started) && super::compacted(&event));
+        assert!(!super::compaction_progress(
+            &json!({"type":"tool_execution_start"}),
+            &mut started
+        ));
+        assert!(!super::compaction_progress(
+            &json!({"type":"response","id":"unexpected"}),
+            &mut started
+        ));
+        event["aborted"] = json!(true);
+        assert!(!super::compacted(&event));
+        assert!(!super::compacted(
+            &json!({"type":"compaction_end","aborted":false,"errorMessage":"failed"})
+        ));
+        assert_ne!(
+            super::witness_runtime("leader", "stamp"),
+            super::witness_runtime("captain", "stamp")
+        );
+        assert_eq!(super::witness_runtime("onboarding", "stamp"), "stamp");
+    }
 
     #[test]
     fn onboarding_checkpoint_requires_a_persisted_current_exchange() {

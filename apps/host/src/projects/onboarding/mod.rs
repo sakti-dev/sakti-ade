@@ -3,7 +3,8 @@ mod codemode;
 #[cfg(test)]
 pub(crate) mod fixture;
 mod git;
-mod recovery;
+pub(crate) mod recovery;
+mod session;
 
 use axum::{
     Json, Router,
@@ -43,6 +44,7 @@ enum Error {
     Unknown,
     Invalid,
     Conflict,
+    Unsettled,
     Git,
     Runtime,
     Store,
@@ -67,6 +69,10 @@ impl IntoResponse for Error {
                 StatusCode::CONFLICT,
                 "The checkout or review changed. Check the Project before trying again.",
             ),
+            Self::Unsettled => (
+                StatusCode::CONFLICT,
+                "The previous onboarding turn or approval has not settled. Review its outcome before starting another turn.",
+            ),
             Self::Git => (
                 StatusCode::CONFLICT,
                 "Git could not finish setup. Check the checkout, Git identity, and index, then try again.",
@@ -89,6 +95,7 @@ type Active = (String, watch::Sender<bool>, watch::Receiver<bool>);
 #[derive(Clone)]
 struct Service {
     root: Arc<PathBuf>,
+    role_recovery: Option<recovery::RoleRecovery>,
     agents: Agents,
     harnesses: crate::harnesses::Harnesses,
     stop: watch::Receiver<bool>,
@@ -149,6 +156,20 @@ struct Session {
     stop_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pi_checkpoint: Option<Checkpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_checkpoint: Option<Checkpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    position: Option<crate::plan::native::SessionPosition>,
+    #[serde(default)]
+    continuity: crate::plan::native::ContinuityState,
+    #[serde(default)]
+    uncertain_dispatch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispatch_binding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catalog_revision: Option<String>,
     #[serde(default)]
     worktree_path: Option<PathBuf>,
     #[serde(default)]
@@ -228,7 +249,7 @@ struct Turn {
     policy: Arc<crate::harnesses::toolkits::workspace::paths::PathPolicy>,
     base: String,
     branch: String,
-    onboarding_pi: Option<NativePlan>,
+    native: session::Prepared,
 }
 enum Next {
     Idle(&'static str),
@@ -238,14 +259,39 @@ enum Next {
 const INITIAL: &str = "Start by investigating this checkout with sakti_codemode. Call a repository discovery function before replying. Read AGENTS.md if present, then inspect representative entry points, a test or CI workflow, and the scripts or manifests that describe how this project runs. Report what you learned with repository paths and ask me to confirm or correct your understanding. Save setup recommendations for the discussion that follows.";
 const MAX_REPLY_BYTES: usize = 32 * 1024;
 
+#[allow(
+    dead_code,
+    reason = "preserve the onboarding-only router for standalone composition"
+)]
 pub(crate) fn router(
     root: PathBuf,
     agents: Agents,
     harnesses: crate::harnesses::Harnesses,
     stop: watch::Receiver<bool>,
 ) -> Router {
+    build_router(root, agents, harnesses, stop, None)
+}
+
+pub(crate) fn router_with_recovery(
+    root: PathBuf,
+    agents: Agents,
+    harnesses: crate::harnesses::Harnesses,
+    stop: watch::Receiver<bool>,
+    recovery: recovery::RoleRecovery,
+) -> Router {
+    build_router(root, agents, harnesses, stop, Some(recovery))
+}
+
+fn build_router(
+    root: PathBuf,
+    agents: Agents,
+    harnesses: crate::harnesses::Harnesses,
+    stop: watch::Receiver<bool>,
+    role_recovery: Option<recovery::RoleRecovery>,
+) -> Router {
     routes(Service {
         root: Arc::new(root),
+        role_recovery,
         agents,
         harnesses,
         stop,
@@ -466,7 +512,7 @@ fn insert_mission(conn: &Connection, project: &str, mission: &str) -> Result<()>
 async fn selected(service: &Service, explicit: Option<AgentSelection>) -> Result<AgentSelection> {
     #[cfg(test)]
     if service.driver.is_some() {
-        return Ok(fixture::selection());
+        return Ok(explicit.unwrap_or_else(fixture::selection));
     }
     let prefs = service
         .agents
@@ -586,6 +632,17 @@ async fn mutate_owned(
             }
             Action::Message { text, .. } => {
                 let mut s = saved.ok_or(Error::Conflict)?;
+                let pending: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM codemode_pending_approvals
+                     WHERE scope='onboarding' AND conversation_id=? AND status='pending')",
+                    [&id], |r| r.get(0),
+                )?;
+                let legacy_unknown = s.state == Phase::Failed && s.admission.is_none()
+                    && (s.restart_interrupted || s.recovery.as_ref().is_some_and(|e| e.witness.is_none())
+                        || s.notice.as_deref() == Some("Host restarted. Send a message to continue."));
+                if pending || legacy_unknown || s.uncertain_dispatch || s.restart_interrupted || s.stop_requested {
+                    return Err(Error::Unsettled);
+                }
                 if s.pending_dirty_commit.as_ref().is_some_and(|p| p.authorized_oid.is_some()) || s.integration_oid.is_some()
                     || !matches!(s.state, Phase::Ready|Phase::Discussing|Phase::Failed) {
                     return Err(Error::Conflict);
@@ -604,8 +661,9 @@ async fn mutate_owned(
                     s.worktree_path = Some(path.clone());
                     s.worktree_identity = Some(worktree_identity(&path)?);
                 }
-                s.pending_dirty_commit = None;
-                s.ready_payload = None;
+                // A new picker choice is not a rejection or approval. Retain the
+                // staged proposal and review evidence; only a fresh ready tool
+                // decision can make Complete actionable for the new attempt.
                 (s, text)
             }
             Action::SetPermissionMode { attempt, permission_mode } => {
@@ -700,14 +758,83 @@ fn prepare_turn(
     let dirty = git::changes(&repo)?;
     let dirty_context = json!({"branch": git::branch(&repo)?, "main_head": repo.commit, "draft_base": base,
         "dirty_count": dirty.entries.len(), "dirty_entries": dirty.entries.iter().take(32).map(|s| s.chars().take(240).collect::<String>()).collect::<Vec<_>>() });
-    if !continuation
-        && (session.state == Phase::Failed
-            || session
-                .pi_checkpoint
-                .as_ref()
-                .is_some_and(|p| p.selection != selection))
+    let skills = workflow_skills::round(conn, root)
+        .map_or_else(|| "No enabled managed skills.".into(), |(_, text)| text);
+    let mut other_roots = conn
+        .prepare("SELECT root_path FROM projects ORDER BY project_id")?
+        .query_map([], |r| r.get::<_, String>(0).map(PathBuf::from))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    other_roots.sort();
+    let name = project_name(conn, key)?;
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    let agent = selection.configuration.agent_id.as_str();
+    let cwd = match agent {
+        "pi" => crate::harnesses::toolkits::codemode::port::onboarding_pi_cwd(root, mission),
+        "codex" | "mistral-vibe" => root.join(format!("onboarding-{agent}-{mission}")),
+        _ => return Err(Error::Runtime),
+    };
+    let current_row = if continuation { 1 } else { 0 };
+    let incomplete = session
+        .history
+        .iter()
+        .take(session.history.len().saturating_sub(current_row))
+        .filter(|e| e.completed != Some(true))
+        .count();
+    let context = json!({
+        "evidence_only": true, "project": key, "name": name,
+        "main_checkout": dirty_context, "permission_mode": session.permission_mode,
+        "confirmed_main_commit": session.confirmed_dirty_commit.as_ref().map(|v| &v.1),
+        "pending_dirty_proposal": session.pending_dirty_commit.as_ref().map(|p| &p.id),
+        "reviewed_draft": session.ready_payload.as_ref().map(|p| &p.diff.tree_oid),
+        "draft_workflow_skills": session.draft_workflow_skills,
+        "confirmed_workflow": session.workflow.as_ref().map(|w| w.notes()),
+        "unresolved_exchanges_omitted": incomplete,
+    });
+    let authority = json!({
+        "v":1, "role":"onboarding", "mission":mission.to_string(), "project":key, "name":name, "home":home_dir, "main":repo.root,
+        "common":repo.common_dir, "main_identity":worktree_identity(&repo.root)?,
+        "common_identity":worktree_identity(&repo.common_dir)?,
+        "branch":session.branch, "base":base, "worktree":path, "worktree_identity":worktree_identity(&path)?,
+        "other_roots":other_roots, "mode":session.permission_mode,
+        "workflow":session.workflow, "draft_skills":session.draft_workflow_skills,
+    });
+    let native = session::Prepared::new(
+        session,
+        mission,
+        &selection,
+        authority,
+        context,
+        continuation,
+    )?;
+    // A stored legacy checkpoint without verified coverage is never reopened.
+    // Superseding an ordinary exchange may drop an inapplicable Pi seal, but
+    // explicit recovery must match the original document and seal unmodified.
+    if continuation
+        && session.pi_checkpoint.as_ref().is_some_and(|cp| {
+            native.plan.previous.is_none() || cp.runtime.as_deref() == Some("pi-native-rpc-v1")
+        })
     {
+        return Err(Error::Conflict);
+    }
+    if !continuation {
+        session.dispatch_binding = None;
+    }
+    if !continuation && native.plan.previous.is_none() {
         session.pi_checkpoint = None;
+    }
+    let admission = session::rev(&serde_json::to_vec(&json!([
+        native.position,
+        skills,
+        selection,
+        prompts::with_common(prompts::ONBOARDING)
+    ]))?);
+    if continuation
+        && session
+            .admission
+            .as_ref()
+            .is_some_and(|old| old != &admission)
+    {
+        return Err(Error::Conflict);
     }
     let seal = recovery::Seal::capture(session, &repo, &path, &dirty, &selection);
     if continuation
@@ -720,69 +847,27 @@ fn prepare_turn(
         return Err(Error::Conflict);
     }
     session.dirty_checkout = (!dirty.entries.is_empty()).then_some(dirty);
-    let skills = workflow_skills::round(conn, root)
-        .map_or_else(|| "No enabled managed skills.".into(), |(_, text)| text);
-    let onboarding_pi = (selection.configuration.agent_id == "pi").then(|| NativePlan {
-        required_onboarding_identity: if continuation {
-            session.recovery.as_ref().and_then(|e| e.witness.clone())
-        } else {
-            None
-        },
-        previous: session
-            .pi_checkpoint
-            .clone()
-            .filter(|p| {
-                p.selection == selection && (continuation || session.state != Phase::Failed)
-            })
-            .map(Arc::new),
-        ..NativePlan::default()
-    });
-    // A Pi checkpoint is bound to its original cwd. Use the Mission's
-    // private empty path for each turn and never run Pi in the worktree.
+    session.admission = Some(admission);
     let attempt = Uuid::new_v4().to_string();
-    let cwd = if onboarding_pi.is_some() {
-        crate::harnesses::toolkits::codemode::port::onboarding_pi_cwd(root, mission)
-    } else {
-        root.join(format!("onboarding-{attempt}"))
-    };
     use std::os::unix::fs::DirBuilderExt;
     match fs::DirBuilder::new().mode(0o700).create(&cwd) {
         Ok(()) => (),
-        Err(e) if onboarding_pi.is_some() && e.kind() == std::io::ErrorKind::AlreadyExists => {
-            crate::harnesses::roles::private_empty(&cwd).map_err(|_| Error::Conflict)?
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
         Err(_) => return Err(Error::Store),
     }
-    let mut history = session
-        .history
-        .iter()
-        .rev()
-        .filter(|entry| onboarding_pi.is_none() || entry.completed == Some(true))
-        .scan(0, |bytes, entry| {
-            *bytes += entry.user.len() + entry.assistant.len();
-            (*bytes <= 64 * 1024).then(|| ContextExchange {
-                user: entry.user.clone(),
-                assistant: entry.assistant.clone(),
-            })
-        })
-        .collect::<Vec<_>>();
-    history.reverse();
-    let name = project_name(conn, key)?;
-    let others = conn
-        .prepare("SELECT root_path FROM projects")?
-        .query_map([], |r| r.get::<_, String>(0).map(PathBuf::from))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    crate::harnesses::roles::private_empty(&cwd).map_err(|_| Error::Conflict)?;
+    let history = session::history(session);
     let policy = Arc::new(crate::harnesses::toolkits::workspace::paths::PathPolicy {
         role: codemode::ROLE,
         host_data_dir: root.to_owned(),
-        home_dir: std::env::var_os("HOME").map(PathBuf::from),
+        home_dir,
         projects: vec![crate::harnesses::toolkits::workspace::paths::ProjectMount {
             project_id: key.to_owned(),
             name,
             worktree_root: path,
             pinned_commit: None,
         }],
-        other_registered_project_roots: others,
+        other_registered_project_roots: other_roots,
         allowed_external_roots: None,
     });
     let turn = Turn {
@@ -793,7 +878,7 @@ fn prepare_turn(
         base,
         branch: session.branch.clone(),
         policy,
-        onboarding_pi,
+        native,
     };
     session.attempt = attempt.clone();
     session.state = Phase::Running;
@@ -821,7 +906,7 @@ fn prepare_turn(
         cwd,
         purpose: RunPurpose::Onboarding,
         instructions: format!(
-            "{}\nMain checkout (evidence only): {dirty_context}\nEnabled workflow choices:\n{skills}",
+            "{}\nEnabled workflow choices:\n{skills}",
             prompts::with_common(prompts::ONBOARDING)
         ),
         history,
@@ -927,6 +1012,13 @@ fn start_session(repo: &GitCheckout, path: &std::path::Path) -> Result<Session> 
         restart_interrupted: false,
         stop_requested: false,
         pi_checkpoint: None,
+        native_checkpoint: None,
+        position: None,
+        catalog_revision: None,
+        admission: None,
+        dispatch_binding: None,
+        continuity: Default::default(),
+        uncertain_dispatch: false,
         worktree_path: Some(path.into()),
         worktree_identity: Some(worktree_identity(path)?),
         base_commit: Some(base),
@@ -1099,7 +1191,7 @@ async fn run(
     key: &str,
     mission: &str,
     mut request: RunRequest,
-    turn: Turn,
+    mut turn: Turn,
     stop: watch::Receiver<bool>,
 ) {
     use crate::harnesses::toolkits::codemode::{
@@ -1158,25 +1250,59 @@ async fn run(
                 request
                     .instructions
                     .push_str(&render_turn_instructions(&config, "sakti_codemode"));
-                #[cfg(test)]
-                let port = match &service.driver {
-                    Some(driver) => driver.port(config),
-                    None => codemode_port_with_session(
+                let catalog = json!({
+                    "descriptor": config.descriptor_description(),
+                    "domain": config.domain.as_ref().map(|d| d.names(config.policy.role)),
+                });
+                let catalog = catalog.to_string();
+                turn.native.configure(&request.instructions, &catalog);
+                // Bind the exact rendered authority before any bridge is started.
+                // A post-claim scope drift or user stop cannot activate the provider.
+                let binding = session::rev(
+                    &serde_json::to_vec(&(
+                        &turn.native.position,
+                        &catalog,
+                        turn.native.plan.previous.as_ref().map(|cp| &cp.session_id),
+                    ))
+                    .expect("fixed serializable fields"),
+                );
+                let (root_dir, project_id, attempt_id) =
+                    (service.root.clone(), key.to_owned(), attempt.clone());
+                let may_offer = blocking(move || {
+                    let c = db::open(root_dir.join("host.sqlite3"), db::Policy::Delivery)?;
+                    Ok(c.execute("UPDATE project_onboarding SET document=json_set(document,'$.dispatch_binding',?3)
+                        WHERE project_id=?1 AND json_extract(document,'$.attempt')=?2
+                        AND json_extract(document,'$.state')='running'
+                        AND COALESCE(json_extract(document,'$.stop_requested'),0)=0
+                        AND (json_extract(document,'$.dispatch_binding') IS NULL
+                            OR json_extract(document,'$.dispatch_binding')=?3)",
+                        (&project_id,&attempt_id,&binding))? == 1)
+                }).await.unwrap_or(false);
+                let port = if !may_offer {
+                    crate::harnesses::toolkits::codemode::port::unavailable()
+                } else {
+                    #[cfg(test)]
+                    let p = if let Some(driver) = &service.driver {
+                        driver.port(config, turn.native.plan.clone())
+                    } else {
+                        codemode_port_with_session(
+                            &service.harnesses,
+                            &attempt,
+                            request.selection.clone(),
+                            config,
+                            Some(turn.native.plan.clone()),
+                        )
+                    };
+                    #[cfg(not(test))]
+                    let p = codemode_port_with_session(
                         &service.harnesses,
                         &attempt,
                         request.selection.clone(),
                         config,
-                        turn.onboarding_pi.clone(),
-                    ),
+                        Some(turn.native.plan.clone()),
+                    );
+                    p
                 };
-                #[cfg(not(test))]
-                let port = codemode_port_with_session(
-                    &service.harnesses,
-                    &attempt,
-                    request.selection.clone(),
-                    config,
-                    turn.onboarding_pi.clone(),
-                );
                 let (send, receive) = mpsc::channel(16);
                 let (result, (text, overflow)) = tokio::join!(
                     port(request, send, stop.clone()),
@@ -1227,11 +1353,28 @@ async fn run(
         match reply {
             Err(reason) => {
                 s.state = Phase::Failed;
-                let witnessed = turn
-                    .onboarding_pi
-                    .as_ref()
-                    .and_then(|p| p.stopped_before_offer.get())
-                    .cloned();
+                let witnessed = turn.native.plan.stopped_before_offer.get().cloned();
+                s.uncertain_dispatch = failure.as_ref().is_some_and(|f| {
+                    f.dispatch == sakti_runtime_contract::DispatchState::Dispatched
+                });
+                // A known terminal semantic failure without a usable checkpoint
+                // may start a new human turn (not an automatic replay).
+                let rejected_binding = witnessed.is_none()
+                    && failure.as_ref().is_some_and(|f| {
+                        matches!(
+                            f.code,
+                            sakti_runtime_contract::RunErrorCode::AuthRequired
+                                | sakti_runtime_contract::RunErrorCode::UnsupportedConfiguration
+                                | sakti_runtime_contract::RunErrorCode::PolicyUnsupported
+                                | sakti_runtime_contract::RunErrorCode::Protocol
+                        )
+                    });
+                if rejected_binding
+                    || s.uncertain_dispatch
+                    || (gate && helper_available && failure.is_none())
+                {
+                    s.position = None;
+                }
                 if let Some(evidence) = &mut s.recovery {
                     evidence.finish(failure.as_ref(), witnessed, reason);
                     // A semantic refusal, oversized successful response, or human cancellation
@@ -1244,13 +1387,18 @@ async fn run(
             }
             Ok(()) => {
                 s.recovery = None;
-                s.pi_checkpoint = turn
-                    .onboarding_pi
-                    .as_ref()
-                    .and_then(|p| p.completed.get())
-                    .cloned();
+                s.uncertain_dispatch = false;
+                turn.native.commit(&mut s);
                 s.state = Phase::Discussing;
                 match decision.get() {
+                    Some(_) if s.pending_dirty_commit.is_some() => {
+                        // A proposal offered on an earlier turn needs an explicit
+                        // confirm/reject. A new model cannot supersede it.
+                        s.notice = Some(
+                            "Review the existing commit proposal before staging another change."
+                                .into(),
+                        );
+                    }
                     Some(codemode::Decision::Ready(ready)) => {
                         let path = root.join("onboarding-worktrees").join(&mission);
                         let repo = checkout(&conn, &key)?;

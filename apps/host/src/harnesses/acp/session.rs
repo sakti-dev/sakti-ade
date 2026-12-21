@@ -326,6 +326,9 @@ pub(in super::super) async fn exchange_codemode(
         .env_remove("SAKTI_PI_LIFECYCLE_EXTENSION")
         .env_remove("SAKTI_PI_REVIEW_SCHEMA")
         .env_remove("SAKTI_PI_SUBMISSION_ONLY");
+    let native =
+        providers::vibe::continuity::Binding::prepare(&mut command, root, rec, path, grant)
+            .map_err(pre)?;
     let bridge =
         providers::vibe::codemode_bridge(&mut command, grant, &native_tools).map_err(pre)?;
     let mut tree = if let Some(op) = grant.worker_operation() {
@@ -344,46 +347,97 @@ pub(in super::super) async fn exchange_codemode(
     bridge.bind(tree.child.id().ok_or_else(|| pre(E::Protocol))?);
     let sent = AtomicBool::new(false);
     let role = input.role;
+    let mut finished_binding = None;
     let task = async {
-        let (session, d, initial_model) = timeout(Duration::from_secs(15), async {
-            tree.verify()?;
-            grant
-                .worker_gate(Some(tree.child.id().ok_or(E::Protocol)?))
-                .await?;
-            let init = rpc.initialize().await?;
-            let version = init["agentInfo"]["version"].as_str();
-            let name = init["agentInfo"]["name"].as_str();
-            if name != Some("@mistralai/mistral-vibe") || version != Some(rec.version.as_str()) {
-                return Err(E::PolicyUnsupported);
-            }
-            let auth = rpc.call("_auth/status", json!({})).await?;
-            if !auth["configError"].is_null() {
-                return Err(E::PolicyUnsupported);
-            }
-            match auth["authenticated"].as_bool() {
-                Some(true) => {}
-                Some(false) => return Err(E::AuthRequired),
-                None => return Err(E::Protocol),
-            }
-            let new = rpc
-                .call("session/new", json!({"cwd":cwd,"mcpServers":[]}))
-                .await?;
-            let id = short(&new["sessionId"], 256).ok_or(E::Protocol)?.to_owned();
-            rpc.session_id = Some(id.clone());
-            rpc.options = new.get("configOptions").cloned();
-            let initial_model = short(&new["models"]["currentModelId"], 256).map(str::to_owned);
-            let d = descriptor(rec, &new, &new["configOptions"])?;
-            let custom = input.config.model.as_deref().is_some_and(|model| {
-                crate::agents::model_preferences::is_custom_at(root, rec.key(), model)
-            });
-            apply(&mut rpc, &new, &id, input.config, &d, custom).await?;
-            read_only_settings(&rpc, input.config)?;
-            Ok::<_, E>((id, d, initial_model))
-        })
-        .await
-        .map_err(|_| E::Timeout)??;
+        let (session, d, initial_model, account, domain, binding) =
+            timeout(Duration::from_secs(15), async {
+                tree.verify()?;
+                grant
+                    .worker_gate(Some(tree.child.id().ok_or(E::Protocol)?))
+                    .await?;
+                let init = rpc.initialize().await?;
+                let version = init["agentInfo"]["version"].as_str();
+                let name = init["agentInfo"]["name"].as_str();
+                if name != Some("@mistralai/mistral-vibe") || version != Some(rec.version.as_str())
+                {
+                    return Err(E::PolicyUnsupported);
+                }
+                let auth = rpc.call("_auth/status", json!({})).await?;
+                if !auth["configError"].is_null() {
+                    return Err(E::PolicyUnsupported);
+                }
+                match auth["authenticated"].as_bool() {
+                    Some(true) => {}
+                    Some(false) => return Err(E::AuthRequired),
+                    None => return Err(E::Protocol),
+                }
+                let binding = match (&native, init["agentCapabilities"]["loadSession"].as_bool()) {
+                    (Some(binding), Some(true)) => Some(binding),
+                    (Some(binding), _) if binding.plan.previous.is_some() => {
+                        return Err(E::PolicyUnsupported);
+                    }
+                    _ => None,
+                };
+                let (new, id, account) = if let Some(binding) = binding {
+                    let (reply, id, account) = binding
+                        .open(&mut rpc, cwd, &init, &auth["customDomain"], &bridge)
+                        .await?;
+                    (reply, id, Some(account))
+                } else {
+                    let reply = rpc
+                        .call("session/new", json!({"cwd":cwd,"mcpServers":[]}))
+                        .await?;
+                    let id = short(&reply["sessionId"], 256)
+                        .ok_or(E::Protocol)?
+                        .to_owned();
+                    (reply, id, None)
+                };
+                rpc.session_id = Some(id.clone());
+                rpc.options = new.get("configOptions").cloned();
+                let initial_model = short(&new["models"]["currentModelId"], 256).map(str::to_owned);
+                let d = descriptor(rec, &new, &new["configOptions"])?;
+                let custom = input.config.model.as_deref().is_some_and(|model| {
+                    crate::agents::model_preferences::is_custom_at(root, rec.key(), model)
+                });
+                apply(&mut rpc, &new, &id, input.config, &d, custom).await?;
+                read_only_settings(&rpc, input.config)?;
+                Ok::<_, E>((
+                    id,
+                    d,
+                    initial_model,
+                    account,
+                    auth["customDomain"].clone(),
+                    binding,
+                ))
+            })
+            .await
+            .map_err(|_| E::Timeout)??;
 
-        let params = json!({"sessionId":session,"prompt":input.prompt});
+        // ACP may publish a configuration update after selection. The checkpoint
+        // belongs to the exact chosen configuration, not just the session UUID.
+        let confirm_options = |rpc: &Rpc| -> Result<(), E> {
+            let opts = options(rpc.options.as_ref().unwrap_or(&Value::Null))?;
+            if input.config.options.iter().any(|(key, val)| {
+                !opts.iter().any(|opt| {
+                    opt["id"].as_str() == Some(key.as_str())
+                        && opt["currentValue"].as_str() == Some(val.as_str())
+                })
+            }) {
+                return Err(E::UnsupportedConfiguration);
+            }
+            read_only_settings(rpc, input.config)
+        };
+        let rendered = binding
+            .map(|binding| {
+                providers::vibe::continuity::render(
+                    &input.prompt,
+                    binding.delivery,
+                    binding.plan.turn_context.as_deref(),
+                )
+            })
+            .transpose()?;
+        let prompt = rendered.as_ref().map_or(&input.prompt, |r| &r.blocks);
+        let params = json!({"sessionId":session,"prompt":prompt});
         tree.verify()?;
         if !bridge.ready() {
             return Err(E::PolicyUnsupported);
@@ -398,22 +452,59 @@ pub(in super::super) async fn exchange_codemode(
             .find(|option| model_opt(option))
             .and_then(|option| short(&option["currentValue"], 256))
             .or(rpc.model.as_deref())
-            .or(initial_model.as_deref());
+            .or(initial_model.as_deref())
+            .map(str::to_owned);
+        if let Some(binding) = binding {
+            confirm_options(&rpc)?;
+            let current = model.as_deref().ok_or(E::UnsupportedConfiguration)?;
+            if binding
+                .plan
+                .previous
+                .as_deref()
+                .is_some_and(|saved| saved.effective_model.as_deref() != Some(current))
+            {
+                return Err(E::UnsupportedConfiguration);
+            }
+        }
         if !grant.private_instructions() {
-            input.record(root, &params["prompt"], model).await;
+            if let (Some(binding), Some(rendered)) = (binding, &rendered) {
+                input
+                    .record_continuity(
+                        root,
+                        prompt,
+                        model.as_deref(),
+                        input.prompt[0]["text"].as_str(),
+                        binding.delivery,
+                        binding.plan.refresh_reason.as_deref(),
+                        rendered.transition,
+                    )
+                    .await;
+            } else {
+                input.record(root, prompt, model.as_deref()).await;
+            }
         }
         rpc.usage = None;
         // Set BEFORE the first prompt byte can reach the process.
         grant.confirm_index().await?;
         grant.worker_gate(None).await?;
+        if binding.is_some() && !grant.active().await {
+            return Err(E::PolicyUnsupported);
+        }
         sent.store(true, Ordering::Release);
         bridge.arm();
         let id = rpc.start("session/prompt", params).await?;
-        // Receipt follows actual provider prompt acceptance, never preparation or inventory.
-        grant
-            .accepted_notifications()
-            .await
-            .map_err(|_| E::Protocol)?;
+        // ACP has no prompt ACK distinct from output/final result. A flushed request
+        // is possibly dispatched but is not an accepted Captain handoff.
+        let mut accepted = grant
+            .native_plan()
+            .is_none_or(|(_, plan)| plan.delivery.is_none());
+        if accepted {
+            // Preserve the legacy non-continuity route until explicitly enrolled.
+            grant
+                .accepted_notifications()
+                .await
+                .map_err(|_| E::Protocol)?;
+        }
         let stream_text = !matches!(role, Some(super::super::roles::Route::Verify));
         let frame_timeout = Duration::from_secs(630);
         let mut total = 0;
@@ -424,6 +515,15 @@ pub(in super::super) async fn exchange_codemode(
                 .map_err(|_| E::Timeout)??
             {
                 Frame::Text(t) => {
+                    if !accepted && !t.is_empty() {
+                        grant
+                            .accepted_notifications()
+                            .await
+                            .map_err(|_| E::Protocol)?;
+                        // Discard initial/load occupancy or a sample from preparation.
+                        rpc.usage = None;
+                        accepted = true;
+                    }
                     total += t.len();
                     if total > 32768 {
                         return Err(E::ReplyTooLarge);
@@ -443,6 +543,12 @@ pub(in super::super) async fn exchange_codemode(
                     if !nonblank && !tool_ran {
                         return Err(E::Protocol);
                     }
+                    if !accepted {
+                        grant
+                            .accepted_notifications()
+                            .await
+                            .map_err(|_| E::Protocol)?;
+                    }
                     bridge.finish().await;
                     if grant.snapshot_rejected() {
                         return Err(E::Protocol);
@@ -450,11 +556,35 @@ pub(in super::super) async fn exchange_codemode(
                     break;
                 }
                 Frame::Other => {
-                    if matches!(role, Some(super::super::roles::Route::Verify)) {
+                    if binding.is_some() {
+                        confirm_options(&rpc)?;
+                    } else if matches!(role, Some(super::super::roles::Route::Verify)) {
                         read_only_settings(&rpc, input.config)?;
                     }
                 }
             }
+        }
+        if let (Some(binding), Some(account)) = (binding, account) {
+            let model = model.ok_or(E::UnsupportedConfiguration)?;
+            confirm_options(&rpc)?;
+            let actual = options(rpc.options.as_ref().unwrap_or(&Value::Null))?
+                .into_iter()
+                .find(|o| model_opt(o))
+                .and_then(|o| short(&o["currentValue"], 256))
+                .or(rpc.model.as_deref())
+                .or(initial_model.as_deref());
+            if actual != Some(model.as_str())
+                || rpc.model.as_deref().is_some_and(|m| m != model.as_str())
+            {
+                return Err(E::UnsupportedConfiguration);
+            }
+            let usage = rpc.usage.clone();
+            if binding.account(&mut rpc, &session, &domain).await? != account {
+                return Err(E::AuthRequired);
+            }
+            rpc.call("session/close", json!({"sessionId":session}))
+                .await?;
+            finished_binding = Some((session.clone(), model, account, usage));
         }
         Ok(Ready {
             descriptor: d,
@@ -486,7 +616,13 @@ pub(in super::super) async fn exchange_codemode(
         return Err(fail(e, was_sent));
     }
     drop(_ephemeral_home);
-    result.map_err(|e| fail(e, was_sent))
+    let result = result.map_err(|e| fail(e, was_sent))?;
+    if let (Some(binding), Some((session, model, account, usage))) = (native, finished_binding) {
+        binding
+            .persist(cwd, &session, &model, account, usage.as_ref())
+            .map_err(|e| fail(e, was_sent))?;
+    }
+    Ok(result)
 }
 
 #[allow(

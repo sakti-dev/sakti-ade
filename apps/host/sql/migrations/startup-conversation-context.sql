@@ -24,3 +24,11 @@ CREATE TABLE IF NOT EXISTS conversation_context_tools (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS conversation_context_tool_history
     ON conversation_context_tools(input_ordinal, ordinal);
+
+-- Optional one-to-one metadata. Old capture rows and their tool ordinals are not rewritten.
+CREATE TABLE IF NOT EXISTS conversation_context_delivery (
+    input_ordinal INTEGER PRIMARY KEY REFERENCES conversation_context_inputs(ordinal) ON DELETE CASCADE,
+    instruction_delivery TEXT NOT NULL CHECK(instruction_delivery IN ('native','fallback_initial','fallback_refresh','retained')),
+    instruction_refresh_reason TEXT CHECK(instruction_refresh_reason IN ('instructions_changed','compaction_event','context_drop')),
+    session_transition TEXT NOT NULL CHECK(session_transition IN ('started','replacement','continued'))
+) STRICT;

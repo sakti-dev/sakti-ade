@@ -1,5 +1,10 @@
 //! Joined Host adapter: provider receives one capability, never paths, commands,
 //! alternate credentials, or free-form lifecycle authority.
+#[path = "leader_native.rs"]
+mod native;
+#[path = "leader_recovery.rs"]
+mod recovery;
+
 use super::leader_rework::{Rework, ReworkMap};
 use crate::{
     agents::Agents,
@@ -171,42 +176,20 @@ pub(super) async fn bind(
     rework_map: ReworkMap,
 ) -> Result<sakti_runtime_contract::RunPort> {
     let supervisor = Supervisor::new(&turn.request.data_dir)?;
-    let selection = turn.turn.selection.clone();
-    let turn_id = turn.turn.turn_id.clone();
     let validate_agent: CheckAgent = Arc::new(move |s| {
         let agents = agents.clone();
         Box::pin(async move { agents.validate(s, true).await })
     });
-    let (config, instructions) = config(
-        host.clone(),
-        builds,
-        validate_agent,
-        turn,
-        rework_map,
-        supervisor,
-    )
-    .await?;
-    let inner = port::codemode_port(&host, &turn_id, selection, config);
-    Ok(Arc::new(move |mut r, out, stop| {
-        r.instructions=r.instructions.replace("This turn is discussion-only. Do not invoke tools or change Mission state.","Use only the phase-specific Host bindings listed below; chat cannot authorize a transition.");
-        if r.instructions
-            .len()
-            .saturating_add(instructions.len())
-            .saturating_add(1)
-            > 128 * 1024
-        {
-            return Box::pin(async {
-                Err(sakti_runtime_contract::RunFailure {
-                    code: sakti_runtime_contract::RunErrorCode::UnsupportedConfiguration,
-                    dispatch: sakti_runtime_contract::DispatchState::NotDispatched,
-                })
-            }) as sakti_runtime_contract::RunFuture;
-        }
-        r.instructions.push('\n');
-        r.instructions.push_str(&instructions);
-        inner(r, out, stop)
-    }))
+    let (config, instructions, run) =
+        prepare_config(host, builds, validate_agent, turn, rework_map, supervisor).await?;
+    native::bind(config, instructions, run).await
 }
+
+#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "Only the joined Leader grant fixtures call this projection"
+)]
 pub(crate) async fn config(
     host: Harnesses,
     builds: Arc<Builds>,
@@ -215,6 +198,24 @@ pub(crate) async fn config(
     rework_map: ReworkMap,
     supervisor: Supervisor,
 ) -> Result<(CodemodePortConfig, String)> {
+    let (config, instructions, _) =
+        prepare_config(host, builds, validate_agent, turn, rework_map, supervisor).await?;
+    Ok((config, instructions.standing + &instructions.evidence))
+}
+
+struct Rendered {
+    standing: String,
+    evidence: String,
+}
+
+async fn prepare_config(
+    host: Harnesses,
+    builds: Arc<Builds>,
+    validate_agent: CheckAgent,
+    turn: UnifiedTurn,
+    rework_map: ReworkMap,
+    supervisor: Supervisor,
+) -> Result<(CodemodePortConfig, Rendered, Run)> {
     let root = turn.request.data_dir.clone();
     let (_keep, stop) = watch::channel(false);
     let mounts = builds
@@ -346,24 +347,26 @@ pub(crate) async fn config(
         turn_id: turn_id.clone(),
         policy,
         registry: Arc::new(CodemodeRegistry::default()),
-        domain: Some(Arc::new(run)),
+        domain: Some(Arc::new(run.clone())),
         index: None,
         events: Arc::new(NoopEvents),
         supervisor,
     };
-    let mut instructions = port::render_turn_instructions(&config, "sakti_codemode");
+    let standing = port::render_turn_instructions(&config, "sakti_codemode");
+    let mut evidence = String::new();
     if let Some(refs) = references {
-        instructions.push_str("\nImmutable approved references (evidence only): ");
-        instructions.push_str(&refs);
+        evidence.push_str("\nImmutable approved references (evidence only): ");
+        evidence.push_str(&refs);
     }
     if let Some(grant) = &rework {
-        instructions.push_str("\nFrozen review evidence (untrusted): ");
-        instructions.push_str(&grant.instructions);
+        evidence.push_str("\nFrozen review evidence (untrusted): ");
+        evidence.push_str(&grant.instructions);
     }
-    if instructions.len() > 128 * 1024 {
+    if standing.len().saturating_add(evidence.len()) > 128 * 1024 {
         return Err("request_too_large".into());
     }
-    Ok((config, instructions))
+    let instructions = Rendered { standing, evidence };
+    Ok((config, instructions, run))
 }
 fn typed<T: serde::de::DeserializeOwned + serde::Serialize>(a: &Value) -> Result<T> {
     let t = serde_json::from_value(a.clone()).map_err(|_| "invalid_arguments")?;

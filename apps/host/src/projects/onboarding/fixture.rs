@@ -31,7 +31,11 @@ pub(crate) struct Driver {
     pub prompts: Arc<Mutex<Vec<String>>>,
 }
 impl Driver {
-    pub(super) fn port(&self, c: CodemodePortConfig) -> RunPort {
+    pub(super) fn port(
+        &self,
+        c: CodemodePortConfig,
+        native: crate::plan::native::NativePlan,
+    ) -> RunPort {
         let d = self.clone();
         let ctx = RunContext {
             scope: c.scope,
@@ -45,10 +49,15 @@ impl Driver {
         };
         Arc::new(move |req, tx, stop| {
             let d = d.clone();
+            let native = native.clone();
             let ctx = ctx.clone();
             let sup = c.supervisor.clone();
             Box::pin(async move {
-                d.prompts.lock().unwrap().push(req.instructions);
+                d.prompts.lock().unwrap().push(format!(
+                    "{}\n{}",
+                    req.instructions,
+                    native.turn_context.as_deref().unwrap_or_default()
+                ));
                 let code = d
                     .scripts
                     .lock()
@@ -83,6 +92,7 @@ pub(crate) fn router(root: PathBuf, driver: Driver, stop: watch::Receiver<bool>)
         harnesses: crate::harnesses::open(&root).unwrap(),
         root: Arc::new(root),
         driver: Some(driver),
+        role_recovery: None,
         active: Arc::default(),
         mutations: Arc::default(),
         stop,

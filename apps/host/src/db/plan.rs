@@ -35,6 +35,13 @@ pub(crate) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             request_id TEXT PRIMARY KEY NOT NULL REFERENCES plan_turns(request_id)
         )",
     )?;
+    tx.execute_batch(include_str!("../../sql/migrations/startup-plan-native.sql"))?;
+    tx.execute(
+        "INSERT OR IGNORE INTO captain_identity VALUES (1,?)",
+        [Uuid::new_v4().to_string()],
+    )?;
+    tx.prepare("SELECT logical_id,attempt_id,prior_proof,proof,registry_revision,inputs_revision,position,prior_state,delivery,checkpoint_revision,handoffs,project_ids FROM captain_attempts")?;
+    tx.prepare("SELECT request_id,position,state FROM captain_session_position")?;
     Ok(())
 }
 
@@ -74,4 +81,14 @@ fn migrate_v1_to_v2(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         }
     }
     tx.execute_batch(include_str!("../../sql/migrations/002e-drop-scope.sql"))
+}
+
+/// Shared wire target, re-exported as onboarding::recovery::Target in the Host.
+/// Kept here so isolated role/service crates do not need a second HTTP router.
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecoveryTarget {
+    pub scope: String,
+    pub mission_id: String,
+    pub attempt_id: String,
 }

@@ -12,13 +12,13 @@ use uuid::Uuid;
 use super::native::{Checkpoint, NativePlan};
 use crate::{agents, catalog, db, projects::Registration};
 
-const COLUMNS: &str = "request_id, status, user_text, assistant_text, error_code, error_project_id,
+pub(super) const COLUMNS: &str = "request_id, status, user_text, assistant_text, error_code, error_project_id,
     (SELECT exploration_id FROM explorations WHERE request_id=plan_turns.request_id),
     (SELECT selection_json FROM plan_answer_selections WHERE request_id=plan_turns.request_id AND explicit=1)";
 const CONTEXT_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
-pub(super) struct Store(PathBuf);
+pub(super) struct Store(pub(super) PathBuf);
 
 // Distinguish an adapter without the negotiated transport from a managed
 // session that chose not to propose anything (or made only rejected calls).
@@ -43,7 +43,6 @@ impl Store {
         let mut connection = db::open(&path, db::Policy::PlanStartup)?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         db::plan::migrate(&tx)?;
-        tx.execute_batch(include_str!("../../sql/migrations/startup-plan-native.sql"))?;
         tx.prepare("SELECT request_id, checkpoint FROM plan_native_checkpoints")?;
         tx.execute(
             "UPDATE explorations SET status='interrupted', error_code='host_interrupted'
@@ -229,6 +228,10 @@ impl Store {
                 "INSERT INTO plan_turns(request_id,status,user_text) VALUES (?1,'running',?2)",
                 params![submission.request_id, submission.text],
             )?;
+            tx.execute(
+                "INSERT INTO captain_attempts(logical_id,attempt_id) VALUES(?1,?1)",
+                [&submission.request_id],
+            )?;
             // Resolve under the same IMMEDIATE transaction as the idempotency
             // check. Replays, restarts and later preference edits cannot reselect.
             let encoded =
@@ -300,7 +303,9 @@ impl Store {
     ) -> rusqlite::Result<()> {
         self.run(move |connection| {
             updated(connection.execute(
-                "UPDATE exploration_projects SET commit_id=?3 WHERE project_id=?2 AND commit_id IS NULL
+                "UPDATE exploration_projects SET commit_id=?3 WHERE project_id=?2
+                 AND (commit_id IS NULL OR (commit_id=?3 AND EXISTS(
+                    SELECT 1 FROM captain_attempts WHERE logical_id=?1 AND prior_proof IS NOT NULL)))
                  AND exploration_id=(SELECT exploration_id FROM explorations WHERE request_id=?1 AND status='running')",
                 params![id,project,commit],
             )?)
@@ -374,7 +379,13 @@ impl Store {
                     [&request_id],
                 )?;
             }
-            db::activity::finish(&tx, db::activity::Scope::Plan, &request_id)?;
+            let operation = super::recovery::physical(&tx, &request_id)?;
+            db::activity::finish(&tx, db::activity::Scope::Plan, &operation)?;
+            if code != Some("host_interrupted") || *stop.borrow() {
+                // Only root shutdown is an explicitly recoverable interruption.
+                // A provider/user cancel is not a standing human instruction to retry.
+                super::recovery::save_witness(&tx, &request_id, status, code, &native)?;
+            }
             if let Some(link) = exploration {
                 // The composite FK checks that a Project error identifies a saved member.
                 updated(tx.execute(
@@ -394,6 +405,7 @@ impl Store {
                         "INSERT INTO plan_native_checkpoints(request_id,checkpoint) VALUES(?,?)",
                         params![request_id, body],
                     )?;
+                    super::recovery::advance(&tx, &request_id, &native)?;
                 }
                 match decision {
                     Decision::Automatic => {}
@@ -474,38 +486,10 @@ impl Store {
         &self,
         current_id: String,
     ) -> rusqlite::Result<Vec<(String, String)>> {
-        self.run(move |connection| {
-            // An exchange is eligible iff no member of its scope is absent
-            // from the current scope. Old rows have no members (empty set).
-            let mut query = connection.prepare(
-                "SELECT user_text, assistant_text FROM plan_turns t
-                 WHERE status='completed' AND NOT EXISTS (
-                    SELECT 1 FROM explorations e JOIN exploration_projects old USING (exploration_id)
-                    WHERE e.request_id=t.request_id AND NOT EXISTS (
-                        SELECT 1 FROM explorations c JOIN exploration_projects current USING (exploration_id)
-                        WHERE c.request_id=?1 AND current.project_id=old.project_id))
-                 ORDER BY sequence DESC",
-            )?;
-            let mut rows = query.query([current_id])?;
-            let mut remaining = CONTEXT_BYTES;
-            let mut pairs = Vec::new();
-            while let Some(row) = rows.next()? {
-                let user: String = row.get(0)?;
-                let assistant: String = row.get(1)?;
-                let bytes = user.len() + assistant.len();
-                if bytes > remaining {
-                    break;
-                }
-                remaining -= bytes;
-                pairs.push((user, assistant));
-            }
-            pairs.reverse();
-            Ok(pairs)
-        })
-        .await
+        self.run(move |db| history(db, &current_id)).await
     }
 
-    async fn run<T: Send + 'static>(
+    pub(super) async fn run<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> rusqlite::Result<T> {
@@ -516,7 +500,7 @@ impl Store {
     }
 }
 
-fn decode_json<T: DeserializeOwned>(raw: &str) -> rusqlite::Result<T> {
+pub(super) fn decode_json<T: DeserializeOwned>(raw: &str) -> rusqlite::Result<T> {
     serde_json::from_str(raw).map_err(|_| rusqlite::Error::InvalidQuery)
 }
 
@@ -584,6 +568,46 @@ fn updated(rows: usize) -> rusqlite::Result<()> {
     }
 }
 
+pub(super) fn history(
+    connection: &Connection,
+    current_id: &str,
+) -> rusqlite::Result<Vec<(String, String)>> {
+    // Historical empty UI scope means "all registered then", not "no Project data".
+    // Use the actual mount set captured for each turn, not today's registry as yesterday's.
+    let mut query = connection.prepare(
+        "WITH visible AS (SELECT project_id FROM projects p WHERE NOT EXISTS(
+            SELECT 1 FROM explorations WHERE request_id=?1) OR EXISTS(
+            SELECT 1 FROM exploration_projects x JOIN explorations e USING(exploration_id)
+            WHERE e.request_id=?1 AND x.project_id=p.project_id))
+         SELECT user_text,assistant_text FROM plan_turns t
+         LEFT JOIN captain_attempts a ON a.logical_id=t.request_id
+         WHERE t.status='completed' AND (
+              (a.position IS NOT NULL AND NOT EXISTS(
+                 SELECT 1 FROM json_each(a.project_ids) WHERE value NOT IN (SELECT project_id FROM visible)))
+           OR (a.position IS NULL AND (
+               NOT EXISTS(SELECT 1 FROM explorations WHERE request_id=?1) OR
+               (EXISTS(SELECT 1 FROM explorations WHERE request_id=t.request_id) AND NOT EXISTS(
+                 SELECT 1 FROM explorations e JOIN exploration_projects x USING(exploration_id)
+                 WHERE e.request_id=t.request_id AND x.project_id NOT IN (SELECT project_id FROM visible))))))
+         ORDER BY t.sequence DESC",
+    )?;
+    let mut rows = query.query([current_id])?;
+    let mut remaining = CONTEXT_BYTES;
+    let mut pairs = Vec::new();
+    while let Some(row) = rows.next()? {
+        let user: String = row.get(0)?;
+        let assistant: String = row.get(1)?;
+        let bytes = user.len() + assistant.len();
+        if bytes > remaining {
+            break;
+        }
+        remaining -= bytes;
+        pairs.push((user, assistant));
+    }
+    pairs.reverse();
+    Ok(pairs)
+}
+
 fn decode_enum<T: DeserializeOwned>(column: usize, text: String) -> rusqlite::Result<T> {
     T::deserialize(serde::de::value::StringDeserializer::<
         serde::de::value::Error,
@@ -649,14 +673,18 @@ fn decode_error(
     decode_enum(4, code).map(Some)
 }
 
-fn decode_turn(conn: &Connection, row: &Row<'_>, observed: bool) -> rusqlite::Result<PlanTurn> {
+pub(super) fn decode_turn(
+    conn: &Connection,
+    row: &Row<'_>,
+    observed: bool,
+) -> rusqlite::Result<PlanTurn> {
     let id: String = row.get(0)?;
     let status = decode_enum(1, row.get(1)?)?;
     let activity = if observed {
         db::activity::read(
             conn,
             db::activity::Scope::Plan,
-            &id,
+            &super::recovery::physical(conn, &id)?,
             status == PlanTurnStatus::Running,
         )?
     } else {

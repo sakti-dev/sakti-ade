@@ -43,14 +43,16 @@ Outside a Mission, the active Project tab determines the checkout for `GET /v1/p
 
 | Action | Result |
 | --- | --- |
-| `{"action":"start","token":"…","commit_existing":false}` | `202` after accepting a setup turn. Set `commit_existing` to `true` only after the user approves a separate commit for the changes in the snapshot. |
-| `{"action":"message","text":"…"}` | `202` after accepting a follow-up in the same conversation. A new message supersedes a pending proposal. |
+| `{"action":"start","token":"…","commit_existing":false}` | `202` after accepting a setup turn. Legacy `token` is not authorization. `commit_existing:true` is refused; use the separate explicit confirmation. |
+| `{"action":"message","text":"…"}` | `202` after accepting a follow-up in the same conversation. An optional `selection` changes the next runtime/model, not the Mission or pending proposal. |
 | `{"action":"confirm","proposal_id":"…"}` | `200` after confirming the exact proposal to commit changes already in the registered checkout. A stale proposal returns `409`. |
 | `{"action":"complete","attempt":"…"}` | `200` after the reviewed commit reaches the local target branch. Repeating completion for the same review is safe. |
 
 Prepare and Start require an available default agent before creating the Mission. The onboarding transcript survives Client and Host restarts. The kickoff asks the agent to inspect the isolated Project through Code Mode before reporting its understanding. After discussing setup and receiving user confirmation to proceed, the agent can write scoped changes in the draft worktree and call `onboarding.ready` to stage their Git diff for review. The Client opens that diff separately from **Onboarding Ready**.
 
-Pi receives Sakti's role instructions through its native system prompt. A compatible Pi checkpoint is saved with the completed turn and survives Host restart. Each resumed dispatch gets a fresh Project grant and the current user message. Leading input that Pi could interpret as a local command is delivered as literal user text. The Context Inspector records native system instructions separately from the Pi RPC prompt.
+Onboarding owns one logical transcript per Mission, independent of the picker. Each turn gets a fresh scoped grant and a private empty provider cwd outside the worktree. The Host reuses only a checkpoint covering the latest completed exchange under the same selection, authority and catalog. The adapter must also verify the runtime, profile/account, model, native ID and session root. An old checkpoint without verified coverage is not an authority to continue. A switch back to A after success with B starts a replacement seeded with the newest complete pairs (up to 64 KiB, in order), not A's stale decisions. Retained sessions do not repeat the seed. Partial replies remain visible but are not replayed as completed answers. A changed selection cannot clear a pending approval, approve a draft, or take over an uncertain dispatch.
+
+Pi uses its native system prompt. Codex continuity uses native developer instructions and a verified app-server thread. Vibe uses a bounded escaped instruction envelope on the initial turn or a confirmed refresh. Subsequent compatible turns omit standing instructions. Vibe profiles without a verifiable persistent session can still start a fresh turn with completed Host history. If a turn was bound to a saved Vibe session and the load is rejected, the Host blocks dispatch. The Context Inspector separates effective Host instructions from actual adapter input and reports the session transition and instruction delivery when captured. These contracts cover Onboarding, Captain, and Leader.
 
 Complete rechecks the review and fast-forwards the local branch used to start onboarding. A changed target, conflicting local edits, or changed reviewed worktree returns `409` with a user-facing message. Unrelated changes in the original checkout remain separate. Role preferences take effect when the Mission reaches Done. Runtime startup loads the selected installations only for the role and Project in scope.
 
@@ -260,9 +262,9 @@ The live product protocol will deliver state updates and let a reconnecting Clie
 
 ### Explicit workspace recovery (v1)
 
-`GET /v1/workspace/recovery` lists interrupted **Project Onboarding** only:
+`GET /v1/workspace/recovery` lists interrupted work for the configured `onboarding`, `captain` and `leader` scopes. For example:
 `{"items":[{"scope":"onboarding","mission_id":"<uuid>","attempt_id":"<uuid>","title":"API","state":"resumable","reason":null}]}`.
-Items are ordered by Mission ID, at most one per Mission. A `blocked` item always has a human-facing reason.
+Items are ordered by `mission_id`, at most one per target. Onboarding and Leader use the Mission UUID; Captain uses its persistent Host-specific workspace UUID even with no Projects. A `blocked` item always has a human-facing reason.
 Neither opening the workspace, refreshing this list, nor starting the Host dispatches a turn.
 
 On an explicit click, send `POST /v1/workspace/recovery/resume-all` with
@@ -276,7 +278,7 @@ Duplicate Missions or unsupported shapes are 400; reuse of an ID for different t
 unconfirmed storage/service errors are 503. Request-level errors are JSON `{"message":"..."}`.
 Both routes send `Cache-Control: no-store`.
 
-A Pi continuation requires positive evidence of reaping before both prompt delivery and tool access,
+For Onboarding, Codex and Vibe follow-ups do not establish interrupted-turn replay safety. Only an explicitly authorized Pi continuation at a proven pre-offer boundary can restart the interrupted exchange. It requires positive evidence of reaping before both prompt delivery and tool access,
 a matching runtime and credential profile, unchanged draft and permissions, and no recorded tool effects.
 A pre-turn checkpoint alone is insufficient. An abandoned accepted reservation is not relaunched on startup.
 Conversation history keeps its original `turn_id`; `continuation_ids` in chronological order address each

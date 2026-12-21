@@ -7,6 +7,9 @@ type JsonRecord = Record<string, unknown>;
 
 export type ContextCapture = {
   captured_ms: number;
+  instruction_delivery?: string | null;
+  instruction_refresh_reason?: string | null;
+  session_transition?: string | null;
   selection: AgentConfiguration;
   effective_model: string | null;
   host_instructions: string | null;
@@ -61,6 +64,9 @@ function isCapture(value: unknown): value is ContextCapture {
   return (
     record(value) &&
     positiveInteger(value.captured_ms) &&
+    [value.instruction_delivery, value.instruction_refresh_reason, value.session_transition].every(
+      (field) => field == null || typeof field === "string",
+    ) &&
     isConfiguration(value.selection) &&
     (value.effective_model === null || typeof value.effective_model === "string") &&
     (value.host_instructions === null || typeof value.host_instructions === "string") &&

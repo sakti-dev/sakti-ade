@@ -375,6 +375,15 @@ impl Specify {
                 {
                     return Err(STORE);
                 }
+                if state == "completed" {
+                    // Any older physical checkpoint is now behind the completed
+                    // exchange boundary, even after switching back to its model.
+                    // Keep its metadata and every turn/receipt, not N full copies
+                    // of an ever-growing provider transcript.
+                    c.execute("UPDATE leader_session_turns SET checkpoint=NULL WHERE checkpoint IS NOT NULL
+                        AND turn_id IN (SELECT t.turn_id FROM specify_turns t WHERE t.mission_id=?1
+                        AND t.seq<(SELECT seq FROM specify_turns WHERE turn_id=?2))",params![mission,id])?;
+                }
                 if let Some(finish) = finish_unified {
                     let matched = if launch.get().is_some() {
                         let (_, accepted) = super::unified::accepted(c, &id)?;

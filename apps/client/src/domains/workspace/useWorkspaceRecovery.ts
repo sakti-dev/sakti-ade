@@ -25,8 +25,12 @@ function reason(value: unknown, required: boolean): string | null {
   throw new Error("Invalid recovery reason");
 }
 
+function knownScope(value: unknown): value is RecoveryTarget["scope"] {
+  return value === "onboarding" || value === "captain" || value === "leader";
+}
+
 function target(row: Record<string, unknown>): RecoveryTarget {
-  if (row.scope !== "onboarding" || !uuid(row.mission_id) || !uuid(row.attempt_id))
+  if (!knownScope(row.scope) || !uuid(row.mission_id) || !uuid(row.attempt_id))
     throw new Error("Invalid recovery target");
   return { scope: row.scope, mission_id: row.mission_id, attempt_id: row.attempt_id };
 }
@@ -36,7 +40,7 @@ function items(body: unknown): RecoveryItem[] {
   const known: RecoveryItem[] = [];
   for (const row of body.items) {
     if (!record(row) || !nonempty(row.scope)) throw new Error("Invalid recovery scope");
-    if (row.scope !== "onboarding") continue; // Not our authority, even if marked resumable.
+    if (!knownScope(row.scope)) continue; // Not our authority, even if marked resumable.
     if (!nonempty(row.title) || (row.state !== "resumable" && row.state !== "blocked"))
       throw new Error("Invalid recovery item");
     known.push({
@@ -81,6 +85,7 @@ function results(body: unknown, request: ResumeAll): RecoveryResult[] {
     if (!record(row)) throw new Error("Invalid result");
     const id = target(row);
     if (
+      id.scope !== expected[index].scope ||
       id.mission_id !== expected[index].mission_id ||
       id.attempt_id !== expected[index].attempt_id ||
       (row.outcome !== "resumed" && row.outcome !== "stale" && row.outcome !== "blocked")
@@ -226,12 +231,14 @@ export function useWorkspaceRecovery(link: () => ConversationLink, preview: bool
       if (response.status === 200) {
         const matched = results(body, request);
         const names = new Map(
-          rows().map((row) => [row.mission_id + "/" + row.attempt_id, row.title]),
+          rows().map((row) => [row.scope + "/" + row.mission_id + "/" + row.attempt_id, row.title]),
         );
         lastResults.set(
           matched.map((row) => ({
             ...row,
-            title: names.get(row.mission_id + "/" + row.attempt_id) ?? "Mission " + row.mission_id,
+            title:
+              names.get(row.scope + "/" + row.mission_id + "/" + row.attempt_id) ??
+              "Mission " + row.mission_id,
           })),
         );
       } else if (

@@ -1,6 +1,8 @@
 pub(crate) mod codemode;
+pub(crate) mod continuity;
 mod explore;
 pub(crate) mod native;
+mod recovery;
 mod store;
 mod vibe;
 
@@ -18,6 +20,7 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
+use crate::db::plan as db_target;
 use crate::{harnesses, projects::Registration};
 use store::{Acceptance, Store};
 
@@ -30,6 +33,11 @@ pub(crate) struct Plan {
 
 enum Command {
     Submit(Submission),
+    Recover(
+        String,
+        db_target::RecoveryTarget,
+        oneshot::Sender<Result<serde_json::Value, String>>,
+    ),
     Register(
         Registration,
         oneshot::Sender<Result<(bool, Project), ProjectError>>,
@@ -206,6 +214,20 @@ async fn supervise(
                         if let (Ok((_, project)), Some(warm)) = (&result, harness.warm_index.get()) {
                             warm(project);
                         }
+                        let _ = reply.send(result);
+                        continue;
+                    }
+                    Some(Command::Recover(request, target, reply)) => {
+                        let result = store.claim_recovery(request, target).await;
+                        let result = match result {
+                            Ok((receipt, successor)) => {
+                                if let Some(turn) = successor {
+                                    turns.spawn(vibe::run(harness.clone(), store.clone(), turn, stop.clone()));
+                                }
+                                Ok(receipt)
+                            }
+                            Err(_) => Err("Captain recovery unavailable".into()),
+                        };
                         let _ = reply.send(result);
                         continue;
                     }

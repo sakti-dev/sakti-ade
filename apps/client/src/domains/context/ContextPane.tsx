@@ -1,6 +1,7 @@
 import { Scroll, Text, View, type JSX } from "nsh";
 import { TextView } from "nsh/base";
 import { record } from "~/domains/mission/wire";
+import { deliveryLabel, reasonLabel, transitionLabel } from "./continuity-labels";
 import { contextDate, ContextHistoryTurn } from "./ContextHistory";
 import { type useContextSnapshot, type ContextTurn } from "./useConversationContext";
 
@@ -63,6 +64,12 @@ export function ContextPane(props: {
         "Latest cache read / write",
         cached === undefined ? undefined : count(cached) + " / " + (count(last?.cacheWrite) ?? "—"),
       ],
+      ["Instruction delivery", deliveryLabel(capture()?.instruction_delivery)],
+      [
+        "Refresh reason",
+        reasonLabel(capture()?.instruction_delivery, capture()?.instruction_refresh_reason),
+      ],
+      ["Native session", transitionLabel(capture()?.session_transition)],
       ["Input recorded", contextDate(capture()?.captured_ms)],
       ["Scope", props.session.scope],
     ] as const;
@@ -115,7 +122,7 @@ export function ContextPane(props: {
           </If>
           <If when={!state.loading() && !capture()?.host_instructions}>
             <Text class="text-xs text-muted-foreground">
-              {capture()?.adapter_input != null
+              {!capture()?.instruction_delivery && capture()?.adapter_input != null
                 ? "The instructions are part of the prepared runtime input in History."
                 : "No instructions were recorded for the latest turn."}
             </Text>

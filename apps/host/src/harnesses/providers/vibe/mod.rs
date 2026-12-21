@@ -1,3 +1,4 @@
+pub(in super::super) mod continuity;
 pub(in super::super) mod plan;
 
 use super::super::{

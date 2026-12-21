@@ -97,7 +97,7 @@ pub(crate) fn stamp(c: &Connection, mid: &str) -> rusqlite::Result<Stamp> {
         delivery_phase: raw,
     })
 }
-pub(super) fn tagged(payload: &str, source: &str, stamp: &Stamp) -> String {
+pub(crate) fn tagged(payload: &str, source: &str, stamp: &Stamp) -> String {
     json!({"leader_request":payload,"source":source,"accepted":stamp}).to_string()
 }
 pub(crate) fn accepted(c: &Connection, id: &str) -> rusqlite::Result<(String, Option<Stamp>)> {

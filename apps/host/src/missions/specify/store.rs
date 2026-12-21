@@ -11,7 +11,7 @@ pub(super) fn connect(root: &Path) -> ResultOf<Connection> {
 
 pub(super) fn recover(c: &mut Connection) -> ResultOf<()> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    // No schema creation, no user_version changes. Fail closed on incomplete migration.
+    // Never create missing historical tables or change user_version.
     for table in [
         "mission_delivery_gate",
         "specify_turns",
@@ -26,6 +26,19 @@ pub(super) fn recover(c: &mut Connection) -> ResultOf<()> {
             |r| r.get(0),
         )?;
     }
+    tx.execute_batch(include_str!("leader-continuity.sql"))?;
+    tx.prepare(
+        "SELECT turn_id,seal,checkpoint,position,continuity,witness FROM leader_session_turns",
+    )?;
+    tx.prepare("SELECT prior,successor FROM leader_recovery_successors")?;
+    // Even a committed recovery reservation may have lost its owner. Startup is
+    // not a second click and never launches a queued recovery successor.
+    tx.execute(
+        "UPDATE specify_turns SET state='interrupted',error='host_interrupted',
+        dispatch_evidence='not_dispatched' WHERE state='queued' AND turn_id IN
+        (SELECT successor FROM leader_recovery_successors)",
+        [],
+    )?;
     tx.execute("UPDATE specify_turns SET state='interrupted',error='host_interrupted',dispatch_evidence='dispatched' WHERE state='running'",[])?;
     tx.commit()?;
     Ok(())

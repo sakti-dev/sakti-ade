@@ -157,8 +157,11 @@ fn read(db: &Connection, operation: &str, after: i64) -> rusqlite::Result<Option
     let input: Option<String> = db
         .query_row(
             "SELECT json_object('purpose',purpose,'captured_ms',captured_ms,'selection',json(selection),
-                                'effective_model',effective_model,'host_instructions',instructions,'adapter_input',json(input),'usage',json(usage))
-             FROM conversation_context_inputs WHERE operation_id=?1 ORDER BY ordinal DESC LIMIT 1",
+                                'effective_model',effective_model,'host_instructions',instructions,'adapter_input',json(input),'usage',json(usage),
+                                'instruction_delivery',d.instruction_delivery,'instruction_refresh_reason',d.instruction_refresh_reason,
+                                'session_transition',d.session_transition)
+             FROM conversation_context_inputs i LEFT JOIN conversation_context_delivery d ON d.input_ordinal=i.ordinal
+             WHERE i.operation_id=?1 ORDER BY i.ordinal DESC LIMIT 1",
             [operation],
             |row| row.get(0),
         )

@@ -16,12 +16,14 @@ from vibe.app_server._client_provided_tools import (
 from vibe.app_server.local import LocalHarnessHost
 
 CODEMODE_ONLY = os.environ.pop("SAKTI_VIBE_CODEMODE_ONLY", "") == "1"
+EXPECTED_SESSION = os.environ.pop("SAKTI_VIBE_CONTINUITY_SESSION", "") if CODEMODE_ONLY else ""
 MAX_REPLY = 1024 * 1024
 
 
 class SaktiTools:
     def __init__(self, socket):
         self.socket = socket
+        self.session_id = None
 
     async def request(self, method, params):
         async with asyncio.timeout(630 if CODEMODE_ONLY and method == "tools/call" else 175):
@@ -59,6 +61,7 @@ class SaktiTools:
         if namespace != "sakti" or not name or not isinstance(call.input, dict) or (
             scope is None or scope.parent_session_id is not None
             or scope.session_id != scope.root_session_id
+            or (EXPECTED_SESSION and str(scope.session_id) != self.session_id)
         ):
             return ClientToolResult(error=ClientToolError("Invalid Sakti tool call"))
         try:
@@ -122,6 +125,15 @@ def install(socket, catalog):
 
     async def start_with_sakti(self, options):
         session = await start(self, options)
+        if EXPECTED_SESSION:
+            # An identity-only session/new must not attest a later session/load.
+            # v3.2.1 LocalHarnessHost.start returns the opened AppServerSession.
+            actual = str(session.session_id)
+            if EXPECTED_SESSION != "new" and actual != EXPECTED_SESSION:
+                return session
+            if runner.session_id is not None:
+                raise ValueError("Duplicate Vibe continuity session")
+            runner.session_id = actual
         await runner.request("_sakti/ready", {"names": [tool.name for tool in tools.definitions]})
         return session
 

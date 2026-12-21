@@ -350,7 +350,7 @@ for line in sys.stdin:
         # Only the Plan adapter lacks the transport. The subsequent Proposal
         # adapter advertises it, but must not receive any role grant.
         if onboarding or ((root / "legacy").exists() and Path.cwd().name == "plan-cwd"
-                or (root / "legacy-specify").exists() and Path.cwd().name == "specify-runtime"):
+                or (root / "legacy-specify").exists() and Path.cwd().name.startswith("specify-runtime")):
             result.pop("agentCapabilities")
     elif method == "_auth/status":
         result = {"authenticated": True, "configError": None}
@@ -393,7 +393,7 @@ for line in sys.stdin:
                 assert current == "next" and settings == {"model": "small", "thinking": "low"}
                 assert history == [{"user": "first", "assistant": "large:high"}]
             text = settings["model"] + ":" + settings["thinking"]
-        elif codemode and Path.cwd().name == "specify-runtime":
+        elif codemode and Path.cwd().name.startswith("specify-runtime"):
             text = specify(current)
         elif codemode and Path.cwd().name == "plan-cwd":
             text = captain(current)

@@ -3,6 +3,7 @@ import { Button, TextView } from "nsh/base";
 import { DisclosureChevron } from "~/shared/ui/DisclosureChevron";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { record } from "~/domains/mission/wire";
+import { deliveryLabel, reasonLabel, transitionLabel } from "./continuity-labels";
 import { loadOperation, type OperationContext } from "./context-api";
 import { useOperationContext, type ContextTurn } from "./useConversationContext";
 
@@ -71,6 +72,11 @@ function OperationDetails(props: { operation: string; data: OperationContext }) 
       ? capture?.host_instructions
       : undefined;
   };
+  const capture = () => props.data.capture;
+  const delivery = () => deliveryLabel(capture()?.instruction_delivery);
+  const reason = () =>
+    reasonLabel(capture()?.instruction_delivery, capture()?.instruction_refresh_reason);
+  const transition = () => transitionLabel(capture()?.session_transition);
   const cursor = () => (extra().length ? extra().at(-1)?.next : props.data.next);
   const tools = () => {
     const unique = new Map(props.data.tools.map((tool) => [tool.id, tool]));
@@ -94,6 +100,24 @@ function OperationDetails(props: { operation: string; data: OperationContext }) 
   }
   return (
     <>
+      <If when={delivery()}>
+        <Entry
+          label="Instruction delivery"
+          identity={delivery()}
+          time={contextDate(capture()?.captured_ms)}
+          content={
+            <>
+              <Text class="text-sm text-foreground">{delivery()}</Text>
+              <If when={reason()}>
+                <Text class="text-xs text-muted-foreground">{reason()}</Text>
+              </If>
+              <If when={transition()}>
+                <Text class="text-xs text-muted-foreground">{"Session: " + transition()}</Text>
+              </If>
+            </>
+          }
+        />
+      </If>
       <If when={piInstructions()}>
         {(instructions) => (
           <Entry

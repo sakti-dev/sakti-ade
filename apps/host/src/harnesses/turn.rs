@@ -205,3 +205,58 @@ impl Input<'_> {
         }
     }
 }
+
+impl Input<'_> {
+    /// Store the actual user-channel payload, never the thread/open frame, auth or fresh grants.
+    /// Callers must withhold the entire capture for operations carrying private notifications.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Shared cross-provider continuity capture contract"
+    )]
+    pub(super) async fn record_continuity(
+        &self,
+        root: &Path,
+        input: &Value,
+        model: Option<&str>,
+        instructions: Option<&str>,
+        delivery: crate::plan::native::InstructionDelivery,
+        refresh_reason: Option<&str>,
+        session_transition: &str,
+    ) {
+        use crate::db::conversation_context::{self, Delivery};
+        let Some((operation, purpose @ ("captain" | "leader" | "onboarding"))) = self.capture
+        else {
+            return;
+        };
+        let transition = match session_transition {
+            "started" => "started",
+            "continued" => "continued",
+            "replacement" => "replacement",
+            _ => return,
+        };
+        let reason = match (delivery == crate::plan::native::InstructionDelivery::FallbackRefresh)
+            .then_some(refresh_reason)
+            .flatten()
+        {
+            Some("instructions_changed") => Some("instructions_changed"),
+            Some("compaction_event") => Some("compaction_event"),
+            Some("context_drop") => Some("context_drop"),
+            _ => None,
+        };
+        conversation_context::capture(
+            root,
+            operation,
+            purpose,
+            self.config,
+            model,
+            instructions,
+            input,
+            Some(Delivery {
+                kind: delivery.as_str(),
+                refresh_reason: reason,
+                transition,
+            }),
+        )
+        .await;
+    }
+}

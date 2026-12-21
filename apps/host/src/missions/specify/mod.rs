@@ -185,6 +185,21 @@ pub(crate) fn valid_tool_draft(
 }
 
 impl Specify {
+    pub(crate) fn recovery_root(&self) -> &Path {
+        &self.0.root
+    }
+
+    pub(crate) fn notify_recovery(&self) {
+        self.0.wake.notify_one();
+    }
+
+    pub(crate) async fn recovery_selection(
+        &self,
+        selection: AgentSelection,
+    ) -> Result<AgentSelection, String> {
+        (self.0.ports.validate_agent)(selection).await
+    }
+
     pub(crate) fn downgrade(&self) -> WeakSpecify {
         WeakSpecify(Arc::downgrade(&self.0))
     }

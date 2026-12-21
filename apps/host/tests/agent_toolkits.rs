@@ -196,7 +196,7 @@ async fn onboarding_peer(case: &Case) -> Host {
             "baseUrl":"http://127.0.0.1:1/v1",
             "api":"openai-completions",
             "apiKey":"fixture-only",
-            "models":[{"id":"onboarding","name":"Onboarding Fixture"}]
+            "models":[{"id":"onboarding","name":"Onboarding Fixture"},{"id":"second","name":"Second Fixture"}]
         }}})
         .to_string(),
     )
@@ -251,11 +251,8 @@ async fn pi_onboarding_keeps_native_history_and_clean_followups_across_host_rest
     assert_eq!(state["session"]["state"], "discussing", "{state}");
     let first = state["session"]["history"][0]["turn_id"].as_str().unwrap();
     let context = host.get(&format!("/v1/conversation-context/{first}")).await;
-    assert_eq!(context["prepared_input"]["adapter_input"]["session"], "new");
-    assert_eq!(
-        context["prepared_input"]["adapter_input"]["instruction_delivery"],
-        "pi_system_prompt"
-    );
+    assert_eq!(context["prepared_input"]["session_transition"], "started");
+    assert_eq!(context["prepared_input"]["instruction_delivery"], "native");
     assert!(
         context["prepared_input"]["host_instructions"]
             .as_str()
@@ -310,12 +307,86 @@ async fn pi_onboarding_keeps_native_history_and_clean_followups_across_host_rest
             state["session"]["attempt"].as_str().unwrap()
         ))
         .await;
-    assert_eq!(
-        context["prepared_input"]["adapter_input"]["session"],
-        "resumed"
-    );
-    assert_eq!(context["prepared_input"]["adapter_input"]["prompt"], "hi?");
+    assert_eq!(context["prepared_input"]["session_transition"], "continued");
+    assert_eq!(context["prepared_input"]["adapter_input"]["message"], "hi?");
     assert_eq!(count(&case, "codemode_runs"), 2);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn onboarding_picker_switch_seeds_once_and_never_reopens_a_behind_b() {
+    let case = Case::new();
+    case.repositories();
+    let host = onboarding_peer(&case).await;
+    let project = host
+        .post("/v1/projects", &json!({"path":case.0.join("API")}), 201)
+        .await;
+    let route = format!(
+        "/v1/projects/{}/onboarding",
+        project["project_id"].as_str().unwrap()
+    );
+    let start = host.post(&route, &json!({"action":"start"}), 202).await;
+    let mission = start["mission_id"].as_str().unwrap();
+    let route = format!("/v1/missions/{mission}/onboarding");
+    let wait = |v: &Value| v["session"]["state"] != "running";
+    let first = host.poll(&route, wait).await;
+    assert_eq!(first["session"]["state"], "discussing", "{first}");
+    for (model, text, transition) in [
+        ("second", "adopt indigo", "replacement"),
+        ("onboarding", "what did B choose?", "replacement"),
+        ("onboarding", "thanks!", "continued"),
+    ] {
+        host.post(
+            &route,
+            &json!({"action":"message","text":text,"selection":{"profile_id":null,
+            "configuration":{"agent_id":"pi","model":format!("fixture/{model}"),"options":{}}}}),
+            202,
+        )
+        .await;
+        let result = host.poll(&route, wait).await;
+        assert_eq!(result["mission_id"], mission);
+        assert_eq!(result["session"]["state"], "discussing", "{result}");
+        let id = result["session"]["attempt"].as_str().unwrap();
+        let capture = host.get(&format!("/v1/conversation-context/{id}")).await;
+        assert_eq!(
+            capture["prepared_input"]["session_transition"], transition,
+            "{capture}"
+        );
+    }
+    let bytes = std::fs::read_to_string(case.0.join(format!("sessions-{mission}"))).unwrap();
+    let rows: Vec<Value> = bytes
+        .lines()
+        .map(|v| serde_json::from_str(v).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(
+        rows.iter()
+            .map(|r| r["loaded"].as_bool().unwrap())
+            .collect::<Vec<_>>(),
+        [false, false, false, true]
+    );
+    assert_ne!(rows[0]["session"], rows[2]["session"]);
+    assert_eq!(rows[2]["session"], rows[3]["session"]);
+    assert!(
+        rows[1]["wire"]
+            .as_str()
+            .unwrap()
+            .contains("Read AGENTS.md and found the fixture project.")
+    );
+    assert!(
+        rows[2]["wire"]
+            .as_str()
+            .unwrap()
+            .contains("Decision B: use INDIGO")
+    );
+    assert_eq!(rows[3]["wire"], "thanks!");
+    let visible = host.get(&route).await;
+    assert_eq!(visible["session"]["history"][1]["user"], "adopt indigo");
+    assert_eq!(
+        visible["session"]["history"][1]["assistant"],
+        "Decision B: use INDIGO for project icons."
+    );
+    assert_eq!(visible["session"]["history"].as_array().unwrap().len(), 4);
     host.stop().await;
 }
 
@@ -328,14 +399,17 @@ async fn recovery_fences_exact_snapshot_and_never_replays_an_accepted_pi_prompt(
     case.repositories();
     let host = onboarding_peer(&case).await;
     fs::write(case.0.join("before-offer-all"), "").unwrap();
+    let mut routes = Vec::new();
     for name in ["API", "Desktop"] {
         let p = host
             .post("/v1/projects", &json!({"path":case.0.join(name)}), 201)
             .await;
-        let route = format!(
+        routes.push(format!(
             "/v1/projects/{}/onboarding",
             p["project_id"].as_str().unwrap()
-        );
+        ));
+    }
+    for route in routes {
         host.post(&route, &json!({"action":"start"}), 202).await;
         host.poll(&route, |v| v["session"]["state"] == "failed")
             .await;
@@ -380,7 +454,7 @@ async fn recovery_fences_exact_snapshot_and_never_replays_an_accepted_pi_prompt(
     );
     assert_eq!(a, b);
     assert_eq!(a["results"][0]["outcome"], "blocked");
-    assert_eq!(a["results"][1]["outcome"], "resumed");
+    assert_eq!(a["results"][1]["outcome"], "resumed", "{a}");
     assert_eq!(a["results"][1]["attempt_id"], targets[1]["attempt_id"]);
     let success = host
         .poll(&second_route, |v| v["session"]["state"] == "discussing")
@@ -469,8 +543,12 @@ async fn recovery_fences_exact_snapshot_and_never_replays_an_accepted_pi_prompt(
             v["session"]["history"][1]["assistant"] == "Partial after project read."
         })
         .await;
+    let switch = json!({"action":"message","text":"continue with another model","selection":{
+        "profile_id":null,"configuration":{"agent_id":"pi","model":"fixture/second","options":{}}}});
+    host.post(&second_route, &switch, 409).await;
     drop(host);
     let host = Host::start(&case).await;
+    host.post(&second_route, &switch, 409).await;
     let blocked = host.get(LIST).await;
     assert_eq!(blocked["items"].as_array().unwrap().len(), 1);
     assert_eq!(blocked["items"][0]["state"], "blocked");

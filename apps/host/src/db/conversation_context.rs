@@ -18,6 +18,7 @@ pub(crate) fn install(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     )?;
     tx.prepare("SELECT operation_id,purpose,captured_ms,selection,effective_model,instructions,input,usage FROM conversation_context_inputs")?;
     tx.prepare("SELECT input_ordinal,tool,started_ms,ended_ms,arguments,result,status FROM conversation_context_tools")?;
+    tx.prepare("SELECT input_ordinal,instruction_delivery,instruction_refresh_reason,session_transition FROM conversation_context_delivery")?;
     Ok(())
 }
 
@@ -40,6 +41,39 @@ pub(crate) async fn input(
     instructions: Option<&str>,
     input: &Value,
 ) {
+    capture(
+        root,
+        operation,
+        purpose,
+        config,
+        effective_model,
+        instructions,
+        input,
+        None,
+    )
+    .await;
+}
+
+pub(crate) struct Delivery {
+    pub kind: &'static str,
+    pub refresh_reason: Option<&'static str>,
+    pub transition: &'static str,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Additive adapter evidence shares one atomic capture"
+)]
+pub(crate) async fn capture(
+    root: &Path,
+    operation: &str,
+    purpose: &'static str,
+    config: &AgentConfiguration,
+    effective_model: Option<&str>,
+    instructions: Option<&str>,
+    input: &Value,
+    delivery: Option<Delivery>,
+) {
     let path = root.join("host.sqlite3");
     let operation = operation.to_owned();
     let selection = serde_json::to_string(config).expect("configuration contains only strings");
@@ -52,8 +86,9 @@ pub(crate) async fn input(
         if !path.try_exists()? {
             return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
         }
-        let db = open(path, Policy::Worker)?;
-        db.execute(
+        let mut db = open(path, Policy::Worker)?;
+        let tx = db.transaction()?;
+        tx.execute(
             "INSERT INTO conversation_context_inputs
                 (operation_id,purpose,captured_ms,selection,effective_model,instructions,input)
              VALUES (?1,?2,?3,?4,?5,?6,?7)",
@@ -67,6 +102,13 @@ pub(crate) async fn input(
                 input
             ],
         )?;
+        if let Some(delivery) = delivery {
+            tx.execute(
+                "INSERT INTO conversation_context_delivery(input_ordinal,instruction_delivery,instruction_refresh_reason,session_transition) VALUES(?1,?2,?3,?4)",
+                params![tx.last_insert_rowid(), delivery.kind, delivery.refresh_reason, delivery.transition],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     })
     .await;

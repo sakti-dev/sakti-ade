@@ -460,6 +460,73 @@ pub(in super::super) async fn exchange(
     exchange_with_login(root, cwd, rec, exe, &login, input, stop, shutdown, tools).await
 }
 
+fn codex_text(text: &str) -> Value {
+    json!({"type":"text","text":text,"text_elements":[]})
+}
+
+// Only consume the three bounded entries produced by turn::text_input. Never strip or
+// interpret markup from the user's literal text. The real provider base prompt is untouched.
+fn render_native<'a>(
+    prompt: &'a Value,
+    plan: &crate::plan::native::NativePlan,
+    resumed: bool,
+) -> Result<(&'a str, Vec<Value>, &'static str), E> {
+    let [standing, history, message] = prompt.as_array().ok_or(E::Protocol)?.as_slice() else {
+        return Err(E::Protocol);
+    };
+    let text = |v: &'a Value| {
+        v["text"]
+            .as_str()
+            .filter(|_| v["type"] == "text")
+            .ok_or(E::Protocol)
+    };
+    let standing = text(standing)?;
+    let history = text(history)?;
+    let seed = history
+        .strip_prefix("Completed Host exchanges (JSON): ")
+        .ok_or(E::Protocol)?;
+    let user: String = serde_json::from_str(
+        text(message)?
+            .strip_prefix("Current user message (JSON string): ")
+            .ok_or(E::Protocol)?,
+    )
+    .map_err(|_| E::Protocol)?;
+    let mut items = Vec::with_capacity(3);
+    let replacement = !resumed && seed != "[]";
+    if replacement {
+        items.push(codex_text(history));
+    }
+    if let Some(context) = &plan.turn_context {
+        if context.len() > 64 * 1024 {
+            return Err(E::ReplyTooLarge);
+        }
+        if !context.is_empty() {
+            items.push(codex_text(&format!(
+                "Changed Host turn context (data): {context}"
+            )));
+        }
+    }
+    items.push(codex_text(&user));
+    let bytes = serde_json::to_vec(&items)
+        .map_err(|_| E::Protocol)?
+        .len()
+        .saturating_add(serde_json::to_vec(standing).map_err(|_| E::Protocol)?.len());
+    if bytes > 256 * 1024 {
+        return Err(E::ReplyTooLarge);
+    }
+    Ok((
+        standing,
+        items,
+        if resumed {
+            "continued"
+        } else if replacement {
+            "replacement"
+        } else {
+            "started"
+        },
+    ))
+}
+
 /// Runs an explicit Code Mode role turn on stock `codex app-server`.
 /// Combines the stripped model catalog, strict tool/workflow flags,
 /// role-gated `web_search`, and single-tool `sakti.sakti_codemode` MCP proof.
@@ -550,14 +617,18 @@ async fn exchange_with_login(
         }
         _ => None,
     };
-    let plan = match tools {
-        Tools::Native(Some(grant)) => grant
-            .native_plan()
-            .map(|(selection, native)| plan::Binding::new(native, selection, rec, exe, login))
-            .transpose()
-            .map_err(pre)?,
-        _ => None,
+    let (native_plan, role) = match tools {
+        Tools::Native(Some(g)) => (g.native_plan(), None),
+        Tools::Codemode(g) => (g.native_plan(), g.continuity_role()),
+        _ => (None, None),
     };
+    let plan = native_plan
+        .map(|(selection, p)| plan::Binding::new(p, selection, rec, exe, login, role))
+        .transpose()
+        .map_err(pre)?;
+    let continuity = native_plan
+        .filter(|(_, p)| p.delivery.is_some())
+        .map(|(_, p)| p);
     let restore = plan
         .as_ref()
         .map(|binding| binding.restore(&codex_home, cwd))
@@ -708,6 +779,7 @@ async fn exchange_with_login(
         } else {
             client::Client::new(login.owner(), !native)
         };
+        client.continuity = continuity.is_some();
         client.initialize(&mut io, &codex_home).await?;
         tracing::debug!(event = "codex_role_initialized", codemode);
         let descriptor = descriptor_from_models(rec, client.models())?;
@@ -737,10 +809,16 @@ async fn exchange_with_login(
                     "ephemeral":plan.is_none(), "approvalPolicy":"never", "approvalsReviewer":"user",
                     "sandbox":"read-only", "config":cfg
         });
-        if let Some(thread) = restore {
+        let rendered = continuity
+            .map(|p| render_native(&input.prompt, p, restore.is_some()))
+            .transpose()?;
+        if let Some((instructions, _, _)) = &rendered {
+            opening["developerInstructions"] = json!(instructions);
+        }
+        if let Some(saved) = &restore {
             let params = opening.as_object_mut().ok_or(E::Protocol)?;
             params.remove("ephemeral");
-            params.insert("threadId".into(), json!(thread));
+            params.insert("threadId".into(), json!(saved.id));
             params.insert("excludeTurns".into(), json!(true));
         }
         let opened = client
@@ -751,21 +829,36 @@ async fn exchange_with_login(
             resumed = restore.is_some(),
             codemode
         );
-        if let Some(thread) = restore {
-            client.history(&mut io, thread).await?;
+        if let Some(prior) = continuity.and_then(|p| p.previous.as_deref())
+            && prior.effective_model.as_deref() != opened["model"].as_str()
+        {
+            return Err(E::PolicyUnsupported);
         }
-        let mut items = input
-            .prompt
-            .as_array()
-            .ok_or(E::Protocol)?
-            .iter()
-            .map(|item| {
-                item["text"]
-                    .as_str()
-                    .map(|text| json!({"type": "text", "text": text, "text_elements": []}))
-                    .ok_or(E::Protocol)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let effective_effort = match continuity.and_then(|_| opened.get("reasoningEffort")) {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(short_token(v, 64).ok_or(E::Protocol)?.to_owned()),
+        };
+        if let Some(saved) = &restore {
+            if let Some(latest) = &saved.latest_completed {
+                if saved.effective_effort != effective_effort {
+                    return Err(E::PolicyUnsupported);
+                }
+                client.history_at(&mut io, saved.id, Some(latest)).await?;
+            } else {
+                client.history(&mut io, saved.id).await?;
+            }
+        }
+        let mut items = if let Some((_, items, _)) = &rendered {
+            items.clone()
+        } else {
+            input
+                .prompt
+                .as_array()
+                .ok_or(E::Protocol)?
+                .iter()
+                .map(|item| item["text"].as_str().map(codex_text).ok_or(E::Protocol))
+                .collect::<Result<Vec<_>, _>>()?
+        };
         if codemode || input.role.is_some() {
             roles::private_empty(cwd)?;
         }
@@ -808,7 +901,27 @@ async fn exchange_with_login(
             _ => false,
         };
         if !private_instructions {
-            input.record(root, &items, opened["model"].as_str()).await;
+            if let Some((instructions, _, transition)) = &rendered {
+                input
+                    .record_continuity(
+                        root,
+                        &items,
+                        opened["model"].as_str(),
+                        Some(instructions),
+                        crate::plan::native::InstructionDelivery::Native,
+                        None,
+                        transition,
+                    )
+                    .await;
+            } else {
+                input.record(root, &items, opened["model"].as_str()).await;
+            }
+        }
+        if continuity.is_some()
+            && let Tools::Codemode(g) = tools
+            && !g.active().await
+        {
+            return Err(E::Cancelled);
         }
         sent.store(true, Ordering::Release);
         let turn_params = json!({
@@ -834,14 +947,45 @@ async fn exchange_with_login(
                     .await
             }
         };
-        if let (Some((operation, _)), Some(usage)) = (input.capture, client.usage.take()) {
-            crate::db::conversation_context::usage(root, operation, usage).await;
+        let usage = client.usage.take();
+        if let (Some((operation, _)), Some(sample)) = (input.capture, usage.as_ref()) {
+            crate::db::conversation_context::usage(root, operation, sample.clone()).await;
         }
         outcome?;
         if plan.is_some() {
             let (id, path) = client.rollout_path(&mut io).await?;
             let model = opened["model"].as_str().ok_or(E::Protocol)?.to_owned();
-            checkpoint = Some((id, path, model));
+            let latest = client.completed_turn.take();
+            if continuity.is_some() {
+                client
+                    .history_at(&mut io, &id, Some(latest.as_deref().ok_or(E::Protocol)?))
+                    .await?;
+            }
+            let occupancy = usage.as_ref().and_then(|v| {
+                // Codex TUI tokens_in_context_window uses LAST totalTokens. Never use session totals,
+                // input/cached-token billing counters, window capacity alone, or stale turn frames.
+                let window = v["context_limit"].as_u64().filter(|n| *n != 0)?;
+                let used = v["last"]["totalTokens"]
+                    .as_u64()
+                    .filter(|n| *n > 0 && *n <= window)?;
+                let bytes =
+                    serde_json::to_vec(&("codex.last.v1", &id, &model, input.config, window))
+                        .ok()?;
+                Some(crate::plan::native::UsageSample {
+                    basis: format!("{:x}", Sha256::digest(bytes)),
+                    occupied_tokens: used,
+                })
+            });
+            checkpoint = Some((
+                id,
+                path,
+                model,
+                (latest, effective_effort),
+                crate::plan::native::TurnObservation {
+                    compaction_id: client.compaction_id.take(),
+                    usage: occupancy,
+                },
+            ));
         }
         Ok(Ready {
             descriptor,
@@ -885,12 +1029,6 @@ async fn exchange_with_login(
         }
         return Err(fail(e, was_sent));
     }
-    if let (Some(plan), Some((id, path, model))) = (plan, checkpoint)
-        && result.is_ok()
-    {
-        plan.save(&codex_home, cwd, &id, Path::new(&path), &model)
-            .map_err(|e| fail(e, was_sent))?;
-    }
     if result.is_ok()
         && let Some(bridge) = bridge
     {
@@ -900,6 +1038,15 @@ async fn exchange_with_login(
         && grant.snapshot_rejected()
     {
         return Err(fail(E::Protocol, was_sent));
+    }
+    if let (Some(plan), Some((id, path, model, tail, observation))) = (plan, checkpoint)
+        && result.is_ok()
+    {
+        plan.save(&codex_home, cwd, &id, Path::new(&path), &model, tail)
+            .map_err(|e| fail(e, was_sent))?;
+        if let Some(p) = continuity {
+            let _ = p.observation.set(observation);
+        }
     }
     drop(home);
     result.map_err(|e| fail(e, was_sent))

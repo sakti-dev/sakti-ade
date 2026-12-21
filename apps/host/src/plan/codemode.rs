@@ -64,11 +64,33 @@ fn current(c: &Connection, turn: &str, stop: &watch::Receiver<bool>) -> rusqlite
     if *stop.borrow() || stop.has_changed().is_err() {
         return Ok(false);
     }
-    c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM plan_turns WHERE request_id=?1 AND status='running')",
-        [turn],
+    active_attempt(c, turn)
+}
+fn active_attempt(c: &Connection, op: &str) -> rusqlite::Result<bool> {
+    let installed: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='captain_attempts')",
+        [],
         |r| r.get(0),
-    )
+    )?;
+    if !installed {
+        return c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM plan_turns WHERE request_id=? AND status='running')",
+            [op],
+            |r| r.get(0),
+        );
+    }
+    let raw: Option<String> = c
+        .query_row(
+            "SELECT s.selection_json FROM plan_answer_selections s LEFT JOIN captain_attempts a
+        ON a.logical_id=s.request_id WHERE coalesce(a.attempt_id,s.request_id)=?",
+            [op],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match raw {
+        Some(raw) => grant_current(c, op, &raw),
+        None => Ok(false),
+    }
 }
 fn fields(a: &Value, required: &[&str], opt: &[&str]) -> bool {
     a.as_object().is_some_and(|o| {
@@ -245,7 +267,15 @@ impl CaptainDispatcher {
 impl DomainDispatcher for CaptainDispatcher {
     fn names(&self, r: CodemodeRole) -> Vec<String> {
         if r == CodemodeRole::Captain {
-            NAMES.iter().map(|v| v.to_string()).collect()
+            NAMES
+                .iter()
+                .copied()
+                .filter(|name| {
+                    self.scope.is_empty()
+                        || !matches!(*name, "project.register" | "project.init" | "project.clone")
+                })
+                .map(str::to_owned)
+                .collect()
         } else {
             vec![]
         }
@@ -350,41 +380,154 @@ impl DomainDispatcher for CaptainDispatcher {
         })
     }
 }
+pub(crate) struct CaptainBinding {
+    pub(super) selection: AgentSelection,
+    pub(super) attempt: String,
+    pub(super) native: super::native::NativePlan,
+    pub(super) context: String,
+}
 pub(crate) fn captain_port(
     host: &Harnesses,
     turn: &PlanTurn,
     registry: ProjectSnapshot,
-    selection: AgentSelection,
+    binding: CaptainBinding,
     validate: fn(&ProposalInput) -> bool,
 ) -> (RunPort, Capture) {
+    use sakti_runtime_contract::{DispatchState, RunErrorCode, RunFailure};
     let result = Capture::default();
     let root = host.root();
     let Ok(supervisor) = Supervisor::new(&root) else {
         return (unavailable(), result);
     };
-    let cfg = captain_config(
-        host,
-        turn,
-        registry,
-        selection.clone(),
-        validate,
-        supervisor,
-        result.clone(),
-    );
-    let port = codemode_port(host, &turn.request_id, selection, cfg);
     let capture = result.clone();
-    (
-        Arc::new(move |r, tx, stop| {
-            let port = port.clone();
-            let capture = capture.clone();
-            Box::pin(async move {
-                let completed = port(r, tx, stop).await?;
-                let _ = capture.set(None);
-                Ok(completed)
+    let host = host.clone();
+    let logical = turn.request_id.clone();
+    let mut actual = turn.clone();
+    actual.request_id = binding.attempt.clone();
+    let port: RunPort = Arc::new(move |mut request, tx, stop| {
+        let cfg = captain_config(
+            &host,
+            &actual,
+            registry.clone(),
+            binding.selection.clone(),
+            validate,
+            supervisor.clone(),
+            capture.clone(),
+        );
+        let prep = super::recovery::Preparation {
+            root: host.root(),
+            logical: logical.clone(),
+            operation: binding.attempt.clone(),
+            registry: registry.clone(),
+            selection: binding.selection.clone(),
+            instructions: request.instructions.clone(),
+            guide: render_turn_instructions(
+                &cfg,
+                crate::harnesses::toolkits::codemode::declarations::CODEMODE_TOOL_NAME,
+            ),
+            context: binding.context.clone(),
+            native: binding.native.clone(),
+        };
+        let (host, op, selection, capture) = (
+            host.clone(),
+            binding.attempt.clone(),
+            binding.selection.clone(),
+            capture.clone(),
+        );
+        Box::pin(async move {
+            let fail = || RunFailure {
+                code: RunErrorCode::PolicyUnsupported,
+                dispatch: DispatchState::NotDispatched,
+            };
+            if *stop.borrow() || request.attempt_id != op {
+                return Err(fail());
+            }
+            let file = host.root().join("host.sqlite3");
+            let (mut native, history) = tokio::task::spawn_blocking(move || {
+                let mut db = db::open(file, db::Policy::Delivery)?;
+                super::recovery::prepare(&mut db, prep)
             })
-        }),
-        result,
-    )
+            .await
+            .map_err(|_| fail())?
+            .map_err(|_| fail())?;
+            if *stop.borrow() {
+                return Err(fail());
+            }
+            request.history = history;
+            let publish = native.stopped_before_offer.clone();
+            native.stopped_before_offer = Arc::default();
+            let evidence = native.stopped_before_offer.clone();
+            let port = codemode_port_with_session(&host, &op, selection, cfg, Some(native));
+            let result = port(request, tx, stop).await;
+            if let Err(failure) = &result
+                && failure.dispatch == DispatchState::NotDispatched
+                && matches!(
+                    failure.code,
+                    RunErrorCode::Unavailable
+                        | RunErrorCode::Protocol
+                        | RunErrorCode::Timeout
+                        | RunErrorCode::ProviderFailed
+                        | RunErrorCode::Cancelled
+                )
+                && let Some(proof) = evidence.get()
+            {
+                let _ = publish.set(proof.clone());
+            }
+            let completed = result?;
+            let _ = capture.set(None);
+            Ok(completed)
+        })
+    });
+    (port, result)
+}
+pub(crate) fn grant_current(
+    c: &Connection,
+    operation: &str,
+    selection: &str,
+) -> rusqlite::Result<bool> {
+    super::recovery::grant_is_current(c, operation, selection)
+}
+pub(crate) fn frozen_handoff_ids(c: &Connection, operation: &str) -> rusqlite::Result<Vec<String>> {
+    let raw: String = c.query_row(
+        "SELECT handoffs FROM captain_attempts WHERE attempt_id=?",
+        [operation],
+        |r| r.get(0),
+    )?;
+    super::store::decode_json(&raw)
+}
+pub(super) fn handoffs(
+    c: &Connection,
+    logical: &str,
+    projects: &[String],
+    frozen: Option<&[String]>,
+) -> rusqlite::Result<(Vec<String>, String)> {
+    let mut ids = Vec::new();
+    let mut xml = String::new();
+    for note in db::codemode::list_undelivered_onboarding_notifications(c)? {
+        if !projects.contains(&note.project_id)
+            || frozen.is_some_and(|ids| !ids.contains(&note.notification_id))
+        {
+            continue;
+        }
+        let held: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM captain_handoff_reservations
+            WHERE notification_id=? AND logical_id<>?)",
+            (&note.notification_id, logical),
+            |r| r.get(0),
+        )?;
+        if held {
+            continue;
+        }
+        let Some(piece) = build_onboarding_notifications_xml(std::slice::from_ref(&note)) else {
+            continue;
+        };
+        if xml.len() + piece.len() > 32 * 1024 {
+            break;
+        }
+        xml.push_str(&piece);
+        ids.push(note.notification_id);
+    }
+    Ok((ids, xml))
 }
 
 fn escape(s: &str, limit: usize) -> (String, bool) {
@@ -503,13 +646,17 @@ pub(crate) fn captain_config(
             other.push(p.root_path.into());
         }
     }
+    // Explicit Project selection is an allowlist. A removed Project must not
+    // regain authority simply by falling off the registry exclusion list.
+    let allowed_external_roots =
+        (!scope.is_empty()).then(|| mounts.iter().map(|m| m.worktree_root.clone()).collect());
     let policy = Arc::new(PathPolicy {
         role: CodemodeRole::Captain,
         host_data_dir: root,
         home_dir: None,
         projects: mounts,
         other_registered_project_roots: other,
-        allowed_external_roots: None,
+        allowed_external_roots,
     });
     let dispatcher = CaptainDispatcher {
         host: host.clone(),
@@ -541,11 +688,7 @@ pub(crate) fn accept_notifications(
     ids: &[String],
 ) -> rusqlite::Result<()> {
     let tx = db::begin_immediate(db)?;
-    let active: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM plan_turns WHERE request_id=? AND status='running')",
-        [turn],
-        |r| r.get(0),
-    )?;
+    let active = active_attempt(&tx, turn)?;
     if !active {
         return Err(rusqlite::Error::InvalidQuery);
     }

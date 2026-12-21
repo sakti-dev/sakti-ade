@@ -47,7 +47,7 @@ impl Route {
             }
             RunPurpose::Onboarding
                 if grant.is_none_or(|g| g.is_codemode())
-                    && (grant.is_some_and(|g| g.is_pi_onboarding())
+                    && (grant.is_some_and(|g| g.is_continuity_onboarding())
                         || request.cwd
                             == request
                                 .data_dir

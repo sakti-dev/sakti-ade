@@ -450,6 +450,41 @@ const result=await onboarding.ready(ready);if(result.ready!==true)throw Error(JS
 await err(ready,"already");return "Reviewed";
 "#;
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn changing_harness_keeps_staged_proposal_permission_and_exact_draft() {
+        let app = App::new().await;
+        fs::write(app.repo.join("local-only.txt"), "not approved").unwrap();
+        let initial = app.start(
+            "await read({path:'AGENTS.md'}); return await onboarding.commit_existing_changes({message:'Keep draft'});",
+            "discussing",
+        ).await;
+        let proposal = initial["session"]["proposal"]["id"].as_str().unwrap();
+        let base = git(&app.repo, &["rev-parse", "HEAD"]);
+        app.queue("return 'Discuss only'");
+        app.post(
+            json!({"action":"message","text":"Discuss without approving","selection":{
+                "configuration":{"agent_id":"mistral-vibe","model":"fixture-B","options":{}},
+                "profile_id":null
+            }}),
+            StatusCode::ACCEPTED,
+        )
+        .await;
+        let changed = app.wait("discussing").await;
+        assert_eq!(initial["mission_id"], changed["mission_id"]);
+        assert_eq!(changed["session"]["proposal"]["id"], proposal);
+        assert_eq!(
+            changed["session"]["permission_mode"],
+            initial["session"]["permission_mode"]
+        );
+        assert_eq!(git(&app.repo, &["rev-parse", "HEAD"]), base);
+        assert!(!app.draft(&changed).join("local-only.txt").exists());
+        app.post(
+            json!({"action":"reject","proposal_id":proposal}),
+            StatusCode::OK,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn wave3_onboarding_structured_same_script_retry_and_full_file_edits() {
         let a = App::new().await;
         let s = a.start(DRAFT, "ready").await;

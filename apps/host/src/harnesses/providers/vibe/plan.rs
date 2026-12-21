@@ -21,6 +21,7 @@ const MAX_FILES: usize = 256;
 pub(in super::super::super) struct Guard {
     home: PathBuf,
     sessions: PathBuf,
+    pub(super) profile_stamp: String,
 }
 
 impl Drop for Guard {
@@ -47,6 +48,29 @@ pub(in super::super::super) fn prepare(
         return Ok(None);
     }
     let profile = root.join("vibe-home");
+    prepare_from(command, root, &profile)
+}
+
+// Use the *effective* Code Mode profile, including its exact additive filters.
+// The role/launcher already selected the installed or verified managed candidate;
+// continuity additionally checks the live peer version and executable stamp.
+pub(super) fn prepare_codemode(command: &mut Command, root: &Path) -> Result<Option<Guard>, E> {
+    let Some(home) = command
+        .as_std()
+        .get_envs()
+        .find_map(|(name, value)| {
+            (name == "VIBE_HOME")
+                .then(|| value.map(PathBuf::from))
+                .flatten()
+        })
+        .filter(|p| p.parent() == Some(root))
+    else {
+        return Ok(None);
+    };
+    prepare_from(command, root, &home)
+}
+
+fn prepare_from(command: &mut Command, root: &Path, profile: &Path) -> Result<Option<Guard>, E> {
     // File-backed logins belong to the existing profile and may rotate there.
     for name in [".env", "oidc_tokens.json"] {
         match profile.join(name).symlink_metadata() {
@@ -66,6 +90,11 @@ pub(in super::super::super) fn prepare(
     {
         return Ok(None);
     }
+    let mechanism = read_profile(&profile.join("auth_mechanism.json"), 4096)?;
+    // Digest only declarative routing and login choice. No login bytes, account IDs,
+    // transient session_logging path or per-operation grant enter the checkpoint.
+    let stamp =
+        serde_json::to_vec(&(config.to_string(), mechanism.as_deref())).map_err(|_| E::Protocol)?;
     // Keep the temporary VIBE_HOME beside vibe-home so Vibe's project
     // configuration search stops at the same Host data boundary.
     let home = root.join(format!("vibe-plan-{}", Uuid::new_v4()));
@@ -75,6 +104,7 @@ pub(in super::super::super) fn prepare(
         .map_err(|_| E::Unavailable)?;
     let guard = Guard {
         sessions: home.join("sessions"),
+        profile_stamp: format!("{:x}", Sha256::digest(stamp)),
         home,
     };
     config["session_logging"] = toml_edit::Item::Table(toml_edit::Table::new());
@@ -86,14 +116,14 @@ pub(in super::super::super) fn prepare(
         config.to_string().as_bytes(),
     )
     .map_err(|_| E::Unavailable)?;
-    if let Some(mechanism) = read_profile(&profile.join("auth_mechanism.json"), 4096)? {
+    if let Some(mechanism) = mechanism {
         disk::write(
             &guard.home.join("auth_mechanism.json"),
             mechanism.as_bytes(),
         )
         .map_err(|_| E::Unavailable)?;
     }
-    super::seed_model_catalog(&profile, &guard.home);
+    super::seed_model_catalog(profile, &guard.home);
     command.env("VIBE_HOME", &guard.home);
     Ok(Some(guard))
 }
@@ -126,6 +156,17 @@ impl Guard {
         let state = saved.vibe_session.as_ref().ok_or(E::Protocol)?;
         let directory = self.session_directory(&saved.session_id)?;
         validate(&state.files, cwd, &saved.session_id)?;
+        // Refuse to overlay a pre-existing target or restore through a symlink
+        // created by the identity-only probe. Only the selected session is copied.
+        let parent = directory.parent().ok_or(E::Protocol)?;
+        disk::directory(parent).map_err(|_| E::Protocol)?;
+        if parent.canonicalize().as_deref().ok() != Some(parent) {
+            return Err(E::Protocol);
+        }
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .map_err(|_| E::Protocol)?;
         for (name, body) in &state.files {
             disk::write(&directory.join(name), body.as_bytes()).map_err(|_| E::Unavailable)?;
         }
@@ -167,6 +208,11 @@ fn snapshot(
     cwd: &Path,
     session_id: &str,
 ) -> Result<BTreeMap<String, String>, E> {
+    if !sessions.symlink_metadata().is_ok_and(|m| m.is_dir())
+        || sessions.canonicalize().as_deref().ok() != Some(sessions)
+    {
+        return Err(E::Protocol);
+    }
     let mut files = BTreeMap::new();
     let mut remaining = SNAPSHOT_LIMIT;
     let mut take = |name: &str| {
@@ -268,6 +314,37 @@ fn validate(files: &BTreeMap<String, String>, cwd: &Path, session_id: &str) -> R
     }
     let generation = generation_prefix(&current)?;
     let manifest = document(&format!("{generation}/manifest.json"))?;
+    let mut expected = std::collections::BTreeSet::from([
+        "CURRENT".to_owned(),
+        format!("{generation}/manifest.json"),
+    ]);
+    for (kind, file) in [
+        ("checkpoint", "checkpoint.json"),
+        ("projection_state", "projection-state.json"),
+        ("runtime_state", "runtime-state.json"),
+    ] {
+        let descriptor = &manifest[kind];
+        if descriptor["path"] != file {
+            return Err(E::Protocol);
+        }
+        expected.insert(format!("{generation}/{file}"));
+        if let Some(chunks) = descriptor.get("chunks").filter(|v| !v.is_null()) {
+            for chunk in chunks.as_array().ok_or(E::Protocol)? {
+                let digest = chunk.as_str().filter(|s| slug(s)).ok_or(E::Protocol)?;
+                expected.insert(format!("chunks/{digest}.json"));
+            }
+        }
+    }
+    expected.insert(
+        manifest["recovery_journal_segment"]["path"]
+            .as_str()
+            .filter(|p| p.starts_with("journal/") && allowed_file(p))
+            .ok_or(E::Protocol)?
+            .into(),
+    );
+    if files.keys().ne(expected.iter()) {
+        return Err(E::Protocol);
+    }
     let runtime = document(&format!("{generation}/runtime-state.json"))?;
     let metadata = &runtime["session_metadata"];
     if manifest["session_id"] != session_id

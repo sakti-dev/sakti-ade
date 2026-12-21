@@ -32,8 +32,11 @@ use super::{
 const PROMPT_TIME: Duration = Duration::from_secs(180);
 
 type Pending = Arc<OnceLock<Option<ProposalInput>>>;
-type PlanTools =
-    Arc<dyn Fn(&PlanTurn, ProjectSnapshot, AgentSelection) -> (RunPort, Pending) + Send + Sync>;
+type PlanTools = Arc<
+    dyn Fn(&PlanTurn, ProjectSnapshot, super::codemode::CaptainBinding) -> (RunPort, Pending)
+        + Send
+        + Sync,
+>;
 type ProjectWarmup = Arc<dyn Fn(&sakti_protocol::Project) + Send + Sync>;
 
 #[derive(Clone)]
@@ -112,7 +115,16 @@ pub(super) async fn run(
     mut stop: watch::Receiver<bool>,
 ) {
     tracing::info!(event = "plan_turn_started", request_id = %turn.request_id, project_count = turn.project_scope.len());
-    let (code, project, decision) = match execute(&harness, &store, &turn, &mut stop).await {
+    let native = NativePlan::default();
+    let (code, project, decision) = match execute(
+        &harness,
+        &store,
+        &turn,
+        &mut stop,
+        native.clone(),
+    )
+    .await
+    {
         Ok(decision) => (None, None, decision),
         Err(error) => {
             tracing::warn!(event = "plan_turn_ended", request_id = %turn.request_id, code = ?error.code);
@@ -125,7 +137,7 @@ pub(super) async fn run(
             code,
             project,
             decision,
-            NativePlan::default(),
+            native,
             stop,
         )
         .await
@@ -142,6 +154,7 @@ async fn execute(
     store: &Store,
     turn: &PlanTurn,
     stop: &mut watch::Receiver<bool>,
+    native: NativePlan,
 ) -> Result<Decision, TurnFailure> {
     let unscoped = turn.project_scope.is_empty();
     // Code Mode reconstructs context from completed Host exchanges.
@@ -152,13 +165,18 @@ async fn execute(
         .ok_or(Code::HarnessAuthRequired)?;
     tracing::debug!(event = "plan_runtime_selected", request_id = %turn.request_id, runtime = %answer.configuration.agent_id);
     let deadline = (!unscoped).then(|| Instant::now() + PROMPT_TIME);
-    let history = store
-        .context(turn.request_id.clone())
-        .await
-        .map_err(|_| Code::HarnessFailed)?
-        .into_iter()
-        .map(|(user, assistant)| ContextExchange { user, assistant })
-        .collect();
+    let history = if harness.plan_tools.get().is_some() {
+        // The Code Mode port takes a consistent snapshot of history and current authority.
+        Vec::new()
+    } else {
+        store
+            .context(turn.request_id.clone())
+            .await
+            .map_err(|_| Code::HarnessFailed)?
+            .into_iter()
+            .map(|(user, assistant)| ContextExchange { user, assistant })
+            .collect()
+    };
     let mut request = RunRequest {
         attempt_id: turn.request_id.clone(),
         selection: default_vibe(),
@@ -191,23 +209,39 @@ async fn execute(
             return Err(Code::HarnessFailed.into());
         }
     };
+    let mut context = String::new();
     if let Some(end) = deadline {
         let repos = explore::inventory(store, turn, stop, end).await?;
         let evidence = explore::evidence(&repos, stop, end).await?;
         explore::guard(stop, end)?;
-        request.instructions = format!(
-            "{}\n\n{}\nSelected Projects (JSON): {}\nRepository evidence (JSON): {}",
-            prompts::with_common(prompts::CAPTAIN),
-            prompts::EXPLORE_ANSWER,
-            explore::labels(&repos),
-            Value::Array(evidence)
-        );
+        request.instructions.push_str("\n\n");
+        request.instructions.push_str(prompts::EXPLORE_ANSWER);
+        let selected = explore::labels(&repos);
+        let evidence = Value::Array(evidence);
+        if harness.plan_tools.get().is_some() {
+            context = serde_json::json!({"selected":selected,"evidence":evidence}).to_string();
+        } else {
+            request.instructions.push_str(&format!(
+                "\nSelected Projects (JSON): {selected}\nRepository evidence (JSON): {evidence}"
+            ));
+        }
     }
     request.instructions.push_str(&skills);
     request.selection = answer;
     let (run, pending) = if let Some(tools) = harness.plan_tools.get() {
         let registry = store.projects().await.map_err(|_| Code::HarnessFailed)?;
-        tools(turn, registry, request.selection.clone())
+        let id = turn.request_id.clone();
+        request.attempt_id = store
+            .run(move |db| super::recovery::physical(db, &id))
+            .await
+            .map_err(|_| Code::HarnessFailed)?;
+        let binding = super::codemode::CaptainBinding {
+            selection: request.selection.clone(),
+            attempt: request.attempt_id.clone(),
+            native,
+            context,
+        };
+        tools(turn, registry, binding)
     } else {
         (harness.run.clone(), Pending::default())
     };

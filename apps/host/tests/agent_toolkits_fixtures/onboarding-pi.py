@@ -1,20 +1,21 @@
-"""Recording Pi peer for two Onboarding dispatches separated by Host restart."""
+"""Deterministic Pi RPC/Code Mode peer; no network provider or model account."""
 
 import json
 import os
 from pathlib import Path
 import socket
 import sys
+import uuid
 
 model = {"provider": "fixture", "id": "onboarding", "name": "Onboarding Fixture"}
-session_id = "fixture-onboarding-session"
+models = [model, {**model, "id": "second", "name": "Second Fixture"}]
 if "--system-prompt" not in sys.argv:
     for line in sys.stdin:
         request = json.loads(line)
         assert request["type"] == "get_available_models"
         print(json.dumps({
             "type": "response", "id": request["id"], "command": request["type"],
-            "success": True, "data": {"models": [model]},
+            "success": True, "data": {"models": models},
         }), flush=True)
     sys.exit(0)
 
@@ -32,10 +33,12 @@ def marked(kind):
 
 
 resumed = bool(history)
+session_id = history[0]["id"] if resumed else str(uuid.uuid4())
+compaction_enabled = False
 header = {"type": "session", "version": 3, "id": session_id, "cwd": str(Path.cwd())}
 if resumed:
     assert history[0] == header
-    assert history[-1]["message"]["content"][0]["text"] == "Read AGENTS.md and found the fixture project."
+    assert history[-1]["message"]["role"] == "assistant"
 else:
     history.append(header)
 
@@ -65,9 +68,15 @@ for line in sys.stdin:
     method = request["type"]
     result = {}
     if method == "get_available_models":
-        result = {"models": [model]}
+        result = {"models": models}
     elif method == "set_model":
-        assert (request["provider"], request["modelId"]) == ("fixture", "onboarding")
+        assert request["provider"] == "fixture"
+        model = next(m for m in models if m["id"] == request["modelId"])
+    elif method == "set_auto_compaction":
+        compaction_enabled = request["enabled"]
+        assert compaction_enabled is True
+    elif method == "get_session_stats":
+        result = {"sessionId": session_id, "contextUsage": {"tokens": 1024, "contextWindow": 8192}}
     elif method == "get_state":
         if marked("before-offer"):
             # Process exits before the singleton bridge is armed or prompt is sent.
@@ -79,20 +88,20 @@ for line in sys.stdin:
         assert [tool["name"] for tool in call("tools/list", {})["tools"]] == ["sakti_codemode"]
         call("_sakti/ready", {"names": ["sakti_codemode"]})
         result = {
-            "model": model, "sessionId": session_id, "pendingMessageCount": 0,
-            "isStreaming": False, "isCompacting": False,
+            "model": model, "sessionId": session_id, "sessionFile": str(session), "pendingMessageCount": 0,
+            "isStreaming": False, "isCompacting": False, "autoCompactionEnabled": compaction_enabled,
         }
     elif method == "prompt":
         message = request["message"]
         with (case / ("prompts-" + mission)).open("a") as log:
             log.write(json.dumps(message) + "\n")
-        if resumed:
-            assert message == "hi?"
-        else:
-            assert message.startswith("Start by investigating this checkout with sakti_codemode.")
-            assert "You are Sakti" not in message
+        with (case / ("sessions-" + mission)).open("a") as log:
+            log.write(json.dumps({"model": model["id"], "session": session_id,
+                                  "loaded": resumed, "wire": message}) + "\n")
+        assert "You are Sakti's Project Onboarding agent." not in message
+        result = {"disposition": "started"}
     else:
-        assert method in ("set_auto_compaction", "set_auto_retry"), request
+        assert method == "set_auto_retry", request
     send({"type": "response", "id": request["id"], "command": method, "success": True, "data": result})
     if method != "prompt":
         continue
@@ -112,6 +121,8 @@ for line in sys.stdin:
             pass
         sys.exit(0)
     text = "Hi! I still have the project guidance." if resumed else "Read AGENTS.md and found the fixture project."
+    if "adopt indigo" in message and model["id"] == "second":
+        text = "Decision B: use INDIGO for project icons."
     answer = {
         "role": "assistant", "provider": model["provider"], "model": model["id"],
         "stopReason": "stop", "content": [{"type": "text", "text": text}],
@@ -123,3 +134,4 @@ for line in sys.stdin:
     session.write_text("".join(json.dumps(item) + "\n" for item in history))
     send({"type": "message_end", "message": answer})
     send({"type": "agent_end"})
+    send({"type": "agent_settled"})

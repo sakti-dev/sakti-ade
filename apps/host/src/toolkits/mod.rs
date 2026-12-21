@@ -338,18 +338,20 @@ impl Grant {
     }
 
     pub(super) async fn confirm_index(self: &Arc<Self>) -> Result<(), RunErrorCode> {
-        let Some(index) = self.index.get() else {
+        if let Some(index) = self.index.get() {
+            index.prepare().await.map_err(|(project_id, reason)| {
+                tracing::warn!(
+                    event = "codedb_dispatch_blocked",
+                    operation = self.operation,
+                    project_id,
+                    reason
+                );
+                RunErrorCode::IndexUnavailable
+            })?;
+        } else if self.continuity_role().is_none() {
             return Ok(());
-        };
-        index.prepare().await.map_err(|(project_id, reason)| {
-            tracing::warn!(
-                event = "codedb_dispatch_blocked",
-                operation = self.operation,
-                project_id,
-                reason
-            );
-            RunErrorCode::IndexUnavailable
-        })?;
+        }
+        // A zero-Project Captain still needs a current grant and role fence.
         if !self.active().await {
             return Err(RunErrorCode::Cancelled);
         }
@@ -421,8 +423,12 @@ impl Grant {
             if !g.current(&db).map_err(|_| ())? {
                 return Err(());
             }
-            let ids =
-                crate::plan::codemode::inject_notifications(&db, &mut request).map_err(|_| ())?;
+            let ids = if g.native_plan().is_some_and(|(_, p)| p.delivery.is_some()) {
+                crate::plan::codemode::frozen_handoff_ids(&db, &request.attempt_id)
+            } else {
+                crate::plan::codemode::inject_notifications(&db, &mut request)
+            }
+            .map_err(|_| ())?;
             g.notifications.set(ids).map_err(|_| ())?;
             Ok(request)
         })
@@ -555,10 +561,11 @@ impl Grant {
 
     pub(super) fn native_plan(&self) -> Option<(&AgentSelection, &NativePlan)> {
         match &self.role {
-            Role::Codemode(_) if self.is_pi_onboarding() => self
-                .onboarding_pi
-                .as_ref()
-                .map(|plan| (&self.selection, plan)),
+            Role::Codemode(_) if self.is_pi_onboarding() || self.continuity_role().is_some() => {
+                self.onboarding_pi
+                    .as_ref()
+                    .map(|plan| (&self.selection, plan))
+            }
             #[cfg(test)]
             Role::Plan {
                 native: Some(native),
@@ -568,10 +575,43 @@ impl Grant {
         }
     }
 
+    // delivery=None retains the historical two-block Pi Onboarding input only.
     pub(super) fn is_pi_onboarding(&self) -> bool {
-        self.onboarding_pi.is_some()
+        self.onboarding_pi
+            .as_ref()
+            .is_some_and(|p| p.delivery.is_none())
             && self.selection.configuration.agent_id == "pi"
             && matches!(&self.role, Role::Codemode(config) if matches!(config.scope, db::activity::Scope::Onboarding))
+    }
+
+    pub(super) fn continuity_role(&self) -> Option<&'static str> {
+        use crate::plan::native::InstructionDelivery::*;
+        use codemode::roles::CodemodeRole::*;
+        use db::activity::Scope;
+        let Role::Codemode(c) = &self.role else {
+            return None;
+        };
+        let plan = self.onboarding_pi.as_ref()?;
+        let agent = self.selection.configuration.agent_id.as_str();
+        if agent != "pi" && plan.required_onboarding_identity.is_some() {
+            return None;
+        }
+        match (agent, plan.delivery?) {
+            ("pi" | "codex", Native)
+            | ("mistral-vibe", FallbackInitial | FallbackRefresh | Retained) => {}
+            _ => return None,
+        }
+        // Callers cannot attach a role session to Workers, reviews or child tool grants.
+        match (c.scope, c.policy.role) {
+            (Scope::Plan, Captain) if c.conversation_id == "captain" => Some("captain"),
+            (Scope::Onboarding, ProjectOnboarding) => Some("onboarding"),
+            (Scope::Specify, LeaderSpecify | LeaderBuild | LeaderDone) => Some("leader"),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_continuity_onboarding(&self) -> bool {
+        self.is_pi_onboarding() || self.continuity_role() == Some("onboarding")
     }
 
     pub(super) fn claim(&self, request: &RunRequest) -> bool {
@@ -586,7 +626,8 @@ impl Grant {
         self.operation == request.attempt_id
             && self.root == request.data_dir
             && self.selection == request.selection
-            && (matches!(&self.role,Role::Codemode(c) if c.matches(&self.operation,request,self.is_pi_onboarding()) && c.policy.host_data_dir == self.root)
+            && (matches!(&self.role,Role::Codemode(c) if (self.onboarding_pi.is_none() || self.native_plan().is_some())
+                && c.matches(&self.operation,request,self.is_continuity_onboarding() || self.continuity_role() == Some("leader")) && c.policy.host_data_dir == self.root)
                 || purpose_match)
             && !self.claimed.swap(true, Ordering::AcqRel)
     }
@@ -638,6 +679,8 @@ impl Grant {
                 if self.stop.get().is_none_or(|s| *s.borrow() || s.has_changed().is_err()) {return Ok(false);}
                 match c.scope {
                     db::activity::Scope::Verify => snapshot::current(db,&self.operation,&selection),
+                    db::activity::Scope::Plan if self.continuity_role() == Some("captain") =>
+                        crate::plan::codemode::grant_current(db, &self.operation, &selection),
                     db::activity::Scope::Plan => db.query_row("SELECT EXISTS(SELECT 1 FROM plan_turns t JOIN plan_answer_selections a USING(request_id)
                         WHERE request_id=?1 AND t.status='running' AND a.selection_json=?2)",params![self.operation,selection],|r|r.get(0)),
                     db::activity::Scope::Subagent => db.query_row("SELECT EXISTS(SELECT 1 FROM subagent_runs WHERE id=?1 AND status='running')",[&self.operation],|r|r.get(0)),

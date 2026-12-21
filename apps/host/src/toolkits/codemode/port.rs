@@ -95,7 +95,7 @@ impl CodemodePortConfig {
         &self,
         op: &str,
         req: &RunRequest,
-        pi_onboarding: bool,
+        stable_session_cwd: bool,
     ) -> bool {
         use CodemodeRole::*;
         if self.policy.role == Assessment {
@@ -112,12 +112,36 @@ impl CodemodePortConfig {
         }
         let cwd = match self.scope {
             Scope::Plan => req.data_dir.join("plan-cwd"),
-            Scope::Specify => req.data_dir.join("specify-runtime"),
-            Scope::Onboarding if pi_onboarding => {
+            Scope::Specify if stable_session_cwd => {
                 let Ok(mission) = uuid::Uuid::parse_str(&self.conversation_id) else {
                     return false;
                 };
-                onboarding_pi_cwd(&req.data_dir, mission)
+                if mission.get_version_num() != 4
+                    || mission.get_variant() != uuid::Variant::RFC4122
+                    || mission.to_string() != self.conversation_id
+                {
+                    return false;
+                }
+                req.data_dir.join(format!("specify-runtime-{mission}"))
+            }
+            Scope::Specify => req.data_dir.join("specify-runtime"),
+            Scope::Onboarding if stable_session_cwd => {
+                let Ok(mission) = uuid::Uuid::parse_str(&self.conversation_id) else {
+                    return false;
+                };
+                if mission.get_version_num() != 4
+                    || mission.get_variant() != uuid::Variant::RFC4122
+                    || mission.to_string() != self.conversation_id
+                {
+                    return false;
+                }
+                match req.selection.configuration.agent_id.as_str() {
+                    "pi" => onboarding_pi_cwd(&req.data_dir, mission),
+                    agent @ ("codex" | "mistral-vibe") => {
+                        req.data_dir.join(format!("onboarding-{agent}-{mission}"))
+                    }
+                    _ => return false,
+                }
             }
             Scope::Onboarding => req.data_dir.join(format!("onboarding-{op}")),
             Scope::Verify => req.data_dir.join(format!("verify-{op}")),
