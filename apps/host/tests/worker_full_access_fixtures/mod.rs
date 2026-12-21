@@ -26,6 +26,7 @@ mod roles;
 #[path = "../../src/harnesses/turn.rs"]
 mod turn;
 use acp::session;
+pub(crate) use providers::vibe::worker_session::results as vibe_worker_results;
 #[path = "../../src/harnesses/providers/vibe/worker/codedb.rs"]
 pub(crate) mod codedb_vibe;
 #[path = "../../src/toolkits/mod.rs"]

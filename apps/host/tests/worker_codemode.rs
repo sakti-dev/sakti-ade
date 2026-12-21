@@ -285,9 +285,17 @@ async fn worker_wire_child() {
                 "codex" => "gpt-6-luna",
                 _ => "large",
             };
+            let options = if agent == "pi" {
+                json!({"thought_level":"low"})
+            } else {
+                json!({})
+            };
             let f = Case::assigned(
                 &["api"],
-                &[("api", json!({"agent_id":agent,"model":model,"options":{}}))],
+                &[(
+                    "api",
+                    json!({"agent_id":agent,"model":model,"options":options}),
+                )],
                 true,
             );
             let a = f.reserve("api");

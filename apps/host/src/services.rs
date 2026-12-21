@@ -209,8 +209,10 @@ impl Services {
         let notice_missions = missions.clone();
         let codemode_runtime = runtime.clone();
         let (workers, integration, verify, merge) = tokio::task::spawn_blocking(move || {
-            let port = worker_production::dispatch::codemode_port(runtime, backends);
-            let workers = worker_execution::open_with_slots(data.clone(), port, slots)?;
+            let port = worker_production::dispatch::codemode_port(runtime.clone(), backends);
+            let gate = worker_production::native_gate(runtime, slots.clone());
+            let mut workers = worker_execution::open_with_slots(data.clone(), port, slots)?;
+            workers.enable_native_workers(gate);
             let integration = worker_integration::open(
                 data.clone(),
                 Arc::new(move |notice, stop| {

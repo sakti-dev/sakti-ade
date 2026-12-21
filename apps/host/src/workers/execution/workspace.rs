@@ -253,7 +253,7 @@ fn candidates(c: &Connection) -> Db<Vec<Candidate>> {
         AND NOT EXISTS(SELECT 1 FROM worker_runs n WHERE n.attempt_id=w.attempt_id AND n.generation>r.generation)
       ORDER BY t.target")?.query_map([],|r|Ok(Candidate{target:r.get(0)?,op:r.get(1)?,title:r.get(2)?}))?.collect()
 }
-fn effects(c: &Connection, id: &str, op: &str) -> Db<bool> {
+fn effects(c: &Connection, id: &str, op: &str, timeout: bool) -> Db<bool> {
     for (t, sql, key) in [
         (
             "codemode_runs",
@@ -311,6 +311,22 @@ fn effects(c: &Connection, id: &str, op: &str) -> Db<bool> {
             id,
         ),
     ] {
+        // A timed-out Worker successor must match every completed script to a
+        // settled result in the native transcript before the grant can open.
+        if timeout && t == "codemode_runs" {
+            continue;
+        }
+        if timeout && t == "worker_activity_tools" && table(c, t)? {
+            if c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM worker_activity_tools
+                 WHERE operation_id=? AND status!='completed')",
+                [key],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Ok(true);
+            }
+            continue;
+        }
         if table(c, t)? && c.query_row(sql, [key], |r| r.get::<_, bool>(0))? {
             return Ok(true);
         }
@@ -397,7 +413,7 @@ fn check(c: &Connection, root: &Path, target: &str, prior: &str, next: &str) -> 
     if !pristine && !timeout {
         return Ok(Check::Blocked(UNSAFE));
     }
-    if effects(c, &id, prior)? {
+    if effects(c, &id, prior, timeout)? {
         return Ok(Check::Blocked(EFFECT));
     }
     if pristine && c.query_row("SELECT EXISTS(SELECT 1 FROM worker_runs WHERE attempt_id=? AND operation_id!=? AND (dispatch!='not_dispatched' OR reaped=0))",params![id,prior],|r|r.get::<_,bool>(0))? {return Ok(Check::Blocked(UNSAFE));}

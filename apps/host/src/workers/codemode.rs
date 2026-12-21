@@ -444,11 +444,28 @@ type ProviderFactory = Arc<
         + Sync,
 >;
 pub(crate) fn worker_port(harnesses: Harnesses, slots: Arc<SlotController>) -> WorkerPort {
+    production_port(harnesses, slots, None)
+}
+
+pub(crate) fn native_worker_port(
+    harnesses: Harnesses,
+    slots: Arc<SlotController>,
+    store: PathBuf,
+) -> WorkerPort {
+    production_port(harnesses, slots, Some(store))
+}
+
+fn production_port(
+    harnesses: Harnesses,
+    slots: Arc<SlotController>,
+    store: Option<PathBuf>,
+) -> WorkerPort {
     assembled(
         harnesses,
         slots,
         Arc::new(|h, r, c| port::codemode_port(h, &r.attempt_id, r.selection.clone(), c)),
         None,
+        store,
     )
 }
 fn assembled(
@@ -456,10 +473,12 @@ fn assembled(
     slots: Arc<SlotController>,
     factory: ProviderFactory,
     helper: Option<PathBuf>,
+    store: Option<PathBuf>,
 ) -> WorkerPort {
     Arc::new(move |run, events, stop| {
         let (host, slots) = (harnesses.clone(), slots.clone());
         let (factory, helper) = (factory.clone(), helper.clone());
+        let store = store.clone();
         Box::pin(async move {
             let pre = |code| RunFailure {
                 code,
@@ -488,7 +507,8 @@ fn assembled(
                 .operation(&run.operation_id)
                 .ok_or_else(|| pre(E::PolicyUnsupported))?;
             let r = run.clone();
-            let (scratch,stamp,binding,prompt,roots,supervisor)=tokio::task::spawn_blocking(move||{
+            let native_store = store.clone();
+            let (cwd,_scratch,stamp,binding,prompt,roots,supervisor)=tokio::task::spawn_blocking(move||{
                 git::exact(&r.cwd).map_err(|_|E::PolicyUnsupported)?;
                 let db=db::open(r.data_root.join("host.sqlite3"),db::Policy::Worker).map_err(|_|E::Unavailable)?;
                 let stamp:String=db.query_row("SELECT directory_id FROM lifecycle_worker_attempts WHERE attempt_id=?1 AND build_id=?2 AND path=?3",
@@ -498,12 +518,24 @@ fn assembled(
                 let binding=Binding::capture(&r,common.into()).ok_or(E::PolicyUnsupported)?;
                 let roots=db.prepare("SELECT root_path FROM projects UNION SELECT common_dir FROM projects").and_then(|mut s|s.query_map([],|r|r.get::<_,String>(0).map(PathBuf::from))?.collect::<rusqlite::Result<Vec<_>>>()).map_err(|_|E::Unavailable)?;
                 let supervisor=match helper {None=>Supervisor::new(&r.data_root),Some(bin)=>Supervisor::with_helper_bin(&r.data_root,&bin)}.map_err(|_|E::Unavailable)?;
-                let p=r.data_root.join(format!("worker-{}",r.operation_id));
-                fs::DirBuilder::new().mode(0o700).create(&p).map_err(|_|E::PolicyUnsupported)?;
-                let scratch=PrivateDir(p.clone(),git::stamp(&p).map_err(|_|E::PolicyUnsupported)?);
+                let (cwd, scratch) = if let Some(store) = &native_store {
+                    let cwd = store.join("cwd");
+                    match fs::DirBuilder::new().mode(0o700).create(&cwd) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(_) => return Err(E::PolicyUnsupported),
+                    }
+                    harnesses::roles::private_empty(&cwd)?;
+                    (cwd, None)
+                } else {
+                    let path = r.data_root.join(format!("worker-{}",r.operation_id));
+                    fs::DirBuilder::new().mode(0o700).create(&path).map_err(|_|E::PolicyUnsupported)?;
+                    let scratch = PrivateDir(path.clone(),git::stamp(&path).map_err(|_|E::PolicyUnsupported)?);
+                    (path, Some(scratch))
+                };
                 let prompt=r.task_prompt(sakti_runtime_contract::prompts::worker(&json!({"operation":r.operation_id,"build":r.build,
-                    "attempt":r.attempt,"slice":r.slice,"specification":r.specification})),false)?;
-                Ok((scratch,stamp,binding,prompt,roots,supervisor))
+                    "attempt":r.attempt,"slice":r.slice,"specification":r.specification})),native_store.is_some())?;
+                Ok((cwd,scratch,stamp,binding,prompt,roots,supervisor))
             }).await.map_err(|_|pre(E::Unavailable))?.map_err(pre)?;
             let ch = Arc::new(Events {
                 id: run.attempt.attempt_id.clone(),
@@ -565,13 +597,14 @@ fn assembled(
                 supervisor,
             };
             let req=RunRequest{attempt_id:ch.op.clone(),selection:run.selection.clone(),data_dir:run.data_root.clone(),
-                cwd:scratch.0.clone(),purpose:RunPurpose::Worker,history:vec![],prompt,
+                cwd,purpose:RunPurpose::Worker,history:vec![],prompt,
                 instructions:"Work only on the assigned slice. Use worker.complete({report}) when ready; the Host checkpoints the assigned Worker branch. No provider-local tools.".into()};
             let (signals, mut sr) = mpsc::channel(8);
             let provider = toolkits::WORKER_BINDING.sync_scope(
                 toolkits::WorkerChannel {
                     events: signals,
                     pause: slot.clock(),
+                    native: store.map(|path| Arc::new((run.clone(), path))),
                 },
                 || factory(&host, &req, config),
             );
@@ -581,6 +614,7 @@ fn assembled(
                 while open || texts {
                     let evt = tokio::select! {biased;
                         s=sr.recv(),if open=>match s{Some(WorkerSignal::Launched(p,a))=>WorkerEvent::Launched(p,a),
+                            Some(WorkerSignal::Native(event))=>WorkerEvent::Native(event),
                             Some(WorkerSignal::Dispatch(a))=>WorkerEvent::Dispatch(a),Some(WorkerSignal::ReapFailed)=>WorkerEvent::ReapFailed,
                             Some(WorkerSignal::Text(_))=>continue,None=>{open=false;continue}},
                         s=rx.recv(),if texts=>match s{Some(RunEvent::TextDelta(delta))=>WorkerEvent::Text(delta),None=>{texts=false;continue}},
@@ -621,5 +655,5 @@ pub(crate) fn fixture_port(
     h.set_ws_publisher(Arc::new(move |scope, id, turn_id, event| {
         ws.publish(scope, id, turn_id, event);
     }));
-    assembled(h, slots, f, Some(helper))
+    assembled(h, slots, f, Some(helper), None)
 }

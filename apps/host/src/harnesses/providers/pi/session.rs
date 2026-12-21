@@ -22,6 +22,40 @@ use tokio::{
 
 type ProviderKeys = std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>;
 
+pub(crate) fn pi_worker_checkpoint(
+    host: &crate::harnesses::Harnesses,
+    run: &crate::worker_execution::WorkerRun,
+) -> Option<crate::worker_execution::native_resume::Verified> {
+    use crate::worker_execution::native_resume::{Verified, evidence};
+    if run.selection.profile_id.is_some() || !roles::worker_available(host, "pi") {
+        return None;
+    }
+    let record = super::super::super::registry::get("pi")?;
+    let executable = roles::candidates(&host.root(), record, Some(roles::Route::Worker))
+        .ok()?
+        .into_iter()
+        .next()?;
+    let runtime = roles::runtime(record, &[&executable]).ok()?;
+    let settings = &run.selection.configuration;
+    let model = settings.model.as_deref()?;
+    let level = settings.options.get("thought_level")?;
+    let keys = pi::PROVIDER_KEYS
+        .iter()
+        .filter_map(|&name| std::env::var_os(name).map(|value| (name.into(), value)))
+        .collect();
+    let selected = configured(Some(model)).ok()?;
+    let identity = profile_id(selected.as_ref(), &run.attempt.attempt_id, &keys).ok()?;
+    use sha2::{Digest, Sha256};
+    Some(Verified {
+        install: Sha256::digest(format!("sakti.pi.worker.codemode.v1:{runtime}:{identity}")).into(),
+        policy: evidence::pi_codemode_policy(run, model, level)?,
+        requires_principal: false,
+        first_session_pending: true,
+        session: evidence::pi_codemode_session,
+        missing: evidence::pi_codemode_missing,
+    })
+}
+
 fn configured(model: Option<&str>) -> Result<Option<config::Model>, E> {
     Ok(model
         .and_then(config::model)
@@ -278,6 +312,11 @@ impl Rpc {
         let mut preflight_compacting = false;
         let mut reply = loop {
             let frame = self.read().await?;
+            // The setting change is advisory. Admission still uses the
+            // matching response and verifies the effective level via get_state.
+            if command == "set_thinking_level" && frame["type"] == "thinking_level_changed" {
+                continue;
+            }
             if self.persistent
                 && command == "prompt"
                 && compaction_progress(&frame, &mut preflight_compacting)
@@ -620,6 +659,7 @@ async fn exchange_inner(
         other => other,
     };
     let native = grant.and_then(|grant| grant.native_plan());
+    let native_worker = grant.and_then(|grant| grant.native_worker());
     let requested_previous = native.and_then(|(_, plan)| plan.previous.as_deref());
     let legacy_onboarding = grant.is_some_and(|g| g.is_pi_onboarding());
     let opted_in = native.is_some_and(|(_, p)| p.delivery.is_some());
@@ -683,7 +723,9 @@ async fn exchange_inner(
         record,
         executable,
         (selected, for_launch.as_ref()),
-        if persistent {
+        if native_worker.is_some() {
+            pi::LaunchMode::WorkerRpc
+        } else if persistent {
             pi::LaunchMode::OnboardingRpc
         } else {
             pi::LaunchMode::NativeRpc
@@ -691,6 +733,22 @@ async fn exchange_inner(
     )
     .map_err(pre)?
     .ok_or_else(|| pre(E::PolicyUnsupported))?;
+    if let Some((run, store)) = native_worker {
+        if !code_only
+            || cwd != store.join("cwd")
+            || !crate::worker_execution::native_resume::matches_store(run, store)
+        {
+            return Err(pre(E::PolicyUnsupported));
+        }
+        command.arg("--session").arg(store.join("session"));
+        // SAFETY: umask is async-signal-safe and affects only the child.
+        unsafe {
+            command.pre_exec(|| {
+                libc::umask(0o077);
+                Ok(())
+            });
+        }
+    }
     if let Some(stamp) = &stamp {
         session.runtime.clone_from(stamp);
     }
@@ -863,8 +921,43 @@ async fn exchange_inner(
             // A launch/restore error is not a witness. Require the exact session
             // response before a stopped, bridge-withheld review can be resumed.
             confirmed_session = true;
+            let worker_prompt = if let Some((run, store)) = native_worker {
+                use crate::worker_execution::native_resume::{Request, Response, evidence, worker_message};
+                let grant = grant.ok_or(E::PolicyUnsupported)?;
+                tracing::debug!(event = "pi_worker_session_checked", stage = "open");
+                let Response::Open { store: admitted, restore } =
+                    grant.worker_native_request(Request::Open).await?
+                else {
+                    return Err(E::PolicyUnsupported);
+                };
+                if admitted != *store
+                    || state["sessionFile"].as_str().map(Path::new) != Some(store.join("session").as_path())
+                    || restore.as_deref().is_some_and(|expected| expected != id)
+                {
+                    return Err(E::PolicyUnsupported);
+                }
+                let policy = evidence::pi_codemode_policy(
+                    run, &model, required_string(&state["thinkingLevel"])?,
+                ).ok_or(E::UnsupportedConfiguration)?;
+                tracing::debug!(event = "pi_worker_session_checked", stage = "ready");
+                let response = grant.worker_native_request(Request::Ready {
+                    id: id.into(), policy, bridge_context: None,
+                }).await?;
+                let task = worker_message(run, &input.prompt[2], response)?;
+                let task = format!("Current Worker task (JSON string): {}", json!(task));
+                if restore.is_some() {
+                    Some(task)
+                } else {
+                    let instructions = input.prompt[0]["text"].as_str().ok_or(E::Protocol)?;
+                    Some(format!("{instructions}\n\n{task}"))
+                }
+            } else {
+                None
+            };
             let mut seeded = false;
-            let mut prompt = if opted_in {
+            let mut prompt = if let Some(prompt) = worker_prompt {
+                prompt
+            } else if opted_in {
                 let (_, plan) = native.ok_or(E::Protocol)?;
                 let (actual, seed) = native_prompt(&input.prompt, plan, previous.is_some())?;
                 if replacing && !seed { return Err(E::PolicyUnsupported); }
@@ -878,12 +971,12 @@ async fn exchange_inner(
                     .collect::<Result<Vec<_>, _>>()?.join("\n\n")
             };
             let active_grant = grant.filter(|_| bridge.as_ref().is_some_and(|bridge| bridge.ready()));
-            if code_only && active_grant.is_none() { return Err(E::PolicyUnsupported); }
             tracing::debug!(
                 event = "pi_role_tool_transport",
                 offered = grant.is_some(),
                 ready = active_grant.is_some(),
             );
+            if code_only && active_grant.is_none() { return Err(E::PolicyUnsupported); }
             if let (Some(bridge), Some(grant)) = (&bridge, active_grant) {
                 if !code_only {
                     prompt.push_str("\n\n");

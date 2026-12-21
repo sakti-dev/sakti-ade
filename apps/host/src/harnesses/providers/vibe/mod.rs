@@ -1,5 +1,6 @@
 pub(in super::super) mod continuity;
 pub(in super::super) mod plan;
+pub(in super::super) mod worker_session;
 
 use super::super::{
     acp::{

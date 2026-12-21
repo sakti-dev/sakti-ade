@@ -70,7 +70,9 @@ pub(super) fn prepare_codemode(command: &mut Command, root: &Path) -> Result<Opt
     prepare_from(command, root, &home)
 }
 
-fn prepare_from(command: &mut Command, root: &Path, profile: &Path) -> Result<Option<Guard>, E> {
+pub(super) fn resumable_profile(
+    profile: &Path,
+) -> Result<Option<(toml_edit::DocumentMut, Option<String>)>, E> {
     // File-backed logins belong to the existing profile and may rotate there.
     for name in [".env", "oidc_tokens.json"] {
         match profile.join(name).symlink_metadata() {
@@ -79,7 +81,7 @@ fn prepare_from(command: &mut Command, root: &Path, profile: &Path) -> Result<Op
             Err(_) => return Err(E::AuthRequired),
         }
     }
-    let mut config = read(&profile.join("config.toml"), 1024 * 1024)?
+    let config = read(&profile.join("config.toml"), 1024 * 1024)?
         .parse::<toml_edit::DocumentMut>()
         .map_err(|_| E::UnsupportedConfiguration)?;
     // The account RPC identifies the Mistral login. Custom providers can
@@ -91,6 +93,17 @@ fn prepare_from(command: &mut Command, root: &Path, profile: &Path) -> Result<Op
         return Ok(None);
     }
     let mechanism = read_profile(&profile.join("auth_mechanism.json"), 4096)?;
+    Ok(Some((config, mechanism)))
+}
+
+pub(super) fn prepare_from(
+    command: &mut Command,
+    root: &Path,
+    profile: &Path,
+) -> Result<Option<Guard>, E> {
+    let Some((mut config, mechanism)) = resumable_profile(profile)? else {
+        return Ok(None);
+    };
     // Digest only declarative routing and login choice. No login bytes, account IDs,
     // transient session_logging path or per-operation grant enter the checkpoint.
     let stamp =
@@ -296,7 +309,11 @@ fn generation_prefix(current: &Value) -> Result<String, E> {
     Ok(format!("generations/{generation}"))
 }
 
-fn validate(files: &BTreeMap<String, String>, cwd: &Path, session_id: &str) -> Result<(), E> {
+pub(super) fn validate(
+    files: &BTreeMap<String, String>,
+    cwd: &Path,
+    session_id: &str,
+) -> Result<(), E> {
     if files.len() > MAX_FILES
         || files.keys().any(|name| !allowed_file(name))
         || files.values().map(|body| body.len() as u64).sum::<u64>() > SNAPSHOT_LIMIT

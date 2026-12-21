@@ -76,11 +76,7 @@ impl Route {
                 Self::Subagent
             }
             RunPurpose::Worker
-                if grant.is_some_and(|g| g.is_codemode())
-                    && request.cwd
-                        == request
-                            .data_dir
-                            .join(format!("worker-{}", request.attempt_id))
+                if grant.is_some_and(|g| g.bound_codemode(request))
                     && matches!(
                         (record.key(), record.version.as_str()),
                         ("pi", "0.0.36") | ("codex", "2.14.0") | ("mistral-vibe", "3.2.1")

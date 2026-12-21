@@ -177,6 +177,10 @@ fn stopping(stop: &git::Stop) -> bool {
 }
 
 impl Service {
+    pub(crate) fn enable_native_workers(&mut self, gate: native_resume::Gate) {
+        self.native = gate;
+    }
+
     pub(crate) fn slots(&self) -> Arc<SlotController> {
         self.slots.clone()
     }
@@ -374,7 +378,11 @@ impl Service {
                         && let Err(code) = self.native.verify(&job, turn, true).await
                     {
                         exit.reap_failed |= code == "reap_unconfirmed";
-                        exit.error = Some(code);
+                        if exit.sent || exit.reap_failed {
+                            exit.error = Some(code);
+                        } else {
+                            exit.error.get_or_insert(code);
+                        }
                     }
                     if exit.sent
                         && exit.launched
@@ -406,16 +414,16 @@ impl Service {
                     if exit.error == Some("runtime_timeout")
                         && exit.sent
                         && exit.launched
-                        && exit.native.is_some()
+                        && exit.native.as_ref().is_some_and(|turn| {
+                            native_resume::Gate::timeout_history(&job.run, turn)
+                        })
                         && !exit.reap_failed
                         && job.binding.is_none()
-                        && job.run.selection.configuration.agent_id == "pi"
                         && job.run.permission_mode
                             == crate::lifecycle_contract::PermissionMode::FullAccess
                         && !stopping(&host)
                         && !stopping(&cancel)
                         && let Ok(oid) = runtime::check(&job, true, &host).await
-                        && oid != job.pin
                     {
                         exit.recovery = Some(oid);
                     }

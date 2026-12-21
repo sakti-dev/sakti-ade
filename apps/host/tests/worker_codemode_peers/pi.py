@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 model = {"provider":"fixture","id":"large","name":"Large"}
+thinking_level = "off"
 assert "--no-builtin-tools" in sys.argv and "--no-extensions" in sys.argv
 assert "--offline" in sys.argv and os.environ["SAKTI_PI_CODEMODE_ONLY"] == "1"
 assert Path(os.environ["SAKTI_PI_LIFECYCLE_EXTENSION"]).name == "lifecycle.mjs"
@@ -33,9 +34,12 @@ for line in sys.stdin:
     elif op=="get_state":
         assert [t["name"] for t in rpc("tools/list",{})["tools"]] == ["sakti_codemode"]
         rpc("_sakti/ready",{"names":["sakti_codemode"]})
-        result={"model":model,"isStreaming":False,"isCompacting":False,"pendingMessageCount":0,"sessionId":"fixture-pi-session"}
+        result={"model":model,"isStreaming":False,"isCompacting":False,"pendingMessageCount":0,"sessionId":"fixture-pi-session","thinkingLevel":thinking_level}
     elif op=="set_model":
         assert (r["provider"],r["modelId"])==("fixture","large")
+    elif op=="set_thinking_level":
+        thinking_level=r["level"]
+        send({"type":"thinking_level_changed","thinkingLevel":thinking_level})
     elif op=="prompt":
         assert "sakti_codemode" in r["message"]
         assert r["message"].count("Code Mode via sakti_codemode:") == 1

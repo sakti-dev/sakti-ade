@@ -8,6 +8,33 @@ use crate::{
 };
 use std::sync::Arc;
 
+pub(super) fn native_gate(
+    runtime: Harnesses,
+    slots: Arc<SlotController>,
+) -> crate::worker_execution::native_resume::Gate {
+    use crate::harnesses::{codex_worker_checkpoint, pi_worker_checkpoint, vibe_worker_checkpoint};
+    use crate::worker_execution::native_resume::{Gate, Registration};
+    let register = |agent, verified| {
+        let slots = slots.clone();
+        Registration {
+            agent,
+            mode: crate::lifecycle_contract::PermissionMode::FullAccess,
+            verified,
+            port: Arc::new(move |host, store| {
+                crate::workers::codemode::native_worker_port(host, slots.clone(), store)
+            }),
+        }
+    };
+    Gate::with_registrations(
+        runtime,
+        vec![
+            register("pi", pi_worker_checkpoint),
+            register("codex", codex_worker_checkpoint),
+            register("mistral-vibe", vibe_worker_checkpoint),
+        ],
+    )
+}
+
 pub(crate) async fn configured_models() -> Result<
     (
         [(axum::http::HeaderName, &'static str); 1],

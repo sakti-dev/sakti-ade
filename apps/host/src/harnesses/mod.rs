@@ -40,8 +40,10 @@ pub(crate) use http::router;
     reason = "Standalone harness tests omit Pi Worker production wiring"
 )]
 pub(crate) use process::{Tree as ProcessTree, worker_scope_proven_empty};
+pub(crate) use providers::codex::codex_worker_checkpoint;
 #[cfg_attr(test, allow(unused_imports))]
 pub(crate) use providers::pi::config as pi_configured;
+pub(crate) use providers::pi::session::pi_worker_checkpoint;
 #[allow(
     unused_imports,
     reason = "Entry point for opt-in Code Mode role launch"
@@ -414,6 +416,9 @@ mod testing;
 // A distinct managed entry point; the read-only RunPort above cannot opt into it.
 #[allow(unused_imports, reason = "Managed Vibe restore is not yet enabled")]
 pub(crate) use providers::vibe::worker_load;
+pub(crate) use providers::vibe::worker_session::{
+    results as vibe_worker_results, vibe_worker_checkpoint,
+};
 #[allow(
     unused_imports,
     reason = "Used by the Worker module after lifecycle assembly"

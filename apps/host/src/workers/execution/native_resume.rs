@@ -1,14 +1,13 @@
 //! Worker-only, one launch and at most one prompt. Everything here is
 //! private to the locked Host; a provider cannot submit one of these events.
 use super::{
-    CompletedChatTurn, Service, WorkerPort, WorkerRun, restricted, runtime,
+    CompletedChatTurn, Service, WorkerPort, WorkerRun, restricted,
     store::{self, Job},
 };
 use crate::{
     builds::git, harnesses::Harnesses, lifecycle_contract::PermissionMode, work_slices::store::uuid,
 };
 use rusqlite::{Connection, Error, OptionalExtension, Result as DbResult, params};
-use sakti_runtime_contract::RunErrorCode;
 use sha2::{Digest, Sha256};
 use std::{
     fs, io,
@@ -45,21 +44,18 @@ pub(crate) struct Verified {
 
 // Register one reviewed provider/mode pair as a unit. Never retrieve a port
 // from an independent map after its verifier has granted a native turn.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Registration {
     pub agent: &'static str,
     pub mode: PermissionMode,
     pub verified: fn(&Harnesses, &WorkerRun) -> Option<Verified>,
-    pub port: fn(Harnesses, PathBuf) -> WorkerPort,
+    pub port: Arc<dyn Fn(Harnesses, PathBuf) -> WorkerPort + Send + Sync>,
 }
 
 type Scope = fn(&Path, &str) -> io::Result<Option<bool>>;
-type Check = Arc<dyn Fn(&WorkerRun) -> Result<(), RunErrorCode> + Send + Sync>;
-
 struct Registry {
     harnesses: Harnesses,
     entries: Vec<Registration>,
-    inventory: Check,
 }
 
 #[derive(Clone)]
@@ -78,6 +74,17 @@ impl Default for Gate {
 }
 
 impl Gate {
+    pub(crate) fn with_registration(harnesses: Harnesses, entry: Registration) -> Self {
+        Self::with_registrations(harnesses, vec![entry])
+    }
+
+    pub(crate) fn with_registrations(harnesses: Harnesses, entries: Vec<Registration>) -> Self {
+        Self {
+            registry: Some(Arc::new(Registry { harnesses, entries })),
+            ..Self::default()
+        }
+    }
+
     fn registration(&self, run: &WorkerRun) -> Option<(&Registry, &Registration)> {
         let registry = self.registry.as_deref()?;
         let entry = registry.entries.iter().find(|entry| {
@@ -116,6 +123,8 @@ pub(super) struct Binding {
     adapter: String,
     stopped: bool,
     pub(super) recovery: Option<String>,
+    completed_scripts: Option<u64>,
+    completed_vibe_scripts: Option<std::collections::BTreeSet<String>>,
 }
 
 pub(crate) const TIMEOUT_SCHEMA: &str =
@@ -157,7 +166,7 @@ pub(super) fn binding(c: &Connection, run: &WorkerRun) -> DbResult<Option<Bindin
               AND (n.reaped=0 OR n.dispatch!='not_dispatched')),0),
             coalesce(r.error_code IS NULL AND b.clean_oid=a.clean_oid
               AND a.state IN ('open','closing'),0),
-            CASE WHEN r.error_code='runtime_timeout' AND d.adapter='pi'
+            CASE WHEN r.error_code='runtime_timeout' AND d.adapter IN ('pi','codex','mistral-vibe')
               AND a.attempt_id IS NULL THEN b.clean_oid END, coalesce(m.selection,k.selection_json),
               m.session_epoch,d.adapter,
               coalesce(r.error_code='user_cancelled' AND h.clean_oid=a.clean_oid,0)
@@ -186,6 +195,8 @@ pub(super) fn binding(c: &Connection, run: &WorkerRun) -> DbResult<Option<Bindin
                         adapter: r.get(9)?,
                         stopped: r.get(10)?,
                         recovery: None,
+                        completed_scripts: None,
+                        completed_vibe_scripts: None,
                     },
                     r.get::<_, bool>(4)?,
                     r.get::<_, Option<String>>(6)?,
@@ -196,6 +207,18 @@ pub(super) fn binding(c: &Connection, run: &WorkerRun) -> DbResult<Option<Bindin
     let Some((mut binding, reaped, tip)) = row else {
         return Ok(None);
     };
+    if c.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM worker_runs r JOIN worker_operation_models m USING(operation_id)
+            WHERE r.attempt_id=? AND r.generation>? AND r.dispatch='dispatched'
+              AND m.session_epoch=r.operation_id AND m.session_epoch IS NOT ?
+              AND NOT EXISTS(SELECT 1 FROM worker_native_dispatches n WHERE n.operation_id=r.operation_id)
+        )",
+        params![run.attempt.attempt_id, binding.generation, binding.epoch],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(None);
+    }
     if reaped
         && let Some(tip) = tip
         && timeout_installed(c)?
@@ -208,6 +231,35 @@ pub(super) fn binding(c: &Connection, run: &WorkerRun) -> DbResult<Option<Bindin
                 |r| r.get(0),
             )
             .optional()?;
+        if binding.recovery.is_some() {
+            let has_scripts: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='codemode_runs' AND type='table')",
+                [],
+                |r| r.get(0),
+            )?;
+            binding.completed_scripts = if has_scripts {
+                c.query_row(
+                    "SELECT CASE WHEN count(*)=count(ended_ms) AND
+                       count(*)=count(CASE WHEN status='completed' THEN 1 END)
+                       THEN count(*) END FROM codemode_runs WHERE scope='worker' AND turn_id=?",
+                    [&binding.operation],
+                    |r| r.get(0),
+                )?
+            } else {
+                Some(0)
+            };
+            if binding.adapter == "mistral-vibe" && binding.completed_scripts.is_some() {
+                binding.completed_vibe_scripts = Some(if has_scripts {
+                    c.prepare(
+                        "SELECT script_id FROM codemode_runs WHERE scope='worker' AND turn_id=?",
+                    )?
+                    .query_map([&binding.operation], |r| r.get(0))?
+                    .collect::<DbResult<_>>()?
+                } else {
+                    Default::default()
+                });
+            }
+        }
     }
     binding.clean = reaped && (binding.clean || binding.stopped || binding.recovery.is_some());
     Ok(Some(binding))
@@ -246,7 +298,17 @@ fn directory(run: &WorkerRun, fresh: bool) -> Checked<PathBuf> {
     {
         return Err(POLICY);
     }
-    if !private(&root) || (fresh && builder.create(&dir).is_err()) || !private(&dir) {
+    if !private(&root) {
+        return Err(POLICY);
+    }
+    if fresh
+        && let Err(error) = builder.create(&dir)
+        && !(error.kind() == io::ErrorKind::AlreadyExists
+            && evidence::vacant_pi_codemode_store(run, &dir))
+    {
+        return Err(POLICY);
+    }
+    if !private(&dir) {
         return Err(POLICY);
     }
     Ok(dir)
@@ -279,7 +341,7 @@ fn fingerprint(job: &Job, trusted: Verified, dir: &Path) -> Checked<String> {
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
-fn token(id: &str) -> bool {
+pub(crate) fn token(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 256
         && id
@@ -316,6 +378,28 @@ pub(crate) enum Response {
     Recover {
         commit: String,
     },
+}
+
+pub(crate) fn worker_message(
+    run: &WorkerRun,
+    task: &serde_json::Value,
+    response: Response,
+) -> Result<String, sakti_runtime_contract::RunErrorCode> {
+    use sakti_runtime_contract::RunErrorCode as E;
+    match response {
+        Response::Recover { commit } => Ok(format!(
+            r#"Continue the assigned Work Slice from the retained conversation at commit {commit}. Inspect the current state and avoid repeating completed edits or commands. When the slice is ready, call sakti_codemode with a descriptive label and code such as `return await worker.complete({{report: "Describe what changed and any checks you ran."}});`. The Host checkpoints the worktree. Leave Git writes to the Host."#
+        )),
+        Response::Prompt { history } => {
+            let encoded = task["text"]
+                .as_str()
+                .and_then(|text| text.strip_prefix("Current user message (JSON string): "))
+                .ok_or(E::Protocol)?;
+            let base = serde_json::from_str(encoded).map_err(|_| E::Protocol)?;
+            run.prompt_with_native(base, history)
+        }
+        _ => Err(E::PolicyUnsupported),
+    }
 }
 
 pub(crate) struct Negotiation {
@@ -434,6 +518,13 @@ impl Gate {
             // Pre-v15 chat and historical continuations keep their original path.
             return Ok(None);
         }
+        if job
+            .binding
+            .as_ref()
+            .is_some_and(|old| old.explicit_handoff(run))
+        {
+            return Ok(None);
+        }
         let Some(trusted) = self.verified(run) else {
             #[cfg(test)]
             if super::conformance::LIVE.get().is_some() {
@@ -446,6 +537,12 @@ impl Gate {
             };
         };
         let dir = directory(run, job.binding.is_none() || handoff)?;
+        if let Some(old) = &job.binding
+            && old.recovery.is_some()
+            && !recovery_matches(run, &dir, old)
+        {
+            return Err(POLICY);
+        }
         let next_fingerprint = fingerprint(job, trusted, &dir)?;
         let mut previous_fingerprint = next_fingerprint.clone();
         let missing = if let Some(old) = &job.binding
@@ -502,7 +599,7 @@ impl Gate {
     }
 
     // Called only after begin() has committed the exact running generation.
-    // Share the legacy inventory fence, not its resulting fallback port.
+    // The registered verifier checks the current runtime installation.
     pub(super) async fn port(&self, job: &Job, turn: &Turn) -> Checked<WorkerPort> {
         let gate = self.clone();
         let job = job.clone();
@@ -510,12 +607,17 @@ impl Gate {
         tokio::task::spawn_blocking(move || {
             let run = &job.run;
             let (registry, entry) = gate.registration(run).ok_or(POLICY)?;
-            (registry.inventory)(run).map_err(runtime::code)?;
             gate.evidence(&job, &turn, false)?;
             Ok((entry.port)(registry.harnesses.clone(), turn.dir))
         })
         .await
         .map_err(|_| "store_unavailable")?
+    }
+
+    pub(super) fn timeout_history(run: &WorkerRun, turn: &Turn) -> bool {
+        turn.ready
+            .as_deref()
+            .is_some_and(|id| recovery_results(run, &turn.dir, id).is_some())
     }
 
     // A populated current receipt is necessary but not sufficient. The managed
@@ -577,6 +679,13 @@ impl Gate {
         {
             return Err(POLICY);
         }
+        if let Some(old) = &job.binding
+            && old.recovery.is_some()
+            && !reaped
+            && !recovery_matches(run, &turn.dir, old)
+        {
+            return Err(POLICY);
+        }
         Ok(trusted)
     }
 }
@@ -589,7 +698,32 @@ fn absent(run: &WorkerRun, dir: &Path, id: &str, trusted: Verified) -> Checked<b
     ) {
         (true, false) => Ok(false),
         (false, true) => Ok(true),
-        _ => Err(POLICY),
+        (present, missing) => {
+            tracing::debug!(event = "worker_native_store_unverified", present, missing);
+            Err(POLICY)
+        }
+    }
+}
+
+fn recovery_results(run: &WorkerRun, dir: &Path, id: &str) -> Option<u64> {
+    match run.selection.configuration.agent_id.as_str() {
+        "pi" => evidence::pi_codemode_results(run, dir, id),
+        "codex" => evidence::codex_codemode_results(run, dir, id),
+        "mistral-vibe" => {
+            crate::harnesses::vibe_worker_results(run, dir, id).map(|ids| ids.len() as u64)
+        }
+        _ => None,
+    }
+}
+
+fn recovery_matches(run: &WorkerRun, dir: &Path, old: &Binding) -> bool {
+    if old.adapter == "mistral-vibe" {
+        old.completed_vibe_scripts.is_some()
+            && crate::harnesses::vibe_worker_results(run, dir, &old.id)
+                == old.completed_vibe_scripts
+    } else {
+        old.completed_scripts.is_some()
+            && recovery_results(run, dir, &old.id) == old.completed_scripts
     }
 }
 
@@ -759,8 +893,16 @@ pub(super) fn dispatch(c: &Connection, job: &Job, turn: Option<&Turn>) -> DbResu
         if turn.operation != run.operation_id || turn.ready.is_none() || !current(c, job, true)? {
             return Ok(false);
         }
-    } else if !store::valid(c, job, "running")? || binding(c, run)?.is_some() {
-        return Ok(false);
+    } else {
+        let current = binding(c, run)?;
+        if !store::valid(c, job, "running")?
+            || current != job.binding
+            || current
+                .as_ref()
+                .is_some_and(|old| !old.explicit_handoff(run))
+        {
+            return Ok(false);
+        }
     }
     if c.execute(
         "UPDATE worker_runs SET dispatch='dispatched'
@@ -824,6 +966,20 @@ pub(super) fn advance(c: &Connection, job: &Job, turn: &Turn, oid: &str) -> DbRe
 }
 
 impl Binding {
+    fn explicit_handoff(&self, run: &WorkerRun) -> bool {
+        self.clean
+            && (self.stopped || self.adapter != run.selection.configuration.agent_id)
+            && self.epoch != run.native_epoch
+            && run.native_epoch.as_deref() == Some(run.operation_id.as_str())
+            && run.permission_mode == PermissionMode::FullAccess
+            && run
+                .follow_up
+                .as_ref()
+                .is_some_and(|chat| !chat.prior.is_empty())
+            && run.checkpoint.is_none()
+            && run.answer.is_none()
+    }
+
     pub(super) fn recovers(&self, operation: &str) -> bool {
         self.clean && !self.stopped && self.operation == operation && self.recovery.is_some()
     }

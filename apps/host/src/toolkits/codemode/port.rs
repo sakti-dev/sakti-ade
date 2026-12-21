@@ -104,6 +104,7 @@ impl CodemodePortConfig {
         op: &str,
         req: &RunRequest,
         stable_session_cwd: bool,
+        worker_store: Option<&std::path::Path>,
     ) -> bool {
         use CodemodeRole::*;
         if stable_session_cwd
@@ -167,7 +168,10 @@ impl CodemodePortConfig {
             }
             Scope::Verify => req.data_dir.join(format!("verify-{op}")),
             Scope::Subagent => req.data_dir.join(format!("subagent-{op}")),
-            Scope::Worker => req.data_dir.join(format!("worker-{op}")),
+            Scope::Worker => worker_store.map_or_else(
+                || req.data_dir.join(format!("worker-{op}")),
+                |store| store.join("cwd"),
+            ),
         };
         self.turn_id == op
             && req.cwd == cwd

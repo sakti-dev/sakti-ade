@@ -1,4 +1,4 @@
--- A reaped timed-out Pi turn may pin its clean commit without acknowledging
+-- A reaped timed-out Worker turn may pin its clean commit without acknowledging
 -- the reply. The recovery record distinguishes that pin from a settled turn.
 CREATE TABLE IF NOT EXISTS worker_native_timeout_recoveries (
     operation_id TEXT PRIMARY KEY REFERENCES worker_native_dispatches(operation_id),
@@ -21,7 +21,7 @@ WHEN NOT EXISTS (
     LEFT JOIN worker_native_timeout_recoveries t ON t.operation_id=b.operation_id
     WHERE b.attempt_id=NEW.attempt_id AND b.operation_id=NEW.previous_operation
       AND ((t.operation_id IS NULL AND m.operation_id IS NOT NULL)
-        OR (t.clean_oid=b.clean_oid AND NEW.origin='native_resume' AND d.adapter='pi'
+        OR (t.clean_oid=b.clean_oid AND NEW.origin='native_resume' AND d.adapter IN ('pi','codex','mistral-vibe')
             AND NOT EXISTS(SELECT 1 FROM worker_chat_attempts a WHERE a.attempt_id=b.attempt_id)))
       AND b.generation<NEW.generation AND d.adapter=NEW.adapter
       AND d.fingerprint=NEW.fingerprint
@@ -49,7 +49,7 @@ WHEN NOT EXISTS (
     JOIN worker_native_dispatches d USING(operation_id)
     JOIN worker_runs r USING(attempt_id,operation_id,generation)
     WHERE t.operation_id=NEW.operation_id AND d.attempt_id=NEW.attempt_id
-      AND d.generation=NEW.generation AND d.adapter='pi' AND d.previous_operation IS NULL
+      AND d.generation=NEW.generation AND d.adapter IN ('pi','codex','mistral-vibe') AND d.previous_operation IS NULL
       AND t.clean_oid=NEW.clean_oid AND r.error_code='runtime_timeout'
       AND r.reaped=1 AND r.dispatch='dispatched' AND r.process_group IS NOT NULL
       AND NOT EXISTS(SELECT 1 FROM worker_chat_attempts a WHERE a.attempt_id=NEW.attempt_id)

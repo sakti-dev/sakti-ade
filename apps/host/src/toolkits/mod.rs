@@ -247,6 +247,7 @@ pub(super) struct Grant {
 pub(crate) struct WorkerChannel {
     pub(crate) events: tokio::sync::mpsc::Sender<super::WorkerSignal>,
     pub(crate) pause: tokio::sync::watch::Receiver<bool>,
+    pub(crate) native: Option<Arc<(crate::worker_execution::WorkerRun, std::path::PathBuf)>>,
 }
 tokio::task_local! { pub(crate) static WORKER_BINDING: WorkerChannel; }
 tokio::task_local! { pub(crate) static APPROVAL_CLOCK: tokio::sync::watch::Receiver<bool>; }
@@ -371,6 +372,35 @@ impl Grant {
         matches!(&self.role, Role::Codemode(c, _) if matches!(c.scope,db::activity::Scope::Worker))
             .then_some(&self.operation)
             .map(String::as_str)
+    }
+
+    pub(super) fn native_worker(
+        &self,
+    ) -> Option<&(crate::worker_execution::WorkerRun, std::path::PathBuf)> {
+        self.worker_channel.as_ref()?.native.as_deref()
+    }
+
+    pub(super) async fn worker_native_request(
+        &self,
+        request: crate::worker_execution::native_resume::Request,
+    ) -> Result<crate::worker_execution::native_resume::Response, RunErrorCode> {
+        let channel = self
+            .worker_channel
+            .as_ref()
+            .ok_or(RunErrorCode::PolicyUnsupported)?;
+        let (ack, reply) = tokio::sync::oneshot::channel();
+        channel
+            .events
+            .send(super::WorkerSignal::Native(
+                crate::worker_execution::native_resume::Negotiation {
+                    operation: self.operation.clone(),
+                    request,
+                    ack,
+                },
+            ))
+            .await
+            .map_err(|_| RunErrorCode::Cancelled)?;
+        reply.await.map_err(|_| RunErrorCode::Cancelled)
     }
     pub(super) async fn with_clock<F: std::future::Future>(&self, future: F) -> F::Output {
         match &self.worker_channel {
@@ -645,7 +675,12 @@ impl Grant {
                         && p.stopped_before_offer.get().is_none()
                 }) && super::roles::private_empty(&request.cwd).is_ok())
             && config.policy.host_data_dir == self.root
-            && config.matches(&self.operation, request, stable)
+            && config.matches(
+                &self.operation,
+                request,
+                stable,
+                self.native_worker().map(|(_, store)| store.as_path()),
+            )
     }
 
     pub(super) fn claim(&self, request: &RunRequest) -> bool {

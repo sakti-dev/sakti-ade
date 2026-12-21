@@ -276,6 +276,40 @@ impl Login {
 }
 
 struct EphemeralHome(PathBuf);
+
+pub(crate) fn codex_worker_checkpoint(
+    host: &super::super::Harnesses,
+    run: &crate::worker_execution::WorkerRun,
+) -> Option<crate::worker_execution::native_resume::Verified> {
+    use crate::worker_execution::native_resume::{Verified, evidence};
+    if run.selection.profile_id.is_some() || !roles::worker_available(host, "codex") {
+        return None;
+    }
+    let record = super::super::registry::get("codex")?;
+    let executable = roles::candidates(&host.root(), record, Some(roles::Route::Worker))
+        .ok()?
+        .into_iter()
+        .next()?;
+    let runtime = roles::runtime(record, &[&executable]).ok()?;
+    let configuration = &run.selection.configuration;
+    let model = configuration.model.as_deref()?;
+    let effort = configuration.options.get(CODEX_OPTION)?;
+    let login = Login::configured().ok()?;
+    Some(Verified {
+        install: login.bind(Sha256::digest(runtime.as_bytes()).into()),
+        policy: login.bind(evidence::codemode_policy(
+            run,
+            "codex",
+            CODEX_OPTION,
+            model,
+            effort,
+        )?),
+        requires_principal: false,
+        first_session_pending: true,
+        session: evidence::codex_codemode_session,
+        missing: evidence::codex_codemode_missing,
+    })
+}
 impl EphemeralHome {
     fn create(root: &Path) -> Result<Self, E> {
         let parent = login_homes(root);
@@ -593,6 +627,23 @@ async fn exchange_with_login(
         .create(&codex_home)
         .map_err(|_| pre(E::Unavailable))?;
     login.install(&codex_home.join("auth.json")).map_err(pre)?;
+    let worker = match tools {
+        Tools::Codemode(grant) => grant
+            .native_worker()
+            .map(|(run, store)| (grant, run, store)),
+        _ => None,
+    };
+    if let Some((_, run, store)) = worker {
+        if !crate::worker_execution::native_resume::matches_store(run, store)
+            || cwd != store.join("cwd")
+        {
+            return Err(pre(E::PolicyUnsupported));
+        }
+        let sessions = store.join("sessions");
+        disk::directory(&sessions).map_err(|_| pre(E::PolicyUnsupported))?;
+        std::os::unix::fs::symlink(&sessions, codex_home.join("sessions"))
+            .map_err(|_| pre(E::PolicyUnsupported))?;
+    }
     let native = matches!(tools, Tools::Native(_));
     let codemode = matches!(tools, Tools::Codemode(_));
     if codemode {
@@ -661,6 +712,15 @@ async fn exchange_with_login(
         .env("CODEX_HOME", &codex_home)
         .env("HOME", &home.0)
         .env("NO_COLOR", "1");
+    if worker.is_some() {
+        // SAFETY: umask is async-signal-safe and applies only to the child.
+        unsafe {
+            command.pre_exec(|| {
+                libc::umask(0o077);
+                Ok(())
+            });
+        }
+    }
     for key in ["LANG", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
@@ -801,12 +861,28 @@ async fn exchange_with_login(
         }
         client.verify_config(&mut io, cwd, &cfg).await?;
         tracing::debug!(event = "codex_role_config_verified", codemode);
+        use crate::worker_execution::native_resume::{Request, Response, evidence};
+        let worker_restore = if let Some((grant, _, store)) = worker {
+            let Response::Open {
+                store: admitted,
+                restore,
+            } = grant.worker_native_request(Request::Open).await?
+            else {
+                return Err(E::PolicyUnsupported);
+            };
+            if admitted != *store {
+                return Err(E::PolicyUnsupported);
+            }
+            restore
+        } else {
+            None
+        };
         if let Some(level) = input.config.options.get(CODEX_OPTION) {
             cfg["model_reasoning_effort"] = json!(level);
         }
         let mut opening = json!({
                     "cwd":cwd, "model":input.config.model, "modelProvider":"openai",
-                    "ephemeral":plan.is_none(), "approvalPolicy":"never", "approvalsReviewer":"user",
+                    "ephemeral":plan.is_none() && worker.is_none(), "approvalPolicy":"never", "approvalsReviewer":"user",
                     "sandbox":"read-only", "config":cfg
         });
         let rendered = continuity
@@ -821,8 +897,19 @@ async fn exchange_with_login(
             params.insert("threadId".into(), json!(saved.id));
             params.insert("excludeTurns".into(), json!(true));
         }
+        if let Some(id) = &worker_restore {
+            let params = opening.as_object_mut().ok_or(E::Protocol)?;
+            params.remove("ephemeral");
+            params.insert("threadId".into(), json!(id));
+            params.insert("excludeTurns".into(), json!(true));
+        }
         let opened = client
-            .open(&mut io, opening, restore.is_some(), custom_model)
+            .open(
+                &mut io,
+                opening,
+                restore.is_some() || worker_restore.is_some(),
+                custom_model,
+            )
             .await?;
         tracing::debug!(
             event = "codex_role_thread_opened",
@@ -848,7 +935,41 @@ async fn exchange_with_login(
                 client.history(&mut io, saved.id).await?;
             }
         }
-        let mut items = if let Some((_, items, _)) = &rendered {
+        let mut items = if let Some((grant, run, _)) = worker {
+            let id = opened["thread"]["id"].as_str().ok_or(E::Protocol)?;
+            if let Some(expected) = &worker_restore {
+                if id != expected {
+                    return Err(E::PolicyUnsupported);
+                }
+                client.history(&mut io, expected).await?;
+            }
+            let model = opened["model"].as_str().ok_or(E::Protocol)?;
+            let effort = opened["reasoningEffort"]
+                .as_str()
+                .ok_or(E::UnsupportedConfiguration)?;
+            let policy = evidence::codemode_policy(run, "codex", CODEX_OPTION, model, effort)
+                .ok_or(E::UnsupportedConfiguration)?;
+            let answer = grant
+                .worker_native_request(Request::Ready {
+                    id: id.to_owned(),
+                    policy: login.bind(policy),
+                    bridge_context: None,
+                })
+                .await?;
+            let mut items = Vec::new();
+            if worker_restore.is_none() {
+                let instructions = input.prompt[0]["text"].as_str().ok_or(E::Protocol)?;
+                items.push(codex_text(instructions));
+            }
+            items.push(codex_text(
+                &crate::worker_execution::native_resume::worker_message(
+                    run,
+                    &input.prompt[2],
+                    answer,
+                )?,
+            ));
+            items
+        } else if let Some((_, items, _)) = &rendered {
             items.clone()
         } else {
             input

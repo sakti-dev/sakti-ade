@@ -35,6 +35,7 @@ pub(super) enum LaunchMode {
     LegacyAcp,
     NativeRpc,
     OnboardingRpc,
+    WorkerRpc,
 }
 pub(in super::super) struct Guard {
     dir: PathBuf,
@@ -372,7 +373,7 @@ fn prepare_role(
     if let Some(configured) = configured {
         configured.configure(&agent, cmd)?;
     }
-    if direct && g.profile.is_none() {
+    if direct && g.profile.is_none() && mode != LaunchMode::WorkerRpc {
         cmd.arg("--no-session");
     }
     Ok(Some(g))

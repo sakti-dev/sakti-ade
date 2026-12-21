@@ -139,6 +139,35 @@ pub(crate) fn bridge_context(run: &WorkerRun) -> Option<String> {
     restricted::context(run, &git::stamp(&run.cwd).ok()?)
 }
 
+pub(crate) fn pi_codemode_policy(run: &WorkerRun, model: &str, level: &str) -> Option<[u8; 32]> {
+    codemode_policy(run, "pi", "thought_level", model, level)
+}
+
+pub(crate) fn codemode_policy(
+    run: &WorkerRun,
+    provider: &str,
+    option: &str,
+    model: &str,
+    level: &str,
+) -> Option<[u8; 32]> {
+    let config = &run.selection.configuration;
+    if config.agent_id != provider
+        || run.permission_mode != PermissionMode::FullAccess
+        || config.model.as_deref() != Some(model)
+        || config.options.len() != 1
+        || config.options.get(option).map(String::as_str) != Some(level)
+    {
+        return None;
+    }
+    let data = if provider == "pi" {
+        serde_json::to_vec(&("sakti.pi.worker.codemode.v1", model, level))
+    } else {
+        serde_json::to_vec(&("sakti.worker.codemode.v1", provider, option, model, level))
+    }
+    .ok()?;
+    Some(Sha256::digest(data).into())
+}
+
 type Generation = (u64, u64, i64, i64);
 
 fn generation(m: &fs::Metadata) -> Generation {
@@ -309,6 +338,58 @@ pub(crate) fn codex_path(run: &WorkerRun, dir: &Path, home: &Path, id: &str, pat
         })
 }
 
+pub(crate) fn codex_codemode_session(run: &WorkerRun, dir: &Path, id: &str) -> bool {
+    let cwd = dir.join("cwd");
+    matches_store(run, dir)
+        && canonical_id(id)
+        && entries(&cwd, 0).is_some()
+        && rollout(&dir.join("sessions"), &cwd, id).is_some()
+}
+
+pub(crate) fn codex_codemode_missing(run: &WorkerRun, dir: &Path, id: &str) -> bool {
+    matches_store(run, dir)
+        && canonical_id(id)
+        && entries(&dir.join("cwd"), 0).is_some()
+        && entries(&dir.join("sessions"), 0).is_some()
+}
+
+pub(crate) fn codex_codemode_results(run: &WorkerRun, dir: &Path, id: &str) -> Option<u64> {
+    if !codex_codemode_session(run, dir, id) {
+        return None;
+    }
+    let file = rollout(&dir.join("sessions"), &dir.join("cwd"), id)?;
+    let bytes = read(&file, LIMIT)?;
+    let mut offered = false;
+    let mut pending = std::collections::BTreeSet::new();
+    let mut completed = std::collections::BTreeSet::new();
+    jsonl(&bytes, |_, entry| {
+        if entry["type"] != "response_item" {
+            return true;
+        }
+        let item = &entry["payload"];
+        match item["type"].as_str() {
+            Some("message") => {
+                offered |= item["role"] == "user";
+                true
+            }
+            Some("function_call") => {
+                (item["name"] == "mcp__sakti__sakti_codemode"
+                    || (item["namespace"] == "mcp__sakti" && item["name"] == "sakti_codemode"))
+                    && item["call_id"].as_str().is_some_and(|id| {
+                        super::token(id) && !completed.contains(id) && pending.insert(id.to_owned())
+                    })
+            }
+            Some("function_call_output") => item["call_id"]
+                .as_str()
+                .is_some_and(|id| pending.remove(id) && completed.insert(id.to_owned())),
+            Some("reasoning") => true,
+            Some("additional_tools") => item["role"] == "developer" && item["tools"].is_array(),
+            _ => false,
+        }
+    })?;
+    (offered && pending.is_empty()).then_some(completed.len() as u64)
+}
+
 fn vibe(dir: &Path, cwd: &Path, id: &str) -> Option<()> {
     let files = entries(dir, 2)?;
     let path = match files.as_slice() {
@@ -369,12 +450,8 @@ fn antigravity(dir: &Path, id: &str) -> Option<()> {
     (!read(&file, LIMIT)?.is_empty()).then_some(())
 }
 
-fn pi(dir: &Path, cwd: &Path, id: &str) -> Option<usize> {
-    let file = only(dir)?;
-    if file != dir.join("session") {
-        return None;
-    }
-    let bytes = read(&file, LIMIT)?;
+fn pi(file: &Path, cwd: &Path, id: &str) -> Option<usize> {
+    let bytes = read(file, LIMIT)?;
     if bytes.is_empty() {
         return None;
     }
@@ -411,7 +488,78 @@ pub(crate) fn pi_messages(run: &WorkerRun, dir: &Path, id: &str) -> Option<usize
     if !matches_store(run, dir) || !canonical_id(id) {
         return None;
     }
-    pi(dir, &run.cwd, id)
+    let file = only(dir)?;
+    if file != dir.join("session") {
+        return None;
+    }
+    pi(&file, &run.cwd, id)
+}
+
+pub(crate) fn pi_codemode_session(run: &WorkerRun, dir: &Path, id: &str) -> bool {
+    let cwd = dir.join("cwd");
+    let file = dir.join("session");
+    matches_store(run, dir)
+        && canonical_id(id)
+        && entries(&cwd, 0).is_some()
+        && entries(dir, 2).is_some_and(|paths| paths == [cwd.clone(), file.clone()])
+        && pi(&file, &cwd, id).is_some()
+}
+
+pub(crate) fn pi_codemode_results(run: &WorkerRun, dir: &Path, id: &str) -> Option<u64> {
+    if !pi_codemode_session(run, dir, id) {
+        return None;
+    }
+    let bytes = read(&dir.join("session"), LIMIT)?;
+    let mut offered = false;
+    let mut pending = std::collections::BTreeSet::new();
+    let mut completed = std::collections::BTreeSet::new();
+    jsonl(&bytes, |_, entry| {
+        if entry["type"] != "message" {
+            return true;
+        }
+        let message = &entry["message"];
+        match message["role"].as_str() {
+            Some("system") => pending.is_empty(),
+            Some("user") => {
+                offered = true;
+                pending.is_empty()
+            }
+            Some("assistant") => message["content"].as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .filter(|item| item["type"] == "toolCall")
+                    .all(|item| {
+                        item["name"] == "sakti_codemode"
+                            && item["id"].as_str().is_some_and(|id| {
+                                super::token(id)
+                                    && !completed.contains(id)
+                                    && pending.insert(id.to_owned())
+                            })
+                    })
+            }),
+            Some("toolResult") => {
+                message["toolName"] == "sakti_codemode"
+                    && message["isError"] == false
+                    && message["toolCallId"]
+                        .as_str()
+                        .is_some_and(|id| pending.remove(id) && completed.insert(id.to_owned()))
+            }
+            _ => false,
+        }
+    })?;
+    (offered && pending.is_empty()).then_some(completed.len() as u64)
+}
+
+pub(crate) fn pi_codemode_missing(run: &WorkerRun, dir: &Path, id: &str) -> bool {
+    canonical_id(id) && matches_store(run, dir) && vacant_pi_codemode_store(run, dir)
+}
+
+pub(super) fn vacant_pi_codemode_store(run: &WorkerRun, dir: &Path) -> bool {
+    let cwd = dir.join("cwd");
+    run.selection.configuration.agent_id == "pi"
+        && entries(dir, 1).is_some_and(|paths| {
+            paths.is_empty() || (paths == [cwd.clone()] && entries(&cwd, 0).is_some())
+        })
 }
 
 pub(crate) fn session(run: &WorkerRun, dir: &Path, id: &str) -> bool {
@@ -421,7 +569,7 @@ pub(crate) fn session(run: &WorkerRun, dir: &Path, id: &str) -> bool {
             "codex" => rollout(dir, &run.cwd, id).is_some(),
             "antigravity" => antigravity(dir, id).is_some(),
             "mistral-vibe" => vibe(dir, &run.cwd, id).is_some(),
-            "pi" => pi(dir, &run.cwd, id).is_some(),
+            "pi" => pi_messages(run, dir, id).is_some(),
             _ => false,
         }
 }

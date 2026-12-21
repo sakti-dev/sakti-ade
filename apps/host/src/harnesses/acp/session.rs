@@ -329,6 +329,8 @@ pub(in super::super) async fn exchange_codemode(
     let native =
         providers::vibe::continuity::Binding::prepare(&mut command, root, rec, path, grant)
             .map_err(pre)?;
+    let worker = providers::vibe::worker_session::Binding::prepare(&mut command, root, cwd, grant)
+        .map_err(pre)?;
     let bridge =
         providers::vibe::codemode_bridge(&mut command, grant, &native_tools).map_err(pre)?;
     let mut tree = if let Some(op) = grant.worker_operation() {
@@ -348,70 +350,75 @@ pub(in super::super) async fn exchange_codemode(
     let sent = AtomicBool::new(false);
     let role = input.role;
     let mut finished_binding = None;
+    let mut worker_snapshot = None;
+    let setup_timeout = Duration::from_secs(if worker.is_some() { 45 } else { 15 });
     let task = async {
-        let (session, d, initial_model, account, domain, binding) =
-            timeout(Duration::from_secs(15), async {
-                tree.verify()?;
-                grant
-                    .worker_gate(Some(tree.child.id().ok_or(E::Protocol)?))
+        let (session, d, initial_model, account, domain, binding) = timeout(setup_timeout, async {
+            tree.verify()?;
+            grant
+                .worker_gate(Some(tree.child.id().ok_or(E::Protocol)?))
+                .await?;
+            let init = rpc.initialize().await?;
+            let version = init["agentInfo"]["version"].as_str();
+            let name = init["agentInfo"]["name"].as_str();
+            if name != Some("@mistralai/mistral-vibe") || version != Some(rec.version.as_str()) {
+                return Err(E::PolicyUnsupported);
+            }
+            let auth = rpc.call("_auth/status", json!({})).await?;
+            if !auth["configError"].is_null() {
+                return Err(E::PolicyUnsupported);
+            }
+            match auth["authenticated"].as_bool() {
+                Some(true) => {}
+                Some(false) => return Err(E::AuthRequired),
+                None => return Err(E::Protocol),
+            }
+            let binding = match (&native, init["agentCapabilities"]["loadSession"].as_bool()) {
+                (Some(binding), Some(true)) => Some(binding),
+                (Some(binding), _) if binding.plan.previous.is_some() => {
+                    return Err(E::PolicyUnsupported);
+                }
+                _ => None,
+            };
+            let (new, id, account) = if let Some(worker) = &worker {
+                let (reply, id, account) = worker
+                    .open(grant, &mut rpc, cwd, &init, &auth["customDomain"], &bridge)
                     .await?;
-                let init = rpc.initialize().await?;
-                let version = init["agentInfo"]["version"].as_str();
-                let name = init["agentInfo"]["name"].as_str();
-                if name != Some("@mistralai/mistral-vibe") || version != Some(rec.version.as_str())
-                {
-                    return Err(E::PolicyUnsupported);
-                }
-                let auth = rpc.call("_auth/status", json!({})).await?;
-                if !auth["configError"].is_null() {
-                    return Err(E::PolicyUnsupported);
-                }
-                match auth["authenticated"].as_bool() {
-                    Some(true) => {}
-                    Some(false) => return Err(E::AuthRequired),
-                    None => return Err(E::Protocol),
-                }
-                let binding = match (&native, init["agentCapabilities"]["loadSession"].as_bool()) {
-                    (Some(binding), Some(true)) => Some(binding),
-                    (Some(binding), _) if binding.plan.previous.is_some() => {
-                        return Err(E::PolicyUnsupported);
-                    }
-                    _ => None,
-                };
-                let (new, id, account) = if let Some(binding) = binding {
-                    let (reply, id, account) = binding
-                        .open(&mut rpc, cwd, &init, &auth["customDomain"], &bridge)
-                        .await?;
-                    (reply, id, Some(account))
-                } else {
-                    let reply = rpc
-                        .call("session/new", json!({"cwd":cwd,"mcpServers":[]}))
-                        .await?;
-                    let id = short(&reply["sessionId"], 256)
-                        .ok_or(E::Protocol)?
-                        .to_owned();
-                    (reply, id, None)
-                };
-                rpc.session_id = Some(id.clone());
-                rpc.options = new.get("configOptions").cloned();
-                let initial_model = short(&new["models"]["currentModelId"], 256).map(str::to_owned);
-                let d = descriptor(rec, &new, &new["configOptions"])?;
-                let custom = input.config.model.as_deref().is_some_and(|model| {
-                    crate::agents::model_preferences::is_custom_at(root, rec.key(), model)
-                });
-                apply(&mut rpc, &new, &id, input.config, &d, custom).await?;
-                read_only_settings(&rpc, input.config)?;
-                Ok::<_, E>((
-                    id,
-                    d,
-                    initial_model,
-                    account,
-                    auth["customDomain"].clone(),
-                    binding,
-                ))
-            })
-            .await
-            .map_err(|_| E::Timeout)??;
+                (reply, id, Some(account))
+            } else if let Some(binding) = binding {
+                let (reply, id, account) = binding
+                    .open(&mut rpc, cwd, &init, &auth["customDomain"], &bridge)
+                    .await?;
+                (reply, id, Some(account))
+            } else {
+                let reply = rpc
+                    .call("session/new", json!({"cwd":cwd,"mcpServers":[]}))
+                    .await?;
+                let id = short(&reply["sessionId"], 256)
+                    .ok_or(E::Protocol)?
+                    .to_owned();
+                (reply, id, None)
+            };
+            rpc.session_id = Some(id.clone());
+            rpc.options = new.get("configOptions").cloned();
+            let initial_model = short(&new["models"]["currentModelId"], 256).map(str::to_owned);
+            let d = descriptor(rec, &new, &new["configOptions"])?;
+            let custom = input.config.model.as_deref().is_some_and(|model| {
+                crate::agents::model_preferences::is_custom_at(root, rec.key(), model)
+            });
+            apply(&mut rpc, &new, &id, input.config, &d, custom).await?;
+            read_only_settings(&rpc, input.config)?;
+            Ok::<_, E>((
+                id,
+                d,
+                initial_model,
+                account,
+                auth["customDomain"].clone(),
+                binding,
+            ))
+        })
+        .await
+        .map_err(|_| E::Timeout)??;
 
         // ACP may publish a configuration update after selection. The checkpoint
         // belongs to the exact chosen configuration, not just the session UUID.
@@ -453,14 +460,9 @@ pub(in super::super) async fn exchange_codemode(
                 )
             })
             .transpose()?;
-        let prompt = rendered.as_ref().map_or(&input.prompt, |r| &r.blocks);
-        let params = json!({"sessionId":session,"prompt":prompt});
         tree.verify()?;
         if !bridge.ready() {
             return Err(E::PolicyUnsupported);
-        }
-        if serde_json::to_vec(&params).map_err(|_| E::Protocol)?.len() > 256 * 1024 {
-            return Err(E::ReplyTooLarge);
         }
         super::super::roles::private_empty(cwd)?;
         let model = options(rpc.options.as_ref().unwrap_or(&Value::Null))
@@ -482,6 +484,34 @@ pub(in super::super) async fn exchange_codemode(
             {
                 return Err(E::UnsupportedConfiguration);
             }
+        }
+        let worker_prompt = if let Some(worker) = &worker {
+            confirm_options(&rpc)?;
+            let model = model.as_deref().ok_or(E::UnsupportedConfiguration)?;
+            let opts = options(rpc.options.as_ref().unwrap_or(&Value::Null))?;
+            let thinking = opts
+                .iter()
+                .find(|opt| opt["id"] == "thinking")
+                .and_then(|opt| opt["currentValue"].as_str())
+                .ok_or(E::UnsupportedConfiguration)?;
+            let prompt = worker
+                .message(grant, &session, model, thinking, &input.prompt)
+                .await?;
+            worker_snapshot = Some((
+                session.clone(),
+                model.to_owned(),
+                account.clone().ok_or(E::AuthRequired)?,
+            ));
+            Some(prompt)
+        } else {
+            None
+        };
+        let prompt = worker_prompt
+            .as_ref()
+            .unwrap_or_else(|| rendered.as_ref().map_or(&input.prompt, |r| &r.blocks));
+        let params = json!({"sessionId":session,"prompt":prompt});
+        if serde_json::to_vec(&params).map_err(|_| E::Protocol)?.len() > 256 * 1024 {
+            return Err(E::ReplyTooLarge);
         }
         if !grant.private_instructions() {
             if let (Some((delivery, plan)), Some(rendered)) = (delivery_plan, &rendered) {
@@ -573,7 +603,7 @@ pub(in super::super) async fn exchange_codemode(
                     break;
                 }
                 Frame::Other => {
-                    if binding.is_some() {
+                    if binding.is_some() || worker.is_some() {
                         confirm_options(&rpc)?;
                     } else if matches!(role, Some(super::super::roles::Route::Verify)) {
                         read_only_settings(&rpc, input.config)?;
@@ -633,6 +663,15 @@ pub(in super::super) async fn exchange_codemode(
         return Err(fail(e, was_sent));
     }
     drop(_ephemeral_home);
+    if was_sent && let (Some(worker), Some((id, model, account))) = (worker, worker_snapshot) {
+        let saved = worker.save(cwd, &id, model, account);
+        if let Err(code) = saved {
+            tracing::debug!(event = "vibe_worker_checkpoint_unavailable", ?code);
+            if result.is_ok() {
+                return Err(fail(code, was_sent));
+            }
+        }
+    }
     let result = result.map_err(|e| fail(e, was_sent))?;
     if let (Some(binding), Some((session, model, account, usage))) = (native, finished_binding) {
         binding
@@ -647,6 +686,7 @@ pub(in super::super) async fn exchange_codemode(
     reason = "Worker signals are consumed outside the read-only adapter"
 )]
 pub(crate) enum WorkerSignal {
+    Native(crate::worker_execution::native_resume::Negotiation),
     Launched(u32, tokio::sync::oneshot::Sender<()>),
     Dispatch(tokio::sync::oneshot::Sender<()>),
     Text(String),

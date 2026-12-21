@@ -102,6 +102,7 @@ pub(crate) fn managed_port(harnesses: Harnesses) -> WorkerPort {
                 while let Some(signal) = rx.recv().await {
                     let event = match signal {
                         WorkerSignal::Launched(pid, ack) => WorkerEvent::Launched(pid, ack),
+                        WorkerSignal::Native(event) => WorkerEvent::Native(event),
                         WorkerSignal::Dispatch(ack) => WorkerEvent::Dispatch(ack),
                         WorkerSignal::Text(text) => WorkerEvent::Text(text),
                         WorkerSignal::ReapFailed => WorkerEvent::ReapFailed,
@@ -187,15 +188,8 @@ async fn check_tree(
     let tip = git::tip(&loc.root, &branch, stop)
         .await
         .map_err(|_| CHANGED)?;
-    if job
-        .binding
-        .as_ref()
-        .and_then(|b| b.recovery.as_ref())
-        .is_some_and(|oid| oid != &tip)
-    {
-        return Err(CHANGED);
-    }
-    if let Some(boundary) = &job.boundary {
+    let recovery_commit = job.binding.as_ref().and_then(|b| b.recovery.as_ref());
+    if let Some(boundary) = job.boundary.as_ref().or(recovery_commit) {
         if !git::oid(boundary) || (!mid_turn && !completed && tip != *boundary) {
             return Err(CHANGED);
         }
@@ -207,12 +201,7 @@ async fn check_tree(
         )
         .await
         .map_err(|_| CHANGED)?;
-    } else if !mid_turn
-        && !completed
-        && run.checkpoint.is_none()
-        && tip != job.pin
-        && job.binding.as_ref().is_none_or(|b| b.recovery.is_none())
-    {
+    } else if !mid_turn && !completed && run.checkpoint.is_none() && tip != job.pin {
         return Err(CHANGED);
     }
     git::run(
