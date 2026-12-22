@@ -490,6 +490,15 @@ pub(super) fn worktree_diff(path: &Path, base: &str) -> Result<WorktreeDiff> {
     })
 }
 
+fn regular_blob(entry: &[u8]) -> bool {
+    entry.starts_with(b"100644 blob ") || entry.starts_with(b"100755 blob ")
+}
+
+pub(super) fn has_agents(path: &Path, tree: &str) -> Result<bool> {
+    let entry = git(path, &["ls-tree", tree, "--", AGENTS])?;
+    Ok(regular_blob(&entry))
+}
+
 pub(super) fn scripts(path: &Path, tree: &str) -> Result<Vec<Value>> {
     use crate::projects::settings::Settings;
     // Do not accept a symlink directory, ignored/missing config in the frozen
@@ -497,10 +506,7 @@ pub(super) fn scripts(path: &Path, tree: &str) -> Result<Vec<Value>> {
     let file = safe_path(path, CONFIG)?;
     let disk = read(&file, CAP).map_err(|_| Error::Invalid)?;
     let entry = git(path, &["ls-tree", tree, "--", CONFIG])?;
-    if entry.is_empty() && disk.is_none() {
-        return Ok(vec![]);
-    }
-    if !(entry.starts_with(b"100644 blob ") || entry.starts_with(b"100755 blob ")) {
+    if !regular_blob(&entry) {
         return Err(Error::Invalid);
     }
     let raw = git(path, &["cat-file", "blob", &format!("{tree}:{CONFIG}")])?;

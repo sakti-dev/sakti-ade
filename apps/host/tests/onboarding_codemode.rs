@@ -491,6 +491,8 @@ const err=async(x,term)=>{const r=await onboarding.ready(x);if(r.code!=="precond
 await err(ready,"Inspect");
 const large=await read({path:"big.txt",limit:5000});if(large.content.length<=32768)throw Error("short page");
 await write({path:"docs/guide.md",content:"Local guide\n"});
+await err(ready,".agents/sakti.json is required");
+await err({...ready,allow_no_changes:true},".agents/sakti.json is required");
 await write({path:".agents/sakti.json",content:"{"});await err(ready,"sakti.json");
 await write({path:".agents/sakti.json",content:JSON.stringify({scripts:[{name:"check",command:"make check",mode:"task",cwd:"."}]})});
 await err({...ready,workflow_skills:[["unknown"],[],[],[]]},"enabled");
@@ -654,8 +656,34 @@ await err(ready,"already");return "Reviewed";
         assert_eq!(git(&a.repo, &["rev-parse", "HEAD"]), moved);
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wave3_onboarding_requires_agents_in_reviewed_tree() {
+        let a = App::new().await;
+        git(&a.repo, &["rm", "AGENTS.md"]);
+        git(&a.repo, &["commit", "-qm", "Remove fixture instructions"]);
+        a.start(
+            r#"
+await ls({});
+await write({path:".agents/sakti.json",content:'{"scripts":[]}'});
+const request={summary:"Set up guidance",captain_handoff:"Read AGENTS.md"};
+const rejected=await onboarding.ready(request);
+if(rejected.code!=="precondition_failed"||!rejected.reason.includes("AGENTS.md is required"))throw Error(JSON.stringify(rejected));
+await write({path:"AGENTS.md",content:'# Project guidance\nRun the project checks before changing behavior.\n'});
+const accepted=await onboarding.ready(request);
+if(!accepted.ready)throw Error(JSON.stringify(accepted));
+return "Ready for review";
+"#,
+            "ready",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn wave3_onboarding_unchanged_keeps_head_and_requires_opt_in() {
         let a = App::new().await;
+        fs::create_dir(a.repo.join(".agents")).unwrap();
+        fs::write(a.repo.join(".agents/sakti.json"), r#"{"scripts":[]}"#).unwrap();
+        git(&a.repo, &["add", ".agents/sakti.json"]);
+        git(&a.repo, &["commit", "-qm", "Keep empty script setup"]);
         let head = git(&a.repo, &["rev-parse", "HEAD"]);
         let s = a.start("await ls({}); const x={summary:'Existing setup',captain_handoff:'Use existing settings'}; const r=await onboarding.ready(x); if(r.code!=='precondition_failed')throw Error('empty diff accepted');const ok=await onboarding.ready({...x,allow_no_changes:true});if(!ok.ready)throw Error(JSON.stringify(ok));", "ready").await;
         a.post(

@@ -330,9 +330,14 @@ impl OnboardingDispatcher {
                         "Cannot freeze a complete review of the worktree. Remove ignored scratch files or explicitly unignore intended additions. Check for conflicts, excluded transforms or concurrent edits, then retry.",
                     ));
                 };
+                if !git::has_agents(path, &diff.tree_oid).unwrap_or(false) {
+                    return Ok(reject(
+                        "A regular, tracked-or-addable AGENTS.md is required at the onboarding worktree root. Create it with the agreed project instructions.",
+                    ));
+                }
                 let Ok(scripts) = git::scripts(path, &diff.tree_oid) else {
                     return Ok(reject(
-                        ".agents/sakti.json must be a regular, tracked-or-addable valid Sakti Settings document. Fix it or remove it.",
+                        "A valid .agents/sakti.json is required in the onboarding worktree. Create or fix it with the agreed scripts, or use {\"scripts\":[]} if the user chose no scripts. The file must be regular and tracked or addable.",
                     ));
                 };
                 let names = a
