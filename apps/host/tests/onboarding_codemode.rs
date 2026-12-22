@@ -554,7 +554,7 @@ if (Object.keys(m).sort().join(",") !== "branch,dirty_count,dirty_entries,main_h
     JSON.stringify(m).includes("main-only contents")) throw Error("Incorrect main status");
 const bad = await onboarding.main_status({path:"../another-project"});
 if (bad.code !== "precondition_failed") throw Error("Unexpected argument accepted");
-const ready = await onboarding.ready({summary:"Keep",captain_handoff:"No changes",allow_no_changes:true});
+const ready = await onboarding.ready({summary:"Keep",captain_handoff:"No changes",workflow_skills:[[],[],[],[]],allow_no_changes:true});
 if (ready.code !== "precondition_failed" || !ready.reason.includes("Inspect")) throw Error("Read authorized ready");
 await read({path:"AGENTS.md"});
 return "Main checkout inspected only";
@@ -593,6 +593,143 @@ const result=await onboarding.ready(ready);if(result.ready!==true)throw Error(JS
 await err(ready,"already");return "Reviewed";
 "#;
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn onboarding_ready_accepts_skills_beyond_the_recommendation_list() {
+        let app = App::new().await;
+        let c = app.conn_for_startup();
+        for index in 0..25 {
+            let name = format!("extra-{index:02}");
+            let id = Uuid::new_v4().to_string();
+            let path = app.root.join("skills").join(&id);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(
+                path.join("SKILL.md"),
+                format!("---\nname: {name}\n---\nFixture."),
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO managed_skills VALUES (?1,'unit/fixture',?2,?2,1)",
+                (&id, &name),
+            )
+            .unwrap();
+        }
+        drop(c);
+        let ready = app.start(r#"
+const first = await skill.list({});
+const later = await skill.list({offset:first.next_offset});
+if (first.skills.some(s => s.name === "extra-24") || !later.skills.some(s => s.name === "extra-24"))
+    throw Error("test skill must appear only on the later page");
+await read({path:"AGENTS.md"});
+await write({path:".agents/sakti.json",content:'{"scripts":[]}'});
+const r = await onboarding.ready({summary:"Keep the agreed workflow",captain_handoff:"Read AGENTS.md.",workflow_skills:[[],["extra-24"],[],[]]});
+if (r.ready !== true) throw Error(JSON.stringify(r));
+return text(r);
+"#, "ready").await;
+        assert_eq!(ready["session"]["summary"], "Keep the agreed workflow");
+        let complete = json!({"action":"complete","attempt":ready["session"]["attempt"]});
+        let set_enabled = |enabled| {
+            app.conn_for_startup()
+                .execute(
+                    "UPDATE managed_skills SET enabled=? WHERE slug='extra-24'",
+                    [enabled],
+                )
+                .unwrap()
+        };
+        assert_eq!(set_enabled(0), 1);
+        app.post(complete.clone(), StatusCode::CONFLICT).await;
+        assert_eq!(set_enabled(1), 1);
+        app.post(complete, StatusCode::OK).await;
+        let row = db::codemode::list_undelivered_onboarding_notifications(&app.conn()).unwrap();
+        assert_eq!(row[0].workflow_skills, vec![json!("extra-24")]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn onboarding_ready_distinguishes_rejection_validation_and_staging() {
+        let app = App::new().await;
+        let preflight = app.start(r#"
+await read({path:"AGENTS.md"});
+await write({path:".agents/sakti.json",content:'{"scripts":[]}'});
+const draft = {summary:"Reviewed setup",captain_handoff:"Read AGENTS.md."};
+const missing = await onboarding.ready(draft);
+if (missing.ready !== false || missing.status !== "rejected" || !missing.reason.includes("workflow_skills"))
+    throw Error(JSON.stringify(missing));
+const mismatched = await onboarding.ready({...draft,workflow_skills:[[],["wrong-specify"],[],["wrong-verify"]]});
+if (mismatched.ready !== false || mismatched.status !== "rejected" ||
+    !mismatched.reason.includes("`wrong-specify` is unavailable for Specify") ||
+    !mismatched.reason.includes("`wrong-verify` is unavailable for Verify"))
+    throw Error(JSON.stringify(mismatched));
+const checked = await onboarding.ready({...draft,workflow_skills:[[],[],["tdd"],[]],validate_only:true});
+if (checked.ready !== false || checked.status !== "validated") throw Error(JSON.stringify(checked));
+return text(mismatched, checked);
+"#, "discussing").await;
+        assert!(preflight["session"].get("changes").is_none());
+        assert!(preflight["session"].get("summary").is_none());
+        let response = preflight["session"]["history"][0]["assistant"]
+            .as_str()
+            .unwrap();
+        assert!(
+            response
+                .contains("onboarding.ready · Review rejected\nThis call did not stage a review."),
+            "{response}"
+        );
+        assert!(
+            response.contains("onboarding.ready · Validation passed"),
+            "{response}"
+        );
+        app.post(
+            json!({"action":"complete","attempt":preflight["session"]["attempt"]}),
+            StatusCode::CONFLICT,
+        )
+        .await;
+
+        app.queue(r#"
+await onboarding.ready({summary:"Review",captain_handoff:"Keep the draft.",workflow_skills:[[],[],[],["wrong-verify"]]});
+return "The draft is ready.";
+"#);
+        app.post(
+            json!({"action":"message","text":"Stage the setup with the chosen skills."}),
+            StatusCode::ACCEPTED,
+        )
+        .await;
+        let rejected = app.wait("discussing").await;
+        assert!(rejected["session"].get("changes").is_none());
+        assert!(
+            rejected["session"]["notice"]
+                .as_str()
+                .is_some_and(|notice| notice.starts_with("Onboarding review rejected.")
+                    && notice.contains("`wrong-verify`"))
+        );
+
+        app.queue(r#"
+const draft = {summary:"Reviewed setup",captain_handoff:"Read AGENTS.md.",workflow_skills:[[],[],["tdd"],[]]};
+const staged = await onboarding.ready(draft);
+if (staged.ready !== true || staged.status !== "staged") throw Error(JSON.stringify(staged));
+const repeat = await onboarding.ready({...draft, summary:"Must not replace the first review"});
+if (repeat.ready !== false || repeat.status !== "already_staged") throw Error(JSON.stringify(repeat));
+return text(staged, repeat);
+"#);
+        app.post(
+            json!({"action":"message","text":"Stage the reviewed setup."}),
+            StatusCode::ACCEPTED,
+        )
+        .await;
+        let staged = app.wait("ready").await;
+        assert_eq!(staged["session"]["summary"], "Reviewed setup");
+        assert!(staged["session"]["changes"].is_object());
+        assert!(staged["session"]["notice"].is_null());
+        let response = staged["session"]["history"][2]["assistant"]
+            .as_str()
+            .unwrap();
+        assert!(
+            response.contains("onboarding.ready · Review staged"),
+            "{response}"
+        );
+        assert!(
+            response.contains("onboarding.ready · Review already staged"),
+            "{response}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn changing_harness_keeps_staged_proposal_permission_and_exact_draft() {
         let app = App::new().await;
         fs::write(app.repo.join("local-only.txt"), "not approved").unwrap();
@@ -602,7 +739,12 @@ await err(ready,"already");return "Reviewed";
         ).await;
         let proposal = initial["session"]["proposal"]["id"].as_str().unwrap();
         let base = git(&app.repo, &["rev-parse", "HEAD"]);
-        app.queue("return 'Discuss only'");
+        app.queue(r#"
+const r = await onboarding.ready({summary:"Try validation",captain_handoff:"Keep draft",workflow_skills:[[],[],[],[]],validate_only:true});
+if (r.status !== "rejected" || !r.reason.includes("pending main-checkout commit proposal"))
+    throw Error(JSON.stringify(r));
+return "Discuss only";
+"#);
         app.post(
             json!({"action":"message","text":"Discuss without approving","selection":{
                 "configuration":{"agent_id":"mistral-vibe","model":"fixture-B","options":{}},
@@ -653,7 +795,7 @@ await err(ready,"already");return "Reviewed";
         let mut a = App::new().await;
         let s = a.start(DRAFT, "ready").await;
         let path = a.draft(&s);
-        a.queue("await edit({path:'AGENTS.md',old_text:'Initial',new_text:'Updated'}); const r=await onboarding.ready({summary:'Update guidance',captain_handoff:'Read AGENTS.md'}); if(!r.ready)throw Error(JSON.stringify(r)); return 'Updated';");
+        a.queue("await edit({path:'AGENTS.md',old_text:'Initial',new_text:'Updated'}); const r=await onboarding.ready({summary:'Update guidance',captain_handoff:'Read AGENTS.md',workflow_skills:[[],[],[],[]]}); if(!r.ready)throw Error(JSON.stringify(r)); return 'Updated';");
         a.post(
             json!({"action": "message", "text": "Update AGENTS.md too" }),
             StatusCode::ACCEPTED,
@@ -756,7 +898,7 @@ await err(ready,"already");return "Reviewed";
             r#"
 await ls({});
 await write({path:".agents/sakti.json",content:'{"scripts":[]}'});
-const request={summary:"Set up guidance",captain_handoff:"Read AGENTS.md"};
+const request={summary:"Set up guidance",captain_handoff:"Read AGENTS.md",workflow_skills:[[],[],[],[]]};
 const rejected=await onboarding.ready(request);
 if(rejected.code!=="precondition_failed"||!rejected.reason.includes("AGENTS.md is required"))throw Error(JSON.stringify(rejected));
 await write({path:"AGENTS.md",content:'# Project guidance\nRun the project checks before changing behavior.\n'});
@@ -777,7 +919,7 @@ return "Ready for review";
         git(&a.repo, &["add", ".agents/sakti.json"]);
         git(&a.repo, &["commit", "-qm", "Keep empty script setup"]);
         let head = git(&a.repo, &["rev-parse", "HEAD"]);
-        let s = a.start("await ls({}); const x={summary:'Existing setup',captain_handoff:'Use existing settings'}; const r=await onboarding.ready(x); if(r.code!=='precondition_failed')throw Error('empty diff accepted');const ok=await onboarding.ready({...x,allow_no_changes:true});if(!ok.ready)throw Error(JSON.stringify(ok));", "ready").await;
+        let s = a.start("await ls({}); const x={summary:'Existing setup',captain_handoff:'Use existing settings',workflow_skills:[[],[],[],[]]}; const r=await onboarding.ready(x); if(r.code!=='precondition_failed')throw Error('empty diff accepted');const ok=await onboarding.ready({...x,allow_no_changes:true});if(!ok.ready)throw Error(JSON.stringify(ok));", "ready").await;
         a.post(
             json!({"action": "complete", "attempt": s["session"]["attempt"] }),
             StatusCode::OK,

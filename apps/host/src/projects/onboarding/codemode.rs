@@ -29,7 +29,7 @@ use std::{
     path::Path,
     pin::Pin,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -85,6 +85,7 @@ pub(super) struct OnboardingDispatcher {
     pub branch: String,
     pub decision: Arc<OnceLock<Decision>>,
     pub inspected_repo: Arc<AtomicBool>,
+    pub review_rejection: Arc<Mutex<Option<String>>>,
 }
 
 fn inspected(name: &str, path: Option<&str>) -> bool {
@@ -131,6 +132,8 @@ struct ReadyArgs {
     workflow_skills: Option<[Vec<String>; 4]>,
     #[serde(default)]
     allow_no_changes: bool,
+    #[serde(default)]
+    validate_only: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -140,6 +143,24 @@ struct DirtyArgs {
 
 fn reject(reason: &str) -> Value {
     json!({"code": "precondition_failed", "reason": reason })
+}
+
+fn reject_review(reason: &str) -> Value {
+    json!({"ready": false, "status": "rejected", "code": "precondition_failed", "reason": reason})
+}
+
+fn review_already_decided(decision: &Decision) -> Value {
+    match decision {
+        Decision::Ready(_) => json!({
+            "ready": false,
+            "status": "already_staged",
+            "code": "precondition_failed",
+            "reason": "A review was already staged this turn. This call did not replace it. To revise it, wait for the next user message."
+        }),
+        Decision::Dirty(_) => reject_review(
+            "A main-checkout commit proposal was already staged this turn. Wait for the user to resolve it before staging a review.",
+        ),
+    }
 }
 
 impl OnboardingDispatcher {
@@ -247,10 +268,13 @@ impl OnboardingDispatcher {
             return Err("Onboarding turn stopped".into());
         }
         let c = self.db()?;
-        if self.decision.get().is_some() {
-            return Ok(reject(
-                "A transition or dirty-commit proposal was already recorded this turn.",
-            ));
+        let reviewing = name == "onboarding.ready";
+        if let Some(decision) = self.decision.get() {
+            return Ok(if reviewing {
+                review_already_decided(decision)
+            } else {
+                reject("A transition or dirty-commit proposal was already recorded this turn.")
+            });
         }
         if name == "onboarding.main_status" {
             return self.main_status(&c, &args, cancel);
@@ -263,6 +287,7 @@ impl OnboardingDispatcher {
             || main.common_dir != self.repo.common_dir
             || !git::identify(&main, path).is_ok_and(|t| t.commit == self.base)
         {
+            let reject = if reviewing { reject_review } else { reject };
             return Ok(reject("The pinned onboarding worktree changed."));
         }
         let (decision, result) = match name {
@@ -302,18 +327,34 @@ impl OnboardingDispatcher {
             }
             "onboarding.ready" => {
                 let Ok(a) = serde_json::from_value::<ReadyArgs>(args) else {
-                    return Ok(reject(
-                        "Expected summary, captain_handoff, optional four skill lists and optional allow_no_changes.",
+                    return Ok(reject_review(
+                        "Supply summary, captain_handoff and four workflow_skills lists in Captain, Specify, Build, Verify order. allow_no_changes and validate_only are optional booleans.",
                     ));
                 };
-                if a.summary.trim().is_empty() || a.summary.len() > 8192 {
-                    return Ok(reject("Provide a nonempty summary of at most 8192 bytes."));
+                let pending_dirty_commit = c
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM project_onboarding WHERE project_id=?
+                     AND json_extract(document,'$.pending_dirty_commit') IS NOT NULL)",
+                        [&mount.project_id],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(|_| "Cannot verify the previous onboarding commit proposal")?;
+                if pending_dirty_commit {
+                    return Ok(reject_review(
+                        "The user must resolve the pending main-checkout commit proposal before a review can be staged.",
+                    ));
+                }
+                if a.summary.trim().is_empty() || a.summary.contains('\0') || a.summary.len() > 8192
+                {
+                    return Ok(reject_review(
+                        "Provide a nonempty summary of at most 8192 bytes.",
+                    ));
                 }
                 if a.captain_handoff.trim().is_empty()
                     || a.captain_handoff.contains('\0')
                     || a.captain_handoff.len() > 16_384
                 {
-                    return Ok(reject(
+                    return Ok(reject_review(
                         "captain_handoff must be nonempty and at most 16384 UTF-8 bytes.",
                     ));
                 }
@@ -321,55 +362,57 @@ impl OnboardingDispatcher {
                     && !prior_inspection(&c, &self.mission, &mount.project_id, &mount.name)
                         .map_err(|_| "Cannot verify inspection history")?
                 {
-                    return Ok(reject(
+                    return Ok(reject_review(
                         "Inspect this repository with a workspace read, search, Git or CodeDB call first.",
                     ));
                 }
                 let Ok(diff) = git::worktree_diff(path, &self.base) else {
-                    return Ok(reject(
+                    return Ok(reject_review(
                         "Cannot freeze a complete review of the worktree. Remove ignored scratch files or explicitly unignore intended additions. Check for conflicts, excluded transforms or concurrent edits, then retry.",
                     ));
                 };
                 if !git::has_agents(path, &diff.tree_oid).unwrap_or(false) {
-                    return Ok(reject(
+                    return Ok(reject_review(
                         "A regular, tracked-or-addable AGENTS.md is required at the onboarding worktree root. Create it with the agreed project instructions.",
                     ));
                 }
                 let Ok(scripts) = git::scripts(path, &diff.tree_oid) else {
-                    return Ok(reject(
+                    return Ok(reject_review(
                         "A valid .agents/sakti.json is required in the onboarding worktree. Create or fix it with the agreed scripts, or use {\"scripts\":[]} if the user chose no scripts. The file must be regular and tracked or addable.",
                     ));
                 };
-                let names = a
+                let Some(names) = a
                     .workflow_skills
-                    .or_else(|| self.draft_workflow_skills.clone());
-                let workflow = match &names {
-                    None => None,
-                    Some(names) => {
-                        match workflow_skills::select(&c, &self.policy.host_data_dir, names) {
-                            None => {
-                                return Ok(reject(
-                                    "Choose installed, enabled workflow skills for Captain, Specify, Build and Verify.",
-                                ));
-                            }
-                            Some(w) => Some(
-                                serde_json::to_value(w).map_err(|_| "Cannot serialize workflow")?,
-                            ),
-                        }
-                    }
+                    .or_else(|| self.draft_workflow_skills.clone())
+                else {
+                    return Ok(reject_review(
+                        "Include the agreed workflow_skills in Captain, Specify, Build, Verify order. Use [[],[],[],[]] if the user chose no required skills.",
+                    ));
                 };
+                let workflow =
+                    match workflow_skills::select(&c, &self.policy.host_data_dir, &names) {
+                        Ok(workflow) => serde_json::to_value(workflow)
+                            .map_err(|_| "Cannot serialize workflow")?,
+                        Err(reason) => return Ok(reject_review(&reason)),
+                    };
                 if !diff.has_changes && !a.allow_no_changes {
-                    return Ok(reject(
+                    return Ok(reject_review(
                         "No Git changes. Only pass allow_no_changes for an explicit user choice to keep the existing setup.",
                     ));
                 }
-                let result = json!({"ready": true, "changed_files": diff.changed_files });
+                if a.validate_only {
+                    return Ok(json!({
+                        "ready": false, "status": "validated", "changed_files": diff.changed_files,
+                        "reason": "The draft passed validation. No review was staged. Submit the user-approved draft without validate_only to stage the review."
+                    }));
+                }
+                let result = json!({"ready": true, "status": "staged", "changed_files": diff.changed_files });
                 (
                     Decision::Ready(Box::new(ReadyPayload {
                         summary: a.summary,
                         captain_handoff: a.captain_handoff,
-                        workflow_skills: names,
-                        workflow,
+                        workflow_skills: Some(names),
+                        workflow: Some(workflow),
                         allow_no_changes: a.allow_no_changes,
                         diff,
                         scripts,
@@ -384,6 +427,8 @@ impl OnboardingDispatcher {
         }
         Ok(if self.decision.set(decision).is_ok() {
             result
+        } else if let Some(existing) = self.decision.get().filter(|_| reviewing) {
+            review_already_decided(existing)
         } else {
             reject("Another transition already won this turn.")
         })
@@ -466,9 +511,20 @@ impl DomainDispatcher for OnboardingDispatcher {
             }
             let this = self.clone();
             let name = name.to_owned();
-            tokio::task::spawn_blocking(move || this.next(&name, args, &cancel))
-                .await
-                .map_err(|_| "Onboarding check interrupted".to_owned())?
+            tokio::task::spawn_blocking(move || {
+                let receipt = this.next(&name, args, &cancel)?;
+                if name == "onboarding.ready"
+                    && let Ok(mut rejection) = this.review_rejection.lock()
+                {
+                    *rejection = receipt["reason"]
+                        .as_str()
+                        .filter(|_| receipt["status"] == "rejected")
+                        .map(str::to_owned);
+                }
+                Ok(receipt)
+            })
+            .await
+            .map_err(|_| "Onboarding check interrupted".to_owned())?
         })
     }
 }
@@ -516,11 +572,20 @@ pub(super) fn onboarding_tool_docs() -> Vec<ToolDoc> {
             "onboarding.ready",
             "onboarding",
             tool_prompts::onboarding::ONBOARDING_READY,
-            json!({"summary": string, "captain_handoff": string, "workflow_skills": {"type": "array", "items": strings, "minItems": 4, "maxItems": 4 }, "allow_no_changes": {"type": "boolean" } }),
+            json!({"summary": string, "captain_handoff": string, "workflow_skills": {"type": "array", "items": {"type": "array", "items": string, "maxItems": 4}, "minItems": 4, "maxItems": 4 }, "allow_no_changes": {"type": "boolean" }, "validate_only": {"type": "boolean"} }),
             vec!["summary", "captain_handoff"],
         ),
     ];
     docs.into_iter().map(|(n, ns, copy, props, req)| {
+        let output_schema = if n == "onboarding.ready" {
+            json!({"type": "object", "required": ["ready", "status"], "properties": {
+                "ready": {"type":"boolean"},
+                "status": {"enum":["validated", "staged", "rejected", "already_staged"]},
+                "changed_files": strings, "code": string, "reason": string,
+            }})
+        } else {
+            json!({"type": "object"})
+        };
         ToolDoc { name: n.into(), namespace: Some(ns.into()), summary: copy.summary.into(), guidelines: vec![copy.usage.into()], examples: vec![copy.example.into()],
-        input_schema: json!({"type": "object", "properties": props, "required": req, "additionalProperties": false }), output_schema: json!({"type": "object" }), mcp_annotations: None, is_mcp: false, inline_eligible: false, omit_project_for_single_project: true } }).collect()
+        input_schema: json!({"type": "object", "properties": props, "required": req, "additionalProperties": false }), output_schema, mcp_annotations: None, is_mcp: false, inline_eligible: false, omit_project_for_single_project: true } }).collect()
 }

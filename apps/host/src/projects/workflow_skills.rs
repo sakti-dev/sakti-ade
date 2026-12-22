@@ -83,22 +83,30 @@ pub(crate) struct Round {
     options: Vec<Selection>,
 }
 
-pub(crate) fn round(db: &Connection, root: &Path) -> Option<(Round, String)> {
+fn enabled(db: &Connection, root: &Path) -> Option<Vec<(Selection, String)>> {
     let skills = skill_access::enabled_skills(db, root, &skill_inventory::roots())?;
     let mut seen = HashSet::new();
-    let skills: Vec<_> = skills
-        .into_iter()
-        .filter_map(|(item, path)| {
-            let (name, description) = skill_access::metadata(&item, &path);
-            // A Markdown question and a single-line reply both need a stable, plain name.
-            (!name.is_empty()
-                && name
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-                && seen.insert(name.clone()))
-            .then_some((Selection { id: item.id, name }, description))
-        })
-        .collect();
+    Some(
+        skills
+            .into_iter()
+            .filter_map(|(item, path)| {
+                let (name, description) = skill_access::metadata(&item, &path);
+                (!name.is_empty() && seen.insert(name.clone()))
+                    .then_some((Selection { id: item.id, name }, description))
+            })
+            .collect(),
+    )
+}
+
+fn plain_name(name: &str) -> bool {
+    name.bytes()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+pub(crate) fn round(db: &Connection, root: &Path) -> Option<(Round, String)> {
+    let mut skills = enabled(db, root)?;
+    // The recommendation text uses plain names. Validation uses the complete catalog.
+    skills.retain(|(skill, _)| plain_name(&skill.name));
     if skills.is_empty() {
         return None;
     }
@@ -179,30 +187,49 @@ pub(crate) fn round(db: &Connection, root: &Path) -> Option<(Round, String)> {
     ))
 }
 
-pub(crate) fn select(db: &Connection, root: &Path, names: &[Vec<String>; 4]) -> Option<Workflow> {
+pub(crate) fn select(
+    db: &Connection,
+    root: &Path,
+    names: &[Vec<String>; 4],
+) -> Result<Workflow, String> {
     if names.iter().all(Vec::is_empty) {
-        return Some(Workflow(Default::default()));
+        return Ok(Workflow(Default::default()));
     }
-    let (round, _) = round(db, root)?;
+    let catalog = enabled(db, root).ok_or("Could not read the enabled skill catalog.")?;
     let mut selected: [Vec<Selection>; 4] = Default::default();
-    for (selection, names) in selected.iter_mut().zip(names) {
+    let mut invalid = Vec::new();
+    for ((role, selection), names) in ROLES.into_iter().zip(&mut selected).zip(names) {
         if names.len() > 4 {
-            return None;
+            invalid.push(format!(
+                "{} allows up to four required skills.",
+                role.label()
+            ));
+            continue;
         }
         let mut seen = HashSet::new();
         for name in names {
             if seen.insert(name) {
-                selection.push(
-                    round
-                        .options
-                        .iter()
-                        .find(|skill| skill.name == *name)?
-                        .clone(),
-                );
+                if let Some((skill, _)) = catalog.iter().find(|(skill, _)| skill.name == *name) {
+                    selection.push(skill.clone());
+                } else if !name.is_empty() && name.len() <= 128 && plain_name(name) {
+                    invalid.push(format!("`{name}` is unavailable for {}.", role.label()));
+                } else {
+                    invalid.push(format!(
+                        "A skill name is invalid or unavailable for {}.",
+                        role.label()
+                    ));
+                }
             }
         }
     }
-    Some(Workflow(selected))
+    if invalid.is_empty() {
+        Ok(Workflow(selected))
+    } else {
+        Err(format!(
+            "{} Use exact names from the enabled catalog in skill.list. If an agreed skill is unavailable, ask the user how to proceed.",
+            invalid.join(" ")
+        ))
+    }
 }
 
 /// Load only the exact approved installations for the role and Project scope.
@@ -334,7 +361,7 @@ mod tests {
                 root.path(),
                 &[vec![], vec![], vec!["invented".into()], vec![]]
             )
-            .is_none()
+            .is_err()
         );
         let workflow = select(
             &db,

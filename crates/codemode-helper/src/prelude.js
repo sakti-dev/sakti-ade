@@ -279,6 +279,34 @@
             const clipped = () => {
                 if (field(v, "truncated") === true) add("\n[… results truncated …]");
             };
+            if (name === "onboarding.ready") {
+                const status = stringField(v, "status");
+                const reason = stringField(v, "reason");
+                if (status === "staged" || field(v, "ready") === true) {
+                    heading(name, "Review staged");
+                    add("The Host publishes Changes and Complete after this turn settles and the draft still matches. Stop editing and end the turn.");
+                } else if (status === "already_staged") {
+                    heading(name, "Review already staged");
+                    add(reason ?? "This call did not replace the earlier review.");
+                } else if (status === "validated") {
+                    heading(name, "Validation passed");
+                    add(reason ?? "No review was staged.");
+                } else {
+                    heading(name, "Review rejected");
+                    add("This call did not stage a review.");
+                    if (reason !== undefined) { add("\n"); add(reason); }
+                }
+                const files = field(v, "changed_files");
+                if (array(files) && field(files, "length")) {
+                    add("\nChanged files\n");
+                    rows(files, "", file => {
+                        if (typeof file !== "string") return false;
+                        add(file);
+                        return true;
+                    });
+                }
+                return;
+            }
             if (name === "bash" && typeof field(v, "output") === "string") {
                 bash(v, origin); return;
             }

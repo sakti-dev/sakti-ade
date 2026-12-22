@@ -1130,7 +1130,7 @@ fn complete(
     let workflow = ready
         .workflow_skills
         .as_ref()
-        .map(|n| workflow_skills::select(conn, root, n).ok_or(Error::Conflict))
+        .map(|n| workflow_skills::select(conn, root, n).map_err(|_| Error::Conflict))
         .transpose()?;
     if workflow.as_ref().map(serde_json::to_value).transpose()? != ready.workflow {
         return Err(Error::Conflict);
@@ -1218,6 +1218,7 @@ async fn run(
     let kickoff = request.prompt == prompts::onboarding_kickoff();
     let inspected_repo = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let decision = Arc::new(std::sync::OnceLock::new());
+    let review_rejection = Arc::new(std::sync::Mutex::new(None));
     #[cfg(test)]
     let supervisor = match &service.driver {
         Some(driver) => Supervisor::with_helper_bin(&service.root, &driver.helper),
@@ -1260,6 +1261,7 @@ async fn run(
                     branch: turn.branch,
                     decision: decision.clone(),
                     inspected_repo: inspected_repo.clone(),
+                    review_rejection: review_rejection.clone(),
                 };
                 let config = domain.config();
                 request.instructions = prompts::onboarding_codemode_turn(
@@ -1453,7 +1455,13 @@ async fn run(
                         }
                     }
                     Some(codemode::Decision::Dirty(p)) => s.pending_dirty_commit = Some(p.clone()),
-                    None => (),
+                    None => {
+                        if let Ok(mut rejection) = review_rejection.lock()
+                            && let Some(reason) = rejection.take()
+                        {
+                            s.notice = Some(format!("Onboarding review rejected. {reason}"));
+                        }
+                    }
                 }
             }
         }
