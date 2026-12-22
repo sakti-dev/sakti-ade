@@ -1,6 +1,6 @@
 # Glossary
 
-Terms for the planned Sakti workflow. See the [product model](docs/architecture/product-model.md) for how the terms fit together.
+Terms for the planned Sakti workflow. See the [product model](../../docs/architecture/product-model.md) for how the terms fit together.
 
 ## Planning and delivery
 

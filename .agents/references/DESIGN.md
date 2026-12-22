@@ -9,7 +9,7 @@ A compatible local Host opens the workspace. The connection screen keeps **Check
 - Use a compact header and a left rail for Inbox, Files, Git, Context, Scripts and Settings. Inbox pins global **Captain** above Mission search and keeps **Archived** at the bottom when archive data is available.
 - Put registered Projects in a scrollable strip at the top right, just before the terminal toggle. Use 28 px tabs, a 3 px inset, a warm top-edge glow for the active Project, and a divider before the plus. The plus opens a full-width Add Project page with two entry actions and Recent Projects below them. Captain’s composer owns its per-message Project scope. A multi-repository Mission opens one conversation. Mission chat, Work Slices, files and diffs use the main pane’s tabs.
 - Context replaces the main pane with the active conversation’s available instructions and history. The terminal opens below the main pane. Keep a thin status bar for connection and session status.
-- Settings uses the same header height and returns to the mounted Workspace. During reconnect, retain the last available content and update status in place. [Desktop implementation plan](docs/plans/nsh-desktop-workspace.md)
+- Settings uses the same header height and returns to the mounted Workspace. During reconnect, retain the last available content and update status in place. [Desktop implementation plan](../../docs/plans/nsh-desktop-workspace.md)
 
 ## Android
 

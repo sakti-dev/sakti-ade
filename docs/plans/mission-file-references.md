@@ -194,4 +194,4 @@ criteria. Restart and recovery tests use Missions created by the current code.
 Useful starting points are the existing
 [Specify and Build contract](../architecture/specify-build-adapters.md),
 [Host data notes](../architecture/data.md), and
-[Mission lifecycle glossary](../../GLOSSARY.md).
+[Mission lifecycle glossary](../../.agents/references/GLOSSARY.md).

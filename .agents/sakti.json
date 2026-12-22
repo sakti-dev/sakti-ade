@@ -1,0 +1,10 @@
+{
+  "scripts": [
+    { "name": "fmt", "command": "forge fmt --all -- --check", "mode": "task", "cwd": "." },
+    { "name": "test", "command": "forge test --fast --locked --workspace", "mode": "task", "cwd": "." },
+    { "name": "clippy", "command": "nix develop .#cargo -c cargo-clippy clippy --locked --workspace --all-targets -- -D warnings", "mode": "task", "cwd": "." },
+    { "name": "smoke-host", "command": "scripts/smoke-host.sh", "mode": "task", "cwd": "." },
+    { "name": "dev", "command": "./scripts/dev.sh --prod", "mode": "service", "cwd": "." },
+    { "name": "preview-release", "command": "./scripts/dev.sh --preview-release", "mode": "service", "cwd": "." }
+  ]
+}

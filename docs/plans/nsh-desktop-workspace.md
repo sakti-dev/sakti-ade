@@ -6,7 +6,7 @@ The [Shared Chat Window implementation plan](shared-chat-window.md) specifies th
 
 Port the approved workspace and settings previews to NSH TSX in `apps/client`. Start with the native Linux Client and the local Host. **Captain** is the UI name for global Plan and uses the existing Plan contract. The latest references are `.dot/mission-workspace-left-rail.html` and `.dot/settings.html`. The decisions below should travel with any implementation brief because those previews live outside Git.
 
-Update the desktop section and tokens in [DESIGN.md](../../DESIGN.md) as part of the shell change. It currently describes a right Inspector, a bottom Project dock, and a blue accent. Keep the folder picker as an existing NSH extension. Read the vendored [NSH skill](../../.agents/skills/nsh/SKILL.md) and [design guides](../../.agents/skills/nsh-design-guides/SKILL.md) before implementation. Build against the pinned NSH 0.9.0 and check its generated declarations before choosing props. [NSH documentation](https://nsh.dev/docs/)
+Update the desktop section and tokens in [DESIGN.md](../../.agents/references/DESIGN.md) as part of the shell change. It currently describes a right Inspector, a bottom Project dock, and a blue accent. Keep the folder picker as an existing NSH extension. Read the vendored [NSH skill](../../.agents/skills/nsh/SKILL.md) and [design guides](../../.agents/skills/nsh-design-guides/SKILL.md) before implementation. Build against the pinned NSH 0.9.0 and check its generated declarations before choosing props. [NSH documentation](https://nsh.dev/docs/)
 
 ## Workspace behavior
 

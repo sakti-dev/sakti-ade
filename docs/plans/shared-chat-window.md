@@ -10,7 +10,7 @@ This plan covers the transcript, cards, tool activity, composer, and related wor
 
 1. Use the interaction, layout, hierarchy, copy, and dark palette from the [left-rail HTML mockup](../../.dot/mission-workspace-left-rail.html). Its sample actions and data are examples of presentation.
 2. When the mockup lacks a design or a state, port the proven interaction from the sibling `sakti-code-old` worktree on branch `old`, inspected at `b9c0b0d`. Port the behavior to NSH and the current product model.
-3. When neither source defines a detail, use [DESIGN.md](../../DESIGN.md), the existing theme tokens, and NSH base elements. Record intentional visual differences in the phase notes. Keep prototypes and fixtures outside the production data path.
+3. When neither source defines a detail, use [DESIGN.md](../../.agents/references/DESIGN.md), the existing theme tokens, and NSH base elements. Record intentional visual differences in the phase notes. Keep prototypes and fixtures outside the production data path.
 
 The workspace mockup is the visual source for chat. Its decisive sections are `.transcript`, `.message`, `.chat-foot`, `message()`, `chatActivity()`, `chatTool()`, `chatFileGroup()`, `chatCheckpoint()`, `transitionCard()`, `conversation()`, `workGraph()`, and `composer()`. Capture a small reference checklist from those sections in the implementation handoff. Use the existing mockup directly during review.
 

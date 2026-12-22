@@ -47,4 +47,4 @@ Close the installed app or stop any standalone Host before starting a local Host
 | [crates/protocol](crates/protocol) | Shared wire types and contract tests |
 | [nix](nix) | Linux release packaging and NSH build patches |
 
-See the [architecture overview](docs/architecture/overview.md), [product model](docs/architecture/product-model.md), and [design guide](DESIGN.md). The previous Electron implementation is preserved in the local archive branch `old`.
+See the [architecture overview](docs/architecture/overview.md), [product model](docs/architecture/product-model.md), and [design guide](.agents/references/DESIGN.md). The previous Electron implementation is preserved in the local archive branch `old`.

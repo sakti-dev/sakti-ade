@@ -15,4 +15,4 @@ The native Linux Client opens a connection status screen. It checks the health o
 
 Keep the active conversation and the user's next decision in view. Project navigation should make it easy to return to work. Permission requests and restart recovery should stay visible while the user continues in another workspace.
 
-See the [product model](docs/architecture/product-model.md), [design](DESIGN.md), and [glossary](GLOSSARY.md).
+See the [product model](../../docs/architecture/product-model.md), [design](DESIGN.md), and [glossary](GLOSSARY.md).
