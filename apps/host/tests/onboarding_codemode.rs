@@ -291,6 +291,52 @@ mod cases {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_dispatched_turn_accepts_a_new_message_after_restart() {
+        let mut app = App::new().await;
+        let failed = app.start(
+            "await write({path:'AGENTS.md',content:'Keep this draft'}); throw Error('Provider stopped');",
+            "failed",
+        ).await;
+        let draft = app.draft(&failed);
+        assert_eq!(
+            fs::read_to_string(draft.join("AGENTS.md")).unwrap(),
+            "Keep this draft"
+        );
+        app.restart().await;
+
+        let set_script_status = |status| {
+            app.conn_for_startup()
+                .execute(
+                    "UPDATE codemode_runs SET status=? WHERE scope='onboarding' AND turn_id=?",
+                    (status, failed["session"]["attempt"].as_str().unwrap()),
+                )
+                .unwrap()
+        };
+        assert_eq!(set_script_status("running"), 1);
+        let message = json!({"action":"message","text":"Continue with the existing draft."});
+        app.post(message.clone(), StatusCode::CONFLICT).await;
+        assert_eq!(set_script_status("failed"), 1);
+
+        app.queue("return 'Continuing with the saved draft.'");
+        app.post(message, StatusCode::ACCEPTED).await;
+        let next = app.wait("discussing").await;
+        assert_ne!(next["session"]["attempt"], failed["session"]["attempt"]);
+        assert_eq!(
+            next["session"]["history"][0],
+            failed["session"]["history"][0]
+        );
+        assert_eq!(
+            next["session"]["history"][1]["user"],
+            "Continue with the existing draft."
+        );
+        assert_eq!(app.driver.prompts.lock().unwrap().len(), 2);
+        assert_eq!(
+            fs::read_to_string(draft.join("AGENTS.md")).unwrap(),
+            "Keep this draft"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn recovery_rejects_invalid_envelopes_and_reconciles_legacy_and_stopped_rows() {
         const GET: &str = "/v1/workspace/recovery";
         const POST: &str = "/v1/workspace/recovery/resume-all";

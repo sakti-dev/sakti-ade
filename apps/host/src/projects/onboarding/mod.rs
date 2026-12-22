@@ -639,15 +639,17 @@ async fn mutate_owned(
             }
             Action::Message { text, .. } => {
                 let mut s = saved.ok_or(Error::Conflict)?;
-                let pending: bool = conn.query_row(
+                let unsettled_tools: bool = conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM codemode_pending_approvals
-                     WHERE scope='onboarding' AND conversation_id=? AND status='pending')",
+                     WHERE scope='onboarding' AND conversation_id=?1 AND status='pending')
+                     OR EXISTS(SELECT 1 FROM codemode_runs
+                     WHERE scope='onboarding' AND conversation_id=?1 AND status='running')",
                     [&id], |r| r.get(0),
                 )?;
                 let legacy_unknown = s.state == Phase::Failed && s.admission.is_none()
                     && (s.restart_interrupted || s.recovery.as_ref().is_some_and(|e| e.witness.is_none())
                         || s.notice.as_deref() == Some("Host restarted. Send a message to continue."));
-                if pending || legacy_unknown || s.uncertain_dispatch || s.restart_interrupted || s.stop_requested {
+                if unsettled_tools || legacy_unknown || s.restart_interrupted || s.stop_requested {
                     return Err(Error::Unsettled);
                 }
                 if s.pending_dirty_commit.as_ref().is_some_and(|p| p.authorized_oid.is_some()) || s.integration_oid.is_some()
@@ -671,6 +673,15 @@ async fn mutate_owned(
                 // A new picker choice is not a rejection or approval. Retain the
                 // staged proposal and review evidence; only a fresh ready tool
                 // decision can make Complete actionable for the new attempt.
+                // A settled failure can still have executed its prompt. Start
+                // a fresh provider session from completed exchanges and the
+                // current draft, leaving the failed exchange in the transcript.
+                if s.uncertain_dispatch {
+                    s.position = None;
+                    s.native_checkpoint = None;
+                    s.pi_checkpoint = None;
+                    s.uncertain_dispatch = false;
+                }
                 (s, text)
             }
             Action::SetPermissionMode { attempt, permission_mode } => {
