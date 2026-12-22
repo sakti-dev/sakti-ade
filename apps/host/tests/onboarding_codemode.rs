@@ -594,6 +594,68 @@ const result=await onboarding.ready(ready);if(result.ready!==true)throw Error(JS
 await err(ready,"already");return "Reviewed";
 "#;
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn git_shows_live_onboarding_changes_from_the_draft_only() {
+        let app = App::new().await;
+        let origin = app.url.split("/v1/").next().unwrap();
+        let reviewed = app.start(DRAFT, "ready").await;
+        let draft = app.draft(&reviewed);
+        fs::write(draft.join("AGENTS.md"), "Staged guidance\n").unwrap();
+        git(&draft, &["add", "AGENTS.md"]);
+        fs::write(draft.join("AGENTS.md"), "Working draft guidance\n").unwrap();
+        fs::write(app.repo.join("main-only.txt"), "Leave this in main\n").unwrap();
+        let mission = reviewed["mission_id"].as_str().unwrap();
+        let url = format!("{origin}/v1/missions/{mission}/git");
+        let snapshot = async || {
+            let response = app.client.get(&url).send().await.unwrap();
+            let status = response.status();
+            let body = serde_json::from_str::<Value>(&response.text().await.unwrap()).unwrap();
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        };
+        let current = snapshot().await;
+        assert_eq!(current["mission_id"], mission);
+        assert_eq!(current["workflow"], "onboarding");
+        let project = &current["projects"][0];
+        assert_eq!(project["project_id"], app.id);
+        assert_eq!(project["status"], "ready");
+        assert_eq!(project["workers"], json!([]));
+        let changes = &project["changes"];
+        assert_eq!(changes["staged"]["entries"][0]["path"], "AGENTS.md");
+        assert!(
+            changes["staged"]["entries"][0]["content"]["patch"]
+                .as_str()
+                .unwrap()
+                .contains("+Staged guidance")
+        );
+        assert!(
+            changes["unstaged"]["entries"][0]["content"]["patch"]
+                .as_str()
+                .unwrap()
+                .contains("+Working draft guidance")
+        );
+        let paths = changes["untracked"]["entries"].as_array().unwrap();
+        assert!(
+            paths
+                .iter()
+                .any(|file| file["path"] == ".agents/sakti.json")
+        );
+        assert!(!paths.iter().any(|file| file["path"] == "main-only.txt"));
+        assert_eq!(
+            fs::read_to_string(app.repo.join("AGENTS.md")).unwrap(),
+            "Initial\n"
+        );
+
+        app.post(
+            json!({"action":"cancel","attempt":reviewed["session"]["attempt"]}),
+            StatusCode::OK,
+        )
+        .await;
+        let closed = snapshot().await;
+        assert_eq!(closed["projects"][0]["status"], "not_ready");
+        assert!(closed["projects"][0]["changes"].is_null());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn files_list_and_open_the_onboarding_draft_before_completion() {
         let app = App::new().await;
         fs::write(app.repo.join("main-only.txt"), "Original checkout").unwrap();

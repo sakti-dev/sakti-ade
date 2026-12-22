@@ -226,11 +226,8 @@ async fn files(
         let db = store::connect(&service.data)?;
         if let Some(before) = onboarding::worktree(&db, &service.data, &key)? {
             let result = read_worktree_files(&before.identity, query.path.as_deref(), deadline);
-            match onboarding::worktree(&db, &service.data, &key) {
-                Ok(Some(after)) if after == before => return file_response(result),
-                Err(Error::StoreUnavailable) => return Err(Error::StoreUnavailable),
-                _ => return Err(Error::ChangedDuringRead),
-            }
+            before.recheck(&db, &service.data, &key)?;
+            return file_response(result);
         }
         let before = store::observe_member(&db, &key, false)?;
         let (identity, common_id) = service.identity(&key, &before.record)?;

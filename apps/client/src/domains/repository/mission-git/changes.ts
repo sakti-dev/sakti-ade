@@ -139,7 +139,13 @@ export function missionChanges(x: unknown, mission: string) {
     !list(x.projects, 8, project)
   )
     throw new Error("Invalid Mission changes");
-  return { projects: x.projects.map(projectChanges), incomplete: x.incomplete };
+  const onboarding = x.workflow === "onboarding";
+  const title = onboarding ? "Onboarding draft" : "Mission worktree";
+  return {
+    projects: x.projects.map((project) => projectChanges(project, title)),
+    incomplete: x.incomplete,
+    onboarding,
+  };
 }
 
 export function onboardingChanges(value: unknown, mission: string): ProjectChanges[] {
@@ -155,10 +161,10 @@ export function onboardingChanges(value: unknown, mission: string): ProjectChang
   ];
 }
 
-function projectChanges(project: Project): ProjectChanges {
+function projectChanges(project: Project, title = "Mission worktree"): ProjectChanges {
   const files = new Map<string, MissionChange>();
   const sources = [
-    { id: "mission", title: "Mission worktree", changes: project.changes, worker: false },
+    { id: "mission", title, changes: project.changes, worker: false },
     ...project.workers.map((worker) => ({
       id: worker.attempt_id,
       title: worker.title,

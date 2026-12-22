@@ -127,7 +127,9 @@ export function MissionGitSidebar(props: { files: Files; searchRef: (node: ViewR
               <If when={project().status !== "ready" || project().incomplete}>
                 <Text class="px-2 py-1 text-xs text-muted-foreground">
                   {project().status === "not_ready"
-                    ? "Mission worktree hasn’t been prepared."
+                    ? git.current()?.onboarding
+                      ? "There’s no active onboarding draft."
+                      : "Mission worktree hasn’t been prepared."
                     : project().status === "unavailable"
                       ? "Mission worktree unavailable."
                       : "Some changes could not be read."}

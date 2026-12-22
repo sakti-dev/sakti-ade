@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 use crate::lifecycle_contract::{ReviewInput, ReviewedProject};
 
 use super::{
-    Error, LIMITS, Location, Result, Service, id, response, same_common, stamp, store, wire,
+    Error, LIMITS, Location, Result, Service, id, onboarding, response, same_common, stamp, store,
+    wire,
 };
 
 const MAX_WORKERS: usize = 64;
@@ -393,6 +394,11 @@ pub(super) async fn snapshot(
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let db = store::connect(&service.data)?;
+        if matches!(scope, Scope::Mission)
+            && let Some(snapshot) = onboarding::git_snapshot(&db, &service, &mission, deadline)?
+        {
+            return Ok(response(StatusCode::OK, snapshot));
+        }
         let before = Ledger::read(&db, &mission, &scope)?;
         let review = review_input(&db, &scope, before.build.as_deref())?;
         if let Some(review) = &review

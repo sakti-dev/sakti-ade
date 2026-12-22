@@ -243,6 +243,8 @@ Supply an encoded relative path as `?path=...` to get `{source}` for a regular U
 
 `GET /v1/missions/{id}/git` returns `{mission_id, projects, incomplete}`. Each Project has `{project_id, name, status, changes, workers}`. The Project worktree uses its approved Build base. Each current Worker uses its own pinned base and returns `{attempt_id, title, changes}`. Once the Host records an integration receipt, the integrated attempt is excluded from the Worker list. Superseded retry worktrees are excluded.
 
+For an Onboarding Mission, the response includes `workflow: "onboarding"` and one Project with live changes from its saved draft. The Worker list is empty. Without an active draft, the Project reports `not_ready` with null changes.
+
 Each non-null `changes` has the same `integrated`, `staged`, `unstaged`, and `untracked` sections as the per-Project diff. A Worker's `integrated` section represents its local commits. An unavailable Project or Worker has null `changes`, so other worktrees remain visible. The read shares a deadline and caps the number of Workers, entries, and patch bytes. The route is read-only and does not create incidents or wake the Leader.
 
 ## Mission scripts

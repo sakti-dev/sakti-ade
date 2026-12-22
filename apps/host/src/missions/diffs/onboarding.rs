@@ -1,19 +1,31 @@
-//! Resolve a Files request against the saved onboarding draft.
+//! Read the saved onboarding draft with the same pin for Files and Git.
 
 use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
-use rusqlite::Connection;
-use sakti_mission_diff::WorktreeIdentity;
+use rusqlite::{Connection, OptionalExtension};
+use sakti_mission_diff::{DiffError, Limits, WorktreeIdentity};
+use serde_json::{Value, json};
 
-use super::{Error, Key, Result};
+use super::{Error, Key, LIMITS, Result, Service, same_common, wire};
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Draft {
     pub(super) identity: WorktreeIdentity,
     common_id: (u64, u64),
+}
+
+impl Draft {
+    pub(super) fn recheck(&self, db: &Connection, data: &Path, key: &Key) -> Result<()> {
+        match worktree(db, data, key) {
+            Ok(Some(after)) if &after == self => Ok(()),
+            Err(Error::StoreUnavailable) => Err(Error::StoreUnavailable),
+            _ => Err(Error::ChangedDuringRead),
+        }
+    }
 }
 
 pub(super) fn worktree(db: &Connection, data: &Path, key: &Key) -> Result<Option<Draft>> {
@@ -75,4 +87,61 @@ pub(super) fn worktree(db: &Connection, data: &Path, key: &Key) -> Result<Option
         },
         common_id: (meta.dev(), meta.ino()),
     }))
+}
+
+pub(super) fn git_snapshot(
+    db: &Connection,
+    service: &Service,
+    mission: &str,
+    deadline: Instant,
+) -> Result<Option<Value>> {
+    let project: Option<(String, String)> = db
+        .query_row(
+            "SELECT m.project_id, p.name FROM onboarding_missions m
+             JOIN projects p USING(project_id) WHERE m.mission_id=?",
+            [mission],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((project, name)) = project else {
+        return Ok(None);
+    };
+    let key = Key {
+        mission: mission.into(),
+        project,
+    };
+    let (status, changes) = match worktree(db, &service.data, &key) {
+        Ok(Some(draft)) => {
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            if timeout.is_zero() {
+                return Err(Error::DiffTimeout);
+            }
+            if !same_common(&draft.identity, draft.common_id) {
+                return Err(Error::ChangedDuringRead);
+            }
+            let result = (service.reader)(&draft.identity, Limits { timeout, ..LIMITS });
+            draft.recheck(db, &service.data, &key)?;
+            match result {
+                Ok(diff) => ("ready", Some(wire::snapshot(diff))),
+                Err(DiffError::ChangedDuringRead) => return Err(Error::ChangedDuringRead),
+                Err(_) => ("unavailable", None),
+            }
+        }
+        Err(Error::WorktreeNotReady) => ("not_ready", None),
+        Err(Error::WorktreeUnavailable) => ("unavailable", None),
+        Ok(None) | Err(Error::ProjectNotInMission) => return Err(Error::ChangedDuringRead),
+        Err(error) => return Err(error),
+    };
+    Ok(Some(json!({
+        "mission_id": mission,
+        "workflow": "onboarding",
+        "projects": [{
+            "project_id": key.project,
+            "name": name,
+            "status": status,
+            "changes": changes,
+            "workers": [],
+        }],
+        "incomplete": false,
+    })))
 }

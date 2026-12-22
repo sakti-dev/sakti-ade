@@ -556,6 +556,29 @@ test("Files lists the onboarding draft and opens it beside the onboarding chat",
   await app.waitFor("Onboarding Ready");
 });
 
+test("Git shows onboarding changes and opens their diffs beside Chat", async () => {
+  const app = await open("./ReleasePreview.tsx", {
+    width: 1120,
+    height: 900,
+    platform: "linux",
+    reducedMotion: true,
+  });
+  await app.press("label:Scenario");
+  await app.press("Onboarding · reviewed files");
+  await app.waitFor("Onboarding Ready");
+  await app.press("label:Git");
+  await app.press("label:API / AGENTS.md");
+  await app.waitFor("role:tab[Diff: API / AGENTS.md]");
+  await app.waitFor("label:Onboarding draft · Unstaged");
+  await app.waitFor("text:Run make check.");
+  await app.press("label:View all changes");
+  await app.waitFor("role:tab[All Mission changes]");
+  await app.press("label:Show changes for API / .agents/sakti.json");
+  await app.waitFor("label:Onboarding draft · Untracked");
+  await app.press("role:tab[Chat]");
+  await app.waitFor("Onboarding Ready");
+});
+
 test("Onboarding preview shows the approved Changes card and a separate completion gate", async () => {
   const app = await open("./ReleasePreview.tsx", {
     width: 1120,

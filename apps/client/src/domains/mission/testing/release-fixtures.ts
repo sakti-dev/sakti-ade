@@ -998,7 +998,64 @@ export function createReleasePreview(scenario: Scenario) {
     }
     const match = path.match(/^\/v1\/missions\/([^/]+)(?:\/(.*))?$/);
     if (onboarding && match?.[1] === onboardingId) {
+      const empty = { entries: [], incomplete: false };
+      const draftChanges = {
+        integrated: empty,
+        staged: empty,
+        unstaged: {
+          incomplete: false,
+          entries: noOnboardingChanges
+            ? []
+            : [
+                {
+                  path: "AGENTS.md",
+                  path_hex: "4147454e54532e6d64",
+                  kind: "modified",
+                  content: {
+                    kind: "text",
+                    truncated: false,
+                    patch:
+                      "diff --git a/AGENTS.md b/AGENTS.md\n--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1 +1 @@\n-Run npm test.\n+Run make check.\n",
+                  },
+                },
+              ],
+        },
+        untracked: {
+          incomplete: false,
+          entries: noOnboardingChanges
+            ? []
+            : [
+                {
+                  path: ".agents/sakti.json",
+                  path_hex: "2e6167656e74732f73616b74692e6a736f6e",
+                  kind: "added",
+                  content: {
+                    kind: "text",
+                    truncated: false,
+                    patch:
+                      'diff --git a/.agents/sakti.json b/.agents/sakti.json\nnew file mode 100644\n--- /dev/null\n+++ b/.agents/sakti.json\n@@ -0,0 +1 @@\n+{"scripts": []}\n',
+                  },
+                },
+              ],
+        },
+      };
       if (!match[2]) return respond(onboardingMission());
+      if (method === "GET" && match[2] === "git" && !query) {
+        return respond({
+          mission_id: onboardingId,
+          workflow: "onboarding",
+          projects: [
+            {
+              project_id: onboardingProject.project_id,
+              name: onboardingProject.name,
+              status: onboardingDone ? "not_ready" : "ready",
+              changes: onboardingDone ? null : draftChanges,
+              workers: [],
+            },
+          ],
+          incomplete: false,
+        });
+      }
       if (method === "GET" && match[2] === "projects/" + onboardingProject.project_id + "/files") {
         if (onboardingDone) return respond({ code: "worktree_not_ready" }, 409);
         const source: Record<string, string> = {
@@ -1029,7 +1086,6 @@ export function createReleasePreview(scenario: Scenario) {
           onboardingDone = true;
           return respond({ mission_id: onboardingId, status: "complete" });
         }
-        const empty = { entries: [], incomplete: false };
         return respond({
           mission_id: onboardingId,
           session: {
@@ -1045,46 +1101,7 @@ export function createReleasePreview(scenario: Scenario) {
                 assistant: onboardingReply,
               },
             ],
-            changes: {
-              integrated: empty,
-              staged: empty,
-              unstaged: {
-                incomplete: false,
-                entries: noOnboardingChanges
-                  ? []
-                  : [
-                      {
-                        path: "AGENTS.md",
-                        path_hex: "4147454e54532e6d64",
-                        kind: "modified",
-                        content: {
-                          kind: "text",
-                          truncated: false,
-                          patch:
-                            "diff --git a/AGENTS.md b/AGENTS.md\n--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1 +1 @@\n-Run npm test.\n+Run make check.\n",
-                        },
-                      },
-                    ],
-              },
-              untracked: {
-                incomplete: false,
-                entries: noOnboardingChanges
-                  ? []
-                  : [
-                      {
-                        path: ".agents/sakti.json",
-                        path_hex: "2e6167656e74732f73616b74692e6a736f6e",
-                        kind: "added",
-                        content: {
-                          kind: "text",
-                          truncated: false,
-                          patch:
-                            'diff --git a/.agents/sakti.json b/.agents/sakti.json\nnew file mode 100644\n--- /dev/null\n+++ b/.agents/sakti.json\n@@ -0,0 +1 @@\n+{"scripts": []}\n',
-                        },
-                      },
-                    ],
-              },
-            },
+            changes: draftChanges,
           },
         });
       }
