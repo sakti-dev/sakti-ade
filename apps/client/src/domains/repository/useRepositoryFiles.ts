@@ -1,4 +1,4 @@
-import { computed, signal } from "nsh";
+import { computed, effect, signal, untracked } from "nsh";
 import type { TreeItem } from "nsh/base";
 import { changes, type Change } from "./testing/sample-changes";
 import {
@@ -16,8 +16,29 @@ import { useProjectRepository } from "./useProjectRepository";
 
 export type RepositoryChange = Change | ReturnType<typeof checkoutChanges>["entries"][number];
 
+export function useSelectOpenedRepositoryTab(
+  files: ReturnType<typeof useRepositoryFiles> | undefined,
+  select: (id: string) => void,
+) {
+  if (!files) return;
+  let handled = untracked(files.lastOpened);
+  effect(() => {
+    const opened = files.lastOpened();
+    if (opened && opened !== handled)
+      untracked(() => {
+        if (files.tabs().some(({ id }) => id === opened.id)) select(opened.id);
+      });
+    handled = opened;
+  });
+}
+
 export function fileName(path: string) {
   return path.slice(path.lastIndexOf("/") + 1);
+}
+
+function compareFileTreeItems(left: TreeItem, right: TreeItem) {
+  if (!!left.children !== !!right.children) return left.children ? -1 : 1;
+  return left.label.localeCompare(right.label);
 }
 
 function makeTree(paths: readonly string[], query: string) {
@@ -40,6 +61,8 @@ function makeTree(paths: readonly string[], query: string) {
     }
     children.push({ id: file, label: fileName(file) });
   }
+  items.sort(compareFileTreeItems);
+  for (const children of folders.values()) children.sort(compareFileTreeItems);
   return { items, folders: [...folders.keys()] };
 }
 

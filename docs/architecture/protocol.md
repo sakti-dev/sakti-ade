@@ -235,7 +235,7 @@ The endpoint returns `handoff: null` if the attempt has no saved assignment. It 
 
 ## Mission worktree files
 
-`GET /v1/missions/{id}/projects/{project_id}/files` browses the current Build's ready worktree for that Project. It returns `{paths, incomplete}` with tracked and unignored regular file paths present in the worktree. A ready Project stays browsable during a partial preparation failure. A Build that has yet to be authorized returns `build_not_found`. A member whose worktree is still being prepared or needs attention returns `worktree_not_ready`.
+`GET /v1/missions/{id}/projects/{project_id}/files` browses the current Build's ready worktree for that Project. For an Onboarding Mission it reads the Project's saved draft worktree. It returns `{paths, incomplete}` with tracked and unignored regular file paths present in the worktree. An Onboarding Mission without an active draft returns `worktree_not_ready`. A ready Build member stays browsable during a partial preparation failure. A Build that has yet to be authorized returns `build_not_found`. A member whose worktree is still being prepared or needs attention returns `worktree_not_ready`.
 
 Supply an encoded relative path as `?path=...` to get `{source}` for a regular UTF-8 file up to 256 KiB. Invalid paths return 400. Files unavailable as text return 422 with `file_unreadable`. Git metadata and symlink traversal are excluded. Reads never change the checkout or wake the Leader.
 

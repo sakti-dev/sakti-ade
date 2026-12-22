@@ -1,5 +1,5 @@
 import { cleanup, effect, signal, untracked } from "nsh";
-import { getMission } from "~/domains/mission/api";
+import { getMissionDetail } from "~/domains/mission/api";
 import { getBuild } from "~/domains/mission/build/api";
 import { hostOrigin } from "~/shared/host/host-connection";
 
@@ -25,6 +25,7 @@ async function request(mission: string, project: string, signal: AbortSignal, pa
 export function useMissionWorktreeFiles(missionId: () => string | null, visible: () => boolean) {
   const membership = signal<{
     mission: string;
+    onboarding?: boolean;
     projects: { id: string; name: string; ready: boolean; problem: boolean }[];
   } | null>(null);
   const membershipError = signal<string | null>(null);
@@ -68,10 +69,24 @@ export function useMissionWorktreeFiles(missionId: () => string | null, visible:
     metadata = controller;
     void (async () => {
       try {
-        const [mission, build] = await Promise.all([
-          getMission(id, controller.signal),
-          getBuild(id, controller.signal),
-        ]);
+        const mission = await getMissionDetail(id, controller.signal);
+        if (controller.signal.aborted) return;
+        if ("project" in mission) {
+          membership.set({
+            mission: id,
+            onboarding: true,
+            projects: [
+              {
+                id: mission.project.project_id,
+                name: mission.project.name,
+                ready: mission.phase === "onboarding",
+                problem: false,
+              },
+            ],
+          });
+          return;
+        }
+        const build = await getBuild(id, controller.signal);
         if (controller.signal.aborted) return;
         membership.set({
           mission: id,
@@ -156,7 +171,10 @@ export function useMissionWorktreeFiles(missionId: () => string | null, visible:
       if (membershipError()) return membershipError();
       if (!project) return "Loading Mission worktrees…";
       if (project.problem) return "This project’s worktree needs attention.";
-      if (!project.ready) return "This project’s worktree has not been prepared.";
+      if (!project.ready)
+        return membership()?.onboarding
+          ? "The onboarding draft is closed."
+          : "This project’s worktree has not been prepared.";
       return index() ? (index()?.error ?? null) : "Loading worktree files…";
     },
     openError: () => {

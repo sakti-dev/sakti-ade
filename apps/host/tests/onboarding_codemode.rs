@@ -73,7 +73,8 @@ mod cases {
             id: &str,
         ) -> (String, JoinHandle<()>, watch::Sender<bool>) {
             let (stop, rx) = watch::channel(false);
-            let router = fixture::router(root.into(), driver, rx);
+            let router = fixture::router(root.into(), driver, rx)
+                .merge(crate::missions::diffs::router(root.into()));
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!(
                 "http://{}/v1/projects/{id}/onboarding",
@@ -592,6 +593,56 @@ await err({...ready,captain_handoff:"é".repeat(8193)},"16384");
 const result=await onboarding.ready(ready);if(result.ready!==true)throw Error(JSON.stringify(result));
 await err(ready,"already");return "Reviewed";
 "#;
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn files_list_and_open_the_onboarding_draft_before_completion() {
+        let app = App::new().await;
+        fs::write(app.repo.join("main-only.txt"), "Original checkout").unwrap();
+        let ready = app.start(DRAFT, "ready").await;
+        let origin = app.url.split("/v1/").next().unwrap();
+        let mission = ready["mission_id"].as_str().unwrap();
+        let files = |project| format!("{origin}/v1/missions/{mission}/projects/{project}/files");
+        let client = &app.client;
+        let get = |url: String| async move {
+            let response = client.get(url).send().await.unwrap();
+            let status = response.status();
+            let body = serde_json::from_str::<Value>(&response.text().await.unwrap()).unwrap();
+            (status, body)
+        };
+        let url = files(&app.id);
+        let (status, list) = get(url.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let paths = list["paths"].as_array().unwrap();
+        assert!(paths.contains(&json!("AGENTS.md")));
+        assert!(paths.contains(&json!(".agents/sakti.json")));
+        assert!(paths.contains(&json!("docs/guide.md")));
+        assert!(!paths.contains(&json!("main-only.txt")));
+        assert_eq!(
+            get(format!("{url}?path=docs%2Fguide.md")).await,
+            (StatusCode::OK, json!({"source":"Local guide\n"})),
+        );
+        assert_eq!(
+            get(format!("{url}?path=%2E%2E%2Fmain-only.txt")).await.0,
+            StatusCode::BAD_REQUEST,
+        );
+        assert_eq!(
+            get(files(&Uuid::new_v4().to_string())).await,
+            (
+                StatusCode::NOT_FOUND,
+                json!({"code":"project_not_in_mission"})
+            ),
+        );
+
+        app.post(
+            json!({"action":"complete","attempt":ready["session"]["attempt"]}),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(
+            get(url).await,
+            (StatusCode::CONFLICT, json!({"code":"worktree_not_ready"}))
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn onboarding_ready_accepts_skills_beyond_the_recommendation_list() {
         let app = App::new().await;

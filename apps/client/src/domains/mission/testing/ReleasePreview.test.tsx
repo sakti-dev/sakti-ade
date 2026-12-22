@@ -526,6 +526,36 @@ test("release fixture opens a distinct Explore chat tab per subagent run", async
   expect(app.shows("role:tab[Explore: Desktop release checks]")).toBe(true);
 });
 
+test("Files lists the onboarding draft and opens it beside the onboarding chat", async () => {
+  const app = await open("./ReleasePreview.tsx", {
+    width: 1120,
+    height: 900,
+    platform: "linux",
+    reducedMotion: true,
+  });
+  await app.press("label:Scenario");
+  await app.press("Onboarding · reviewed files");
+  await app.waitFor("Onboarding Ready");
+  await app.press("label:Files");
+  await app.waitFor("role:tree[API files]");
+  const agents = "role:treeitem[.agents]";
+  const guidance = "role:treeitem[AGENTS.md]";
+  const docs = "role:treeitem[docs]";
+  await app.waitFor(docs);
+  expect(app.layout(agents)!.y).toBeLessThan(app.layout(docs)!.y);
+  expect(app.layout(docs)!.y).toBeLessThan(app.layout(guidance)!.y);
+  await app.press(agents);
+  await app.waitFor("role:treeitem[sakti.json]");
+  expect(app.layout("role:treeitem[hooks]")!.y).toBeLessThan(
+    app.layout("role:treeitem[sakti.json]")!.y,
+  );
+  await app.press("role:treeitem[AGENTS.md] >> text:AGENTS.md");
+  await app.waitFor("role:tab[API / AGENTS.md]");
+  await app.waitFor("text:Run make check.");
+  await app.press("role:tab[Chat]");
+  await app.waitFor("Onboarding Ready");
+});
+
 test("Onboarding preview shows the approved Changes card and a separate completion gate", async () => {
   const app = await open("./ReleasePreview.tsx", {
     width: 1120,

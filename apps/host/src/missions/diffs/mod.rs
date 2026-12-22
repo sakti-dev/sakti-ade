@@ -1,6 +1,7 @@
 //! Read-only Mission diffs. Only incident bookkeeping may write, never Git.
 //! The Host owns the data-directory lock, migrations and wake delivery.
 mod mission;
+mod onboarding;
 mod project;
 mod store;
 pub(crate) mod wire;
@@ -223,6 +224,14 @@ async fn files(
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let db = store::connect(&service.data)?;
+        if let Some(before) = onboarding::worktree(&db, &service.data, &key)? {
+            let result = read_worktree_files(&before.identity, query.path.as_deref(), deadline);
+            match onboarding::worktree(&db, &service.data, &key) {
+                Ok(Some(after)) if after == before => return file_response(result),
+                Err(Error::StoreUnavailable) => return Err(Error::StoreUnavailable),
+                _ => return Err(Error::ChangedDuringRead),
+            }
+        }
         let before = store::observe_member(&db, &key, false)?;
         let (identity, common_id) = service.identity(&key, &before.record)?;
         if !same_common(&identity, common_id) {

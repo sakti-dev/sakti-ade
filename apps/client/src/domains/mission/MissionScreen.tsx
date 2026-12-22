@@ -3,7 +3,10 @@ import { cleanup, effect, Scroll, signal, Text, untracked, View, type JSX } from
 import type { ExploreRun } from "~/contracts/chat";
 import { ExploreTranscript, type ChatDocument } from "~/domains/chat/components/ExploreRunTabs";
 import { FileWorkspace, repositoryTabs } from "~/domains/repository/FileWorkspace";
-import type { useRepositoryFiles } from "~/domains/repository/useRepositoryFiles";
+import {
+  type useRepositoryFiles,
+  useSelectOpenedRepositoryTab,
+} from "~/domains/repository/useRepositoryFiles";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { BuildPanel } from "./build/BuildPanel";
 import { SpecifyPanel } from "./specify/SpecifyPanel";
@@ -38,14 +41,7 @@ function MissionContent(props: Props & { brief: ReturnType<typeof useMissionBrie
   const documents = signal<ChatDocument[]>([]);
   const explorations = signal<{ id: string; run: () => ExploreRun }[]>([]);
   const files = props.files;
-  if (files) {
-    let handled = untracked(files.lastOpened);
-    effect(() => {
-      const opened = files.lastOpened();
-      if (opened && opened !== handled) untracked(() => selected.set(opened.id));
-      handled = opened;
-    });
-  }
+  useSelectOpenedRepositoryTab(files, selected.set);
   const fileTabs = () => (files ? repositoryTabs(files) : []);
   const repositorySelected = () => files?.tabs().some((tab) => tab.id === selected());
   function openSpecification() {
@@ -395,6 +391,7 @@ export function MissionScreen(props: Props): JSX.Element {
                     <If when={!props.mountHeader}>{onboardingHeader()}</If>
                     <OnboardingConversation
                       missionId={id()}
+                      files={props.files}
                       onChanged={() => {
                         void brief.refresh();
                         props.onBoardChanged?.();

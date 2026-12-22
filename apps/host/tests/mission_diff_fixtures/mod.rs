@@ -98,10 +98,12 @@ impl Fixture {
         let db = Connection::open(data.join("host.sqlite3")).unwrap();
         db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
         for schema in [
+            include_str!("../../sql/migrations/001b-plan.sql"),
             include_str!("../../sql/migrations/004-missions.sql"),
             include_str!("../../sql/migrations/005-delivery-gate.sql"),
             include_str!("../../sql/migrations/007-build.sql"),
             include_str!("../../sql/migrations/009-diffs.sql"),
+            include_str!("../../sql/migrations/startup-project-onboarding.sql"),
         ] {
             db.execute_batch(schema).unwrap();
         }

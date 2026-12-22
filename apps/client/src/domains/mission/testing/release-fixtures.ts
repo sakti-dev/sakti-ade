@@ -999,6 +999,21 @@ export function createReleasePreview(scenario: Scenario) {
     const match = path.match(/^\/v1\/missions\/([^/]+)(?:\/(.*))?$/);
     if (onboarding && match?.[1] === onboardingId) {
       if (!match[2]) return respond(onboardingMission());
+      if (method === "GET" && match[2] === "projects/" + onboardingProject.project_id + "/files") {
+        if (onboardingDone) return respond({ code: "worktree_not_ready" }, 409);
+        const source: Record<string, string> = {
+          "AGENTS.md": noOnboardingChanges ? "Run npm test.\n" : "Run make check.\n",
+          ...(!noOnboardingChanges && {
+            ".agents/sakti.json": '{"scripts": []}\n',
+            "docs/checks.md": "Run the check script at the repository root.\n",
+            ".agents/hooks/check.sh": "make check\n",
+          }),
+        };
+        const path = new URLSearchParams(query).get("path");
+        if (path === null) return respond({ paths: Object.keys(source), incomplete: false });
+        if (!Object.hasOwn(source, path)) return respond({ code: "file_unreadable" }, 422);
+        return respond({ source: source[path] });
+      }
       if (match[2] === "onboarding") {
         if (method === "POST" && body.action === "set_permission_mode") {
           if (

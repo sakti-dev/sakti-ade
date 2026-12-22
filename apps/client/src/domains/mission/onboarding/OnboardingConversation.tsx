@@ -11,16 +11,29 @@ import { TransitionCard } from "~/domains/chat/components/TransitionCard";
 import { ExploreTranscript, type ChatDocument } from "~/domains/chat/components/ExploreRunTabs";
 import { useProjectOnboarding } from "~/domains/project/hooks/useProjectOnboarding";
 import { ChangesCard } from "~/domains/repository/changes/ChangesCard";
+import { FileWorkspace, repositoryTabs } from "~/domains/repository/FileWorkspace";
 import { onboardingChanges } from "~/domains/repository/mission-git/changes";
+import {
+  type useRepositoryFiles,
+  useSelectOpenedRepositoryTab,
+} from "~/domains/repository/useRepositoryFiles";
 import { WorkspaceTabs } from "~/domains/workspace/WorkspaceTabs";
 import { ActionButton } from "~/shared/ui/plan-controls";
 
-export function OnboardingConversation(props: { missionId: string; onChanged?: () => void }) {
+export function OnboardingConversation(props: {
+  missionId: string;
+  files?: ReturnType<typeof useRepositoryFiles>;
+  onChanged?: () => void;
+}) {
   const stream = useChatStream(() => ({ scope: "onboarding", id: props.missionId }));
   const { current, busy, issue, text, session, preflight, refresh, submit, start, send } =
     useProjectOnboarding({ missionId: props.missionId });
   const tabs = signal<ChatDocument[]>([]);
   const selected = signal("chat");
+  const files = props.files;
+  useSelectOpenedRepositoryTab(files, selected.set);
+  const fileTabs = () => (files ? repositoryTabs(files) : []);
+  const isFileTab = (id: string) => files?.tabs().some((tab) => tab.id === id);
   const picker = useModelPicker(undefined, ({ agent_id }) =>
     ["pi", "codex", "mistral-vibe"].includes(agent_id),
   );
@@ -65,7 +78,7 @@ export function OnboardingConversation(props: { missionId: string; onChanged?: (
 
   return (
     <View class="min-h-0 flex-1">
-      <If when={tabs().length > 0}>
+      <If when={tabs().length > 0 || fileTabs().length > 0}>
         <WorkspaceTabs
           label="Onboarding tabs"
           items={[
@@ -75,11 +88,16 @@ export function OnboardingConversation(props: { missionId: string; onChanged?: (
               label: tab.title,
               description: tab.description ?? tab.title,
             })),
+            ...fileTabs(),
           ]}
           selected={selected()}
-          onSelect={selected.set}
+          onSelect={(id) => {
+            if (isFileTab(id)) files?.selectTab(id);
+            selected.set(id);
+          }}
           onClose={(id) => {
-            tabs.update((items) => items.filter((tab) => tab.id !== id));
+            if (isFileTab(id)) files?.closeTab(id);
+            else tabs.update((items) => items.filter((tab) => tab.id !== id));
             if (selected() === id) selected.set("chat");
           }}
           onEmpty={() => selected.set("chat")}
@@ -313,6 +331,11 @@ export function OnboardingConversation(props: { missionId: string; onChanged?: (
           )}
         />
       </View>
+      {files && (
+        <View class={isFileTab(selected()) ? "min-h-0 min-w-0 flex-1" : "hidden"}>
+          <FileWorkspace files={files} embedded />
+        </View>
+      )}
       <Each of={tabs()} key={(tab) => tab.id}>
         {(tab) => (
           <View class={selected() === tab().id ? "min-h-0 flex-1" : "hidden"}>
