@@ -96,15 +96,15 @@ return text(await bash({ command: "npm run test", pipe: "grep FAIL" }));
 ```text
 bash · npm run test
 Command exit: 1 · Pipe exit: 0
-Output ID: run-123
+Output ID: run-7k3m2x9c4v8n
 
 FAIL src/auth/session.test.ts
 
-Search again: await bash({ id: "run-123", pipe: "grep FAIL" })
+Search again: await bash({ id: "run-7k3m2x9c4v8n", pipe: "grep FAIL" })
 ```
 
 ```js
-return text(await bash({ id: "run-123", pipe: "grep -C 5 session.test.ts" }));
+return text(await bash({ id: "run-7k3m2x9c4v8n", pipe: "grep -C 5 session.test.ts" }));
 ```
 
 Follow-ups show the ID, command and pipe outcomes, and selected text. The one-line example appears on the initial run only. A run that expires or hits a retention cap reports that state explicitly. The examples use a short illustrative ID. Actual calls use the ID from the Host receipt.
@@ -189,7 +189,7 @@ bash(args:
 Run a shell command once or inspect a saved command log.
 Use cwd from the current environment instructions.
 await bash({ command: "npm run test", pipe: "grep FAIL" })
-await bash({ id: "run-123", pipe: "grep FAIL" })
+await bash({ id: "run-7k3m2x9c4v8n", pipe: "grep FAIL" })
 ```
 
 The actual signature should include the implementation's result shape. The examples are discovery detail. The initial instruction block and each result should teach just enough to avoid routine discovery calls.

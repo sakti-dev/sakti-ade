@@ -1074,7 +1074,10 @@ impl Calls {
                 params![r.ctx.scope.key(),r.ctx.turn_id,p.tool.ordinal,r.id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).map_err(err)?;
             p.tool.project = project;
             p.tool.path = path;
-            match saved.filter(|s| s.strip_prefix("Output ID: ").is_some_and(bash::valid_id)) {
+            match saved.filter(|s| {
+                s.strip_prefix("Output ID: ")
+                    .is_some_and(crate::db::codemode::bash_output::valid_id)
+            }) {
                 Some(receipt) => Some(match preview {
                     Some(detail) => format!("{receipt}\n{detail}"),
                     None => receipt,

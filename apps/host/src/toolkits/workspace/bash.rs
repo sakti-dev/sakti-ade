@@ -102,16 +102,6 @@ fn identity(file: &fs::File) -> io::Result<(u64, u64)> {
     Ok((m.dev(), m.ino()))
 }
 
-pub(in super::super) fn valid_id(s: &str) -> bool {
-    s.strip_prefix("run-")
-        .and_then(|v| Uuid::parse_str(v).ok().map(|id| (id, v)))
-        .is_some_and(|(id, v)| {
-            id.get_version_num() == 4
-                && id.get_variant() == uuid::Variant::RFC4122
-                && id.to_string() == v
-        })
-}
-
 fn parse(policy: &PathPolicy, args: &Value) -> Result<(Input, Option<String>)> {
     if args.get("id").is_some()
         && ["cwd", "project", "timeout_ms"]
@@ -120,7 +110,7 @@ fn parse(policy: &PathPolicy, args: &Value) -> Result<(Input, Option<String>)> {
     {
         let id = args["id"]
             .as_str()
-            .filter(|s| valid_id(s))
+            .filter(|s| store::valid_id(s))
             .unwrap_or("YOUR_OUTPUT_ID");
         let retry = format!("await bash({{ id: {} }})", json!(id));
         return Err(ToolError(
@@ -158,7 +148,10 @@ fn parse(policy: &PathPolicy, args: &Value) -> Result<(Input, Option<String>)> {
             timeout_ms: args["timeout_ms"].as_u64(),
         }
     } else {
-        let id = args["id"].as_str().filter(|s| valid_id(s)).ok_or(GONE)?;
+        let id = args["id"]
+            .as_str()
+            .filter(|s| store::valid_id(s))
+            .ok_or(GONE)?;
         Input::Saved(id.into())
     };
     Ok((input, pipe))
@@ -1160,7 +1153,7 @@ mod tests {
             other_registered_project_roots: vec![],
             allowed_external_roots: None,
         };
-        let id = format!("run-{}", Uuid::new_v4());
+        let id = "run-7k3m2x9c4v8n";
         for args in [
             json!({}),
             json!({"command":"x","id":id}),
@@ -1175,7 +1168,9 @@ mod tests {
             json!({"command":"x","cwd":null}),
             json!({"id":id,"cwd":"."}),
             json!({"id":id,"timeout_ms":3000}),
-            json!({"id":Uuid::new_v4().to_string()}),
+            json!({"id":"run-37338170-f921-4ec0-bad6-ecdfbd74fed3"}),
+            json!({"id":"run-7k3m2x9c4v8i"}),
+            json!({"id":"run-7k3m2x9c4v8"}),
             json!({"id":id.to_uppercase()}),
             json!({"id":id,"pipe":"   "}),
         ] {

@@ -172,7 +172,10 @@ export function formatToolOutput(tool: ChatToolActivity): ToolOutput | undefined
   if (!preview || (preview === "Completed" && tool.status === "completed")) return;
   // The Host prefixes the persisted Bash preview with its durable log receipt.
   // Older calls used an unprefixed JSON result.
-  const saved = tool.name === "bash" ? /^(Output ID: run-[a-f0-9-]+)(?:\n|$)/.exec(preview) : null;
+  const saved =
+    tool.name === "bash"
+      ? /^(Output ID: run-[0123456789abcdefghjkmnpqrstvwxyz]{12})(?:\n|$)/.exec(preview)
+      : null;
   if (saved) {
     const body = preview.slice(saved[0].length);
     const detail = body ? formatPreview(tool, body) : undefined;

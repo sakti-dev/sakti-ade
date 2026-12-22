@@ -1,5 +1,6 @@
 //! Closed built-in schemas; discovery and execution consult the same records.
 use super::declarations::{NamespaceDoc, ToolDoc};
+use crate::db::codemode::bash_output;
 use sakti_runtime_contract::prompts::tools as tool_prompts;
 use serde_json::{Value, json};
 
@@ -207,8 +208,8 @@ pub(in super::super) fn bash_input() -> Value {
     run["properties"]["cwd"] = json!({"type":"string","maxLength":4096});
     run["properties"]["timeout_ms"] = json!({"type":"integer","minimum":1000,"maximum":600000});
     replay["properties"]["id"] = json!({
-        "type": "string", "minLength": 40, "maxLength": 40,
-        "pattern": "^run-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        "type": "string", "minLength": bash_output::ID_LEN, "maxLength": bash_output::ID_LEN,
+        "pattern": bash_output::id_pattern()
     });
     json!({"oneOf":[run,replay]})
 }

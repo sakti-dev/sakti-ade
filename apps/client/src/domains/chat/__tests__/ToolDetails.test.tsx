@@ -185,8 +185,8 @@ test("tool formatter preserves content, clipping, and unknown structured results
     ["bash", '{"output":"ok\\n","exit_code":0}', "ok\n", false],
     [
       "bash",
-      'Output ID: run-123\n{"output":"ok","exit_code":0}',
-      "Output ID: run-123\n\nok",
+      'Output ID: run-7k3m2x9c4v8n\n{"output":"ok","exit_code":0}',
+      "Output ID: run-7k3m2x9c4v8n\n\nok",
       false,
     ],
     ["apply_patch", '{"diff":"+added","modified":["x"]}', "+added", false],

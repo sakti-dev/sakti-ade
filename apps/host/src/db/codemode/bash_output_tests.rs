@@ -177,7 +177,7 @@ fn restart_recovers_abandoned_prefix_and_removes_only_its_own_orphans() {
         .unwrap();
     assert!(lookup(root, Scope::Worker, "chat", &id).unwrap().is_none());
     let (dir, at) = artifact_dir(root, false).unwrap();
-    let orphan = at.join(filename(&format!("run-{}", Uuid::new_v4())));
+    let orphan = at.join(filename(&new_id()));
     OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -185,6 +185,19 @@ fn restart_recovers_abandoned_prefix_and_removes_only_its_own_orphans() {
         .open(&orphan)
         .unwrap();
     fs::write(at.join("legacy.txt"), b"safe").unwrap();
+    let previous = start(root, 8).finish(Status::Completed, Some(0)).unwrap();
+    let old_id = "run-37338170-f921-4ec0-bad6-ecdfbd74fed3";
+    fs::rename(at.join(filename(&previous.id)), at.join(filename(old_id))).unwrap();
+    c.execute(
+        "UPDATE codemode_bash_output SET id=?1 WHERE id=?2",
+        params![old_id, previous.id],
+    )
+    .unwrap();
+    assert!(
+        lookup(root, Scope::Worker, "chat", old_id)
+            .unwrap()
+            .is_none()
+    );
     super::super::install(&c).unwrap();
     super::super::install(&c).unwrap();
     let (log, bytes) = read(root, &id);
@@ -194,6 +207,16 @@ fn restart_recovers_abandoned_prefix_and_removes_only_its_own_orphans() {
         (Status::Interrupted, None, true)
     );
     assert!(!orphan.exists());
+    assert!(!at.join(filename(old_id)).exists());
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM codemode_bash_output WHERE ordinal=8",
+            [],
+            |r| r.get::<_, u32>(0)
+        )
+        .unwrap(),
+        0
+    );
     assert_eq!(fs::read(at.join("legacy.txt")).unwrap(), b"safe");
     drop(dir);
 }

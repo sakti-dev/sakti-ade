@@ -20,12 +20,17 @@ use std::{
     },
     path::{Component, Path, PathBuf},
 };
-use uuid::Uuid;
-
 const CAP: usize = 2 * 1024 * 1024;
 // Reserve a whole slot, even for an empty file or an active writer. At most
 // 64 MiB of retained bodies and 32 command receipts; no unbounded empty logs.
 const SLOTS: usize = 32;
+const ID_PREFIX: &str = "run-";
+const ID_CHARS: [char; 32] = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'j',
+    'k', 'm', 'n', 'p', 'q', 'r', 's', 't', 'v', 'w', 'x', 'y', 'z',
+];
+const ID_SUFFIX_LEN: usize = 12;
+pub(crate) const ID_LEN: usize = ID_PREFIX.len() + ID_SUFFIX_LEN;
 const UNAVAILABLE: &str = "Bash output unavailable";
 const DDL: &str = include_str!("../../../sql/migrations/startup-codemode-bash-output.sql");
 const RECEIPT: &str = "SELECT conversation_id,turn_id,script_id,ordinal,project_id,root_path,
@@ -143,16 +148,21 @@ impl Log {
             && identity(cwd).is_ok_and(|id| id == self.dirs.1)
     }
 }
-fn valid_id(id: &str) -> bool {
-    id.strip_prefix("run-").is_some_and(|s| {
-        s.len() == 36
-            && Uuid::parse_str(s).is_ok_and(|u| {
-                u.get_version_num() == 4
-                    && u.get_variant() == uuid::Variant::RFC4122
-                    && u.hyphenated().to_string() == s
-            })
+pub(crate) fn id_pattern() -> String {
+    let alphabet: String = ID_CHARS.iter().collect();
+    format!("^{ID_PREFIX}[{alphabet}]{{{ID_SUFFIX_LEN}}}$")
+}
+
+pub(crate) fn valid_id(id: &str) -> bool {
+    id.strip_prefix(ID_PREFIX).is_some_and(|suffix| {
+        suffix.len() == ID_SUFFIX_LEN && suffix.chars().all(|c| ID_CHARS.contains(&c))
     })
 }
+
+fn new_id() -> String {
+    format!("{ID_PREFIX}{}", nanoid::nanoid!(ID_SUFFIX_LEN, &ID_CHARS))
+}
+
 fn filename(id: &str) -> String {
     format!("{id}.bashlog")
 }
@@ -163,10 +173,14 @@ fn spool(dir: &File, at: &Path, id: &str) -> io::Result<File> {
     if !valid_id(id) {
         return Err(invalid());
     }
+    open_spool(dir, &at.join(filename(id)))
+}
+
+fn open_spool(dir: &File, path: &Path) -> io::Result<File> {
     let pin = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
-        .open(at.join(filename(id)))?;
+        .open(path)?;
     let m = pin.metadata()?;
     if !m.is_file() || m.nlink() != 1 || m.uid() != dir.metadata()?.uid() || m.mode() & 0o077 != 0 {
         return Err(invalid());
@@ -274,22 +288,39 @@ impl Writer {
         let db = connect(root.join("host.sqlite3"), Policy::Worker).map_err(unavailable)?;
         let tx = begin_immediate(&db).map_err(unavailable)?;
         let (dir, at) = artifact_dir(root, true).map_err(unavailable)?;
-        let id = format!("run-{}", Uuid::new_v4());
         // Allocate the call key before pruning: a duplicate reservation must not evict an older log.
-        tx.execute("INSERT INTO codemode_bash_output(id,scope,conversation_id,turn_id,script_id,
+        let mut reservation = None;
+        for _ in 0..8 {
+            let id = new_id();
+            let inserted = tx.execute("INSERT INTO codemode_bash_output(id,scope,conversation_id,turn_id,script_id,
             ordinal,project_id,root_path,cwd_path,root_identity,cwd_identity,file_identity,
-            command,state,started_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,x'',?12,'writing',?13)",
+            command,state,started_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,x'',?12,'writing',?13)
+            ON CONFLICT(id) DO NOTHING",
             params![id, owner.scope.key(), owner.conversation_id, owner.turn_id, owner.script_id,
                 owner.ordinal, owner.project_id, owner.worktree_root.as_os_str().as_bytes(),
                 owner.cwd.as_os_str().as_bytes(), dirs.0, dirs.1, command, now()]).map_err(unavailable)?;
-        let path = at.join(filename(&id));
-        let file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
-            .map_err(unavailable)?;
+            if inserted == 0 {
+                continue;
+            }
+            let path = at.join(filename(&id));
+            match OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)
+            {
+                Ok(file) => {
+                    reservation = Some((id, path, file));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    delete_row(&tx, &id).map_err(unavailable)?;
+                }
+                Err(e) => return Err(unavailable(e)),
+            }
+        }
+        let (id, path, file) = reservation.ok_or(UNAVAILABLE)?;
         let publish = || -> Result<(), String> {
             if !lock(&file, true).map_err(unavailable)? {
                 return Err(UNAVAILABLE.into());
@@ -584,10 +615,11 @@ pub(super) fn install(c: &Connection) -> rusqlite::Result<()> {
     for entry in fs::read_dir(&at).map_err(fail)? {
         let entry = entry.map_err(fail)?;
         let name = entry.file_name();
+        // Sweep retired formats as well as current IDs within the Bash spool namespace.
         let Some(id) = name
             .to_str()
             .and_then(|s| s.strip_suffix(".bashlog"))
-            .filter(|s| valid_id(s))
+            .filter(|s| s.starts_with(ID_PREFIX))
         else {
             continue;
         };
@@ -597,7 +629,7 @@ pub(super) fn install(c: &Connection) -> rusqlite::Result<()> {
             |r| r.get(0),
         )?;
         if !found {
-            match spool(&dir, &at, id) {
+            match open_spool(&dir, &entry.path()) {
                 Ok(file) if lock(&file, true).map_err(fail)? => {
                     fs::remove_file(at.join(filename(id))).map_err(fail)?;
                 }
