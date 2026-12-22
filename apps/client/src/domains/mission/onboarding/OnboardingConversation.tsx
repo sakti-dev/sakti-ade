@@ -6,6 +6,7 @@ import { ChatComposer } from "~/domains/chat/components/ChatComposer";
 import { ChatTurn } from "~/domains/chat/components/ChatTurn";
 import { ChatWindow } from "~/domains/chat/components/ChatWindow";
 import { useChatStream } from "~/domains/chat/useChatStream";
+import { pendingApprovalIds } from "~/domains/chat/stream-wire";
 import { ChatMarkdown } from "~/domains/chat/components/ChatMarkdown";
 import { TransitionCard } from "~/domains/chat/components/TransitionCard";
 import { ExploreTranscript, type ChatDocument } from "~/domains/chat/components/ExploreRunTabs";
@@ -316,6 +317,9 @@ export function OnboardingConversation(props: {
                 permission={permission()}
                 agentName="Onboarding agent"
                 streaming={session()?.state === "running"}
+                approvalPending={
+                  pendingApprovalIds(stream().get(session()?.attempt ?? "")).length > 0
+                }
                 canQueue={!busy() && !!text().trim()}
                 canStop={!busy() && session()?.state === "running"}
                 onStop={() => {

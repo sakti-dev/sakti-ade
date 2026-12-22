@@ -1,7 +1,13 @@
 import { cleanup, effect, signal, untracked } from "nsh";
 import { nonblank, sameSelection } from "~/domains/mission/wire";
 import type { AgentSelection } from "~/contracts/agent-selection";
-import { loadTranscript, WorkerChatError, writeChat, type WorkerWrite } from "./api";
+import {
+  dismissWorkerApprovals,
+  loadTranscript,
+  WorkerChatError,
+  writeChat,
+  type WorkerWrite,
+} from "./api";
 import { workerTurns } from "./turns";
 import type { WorkerSnapshot, WorkerTarget } from "./wire";
 
@@ -25,6 +31,7 @@ export function useWorkerConversation(
   const data = signal<WorkerSnapshot | null>(null);
   const draft = signal("");
   const notice = signal("");
+  const approvalIssue = signal("");
   const pending = signal(false);
   const uncertain = signal<WorkerWrite | null>(null);
   const finished = signal(false);
@@ -50,6 +57,12 @@ export function useWorkerConversation(
     if (op.kind === "finish") finished.set(true);
     else if (op.kind === "message" && draft().trim() === op.text) draft.set("");
     notice.set("");
+    if (op.kind === "message" && op.dismissApprovals?.length) {
+      void dismissWorkerApprovals(op.dismissApprovals, owner.signal).catch(() => {
+        if (!owner.signal.aborted)
+          approvalIssue.set("Message queued. Could not dismiss the permission request.");
+      });
+    }
   }
 
   async function refresh() {
@@ -93,6 +106,7 @@ export function useWorkerConversation(
     clearTimeout(timer);
     ++generation;
     pending.set(true);
+    approvalIssue.set("");
     try {
       await writeChat(target, op, owner.signal);
       if (!owner.signal.aborted) settle(op);
@@ -123,7 +137,7 @@ export function useWorkerConversation(
   return {
     data,
     draft,
-    notice,
+    notice: () => notice() || approvalIssue(),
     pending,
     uncertain,
     finished,
@@ -142,13 +156,14 @@ export function useWorkerConversation(
     canResume: () =>
       current() && fresh() && !!data()?.user_control?.can_resume && !pending() && !uncertain(),
     refresh,
-    send(selection?: AgentSelection) {
+    send(selection?: AgentSelection, dismissApprovals?: readonly string[]) {
       if (available() && nonblank(draft().trim(), 8192) && !draft().includes("\0"))
         return submit({
           kind: "message",
           requestId: crypto.randomUUID(),
           text: draft().trim(),
           selection,
+          dismissApprovals,
         });
     },
     finish() {

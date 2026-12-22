@@ -49,6 +49,17 @@ export type StreamFrame = StreamTarget & {
   event: Event;
 };
 
+export function pendingApprovalIds(frames: readonly StreamFrame[] | undefined) {
+  const pending = new Set<string>();
+  for (const { event } of frames ?? []) {
+    if (event.type === "turn_finished") return [];
+    if (event.type === "approval_pending" && event.approval.status === "pending")
+      pending.add(event.approval.approval_id);
+    if (event.type === "approval_resolved") pending.delete(event.approval_id);
+  }
+  return [...pending];
+}
+
 export function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

@@ -394,6 +394,43 @@ test("Worker release preview resolves permission inside the streamed timeline", 
   await app.waitFor("text:✓ Approved");
 });
 
+test("Steering a Worker queues the message and dismisses its pending permission", async () => {
+  const app = await open("./ReleasePreview.tsx", {
+    width: 1120,
+    height: 1050,
+    platform: "linux",
+    reducedMotion: true,
+  });
+  await app.press("label:Scenario");
+  await app.press("Worker · waiting for permission");
+  await app.press("label:Open Worker: API implementation");
+  await app.waitFor("Permission requested");
+  await app.type("label:Message Worker", "Use the checked-in fixtures instead");
+  await app.press("label:Steer Worker");
+  await app.waitFor("Use the checked-in fixtures instead");
+  await app.waitFor("Permission denied. I’ll continue with the checked-in fixtures.");
+  await app.waitFor("I ran the focused tests in the simulated worktree.");
+  expect(app.shows("Permission requested")).toBe(false);
+});
+
+test("Steering Onboarding ends the permission wait and sends the follow-up once", async () => {
+  const app = await open("./ReleasePreview.tsx", {
+    width: 1120,
+    height: 1050,
+    platform: "linux",
+    reducedMotion: true,
+  });
+  await app.press("label:Scenario");
+  await app.press("Onboarding · waiting for permission");
+  await app.waitFor("Permission requested");
+  await app.type("label:Message Onboarding agent", "Skip the generator");
+  await app.press("label:Steer Onboarding agent");
+  await app.waitFor("I’ll follow that direction.");
+  expect(app.texts().filter((text) => text === "Skip the generator")).toHaveLength(1);
+  expect(app.shows("Permission requested")).toBe(false);
+  expect(app.shows("Follow-up queued")).toBe(false);
+});
+
 test("release fixture shows activity details and the hover timestamp", async () => {
   const app = await open("./ReleasePreview.tsx", {
     width: 1120,

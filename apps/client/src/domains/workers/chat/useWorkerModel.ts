@@ -67,7 +67,7 @@ export function useWorkerModel(
   effect(() => {
     if (!visible()) untracked(() => picker.setOpen(false));
   });
-  function send(confirmed = false) {
+  function send(confirmed = false, dismissApprovals?: readonly string[]) {
     if (!canSend()) return;
     if (handoff() && !confirmed) {
       confirming.set(true);
@@ -75,7 +75,7 @@ export function useWorkerModel(
     }
     const selection = next();
     confirming.set(false);
-    void chat.send(selection)?.then(() => {
+    void chat.send(selection, dismissApprovals)?.then(() => {
       if (!chat.notice() && selection && sameSelection(selection, candidate() ?? null))
         picker.selection.set(null);
     });

@@ -5,6 +5,7 @@ import type { MissionTurn } from "~/contracts/specify";
 import { ChatTurn } from "~/domains/chat/components/ChatTurn";
 import { ChatWindow } from "~/domains/chat/components/ChatWindow";
 import { useChatStream } from "~/domains/chat/useChatStream";
+import { pendingApprovalIds } from "~/domains/chat/stream-wire";
 import { ExploreRunTabs } from "~/domains/chat/components/ExploreRunTabs";
 import { TransitionCard } from "~/domains/chat/components/TransitionCard";
 import { ActionButton } from "~/shared/ui/plan-controls";
@@ -35,7 +36,7 @@ export function SpecifyConversation(props: {
   retryBusy?: boolean;
   checkpoint?: JSX.Element;
   proposalDocuments?: JSX.Element;
-  composer?: (contextUsage?: JSX.Element) => JSX.Element;
+  composer?: (contextUsage: JSX.Element | undefined, approvalPending: () => boolean) => JSX.Element;
   showComposer: boolean;
   readOnlyModel?: JSX.Element;
   onOpenExplore?: (run: () => ExploreRun) => void;
@@ -44,6 +45,10 @@ export function SpecifyConversation(props: {
   const stream = useChatStream(() =>
     props.conversationId ? { scope: "specify", id: props.conversationId } : undefined,
   );
+  const approvalPending = () =>
+    pendingApprovalIds(
+      stream().get(props.turns.find((turn) => turn.status === "running")?.turn_id ?? ""),
+    ).length > 0;
   const renderChat = (openRun: (run: ExploreRun) => void) => (
     <ChatWindow
       turns={props.turns}
@@ -54,7 +59,7 @@ export function SpecifyConversation(props: {
       showComposer={props.showComposer}
       readOnlyModel={props.readOnlyModel}
       checkpoint={props.checkpoint}
-      composer={props.composer}
+      composer={(contextUsage) => props.composer?.(contextUsage, approvalPending)}
       context={props.context}
 
       renderTurn={(turn) => (

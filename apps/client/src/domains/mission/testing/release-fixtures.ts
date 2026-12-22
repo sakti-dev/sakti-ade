@@ -171,6 +171,7 @@ export const scenarios = [
   { value: "merged-cli", title: "Done · CLI merge recovered", mission: 4 },
   { value: "unavailable", title: "Captain · runtime unavailable", mission: -1 },
   { value: "onboarding-ready", title: "Onboarding · reviewed files", mission: -1 },
+  { value: "onboarding-permission", title: "Onboarding · waiting for permission", mission: -1 },
   { value: "onboarding-no-changes", title: "Onboarding · no file changes", mission: -1 },
 ] as const;
 
@@ -310,6 +311,9 @@ export function createReleasePreview(scenario: Scenario) {
   };
   const onboarding = scenario.value.startsWith("onboarding-");
   const noOnboardingChanges = scenario.value === "onboarding-no-changes";
+  const onboardingPermissionScenario = scenario.value === "onboarding-permission";
+  let onboardingWaiting = onboardingPermissionScenario;
+  let onboardingFollowUp = "";
   let onboardingDone = false;
   let onboardingPermission: PermissionMode = "accept_edits";
   const onboardingMission = () => ({
@@ -536,7 +540,12 @@ export function createReleasePreview(scenario: Scenario) {
     return snapshot;
   }
   function drainWorker(chat: PreviewWorkerChat, attempt: string) {
-    if (chat.paused || chat.messages.some(({ status }) => status === "dispatching")) return;
+    if (
+      chat.paused ||
+      chat.replies.some(({ running }) => running) ||
+      chat.messages.some(({ status }) => status === "dispatching")
+    )
+      return;
     const next = chat.messages.find(({ status }) => status === "queued");
     if (!next) return;
     next.status = "dispatching";
@@ -593,8 +602,11 @@ export function createReleasePreview(scenario: Scenario) {
       result !== "denied"
         ? "Permission granted. I ran the fixture generator and resumed the focused tests."
         : "Permission denied. I’ll continue with the checked-in fixtures.";
-    const initial = turnsByAttempt.get(activeAttempt(seeds[1]))?.replies[0];
+    const attempt = activeAttempt(seeds[1]);
+    const chat = turnsByAttempt.get(attempt);
+    const initial = chat?.replies[0];
     if (initial) Object.assign(initial, { text: workerState, running: false });
+    if (chat) drainWorker(chat, attempt);
   }
 
   function stream(target: StreamTarget) {
@@ -731,12 +743,14 @@ export function createReleasePreview(scenario: Scenario) {
       turn(
         onboardingId,
         onboardingReply,
-        "completed",
+        onboardingWaiting ? "running" : "completed",
         {
           ...activity("inspect_project", 9),
           calls: [{ ordinal: 1, kind: "read", path: "AGENTS.md", status: "completed" }],
         },
         "Review the project instructions",
+        undefined,
+        onboardingWaiting,
       );
     } else if (target.scope === "subagent") {
       const child = plan
@@ -1072,6 +1086,18 @@ export function createReleasePreview(scenario: Scenario) {
         return respond({ source: source[path] });
       }
       if (match[2] === "onboarding") {
+        if (onboardingPermissionScenario && method === "POST" && body.action === "stop") {
+          if (!onboardingWaiting || body.attempt !== onboardingId)
+            return respond({ message: "Request already ended." }, 409);
+          onboardingWaiting = false;
+          return respond({ mission_id: onboardingId, status: "stopped" });
+        }
+        if (onboardingPermissionScenario && method === "POST" && body.action === "message") {
+          if (onboardingWaiting || onboardingFollowUp)
+            return respond({ message: "This turn cannot accept a message." }, 409);
+          onboardingFollowUp = body.text;
+          return respond({ mission_id: onboardingId, status: "discussing" }, 202);
+        }
         if (method === "POST" && body.action === "set_permission_mode") {
           if (
             !isPermissionMode(body.permission_mode) ||
@@ -1090,7 +1116,13 @@ export function createReleasePreview(scenario: Scenario) {
           mission_id: onboardingId,
           session: {
             attempt: onboardingId,
-            state: onboardingDone ? "done" : "ready",
+            state: onboardingDone
+              ? "done"
+              : onboardingWaiting
+                ? "running"
+                : onboardingPermissionScenario
+                  ? "discussing"
+                  : "ready",
             permission_mode: onboardingPermission,
             branch: "main",
             notice: null,
@@ -1100,6 +1132,15 @@ export function createReleasePreview(scenario: Scenario) {
                 user: "Investigate this project.",
                 assistant: onboardingReply,
               },
+              ...(onboardingFollowUp
+                ? [
+                    {
+                      turn_id: id(197),
+                      user: onboardingFollowUp,
+                      assistant: "I’ll follow that direction.",
+                    },
+                  ]
+                : []),
             ],
             changes: draftChanges,
           },

@@ -4,6 +4,7 @@ import { ChatComposer } from "~/domains/chat/components/ChatComposer";
 import { ChatTurn } from "~/domains/chat/components/ChatTurn";
 import { ChatWindow } from "~/domains/chat/components/ChatWindow";
 import { useChatStream } from "~/domains/chat/useChatStream";
+import { pendingApprovalIds } from "~/domains/chat/stream-wire";
 import type { ChatDocument } from "~/domains/chat/components/ExploreRunTabs";
 import type { ReferenceScope } from "~/domains/mission/specify/references";
 import { ActionButton } from "~/shared/ui/plan-controls";
@@ -80,6 +81,10 @@ export function WorkerChatPanel(props: {
   const stoppable = () =>
     props.current && !!chat.data()?.user_control?.can_stop && !chat.finished();
   const action = () => (stoppable() ? (chat.draft().trim() ? "steer" : "stop") : "send");
+  function send(confirmed = false) {
+    const reply = chat.data()?.replies.findLast(({ running }) => running);
+    model.send(confirmed, pendingApprovalIds(stream().get(reply?.operation_id ?? "")));
+  }
   const unsentText = () => {
     const last = chat.data()?.messages.at(-1);
     return last?.selection && last.status === "undelivered" && !chat.draft()
@@ -299,7 +304,7 @@ export function WorkerChatPanel(props: {
                   variant="secondary"
                   onPress={() => model.confirming.set(false)}
                 />
-                <ActionButton label="Handoff and send" onPress={() => model.send(true)} />
+                <ActionButton label="Handoff and send" onPress={() => send(true)} />
               </View>
             </If>
             <If when={chat.canFinish()}>
@@ -346,7 +351,7 @@ export function WorkerChatPanel(props: {
               picker={model.picker}
               defaultSelection={model.current()}
               onChange={chat.draft.set}
-              onSend={() => model.send()}
+              onSend={send}
             />
           </View>
         )}

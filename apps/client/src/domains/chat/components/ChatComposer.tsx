@@ -21,6 +21,7 @@ export function ChatComposer(props: {
   action?: "send" | "steer" | "stop";
   agentName?: string;
   streaming?: boolean;
+  approvalPending?: boolean;
   canQueue?: boolean;
   onStop?: () => void;
   canStop?: boolean;
@@ -30,6 +31,7 @@ export function ChatComposer(props: {
   const fieldHeight = signal(53);
   const focused = signal(false);
   const queued = signal<string | null>(null);
+  let stopRequested = false;
   const action = () =>
     props.action ??
     (props.streaming
@@ -41,12 +43,26 @@ export function ChatComposer(props: {
     props.action === undefined && props.streaming ? !!props.canQueue : props.canSend;
   function submit() {
     if (action() === "stop" || !canSubmit()) return;
-    if (props.action === undefined && props.streaming) queued.set(props.value);
-    else props.onSend();
+    if (props.action === undefined && props.streaming) {
+      stopRequested = false;
+      queued.set(props.value);
+    } else props.onSend();
   }
   effect(() => {
     const message = queued();
-    if (message === null || props.streaming || !props.canSend) return;
+    if (message === null) return;
+    if (props.streaming) {
+      if (props.approvalPending && props.canStop && !stopRequested) {
+        const timer = setTimeout(() => {
+          if (queued() !== message || !props.approvalPending || !props.canStop) return;
+          stopRequested = true;
+          props.onStop?.();
+        }, 0);
+        cleanup(() => clearTimeout(timer));
+      }
+      return;
+    }
+    if (!props.canSend) return;
     const timer = setTimeout(() => {
       if (queued() !== message || props.streaming || !props.canSend) return;
       queued.set(null);

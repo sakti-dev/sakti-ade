@@ -712,7 +712,7 @@ function Panel(p: Props) {
               readOnly
             />
           }
-          composer={(contextUsage) => (
+          composer={(contextUsage, approvalPending) => (
             <View class="gap-2">
               <If when={p.showLeaderComposer && chat() && !chat()?.can_message_leader}>
                 <Text class="text-xs text-muted-foreground">
@@ -742,6 +742,7 @@ function Panel(p: Props) {
                 label={p.showLeaderComposer ? "Message Leader" : "Message Specify"}
                 agentName={p.showLeaderComposer ? "Leader" : "Specify"}
                 streaming={!!activeTurn()}
+                approvalPending={approvalPending()}
                 canQueue={canQueue()}
                 canStop={canStop()}
                 onStop={cancel}

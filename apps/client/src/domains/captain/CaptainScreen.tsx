@@ -8,6 +8,7 @@ import { ChatTurn } from "~/domains/chat/components/ChatTurn";
 import { ChatWindow } from "~/domains/chat/components/ChatWindow";
 import { ExploreRunTabs } from "~/domains/chat/components/ExploreRunTabs";
 import { useChatStream } from "~/domains/chat/useChatStream";
+import { pendingApprovalIds } from "~/domains/chat/stream-wire";
 import { useCaptainProposals } from "./hooks/useCaptainProposals";
 import type { useModelPicker } from "~/domains/agents/useModelPicker";
 import { ActionButton } from "~/shared/ui/plan-controls";
@@ -196,6 +197,9 @@ export function CaptainScreen(props: {
                   canSend={canSend()}
                   agentName="Captain"
                   streaming={running()}
+                  approvalPending={
+                    pendingApprovalIds(stream().get(turns().at(-1)?.request_id ?? "")).length > 0
+                  }
                   canQueue={canQueue()}
                   canStop={canStop()}
                   onStop={() => void stop()}

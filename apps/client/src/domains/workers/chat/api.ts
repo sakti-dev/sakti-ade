@@ -88,7 +88,13 @@ export async function loadTranscript(
 }
 
 export type WorkerWrite =
-  | { kind: "message"; requestId: string; text: string; selection?: AgentSelection }
+  | {
+      kind: "message";
+      requestId: string;
+      text: string;
+      selection?: AgentSelection;
+      dismissApprovals?: readonly string[];
+    }
   | { kind: "finish" | "stop" | "resume" | "help"; requestId: string };
 
 export async function writeChat(target: WorkerTarget, op: WorkerWrite, signal: AbortSignal) {
@@ -128,4 +134,22 @@ export async function writeChat(target: WorkerTarget, op: WorkerWrite, signal: A
     (op.kind === "finish" && x.attempt_id !== identity.attempt_id)
   )
     throw new Error("Invalid Worker action receipt");
+}
+
+export async function dismissWorkerApprovals(ids: readonly string[], owner: AbortSignal) {
+  await Promise.all(
+    ids.map(async (id) => {
+      const response = await fetch(
+        hostOrigin + "/v1/codemode/approvals/" + encodeURIComponent(id),
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ decision: "deny" }),
+          signal: AbortSignal.any([owner, AbortSignal.timeout(5000)]),
+        },
+      );
+      if (!response.ok && ![404, 409, 410].includes(response.status))
+        throw new Error("Permission dismissal unavailable");
+    }),
+  );
 }
