@@ -77,7 +77,7 @@ fn sensitive_key(s: &str) -> bool {
                 | "_meta"
         )
 }
-fn risky(s: &str, root: &Path) -> bool {
+fn risky(s: &str, root: &Path, hide_home_paths: bool) -> bool {
     let t = s.to_ascii_lowercase();
     let markers = [
         "authorization",
@@ -135,14 +135,13 @@ fn risky(s: &str, root: &Path) -> bool {
         "mistral_api",
         "openai_api",
         "-----begin",
-        "/home/",
-        "/users/",
         "/.config/",
         "/.ssh/",
         "/.aws/",
         "file://",
     ];
     (!root.as_os_str().is_empty() && root.to_str().is_some_and(|r| s.contains(r)))
+        || (hide_home_paths && (t.contains("/home/") || t.contains("/users/")))
         || markers.iter().any(|p| t.contains(p))
         || t.split_whitespace()
             .any(|s| s.contains("://") && s.contains('@'))
@@ -170,7 +169,7 @@ fn scrub(v: &mut Value, root: &Path, changed: &mut bool) {
     match v {
         Value::Object(m) => {
             m.retain(|k, _| {
-                let ok = !risky(k, root);
+                let ok = !risky(k, root, true);
                 *changed |= !ok;
                 ok
             });
@@ -188,7 +187,7 @@ fn scrub(v: &mut Value, root: &Path, changed: &mut bool) {
                 scrub(v, root, changed)
             }
         }
-        Value::String(s) if risky(s, root) => {
+        Value::String(s) if risky(s, root, true) => {
             *s = MARK.into();
             *changed = true
         }
@@ -233,7 +232,8 @@ fn head(s: &str, n: usize) -> &str {
 }
 fn write_str(w: &mut Prefix, s: &str, root: &Path, quoted: bool) -> io::Result<()> {
     let part = head(s, PREVIEW + 256);
-    if risky(part, root) {
+    // Ordinary checkout paths are useful when displaying a tool result in chat.
+    if risky(part, root, false) {
         return if quoted {
             serde_json::to_writer(w, MARK).map_err(io::Error::other)
         } else {
@@ -263,7 +263,7 @@ fn write_value(w: &mut Prefix, v: &Value, root: &Path) -> io::Result<()> {
                 if i >= 4096 {
                     return Err(io::ErrorKind::WriteZero.into());
                 }
-                if k.len() > 1024 || risky(k, root) {
+                if k.len() > 1024 || risky(k, root, false) {
                     continue;
                 }
                 if !first {
@@ -507,7 +507,7 @@ impl Trace {
             s.len() <= 128
                 && !s.is_empty()
                 && !s.chars().any(char::is_control)
-                && !risky(s, &self.0.root)
+                && !risky(s, &self.0.root, true)
         };
         let call = call.and_then(|c| match c {
             Value::String(s) if safe_id(s) => Some(s.clone()),
@@ -710,6 +710,26 @@ mod bounds_tests {
         assert_eq!(sanitized(&large, root), (Value::Null, false, true));
         let small = preview(&large, root, false);
         assert!(small.contains('界') && small.ends_with(CUT) && small.len() <= PREVIEW);
+    }
+
+    #[test]
+    fn chat_preview_keeps_project_paths_and_hides_private_values() {
+        let root = Path::new("/home/example/.sakti");
+        let content = "See /home/example/project/AGENTS.md and /Users/example/project/README.md.";
+        let v = json!({
+            "content": content,
+            "home_config": "/home/example/.ssh/id_ed25519",
+            "state_path": "/home/example/.sakti/state.sqlite",
+            "credentials": "fixture credentials",
+        });
+        let rendered: Value = serde_json::from_str(&preview(&v, root, false)).unwrap();
+        assert_eq!(rendered["content"], content);
+        for key in ["home_config", "state_path", "credentials"] {
+            assert_eq!(rendered[key], MARK, "{key}");
+        }
+        let (capture, redacted, truncated) = sanitized(&v, root);
+        assert!(redacted && !truncated);
+        assert_eq!(capture["content"], MARK);
     }
 
     #[test]
