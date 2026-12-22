@@ -19,6 +19,7 @@ use sakti_protocol::{
 };
 use sakti_runtime_contract::{
     DispatchState, RunErrorCode, RunFailure, RunPort, RunPurpose, RunRequest,
+    prompts::tools::codemode::BASH_OUTPUT_FILTER,
 };
 use serde_json::{Value, json};
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -548,6 +549,8 @@ fn describe_grant(
     }
     let mut out = String::from(CODEMODE_TOOL_DESCRIPTION);
     if bare.contains("bash") {
+        out.push('\n');
+        out.push_str(BASH_OUTPUT_FILTER.trim_end());
         if default_cwd {
             out.push_str("\nRun shell commands with bash({command: ...}) inside code.");
         }

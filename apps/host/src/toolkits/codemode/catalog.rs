@@ -168,10 +168,11 @@ pub(super) fn builtins() -> Vec<ToolDoc> {
         ),
     );
     bash.omit_project_for_single_project = false;
-    bash.examples.extend([
-        r#"return text(await bash({ command: "npm run test", pipe: "grep FAIL" }));"#.into(),
-        r#"return text(await bash({ id: "<Output ID from the earlier receipt>", pipe: "grep -C 3 FAIL" }));"#.into(),
-    ]);
+    bash.examples = tool_prompts::workspace::BASH
+        .example
+        .lines()
+        .map(str::to_owned)
+        .collect();
     tools.push(bash);
     let mut web_fetch_doc = documented(
         "web_fetch",

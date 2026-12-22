@@ -210,7 +210,11 @@ fn catalog_view_and_named_discovery_match_and_track_visible_changes_only() {
         assert!(input.contains(field), "{input}");
     }
     assert!(!input.contains("project") && !input.contains("tools."));
-    assert!(doc.contains("return text(await bash(") && doc.contains("Search again: await bash("));
+    let run = r#"return text(await bash({ command: "npm run test", pipe: "grep FAIL" }));"#;
+    let replay = r#"return text(await bash({ id: "<Output ID from the earlier receipt>", pipe: "grep -C 3 FAIL" }));"#;
+    assert!(doc.contains(&format!("{run}\n{replay}")));
+    assert!(doc.contains("Keep pipelines that are part of the operation inside command."));
+    assert!(doc.contains("Search again: await bash("));
     let schema = &registry.tools["bash"].input_schema;
     let arms = schema["oneOf"].as_array().unwrap();
     assert_eq!(arms.len(), 2);
@@ -253,6 +257,7 @@ fn outer_descriptor_reflects_active_role_authority_and_domain_groups() {
         "Tools: apply_patch, bash, edit, find, grep, hashline_edit, ls, read, web_fetch, write."
     ));
     assert!(worker_with_auth.contains("return text(...values)"));
+    assert!(worker_with_auth.contains("Sakti saves the command's output before filtering"));
     assert!(worker_with_auth.contains("Groups: codedb, script, worker."));
     assert!(!worker_with_auth.contains("git"));
 
@@ -264,6 +269,7 @@ fn outer_descriptor_reflects_active_role_authority_and_domain_groups() {
         &["worker.complete".into()],
     );
     assert!(!worker_no_auth.contains("bash"));
+    assert!(!worker_no_auth.contains("before filtering"));
 
     let specify = port::render_descriptor_description(
         &r,

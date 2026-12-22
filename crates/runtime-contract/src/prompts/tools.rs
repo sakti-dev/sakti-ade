@@ -94,6 +94,8 @@ pub mod codedb {
 
 pub mod codemode {
     pub const DESCRIPTION: &str = include_str!("../../prompts/tools/codemode/description.md");
+    pub const BASH_OUTPUT_FILTER: &str =
+        include_str!("../../prompts/tools/codemode/bash-output-filter.md");
     pub const FILE_DISCOVERY_FALLBACK: &str =
         include_str!("../../prompts/tools/codemode/file-discovery-fallback.md");
     pub const MCP_RESULT_GUIDE: &str =
