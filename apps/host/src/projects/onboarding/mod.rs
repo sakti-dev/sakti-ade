@@ -44,6 +44,7 @@ enum Error {
     Unknown,
     Invalid,
     Conflict,
+    CompletionConflict(String),
     Unsettled,
     Git,
     Runtime,
@@ -63,6 +64,9 @@ impl From<serde_json::Error> for Error {
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let (status, message) = match self {
+            Self::CompletionConflict(message) => {
+                return (StatusCode::CONFLICT, Json(json!({ "message": message }))).into_response();
+            }
             Self::Unknown => (StatusCode::NOT_FOUND, "Project not found."),
             Self::Invalid => (StatusCode::BAD_REQUEST, "Invalid onboarding request."),
             Self::Conflict => (
@@ -188,6 +192,8 @@ struct Session {
     draft_workflow_skills: Option<[Vec<String>; 4]>,
     #[serde(default)]
     integration_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    integration_base: Option<String>,
     #[serde(default)]
     notice: Option<String>,
     #[serde(default)]
@@ -646,10 +652,7 @@ async fn mutate_owned(
                      WHERE scope='onboarding' AND conversation_id=?1 AND status='running')",
                     [&id], |r| r.get(0),
                 )?;
-                let legacy_unknown = s.state == Phase::Failed && s.admission.is_none()
-                    && (s.restart_interrupted || s.recovery.as_ref().is_some_and(|e| e.witness.is_none())
-                        || s.notice.as_deref() == Some("Host restarted. Send a message to continue."));
-                if unsettled_tools || legacy_unknown || s.restart_interrupted || s.stop_requested {
+                if unsettled_tools {
                     return Err(Error::Unsettled);
                 }
                 if s.pending_dirty_commit.as_ref().is_some_and(|p| p.authorized_oid.is_some()) || s.integration_oid.is_some()
@@ -673,10 +676,13 @@ async fn mutate_owned(
                 // A new picker choice is not a rejection or approval. Retain the
                 // staged proposal and review evidence; only a fresh ready tool
                 // decision can make Complete actionable for the new attempt.
-                // A settled failure can still have executed its prompt. Start
-                // a fresh provider session from completed exchanges and the
-                // current draft, leaving the failed exchange in the transcript.
-                if s.uncertain_dispatch {
+                // Recovery fences govern replay. For a new message after an
+                // interrupted turn, start from completed exchanges and the
+                // saved draft without reopening an ambiguous provider session.
+                let legacy_unknown = s.state == Phase::Failed && s.admission.is_none()
+                    && (s.recovery.as_ref().is_some_and(|e| e.witness.is_none())
+                        || s.notice.as_deref() == Some("Host restarted. Send a message to continue."));
+                if s.uncertain_dispatch || s.restart_interrupted || s.stop_requested || legacy_unknown {
                     s.position = None;
                     s.native_checkpoint = None;
                     s.pi_checkpoint = None;
@@ -1043,6 +1049,7 @@ fn start_session(repo: &GitCheckout, path: &std::path::Path) -> Result<Session> 
         ready_payload: None,
         draft_workflow_skills: None,
         integration_oid: None,
+        integration_base: None,
         notice: None,
         workflow: None,
     })
@@ -1141,30 +1148,36 @@ fn complete(
     if git::identify(repo, path)?.commit != base || git::branch(repo)? != s.branch {
         return Err(Error::Conflict);
     }
-    let target = match &s.integration_oid {
-        Some(oid) => oid.clone(),
+    let (expected_head, target) = match &s.integration_oid {
+        Some(oid) => (
+            s.integration_base.clone().unwrap_or_else(|| base.clone()),
+            oid.clone(),
+        ),
         None => {
-            if repo.commit != base || git::worktree_diff(path, &base)? != ready.diff {
+            if git::worktree_diff(path, &base)? != ready.diff {
                 return Err(Error::Conflict);
             }
-            let oid = git::candidate(
-                path,
-                &base,
-                &ready.diff.tree_oid,
-                "chore: configure Sakti onboarding",
-            )?;
+            let oid = git::completion_candidate(repo, &base, &ready.diff)?;
+            s.integration_base = Some(repo.commit.clone());
             s.integration_oid = Some(oid.clone());
             save(conn, key, s)?;
-            oid
+            (repo.commit.clone(), oid)
         }
     };
-    if let Err(e) =
-        git::commit_and_integrate_worktree(repo, path, &base, &s.branch, &ready.diff, &target)
-    {
+    if let Err(e) = git::commit_and_integrate_worktree(
+        repo,
+        path,
+        &base,
+        &s.branch,
+        &ready.diff,
+        &expected_head,
+        &target,
+    ) {
         // A known non-integration may be revised or cancelled. Uncertain outcomes keep their journal.
-        if crate::projects::git::checkout(&repo.root)
-            .is_ok_and(|r| r.commit == base && git::branch(&r).is_ok_and(|b| b == s.branch))
-        {
+        if crate::projects::git::checkout(&repo.root).is_ok_and(|r| {
+            r.commit == expected_head && git::branch(&r).is_ok_and(|b| b == s.branch)
+        }) {
+            s.integration_base = None;
             s.integration_oid = None;
             save(conn, key, s)?;
         }

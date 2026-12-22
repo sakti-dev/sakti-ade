@@ -274,11 +274,6 @@ export function OnboardingConversation(props: {
                         />
                       }
                     />
-                    <If when={issue()}>
-                      <Text class="text-sm text-destructive" accessibilityLiveRegion="polite">
-                        {issue()}
-                      </Text>
-                    </If>
                   </>
                 )}
               </If>
@@ -305,7 +300,9 @@ export function OnboardingConversation(props: {
           composer={(contextUsage) => (
             <View class="gap-2">
               <If when={issue() || session()?.notice}>
-                <Text class="text-sm text-destructive">{issue() || session()?.notice}</Text>
+                <Text class="text-sm text-destructive" accessibilityLiveRegion="polite">
+                  {issue() || session()?.notice}
+                </Text>
               </If>
               <ChatComposer
                 inputId="onboarding-message"

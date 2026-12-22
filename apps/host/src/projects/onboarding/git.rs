@@ -566,6 +566,120 @@ pub(super) fn candidate(root: &Path, base: &str, tree: &str, message: &str) -> R
     ]))?)
 }
 
+fn overlaps(path: &str, protected: &[&str]) -> bool {
+    let path = Path::new(path);
+    protected
+        .iter()
+        .map(Path::new)
+        .any(|other| path.starts_with(other) || other.starts_with(path))
+}
+
+fn descends_from(root: &Path, tip: &str, base: &str) -> bool {
+    git(root, &["merge-base", base, tip])
+        .and_then(oid)
+        .as_deref()
+        .ok()
+        == Some(base)
+}
+
+fn completion_collision(reason: &str, paths: &[String]) -> Error {
+    let names = paths
+        .iter()
+        .take(5)
+        .map(|path| format!("{path:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let remaining = paths.len().saturating_sub(5);
+    let suffix = if remaining > 0 {
+        format!(" and {remaining} more")
+    } else {
+        String::new()
+    };
+    Error::CompletionConflict(format!(
+        "{reason} {names}{suffix}. Your onboarding draft is saved."
+    ))
+}
+
+pub(super) fn completion_candidate(
+    repo: &GitCheckout,
+    base: &str,
+    review: &WorktreeDiff,
+) -> Result<String> {
+    let root = &repo.root;
+    no_external_filters(root)?;
+    ordinary_checkout(root)?;
+    let parent = &repo.commit;
+    let tree = if parent == base {
+        review.tree_oid.clone()
+    } else {
+        if !descends_from(root, parent, base) {
+            return Err(Error::CompletionConflict(
+                "The checked-out branch no longer descends from the onboarding baseline. Your onboarding draft is saved.".into(),
+            ));
+        }
+        // The setup files are part of the review even when their bytes were
+        // already correct in the original checkout.
+        let protected: Vec<_> = review
+            .changed_files
+            .iter()
+            .map(String::as_str)
+            .chain([AGENTS, CONFIG])
+            .collect();
+        let conflicts: Vec<_> = files(root, base, parent)?
+            .into_iter()
+            .filter(|path| overlaps(path, &protected))
+            .collect();
+        if !conflicts.is_empty() {
+            return Err(completion_collision(
+                "The checked-out branch changed the reviewed paths",
+                &conflicts,
+            ));
+        }
+        // Combine whole tree entries without writing the real index or working
+        // tree. Resolve one-sided deletions as well as one-sided additions.
+        let temp = tempfile::tempdir().map_err(|_| Error::Git)?;
+        let index = temp.path().join("index");
+        let alt =
+            |args: &[&str]| execute(git_command(root)?.env("GIT_INDEX_FILE", &index).args(args));
+        alt(&[
+            "read-tree",
+            "-i",
+            "-m",
+            "--aggressive",
+            "--no-sparse-checkout",
+            base,
+            parent,
+            &review.tree_oid,
+        ])?;
+        let tree = oid(alt(&["write-tree"])?)?;
+        let delta = |from: &str, to: &str| {
+            git(
+                root,
+                &[
+                    "diff",
+                    "--raw",
+                    "--no-abbrev",
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "-z",
+                    from,
+                    to,
+                    "--",
+                ],
+            )
+        };
+        if delta(base, &review.tree_oid)? != delta(parent, &tree)? {
+            return Err(Error::CompletionConflict(
+                "The reviewed changes could not be applied exactly. Your onboarding draft is saved."
+                    .into(),
+            ));
+        }
+        tree
+    };
+    candidate(root, parent, &tree, "chore: configure Sakti onboarding")
+}
+
 pub(super) fn dirty_candidate(repo: &GitCheckout, token: &str, message: &str) -> Result<String> {
     ordinary_checkout(&repo.root)?;
     let first = changes(repo)?;
@@ -743,41 +857,75 @@ pub(super) fn commit_and_integrate_worktree(
     base: &str,
     branch_name: &str,
     review: &WorktreeDiff,
+    expected_head: &str,
     target: &str,
 ) -> Result<()> {
     no_external_filters(&repo.root)?;
     ordinary_checkout(&repo.root)?;
-    if branch(repo)? != branch_name
-        || identify(repo, path)?.commit != base
-        || staged_tree(path)? != review.tree_oid
-        || (repo.commit != base && repo.commit != target)
-    {
+    if identify(repo, path)?.commit != base || staged_tree(path)? != review.tree_oid {
         return Err(Error::Conflict);
     }
+    let live = checkout_at(&repo.root)?;
+    if live.common_dir != repo.common_dir || branch(&live)? != branch_name {
+        return Err(Error::Conflict);
+    }
+    // A later commit can follow a completed merge before the Host saves Done.
+    // The exact journaled commit in history is proof that Git already landed it.
+    if live.commit == target
+        || (target != expected_head && descends_from(&repo.root, &live.commit, target))
+    {
+        return Ok(());
+    }
+    if live.commit != expected_head {
+        return Err(Error::CompletionConflict(
+            "The checkout moved during completion. Your onboarding draft is saved.".into(),
+        ));
+    }
     if !review.changed_files.is_empty() {
+        let protected: Vec<_> = review.changed_files.iter().map(String::as_str).collect();
+        let roots: std::collections::BTreeSet<_> = protected
+            .iter()
+            .filter_map(|path| path.split('/').next())
+            .collect();
         let mut cmd = git_command(&repo.root)?;
         let status = execute(
-            cmd.args(["status", "--porcelain", "--untracked-files=all", "--"])
-                .args(&review.changed_files),
+            cmd.args([
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--no-renames",
+                "--untracked-files=all",
+                "--ignored=matching",
+                "--",
+            ])
+            .args(roots),
         )?;
-        if !status.is_empty() {
-            return Err(Error::Conflict);
+        let conflicts: Vec<_> = std::str::from_utf8(&status)
+            .map_err(|_| Error::Git)?
+            .split_terminator('\0')
+            .filter_map(|entry| entry.get(3..))
+            .filter(|path| overlaps(path, &protected))
+            .map(str::to_owned)
+            .collect();
+        if !conflicts.is_empty() {
+            return Err(completion_collision(
+                "Local files would be overwritten at",
+                &conflicts,
+            ));
         }
     }
-    if repo.commit != target {
-        // Git refuses index/working-copy collisions and ignored-path overwrites;
-        // no hard reset, stash, cherry-pick or implicit conflict resolution.
-        git(
-            &repo.root,
-            &[
-                "merge",
-                "--ff-only",
-                "--no-overwrite-ignore",
-                "--no-edit",
-                target,
-            ],
-        )?;
-    }
+    // Git refuses index/working-copy collisions and ignored-path overwrites.
+    git(
+        &repo.root,
+        &[
+            "merge",
+            "--ff-only",
+            "--no-autostash",
+            "--no-overwrite-ignore",
+            "--no-edit",
+            target,
+        ],
+    )?;
     let after = checkout_at(&repo.root)?;
     if after.commit != target || branch(&after)? != branch_name {
         return Err(Error::Conflict);

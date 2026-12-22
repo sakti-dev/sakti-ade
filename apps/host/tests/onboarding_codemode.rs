@@ -292,7 +292,7 @@ mod cases {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_failed_dispatched_turn_accepts_a_new_message_after_restart() {
+    async fn an_interrupted_turn_accepts_a_new_message_after_restart() {
         let mut app = App::new().await;
         let failed = app.start(
             "await write({path:'AGENTS.md',content:'Keep this draft'}); throw Error('Provider stopped');",
@@ -303,7 +303,32 @@ mod cases {
             fs::read_to_string(draft.join("AGENTS.md")).unwrap(),
             "Keep this draft"
         );
+        // Reproduce a Host exit before the dispatched turn's final save.
+        app.conn_for_startup()
+            .execute(
+                "UPDATE project_onboarding SET document=json_set(document,'$.state','running',
+                '$.uncertain_dispatch',json('false'))
+                 WHERE project_id=?",
+                [&app.id],
+            )
+            .unwrap();
         app.restart().await;
+        assert_eq!(app.status().await["session"]["state"], "failed");
+        let recovery_url =
+            app.url.split("/v1/").next().unwrap().to_owned() + "/v1/workspace/recovery";
+        let recovery: Value = serde_json::from_str(
+            &app.client
+                .get(recovery_url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(recovery["items"][0]["state"], "blocked");
+        assert_eq!(app.driver.prompts.lock().unwrap().len(), 1);
 
         let set_script_status = |status| {
             app.conn_for_startup()
@@ -448,6 +473,20 @@ mod cases {
             json!([])
         );
         assert_eq!(app.driver.prompts.lock().unwrap().len(), prompts);
+        app.queue("return 'Continuing with the existing draft.'");
+        app.post(
+            json!({"action":"message","text":"Continue from the saved draft."}),
+            StatusCode::ACCEPTED,
+        )
+        .await;
+        let continued = app.wait("discussing").await;
+        assert_ne!(continued["session"]["attempt"], next);
+        assert_eq!(continued["session"]["history"][0]["assistant"], "partial");
+        assert_eq!(
+            continued["session"]["history"][1]["user"],
+            "Continue from the saved draft."
+        );
+        assert_eq!(app.driver.prompts.lock().unwrap().len(), prompts + 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -966,6 +1005,165 @@ return "Discuss only";
         assert_eq!(n.scripts[0]["command"], "make check");
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn onboard_complete_integrates_review_after_unrelated_main_commit() {
+        let mut a = App::new().await;
+        fs::write(a.repo.join("old-guide.md"), "Keep this guide\n").unwrap();
+        git(&a.repo, &["add", "old-guide.md"]);
+        git(&a.repo, &["commit", "-qm", "Add guide before onboarding"]);
+        let started = a
+            .start("await ls({}); return 'Project reviewed.';", "discussing")
+            .await;
+        let draft = a.draft(&started);
+        fs::create_dir(draft.join("references")).unwrap();
+        fs::rename(
+            draft.join("old-guide.md"),
+            draft.join("references/guide.md"),
+        )
+        .unwrap();
+        a.queue(r#"
+await write({path:"docs/guide.md",content:"Local guide\n"});
+await write({path:".agents/sakti.json",content:'{"scripts":[]}'});
+const result = await onboarding.ready({summary:"Review guides and setup",captain_handoff:"Read the guides",workflow_skills:[[],[],[],[]]});
+if (!result.ready) throw Error(JSON.stringify(result));
+return "Reviewed";
+"#);
+        a.post(
+            json!({"action": "message", "text": "Review the setup and guide move."}),
+            StatusCode::ACCEPTED,
+        )
+        .await;
+        let s = a.wait("ready").await;
+        let path = a.draft(&s);
+        let complete = json!({"action": "complete", "attempt": s["session"]["attempt"]});
+        fs::write(a.repo.join("independent"), "committed on main").unwrap();
+        git(&a.repo, &["add", "independent"]);
+        git(&a.repo, &["commit", "-qm", "Advance main separately"]);
+        let advanced = git(&a.repo, &["rev-parse", "HEAD"]);
+        fs::write(a.repo.join("independent"), "local edit on main").unwrap();
+        fs::write(a.repo.join("AGENTS.md.other"), "staged on main").unwrap();
+        git(&a.repo, &["add", "AGENTS.md.other"]);
+
+        a.post(complete.clone(), StatusCode::OK).await;
+        let head = git(&a.repo, &["rev-parse", "HEAD"]);
+        assert_eq!(git(&a.repo, &["rev-parse", "HEAD^"]), advanced);
+        assert_eq!(
+            git(
+                &a.repo,
+                &["diff", "--no-renames", "--name-status", &advanced, &head]
+            ),
+            "A\t.agents/sakti.json\nA\tdocs/guide.md\nD\told-guide.md\nA\treferences/guide.md"
+        );
+        assert_eq!(
+            git(&a.repo, &["status", "--porcelain"]),
+            "A  AGENTS.md.other\n M independent"
+        );
+        assert_eq!(
+            fs::read_to_string(a.repo.join("docs/guide.md")).unwrap(),
+            "Local guide\n"
+        );
+        assert_eq!(
+            fs::read_to_string(a.repo.join("references/guide.md")).unwrap(),
+            "Keep this guide\n"
+        );
+        assert!(!path.exists());
+        a.restart().await;
+        a.post(complete, StatusCode::OK).await;
+        assert_eq!(git(&a.repo, &["rev-parse", "HEAD"]), head);
+        let notifications =
+            db::codemode::list_undelivered_onboarding_notifications(&a.conn()).unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0].commit_oid, head);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn onboard_complete_recovers_after_merge_before_saving_completion() {
+        let mut a = App::new().await;
+        let s = a.start(DRAFT, "ready").await;
+        let complete = json!({"action": "complete", "attempt": s["session"]["attempt"]});
+        fs::write(a.repo.join("unrelated"), "an unrelated commit").unwrap();
+        git(&a.repo, &["add", "unrelated"]);
+        git(&a.repo, &["commit", "-qm", "Advance main"]);
+        let advanced = git(&a.repo, &["rev-parse", "HEAD"]);
+        a.conn_for_startup()
+            .execute_batch(
+                "CREATE TRIGGER fixture_fail_completion BEFORE UPDATE ON project_onboarding
+             WHEN json_extract(NEW.document,'$.state')='done'
+             BEGIN SELECT RAISE(ABORT,'fixture completion write interrupted'); END;",
+            )
+            .unwrap();
+        a.post(complete.clone(), StatusCode::SERVICE_UNAVAILABLE)
+            .await;
+        let integrated = git(&a.repo, &["rev-parse", "HEAD"]);
+        assert_eq!(git(&a.repo, &["rev-parse", "HEAD^"]), advanced);
+        assert_eq!(a.status().await["session"]["state"], "ready");
+        assert!(a.draft(&s).exists());
+        assert!(
+            db::codemode::list_undelivered_onboarding_notifications(&a.conn())
+                .unwrap()
+                .is_empty()
+        );
+
+        a.conn_for_startup()
+            .execute_batch("DROP TRIGGER fixture_fail_completion")
+            .unwrap();
+        fs::write(a.repo.join("after-integration"), "another unrelated commit").unwrap();
+        git(&a.repo, &["add", "after-integration"]);
+        git(&a.repo, &["commit", "-qm", "Advance after integration"]);
+        let later = git(&a.repo, &["rev-parse", "HEAD"]);
+        a.restart().await;
+        a.post(complete, StatusCode::OK).await;
+        assert_eq!(git(&a.repo, &["rev-parse", "HEAD"]), later);
+        assert_eq!(a.status().await["session"]["state"], "done");
+        assert!(!a.draft(&s).exists());
+        let notifications =
+            db::codemode::list_undelivered_onboarding_notifications(&a.conn()).unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0].commit_oid, integrated);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn onboard_complete_reports_path_obstructions_and_preserves_the_draft() {
+        let a = App::new().await;
+        let s = a.start(DRAFT, "ready").await;
+        let complete = json!({"action": "complete", "attempt": s["session"]["attempt"]});
+        let original = git(&a.repo, &["rev-parse", "HEAD"]);
+        fs::write(a.repo.join(".gitignore"), "/docs\n").unwrap();
+        fs::write(a.repo.join("docs"), "local path obstruction").unwrap();
+        let blocked = a.post(complete.clone(), StatusCode::CONFLICT).await;
+        let message = blocked["message"].as_str().unwrap();
+        assert!(
+            message.contains("Local files") && message.contains("\"docs\""),
+            "{message}"
+        );
+        assert_eq!(git(&a.repo, &["rev-parse", "HEAD"]), original);
+        git(&a.repo, &["add", "--force", "docs"]);
+        git(
+            &a.repo,
+            &[
+                "commit",
+                "-qm",
+                "Add a file where onboarding adds a directory",
+            ],
+        );
+        let advanced = git(&a.repo, &["rev-parse", "HEAD"]);
+        let blocked = a.post(complete, StatusCode::CONFLICT).await;
+        let message = blocked["message"].as_str().unwrap();
+        assert!(
+            message.contains("changed the reviewed paths") && message.contains("\"docs\""),
+            "{message}"
+        );
+        assert_eq!(git(&a.repo, &["rev-parse", "HEAD"]), advanced);
+        assert_eq!(
+            fs::read_to_string(a.repo.join("docs")).unwrap(),
+            "local path obstruction"
+        );
+        assert_eq!(
+            fs::read_to_string(a.draft(&s).join("docs/guide.md")).unwrap(),
+            "Local guide\n"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn wave3_onboarding_main_drift_and_collisions_preserve_user_and_draft() {
         let a = App::new().await;
         let s = a.start(DRAFT, "ready").await;
@@ -974,12 +1172,24 @@ return "Discuss only";
         let original = git(&a.repo, &["rev-parse", "HEAD"]);
         fs::create_dir(a.repo.join("docs")).unwrap();
         fs::write(a.repo.join("docs/guide.md"), "my version").unwrap();
-        a.post(complete.clone(), StatusCode::CONFLICT).await;
+        let blocked = a.post(complete.clone(), StatusCode::CONFLICT).await;
+        assert!(
+            blocked["message"]
+                .as_str()
+                .unwrap()
+                .contains("docs/guide.md")
+        );
         assert_eq!(git(&a.repo, &["rev-parse", "HEAD"]), original);
         git(&a.repo, &["add", "docs/guide.md"]);
         git(&a.repo, &["commit", "-qm", "independent"]);
         let moved = git(&a.repo, &["rev-parse", "HEAD"]);
-        a.post(complete, StatusCode::CONFLICT).await;
+        let blocked = a.post(complete, StatusCode::CONFLICT).await;
+        assert!(
+            blocked["message"]
+                .as_str()
+                .unwrap()
+                .contains("docs/guide.md")
+        );
         assert_eq!(git(&a.repo, &["rev-parse", "HEAD"]), moved);
         assert_eq!(
             fs::read_to_string(a.repo.join("docs/guide.md")).unwrap(),

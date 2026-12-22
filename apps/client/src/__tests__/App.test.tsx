@@ -145,6 +145,8 @@ test("Project onboarding asks what to do with existing changes and confirms the 
   };
   const answers = "Q1 none, Q2 none, Q3 yes, Q4 none";
   const submitted: unknown[] = [];
+  const completionConflict = 'The checked-out branch changed the reviewed paths "AGENTS.md".';
+  let rejectCompletion = true;
   const app = await open("../App.tsx", {
     width: 1120,
     height: 900,
@@ -218,7 +220,12 @@ test("Project onboarding asks what to do with existing changes and confirms the 
         return { status: 200, body: { mission_id: missionId } };
       },
       ["POST " + missionUrl + "/onboarding"]: (request) => {
-        submitted.push(JSON.parse(request.body!));
+        const action = JSON.parse(request.body!);
+        if (action.action === "complete" && rejectCompletion) {
+          rejectCompletion = false;
+          return { status: 409, body: { message: completionConflict } };
+        }
+        submitted.push(action);
         return { status: submitted.length < 4 ? 202 : 200, body: { mission_id: missionId } };
       },
     },
@@ -251,6 +258,10 @@ test("Project onboarding asks what to do with existing changes and confirms the 
   await app.waitFor("# Instructions");
   await app.press("label:Chat");
   await app.waitFor(answers);
+  await app.press("Complete");
+  await app.waitFor(completionConflict);
+  expect(app.texts().filter((text) => text === completionConflict)).toHaveLength(1);
+  expect(app.shows("Onboarding Ready")).toBe(true);
   await app.press("Complete");
   await app.waitFor("Project setup complete");
   await app.waitFor("Mission · Done");
