@@ -35,7 +35,9 @@ function toolActivity(value: unknown): value is ChatToolActivity {
     positive(value.ordinal) &&
     value.ordinal <= 512 &&
     (value.name === undefined ||
-      (typeof value.name === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(value.name))) &&
+      (typeof value.name === "string" &&
+        value.name.length <= 64 &&
+        /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$/.test(value.name))) &&
     (value.explore_run === undefined ||
       ((value.name === "explore" || value.name === "delegate_subagent") &&
         exploreRun(value.explore_run))) &&
@@ -46,6 +48,8 @@ function toolActivity(value: unknown): value is ChatToolActivity {
       value.kind === "command" ||
       value.kind === "other") &&
     (value.path === null ||
+      (value.path === "." &&
+        (value.name === "ls" || value.name === "find" || value.name === "grep")) ||
       (typeof value.path === "string" &&
         value.path.length <= 256 &&
         !!value.path.trim() &&

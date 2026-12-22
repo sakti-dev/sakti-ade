@@ -269,6 +269,7 @@ const aliases = new Map([
   ["skill.list", "read_skill"],
   ["subagent.run", "subagent"],
   ["onboarding.commit_existing_changes", "commit_existing_changes"],
+  ["onboarding.main_status", "git_status"],
   ["onboarding.ready", "onboarding_ready"],
   ["specify.propose_references", "propose_references"],
   ["specify.propose", "propose_specification"],

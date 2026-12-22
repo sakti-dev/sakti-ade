@@ -6,6 +6,7 @@ import { ChatMarkdown } from "../components/ChatMarkdown";
 import { TransitionCard } from "../components/TransitionCard";
 import type { Approval, StreamFrame } from "../stream-wire";
 import { projectTimeline, summarizeWork, type TimelineRow } from "../timeline";
+import { formatToolOutput } from "../tool-output";
 import { ActivityDisclosure } from "./ActivityDisclosure";
 import { ActivityIcon } from "./ActivityIcon";
 import { ExploreRunRow } from "./ExploreRunRow";
@@ -29,10 +30,15 @@ function Detail(props: { text: string; testID?: string }) {
 }
 
 // Only script and tool payloads get their own scroll area, not approvals or the work group.
-function ActivityPayload(props: { label: string; text: string }) {
+function ActivityPayload(props: { label: string; text: string; truncated?: boolean }) {
   return (
     <Scroll accessibilityLabel={props.label} class="min-w-0 w-full" style={{ maxHeight: 300 }}>
-      <Detail text={props.text} testID={props.label + " content"} />
+      <If when={props.text}>
+        <Detail text={props.text} testID={props.label + " content"} />
+      </If>
+      <If when={props.truncated}>
+        <Text class="px-2 py-1 text-xs text-muted-foreground">Output truncated</Text>
+      </If>
     </Scroll>
   );
 }
@@ -246,17 +252,14 @@ function TimelineItem(props: {
                       };
                       const failed = () =>
                         tool()?.status === "failed" || tool()?.status === "interrupted";
-                      const output = () => {
+                      const output = computed(() => {
                         const receipt = tool();
-                        // Earlier Hosts used bare Completed for a success with no captured output.
-                        // A serialized JSON string (including its quotes) is real data.
-                        if (
-                          receipt?.status === "completed" &&
-                          receipt.detail_preview === "Completed"
-                        )
-                          return undefined;
-                        return receipt?.detail_preview;
-                      };
+                        const request = command();
+                        return (
+                          (receipt && formatToolOutput(receipt)) ??
+                          (request ? { text: request, truncated: false } : undefined)
+                        );
+                      });
                       return (
                         <ActivityDisclosure
                           label={[
@@ -292,8 +295,14 @@ function TimelineItem(props: {
                             />
                           }
                         >
-                          <If when={output() ?? command()}>
-                            {(preview) => <ActivityPayload label="Tool output" text={preview()} />}
+                          <If when={output()}>
+                            {(preview) => (
+                              <ActivityPayload
+                                label="Tool output"
+                                text={preview().text}
+                                truncated={preview().truncated}
+                              />
+                            )}
                           </If>
                         </ActivityDisclosure>
                       );

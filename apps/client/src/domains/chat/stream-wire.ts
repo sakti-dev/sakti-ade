@@ -155,14 +155,35 @@ function eventMatches(event: Record<string, unknown>, target: StreamTarget, turn
 
 export function decodeFrame(value: unknown, target: StreamTarget): StreamFrame | undefined {
   if (
-    record(value) &&
-    value.scope === target.scope &&
-    value.id === target.id &&
-    counter(value.seq) &&
-    text(value.turn_id, 128) &&
-    counter(value.ts_ms) &&
-    record(value.event) &&
-    eventMatches(value.event, target, value.turn_id)
+    !record(value) ||
+    value.scope !== target.scope ||
+    value.id !== target.id ||
+    !counter(value.seq) ||
+    !text(value.turn_id, 128) ||
+    !counter(value.ts_ms) ||
+    !record(value.event)
   )
-    return value as StreamFrame;
+    return;
+  let event = value.event;
+  if (
+    (event.type === "tool_started" ||
+      event.type === "tool_updated" ||
+      event.type === "tool_finished") &&
+    record(event.tool) &&
+    event.tool.name === "web_fetch" &&
+    typeof event.tool.path === "string"
+  ) {
+    // The Host puts the requested URL in path. A hostname is enough for the
+    // chat label, and keeps query parameters and credentials out of that label.
+    let path: string | null = null;
+    try {
+      const url = new URL(event.tool.path);
+      if (url.protocol === "https:" || url.protocol === "http:") path = url.hostname;
+    } catch {
+      // An invalid URL can still have a useful failure receipt.
+    }
+    event = { ...event, tool: { ...event.tool, path } };
+  }
+  if (eventMatches(event, target, value.turn_id))
+    return (event === value.event ? value : { ...value, event }) as StreamFrame;
 }

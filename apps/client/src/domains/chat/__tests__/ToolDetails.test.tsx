@@ -1,6 +1,8 @@
 import { expect, open, test } from "nsh/test";
 import { decodeFrame, type StreamFrame } from "../stream-wire";
 import { projectTimeline } from "../timeline";
+import { formatToolOutput } from "../tool-output";
+import { resolveActivityIcon } from "../parts/activity-icons";
 
 const origin = "http://127.0.0.1:47735";
 const target = { scope: "plan", id: "captain" } as const;
@@ -15,6 +17,7 @@ function tool(
   ordinal: number,
   status: "running" | "completed" | "failed",
   detail_preview?: string,
+  options?: { name: string; path: string | null; kind: "read" | "search" },
 ): Event {
   return {
     type: status === "running" ? "tool_started" : "tool_finished",
@@ -25,6 +28,7 @@ function tool(
       path: "file-" + ordinal,
       status,
       parent_script_id: "script",
+      ...options,
       ...(detail_preview === undefined ? {} : { detail_preview }),
     },
   };
@@ -78,7 +82,8 @@ function openTranscript(events: Event[], running = false) {
 }
 
 test("a live result updates the existing tool ordinal without replacing the script receipt", () => {
-  const frames = [script("read()"), tool(1, "running"), tool(1, "completed", "null")].map(frame)
+  const frames = [script("read()"), tool(1, "running"), tool(1, "completed", "null")]
+    .map(frame)
     .map((wire) => decodeFrame(wire, target)!);
   const batch = projectTimeline(frames, true).rows[0];
   expect(batch?.kind === "work" && batch.parts.length).toBe(2);
@@ -90,7 +95,7 @@ test("a live result updates the existing tool ordinal without replacing the scri
 
 test("reopening a settled turn shows script and actual tool payloads, not status placeholders", async () => {
   const code = 'await tools.read({path: "file-1"})';
-  const result = '{"text":"actual file contents"}';
+  const result = '{"content":"actual file contents","start_line":1,"tag":"hash"}';
   const rows: Event[] = [
     { type: "turn_started" },
     script(code),
@@ -115,7 +120,8 @@ test("reopening a settled turn shows script and actual tool payloads, not status
   expect(source.height).toBeLessThan(300);
 
   await app.press("label:read · file-1");
-  await app.waitFor("text:" + result);
+  await app.waitFor("text:actual file contents");
+  expect(app.texts().some((line) => line.includes("start_line"))).toBe(false);
   const output = app.layout("label:Tool output")!;
   expect(output.height).toBeGreaterThan(0);
   expect(output.height).toBeLessThan(300);
@@ -127,9 +133,121 @@ test("reopening a settled turn shows script and actual tool payloads, not status
     expect(app.shows("text:completed")).toBe(false);
   }
   await app.press("label:read · file-4");
-  await app.waitFor('text:"Completed"');
+  await app.waitFor("text:Completed");
   await app.press("label:read · file-5");
   await app.waitFor("text:Could not read this path");
+});
+
+test("root listings and dotted CodeDB results survive stream decoding and render as child rows", async () => {
+  const rows: Event[] = [
+    { type: "turn_started" },
+    script("await ls({path: '.'})"),
+    tool(
+      1,
+      "completed",
+      JSON.stringify({
+        entries: [
+          { name: "docs", kind: "dir" },
+          { name: "README.md", kind: "file", size: 123 },
+        ],
+      }),
+      { name: "ls", path: ".", kind: "read" },
+    ),
+    tool(2, "completed", '{"text":"Route handler: dispatch","meta":"hidden"}', {
+      name: "codedb.context",
+      path: null,
+      kind: "search",
+    }),
+  ];
+  expect(resolveActivityIcon("codedb.context")).toEqual(resolveActivityIcon("codedb_context"));
+  const app = await openTranscript(rows, true);
+  const group = "label:Searched the codebase, read 1 file";
+  await app.waitFor(group);
+  await app.press(group);
+  await app.press("label:ls · .");
+  await app.waitFor("text:docs/\nREADME.md");
+  await app.press("label:codedb.context");
+  await app.waitFor("text:Route handler: dispatch");
+  expect(app.texts().some((line) => line.includes('"meta"') || line.includes('"size"'))).toBe(
+    false,
+  );
+});
+
+test("tool formatter preserves content, clipping, and unknown structured results", () => {
+  const cases = [
+    [
+      "web_fetch",
+      '{"content":"Article","url":"https://example.com","truncated":true}',
+      "Article",
+      true,
+    ],
+    ["grep", '{"matches":[{"path":"a.ts","line":4,"text":"fn"}]}', "a.ts:4: fn", false],
+    ["bash", '{"output":"ok\\n","exit_code":0}', "ok\n", false],
+    [
+      "bash",
+      'Output ID: run-123\n{"output":"ok","exit_code":0}',
+      "Output ID: run-123\n\nok",
+      false,
+    ],
+    ["apply_patch", '{"diff":"+added","modified":["x"]}', "+added", false],
+    ["find", '{"files":["a","b"]}', "a\nb", false],
+    ["skill.read", '{"content":"# Tests","name":"testing"}', "# Tests", false],
+    ["verify.submit_verdict", '{"submitted":true}', "Submitted", false],
+    [
+      "worker.complete",
+      '{"code":"precondition_failed","reason":"Evidence missing"}',
+      "Evidence missing",
+      false,
+    ],
+    ["read", '{"content":"Line 1\\nLine 2\\u00… [truncated]', "Line 1\nLine 2", true],
+    ["read", '{"anchored_content":"[file#TAG]\\n5:one\\n6:two… [truncated]', "one\ntwo", true],
+    ["mcp_example.report", '{"data":2}', '{\n  "data": 2\n}', false],
+  ] as const;
+  for (const [name, detail_preview, text, truncated] of cases) {
+    expect(
+      formatToolOutput({
+        ordinal: 1,
+        status: "completed",
+        kind: "read",
+        path: null,
+        name,
+        detail_preview,
+      }),
+    ).toEqual({ text, truncated });
+  }
+});
+
+test("stream validation keeps root requests and rejects unsafe paths or malformed namespaces", () => {
+  for (const name of ["ls", "find", "grep"]) {
+    expect(
+      decodeFrame(
+        frame(tool(1, "completed", "{}", { name, path: ".", kind: "search" }), 0),
+        target,
+      ),
+    ).not.toBeUndefined();
+  }
+  for (const [name, path] of [
+    ["read", "."],
+    ["ls", ".."],
+    ["ls", ".git/config"],
+    ["codedb..context", null],
+  ] as const) {
+    expect(
+      decodeFrame(frame(tool(1, "completed", "{}", { name, path, kind: "search" }), 0), target),
+    ).toBeUndefined();
+  }
+});
+
+test("web fetch URLs render a safe chat label and keep the tool result", () => {
+  const response = JSON.stringify({ content: "Article" });
+  const row = tool(1, "completed", response, {
+    name: "web_fetch",
+    path: "https://user:password@example.com/article?key=hidden",
+    kind: "read",
+  });
+  const event = decodeFrame(frame(row, 0), target)?.event;
+  expect(event?.type === "tool_finished" && event.tool.path).toBe("example.com");
+  expect(event?.type === "tool_finished" && event.tool.detail_preview).toBe(response);
 });
 
 test("long script and tool output scroll inside their own 300 px regions", async () => {
