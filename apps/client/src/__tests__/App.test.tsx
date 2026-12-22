@@ -362,7 +362,7 @@ test("opens empty Plan and renders incremental reply after keyboard send", async
   expect(app.enabled("id:composer-send")).toBe(true);
   await app.submit(input);
   await app.waitFor("Waiting for Plan…");
-  expect(app.enabled("id:composer-send")).toBe(false);
+  expect(app.enabled("label:Stop Captain")).toBe(true);
   await app.wait(510);
   await app.waitFor("Stored");
   await app.wait(510);

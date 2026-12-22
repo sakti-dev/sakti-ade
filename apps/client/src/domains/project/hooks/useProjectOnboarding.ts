@@ -44,6 +44,7 @@ type Action =
   | { action: "set_permission_mode"; attempt: string; permission_mode: PermissionMode }
   | { action: "message"; text: string; selection?: AgentSelection }
   | { action: "confirm"; proposal_id: string }
+  | { action: "stop"; attempt: string }
   | { action: "complete"; attempt: string };
 
 export function useProjectOnboarding(target: { projectId: string } | { missionId: string }) {
@@ -102,7 +103,7 @@ export function useProjectOnboarding(target: { projectId: string } | { missionId
       });
       if (!response.ok) throw new Error((await response.json()).message);
       const result = await response.json();
-      if (action.action === "message") text.set("");
+      if (action.action === "message" && text() === action.text) text.set("");
       return isProjectId(result.mission_id) ? result.mission_id : null;
     } catch (error) {
       if (!life.signal.aborted)

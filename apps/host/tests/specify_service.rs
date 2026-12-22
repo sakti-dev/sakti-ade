@@ -338,6 +338,40 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
+async fn stop_cancels_the_kickoff_behind_its_displayed_turn() {
+    let f = Fixture::start().await;
+    let mission = f.mission.lock().unwrap().clone();
+    let id = &mission.leader_attempt.attempt_id;
+    let db = f.db();
+    db.execute(
+        "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state)
+         VALUES(?1,?2,?1,'kickoff',?3,0,'queued')",
+        params![id, mission.mission_id, serde_json::to_string(&mission.leader_selection).unwrap()],
+    ).unwrap();
+    db.execute(
+        "INSERT INTO specify_operations VALUES(?1,?2,'turn','{\"source\":\"kickoff\"}',?1)",
+        params![id, mission.mission_id],
+    )
+    .unwrap();
+    f.mission.lock().unwrap().leader_attempt.status = LeaderAttemptStatus::Running;
+    let cancel = json!({"request_id":uid(),"expected_turn_id":mission.conversation_id});
+    let settle_legacy_wrapper = async {
+        f.wait_turn(&mission.conversation_id, "cancelled", None)
+            .await;
+        f.mission.lock().unwrap().leader_attempt.status = LeaderAttemptStatus::Interrupted;
+    };
+    let ((status, turn), ()) =
+        tokio::join!(f.post("/turns/cancel", &cancel), settle_legacy_wrapper);
+    assert_eq!(status, 200);
+    assert_eq!(turn["origin"], "approval");
+    assert_eq!(turn["turn_id"], mission.conversation_id);
+    assert_eq!(turn["status"], "cancelled");
+    assert_eq!(f.get("/conversation").await["turns"], json!([turn]));
+    assert_eq!(f.post("/turns/cancel", &cancel).await, (200, turn));
+    assert_eq!(f.post("/turns", &submit("follow-up")).await.0, 202);
+}
+
+#[tokio::test]
 async fn replay_busy_cancel_and_reap_are_turn_scoped() {
     let f = Fixture::start().await;
     let mut q: Value = serde_json::from_str(SUBMIT).unwrap();

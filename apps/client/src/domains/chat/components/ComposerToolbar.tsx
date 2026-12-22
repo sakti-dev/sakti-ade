@@ -104,6 +104,7 @@ function PermissionsMenu(props: { permission?: PermissionControl }) {
 
 export function ComposerToolbar(props: {
   action: "send" | "steer" | "stop";
+  agentName?: string;
   canSend: boolean;
   canStop?: boolean;
   onStop?: () => void;
@@ -115,8 +116,11 @@ export function ComposerToolbar(props: {
 }) {
   const wide = () => windowSize().width >= 560;
   const enabled = () => (props.action === "stop" ? !!props.canStop : props.canSend);
-  const labels = { send: "Send", stop: "Stop Worker", steer: "Steer Worker" } as const;
-  const steerHint = "Queues your message for the next Worker turn.";
+  const label = () =>
+    props.action === "send"
+      ? "Send"
+      : (props.action === "stop" ? "Stop " : "Steer ") + (props.agentName ?? "agent");
+  const steerHint = "Queues your message for the next turn.";
   const press = () => {
     if (!enabled()) return;
     if (props.action === "stop") props.onStop?.();
@@ -143,11 +147,11 @@ export function ComposerToolbar(props: {
         </If>
         <Tooltip
           placement="right"
-          label={props.action === "steer" ? "Steer Worker · " + steerHint : labels[props.action]}
+          label={props.action === "steer" ? label() + " · " + steerHint : label()}
         >
           <Button
             testID="composer-send"
-            accessibilityLabel={labels[props.action]}
+            accessibilityLabel={label()}
             accessibilityHint={props.action === "steer" ? steerHint : undefined}
             disabled={!enabled()}
             class={

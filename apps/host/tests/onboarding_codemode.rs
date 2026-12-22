@@ -245,6 +245,52 @@ mod cases {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopping_an_onboarding_turn_clears_its_approval_and_allows_follow_up() {
+        let app = App::new().await;
+        app.queue("await read({path:'AGENTS.md'}); return 'Research complete.'");
+        app.post(
+            json!({"action":"prepare","permission_mode":"ask_for_approval"}),
+            StatusCode::ACCEPTED,
+        )
+        .await;
+        app.wait("discussing").await;
+        app.queue("return text(await bash({command:'git status --short'}));");
+        app.post(
+            json!({"action":"message","text":"Check Git."}),
+            StatusCode::ACCEPTED,
+        )
+        .await;
+        let running = app.status().await;
+        let attempt = running["session"]["attempt"].as_str().unwrap();
+        let pending = || {
+            db::codemode::active_pending_approval_for_turn(
+                &app.conn(),
+                db::activity::Scope::Onboarding,
+                attempt,
+            )
+            .unwrap()
+        };
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while pending().is_none() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the running turn must request approval");
+        app.post(json!({"action":"stop","attempt":attempt}), StatusCode::OK)
+            .await;
+        assert!(pending().is_none());
+        assert!(app.draft(&running).is_dir());
+        app.queue("return 'Continuing the discussion.';");
+        app.post(
+            json!({"action":"message","text":"Continue."}),
+            StatusCode::ACCEPTED,
+        )
+        .await;
+        app.wait("discussing").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn recovery_rejects_invalid_envelopes_and_reconciles_legacy_and_stopped_rows() {
         const GET: &str = "/v1/workspace/recovery";
         const POST: &str = "/v1/workspace/recovery/resume-all";

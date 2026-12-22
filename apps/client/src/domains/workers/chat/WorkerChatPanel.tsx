@@ -339,6 +339,7 @@ export function WorkerChatPanel(props: {
               disabled={chat.pending() || !!chat.uncertain()}
               value={chat.draft()}
               action={action()}
+              agentName="Worker"
               canSend={model.canSend()}
               canStop={chat.canStop()}
               onStop={() => void chat.control("stop")}

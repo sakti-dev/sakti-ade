@@ -79,7 +79,7 @@ export function isTurn(x: unknown): x is MissionTurn {
     case "interrupted":
       return x.error_code === "host_interrupted";
     case "cancelled":
-      return x.origin === "message" && x.error_code === "user_cancelled";
+      return x.error_code === "user_cancelled";
     case "failed":
       return typeof x.error_code === "string" && failures.includes(x.error_code);
     default:

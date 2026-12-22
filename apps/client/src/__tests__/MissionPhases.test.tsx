@@ -248,7 +248,7 @@ test("reopens the recorded Build and follows later Host phases without submittin
   await app.waitFor("Mission · Build");
   await app.waitFor("Orchestration");
   await app.waitFor("label:Message Leader");
-  expect(app.enabled("id:composer-send")).toBe(false);
+  expect(app.enabled("label:Stop Leader")).toBe(true);
   for (const [index, next] of (["verify", "in_review", "done"] as const).entries()) {
     current = phase(next, index + 2);
     await app.wait(5100);
@@ -345,7 +345,7 @@ test("Mission Leader messaging in Build and Verify", async () => {
   await app.type(input, "  Preserve API signatures  ");
   await app.press("id:composer-send");
   await app.waitFor("Build partial");
-  expect(app.enabled("id:composer-send")).toBe(false);
+  expect(app.enabled("label:Stop Leader")).toBe(true);
   expect(JSON.parse(submitted[0]).selection).toBe(null);
   expect(JSON.parse(submitted[0]).text).toBe("  Preserve API signatures  ");
   messages[0] = { ...messages[0], status: "completed", assistant_text: "**Build response**" };

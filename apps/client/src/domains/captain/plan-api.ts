@@ -217,6 +217,17 @@ export async function loadPlan(signal: AbortSignal): Promise<PlanSnapshot> {
   return { turns, models: { scoped: models.scoped, unscoped: models.unscoped } };
 }
 
+export async function stopPlanTurn(id: string, signal: AbortSignal) {
+  const response = await fetch(turnsUrl + "/" + encodeURIComponent(id) + "/stop", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+    redirect: "error",
+    signal: requestSignal(signal),
+  });
+  if (response.status !== 202) throw new Error("Could not stop Captain");
+}
+
 export async function submitTurn(input: Submission, signal: AbortSignal): Promise<SubmitResult> {
   const response = await fetch(turnsUrl, {
     method: "POST",

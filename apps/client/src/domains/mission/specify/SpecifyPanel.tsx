@@ -185,7 +185,9 @@ function Panel(p: Props) {
     (chat()?.can_message_leader ?? (!p.showLeaderComposer && !locked()));
   const messageBlocked = () => !canConverse() || occupied();
   const activeTurn = () => chat()?.turns.find(active);
-  const canSend = () => !messageBlocked() && !activeTurn() && nonblank(text(), 8 * KiB);
+  const canQueue = () => !messageBlocked() && nonblank(text(), 8 * KiB);
+  const canSend = () => !activeTurn() && canQueue();
+  const canStop = () => !messageBlocked() && !!activeTurn() && !job;
   const changed = () => !!edit() && !sameContent(edit()!, cur()?.content ?? blank());
   function stopTimer() {
     if (timer !== undefined) clearTimeout(timer);
@@ -442,7 +444,7 @@ function Panel(p: Props) {
   function cancel() {
     const target = activeTurn(),
       m = scope();
-    if (!target || target.origin !== "message" || !m || messageBlocked() || job) return;
+    if (!target || !m || !canStop()) return;
     const payload = { request_id: crypto.randomUUID(), expected_turn_id: target.turn_id };
     job = {
       kind: "cancel",
@@ -717,16 +719,6 @@ function Panel(p: Props) {
                   The Host isn’t accepting new Leader messages.
                 </Text>
               </If>
-              <If when={activeTurn()?.origin === "message"}>
-                <View class="items-end">
-                  <ActionButton
-                    variant="secondary"
-                    label="Cancel active turn"
-                    disabled={messageBlocked()}
-                    onPress={cancel}
-                  />
-                </View>
-              </If>
               <If when={chat()?.turns.at(-1)}>
                 {(last) => (
                   <If when={last().origin === "message" && !!last().error_code}>
@@ -748,6 +740,11 @@ function Panel(p: Props) {
                 contextUsage={contextUsage}
                 inputId="specify-message"
                 label={p.showLeaderComposer ? "Message Leader" : "Message Specify"}
+                agentName={p.showLeaderComposer ? "Leader" : "Specify"}
+                streaming={!!activeTurn()}
+                canQueue={canQueue()}
+                canStop={canStop()}
+                onStop={cancel}
                 disabled={messageBlocked()}
                 value={text()}
                 permission={

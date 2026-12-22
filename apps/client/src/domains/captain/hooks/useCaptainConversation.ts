@@ -5,6 +5,7 @@ import {
   sameAgentSelection,
   sameIds,
   sameTurn,
+  stopPlanTurn,
   submitTurn,
   type PlanModels,
   type PlanTurn,
@@ -31,16 +32,38 @@ export function useCaptainConversation(
   const draft = signal("");
   const link = signal<ConversationLink>("loading");
   const sending = signal(false);
+  const stopping = signal(false);
   const notice = signal("");
   let uncertain: Submission | undefined;
   let active: AbortController | undefined;
+  const stopRequests = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let backoff = pollMs;
   let disposed = false;
 
-  const running = () => turns().some((turn) => turn.status === "running");
-  const canSend = () =>
-    link() === "online" && !running() && !sending() && !!draft().trim() && scope.isAvailable();
+  const activeTurn = () => turns().find((turn) => turn.status === "running");
+  const running = () => !!activeTurn();
+  const canQueue = () =>
+    link() === "online" && !sending() && !!draft().trim() && scope.isAvailable();
+  const canSend = () => !running() && canQueue();
+  const canStop = () => link() === "online" && running() && !stopping();
+
+  async function stop() {
+    const target = activeTurn();
+    if (!target || !canStop()) return;
+    stopping.set(true);
+    try {
+      await stopPlanTurn(target.request_id, stopRequests.signal);
+    } catch {
+      if (!disposed)
+        notice.set("Couldn’t confirm the stop request. Check the transcript and retry.");
+    } finally {
+      if (!disposed) {
+        stopping.set(false);
+        void refresh();
+      }
+    }
+  }
 
   function clearTimer() {
     if (timer !== undefined) clearTimeout(timer);
@@ -105,7 +128,8 @@ export function useCaptainConversation(
     turns().at(-1)?.request_id === turn.request_id;
 
   async function send(previous?: PlanTurn) {
-    if (disposed || active || !(previous ? canRetryIndex(previous) : canSend())) return;
+    if (disposed || !(previous ? canRetryIndex(previous) : canSend())) return;
+    active?.abort();
     const text = previous?.user_text ?? draft();
     const ids = previous
       ? previous.project_scope.map((project) => project.project_id)
@@ -220,6 +244,7 @@ export function useCaptainConversation(
     const controller = active;
     active = undefined;
     controller?.abort();
+    stopRequests.abort();
   });
   void refresh();
   const defaultSelection = () =>
@@ -232,6 +257,9 @@ export function useCaptainConversation(
     notice,
     running,
     canSend,
+    canQueue,
+    canStop,
+    stop,
     canRetryIndex,
     send,
     defaultSelection,

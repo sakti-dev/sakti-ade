@@ -379,7 +379,19 @@ pub(super) fn conversation(c: &Connection, m: &Mission) -> ResultOf<MissionConve
         .first()
         .map(|t| t.selection.clone())
         .unwrap_or_else(|| m.leader_selection.clone());
-    turns.push(context::initial(m));
+    let mut initial = context::initial(m);
+    if c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM specify_turns
+         WHERE mission_id=? AND turn_id=? AND state='cancelled')",
+        params![m.mission_id, m.leader_attempt.attempt_id],
+        |r| r.get::<_, bool>(0),
+    )? {
+        let stopped = turn(c, &m.mission_id, &m.leader_attempt.attempt_id)?;
+        initial.assistant_text = stopped.assistant_text;
+        initial.status = stopped.status;
+        initial.error_code = stopped.error_code;
+    }
+    turns.push(initial);
     turns.reverse();
     Ok(MissionConversation {
         mission_id: m.mission_id.clone(),

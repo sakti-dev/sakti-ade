@@ -296,7 +296,15 @@ export function OnboardingConversation(props: { missionId: string; onChanged?: (
                 contextUsage={contextUsage}
                 value={text()}
                 permission={permission()}
-                disabled={busy() || session()?.state === "running"}
+                agentName="Onboarding agent"
+                streaming={session()?.state === "running"}
+                canQueue={!busy() && !!text().trim()}
+                canStop={!busy() && session()?.state === "running"}
+                onStop={() => {
+                  const active = session();
+                  if (active?.state === "running")
+                    void submit({ action: "stop", attempt: active.attempt });
+                }}
                 canSend={!busy() && session()?.state !== "running" && !!text().trim()}
                 onChange={text.set}
                 onSend={() => send(picker.selection() ?? turns().at(-1)?.selection)}

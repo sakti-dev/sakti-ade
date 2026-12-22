@@ -132,12 +132,10 @@ export async function submit(scope: Scope, p: SubmitMissionTurn, s: AbortSignal)
     : invalid();
 }
 export async function cancel(scope: Scope, p: CancelMissionTurn, s: AbortSignal) {
-  check(
-    uuid(p.expected_turn_id) && uuid(p.request_id) && p.expected_turn_id !== scope.conversation_id,
-  );
+  check(uuid(p.expected_turn_id) && uuid(p.request_id));
   const x = await json(scope.mission_id, "/turns/cancel", s, [200], "POST", p);
   return isTurn(x) &&
-    x.origin === "message" &&
+    x.origin === (p.expected_turn_id === scope.conversation_id ? "approval" : "message") &&
     x.status === "cancelled" &&
     x.turn_id === p.expected_turn_id
     ? x

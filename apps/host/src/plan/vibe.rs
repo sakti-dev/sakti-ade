@@ -113,6 +113,7 @@ pub(super) async fn run(
     store: Store,
     turn: PlanTurn,
     mut stop: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) {
     tracing::info!(event = "plan_turn_started", request_id = %turn.request_id, project_count = turn.project_scope.len());
     let native = NativePlan::default();
@@ -138,7 +139,7 @@ pub(super) async fn run(
             project,
             decision,
             native,
-            stop,
+            (stop, shutdown),
         )
         .await
         .is_err()

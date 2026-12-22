@@ -49,6 +49,22 @@ test("validates frozen identities, one initial turn, state, explicit nulls, scop
   expect(isConversation({ ...running, can_message_leader: undefined }, m)).toBe(true);
   expect(isSpecification(empty, m) && isSpecification(original, m)).toBe(true);
   expect(isTurn({ ...stopped, error_code: null })).toBe(false);
+  expect(
+    isConversation(
+      {
+        ...running,
+        turns: [
+          {
+            ...running.turns[0],
+            status: stopped.status,
+            error_code: stopped.error_code,
+          },
+        ],
+        default_selection: running.turns[0].selection,
+      },
+      m,
+    ),
+  ).toBe(true);
   expect(isTurn({ ...interrupted, assistant_text: "界".repeat(11000) })).toBe(false);
   expect(isConversation({ ...running, turns: [running.turns[0], running.turns[0]] }, m)).toBe(
     false,
@@ -149,7 +165,7 @@ test("closing while streaming only stops observation; interrupted text survives 
   await app.press("Fixture: running");
   await start(app);
   await app.waitFor("The shared contract");
-  expect(app.enabled("id:composer-send")).toBe(false);
+  expect(app.enabled("id:composer-send")).toBe(true);
   await app.press("Back to Missions");
   await app.press("Fixture: interrupt");
   await app.wait(1600);
@@ -183,12 +199,28 @@ test("explicit cancellation targets the displayed active turn without clearing c
   const app = await open(entry, desktop);
   await app.press("Fixture: running");
   await start(app);
-  await app.waitFor("Cancel active turn");
-  await app.press("Cancel active turn");
+  await app.waitFor("label:Stop Specify");
+  await app.press("label:Stop Specify");
   await app.waitFor("You cancelled this turn. Partial text was kept.");
   expect(app.texts()).toContain("The shared contract");
   expect(writes(app).length).toBe(1);
   expect(payload(writes(app)[0]).expected_turn_id).toBe(running.turns[1].turn_id);
+});
+
+test("Steer queues a follow-up until the running turn finishes", async () => {
+  const app = await open(entry, desktop);
+  await app.press("Fixture: running");
+  await start(app);
+  await app.type(messageLabel, "Preserve the existing schema");
+  await app.press("label:Steer Specify");
+  await app.waitFor("Follow-up queued");
+  expect(writes(app)).toEqual([]);
+  await app.press("Fixture: finish");
+  await app.wait(1600);
+  await app.waitFor("Preserve the existing schema");
+  expect(writes(app).length).toBe(1);
+  expect(payload(writes(app)[0]).text).toBe("Preserve the existing schema");
+  expect(app.shows("Follow-up queued")).toBe(false);
 });
 test("retries an uncertain send using the exact same identity, text and null selection", async () => {
   const app = await open(entry, desktop);
@@ -199,7 +231,7 @@ test("retries an uncertain send using the exact same identity, text and null sel
   await app.waitFor("Retry same request");
   expect(app.enabled("id:composer-send")).toBe(false);
   await app.press("Retry same request");
-  await app.waitFor("Cancel active turn");
+  await app.waitFor("label:Stop Specify");
   const ops = writes(app);
   expect(ops.length).toBe(2);
   expect(ops[0]).toBe(ops[1]);
@@ -259,7 +291,7 @@ test("an explicit picker choice is sent as an immutable snapshot rather than cre
   await app.keyboard.press("escape");
   await app.type(messageLabel, "Use this configuration");
   await app.press("id:composer-send");
-  await app.waitFor("Cancel active turn");
+  await app.waitFor("label:Stop Specify");
   const ops = writes(app);
   expect(ops.length).toBe(1);
   expect(payload(ops[0]).selection).toEqual(accepted.mission.leader_selection);

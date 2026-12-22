@@ -215,28 +215,57 @@ async fn cancel(
     q.request_id = context::uuid(&q.request_id)?;
     q.expected_turn_id = context::uuid(&q.expected_turn_id)?;
     let identity = op(&id, &q.request_id, "cancel", &q)?;
-    let t = match prior_turn(&s, &identity).await? {
+    let mission = s.mission(&id).await?;
+    let kickoff = q.expected_turn_id == mission.conversation_id;
+    let objective = kickoff.then(|| mission.brief.objective.clone());
+    let mut t = match prior_turn(&s, &identity).await? {
         Some(t) => t,
         None => {
-            let m = s.mission(&id).await?;
-            let target = q.expected_turn_id.clone();
-            s.write(move |c| store::cancel(c, &identity, &target, &m.conversation_id))
+            let target = if kickoff {
+                if !matches!(
+                    mission.leader_attempt.status,
+                    LeaderAttemptStatus::Queued | LeaderAttemptStatus::Running
+                ) {
+                    return Err(Fault::Code("turn_conflict"));
+                }
+                mission.leader_attempt.attempt_id
+            } else {
+                q.expected_turn_id.clone()
+            };
+            s.write(move |c| store::cancel(c, &identity, &target, &mission.conversation_id))
                 .await?
         }
     };
-    if t.status != MissionTurnStatus::Running {
-        return Ok(Json(t));
-    }
     // No Client-held stop sender. Dropping this waiter does not change durable cancellation.
-    loop {
+    let target = t.turn_id.clone();
+    while t.status == MissionTurnStatus::Running {
         tokio::time::sleep(Duration::from_millis(25)).await;
         let m = id.clone();
-        let target = q.expected_turn_id.clone();
-        let t = s.read(move |c| store::turn(c, &m, &target)).await?;
-        if t.status != MissionTurnStatus::Running {
-            return Ok(Json(t));
-        }
+        let target = target.clone();
+        t = s.read(move |c| store::turn(c, &m, &target)).await?;
     }
+    if let Some(objective) = objective {
+        // The approval supervisor owns the kickoff wrapper. Wait for it to
+        // release the single-turn admission gate before acknowledging Stop.
+        loop {
+            let current = s.mission(&id).await?.leader_attempt;
+            if current.attempt_id != target
+                || !matches!(
+                    current.status,
+                    LeaderAttemptStatus::Queued | LeaderAttemptStatus::Running
+                )
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        t.turn_id = q.expected_turn_id;
+        t.origin = MissionTurnOrigin::Approval;
+        t.request_id = None;
+        t.user_text = objective;
+        t.activity = None;
+    }
+    Ok(Json(t))
 }
 #[derive(Serialize)]
 struct ReviewState {

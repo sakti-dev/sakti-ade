@@ -41,6 +41,7 @@ pub(crate) fn router(plan: Plan) -> Router {
         )
         .route(PLAN_PATH, get(snapshot).fallback(method_not_allowed))
         .route(PLAN_TURNS_PATH, post(submit).fallback(method_not_allowed))
+        .route("/v1/plan/turns/{id}/stop", post(stop_plan_turn))
         .route(
             "/v1/explorations/{id}",
             get(exploration).fallback(method_not_allowed),
@@ -70,6 +71,25 @@ async fn snapshot(State(plan): State<Plan>) -> Response {
         Ok(snapshot) => json(StatusCode::OK, snapshot),
         Err(code) => error(code),
     }
+}
+
+async fn stop_plan_turn(
+    State(plan): State<Plan>,
+    Path(mut id): Path<String>,
+    request: Request,
+) -> Response {
+    if let Err(code) = read_json_body(request).await {
+        return error(code);
+    }
+    if !is_uuid_v4(&id) {
+        return error(Error::InvalidRequest);
+    }
+    id.make_ascii_lowercase();
+    plan.stop_turn(&id).await;
+    json(
+        StatusCode::ACCEPTED,
+        serde_json::json!({"status": "accepted"}),
+    )
 }
 
 async fn exploration(

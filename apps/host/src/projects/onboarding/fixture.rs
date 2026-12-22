@@ -65,9 +65,15 @@ impl Driver {
                     .pop_front()
                     .expect("one scripted response per provider turn");
                 let out = sup
-                    .execute(ctx, serde_json::json!({"code": code }), stop)
+                    .execute(ctx, serde_json::json!({"code": code }), stop.clone())
                     .await
                     .expect("real helper");
+                if *stop.borrow() {
+                    return Err(RunFailure {
+                        code: RunErrorCode::Cancelled,
+                        dispatch: DispatchState::Dispatched,
+                    });
+                }
                 tx.send(RunEvent::TextDelta(out.model_text)).await.unwrap();
                 if out.status != CodemodeScriptStatus::Completed {
                     return Err(RunFailure {

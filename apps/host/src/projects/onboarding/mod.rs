@@ -239,6 +239,9 @@ enum Action {
     Cancel {
         attempt: String,
     },
+    Stop {
+        attempt: String,
+    },
 }
 
 struct Turn {
@@ -552,7 +555,7 @@ async fn mutate(
     RoutePath(project): RoutePath<String>,
     Json(action): Json<Action>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    if matches!(action, Action::Cancel { .. }) {
+    if matches!(action, Action::Cancel { .. } | Action::Stop { .. }) {
         // A lost HTTP connection doesn't cancel the stop or reaping work.
         return tokio::spawn(mutate_owned(service, project, action))
             .await
@@ -574,7 +577,7 @@ async fn mutate_owned(
     let _mutation = project_lock(&service, &project).await;
     // Stop the caller and wait for the run owner (including helper children)
     // before removing a live worktree. No further turn can start under this lock.
-    if let Action::Cancel { attempt } = &action {
+    if let Action::Cancel { attempt } | Action::Stop { attempt } = &action {
         let active = service.active.lock().await.get(&project).cloned();
         if let Some((id, cancel, mut finished)) = active
             && &id == attempt
@@ -585,11 +588,15 @@ async fn mutate_owned(
             blocking(move || {
                 let c = db::open(root.join("host.sqlite3"), db::Policy::Delivery)?;
                 c.execute("UPDATE project_onboarding SET document=json_set(document,'$.stop_requested',json('true'))
-                    WHERE project_id=? AND json_extract(document,'$.attempt')=?", (&key,&id))?;
+                    WHERE project_id=? AND json_extract(document,'$.attempt')=?
+                      AND json_extract(document,'$.state')='running'", (&key,&id))?;
                 Ok(())
             }).await?;
             cancel.send_replace(true);
-            let _ = finished.wait_for(|done| *done).await;
+            finished
+                .wait_for(|done| *done)
+                .await
+                .map_err(|_| Error::Unsettled)?;
         }
     }
     let root = service.root.clone();
@@ -717,6 +724,14 @@ async fn mutate_owned(
                 save(&conn, &key, &s)?;
                 cleanup(&conn, &key, &repo, &path, &mut s)?;
                 return Ok((id, Next::Idle("cancelled")));
+            }
+            Action::Stop { attempt } => {
+                let s = saved.ok_or(Error::Conflict)?;
+                if s.attempt != attempt || s.state == Phase::Running
+                    || s.stop_requested || s.uncertain_dispatch || s.restart_interrupted {
+                    return Err(Error::Unsettled);
+                }
+                return Ok((id, Next::Idle("stopped")));
             }
         };
         let next = prepare_turn(&conn, &root, &key, mission, path, repo, &mut session, selection.ok_or(Error::Runtime)?, prompt, false)?;
@@ -1341,6 +1356,24 @@ async fn run(
             last.completed = Some(reply.is_ok());
         }
         match reply {
+            Err(_)
+                if s.stop_requested
+                    && *stop.borrow()
+                    && failure.as_ref().is_none_or(|f| {
+                        f.code == sakti_runtime_contract::RunErrorCode::Cancelled
+                    }) =>
+            {
+                s.state = Phase::Failed;
+                s.position = None;
+                s.native_checkpoint = None;
+                s.pi_checkpoint = None;
+                s.stop_requested = false;
+                s.uncertain_dispatch = false;
+                s.recovery = None;
+                s.admission = None;
+                s.ready_payload = None;
+                s.notice = Some("Stopped by you. The onboarding draft is saved.".into());
+            }
             Err(reason) => {
                 s.state = Phase::Failed;
                 let witnessed = turn.native.plan.stopped_before_offer.get().cloned();
@@ -1376,6 +1409,7 @@ async fn run(
                 s.notice = Some(reason.into());
             }
             Ok(()) => {
+                s.stop_requested = false;
                 s.recovery = None;
                 s.uncertain_dispatch = false;
                 turn.native.commit(&mut s);

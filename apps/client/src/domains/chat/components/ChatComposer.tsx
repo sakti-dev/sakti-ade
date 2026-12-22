@@ -19,6 +19,9 @@ export function ChatComposer(props: {
   contextUsage?: JSX.Element;
   disabled?: boolean;
   action?: "send" | "steer" | "stop";
+  agentName?: string;
+  streaming?: boolean;
+  canQueue?: boolean;
   onStop?: () => void;
   canStop?: boolean;
   onChange: (value: string) => void;
@@ -26,6 +29,31 @@ export function ChatComposer(props: {
 }) {
   const fieldHeight = signal(53);
   const focused = signal(false);
+  const queued = signal<string | null>(null);
+  const action = () =>
+    props.action ??
+    (props.streaming
+      ? props.value.trim() && queued() !== props.value
+        ? "steer"
+        : "stop"
+      : "send");
+  const canSubmit = () =>
+    props.action === undefined && props.streaming ? !!props.canQueue : props.canSend;
+  function submit() {
+    if (action() === "stop" || !canSubmit()) return;
+    if (props.action === undefined && props.streaming) queued.set(props.value);
+    else props.onSend();
+  }
+  effect(() => {
+    const message = queued();
+    if (message === null || props.streaming || !props.canSend) return;
+    const timer = setTimeout(() => {
+      if (queued() !== message || props.streaming || !props.canSend) return;
+      queued.set(null);
+      if (props.value === message) props.onSend();
+    }, 0);
+    cleanup(() => clearTimeout(timer));
+  });
   const colors = () => theme.cssVars[colorScheme()];
   let requestedCatalog = false;
   effect(() => {
@@ -83,8 +111,11 @@ export function ChatComposer(props: {
           onContentSizeChange={({ size }) =>
             fieldHeight.set(Math.min(116, Math.max(53, size.height)))
           }
-          onChange={({ value }) => props.onChange(value)}
-          onSubmit={props.onSend}
+          onChange={({ value }) => {
+            if (queued() !== null && queued() !== value) queued.set(null);
+            props.onChange(value);
+          }}
+          onSubmit={submit}
         />
         <If when={!props.value}>
           <Text
@@ -95,12 +126,18 @@ export function ChatComposer(props: {
           </Text>
         </If>
       </View>
+      <If when={queued() !== null}>
+        <Text class="px-[6px] text-xs text-muted-foreground" accessibilityLiveRegion="polite">
+          Follow-up queued
+        </Text>
+      </If>
       <ComposerToolbar
-        action={props.action ?? "send"}
-        canSend={props.canSend}
+        action={action()}
+        agentName={props.agentName}
+        canSend={canSubmit()}
         canStop={props.canStop}
         onStop={props.onStop}
-        onSend={props.onSend}
+        onSend={submit}
         modelPicker={
           <If when={props.picker}>
             {(picker) => (

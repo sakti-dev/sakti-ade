@@ -65,6 +65,8 @@ for line in sys.stdin:
     else:raise AssertionError(r)
     send({'type':'response','id':r['id'],'command':method,'success':True,'data':data})
     if method=='prompt':
+        if 'wait until stopped' in msg and 'follow-up' not in msg:
+            continue
         if (base/'scope-check').exists():
             script=(base/'scope-check').read_text()
             send({'type':'tool_execution_start','toolName':'sakti_codemode'})
@@ -131,6 +133,36 @@ fn log(case: &Case) -> Vec<Value> {
         .map(|r| serde_json::from_str(r).unwrap())
         .collect()
 }
+#[tokio::test]
+async fn stop_targets_only_the_running_captain_turn_and_releases_admission() {
+    let case = Case::new();
+    install(&case);
+    let host = Host::start(&case).await;
+    assert_eq!(
+        host.post("/v1/agents/pi/probe", &Value::Null, 200).await["status"],
+        "ready"
+    );
+    let key = id();
+    host.post("/v1/plan/turns", &json!({"request_id": key, "text": "wait until stopped", "project_ids": [],
+        "agent_selection": {"profile_id": null, "configuration": {"agent_id": "pi", "model": MODEL_A, "options": {}}}}), 202).await;
+    host.poll("/v1/plan", |s| {
+        s["turns"][0]["status"] == "running" && !log(&case).is_empty()
+    })
+    .await;
+    host.post(&format!("/v1/plan/turns/{}/stop", id()), &json!({}), 202)
+        .await;
+    assert_eq!(host.get("/v1/plan").await["turns"][0]["status"], "running");
+    host.post(&format!("/v1/plan/turns/{key}/stop"), &json!({}), 202)
+        .await;
+    host.poll("/v1/plan", |s| s["turns"][0]["status"] == "interrupted")
+        .await;
+    assert_eq!(
+        send(&host, MODEL_A, "follow-up").await["status"],
+        "completed"
+    );
+    host.stop().await;
+}
+
 #[tokio::test]
 async fn zero_project_reopen_and_a_b_a_never_resume_an_old_boundary() {
     let case = Case::new();

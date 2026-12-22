@@ -16,7 +16,7 @@ use sakti_protocol::{
     ProjectHttpErrorCode as ProjectError, ProjectSnapshot, SubmitPlanTurn,
 };
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{Mutex, mpsc, oneshot, watch},
     task::{JoinHandle, JoinSet},
 };
 
@@ -29,7 +29,10 @@ pub(crate) struct Plan {
     store: Store,
     pub(crate) harness: vibe::Harness,
     queue: mpsc::Sender<Command>,
+    active: ActiveTurn,
 }
+
+type ActiveTurn = std::sync::Arc<Mutex<Option<(String, watch::Sender<bool>)>>>;
 
 enum Command {
     Submit(Submission),
@@ -89,17 +92,20 @@ impl PlanHost {
         harnesses.preflight_default().await?;
         let (stop, stopping) = watch::channel(false);
         let (queue, submissions) = mpsc::channel(32);
+        let active = ActiveTurn::default();
         let supervisor = tokio::spawn(supervise(
             store.clone(),
             harness.clone(),
             submissions,
             stopping,
+            active.clone(),
         ));
         Ok(Self {
             plan: Plan {
                 store,
                 harness,
                 queue,
+                active,
             },
             harnesses,
             stop,
@@ -165,6 +171,18 @@ impl Plan {
             .map_err(|_| HttpError::StoreUnavailable)?;
         result.await.map_err(|_| HttpError::StoreUnavailable)?
     }
+
+    pub(crate) async fn stop_turn(&self, id: &str) {
+        if let Some((_, cancel)) = self
+            .active
+            .lock()
+            .await
+            .as_ref()
+            .filter(|(key, _)| key == id)
+        {
+            cancel.send_replace(true);
+        }
+    }
 }
 
 fn private_dir(path: &Path) -> std::io::Result<()> {
@@ -194,12 +212,18 @@ async fn supervise(
     harness: vibe::Harness,
     mut submissions: mpsc::Receiver<Command>,
     mut stop: watch::Receiver<bool>,
+    active: ActiveTurn,
 ) {
     let mut turns = JoinSet::new();
     loop {
         tokio::select! {
             biased;
-            _ = stop.changed() => break,
+            _ = stop.changed() => {
+                if let Some((_, cancel)) = active.lock().await.take() {
+                    cancel.send_replace(true);
+                }
+                break;
+            }
             Some(result) = turns.join_next(), if !turns.is_empty() => {
                 if result.is_err() {
                     tracing::error!(event = "plan_worker_failed", "Plan worker exited unexpectedly");
@@ -222,7 +246,7 @@ async fn supervise(
                         let result = match result {
                             Ok((receipt, successor)) => {
                                 if let Some(turn) = successor {
-                                    turns.spawn(vibe::run(harness.clone(), store.clone(), turn, stop.clone()));
+                                    launch_turn(&mut turns, &active, &harness, &store, turn, stop.clone()).await;
                                 }
                                 Ok(receipt)
                             }
@@ -236,7 +260,7 @@ async fn supervise(
                 // The supervisor owns insertion and dispatch, not the HTTP connection.
                 let response = match store.accept(input).await {
                     Ok(Acceptance::New(turn)) => {
-                        turns.spawn(vibe::run(harness.clone(), store.clone(), turn.clone(), stop.clone()));
+                        launch_turn(&mut turns, &active, &harness, &store, turn.clone(), stop.clone()).await;
                         Ok((true, turn))
                     }
                     Ok(Acceptance::Replay(turn)) => Ok((false, turn)),
@@ -260,4 +284,23 @@ async fn supervise(
             );
         }
     }
+}
+
+async fn launch_turn(
+    turns: &mut JoinSet<()>,
+    active: &ActiveTurn,
+    harness: &vibe::Harness,
+    store: &Store,
+    turn: PlanTurn,
+    shutdown: watch::Receiver<bool>,
+) {
+    let (cancel, stop) = watch::channel(*shutdown.borrow());
+    *active.lock().await = Some((turn.request_id.clone(), cancel));
+    turns.spawn(vibe::run(
+        harness.clone(),
+        store.clone(),
+        turn,
+        stop,
+        shutdown,
+    ));
 }

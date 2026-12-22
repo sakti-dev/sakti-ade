@@ -22,7 +22,7 @@ const turnFeedback = {
   harness_timeout: "The runtime took too long. You can send a new message.",
   reply_too_large: "The reply exceeded the limit. Try asking a narrower question.",
   project_unavailable: "A selected Project is unavailable.",
-  host_interrupted: "The Host stopped before the reply finished. You can send a new message.",
+  host_interrupted: "The reply was interrupted. You can send a new message.",
 } as const;
 
 function failureText(turn: PlanTurn) {
@@ -52,6 +52,9 @@ export function CaptainScreen(props: {
     notice,
     running,
     canSend,
+    canQueue,
+    canStop,
+    stop,
     canRetryIndex,
     send,
     defaultSelection,
@@ -104,7 +107,9 @@ export function CaptainScreen(props: {
               title: "Captain",
               turns: turns().map((turn) => ({
                 id: turn.request_id,
-                continuationIds: turn.runtime_operation_id ? [turn.runtime_operation_id] : undefined,
+                continuationIds: turn.runtime_operation_id
+                  ? [turn.runtime_operation_id]
+                  : undefined,
                 userText: turn.user_text,
                 reply: turn.assistant_text,
                 activity: turn.activity,
@@ -189,6 +194,11 @@ export function CaptainScreen(props: {
                   label="Message Captain"
                   value={draft()}
                   canSend={canSend()}
+                  agentName="Captain"
+                  streaming={running()}
+                  canQueue={canQueue()}
+                  canStop={canStop()}
+                  onStop={() => void stop()}
                   permission={props.permission}
                   projectScope={props.projectScope}
                   picker={picker}

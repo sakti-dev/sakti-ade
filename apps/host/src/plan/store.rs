@@ -341,8 +341,12 @@ impl Store {
         project: Option<String>,
         decision: Decision,
         native: NativePlan,
-        stop: tokio::sync::watch::Receiver<bool>,
+        cancellation: (
+            tokio::sync::watch::Receiver<bool>,
+            tokio::sync::watch::Receiver<bool>,
+        ),
     ) -> rusqlite::Result<()> {
+        let (stop, shutdown) = cancellation;
         use PlanTurnErrorCode::*;
         let (status, code) = match error {
             None => ("completed", None),
@@ -382,7 +386,7 @@ impl Store {
             }
             let operation = super::recovery::physical(&tx, &request_id)?;
             db::activity::finish(&tx, db::activity::Scope::Plan, &operation)?;
-            if code != Some("host_interrupted") || *stop.borrow() {
+            if (!*stop.borrow() && code != Some("host_interrupted")) || *shutdown.borrow() {
                 // Only root shutdown is an explicitly recoverable interruption.
                 // A provider/user cancel is not a standing human instruction to retry.
                 super::recovery::save_witness(&tx, &request_id, status, code, &native)?;
@@ -866,7 +870,10 @@ mod tests {
                 None,
                 Decision::Automatic,
                 NativePlan::default(),
-                tokio::sync::watch::channel(false).1,
+                (
+                    tokio::sync::watch::channel(false).1,
+                    tokio::sync::watch::channel(false).1,
+                ),
             )
             .await?;
         let Acceptance::Replay(saved) = store.accept(request).await? else {
@@ -929,7 +936,10 @@ mod tests {
                     Some(outsider),
                     Decision::Automatic,
                     NativePlan::default(),
-                    tokio::sync::watch::channel(false).1,
+                    (
+                        tokio::sync::watch::channel(false).1,
+                        tokio::sync::watch::channel(false).1
+                    ),
                 )
                 .await
                 .is_err()
@@ -970,6 +980,7 @@ mod tests {
             store: reopened,
             queue,
             harness,
+            active: Default::default(),
         };
         assert_eq!(plan.exploration(id.clone()).await, Ok(Some(after)));
         assert_eq!(plan.exploration(Uuid::new_v4().to_string()).await, Ok(None));
