@@ -1,7 +1,4 @@
 use super::{Builds, DB, Error, Res};
-#[cfg(test)]
-use crate::builds::db;
-#[cfg(not(test))]
 use crate::db;
 use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use sakti_protocol::{

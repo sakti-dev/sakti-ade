@@ -5,6 +5,9 @@
 )]
 #[path = "../src/missions/build/mod.rs"]
 mod builds;
+#[allow(dead_code, reason = "Standalone tests mount selected Host modules")]
+#[path = "../src/db/shared.rs"]
+mod db;
 
 use builds::{Builds, Ports};
 use reylo::sqlx::{self, SqliteConnection};
@@ -157,7 +160,7 @@ impl Fixture {
 }
 
 async fn fixture_database(file: &Path) -> SqliteConnection {
-    builds::db::connect_sqlite(file, builds::db::Policy::Preparation)
+    db::connect_sqlite(file, db::Policy::Preparation)
         .await
         .unwrap()
 }

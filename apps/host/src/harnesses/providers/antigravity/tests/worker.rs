@@ -1,4 +1,6 @@
-use builds::db;
+#[allow(dead_code, reason = "Standalone tests mount selected Host modules")]
+#[path = "../../../../db/shared.rs"]
+mod db;
 use harnesses::{Peer, catalog};
 use sakti_runtime_contract::{DispatchState as D, RunErrorCode as E};
 use worker_runtime_contract::Enforcement;

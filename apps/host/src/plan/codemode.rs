@@ -1,7 +1,7 @@
 //! Captain may stage a Mission but cannot approve it. Project creation/cloning
 //! are descriptions for human confirmation, never executable provider arguments.
 use crate::{
-    db::{self, activity::Scope, codemode::OnboardingNotification},
+    db::{self, activity::Scope, onboarding_outbox::OnboardingNotification},
     harnesses::{
         Harnesses,
         toolkits::{
@@ -735,7 +735,9 @@ pub(super) async fn handoffs_sqlx(
 ) -> sqlx::Result<(Vec<String>, String)> {
     let mut ids = Vec::new();
     let mut xml = String::new();
-    for note in db::codemode::list_undelivered_onboarding_notifications_sqlx(&mut *db).await? {
+    for note in
+        db::onboarding_outbox::list_undelivered_onboarding_notifications_sqlx(&mut *db).await?
+    {
         if !projects.contains(&note.project_id)
             || frozen.is_some_and(|ids| !ids.contains(&note.notification_id))
         {
@@ -828,7 +830,7 @@ pub(crate) async fn inject_notifications_sqlx(
     if !matches!(request.purpose, sakti_runtime_contract::RunPurpose::Plan) {
         return Err(sqlx::Error::Protocol("Expected Plan run purpose".into()));
     }
-    let notes = db::codemode::list_undelivered_onboarding_notifications_sqlx(db).await?;
+    let notes = db::onboarding_outbox::list_undelivered_onboarding_notifications_sqlx(db).await?;
     Ok(append_notifications(&notes, request))
 }
 fn append_notifications(notes: &[OnboardingNotification], request: &mut RunRequest) -> Vec<String> {
@@ -929,7 +931,11 @@ pub(crate) async fn accept_notifications_sqlx(
     if !active {
         return Err(sqlx::Error::Protocol("Captain grant revoked".into()));
     }
-    db::codemode::mark_onboarding_notifications_delivered_sqlx(&mut tx, ids, db::activity::now())
-        .await?;
+    db::onboarding_outbox::mark_onboarding_notifications_delivered_sqlx(
+        &mut tx,
+        ids,
+        db::activity::now(),
+    )
+    .await?;
     tx.commit().await
 }

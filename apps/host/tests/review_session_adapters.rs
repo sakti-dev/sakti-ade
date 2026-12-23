@@ -9,6 +9,9 @@
 mod agents;
 #[path = "../src/missions/build/mod.rs"]
 mod builds;
+#[allow(dead_code, reason = "Standalone tests mount selected Host modules")]
+#[path = "../src/db/shared.rs"]
+mod db;
 #[path = "../src/harnesses/mod.rs"]
 mod harnesses;
 #[path = "../src/missions/contract/mod.rs"]
@@ -23,7 +26,6 @@ mod work_slices;
 mod worker_execution;
 #[path = "../src/workers/contract/mod.rs"]
 mod worker_runtime_contract;
-use builds::db;
 use harnesses::{
     catalog,
     toolkits::{

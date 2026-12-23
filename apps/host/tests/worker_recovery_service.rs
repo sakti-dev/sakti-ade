@@ -35,7 +35,9 @@ mod worker_runtime_contract;
 mod worker_recovery;
 mod worker_recovery_fixtures;
 
-use builds::db;
+#[allow(dead_code, reason = "Standalone tests mount selected Host modules")]
+#[path = "../src/db/shared.rs"]
+mod db;
 use harnesses::catalog;
 use reylo::sqlx::{
     self, ConnectOptions as _, Connection as _, SqliteConnection, sqlite::SqliteConnectOptions,

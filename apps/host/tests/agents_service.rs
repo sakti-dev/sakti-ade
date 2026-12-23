@@ -3,18 +3,14 @@
 mod agents;
 #[path = "../src/harnesses/catalog.rs"]
 mod catalog;
-#[allow(
-    dead_code,
-    reason = "Standalone service uses one Host connection policy"
-)]
-#[path = "../src/db/shared.rs"]
-mod db;
+mod host_database_fixture;
+pub(crate) use host_database_fixture::db;
 
 use std::{
     fs,
     net::SocketAddr,
     os::unix::fs::{MetadataExt, PermissionsExt},
-    path::PathBuf,
+    path::Path,
 };
 
 use reylo::sqlx::{
@@ -34,7 +30,7 @@ const CATALOG: &str = "/v1/agents";
 const PROFILES: &str = "/v1/agent-profiles";
 const PREFS: &str = "/v1/agent-preferences";
 const PICKS: &str = "/v1/agent-preferences/selections";
-const SCHEMA: &str = include_str!("fixtures/schema/agents.sql");
+const LEGACY_SCHEMA: &str = include_str!("fixtures/schema/agents.sql");
 const EMPTY: &str = include_str!("../../../tests/fixtures/protocol/agent/preferences.json");
 const CREATE: &str = include_str!("../../../tests/fixtures/protocol/agent/create-profile.json");
 const PICK: &str = include_str!("../../../tests/fixtures/protocol/agent/explicit-selection.json");
@@ -49,62 +45,25 @@ fn id() -> String {
     Uuid::new_v4().to_string()
 }
 
-struct Host(PathBuf);
+struct Host(host_database_fixture::HostDatabase);
 
 impl Host {
     async fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("sakti-agents-{}", id()));
-        fs::create_dir(&dir).unwrap();
-        assert!(agents::open(&dir).await.is_err());
-        assert!(!dir.join("host.sqlite3").exists());
-
-        let host = Self(dir);
-        let db = host.db().await;
-        // Minimal version-two fixture rather than importing sibling workers or
-        // invoking another migration owner. Verify their data stays untouched.
-        sqlx::raw_sql("CREATE TABLE projects(project_id TEXT PRIMARY KEY, name TEXT, root_path TEXT, common_dir TEXT);
-            CREATE TABLE plan_turns(sequence INTEGER PRIMARY KEY, request_id TEXT UNIQUE, status TEXT, user_text TEXT, assistant_text TEXT);
-            CREATE TABLE plan_turn_projects(request_id TEXT, project_id TEXT, PRIMARY KEY(request_id,project_id));
-            CREATE TABLE explorations(exploration_id TEXT PRIMARY KEY, request_id TEXT UNIQUE);
-            INSERT INTO plan_turns(request_id,status,user_text,assistant_text) VALUES('existing','completed','hello','hi');
-            PRAGMA user_version=2;")
-        .execute(&db)
-        .await
-        .unwrap();
-        assert!(agents::open(&host.0).await.is_err());
-        sqlx::raw_sql(SCHEMA).execute(&db).await.unwrap();
-        assert_eq!(
-            sqlx::query_scalar::<_, u32>("PRAGMA user_version")
-                .fetch_one(&db)
-                .await
-                .unwrap(),
-            2
-        );
-        assert_eq!(
-            sqlx::query_scalar::<_, String>("SELECT assistant_text FROM plan_turns")
-                .fetch_one(&db)
-                .await
-                .unwrap(),
-            "hi"
-        );
-        assert!(agents::open(&host.0).await.is_ok());
+        let host = Self(host_database_fixture::HostDatabase::new().await);
+        assert!(agents::open(host.root()).await.is_ok());
         host
     }
 
+    fn root(&self) -> &Path {
+        self.0.root()
+    }
+
     async fn db(&self) -> SqlitePool {
-        SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(self.0.join("host.sqlite3"))
-                    .create_if_missing(true),
-            )
-            .await
-            .unwrap()
+        self.0.pool().await
     }
 
     fn executable(&self, name: &str) {
-        let path = self.0.join(name);
+        let path = self.root().join(name);
         fs::write(&path, "#!/bin/sh\nexit 99\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         // Seed a controlled preflight observation; an executable bit alone is never proof.
@@ -115,7 +74,7 @@ impl Host {
             _ => return,
         };
         let m = fs::metadata(&path).unwrap();
-        let dir = self.0.join("harnesses").join(key);
+        let dir = self.root().join("harnesses").join(key);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("probe.json"), json!({
             "executable":path,"fingerprint":[m.dev(),m.ino(),m.ctime(),m.ctime_nsec()],
@@ -124,13 +83,7 @@ impl Host {
     }
 
     async fn service(&self) -> agents::Agents {
-        agents::open(&self.0).await.unwrap()
-    }
-}
-
-impl Drop for Host {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        agents::open(self.root()).await.unwrap()
     }
 }
 
@@ -192,6 +145,53 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+#[tokio::test]
+async fn service_requires_its_schema_and_preserves_existing_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(agents::open(dir.path()).await.is_err());
+    assert!(!dir.path().join("host.sqlite3").exists());
+
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(dir.path().join("host.sqlite3"))
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+    // Minimal version-two fixture rather than importing sibling workers or
+    // invoking another migration owner. Verify their data stays untouched.
+    sqlx::raw_sql(
+        "CREATE TABLE projects(project_id TEXT PRIMARY KEY, name TEXT, root_path TEXT, common_dir TEXT);
+            CREATE TABLE plan_turns(sequence INTEGER PRIMARY KEY, request_id TEXT UNIQUE, status TEXT, user_text TEXT, assistant_text TEXT);
+            CREATE TABLE plan_turn_projects(request_id TEXT, project_id TEXT, PRIMARY KEY(request_id,project_id));
+            CREATE TABLE explorations(exploration_id TEXT PRIMARY KEY, request_id TEXT UNIQUE);
+            INSERT INTO plan_turns(request_id,status,user_text,assistant_text) VALUES('existing','completed','hello','hi');
+            PRAGMA user_version=2;",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(agents::open(dir.path()).await.is_err());
+    sqlx::raw_sql(LEGACY_SCHEMA).execute(&db).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, u32>("PRAGMA user_version")
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT assistant_text FROM plan_turns")
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        "hi"
+    );
+    assert!(agents::open(dir.path()).await.is_ok());
 }
 
 #[tokio::test]
@@ -260,7 +260,7 @@ async fn truthful_default_only_discovery_and_execution_gate() {
             json!({"code":"unsupported_configuration"})
         );
     }
-    fs::remove_file(host.0.join("vibe-acp")).unwrap();
+    fs::remove_file(host.root().join("vibe-acp")).unwrap();
     assert_eq!(
         server
             .check("POST", PROFILES, Some(&fixture(CREATE)), 201)
@@ -454,10 +454,6 @@ async fn rejects_malformed_budget_overflow_and_exhaustion_atomically() {
 async fn role_settings_distinguish_omission_clear_and_replay() {
     let host = Host::new().await;
     host.executable("vibe-acp");
-    sqlx::raw_sql(include_str!("fixtures/schema/agent-roles.sql"))
-        .execute(&host.db().await)
-        .await
-        .unwrap();
     let server = Server::start(host.service().await).await;
     let profile = server
         .check("POST", PROFILES, Some(&fixture(CREATE)), 201)
@@ -485,7 +481,7 @@ async fn role_settings_distinguish_omission_clear_and_replay() {
         .unwrap();
     assert_eq!(observed["verify"], "authentication_unverified");
 
-    let probe = host.0.join("harnesses/mistral-vibe/probe.json");
+    let probe = host.root().join("harnesses/mistral-vibe/probe.json");
     let mut recorded: Value = serde_json::from_slice(&fs::read(&probe).unwrap()).unwrap();
     recorded["descriptor"]["availability"] = json!("unavailable");
     fs::write(&probe, recorded.to_string()).unwrap();
@@ -551,13 +547,9 @@ async fn role_settings_distinguish_omission_clear_and_replay() {
 #[tokio::test]
 async fn available_probe_cannot_grant_plan_or_verify_policy() {
     let host = Host::new().await;
-    sqlx::raw_sql(include_str!("fixtures/schema/agent-roles.sql"))
-        .execute(&host.db().await)
-        .await
-        .unwrap();
     let server = Server::start(host.service().await).await;
     host.executable("antigravity");
-    let probe = host.0.join("harnesses/antigravity/probe.json");
+    let probe = host.root().join("harnesses/antigravity/probe.json");
     let mut recorded: Value = serde_json::from_slice(&fs::read(&probe).unwrap()).unwrap();
     recorded["descriptor"]["availability"] = json!("available");
     fs::write(&probe, recorded.to_string()).unwrap();
@@ -586,7 +578,7 @@ async fn available_probe_cannot_grant_plan_or_verify_policy() {
 
     // Codex is admitted for Plan and Verify via the restricted stock app-server runner.
     host.executable("codex");
-    let codex_probe = host.0.join("harnesses/codex/probe.json");
+    let codex_probe = host.root().join("harnesses/codex/probe.json");
     let mut codex_recorded: Value =
         serde_json::from_slice(&fs::read(&codex_probe).unwrap()).unwrap();
     codex_recorded["descriptor"]["availability"] = json!("unavailable");

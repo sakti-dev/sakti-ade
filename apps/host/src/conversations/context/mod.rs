@@ -1,12 +1,17 @@
 //! Evidence produced by Sakti at the adapter boundary. Provider-native
 //! history, authentication data, and complete RPC frames are outside this store.
-#[path = "raw_context.rs"]
-pub(crate) mod raw;
+//!
+//! Capture, raw event persistence, read snapshots and their HTTP adapter share
+//! this owner. The generated query set is private to the module.
 #[rustfmt::skip]
 #[allow(dead_code, unused_imports, reason = "Standalone fixtures use a subset of the generated queries")]
 #[allow(clippy::clone_on_copy, reason = "Reylo 0.13 clones borrowed query parameters")]
 #[path = "context_queries.rs"]
-pub(crate) mod queries;
+mod queries;
+
+pub(crate) mod http;
+pub(crate) mod raw;
+mod store;
 
 use std::path::{Path, PathBuf};
 
@@ -19,7 +24,7 @@ use super::{Policy, activity::now, connect_sqlite};
 #[cfg(test)]
 pub(crate) async fn install_sqlx(db: &mut SqliteConnection) -> sqlx::Result<()> {
     sqlx::raw_sql(include_str!(
-        "../../tests/fixtures/schema/conversation-context.sql"
+        "../../../tests/fixtures/schema/conversation-context.sql"
     ))
     .execute(&mut *db)
     .await?;

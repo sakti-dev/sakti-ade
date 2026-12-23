@@ -17,6 +17,10 @@ pub(super) struct Writer {
     requests: mpsc::Sender<Request>,
 }
 
+// Match the Host Delivery write policy instead of failing the journal append
+// while another Host connection briefly holds SQLite's write lock.
+const WRITER_BUSY_TIMEOUT: Duration = Duration::from_secs(3);
+
 enum Request {
     Head(
         ConversationScope,
@@ -32,6 +36,10 @@ fn writer_closed() -> sqlx::Error {
 
 impl Writer {
     pub(super) fn open(path: &Path) -> sqlx::Result<Self> {
+        Self::open_with_timeout(path, WRITER_BUSY_TIMEOUT)
+    }
+
+    pub(super) fn open_with_timeout(path: &Path, busy_timeout: Duration) -> sqlx::Result<Self> {
         let (requests, receiver) = mpsc::channel();
         let (ready, startup) = mpsc::sync_channel(1);
         let path = path.to_owned();
@@ -42,7 +50,7 @@ impl Writer {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()?;
-                    let db = runtime.block_on(open_writer(&path))?;
+                    let db = runtime.block_on(open_writer(&path, busy_timeout))?;
                     Ok::<_, sqlx::Error>((runtime, db))
                 })();
                 match started {
@@ -94,11 +102,11 @@ impl Writer {
     }
 }
 
-async fn open_writer(path: &Path) -> sqlx::Result<SqliteConnection> {
+async fn open_writer(path: &Path, busy_timeout: Duration) -> sqlx::Result<SqliteConnection> {
     let mut db = SqliteConnection::connect_with(
         &SqliteConnectOptions::new()
             .filename(path)
-            .busy_timeout(Duration::from_millis(250)),
+            .busy_timeout(busy_timeout),
     )
     .await?;
     sqlx::query(

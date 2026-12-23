@@ -1,28 +1,25 @@
 //! Acceptance tests at the Host binary boundary.
 mod host_db_migration_fixture;
 
-use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
+use std::{
+    collections::BTreeMap, ffi::OsStr, net::SocketAddr, os::unix::ffi::OsStrExt, time::Duration,
+};
 
 use host_db_migration_fixture::Case;
 use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use serde_json::{Value, json};
 
-async fn schema(db: &mut SqliteConnection) -> BTreeMap<String, Option<String>> {
-    sqlx::query_as("SELECT type || ':' || name, sql FROM sqlite_schema")
-        .fetch_all(db)
-        .await
-        .unwrap()
-        .into_iter()
-        .collect()
-}
-
-async fn get(addr: SocketAddr, path: &str) -> Value {
-    let response = reqwest::Client::builder()
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap()
+}
+
+async fn get(addr: SocketAddr, path: &str) -> Value {
+    let response = client()
         .get(format!("http://{addr}{path}"))
         .send()
         .await
@@ -33,6 +30,29 @@ async fn get(addr: SocketAddr, path: &str) -> Value {
     serde_json::from_slice(&body).unwrap()
 }
 
+async fn put(addr: SocketAddr, path: &str, body: &Value) -> Value {
+    let response = client()
+        .put(format!("http://{addr}{path}"))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200, "PUT {path}");
+    let body = response.bytes().await.unwrap();
+    assert!(body.len() <= 16 * 1024, "oversized response: {path}");
+    serde_json::from_slice(&body).unwrap()
+}
+
+async fn schema(db: &mut SqliteConnection) -> BTreeMap<String, Option<String>> {
+    sqlx::query_as("SELECT type || ':' || name, sql FROM sqlite_schema")
+        .fetch_all(db)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect()
+}
+
 #[tokio::test]
 async fn fresh_host_records_the_reylo_baseline_once() {
     let case = Case::empty();
@@ -41,6 +61,11 @@ async fn fresh_host_records_the_reylo_baseline_once() {
         let addr = host.ready().await;
         assert_eq!(get(addr, "/v1/projects").await, json!({"projects":[]}));
         host.stop().await;
+        let journal: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&mut case.db().await)
+            .await
+            .unwrap();
+        assert_eq!(journal, "wal");
         let migrations: i64 =
             sqlx::query_scalar("SELECT count(*) FROM __reylo_migrations WHERE name='init.sql'")
                 .fetch_one(&mut case.db().await)
@@ -85,6 +110,49 @@ async fn host_refuses_pre_reylo_data_without_modifying_it() {
     let original = case.database_bytes();
     case.launch()
         .expect_refusal("Host database predates Reylo. Start with a fresh Sakti data directory.")
+        .await;
+    assert_eq!(case.database_bytes(), original);
+}
+
+#[tokio::test]
+async fn data_directory_with_uri_metacharacters_persists_across_restart() {
+    let case = Case::with_data_name("data ?#%32");
+    let request = json!({
+        "request_id": uuid::Uuid::new_v4().to_string(),
+        "expected_revision": 0,
+        "default_selection": null,
+        "pinned_agent_ids": [],
+        "runtime_enablement": {"agent_id": "mistral-vibe", "enabled": false},
+    });
+
+    let mut host = case.launch();
+    let addr = host.ready().await;
+    assert_eq!(get(addr, "/v1/projects").await, json!({"projects":[]}));
+    let saved = put(addr, "/v1/agent-preferences", &request).await;
+    assert_eq!(saved["disabled_agent_ids"], json!(["mistral-vibe"]));
+    host.stop().await;
+
+    let bytes = case.database_bytes();
+    assert!(
+        bytes.starts_with(b"SQLite format 3\0"),
+        "Host did not write the exact requested database file ({} bytes)",
+        bytes.len()
+    );
+
+    let mut host = case.launch();
+    let addr = host.ready().await;
+    let reloaded = get(addr, "/v1/agent-preferences").await;
+    assert_eq!(reloaded["disabled_agent_ids"], json!(["mistral-vibe"]));
+    assert_eq!(reloaded["revision"], saved["revision"]);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn host_refuses_non_utf8_data_directory_without_changing_its_database() {
+    let case = Case::with_data_name(OsStr::from_bytes(b"data \xff"));
+    let original = case.database_bytes();
+    case.launch()
+        .expect_refusal("Host data directory must be valid UTF-8 for runtime sessions.")
         .await;
     assert_eq!(case.database_bytes(), original);
 }

@@ -14,7 +14,9 @@ mod projects;
 mod worker_integration;
 mod worker_integration_fixtures;
 
-use builds::db;
+#[allow(dead_code, reason = "Standalone tests mount selected Host modules")]
+#[path = "../src/db/shared.rs"]
+mod db;
 use lifecycle_contract::RequestId;
 use sakti_runtime_contract::{DispatchState, RunErrorCode, RunFailure};
 use serde_json::json;

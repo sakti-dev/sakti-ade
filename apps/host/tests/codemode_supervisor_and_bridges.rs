@@ -8,6 +8,9 @@
 mod agents;
 #[path = "../src/missions/build/mod.rs"]
 mod builds;
+#[allow(dead_code, reason = "Standalone tests mount selected Host modules")]
+#[path = "../src/db/shared.rs"]
+mod db;
 #[path = "../src/harnesses/mod.rs"]
 mod harnesses;
 #[path = "../src/missions/contract/mod.rs"]
@@ -22,7 +25,6 @@ mod work_slices;
 mod worker_execution;
 #[path = "../src/workers/contract/mod.rs"]
 mod worker_runtime_contract;
-use builds::db;
 use harnesses::catalog;
 use harnesses::toolkits::{
     codemode::{CodemodeRegistry, roles::CodemodeRole, supervisor::*},
@@ -1087,9 +1089,9 @@ async fn seed_plan_notification(
     let mut conn = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::Delivery)
         .await
         .unwrap();
-    db::codemode::insert_onboarding_notification_sqlx(
+    db::onboarding_outbox::insert_onboarding_notification_sqlx(
         &mut conn,
-        &db::codemode::OnboardingNotification {
+        &db::onboarding_outbox::OnboardingNotification {
             notification_id: notif_id.into(),
             project_id: "proj-1".into(),
             project_name: "demo".into(),
@@ -1112,7 +1114,7 @@ async fn notification_is_undelivered(root: &Path, notif_id: &str) -> bool {
     let mut conn = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::Observation)
         .await
         .unwrap();
-    db::codemode::list_undelivered_onboarding_notifications_sqlx(&mut conn)
+    db::onboarding_outbox::list_undelivered_onboarding_notifications_sqlx(&mut conn)
         .await
         .unwrap()
         .iter()

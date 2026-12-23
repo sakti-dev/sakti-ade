@@ -821,7 +821,7 @@ mod bounds_tests {
         let mut c = SqliteConnection::connect(":memory:").await.unwrap();
         let a = uuid::Uuid::new_v4().to_string();
         let b = uuid::Uuid::new_v4().to_string();
-        let ddl = include_str!("../../tests/fixtures/schema/conversation-context.sql");
+        let ddl = include_str!("../../../tests/fixtures/schema/conversation-context.sql");
         sqlx::raw_sql(ddl).execute(&mut c).await.unwrap();
         for op in [&a, &b] {
             queries::insert_raw_operation::Query {

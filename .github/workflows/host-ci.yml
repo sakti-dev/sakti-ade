@@ -62,36 +62,7 @@ jobs:
           }
           check tools bash -ec "rustc -Vv; cargo -V; python3 --version; git --version; node --version; df -h /tmp"
           check fmt cargo-fmt fmt --all -- --check
-          check reylo bash -ec '
-            cd apps/host
-            scratch=$(mktemp -d)
-            trap "rm -rf -- \"$scratch\"" EXIT
-            url="sqlite:$scratch/host.sqlite3"
-            reylo migrate deploy --dry-run --url "$url"
-            reylo migrate deploy --url "$url"
-            reylo migrate status --url "$url"
-            reylo generate:rust-sqlx src/plan/queries --out src/plan/plan_queries.rs --url "$url"
-            reylo generate:rust-sqlx src/agents/queries --out src/agents/agent_queries.rs --url "$url"
-            reylo generate:rust-sqlx src/db/recovery_queries --out src/db/recovery_queries.rs --url "$url"
-            reylo generate:rust-sqlx src/db/context_queries --out src/db/context_queries.rs --url "$url"
-            reylo generate:rust-sqlx src/db/activity_queries --out src/db/activity_queries.rs --url "$url"
-            reylo generate:rust-sqlx src/skills/queries --out src/skills/skill_queries.rs --url "$url"
-            reylo generate:rust-sqlx src/missions/lifecycle/queries --out src/missions/lifecycle/queries.rs --url "$url"
-            reylo generate:rust-sqlx src/missions/diffs/queries --out src/missions/diffs/queries.rs --url "$url"
-            reylo generate:rust-sqlx src/projects/repository_queries --out src/projects/repository_queries.rs --url "$url"
-            reylo generate:rust-sqlx src/services/queries --out src/services/queries.rs --url "$url"
-            reylo generate:rust-sqlx src/ws/queries --out src/ws/queries.rs --url "$url"
-            reylo generate:rust-sqlx src/toolkits/scripts/queries --out src/toolkits/scripts/queries.rs --url "$url"
-            reylo generate:rust-sqlx src/db/codemode_queries --out src/db/codemode_queries.rs --url "$url"
-            reylo generate:rust-sqlx src/workers/execution/activity_queries --out src/workers/execution/activity_queries.rs --url "$url"
-            reylo generate:rust-sqlx src/toolkits/leader_queries --out src/toolkits/leader_queries.rs --url "$url"
-            git diff --exit-code -- src/plan/plan_queries.rs src/agents/agent_queries.rs \
-              src/db/recovery_queries.rs src/db/context_queries.rs src/db/activity_queries.rs \
-              src/skills/skill_queries.rs src/missions/lifecycle/queries.rs src/missions/diffs/queries.rs \
-              src/projects/repository_queries.rs src/services/queries.rs src/ws/queries.rs \
-              src/toolkits/scripts/queries.rs src/db/codemode_queries.rs \
-              src/workers/execution/activity_queries.rs src/toolkits/leader_queries.rs
-          '
+          check reylo scripts/host-queries.sh --check
           check clippy cargo-clippy clippy --locked --workspace --all-targets -- -D warnings
           check workspace cargo test --locked --workspace
           # Workspace tests cover the shared Host, restart, and merge paths.

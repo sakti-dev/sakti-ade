@@ -97,7 +97,7 @@ enum ReplayOutcome {
 struct Live {
     // Fields drop in order: release the receiver before checking receiver_count.
     rx: broadcast::Receiver<CodemodeWsEnvelope>,
-    _lease: Lease,
+    _lease: Option<Lease>,
 }
 
 struct Lease {
@@ -107,6 +107,12 @@ struct Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        blocking_region(|| self.release());
+    }
+}
+
+impl Lease {
+    fn release(&self) {
         let mut registry = self.hub.0.lock().expect("WebSocket registry");
         let Some(stream) = registry.streams.get(&self.key) else {
             return;
@@ -144,7 +150,33 @@ impl WsHub {
         Ok(Self(Arc::new(Mutex::new(registry)), Some(path.to_owned())))
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_history_timeout(
+        path: &Path,
+        busy_timeout: std::time::Duration,
+    ) -> reylo::sqlx::Result<Self> {
+        let db = history::Writer::open_with_timeout(path, busy_timeout)?;
+        let registry = Registry {
+            history: Some(db),
+            ..Registry::default()
+        };
+        Ok(Self(Arc::new(Mutex::new(registry)), Some(path.to_owned())))
+    }
+
     pub(crate) fn publish(
+        &self,
+        scope: ConversationScope,
+        id: impl Into<String>,
+        turn_id: impl Into<String>,
+        event: CodemodeWsEvent,
+    ) -> u64 {
+        // Callers are synchronous callbacks attached to async Host work. Waiting
+        // for the journal must not pin the runtime workers that the writers we
+        // contend with need in order to commit and release SQLite's lock.
+        blocking_region(|| self.publish_durable(scope, id, turn_id, event))
+    }
+
+    fn publish_durable(
         &self,
         scope: ConversationScope,
         id: impl Into<String>,
@@ -170,18 +202,11 @@ impl WsHub {
         };
         let turn_id = turn_id.into();
         let mut registry = self.0.lock().expect("WebSocket registry");
-        let seq = registry
-            .streams
-            .get(&key)
-            .map(|stream| stream.next_seq)
-            .or_else(|| registry.retired.get(&key).copied())
-            .or_else(|| {
-                registry
-                    .history
-                    .as_ref()
-                    .and_then(|db| db.head(scope, &key.id).ok().map(|head| head + 1))
-            })
-            .unwrap_or(1);
+        // A failed durable head read must not be treated as an empty stream:
+        // return the publish failure sentinel without reserving a sequence.
+        let Some(seq) = durable_next_seq(&registry, &key) else {
+            return 0;
+        };
         let env = CodemodeWsEnvelope {
             seq,
             scope,
@@ -216,15 +241,24 @@ impl WsHub {
         id: String,
         after_seq: Option<u64>,
     ) -> Subscription {
+        blocking_region(|| self.subscribe_blocking(scope, id, after_seq))
+    }
+
+    fn subscribe_blocking(
+        &self,
+        scope: ConversationScope,
+        id: String,
+        after_seq: Option<u64>,
+    ) -> Subscription {
         let key = StreamKey { scope, id };
         let mut registry = self.0.lock().expect("WebSocket registry");
         registry.forget_idle(&key);
-        let next_seq = registry
-            .history
-            .as_ref()
-            .and_then(|db| db.head(scope, &key.id).ok())
-            .unwrap_or(0)
-            + 1;
+        // Same rule as `publish`: an unreadable head is not an empty stream.
+        // Seeding a stream at sequence 1 would later reuse a committed number.
+        let Some(next_seq) = durable_next_seq(&registry, &key) else {
+            drop(registry);
+            return rejected_subscription("history_unavailable");
+        };
         let stream = registry.stream(&key, next_seq);
         let head = stream.next_seq - 1;
         let rx = stream.tx.subscribe();
@@ -253,10 +287,10 @@ impl WsHub {
             head,
             live: Live {
                 rx,
-                _lease: Lease {
+                _lease: Some(Lease {
                     hub: self.clone(),
                     key,
-                },
+                }),
             },
         }
     }
@@ -295,6 +329,56 @@ impl WsHub {
             .streams
             .get(&key)
             .map_or(0, |stream| stream.tx.receiver_count())
+    }
+}
+
+/// The next sequence for a stream, or `None` when the durable head cannot be
+/// read. Callers must treat that as a hard failure: substituting `0` would
+/// reuse a sequence number that SQLite already committed.
+fn durable_next_seq(registry: &Registry, key: &StreamKey) -> Option<u64> {
+    let known = registry
+        .streams
+        .get(key)
+        .map(|stream| stream.next_seq)
+        .or_else(|| registry.retired.get(key).copied());
+    if let Some(next) = known {
+        // Only touch SQLite for a stream this Host has never observed.
+        return Some(next);
+    }
+    let Some(db) = registry.history.as_ref() else {
+        return Some(1);
+    };
+    match db.head(key.scope, &key.id) {
+        Ok(head) => Some(head.checked_add(1).expect("WebSocket sequence exhausted")),
+        Err(error) => {
+            tracing::error!(event = "chat_stream_head_failed", %error);
+            None
+        }
+    }
+}
+
+/// No live stream is created on an unreadable head. The caller receives a
+/// resync and its forwarder ends immediately, so no sequence is reserved.
+fn rejected_subscription(reason: &str) -> Subscription {
+    let (sender, rx) = broadcast::channel(1);
+    drop(sender);
+    Subscription {
+        replay: ReplayOutcome::ResyncRequired {
+            reason: reason.into(),
+        },
+        head: 0,
+        live: Live { rx, _lease: None },
+    }
+}
+
+/// Wait for the journal on a blocking region when the runtime permits it, so a
+/// contended write cannot pin the workers that the competing writer needs.
+fn blocking_region<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
     }
 }
 

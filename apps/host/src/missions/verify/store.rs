@@ -6,9 +6,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{Action, DB, Fault, Res, STALE, chat, git, id, review, uuid};
-#[cfg(test)]
-use crate::builds::db;
-#[cfg(not(test))]
 use crate::db;
 use crate::{
     builds::git::{branch, oid},

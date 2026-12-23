@@ -79,7 +79,7 @@ impl Fixture {
         git(&self.repo(i), &["rev-parse", "refs/heads/main"])
     }
     pub async fn db(&self) -> SqliteConnection {
-        use crate::builds::db::{self, Policy};
+        use crate::db::{self, Policy};
 
         db::connect_sqlite(&self.root.join("host.sqlite3"), Policy::Merge)
             .await

@@ -820,10 +820,11 @@ return text(r);
         app.post(complete.clone(), StatusCode::CONFLICT).await;
         assert_eq!(set_enabled(1).await, 1);
         app.post(complete, StatusCode::OK).await;
-        let row =
-            db::codemode::list_undelivered_onboarding_notifications_sqlx(&mut app.conn().await)
-                .await
-                .unwrap();
+        let row = db::onboarding_outbox::list_undelivered_onboarding_notifications_sqlx(
+            &mut app.conn().await,
+        )
+        .await
+        .unwrap();
         assert_eq!(row[0].workflow_skills, vec![json!("extra-24")]);
     }
 
@@ -1021,9 +1022,11 @@ return "Discuss only";
             fs::read_to_string(a.repo.join("unrelated")).unwrap(),
             "my draft"
         );
-        let all = db::codemode::list_undelivered_onboarding_notifications_sqlx(&mut a.conn().await)
-            .await
-            .unwrap();
+        let all = db::onboarding_outbox::list_undelivered_onboarding_notifications_sqlx(
+            &mut a.conn().await,
+        )
+        .await
+        .unwrap();
         assert_eq!(all.len(), 1);
         let n = &all[0];
         assert_eq!(n.project_id, a.id);
@@ -1104,10 +1107,11 @@ return "Reviewed";
         a.restart().await;
         a.post(complete, StatusCode::OK).await;
         assert_eq!(git(&a.repo, &["rev-parse", "HEAD"]), head);
-        let notifications =
-            db::codemode::list_undelivered_onboarding_notifications_sqlx(&mut a.conn().await)
-                .await
-                .unwrap();
+        let notifications = db::onboarding_outbox::list_undelivered_onboarding_notifications_sqlx(
+            &mut a.conn().await,
+        )
+        .await
+        .unwrap();
         assert_eq!(notifications.len(), 1);
         assert_eq!(notifications[0].commit_oid, head);
     }
@@ -1136,10 +1140,12 @@ return "Reviewed";
         assert_eq!(a.status().await["session"]["state"], "ready");
         assert!(a.draft(&s).exists());
         assert!(
-            db::codemode::list_undelivered_onboarding_notifications_sqlx(&mut a.conn().await)
-                .await
-                .unwrap()
-                .is_empty()
+            db::onboarding_outbox::list_undelivered_onboarding_notifications_sqlx(
+                &mut a.conn().await
+            )
+            .await
+            .unwrap()
+            .is_empty()
         );
 
         sqlx::raw_sql("DROP TRIGGER fixture_fail_completion")
@@ -1155,10 +1161,11 @@ return "Reviewed";
         assert_eq!(git(&a.repo, &["rev-parse", "HEAD"]), later);
         assert_eq!(a.status().await["session"]["state"], "done");
         assert!(!a.draft(&s).exists());
-        let notifications =
-            db::codemode::list_undelivered_onboarding_notifications_sqlx(&mut a.conn().await)
-                .await
-                .unwrap();
+        let notifications = db::onboarding_outbox::list_undelivered_onboarding_notifications_sqlx(
+            &mut a.conn().await,
+        )
+        .await
+        .unwrap();
         assert_eq!(notifications.len(), 1);
         assert_eq!(notifications[0].commit_oid, integrated);
     }
@@ -1242,10 +1249,12 @@ return "Reviewed";
             "Local guide\n"
         );
         assert!(
-            db::codemode::list_undelivered_onboarding_notifications_sqlx(&mut a.conn().await)
-                .await
-                .unwrap()
-                .is_empty()
+            db::onboarding_outbox::list_undelivered_onboarding_notifications_sqlx(
+                &mut a.conn().await
+            )
+            .await
+            .unwrap()
+            .is_empty()
         );
         a.post(
             json!({"action": "cancel", "attempt": s["session"]["attempt"] }),

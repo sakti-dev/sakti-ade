@@ -61,14 +61,23 @@ pub(crate) struct PlanHost {
     _lock: File,
 }
 
+fn validate_runtime_data_path(path: &std::path::Path) -> Result<(), String> {
+    if path.to_str().is_none() {
+        return Err("Host data directory must be valid UTF-8 for runtime sessions.".into());
+    }
+    Ok(())
+}
+
 impl PlanHost {
     pub(crate) async fn start(data_dir: PathBuf) -> Result<Self, String> {
         let (lock, root, database) = tokio::task::spawn_blocking(move || {
+            validate_runtime_data_path(&data_dir)?;
             private_dir(&data_dir)
                 .map_err(|error| format!("Could not create Host data directory: {error}"))?;
             let root = data_dir
                 .canonicalize()
                 .map_err(|error| format!("Could not resolve Host data directory: {error}"))?;
+            validate_runtime_data_path(&root)?;
             let lock = private_file(&root.join("host.lock"))
                 .map_err(|error| format!("Could not open Host data lock: {error}"))?;
             lock.try_lock().map_err(|error| {

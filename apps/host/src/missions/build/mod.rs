@@ -1,24 +1,15 @@
 //! Explicit Build authorization and recoverable, non-executing Git worktree preparation.
 
 mod approval;
+pub(crate) mod directory;
 mod early;
+pub(crate) mod git;
+mod http;
 #[cfg_attr(
     test,
     allow(dead_code, reason = "Mounted separately by standalone Build tests")
 )]
 pub(crate) mod leader_graph;
-// The standalone Verify and Merge suites both mount Build, not the Host
-// root. Expose the same private SQLite setup to their stores during tests.
-#[cfg(test)]
-#[allow(
-    dead_code,
-    reason = "Standalone crates use only a subset of Host policies"
-)]
-#[path = "../../db/shared.rs"]
-pub(crate) mod db;
-pub(crate) mod directory;
-pub(crate) mod git;
-mod http;
 pub(crate) mod prepare;
 #[cfg_attr(
     test,

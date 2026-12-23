@@ -47,6 +47,12 @@ async fn read(root: &Path, id: &str) -> (Log, Vec<u8>) {
     (log, bytes)
 }
 
+async fn restart(c: &mut SqliteConnection, root: &Path) {
+    let mut tx = c.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    recover(&mut tx, root).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
 #[tokio::test]
 async fn complete_file_reopens_scoped_and_keeps_legacy_namespace_separate() {
     let tmp = setup().await;
@@ -244,8 +250,8 @@ async fn restart_recovers_abandoned_prefix_and_removes_only_its_own_orphans() {
             .unwrap()
             .is_none()
     );
-    super::super::install_sqlx(&mut c).await.unwrap();
-    super::super::install_sqlx(&mut c).await.unwrap();
+    restart(&mut c, root).await;
+    restart(&mut c, root).await;
     let (log, bytes) = read(root, &id).await;
     assert_eq!(bytes, b"durable prefix\xfe");
     assert_eq!(
@@ -261,7 +267,51 @@ async fn restart_recovers_abandoned_prefix_and_removes_only_its_own_orphans() {
             .unwrap();
     assert_eq!(remaining, 0);
     assert_eq!(fs::read(at.join("legacy.txt")).unwrap(), b"safe");
+    let entries = fs::read_dir(&at).unwrap().count();
+    restart(&mut c, root).await;
+    let (log_again, bytes_again) = read(root, &id).await;
+    assert_eq!(bytes_again, bytes);
+    assert_eq!(
+        (log_again.status, log_again.exit_code, log_again.truncated),
+        (Status::Interrupted, None, true)
+    );
+    assert_eq!(fs::read_dir(&at).unwrap().count(), entries);
     drop(dir);
+}
+
+#[tokio::test]
+async fn incompatible_bash_output_schema_is_rejected() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = db(root.path()).await;
+    sqlx::raw_sql(
+        "CREATE TABLE codemode_bash_output (
+            id TEXT PRIMARY KEY,
+            scope TEXT NOT NULL,
+            conversation_id TEXT NOT NULL,
+            turn_id TEXT NOT NULL,
+            script_id TEXT NOT NULL,
+            ordinal INTEGER NOT NULL,
+            project_id TEXT NOT NULL,
+            root_path BLOB NOT NULL,
+            cwd_path BLOB NOT NULL,
+            root_identity BLOB NOT NULL,
+            cwd_identity BLOB NOT NULL,
+            file_identity BLOB NOT NULL,
+            command TEXT NOT NULL,
+            state TEXT NOT NULL,
+            exit_code INTEGER,
+            total_bytes INTEGER NOT NULL DEFAULT 0,
+            truncated INTEGER NOT NULL DEFAULT 0,
+            started_ms INTEGER NOT NULL,
+            ended_ms INTEGER
+        ) STRICT",
+    )
+    .execute(&mut c)
+    .await
+    .unwrap();
+    let error = super::super::install_sqlx(&mut c).await.unwrap_err();
+    assert!(matches!(error, sqlx::Error::Protocol(message)
+            if message == "Incompatible codemode_bash_output schema"));
 }
 
 #[tokio::test]

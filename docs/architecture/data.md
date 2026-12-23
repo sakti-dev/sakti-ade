@@ -8,7 +8,7 @@ The standalone Host uses `~/.sakti/host/` and appends structured events to `~/.s
 
 The packaged NSH Client keeps its local state in `~/.sakti/client/` and its logs in `~/.sakti/logs/client/`. Development uses separate XDG state. Existing databases stay in their original directories.
 
-The Host takes an exclusive process lock before opening and recovering the database. Do not remove the lock file while a Host could be running. Startup changes any unfinished running turn to interrupted without replaying it. On graceful shutdown the Host signals its Plan worker, terminates and reaps its active ACP child, and waits for the worker before releasing the data lock.
+The Host data directory and its resolved path must be valid UTF-8 because runtime sessions exchange working directories as JSON strings. The Host takes an exclusive process lock before opening and recovering the database. Do not remove the lock file while a Host could be running. Startup changes any unfinished running turn to interrupted without replaying it. On graceful shutdown the Host signals its Plan worker, terminates and reaps its active ACP child, and waits for the worker before releasing the data lock.
 
 Each accepted turn and assistant chunk is committed before it is returned or observed. One running row is allowed; duplicate requests are resolved before testing for overlap. SQLite operations run off the async workers, and no transaction spans an ACP request. The complete transcript persists, including failed/interrupted partial text. Only the newest contiguous suffix of completed exchanges within 64 KiB of original text goes to a fresh ACP session, with whole pairs intact. Vibe's profile and local session history are not the source of transcript truth.
 
@@ -16,13 +16,15 @@ Each accepted turn and assistant chunk is committed before it is returned or obs
 
 Reylo manages the Host schema under the existing process lock. The binary embeds the schema, migration files, and lock from `apps/host/reylo/`. Reylo applies each pending migration with its history entry in one transaction and checks for schema drift before the Host serves requests.
 
-The Host initializes an empty database from the Reylo baseline. Startup refuses a pre-Reylo database before opening provider sessions. Start with a fresh Sakti data directory for the cutover.
+The Host initializes an empty database from the Reylo baseline. Startup refuses a pre-Reylo database before opening provider sessions. Start with a fresh Sakti data directory for the cutover. After schema verification, the Host enables write-ahead logging under its data lock so readers can continue while another connection commits writes.
 
 The startup recovery transaction parks unfinished work and preserves its history. Reylo's history tracks schema versions.
 
 Generated Reylo queries over SQLx serve Project registration, Captain turns, Agent settings, managed skills, Context Inspector, the chat stream journal, Mission lifecycle, Files and Git views, and script discovery. Code Mode commits the script outcome, scratch-store delta, and overflow receipt in one transaction. Its child tool receipts use SQLx for admission, parallel grouping, and settlement. Approval offers, one-shot decisions, and interruption cleanup also use SQLx. The chat stream persists events before broadcasting them. SQLx records Worker tool activity, claims Leader queue entries, and manages Bash output receipts. Onboarding uses SQLx for status and partial replies. Work Slice and Worker attempt views read from a single SQLite snapshot. All Mission, Worker, runtime-tool, and test persistence runs through SQLx over Reylo-managed SQLite schemas. The Merge journal requests FULL synchronous writes, and read-only views open existing databases.
 
-The SQL snippets in `apps/host/tests/fixtures/schema/` build isolated service test fixtures. The real-binary migration tests start the Host with its embedded schema.
+The Host's `db/` directory holds SQLite connection policy, Reylo startup, and recovery coordination. The recovery coordinator runs feature-owned SQL in the original order within a single write transaction. Conversation activity and Context Inspector queries live under `conversations/`. Code Mode owns its receipt and scratch stores under `toolkits/codemode/store/`. The onboarding outbox uses generated Reylo queries and writes its handoff in the same transaction as completion.
+
+The Agents service fixture and real-binary migration tests use the embedded production schema. Other isolated service tests still use SQL snippets in `apps/host/tests/fixtures/schema/`.
 
 ## Mission specifications
 

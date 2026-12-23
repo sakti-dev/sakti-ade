@@ -43,10 +43,10 @@ reylo migrate new add_mission_labels --url sqlite:./dev.sqlite3
 reylo migrate dev --url sqlite:./dev.sqlite3
 ```
 
-After editing a typed query, regenerate its Rust module against the migrated schema. Host CI verifies the checked-in generated modules.
+After editing a typed query, run the generator from the repository root. Register new query sets in [the query manifest](../apps/host/reylo/queries.tsv). The generator deploys the schema to a disposable database. Host CI runs the same script with `--check` to verify the checked-in generated modules.
 
 ```sh
-reylo generate:rust-sqlx src/plan/queries --out src/plan/plan_queries.rs --url sqlite:./dev.sqlite3
+nix develop -c scripts/host-queries.sh --write
 ```
 
 ## Build and test
@@ -61,6 +61,20 @@ forge test --fast --workspace --locked
 ```
 
 Use `-p sakti-host` or `-p sakti-protocol` in place of `--workspace` to iterate in one package. The pinned Forge package supplies a matching compiler and codegen backend. Forge reports LLVM fallback for crates that need it. [Forge CLI reference](https://github.com/0xtlt/forge/blob/a0458e3e42dde5c560ee73daf07a3cab49e8cc38/docs/cli.md#forge-flags)
+
+For a focused Host check on a busy machine, limit compilation and test execution independently. In Forge's fast runner, `--build-jobs` limits compilation and `-j` limits test processes.
+
+```sh
+forge test --fast --locked -p sakti-host --test host_db_migrations --build-jobs 2 -j 2
+```
+
+For the full Host suite under Forge, provide the Code Mode helper path. Forge can relocate the test executable, so tests cannot always find the helper beside it.
+
+```sh
+forge build --locked -p sakti-codemode-helper
+SAKTI_CODEMODE_HELPER_BIN="$PWD/target/debug/sakti-codemode-helper" \
+  forge test --fast --locked -p sakti-host --build-jobs 2 -j 4
+```
 
 Forge shares its artifact store across worktrees on the same machine. Keep each worktree's Cargo target directory separate. In two clean worktrees at the same commit, run the following in the first worktree and repeat in the second. The store path should match and the second build should report units from the store. If user settings choose different stores for the two paths, point both commands at the same writable store using `FORGE_STORE`.
 

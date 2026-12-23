@@ -1398,9 +1398,9 @@ async fn complete(
     let created_ms = db::activity::now();
     let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
     let project_name = project_name(&mut tx, key).await?;
-    db::codemode::insert_onboarding_notification_sqlx(
+    db::onboarding_outbox::insert_onboarding_notification_sqlx(
         &mut tx,
-        &db::codemode::OnboardingNotification {
+        &db::onboarding_outbox::OnboardingNotification {
             notification_id,
             project_id: key.into(),
             project_name,

@@ -6,19 +6,19 @@ use reylo::sqlx::{
 };
 use std::{path::Path, time::Duration};
 
-#[path = "activity.rs"]
+#[path = "../conversations/activity/mod.rs"]
 #[allow(
     dead_code,
     reason = "Standalone test binaries mount only the services they exercise"
 )]
 pub(crate) mod activity;
-#[path = "codemode.rs"]
+#[path = "../toolkits/codemode/store/mod.rs"]
 #[allow(
     dead_code,
-    reason = "Wave 1 persistence layer; wired by Wave 2-4 services"
+    reason = "Standalone test binaries mount only the services they exercise"
 )]
 pub(crate) mod codemode;
-#[path = "conversation_context.rs"]
+#[path = "../conversations/context/mod.rs"]
 #[cfg_attr(
     test,
     allow(
@@ -33,9 +33,18 @@ pub(crate) mod conversation_context;
     allow(dead_code, reason = "Only the Host and Plan mount database startup")
 )]
 pub(crate) mod migrate;
-#[path = "mission_permissions.rs"]
+#[path = "../missions/permissions.rs"]
 pub(crate) mod mission_permissions;
-#[path = "plan.rs"]
+#[path = "../projects/onboarding/outbox.rs"]
+#[cfg_attr(
+    test,
+    allow(
+        dead_code,
+        reason = "Standalone service fixtures mount the shared stores"
+    )
+)]
+pub(crate) mod onboarding_outbox;
+#[path = "../plan/persistence.rs"]
 pub(crate) mod plan;
 
 /// Connection policy for service-specific write durability, contention and read-only access.

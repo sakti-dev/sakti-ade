@@ -31,7 +31,9 @@ mod worker_integration;
 #[path = "../src/workers/contract/mod.rs"]
 mod worker_runtime_contract;
 
-use builds::db;
+#[allow(dead_code, reason = "Standalone tests mount selected Host modules")]
+#[path = "../src/db/shared.rs"]
+mod db;
 use harnesses::catalog;
 use reylo::sqlx::{self, ConnectOptions as _, Connection as _, sqlite::SqliteConnectOptions};
 use serde_json::{Value, json};

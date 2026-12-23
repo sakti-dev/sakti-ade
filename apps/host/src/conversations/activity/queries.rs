@@ -1,8 +1,8 @@
-// Written by `reylo generate:rust-sqlx` from src/db/activity_queries: edit the queries and run it again, never this file.
+// Written by `reylo generate:rust-sqlx` from src/conversations/activity/queries: edit the queries and run it again, never this file.
 
 pub mod get_activity_subagent {
     const _: () = assert!(
-        reylo::__private::same_text(include_str!("activity_queries/get_activity_subagent.sql"),
+        reylo::__private::same_text(include_str!("queries/get_activity_subagent.sql"),
         "SELECT id, preset, title, task, reply, status, started_ms, ended_ms\nFROM subagent_runs\nWHERE parent_scope = :parent_scope AND parent_id = :parent_id AND parent_ordinal = :parent_ordinal\n"),
         "get_activity_subagent.sql changed after its module was written: run `reylo generate:rust-sqlx` again"
     );
@@ -78,7 +78,7 @@ pub mod get_activity_subagent {
 }
 pub mod get_bash_call {
     const _: () = assert!(
-        reylo::__private::same_text(include_str!("activity_queries/get_bash_call.sql"),
+        reylo::__private::same_text(include_str!("queries/get_bash_call.sql"),
         "SELECT detail_preview, project, path FROM conversation_tool_calls\nWHERE scope = :scope AND turn_id = :turn_id AND ordinal = :ordinal AND parent_script_id = :script_id\n"),
         "get_bash_call.sql changed after its module was written: run `reylo generate:rust-sqlx` again"
     );
@@ -141,7 +141,7 @@ pub mod get_bash_call {
 }
 pub mod get_script_window {
     const _: () = assert!(
-        reylo::__private::same_text(include_str!("activity_queries/get_script_window.sql"),
+        reylo::__private::same_text(include_str!("queries/get_script_window.sql"),
         "SELECT MIN(started_ms) AS started_ms,\n       CASE WHEN COUNT(ended_ms) = COUNT(*) THEN MAX(ended_ms) END AS ended_ms\nFROM codemode_runs\nWHERE scope = :scope AND turn_id = :turn_id\n"),
         "get_script_window.sql changed after its module was written: run `reylo generate:rust-sqlx` again"
     );
@@ -195,7 +195,7 @@ pub mod get_script_window {
 }
 pub mod get_turn_approval {
     const _: () = assert!(
-        reylo::__private::same_text(include_str!("activity_queries/get_turn_approval.sql"),
+        reylo::__private::same_text(include_str!("queries/get_turn_approval.sql"),
         "SELECT approval_id, scope, conversation_id, turn_id, script_id, tool_name, title, summary,\n       project, command, cwd, path, diff_preview, paused_line, current_mode, can_switch_mode, status, created_ms\nFROM codemode_pending_approvals\nWHERE scope = :scope AND turn_id = :turn_id AND status = 'pending'\nORDER BY created_ms, approval_id\nLIMIT 1\n"),
         "get_turn_approval.sql changed after its module was written: run `reylo generate:rust-sqlx` again"
     );
@@ -299,7 +299,7 @@ pub mod get_turn_approval {
 }
 pub mod list_tool_activity {
     const _: () = assert!(
-        reylo::__private::same_text(include_str!("activity_queries/list_tool_activity.sql"),
+        reylo::__private::same_text(include_str!("queries/list_tool_activity.sql"),
         "SELECT ordinal, name, failed, started_ms, ended_ms, kind, path, parent_script_id,\n       project, target_summary, detail_preview, duration_ms, parallel_group, pending_approval\nFROM conversation_tool_calls\nWHERE scope = :scope AND turn_id = :turn_id\nORDER BY ordinal\nLIMIT :limit\n"),
         "list_tool_activity.sql changed after its module was written: run `reylo generate:rust-sqlx` again"
     );
@@ -408,7 +408,7 @@ pub mod list_tool_activity {
 }
 pub mod list_turn_scripts {
     const _: () = assert!(
-        reylo::__private::same_text(include_str!("activity_queries/list_turn_scripts.sql"),
+        reylo::__private::same_text(include_str!("queries/list_turn_scripts.sql"),
         "SELECT script_id, line_count, status, ended_ms - started_ms AS duration_ms,\n       code, console_output, return_preview, error_message, error_line, paused_line, overflow_artifact_id\nFROM codemode_runs\nWHERE scope = :scope AND turn_id = :turn_id\nORDER BY ordinal, script_id\n"),
         "list_turn_scripts.sql changed after its module was written: run `reylo generate:rust-sqlx` again"
     );
@@ -505,7 +505,7 @@ pub mod list_turn_scripts {
 }
 pub mod set_bash_call_target {
     const _: () = assert!(
-        reylo::__private::same_text(include_str!("activity_queries/set_bash_call_target.sql"),
+        reylo::__private::same_text(include_str!("queries/set_bash_call_target.sql"),
         "UPDATE conversation_tool_calls SET project = :project, path = :path\nWHERE scope = :scope AND turn_id = :turn_id AND ordinal = :ordinal AND parent_script_id = :script_id\n  AND name = 'bash' AND failed IS NULL AND ended_ms IS NULL\n"),
         "set_bash_call_target.sql changed after its module was written: run `reylo generate:rust-sqlx` again"
     );
@@ -556,7 +556,7 @@ pub mod set_bash_call_target {
 }
 pub mod set_parallel_group {
     const _: () = assert!(
-        reylo::__private::same_text(include_str!("activity_queries/set_parallel_group.sql"),
+        reylo::__private::same_text(include_str!("queries/set_parallel_group.sql"),
         "UPDATE conversation_tool_calls SET parallel_group = :parallel_group\nWHERE scope = :scope AND turn_id = :turn_id AND ordinal = :ordinal AND parent_script_id = :script_id\n"),
         "set_parallel_group.sql changed after its module was written: run `reylo generate:rust-sqlx` again"
     );
@@ -600,7 +600,7 @@ pub mod set_parallel_group {
 }
 pub mod settle_child {
     const _: () = assert!(
-        reylo::__private::same_text(include_str!("activity_queries/settle_child.sql"),
+        reylo::__private::same_text(include_str!("queries/settle_child.sql"),
         "UPDATE conversation_tool_calls SET failed = :failed, duration_ms = :duration_ms::nullable(integer),\n    detail_preview = coalesce(:detail_preview::nullable(text), detail_preview), pending_approval = NULL\nWHERE scope = :scope AND turn_id = :turn_id AND ordinal = :ordinal\n  AND failed IS NULL AND ended_ms IS NULL\n"),
         "settle_child.sql changed after its module was written: run `reylo generate:rust-sqlx` again"
     );
@@ -656,7 +656,7 @@ pub mod settle_child {
 }
 pub mod settle_tool {
     const _: () = assert!(
-        reylo::__private::same_text(include_str!("activity_queries/settle_tool.sql"),
+        reylo::__private::same_text(include_str!("queries/settle_tool.sql"),
         "UPDATE conversation_tool_calls SET failed = :failed\nWHERE scope = :scope AND turn_id = :turn_id AND ordinal = :ordinal\n  AND failed IS NULL AND ended_ms IS NULL\n"),
         "settle_tool.sql changed after its module was written: run `reylo generate:rust-sqlx` again"
     );
@@ -698,7 +698,7 @@ pub mod settle_tool {
 }
 pub mod start_child {
     const _: () = assert!(
-        reylo::__private::same_text(include_str!("activity_queries/start_child.sql"),
+        reylo::__private::same_text(include_str!("queries/start_child.sql"),
         "INSERT INTO conversation_tool_calls (\n    scope, turn_id, ordinal, name, started_ms, kind, path,\n    parent_script_id, project, target_summary, detail_preview, parallel_group\n)\nSELECT :scope, :turn_id, next, :name, :started_ms, :kind, :path::nullable(text),\n    :parent_script_id::nullable(text), :project::nullable(text), :target_summary::nullable(text),\n    :detail_preview::nullable(text), :parallel_group::nullable(text)\nFROM (\n    SELECT coalesce(max(ordinal), 0) + 1 AS next\n    FROM conversation_tool_calls WHERE scope = :scope AND turn_id = :turn_id\n)\nWHERE next <= :limit::integer\nRETURNING ordinal\n"),
         "start_child.sql changed after its module was written: run `reylo generate:rust-sqlx` again"
     );

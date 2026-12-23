@@ -1,4 +1,8 @@
 #[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "Only the standalone Captain integration fixtures use this setup"
+)]
 pub(crate) async fn create_fixture_sqlx(
     db: &mut reylo::sqlx::SqliteConnection,
 ) -> reylo::sqlx::Result<()> {

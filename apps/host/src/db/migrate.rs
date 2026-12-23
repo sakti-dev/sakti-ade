@@ -42,6 +42,17 @@ pub(crate) async fn prepare(path: &Path) -> Result<(), String> {
             "Host database does not match this release: {status}"
         ));
     }
+    // The Host's concurrent readers and chat publisher share this database.
+    // Enable WAL only after verifying ownership and schema, under the Host lock.
+    let journal: String = sqlx::query_scalar("PRAGMA journal_mode = WAL")
+        .fetch_one(&db)
+        .await
+        .map_err(|error| format!("Could not configure the Host SQLite journal: {error}"))?;
+    if !journal.eq_ignore_ascii_case("wal") {
+        return Err(format!(
+            "Host SQLite database could not enable WAL: {journal}"
+        ));
+    }
     for migration in applied {
         tracing::info!(event = "host_migration_applied", %migration);
     }

@@ -24,8 +24,10 @@ mod worker_execution_fixtures;
 #[path = "../src/workers/contract/mod.rs"]
 mod worker_runtime_contract;
 
+#[path = "../src/db/shared.rs"]
+mod db;
 mod worker_restricted_fixtures;
-use builds::{db, reference_delivery};
+use builds::reference_delivery;
 use harnesses::catalog;
 use mission_diff_fixtures::{BUILD, MISSION, OTHER, PROJECT, git};
 use reference_delivery::fixtures as references;

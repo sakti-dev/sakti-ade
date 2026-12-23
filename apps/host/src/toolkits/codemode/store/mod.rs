@@ -10,20 +10,17 @@ use sakti_protocol::{
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
 
-#[path = "codemode/approvals.rs"]
 pub(crate) mod approvals;
 
-#[path = "codemode/bash_output.rs"]
 pub(crate) mod bash_output;
 
 #[rustfmt::skip]
 #[allow(dead_code, reason = "Reylo generates additional query methods")]
 #[allow(clippy::clone_on_copy, reason = "Reylo 0.13 clones borrowed query parameters")]
-#[path = "codemode_queries.rs"]
 mod queries;
 
 #[cfg(test)]
-const SCHEMA: &str = include_str!("../../tests/fixtures/schema/codemode.sql");
+const SCHEMA: &str = include_str!("../../../../tests/fixtures/schema/codemode.sql");
 
 #[cfg(test)]
 pub(crate) async fn install_sqlx(db: &mut SqliteConnection) -> sqlx::Result<()> {
@@ -309,132 +306,6 @@ const RESOLVE_APPROVAL: &str =
     "UPDATE codemode_pending_approvals SET status=?2,decision_note=?3,switched_mode=?4,
      resolved_ms=max(created_ms,?5) WHERE approval_id=?1 AND status='pending'
      AND (?2!='mode_switched' OR can_switch_mode=1)";
-
-pub(crate) struct OnboardingNotification {
-    pub(crate) notification_id: String,
-    pub(crate) project_id: String,
-    pub(crate) project_name: String,
-    pub(crate) root_path: String,
-    pub(crate) branch: String,
-    pub(crate) commit_oid: String,
-    pub(crate) summary: String,
-    pub(crate) captain_handoff: String,
-    pub(crate) changed_files: Vec<Value>,
-    pub(crate) scripts: Vec<Value>,
-    pub(crate) workflow_skills: Vec<Value>,
-    pub(crate) created_ms: u64,
-}
-
-pub(crate) async fn insert_onboarding_notification_sqlx(
-    db: &mut SqliteConnection,
-    n: &OnboardingNotification,
-) -> sqlx::Result<()> {
-    let encode = |v: &[Value]| {
-        serde_json::to_string(v).map_err(|error| sqlx::Error::Encode(Box::new(error)))
-    };
-    sqlx::query(
-        "INSERT INTO project_onboarding_notifications(notification_id,project_id,project_name,root_path,
-         branch,commit_oid,summary,captain_handoff,changed_files_json,scripts_json,workflow_skills_json,
-         created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-    )
-    .bind(&n.notification_id)
-    .bind(&n.project_id)
-    .bind(&n.project_name)
-    .bind(&n.root_path)
-    .bind(&n.branch)
-    .bind(&n.commit_oid)
-    .bind(&n.summary)
-    .bind(&n.captain_handoff)
-    .bind(encode(&n.changed_files)?)
-    .bind(encode(&n.scripts)?)
-    .bind(encode(&n.workflow_skills)?)
-    .bind(integer(n.created_ms)?)
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
-pub(crate) async fn list_undelivered_onboarding_notifications_sqlx(
-    db: &mut SqliteConnection,
-) -> sqlx::Result<Vec<OnboardingNotification>> {
-    #[allow(clippy::type_complexity)]
-    let rows: Vec<(
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        i64,
-    )> = sqlx::query_as(
-        "SELECT notification_id,project_id,project_name,root_path,branch,commit_oid,summary,
-         captain_handoff,changed_files_json,scripts_json,workflow_skills_json,created_ms
-         FROM project_onboarding_notifications WHERE delivered_ms IS NULL ORDER BY created_ms,notification_id",
-    )
-    .fetch_all(db)
-    .await?;
-    let decode =
-        |raw: &str| serde_json::from_str(raw).map_err(|error| sqlx::Error::Decode(Box::new(error)));
-    rows.into_iter()
-        .map(
-            |(
-                notification_id,
-                project_id,
-                project_name,
-                root_path,
-                branch,
-                commit_oid,
-                summary,
-                captain_handoff,
-                changed_files_json,
-                scripts_json,
-                workflow_skills_json,
-                created_ms,
-            )| {
-                Ok(OnboardingNotification {
-                    notification_id,
-                    project_id,
-                    project_name,
-                    root_path,
-                    branch,
-                    commit_oid,
-                    summary,
-                    captain_handoff,
-                    changed_files: decode(&changed_files_json)?,
-                    scripts: decode(&scripts_json)?,
-                    workflow_skills: decode(&workflow_skills_json)?,
-                    created_ms: u64::try_from(created_ms)
-                        .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
-                })
-            },
-        )
-        .collect()
-}
-
-/// Mark only the items actually injected, in the caller's acceptance transaction.
-pub(crate) async fn mark_onboarding_notifications_delivered_sqlx(
-    db: &mut SqliteConnection,
-    ids: &[String],
-    now_ms: u64,
-) -> sqlx::Result<()> {
-    let now_ms = integer(now_ms)?;
-    for id in ids {
-        sqlx::query(
-            "UPDATE project_onboarding_notifications SET delivered_ms=max(created_ms,?2)
-             WHERE notification_id=?1 AND delivered_ms IS NULL",
-        )
-        .bind(id)
-        .bind(now_ms)
-        .execute(&mut *db)
-        .await?;
-    }
-    Ok(())
-}
 
 // Artifact names in SQLite are relative to one private Host directory, never a caller path.
 const MAX_SLICE_BYTES: u64 = 40 * 1024;
@@ -1261,53 +1132,5 @@ mod tests {
             .await
             .unwrap();
         assert!(read("one", 0, 1).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn onboarding_handoff_is_bounded_and_delivered_only_once() {
-        let (_dir, _path, mut db) = open_db().await;
-        let mut n = OnboardingNotification {
-            notification_id: "n".into(),
-            project_id: "p".into(),
-            project_name: "Project".into(),
-            root_path: "/repo".into(),
-            branch: "main".into(),
-            commit_oid: "a".repeat(40),
-            summary: "ready".into(),
-            captain_handoff: "é".repeat(8192),
-            changed_files: vec![json!("README")],
-            scripts: vec![json!({"name":"test"})],
-            workflow_skills: vec![json!("review")],
-            created_ms: 5,
-        };
-        insert_onboarding_notification_sqlx(&mut db, &n)
-            .await
-            .unwrap();
-        n.notification_id = "oversize".into();
-        n.captain_handoff.push('x');
-        assert!(
-            insert_onboarding_notification_sqlx(&mut db, &n)
-                .await
-                .is_err()
-        );
-        let seen = list_undelivered_onboarding_notifications_sqlx(&mut db)
-            .await
-            .unwrap();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].captain_handoff.len(), 16_384);
-        assert_eq!(seen[0].changed_files, n.changed_files);
-        assert_eq!(seen[0].scripts, n.scripts);
-        assert_eq!(seen[0].workflow_skills, n.workflow_skills);
-        let mut tx = db.begin().await.unwrap();
-        mark_onboarding_notifications_delivered_sqlx(&mut tx, &["n".into()], 3)
-            .await
-            .unwrap();
-        tx.commit().await.unwrap();
-        assert!(
-            list_undelivered_onboarding_notifications_sqlx(&mut db)
-                .await
-                .unwrap()
-                .is_empty()
-        );
     }
 }

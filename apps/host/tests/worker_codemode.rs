@@ -24,11 +24,13 @@ mod worker_execution_fixtures;
 #[path = "../src/workers/contract/mod.rs"]
 mod worker_runtime_contract;
 
+#[allow(dead_code, reason = "Standalone tests mount selected Host modules")]
+#[path = "../src/db/shared.rs"]
+mod db;
 #[path = "../src/workers/codemode.rs"]
 mod worker_codemode;
 #[path = "../src/ws/mod.rs"]
 mod ws;
-use builds::db;
 use harnesses::{
     WorkerSignal, catalog,
     toolkits::{

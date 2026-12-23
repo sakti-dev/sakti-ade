@@ -8,6 +8,9 @@
 mod agents;
 #[path = "../src/missions/build/mod.rs"]
 mod builds;
+#[allow(dead_code, reason = "Standalone tests mount selected Host modules")]
+#[path = "../src/db/shared.rs"]
+mod db;
 #[path = "../src/harnesses/mod.rs"]
 mod harnesses;
 #[path = "../src/missions/contract/mod.rs"]
@@ -22,7 +25,6 @@ mod work_slices;
 mod worker_execution;
 #[path = "../src/workers/contract/mod.rs"]
 mod worker_runtime_contract;
-use builds::db;
 use harnesses::catalog;
 use reylo::sqlx::{
     self,
@@ -500,6 +502,34 @@ async fn snapshot_pi_child() {
 
 #[tokio::test]
 async fn exact_configuration_context_frames_and_conservative_dispatch() {
+    // Pre-dispatch failures can fall through to another candidate. Keep the
+    // fake peer as the only Vibe candidate even on a developer machine.
+    const ISOLATED: &str = "SAKTI_TEST_ISOLATED_VIBE_DISPATCH";
+    if std::env::var_os(ISOLATED).is_none() {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::env::split_paths(&path)
+                .filter(|dir| !dir.join("vibe-acp").is_file() && !dir.join("vibe").is_file()),
+        )
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "exact_configuration_context_frames_and_conservative_dispatch",
+            ])
+            .env(ISOLATED, "1")
+            .env("PATH", path)
+            .env_remove("SAKTI_VIBE_ACP_BIN")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
     let host = Host::new();
     host.fake("config");
     let mut req = host.request();
@@ -529,7 +559,7 @@ async fn exact_configuration_context_frames_and_conservative_dispatch() {
     ] {
         host.fake(mode);
         let (_, res) = host.invoke(host.request()).await;
-        let e = res.unwrap_err();
+        let e = res.expect_err(mode);
         assert_eq!((e.code, e.dispatch), (code, dispatch), "{mode}");
     }
     for (mode, n) in [("flood", 5), ("max", 32768)] {

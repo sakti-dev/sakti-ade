@@ -9,6 +9,9 @@
 mod agents;
 #[path = "../src/missions/build/mod.rs"]
 mod builds;
+#[allow(dead_code, reason = "Standalone tests mount selected Host modules")]
+#[path = "../src/db/shared.rs"]
+mod db;
 #[path = "../src/harnesses/mod.rs"]
 mod harnesses;
 #[path = "../src/missions/contract/mod.rs"]
@@ -25,7 +28,6 @@ mod work_slices;
 mod worker_execution;
 #[path = "../src/workers/contract/mod.rs"]
 mod worker_runtime_contract;
-use builds::db;
 use db::activity::Scope;
 use harnesses::{
     catalog,
@@ -261,7 +263,7 @@ async fn accepted_captain_injects_only_hidden_records_once() {
     let _suite = SUITE.lock().await;
     let f = Fixture::new().await;
     let mut c = f.db().await;
-    let note = |id: &str| db::codemode::OnboardingNotification {
+    let note = |id: &str| db::onboarding_outbox::OnboardingNotification {
         notification_id: id.into(),
         project_id: "p".into(),
         project_name: "P<&".into(),
@@ -275,7 +277,7 @@ async fn accepted_captain_injects_only_hidden_records_once() {
         workflow_skills: vec![],
         created_ms: 1,
     };
-    db::codemode::insert_onboarding_notification_sqlx(&mut c, &note("first"))
+    db::onboarding_outbox::insert_onboarding_notification_sqlx(&mut c, &note("first"))
         .await
         .unwrap();
     let mut req = f.request(&f.turn.request_id);
@@ -290,15 +292,18 @@ async fn accepted_captain_injects_only_hidden_records_once() {
     );
     assert!(!json!(f.turn).to_string().contains("captain_handoff"));
     assert_eq!(
-        db::codemode::list_undelivered_onboarding_notifications_sqlx(&mut c)
+        db::onboarding_outbox::list_undelivered_onboarding_notifications_sqlx(&mut c)
             .await
             .unwrap()
             .len(),
         1
     );
-    db::codemode::insert_onboarding_notification_sqlx(&mut c, &note("arrived-after-preparation"))
-        .await
-        .unwrap();
+    db::onboarding_outbox::insert_onboarding_notification_sqlx(
+        &mut c,
+        &note("arrived-after-preparation"),
+    )
+    .await
+    .unwrap();
     plan::codemode::accept_notifications_sqlx(&mut c, &f.turn.request_id, &ids)
         .await
         .unwrap();

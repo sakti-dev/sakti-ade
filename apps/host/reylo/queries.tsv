@@ -1,0 +1,17 @@
+# SQL input directory and generated Rust module, relative to apps/host.
+src/agents/queries	src/agents/agent_queries.rs
+src/conversations/activity/queries	src/conversations/activity/queries.rs
+src/toolkits/codemode/store/queries	src/toolkits/codemode/store/queries.rs
+src/conversations/context/context_queries	src/conversations/context/context_queries.rs
+src/db/recovery_queries	src/db/recovery_queries.rs
+src/missions/diffs/queries	src/missions/diffs/queries.rs
+src/missions/lifecycle/queries	src/missions/lifecycle/queries.rs
+src/plan/queries	src/plan/plan_queries.rs
+src/projects/onboarding/outbox_queries	src/projects/onboarding/outbox_queries.rs
+src/projects/repository_queries	src/projects/repository_queries.rs
+src/services/queries	src/services/queries.rs
+src/skills/queries	src/skills/skill_queries.rs
+src/toolkits/leader_queries	src/toolkits/leader_queries.rs
+src/toolkits/scripts/queries	src/toolkits/scripts/queries.rs
+src/workers/execution/activity_queries	src/workers/execution/activity_queries.rs
+src/ws/queries	src/ws/queries.rs

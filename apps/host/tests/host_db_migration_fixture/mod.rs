@@ -1,6 +1,7 @@
 //! Disposable data directories and an offline provider probe for Host startup.
 use std::{
     env,
+    ffi::OsStr,
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     net::SocketAddr,
@@ -18,15 +19,23 @@ use uuid::Uuid;
 const WAIT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(25);
 
-pub struct Case(PathBuf);
+pub struct Case {
+    root: PathBuf,
+    data: PathBuf,
+}
 
 impl Case {
     pub fn empty() -> Self {
+        Self::with_data_name("data")
+    }
+
+    pub fn with_data_name(name: impl AsRef<OsStr>) -> Self {
         let root = env::temp_dir().join(format!("sakti-migrations-{}", Uuid::new_v4()));
         fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-        let case = Self(root.canonicalize().unwrap());
-        fs::create_dir(case.0.join("data")).unwrap();
-        File::create_new(case.0.join("data/host.sqlite3")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let data = root.join(std::path::Path::new(name.as_ref()));
+        fs::create_dir(&data).unwrap();
+        File::create_new(data.join("host.sqlite3")).unwrap();
 
         // Only this offline probe and its interpreter are available to the Host.
         let python = env::split_paths(&env::var_os("PATH").unwrap())
@@ -34,36 +43,36 @@ impl Case {
             .map(|dir| dir.join("python3"))
             .find(|path| path.is_file())
             .expect("python3 needed for the local ACP probe");
-        symlink(python, case.0.join("python3")).unwrap();
-        let peer = case.0.join("probe");
+        symlink(python, root.join("python3")).unwrap();
+        let peer = root.join("probe");
         fs::write(&peer, include_str!("peer.py")).unwrap();
         fs::set_permissions(peer, fs::Permissions::from_mode(0o700)).unwrap();
-        case
+        Self { root, data }
     }
 
     pub async fn db(&self) -> SqliteConnection {
-        let options = SqliteConnectOptions::new().filename(self.0.join("data/host.sqlite3"));
+        let options = SqliteConnectOptions::new().filename(self.data.join("host.sqlite3"));
         SqliteConnection::connect_with(&options).await.unwrap()
     }
 
     pub fn database_bytes(&self) -> Vec<u8> {
-        fs::read(self.0.join("data/host.sqlite3")).unwrap()
+        fs::read(self.data.join("host.sqlite3")).unwrap()
     }
 
     pub fn launch(&self) -> Host {
-        let log = self.0.join("host.stderr");
-        let calls = self.0.join("data/calls");
+        let log = self.root.join("host.stderr");
+        let calls = self.data.join("calls");
         File::create(&calls).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_sakti-host"))
             .env_clear()
             .envs(std::env::var_os("SAKTI_CODEDB_BIN").map(|bin| ("SAKTI_CODEDB_BIN", bin)))
-            .env("HOME", &self.0)
-            .env("PATH", &self.0)
+            .env("HOME", &self.root)
+            .env("PATH", &self.root)
             .env("TOKIO_WORKER_THREADS", "2")
             .env("SAKTI_HOST_ADDR", "127.0.0.1:0")
-            .env("SAKTI_HOST_DATA_DIR", self.0.join("data"))
-            .env("SAKTI_VIBE_ACP_BIN", self.0.join("probe"))
-            .current_dir(&self.0)
+            .env("SAKTI_HOST_DATA_DIR", &self.data)
+            .env("SAKTI_VIBE_ACP_BIN", self.root.join("probe"))
+            .current_dir(&self.root)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(File::create(&log).unwrap())
@@ -75,7 +84,7 @@ impl Case {
 
 impl Drop for Case {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.root);
     }
 }
 

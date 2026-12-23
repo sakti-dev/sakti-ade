@@ -1,4 +1,4 @@
-// Written by `reylo generate:rust-sqlx` from src/db/context_queries: edit the queries and run it again, never this file.
+// Written by `reylo generate:rust-sqlx` from src/conversations/context/context_queries: edit the queries and run it again, never this file.
 
 pub mod close_raw_operation {
     const _: () = assert!(

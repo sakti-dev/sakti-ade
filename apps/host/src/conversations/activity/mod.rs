@@ -1,4 +1,7 @@
-//! Durable public receipts for calls made through the Host's toolkit gateway.
+//! Shared turn and tool activity: durable public receipts for calls made through
+//! the Host's toolkit gateway.
+//!
+//! Worker-specific execution records stay in `workers::execution::activity`.
 #[cfg(test)]
 use super::codemode;
 use reylo::sqlx::{self, SqliteConnection};
@@ -11,12 +14,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[rustfmt::skip]
 #[allow(dead_code, unused_imports, reason = "Service fixtures mount only a subset of these queries")]
 #[allow(clippy::clone_on_copy, reason = "Reylo 0.13 clones borrowed query parameters")]
-#[path = "activity_queries.rs"]
+#[path = "queries.rs"]
 pub(crate) mod queries;
 
 const DISPLAY_LIMIT: usize = 64;
 #[cfg(test)]
-const SCHEMA: &str = include_str!("../../tests/fixtures/schema/conversation-activity.sql");
+const SCHEMA: &str = include_str!("../../../tests/fixtures/schema/conversation-activity.sql");
 
 #[derive(Clone, Copy)]
 pub(crate) enum Scope {
@@ -74,7 +77,7 @@ pub(crate) async fn install_sqlx(db: &mut SqliteConnection) -> sqlx::Result<()> 
     )
     .fetch_optional(&mut *db)
     .await?;
-    sqlx::raw_sql(include_str!("../../tests/fixtures/schema/subagents.sql"))
+    sqlx::raw_sql(include_str!("../../../tests/fixtures/schema/subagents.sql"))
         .execute(&mut *db)
         .await?;
     sqlx::query(

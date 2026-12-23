@@ -23,7 +23,9 @@ mod worker_execution_fixtures;
 #[path = "../src/workers/contract/mod.rs"]
 mod worker_runtime_contract;
 
-use builds::db;
+#[allow(dead_code, reason = "Standalone tests mount selected Host modules")]
+#[path = "../src/db/shared.rs"]
+mod db;
 use harnesses::catalog;
 use harnesses::process::{
     Tree,

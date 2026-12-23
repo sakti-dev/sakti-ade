@@ -10,9 +10,6 @@ use super::{
     Acceptance, Authority, Conflict, DB, Error, Job, Member, Res, ReviewInput, ReviewVerdict,
     STALE, Service, id,
 };
-#[cfg(test)]
-use crate::builds::db;
-#[cfg(not(test))]
 use crate::db;
 use crate::{builds::git, lifecycle_contract::BuildKey};
 

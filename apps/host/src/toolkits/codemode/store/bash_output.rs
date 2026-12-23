@@ -33,7 +33,7 @@ const ID_SUFFIX_LEN: usize = 12;
 pub(crate) const ID_LEN: usize = ID_PREFIX.len() + ID_SUFFIX_LEN;
 const UNAVAILABLE: &str = "Bash output unavailable";
 #[cfg(test)]
-const DDL: &str = include_str!("../../../tests/fixtures/schema/codemode-bash-output.sql");
+const DDL: &str = include_str!("../../../../tests/fixtures/schema/codemode-bash-output.sql");
 #[cfg(test)]
 const RECEIPT: &str = queries::get_bash_output::SQL;
 
@@ -649,21 +649,38 @@ pub(super) async fn install_sqlx(db: &mut SqliteConnection) -> sqlx::Result<()> 
     let root = db_path
         .parent()
         .ok_or_else(|| sqlx::Error::Protocol("Missing database parent".into()))?;
-    let stored: Vec<RecoveryReceipt> = sqlx::query_as::<_, (String, String, Vec<u8>)>(
-        include_str!("../recovery_queries/list_bash_receipts.sql"),
-    )
-    .fetch_all(&mut *db)
-    .await?
-    .into_iter()
-    .map(|(id, state, file_identity)| RecoveryReceipt {
-        id,
-        state,
-        file_identity,
-    })
-    .collect();
-    for action in recover_files(root, stored)
-        .map_err(|error| sqlx::Error::Io(std::io::Error::other(error)))?
-    {
+    recover(db, root).await
+}
+
+struct RecoveryReceipt {
+    id: String,
+    state: String,
+    file_identity: Vec<u8>,
+}
+
+enum RecoveryAction {
+    Delete(String),
+    Interrupt { id: String, len: i64, ended_ms: i64 },
+}
+
+/// Reconcile the private spool namespace before committing the matching receipt changes.
+/// The caller holds the Host lock and the SQLite write transaction throughout.
+pub(crate) async fn recover(db: &mut SqliteConnection, root: &Path) -> sqlx::Result<()> {
+    let stored = queries::list_bash_receipts::Query
+        .run(&mut *db)
+        .await?
+        .into_iter()
+        .map(|row| RecoveryReceipt {
+            id: row.id,
+            state: row.state,
+            file_identity: row.file_identity,
+        })
+        .collect();
+    let root = root.to_owned();
+    let actions = tokio::task::spawn_blocking(move || recover_files(&root, stored))
+        .await
+        .map_err(std::io::Error::other)??;
+    for action in actions {
         match action {
             RecoveryAction::Delete(id) => {
                 queries::remove_bash_output::Query { id: &id }
@@ -671,16 +688,15 @@ pub(super) async fn install_sqlx(db: &mut SqliteConnection) -> sqlx::Result<()> 
                     .await?;
             }
             RecoveryAction::Interrupt { id, len, ended_ms } => {
-                sqlx::query(
-                    "UPDATE codemode_bash_output
-                     SET state = 'interrupted', exit_code = NULL, truncated = 1,
-                         total_bytes = ?1, ended_ms = MAX(started_ms, ?2)
-                     WHERE id = ?3 AND state = 'writing'",
-                )
-                .bind(len)
-                .bind(ended_ms)
-                .bind(&id)
-                .execute(&mut *db)
+                queries::settle_bash_output::Query {
+                    state: "interrupted",
+                    exit_code: None,
+                    total_bytes: len,
+                    truncated: 1,
+                    ended_ms,
+                    id: &id,
+                }
+                .run(&mut *db)
                 .await?;
             }
         }
@@ -688,23 +704,9 @@ pub(super) async fn install_sqlx(db: &mut SqliteConnection) -> sqlx::Result<()> 
     Ok(())
 }
 
-pub(crate) struct RecoveryReceipt {
-    pub id: String,
-    pub state: String,
-    pub file_identity: Vec<u8>,
-}
-
-pub(crate) enum RecoveryAction {
-    Delete(String),
-    Interrupt { id: String, len: i64, ended_ms: i64 },
-}
-
 /// Reconcile the private spool namespace before committing the matching receipt changes.
 /// The caller holds the Host lock and the SQLite write transaction throughout.
-pub(crate) fn recover_files(
-    root: &Path,
-    stored: Vec<RecoveryReceipt>,
-) -> io::Result<Vec<RecoveryAction>> {
+fn recover_files(root: &Path, stored: Vec<RecoveryReceipt>) -> io::Result<Vec<RecoveryAction>> {
     let (dir, at) = match artifact_dir(root, false) {
         Ok(dir) => dir,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {

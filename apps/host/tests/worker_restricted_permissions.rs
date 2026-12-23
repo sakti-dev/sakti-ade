@@ -26,7 +26,9 @@ mod worker_runtime_contract;
 
 mod worker_restricted_fixtures;
 
-use builds::db;
+#[allow(dead_code, reason = "Standalone tests mount selected Host modules")]
+#[path = "../src/db/shared.rs"]
+mod db;
 use harnesses::catalog;
 use mission_diff_fixtures::MISSION;
 use reylo::sqlx;
