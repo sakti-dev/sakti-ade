@@ -8,9 +8,8 @@
 mod agents;
 #[path = "../src/missions/build/mod.rs"]
 mod builds;
-#[allow(dead_code, reason = "Standalone tests mount selected Host modules")]
-#[path = "../src/db/shared.rs"]
-mod db;
+mod host_database_fixture;
+use host_database_fixture::db;
 #[path = "../src/harnesses/mod.rs"]
 mod harnesses;
 #[path = "../src/missions/contract/mod.rs"]
@@ -942,32 +941,7 @@ fn codemode_parity_config(
 }
 
 async fn init_parity_db(root: &Path) {
-    let mut conn = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::ServiceStartup)
-        .await
-        .unwrap();
-    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.unwrap();
-    db::plan::create_fixture_sqlx(&mut tx).await.unwrap();
-    tx.commit().await.unwrap();
-    sqlx::raw_sql(concat!(
-        "PRAGMA foreign_keys = OFF;\n",
-        include_str!("fixtures/schema/delivery-gate.sql"),
-        "\n",
-        include_str!("fixtures/schema/specify.sql"),
-        "\n",
-        include_str!("fixtures/schema/build.sql"),
-        "\n",
-        include_str!("fixtures/schema/lifecycle.sql"),
-        "\n",
-        include_str!("fixtures/schema/verify.sql"),
-        "\n",
-        include_str!("fixtures/schema/agent-roles.sql"),
-        "\nPRAGMA foreign_keys = ON;\n",
-    ))
-    .execute(&mut conn)
-    .await
-    .unwrap();
-    db::activity::install_sqlx(&mut conn).await.unwrap();
-    db::codemode::install_sqlx(&mut conn).await.unwrap();
+    host_database_fixture::migrate(root).await;
 }
 
 async fn seed_running_plan_turn(

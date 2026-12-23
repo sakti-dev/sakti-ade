@@ -21,18 +21,45 @@ use uuid::Uuid;
 #[path = "../../src/db/shared.rs"]
 pub(crate) mod db;
 
+/// Creates the database file and applies the embedded Host migrations.
+pub(crate) async fn migrate(root: &Path) {
+    let path = root.join("host.sqlite3");
+    File::create_new(&path).unwrap();
+    db::migrate::prepare(&path).await.unwrap();
+    sqlx_captain_identity(&path).await;
+}
+
+async fn sqlx_captain_identity(path: &Path) {
+    // The Captain normally provisions its durable identity after migration.
+    let mut conn = db::connect_sqlite(path, db::Policy::PlanOrAgents)
+        .await
+        .unwrap();
+    reylo::sqlx::query("INSERT OR IGNORE INTO captain_identity VALUES (1,?)")
+        .bind(Uuid::new_v4().to_string())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+}
+
+#[allow(
+    dead_code,
+    reason = "Some standalone tests supply their own temporary root"
+)]
 pub(crate) struct HostDatabase {
     root: PathBuf,
 }
 
+#[allow(
+    dead_code,
+    reason = "Some standalone tests supply their own temporary root"
+)]
 impl HostDatabase {
     /// Creates the database file, then hands it to the same startup migration the Host runs.
     pub(crate) async fn new() -> Self {
         let root = std::env::temp_dir().join(format!("sakti-host-db-{}", Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         let fixture = Self { root };
-        File::create(fixture.database()).unwrap();
-        db::migrate::prepare(&fixture.database()).await.unwrap();
+        migrate(fixture.root()).await;
         fixture
     }
 

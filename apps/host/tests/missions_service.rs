@@ -86,49 +86,18 @@ impl Fixture {
         let req: CreateMissionProposal = serde_json::from_str(CREATE).unwrap();
         let approve: ApproveMissionProposal = serde_json::from_str(APPROVE).unwrap();
         let evidence: Exploration = serde_json::from_str(EVIDENCE).unwrap();
+        let database = root.join("host.sqlite3");
+        fs::File::create_new(&database).unwrap();
+        db::migrate::prepare(&database).await.unwrap();
         let connection = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(
                 SqliteConnectOptions::new()
-                    .filename(root.join("host.sqlite3"))
-                    .create_if_missing(true),
+                    .filename(database)
+                    .foreign_keys(true),
             )
             .await
             .unwrap();
-        // Mount the router's current tables without changing the fixture's schema version.
-        sqlx::raw_sql("CREATE TABLE projects(project_id TEXT PRIMARY KEY,name TEXT NOT NULL,root_path TEXT NOT NULL,common_dir TEXT UNIQUE NOT NULL);
-            CREATE TABLE plan_turns(sequence INTEGER PRIMARY KEY,request_id TEXT UNIQUE NOT NULL,status TEXT NOT NULL,user_text TEXT NOT NULL,assistant_text TEXT NOT NULL,error_code TEXT,error_project_id TEXT);
-            CREATE TABLE plan_turn_projects(request_id TEXT, project_id TEXT, name TEXT, commit_id TEXT,PRIMARY KEY(request_id,project_id));
-            CREATE TABLE explorations(exploration_id TEXT PRIMARY KEY,request_id TEXT NOT NULL UNIQUE); PRAGMA user_version=2;")
-        .execute(&connection)
-        .await
-        .unwrap();
-        sqlx::raw_sql(include_str!("fixtures/schema/missions.sql"))
-            .execute(&connection)
-            .await
-            .unwrap();
-        sqlx::raw_sql(include_str!("fixtures/schema/delivery-gate.sql"))
-            .execute(&connection)
-            .await
-            .unwrap();
-        sqlx::raw_sql(include_str!("fixtures/schema/specify.sql"))
-            .execute(&connection)
-            .await
-            .unwrap();
-        sqlx::raw_sql(concat!(
-            include_str!("fixtures/schema/build.sql"),
-            include_str!("fixtures/schema/lifecycle.sql"),
-            include_str!("fixtures/schema/workers.sql"),
-            include_str!("fixtures/schema/mission-permissions.sql"),
-        ))
-        .execute(&connection)
-        .await
-        .unwrap();
-        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
-            .fetch_one(&connection)
-            .await
-            .unwrap();
-        assert_eq!(version, 2);
         let mut locations = std::collections::BTreeMap::new();
         for entry in &evidence.project_scope {
             let path = root.join(&entry.name);

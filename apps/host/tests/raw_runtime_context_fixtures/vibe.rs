@@ -11,7 +11,7 @@ use harnesses::toolkits::{
     },
     workspace::paths::{PathPolicy, ProjectMount},
 };
-use reylo::sqlx::{self, Connection as _};
+use reylo::sqlx;
 use sakti_protocol::{AgentConfiguration, AgentSelection};
 use sakti_runtime_contract::{
     ContextExchange, DispatchState, RunErrorCode as E, RunEvent, RunPurpose, RunRequest,
@@ -71,16 +71,15 @@ impl App {
             "executable":peer,"fingerprint":[stat.dev(),stat.ino(),stat.ctime(),stat.ctime_nsec()],
             "descriptor":{"agent_id":"mistral-vibe","name":"fixture","availability":"available","models":[],"options":[]}
         }).to_string()).unwrap();
-        let mut c = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::ServiceStartup)
+        let database = root.join("host.sqlite3");
+        fs::File::create_new(&database).unwrap();
+        db::migrate::prepare(&database).await.unwrap();
+        let mut c = db::connect_sqlite(&database, db::Policy::Delivery)
             .await
             .unwrap();
-        sqlx::raw_sql(
-            "CREATE TABLE projects(project_id TEXT PRIMARY KEY); INSERT INTO projects VALUES('project');",
-        )
-        .execute(&mut c)
-        .await
-        .unwrap();
-        sqlx::raw_sql(include_str!("../fixtures/schema/project-onboarding.sql"))
+        let project_path = project.to_str().unwrap();
+        sqlx::query("INSERT INTO projects(project_id, name, root_path, common_dir) VALUES ('project', 'Project', ?1, ?1)")
+            .bind(project_path)
             .execute(&mut c)
             .await
             .unwrap();
@@ -89,13 +88,6 @@ impl App {
             .execute(&mut c)
             .await
             .unwrap();
-        db::activity::install_sqlx(&mut c).await.unwrap();
-        db::codemode::install_sqlx(&mut c).await.unwrap();
-        let mut tx = c.begin_with("BEGIN IMMEDIATE").await.unwrap();
-        db::conversation_context::install_sqlx(&mut tx)
-            .await
-            .unwrap();
-        tx.commit().await.unwrap();
         Self {
             _dir: dir,
             root,

@@ -63,15 +63,8 @@ fn exec_sql_sync(path: &std::path::Path, sql: &str) {
 
 #[tokio::test]
 async fn mission_git_collects_current_workers_and_omits_integrated_attempts() {
-    let f = Fixture::new();
+    let f = Fixture::migrated();
     let db = f.db().await;
-    for schema in [
-        include_str!("fixtures/schema/work-slices.sql"),
-        include_str!("fixtures/schema/lifecycle.sql"),
-        include_str!("fixtures/schema/toolkit-lifecycle.sql"),
-    ] {
-        sqlx::raw_sql(schema).execute(&db).await.unwrap();
-    }
     sqlx::query("UPDATE mission_members SET project_json=? WHERE mission_id=?")
         .bind(json!({"name":"API"}).to_string())
         .bind(MISSION)
@@ -237,7 +230,7 @@ async fn mission_git_collects_current_workers_and_omits_integrated_attempts() {
 
 #[tokio::test]
 async fn files_use_only_the_ready_mission_worktree_even_when_build_failed() {
-    let f = Fixture::new();
+    let f = Fixture::migrated();
     fs::write(f.tree.join("tracked"), "Mission source").unwrap();
     fs::write(f.tree.join("status.txt"), "v2").unwrap();
     fs::write(f.tree.join("private.ignored"), "ignored").unwrap();
@@ -273,7 +266,7 @@ async fn files_use_only_the_ready_mission_worktree_even_when_build_failed() {
 
 #[tokio::test]
 async fn pinned_layers_lossless_names_and_read_only_git_state() {
-    let f = Fixture::new();
+    let f = Fixture::migrated();
     let http = f.serve().await;
     let clean = http
         .get(&MISSION.to_uppercase(), &PROJECT.to_uppercase(), 200)
@@ -337,7 +330,7 @@ async fn pinned_layers_lossless_names_and_read_only_git_state() {
 
 #[tokio::test]
 async fn entry_and_text_limits_are_explicit() {
-    let f = Fixture::new();
+    let f = Fixture::migrated();
     for n in 0..513 {
         let bytes = if n < 10 { 40 * 1024 } else { 1 };
         fs::write(f.tree.join(format!("file{n:03}")), vec![b'a'; bytes]).unwrap();
@@ -359,7 +352,7 @@ async fn entry_and_text_limits_are_explicit() {
 
 #[tokio::test]
 async fn malformed_missing_and_not_ready_are_not_incidents() {
-    let f = Fixture::new();
+    let f = Fixture::migrated();
     let http = f.serve().await;
     for (mission, project, status, code) in [
         ("bad", PROJECT, 400, "invalid_request"),
@@ -399,7 +392,7 @@ async fn malformed_missing_and_not_ready_are_not_incidents() {
 
 #[tokio::test]
 async fn concurrent_outage_reopen_recovery_and_recurrence() {
-    let f = Fixture::new();
+    let f = Fixture::migrated();
     let moved = f.data.join("away");
     fs::rename(&f.tree, &moved).unwrap();
     // Both requests must have loaded the ready ledger before either completes Git.
@@ -441,7 +434,7 @@ async fn concurrent_outage_reopen_recovery_and_recurrence() {
 
 #[tokio::test]
 async fn a_stale_success_cannot_close_a_newer_outage() {
-    let f = Fixture::new();
+    let f = Fixture::migrated();
     let ready = Arc::new(tokio::sync::Notify::new());
     let started = ready.clone();
     let (resume, wait) = mpsc::channel();
@@ -470,7 +463,7 @@ async fn a_stale_success_cannot_close_a_newer_outage() {
 
 #[tokio::test]
 async fn pinned_base_and_wake_insertion_rollback() {
-    let f = Fixture::new();
+    let f = Fixture::migrated();
     let db = f.db().await;
     sqlx::query("UPDATE build_members SET base_commit=?")
         .bind("0".repeat(40))
@@ -521,7 +514,7 @@ async fn stale_build_or_identity_cannot_open_an_incident_or_return_a_snapshot() 
         "UPDATE build_members SET location=location || ' ';",
         "UPDATE build_members SET path=path || '/gone';",
     ] {
-        let f = Fixture::new();
+        let f = Fixture::migrated();
         let db = f.data.join("host.sqlite3");
         let calls = AtomicUsize::new(0);
         let http = Http::new(mission_diffs::with_reader(f.data.clone(), move |_, _| {
@@ -534,7 +527,7 @@ async fn stale_build_or_identity_cannot_open_an_incident_or_return_a_snapshot() 
         http.error(409, "changed_during_read").await;
         assert_eq!(f.counts().await, (0, 0, 0));
     }
-    let f = Fixture::new();
+    let f = Fixture::migrated();
     let db = f.data.join("host.sqlite3");
     let http = Http::new(mission_diffs::with_reader(
         f.data.clone(),
@@ -551,7 +544,7 @@ async fn stale_build_or_identity_cannot_open_an_incident_or_return_a_snapshot() 
 
 #[tokio::test]
 async fn transient_evidence_never_wakes() {
-    let f = Fixture::new();
+    let f = Fixture::migrated();
     for (error, status, code) in [
         (DiffError::ChangedDuringRead, 409, "changed_during_read"),
         (DiffError::TimedOut, 503, "diff_timeout"),
@@ -584,7 +577,7 @@ async fn transient_evidence_never_wakes() {
 
 #[tokio::test]
 async fn pending_is_ordered_bounded_and_non_consuming() {
-    let f = Fixture::new();
+    let f = Fixture::migrated();
     let db = f.db().await;
     for n in 0..101 {
         let id = uuid::Uuid::from_u128(101 - n).to_string();

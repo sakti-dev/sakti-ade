@@ -405,7 +405,10 @@ pub(super) async fn turn_sqlx(
     mission: &str,
     id: &str,
 ) -> ResultOf<MissionTurn> {
+    #[cfg(test)]
     let observed = db::activity::installed_sqlx(&mut *conn).await?;
+    #[cfg(not(test))]
+    let observed = true;
     let adjustments = sqlx::query_scalar(ADJUSTMENTS_INSTALLED)
         .fetch_one(&mut *conn)
         .await?;
@@ -426,7 +429,10 @@ pub(super) async fn conversation(
     m: &Mission,
 ) -> ResultOf<MissionConversation> {
     // The DTO has no cursor. Return newest whole turns within the snapshot budget plus the legacy origin.
+    #[cfg(test)]
     let observed = db::activity::installed_sqlx(&mut *conn).await?;
+    #[cfg(not(test))]
+    let observed = true;
     let adjustments = sqlx::query_scalar(ADJUSTMENTS_INSTALLED)
         .fetch_one(&mut *conn)
         .await?;

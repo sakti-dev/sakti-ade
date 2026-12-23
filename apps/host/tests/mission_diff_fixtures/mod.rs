@@ -58,11 +58,28 @@ pub struct Fixture {
 }
 
 impl Fixture {
+    #[allow(
+        dead_code,
+        reason = "Used by standalone Worker fixtures with their own schema setup"
+    )]
     pub fn new() -> Self {
         Self::new_in(&std::env::temp_dir())
     }
 
+    #[allow(
+        dead_code,
+        reason = "Used by standalone Worker fixtures with their own schema setup"
+    )]
     pub fn new_in(parent: &Path) -> Self {
+        Self::seed(parent, false)
+    }
+
+    #[allow(dead_code, reason = "Used by Mission Diff tests with the full schema")]
+    pub fn migrated() -> Self {
+        Self::seed(&std::env::temp_dir(), true)
+    }
+
+    fn seed(parent: &Path, migrated: bool) -> Self {
         let temp = parent.join(format!("sakti-diff-{}", Uuid::new_v4()));
         fs::create_dir(&temp).unwrap();
         let temp = temp.canonicalize().unwrap();
@@ -111,6 +128,10 @@ impl Fixture {
                 .build()
                 .unwrap()
                 .block_on(async move {
+                    if migrated {
+                        fs::File::create_new(&db_path).unwrap();
+                        crate::db::migrate::prepare(&db_path).await.unwrap();
+                    }
                     let db = SqlitePoolOptions::new()
                         .max_connections(1)
                         .connect_with(
@@ -121,15 +142,17 @@ impl Fixture {
                         )
                         .await
                         .unwrap();
-                    for schema in [
-                        include_str!("../fixtures/schema/plan.sql"),
-                        include_str!("../fixtures/schema/missions.sql"),
-                        include_str!("../fixtures/schema/delivery-gate.sql"),
-                        include_str!("../fixtures/schema/build.sql"),
-                        include_str!("../fixtures/schema/diffs.sql"),
-                        include_str!("../fixtures/schema/project-onboarding.sql"),
-                    ] {
-                        sqlx::raw_sql(schema).execute(&db).await.unwrap();
+                    if !migrated {
+                        for schema in [
+                            include_str!("../fixtures/schema/plan.sql"),
+                            include_str!("../fixtures/schema/missions.sql"),
+                            include_str!("../fixtures/schema/delivery-gate.sql"),
+                            include_str!("../fixtures/schema/build.sql"),
+                            include_str!("../fixtures/schema/diffs.sql"),
+                            include_str!("../fixtures/schema/project-onboarding.sql"),
+                        ] {
+                            sqlx::raw_sql(schema).execute(&db).await.unwrap();
+                        }
                     }
                     sqlx::raw_sql(
                         "INSERT INTO mission_proposals VALUES(1,'proposal','origin',1);

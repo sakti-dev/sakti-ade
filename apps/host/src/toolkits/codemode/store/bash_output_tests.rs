@@ -204,8 +204,14 @@ fn crash_child() {
 
 #[tokio::test]
 async fn restart_recovers_abandoned_prefix_and_removes_only_its_own_orphans() {
-    let tmp = setup().await;
+    let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
+    let database = root.join("host.sqlite3");
+    fs::File::create_new(&database).unwrap();
+    super::super::super::migrate::prepare(&database)
+        .await
+        .unwrap();
+    fs::create_dir_all(root.join("checkout/src")).unwrap();
     let module = module_path!().split_once("::").unwrap().1;
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &format!("{module}::crash_child")])

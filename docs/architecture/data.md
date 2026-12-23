@@ -24,7 +24,7 @@ Generated Reylo queries over SQLx serve Project registration, Captain turns, Age
 
 The Host's `db/` directory holds SQLite connection policy, Reylo startup, and recovery coordination. The recovery coordinator runs feature-owned SQL in the original order within a single write transaction. Conversation activity and Context Inspector queries live under `conversations/`. Code Mode owns its receipt and scratch stores under `toolkits/codemode/store/`. The onboarding outbox uses generated Reylo queries and writes its handoff in the same transaction as completion.
 
-The Agents service fixture and real-binary migration tests use the embedded production schema. Other isolated service tests still use SQL snippets in `apps/host/tests/fixtures/schema/`.
+Agents, Captain Code Mode, Vibe continuity, Bash receipt restart, Mission registration, Mission Files/Git, Specify, and real-binary migration fixtures use the embedded production schema. Other isolated tests still use SQL snippets in `apps/host/tests/fixtures/schema/`, including Worker migration-boundary tests that intentionally exercise older reservation and control rows.
 
 ## Mission specifications
 

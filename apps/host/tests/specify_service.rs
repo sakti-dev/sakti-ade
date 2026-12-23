@@ -182,68 +182,43 @@ impl Fixture {
         let mut m: Mission = serde_json::from_str(MISSION).unwrap();
         m.leader_attempt.status = LeaderAttemptStatus::Completed;
         m.leader_attempt.assistant_text = "Specify is ready.".into();
+        let database = root.join("host.sqlite3");
+        fs::File::create_new(&database).unwrap();
+        db::migrate::prepare(&database).await.unwrap();
         let conn = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(
                 SqliteConnectOptions::new()
-                    .filename(root.join("host.sqlite3"))
-                    .create_if_missing(true)
+                    .filename(database)
                     .foreign_keys(true),
             )
             .await
             .unwrap();
         sqlx::raw_sql(
-            "PRAGMA foreign_keys=ON;
-             CREATE TABLE mission_approvals(mission_id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL);",
+            "INSERT INTO mission_proposals(proposal_id, origin_id, current_revision)
+             VALUES('proposal','origin',1);
+             INSERT INTO mission_revisions VALUES('proposal',1,'{}','[]');",
         )
         .execute(&conn)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO mission_approvals VALUES(?,?)")
-            .bind(&m.mission_id)
-            .bind(&m.conversation_id)
-            .execute(&conn)
-            .await
-            .unwrap();
-        sqlx::raw_sql(include_str!("fixtures/schema/delivery-gate.sql"))
-            .execute(&conn)
-            .await
-            .unwrap();
-        sqlx::raw_sql(include_str!("fixtures/schema/specify.sql"))
-            .execute(&conn)
-            .await
-            .unwrap();
-        sqlx::raw_sql(include_str!("fixtures/schema/leader-continuity.sql"))
-            .execute(&conn)
-            .await
-            .unwrap();
-        sqlx::raw_sql(include_str!("fixtures/schema/specify-references.sql"))
-            .execute(&conn)
-            .await
-            .unwrap();
-        sqlx::raw_sql(include_str!("fixtures/schema/build.sql"))
-            .execute(&conn)
-            .await
-            .unwrap();
-        sqlx::raw_sql(include_str!("fixtures/schema/work-slices.sql"))
-            .execute(&conn)
-            .await
-            .unwrap();
-        sqlx::raw_sql(include_str!("fixtures/schema/lifecycle.sql"))
-            .execute(&conn)
-            .await
-            .unwrap();
-        sqlx::raw_sql(
-            "CREATE TABLE mission_members(mission_id TEXT,project_id TEXT,PRIMARY KEY(mission_id,project_id));
-             CREATE TABLE projects(project_id TEXT PRIMARY KEY,root_path TEXT,common_dir TEXT UNIQUE);",
+        sqlx::query(
+            "INSERT INTO mission_approvals (mission_id, proposal_id, revision, conversation_id, brief_json, selection_json)
+             VALUES(?1,'proposal',1,?2,?3,?4)",
         )
+        .bind(&m.mission_id)
+        .bind(&m.conversation_id)
+        .bind(serde_json::to_string(&m.brief).unwrap())
+        .bind(serde_json::to_string(&m.leader_selection).unwrap())
         .execute(&conn)
         .await
         .unwrap();
-        for project in &m.projects {
-            sqlx::query("INSERT INTO mission_members VALUES(?,?)")
+        for (ordinal, project) in m.projects.iter().enumerate() {
+            sqlx::query("INSERT INTO mission_members VALUES(?,?,?,?)")
                 .bind(&m.mission_id)
+                .bind(i64::try_from(ordinal).unwrap())
                 .bind(&project.project_id)
+                .bind(serde_json::to_string(project).unwrap())
                 .execute(&conn)
                 .await
                 .unwrap();
@@ -810,10 +785,6 @@ async fn leader_feedback_crosses_authorization_and_verify_without_editing_the_bu
     assert_eq!(f.save(&draft(1, "replacement")).await.0, 409);
     assert_eq!(f.post(APPROVE, &approval(1)).await.0, 409);
     f.restart().await;
-    sqlx::raw_sql(include_str!("fixtures/schema/toolkits.sql"))
-        .execute(&f.db().await)
-        .await
-        .unwrap();
     f.service
         .install_tools(Arc::new(|_, _, _, _, _| panic!("draft tools after Build")))
         .unwrap();
@@ -960,10 +931,6 @@ async fn leader_feedback_crosses_authorization_and_verify_without_editing_the_bu
 #[tokio::test]
 async fn verify_completion_before_acceptance_keeps_the_same_leader_conversation() {
     let f = Fixture::start().await;
-    sqlx::raw_sql(include_str!("fixtures/schema/leader-adjustments.sql"))
-        .execute(&f.db().await)
-        .await
-        .unwrap();
     let peer = f.peer.clone();
     f.service
         .install_adjustments(Arc::new(move |db, _, turn| {
@@ -1344,13 +1311,15 @@ impl Fixture {
         git(&repo, &["commit", "-qm", "first"]);
         let commit = git(&repo, &["rev-parse", "HEAD"]);
         let db = self.db().await;
-        sqlx::query("INSERT INTO projects VALUES(?,?,?)")
-            .bind(id)
-            .bind(repo.to_str().unwrap())
-            .bind(repo.join(".git").to_str().unwrap())
-            .execute(&db)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,'Fixture',?,?)",
+        )
+        .bind(id)
+        .bind(repo.to_str().unwrap())
+        .bind(repo.join(".git").to_str().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
         db.close().await;
         (repo, commit)
     }

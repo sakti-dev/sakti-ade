@@ -96,8 +96,10 @@ pub(crate) async fn install_sqlx(db: &mut SqliteConnection) -> sqlx::Result<()> 
     Ok(())
 }
 
+#[cfg(test)]
 const INSTALLED: &str = "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='conversation_tool_calls' AND type='table')";
 
+#[cfg(test)]
 pub(crate) async fn installed_sqlx(db: &mut SqliteConnection) -> sqlx::Result<bool> {
     sqlx::query_scalar(INSTALLED).fetch_one(db).await
 }
@@ -187,17 +189,19 @@ pub(crate) async fn finish_sqlx(
     scope: Scope,
     id: &str,
 ) -> sqlx::Result<()> {
-    if installed_sqlx(&mut *db).await? {
-        sqlx::query(
-            "UPDATE conversation_tool_calls SET ended_ms=max(started_ms,?3)
-             WHERE scope=?1 AND turn_id=?2 AND ended_ms IS NULL",
-        )
-        .bind(scope.key())
-        .bind(id)
-        .bind(i64::try_from(now()).map_err(|error| sqlx::Error::Encode(Box::new(error)))?)
-        .execute(db)
-        .await?;
+    #[cfg(test)]
+    if !installed_sqlx(&mut *db).await? {
+        return Ok(());
     }
+    sqlx::query(
+        "UPDATE conversation_tool_calls SET ended_ms=max(started_ms,?3)
+         WHERE scope=?1 AND turn_id=?2 AND ended_ms IS NULL",
+    )
+    .bind(scope.key())
+    .bind(id)
+    .bind(i64::try_from(now()).map_err(|error| sqlx::Error::Encode(Box::new(error)))?)
+    .execute(db)
+    .await?;
     Ok(())
 }
 
