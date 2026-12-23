@@ -450,7 +450,16 @@ impl Rpc {
                     match message["stopReason"].as_str() {
                         Some("toolUse") if tools.is_some() => continue,
                         Some("stop") => {}
-                        Some("error") => return Err(pi_wire::error(&message["errorMessage"])),
+                        Some("error") => {
+                            let error = &message["errorMessage"];
+                            if matches!(input.role, Some(roles::Route::Subagent))
+                                && let Some((_, plan)) = tools.and_then(|grant| grant.native_plan())
+                                && let Some(detail) = pi_wire::error_detail(error)
+                            {
+                                let _ = plan.provider_error_detail.set(detail);
+                            }
+                            return Err(pi_wire::error(error));
+                        }
                         Some("aborted") => return Err(E::Cancelled),
                         _ => return Err(E::Protocol),
                     }

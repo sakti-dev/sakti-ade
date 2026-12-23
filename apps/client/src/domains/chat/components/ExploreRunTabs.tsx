@@ -163,6 +163,8 @@ export function ExploreTranscript(props: { run: ExploreRun; assignedBy: string }
               userText: item().task,
               reply: item().reply,
               stream: item().frames,
+              error: item().error,
+              errorDetail: item().errorDetail,
               status: item().status,
             }}
           />

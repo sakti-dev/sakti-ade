@@ -314,6 +314,22 @@ pub(crate) fn preview(v: &Value, root: &Path, text: bool) -> String {
     let cut = write_value(&mut buf, v, root).is_err();
     finish_preview(buf, cut)
 }
+pub(crate) fn diagnostic_text(s: &str) -> String {
+    if risky(s, Path::new(""), true) {
+        return MARK.into();
+    }
+    let visible: String = s
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let prefix = head(visible.trim(), 1024);
+    if prefix.len() < visible.trim().len() {
+        format!("{prefix}…")
+    } else {
+        prefix.into()
+    }
+}
+
 pub(crate) fn text_preview(s: &str, root: &Path) -> String {
     let mut buf = Prefix(Vec::new());
     let cut = write_str(&mut buf, s, root, false).is_err();

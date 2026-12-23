@@ -70,6 +70,11 @@ for line in sys.stdin:
         with (base/"offered").open("a") as f:
             print(json.dumps([Path.cwd().name, r["message"]]),file=f)
         assert "compare the evidence" in r["message"]
+        if (base/"subscription-inactive").exists():
+            send({"type":"message_end","message":{"role":"assistant","provider":"local","model":"a",
+                  "stopReason":"error","content":[],
+                  "errorMessage":'403: {"code":"subscription_inactive","message":"Your subscription is inactive or expired.","param":"private-provider-payload"}'}})
+            continue
         if (base/"uncertain").exists():
             send({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"partial only"}})
             sys.exit(7)
@@ -86,7 +91,10 @@ for line in sys.stdin:
         if success:
             with (base/"parent-receipts").open("a") as f:
                 print(json.dumps(result["content"]),file=f)
-        reply="child delivered" if success else "child did not deliver"
+        if (base/"subscription-inactive").exists():
+            reply=result["content"][0]["text"]
+        else:
+            reply="child delivered" if success else "child did not deliver"
     ans={"role":"assistant","provider":"local","model":"a","stopReason":"stop","content":[{"type":"text","text":reply}]}
     for msg in ({"role":"user","content":[{"type":"text","text":r["message"]}]},ans):
         history.append({"type":"message","id":f"{len(history):08x}","parentId":history[-1].get("id"),"message":msg})

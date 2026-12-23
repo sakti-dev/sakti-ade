@@ -39,7 +39,7 @@ type Event =
   | { type: "subagent_updated"; run: ExploreRun; ordinal?: number }
   | { type: "approval_pending"; approval: Approval; ordinal?: number }
   | { type: "approval_resolved"; approval_id: string; status: string }
-  | { type: "turn_finished"; status: string }
+  | { type: "turn_finished"; status: string; error?: string | null; error_detail?: string | null }
   | { type: "resync_required" };
 
 export type StreamFrame = StreamTarget & {
@@ -156,7 +156,11 @@ function eventMatches(event: Record<string, unknown>, target: StreamTarget, turn
     case "approval_resolved":
       return text(event.approval_id, 128) && text(event.status, 32);
     case "turn_finished":
-      return text(event.status, 32);
+      return (
+        text(event.status, 32) &&
+        (event.error == null || text(event.error, 64)) &&
+        (event.error_detail == null || text(event.error_detail, 1200))
+      );
     case "resync_required":
       return true;
     default:

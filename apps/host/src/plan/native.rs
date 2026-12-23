@@ -40,6 +40,7 @@ pub(crate) struct NativePlan {
     pub required_onboarding_identity: Option<PiPreOffer>,
     pub previous: Option<Arc<Checkpoint>>,
     pub completed: Arc<OnceLock<Checkpoint>>,
+    pub provider_error_detail: Arc<OnceLock<String>>,
     pub delivery: Option<InstructionDelivery>,
     pub turn_context: Option<String>,
     pub refresh_reason: Option<String>,

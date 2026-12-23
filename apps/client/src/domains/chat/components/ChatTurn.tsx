@@ -3,6 +3,7 @@ import type { ChatTurnModel } from "../model";
 import type { ExploreRun } from "~/contracts/chat";
 import { TurnActivity, TurnFileChanges } from "../parts/TurnActivity";
 import { ChatMarkdown } from "./ChatMarkdown";
+import { ActivityDisclosure } from "../parts/ActivityDisclosure";
 import { StreamedActivity } from "../parts/StreamedActivity";
 
 export function ChatTurn(props: {
@@ -103,6 +104,11 @@ export function ChatTurn(props: {
               </Text>
               <If when={turn().error}>
                 <Text class="text-sm text-muted-foreground">{turn().error}</Text>
+              </If>
+              <If when={turn().errorDetail}>
+                <ActivityDisclosure label="Provider error details">
+                  <Text class="text-sm text-muted-foreground">{turn().errorDetail}</Text>
+                </ActivityDisclosure>
               </If>
             </View>
           </If>

@@ -223,3 +223,41 @@ async fn changed_profile_blocks_the_proven_preoffer_even_under_live_parent() {
     assert!(!c.0.join("offered").exists());
     h.stop().await;
 }
+
+#[tokio::test]
+async fn subscription_rejection_reaches_the_parent_without_the_raw_provider_body() {
+    let c = Case::new();
+    prepare(&c, "general", true);
+    fs::write(c.0.join("subscription-inactive"), "").unwrap();
+    let h = start(&c).await;
+    let plan = h
+        .poll("/v1/plan", |v| v["turns"][0]["status"] == "completed")
+        .await;
+    let reply = plan["turns"][0]["assistant_text"].as_str().unwrap();
+    assert!(
+        reply.contains("subscription is inactive or expired"),
+        "{reply}"
+    );
+    let expected = "403 · subscription_inactive · Your subscription is inactive or expired.";
+    assert!(reply.contains(expected), "{reply}");
+    assert!(!reply.contains("private-provider-payload"));
+    let db = db(&c).await;
+    let failure: String = sqlx::query_scalar(
+        "SELECT json_extract(envelope,'$.event.error') FROM chat_stream_events
+         WHERE scope='subagent' AND json_extract(envelope,'$.event.type')='turn_finished'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(failure, "subscription_inactive");
+    let detail: String = sqlx::query_scalar(
+        "SELECT json_extract(envelope,'$.event.error_detail') FROM chat_stream_events
+         WHERE scope='subagent' AND json_extract(envelope,'$.event.type')='turn_finished'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(detail, expected);
+    db.close().await;
+    h.stop().await;
+}

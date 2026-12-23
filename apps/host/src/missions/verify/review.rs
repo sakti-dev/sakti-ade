@@ -563,7 +563,7 @@ fn failed(error: RunFailure) -> Outcome {
         E::UnsupportedConfiguration => "unsupported_configuration",
         E::PolicyUnsupported => "policy_unsupported",
         E::Protocol => "invalid_response",
-        E::ProviderFailed => "provider_failed",
+        E::ProviderFailed | E::SubscriptionInactive => "provider_failed",
         E::Timeout => "harness_timeout",
         E::ReplyTooLarge => "reply_too_large",
         E::Cancelled => "cancelled",

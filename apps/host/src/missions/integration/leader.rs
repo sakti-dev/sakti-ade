@@ -198,6 +198,7 @@ fn reason(code: RunErrorCode) -> &'static str {
     match code {
         RunErrorCode::Timeout => "timeout",
         RunErrorCode::AuthRequired => "auth_required",
+        RunErrorCode::SubscriptionInactive => "provider_failed",
         RunErrorCode::Unavailable => "unavailable",
         RunErrorCode::IndexUnavailable => "index_unavailable",
         RunErrorCode::UnsupportedConfiguration => "unsupported_configuration",

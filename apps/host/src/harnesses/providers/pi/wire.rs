@@ -50,8 +50,47 @@ pub(crate) async fn send(input: &mut (impl AsyncWrite + Unpin), value: &Value) -
     input.write_all(&bytes).await.map_err(|_| E::Protocol)
 }
 
+pub(super) fn error_detail(value: &Value) -> Option<String> {
+    let raw = value.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (prefix, body) = raw
+        .split_once('{')
+        .map_or((raw, ""), |(prefix, _)| (prefix, &raw[prefix.len()..]));
+    let format = crate::db::conversation_context::raw::diagnostic_text;
+    if let Ok(parsed) = serde_json::from_str::<Value>(body) {
+        let error = parsed.get("error").unwrap_or(&parsed);
+        let status = prefix
+            .trim_end_matches(|c: char| c.is_whitespace() || c == ':')
+            .rsplit_once(' ')
+            .map_or_else(|| prefix.trim().trim_end_matches(':'), |(_, code)| code);
+        let status = status.trim();
+        let mut parts = Vec::new();
+        if status.len() == 3 && status.bytes().all(|byte| byte.is_ascii_digit()) {
+            parts.push(status.to_owned());
+        }
+        if let Some(code) = error["code"].as_str().filter(|code| {
+            code.len() <= 64
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        }) {
+            parts.push(format(code));
+        }
+        if let Some(message) = error["message"].as_str() {
+            parts.push(format(message));
+        }
+        return (!parts.is_empty()).then(|| parts.join(" · "));
+    }
+    Some(format(raw))
+}
+
 pub(crate) fn error(value: &Value) -> E {
     let message = value.as_str().unwrap_or_default().to_ascii_lowercase();
+    if message.contains("subscription_inactive") {
+        return E::SubscriptionInactive;
+    }
     if [
         "no api key",
         "authentication failed",
@@ -151,4 +190,41 @@ pub(super) fn observe(
         e.get("toolCallId"),
         &v,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn error_details_keep_useful_text_without_private_fields_or_secrets() {
+        let structured = json!(
+            r#"Error: 403: {"code":"subscription_inactive","message":"Your subscription is inactive or expired.","param":"private"}"#
+        );
+        assert_eq!(
+            error_detail(&structured).as_deref(),
+            Some("403 · subscription_inactive · Your subscription is inactive or expired.")
+        );
+        assert_eq!(
+            error_detail(&json!("Server is busy")).as_deref(),
+            Some("Server is busy")
+        );
+        assert_eq!(
+            error_detail(&json!("Token: secret value")).as_deref(),
+            Some("[redacted]")
+        );
+        let capped = error_detail(&json!("é".repeat(600))).unwrap();
+        assert!(capped.ends_with('…') && capped.len() <= 1027);
+    }
+
+    #[test]
+    fn subscription_error_is_distinct_from_auth_and_protocol_errors() {
+        let error = json!(
+            r#"403: {"code":"subscription_inactive","message":"Your subscription is inactive or expired.","type":"subscription_error"}"#
+        );
+        assert_eq!(super::error(&error), E::SubscriptionInactive);
+        assert_eq!(super::error(&json!("invalid api key")), E::AuthRequired);
+        assert_eq!(super::error(&json!("malformed RPC response")), E::Protocol);
+    }
 }

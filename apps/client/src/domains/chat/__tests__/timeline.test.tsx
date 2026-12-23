@@ -274,3 +274,19 @@ test("Explore shows assignment once and keeps a successor separate after replay"
   ]);
   expect(subagentTurns(explore, new Map())[0]?.reply).toBe(explore.reply);
 });
+
+test("Explore explains an inactive provider subscription from the terminal event", () => {
+  const detail = "403 · subscription_inactive · Your subscription is inactive or expired.";
+  const terminal = frames([
+    {
+      type: "turn_finished",
+      status: "failed",
+      error: "subscription_inactive",
+      error_detail: detail,
+    },
+  ]);
+  const [attempt] = subagentTurns(explore, new Map([["attempt", terminal]]));
+  expect(attempt?.status).toBe("failed");
+  expect(attempt?.error).toContain("subscription is inactive or expired");
+  expect(attempt?.errorDetail).toBe(detail);
+});

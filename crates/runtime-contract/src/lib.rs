@@ -82,6 +82,8 @@ pub enum RunErrorCode {
     Unavailable,
     /// Provider requires user authentication.
     AuthRequired,
+    /// The provider rejected the request because the subscription is inactive.
+    SubscriptionInactive,
     /// Requested model/options are unsupported or were not applied exactly.
     UnsupportedConfiguration,
     /// Adapter cannot enforce the read-only/no-tools execution policy.

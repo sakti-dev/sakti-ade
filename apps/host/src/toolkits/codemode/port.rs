@@ -432,12 +432,16 @@ pub(crate) fn codemode_port_with_session(
         turn_id: turn_id.clone(),
         inner: config.events,
     });
+    let provider_error = onboarding_pi
+        .as_ref()
+        .map(|plan| plan.provider_error_detail.clone());
     let inner = super::super::codemode(host, operation, selection, config, onboarding_pi);
     let ws_host = host.clone();
     Arc::new(move |request, events, stop| {
         let inner = inner.clone();
         let ws_host = ws_host.clone();
         let companion = companion.clone();
+        let provider_error = provider_error.clone();
         let conversation_id = conversation_id.clone();
         let turn_id = turn_id.clone();
         Box::pin(async move {
@@ -461,6 +465,7 @@ pub(crate) fn codemode_port_with_session(
                     CodemodeWsEvent::TurnFinished {
                         status: "completed".into(),
                         error: None,
+                        error_detail: None,
                     },
                 ),
                 Err(failure) => ws_host.ws_publish(
@@ -474,11 +479,13 @@ pub(crate) fn codemode_port_with_session(
                             "failed"
                         }
                         .into(),
+                        error_detail: provider_error.and_then(|slot| slot.get().cloned()),
                         error: Some(
                             match failure.code {
                                 RunErrorCode::IndexUnavailable => "index_unavailable",
                                 RunErrorCode::Unavailable => "unavailable",
                                 RunErrorCode::AuthRequired => "auth_required",
+                                RunErrorCode::SubscriptionInactive => "subscription_inactive",
                                 RunErrorCode::UnsupportedConfiguration => {
                                     "unsupported_configuration"
                                 }

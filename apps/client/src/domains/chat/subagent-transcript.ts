@@ -6,6 +6,8 @@ type SubagentTurn = {
   task: string;
   reply: string;
   status: ExploreRun["status"];
+  error?: string;
+  errorDetail?: string;
   frames?: readonly StreamFrame[];
 };
 
@@ -32,6 +34,11 @@ export function subagentTurns(
     return {
       id,
       frames,
+      errorDetail: end?.type === "turn_finished" ? (end.error_detail ?? undefined) : undefined,
+      error:
+        end?.type === "turn_finished" && end.error === "subscription_inactive"
+          ? "The selected provider subscription is inactive or expired. Check your subscription or choose another provider and model."
+          : undefined,
       status,
       task: index === 0 ? run.task : "",
       reply: last ? run.reply : "",

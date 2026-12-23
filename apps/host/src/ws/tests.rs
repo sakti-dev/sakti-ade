@@ -64,6 +64,7 @@ pub(crate) fn examples() -> Vec<Event> {
         Event::TurnFinished {
             status: "completed".into(),
             error: None,
+            error_detail: None,
         },
     ]
 }

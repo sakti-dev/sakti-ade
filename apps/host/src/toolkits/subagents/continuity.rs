@@ -748,7 +748,7 @@ async fn cancel_sqlx(l: &Live) -> Result<(), String> {
 enum Finish {
     Complete(Value),
     Park,
-    Failed,
+    Failed(String),
 }
 pub(super) async fn run(
     l: Arc<Live>,
@@ -781,7 +781,7 @@ pub(super) async fn run(
         let result = execute(&l, &op, proof.take()).await?;
         match result {
             Finish::Complete(v) => return Ok(v),
-            Finish::Failed => return Err("Child failed; no safe replay".into()),
+            Finish::Failed(reason) => return Err(reason),
             Finish::Park => {
                 tokio::select! {biased; _=l.stopped_event()=>break,
                 next=incoming.recv()=>{let Some((n,p))=next else{break};op=n;proof=Some(p);l.publish(ToolStatus::Running,String::new(),None);}}
@@ -883,7 +883,7 @@ async fn execute(l: &Arc<Live>, op: &str, witness: Option<PiPreOffer>) -> Result
         );
         let _ = fs::remove_dir(&cwd);
         dispatch?;
-        return Ok(Finish::Failed);
+        return Ok(Finish::Failed("Child stopped before dispatch".into()));
     }
     let port = (l.bind)(&l.host, &op, l.selection.clone(), cfg, session);
     let req = RunRequest {
@@ -967,7 +967,21 @@ async fn execute(l: &Arc<Live>, op: &str, witness: Option<PiPreOffer>) -> Result
     } else {
         None
     };
-    let blocked = if !reply.is_empty() {
+    let subscription_inactive = result
+        .as_ref()
+        .is_err_and(|error| error.code == RunErrorCode::SubscriptionInactive);
+    let failure = if subscription_inactive {
+        "The selected provider subscription is inactive or expired. Check the subscription or choose another provider and model."
+    } else {
+        "Child failed; no safe replay"
+    };
+    let tool_failure = match native.provider_error_detail.get() {
+        Some(detail) => format!("{failure} Provider error: {detail}"),
+        None => failure.to_owned(),
+    };
+    let blocked = if subscription_inactive {
+        failure
+    } else if !reply.is_empty() {
         "Partial output is preserved; acceptance cannot be replayed."
     } else if replacement {
         "The authorized successor did not complete. Inspect its evidence before continuing."
@@ -1061,7 +1075,7 @@ async fn execute(l: &Arc<Live>, op: &str, witness: Option<PiPreOffer>) -> Result
         Ok(match state {
             "completed" => Finish::Complete(value),
             "pre_offer" => Finish::Park,
-            _ => Finish::Failed,
+            _ => Finish::Failed(tool_failure),
         })
     })
     .await
@@ -1069,7 +1083,7 @@ async fn execute(l: &Arc<Live>, op: &str, witness: Option<PiPreOffer>) -> Result
     let st = match &outcome {
         Finish::Complete(_) => ToolStatus::Completed,
         Finish::Park => ToolStatus::Interrupted,
-        Finish::Failed if !live => ToolStatus::Interrupted,
+        Finish::Failed(_) if !live => ToolStatus::Interrupted,
         _ => ToolStatus::Failed,
     };
     l.publish(st, reply, Some(ended));

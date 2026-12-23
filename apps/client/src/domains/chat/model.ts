@@ -10,6 +10,7 @@ export interface ChatTurnModel {
   reply: string;
   status: ChatStatus;
   error?: string;
+  errorDetail?: string;
   activity?: ChatActivity;
   stream?: readonly StreamFrame[];
 }
