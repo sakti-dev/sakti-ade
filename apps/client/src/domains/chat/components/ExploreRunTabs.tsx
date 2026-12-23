@@ -1,12 +1,12 @@
-import { computed, signal, View, type JSX } from "nsh";
+import { computed, signal, Text, View, type JSX } from "nsh";
 import type { ChatActivity, ExploreRun } from "~/contracts/chat";
 import { WorkspaceTabs } from "~/domains/workspace/WorkspaceTabs";
 import { subagentLabel } from "../parts/ExploreRunRow";
 import { ChatTurn } from "./ChatTurn";
 import { useChatStream } from "../useChatStream";
+import { subagentTurns } from "../subagent-transcript";
 import { ChatWindow } from "./ChatWindow";
-import { ComposerModelPicker } from "~/domains/agents/ComposerModelPicker";
-import { useModelPicker } from "~/domains/agents/useModelPicker";
+import { providerDisplayName } from "~/domains/agents/ComposerModelPicker";
 import { ChatContextMode } from "~/domains/context/chat-context-mode";
 
 const parent = "parent:chat";
@@ -121,30 +121,26 @@ export function ExploreRunTabs(props: {
 
 export function ExploreTranscript(props: { run: ExploreRun; assignedBy: string }) {
   const stream = useChatStream(() => ({ scope: "subagent", id: props.run.id }));
-  const picker = useModelPicker();
   const contextOpen = signal(false);
-  const status = () => {
-    if (props.run.status !== "running") return props.run.status;
-    const end = stream()
-      .get(props.run.id)
-      ?.findLast((frame) => frame.event.type === "turn_finished")?.event;
-    if (end?.type !== "turn_finished") return "running";
-    return end.status === "completed"
-      ? "completed"
-      : end.status === "cancelled"
-        ? "interrupted"
-        : "failed";
-  };
+  const attempts = computed(() => subagentTurns(props.run, stream()));
   return (
     <ChatContextMode.Provider value={contextOpen}>
       <ChatWindow
-        turns={[props.run]}
+        turns={attempts()}
         keyOf={(item) => item.id}
         transcriptId={"explore-transcript-" + props.run.id}
         label={subagentLabel(props.run) + " transcript: " + props.run.title}
         composerId={"explore-composer-" + props.run.id}
         showComposer={false}
-        readOnlyModel={<ComposerModelPicker picker={picker} readOnly />}
+        readOnlyModel={
+          props.run.provider ? (
+            <Text class="text-sm text-muted-foreground">
+              {[providerDisplayName(props.run.provider), props.run.model]
+                .filter(Boolean)
+                .join(" · ")}
+            </Text>
+          ) : undefined
+        }
         context={{
           title: props.run.title,
           turns: [
@@ -152,7 +148,9 @@ export function ExploreTranscript(props: { run: ExploreRun; assignedBy: string }
               id: props.run.id,
               userText: props.run.task,
               reply: props.run.reply,
-              status: status(),
+              status: attempts().at(-1)?.status ?? props.run.status,
+              operationId: attempts().at(-1)?.frames ? attempts().at(-1)?.id : undefined,
+              continuationIds: attempts().map((attempt) => attempt.id),
             },
           ],
         }}
@@ -161,11 +159,11 @@ export function ExploreTranscript(props: { run: ExploreRun; assignedBy: string }
             userLabel={"Assigned by " + props.assignedBy}
             turn={{
               id: item().id,
-              author: subagentLabel(item()),
+              author: subagentLabel(props.run),
               userText: item().task,
               reply: item().reply,
-              stream: stream().get(item().id),
-              status: status(),
+              stream: item().frames,
+              status: item().status,
             }}
           />
         )}

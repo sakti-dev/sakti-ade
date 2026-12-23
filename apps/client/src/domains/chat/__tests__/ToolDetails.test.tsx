@@ -279,3 +279,80 @@ test("long script and tool output scroll inside their own 300 px regions", async
     await app.press(button);
   }
 });
+
+test("Explore tab reopens the saved tool output from its distinct attempt ID", async () => {
+  const child = {
+    id: "6b8a56c5-d687-4e9a-b705-8dfed33bd83f",
+    preset: "explore",
+    title: "Trace entry point",
+    task: "Find the entry point",
+    reply: "Entry point found.",
+    status: "completed",
+    provider: "pi",
+    model: "fixture/model",
+    started_ms: 1000,
+    ended_ms: 5000,
+  } as const;
+  const attempt = "6da42065-829e-478e-be78-64e08e93f8cb";
+  const events: Event[] = [
+    { type: "turn_started" },
+    { type: "subagent_updated", run: child },
+    { type: "turn_finished", status: "completed" },
+  ];
+  const childEvents: Event[] = [
+    { type: "turn_started" },
+    tool(1, "completed", '{"content":"entry point source","start_line":1}'),
+    { type: "turn_finished", status: "completed" },
+  ];
+  const app = await open("../../../App.tsx", {
+    width: 1120,
+    height: 1020,
+    platform: "linux",
+    reducedMotion: true,
+    network: {
+      [origin + "/v1/health"]: { body: { protocol_version: 1, status: "ok" } },
+      [origin + "/v1/projects"]: { body: { projects: [] } },
+      [origin + "/v1/missions?view=board&limit=100"]: { body: { cards: [], next_cursor: null } },
+      [origin + "/v1/plan"]: {
+        body: {
+          turns: [
+            {
+              request_id: turnId,
+              status: "completed",
+              user_text: "Ask Explore",
+              assistant_text: "The run finished.",
+              error_code: null,
+            },
+          ],
+        },
+      },
+      [origin + "/v1/chat-stream/plan/captain"]: {
+        body: { cursor: events.length, events: events.map(frame) },
+      },
+      [origin + "/v1/chat-stream/subagent/" + child.id]: {
+        body: {
+          cursor: childEvents.length,
+          events: childEvents.map((event, index) => ({
+            ...frame(event, index),
+            scope: "subagent",
+            id: child.id,
+            turn_id: attempt,
+          })),
+        },
+      },
+    },
+  });
+  await app.press("label:Worked for 2s");
+  await app.press("label:1 subagent");
+  await app.waitFor("label:Open Explore run: Trace entry point");
+  for (let i = 0; i < 2; i++) {
+    await app.press("label:Open Explore run: Trace entry point");
+    await app.waitFor("text:Pi · fixture/model");
+    await app.waitFor("label:Worked for 2s");
+    await app.press("label:Worked for 2s");
+    await app.press("label:Read 1 file");
+    await app.press("label:read · file-1");
+    await app.waitFor("text:entry point source");
+    await app.press("label:Close Explore: Trace entry point");
+  }
+});

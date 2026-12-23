@@ -117,7 +117,9 @@ async fn interrupted_after_tool_reply_has_gap_not_turn_end() {
     assert!(
         events
             .iter()
-            .any(|e| e["channel"] == "codemode" && e["kind"] == "tool_result")
+            .any(|e| e["channel"] == "codemode" && e["kind"] == "tool_result"),
+        "raw capture: {page}\npeer events: {}",
+        fs::read_to_string(case.0.join("codex-events")).unwrap_or_default()
     );
     assert!(events.iter().all(|e| e["kind"] != "turn_end"));
     host.stop().await;

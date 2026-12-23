@@ -416,6 +416,8 @@ export function createReleasePreview(scenario: Scenario) {
               explore_run: {
                 id: id(8010),
                 title: "API release checks",
+                provider: "pi",
+                model: "kei/release-review",
                 task: "Inspect the API release checklist and flag blockers for Captain.",
                 reply:
                   "**Export cancellation is the main blocker.** The API leaves an export job active after cancellation. The audit event schema is documented and ready for review.",

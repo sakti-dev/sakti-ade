@@ -503,7 +503,7 @@ impl Supervisor {
                     || (n == "bash" && !caps.allow_bash)
                     || (matches!(
                         n.as_str(),
-                        "subagent" | "subagent.run" | "delegate_subagent"
+                        "subagent" | "subagent.run" | "delegate_subagent" | "provider.list"
                     ) && !caps.allow_subagents)
                     || ctx.registry.tools.get(&n).is_some_and(|t| !t.is_mcp)
                     || (ctx.registry.tools.contains_key(&n) && !caps.allow_additive_native_tools)

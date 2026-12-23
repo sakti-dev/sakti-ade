@@ -350,6 +350,26 @@
                     return;
                 }
             }
+            if (name === "provider.list" && array(field(v, "providers"))) {
+                heading(name);
+                rows(field(v, "providers"), "No selectable providers", provider => {
+                    const id = stringField(provider, "id");
+                    const models = field(provider, "models");
+                    if (id === undefined || !array(models)) return false;
+                    add(id);
+                    add("\n");
+                    rows(models, "No explicit models on this page", model => {
+                        const modelId = stringField(model, "id");
+                        if (modelId === undefined) return false;
+                        add("  " + modelId);
+                        return true;
+                    });
+                    return true;
+                });
+                const next = field(v, "next_offset");
+                if (Number.isSafeInteger(next)) add("\nNext offset: " + next);
+                return;
+            }
             const key = name === "ls" ? "entries" : name === "find" ? "files" :
                 name === "grep" ? "matches" : (name === "skill.read" || name === "skill.list") ? "skills" : "";
             const items = key && field(v, key);
@@ -417,11 +437,16 @@
                     }
                 } else if (actions.has(name.split(".", 1)[0])) {
                     // Keep opaque handles needed for a later status/decision call.
-                    const ids = ["id", "subagent_id", "run_id", "review_id", "work_slice_id",
+                    const ids = ["id", "subagent_id", "child_run_id", "run_id", "review_id", "work_slice_id",
                         "mission_id", "project_id", "proposal_id", "request_id"];
                     for (let i = 0; i < ids.length; i++) {
                         const id = stringField(v, ids[i]);
                         if (id) { add("\n" + ids[i] + ": "); add(id, 256); }
+                    }
+                    if (name === "subagent.run") {
+                        const provider = stringField(v, "provider"), model = stringField(v, "model");
+                        if (provider) { add("\nProvider: "); add(provider, 64); }
+                        if (model) { add("\nModel: "); add(model, 256); }
                     }
                 }
                 clipped(); return;

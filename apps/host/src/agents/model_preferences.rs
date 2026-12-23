@@ -7,10 +7,10 @@ use std::collections::BTreeSet;
 #[serde(deny_unknown_fields)]
 pub(super) struct Preferences {
     revision: u32,
-    hidden: Vec<String>,
+    pub(super) hidden: Vec<String>,
     favorites: Vec<String>,
     order: Vec<String>,
-    custom: Vec<String>,
+    pub(super) custom: Vec<String>,
 }
 
 fn decode(raw: Option<String>) -> Outcome<Preferences> {

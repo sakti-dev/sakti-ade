@@ -205,6 +205,30 @@ pub(crate) async fn finish_sqlx(
     Ok(())
 }
 
+async fn subagent_model(
+    db: &mut SqliteConnection,
+    id: &str,
+) -> sqlx::Result<(Option<String>, Option<String>)> {
+    #[cfg(test)]
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='subagent_assignments')",
+    )
+    .fetch_one(&mut *db)
+    .await?
+    {
+        return Ok((None, None));
+    }
+    Ok(sqlx::query_as(
+        "SELECT json_extract(selection_json,'$.configuration.agent_id'),
+                json_extract(selection_json,'$.configuration.model')
+         FROM subagent_assignments WHERE child_id=?",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?
+    .unwrap_or_default())
+}
+
 pub(crate) async fn read_sqlx(
     db: &mut SqliteConnection,
     scope: Scope,
@@ -243,27 +267,28 @@ pub(crate) async fn read_sqlx(
                     parent_id: id,
                     parent_ordinal: row.ordinal,
                 };
-                query
-                    .run(&mut *db)
-                    .await?
-                    .map(|row| {
-                        Ok::<_, sqlx::Error>(SubagentRun {
-                            id: row.id,
-                            preset: row.preset,
-                            title: row.title,
-                            task: row.task,
-                            reply: row.reply,
-                            status: match row.status.as_str() {
-                                "running" => ToolStatus::Running,
-                                "completed" => ToolStatus::Completed,
-                                "failed" => ToolStatus::Failed,
-                                _ => ToolStatus::Interrupted,
-                            },
-                            started_ms: number(row.started_ms)?,
-                            ended_ms: row.ended_ms.map(number).transpose()?,
-                        })
+                if let Some(row) = query.run(&mut *db).await? {
+                    let (provider, model) = subagent_model(db, &row.id).await?;
+                    Some(SubagentRun {
+                        id: row.id,
+                        preset: row.preset,
+                        provider,
+                        model,
+                        title: row.title,
+                        task: row.task,
+                        reply: row.reply,
+                        status: match row.status.as_str() {
+                            "running" => ToolStatus::Running,
+                            "completed" => ToolStatus::Completed,
+                            "failed" => ToolStatus::Failed,
+                            _ => ToolStatus::Interrupted,
+                        },
+                        started_ms: number(row.started_ms)?,
+                        ended_ms: row.ended_ms.map(number).transpose()?,
                     })
-                    .transpose()?
+                } else {
+                    None
+                }
             } else {
                 None
             };

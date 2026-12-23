@@ -39,6 +39,10 @@ pub enum ToolStatus {
 pub struct SubagentRun {
     pub id: String,
     pub preset: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub title: String,
     pub task: String,
     pub reply: String,

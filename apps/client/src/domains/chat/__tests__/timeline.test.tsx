@@ -1,7 +1,9 @@
 import { expect, open, test } from "nsh/test";
-import type { ChatToolActivity } from "~/contracts/chat";
+import type { ChatToolActivity, ExploreRun } from "~/contracts/chat";
 import type { StreamFrame } from "../stream-wire";
 import { resolveActivityIcon } from "../parts/activity-icons";
+import { isChatActivity } from "../activity-wire";
+import { subagentTurns } from "../subagent-transcript";
 import { projectTimeline, summarizeWork } from "../timeline";
 
 type Event = StreamFrame["event"];
@@ -210,4 +212,65 @@ test("timeline preview uses sibling accordions and keeps the completed reply out
   await app.waitFor("Both clients now accept the configured audience. All four tests passed.");
   await app.waitFor("label:Worked for 15s");
   expect(app.shows("label:Searched the codebase, read 3 files")).toBe(false);
+});
+
+const explore: ExploreRun = {
+  id: "child",
+  preset: "explore",
+  provider: "pi",
+  model: "kei/fixture",
+  title: "Trace Host",
+  task: "Find the entry point",
+  reply: "Found the entry point.",
+  status: "completed",
+};
+
+test("saved Code Mode child rows are accepted by the activity decoder", () => {
+  expect(
+    isChatActivity({
+      started_ms: 1000,
+      ended_ms: 2000,
+      truncated: false,
+      calls: [
+        {
+          ordinal: 1,
+          name: "subagent.run",
+          kind: "other",
+          path: null,
+          status: "completed",
+          explore_run: explore,
+        },
+      ],
+    }),
+  ).toBe(true);
+});
+
+test("Explore shows tool activity from the attempt rather than the run ID", () => {
+  const attemptFrames = frames([
+    { type: "turn_started" },
+    { type: "tool_started", tool: tool(1, "read", "AGENTS.md") },
+    { type: "tool_finished", tool: { ...tool(1, "read", "AGENTS.md"), status: "completed" } },
+    { type: "turn_finished", status: "completed" },
+  ]).map((frame) => ({ ...frame, scope: "subagent" as const, id: explore.id, turn_id: "attempt" }));
+  const visible = subagentTurns(explore, new Map([["attempt", attemptFrames]]));
+  expect(visible[0]?.id).toBe("attempt");
+  expect(visible[0]?.frames).toEqual(attemptFrames);
+  expect(projectTimeline(visible[0]?.frames ?? [], false).rows[0]?.kind).toBe("work");
+});
+
+test("Explore shows assignment once and keeps a successor separate after replay", () => {
+  const first = frames([{ type: "turn_finished", status: "interrupted" }]);
+  const second = frames([{ type: "turn_started" }]).map((frame) => ({ ...frame, seq: 20 }));
+  const turns = subagentTurns(
+    { ...explore, status: "running" },
+    new Map([
+      ["new-attempt", second],
+      ["old-attempt", first],
+    ]),
+  );
+  expect(turns.map((turn) => [turn.id, turn.status, turn.task])).toEqual([
+    ["old-attempt", "interrupted", explore.task],
+    ["new-attempt", "running", ""],
+  ]);
+  expect(subagentTurns(explore, new Map())[0]?.reply).toBe(explore.reply);
 });

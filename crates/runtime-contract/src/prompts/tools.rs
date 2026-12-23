@@ -33,6 +33,9 @@ const fn split_paragraph(markdown: &str) -> (&str, &str) {
     panic!("tool Markdown must contain a description, usage guidance, and an example");
 }
 
+pub const PROVIDER_LIST_GUIDE: &str = include_str!("../../prompts/tools/provider-list.md");
+pub const PROVIDER_LIST: ToolCopy = ToolCopy::from_markdown(PROVIDER_LIST_GUIDE);
+
 pub const NO_SAKTI_TOOLS: &str = include_str!("../../prompts/tools/no-sakti-tools.md");
 pub const SKILLS_REQUIRED: &str = include_str!("../../prompts/tools/skills-required.md");
 

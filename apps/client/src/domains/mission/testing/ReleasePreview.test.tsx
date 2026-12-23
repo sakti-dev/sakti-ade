@@ -547,8 +547,7 @@ test("release fixture opens a distinct Explore chat tab per subagent run", async
   await app.waitFor("Inspect the API release checklist and flag blockers for Captain.");
   expect(app.shows("id:plan-message")).toBe(false);
   await app.waitFor("label:Context usage");
-  await app.waitFor("label:Model and runtime: Model unavailable");
-  expect(app.enabled("label:Model and runtime: Model unavailable")).toBe(false);
+  await app.waitFor("text:Pi · kei/release-review");
   await app.press("role:tab[Captain]");
   expect(app.value("id:plan-message")).toBe("Keep this Captain draft");
   await app.press("label:Open Explore run: Desktop release checks");

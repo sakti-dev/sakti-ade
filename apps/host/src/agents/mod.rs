@@ -9,6 +9,7 @@ pub(crate) mod model_preferences;
 #[path = "agent_queries.rs"]
 mod queries;
 mod store;
+pub(crate) mod subagent_selection;
 mod validation;
 
 use crate::db;

@@ -8,6 +8,7 @@ use crate::{
         toolkits::{
             codemode::{
                 approvals::{ApprovalBroker, ApprovalContext},
+                catalog::provider_list_doc,
                 declarations::ToolDoc,
                 port::{CodemodePortConfig, run_codemode_subagent},
                 roles::CodemodeRole,
@@ -37,9 +38,10 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 pub(super) const ROLE: CodemodeRole = CodemodeRole::ProjectOnboarding;
-const NAMES: [&str; 6] = [
+const NAMES: [&str; 7] = [
     "skill.read",
     "skill.list",
+    "provider.list",
     "subagent.run",
     "onboarding.main_status",
     "onboarding.commit_existing_changes",
@@ -565,6 +567,9 @@ impl DomainDispatcher for OnboardingDispatcher {
                 )
                 .await;
             }
+            if name == "provider.list" {
+                return crate::agents::subagent_selection::list(&self.host.root(), args).await;
+            }
             if name == "subagent.run" {
                 if args["preset"] != "explore" {
                     return Err("Onboarding only permits explore".into());
@@ -617,7 +622,7 @@ pub(super) fn onboarding_tool_docs() -> Vec<ToolDoc> {
             "subagent.run",
             "subagent",
             tool_prompts::onboarding::SUBAGENT_RUN,
-            json!({"preset": {"enum": ["explore"] }, "task": string, "paths": strings, "title": string, "handoff": string }),
+            json!({"preset": {"enum": ["explore"] }, "task": string, "paths": strings, "title": string, "handoff": string, "provider": string, "model": string }),
             vec!["preset", "task"],
         ),
         (
@@ -653,5 +658,5 @@ pub(super) fn onboarding_tool_docs() -> Vec<ToolDoc> {
             json!({"type": "object"})
         };
         ToolDoc { name: n.into(), namespace: Some(ns.into()), summary: copy.summary.into(), guidelines: vec![copy.usage.into()], examples: vec![copy.example.into()],
-        input_schema: json!({"type": "object", "properties": props, "required": req, "additionalProperties": false }), output_schema, mcp_annotations: None, is_mcp: false, inline_eligible: false, omit_project_for_single_project: true } }).collect()
+        input_schema: json!({"type": "object", "properties": props, "required": req, "additionalProperties": false }), output_schema, mcp_annotations: None, is_mcp: false, inline_eligible: false, omit_project_for_single_project: true } }).chain(std::iter::once(provider_list_doc())).collect()
 }

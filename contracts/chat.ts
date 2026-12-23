@@ -160,6 +160,8 @@ export type ChatReadError = {
 export interface SubagentRun {
   id: string;
   preset?: string;
+  provider?: string;
+  model?: string;
   title: string;
   task: string;
   reply: string;

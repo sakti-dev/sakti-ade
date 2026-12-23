@@ -17,7 +17,7 @@ use crate::{
             codemode::{
                 CodemodeRegistry,
                 approvals::{ApprovalBroker, ApprovalContext, parse_mode},
-                catalog::manage_script_doc,
+                catalog::{manage_script_doc, provider_list_doc},
                 declarations::ToolDoc,
                 port::{self, CodemodePortConfig},
                 roles::CodemodeRole,
@@ -170,6 +170,7 @@ impl Run {
                 names.extend([
                     "specify.propose_references",
                     "specify.propose",
+                    "provider.list",
                     "subagent.run",
                 ]);
                 if self.stamp.revision > 0 {
@@ -179,6 +180,7 @@ impl Run {
             LeaderPhase::Build | LeaderPhase::ConflictRecovery => {
                 if self.stamp.active {
                     names.extend([
+                        "provider.list",
                         "subagent.run",
                         "script.manage",
                         "orchestration.status",
@@ -569,7 +571,7 @@ fn description(name: &str) -> (&'static str, Value) {
         ),
         "subagent.run" => (
             tool_prompts::leader::SUBAGENT_RUN,
-            json!({"preset":{"enum":["explore","general"]},"task":{"type":"string"},"projects":{"type":"array"},"paths":{"type":"array"},"title":{"type":"string"},"handoff":{"type":"string"}}),
+            json!({"preset":{"enum":["explore","general"]},"task":{"type":"string"},"projects":{"type":"array"},"paths":{"type":"array"},"title":{"type":"string"},"handoff":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"}}),
         ),
         "specify.propose_references" => (
             tool_prompts::leader::SPECIFY_PROPOSE_REFERENCES,
@@ -721,6 +723,9 @@ impl DomainDispatcher for Run {
         <Self as DomainDispatcher>::names(self, r)
             .into_iter()
             .map(|name| {
+                if name == "provider.list" {
+                    return provider_list_doc();
+                }
                 if name == "script.manage" {
                     return manage_script_doc();
                 }
@@ -806,6 +811,9 @@ impl DomainDispatcher for Run {
                     &a,
                 )
                 .await;
+            }
+            if n == "provider.list" {
+                return crate::agents::subagent_selection::list(&self.root, a).await;
             }
             if n == "subagent.run" {
                 return port::run_codemode_subagent(

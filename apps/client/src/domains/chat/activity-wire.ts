@@ -12,6 +12,10 @@ function exploreRun(value: unknown): value is ExploreRun {
     /^[a-zA-Z0-9_-]{1,80}$/.test(value.id) &&
     (value.preset === undefined ||
       (typeof value.preset === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(value.preset))) &&
+    (value.provider === undefined ||
+      (typeof value.provider === "string" && /^[a-z][a-z0-9-]{0,63}$/.test(value.provider))) &&
+    (value.model === undefined ||
+      (typeof value.model === "string" && value.model.length > 0 && value.model.length <= 256)) &&
     (value.started_ms === undefined || positive(value.started_ms)) &&
     (value.ended_ms === undefined || value.ended_ms === null || positive(value.ended_ms)) &&
     typeof value.title === "string" &&
@@ -29,6 +33,8 @@ function exploreRun(value: unknown): value is ExploreRun {
   );
 }
 
+const subagentToolNames = new Set(["explore", "delegate_subagent", "subagent", "subagent.run"]);
+
 function toolActivity(value: unknown): value is ChatToolActivity {
   return (
     record(value) &&
@@ -39,7 +45,8 @@ function toolActivity(value: unknown): value is ChatToolActivity {
         value.name.length <= 64 &&
         /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$/.test(value.name))) &&
     (value.explore_run === undefined ||
-      ((value.name === "explore" || value.name === "delegate_subagent") &&
+      (typeof value.name === "string" &&
+        subagentToolNames.has(value.name) &&
         exploreRun(value.explore_run))) &&
     (value.kind === "read" ||
       value.kind === "edit" ||

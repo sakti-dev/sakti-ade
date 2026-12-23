@@ -44,6 +44,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     future::Future,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     pin::Pin,
     process::Command,
@@ -335,7 +336,7 @@ impl DomainDispatcher for ChildProvider {
             "Launch a fixture child.",
             "",
             "{preset:'explore',task:'Read source'}",
-            object("preset:s task:s"),
+            object("preset:s task:s paths?:s[] provider?:s model?:s"),
             json!({}),
         )]
     }
@@ -374,6 +375,27 @@ async fn parallel_children_obey_external_roots_and_have_durable_activity() {
     fs::create_dir_all(home.join(".ssh")).unwrap();
     fs::write(home.join(".ssh/key"), "private").unwrap();
     Arc::make_mut(&mut cfg.policy).home_dir = Some(home.clone());
+    let exe = f.root.join("codex-fixture");
+    fs::write(&exe, "#!/bin/sh\nexit 99\n").unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    let meta = fs::metadata(&exe).unwrap();
+    let probes = f.root.join("harnesses/codex");
+    fs::create_dir_all(&probes).unwrap();
+    fs::write(
+        probes.join("probe.json"),
+        json!({
+            "executable":exe,"fingerprint":[meta.dev(),meta.ino(),meta.ctime(),meta.ctime_nsec()],
+            "descriptor":{"agent_id":"codex","name":"Codex","availability":"available",
+                "models":[{"model_id":"fixture-model","name":"Fixture"}],"options":[]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let catalog = f.run(&cfg, "return text(await provider.list({}));").await;
+    assert!(
+        catalog.contains("fixture-model") && catalog.contains("codex"),
+        "{catalog}"
+    );
     let barrier = Arc::new(Barrier::new(2));
     let external = json!(ext.join("read.txt")).to_string();
     let deny = json!(home.join(".ssh/key")).to_string();
@@ -393,6 +415,15 @@ async fn parallel_children_obey_external_roots_and_have_durable_activity() {
             );
             Box::pin(async move {
                 assert!(req.history.is_empty());
+                if ctx.policy.role == CodemodeRole::SubagentExplore {
+                    assert_eq!(req.selection.configuration.agent_id, "codex");
+                    assert_eq!(
+                        req.selection.configuration.model.as_deref(),
+                        Some("fixture-model")
+                    );
+                } else {
+                    assert_eq!(req.selection.configuration.agent_id, "pi");
+                }
                 barrier.wait().await;
                 let code = if ctx.policy.role == CodemodeRole::SubagentExplore {
                     r#"if (typeof globalThis.subagent !== "undefined" || typeof globalThis.edit !== "undefined" || typeof globalThis.tools !== "undefined") throw Error("nested");
@@ -426,10 +457,29 @@ async fn parallel_children_obey_external_roots_and_have_durable_activity() {
         turn: f.turn.request_id.clone(),
         bind,
     }));
-    let js=r#"const [x,y]=await Promise.all([subagent.run({preset:"explore",task:"inspect",paths:[EXT]}),subagent.run({preset:"general",task:"reason"})]);
-    if (!x.summary.includes("child evidence")||!y.summary.includes("general reasoning")||x.child_run_id===y.child_run_id||x.truncated||y.truncated) throw Error("child failures");return "parallel complete";"#.replace("EXT",&json!(ext).to_string());
+    let missing = f
+        .run(
+            &cfg,
+            r#"try {
+        await subagent.run({preset:"explore",task:"must not run",provider:"codex"});
+    } catch (error) { return String(error); }
+    return "unexpected child";"#,
+        )
+        .await;
+    assert!(missing.contains("provider_and_model_required"), "{missing}");
+    let js=r#"const [x,y]=await Promise.all([subagent.run({preset:"explore",task:"inspect",provider:"codex",model:"fixture-model",paths:[EXT]}),subagent.run({preset:"general",task:"reason"})]);
+    if (!x.summary.includes("child evidence")||!y.summary.includes("general reasoning")||x.provider!=="codex"||x.model!=="fixture-model"||x.child_run_id===y.child_run_id||x.truncated||y.truncated) throw Error("child failures");return "parallel complete";"#.replace("EXT",&json!(ext).to_string());
     assert!(f.run(&cfg, &js).await.contains("parallel complete"));
     let mut c = f.db().await;
+    sqlx::query("INSERT INTO agents_disabled VALUES('codex')")
+        .execute(&mut c)
+        .await
+        .unwrap();
+    let rejected = f.run(&cfg, r#"try {
+        await subagent.run({preset:"explore",task:"must not run",provider:"codex",model:"fixture-model"});
+    } catch (error) { return String(error); }
+    return "unexpected child";"#).await;
+    assert!(rejected.contains("provider_disabled"), "{rejected}");
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM subagent_runs WHERE status='completed' AND parent_ordinal IS NOT NULL",
@@ -469,6 +519,52 @@ async fn parallel_children_obey_external_roots_and_have_durable_activity() {
         rx,
     )
     .await;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM subagent_runs")
+            .fetch_one(&mut c)
+            .await
+            .unwrap(),
+        2,
+        "invalid selections never reserve a child"
+    );
+    sqlx::query("DELETE FROM agents_disabled WHERE agent_id='codex'")
+        .execute(&mut c)
+        .await
+        .unwrap();
+    let database = f.root.join("host.sqlite3");
+    f.host.set_ws_publisher(Arc::new(move |_, _, _, event| {
+        if matches!(event, sakti_protocol::CodemodeWsEvent::SubagentUpdated { run, .. }
+            if run.title == "Disable before dispatch" && run.status == sakti_protocol::ToolStatus::Running)
+        {
+            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(async {
+                let mut conn = db::connect_sqlite(&database, db::Policy::Delivery).await.unwrap();
+                sqlx::query("INSERT INTO agents_disabled VALUES('codex')")
+                    .execute(&mut conn).await.unwrap();
+            }));
+        }
+    }));
+    let disabled_after_reserve = f
+        .run(
+            &cfg,
+            r#"try {
+        await subagent.run({preset:"explore",title:"Disable before dispatch",task:"must not start",
+            provider:"codex",model:"fixture-model"});
+    } catch (error) { return String(error); }
+    return "unexpected child";"#,
+        )
+        .await;
+    assert!(
+        disabled_after_reserve.contains("provider_disabled"),
+        "{disabled_after_reserve}"
+    );
+    let blocked: (String, String) = sqlx::query_as(
+        "SELECT s.status,x.state FROM subagent_runs s JOIN subagent_attempts x ON x.child_id=s.id
+         WHERE s.title='Disable before dispatch'",
+    )
+    .fetch_one(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(blocked, ("interrupted".into(), "cancelled".into()));
     assert!(secret.unwrap_err().contains("denied"));
     let mut denied = (*cfg.policy).clone();
     denied.role = CodemodeRole::SubagentExplore;

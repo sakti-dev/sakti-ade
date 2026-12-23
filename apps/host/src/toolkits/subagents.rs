@@ -506,6 +506,8 @@ struct ChildSpec {
     paths: Option<Vec<String>>,
     title: Option<String>,
     handoff: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
 }
 use super::codemode::{
     CodemodeRegistry,
@@ -718,6 +720,29 @@ async fn run_bound(
     ) {
         return Err("Parent scope mismatch".into());
     }
+    if ["provider", "model"]
+        .into_iter()
+        .any(|key| args.get(key).is_some_and(|value| !value.is_string()))
+    {
+        return Err("invalid_provider_or_model".into());
+    }
+    let selection = match (spec.provider, spec.model) {
+        (None, None) => parent_selection.clone(),
+        (Some(provider), Some(model)) => {
+            crate::agents::subagent_selection::explicit(&host.root(), provider, model).await?
+        }
+        _ => return Err("provider_and_model_required".into()),
+    };
+    let mut db = db::connect_sqlite(&host.root().join("host.sqlite3"), db::Policy::Observation)
+        .await
+        .map_err(|_| "provider_catalog_unavailable")?;
+    if !crate::agents::plan_runtime_enabled(&mut db, &selection.configuration.agent_id)
+        .await
+        .map_err(|_| "provider_catalog_unavailable")?
+    {
+        return Err("provider_disabled".into());
+    }
+    drop(db);
     let parent = parent_turn_id.to_owned();
     let ordinal = CALL_ORDINAL.try_with(|v| *v).ok();
     let conversation = super::codemode::supervisor::PARENT_CONVERSATION
@@ -735,7 +760,8 @@ async fn run_bound(
         id,
         parent_scope,
         parent,
-        selection: parent_selection,
+        parent_selection,
+        selection,
         args,
         policy,
         parent_policy: Arc::new(parent_policy.clone()),

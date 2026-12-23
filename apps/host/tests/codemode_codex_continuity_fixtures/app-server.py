@@ -125,7 +125,9 @@ for line in sys.stdin:
         item = {"id":"call","type":"mcpToolCall","server":"sakti","tool":"sakti_codemode"}
         note("item/started",item=item)
         out = mcp("tools/call", {"name":"sakti_codemode","arguments":{"label":"Read guidance","code":"return await read({path:'AGENTS.md'});"}})
-        assert "continuity marker" in out["content"][0]["text"], out
+        # Match the installed Codex default when both MCP fields are present.
+        model_output = out.get("structuredContent", out["content"][0]["text"])
+        assert "continuity marker" in model_output and "Script completed" in model_output, out
         note("item/completed",item=item)
         if (base/"lose-reply").exists():
             sys.exit(0)

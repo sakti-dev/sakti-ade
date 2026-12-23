@@ -618,3 +618,76 @@ async fn available_probe_cannot_grant_plan_or_verify_policy() {
     assert_eq!(saved["plan_selection"], choice);
     assert_eq!(saved["verify_selection"], choice);
 }
+
+#[tokio::test]
+async fn subagent_provider_catalog_and_admission_share_enablement_and_model_preferences() {
+    use agents::subagent_selection::{explicit, list};
+    let host = Host::new().await;
+    host.executable("vibe-acp");
+    host.executable("codex");
+    host.executable("antigravity");
+    let probe = host.root().join("harnesses/mistral-vibe/probe.json");
+    let mut observation: Value = serde_json::from_slice(&fs::read(&probe).unwrap()).unwrap();
+    observation["descriptor"]["models"] = json!([
+        {"model_id":"provider/valid","name":"Valid"},
+        {"model_id":"provider/hidden","name":"Hidden"}
+    ]);
+    fs::write(probe, observation.to_string()).unwrap();
+    let db = host.db().await;
+    sqlx::query("INSERT INTO agent_model_preferences VALUES('mistral-vibe',?)")
+        .bind(json!({"revision":1,"hidden":["provider/hidden"],"favorites":[],"order":[],"custom":["provider/custom"]}).to_string())
+        .execute(&db).await.unwrap();
+
+    let options = list(host.root(), json!({})).await.unwrap();
+    assert_eq!(options["providers"].as_array().unwrap().len(), 1);
+    assert_eq!(options["providers"][0]["id"], VIBE);
+    assert_eq!(
+        options["providers"][0]["models"],
+        json!([
+            {"id":"provider/valid","name":"Valid"},
+            {"id":"provider/custom","name":"provider/custom"}
+        ])
+    );
+    for model in ["provider/valid", "provider/custom"] {
+        let chosen = explicit(host.root(), VIBE.into(), model.into())
+            .await
+            .unwrap();
+        assert_eq!(chosen.configuration.model.as_deref(), Some(model));
+        assert!(chosen.profile_id.is_none() && chosen.configuration.options.is_empty());
+    }
+    for model in ["provider/hidden", "provider/unknown"] {
+        assert_eq!(
+            explicit(host.root(), VIBE.into(), model.into())
+                .await
+                .unwrap_err(),
+            "model_not_selectable"
+        );
+    }
+    assert_eq!(
+        explicit(host.root(), "antigravity".into(), "anything".into())
+            .await
+            .unwrap_err(),
+        "unsupported_subagent_provider"
+    );
+
+    assert_eq!(
+        explicit(host.root(), "codex".into(), "anything".into())
+            .await
+            .unwrap_err(),
+        "provider_unavailable"
+    );
+    sqlx::query("INSERT INTO agents_disabled VALUES('mistral-vibe')")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        list(host.root(), json!({})).await.unwrap()["providers"],
+        json!([])
+    );
+    assert_eq!(
+        explicit(host.root(), VIBE.into(), "provider/valid".into())
+            .await
+            .unwrap_err(),
+        "provider_disabled"
+    );
+}

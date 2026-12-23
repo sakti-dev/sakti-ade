@@ -24,6 +24,7 @@ pub(super) struct Live {
     pub(super) id: String,
     pub(super) parent_scope: Scope,
     pub(super) parent: String,
+    pub(super) parent_selection: AgentSelection,
     pub(super) selection: AgentSelection,
     pub(super) args: Value,
     pub(super) policy: Arc<PathPolicy>,
@@ -273,6 +274,12 @@ pub(super) async fn parent_stamp_sqlx(
     };
     Ok(raw.map(digest))
 }
+enum Admission {
+    Start,
+    Replay(Value),
+    ProviderDisabled,
+}
+
 impl Live {
     pub(super) fn stopped(&self) -> bool {
         *self.cancel.borrow()
@@ -316,6 +323,14 @@ impl Live {
                     .collect()
             })
     }
+    fn stored_args(&self) -> Value {
+        let mut args = self.args.clone();
+        if self.parent_selection != self.selection {
+            args["parent_selection_snapshot"] = json!(self.parent_selection);
+        }
+        args
+    }
+
     pub(super) fn assignment(&self) -> String {
         digest(
             json!([
@@ -324,7 +339,7 @@ impl Live {
                 self.parent,
                 self.conversation,
                 self.ordinal,
-                self.args,
+                self.stored_args(),
                 self.selection
             ])
             .to_string(),
@@ -454,6 +469,8 @@ impl Live {
                         title: self.title(),
                         task: self.prompt(),
                         preset: self.preset().into(),
+                        provider: Some(self.selection.configuration.agent_id.clone()),
+                        model: self.selection.configuration.model.clone(),
                         reply,
                         status,
                         started_ms: self.started,
@@ -479,7 +496,7 @@ impl Live {
         .bind(&self.parent)
         .bind(self.ordinal.map(i64::from))
         .bind(self.preset())
-        .bind(self.args.to_string())
+        .bind(self.stored_args().to_string())
         .bind(self.title())
         .bind(self.prompt())
         .bind(&self.conversation)
@@ -492,22 +509,26 @@ impl Live {
         };
         // A fixture/legacy Plan without a recorded position still runs once
         // under its live fence; it never acquires a recovery witness.
+        let parent_selection =
+            serde_json::to_string(&self.parent_selection).map_err(|_| invalid_sqlx())?;
         let current =
-            parent_stamp_sqlx(db, self.parent_scope.key(), &self.parent, &selection).await?;
+            parent_stamp_sqlx(db, self.parent_scope.key(), &self.parent, &parent_selection).await?;
         Ok(current.as_deref() == Some(parent.as_str())
             && assignment == self.assignment()
             && self.current_scope().is_some_and(|v| v == scope))
     }
-    async fn reserve_sqlx(&self, initial: &str) -> sqlx::Result<Option<Value>> {
+    async fn reserve_sqlx(&self, initial: &str) -> sqlx::Result<Admission> {
         let scope = self.parent_scope.key();
         let preset = self.preset();
-        let args = self.args.to_string();
+        let args = self.stored_args().to_string();
         let title = self.title();
         let prompt = self.prompt();
         let mounts = self.mounts().to_string();
         let assignment = self.assignment();
         let started = int_encode(self.started)?;
         let selection = serde_json::to_string(&self.selection).map_err(|_| invalid_sqlx())?;
+        let parent_selection =
+            serde_json::to_string(&self.parent_selection).map_err(|_| invalid_sqlx())?;
         let ordinal = self.ordinal.map(i64::from);
         db::write_sqlite(&self.db_path(), db::Policy::Delivery, async |tx| {
             if self.stopped() {
@@ -528,7 +549,7 @@ impl Live {
                     return Err(invalid_sqlx());
                 }
                 let Some(parent) =
-                    parent_stamp_sqlx(&mut *tx, scope, &self.parent, &selection).await?
+                    parent_stamp_sqlx(&mut *tx, scope, &self.parent, &parent_selection).await?
                 else {
                     return Err(invalid_sqlx());
                 };
@@ -555,7 +576,10 @@ impl Live {
                 {
                     return Err(invalid_sqlx());
                 }
-                return Ok(Some(value));
+                return Ok(Admission::Replay(value));
+            }
+            if !crate::agents::plan_runtime_enabled(&mut *tx, &self.selection.configuration.agent_id).await? {
+                return Ok(Admission::ProviderDisabled);
             }
             let n: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM subagent_runs WHERE parent_scope=? AND parent_id=?",
@@ -567,7 +591,7 @@ impl Live {
             if n >= MAX_CHILDREN as i64 {
                 return Err(invalid_sqlx());
             }
-            let stamp = parent_stamp_sqlx(&mut *tx, scope, &self.parent, &selection)
+            let stamp = parent_stamp_sqlx(&mut *tx, scope, &self.parent, &parent_selection)
                 .await?
                 .ok_or_else(invalid_sqlx)?;
             let policy_stamp = self.scope_stamp().ok_or_else(invalid_sqlx)?;
@@ -607,7 +631,7 @@ impl Live {
             .bind(&self.id)
             .execute(tx)
             .await?;
-            Ok(None)
+            Ok(Admission::Start)
         })
         .await
     }
@@ -616,6 +640,7 @@ const GRANT_INSTALLED: &str =
     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='subagent_assignments')";
 const GRANT_ASSIGNMENT: &str =
     "SELECT s.parent_scope,s.parent_id,a.parent_stamp,a.selection_json,a.current_attempt,
+     coalesce(json_extract(s.arguments,'$.parent_selection_snapshot'),a.selection_json),
      a.cancelled=0 AND s.status='running' AND x.state='executing' FROM subagent_assignments a
      JOIN subagent_runs s ON s.id=a.child_id JOIN subagent_attempts x ON x.attempt_id=a.current_attempt
      WHERE a.child_id=?";
@@ -633,16 +658,16 @@ pub(crate) async fn grant_current_sqlx(
         .fetch_one(&mut *db)
         .await?;
     if installed {
-        let row: Option<(String, String, String, String, String, bool)> =
+        let row: Option<(String, String, String, String, String, String, bool)> =
             sqlx::query_as(GRANT_ASSIGNMENT)
                 .bind(id)
                 .fetch_optional(&mut *db)
                 .await?;
-        if let Some((scope, parent, stamp, raw, current, ok)) = row {
+        if let Some((scope, parent, stamp, raw, current, parent_selection, ok)) = row {
             return Ok(ok
                 && current == op
                 && serde_json::to_string(selection).ok().as_ref() == Some(&raw)
-                && parent_stamp_sqlx(db, &scope, &parent, &raw)
+                && parent_stamp_sqlx(db, &scope, &parent, &parent_selection)
                     .await?
                     .as_deref()
                     == Some(stamp.as_str()));
@@ -733,12 +758,14 @@ pub(super) async fn run(
         return Err("Parent stopped".into());
     }
     let mut op = Uuid::new_v4().to_string();
-    if let Some(done) = l
+    match l
         .reserve_sqlx(&op)
         .await
         .map_err(|_| "Child storage unavailable")?
     {
-        return Ok(done);
+        Admission::Replay(done) => return Ok(done),
+        Admission::ProviderDisabled => return Err("provider_disabled".into()),
+        Admission::Start => {}
     }
     let key = (l.host.root(), l.id.clone());
     LIVE.lock()
@@ -822,10 +849,13 @@ async fn execute(l: &Arc<Live>, op: &str, witness: Option<PiPreOffer>) -> Result
     })
     .await
     .map_err(|_| "Child storage interrupted")?;
-    let allowed = if dir_ok {
+    let dispatch = if dir_ok {
         db::write_sqlite(&l.db_path(), db::Policy::Delivery, async |tx| {
             if l.stopped() || !l.durable_sqlx(&mut *tx).await? {
-                return Ok(false);
+                return Ok(Ok(false));
+            }
+            if !crate::agents::plan_runtime_enabled(&mut *tx, &l.selection.configuration.agent_id).await? {
+                return Ok(Err("provider_disabled"));
             }
             let changed = sqlx::query(
                 "UPDATE subagent_attempts SET state='executing' WHERE attempt_id=?1 AND state='admitted'
@@ -837,15 +867,22 @@ async fn execute(l: &Arc<Live>, op: &str, witness: Option<PiPreOffer>) -> Result
             .execute(tx)
             .await?
             .rows_affected();
-            Ok(changed == 1)
+            Ok(Ok(changed == 1))
         })
         .await
         .map_err(|_| "Child storage unavailable")?
     } else {
-        false
+        Ok(false)
     };
-    if !allowed || !l.live().await {
+    if dispatch != Ok(true) || !l.live().await {
         cancel_sqlx(l).await?;
+        l.publish(
+            ToolStatus::Interrupted,
+            String::new(),
+            Some(db::activity::now()),
+        );
+        let _ = fs::remove_dir(&cwd);
+        dispatch?;
         return Ok(Finish::Failed);
     }
     let port = (l.bind)(&l.host, &op, l.selection.clone(), cfg, session);
@@ -961,7 +998,8 @@ async fn execute(l: &Arc<Live>, op: &str, witness: Option<PiPreOffer>) -> Result
         } else {
             ("ambiguous", "failed")
         };
-        let value = json!({"summary":reply,"child_run_id":l.id,"truncated":truncated});
+        let value = json!({"summary":reply,"child_run_id":l.id,"truncated":truncated,
+            "provider":l.selection.configuration.agent_id,"model":l.selection.configuration.model});
         let (cp, position, progress) = if state == "completed"
             && let Some(cp) = native.completed.get()
         {

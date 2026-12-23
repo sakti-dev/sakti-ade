@@ -8,7 +8,7 @@ use crate::{
             self,
             codemode::{
                 CodemodeRegistry,
-                catalog::{doc, documented, object},
+                catalog::{doc, documented, object, provider_list_doc},
                 declarations::ToolDoc,
                 port::*,
                 roles::CodemodeRole,
@@ -45,6 +45,7 @@ const NAMES: &[&str] = &[
     "mission.get",
     "skill.read",
     "skill.list",
+    "provider.list",
     "subagent.run",
 ];
 pub(crate) struct CaptainDispatcher {
@@ -229,6 +230,9 @@ impl CaptainDispatcher {
     ) -> Result<Value, String> {
         if *stop.borrow() {
             return Err("Captain stopped".into());
+        }
+        if name == "provider.list" {
+            return crate::agents::subagent_selection::list(&self.host.root(), a).await;
         }
         if name == "subagent.run" {
             return run_codemode_subagent(
@@ -550,6 +554,9 @@ impl DomainDispatcher for CaptainDispatcher {
         self.names(r)
             .into_iter()
             .map(|n| {
+                if n == "provider.list" {
+                    return provider_list_doc();
+                }
                 let (copy, schema) = match n.as_str() {
                     "project.list" => (tool_prompts::captain::PROJECT_LIST, object("")),
                     "project.open" => (tool_prompts::captain::PROJECT_OPEN, object("project:s")),
@@ -574,7 +581,7 @@ impl DomainDispatcher for CaptainDispatcher {
                     "skill.list" => (tool_prompts::captain::SKILL_LIST, object("offset?:n")),
                     "subagent.run" => (
                         tool_prompts::captain::SUBAGENT_RUN,
-                        object("preset:s task:s projects?:s[] paths?:s[] title?:s handoff?:s"),
+                        object("preset:s task:s projects?:s[] paths?:s[] title?:s handoff?:s provider?:s model?:s"),
                     ),
                     _ => {
                         return doc(

@@ -2,7 +2,7 @@
 //! reusable TCP bearer. Linux SO_PEERCRED + the supervised, non-detachable
 //! process group identify the client; the socket pathname is not a credential.
 use super::{Grant, READ_REVIEW, Role, Session, exact, strict};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     fs,
     io::{self, Read, Write},
@@ -467,25 +467,39 @@ impl Endpoint {
                 value["ttlMs"] = json!(0);
                 value["cacheScope"] = json!("private");
             }
-            let reply = match result {
+            let mut reply = match result {
                 Some(value) => json!({"jsonrpc":"2.0","id":id,"result":value}),
                 None => {
                     json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Inactive or invalid Sakti tool"}})
                 }
             };
+            let script_id = outer_trace.as_ref().and_then(|_| {
+                reply["result"]["structuredContent"]["script_id"]
+                    .as_str()
+                    .map(str::to_owned)
+            });
+            if self.scoped
+                && self.codemode
+                && method == "tools/call"
+                && params["name"] == super::codemode::declarations::CODEMODE_TOOL_NAME
+                && let Some(result) = reply.get_mut("result").and_then(Value::as_object_mut)
+            {
+                // Codex prefers structuredContent over text when both exist.
+                // The receipt is retained in the Host journal.
+                result.remove("structuredContent");
+            }
             output
                 .write_all(format!("{reply}\n").as_bytes())
                 .await
                 .ok()?;
             if let Some(t) = outer_trace {
                 let result = reply.get("result").unwrap_or(&reply["error"]);
-                let script = result["structuredContent"]["script_id"].as_str();
                 t.record(
                     "adapter",
                     "host_to_runtime",
                     "tool_result",
                     "sakti_codemode",
-                    script,
+                    script_id.as_deref(),
                     Some(id),
                     result,
                 );

@@ -95,6 +95,30 @@ pub(crate) fn documented(
     )
 }
 
+pub(crate) fn provider_list_doc() -> ToolDoc {
+    documented(
+        "provider.list",
+        Some("provider"),
+        tool_prompts::PROVIDER_LIST,
+        object("offset?:n"),
+        json!({
+            "type":"object",
+            "required":["providers","next_offset"],
+            "properties":{
+                "providers":{"type":"array","items":{
+                    "type":"object","required":["id","name","models"],
+                    "properties":{
+                        "id":ty("s"),
+                        "name":ty("s"),
+                        "models":{"type":"array","items":object("id:s name:s")}
+                    }
+                }},
+                "next_offset":{"anyOf":[{"type":"integer"},{"type":"null"}]}
+            }
+        }),
+    )
+}
+
 pub(super) fn builtins() -> Vec<ToolDoc> {
     let rows = [
         (

@@ -29,6 +29,9 @@ const runtimeNames = new Map([
   ["antigravity", "Google Antigravity"],
   ["mistral-vibe", "Mistral Vibe"],
 ]);
+export function providerDisplayName(id: string) {
+  return runtimeNames.get(id) ?? id;
+}
 const rowClass =
   "h-8 min-w-0 flex-row items-center justify-between gap-2 rounded-md px-2 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring";
 const isSpeedToggle = ({ option_id, values }: AgentOption) =>
@@ -172,7 +175,7 @@ export function ComposerModelPicker(props: {
     const text = [model?.name ?? selected.model, effort && optionLabel(effort)]
       .filter(Boolean)
       .join(" ");
-    const name = runtime?.name ?? runtimeNames.get(selected.agent_id) ?? selected.agent_id;
+    const name = runtime?.name ?? providerDisplayName(selected.agent_id);
     const fullLabel = props.settings
       ? [
           name,

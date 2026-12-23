@@ -5,7 +5,7 @@ use super::{
 use crate::db::plan::RecoveryTarget;
 use reylo::sqlx::{self, SqliteConnection};
 
-const OBSERVE:&str="SELECT s.id,s.parent_scope,s.parent_id,a.current_attempt,a.selection_json,a.parent_stamp,x.state,x.witness,x.blocker
+const OBSERVE:&str="SELECT s.id,s.parent_scope,s.parent_id,a.current_attempt,a.selection_json,a.parent_stamp,x.state,x.witness,x.blocker,coalesce(json_extract(s.arguments,'$.parent_selection_snapshot'),a.selection_json)
     FROM subagent_assignments a JOIN subagent_runs s ON s.id=a.child_id JOIN subagent_attempts x ON x.attempt_id=a.current_attempt
     WHERE a.cancelled=0 AND s.status IN ('failed','interrupted') AND s.result_json IS NULL AND x.state NOT IN ('completed','cancelled')";
 struct Row {
@@ -18,6 +18,7 @@ struct Row {
     state: String,
     witness: Option<String>,
     reason: Option<String>,
+    parent_selection: String,
 }
 type RowTuple = (
     String,
@@ -29,6 +30,7 @@ type RowTuple = (
     String,
     Option<String>,
     Option<String>,
+    String,
 );
 fn row_from_tuple(t: RowTuple) -> Row {
     Row {
@@ -41,6 +43,7 @@ fn row_from_tuple(t: RowTuple) -> Row {
         state: t.6,
         witness: t.7,
         reason: t.8,
+        parent_selection: t.9,
     }
 }
 pub(super) async fn no_effects_sqlx(db: &mut SqliteConnection, op: &str) -> sqlx::Result<bool> {
@@ -59,7 +62,7 @@ impl Row {
         Ok(uuid(&self.id)
             && uuid(&self.op)
             && !self.stamp.is_empty()
-            && parent_stamp_sqlx(db, &self.scope, &self.parent, &self.selection)
+            && parent_stamp_sqlx(db, &self.scope, &self.parent, &self.parent_selection)
                 .await?
                 .as_deref()
                 == Some(self.stamp.as_str()))
@@ -95,6 +98,9 @@ impl Row {
             return Ok(Some(
                 "The original assignment, checkout, or parent grant changed.".into(),
             ));
+        }
+        if !crate::agents::plan_runtime_enabled(db, &l.selection.configuration.agent_id).await? {
+            return Ok(Some("The selected provider is disabled.".into()));
         }
         if !proof {
             return Ok(Some(
