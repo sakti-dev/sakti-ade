@@ -75,20 +75,29 @@ impl Fixture {
         ))
         .unwrap();
         let mid = mission.mission_id.clone();
-        let mut db = fixture_database(&data.join("host.sqlite3")).await;
-        sqlx::raw_sql(concat!(
-            "CREATE TABLE mission_approvals(mission_id TEXT PRIMARY KEY NOT NULL);",
-            include_str!("fixtures/schema/delivery-gate.sql"),
-            include_str!("fixtures/schema/build.sql"),
-        ))
+        let database = data.join("host.sqlite3");
+        fs::File::create_new(&database).unwrap();
+        db::migrate::prepare(&database).await.unwrap();
+        let mut db = fixture_database(&database).await;
+        sqlx::raw_sql(
+            "INSERT INTO mission_proposals(proposal_id, origin_id, current_revision)
+             VALUES('proposal','origin',1);
+             INSERT INTO mission_revisions VALUES('proposal',1,'{}','[]');",
+        )
         .execute(&mut db)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO mission_approvals VALUES(?)")
-            .bind(&mid)
-            .execute(&mut db)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO mission_approvals (mission_id, proposal_id, revision, conversation_id, brief_json, selection_json)
+             VALUES(?1,'proposal',1,?2,?3,?4)",
+        )
+        .bind(&mid)
+        .bind(&mission.conversation_id)
+        .bind(serde_json::to_string(&mission.brief).unwrap())
+        .bind(serde_json::to_string(&mission.leader_selection).unwrap())
+        .execute(&mut db)
+        .await
+        .unwrap();
         sqlx::query("INSERT INTO mission_delivery_gate VALUES(?,1,1,NULL)")
             .bind(&mid)
             .execute(&mut db)

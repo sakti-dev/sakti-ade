@@ -101,33 +101,12 @@ mod cases {
             git(&repo, &["add", "."]);
             git(&repo, &["commit", "-qm", "baseline"]);
             let id = Uuid::new_v4().to_string();
-            let mut c = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::ServiceStartup)
+            let database = root.join("host.sqlite3");
+            fs::File::create_new(&database).unwrap();
+            db::migrate::prepare(&database).await.unwrap();
+            let mut c = db::connect_sqlite(&database, db::Policy::Delivery)
                 .await
                 .unwrap();
-            sqlx::raw_sql(
-                "CREATE TABLE projects(project_id TEXT PRIMARY KEY,name TEXT NOT NULL,root_path TEXT NOT NULL,common_dir TEXT UNIQUE NOT NULL);",
-            )
-            .execute(&mut c)
-            .await
-            .unwrap();
-            sqlx::raw_sql(include_str!("fixtures/schema/agents.sql"))
-                .execute(&mut c)
-                .await
-                .unwrap();
-            sqlx::raw_sql(include_str!("fixtures/schema/project-onboarding.sql"))
-                .execute(&mut c)
-                .await
-                .unwrap();
-            sqlx::raw_sql(include_str!("fixtures/schema/workspace-recovery.sql"))
-                .execute(&mut c)
-                .await
-                .unwrap();
-            sqlx::raw_sql(include_str!("fixtures/schema/managed-skills.sql"))
-                .execute(&mut c)
-                .await
-                .unwrap();
-            db::activity::install_sqlx(&mut c).await.unwrap();
-            db::codemode::install_sqlx(&mut c).await.unwrap();
             let checkout = projects::git::checkout(&repo).unwrap();
             sqlx::query("INSERT INTO projects VALUES (?1,'Fixture',?2,?3)")
                 .bind(&id)
@@ -170,10 +149,7 @@ mod cases {
         }
         async fn restart(&mut self) {
             self.server.abort();
-            sqlx::raw_sql(include_str!("fixtures/schema/workspace-recovery.sql"))
-                .execute(&mut self.conn_for_startup().await)
-                .await
-                .unwrap();
+            db::recover_services(&self.root).await.unwrap();
             let (url, server, stop) = Self::serve(&self.root, self.driver.clone(), &self.id).await;
             self.url = url;
             self.server = server;

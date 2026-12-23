@@ -321,25 +321,19 @@ async fn review_request(host: &Host, agent: &str) -> RunRequest {
     request.cwd = host.root.join(format!("verify-{}", request.attempt_id));
     fs::create_dir(&request.cwd).unwrap();
     fs::set_permissions(&request.cwd, fs::Permissions::from_mode(0o700)).unwrap();
+    let database = host.root.join("host.sqlite3");
+    fs::File::create_new(&database).unwrap();
+    db::migrate::prepare(&database).await.unwrap();
     let db = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(
             SqliteConnectOptions::new()
-                .filename(host.root.join("host.sqlite3"))
-                .create_if_missing(true)
+                .filename(database)
                 .foreign_keys(true),
         )
         .await
         .unwrap();
-    sqlx::raw_sql(concat!(
-        "PRAGMA foreign_keys=ON;",
-        include_str!("fixtures/schema/missions.sql"),
-        include_str!("fixtures/schema/delivery-gate.sql"),
-        include_str!("fixtures/schema/specify.sql"),
-        include_str!("fixtures/schema/build.sql"),
-        include_str!("fixtures/schema/lifecycle.sql"),
-        include_str!("fixtures/schema/verify.sql"),
-        include_str!("fixtures/schema/agent-roles.sql"),
+    sqlx::raw_sql(
         "INSERT INTO mission_proposals VALUES(1,'p','o',1);
          INSERT INTO mission_revisions VALUES('p',1,'{}','[]');
          INSERT INTO mission_approvals VALUES(1,'m','p',1,'c','{}','{}');
@@ -349,8 +343,8 @@ async fn review_request(host: &Host, agent: &str) -> RunRequest {
          INSERT INTO build_authorizations VALUES('b','m',1,'{}','ready',NULL);
          INSERT INTO lifecycle_state VALUES('b','verify',1,1,'r',0,NULL);
          INSERT INTO lifecycle_reviews VALUES('r','b',1,'{}',NULL);
-         INSERT INTO verify_inputs VALUES('r',lower(hex(zeroblob(32))));"
-    ))
+         INSERT INTO verify_inputs VALUES('r',lower(hex(zeroblob(32))));",
+    )
     .execute(&db)
     .await
     .unwrap();

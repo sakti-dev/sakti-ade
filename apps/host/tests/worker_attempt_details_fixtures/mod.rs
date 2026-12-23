@@ -1,5 +1,4 @@
 //! Seed actual Host tables without running scheduler, Git, or providers.
-use crate::{mission_verify, worker_execution};
 use axum::{
     Router, ServiceExt,
     body::{Body, to_bytes},
@@ -59,31 +58,13 @@ pub async fn connect(file: &std::path::Path) -> SqlitePool {
         .unwrap()
 }
 
+pub async fn migrated(file: &std::path::Path) -> SqlitePool {
+    fs::File::create_new(file).unwrap();
+    crate::db::migrate::prepare(file).await.unwrap();
+    connect(file).await
+}
+
 pub async fn seed(db: &SqlitePool) {
-    for ddl in [
-        "PRAGMA foreign_keys=ON;",
-        include_str!("../fixtures/schema/plan.sql"),
-        "CREATE UNIQUE INDEX only_one_running ON plan_turns(status) WHERE status='running';",
-        include_str!("../fixtures/schema/explorations.sql"),
-        "DROP TABLE plan_turn_projects;",
-        include_str!("../fixtures/schema/agents.sql"),
-        include_str!("../fixtures/schema/missions.sql"),
-        include_str!("../fixtures/schema/delivery-gate.sql"),
-        include_str!("../fixtures/schema/specify.sql"),
-        include_str!("../fixtures/schema/build.sql"),
-        include_str!("../fixtures/schema/work-slices.sql"),
-        include_str!("../fixtures/schema/diffs.sql"),
-        include_str!("../fixtures/schema/lifecycle.sql"),
-        worker_execution::SCHEMA,
-        include_str!("../fixtures/schema/integration.sql"),
-        mission_verify::SCHEMA,
-        include_str!("../fixtures/schema/merge.sql"),
-        include_str!("../fixtures/schema/resumes.sql"),
-        worker_execution::restricted::SCHEMA,
-        "PRAGMA user_version=11;",
-    ] {
-        sqlx::raw_sql(ddl).execute(db).await.unwrap();
-    }
     for mid in [M, N] {
         sqlx::query("INSERT INTO mission_proposals VALUES(NULL,?1,?1,1)")
             .bind(mid)
@@ -184,6 +165,18 @@ pub async fn worker(
     state: &str,
     error: Option<&str>,
 ) {
+    worker_with_selection(db, bid, slice, aid, state, error, SELECTED).await;
+}
+
+pub async fn worker_with_selection(
+    db: &SqlitePool,
+    bid: &str,
+    slice: &str,
+    aid: &str,
+    state: &str,
+    error: Option<&str>,
+    selection: &str,
+) {
     let mid = if bid == B { M } else { N };
     sqlx::query("INSERT INTO lifecycle_worker_attempts VALUES(?,?,?,?,?,?,?,'dir',?,1,'ask_for_approval',?)")
     .bind(aid)
@@ -198,7 +191,7 @@ pub async fn worker(
     .execute(db).await.unwrap();
     sqlx::query("INSERT INTO worker_control(attempt_id,selection_json) VALUES(?,?)")
         .bind(aid)
-        .bind(SELECTED)
+        .bind(selection)
         .execute(db)
         .await
         .unwrap();
@@ -265,7 +258,7 @@ impl Fixture {
     pub async fn new() -> Self {
         let root = std::env::temp_dir().join(format!("sakti-detail-{}", id()));
         fs::create_dir(&root).unwrap();
-        let db = connect(&root.join("host.sqlite3")).await;
+        let db = migrated(&root.join("host.sqlite3")).await;
         seed(&db).await;
         let app = crate::worker_attempt_details::router(root.clone());
         Self { root, db, app }

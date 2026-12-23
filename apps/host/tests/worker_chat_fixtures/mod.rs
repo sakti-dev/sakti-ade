@@ -49,7 +49,7 @@ pub async fn connect(file: &std::path::Path) -> SqlitePool {
         .unwrap()
 }
 
-pub async fn seed(db: &SqlitePool) {
+async fn install_v12(db: &SqlitePool) {
     for ddl in [
         "PRAGMA foreign_keys=ON;",
         include_str!("../fixtures/schema/plan.sql"),
@@ -76,6 +76,9 @@ pub async fn seed(db: &SqlitePool) {
     ] {
         sqlx::raw_sql(ddl).execute(db).await.unwrap();
     }
+}
+
+async fn seed(db: &SqlitePool) {
     sqlx::query("INSERT INTO projects VALUES(?,'test','/repo','/repo/.git')")
         .bind(P)
         .execute(db)
@@ -275,6 +278,7 @@ impl Fixture {
         let root = std::env::temp_dir().join(format!("sakti-chat-{}", id()));
         fs::create_dir(&root).unwrap();
         let db = connect(&root.join("host.sqlite3")).await;
+        install_v12(&db).await;
         seed(&db).await;
         graph(&db, M, B).await;
         let app = crate::worker_chat::router(root.clone());
@@ -282,9 +286,16 @@ impl Fixture {
     }
 
     pub async fn new() -> Self {
-        let f = Self::v12().await;
-        f.migrate().await;
-        f
+        let root = std::env::temp_dir().join(format!("sakti-chat-{}", id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("host.sqlite3");
+        fs::File::create_new(&path).unwrap();
+        crate::db::migrate::prepare(&path).await.unwrap();
+        let db = connect(&path).await;
+        seed(&db).await;
+        graph(&db, M, B).await;
+        let app = crate::worker_chat::router(root.clone());
+        Self { root, db, app }
     }
 
     pub async fn migrate(&self) {

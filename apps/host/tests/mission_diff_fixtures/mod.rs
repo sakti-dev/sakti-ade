@@ -76,7 +76,12 @@ impl Fixture {
 
     #[allow(dead_code, reason = "Used by Mission Diff tests with the full schema")]
     pub fn migrated() -> Self {
-        Self::seed(&std::env::temp_dir(), true)
+        Self::migrated_in(&std::env::temp_dir())
+    }
+
+    #[allow(dead_code, reason = "Shared by standalone Mission and Worker tests")]
+    pub fn migrated_in(parent: &Path) -> Self {
+        Self::seed(parent, true)
     }
 
     fn seed(parent: &Path, migrated: bool) -> Self {

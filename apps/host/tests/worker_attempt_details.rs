@@ -381,24 +381,19 @@ async fn supplemental_slice_uses_frozen_selection_and_suppresses_superseded_hold
         .execute(&f.db)
         .await
         .unwrap();
-    worker(
+    let mut frozen: Value = serde_json::from_str(SELECTED).unwrap();
+    frozen["configuration"]["model"] = json!("provider/requested-model");
+    worker_with_selection(
         &f.db,
         B,
         "rework-2",
         R,
         "needs_attention",
         Some("dirty_worktree"),
+        &frozen.to_string(),
     )
     .await;
     bind(&f.db, "rework-2", R).await;
-    let mut frozen: Value = serde_json::from_str(SELECTED).unwrap();
-    frozen["configuration"]["model"] = json!("provider/requested-model");
-    sqlx::query("UPDATE worker_control SET selection_json=? WHERE attempt_id=?")
-        .bind(frozen.to_string())
-        .bind(R)
-        .execute(&f.db)
-        .await
-        .unwrap();
     let result = f.get(&detail(R).replace("desktop", "rework-2")).await;
     assert_eq!(result["model"], "provider/requested-model");
     assert_eq!(result["agent_id"], "pi");
@@ -463,6 +458,11 @@ async fn corrupt_evidence_is_unavailable_and_missing_file_is_not_created() {
     let f = Fixture::new().await;
     graph(&f.db, M, B).await;
     failed(&f.db).await;
+    // Simulate corrupt stored evidence that normal writes cannot produce.
+    sqlx::query("DROP TRIGGER worker_selection_immutable")
+        .execute(&f.db)
+        .await
+        .unwrap();
     sqlx::query("UPDATE worker_control SET selection_json=?")
         .bind(SECRET)
         .execute(&f.db)
@@ -486,7 +486,7 @@ async fn corrupt_evidence_is_unavailable_and_missing_file_is_not_created() {
 async fn joined_host_one_project_pre_prompt_and_no_build() {
     let c = support::Case::new();
     {
-        let db = connect(&c.database()).await;
+        let db = migrated(&c.database()).await;
         seed(&db).await;
         graph(&db, M, B).await;
         failed(&db).await;

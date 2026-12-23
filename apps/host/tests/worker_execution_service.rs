@@ -38,13 +38,9 @@ use worker_execution_fixtures::*;
 
 #[tokio::test]
 async fn disabled_runtime_is_rejected_before_worker_dispatch() {
-    let f = Case::new(&["api"]).await;
+    let f = Case::migrated(&["api"], &[]).await;
     let attempt = f.reserve("api").await;
     let db = f.db().await;
-    sqlx::raw_sql(include_str!("fixtures/schema/agent-enablement.sql"))
-        .execute(&db)
-        .await
-        .unwrap();
     sqlx::query("INSERT INTO agents_disabled VALUES('mistral-vibe')")
         .execute(&db)
         .await
@@ -68,7 +64,7 @@ async fn disabled_runtime_is_rejected_before_worker_dispatch() {
 
 #[tokio::test]
 async fn siblings_do_not_prove_integration_and_rework_uses_advanced_pin() {
-    let f = Case::new(&["api", "tests"]).await;
+    let f = Case::migrated(&["api", "tests"], &[]).await;
     let api = f.reserve("api").await;
     let sibling = f.reserve("tests").await;
     let port: WorkerPort = Arc::new(|run, _, _| {
@@ -143,7 +139,7 @@ async fn siblings_do_not_prove_integration_and_rework_uses_advanced_pin() {
 #[tokio::test]
 async fn dirty_replacement_and_late_gate_change_never_publish() {
     for reason in ["dirty", "replace", "stale"] {
-        let f = Case::new(&["api"]).await;
+        let f = Case::migrated(&["api"], &[]).await;
         let attempt = f.reserve("api").await;
         let s = f
             .service(Arc::new(move |r, _, _| {
@@ -193,7 +189,7 @@ async fn managed_vibe_requires_proven_mode_and_reuses_selection() {
         "codex",
         "antigravity",
     ] {
-        let f = Case::new(&["api"]).await;
+        let f = Case::migrated(&["api"], &[]).await;
         let attempt = f.reserve("api").await;
         if matches!(mode, "pi" | "codex" | "antigravity") {
             let db = f.db().await;
@@ -235,7 +231,9 @@ async fn managed_vibe_requires_proven_mode_and_reuses_selection() {
 }
 
 #[tokio::test]
-async fn exact_permission_answer_queues_while_full_and_never_leaks_to_another_attempt() {
+async fn legacy_v10_permission_answer_queues_while_full_and_never_leaks_to_another_attempt() {
+    // The fake park event only produces the v10 receipt. Current permissions
+    // require a durable action receipt from the restricted runtime.
     let f = Case::new(&["api", "one", "two"]).await;
     let api = f.reserve("api").await;
     let s = f
@@ -288,12 +286,7 @@ async fn exact_permission_answer_queues_while_full_and_never_leaks_to_another_at
 #[tokio::test]
 async fn pause_narrow_resume_twice_cancel_retry_and_preserve_tree() {
     let assignment = json!({"agent_id":"pi","model":"x","options":{"thought_level":"low"}});
-    let f = Case::assigned(
-        &["api", "other", "last"],
-        &[("api", assignment.clone())],
-        false,
-    )
-    .await;
+    let f = Case::migrated(&["api", "other", "last"], &[("api", assignment.clone())]).await;
     let api = f.reserve("api").await;
     let (entered, mut calls) = tokio::sync::mpsc::unbounded_channel();
     let s = f
@@ -378,7 +371,7 @@ async fn pause_narrow_resume_twice_cancel_retry_and_preserve_tree() {
 
 #[tokio::test]
 async fn closed_stop_and_failed_reap_do_not_free_uncertain_capacity() {
-    let f = Case::new(&["api", "tests", "other"]).await;
+    let f = Case::migrated(&["api", "tests", "other"], &[]).await;
     let a = f.reserve("api").await;
     f.reserve("tests").await;
     let s = f
@@ -418,7 +411,7 @@ async fn killed_host_does_not_repeat_uncertain_dispatch() {
         service.run_pending(rx).await.unwrap();
         return;
     }
-    let f = Case::new(&["api"]).await;
+    let f = Case::migrated(&["api"], &[]).await;
     let a = f.reserve("api").await;
     // The killed process must see an already migrated database.
     drop(f.service(Arc::new(|_, _, _| unreachable!())).await);
@@ -452,7 +445,7 @@ async fn killed_host_does_not_repeat_uncertain_dispatch() {
 
 #[tokio::test]
 async fn two_missions_share_exactly_two_slots_and_replay_survives_gate_change() {
-    let f = Case::new(&["api", "later"]).await;
+    let f = Case::migrated(&["api", "later"], &[]).await;
     let first = f.reserve("api").await;
     let second = f.second_mission().await;
     let s = f
@@ -511,7 +504,7 @@ async fn two_missions_share_exactly_two_slots_and_replay_survives_gate_change() 
 
 #[tokio::test]
 async fn no_permission_slot_release_until_confirmed_park_and_reap() {
-    let f = Case::new(&["api", "tests", "later"]).await;
+    let f = Case::migrated(&["api", "tests", "later"], &[]).await;
     let a = f.reserve("api").await;
     let b = f.reserve("tests").await;
     let s = f

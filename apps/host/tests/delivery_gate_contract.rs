@@ -1,16 +1,24 @@
 //! The shared delivery gate uses the same transaction as each domain write.
 use reylo::sqlx::{self, Connection as _, SqliteConnection};
 
+#[path = "../src/db/migrate.rs"]
+mod migrate;
+
 #[tokio::test]
 async fn outdated_approval_cannot_authorize_build_and_authorized_build_blocks_edits() {
-    let mut db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
-    sqlx::raw_sql(concat!(
-        "PRAGMA foreign_keys=ON; CREATE TABLE mission_approvals(mission_id TEXT PRIMARY KEY);
-        INSERT INTO mission_approvals VALUES('mission');",
-        include_str!("fixtures/schema/delivery-gate.sql"),
-        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision)
+    let file = tempfile::NamedTempFile::new().unwrap();
+    migrate::prepare(file.path()).await.unwrap();
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(file.path())
+        .foreign_keys(true);
+    let mut db = SqliteConnection::connect_with(&options).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO mission_proposals VALUES(1,'proposal','origin',1);
+         INSERT INTO mission_revisions VALUES('proposal',1,'{}','[]');
+         INSERT INTO mission_approvals VALUES(1,'mission','proposal',1,'conversation','{}','{}');
+         INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision)
          VALUES('mission',1,1);",
-    ))
+    )
     .execute(&mut db)
     .await
     .unwrap();

@@ -248,17 +248,19 @@ mod cases {
     }
 
     async fn setup(root: &Path) -> SqliteConnection {
-        let mut db = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::ServiceStartup)
+        let path = root.join("host.sqlite3");
+        std::fs::File::create_new(&path).unwrap();
+        db::migrate::prepare(&path).await.unwrap();
+        let mut db = db::connect_sqlite(&path, db::Policy::Delivery)
             .await
             .unwrap();
-        sqlx::raw_sql(concat!(
-            "CREATE TABLE projects(project_id TEXT PRIMARY KEY,name TEXT);
-             CREATE TABLE fixture_targets(parent TEXT NOT NULL,role TEXT NOT NULL,target TEXT PRIMARY KEY,
+        sqlx::raw_sql(
+            "CREATE TABLE fixture_targets(parent TEXT NOT NULL,role TEXT NOT NULL,target TEXT PRIMARY KEY,
                 attempt TEXT NOT NULL,state TEXT NOT NULL,launches INTEGER NOT NULL DEFAULT 0);",
-            include_str!("fixtures/schema/agents.sql"),
-            include_str!("fixtures/schema/project-onboarding.sql"),
-            include_str!("fixtures/schema/workspace-recovery.sql"),
-        )).execute(&mut db).await.unwrap();
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
         for (n, role) in [
             (1, "worker"),
             (2, "worker"),

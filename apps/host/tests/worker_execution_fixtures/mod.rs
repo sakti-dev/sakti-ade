@@ -81,21 +81,37 @@ impl Case {
     }
 
     pub async fn assigned(names: &[&str], workers: &[(&str, Value)], short: bool) -> Self {
-        let f = Self(if short {
-            Fixture::new_in(Path::new("/tmp"))
+        Self::setup(names, workers, short, false).await
+    }
+
+    #[allow(dead_code, reason = "Used by tests of the current Worker schema")]
+    pub async fn migrated(names: &[&str], workers: &[(&str, Value)]) -> Self {
+        Self::setup(names, workers, false, true).await
+    }
+
+    async fn setup(names: &[&str], workers: &[(&str, Value)], short: bool, migrated: bool) -> Self {
+        let parent = if short {
+            PathBuf::from("/tmp")
         } else {
-            Fixture::new()
+            std::env::temp_dir()
+        };
+        let f = Self(if migrated {
+            Fixture::migrated_in(&parent)
+        } else {
+            Fixture::new_in(&parent)
         });
         let db = f.db().await;
-        sqlx::raw_sql("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
-            .execute(&db)
-            .await
-            .unwrap();
-        for schema in [
-            include_str!("../fixtures/schema/specify.sql"),
-            include_str!("../fixtures/schema/work-slices.sql"),
-        ] {
-            sqlx::raw_sql(schema).execute(&db).await.unwrap();
+        if !migrated {
+            sqlx::raw_sql("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
+                .execute(&db)
+                .await
+                .unwrap();
+            for schema in [
+                include_str!("../fixtures/schema/specify.sql"),
+                include_str!("../fixtures/schema/work-slices.sql"),
+            ] {
+                sqlx::raw_sql(schema).execute(&db).await.unwrap();
+            }
         }
         sqlx::query("INSERT INTO projects VALUES(?,'test',?,?)")
             .bind(PROJECT)

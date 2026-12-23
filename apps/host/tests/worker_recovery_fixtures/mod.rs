@@ -49,16 +49,39 @@ pub fn keys() -> (BuildKey, AttemptKey) {
 }
 
 pub async fn fixture() -> Fixture {
-    let mut f = Fixture::new().await;
+    let root = std::env::temp_dir().join(format!("sakti-recovery-{}", id()));
+    std::fs::create_dir(&root).unwrap();
+    let f = Fixture {
+        app: worker_recovery::router(root.clone()),
+        db: connect(&root.join("host.sqlite3")).await,
+        root,
+    };
     let db = &f.db;
-    sqlx::raw_sql(include_str!("../fixtures/schema/selection.sql"))
-        .execute(db)
-        .await
-        .unwrap();
-    sqlx::raw_sql("PRAGMA user_version=12;")
-        .execute(db)
-        .await
-        .unwrap();
+    for ddl in [
+        include_str!("../fixtures/schema/plan.sql"),
+        "CREATE UNIQUE INDEX only_one_running ON plan_turns(status) WHERE status='running';",
+        include_str!("../fixtures/schema/explorations.sql"),
+        "DROP TABLE plan_turn_projects;",
+        include_str!("../fixtures/schema/agents.sql"),
+        include_str!("../fixtures/schema/missions.sql"),
+        include_str!("../fixtures/schema/delivery-gate.sql"),
+        include_str!("../fixtures/schema/specify.sql"),
+        include_str!("../fixtures/schema/build.sql"),
+        include_str!("../fixtures/schema/work-slices.sql"),
+        include_str!("../fixtures/schema/diffs.sql"),
+        include_str!("../fixtures/schema/lifecycle.sql"),
+        crate::worker_execution::SCHEMA,
+        include_str!("../fixtures/schema/integration.sql"),
+        crate::mission_verify::SCHEMA,
+        include_str!("../fixtures/schema/merge.sql"),
+        include_str!("../fixtures/schema/resumes.sql"),
+        crate::worker_execution::restricted::SCHEMA,
+        include_str!("../fixtures/schema/selection.sql"),
+        "PRAGMA user_version=12;",
+    ] {
+        sqlx::raw_sql(ddl).execute(db).await.unwrap();
+    }
+    seed(db).await;
     graph(db, M, B).await;
     graph(db, N, OTHER).await;
     sqlx::query("INSERT INTO projects VALUES(?,'test','/repo','/repo/.git')")
@@ -169,7 +192,6 @@ pub async fn fixture() -> Fixture {
         .execute(db)
         .await
         .unwrap();
-    f.app = worker_recovery::router(f.root.clone());
     f
 }
 

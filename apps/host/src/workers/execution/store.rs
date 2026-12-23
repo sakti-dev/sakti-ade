@@ -1391,6 +1391,13 @@ pub(super) async fn finish(
 }
 
 pub(super) async fn action_schema(c: &mut SqliteConnection) -> sqlx::Result<bool> {
+    #[cfg(not(test))]
+    {
+        let _ = c;
+        Ok(true)
+    }
+    // Historical fixtures exercise the reservation path before action requests existed.
+    #[cfg(test)]
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema
          WHERE type='table' AND name='worker_action_requests')",
