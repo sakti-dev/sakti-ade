@@ -664,7 +664,7 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
                 _ = stop.wait_for(|v| *v) => Err(E::Cancelled),
                 _ = shutdown.wait_for(|v| *v) => Err(E::Cancelled),
                 _ = events.closed() => Err(E::Cancelled),
-                value = timeout(Duration::from_secs(170), exchange) => value.unwrap_or(Err(E::Timeout)),
+                value = exchange => value,
             };
             if result.is_err()
                 && let Some(cancel) = rpc.cancel.take()

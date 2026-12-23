@@ -949,7 +949,7 @@ async fn exchange_inner(
         biased;
         _ = turn::stopped(cancellation.0) => Err(E::Cancelled),
         _ = turn::stopped(cancellation.1) => Err(E::Cancelled),
-        result = toolkits::active_timeout(Duration::from_secs(if code_only { 660 } else { 180 }), async {
+        result = turn::run_with_budget(input.and_then(|input| input.role), if code_only { 660 } else { 180 }, async {
             tree.verify()?;
             if let Some(g)=grant { g.worker_gate(Some(tree.child.id().ok_or(E::Protocol)?)).await?; }
             let descriptor = timeout(Duration::from_secs(15), describe(&mut rpc, record))
@@ -1105,7 +1105,7 @@ async fn exchange_inner(
                 return Err(E::Protocol);
             }
             Ok(Ready { descriptor, completion: Some(RunCompletion { provider_session_id: Some(id.into()) }) })
-        }) => result.unwrap_or(Err(E::Timeout)),
+        }) => result,
     };
     if sent && let Some(grant) = grant {
         grant.revoke();

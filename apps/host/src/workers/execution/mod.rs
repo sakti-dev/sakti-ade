@@ -215,9 +215,6 @@ impl Service {
         self.native = gate;
     }
 
-    pub(crate) fn slots(&self) -> Arc<SlotController> {
-        self.slots.clone()
-    }
     async fn write<T>(
         &self,
         f: impl AsyncFnOnce(&mut SqliteConnection) -> sqlx::Result<T>,

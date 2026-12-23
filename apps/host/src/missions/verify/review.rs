@@ -10,7 +10,6 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::{Arc, OnceLock},
-    time::Duration,
 };
 
 use sakti_protocol::{AgentSelection, SpecificationRevision};
@@ -804,7 +803,6 @@ pub(super) async fn execute(service: &Service, s: &Snapshot, pins: Pins, stop: &
     let interrupted = tokio::select! {
         biased;
         _ = shutdown.wait_for(|v| *v) => "host_interrupted",
-        _ = tokio::time::sleep(Duration::from_secs(180)) => "harness_timeout",
         (result, (text, error)) = &mut both => {
             if let Some(reason) = error {
                 return Outcome::Failure(reason, true);

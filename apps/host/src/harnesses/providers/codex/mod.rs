@@ -9,7 +9,7 @@ use super::super::{
     registry::Record,
     roles,
     toolkits::{Grant, mcp::Bridge},
-    turn::{Input, Ready, fail, stopped},
+    turn::{self, Input, Ready, fail, stopped},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sakti_protocol::{AgentAvailability, AgentDescriptor, AgentModel, AgentOption};
@@ -1145,7 +1145,7 @@ async fn exchange_with_login(
         biased;
         _ = stopped(stop) => Err(E::Cancelled),
         _ = stopped(shutdown) => Err(E::Cancelled),
-        r = super::super::toolkits::active_timeout(Duration::from_secs(if codemode { 660 } else { 180 }), task) => r.unwrap_or(Err(E::Timeout)),
+        r = turn::run_with_budget(input.and_then(|input| input.role), if codemode { 660 } else { 180 }, task) => r,
     };
 
     let was_sent = sent.load(Ordering::Acquire);

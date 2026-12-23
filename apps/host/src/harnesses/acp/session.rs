@@ -5,7 +5,7 @@ use super::super::{
     providers,
     registry::Record,
     toolkits,
-    turn::{Input, Ready, fail, stopped},
+    turn::{self, Input, Ready, fail, stopped},
 };
 use sakti_protocol::{
     AgentAvailability, AgentConfiguration, AgentDescriptor, AgentModel, AgentOption,
@@ -667,7 +667,7 @@ pub(in super::super) async fn exchange_codemode(
         biased;
         _ = stopped(stop) => Err(E::Cancelled),
         _ = stopped(shutdown) => Err(E::Cancelled),
-        r = grant.with_clock(toolkits::active_timeout(Duration::from_secs(660), task)) => r.unwrap_or(Err(E::Timeout)),
+        r = grant.with_clock(turn::run_with_budget(role, 660, task)) => r,
     };
     let was_sent = sent.load(Ordering::Acquire);
     if was_sent {

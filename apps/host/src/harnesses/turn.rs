@@ -17,6 +17,25 @@ tokio::task_local! {
     pub(super) static CHAT_STREAM: Option<ChatStream>;
 }
 
+/// Some roles are bounded by cancellation and tool limits instead of a total turn timer.
+pub(super) async fn run_with_budget<T>(
+    role: Option<super::roles::Route>,
+    seconds: u64,
+    work: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    use super::roles::Route;
+    if matches!(
+        role,
+        Some(Route::Plan | Route::Worker | Route::Verify | Route::Subagent)
+    ) {
+        work.await
+    } else {
+        super::toolkits::active_timeout(std::time::Duration::from_secs(seconds), work)
+            .await
+            .unwrap_or(Err(E::Timeout))
+    }
+}
+
 pub(super) async fn emit_text(
     tx: &mpsc::Sender<RunEvent>,
     delta: String,

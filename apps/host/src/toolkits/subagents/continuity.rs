@@ -37,7 +37,6 @@ pub(super) struct Live {
     pub(super) wake: mpsc::Sender<(String, PiPreOffer)>,
     pub(super) bind: SessionBinder,
     pub(super) started: u64,
-    pub(super) deadline: Instant,
 }
 type Slots = HashMap<(PathBuf, String), Weak<Live>>;
 static LIVE: LazyLock<Mutex<Slots>> = LazyLock::new(Mutex::default);
@@ -285,7 +284,6 @@ impl Live {
         *self.cancel.borrow()
             || self.cancel.has_changed().is_err()
             || self.dropped.has_changed().is_err()
-            || Instant::now() >= self.deadline
     }
     pub(super) async fn live(&self) -> bool {
         !self.stopped()
@@ -297,8 +295,10 @@ impl Live {
     async fn stopped_event(&self) {
         let mut cancel = self.cancel.clone();
         let mut drop = self.dropped.clone();
-        tokio::select! {_ = cancel.wait_for(|v|*v)=>{},_ = drop.changed()=>{},
-        _=tokio::time::sleep_until(self.deadline)=>{}}
+        tokio::select! {
+            _ = cancel.wait_for(|v| *v) => {},
+            _ = drop.changed() => {},
+        }
     }
     pub(super) fn preset(&self) -> &str {
         self.args["preset"].as_str().unwrap_or("")

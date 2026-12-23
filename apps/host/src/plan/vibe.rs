@@ -19,7 +19,7 @@ use sakti_runtime_contract::{
 use serde_json::Value;
 use tokio::{
     sync::{mpsc, watch},
-    time::{Instant, timeout_at},
+    time::Instant,
 };
 
 use super::{
@@ -29,7 +29,7 @@ use super::{
     store::{Decision, Store},
 };
 
-const PROMPT_TIME: Duration = Duration::from_secs(180);
+const REPOSITORY_PREPARATION_TIME: Duration = Duration::from_secs(180);
 
 type Pending = Arc<OnceLock<Option<ProposalInput>>>;
 type PlanTools = Arc<
@@ -165,7 +165,7 @@ async fn execute(
         .map_err(|_| Code::HarnessFailed)?
         .ok_or(Code::HarnessAuthRequired)?;
     tracing::debug!(event = "plan_runtime_selected", request_id = %turn.request_id, runtime = %answer.configuration.agent_id);
-    let deadline = (!unscoped).then(|| Instant::now() + PROMPT_TIME);
+    let deadline = (!unscoped).then(|| Instant::now() + REPOSITORY_PREPARATION_TIME);
     let history = if harness.plan_tools.get().is_some() {
         // The Code Mode port takes a consistent snapshot of history and current authority.
         Vec::new()
@@ -254,7 +254,6 @@ async fn execute(
         request,
         Output::Transcript(store, &turn.request_id),
         stop,
-        deadline,
     )
     .await?;
     Ok(match pending.get() {
@@ -305,10 +304,10 @@ async fn session(
     request: RunRequest,
     mut output: Output<'_>,
     stop: &mut watch::Receiver<bool>,
-    deadline: Option<Instant>,
 ) -> Result<(), Code> {
-    let end = deadline.unwrap_or_else(|| Instant::now() + PROMPT_TIME);
-    explore::guard(stop, end)?;
+    if *stop.borrow() || stop.has_changed().is_err() {
+        return Err(Code::HostInterrupted);
+    }
     let (tx, mut rx) = mpsc::channel(16);
     let (cancel, stopped) = watch::channel(false);
     let result = run(request, tx, stopped);
@@ -336,18 +335,13 @@ async fn session(
     let interrupted = tokio::select! {
         biased;
         _ = stop.changed() => Code::HostInterrupted,
-        result = timeout_at(end, &mut both) => match result {
-            Ok((runtime, error)) => {
-                return match error {
-                    Some(code) => Err(code),
-                    None => runtime.map(|_| ()).map_err(normalize),
-                };
-            }
-            Err(_) => Code::HarnessTimeout,
+        (runtime, error) = &mut both => return match error {
+            Some(code) => Err(code),
+            None => runtime.map(|_| ()).map_err(normalize),
         },
     };
     cancel.send_replace(true);
-    // Never detach the producer on timeout/shutdown. Persist buffered deltas
+    // Never detach the producer on shutdown. Persist buffered deltas
     // before the caller commits its terminal transaction.
     let _ = both.await;
     Err(interrupted)
@@ -387,7 +381,7 @@ impl Harness {
             prompt: prompt.into(),
         };
         let run = bind(&request, &self.run);
-        let result = session(&run, request, Output::Selection(&mut text), &mut stop, None).await;
+        let result = session(&run, request, Output::Selection(&mut text), &mut stop).await;
         (text, result)
     }
 }

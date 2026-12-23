@@ -425,6 +425,11 @@ async fn parallel_children_obey_external_roots_and_have_durable_activity() {
                     assert_eq!(req.selection.configuration.agent_id, "pi");
                 }
                 barrier.wait().await;
+                if ctx.policy.role == CodemodeRole::SubagentExplore {
+                    // The sibling can finish first. The parent must still wait
+                    // for Explore after its original script budget has elapsed.
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                }
                 let code = if ctx.policy.role == CodemodeRole::SubagentExplore {
                     r#"if (typeof globalThis.subagent !== "undefined" || typeof globalThis.edit !== "undefined" || typeof globalThis.tools !== "undefined") throw Error("nested");
                     let rejected=false;try{await read({path:DENY});}catch{rejected=true;}
@@ -469,7 +474,20 @@ async fn parallel_children_obey_external_roots_and_have_durable_activity() {
     assert!(missing.contains("provider_and_model_required"), "{missing}");
     let js=r#"const [x,y]=await Promise.all([subagent.run({preset:"explore",task:"inspect",provider:"codex",model:"fixture-model",paths:[EXT]}),subagent.run({preset:"general",task:"reason"})]);
     if (!x.summary.includes("child evidence")||!y.summary.includes("general reasoning")||x.provider!=="codex"||x.model!=="fixture-model"||x.child_run_id===y.child_run_id||x.truncated||y.truncated) throw Error("child failures");return "parallel complete";"#.replace("EXT",&json!(ext).to_string());
-    assert!(f.run(&cfg, &js).await.contains("parallel complete"));
+    let (_keep, stop) = watch::channel(false);
+    let result = f
+        .sup
+        .execute(cfg.context(), json!({"code":js,"timeout_ms":2000}), stop)
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status,
+        CodemodeScriptStatus::Completed,
+        "{}",
+        result.model_text
+    );
+    assert!(result.model_text.contains("parallel complete"));
+
     let mut c = f.db().await;
     sqlx::query("INSERT INTO agents_disabled VALUES('codex')")
         .execute(&mut c)

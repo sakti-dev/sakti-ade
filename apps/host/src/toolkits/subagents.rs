@@ -12,8 +12,6 @@ use sakti_runtime_contract::{RunEvent, RunPurpose, RunRequest};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::DirBuilderExt, sync::Arc, time::Duration};
-#[cfg(test)]
-use tokio::time::sleep_until;
 use tokio::{
     sync::{mpsc, watch},
     time::Instant,
@@ -22,7 +20,6 @@ use uuid::Uuid;
 
 const MAX_REPLY: usize = 8192;
 const MAX_CHILDREN: usize = 8;
-const RUN_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[cfg(test)]
 #[derive(Clone, Copy)]
@@ -436,7 +433,6 @@ async fn invoke(
     let (events, mut output) = mpsc::channel(16);
     let producer = port(req, events, cancel);
     tracing::debug!(event = "subagent_started", subagent_id = %run.id, parent_id = %parent.operation, preset = run.preset.key());
-    let fixed_deadline = Instant::now() + RUN_TIMEOUT;
     let consumer = async {
         let mut reply = String::new();
         let mut saved: Option<Instant> = None;
@@ -473,7 +469,6 @@ async fn invoke(
             tokio::select! {
                 _ = parent_stop.wait_for(|v| *v) => {},
                 _ = lifetime.changed() => {},
-                _ = sleep_until(fixed_deadline) => {},
             }
         } => {
             interrupted = true;
@@ -773,7 +768,6 @@ async fn run_bound(
         wake,
         bind,
         started: db::activity::now(),
-        deadline: Instant::now() + RUN_TIMEOUT,
     });
     // Dropping the original tool call revokes its child. An HTTP receipt, alone, is not a parent.
     let result = tokio::spawn(continuity::run(lease, incoming)).await;

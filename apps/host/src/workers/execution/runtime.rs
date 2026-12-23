@@ -669,19 +669,11 @@ impl Service {
             exit.error = Some("stale_state");
             return;
         }
-        let clock = self.slots().operation(&run.operation_id).map(|s| s.clock());
         let mut future = port(run, events, signal);
         let mut open = true;
-        let mut deadline = Instant::now() + Duration::from_secs(210);
-        let mut last = Instant::now();
+        let mut reap_deadline = None;
         let mut poll = tokio::time::interval(Duration::from_millis(80));
         loop {
-            let now = Instant::now();
-            let suspended = clock.as_ref().is_some_and(|c| *c.borrow()) && !*stop.borrow();
-            if suspended {
-                deadline += now - last;
-            }
-            last = now;
             let mut halt = false;
             tokio::select! {
                 result = &mut future => {
@@ -697,15 +689,17 @@ impl Service {
                     }
                     break;
                 }
-                () = sleep_until(deadline), if !suspended => {
-                    if *stop.borrow() {
-                        // A misbehaving port must never give back its reservation.
-                        exit.sent = true;
-                        exit.reap_failed = true;
-                        break;
+                () = async {
+                    if let Some(deadline) = reap_deadline {
+                        sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
                     }
-                    exit.error = Some("runtime_timeout");
-                    halt = true;
+                } => {
+                    // A misbehaving port must never give back its reservation.
+                    exit.sent = true;
+                    exit.reap_failed = true;
+                    break;
                 }
                 () = git::stopped(host.clone()), if !*stop.borrow() => halt = true,
                 () = git::stopped(local.clone()), if !*stop.borrow() => halt = true,
@@ -741,7 +735,7 @@ impl Service {
             if halt && !*stop.borrow() {
                 exit.pending = None;
                 stop.send_replace(true);
-                deadline = Instant::now() + Duration::from_secs(8);
+                reap_deadline = Some(Instant::now() + Duration::from_secs(8));
             }
         }
         exit.pending = None;

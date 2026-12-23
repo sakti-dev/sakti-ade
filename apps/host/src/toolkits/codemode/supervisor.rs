@@ -43,6 +43,9 @@ use uuid::Uuid;
 
 pub(crate) const MAX_CONCURRENT_HELPERS: usize = 4;
 static SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_HELPERS);
+// Parents can keep all shared slots while awaiting their children. A child
+// cannot delegate again, so one reserved slot guarantees forward progress.
+static CHILD_SLOT: Semaphore = Semaphore::const_new(1);
 const GRACE: Duration = Duration::from_secs(2);
 type Result<T> = std::result::Result<T, String>;
 pub(crate) type WriteLeaseFuture<'a> =
@@ -220,28 +223,52 @@ pub(crate) fn resolve_helper_bin(data_root: &Path) -> Result<PathBuf> {
 struct ClockState {
     end: Instant,
     paused: Option<Instant>,
+    waiters: usize,
 }
 struct Clock(watch::Sender<ClockState>);
 impl Clock {
     fn new(end: Instant) -> Self {
-        Self(watch::channel(ClockState { end, paused: None }).0)
+        Self(
+            watch::channel(ClockState {
+                end,
+                paused: None,
+                waiters: 0,
+            })
+            .0,
+        )
     }
     fn remaining(&self) -> Duration {
         let s = *self.0.borrow();
         s.end
             .saturating_duration_since(s.paused.unwrap_or_else(Instant::now))
     }
-    fn pause(&self) {
+    async fn set_waiting(&self, pipe: &mpsc::Sender<HostToHelper>, waiting: bool) -> Result<()> {
+        let permit = pipe.reserve().await.map_err(err)?;
+        let mut permit = Some(permit);
         self.0.send_modify(|s| {
-            s.paused.get_or_insert_with(Instant::now);
-        });
-    }
-    fn resume(&self) {
-        self.0.send_modify(|s| {
-            if let Some(start) = s.paused.take() {
-                s.end += start.elapsed()
+            if waiting {
+                s.waiters += 1;
+                if s.waiters == 1 {
+                    s.paused = Some(Instant::now());
+                    permit
+                        .take()
+                        .expect("reserved control frame")
+                        .send(HostToHelper::PauseDeadline);
+                }
+            } else {
+                s.waiters -= 1;
+                if s.waiters == 0
+                    && let Some(start) = s.paused.take()
+                {
+                    s.end += start.elapsed();
+                    permit
+                        .take()
+                        .expect("reserved control frame")
+                        .send(HostToHelper::ResumeDeadline);
+                }
             }
         });
+        Ok(())
     }
     async fn elapsed(&self) {
         let mut rx = self.0.subscribe();
@@ -609,13 +636,16 @@ impl Supervisor {
                     Some(l) => Some(l.script_turn().await),
                     None => None,
                 };
-                (
-                    serial,
-                    SLOTS
-                        .acquire()
-                        .await
-                        .expect("static semaphore never closes"),
-                )
+                let slot = if matches!(run.ctx.scope, Scope::Subagent) {
+                    tokio::select! {
+                        biased;
+                        slot = SLOTS.acquire() => slot,
+                        slot = CHILD_SLOT.acquire() => slot,
+                    }
+                } else {
+                    SLOTS.acquire().await
+                };
+                (serial, slot.expect("static semaphore never closes"))
             };
             tokio::select! { biased;
                 _ = interrupted(run.approval.as_ref()) => Err(FinishStatus::Aborted),
@@ -840,6 +870,7 @@ struct Calls {
     jobs: JoinSet<(u64, ToolOutcome)>,
     active: BTreeMap<u64, Pending>,
     seen: BTreeSet<u64>,
+    child_waits: BTreeSet<u64>,
     // Keep the handle until commit is acknowledged. The stop branch can drop
     // drive while admission is waiting on SQLite.
     admission: Option<Receipt<Option<Pending>>>,
@@ -934,6 +965,10 @@ impl Calls {
                             permit.send(HostToHelper::ToolResult{call_id,outcome});
                             continue;
                         };
+                        if name == "subagent.run" {
+                            r.clock.set_waiting(input, true).await?;
+                            self.child_waits.insert(call_id);
+                        }
                         let r = r.clone();
                         let cap = cap.clone();
                         // Assign tickets at ordered IPC receipt, not first poll of a spawned task.
@@ -949,6 +984,9 @@ impl Calls {
                     let (id,outcome) = job.ok_or("lost task")?.map_err(err)?;
                     let name=self.active.get(&id).and_then(|p|p.tool.name.clone());
                     self.settle(r,id,&outcome).await?;
+                    if self.child_waits.remove(&id) {
+                        r.clock.set_waiting(input, false).await?;
+                    }
                     let permit=input.reserve().await.map_err(err)?;
                     trace_result(r,id,name.as_deref().unwrap_or("tool result"),&outcome);
                     permit.send(HostToHelper::ToolResult{call_id:id,outcome});
@@ -1341,8 +1379,7 @@ async fn dispatch(
                     return denied(&e);
                 }
             };
-            r.clock.pause();
-            if pipe.send(HostToHelper::PauseDeadline).await.is_err() {
+            if r.clock.set_waiting(pipe, true).await.is_err() {
                 lease.stop.send_replace(true);
                 wait.retire().await;
                 return denied("Helper unavailable");
@@ -1370,11 +1407,10 @@ async fn dispatch(
             if stopped || *stop.borrow() || *lease.stop.borrow() {
                 return denied("Script interrupted");
             }
-            if pipe.send(HostToHelper::ResumeDeadline).await.is_err() {
+            if r.clock.set_waiting(pipe, false).await.is_err() {
                 lease.stop.send_replace(true);
                 return denied("Helper unavailable");
             }
-            r.clock.resume();
             match decision {
                 DecisionResult::Allow => break,
                 DecisionResult::Deny(note) => {

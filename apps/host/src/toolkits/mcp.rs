@@ -150,14 +150,18 @@ impl Bridge {
     async fn serve(listener: UnixListener, server: Arc<Endpoint>) {
         if server.scoped {
             let mut connections = JoinSet::new();
-            let limit = Duration::from_secs(if server.codemode { 660 } else { 360 });
+            let limit = Duration::from_secs(360);
             loop {
                 tokio::select! {
                     result = listener.accept(), if connections.len() < 4 => {
                         let Ok((stream, _)) = result else { break };
                         let server = server.clone();
                         connections.spawn(async move {
-                            let _ = timeout(limit, server.connection(stream)).await;
+                            if server.codemode {
+                                let _ = server.connection(stream).await;
+                            } else {
+                                let _ = timeout(limit, server.connection(stream)).await;
+                            }
                         });
                     }
                     _ = connections.join_next(), if !connections.is_empty() => {}
@@ -165,9 +169,12 @@ impl Bridge {
             }
             return;
         }
-        let limit = Duration::from_secs(if server.codemode { 660 } else { 30 });
         while let Ok((stream, _)) = listener.accept().await {
-            let _ = timeout(limit, server.connection(stream)).await;
+            if server.codemode {
+                let _ = server.connection(stream).await;
+            } else {
+                let _ = timeout(Duration::from_secs(30), server.connection(stream)).await;
+            }
         }
     }
 
