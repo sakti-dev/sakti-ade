@@ -122,6 +122,20 @@ for line in sys.stdin:
         reply({"turn":{"id":turn,"status":"inProgress"}})
         def note(method, **kw):
             emit({"method":method,"params":dict(threadId=tid,turnId=turn,**kw)})
+        if (base/"tool-typo").exists():
+            dynamic = {"id":"typo","type":"dynamicToolCall","tool":"sakaki","status":"inProgress"}
+            note("item/started",item=dynamic)
+            emit({"id":"typo-request","method":"item/tool/call",
+                  "params":{"threadId":tid,"turnId":turn,"callId":"typo","tool":"sakaki","arguments":{}}})
+            denied = json.loads(sys.stdin.readline())
+            assert denied["id"] == "typo-request" and denied["result"]["success"] is False
+            assert "Call sakti_codemode" in denied["result"]["contentItems"][0]["text"]
+            note("item/completed",item=dict(dynamic,status="failed",success=False))
+            unknown_mcp = {"id":"mcp-typo","type":"mcpToolCall","server":"sakti","tool":"sakaki","status":"inProgress"}
+            note("item/started",item=unknown_mcp)
+            invalid = mcp("tools/call", {"name":"sakaki","arguments":{}})
+            assert invalid["isError"] and "Call sakti_codemode" in invalid["content"][0]["text"]
+            note("item/completed",item=dict(unknown_mcp,status="failed"))
         item = {"id":"call","type":"mcpToolCall","server":"sakti","tool":"sakti_codemode"}
         note("item/started",item=item)
         out = mcp("tools/call", {"name":"sakti_codemode","arguments":{"label":"Read guidance","code":"return await read({path:'AGENTS.md'});"}})

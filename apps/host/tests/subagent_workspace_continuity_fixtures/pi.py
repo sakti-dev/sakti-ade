@@ -78,6 +78,12 @@ for line in sys.stdin:
         if (base/"uncertain").exists():
             send({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"partial only"}})
             sys.exit(7)
+        if (base/"tool-typo").exists():
+            typo = {"toolName":"sakaki","toolCallId":"mistyped-tool"}
+            send({"type":"tool_execution_start",**typo})
+            send({"type":"tool_execution_end",**typo,
+                  "isError":not (base/"unexpected-tool-success").exists(),
+                  "result":{"content":[{"type":"text","text":"Tool sakaki not found"}]}})
         reply="checked once"
     else:
         preset=(base/"preset").read_text()

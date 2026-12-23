@@ -424,7 +424,7 @@ impl Endpoint {
                     } else {
                         exact(params, &["name", "arguments"])
                     };
-                    if !valid {
+                    if !valid || session.grant.revoked.load(Ordering::Acquire) {
                         if params["name"] == READ_REVIEW {
                             session.grant.reject_snapshot_read();
                         }
@@ -437,25 +437,26 @@ impl Endpoint {
                     }
                     self.ready.store(true, Ordering::Release);
                     let codemode = session.grant.is_codemode();
-                    if codemode
-                        && params["name"] == super::codemode::declarations::CODEMODE_TOOL_NAME
-                        && let Some(t) = session.grant.raw_slot().and_then(|s| s.get())
-                    {
-                        t.record(
-                            "adapter",
-                            "runtime_to_host",
-                            "tool_call",
-                            "sakti_codemode",
-                            None,
-                            Some(id),
-                            args,
-                        );
-                        outer_trace = Some(t.clone());
-                    }
-                    session
-                        .invoke(Some((params["name"].as_str()?, args)))
-                        .await
-                        .map(|body| {
+                    let name = params["name"].as_str()?;
+                    if codemode && name != super::codemode::declarations::CODEMODE_TOOL_NAME {
+                        Some(
+                            json!({"content":[{"type":"text","text":"This tool is unavailable. Call sakti_codemode to use the tools available for this turn."}],"isError":true}),
+                        )
+                    } else {
+                        if codemode && let Some(t) = session.grant.raw_slot().and_then(|s| s.get())
+                        {
+                            t.record(
+                                "adapter",
+                                "runtime_to_host",
+                                "tool_call",
+                                "sakti_codemode",
+                                None,
+                                Some(id),
+                                args,
+                            );
+                            outer_trace = Some(t.clone());
+                        }
+                        session.invoke(Some((name, args))).await.map(|body| {
                             if codemode {
                                 self.codemode_called.store(true, Ordering::Release);
                                 return body;
@@ -463,6 +464,7 @@ impl Endpoint {
                             json!({"content":[{"type":"text","text":body.to_string()}],
                             "structuredContent":body,"isError":body.get("error").is_some()})
                         })
+                    }
                 }
                 _ => None,
             };

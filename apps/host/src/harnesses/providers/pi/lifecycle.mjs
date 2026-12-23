@@ -55,8 +55,9 @@ export default function install(pi) {
     const inspection = !codeOnly && review === undefined && !submissionOnly ? ["read", "grep", "find", "ls"] : [];
     const allowed = new Set();
     const denied = {block:true, reason:"Only this turn's Sakti tools are available"};
+    const codeModeDenied = {block:true, reason:"This tool is unavailable. Call sakti_codemode to use the tools available for this turn."};
     pi.on("tool_call", async event => {
-        if (codeOnly && (event.toolName !== "sakti_codemode" || event.parentToolCallId != null)) return denied;
+        if (codeOnly && (event.toolName !== "sakti_codemode" || event.parentToolCallId != null)) return codeModeDenied;
         if (!ready || !allowed.has(event.toolName) || event.parentToolCallId) return denied;
         if (inspection.includes(event.toolName)) {
             try {

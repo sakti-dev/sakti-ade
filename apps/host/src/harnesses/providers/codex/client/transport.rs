@@ -104,7 +104,10 @@ impl Wire<'_> {
                 json!({"decision":"decline"})
             }
             "item/permissions/requestApproval" => json!({"permissions":{},"scope":"turn"}),
-            "item/tool/call" => json!({"contentItems":[],"success":false}),
+            "item/tool/call" => json!({
+                "contentItems":[{"type":"inputText","text":"This tool is unavailable. Call sakti_codemode to use the tools available for this turn."}],
+                "success":false
+            }),
             "mcpServer/elicitation/request" => {
                 json!({"action":"decline","content":null,"_meta":null})
             }
@@ -136,61 +139,96 @@ impl Wire<'_> {
 
 impl Client {
     pub(super) async fn next(&mut self, io: &mut Wire<'_>) -> Result<Frame, E> {
-        self.next_timeout(io, Duration::from_secs(50)).await
+        self.next_timeout(io, Duration::from_secs(50), false).await
     }
 
     pub(super) async fn next_in_turn(&mut self, io: &mut Wire<'_>) -> Result<Frame, E> {
         let secs = if self.policy.is_codemode() { 630 } else { 50 };
-        self.next_timeout(io, Duration::from_secs(secs)).await
+        self.next_timeout(io, Duration::from_secs(secs), true).await
     }
 
-    async fn next_timeout(&mut self, io: &mut Wire<'_>, limit: Duration) -> Result<Frame, E> {
-        let frame = super::super::super::super::toolkits::active_timeout(limit, io.frame())
-            .await
-            .map_err(|_| E::Timeout)??
-            .ok_or(E::Protocol)?;
-        if let Frame::Request(ref request) = frame {
-            let p = &request["params"];
-            let trace = self.trace.as_ref().filter(|_| {
-                self.trace_turn
-                    .as_deref()
-                    .is_some_and(|turn| p["turnId"] == turn)
-                    && self
-                        .thread
-                        .as_deref()
-                        .is_some_and(|thread| p["threadId"] == thread)
-                    && matches!(
-                        request["method"].as_str(),
-                        Some(
-                            "item/commandExecution/requestApproval"
-                                | "item/fileChange/requestApproval"
-                                | "item/permissions/requestApproval"
-                                | "item/tool/call"
-                        )
-                    )
-            });
-            if let Some(t) = trace {
-                let frame = json!({"id":request["id"],"method":request["method"],"params":{"turnId":p["turnId"],"threadId":p["threadId"],"itemId":p["itemId"]}});
-                t.record(
-                    "adapter",
-                    "runtime_to_host",
-                    "permission",
-                    "approval request",
-                    None,
-                    request.get("id"),
-                    &frame,
-                );
+    async fn next_timeout(
+        &mut self,
+        io: &mut Wire<'_>,
+        limit: Duration,
+        in_turn: bool,
+    ) -> Result<Frame, E> {
+        super::super::super::super::toolkits::active_timeout(limit, async {
+            loop {
+                let frame = io.frame().await?.ok_or(E::Protocol)?;
+                let Frame::Request(request) = frame else {
+                    return Ok(frame);
+                };
+                self.reject_request(io, &request, in_turn).await?;
             }
-            io.deny(request, trace.map(|t| &**t)).await?;
-            return Err(
-                if request["method"] == "account/chatgptAuthTokens/refresh" {
-                    E::AuthRequired
-                } else {
-                    E::PolicyUnsupported
-                },
+        })
+        .await
+        .map_err(|_| E::Timeout)?
+    }
+
+    async fn reject_request(
+        &self,
+        io: &mut Wire<'_>,
+        request: &Value,
+        in_turn: bool,
+    ) -> Result<(), E> {
+        let p = &request["params"];
+        let active = in_turn
+            && self
+                .trace_turn
+                .as_deref()
+                .is_some_and(|turn| p["turnId"] == turn)
+            && self
+                .thread
+                .as_deref()
+                .is_some_and(|thread| p["threadId"] == thread);
+        let trace = self.trace.as_ref().filter(|_| {
+            active
+                && matches!(
+                    request["method"].as_str(),
+                    Some(
+                        "item/commandExecution/requestApproval"
+                            | "item/fileChange/requestApproval"
+                            | "item/permissions/requestApproval"
+                            | "item/tool/call"
+                    )
+                )
+        });
+        if let Some(t) = trace {
+            let frame = json!({"id":request["id"],"method":request["method"],"params":{"turnId":p["turnId"],"threadId":p["threadId"],"itemId":p["itemId"],"callId":p["callId"]}});
+            t.record(
+                "adapter",
+                "runtime_to_host",
+                "permission",
+                "approval request",
+                None,
+                request.get("id"),
+                &frame,
             );
         }
-        Ok(frame)
+        io.deny(request, trace.map(|t| &**t)).await?;
+        // Dynamic tools need a client response before they can do any work.
+        if active
+            && self.policy.is_codemode()
+            && request["method"] == "item/tool/call"
+            && token(&p["callId"]).is_ok()
+        {
+            tracing::warn!(
+                event = "runtime_tool_rejected",
+                provider = "codex",
+                tool = %p["tool"].as_str().map(crate::db::conversation_context::raw::diagnostic_text).unwrap_or_default(),
+                turn_id = self.trace_turn.as_deref(),
+                "Declined an unavailable dynamic tool"
+            );
+            return Ok(());
+        }
+        Err(
+            if request["method"] == "account/chatgptAuthTokens/refresh" {
+                E::AuthRequired
+            } else {
+                E::PolicyUnsupported
+            },
+        )
     }
 
     pub(super) async fn issue(

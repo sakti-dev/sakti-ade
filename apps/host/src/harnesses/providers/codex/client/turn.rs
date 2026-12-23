@@ -52,6 +52,29 @@ impl Active<'_> {
     }
 
     fn check(&mut self, item: &Value, policy: Policy, completed: bool) -> Result<bool, E> {
+        if policy.is_codemode() && item["type"] == "dynamicToolCall" {
+            token(&item["id"])?;
+            // No dynamic tools are registered. This item describes the request
+            // we decline over JSON-RPC, or the runtime's own negative result.
+            return match (completed, item["status"].as_str(), &item["success"]) {
+                (false, Some("inProgress"), Value::Null)
+                | (true, Some("failed"), Value::Bool(false)) => Ok(false),
+                _ => Err(E::PolicyUnsupported),
+            };
+        }
+        if policy.is_codemode()
+            && item["type"] == "mcpToolCall"
+            && item["server"] == "sakti"
+            && item["tool"] != "sakti_codemode"
+        {
+            token(&item["id"])?;
+            token(&item["tool"])?;
+            // The scoped Sakti MCP bridge denies names outside its grant.
+            return match (completed, item["status"].as_str()) {
+                (false, Some("inProgress")) | (true, Some("failed")) => Ok(false),
+                _ => Err(E::PolicyUnsupported),
+            };
+        }
         if self.continuity && item["type"] == "contextCompaction" {
             let id = token(&item["id"])?;
             // A completed metadata item is not a tool and grants no authority.

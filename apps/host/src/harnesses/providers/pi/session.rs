@@ -14,7 +14,7 @@ use sakti_runtime_contract::{
     RunCompletion, RunErrorCode as E, RunFailure, prompts::tools::NO_SAKTI_TOOLS,
 };
 use serde_json::{Value, json};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 use tokio::{
     io::BufReader,
     process::{ChildStdin, ChildStdout, Command},
@@ -391,14 +391,17 @@ impl Rpc {
         let stream_text = !matches!(input.role, Some(roles::Route::Verify));
         let mut output_bytes = 0;
         let mut tool_executed = false;
+        let mut rejected_calls = BTreeMap::new();
         loop {
             let event = self.read().await?;
             if let Some(t) = &self.trace {
                 pi_wire::observe(t, &event, explicit_settle, state);
             }
+            let kind = event["type"].as_str();
+            let tool_id = event["toolCallId"].as_str();
             if self.code_only
                 && matches!(
-                    event["type"].as_str(),
+                    kind,
                     Some(
                         "tool_call"
                             | "tool_execution_start"
@@ -406,8 +409,51 @@ impl Rpc {
                             | "tool_execution_end"
                     )
                 )
-                && !admit_codemode_event(&event)
+                && (!admit_codemode_event(&event)
+                    || tool_id.is_some_and(|id| rejected_calls.contains_key(id)))
             {
+                // The verified extension blocks this call before execution.
+                // Pi still emits start/end when it returns a tool error to the model.
+                let name = required_string(&event["toolName"])?;
+                let tool_id = required_string(&event["toolCallId"])?;
+                if tools.is_some_and(toolkits::Grant::is_codemode) {
+                    match kind {
+                        Some("tool_call") => continue,
+                        Some("tool_execution_start")
+                            if rejected_calls.len() < 1024
+                                && !rejected_calls.contains_key(tool_id) =>
+                        {
+                            rejected_calls.insert(tool_id.to_owned(), name.to_owned());
+                            continue;
+                        }
+                        Some("tool_execution_end")
+                            if event["isError"] == true
+                                && rejected_calls.remove(tool_id).as_deref() == Some(name) =>
+                        {
+                            tracing::warn!(
+                                event = "runtime_tool_rejected",
+                                provider = "pi",
+                                tool = %crate::db::conversation_context::raw::diagnostic_text(name),
+                                attempt_id = input.capture.map(|(id, _)| id),
+                                "Pi returned an error for a tool outside the active grant"
+                            );
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                let detail = "Pi reported unexpected activity for a tool outside the Sakti grant.";
+                tracing::error!(
+                    event = "runtime_tool_policy_violation",
+                    provider = "pi",
+                    tool = %crate::db::conversation_context::raw::diagnostic_text(name),
+                    activity = kind,
+                    attempt_id = input.capture.map(|(id, _)| id),
+                    "{detail}"
+                );
+                if let Some((_, plan)) = tools.and_then(|grant| grant.native_plan()) {
+                    let _ = plan.provider_error_detail.set(detail.into());
+                }
                 return Err(E::PolicyUnsupported);
             }
             match event["type"].as_str() {
@@ -487,6 +533,15 @@ impl Rpc {
                 Some("response" | "extension_ui_request") | None => return Err(E::Protocol),
                 _ => {}
             }
+        }
+        if !rejected_calls.is_empty() {
+            tracing::error!(
+                event = "runtime_tool_policy_violation",
+                provider = "pi",
+                attempt_id = input.capture.map(|(id, _)| id),
+                "Pi settled without returning errors for all rejected tool calls"
+            );
+            return Err(E::PolicyUnsupported);
         }
         if answer.trim().is_empty() && !tool_executed {
             return Err(E::Protocol);

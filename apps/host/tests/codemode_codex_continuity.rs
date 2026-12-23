@@ -73,6 +73,24 @@ async fn setup() -> (Case, Host, String) {
 const LITERAL: &str = "literal \"hello\" <again>?";
 
 #[tokio::test]
+async fn denied_dynamic_and_mcp_tool_calls_allow_a_valid_followup() {
+    let (case, host, route) = setup().await;
+    fs::write(case.0.join("tool-typo"), "").unwrap();
+    host.post(&route, &json!({"action":"message","text":LITERAL}), 202)
+        .await;
+    let state = host
+        .poll(&route, |v| v["session"]["state"] != "running")
+        .await;
+    assert_eq!(state["session"]["state"], "discussing", "{state}");
+    assert!(
+        state["session"]["history"][1]
+            .to_string()
+            .contains("Read project guidance.")
+    );
+    host.stop().await;
+}
+
+#[tokio::test]
 async fn restored_compacted_thread_gets_new_bridge_and_refreshed_context_without_history_replay() {
     let (case, host, route) = setup().await;
     let first = host.get(&route).await;

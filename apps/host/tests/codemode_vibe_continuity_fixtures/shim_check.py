@@ -62,6 +62,10 @@ async def run():
                   name="sakti.sakti_codemode",input={"code":"return 0"})
     denied = await host.tools.runner.call_tool(call("identity-probe"))
     assert hasattr(denied, "error") and len(events) == 1
+    typo = call("prior")
+    typo.name = "sakti.sakaki"
+    denied = await host.tools.runner.call_tool(typo)
+    assert "Call sakti.sakti_codemode" in denied.error.message and len(events) == 1
     result = await host.tools.runner.call_tool(call("prior"))
     assert result.output["output"] == "ok" and events[-1][0] == "tools/call"
     try:

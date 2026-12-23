@@ -261,3 +261,23 @@ async fn subscription_rejection_reaches_the_parent_without_the_raw_provider_body
     db.close().await;
     h.stop().await;
 }
+
+#[tokio::test]
+async fn mistyped_tool_is_recoverable_but_unauthorized_success_is_not() {
+    for (reported_success, expected) in
+        [(false, "child delivered"), (true, "child did not deliver")]
+    {
+        let c = Case::new();
+        prepare(&c, "general", true);
+        fs::write(c.0.join("tool-typo"), "").unwrap();
+        if reported_success {
+            fs::write(c.0.join("unexpected-tool-success"), "").unwrap();
+        }
+        let h = start(&c).await;
+        let plan = h
+            .poll("/v1/plan", |v| v["turns"][0]["status"] == "completed")
+            .await;
+        assert_eq!(plan["turns"][0]["assistant_text"], expected);
+        h.stop().await;
+    }
+}

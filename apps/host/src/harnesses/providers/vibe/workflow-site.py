@@ -57,7 +57,9 @@ class SaktiTools:
         scope = call.caller
         namespace, _, name = call.name.partition(".")
         if CODEMODE_ONLY and call.name != "sakti.sakti_codemode":
-            return ClientToolResult(error=ClientToolError("Invalid Code Mode grant"))
+            return ClientToolResult(error=ClientToolError(
+                "This tool is unavailable. Call sakti.sakti_codemode to use the tools available for this turn."
+            ))
         if namespace != "sakti" or not name or not isinstance(call.input, dict) or (
             scope is None or scope.parent_session_id is not None
             or scope.session_id != scope.root_session_id
