@@ -1,0 +1,1 @@
+DELETE FROM plan_native_checkpoints

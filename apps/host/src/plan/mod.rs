@@ -63,7 +63,7 @@ pub(crate) struct PlanHost {
 
 impl PlanHost {
     pub(crate) async fn start(data_dir: PathBuf) -> Result<Self, String> {
-        let (lock, store, harness, harnesses) = tokio::task::spawn_blocking(move || {
+        let (lock, root, database) = tokio::task::spawn_blocking(move || {
             private_dir(&data_dir)
                 .map_err(|error| format!("Could not create Host data directory: {error}"))?;
             let root = data_dir
@@ -76,15 +76,22 @@ impl PlanHost {
             })?;
             let database = root.join("host.sqlite3");
             private_file(&database).map_err(|_| "Could not open Plan store file".to_owned())?;
-            let store = Store::initialize(database)
-                .map_err(|_| "Could not initialize Plan store".to_owned())?;
+            Ok::<_, String>((lock, root, database))
+        })
+        .await
+        .map_err(|_| "Host data initialization did not finish".to_owned())??;
+        crate::db::migrate::prepare(&database).await?;
+        let store = Store::initialize(database)
+            .await
+            .map_err(|_| "Could not initialize Plan store".to_owned())?;
+        let (harness, harnesses) = tokio::task::spawn_blocking(move || {
             // The canonical data lock excludes a live predecessor. Reconcile
             // before any probe, session, or Worker can use the provider.
             harnesses::recover_owned_scopes(&root)
                 .map_err(|_| "worker_containment_recovery_required".to_owned())?;
             let harnesses = harnesses::open(&root)?;
             let harness = vibe::Harness::new(root, harnesses.run_port())?;
-            Ok::<_, String>((lock, store, harness, harnesses))
+            Ok::<_, String>((harness, harnesses))
         })
         .await
         .map_err(|_| "Host data initialization did not finish".to_owned())??;

@@ -17,7 +17,10 @@ use std::{
     path::PathBuf,
 };
 
-use rusqlite::Connection;
+use reylo::sqlx::{
+    self, SqlitePool,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
 use sakti_protocol::{AgentAvailability, AgentSelection};
 use serde_json::{Value, json};
 use tokio::{
@@ -31,7 +34,7 @@ const CATALOG: &str = "/v1/agents";
 const PROFILES: &str = "/v1/agent-profiles";
 const PREFS: &str = "/v1/agent-preferences";
 const PICKS: &str = "/v1/agent-preferences/selections";
-const SCHEMA: &str = include_str!("../sql/migrations/003-agents.sql");
+const SCHEMA: &str = include_str!("fixtures/schema/agents.sql");
 const EMPTY: &str = include_str!("../../../tests/fixtures/protocol/agent/preferences.json");
 const CREATE: &str = include_str!("../../../tests/fixtures/protocol/agent/create-profile.json");
 const PICK: &str = include_str!("../../../tests/fixtures/protocol/agent/explicit-selection.json");
@@ -49,41 +52,55 @@ fn id() -> String {
 struct Host(PathBuf);
 
 impl Host {
-    fn new() -> Self {
+    async fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("sakti-agents-{}", id()));
         fs::create_dir(&dir).unwrap();
-        assert!(agents::open(&dir).is_err());
+        assert!(agents::open(&dir).await.is_err());
         assert!(!dir.join("host.sqlite3").exists());
 
         let host = Self(dir);
-        let db = host.db();
+        let db = host.db().await;
         // Minimal version-two fixture rather than importing sibling workers or
         // invoking another migration owner. Verify their data stays untouched.
-        db.execute_batch("CREATE TABLE projects(project_id TEXT PRIMARY KEY, name TEXT, root_path TEXT, common_dir TEXT);
+        sqlx::raw_sql("CREATE TABLE projects(project_id TEXT PRIMARY KEY, name TEXT, root_path TEXT, common_dir TEXT);
             CREATE TABLE plan_turns(sequence INTEGER PRIMARY KEY, request_id TEXT UNIQUE, status TEXT, user_text TEXT, assistant_text TEXT);
             CREATE TABLE plan_turn_projects(request_id TEXT, project_id TEXT, PRIMARY KEY(request_id,project_id));
             CREATE TABLE explorations(exploration_id TEXT PRIMARY KEY, request_id TEXT UNIQUE);
             INSERT INTO plan_turns(request_id,status,user_text,assistant_text) VALUES('existing','completed','hello','hi');
-            PRAGMA user_version=2;").unwrap();
-        assert!(agents::open(&host.0).is_err());
-        db.execute_batch(SCHEMA).unwrap();
+            PRAGMA user_version=2;")
+        .execute(&db)
+        .await
+        .unwrap();
+        assert!(agents::open(&host.0).await.is_err());
+        sqlx::raw_sql(SCHEMA).execute(&db).await.unwrap();
         assert_eq!(
-            db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            sqlx::query_scalar::<_, u32>("PRAGMA user_version")
+                .fetch_one(&db)
+                .await
                 .unwrap(),
             2
         );
         assert_eq!(
-            db.query_row("SELECT assistant_text FROM plan_turns", [], |r| r
-                .get::<_, String>(0))
+            sqlx::query_scalar::<_, String>("SELECT assistant_text FROM plan_turns")
+                .fetch_one(&db)
+                .await
                 .unwrap(),
             "hi"
         );
-        assert!(agents::open(&host.0).is_ok());
+        assert!(agents::open(&host.0).await.is_ok());
         host
     }
 
-    fn db(&self) -> Connection {
-        Connection::open(self.0.join("host.sqlite3")).unwrap()
+    async fn db(&self) -> SqlitePool {
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(self.0.join("host.sqlite3"))
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap()
     }
 
     fn executable(&self, name: &str) {
@@ -106,8 +123,8 @@ impl Host {
         }).to_string()).unwrap();
     }
 
-    fn service(&self) -> agents::Agents {
-        agents::open(&self.0).unwrap()
+    async fn service(&self) -> agents::Agents {
+        agents::open(&self.0).await.unwrap()
     }
 }
 
@@ -179,8 +196,8 @@ impl Drop for Server {
 
 #[tokio::test]
 async fn truthful_default_only_discovery_and_execution_gate() {
-    let host = Host::new();
-    let service = host.service();
+    let host = Host::new().await;
+    let service = host.service().await;
     let config = fixture(CREATE)["selection"].clone();
     let selection: AgentSelection =
         serde_json::from_value(fixture(PICK)["selection"].clone()).unwrap();
@@ -255,10 +272,10 @@ async fn truthful_default_only_discovery_and_execution_gate() {
 
 #[tokio::test]
 async fn profile_default_and_manual_pick_are_independent_and_durable() {
-    let host = Host::new();
+    let host = Host::new().await;
     host.executable("vibe-acp");
     host.executable("codex");
-    let server = Server::start(host.service()).await;
+    let server = Server::start(host.service().await).await;
     assert_eq!(
         server.check("GET", PROFILES, None, 200).await,
         json!({"profiles":[]})
@@ -296,7 +313,7 @@ async fn profile_default_and_manual_pick_are_independent_and_durable() {
     );
     drop(server);
 
-    let service = host.service();
+    let service = host.service().await;
     let server = Server::start(service.clone()).await;
     assert_eq!(
         server.check("GET", PROFILES, None, 200).await,
@@ -345,8 +362,8 @@ async fn profile_default_and_manual_pick_are_independent_and_durable() {
 
 #[tokio::test]
 async fn rejects_malformed_budget_overflow_and_exhaustion_atomically() {
-    let host = Host::new();
-    let server = Server::start(host.service()).await;
+    let host = Host::new().await;
+    let server = Server::start(host.service().await).await;
     for (key, value, code, status) in [
         ("request_id", json!("not-a-uuid"), "invalid_request", 400),
         ("name", json!("  "), "invalid_request", 400),
@@ -374,18 +391,20 @@ async fn rejects_malformed_budget_overflow_and_exhaustion_atomically() {
         json!({"code":"unknown_agent"})
     );
 
-    let db = host.db();
-    db.execute(
-        "INSERT INTO agents_ranking(agent_id,explicit_selections) VALUES(?,4294967295)",
-        [VIBE],
-    )
-    .unwrap();
+    let db = host.db().await;
+    sqlx::query("INSERT INTO agents_ranking(agent_id,explicit_selections) VALUES(?,4294967295)")
+        .bind(VIBE)
+        .execute(&db)
+        .await
+        .unwrap();
     let pick = fixture(PICK);
     assert_eq!(
         server.check("POST", PICKS, Some(&pick), 200).await["agents"][0]["explicit_selections"],
         u32::MAX
     );
-    db.execute("UPDATE agents_preferences SET revision=4294967295", [])
+    sqlx::query("UPDATE agents_preferences SET revision=4294967295")
+        .execute(&db)
+        .await
         .unwrap();
     assert_eq!(
         server.check("POST", PICKS, Some(&pick), 200).await["revision"],
@@ -398,18 +417,21 @@ async fn rejects_malformed_budget_overflow_and_exhaustion_atomically() {
         json!({"code":"revision_exhausted"})
     );
     assert_eq!(
-        db.query_row("SELECT count(*) FROM agents_operations", [], |r| r
-            .get::<_, u32>(0))
+        sqlx::query_scalar::<_, u32>("SELECT count(*) FROM agents_operations")
+            .fetch_one(&db)
+            .await
             .unwrap(),
         1
     );
 
-    db.execute(
+    sqlx::query(
         "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<128)
         INSERT INTO agents_profiles(profile_id,name,configuration)
         SELECT printf('00000000-0000-4000-8000-%012d',i),'existing',? FROM n",
-        [fixture(CREATE)["selection"].to_string()],
     )
+    .bind(fixture(CREATE)["selection"].to_string())
+    .execute(&db)
+    .await
     .unwrap();
     let mut create = fixture(CREATE);
     create["request_id"] = json!(id());
@@ -418,7 +440,10 @@ async fn rejects_malformed_budget_overflow_and_exhaustion_atomically() {
         json!({"code":"profile_limit_reached"})
     );
 
-    db.execute("DROP TABLE agents_operations", []).unwrap();
+    sqlx::query("DROP TABLE agents_operations")
+        .execute(&db)
+        .await
+        .unwrap();
     assert_eq!(
         server.check("POST", PICKS, Some(&pick), 503).await,
         json!({"code":"store_unavailable"})
@@ -427,12 +452,13 @@ async fn rejects_malformed_budget_overflow_and_exhaustion_atomically() {
 
 #[tokio::test]
 async fn role_settings_distinguish_omission_clear_and_replay() {
-    let host = Host::new();
+    let host = Host::new().await;
     host.executable("vibe-acp");
-    host.db()
-        .execute_batch(include_str!("../sql/migrations/startup-agent-roles.sql"))
+    sqlx::raw_sql(include_str!("fixtures/schema/agent-roles.sql"))
+        .execute(&host.db().await)
+        .await
         .unwrap();
-    let server = Server::start(host.service()).await;
+    let server = Server::start(host.service().await).await;
     let profile = server
         .check("POST", PROFILES, Some(&fixture(CREATE)), 201)
         .await;
@@ -518,17 +544,18 @@ async fn role_settings_distinguish_omission_clear_and_replay() {
         "profile_mismatch"
     );
     drop(server);
-    let reopened = Server::start(host.service()).await;
+    let reopened = Server::start(host.service().await).await;
     assert_eq!(reopened.check("GET", PREFS, None, 200).await, cleared);
 }
 
 #[tokio::test]
 async fn available_probe_cannot_grant_plan_or_verify_policy() {
-    let host = Host::new();
-    host.db()
-        .execute_batch(include_str!("../sql/migrations/startup-agent-roles.sql"))
+    let host = Host::new().await;
+    sqlx::raw_sql(include_str!("fixtures/schema/agent-roles.sql"))
+        .execute(&host.db().await)
+        .await
         .unwrap();
-    let server = Server::start(host.service()).await;
+    let server = Server::start(host.service().await).await;
     host.executable("antigravity");
     let probe = host.0.join("harnesses/antigravity/probe.json");
     let mut recorded: Value = serde_json::from_slice(&fs::read(&probe).unwrap()).unwrap();

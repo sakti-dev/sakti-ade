@@ -7,7 +7,6 @@ mod references;
 mod store;
 pub(crate) mod unified;
 
-use rusqlite::{Connection, TransactionBehavior};
 use sakti_protocol::{
     AgentSelection, BuildPreparation, Mission, MissionSpecification, SpecificationRevision,
 };
@@ -23,6 +22,15 @@ use tokio::sync::{Mutex, Notify};
 pub(crate) use http::router;
 pub(crate) type PortFuture<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
 type Port<I, O> = Arc<dyn Fn(I) -> PortFuture<O> + Send + Sync>;
+type SqliteWrite<'a, T> = Pin<Box<dyn Future<Output = ResultOf<T>> + Send + 'a>>;
+
+pub(crate) type GraphFn = for<'a> fn(
+    &'a mut reylo::sqlx::SqliteConnection,
+    &'a str,
+    &'a str,
+) -> Pin<
+    Box<dyn Future<Output = reylo::sqlx::Result<serde_json::Value>> + Send + 'a>,
+>;
 
 #[derive(Clone)]
 pub(crate) struct Ports {
@@ -30,7 +38,7 @@ pub(crate) struct Ports {
     pub validate_agent: Port<AgentSelection, AgentSelection>,
     pub run: RunPort,
     // Project the effective DAG on the same read snapshot as the pinned Build.
-    pub graph: fn(&Connection, &str, &str) -> rusqlite::Result<serde_json::Value>,
+    pub graph: GraphFn,
     pub build_preparation: Port<String, Option<BuildPreparation>>,
 }
 
@@ -64,8 +72,13 @@ type LeaderTools = Arc<
 // Installed only by production composition. Standalone Specify fixtures do not
 // need a scheduler or a toolkit harness.
 type AdjustmentTools = Arc<
-    dyn Fn(&Connection, &Mission, &sakti_protocol::MissionTurn) -> rusqlite::Result<Option<RunPort>>
-        + Send
+    dyn for<'a> Fn(
+            &'a mut reylo::sqlx::SqliteConnection,
+            &'a Mission,
+            &'a sakti_protocol::MissionTurn,
+        ) -> Pin<
+            Box<dyn Future<Output = reylo::sqlx::Result<Option<RunPort>>> + Send + 'a>,
+        > + Send
         + Sync,
 >;
 
@@ -82,7 +95,12 @@ pub(crate) struct UnifiedTurn {
 }
 type UnifiedTools = Arc<dyn Fn(UnifiedTurn) -> PortFuture<RunPort> + Send + Sync>;
 type FinishUnified =
-    fn(&Connection, &str, bool, Option<&serde_json::Value>) -> rusqlite::Result<()>;
+    for<'a> fn(
+        &'a mut reylo::sqlx::SqliteConnection,
+        &'a str,
+        bool,
+        Option<&'a serde_json::Value>,
+    ) -> Pin<Box<dyn Future<Output = reylo::sqlx::Result<()>> + Send + 'a>>;
 struct Inner {
     unified: OnceLock<UnifiedTools>,
     finish_unified: OnceLock<FinishUnified>,
@@ -129,8 +147,8 @@ impl Fault {
         }
     }
 }
-impl From<rusqlite::Error> for Fault {
-    fn from(_: rusqlite::Error) -> Self {
+impl From<reylo::sqlx::Error> for Fault {
+    fn from(_: reylo::sqlx::Error) -> Self {
         STORE
     }
 }
@@ -145,8 +163,12 @@ impl From<std::io::Error> for Fault {
     }
 }
 
-pub(crate) fn open(data_dir: &Path, ports: Ports) -> Result<Specify, String> {
-    let root = data_dir.canonicalize().map_err(|_| STORE.code())?;
+pub(crate) async fn open(data_dir: &Path, ports: Ports) -> Result<Specify, String> {
+    use crate::db::{self, Policy::Delivery};
+
+    let root = tokio::fs::canonicalize(data_dir)
+        .await
+        .map_err(|_| STORE.code())?;
     let service = Specify(Arc::new(Inner {
         root,
         ports,
@@ -159,10 +181,16 @@ pub(crate) fn open(data_dir: &Path, ports: Ports) -> Result<Specify, String> {
         resolving: Mutex::new(()),
         driver: Mutex::new(()),
     }));
-    let mut c = store::connect(&service.0.root).map_err(|e| e.code())?;
-    store::recover(&mut c).map_err(|e| e.code())?;
+    let file = service.0.root.join("host.sqlite3");
+    db::write_sqlite(&file, Delivery, store::recover)
+        .await
+        .map_err(|_| STORE.code())?;
     // Mirrors are expendable. A bad mirror must never hide valid SQLite state.
-    if artifacts::repair_all(&service.0.root, &c).is_err() {
+    let repair = async {
+        let mut db = db::connect_sqlite(&file, Delivery).await?;
+        artifacts::repair_all(&service.0.root, &mut db).await
+    };
+    if repair.await.is_err() {
         tracing::warn!("Specify revision mirrors require repair");
     }
     Ok(service)
@@ -208,7 +236,7 @@ impl Specify {
     pub(crate) fn install_unified(
         &self,
         f: UnifiedTools,
-        finish: fn(&Connection, &str, bool, Option<&serde_json::Value>) -> rusqlite::Result<()>,
+        finish: FinishUnified,
     ) -> Result<(), String> {
         self.0
             .finish_unified
@@ -236,32 +264,35 @@ impl Specify {
             .map_err(|_| "Adjustment tools already set".to_owned())
     }
 
-    async fn read<T: Send + 'static>(
+    async fn read_sqlx<T>(
         &self,
-        f: impl FnOnce(&Connection) -> ResultOf<T> + Send + 'static,
+        read: impl AsyncFnOnce(&mut reylo::sqlx::SqliteConnection) -> ResultOf<T>,
     ) -> ResultOf<T> {
-        let root = self.0.root.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut c = store::connect(&root)?;
-            let tx = c.transaction()?;
-            let result = f(&tx)?;
-            tx.commit()?;
-            Ok(result)
-        })
-        .await
-        .map_err(|_| STORE)?
+        use reylo::sqlx::Connection as _;
+
+        let file = self.0.root.join("host.sqlite3");
+        let mut db = crate::db::connect_sqlite(&file, crate::db::Policy::Delivery).await?;
+        let mut tx = db.begin().await?;
+        let result = read(&mut tx).await?;
+        tx.commit().await?;
+        Ok(result)
     }
-    async fn write<T: Send + 'static>(
+    async fn write_sqlx<T: Send + 'static>(
         &self,
-        f: impl FnOnce(&Connection) -> ResultOf<T> + Send + 'static,
+        write: impl for<'a> FnOnce(&'a mut reylo::sqlx::SqliteConnection) -> SqliteWrite<'a, T>
+        + Send
+        + 'static,
     ) -> ResultOf<T> {
-        let root = self.0.root.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut c = store::connect(&root)?;
-            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let value = f(&tx)?;
-            tx.commit()?;
-            Ok(value)
+        use reylo::sqlx::Connection as _;
+
+        let file = self.0.root.join("host.sqlite3");
+        // Once admitted, the write owns its transaction even if the HTTP waiter disconnects.
+        tokio::spawn(async move {
+            let mut db = crate::db::connect_sqlite(&file, crate::db::Policy::Delivery).await?;
+            let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+            let result = write(&mut tx).await?;
+            tx.commit().await?;
+            Ok(result)
         })
         .await
         .map_err(|_| STORE)?
@@ -292,24 +323,21 @@ impl Specify {
         revision: u32,
     ) -> Result<Option<SpecificationRevision>, String> {
         let id = context::uuid(&mission_id).map_err(|e| e.code())?;
-        self.read(move |c| {
-            if store::gate(c, &id)?.and_then(|g| g.approved) != Some(revision) {
+        self.read_sqlx(async move |db| {
+            let approved = reylo::sqlx::query_scalar::<_, Option<u32>>(
+                "SELECT approved_revision FROM mission_delivery_gate WHERE mission_id=?",
+            )
+            .bind(&id)
+            .fetch_optional(&mut *db)
+            .await?
+            .flatten();
+            if approved != Some(revision) {
                 return Ok(None);
             }
-            references::load(c, &id, revision)?;
-            Ok(Some(store::revision(c, &id, revision)?))
+            references::load_sqlx(db, &id, revision).await?;
+            Ok(Some(store::revision_sqlx(db, &id, revision).await?))
         })
         .await
         .map_err(|e| e.code().to_owned())
     }
-}
-
-#[cfg(test)]
-#[allow(dead_code, reason = "Used by the joined Leader integration test")]
-pub(crate) fn unified_history_for_test(
-    c: &Connection,
-    m: &Mission,
-    before: &str,
-) -> Result<Vec<sakti_runtime_contract::ContextExchange>, String> {
-    store::history(c, m, before).map_err(|e| e.code().into())
 }

@@ -28,6 +28,7 @@ use harnesses::toolkits::{
     codemode::{CodemodeRegistry, roles::CodemodeRole, supervisor::*},
     workspace::paths::{PathPolicy, ProjectMount},
 };
+use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use sakti_protocol::{CodemodeScriptStatus as Status, ToolActivity, ToolStatus};
 use serde_json::{Value, json};
 use std::{
@@ -87,7 +88,7 @@ struct Host {
     events: Arc<Events>,
 }
 impl Host {
-    fn new() -> Self {
+    async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("host");
         let project = dir.path().join("project");
@@ -100,9 +101,11 @@ impl Host {
             .unwrap();
         assert!(git.success());
         fs::write(project.join("note"), "cold mountain\n").unwrap();
-        let c = db::open(root.join("host.sqlite3"), db::Policy::ServiceStartup).unwrap();
-        db::activity::install(&c).unwrap();
-        db::codemode::install(&c).unwrap();
+        let mut c = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::ServiceStartup)
+            .await
+            .unwrap();
+        db::activity::install_sqlx(&mut c).await.unwrap();
+        db::codemode::install_sqlx(&mut c).await.unwrap();
         drop(c);
         let policy = Arc::new(PathPolicy {
             role: CodemodeRole::BuildWorker,
@@ -137,8 +140,10 @@ impl Host {
             events,
         }
     }
-    fn conn(&self) -> rusqlite::Connection {
-        db::open(self.root.join("host.sqlite3"), db::Policy::Observation).unwrap()
+    async fn conn(&self) -> SqliteConnection {
+        db::connect_sqlite(&self.root.join("host.sqlite3"), db::Policy::Observation)
+            .await
+            .unwrap()
     }
     async fn run(&self, code: &str) -> SupervisorOutcome {
         let (_keep, rx) = watch::channel(false);
@@ -153,7 +158,7 @@ impl Host {
 #[tokio::test]
 async fn copyable_guide_named_discovery_and_legacy_text_use_the_real_helper() {
     let _serial = PROCESSES.lock().await;
-    let h = Host::new();
+    let h = Host::new().await;
     fs::write(
         h.ctx.policy.projects[0].worktree_root.join("AGENTS.md"),
         "Use the local fixture.\n",
@@ -190,7 +195,7 @@ async fn copyable_guide_named_discovery_and_legacy_text_use_the_real_helper() {
 #[tokio::test]
 async fn anchored_model_view_edits_the_actual_file_and_raw_fallback_preserves_whitespace() {
     let _serial = PROCESSES.lock().await;
-    let h = Host::new();
+    let h = Host::new().await;
     let path = h.ctx.policy.projects[0].worktree_root.join("note");
     fs::write(&path, "alpha\n  two\n\tthree\n").unwrap();
     let out = h.run("return text(await read({path:'note'}));").await;
@@ -202,7 +207,8 @@ async fn anchored_model_view_edits_the_actual_file_and_raw_fallback_preserves_wh
         .unwrap();
     assert!(out.model_text.contains("2:  two"));
     assert_eq!(out.model_text.matches("alpha").count(), 1);
-    let raw = db::activity::read(&h.conn(), h.ctx.scope, &h.ctx.turn_id, true)
+    let raw = db::activity::read_sqlx(&mut h.conn().await, h.ctx.scope, &h.ctx.turn_id, true)
+        .await
         .unwrap()
         .unwrap();
     let receipt: Value =
@@ -249,7 +255,7 @@ return text(await apply_patch({input:'*** Begin Patch\n*** Update File: note\n@@
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn real_vm_workspace_store_activity_and_overflow_http() {
     let _serial = PROCESSES.lock().await;
-    let h = Host::new();
+    let h = Host::new().await;
     let first=h.run(r#"const [file,hits]=await Promise.all([read({path:"note"}), grep({pattern:"mountain",path:"."})]);
 text(file.content); text(hits.total_shown); text(await api("codedb")); console.log("logged"); store("k",{v:1}); return "end";"#).await;
     assert_eq!(first.status, Status::Completed, "{}", first.model_text);
@@ -262,7 +268,8 @@ text(file.content); text(hits.total_shown); text(await api("codedb")); console.l
     ] {
         assert!(first.model_text.contains(word), "{word}");
     }
-    let activity = db::activity::read(&h.conn(), h.ctx.scope, &h.ctx.turn_id, true)
+    let activity = db::activity::read_sqlx(&mut h.conn().await, h.ctx.scope, &h.ctx.turn_id, true)
+        .await
         .unwrap()
         .unwrap();
     assert_eq!(activity.scripts[0].status, Status::Completed);
@@ -295,13 +302,13 @@ text(file.content); text(hits.total_shown); text(await api("codedb")); console.l
         .await;
     assert_eq!(bad.status, Status::Failed);
     assert_eq!(
-        h.conn()
-            .query_row(
-                "SELECT error_line FROM codemode_runs WHERE script_id=?1 AND status='failed'",
-                [&bad.script_id],
-                |r| r.get::<_, u32>(0)
-            )
-            .unwrap(),
+        sqlx::query_scalar::<_, i64>(
+            "SELECT error_line FROM codemode_runs WHERE script_id=?1 AND status='failed'",
+        )
+        .bind(&bad.script_id)
+        .fetch_one(&mut h.conn().await)
+        .await
+        .unwrap(),
         3
     );
     assert!(
@@ -387,7 +394,7 @@ impl DomainDispatcher for Block {
 #[tokio::test]
 async fn real_vm_rejects_a_granted_tool_without_a_declaration() {
     let _serial = PROCESSES.lock().await;
-    let mut host = Host::new();
+    let mut host = Host::new().await;
     let (seen, mut calls) = mpsc::unbounded_channel();
     host.ctx.domain = Some(Arc::new(Block {
         seen,
@@ -410,7 +417,7 @@ async fn real_vm_rejects_a_granted_tool_without_a_declaration() {
 #[tokio::test]
 async fn assessment_discovers_granted_domain_tool_without_workspace_access() {
     let _serial = PROCESSES.lock().await;
-    let mut host = Host::new();
+    let mut host = Host::new().await;
     host.ctx.scope = db::activity::Scope::Specify;
     Arc::make_mut(&mut host.ctx.policy).role = CodemodeRole::Assessment;
     let (seen, mut calls) = mpsc::unbounded_channel();
@@ -461,12 +468,12 @@ async fn await_file(path: &Path) -> String {
         }
     })
     .await
-    .expect("fixture observation")
+    .unwrap_or_else(|_| panic!("Timed out waiting for fixture file {}", path.display()))
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn real_vm_fifo_domain_parallel_and_cancel() {
     let _serial = PROCESSES.lock().await;
-    let mut h = Host::new();
+    let mut h = Host::new().await;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let gate = Arc::new(Semaphore::new(0));
     h.ctx.domain = Some(Arc::new(Block {
@@ -537,8 +544,13 @@ async fn real_vm_fifo_domain_parallel_and_cancel() {
     }
     gate.add_permits(2);
     let both = job.await.unwrap();
-    let groups:Vec<(Option<String>,u64)>=h.conn().prepare("SELECT parallel_group,duration_ms FROM conversation_tool_calls WHERE parent_script_id=?1 ORDER BY ordinal").unwrap()
-        .query_map([both.script_id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<Result<_,_>>().unwrap();
+    let groups: Vec<(Option<String>, i64)> = sqlx::query_as(
+        "SELECT parallel_group,duration_ms FROM conversation_tool_calls WHERE parent_script_id=?1 ORDER BY ordinal",
+    )
+    .bind(both.script_id)
+    .fetch_all(&mut h.conn().await)
+    .await
+    .unwrap();
     assert_eq!(groups.len(), 2);
     assert!(groups[0].0.is_some());
     assert_eq!(groups[0].0, groups[1].0);
@@ -557,7 +569,9 @@ async fn real_vm_fifo_domain_parallel_and_cancel() {
 async fn finished_is_not_reap_and_dropped_callers_do_not_abandon_children() {
     let _serial = PROCESSES.lock().await;
     use std::os::unix::fs::PermissionsExt;
-    let h = Host::new();
+    let h = Host::new().await;
+    // Production initializes containment before any concurrent helper admission.
+    harnesses::recover_owned_scopes(&h.root).unwrap();
     let py = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|d| d.join("python3"))
         .find(|p| p.is_file())
@@ -674,14 +688,14 @@ else:
 async fn wait_status(h: &Host, code: &str, status: &str) {
     timeout(Duration::from_secs(10), async {
         loop {
-            let got = h
-                .conn()
-                .query_row(
-                    "SELECT count(*) FROM codemode_runs WHERE code=?1 AND status=?2",
-                    [code, status],
-                    |r| r.get::<_, u32>(0),
-                )
-                .unwrap();
+            let got: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM codemode_runs WHERE code=?1 AND status=?2",
+            )
+            .bind(code)
+            .bind(status)
+            .fetch_one(&mut h.conn().await)
+            .await
+            .unwrap();
             if got == 1 {
                 break;
             }
@@ -925,110 +939,156 @@ fn codemode_parity_config(
     }
 }
 
-fn init_parity_db(root: &Path) {
-    let conn = db::open(root.join("host.sqlite3"), db::Policy::ServiceStartup).unwrap();
-    let tx = db::begin_immediate(&conn).unwrap();
-    db::plan::migrate(&tx).unwrap();
-    tx.commit().unwrap();
-    conn.execute_batch(concat!(
+async fn init_parity_db(root: &Path) {
+    let mut conn = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::ServiceStartup)
+        .await
+        .unwrap();
+    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    db::plan::create_fixture_sqlx(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    sqlx::raw_sql(concat!(
         "PRAGMA foreign_keys = OFF;\n",
-        include_str!("../sql/migrations/005-delivery-gate.sql"),
+        include_str!("fixtures/schema/delivery-gate.sql"),
         "\n",
-        include_str!("../sql/migrations/006-specify.sql"),
+        include_str!("fixtures/schema/specify.sql"),
         "\n",
-        include_str!("../sql/migrations/007-build.sql"),
+        include_str!("fixtures/schema/build.sql"),
         "\n",
-        include_str!("../sql/migrations/010a-lifecycle.sql"),
+        include_str!("fixtures/schema/lifecycle.sql"),
         "\n",
-        include_str!("../sql/migrations/010d-verify.sql"),
+        include_str!("fixtures/schema/verify.sql"),
         "\n",
-        include_str!("../sql/migrations/startup-agent-roles.sql"),
+        include_str!("fixtures/schema/agent-roles.sql"),
         "\nPRAGMA foreign_keys = ON;\n",
     ))
+    .execute(&mut conn)
+    .await
     .unwrap();
-    db::activity::install(&conn).unwrap();
-    db::codemode::install(&conn).unwrap();
+    db::activity::install_sqlx(&mut conn).await.unwrap();
+    db::codemode::install_sqlx(&mut conn).await.unwrap();
 }
 
-fn seed_running_plan_turn(root: &Path, turn_id: &str, selection: &sakti_protocol::AgentSelection) {
-    let conn = db::open(root.join("host.sqlite3"), db::Policy::Delivery).unwrap();
-    conn.execute(
-        "UPDATE plan_turns SET status = 'completed' WHERE status = 'running'",
-        [],
-    )
-    .unwrap();
-    conn.execute(
+async fn seed_running_plan_turn(
+    root: &Path,
+    turn_id: &str,
+    selection: &sakti_protocol::AgentSelection,
+) {
+    let mut conn = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::Delivery)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE plan_turns SET status = 'completed' WHERE status = 'running'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(
         "INSERT INTO plan_turns(request_id, status, user_text) VALUES(?1, 'running', 'hi')",
-        [turn_id],
     )
+    .bind(turn_id)
+    .execute(&mut conn)
+    .await
     .unwrap();
-    conn.execute(
+    sqlx::query(
         "INSERT OR REPLACE INTO plan_answer_selections(request_id, selection_json, configured, explicit)
          VALUES(?1, ?2, 1, 1)",
-        rusqlite::params![turn_id, serde_json::to_string(selection).unwrap()],
     )
+    .bind(turn_id)
+    .bind(serde_json::to_string(selection).unwrap())
+    .execute(&mut conn)
+    .await
     .unwrap();
 }
 
-fn seed_running_verify_run(root: &Path, run_id: &str, selection: &sakti_protocol::AgentSelection) {
-    let conn = db::open(root.join("host.sqlite3"), db::Policy::Delivery).unwrap();
+async fn seed_running_verify_run(
+    root: &Path,
+    run_id: &str,
+    selection: &sakti_protocol::AgentSelection,
+) {
+    let mut conn = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::Delivery)
+        .await
+        .unwrap();
     let mission_id = format!("m-{run_id}");
     let build_id = format!("b-{run_id}");
     let review_id = format!("r-{run_id}");
-    conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
-    conn.execute(
-        "INSERT OR REPLACE INTO specify_approvals(mission_id, revision) VALUES(?1, 1)",
-        [&mission_id],
-    )
-    .unwrap();
-    conn.execute(
+    sqlx::query("PRAGMA foreign_keys = OFF;")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("INSERT OR REPLACE INTO specify_approvals(mission_id, revision) VALUES(?1, 1)")
+        .bind(&mission_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(
         "INSERT OR REPLACE INTO mission_delivery_gate(mission_id, spec_revision, approved_revision, build_id)
          VALUES(?1, 1, 1, ?2)",
-        rusqlite::params![mission_id, build_id],
     )
+    .bind(&mission_id)
+    .bind(&build_id)
+    .execute(&mut conn)
+    .await
     .unwrap();
-    conn.execute(
+    sqlx::query(
         "INSERT OR REPLACE INTO build_authorizations(build_id, mission_id, revision, specification, state, error)
          VALUES(?1, ?2, 1, '{}', 'ready', NULL)",
-        rusqlite::params![build_id, mission_id],
     )
+    .bind(&build_id)
+    .bind(&mission_id)
+    .execute(&mut conn)
+    .await
     .unwrap();
-    conn.execute(
+    sqlx::query(
         "INSERT OR REPLACE INTO lifecycle_state(build_id, phase, round, version, review_id, resume_required, blocker)
          VALUES(?1, 'verify', 1, 1, ?2, 0, NULL)",
-        rusqlite::params![build_id, review_id],
     )
+    .bind(&build_id)
+    .bind(&review_id)
+    .execute(&mut conn)
+    .await
     .unwrap();
-    conn.execute(
+    sqlx::query(
         "INSERT OR REPLACE INTO lifecycle_reviews(review_id, build_id, round, input_json, verdict_json)
          VALUES(?1, ?2, 1, '{}', NULL)",
-        rusqlite::params![review_id, build_id],
     )
+    .bind(&review_id)
+    .bind(&build_id)
+    .execute(&mut conn)
+    .await
     .unwrap();
-    conn.execute(
+    sqlx::query(
         "INSERT OR REPLACE INTO verify_runs(run_id, review_id, kind, direction, state, partial_text, error_code, dispatch)
          VALUES(?1, ?2, 'review', NULL, 'running', '', NULL, NULL)",
-        rusqlite::params![run_id, review_id],
     )
+    .bind(run_id)
+    .bind(&review_id)
+    .execute(&mut conn)
+    .await
     .unwrap();
-    conn.execute(
+    sqlx::query(
         "INSERT OR REPLACE INTO verify_reviewer_bindings(run_id, selection_json) VALUES(?1, ?2)",
-        rusqlite::params![run_id, serde_json::to_string(selection).unwrap()],
     )
+    .bind(run_id)
+    .bind(serde_json::to_string(selection).unwrap())
+    .execute(&mut conn)
+    .await
     .unwrap();
-    conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+    sqlx::query("PRAGMA foreign_keys = ON;")
+        .execute(&mut conn)
+        .await
+        .unwrap();
 }
 
-fn seed_plan_notification(
+async fn seed_plan_notification(
     root: &Path,
     turn_id: &str,
     notif_id: &str,
     selection: &sakti_protocol::AgentSelection,
 ) {
-    seed_running_plan_turn(root, turn_id, selection);
-    let conn = db::open(root.join("host.sqlite3"), db::Policy::Delivery).unwrap();
-    db::codemode::insert_onboarding_notification(
-        &conn,
+    seed_running_plan_turn(root, turn_id, selection).await;
+    let mut conn = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::Delivery)
+        .await
+        .unwrap();
+    db::codemode::insert_onboarding_notification_sqlx(
+        &mut conn,
         &db::codemode::OnboardingNotification {
             notification_id: notif_id.into(),
             project_id: "proj-1".into(),
@@ -1044,12 +1104,16 @@ fn seed_plan_notification(
             created_ms: 1,
         },
     )
+    .await
     .unwrap();
 }
 
-fn notification_is_undelivered(root: &Path, notif_id: &str) -> bool {
-    let conn = db::open(root.join("host.sqlite3"), db::Policy::Observation).unwrap();
-    db::codemode::list_undelivered_onboarding_notifications(&conn)
+async fn notification_is_undelivered(root: &Path, notif_id: &str) -> bool {
+    let mut conn = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::Observation)
+        .await
+        .unwrap();
+    db::codemode::list_undelivered_onboarding_notifications_sqlx(&mut conn)
+        .await
         .unwrap()
         .iter()
         .any(|n| n.notification_id == notif_id)
@@ -1129,7 +1193,7 @@ async fn codex_codemode_exchange_parity_and_guards() {
     let mode_file = script.with_extension("mode");
 
     let (_stop_tx, stop) = watch::channel(false);
-    init_parity_db(&root);
+    init_parity_db(&root).await;
     let host = harnesses::open(&root).unwrap();
     let selection = AgentSelection {
         profile_id: None,
@@ -1143,7 +1207,7 @@ async fn codex_codemode_exchange_parity_and_guards() {
     // 1. Captain Code Mode turn: real helper execution, webSearch allowed, notification marked delivered post-acceptance.
     let turn_ok = uuid::Uuid::new_v4().to_string();
     let notif_ok = uuid::Uuid::new_v4().to_string();
-    seed_plan_notification(&root, &turn_ok, &notif_ok, &selection);
+    seed_plan_notification(&root, &turn_ok, &notif_ok, &selection).await;
     fs::write(&mode_file, "captain_ok").unwrap();
     let (tx, mut rx) = mpsc::channel(16);
     let req = RunRequest {
@@ -1186,14 +1250,14 @@ async fn codex_codemode_exchange_parity_and_guards() {
     }
     assert_eq!(streamed, "CODEX_OK:codex-vibe-ok");
     assert!(
-        !notification_is_undelivered(&root, &notif_ok),
+        !notification_is_undelivered(&root, &notif_ok).await,
         "accepted turn/start must mark notification delivered"
     );
 
     // 2. Verify Code Mode turn: web_search disabled, text deltas suppressed, tool-only empty text succeeds.
     for verify_mode in ["verify_tool_only", "verify_suppressed_text"] {
         let attempt = uuid::Uuid::new_v4().to_string();
-        seed_running_verify_run(&root, &attempt, &selection);
+        seed_running_verify_run(&root, &attempt, &selection).await;
         let verify_cwd = root.join(format!("verify-{attempt}"));
         fs::DirBuilder::new()
             .mode(0o700)
@@ -1244,7 +1308,7 @@ async fn codex_codemode_exchange_parity_and_guards() {
     // 3. Verify rejects webSearch item with PolicyUnsupported.
     {
         let attempt = uuid::Uuid::new_v4().to_string();
-        seed_running_verify_run(&root, &attempt, &selection);
+        seed_running_verify_run(&root, &attempt, &selection).await;
         let verify_cwd = root.join(format!("verify-{attempt}"));
         fs::DirBuilder::new()
             .mode(0o700)
@@ -1308,9 +1372,9 @@ async fn codex_codemode_exchange_parity_and_guards() {
         let turn_id = uuid::Uuid::new_v4().to_string();
         let notif_id = uuid::Uuid::new_v4().to_string();
         if mode == "turn_start_rejected" {
-            seed_plan_notification(&root, &turn_id, &notif_id, &selection);
+            seed_plan_notification(&root, &turn_id, &notif_id, &selection).await;
         } else {
-            seed_running_plan_turn(&root, &turn_id, &selection);
+            seed_running_plan_turn(&root, &turn_id, &selection).await;
         }
         fs::write(&mode_file, mode).unwrap();
         let (tx, _rx) = mpsc::channel(8);
@@ -1347,7 +1411,7 @@ async fn codex_codemode_exchange_parity_and_guards() {
         assert_eq!((err.code, err.dispatch), expected, "mode {mode}");
         if mode == "turn_start_rejected" {
             assert!(
-                notification_is_undelivered(&root, &notif_id),
+                notification_is_undelivered(&root, &notif_id).await,
                 "rejected turn/start must not mark notification delivered"
             );
         }
@@ -1387,7 +1451,7 @@ async fn vibe_codemode_exchange_parity_and_guards() {
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
 
     let (_stop_tx, stop) = watch::channel(false);
-    init_parity_db(&root);
+    init_parity_db(&root).await;
     let host = harnesses::open(&root).unwrap();
     let selection = AgentSelection {
         profile_id: None,
@@ -1401,7 +1465,7 @@ async fn vibe_codemode_exchange_parity_and_guards() {
     // 1. Captain Code Mode turn end-to-end through real codemode_port -> harnesses::mod.rs -> acp::session::exchange_codemode.
     let turn_ok = uuid::Uuid::new_v4().to_string();
     let notif_ok = uuid::Uuid::new_v4().to_string();
-    seed_plan_notification(&root, &turn_ok, &notif_ok, &selection);
+    seed_plan_notification(&root, &turn_ok, &notif_ok, &selection).await;
     fs::write(&mode_file, "captain_ok").unwrap();
     let port = harnesses::toolkits::codemode::port::codemode_port(
         &host,
@@ -1435,14 +1499,14 @@ async fn vibe_codemode_exchange_parity_and_guards() {
     }
     assert_eq!(streamed, "VIBE_OK:codex-vibe-ok");
     assert!(
-        !notification_is_undelivered(&root, &notif_ok),
+        !notification_is_undelivered(&root, &notif_ok).await,
         "accepted session/prompt must mark notification delivered"
     );
 
     // 2. Verify Code Mode turn: text deltas suppressed, tool-only empty text completes cleanly.
     for verify_mode in ["verify_tool_only", "verify_suppressed_text"] {
         let attempt = uuid::Uuid::new_v4().to_string();
-        seed_running_verify_run(&root, &attempt, &selection);
+        seed_running_verify_run(&root, &attempt, &selection).await;
         let verify_cwd = root.join(format!("verify-{attempt}"));
         fs::DirBuilder::new()
             .mode(0o700)
@@ -1491,9 +1555,9 @@ async fn vibe_codemode_exchange_parity_and_guards() {
         let turn_id = uuid::Uuid::new_v4().to_string();
         let notif_id = uuid::Uuid::new_v4().to_string();
         if mode == "missing_ready" {
-            seed_plan_notification(&root, &turn_id, &notif_id, &selection);
+            seed_plan_notification(&root, &turn_id, &notif_id, &selection).await;
         } else {
-            seed_running_plan_turn(&root, &turn_id, &selection);
+            seed_running_plan_turn(&root, &turn_id, &selection).await;
         }
         fs::write(&mode_file, mode).unwrap();
         let port = harnesses::toolkits::codemode::port::codemode_port(
@@ -1531,7 +1595,7 @@ async fn vibe_codemode_exchange_parity_and_guards() {
         );
         if mode == "missing_ready" {
             assert!(
-                notification_is_undelivered(&root, &notif_id),
+                notification_is_undelivered(&root, &notif_id).await,
                 "unready bridge must not mark notification delivered"
             );
         }
@@ -1548,7 +1612,7 @@ async fn vibe_codemode_exchange_parity_and_guards() {
             },
         };
         let turn_id = uuid::Uuid::new_v4().to_string();
-        seed_running_plan_turn(&root, &turn_id, &agy_sel);
+        seed_running_plan_turn(&root, &turn_id, &agy_sel).await;
         let port = harnesses::toolkits::codemode::port::codemode_port(
             &host,
             &turn_id,

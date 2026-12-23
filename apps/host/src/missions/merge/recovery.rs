@@ -9,13 +9,15 @@ use super::{
 
 impl Service {
     async fn end(&self, job: &Job, end: End) -> Res<()> {
-        self.checked(job, move |db, j| store::finish(db, j, end))
-            .await
+        self.checked(job, move |db, j| {
+            Box::pin(async move { store::finish(db, j, end).await })
+        })
+        .await
     }
 
     async fn fail(&self, job: &Job, index: usize, code: &'static str, end: End) -> Res<()> {
         self.checked(job, move |db, j| {
-            store::failure(db, j, index, code, None, end)
+            Box::pin(async move { store::failure(db, j, index, code, None, end).await })
         })
         .await?;
         tracing::warn!(event = "merge_project_blocked", operation_id = %job.id,
@@ -36,7 +38,7 @@ impl Service {
     /// reporting a stale review over a fixable checkout obstruction on another Project.
     async fn preflight(&self, job: &Job, stop: &Stop) -> Res<Option<(Receipts, Vec<bool>)>> {
         let results = self
-            .checked(job, |db, j| store::receipts(db, &j.scope))
+            .checked(job, |db, j| Box::pin(store::receipts_sqlx(db, &j.scope)))
             .await?;
         let mut checkouts = Vec::new();
         let mut problem = None;
@@ -75,7 +77,9 @@ impl Service {
     }
 
     async fn repair_one(&self, job: &Job, index: usize, stop: &Stop) -> Res<()> {
-        let evidence = self.checked(job, store::repair_evidence).await?;
+        let evidence = self
+            .checked(job, |db, job| Box::pin(store::repair_evidence(db, job)))
+            .await?;
         let request = RepairRequest {
             operation_id: job.id.clone(),
             input: job.scope.input.clone(),
@@ -99,7 +103,7 @@ impl Service {
                 )
                 .await;
         }
-        self.checked(job, |_, _| Ok(())).await?;
+        self.checked(job, |_, _| Box::pin(async { Ok(()) })).await?;
         if stopping(stop) {
             return Ok(());
         }
@@ -145,11 +149,15 @@ impl Service {
                 return Ok(());
             }
             return self
-                .checked(job, move |db, j| store::reject(db, j, index, &proof))
+                .checked(job, move |db, j| {
+                    Box::pin(async move { store::reject(db, j, index, &proof).await })
+                })
                 .await;
         }
-        self.checked(job, move |db, j| store::accept(db, j, &proof))
-            .await
+        self.checked(job, move |db, j| {
+            Box::pin(async move { store::accept(db, j, &proof).await })
+        })
+        .await
     }
 
     async fn reconcile(&self, job: &Job, stop: &Stop) -> Res<()> {
@@ -165,15 +173,20 @@ impl Service {
                 .fail(job, index, "repair_interrupted", End::Uncertain)
                 .await;
         }
-        if let Some(effect) = self.checked(job, store::outstanding).await? {
+        if let Some(effect) = self
+            .checked(job, |db, job| Box::pin(store::outstanding(db, job)))
+            .await?
+        {
             let seen = git::observe(job, &effect, stop).await;
             if stopping(stop) {
                 return Ok(());
             }
             match seen {
                 Ok(Observed::Applied) => {
-                    self.checked(job, move |db, j| store::confirm(db, j, &effect))
-                        .await?;
+                    self.checked(job, move |db, j| {
+                        Box::pin(async move { store::confirm(db, j, &effect).await })
+                    })
+                    .await?;
                 }
                 Ok(Observed::Untouched) => {
                     return self
@@ -228,7 +241,9 @@ impl Service {
             };
             let approved = self
                 .checked(job, move |db, j| {
-                    store::accepted(db, j, &j.scope.members[index].project)
+                    Box::pin(async move {
+                        store::accepted(db, j, &j.scope.members[index].project).await
+                    })
                 })
                 .await?;
             let candidate = if let Some(proof) = approved {
@@ -251,14 +266,17 @@ impl Service {
                     Ok(Candidate::Ready(oid)) => oid,
                     Ok(Candidate::Conflict(e)) => {
                         self.checked(job, move |db, j| {
-                            store::failure(
-                                db,
-                                j,
-                                index,
-                                "merge_conflict",
-                                Some(&e),
-                                End::Attention("merge_conflict".into()),
-                            )
+                            Box::pin(async move {
+                                store::failure(
+                                    db,
+                                    j,
+                                    index,
+                                    "merge_conflict",
+                                    Some(&e),
+                                    End::Attention("merge_conflict".into()),
+                                )
+                                .await
+                            })
                         })
                         .await?;
                         tracing::warn!(event = "merge_project_blocked", operation_id = %job.id,
@@ -274,8 +292,10 @@ impl Service {
                 checked_out: checked[index],
             };
             let record = effect.clone();
-            self.checked(job, move |db, j| store::intent(db, j, &record))
-                .await?;
+            self.checked(job, move |db, j| {
+                Box::pin(async move { store::intent(db, j, &record).await })
+            })
+            .await?;
             checkpoint(&self.root, "intent").await;
             let Some((_, now)) = self.preflight(job, stop).await? else {
                 return Ok(());
@@ -297,8 +317,10 @@ impl Service {
             }
             match observed {
                 Ok(Observed::Applied) => {
-                    self.checked(job, move |db, j| store::confirm(db, j, &effect))
-                        .await?;
+                    self.checked(job, move |db, j| {
+                        Box::pin(async move { store::confirm(db, j, &effect).await })
+                    })
+                    .await?;
                     checkpoint(&self.root, "receipt").await;
                 }
                 Ok(Observed::Untouched) => {

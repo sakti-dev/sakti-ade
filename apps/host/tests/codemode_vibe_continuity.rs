@@ -20,6 +20,7 @@ mod vibe_cases {
         },
         workspace::paths::{PathPolicy, ProjectMount},
     };
+    use reylo::sqlx::{self, Connection as _};
     use sakti_protocol::{AgentConfiguration, AgentSelection};
     use sakti_runtime_contract::{
         ContextExchange, DispatchState, RunErrorCode as E, RunEvent, RunPurpose, RunRequest,
@@ -58,7 +59,7 @@ mod vibe_cases {
         mission: String,
     }
     impl App {
-        fn new() -> Self {
+        async fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("host");
             let project = dir.path().join("project");
@@ -82,22 +83,33 @@ mod vibe_cases {
                 "executable":peer,"fingerprint":[stat.dev(),stat.ino(),stat.ctime(),stat.ctime_nsec()],
                 "descriptor":{"agent_id":"mistral-vibe","name":"fixture","availability":"available","models":[],"options":[]}
             }).to_string()).unwrap();
-            let c = db::open(root.join("host.sqlite3"), db::Policy::ServiceStartup).unwrap();
-            c.execute_batch("CREATE TABLE projects(project_id TEXT PRIMARY KEY); INSERT INTO projects VALUES('project');").unwrap();
-            c.execute_batch(include_str!(
-                "../sql/migrations/startup-project-onboarding.sql"
-            ))
-            .unwrap();
-            c.execute(
-                "INSERT INTO onboarding_missions(mission_id,project_id) VALUES(?1,'project')",
-                [&mission],
+            let mut c = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::ServiceStartup)
+                .await
+                .unwrap();
+            sqlx::raw_sql(
+                "CREATE TABLE projects(project_id TEXT PRIMARY KEY); INSERT INTO projects VALUES('project');",
             )
+            .execute(&mut c)
+            .await
             .unwrap();
-            db::activity::install(&c).unwrap();
-            db::codemode::install(&c).unwrap();
-            let tx = db::begin_immediate(&c).unwrap();
-            db::conversation_context::install(&tx).unwrap();
-            tx.commit().unwrap();
+            sqlx::raw_sql(include_str!("fixtures/schema/project-onboarding.sql"))
+                .execute(&mut c)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO onboarding_missions(mission_id,project_id) VALUES(?1,'project')",
+            )
+            .bind(&mission)
+            .execute(&mut c)
+            .await
+            .unwrap();
+            db::activity::install_sqlx(&mut c).await.unwrap();
+            db::codemode::install_sqlx(&mut c).await.unwrap();
+            let mut tx = c.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            db::conversation_context::install_sqlx(&mut tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
             Self {
                 _dir: dir,
                 root,
@@ -118,10 +130,18 @@ mod vibe_cases {
             error: Option<(E, DispatchState)>,
         ) -> Option<Checkpoint> {
             fs::write(self.peer.with_extension("case"), case).unwrap();
-            let c = db::open(self.root.join("host.sqlite3"), db::Policy::Delivery).unwrap();
+            let mut c = db::connect_sqlite(&self.root.join("host.sqlite3"), db::Policy::Delivery)
+                .await
+                .unwrap();
             let op = Uuid::new_v4().to_string();
-            c.execute("INSERT OR REPLACE INTO project_onboarding(project_id,document) VALUES('project',?1)",
-                [json!({"attempt":op,"state":"running"}).to_string()]).unwrap();
+            sqlx::query(
+                "INSERT OR REPLACE INTO project_onboarding(project_id,document) VALUES('project',?1)",
+            )
+            .bind(json!({"attempt":op,"state":"running"}).to_string())
+            .execute(&mut c)
+            .await
+            .unwrap();
+            drop(c);
             let plan = NativePlan {
                 delivery: Some(delivery),
                 turn_context: (delivery != D::Retained || case == "context")
@@ -217,9 +237,23 @@ mod vibe_cases {
             assert_eq!(text, "fresh response");
             let usage = plan.observation.get().unwrap().usage.as_ref().unwrap();
             assert_eq!(usage.occupied_tokens, 4200);
-            let (method,reason,transition,ins,raw):(String,Option<String>,String,String,String) =
-                c.query_row("SELECT instruction_delivery,instruction_refresh_reason,session_transition,instructions,input FROM conversation_context_inputs i JOIN conversation_context_delivery d ON d.input_ordinal=i.ordinal WHERE i.operation_id=?1", [&op],
-                    |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap();
+            let mut c =
+                db::connect_sqlite(&self.root.join("host.sqlite3"), db::Policy::Observation)
+                    .await
+                    .unwrap();
+            let (method, reason, transition, ins, raw): (
+                String,
+                Option<String>,
+                String,
+                String,
+                String,
+            ) = sqlx::query_as(
+                "SELECT instruction_delivery,instruction_refresh_reason,session_transition,instructions,input FROM conversation_context_inputs i JOIN conversation_context_delivery d ON d.input_ordinal=i.ordinal WHERE i.operation_id=?1",
+            )
+            .bind(&op)
+            .fetch_one(&mut c)
+            .await
+            .unwrap();
             assert_eq!(
                 method,
                 match delivery {
@@ -270,7 +304,7 @@ mod vibe_cases {
 
     #[tokio::test]
     async fn vibe_resumes_exact_session_and_only_delivers_needed_envelope() {
-        let app = App::new();
+        let app = App::new().await;
         let first = app
             .run("initial", None, D::FallbackInitial, None)
             .await
@@ -299,7 +333,7 @@ mod vibe_cases {
 
     #[tokio::test]
     async fn vibe_retained_turns_wrap_only_changed_context_and_unsafe_literal_inputs() {
-        let app = App::new();
+        let app = App::new().await;
         let mut cp = app
             .run("initial", None, D::FallbackInitial, None)
             .await
@@ -311,7 +345,7 @@ mod vibe_cases {
 
     #[tokio::test]
     async fn vibe_refuses_unverified_load_and_never_reoffers_rejected_prompt() {
-        let app = App::new();
+        let app = App::new().await;
         let prior = app
             .run("initial", None, D::FallbackInitial, None)
             .await

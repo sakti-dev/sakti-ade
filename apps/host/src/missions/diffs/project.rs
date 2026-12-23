@@ -16,15 +16,18 @@ async fn read(
         .await
         .map_err(|_| Error::DiffTimeout)?
         .map_err(|_| Error::DiffFailed)?;
-    tokio::task::spawn_blocking(move || {
+    tokio::spawn(async move {
         let _permit = permit;
-        let db = store::connect(&service.data)?;
-        let (_, identity) =
-            repository::registered(&db, &project, deadline).map_err(|error| match error {
+        let mut db = store::connect(&service.data).await?;
+        let (_, identity) = repository::registered_async(&mut db, &project, deadline)
+            .await
+            .map_err(|error| match error {
                 repository::Error::Unknown => Error::ProjectNotFound,
                 repository::Error::Unavailable => Error::WorktreeUnavailable,
             })?;
-        read(&service, &identity, deadline)
+        tokio::task::spawn_blocking(move || read(&service, &identity, deadline))
+            .await
+            .map_err(|_| Error::DiffFailed)?
     })
     .await
     .map_err(|_| Error::DiffFailed)?

@@ -1,6 +1,10 @@
 //! One owner for managed script processes, independent of terminal visibility.
 mod discovery;
 mod process;
+#[rustfmt::skip]
+#[allow(dead_code, reason = "Reylo generates additional query methods")]
+#[allow(clippy::clone_on_copy, reason = "Reylo 0.13 clones borrowed query parameters")]
+mod queries;
 
 use std::{
     collections::BTreeMap,
@@ -48,8 +52,8 @@ enum Error {
     Launch,
     Cleanup,
 }
-impl From<rusqlite::Error> for Error {
-    fn from(_: rusqlite::Error) -> Self {
+impl From<reylo::sqlx::Error> for Error {
+    fn from(_: reylo::sqlx::Error) -> Self {
         Self::Unavailable
     }
 }
@@ -145,20 +149,18 @@ impl Scripts {
             };
             Some(project.project_id.clone())
         } else if let Some(attempt) = worker.filter(|_| request.action != Action::Status) {
-            let root = self.root.clone();
-            Some(
-                tokio::task::spawn_blocking(move || -> Result<String> {
-                    let db =
-                        crate::db::open(root.join("host.sqlite3"), crate::db::Policy::Observation)?;
-                    Ok(db.query_row(
-                        "SELECT project_id FROM lifecycle_worker_attempts WHERE attempt_id=?",
-                        [&attempt],
-                        |row| row.get(0),
-                    )?)
-                })
-                .await
-                .map_err(|_| Error::Unavailable)??,
+            let mut db = crate::db::connect_sqlite(
+                &self.root.join("host.sqlite3"),
+                crate::db::Policy::Observation,
             )
+            .await?;
+            let row = queries::get_worker_project::Query {
+                attempt_id: &attempt,
+            }
+            .run(&mut db)
+            .await?
+            .ok_or(Error::Unavailable)?;
+            Some(row.project_id)
         } else {
             None
         };
@@ -184,12 +186,10 @@ impl Scripts {
             )
         });
         let filter = project.clone();
-        let mut projects = tokio::task::spawn_blocking(move || match scope {
-            Scope::Mission(id) => discovery::catalog(&root, &id, filter.as_deref()),
-            Scope::Project(id) => discovery::project_catalog(&root, &id),
-        })
-        .await
-        .map_err(|_| Error::Unavailable)??;
+        let mut projects = match scope {
+            Scope::Mission(id) => discovery::catalog(root, id, filter.as_deref()).await?,
+            Scope::Project(id) => discovery::project_catalog(&root, &id).await?,
+        };
         if let Some(ctx) = &command {
             projects.retain(|p| ctx.policy.projects.iter().any(|m| m.project_id == p.id));
         }

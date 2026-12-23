@@ -92,7 +92,7 @@ async fn blockers(
     if !canonical(&mid) || query.is_some() {
         return Err(Error::Invalid);
     }
-    let value = store::read(root, move |db| store::blockers(db, mid)).await?;
+    let value = store::read(root, async move |db| store::blockers(db, mid).await).await?;
     Ok(response(StatusCode::OK, value))
 }
 
@@ -106,8 +106,8 @@ async fn history(
         return Err(Error::Invalid);
     }
     let (cursor, limit) = page(query)?;
-    let value = store::read(root, move |db| {
-        store::history(db, mid, sid, cursor.as_deref(), limit)
+    let value = store::read(root, async move |db| {
+        store::history(db, mid, sid, cursor.as_deref(), limit).await
     })
     .await?;
     Ok(response(StatusCode::OK, value))
@@ -122,6 +122,9 @@ async fn detail(
     if !canonical(&mid) || !slice_id(&sid) || !canonical(&aid) || query.is_some() {
         return Err(Error::Invalid);
     }
-    let value = store::read(root, move |db| store::detail(db, mid, sid, &aid)).await?;
+    let value = store::read(root, async move |db| {
+        store::detail(db, mid, sid, &aid).await
+    })
+    .await?;
     Ok(response(StatusCode::OK, value))
 }

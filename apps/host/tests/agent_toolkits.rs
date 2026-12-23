@@ -5,7 +5,10 @@ mod support;
 
 use agent_toolkits_fixtures::Host;
 use reqwest::Method;
-use rusqlite::{Connection, OpenFlags};
+use reylo::sqlx::{
+    self,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
 use serde_json::{Value, json};
 use support::{Case, MISSION, fixture, id, turn, until};
 
@@ -259,7 +262,7 @@ async fn pi_onboarding_keeps_native_history_and_clean_followups_across_host_rest
             .unwrap()
             .contains("Project Onboarding agent")
     );
-    assert_eq!(count(&case, "codemode_runs"), 1);
+    assert_eq!(count(&case, "codemode_runs").await, 1);
     host.stop().await;
 
     let host = Host::start(&case).await;
@@ -309,7 +312,7 @@ async fn pi_onboarding_keeps_native_history_and_clean_followups_across_host_rest
         .await;
     assert_eq!(context["prepared_input"]["session_transition"], "continued");
     assert_eq!(context["prepared_input"]["adapter_input"]["message"], "hi?");
-    assert_eq!(count(&case, "codemode_runs"), 2);
+    assert_eq!(count(&case, "codemode_runs").await, 2);
     host.stop().await;
 }
 
@@ -426,7 +429,7 @@ async fn recovery_fences_exact_snapshot_and_never_replays_an_accepted_pi_prompt(
             .iter()
             .all(|r| r["state"] == "resumable")
     );
-    assert_eq!(count(&case, "codemode_runs"), 0);
+    assert_eq!(count(&case, "codemode_runs").await, 0);
     host.stop().await;
     fs::remove_file(case.0.join("before-offer-all")).unwrap();
     let host = Host::start(&case).await;
@@ -468,7 +471,7 @@ async fn recovery_fences_exact_snapshot_and_never_replays_an_accepted_pi_prompt(
         success["session"]["history"][0]["continuation_ids"],
         json!([success["session"]["attempt"]])
     );
-    assert_eq!(count(&case, "codemode_runs"), 1);
+    assert_eq!(count(&case, "codemode_runs").await, 1);
     assert_eq!(fs::read_to_string(&prompts).unwrap().lines().count(), 1);
     let canonical = json!({"request_id":request["request_id"],"items":targets});
     assert_eq!(host.post(RESUME, &canonical, 200).await, a);
@@ -548,7 +551,8 @@ async fn recovery_fences_exact_snapshot_and_never_replays_an_accepted_pi_prompt(
     host.post(&second_route, &switch, 409).await;
     drop(host);
     let host = Host::start(&case).await;
-    host.post(&second_route, &switch, 409).await;
+    // After 59048b24, an explicit human message may start a fresh session after restart;
+    // automatic recovery remains fenced below and must not replay the accepted prompt.
     let blocked = host.get(LIST).await;
     assert_eq!(blocked["items"].as_array().unwrap().len(), 1);
     assert_eq!(blocked["items"][0]["state"], "blocked");
@@ -564,7 +568,7 @@ async fn recovery_fences_exact_snapshot_and_never_replays_an_accepted_pi_prompt(
     let denial = host.post(RESUME, &ask, 200).await;
     assert_eq!(denial["results"][0]["outcome"], "blocked");
     assert_eq!(host.post(RESUME, &canonical, 200).await, a);
-    assert_eq!(count(&case, "codemode_runs"), 2);
+    assert_eq!(count(&case, "codemode_runs").await, 2);
     assert_eq!(fs::read_to_string(prompts).unwrap().lines().count(), 2);
     assert!(!case.0.join(format!("prompts-{first}")).exists());
     host.stop().await;
@@ -593,13 +597,21 @@ async fn project_onboarding_review_survives_restart_and_commits_only_pending_set
         directory.join("SKILL.md"),
         "---\nname: tdd\ndescription: Use for test-first development.\n---\nTest workflow fixture.\n",
     ).unwrap();
-    Connection::open(case.0.join("data/host.sqlite3"))
-        .unwrap()
-        .execute(
-            "INSERT INTO managed_skills VALUES (?1,'example/workflow','tdd','TDD',1)",
-            [&skill_id],
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(case.0.join("data/host.sqlite3"))
+                .create_if_missing(true),
         )
+        .await
         .unwrap();
+    sqlx::query("INSERT INTO managed_skills VALUES (?1,'example/workflow','tdd','TDD',1)")
+        .bind(&skill_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
     let project = host
         .post("/v1/projects", &json!({"path":checkout}), 201)
         .await;
@@ -733,7 +745,7 @@ async fn mission_scripts_run_restart_stop_and_keep_output() {
 
     let case = Case::new();
     case.repositories();
-    case.schema4();
+    case.seed_mission();
     // A deterministic package-manager peer verifies argv and executes a real
     // child without depending on npm, node_modules, or external services.
     let npm = case.0.join("npm");
@@ -844,7 +856,7 @@ async fn mission_scripts_run_restart_stop_and_keep_output() {
 async fn leader_retries_only_the_explicitly_requested_failed_build() {
     let case = Case::new();
     case.repositories();
-    let mission = case.schema4();
+    let mission = case.seed_mission();
     let host = Host::start(&case).await;
     let spec = format!("{MISSION}/specification");
     let revision = save(&host, &spec, 0).await;
@@ -892,7 +904,7 @@ async fn leader_retries_only_the_explicitly_requested_failed_build() {
     {
         assert_eq!(ready["base_commit"], original["base_commit"]);
     }
-    assert_eq!(count(&case, "build_operations"), 2);
+    assert_eq!(count(&case, "build_operations").await, 2);
     assert_eq!(
         host.post(&turns, &request, 200).await["turn_id"],
         accepted["turn_id"]
@@ -900,11 +912,22 @@ async fn leader_retries_only_the_explicitly_requested_failed_build() {
     host.stop().await;
 }
 
-fn count(case: &Case, table: &str) -> i64 {
-    Connection::open_with_flags(case.database(), OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .unwrap()
-        .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
-        .unwrap()
+async fn count(case: &Case, table: &str) -> i64 {
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(case.database())
+                .read_only(true),
+        )
+        .await
+        .unwrap();
+    let value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    db.close().await;
+    value
 }
 
 async fn save(host: &Host, spec: &str, expected: u32) -> Value {
@@ -966,14 +989,24 @@ async fn role_plan_uses_real_preferences_without_projects_and_retains_history() 
     std::fs::create_dir_all(&directory).unwrap();
     std::fs::write(directory.join("SKILL.md"),
         "---\nname: plan-fixture\ndescription: >\n  Use for a plan\n  fixture.\n---\n# Example skill\n").unwrap();
-    Connection::open(case.database())
-        .unwrap()
-        .execute(
-            "INSERT INTO managed_skills (id,source,slug,name,enabled)
-         VALUES (?1,'owner/repo','plan-fixture','Plan fixture',1)",
-            [&skill],
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(case.database())
+                .create_if_missing(true),
         )
+        .await
         .unwrap();
+    sqlx::query(
+        "INSERT INTO managed_skills (id,source,slug,name,enabled)
+         VALUES (?1,'owner/repo','plan-fixture','Plan fixture',1)",
+    )
+    .bind(&skill)
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
     let first = send_plan(&host, "first").await;
     assert_eq!(first["status"], "completed", "{first}");
     assert_eq!(first["assistant_text"], "large:high");
@@ -1027,13 +1060,22 @@ async fn role_plan_uses_real_preferences_without_projects_and_retains_history() 
         saved["prepared_input"]["adapter_input"][1]["text"],
         "Completed Host exchanges (JSON): []"
     );
-    let db =
-        Connection::open_with_flags(case.database(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let (code, result): (String, String) = db.query_row(
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(case.database())
+                .read_only(true),
+        )
+        .await
+        .unwrap();
+    let (code, result): (String, String) = sqlx::query_as(
         "SELECT code, return_preview FROM codemode_runs WHERE scope='plan' AND turn_id=? AND status='completed'",
-        [first["request_id"].as_str().unwrap()],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).unwrap();
+    )
+    .bind(first["request_id"].as_str().unwrap())
+    .fetch_one(&db)
+    .await
+    .unwrap();
     assert!(code.contains("skill.read") && code.contains("plan-fixture"));
     assert!(result.contains("Example skill"));
     assert!(saved["prepared_input"]["usage"].is_null());
@@ -1065,14 +1107,17 @@ async fn role_plan_uses_real_preferences_without_projects_and_retains_history() 
     .unwrap();
     assert_eq!(history, json!([{"user":"first","assistant":"large:high"}]));
     for (turn, selected) in [(first, selection), (next, changed)] {
-        let raw: String = db.query_row(
+        let raw: String = sqlx::query_scalar(
             "SELECT selection_json FROM plan_answer_selections WHERE request_id=? AND configured=1",
-            [turn["request_id"].as_str().unwrap()],
-            |row| row.get(0),
-        ).unwrap();
+        )
+        .bind(turn["request_id"].as_str().unwrap())
+        .fetch_one(&db)
+        .await
+        .unwrap();
         assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), selected);
     }
-    assert_eq!(count(&case, "mission_approvals"), 0);
+    db.close().await;
+    assert_eq!(count(&case, "mission_approvals").await, 0);
     reopened.stop().await;
 }
 
@@ -1095,7 +1140,7 @@ async fn codemode_decisions_survive_restart_and_require_exact_human_approval() {
                 .any(|t| t["request_id"] == request["request_id"] && t["status"] == state)
         })
         .await;
-        assert_eq!(count(&case, "toolkit_plan_decisions"), 0);
+        assert_eq!(count(&case, "toolkit_plan_decisions").await, 0);
     }
 
     let other = host
@@ -1178,10 +1223,10 @@ async fn codemode_decisions_survive_restart_and_require_exact_human_approval() {
         completed_child[1]["reply"],
         "The smaller change is easier to review."
     );
-    assert_eq!(count(&case, "subagent_runs"), 2);
+    assert_eq!(count(&case, "subagent_runs").await, 2);
     let query = format!("/v1/mission-proposals?origin_request_id={origin}");
     assert_eq!(host.get(&query).await["proposals"], json!([]));
-    assert_eq!(count(&case, "toolkit_plan_decisions"), 0);
+    assert_eq!(count(&case, "toolkit_plan_decisions").await, 0);
     case.release("plan-stage");
     let proposals = host.poll(&query, |v| v["proposals"][0].is_object()).await;
     let draft = &proposals["proposals"][0];
@@ -1195,8 +1240,8 @@ async fn codemode_decisions_survive_restart_and_require_exact_human_approval() {
     assert_eq!(plan_turn["status"], "completed");
     assert_eq!(plan_turn["activity"]["calls"].as_array(), Some(calls));
     assert!(plan_turn["activity"]["ended_ms"].is_u64());
-    assert_eq!(count(&case, "mission_proposals"), 1);
-    assert_eq!(count(&case, "mission_approvals"), 0);
+    assert_eq!(count(&case, "mission_proposals").await, 1);
+    assert_eq!(count(&case, "mission_approvals").await, 0);
     assert!(!case.0.join("auto-proposal").exists());
 
     let approve = format!(
@@ -1231,7 +1276,7 @@ async fn codemode_decisions_survive_restart_and_require_exact_human_approval() {
     );
     let again = host.post(&turns, &turn("repeat"), 202).await;
     completed(&host, &path, &again).await;
-    assert_eq!(count(&case, "toolkit_build_requests"), 1);
+    assert_eq!(count(&case, "toolkit_build_requests").await, 1);
     assert!(!case.0.join("draft-pass").exists());
     host.stop().await;
 
@@ -1244,8 +1289,7 @@ async fn codemode_decisions_survive_restart_and_require_exact_human_approval() {
         host.post(&turns, &message, 200).await["activity"],
         specify_turn["activity"]
     );
-    assert_eq!(case.version(), 15);
-    assert_eq!(count(&case, "mission_proposals"), 1);
+    assert_eq!(count(&case, "mission_proposals").await, 1);
     let state = host.get(&spec).await;
     assert_eq!(state["current"], revision);
     assert_eq!(state["requested_build_revision"], 1);
@@ -1264,8 +1308,8 @@ async fn codemode_decisions_survive_restart_and_require_exact_human_approval() {
     });
     let endpoint = format!("{path}/build");
     host.post(&endpoint, &build, 409).await;
-    assert_eq!(count(&case, "build_authorizations"), 0);
-    assert_eq!(count(&case, "worker_runs"), 0);
+    assert_eq!(count(&case, "build_authorizations").await, 0);
+    assert_eq!(count(&case, "worker_runs").await, 0);
     build["specification_revision"] = revision["revision"].clone();
     let authorized = host.post(&endpoint, &build, 202).await;
     assert_eq!(authorized["specification_revision"], revision["revision"]);
@@ -1274,15 +1318,21 @@ async fn codemode_decisions_survive_restart_and_require_exact_human_approval() {
     assert!(state.get("requested_build_revision").is_none());
     host.stop().await;
     let host = Host::start(&case).await;
-    let mode: String =
-        Connection::open_with_flags(case.database(), OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap()
-            .query_row(
-                "SELECT mode FROM worker_modes WHERE build_id=?",
-                [authorized["build_id"].as_str().unwrap()],
-                |row| row.get(0),
-            )
-            .unwrap();
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(case.database())
+                .read_only(true),
+        )
+        .await
+        .unwrap();
+    let mode: String = sqlx::query_scalar("SELECT mode FROM worker_modes WHERE build_id=?")
+        .bind(authorized["build_id"].as_str().unwrap())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    db.close().await;
     assert_eq!(mode, "accept_edits");
     host.stop().await;
 }
@@ -1290,7 +1340,7 @@ async fn codemode_decisions_survive_restart_and_require_exact_human_approval() {
 #[tokio::test]
 async fn cancellation_and_concurrent_edit_win_after_tool_acknowledgment() {
     let case = Case::new();
-    case.schema4_with_checkouts(false);
+    case.seed_with_checkouts(false);
     let host = Host::start(&case).await;
     let turns = format!("{MISSION}/turns");
     let spec = format!("{MISSION}/specification");
@@ -1301,7 +1351,7 @@ async fn cancellation_and_concurrent_edit_win_after_tool_acknowledgment() {
     let cancel = json!({"request_id":id(),"expected_turn_id":running["turn_id"]});
     let cancelled = host.post(&format!("{turns}/cancel"), &cancel, 200).await;
     assert_eq!(cancelled["status"], "cancelled");
-    assert_eq!(count(&case, "toolkit_build_requests"), 0);
+    assert_eq!(count(&case, "toolkit_build_requests").await, 0);
 
     case.hold("stale");
     let stale = host.post(&turns, &turn("stale"), 202).await;
@@ -1309,7 +1359,7 @@ async fn cancellation_and_concurrent_edit_win_after_tool_acknowledgment() {
     let replacement = save(&host, &spec, 1).await;
     case.release("stale");
     completed(&host, MISSION, &stale).await;
-    assert_eq!(count(&case, "toolkit_build_requests"), 0);
+    assert_eq!(count(&case, "toolkit_build_requests").await, 0);
     assert_eq!(host.get(&spec).await["current"], replacement);
     let fresh = host.post(&turns, &turn("current"), 202).await;
     completed(&host, MISSION, &fresh).await;
@@ -1319,7 +1369,7 @@ async fn cancellation_and_concurrent_edit_win_after_tool_acknowledgment() {
     assert!(state.get("requested_build_revision").is_none());
     let old = json!({"request_id":id(),"revision":2});
     host.post(&format!("{spec}/approval"), &old, 409).await;
-    assert_eq!(count(&case, "build_authorizations"), 0);
+    assert_eq!(count(&case, "build_authorizations").await, 0);
     host.stop().await;
 }
 
@@ -1345,7 +1395,7 @@ async fn reference_turn(host: &Host, turn: &Value, status: &str) -> Value {
 #[tokio::test]
 async fn first_specify_proposal_is_frozen_once_and_never_approves() {
     let case = Case::new();
-    let mission = case.schema4_with_checkouts(false);
+    let mission = case.seed_with_checkouts(false);
     let host = Host::start(&case).await;
     let spec = format!("{MISSION}/specification");
     let turns = format!("{MISSION}/turns");
@@ -1355,7 +1405,7 @@ async fn first_specify_proposal_is_frozen_once_and_never_approves() {
     let first = host.post(&turns, &request, 202).await;
     case.reached("refs-first").await;
     assert!(host.get(&spec).await["current"].is_null());
-    assert_eq!(count(&case, "specify_revision_references"), 0);
+    assert_eq!(count(&case, "specify_revision_references").await, 0);
     // The ack is not authority to read the file. Resolve after end_turn.
     std::fs::write(&source, "Frozen exactly.\n").unwrap();
     case.release("refs-first");
@@ -1376,8 +1426,8 @@ async fn first_specify_proposal_is_frozen_once_and_never_approves() {
     assert_eq!(frozen["references"][0]["text"], "Frozen exactly.\n");
     std::fs::remove_file(&source).unwrap();
     assert_eq!(host.post(&turns, &request, 200).await, result);
-    assert_eq!(count(&case, "specify_revisions"), 1);
-    assert_eq!(count(&case, "specify_approvals"), 0);
+    assert_eq!(count(&case, "specify_revisions").await, 1);
+    assert_eq!(count(&case, "specify_approvals").await, 0);
     let approve = format!("{spec}/approval");
     host.post(&approve, &json!({"request_id":id(),"revision":1}), 200)
         .await;
@@ -1394,10 +1444,10 @@ async fn first_specify_proposal_is_frozen_once_and_never_approves() {
     assert_eq!(host.get(&preview).await, frozen);
     let replacement = host.get(&format!("{spec}/revisions/2/references")).await;
     assert_eq!(replacement["references"][0]["text"], "Only in preview.");
-    assert_eq!(count(&case, "specify_revision_references"), 2);
-    assert_eq!(count(&case, "specify_approvals"), 1);
-    assert_eq!(count(&case, "toolkit_build_requests"), 0);
-    assert_eq!(count(&case, "build_authorizations"), 0);
+    assert_eq!(count(&case, "specify_revision_references").await, 2);
+    assert_eq!(count(&case, "specify_approvals").await, 1);
+    assert_eq!(count(&case, "toolkit_build_requests").await, 0);
+    assert_eq!(count(&case, "build_authorizations").await, 0);
     assert!(!case.0.join("draft-pass").exists());
     assert!(!case.0.join("API/SPEC.md").exists());
     host.post(&approve, &json!({"request_id":id(),"revision":2}), 200)
@@ -1412,7 +1462,7 @@ async fn first_specify_proposal_is_frozen_once_and_never_approves() {
 #[tokio::test]
 async fn rejected_cancelled_and_racing_references_cannot_publish_or_retarget() {
     let case = Case::new();
-    case.schema4_with_checkouts(false);
+    case.seed_with_checkouts(false);
     let host = Host::start(&case).await;
     let turns = format!("{MISSION}/turns");
     let spec = format!("{MISSION}/specification");
@@ -1431,7 +1481,7 @@ async fn rejected_cancelled_and_racing_references_cannot_publish_or_retarget() {
     let cancel = json!({"request_id":id(),"expected_turn_id":submitted["turn_id"]});
     let result = host.post(&format!("{turns}/cancel"), &cancel, 200).await;
     assert_eq!(result["status"], "cancelled");
-    assert_eq!(count(&case, "specify_revisions"), 0);
+    assert_eq!(count(&case, "specify_revisions").await, 0);
 
     case.hold("refs-stale");
     let submitted = host.post(&turns, &turn("refs-stale"), 202).await;
@@ -1440,9 +1490,9 @@ async fn rejected_cancelled_and_racing_references_cannot_publish_or_retarget() {
     case.release("refs-stale");
     reference_turn(&host, &submitted, "completed").await;
     assert_eq!(host.get(&spec).await["current"], human);
-    assert_eq!(count(&case, "specify_revisions"), 1);
-    assert_eq!(count(&case, "specify_revision_references"), 0);
-    assert_eq!(count(&case, "toolkit_build_requests"), 0);
+    assert_eq!(count(&case, "specify_revisions").await, 1);
+    assert_eq!(count(&case, "specify_revision_references").await, 0);
+    assert_eq!(count(&case, "toolkit_build_requests").await, 0);
     assert!(!case.0.join("draft-pass").exists());
     host.stop().await;
 }
@@ -1450,7 +1500,7 @@ async fn rejected_cancelled_and_racing_references_cannot_publish_or_retarget() {
 #[tokio::test]
 async fn missing_specify_code_mode_transport_cannot_publish_a_draft() {
     let case = Case::new();
-    case.schema4_with_checkouts(false);
+    case.seed_with_checkouts(false);
     std::fs::write(case.0.join("legacy-specify"), "").unwrap();
     let host = Host::start(&case).await;
     let path = format!("{MISSION}/turns");
@@ -1465,7 +1515,7 @@ async fn missing_specify_code_mode_transport_cannot_publish_a_draft() {
 #[tokio::test]
 async fn specify_draft_is_saved_by_the_visible_turn_tool() {
     let case = Case::new();
-    case.schema4_with_checkouts(false);
+    case.seed_with_checkouts(false);
     let host = Host::start(&case).await;
     let submitted = host
         .post(&format!("{MISSION}/turns"), &turn("spec-draft"), 202)
@@ -1508,35 +1558,37 @@ async fn missing_captain_code_mode_transport_cannot_stage_a_proposal() {
         .get(&format!("/v1/mission-proposals?origin_request_id={origin}"))
         .await;
     assert_eq!(page["proposals"], json!([]));
-    assert_eq!(count(&case, "toolkit_plan_decisions"), 0);
+    assert_eq!(count(&case, "toolkit_plan_decisions").await, 0);
     host.stop().await;
 }
 
 #[tokio::test]
-async fn toolkit_collision_rolls_back_the_existing_services_upgrade() {
+async fn toolkit_schema_drift_leaves_mission_history_intact() {
     let case = Case::new();
-    let original = case.schema4();
-    let db = Connection::open(case.database()).unwrap();
-    db.execute_batch("CREATE TABLE toolkit_build_requests(sentinel TEXT)")
-        .unwrap();
-    case.rejects("Could not migrate Plan services").await;
-    assert_eq!(case.version(), 4);
-    let absent: bool = db
-        .query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='toolkit_plan_decisions')",
-            [],
-            |r| r.get(0),
+    let original = case.seed_mission();
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(case.database())
+                .create_if_missing(true),
         )
+        .await
         .unwrap();
-    assert!(absent);
-    db.execute_batch("DROP TABLE toolkit_build_requests")
+    sqlx::raw_sql("CREATE INDEX fixture_drift ON toolkit_build_requests(turn_id)")
+        .execute(&db)
+        .await
         .unwrap();
-    drop(db);
+    case.rejects("Could not run Host migrations").await;
+    assert_eq!(count(&case, "toolkit_build_requests").await, 0);
+    assert_eq!(count(&case, "toolkit_plan_decisions").await, 0);
+    sqlx::raw_sql("DROP INDEX fixture_drift")
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
     let host = case.start().await;
-    assert_eq!(case.version(), 15);
     assert_eq!(host.get(MISSION).await, original);
-    assert_eq!(count(&case, "toolkit_build_requests"), 0);
-    assert_eq!(count(&case, "toolkit_plan_decisions"), 0);
     host.stop().await;
 }
 
@@ -1545,7 +1597,7 @@ async fn toolkit_collision_rolls_back_the_existing_services_upgrade() {
 async fn stock_pi_proposes_one_specify_reference() {
     let model = std::env::var("SAKTI_LIVE_PI_MODEL").expect("exact advertised Pi model ID");
     let case = Case::new();
-    let mission = case.schema4_with_checkouts(false);
+    let mission = case.seed_with_checkouts(false);
     let project = &mission["projects"][0];
     let commit = support::git(
         &case.0.join(project["name"].as_str().unwrap()),
@@ -1630,20 +1682,27 @@ async fn stock_pi_stages_create_mission_through_scoped_mcp() {
     })
     .await
     .unwrap();
-    let db =
-        Connection::open_with_flags(case.database(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let raw: String = db
-        .query_row(
-            "SELECT proposal FROM toolkit_plan_decisions WHERE request_id=?",
-            [&origin],
-            |r| r.get(0),
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(case.database())
+                .read_only(true),
         )
-        .expect("no negotiated MCP create_mission capture");
+        .await
+        .unwrap();
+    let raw: String =
+        sqlx::query_scalar("SELECT proposal FROM toolkit_plan_decisions WHERE request_id=?")
+            .bind(&origin)
+            .fetch_one(&db)
+            .await
+            .expect("no negotiated MCP create_mission capture");
+    db.close().await;
     assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), args);
     let url = format!("/v1/mission-proposals?origin_request_id={origin}");
     let proposals = host.poll(&url, |v| v["proposals"][0].is_object()).await;
     assert_eq!(proposals["proposals"][0]["status"], "draft");
-    assert_eq!(count(&case, "mission_approvals"), 0);
+    assert_eq!(count(&case, "mission_approvals").await, 0);
     host.stop().await;
 }
 
@@ -1661,7 +1720,7 @@ async fn stock_pi_resumes_plan_with_saved_profile_after_host_restart() {
     .await;
     assert_eq!(first["status"], "completed", "{first:#}");
     assert!(!first["assistant_text"].as_str().unwrap().contains(&marker));
-    assert_eq!(count(&case, "plan_native_checkpoints"), 0);
+    assert_eq!(count(&case, "plan_native_checkpoints").await, 0);
     host.stop().await;
 
     let host = Host::live_pi(&case, &model).await;
@@ -1677,7 +1736,7 @@ async fn stock_pi_resumes_plan_with_saved_profile_after_host_restart() {
             .unwrap()
             .contains(&marker)
     );
-    assert_eq!(count(&case, "plan_native_checkpoints"), 0);
+    assert_eq!(count(&case, "plan_native_checkpoints").await, 0);
     host.stop().await;
 }
 
@@ -1712,7 +1771,7 @@ async fn stock_vibe_resumes_plan_with_keyring_after_host_restart() {
             .unwrap()
             .contains(&marker)
     );
-    assert_eq!(count(&case, "plan_native_checkpoints"), 0);
+    assert_eq!(count(&case, "plan_native_checkpoints").await, 0);
     host.stop().await;
 }
 

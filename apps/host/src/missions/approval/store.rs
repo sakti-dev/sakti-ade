@@ -1,6 +1,6 @@
 use super::{Code, Res, STORE, conflict};
 use crate::{db, lifecycle_contract::PermissionMode};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use reylo::sqlx::{self, SqliteConnection};
 use sakti_protocol::{
     AgentSelection, ApprovalResult, ApproveMissionProposal, Exploration, LeaderAttempt, Mission,
     MissionPhase, MissionProposal, ProposalConflictCode, ProposalStatus,
@@ -13,8 +13,10 @@ pub(super) fn uuid() -> String {
     Uuid::new_v4().to_string()
 }
 
-pub(super) fn connect(path: &Path) -> Res<Connection> {
-    db::open(path, db::Policy::ApprovalOrLifecycle).map_err(Into::into)
+pub(super) async fn connect(path: &Path) -> Res<SqliteConnection> {
+    db::connect_sqlite(path, db::Policy::ApprovalOrLifecycle)
+        .await
+        .map_err(Into::into)
 }
 
 fn json<T: Serialize + ?Sized>(v: &T) -> Res<String> {
@@ -60,10 +62,13 @@ impl Operation {
         })
     }
 
-    pub(super) fn replay(&self, c: &Connection) -> Res<Option<String>> {
-        let previous = c.query_row("SELECT operation,target,payload,result_id FROM mission_operations WHERE request_id=?1",
-            [&self.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_,
-                    String>(3)?))).optional()?;
+    pub(super) async fn replay(&self, c: &mut SqliteConnection) -> Res<Option<String>> {
+        let previous: Option<(String, String, String, String)> = sqlx::query_as(
+            "SELECT operation,target,payload,result_id FROM mission_operations WHERE request_id=?1",
+        )
+        .bind(&self.id)
+        .fetch_optional(c)
+        .await?;
         match previous {
             None => Ok(None),
             Some((route, target, payload, result))
@@ -75,33 +80,48 @@ impl Operation {
         }
     }
 
-    pub(super) fn proposal(&self, c: &Connection) -> Res<Option<MissionProposal>> {
-        self.replay(c)?.map(|id| proposal(c, &id)).transpose()
+    pub(super) async fn proposal(&self, c: &mut SqliteConnection) -> Res<Option<MissionProposal>> {
+        match self.replay(c).await? {
+            Some(id) => proposal(c, &id).await.map(Some),
+            None => Ok(None),
+        }
     }
 
-    pub(super) fn record(&self, c: &Transaction<'_>, id: &str) -> Res<()> {
-        c.execute("INSERT INTO mission_operations(request_id,operation,target,payload,result_id) VALUES(?1,?2,?3,?4,?5)",
-            params![self.id, self.kind, self.target, self.payload, id])?;
+    pub(super) async fn record(&self, c: &mut SqliteConnection, id: &str) -> Res<()> {
+        sqlx::query("INSERT INTO mission_operations(request_id,operation,target,payload,result_id) VALUES(?1,?2,?3,?4,?5)")
+            .bind(&self.id)
+            .bind(self.kind)
+            .bind(&self.target)
+            .bind(&self.payload)
+            .bind(id)
+            .execute(c)
+            .await?;
         Ok(())
     }
 }
 
-pub(super) fn by_origin(c: &Connection, id: &str) -> Res<Option<MissionProposal>> {
-    c.query_row(
-        "SELECT proposal_id FROM mission_proposals WHERE origin_id=?1",
-        [id],
-        |r| r.get::<_, String>(0),
-    )
-    .optional()?
-    .map(|v| proposal(c, &v))
-    .transpose()
+pub(super) async fn by_origin(c: &mut SqliteConnection, id: &str) -> Res<Option<MissionProposal>> {
+    let v: Option<String> =
+        sqlx::query_scalar("SELECT proposal_id FROM mission_proposals WHERE origin_id=?1")
+            .bind(id)
+            .fetch_optional(&mut *c)
+            .await?;
+    match v {
+        Some(id) => proposal(c, &id).await.map(Some),
+        None => Ok(None),
+    }
 }
 
-pub(super) fn proposal(c: &Connection, id: &str) -> Res<MissionProposal> {
-    let (raw,
-        mission_id) = c.query_row("SELECT r.draft_json,a.mission_id FROM mission_proposals p JOIN mission_revisions r ON (p.proposal_id,p.current_revision)=(r.proposal_id,r.revision) LEFT JOIN mission_approvals a ON a.proposal_id=p.proposal_id WHERE p.proposal_id=?1",
-        [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_,
-                Option<String>>(1)?))).optional()?.ok_or(Code("proposal_not_found"))?;
+pub(super) async fn proposal(c: &mut SqliteConnection, id: &str) -> Res<MissionProposal> {
+    let (raw, mission_id): (String, Option<String>) = sqlx::query_as(
+        "SELECT r.draft_json,a.mission_id FROM mission_proposals p
+         JOIN mission_revisions r ON (p.proposal_id,p.current_revision)=(r.proposal_id,r.revision)
+         LEFT JOIN mission_approvals a ON a.proposal_id=p.proposal_id WHERE p.proposal_id=?1",
+    )
+    .bind(id)
+    .fetch_optional(c)
+    .await?
+    .ok_or(Code("proposal_not_found"))?;
     let mut p: MissionProposal = parse(raw)?;
     if mission_id.is_some() {
         p.status = ProposalStatus::Approved;
@@ -110,34 +130,47 @@ pub(super) fn proposal(c: &Connection, id: &str) -> Res<MissionProposal> {
     Ok(p)
 }
 
-fn snapshot(c: &Transaction<'_>, p: &MissionProposal, evidence: &[Exploration]) -> Res<()> {
-    c.execute("INSERT INTO mission_revisions(proposal_id,revision,draft_json,evidence_json) VALUES(?1,?2,?3,?4)",
-        params![p.proposal_id, p.revision, json(p)?, json(evidence)?])?;
+async fn snapshot(
+    c: &mut SqliteConnection,
+    p: &MissionProposal,
+    evidence: &[Exploration],
+) -> Res<()> {
+    sqlx::query("INSERT INTO mission_revisions(proposal_id,revision,draft_json,evidence_json) VALUES(?1,?2,?3,?4)")
+        .bind(&p.proposal_id)
+        .bind(p.revision)
+        .bind(json(p)?)
+        .bind(json(evidence)?)
+        .execute(c)
+        .await?;
     Ok(())
 }
 
-pub(super) fn insert_proposal(
-    c: &Transaction<'_>,
+pub(super) async fn insert_proposal(
+    c: &mut SqliteConnection,
     p: &MissionProposal,
     evidence: &[Exploration],
 ) -> Res<()> {
-    c.execute(
+    sqlx::query(
         "INSERT INTO mission_proposals(proposal_id,origin_id,current_revision) VALUES(?1,?2,1)",
-        params![p.proposal_id, p.origin_request_id],
-    )?;
-    snapshot(c, p, evidence)
+    )
+    .bind(&p.proposal_id)
+    .bind(&p.origin_request_id)
+    .execute(&mut *c)
+    .await?;
+    snapshot(c, p, evidence).await
 }
 
-pub(super) fn revise(
-    c: &Transaction<'_>,
+pub(super) async fn revise(
+    c: &mut SqliteConnection,
     p: &MissionProposal,
     evidence: &[Exploration],
 ) -> Res<()> {
-    snapshot(c, p, evidence)?;
-    c.execute(
-        "UPDATE mission_proposals SET current_revision=?2 WHERE proposal_id=?1",
-        params![p.proposal_id, p.revision],
-    )?;
+    snapshot(c, p, evidence).await?;
+    sqlx::query("UPDATE mission_proposals SET current_revision=?2 WHERE proposal_id=?1")
+        .bind(&p.proposal_id)
+        .bind(p.revision)
+        .execute(c)
+        .await?;
     Ok(())
 }
 
@@ -151,18 +184,18 @@ pub(super) fn editable(p: &MissionProposal, revision: u32) -> Res<()> {
     Ok(())
 }
 
-pub(super) fn approval_state(
-    c: &Connection,
+pub(super) async fn approval_state(
+    c: &mut SqliteConnection,
     id: &str,
     review: &ApproveMissionProposal,
     permission_mode: Option<PermissionMode>,
 ) -> Res<(MissionProposal, Option<Mission>)> {
-    let p = proposal(c, id)?;
+    let p = proposal(c, id).await?;
     if let Some(mid) = &p.mission_id {
-        let m = mission(c, mid)?;
+        let m = mission(c, mid).await?;
         if m.leader_selection != review.leader_selection
             || (permission_mode.is_some()
-                && db::mission_permissions::initial_mode(c, mid)?
+                && db::mission_permissions::initial_mode_sqlx(c, mid).await?
                     != permission_mode.as_ref().map(label).transpose()?)
         {
             return Err(Code("request_id_conflict"));
@@ -176,27 +209,40 @@ pub(super) fn approval_state(
     Ok((p, None))
 }
 
-pub(super) fn approve(
-    c: &Transaction<'_>,
+pub(super) async fn approve(
+    c: &mut SqliteConnection,
     mut p: MissionProposal,
     s: AgentSelection,
     permission_mode: Option<PermissionMode>,
 ) -> Res<ApprovalResult> {
     let id = uuid();
-    c.execute("INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?1,?2,?3,?4,?5,?6)",
-        params![id, p.proposal_id, p.revision, uuid(), json(&p.brief)?, json(&s)?])?;
+    sqlx::query("INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?1,?2,?3,?4,?5,?6)")
+        .bind(&id)
+        .bind(&p.proposal_id)
+        .bind(p.revision)
+        .bind(uuid())
+        .bind(json(&p.brief)?)
+        .bind(json(&s)?)
+        .execute(&mut *c)
+        .await?;
     for (i, project) in p.projects.iter().enumerate() {
-        c.execute("INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?1,?2,?3,?4)",
-            params![id, i as i64, project.project_id, json(project)?])?;
+        sqlx::query("INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?1,?2,?3,?4)")
+            .bind(&id)
+            .bind(i as i64)
+            .bind(&project.project_id)
+            .bind(json(project)?)
+            .execute(&mut *c)
+            .await?;
     }
     if let Some(mode) = permission_mode {
-        c.execute(
-            "INSERT INTO mission_permission_modes(mission_id,mode) VALUES(?,?)",
-            params![id, label(&mode)?],
-        )?;
+        sqlx::query("INSERT INTO mission_permission_modes(mission_id,mode) VALUES(?,?)")
+            .bind(&id)
+            .bind(label(&mode)?)
+            .execute(&mut *c)
+            .await?;
     }
-    enqueue(c, &id)?;
-    let m = mission(c, &id)?;
+    enqueue(c, &id).await?;
+    let m = mission(c, &id).await?;
     p.mission_id = Some(id);
     p.status = ProposalStatus::Approved;
     Ok(ApprovalResult {
@@ -205,49 +251,59 @@ pub(super) fn approve(
     })
 }
 
-pub(super) fn enqueue(c: &Transaction<'_>, id: &str) -> Res<()> {
-    c.execute(
-        "INSERT INTO mission_attempts(attempt_id,mission_id,state) VALUES(?1,?2,'queued')",
-        params![uuid(), id],
-    )?;
+pub(super) async fn enqueue(c: &mut SqliteConnection, id: &str) -> Res<()> {
+    sqlx::query("INSERT INTO mission_attempts(attempt_id,mission_id,state) VALUES(?1,?2,'queued')")
+        .bind(uuid())
+        .bind(id)
+        .execute(c)
+        .await?;
     Ok(())
 }
 
-pub(super) fn mission(c: &Connection, id: &str) -> Res<Mission> {
-    let (proposal_id, proposal_revision, conversation_id, brief, selection): (String, u32, String,
-        String,
-        String) = c.query_row("SELECT proposal_id,revision,conversation_id,brief_json,selection_json FROM mission_approvals WHERE mission_id=?1",
-        [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?,
-                r.get(4)?))).optional()?.ok_or(Code("mission_not_found"))?;
-    let mut stmt =
-        c.prepare("SELECT project_json FROM mission_members WHERE mission_id=?1 ORDER BY ordinal")?;
-    let projects = stmt
-        .query_map([id], |r| r.get::<_, String>(0))?
-        .map(|raw| parse(raw?))
-        .collect::<Res<Vec<_>>>()?;
-    let (attempt_id, status, assistant_text, error): (String, String, String,
-        Option<String>) = c.query_row("SELECT attempt_id,state,reply,error_code FROM mission_attempts WHERE mission_id=?1 ORDER BY sequence DESC LIMIT 1",
-        [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-    let authorized: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM mission_delivery_gate
-         WHERE mission_id=? AND build_id IS NOT NULL)",
-        [id],
-        |row| row.get(0),
-    )?;
+pub(super) async fn mission(c: &mut SqliteConnection, id: &str) -> Res<Mission> {
+    let (proposal_id, proposal_revision, conversation_id, brief, selection): (String, u32, String, String, String) =
+        sqlx::query_as(
+            "SELECT proposal_id,revision,conversation_id,brief_json,selection_json FROM mission_approvals WHERE mission_id=?1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *c)
+        .await?
+        .ok_or(Code("mission_not_found"))?;
+    let projects = sqlx::query_scalar::<_, String>(
+        "SELECT project_json FROM mission_members WHERE mission_id=?1 ORDER BY ordinal",
+    )
+    .bind(id)
+    .fetch_all(&mut *c)
+    .await?
+    .into_iter()
+    .map(parse)
+    .collect::<Res<Vec<_>>>()?;
+    let (attempt_id, status, assistant_text, error): (String, String, String, Option<String>) = sqlx::query_as(
+        "SELECT attempt_id,state,reply,error_code FROM mission_attempts WHERE mission_id=?1 ORDER BY sequence DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_one(&mut *c)
+    .await?;
+    let authorized: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM mission_delivery_gate WHERE mission_id=? AND build_id IS NOT NULL)",
+    )
+    .bind(id)
+    .fetch_one(&mut *c)
+    .await?;
     let phase = if !authorized {
         MissionPhase::Specify
-    } else if c.query_row(
+    } else if sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='lifecycle_state' AND type='table')",
-        [],
-        |row| row.get::<_, bool>(0),
-    )? {
-        c.query_row(
-            "SELECT s.phase FROM mission_delivery_gate g JOIN lifecycle_state s USING(build_id)
-             WHERE g.mission_id=?",
-            [id],
-            |row| row.get::<_, String>(0),
+    )
+    .fetch_one(&mut *c)
+    .await?
+    {
+        sqlx::query_scalar::<_, String>(
+            "SELECT s.phase FROM mission_delivery_gate g JOIN lifecycle_state s USING(build_id) WHERE g.mission_id=?",
         )
-        .optional()?
+        .bind(id)
+        .fetch_optional(c)
+        .await?
         .map(enum_value)
         .transpose()?
         .unwrap_or(MissionPhase::Build)
@@ -272,23 +328,35 @@ pub(super) fn mission(c: &Connection, id: &str) -> Res<Mission> {
     })
 }
 
-pub(super) fn claim(c: &Transaction<'_>) -> Res<Option<Mission>> {
-    let row = c.query_row("SELECT attempt_id,mission_id FROM mission_attempts WHERE state='queued' ORDER BY sequence LIMIT 1",
-        [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()?;
+pub(super) async fn claim(c: &mut SqliteConnection) -> Res<Option<Mission>> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT attempt_id,mission_id FROM mission_attempts WHERE state='queued' ORDER BY sequence LIMIT 1",
+    )
+    .fetch_optional(&mut *c)
+    .await?;
     let Some((attempt, id)) = row else {
         return Ok(None);
     };
-    c.execute(
+    sqlx::query(
         "UPDATE mission_attempts SET state='running' WHERE attempt_id=?1 AND state='queued'",
-        [attempt],
-    )?;
-    Ok(Some(mission(c, &id)?))
+    )
+    .bind(attempt)
+    .execute(&mut *c)
+    .await?;
+    mission(c, &id).await.map(Some)
 }
 
-pub(super) fn finish(c: &Transaction<'_>, a: &LeaderAttempt) -> Res<()> {
-    let changed = c.execute("UPDATE mission_attempts SET state=?2,reply=?3,error_code=?4 WHERE attempt_id=?1 AND state='running'",
-        params![a.attempt_id, label(&a.status)?, a.assistant_text,
-            a.error_code.as_ref().map(label).transpose()?])?;
+pub(super) async fn finish(c: &mut SqliteConnection, a: &LeaderAttempt) -> Res<()> {
+    let changed = sqlx::query(
+        "UPDATE mission_attempts SET state=?2,reply=?3,error_code=?4 WHERE attempt_id=?1 AND state='running'",
+    )
+    .bind(&a.attempt_id)
+    .bind(label(&a.status)?)
+    .bind(&a.assistant_text)
+    .bind(a.error_code.as_ref().map(label).transpose()?)
+    .execute(c)
+    .await?
+    .rows_affected();
     if changed != 1 {
         return Err(STORE);
     }

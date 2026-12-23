@@ -2,9 +2,7 @@
 //! their effect and receipt. No write lock crosses an await or Git call.
 use super::{Grant, Role, Session, bounded, exact, typed};
 use crate::{db, lifecycle_contract::SliceDeclaration};
-use rusqlite::{
-    Connection, Error, OptionalExtension, Result, Transaction, TransactionBehavior, params,
-};
+use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
@@ -14,12 +12,8 @@ impl Session {
         if !valid(name, args) {
             return None;
         }
-        let grant = self.grant.clone();
-        let observed = self.observed.clone();
-        let (tool, data) = (name.to_owned(), args.clone());
-        let value = tokio::task::spawn_blocking(move || run(&grant, &tool, &data, observed))
+        let value = run(&self.grant, name, args, self.observed.clone())
             .await
-            .ok()?
             .ok()?;
         if name == "orchestration_status" && value.get("error").is_none() {
             self.observed = Some(value.clone());
@@ -94,8 +88,7 @@ fn valid(name: &str, a: &Value) -> bool {
     }
 }
 
-fn run(g: &Grant, name: &str, args: &Value, observed: Option<Value>) -> Result<Value> {
-    let mut db = db::open(g.root.join("host.sqlite3"), db::Policy::Worker)?;
+async fn run(g: &Grant, name: &str, args: &Value, observed: Option<Value>) -> sqlx::Result<Value> {
     // Plan request IDs and Host-generated turn IDs are separate namespaces.
     // Never replay a receipt across roles, generations or Builds.
     let scope = match &g.role {
@@ -109,7 +102,7 @@ fn run(g: &Grant, name: &str, args: &Value, observed: Option<Value>) -> Result<V
             ..
         } => json!(["worker", mission, build, round, attempt]),
         _ => {
-            return Err(Error::InvalidQuery);
+            return Err(sqlx::Error::Protocol("Invalid role".into()));
         }
     };
     let key = json!({"scope":scope,"arguments":args}).to_string();
@@ -117,80 +110,99 @@ fn run(g: &Grant, name: &str, args: &Value, observed: Option<Value>) -> Result<V
         name,
         "orchestration_status" | "list_missions" | "get_mission"
     );
-    let tx = db.transaction_with_behavior(if read {
-        TransactionBehavior::Deferred
-    } else {
-        TransactionBehavior::Immediate
-    })?;
-    if !g.current(&tx)? {
-        return Err(Error::InvalidQuery);
-    }
     if read {
+        let mut db = db::connect_sqlite(&g.root.join("host.sqlite3"), db::Policy::Worker).await?;
+        let mut tx = db.begin().await?;
+        if !g.current_sqlx(&mut tx).await? {
+            return Err(sqlx::Error::Protocol("Grant revoked".into()));
+        }
         return match &g.role {
             #[cfg(test)]
-            Role::Plan { projects, .. } => missions(&tx, projects, args["mission_id"].as_str()),
-            _ => Err(Error::InvalidQuery),
+            Role::Plan { projects, .. } => {
+                missions(&mut tx, projects, args["mission_id"].as_str()).await
+            }
+            _ => Err(sqlx::Error::Protocol("Invalid role".into())),
         };
     }
-    if let Some(saved) = receipt(&tx, &g.operation, name, &key)? {
-        return Ok(saved);
-    }
-    tx.execute_batch("SAVEPOINT toolkit_effect")?;
     let _ = observed;
-    let value = match &g.role {
-        Role::Worker {
-            mission,
-            build,
-            attempt,
-            round,
-            ..
-        } => {
-            let scope = Worker {
-                mission,
-                build,
-                attempt,
-                round: *round,
-                op: &g.operation,
+    db::write_sqlite(
+        &g.root.join("host.sqlite3"),
+        db::Policy::Worker,
+        async |tx| {
+            if !g.current_sqlx(&mut *tx).await? {
+                return Err(sqlx::Error::Protocol("Grant revoked".into()));
+            }
+            if let Some(saved) = receipt(&mut *tx, &g.operation, name, &key).await? {
+                return Ok(saved);
+            }
+            let mut effect = tx.begin().await?;
+            let value = match &g.role {
+                Role::Worker {
+                    mission,
+                    build,
+                    attempt,
+                    round,
+                    ..
+                } => {
+                    let scope = Worker {
+                        mission,
+                        build,
+                        attempt,
+                        round: *round,
+                        op: &g.operation,
+                    };
+                    scope.mutate(&mut effect, name, args).await?
+                }
+                _ => return Err(sqlx::Error::Protocol("Invalid role".into())),
             };
-            scope.mutate(&tx, name, args)?
-        }
-        _ => return Err(Error::InvalidQuery),
-    };
-    if value.get("error").is_some() {
-        tx.execute_batch("ROLLBACK TO toolkit_effect")?;
-    }
-    tx.execute_batch("RELEASE toolkit_effect")?;
-    tx.execute(
-        "INSERT INTO toolkit_receipts VALUES(?,?,?,?)",
-        params![g.operation, name, key, value.to_string()],
-    )?;
-    if g.revoked.load(Ordering::Acquire) {
-        return Err(Error::InvalidQuery);
-    }
-    tx.commit()?;
-    Ok(value)
+            if value.get("error").is_some() {
+                effect.rollback().await?;
+            } else {
+                effect.commit().await?;
+            }
+            sqlx::query("INSERT INTO toolkit_receipts VALUES(?,?,?,?)")
+                .bind(&g.operation)
+                .bind(name)
+                .bind(&key)
+                .bind(value.to_string())
+                .execute(&mut *tx)
+                .await?;
+            if g.revoked.load(Ordering::Acquire) {
+                return Err(sqlx::Error::Protocol("Grant revoked".into()));
+            }
+            Ok(value)
+        },
+    )
+    .await
 }
 
-fn receipt(db: &Connection, op: &str, name: &str, key: &str) -> Result<Option<Value>> {
-    let saved: Option<String> = db
-        .query_row(
-            "SELECT outcome FROM toolkit_receipts WHERE operation_id=? AND tool=? AND arguments=?",
-            params![op, name, key],
-            |r| r.get(0),
-        )
-        .optional()?;
+async fn receipt(
+    db: &mut SqliteConnection,
+    op: &str,
+    name: &str,
+    key: &str,
+) -> sqlx::Result<Option<Value>> {
+    let saved: Option<String> = sqlx::query_scalar(
+        "SELECT outcome FROM toolkit_receipts WHERE operation_id=? AND tool=? AND arguments=?",
+    )
+    .bind(op)
+    .bind(name)
+    .bind(key)
+    .fetch_optional(db)
+    .await?;
     saved
-        .map(|raw| serde_json::from_str(&raw).map_err(|_| Error::InvalidQuery))
+        .map(|raw| serde_json::from_str(&raw).map_err(|error| sqlx::Error::Decode(Box::new(error))))
         .transpose()
 }
 
-pub(crate) fn missions(
-    db: &Connection,
+#[cfg(test)]
+pub(crate) async fn missions(
+    db: &mut SqliteConnection,
     projects: &[(String, String)],
     target: Option<&str>,
-) -> Result<Value> {
+) -> sqlx::Result<Value> {
     let allowed: Vec<_> = projects.iter().map(|(id, _)| id).collect();
-    let mut q=db.prepare(
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
         "SELECT a.mission_id,a.brief_json,coalesce(s.phase,'specify'),
            (SELECT json_group_array(project_id) FROM mission_members WHERE mission_id=a.mission_id)
          FROM mission_approvals a LEFT JOIN mission_delivery_gate g USING(mission_id)
@@ -199,17 +211,24 @@ pub(crate) fn missions(
            AND EXISTS(SELECT 1 FROM mission_members WHERE mission_id=a.mission_id)
            AND NOT EXISTS(SELECT 1 FROM mission_members m LEFT JOIN projects p USING(project_id)
              WHERE m.mission_id=a.mission_id AND (p.project_id IS NULL OR m.project_id NOT IN (SELECT value FROM json_each(?2))))
-         ORDER BY a.sequence DESC LIMIT 32")?;
-    let mut rows = q.query(params![target, json!(allowed).to_string()])?;
+         ORDER BY a.sequence DESC LIMIT 32",
+    )
+    .bind(target)
+    .bind(json!(allowed).to_string())
+    .fetch_all(db)
+    .await?;
     let mut found = Vec::new();
-    while let Some(r) = rows.next()? {
-        let decode = |col| {
-            serde_json::from_str::<Value>(&r.get::<_, String>(col)?)
-                .map_err(|_| Error::InvalidQuery)
+    for (mission_id, brief_json, phase, project_ids_json) in rows {
+        let decode = |raw: &str| {
+            serde_json::from_str::<Value>(raw).map_err(|error| sqlx::Error::Decode(Box::new(error)))
         };
-        let brief = decode(1)?;
-        let mut item = json!({"mission_id":r.get::<_,String>(0)?,"phase":r.get::<_,String>(2)?,
-            "title":brief["title"],"project_ids":decode(3)?});
+        let brief = decode(&brief_json)?;
+        let mut item = json!({
+            "mission_id": mission_id,
+            "phase": phase,
+            "title": brief["title"],
+            "project_ids": decode(&project_ids_json)?,
+        });
         if target.is_some() {
             item["brief"] = brief;
             return Ok(if item.to_string().len() <= 32768 {
@@ -221,7 +240,7 @@ pub(crate) fn missions(
         found.push(item);
     }
     if target.is_some() {
-        return Err(Error::InvalidQuery);
+        return Err(sqlx::Error::RowNotFound);
     }
     Ok(json!({"missions":found}))
 }
@@ -235,32 +254,42 @@ struct Worker<'a> {
 }
 
 impl Worker<'_> {
-    fn mutate(&self, tx: &Transaction<'_>, name: &str, args: &Value) -> Result<Value> {
+    async fn mutate(
+        &self,
+        tx: &mut SqliteConnection,
+        name: &str,
+        args: &Value,
+    ) -> sqlx::Result<Value> {
         match name {
             "message_leader" => {
                 let id = Uuid::new_v4().to_string();
-                tx.execute(
+                sqlx::query(
                     "INSERT INTO toolkit_leader_turns
                      (turn_id,mission_id,build_id,round,source_operation,attempt_id,message,state)
                      VALUES(?,?,?,?,?,?,?,'queued')",
-                    params![
-                        id,
-                        self.mission,
-                        self.build,
-                        self.round,
-                        self.op,
-                        self.attempt,
-                        args.to_string()
-                    ],
-                )?;
+                )
+                .bind(&id)
+                .bind(self.mission)
+                .bind(self.build)
+                .bind(i64::from(self.round))
+                .bind(self.op)
+                .bind(self.attempt)
+                .bind(args.to_string())
+                .execute(tx)
+                .await?;
                 Ok(json!({"queued":true,"delivered":false,"turn_id":id}))
             }
             "complete_task" => {
-                let n = tx.execute(
+                let n = sqlx::query(
                     "INSERT INTO toolkit_worker_reports VALUES(?,?,?)
                      ON CONFLICT(operation_id) DO NOTHING",
-                    params![self.op, self.attempt, args.to_string()],
-                )?;
+                )
+                .bind(self.op)
+                .bind(self.attempt)
+                .bind(args.to_string())
+                .execute(tx)
+                .await?
+                .rows_affected();
                 Ok(if n == 1 {
                     json!({"recorded":true,"verificationRequired":true})
                 } else {
@@ -268,12 +297,18 @@ impl Worker<'_> {
                 })
             }
             "update_todos" => {
-                tx.execute("INSERT INTO toolkit_worker_todos VALUES(?,?,?)
+                sqlx::query(
+                    "INSERT INTO toolkit_worker_todos VALUES(?,?,?)
                      ON CONFLICT(attempt_id) DO UPDATE SET operation_id=excluded.operation_id,items=excluded.items",
-                    params![self.attempt,self.op,args["todos"].to_string()])?;
+                )
+                .bind(self.attempt)
+                .bind(self.op)
+                .bind(args["todos"].to_string())
+                .execute(tx)
+                .await?;
                 Ok(json!({"updated":true}))
             }
-            _ => Err(Error::InvalidQuery),
+            _ => Err(sqlx::Error::Protocol("Invalid worker tool".into())),
         }
     }
 }

@@ -60,12 +60,8 @@ async fn snapshot(
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    match tokio::task::spawn_blocking(move || {
-        super::history::snapshot(&path, scope, &id, query.before)
-    })
-    .await
-    {
-        Ok(Ok(snapshot)) => ([(header::CACHE_CONTROL, "no-store")], Json(snapshot)).into_response(),
+    match super::history::snapshot(&path, scope, &id, query.before).await {
+        Ok(snapshot) => ([(header::CACHE_CONTROL, "no-store")], Json(snapshot)).into_response(),
         _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }

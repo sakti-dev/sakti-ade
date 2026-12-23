@@ -265,18 +265,20 @@ async fn explicit_exact_pi_continuation_is_owned_once_even_after_reopen() {
     assert_ne!(Some(runtime_operation), turn["request_id"].as_str());
     assert_eq!(saved["turns"][0]["user_text"], "one logical exchange");
     assert_eq!(log(&case).len(), 1);
-    let db = rusqlite::Connection::open_with_flags(
-        case.database(),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    use reylo::sqlx::{self, Connection as _, SqliteConnection, sqlite::SqliteConnectOptions};
+    let mut db = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(case.database())
+            .read_only(true),
     )
+    .await
     .unwrap();
-    let decisions: u32 = db
-        .query_row(
-            "SELECT count(*) FROM toolkit_plan_decisions WHERE request_id=?",
-            [turn["request_id"].as_str().unwrap()],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let decisions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM toolkit_plan_decisions WHERE request_id=?")
+            .bind(turn["request_id"].as_str().unwrap())
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
     assert_eq!(
         decisions, 1,
         "one logical proposal, not one per workspace request"

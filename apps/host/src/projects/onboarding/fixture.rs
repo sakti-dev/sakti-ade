@@ -92,9 +92,13 @@ impl Driver {
     dead_code,
     reason = "the onboarding integration test constructs this router"
 )]
-pub(crate) fn router(root: PathBuf, driver: Driver, stop: watch::Receiver<bool>) -> axum::Router {
+pub(crate) async fn router(
+    root: PathBuf,
+    driver: Driver,
+    stop: watch::Receiver<bool>,
+) -> axum::Router {
     routes(Service {
-        agents: crate::agents::open(&root).unwrap(),
+        agents: crate::agents::open(&root).await.unwrap(),
         harnesses: crate::harnesses::open(&root).unwrap(),
         root: Arc::new(root),
         driver: Some(driver),

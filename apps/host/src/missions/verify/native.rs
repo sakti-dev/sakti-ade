@@ -11,7 +11,7 @@ use crate::{
         },
     },
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use reylo::sqlx::{self, SqliteConnection};
 use sakti_protocol::AgentSelection;
 use sakti_runtime_contract::{DispatchState, RunCompletion, RunErrorCode, RunFailure, RunRequest};
 use serde_json::{Value, json};
@@ -46,15 +46,18 @@ pub(super) fn context(
     Ok(raw)
 }
 
-fn pinned_authority(c: &Connection, s: &Snapshot, prepared: Option<&str>) -> Res<String> {
+async fn pinned_authority_sqlx(
+    c: &mut SqliteConnection,
+    s: &Snapshot,
+    prepared: Option<&str>,
+) -> Res<String> {
     let ledger = s.ledger.as_ref().ok_or(STALE)?;
-    let refs =
-        reference_delivery::approved(c, &s.gate.build, &ledger.spec, None).map_err(
-            |e| match e {
-                rusqlite::Error::InvalidQuery | rusqlite::Error::QueryReturnedNoRows => STALE,
-                _ => DB,
-            },
-        )?;
+    let refs = reference_delivery::approved_sqlx(c, &s.gate.build, &ledger.spec, None)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Protocol(_) | sqlx::Error::RowNotFound | sqlx::Error::Decode(_) => STALE,
+            _ => DB,
+        })?;
     if let Some(context) = prepared {
         let v: Value = serde_json::from_str(context)?;
         if !(refs.is_empty() && v.get("references").is_none())
@@ -72,24 +75,28 @@ fn pinned_authority(c: &Connection, s: &Snapshot, prepared: Option<&str>) -> Res
     ))?))
 }
 
-pub(super) fn authority(c: &Connection, s: &Snapshot) -> Res<String> {
-    pinned_authority(c, s, None)
+pub(super) async fn authority_sqlx(c: &mut SqliteConnection, s: &Snapshot) -> Res<String> {
+    pinned_authority_sqlx(c, s, None).await
 }
 
 /// Checked in the same transaction as the final verdict. A race that edits or
 /// invalidates approved reference bytes cannot publish the older assessment.
-pub(super) fn owns_publication(c: &Connection, s: &Snapshot, op: &str) -> Res<bool> {
-    let frozen: Option<String> = c
-        .query_row(
-            "SELECT json_extract(position,'$.authority_revision')
+pub(super) async fn owns_publication_sqlx(
+    c: &mut SqliteConnection,
+    s: &Snapshot,
+    op: &str,
+) -> Res<bool> {
+    let frozen: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT json_extract(position,'$.authority_revision')
         FROM verify_native_attempts WHERE run_id=?",
-            [op],
-            |r| r.get(0),
-        )
-        .optional()?;
+    )
+    .bind(op)
+    .fetch_optional(&mut *c)
+    .await?
+    .flatten();
     match frozen {
         None => Ok(true), // legacy reviewer or baseline-script-only finding
-        Some(frozen) => match authority(c, s) {
+        Some(frozen) => match authority_sqlx(c, s).await {
             Ok(now) => Ok(now == frozen),
             Err(STALE) => Ok(false),
             Err(error) => Err(error),
@@ -97,13 +104,17 @@ pub(super) fn owns_publication(c: &Connection, s: &Snapshot, op: &str) -> Res<bo
     }
 }
 
-pub(super) fn prior_check(c: &Connection, op: &str) -> Res<Option<check::Receipt>> {
-    let raw: Option<String> = c.query_row(
+pub(super) async fn prior_check_sqlx(
+    c: &mut reylo::sqlx::SqliteConnection,
+    op: &str,
+) -> Res<Option<check::Receipt>> {
+    let raw: Option<String> = reylo::sqlx::query_scalar(
         "SELECT n.check_json FROM verify_native_successors l
         JOIN verify_native_attempts n ON n.run_id=l.prior WHERE l.successor=?",
-        [op],
-        |r| r.get(0),
-    )?;
+    )
+    .bind(op)
+    .fetch_one(c)
+    .await?;
     Ok(raw.as_deref().map(serde_json::from_str).transpose()?)
 }
 
@@ -141,65 +152,144 @@ pub(super) async fn prepare(
     if !super::id(&review) || req.cwd != svc.root.join(format!("verify-session-{review}")) {
         return Err(STALE);
     }
-    svc.db(true, move |c| {
-        snapshot.check(c)?;
-        let mine=snapshot.run.as_ref().ok_or(STALE)?;
-        if mine.id != run || mine.leader || mine.state != "running" || !snapshot.owns(mine)
-            || snapshot.gate.parked || mine.reviewer.as_ref() != Some(&sel) { return Err(STALE); }
-        let latest: Option<String> = c.query_row("SELECT run_id FROM verify_runs WHERE review_id=?
+    svc.write(async |c| {
+        snapshot.check_sqlx(&mut *c).await?;
+        let mine = snapshot.run.as_ref().ok_or(STALE)?;
+        if mine.id != run
+            || mine.leader
+            || mine.state != "running"
+            || !snapshot.owns(mine)
+            || snapshot.gate.parked
+            || mine.reviewer.as_ref() != Some(&sel)
+        {
+            return Err(STALE);
+        }
+        let latest: Option<String> = sqlx::query_scalar(
+            "SELECT run_id FROM verify_runs WHERE review_id=?
             AND kind='review' AND state IN ('passed','findings') AND dispatch='dispatched' ORDER BY seq DESC LIMIT 1",
-            [&review], |r|r.get(0)).optional()?;
-        let pos=SessionPosition {role:"verify".into(), conversation_id:review.clone(),
-            authority_revision:pinned_authority(c,&snapshot,Some(&context))?, instructions_revision:standing,
-            context_revision:hash(&serde_json::to_vec(&(&context,descriptor))?), covered_exchange:latest.clone().unwrap_or_default()};
-        let mut previous=None;
-        let mut previous_pos=None;
-        let mut state=ContinuityState::default();
+        )
+        .bind(&review)
+        .fetch_optional(&mut *c)
+        .await?;
+        let pos = SessionPosition {
+            role: "verify".into(),
+            conversation_id: review.clone(),
+            authority_revision: pinned_authority_sqlx(&mut *c, &snapshot, Some(&context)).await?,
+            instructions_revision: standing,
+            context_revision: hash(&serde_json::to_vec(&(&context, descriptor))?),
+            covered_exchange: latest.clone().unwrap_or_default(),
+        };
+        let mut previous = None;
+        let mut previous_pos = None;
+        let mut state = ContinuityState::default();
         if let Some(id) = &latest {
-            let data:Option<(String,String,String,String)>=c.query_row(
+            let data: Option<(String, String, String, String)> = sqlx::query_as(
                 "SELECT position,checkpoint,continuity,selection FROM verify_native_attempts
                  WHERE run_id=? AND review_id=? AND witness IS NULL AND checkpoint IS NOT NULL AND continuity IS NOT NULL",
-                params![id,review],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-            if let Some((p,cp,st,frozen))=data {
-                let p:SessionPosition=serde_json::from_str(&p)?;
-                let cp:Checkpoint=serde_json::from_str(&cp)?;
-                if p.covered_exchange==*id && p.role=="verify" && p.conversation_id==review &&
-                   p.authority_revision==pos.authority_revision && frozen==serde_json::to_string(&sel)? &&
-                   cp.selection==sel && cp.runtime.is_some() && cp.effective_model.is_some() {
-                    previous=Some(Arc::new(cp)); previous_pos=Some(p); state=serde_json::from_str(&st)?;
+            )
+            .bind(id)
+            .bind(&review)
+            .fetch_optional(&mut *c)
+            .await?;
+            if let Some((p, cp, st, frozen)) = data {
+                let p: SessionPosition = serde_json::from_str(&p)?;
+                let cp: Checkpoint = serde_json::from_str(&cp)?;
+                if p.covered_exchange == *id
+                    && p.role == "verify"
+                    && p.conversation_id == review
+                    && p.authority_revision == pos.authority_revision
+                    && frozen == serde_json::to_string(&sel)?
+                    && cp.selection == sel
+                    && cp.runtime.is_some()
+                    && cp.effective_model.is_some()
+                {
+                    previous = Some(Arc::new(cp));
+                    previous_pos = Some(p);
+                    state = serde_json::from_str(&st)?;
                 }
             }
         }
-        let predecessor:Option<String>=c.query_row("SELECT prior FROM verify_native_successors WHERE successor=?",
-            [&run], |r|r.get(0)).optional()?;
-        let proof=if let Some(prior)=&predecessor {
-            let (old,witness,boundary):(String,String,Option<String>)=c.query_row(
+        let predecessor: Option<String> = sqlx::query_scalar(
+            "SELECT prior FROM verify_native_successors WHERE successor=?",
+        )
+        .bind(&run)
+        .fetch_optional(&mut *c)
+        .await?;
+        let proof = if let Some(prior) = &predecessor {
+            let (old, witness, boundary): (String, String, Option<String>) = sqlx::query_as(
                 "SELECT position,witness,boundary FROM verify_native_attempts WHERE run_id=? AND review_id=? AND prompt_revision=?",
-                params![prior,review,prompt_revision],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-            if serde_json::from_str::<SessionPosition>(&old)?!=pos || boundary!=latest
-                || (boundary.is_some() && previous.is_none()) || !super::recovery::untouched(c,prior)? {
+            )
+            .bind(prior)
+            .bind(&review)
+            .bind(&prompt_revision)
+            .fetch_one(&mut *c)
+            .await?;
+            if serde_json::from_str::<SessionPosition>(&old)? != pos
+                || boundary != latest
+                || (boundary.is_some() && previous.is_none())
+                || !super::recovery::untouched_sqlx(&mut *c, prior).await?
+            {
                 return Err(STALE);
             }
             Some(serde_json::from_str::<PiPreOffer>(&witness)?)
-        } else {None};
-        let d=continuity::delivery(previous_pos.as_ref(),&pos,&state,sel.configuration.agent_id!="mistral-vibe");
-        let reason=if d==InstructionDelivery::FallbackRefresh {
-            if previous_pos.as_ref().is_some_and(|p|p.instructions_revision!=pos.instructions_revision) {
-                Some("instructions_changed".to_owned())
-            } else {state.refresh_reason.clone()}
-        } else {None};
-        let changed=previous_pos.as_ref().is_none_or(|p|p.context_revision!=pos.context_revision);
-        let plan = NativePlan {
-            owner_saves_view: true, prior_view: state.model_view.clone(),
-            prior_native_prefix: state.native_prefix.clone(), refresh_view: state.model_refresh_pending,
-            previous, required_onboarding_identity: proof, delivery: Some(d),
-            turn_context: changed.then_some(context), refresh_reason: reason, ..Default::default()
+        } else {
+            None
         };
-        c.execute("INSERT INTO verify_native_attempts(run_id,review_id,seal,selection,position,boundary,check_json,prompt_revision)
-             VALUES(?,?,?,?,?,?,?,?)",params![run,review,snapshot.seal,serde_json::to_string(&sel)?,
-                serde_json::to_string(&pos)?,latest,check.as_ref().map(serde_json::to_string).transpose()?,prompt_revision])?;
-        Ok(Dispatch {plan,position:pos,state,delivered:d})
-    }).await
+        let d = continuity::delivery(
+            previous_pos.as_ref(),
+            &pos,
+            &state,
+            sel.configuration.agent_id != "mistral-vibe",
+        );
+        let reason = if d == InstructionDelivery::FallbackRefresh {
+            if previous_pos
+                .as_ref()
+                .is_some_and(|p| p.instructions_revision != pos.instructions_revision)
+            {
+                Some("instructions_changed".to_owned())
+            } else {
+                state.refresh_reason.clone()
+            }
+        } else {
+            None
+        };
+        let changed = previous_pos
+            .as_ref()
+            .is_none_or(|p| p.context_revision != pos.context_revision);
+        let plan = NativePlan {
+            owner_saves_view: true,
+            prior_view: state.model_view.clone(),
+            prior_native_prefix: state.native_prefix.clone(),
+            refresh_view: state.model_refresh_pending,
+            previous,
+            required_onboarding_identity: proof,
+            delivery: Some(d),
+            turn_context: changed.then_some(context),
+            refresh_reason: reason,
+            ..Default::default()
+        };
+        sqlx::query(
+            "INSERT INTO verify_native_attempts(run_id,review_id,seal,selection,position,boundary,check_json,prompt_revision)
+             VALUES(?,?,?,?,?,?,?,?)",
+        )
+        .bind(&run)
+        .bind(&review)
+        .bind(&snapshot.seal)
+        .bind(serde_json::to_string(&sel)?)
+        .bind(serde_json::to_string(&pos)?)
+        .bind(&latest)
+        .bind(check.as_ref().map(serde_json::to_string).transpose()?)
+        .bind(&prompt_revision)
+        .execute(&mut *c)
+        .await?;
+        Ok(Dispatch {
+            plan,
+            position: pos,
+            state,
+            delivered: d,
+        })
+    })
+    .await
 }
 
 impl Dispatch {
@@ -256,21 +346,22 @@ impl Dispatch {
         } else {
             None
         };
-        svc.db(true, move |c| {
-            if c.execute(
+        let pos_json = serde_json::to_string(&pos)?;
+        svc.write(async |c| {
+            let change = sqlx::query(
                 "UPDATE verify_native_attempts SET witness=?,checkpoint=?,continuity=?,position=?
                 WHERE run_id=? AND witness IS NULL AND checkpoint IS NULL AND EXISTS(
                 SELECT 1 FROM verify_runs WHERE run_id=? AND state='running')",
-                params![
-                    witness,
-                    completed,
-                    state,
-                    serde_json::to_string(&pos)?,
-                    id,
-                    id
-                ],
-            )? != 1
-            {
+            )
+            .bind(&witness)
+            .bind(&completed)
+            .bind(&state)
+            .bind(&pos_json)
+            .bind(&id)
+            .bind(&id)
+            .execute(&mut *c)
+            .await?;
+            if change.rows_affected() != 1 {
                 return Err(STALE);
             }
             Ok(())

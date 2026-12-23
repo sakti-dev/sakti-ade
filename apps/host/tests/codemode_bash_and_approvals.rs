@@ -16,6 +16,7 @@ mod cases {
         workspace::paths::{PathPolicy, ProjectMount},
     };
     use lifecycle_contract::PermissionMode as Mode;
+    use reylo::sqlx::{self, SqliteConnection};
     use sakti_protocol::{ApprovalStatus, CodemodeScriptStatus, PendingApprovalCard};
     use serde_json::{Value, json};
     use std::{
@@ -194,16 +195,25 @@ mod cases {
                     .success()
             );
             fs::write(tree.join("known"), "before").unwrap();
-            let c = db::open(root.join("host.sqlite3"), db::Policy::ServiceStartup).unwrap();
-            db::activity::install(&c).unwrap();
-            db::codemode::install(&c).unwrap();
-            c.execute_batch("CREATE TABLE mission_delivery_gate(mission_id TEXT PRIMARY KEY,build_id TEXT);
-                CREATE TABLE worker_modes(build_id TEXT PRIMARY KEY,mode TEXT); INSERT INTO mission_delivery_gate VALUES('m','b');").unwrap();
-            c.execute(
-                "INSERT INTO worker_modes VALUES('b',?)",
-                [approvals::mode_key(mode)],
+            let mut c = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::ServiceStartup)
+                .await
+                .unwrap();
+            db::activity::install_sqlx(&mut c).await.unwrap();
+            db::codemode::install_sqlx(&mut c).await.unwrap();
+            sqlx::raw_sql(
+                "CREATE TABLE mission_delivery_gate(mission_id TEXT PRIMARY KEY,build_id TEXT);
+                 CREATE TABLE worker_modes(build_id TEXT PRIMARY KEY,mode TEXT);
+                 INSERT INTO mission_delivery_gate VALUES('m','b');",
             )
+            .execute(&mut c)
+            .await
             .unwrap();
+            sqlx::query("INSERT INTO worker_modes VALUES('b',?)")
+                .bind(approvals::mode_key(mode))
+                .execute(&mut c)
+                .await
+                .unwrap();
+            drop(c);
             let broker = ApprovalBroker::open(root.clone());
             let b = broker.clone();
             let slots: Arc<Slots> = Arc::default();
@@ -215,7 +225,9 @@ mod cases {
                 slot_releaser: Some(slots.clone()),
                 mode_switcher: Some(Arc::new(move |m| {
                     let b = b.clone();
-                    Box::pin(async move { b.commit_switch("m", "b", m, |_| Ok(true)) })
+                    Box::pin(
+                        async move { b.commit_switch_sqlx("m", "b", m, async |_| Ok(true)).await },
+                    )
                 })),
             });
             let policy = PathPolicy {
@@ -347,8 +359,51 @@ mod cases {
             );
             out.model_text
         }
-        fn c(&self) -> rusqlite::Connection {
-            db::open(self.root.join("host.sqlite3"), db::Policy::Worker).unwrap()
+        async fn c(&self) -> SqliteConnection {
+            db::connect_sqlite(&self.root.join("host.sqlite3"), db::Policy::Worker)
+                .await
+                .unwrap()
+        }
+        async fn approval_status(&self, id: &str) -> ApprovalStatus {
+            let mut c = self.c().await;
+            let raw: String = sqlx::query_scalar(
+                "SELECT status FROM codemode_pending_approvals WHERE approval_id=?1",
+            )
+            .bind(id)
+            .fetch_one(&mut c)
+            .await
+            .unwrap();
+            ApprovalStatus::parse(&raw).unwrap()
+        }
+        async fn insert_pending_approval(&self, card: &PendingApprovalCard) {
+            assert_eq!(card.status, ApprovalStatus::Pending);
+            let mut c = self.c().await;
+            sqlx::query(
+                "INSERT INTO codemode_pending_approvals(approval_id,scope,conversation_id,turn_id,script_id,
+                 tool_name,title,summary,project,command,cwd,path,diff_preview,paused_line,current_mode,
+                 can_switch_mode,status,created_ms) VALUES
+                 (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,'pending',?17)",
+            )
+            .bind(&card.approval_id)
+            .bind(card.scope.as_str())
+            .bind(&card.conversation_id)
+            .bind(&card.turn_id)
+            .bind(&card.script_id)
+            .bind(&card.tool_name)
+            .bind(&card.title)
+            .bind(&card.summary)
+            .bind(&card.project)
+            .bind(&card.command)
+            .bind(&card.cwd)
+            .bind(&card.path)
+            .bind(&card.diff_preview)
+            .bind(card.paused_line.map(i64::from))
+            .bind(&card.current_mode)
+            .bind(card.can_switch_mode)
+            .bind(i64::try_from(card.created_ms).unwrap())
+            .execute(&mut c)
+            .await
+            .unwrap();
         }
         fn start(
             &self,
@@ -419,7 +474,8 @@ mod cases {
         join(job).await;
 
         host.broker
-            .interrupt_conversation(host.ctx.scope, &host.ctx.conversation_id, false);
+            .interrupt_conversation(host.ctx.scope, &host.ctx.conversation_id, false)
+            .await;
         host.ctx.turn_id = "next-turn".into();
         let (_keep, repeat) = host.start_in_session(command, 15000, Some("session-a"));
         tokio::select! {
@@ -445,7 +501,8 @@ mod cases {
         }
 
         host.broker
-            .interrupt_conversation(host.ctx.scope, &host.ctx.conversation_id, true);
+            .interrupt_conversation(host.ctx.scope, &host.ctx.conversation_id, true)
+            .await;
         let (_keep, job) = host.start_in_session(command, 15000, Some("session-a"));
         let card = host.card().await;
         assert_eq!(
@@ -501,14 +558,12 @@ mod cases {
         assert!(h.cards.try_recv().is_err());
         assert_eq!(h.slots.0.load(Ordering::SeqCst), 1);
         assert!(!h.tree.join("a").exists());
-        let row: i64 = h
-            .c()
-            .query_row(
-                "SELECT paused_line FROM codemode_runs WHERE script_id=?",
-                [&a.script_id],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let row: i64 =
+            sqlx::query_scalar("SELECT paused_line FROM codemode_runs WHERE script_id=?")
+                .bind(&a.script_id)
+                .fetch_one(&mut h.c().await)
+                .await
+                .unwrap();
         assert_eq!(row, 1);
         assert_eq!(
             h.post(
@@ -577,20 +632,14 @@ mod cases {
         );
         assert!(join(j).await.model_text.contains("managed"));
         assert_eq!(
-            h.c()
-                .query_row(
-                    "SELECT mode FROM worker_modes WHERE build_id='b'",
-                    [],
-                    |r| r.get::<_, String>(0)
-                )
+            sqlx::query_scalar::<_, String>("SELECT mode FROM worker_modes WHERE build_id='b'")
+                .fetch_one(&mut h.c().await)
+                .await
                 .unwrap(),
             "full_access"
         );
         assert_eq!(
-            db::codemode::get_approval(&h.c(), &a.approval_id)
-                .unwrap()
-                .unwrap()
-                .status,
+            h.approval_status(&a.approval_id).await,
             ApprovalStatus::ModeSwitched
         );
     }
@@ -600,11 +649,9 @@ mod cases {
         let (_keep,j)=h.start("await write({path:'safe',content:'retained'});await script.manage({action:'status'});await rm({path:'safe'})",15000);
         let a = h.card().await;
         assert_eq!(a.tool_name, "script.manage");
-        h.c()
-            .execute(
-                "UPDATE worker_modes SET mode='ask_for_approval' WHERE build_id='b'",
-                [],
-            )
+        sqlx::query("UPDATE worker_modes SET mode='ask_for_approval' WHERE build_id='b'")
+            .execute(&mut h.c().await)
+            .await
             .unwrap();
         // Simulate the narrow SQL-commit -> callback gap. The stale card is
         // already unusable while the in-memory listener still has the old mode.
@@ -614,7 +661,8 @@ mod cases {
             409
         );
         h.broker
-            .on_permission_mode_changed("m", Mode::AcceptEdits, Mode::AskForApproval);
+            .on_permission_mode_changed("m", Mode::AcceptEdits, Mode::AskForApproval)
+            .await;
         assert_eq!(
             h.post(&a.approval_id, json!({"decision":"approve_once"}))
                 .await,
@@ -626,18 +674,15 @@ mod cases {
         let mut orphan = a;
         orphan.approval_id = uuid::Uuid::new_v4().to_string();
         orphan.status = ApprovalStatus::Pending;
-        db::codemode::insert_pending_approval(&h.c(), &orphan).unwrap();
+        h.insert_pending_approval(&orphan).await;
         assert_eq!(
             h.post(&orphan.approval_id, json!({"decision":"approve_once"}))
                 .await,
             409
         );
-        db::codemode::install(&h.c()).unwrap();
+        db::codemode::install_sqlx(&mut h.c().await).await.unwrap();
         assert_eq!(
-            db::codemode::get_approval(&h.c(), &orphan.approval_id)
-                .unwrap()
-                .unwrap()
-                .status,
+            h.approval_status(&orphan.approval_id).await,
             ApprovalStatus::Interrupted
         );
     }
@@ -685,19 +730,18 @@ mod cases {
         })
         .await
         .unwrap();
-        h.c()
-            .execute(
-                "UPDATE worker_modes SET mode='accept_edits' WHERE build_id='b'",
-                [],
-            )
+        sqlx::query("UPDATE worker_modes SET mode='accept_edits' WHERE build_id='b'")
+            .execute(&mut h.c().await)
+            .await
             .unwrap();
         h.broker
-            .on_permission_mode_changed("m", Mode::FullAccess, Mode::AcceptEdits);
+            .on_permission_mode_changed("m", Mode::FullAccess, Mode::AcceptEdits)
+            .await;
         assert_eq!(join(j).await.status, CodemodeScriptStatus::Aborted);
         assert_eq!(
-            h.c()
-                .query_row("SELECT count(*) FROM codemode_pending_approvals", [], |r| r
-                    .get::<_, u32>(0))
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM codemode_pending_approvals")
+                .fetch_one(&mut h.c().await)
+                .await
                 .unwrap(),
             0
         );
@@ -1009,7 +1053,8 @@ return text(r);"#,
             .find(|line| line.starts_with("run-"))
             .expect("saved Output ID");
         let (log, file) =
-            db::codemode::bash_output::open(&h.root, h.ctx.scope, &h.ctx.conversation_id, id)
+            db::codemode::bash_output::read_saved(&h.root, h.ctx.scope, &h.ctx.conversation_id, id)
+                .await
                 .unwrap()
                 .expect("finalized original bytes");
         assert_eq!(log.exit_code, Some(37));

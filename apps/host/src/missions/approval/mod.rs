@@ -5,7 +5,7 @@ mod http;
 mod store;
 use crate::lifecycle_contract::PermissionMode;
 pub(crate) use http::router;
-use rusqlite::{Transaction, TransactionBehavior};
+use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use sakti_protocol::{
     AgentSelection, ApprovalResult, ApproveMissionProposal, ChangedProposalProject,
     CreateMissionProposal, Exploration, LeaderAttempt, LeaderAttemptStatus, Mission,
@@ -53,8 +53,8 @@ const STORE: Error = Code("store_unavailable");
 const INVALID: Error = Code("invalid_request");
 const LARGE: Error = Code("request_too_large");
 
-impl From<rusqlite::Error> for Error {
-    fn from(_: rusqlite::Error) -> Self {
+impl From<sqlx::Error> for Error {
+    fn from(_: sqlx::Error) -> Self {
         STORE
     }
 }
@@ -108,11 +108,12 @@ pub(crate) fn valid_tool_input(input: &ProposalInput) -> bool {
     checks::input(input).is_ok()
 }
 
-pub(crate) fn open(data_dir: &Path, ports: Ports) -> Result<Missions, String> {
+pub(crate) async fn open(data_dir: &Path, ports: Ports) -> Result<Missions, String> {
     let path = data_dir.join("host.sqlite3");
-    let conn = store::connect(&path).map_err(|e| e.code())?;
-    conn.execute("UPDATE mission_attempts SET state='interrupted',error_code='host_interrupted' WHERE state='running'",
-        [])
+    let mut conn = store::connect(&path).await.map_err(|e| e.code())?;
+    sqlx::query("UPDATE mission_attempts SET state='interrupted',error_code='host_interrupted' WHERE state='running'")
+        .execute(&mut conn)
+        .await
         .map_err(|_| "store_unavailable")?;
     Ok(Missions {
         path,
@@ -122,40 +123,36 @@ pub(crate) fn open(data_dir: &Path, ports: Ports) -> Result<Missions, String> {
 }
 
 impl Missions {
-    async fn db<T, F>(&self, mode: TransactionBehavior, f: F) -> Res<T>
-    where
-        T: Send + 'static,
-        F: FnOnce(&Transaction<'_>) -> Res<T> + Send + 'static,
-    {
+    async fn read<T>(&self, f: impl AsyncFnOnce(&mut SqliteConnection) -> Res<T>) -> Res<T> {
+        let mut conn = store::connect(&self.path).await?;
+        let mut tx = conn.begin().await?;
+        let value = f(&mut tx).await?;
+        tx.commit().await?;
+        Ok(value)
+    }
+
+    async fn write<T: Send + 'static>(
+        &self,
+        f: impl for<'a> FnOnce(
+            &'a mut SqliteConnection,
+        ) -> Pin<Box<dyn Future<Output = Res<T>> + Send + 'a>>
+        + Send
+        + 'static,
+    ) -> Res<T> {
         let path = self.path.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut conn = store::connect(&path)?;
-            let tx = conn.transaction_with_behavior(mode)?;
-            let value = f(&tx)?;
-            tx.commit()?;
+        tokio::spawn(async move {
+            let mut conn = store::connect(&path).await?;
+            let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+            let value = f(&mut tx).await?;
+            tx.commit().await?;
             Ok(value)
         })
         .await
         .map_err(|_| STORE)?
     }
 
-    async fn read<T, F>(&self, f: F) -> Res<T>
-    where
-        T: Send + 'static,
-        F: FnOnce(&Transaction<'_>) -> Res<T> + Send + 'static,
-    {
-        self.db(TransactionBehavior::Deferred, f).await
-    }
-
-    async fn write<T, F>(&self, f: F) -> Res<T>
-    where
-        T: Send + 'static,
-        F: FnOnce(&Transaction<'_>) -> Res<T> + Send + 'static,
-    {
-        self.db(TransactionBehavior::Immediate, f).await
-    }
     pub(crate) async fn lookup(&self, id: String) -> Result<Mission, String> {
-        self.read(move |c| store::mission(c, &id))
+        self.read(async move |c| store::mission(c, &id).await)
             .await
             .map_err(|e| e.code().to_owned())
     }
@@ -258,25 +255,27 @@ impl Missions {
         checks::id(&req.origin_request_id)?;
         let op = store::Operation::new(&req.request_id, "create", &req.origin_request_id, &req)?;
         let known = op.clone();
-        if let Some(p) = self.read(move |c| known.proposal(c)).await? {
+        if let Some(p) = self.read(async move |c| known.proposal(c).await).await? {
             return Ok((false, p));
         }
         let (draft, evidence) = self.draft(&req.origin_request_id, req.input).await?;
         self.write(move |c| {
-            if let Some(p) = op.proposal(c)? {
-                return Ok((false, p));
-            }
-            let existing = store::by_origin(c, &draft.origin_request_id)?;
-            let created = existing.is_none();
-            let p = match existing {
-                Some(p) => p,
-                None => {
-                    store::insert_proposal(c, &draft, &evidence)?;
-                    draft
+            Box::pin(async move {
+                if let Some(p) = op.proposal(c).await? {
+                    return Ok((false, p));
                 }
-            };
-            op.record(c, &p.proposal_id)?;
-            Ok((created, p))
+                let existing = store::by_origin(c, &draft.origin_request_id).await?;
+                let created = existing.is_none();
+                let p = match existing {
+                    Some(p) => p,
+                    None => {
+                        store::insert_proposal(c, &draft, &evidence).await?;
+                        draft
+                    }
+                };
+                op.record(c, &p.proposal_id).await?;
+                Ok((created, p))
+            })
         })
         .await
     }
@@ -294,7 +293,10 @@ impl Missions {
         }
         checks::id(&turn.request_id)?;
         let origin = turn.request_id.clone();
-        if let Some(p) = self.read(move |c| store::by_origin(c, &origin)).await? {
+        if let Some(p) = self
+            .read(async move |c| store::by_origin(c, &origin).await)
+            .await?
+        {
             return Ok(Some(p));
         }
         let source = self.origin(&turn.request_id).await?;
@@ -320,11 +322,11 @@ impl Missions {
         let first = op.clone();
         let key = id.clone();
         let (replay, current) = self
-            .read(move |c| {
-                if let Some(p) = first.proposal(c)? {
+            .read(async move |c| {
+                if let Some(p) = first.proposal(c).await? {
                     return Ok((true, p));
                 }
-                let p = store::proposal(c, &key)?;
+                let p = store::proposal(c, &key).await?;
                 store::editable(&p, req.expected_revision)?;
                 Ok((false, p))
             })
@@ -334,19 +336,21 @@ impl Missions {
         }
         let (mut replacement, evidence) = self.draft(&current.origin_request_id, req.input).await?;
         self.write(move |c| {
-            if let Some(p) = op.proposal(c)? {
-                return Ok(p);
-            }
-            let p = store::proposal(c, &id)?;
-            store::editable(&p, req.expected_revision)?;
-            replacement.proposal_id = id;
-            replacement.revision = p
-                .revision
-                .checked_add(1)
-                .ok_or(Code("revision_exhausted"))?;
-            store::revise(c, &replacement, &evidence)?;
-            op.record(c, &replacement.proposal_id)?;
-            Ok(replacement)
+            Box::pin(async move {
+                if let Some(p) = op.proposal(c).await? {
+                    return Ok(p);
+                }
+                let p = store::proposal(c, &id).await?;
+                store::editable(&p, req.expected_revision)?;
+                replacement.proposal_id = id;
+                replacement.revision = p
+                    .revision
+                    .checked_add(1)
+                    .ok_or(Code("revision_exhausted"))?;
+                store::revise(c, &replacement, &evidence).await?;
+                op.record(c, &replacement.proposal_id).await?;
+                Ok(replacement)
+            })
         })
         .await
     }
@@ -361,7 +365,7 @@ impl Missions {
         let key = id.clone();
         let reviewed = req.clone();
         let (proposal, replay) = self
-            .read(move |c| store::approval_state(c, &key, &reviewed, permission_mode))
+            .read(async move |c| store::approval_state(c, &key, &reviewed, permission_mode).await)
             .await?;
         if let Some(mission) = replay {
             return Ok((false, ApprovalResult { proposal, mission }));
@@ -369,25 +373,27 @@ impl Missions {
         let preflight = self.preflight(&proposal, &req).await;
         let result = self
             .write(move |c| {
-                // A concurrent successful approval wins, even if our Git/profile check failed.
-                let (p, replay) = store::approval_state(c, &id, &req, permission_mode)?;
-                if let Some(mission) = replay {
-                    return Ok((
-                        false,
-                        ApprovalResult {
-                            proposal: p,
-                            mission,
-                        },
-                    ));
-                }
-                let changes = preflight?;
-                if !changes.is_empty() {
-                    return Err(conflict(ProposalConflictCode::BaseChanged, &p, changes));
-                }
-                Ok((
-                    true,
-                    store::approve(c, p, req.leader_selection, permission_mode)?,
-                ))
+                Box::pin(async move {
+                    // A concurrent successful approval wins, even if our Git/profile check failed.
+                    let (p, replay) = store::approval_state(c, &id, &req, permission_mode).await?;
+                    if let Some(mission) = replay {
+                        return Ok((
+                            false,
+                            ApprovalResult {
+                                proposal: p,
+                                mission,
+                            },
+                        ));
+                    }
+                    let changes = preflight?;
+                    if !changes.is_empty() {
+                        return Err(conflict(ProposalConflictCode::BaseChanged, &p, changes));
+                    }
+                    Ok((
+                        true,
+                        store::approve(c, p, req.leader_selection, permission_mode).await?,
+                    ))
+                })
             })
             .await?;
         if result.0 {
@@ -436,30 +442,33 @@ impl Missions {
         let op = store::Operation::new(&req.request_id, "retry", &id, &req)?;
         let result = self
             .write(move |c| {
-                if let Some(key) = op.replay(c)? {
-                    return Ok((false, store::mission(c, &key)?));
-                }
-                let m = store::mission(c, &id)?;
-                // The same IMMEDIATE transaction as enqueue closes both
-                // races: Specify's reciprocal idle check and Build authorization.
-                if m.phase != sakti_protocol::MissionPhase::Specify
-                    || c.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM specify_turns
+                Box::pin(async move {
+                    if let Some(key) = op.replay(c).await? {
+                        return Ok((false, store::mission(c, &key).await?));
+                    }
+                    let m = store::mission(c, &id).await?;
+                    // The same IMMEDIATE transaction as enqueue closes both
+                    // races: Specify's reciprocal idle check and Build authorization.
+                    if m.phase != sakti_protocol::MissionPhase::Specify
+                        || sqlx::query_scalar::<_, bool>(
+                            "SELECT EXISTS(SELECT 1 FROM specify_turns
                          WHERE mission_id=? AND state IN ('queued','running'))",
-                        [&id],
-                        |row| row.get::<_, bool>(0),
-                    )?
-                    || m.leader_attempt.attempt_id != req.expected_attempt_id
-                    || !matches!(
-                        m.leader_attempt.status,
-                        LeaderAttemptStatus::Failed | LeaderAttemptStatus::Interrupted
-                    )
-                {
-                    return Err(Code("leader_attempt_conflict"));
-                }
-                store::enqueue(c, &id)?;
-                op.record(c, &id)?;
-                Ok((true, store::mission(c, &id)?))
+                        )
+                        .bind(&id)
+                        .fetch_one(&mut *c)
+                        .await?
+                        || m.leader_attempt.attempt_id != req.expected_attempt_id
+                        || !matches!(
+                            m.leader_attempt.status,
+                            LeaderAttemptStatus::Failed | LeaderAttemptStatus::Interrupted
+                        )
+                    {
+                        return Err(Code("leader_attempt_conflict"));
+                    }
+                    store::enqueue(c, &id).await?;
+                    op.record(c, &id).await?;
+                    Ok((true, store::mission(c, &id).await?))
+                })
             })
             .await?;
         if result.0 {
@@ -470,7 +479,11 @@ impl Missions {
 
     pub(crate) async fn run_pending(&self, mut stop: watch::Receiver<bool>) -> Result<(), String> {
         while !*stop.borrow() && stop.has_changed().is_ok() {
-            let Some(mission) = self.write(store::claim).await.map_err(|e| e.code())? else {
+            let Some(mission) = self
+                .write(|c| Box::pin(store::claim(c)))
+                .await
+                .map_err(|e| e.code())?
+            else {
                 tokio::select! {
                     _ = self.wake.notified() => {}, r = stop.changed() => {
                         if r.is_err() {
@@ -518,7 +531,7 @@ impl Missions {
                 terminal.status = LeaderAttemptStatus::Failed;
                 terminal.error_code = Some(PlanTurnErrorCode::ReplyTooLarge);
             }
-            self.write(move |c| store::finish(c, &terminal))
+            self.write(move |c| Box::pin(async move { store::finish(c, &terminal).await }))
                 .await
                 .map_err(|e| e.code())?;
         }

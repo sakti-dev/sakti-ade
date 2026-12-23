@@ -7,13 +7,14 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+use reylo::sqlx::{self, Connection as _};
 use sakti_runtime_contract::{RunCompletion, RunEvent, RunPort, RunPurpose};
 use tokio::sync::watch;
 
 use super::fixtures::{Fixture, M, P, Q, cases, git, id, tick};
 use crate::mission_verify::{Ports, Service, SnapshotGrant, SnapshotRead};
 
-fn checked<F, Fut>(fixture: &Fixture, check: F) -> Service
+async fn checked<F, Fut>(fixture: &Fixture, check: F) -> Service
 where
     F: Fn(SnapshotRead, watch::Receiver<bool>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
@@ -52,7 +53,9 @@ where
         port
     });
     let fallback: RunPort = Arc::new(|_, _, _| panic!("unexpected second dispatch"));
-    fixture.open(Ports::managed(fixture.root.clone(), fallback).with_snapshot_read(grant))
+    fixture
+        .open(Ports::managed(fixture.root.clone(), fallback).with_snapshot_read(grant))
+        .await
 }
 
 fn failed(f: &Fixture) {
@@ -103,7 +106,8 @@ async fn optional_reader_uses_exact_commits_for_both_projects_then_expires() {
             assert!(!api.contains("local edit") && !app.contains("not the implementation"));
             git(&tree, &["restore", "--", "tracked", "src/lib.rs"]);
         }
-    });
+    })
+    .await;
     tick(&service).await;
     assert_eq!(f.phase(), "in_review");
     assert!(
@@ -131,7 +135,8 @@ async fn a_successful_read_does_not_waive_the_post_review_pin_check() {
             let answer = read(P.into(), "tracked".into()).await.unwrap();
             assert!(answer.ends_with("\nintegrated api\n"));
         }
-    });
+    })
+    .await;
     tick(&service).await;
     assert_eq!(f.phase(), "build");
     assert_eq!(f.get("SELECT error_code FROM verify_runs"), "stale_state");
@@ -164,7 +169,8 @@ async fn unknown_project_unsafe_path_and_worktree_only_file_never_substitute_evi
             read(P.into(), "only-local".into()).await,
             Err("review_file_unavailable")
         );
-    });
+    })
+    .await;
     tick(&service).await;
     failed(&f);
 }
@@ -204,7 +210,8 @@ async fn only_regular_bounded_utf8_blobs_are_disclosed() {
             assert_eq!(read(P.into(), path.into()).await, Err(error), "{path}");
         }
         assert!(read(P.into(), "module/tracked".into()).await.is_err());
-    });
+    })
+    .await;
     tick(&service).await;
     failed(&f);
 }
@@ -232,7 +239,8 @@ async fn reads_share_one_atomic_budget_and_abandoned_futures_block_a_pass() {
             }
         }
         assert_eq!(ok, 2);
-    });
+    })
+    .await;
     tick(&service).await;
     failed(&f);
 
@@ -245,14 +253,16 @@ async fn reads_share_one_atomic_budget_and_abandoned_futures_block_a_pass() {
             read(Q.into(), "tracked".into()).await,
             Err("review_read_budget")
         );
-    });
+    })
+    .await;
     tick(&service).await;
     failed(&f);
 
     let f = Fixture::new();
     let service = checked(&f, |read, _| async move {
         drop(read(P.into(), "tracked".into()));
-    });
+    })
+    .await;
     tick(&service).await;
     failed(&f);
 }
@@ -274,24 +284,29 @@ async fn stale_claim_or_replaced_repository_revokes_access_before_delivery() {
             fs::rename(&held, &root).unwrap();
             assert_eq!(result, Err("review_file_unavailable"));
         }
-    });
+    })
+    .await;
     tick(&service).await;
     failed(&f);
 
     let f = Fixture::new();
     let db = f.root.join("host.sqlite3");
     let service = checked(&f, move |read, _| {
-        rusqlite::Connection::open(&db)
-            .unwrap()
-            .execute_batch("UPDATE lifecycle_state SET resume_required=1,version=version+1")
-            .unwrap();
+        let db = db.clone();
         async move {
+            let mut conn = super::fixtures::connect_db(&db).await;
+            sqlx::query("UPDATE lifecycle_state SET resume_required=1,version=version+1")
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            conn.close().await.unwrap();
             assert_eq!(
                 read(P.into(), "tracked".into()).await,
                 Err("review_read_revoked")
             );
         }
-    });
+    })
+    .await;
     tick(&service).await;
     assert_eq!(f.get("SELECT state FROM verify_runs"), "interrupted");
 }
@@ -309,7 +324,8 @@ async fn shutdown_revokes_reads_before_reaping_and_cannot_publish() {
                 Err("review_read_revoked")
             );
         }
-    });
+    })
+    .await;
     service.tick(M, &stop).await.unwrap();
     assert_eq!(f.get("SELECT state FROM verify_runs"), "interrupted");
     assert_eq!(
@@ -321,7 +337,7 @@ async fn shutdown_revokes_reads_before_reaping_and_cannot_publish() {
 #[tokio::test]
 async fn unsupported_negotiation_without_a_read_preserves_the_inline_review() {
     let f = Fixture::new();
-    let service = checked(&f, |_, _| async {});
+    let service = checked(&f, |_, _| async {}).await;
     tick(&service).await;
     assert_eq!(f.phase(), "in_review");
 }

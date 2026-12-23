@@ -69,9 +69,17 @@ async fn actual_codex_wire() {
         .iter()
         .find(|e| e["channel"] == "codemode" && e["kind"] == "tool_result")
         .unwrap();
-    let c = rusqlite::Connection::open(case.database()).unwrap();
-    let preview:String=c.query_row("SELECT detail_preview FROM conversation_tool_calls WHERE turn_id=? AND parent_script_id=?",
-        rusqlite::params![op,nested["script_id"].as_str().unwrap()],|r|r.get(0)).unwrap();
+    let mut db = crate::db::connect_sqlite(&case.database(), crate::db::Policy::Observation)
+        .await
+        .unwrap();
+    let preview: String = reylo::sqlx::query_scalar(
+        "SELECT detail_preview FROM conversation_tool_calls WHERE turn_id=? AND parent_script_id=?",
+    )
+    .bind(op)
+    .bind(nested["script_id"].as_str().unwrap())
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&preview).unwrap(),
         nested["payload"]
@@ -92,14 +100,10 @@ async fn interrupted_after_tool_reply_has_gap_not_turn_end() {
     .await;
     host.poll(&route, |v| v["session"]["state"] != "running")
         .await;
-    let c = rusqlite::Connection::open(case.database()).unwrap();
-    let op: String = c
-        .query_row(
-            "SELECT operation_id FROM conversation_context_inputs ORDER BY ordinal DESC LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
+    let mut db = crate::db::connect_sqlite(&case.database(), crate::db::Policy::Observation)
+        .await
         .unwrap();
+    let op = super::latest_context_operation(&mut db).await;
     let page = host
         .poll(&format!("/v1/conversation-context/{op}/raw"), |v| {
             v["events"]

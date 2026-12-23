@@ -241,13 +241,11 @@ async fn worker_capability_catalog_reports_managed_installation_without_dispatch
 }
 
 #[tokio::test]
-async fn upgrade_and_locking_populated_v4_to_v15_restarts_without_replay() {
+async fn restart_keeps_mission_history_and_excludes_a_second_host() {
     let case = Case::new();
-    let mission = case.schema4();
-    assert_eq!(case.version(), 4);
+    let mission = case.seed_mission();
     for _ in 0..2 {
         let host = case.start().await;
-        assert_eq!(case.version(), 15);
         case.rejects("Could not exclusively lock Host data directory")
             .await;
         let snapshot = host.get("/v1/plan").await;
@@ -272,62 +270,6 @@ async fn upgrade_and_locking_populated_v4_to_v15_restarts_without_replay() {
     }
 }
 
-#[tokio::test]
-async fn upgrade_and_locking_populated_v8_adds_diff_tables() {
-    let case = Case::new();
-    let mission = case.schema4();
-    {
-        let mut db = rusqlite::Connection::open(case.database()).unwrap();
-        let tx = db.transaction().unwrap();
-        for sql in [
-            include_str!("../sql/migrations/005-delivery-gate.sql"),
-            include_str!("../sql/migrations/006-specify.sql"),
-            include_str!("../sql/migrations/007-build.sql"),
-            include_str!("../sql/migrations/008-work-slices.sql"),
-        ] {
-            tx.execute_batch(sql).unwrap();
-        }
-        tx.pragma_update(None, "user_version", 8).unwrap();
-        tx.commit().unwrap();
-    }
-
-    let host = case.start().await;
-    assert_eq!(case.version(), 15);
-    assert_eq!(host.get(MISSION).await, mission);
-    let db = rusqlite::Connection::open(case.database()).unwrap();
-    for table in [
-        "mission_diff_incidents",
-        "mission_diff_pending_wakes",
-        "worker_native_dispatches",
-        "worker_native_boundaries",
-        "worker_native_missing",
-    ] {
-        let exists: bool = db
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
-                [table],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(exists, "missing migrated table {table}");
-    }
-    host.stop().await;
-}
-
-#[tokio::test]
-async fn upgrade_and_locking_unknown_schema_is_byte_for_byte_unchanged() {
-    let case = Case::new();
-    case.schema4();
-    rusqlite::Connection::open(case.database())
-        .unwrap()
-        .pragma_update(None, "user_version", 16)
-        .unwrap();
-    let original = fs::read(case.database()).unwrap();
-    case.rejects("Could not initialize Plan store").await;
-    assert_eq!(fs::read(case.database()).unwrap(), original);
-    assert!(case.events().is_empty());
-}
-
 async fn running(host: &Host, text: &str) -> Value {
     let request = turn(text);
     let path = format!("{MISSION}/turns");
@@ -350,7 +292,7 @@ async fn running(host: &Host, text: &str) -> Value {
 #[tokio::test]
 async fn specify_restart_and_cancellation_retains_partial_and_only_completed_history() {
     let case = Case::new();
-    case.schema4_with_checkouts(false);
+    case.seed_with_checkouts(false);
     let host = case.start().await;
     let path = format!("{MISSION}/turns");
     let conversation = format!("{MISSION}/conversation");
@@ -426,7 +368,7 @@ async fn specify_restart_and_cancellation_retains_partial_and_only_completed_his
 #[tokio::test]
 async fn shutdown_and_limits_real_router_rejects_bad_input_and_reaps_active_peer() {
     let case = Case::new();
-    case.schema4_with_checkouts(false);
+    case.seed_with_checkouts(false);
     let host = case.start().await;
     for (path, limit) in [
         (PROBE.to_owned(), 8192),
@@ -515,7 +457,7 @@ async fn default_and_adapter_readiness_plan_proposal_and_exact_leader_options() 
 #[tokio::test]
 async fn default_and_adapter_readiness_rejects_silently_ignored_options_before_dispatch() {
     let case = Case::new();
-    case.schema4_with_checkouts(false);
+    case.seed_with_checkouts(false);
     fs::write(case.0.join("ignore-options"), "").unwrap();
     let host = case.start().await;
     let mut q = turn("follow:exact");
@@ -586,7 +528,7 @@ async fn approved(host: &Host) -> (Value, Value, Value) {
 async fn specification_and_authorization_race_new_revision_wins_during_real_git_validation() {
     let case = Case::new();
     case.repositories();
-    case.schema4();
+    case.seed_mission();
     let host = case.start().await;
     let (saved, revision, authorize) = approved(&host).await;
     let path = format!("{MISSION}/build");
@@ -791,7 +733,7 @@ async fn assert_retry_blocked(host: &Host) {
 #[tokio::test]
 async fn specify_restart_and_cancellation_locks_out_legacy_retry_only_while_busy() {
     let case = Case::new();
-    case.schema4_with_checkouts(true);
+    case.seed_with_checkouts(true);
     let host = case.start().await;
     let active = running(&host, "hold:busy").await;
     assert_retry_blocked(&host).await;
@@ -821,7 +763,7 @@ async fn specify_restart_and_cancellation_locks_out_legacy_retry_only_while_busy
 #[tokio::test]
 async fn specification_and_authorization_race_delayed_leader_draft_loses_to_user_edit() {
     let case = Case::new();
-    case.schema4_with_checkouts(false);
+    case.seed_with_checkouts(false);
     let host = case.start().await;
     let path = format!("{MISSION}/turns");
     let conversation = format!("{MISSION}/conversation");

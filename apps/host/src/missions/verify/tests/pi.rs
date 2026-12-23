@@ -8,17 +8,17 @@ use std::{env, path::PathBuf, process::Command, sync::Arc, time::Duration};
 const PEER: &[u8] = include_bytes!("../../../harnesses/providers/pi/tests/verify.py");
 const FOOTER: &str = "\n\n— Kei Inference · @KeiInferenceBot";
 
-fn bind(f: &Fixture, model: &str) {
+async fn bind(f: &Fixture, model: &str) {
     f.sql(include_str!(
-        "../../../../sql/migrations/startup-agent-roles.sql"
+        "../../../../tests/fixtures/schema/agent-roles.sql"
     ));
     let selection = json!({"configuration":{"agent_id":"pi","model":model,"options":{}},
                            "profile_id":null});
-    f.db()
-        .execute(
-            "INSERT INTO agent_role_preferences VALUES('verify',?)",
-            [selection.to_string()],
-        )
+    let mut db = f.db().await;
+    reylo::sqlx::query("INSERT INTO agent_role_preferences VALUES('verify',?)")
+        .bind(selection.to_string())
+        .execute(&mut db)
+        .await
         .unwrap();
 }
 
@@ -26,21 +26,23 @@ fn bind(f: &Fixture, model: &str) {
 async fn non_json_partial_timeout_stays_dispatched_and_never_publishes() {
     // Inject the typed transport deadline; do not sleep through 45/180 seconds.
     let f = Fixture::new();
-    bind(&f, "kei/glm-5.3-flash");
-    let service = f.open(Ports::managed(
-        f.root.clone(),
-        Arc::new(|_, tx, _| {
-            Box::pin(async move {
-                tx.send(RunEvent::TextDelta("Partial analysis...".into()))
-                    .await
-                    .unwrap();
-                Err(RunFailure {
-                    code: RunErrorCode::Timeout,
-                    dispatch: DispatchState::Dispatched,
+    bind(&f, "kei/glm-5.3-flash").await;
+    let service = f
+        .open(Ports::managed(
+            f.root.clone(),
+            Arc::new(|_, tx, _| {
+                Box::pin(async move {
+                    tx.send(RunEvent::TextDelta("Partial analysis...".into()))
+                        .await
+                        .unwrap();
+                    Err(RunFailure {
+                        code: RunErrorCode::Timeout,
+                        dispatch: DispatchState::Dispatched,
+                    })
                 })
-            })
-        }),
-    ));
+            }),
+        ))
+        .await;
     tick(&service).await;
     assert_eq!(
         f.get("SELECT error_code FROM verify_runs"),
@@ -93,12 +95,14 @@ async fn pi_review_child() {
         } else {
             "kei/glm-5.3-flash"
         };
-        bind(&f, model);
+        bind(&f, model).await;
         let base = f.root.join("harnesses/pi");
         fs::create_dir_all(&base).unwrap();
         fs::write(base.join("case"), case).unwrap();
         let runtime = harnesses::open(&f.root).unwrap();
-        let service = f.open(Ports::managed(f.root.clone(), runtime.run_port()));
+        let service = f
+            .open(Ports::managed(f.root.clone(), runtime.run_port()))
+            .await;
         tokio::time::timeout(Duration::from_secs(12), tick(&service))
             .await
             .unwrap();

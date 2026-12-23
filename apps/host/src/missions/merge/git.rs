@@ -601,7 +601,9 @@ pub(super) async fn apply(s: &Service, job: &Job, effect: &Intent, stop: &Stop) 
         if inspect(m, p, None, stop).await? != effect.checked_out || stopping(stop) {
             return Err(UNSAFE);
         }
-        s.checked(job, |_, _| Ok(())).await.map_err(|e| e.0)?;
+        s.checked(job, |_, _| Box::pin(async { Ok(()) }))
+            .await
+            .map_err(|e| e.0)?;
         if effect.checked_out && new != old {
             super::checkpoint(&s.root, "prepared").await;
             // No reset semantics. Two-tree unpack refuses a concurrent index/worktree edit.
@@ -615,7 +617,9 @@ pub(super) async fn apply(s: &Service, job: &Job, effect: &Intent, stop: &Stop) 
         if effect.checked_out {
             contents(root, new, stop).await?;
         }
-        s.checked(job, |_, _| Ok(())).await.map_err(|e| e.0)?;
+        s.checked(job, |_, _| Box::pin(async { Ok(()) }))
+            .await
+            .map_err(|e| e.0)?;
         if stopping(stop) {
             return Err(FAILED);
         }

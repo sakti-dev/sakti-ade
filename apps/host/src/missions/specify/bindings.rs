@@ -34,7 +34,7 @@ use crate::{
     work_slices,
     workers::chat,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use sakti_protocol::AgentSelection;
 use serde_json::{Value, json};
 use std::{
@@ -52,7 +52,7 @@ pub(crate) type CheckAgent = Arc<
         + Sync,
 >;
 type Reply<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
-fn db_err(_: rusqlite::Error) -> String {
+fn db_err_sqlx(_: sqlx::Error) -> String {
     "leader_state_unavailable".into()
 }
 #[derive(Clone)]
@@ -69,6 +69,7 @@ struct Run {
     stamp: Stamp,
     source: String,
     scope: bool,
+    initial_mode: crate::lifecycle_contract::PermissionMode,
     gate: Arc<tokio::sync::Mutex<bool>>,
     rework: Option<Arc<Rework>>,
 }
@@ -88,22 +89,7 @@ impl Run {
         receipt
     }
 
-    fn current(&self, c: &Connection) -> rusqlite::Result<bool> {
-        let t = &self.turn;
-        let live:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM specify_turns t JOIN mission_approvals a USING(mission_id)
-          WHERE t.turn_id=? AND t.mission_id=? AND a.conversation_id=? AND t.state='running' AND t.cancel_requested=0 AND t.selection=?)",
-          params![t.turn.turn_id,t.mission.mission_id,t.mission.conversation_id,serde_json::to_string(&t.turn.selection).map_err(|_|rusqlite::Error::InvalidQuery)?],|r|r.get(0))?;
-        if self.source=="graph" && !c.query_row("SELECT EXISTS(SELECT 1 FROM slice_generations WHERE build_id=? AND operation_id=? AND state='planning')",params![self.stamp.build,self.turn.turn.turn_id],|r|r.get::<_,bool>(0))?{return Ok(false)}
-        if let Some(grant) = &self.rework
-            && !grant.current(
-                c,
-                &t.turn.turn_id,
-                &serde_json::to_string(&t.turn.selection)
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
-            )?
-        {
-            return Ok(false);
-        }
+    fn mounts_current(&self) -> bool {
         let dynamic_ok = self
             .dynamic_mounts
             .lock()
@@ -114,15 +100,49 @@ impl Run {
                 })
             })
             .unwrap_or(false);
-        Ok(live
-            && unified::stamp(c, &t.mission.mission_id)? == self.stamp
-            && dynamic_ok
+        dynamic_ok
             && self.mount_ids.iter().all(|(p, id)| {
                 builds::git::exact(p).is_ok() && builds::git::stamp(p).is_ok_and(|s| s == *id)
-            }))
+            })
     }
-    fn db(&self) -> rusqlite::Result<Connection> {
-        db::open(self.root.join("host.sqlite3"), db::Policy::Delivery)
+
+    async fn current_sqlx(&self, db: &mut SqliteConnection) -> sqlx::Result<bool> {
+        let t = &self.turn;
+        let selection = serde_json::to_string(&t.turn.selection)
+            .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
+        let live: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM specify_turns t JOIN mission_approvals a USING(mission_id)
+          WHERE t.turn_id=? AND t.mission_id=? AND a.conversation_id=? AND t.state='running' AND t.cancel_requested=0 AND t.selection=?)",
+        )
+        .bind(&t.turn.turn_id)
+        .bind(&t.mission.mission_id)
+        .bind(&t.mission.conversation_id)
+        .bind(&selection)
+        .fetch_one(&mut *db)
+        .await?;
+        if self.source == "graph"
+            && !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM slice_generations WHERE build_id=? AND operation_id=? AND state='planning')",
+            )
+            .bind(&self.stamp.build)
+            .bind(&t.turn.turn_id)
+            .fetch_one(&mut *db)
+            .await?
+        {
+            return Ok(false);
+        }
+        if let Some(grant) = &self.rework
+            && !grant.current_sqlx(db, &t.turn.turn_id, &selection).await?
+        {
+            return Ok(false);
+        }
+        Ok(live
+            && unified::stamp_sqlx(db, &t.mission.mission_id).await? == self.stamp
+            && self.mounts_current())
+    }
+
+    async fn db_sqlx(&self) -> sqlx::Result<SqliteConnection> {
+        db::connect_sqlite(&self.root.join("host.sqlite3"), db::Policy::Delivery).await
     }
     fn names(&self) -> Vec<&'static str> {
         let mut names = vec!["skill.read", "skill.list"];
@@ -255,34 +275,42 @@ async fn prepare_config(
             pinned_commit: None,
         });
     }
+    let mut conn = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::Delivery)
+        .await
+        .map_err(db_err_sqlx)?;
     let (stamp, source, scope, others) = {
-        let c = db::open(root.join("host.sqlite3"), db::Policy::Delivery).map_err(db_err)?;
-        let stamp = unified::stamp(&c, &turn.mission.mission_id).map_err(db_err)?;
-        let (source, prior) = unified::accepted(&c, &turn.turn.turn_id).map_err(db_err)?;
+        let stamp = unified::stamp_sqlx(&mut conn, &turn.mission.mission_id)
+            .await
+            .map_err(db_err_sqlx)?;
+        let (source, prior) = unified::accepted_sqlx(&mut conn, &turn.turn.turn_id)
+            .await
+            .map_err(db_err_sqlx)?;
         let scope = prior.as_ref() == Some(&stamp)
             && matches!(source.as_str(), "human" | "kickoff" | "graph" | "rework");
-        let mut query = c
-            .prepare("SELECT root_path FROM projects ORDER BY project_id")
-            .map_err(db_err)?;
-        let others = query
-            .query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))
-            .map_err(db_err)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(db_err)?;
+        let others =
+            sqlx::query_scalar::<_, String>("SELECT root_path FROM projects ORDER BY project_id")
+                .fetch_all(&mut conn)
+                .await
+                .map_err(db_err_sqlx)?
+                .into_iter()
+                .map(PathBuf::from)
+                .collect::<Vec<_>>();
         (stamp, source, scope, others)
     };
     let references = if source == "graph" {
-        let c = db::open(root.join("host.sqlite3"), db::Policy::Delivery).map_err(db_err)?;
         let build = stamp.build.as_deref().ok_or("missing_build")?;
-        let raw: String = c
-            .query_row(
-                "SELECT specification FROM build_authorizations WHERE build_id=? AND mission_id=?",
-                params![build, turn.mission.mission_id],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
+        let raw: String = sqlx::query_scalar(
+            "SELECT specification FROM build_authorizations WHERE build_id=? AND mission_id=?",
+        )
+        .bind(build)
+        .bind(&turn.mission.mission_id)
+        .fetch_one(&mut conn)
+        .await
+        .map_err(db_err_sqlx)?;
         let spec = serde_json::from_str(&raw).map_err(|_| "invalid_approved_specification")?;
-        let refs = builds::reference_delivery::approved(&c, build, &spec, None).map_err(db_err)?;
+        let refs = builds::reference_delivery::approved_sqlx(&mut conn, build, &spec, None)
+            .await
+            .map_err(db_err_sqlx)?;
         Some(serde_json::to_string(&refs).map_err(|_| "invalid_references")?)
     } else {
         None
@@ -315,8 +343,10 @@ async fn prepare_config(
         && !stamp.merge_fenced
         && let Some(bid) = stamp.build.as_deref()
     {
-        let c = db::open(root.join("host.sqlite3"), db::Policy::Delivery).map_err(db_err)?;
-        for target in work_slices::toolkit::active_takeovers(&c, bid).map_err(db_err)? {
+        for target in work_slices::toolkit::active_takeovers_sqlx(&mut conn, bid)
+            .await
+            .map_err(db_err_sqlx)?
+        {
             if builds::git::exact(&target.path).is_ok()
                 && builds::git::stamp(&target.path).is_ok_and(|s| s == target.directory_id)
             {
@@ -331,6 +361,54 @@ async fn prepare_config(
             }
         }
     }
+    let initial_mode = {
+        use crate::lifecycle_contract::PermissionMode::{AcceptEdits, AskForApproval};
+        if scope
+            && !stamp.merge_fenced
+            && role == CodemodeRole::LeaderSpecify
+            && stamp.phase == LeaderPhase::Specify
+        {
+            match db::mission_permissions::initial_mode_sqlx(&mut conn, &turn.mission.mission_id)
+                .await
+            {
+                Ok(Some(mode)) => parse_mode(&mode).unwrap_or(AskForApproval),
+                Ok(None) => AcceptEdits,
+                Err(_) => AskForApproval,
+            }
+        } else if scope
+            && !stamp.merge_fenced
+            && role == CodemodeRole::LeaderBuild
+            && stamp.active
+            && matches!(
+                stamp.phase,
+                LeaderPhase::Build | LeaderPhase::ConflictRecovery
+            )
+            && let Some(bid) = stamp.build.as_deref()
+        {
+            let stored: Option<String> =
+                sqlx::query_scalar("SELECT mode FROM worker_modes WHERE build_id=?")
+                    .bind(bid)
+                    .fetch_optional(&mut conn)
+                    .await
+                    .ok()
+                    .flatten();
+            let mode = match stored {
+                Some(mode) => Some(mode),
+                None => {
+                    db::mission_permissions::initial_mode_sqlx(&mut conn, &turn.mission.mission_id)
+                        .await
+                        .ok()
+                        .flatten()
+                }
+            };
+            mode.as_deref()
+                .and_then(parse_mode)
+                .unwrap_or(AskForApproval)
+        } else {
+            AskForApproval
+        }
+    };
+    drop(conn);
     let policy = Arc::new(PathPolicy {
         role,
         host_data_dir: root.clone(),
@@ -354,6 +432,7 @@ async fn prepare_config(
         stamp,
         source,
         scope,
+        initial_mode,
         gate: Arc::default(),
         rework: rework.clone(),
     };
@@ -558,7 +637,6 @@ impl DomainDispatcher for Run {
     }
 
     fn approval_context(&self) -> Option<Arc<ApprovalContext>> {
-        use crate::lifecycle_contract::PermissionMode::{AcceptEdits, AskForApproval};
         if !self.scope || self.stamp.merge_fenced {
             return None;
         }
@@ -568,13 +646,7 @@ impl DomainDispatcher for Run {
             return Some(Arc::new(ApprovalContext {
                 broker: ApprovalBroker::open(self.root.clone()),
                 mission_id: self.turn.mission.mission_id.clone(),
-                initial_mode: match self.db().and_then(|c| {
-                    crate::db::mission_permissions::initial_mode(&c, &self.turn.mission.mission_id)
-                }) {
-                    Ok(Some(mode)) => parse_mode(&mode).unwrap_or(AskForApproval),
-                    Ok(None) => AcceptEdits,
-                    Err(_) => AskForApproval,
-                },
+                initial_mode: self.initial_mode,
                 can_switch_mode: false,
                 slot_releaser: None,
                 mode_switcher: None,
@@ -590,36 +662,13 @@ impl DomainDispatcher for Run {
             return None;
         }
         let bid = self.stamp.build.clone()?;
-        let mode = self
-            .db()
-            .and_then(|c| {
-                let stored = c
-                    .query_row(
-                        "SELECT mode FROM worker_modes WHERE build_id=?",
-                        [&bid],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?;
-                match stored {
-                    Some(mode) => Ok(Some(mode)),
-                    None => crate::db::mission_permissions::initial_mode(
-                        &c,
-                        &self.turn.mission.mission_id,
-                    ),
-                }
-            })
-            .ok()
-            .flatten()
-            .as_deref()
-            .and_then(parse_mode)
-            .unwrap_or(AskForApproval);
         let broker = ApprovalBroker::open(self.root.clone());
         let b = broker.clone();
         let this = self.clone();
         Some(Arc::new(ApprovalContext {
             broker,
             mission_id: self.turn.mission.mission_id.clone(),
-            initial_mode: mode,
+            initial_mode: self.initial_mode,
             can_switch_mode: true,
             slot_releaser: None,
             mode_switcher: Some(Arc::new(move |new| {
@@ -627,9 +676,11 @@ impl DomainDispatcher for Run {
                 let b = b.clone();
                 let bid = bid.clone();
                 Box::pin(async move {
-                    b.commit_switch(&this.turn.mission.mission_id, &bid, new, |tx| {
-                        this.current(tx)
+                    let mission_id = this.turn.mission.mission_id.clone();
+                    b.commit_switch_sqlx(&mission_id, &bid, new, async move |tx| {
+                        this.current_sqlx(tx).await
                     })
+                    .await
                 })
             })),
         }))
@@ -650,7 +701,8 @@ impl DomainDispatcher for Run {
                 .ok_or("host_stopped")?
                 .merge_lock(&self.turn.mission.mission_id);
             let lock = tokio::select! {biased;_=stop.wait_for(|s|*s)=>return Err("cancelled".into()),l=lock.lock_owned()=>l};
-            if !self.db().and_then(|c| self.current(&c)).map_err(db_err)? {
+            let mut db = self.db_sqlx().await.map_err(db_err_sqlx)?;
+            if !self.current_sqlx(&mut db).await.map_err(db_err_sqlx)? {
                 return Err("stale_leader_turn".into());
             }
             // Unlike an atomic editor, a command can take minutes. Never pin SQLite's
@@ -691,7 +743,12 @@ impl DomainDispatcher for Run {
             .collect()
     }
     fn current(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
-        Box::pin(async { self.db().and_then(|c| self.current(&c)).unwrap_or(false) })
+        Box::pin(async {
+            let Ok(mut db) = self.db_sqlx().await else {
+                return false;
+            };
+            self.current_sqlx(&mut db).await.unwrap_or(false)
+        })
     }
     fn core_write_guard<'a>(&'a self, mut stop: watch::Receiver<bool>) -> Reply<'a, Box<dyn Send>> {
         Box::pin(async move {
@@ -709,19 +766,17 @@ impl DomainDispatcher for Run {
                 .ok_or("host_stopped")?
                 .merge_lock(&self.turn.mission.mission_id);
             let lock = tokio::select! {_=stop.wait_for(|s|*s)=>return Err("cancelled".into()),l=lock.lock_owned()=>l};
-            let this = self.clone();
-            tokio::task::spawn_blocking(move || {
-                let db = this.db().map_err(db_err)?;
-                db.execute_batch("BEGIN IMMEDIATE").map_err(db_err)?;
-                if *stop.borrow() || !this.current(&db).map_err(db_err)? {
-                    return Err("stale_leader_turn".into());
-                }
-                // The supervisor moves this into the blocking filesystem job; dropping the
-                // connection rolls back the read-only writer lease after the last syscall.
-                Ok(Box::new((db, lock)) as Box<dyn Send>)
-            })
-            .await
-            .map_err(|_| "host_stopped")?
+            let mut conn = self.db_sqlx().await.map_err(db_err_sqlx)?;
+            sqlx::query("BEGIN IMMEDIATE")
+                .execute(&mut conn)
+                .await
+                .map_err(db_err_sqlx)?;
+            if *stop.borrow() || !self.current_sqlx(&mut conn).await.map_err(db_err_sqlx)? {
+                return Err("stale_leader_turn".into());
+            }
+            // The supervisor moves this into the blocking filesystem job; dropping the
+            // connection rolls back the read-only writer lease after the last syscall.
+            Ok(Box::new((conn, lock)) as Box<dyn Send>)
         })
     }
     fn dispatch<'a>(
@@ -739,9 +794,11 @@ impl DomainDispatcher for Run {
             {
                 return Err("binding_denied".into());
             }
-            if !self.db().and_then(|c| self.current(&c)).map_err(db_err)? {
+            let mut db = self.db_sqlx().await.map_err(db_err_sqlx)?;
+            if !self.current_sqlx(&mut db).await.map_err(db_err_sqlx)? {
                 return Err("stale_leader_turn".into());
             }
+            drop(db);
             if n == "script.manage" {
                 return crate::harnesses::toolkits::scripts::invoke_codemode(
                     self.root.clone(),
@@ -778,13 +835,14 @@ impl DomainDispatcher for Run {
                 let mid = &self.turn.mission.mission_id;
                 let bid = self.stamp.build.as_deref().unwrap_or("");
                 let target = {
-                    let c = self.db().map_err(db_err)?;
-                    if !self.current(&c).map_err(db_err)? {
+                    let mut conn = self.db_sqlx().await.map_err(db_err_sqlx)?;
+                    if !self.current_sqlx(&mut conn).await.map_err(db_err_sqlx)? {
                         return Err("stale_leader_turn".into());
                     }
                     let Some(target) =
-                        work_slices::toolkit::active_takeover(&c, bid, &req.slice_id)
-                            .map_err(db_err)?
+                        work_slices::toolkit::active_takeover_sqlx(&mut conn, bid, &req.slice_id)
+                            .await
+                            .map_err(db_err_sqlx)?
                     else {
                         return Ok(json!({"error":"blocked","reason":"no_active_takeover"}));
                     };
@@ -811,28 +869,34 @@ impl DomainDispatcher for Run {
                     &target.path,
                     &target.directory_id,
                     "Complete Build Leader slice takeover",
-                    move |c| {
-                        this.current(c).unwrap_or(false)
-                            && work_slices::toolkit::active_takeover(c, &bid_owned, &slice_owned)
-                                .ok()
-                                .flatten()
-                                .is_some_and(|t| {
-                                    t.attempt_id == attempt_owned
-                                        && t.fenced_version == expected_version
-                                })
+                    async move |c| {
+                        this.current_sqlx(c).await.unwrap_or(false)
+                            && work_slices::toolkit::active_takeover_sqlx(
+                                c,
+                                &bid_owned,
+                                &slice_owned,
+                            )
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|t| {
+                                t.attempt_id == attempt_owned
+                                    && t.fenced_version == expected_version
+                            })
                     },
                     &stop,
                 )
                 .await?;
-                let mut c = self.db().map_err(db_err)?;
-                let tx = c
-                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                    .map_err(db_err)?;
-                if *stop.borrow() || !self.current(&tx).map_err(db_err)? {
+                let mut conn = self.db_sqlx().await.map_err(db_err_sqlx)?;
+                let mut tx = conn
+                    .begin_with("BEGIN IMMEDIATE")
+                    .await
+                    .map_err(db_err_sqlx)?;
+                if *stop.borrow() || !self.current_sqlx(&mut tx).await.map_err(db_err_sqlx)? {
                     return Err("stale_leader_turn".into());
                 }
-                let result = work_slices::toolkit::complete_takeover(
-                    &tx,
+                let result = work_slices::toolkit::complete_takeover_sqlx(
+                    &mut tx,
                     mid,
                     bid,
                     &req.slice_id,
@@ -841,11 +905,12 @@ impl DomainDispatcher for Run {
                     req.checks.as_deref(),
                     target.fenced_version,
                 )
-                .map_err(db_err)?;
+                .await
+                .map_err(db_err_sqlx)?;
                 if result.get("error").is_some() {
                     return Ok(result);
                 }
-                tx.commit().map_err(db_err)?;
+                tx.commit().await.map_err(db_err_sqlx)?;
                 if let Ok(mut mounts) = self.dynamic_mounts.lock() {
                     let mount_id = format!("slice:{}", req.slice_id);
                     mounts.retain(|(m, _)| m.project_id != mount_id);
@@ -893,126 +958,159 @@ impl DomainDispatcher for Run {
             } else {
                 None
             };
-            let mut c = self.db().map_err(db_err)?;
-            let tx = c
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(db_err)?;
-            if *stop.borrow() || !self.current(&tx).map_err(db_err)? {
-                return Err("stale_leader_turn".into());
-            }
             let t = &self.turn;
             let mid = &t.mission.mission_id;
             let bid = self.stamp.build.as_deref().unwrap_or("");
             let is_cancel_slice = n == "work_slice.manage"
                 && a.get("action").and_then(Value::as_str) == Some("cancel");
-            let result = match n {
-                "work_slice.propose_rework" | "work_slice.report_scope_hold" => {
-                    let grant = self.rework.as_ref().ok_or("no_rework_grant")?;
-                    let value = if n == "work_slice.report_scope_hold" {
-                        args(&a, &[])?;
-                        None
-                    } else {
-                        args(&a, &["slices"])?;
-                        let slices: Vec<SliceDeclaration> = typed(&a["slices"])?;
-                        if !(grant.validate)(&slices) {
-                            return Err("invalid_rework".into());
+            let (result, takeover_mount) = {
+                let mut conn = self.db_sqlx().await.map_err(db_err_sqlx)?;
+                let mut tx = conn
+                    .begin_with("BEGIN IMMEDIATE")
+                    .await
+                    .map_err(db_err_sqlx)?;
+                if *stop.borrow() || !self.current_sqlx(&mut tx).await.map_err(db_err_sqlx)? {
+                    return Err("stale_leader_turn".into());
+                }
+                let result = match n {
+                    "work_slice.propose_adjustment" => {
+                        let grant =
+                            work_slices::adjustment::capture_sqlx(&mut tx, &t.mission, &t.turn)
+                                .await
+                                .map_err(db_err_sqlx)?
+                                .ok_or("adjustment_not_authorized")?;
+                        if !grant
+                            .current_sqlx(
+                                &mut tx,
+                                &serde_json::to_string(&t.turn.selection)
+                                    .map_err(|_| "invalid_selection")?,
+                            )
+                            .await
+                            .map_err(db_err_sqlx)?
+                        {
+                            return Err("stale_adjustment".into());
                         }
-                        Some(slices)
-                    };
-                    grant.result.set(value).map_err(|_| "gate_already_used")?;
-                    json!({"status":"staged"})
-                }
-                "specify.propose" => {
-                    let content = typed(&a)?;
-                    if !specify::valid_tool_draft(&content, &projects) {
-                        return Err("invalid_draft".into());
+                        grant.submit_sqlx(&mut tx, &a).await.map_err(db_err_sqlx)?
                     }
-                    t.draft.set(content).map_err(|_| "gate_already_used")?;
-                    json!({"status":"staged"})
-                }
-                "specify.propose_references" => {
-                    if !(t.validate)(&a) {
-                        return Err("invalid_references".into());
+                    "build.retry_preparation" => {
+                        args(&a, &[])?;
+                        let grant =
+                            builds::recovery::Access::capture_sqlx(&mut tx, &t.mission, &t.turn)
+                                .await
+                                .map_err(db_err_sqlx)?
+                                .ok_or("retry_not_authorized")?;
+                        if !grant
+                            .current_sqlx(
+                                &mut tx,
+                                &serde_json::to_string(&t.turn.selection)
+                                    .map_err(|_| "invalid_selection")?,
+                            )
+                            .await
+                            .map_err(db_err_sqlx)?
+                        {
+                            return Err("stale_retry".into());
+                        }
+                        grant.retry_sqlx(&mut tx).await.map_err(db_err_sqlx)?
                     }
-                    t.references.set(Some(a)).map_err(|_| "gate_already_used")?;
-                    json!({"status":"staged"})
-                }
-                "build.request_approval" => {
-                    args(&a, &["revision"])?;
-                    if t.revision == 0 || a["revision"] != t.revision {
-                        return Err("stale_revision".into());
+                    "work_slice.propose_rework" | "work_slice.report_scope_hold" => {
+                        let grant = self.rework.as_ref().ok_or("no_rework_grant")?;
+                        let value = if n == "work_slice.report_scope_hold" {
+                            args(&a, &[])?;
+                            None
+                        } else {
+                            args(&a, &["slices"])?;
+                            let slices: Vec<SliceDeclaration> = typed(&a["slices"])?;
+                            if !(grant.validate)(&slices) {
+                                return Err("invalid_rework".into());
+                            }
+                            Some(slices)
+                        };
+                        grant.result.set(value).map_err(|_| "gate_already_used")?;
+                        json!({"status":"staged"})
                     }
-                    t.review.set(t.revision).map_err(|_| "gate_already_used")?;
-                    json!({"status":"review_requested","approved":false})
-                }
-                "orchestration.launch" => {
-                    if !tx.query_row("SELECT EXISTS(SELECT 1 FROM slice_generations WHERE build_id=? AND operation_id=? AND state='planning')",params![bid,t.turn.turn_id],|r|r.get::<_,bool>(0)).map_err(db_err)?{return Err("graph_already_claimed".into())}
-                    t.launch
-                        .set(launch.ok_or("invalid_graph")?)
-                        .map_err(|_| "gate_already_used")?;
-                    json!({"status":"staged","launch_after":"successful_turn"})
-                }
-                "orchestration.status" => {
-                    args(&a, &[])?;
-                    work_slices::toolkit::status(&tx, mid, bid).map_err(db_err)?
-                }
-                "work_slice.manage" => {
-                    work_slices::toolkit::manage(&tx, mid, bid, &a).map_err(db_err)?
-                }
-                "worker.message" => {
-                    args(&a, &["slice_id", "text"])?;
-                    let sid = arg(&a, "slice_id")?;
-                    let attempt:String=tx.query_row("SELECT attempt_id FROM lifecycle_current_workers WHERE build_id=? AND slice_id=?",params![bid,sid],|r|r.get(0)).optional().map_err(db_err)?.ok_or("no_active_attempt")?;
-                    chat::toolkit_message(&tx, mid, sid, &attempt, arg(&a, "text")?)
-                        .map_err(db_err)?
-                }
-                "work_slice.propose_adjustment" => {
-                    let grant = work_slices::adjustment::capture(&tx, &t.mission, &t.turn)
-                        .map_err(db_err)?
-                        .ok_or("adjustment_not_authorized")?;
-                    if !grant
-                        .current(
-                            &tx,
-                            &serde_json::to_string(&t.turn.selection)
-                                .map_err(|_| "invalid_selection")?,
+                    "specify.propose" => {
+                        let content = typed(&a)?;
+                        if !specify::valid_tool_draft(&content, &projects) {
+                            return Err("invalid_draft".into());
+                        }
+                        t.draft.set(content).map_err(|_| "gate_already_used")?;
+                        json!({"status":"staged"})
+                    }
+                    "specify.propose_references" => {
+                        if !(t.validate)(&a) {
+                            return Err("invalid_references".into());
+                        }
+                        t.references.set(Some(a)).map_err(|_| "gate_already_used")?;
+                        json!({"status":"staged"})
+                    }
+                    "build.request_approval" => {
+                        args(&a, &["revision"])?;
+                        if t.revision == 0 || a["revision"] != t.revision {
+                            return Err("stale_revision".into());
+                        }
+                        t.review.set(t.revision).map_err(|_| "gate_already_used")?;
+                        json!({"status":"review_requested","approved":false})
+                    }
+                    "orchestration.launch" => {
+                        if !sqlx::query_scalar::<_, bool>(
+                            "SELECT EXISTS(SELECT 1 FROM slice_generations WHERE build_id=? AND operation_id=? AND state='planning')",
                         )
-                        .map_err(db_err)?
-                    {
-                        return Err("stale_adjustment".into());
+                        .bind(bid)
+                        .bind(&t.turn.turn_id)
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(db_err_sqlx)?
+                        {
+                            return Err("graph_already_claimed".into());
+                        }
+                        t.launch
+                            .set(launch.ok_or("invalid_graph")?)
+                            .map_err(|_| "gate_already_used")?;
+                        json!({"status":"staged","launch_after":"successful_turn"})
                     }
-                    grant.submit(&tx, &a).map_err(db_err)?
-                }
-                "build.retry_preparation" => {
-                    args(&a, &[])?;
-                    let grant = builds::recovery::Access::capture(&tx, &t.mission, &t.turn)
-                        .map_err(db_err)?
-                        .ok_or("retry_not_authorized")?;
-                    if !grant
-                        .current(
-                            &tx,
-                            &serde_json::to_string(&t.turn.selection)
-                                .map_err(|_| "invalid_selection")?,
+                    "orchestration.status" => {
+                        args(&a, &[])?;
+                        work_slices::toolkit::status_sqlx(&mut tx, mid, bid)
+                            .await
+                            .map_err(db_err_sqlx)?
+                    }
+                    "work_slice.manage" => work_slices::toolkit::manage_sqlx(&mut tx, mid, bid, &a)
+                        .await
+                        .map_err(db_err_sqlx)?,
+                    "worker.message" => {
+                        args(&a, &["slice_id", "text"])?;
+                        let sid = arg(&a, "slice_id")?;
+                        let attempt: String = sqlx::query_scalar(
+                            "SELECT attempt_id FROM lifecycle_current_workers WHERE build_id=? AND slice_id=?",
                         )
-                        .map_err(db_err)?
-                    {
-                        return Err("stale_retry".into());
+                        .bind(bid)
+                        .bind(sid)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(db_err_sqlx)?
+                        .ok_or("no_active_attempt")?;
+                        chat::toolkit_message_sqlx(&mut tx, mid, sid, &attempt, arg(&a, "text")?)
+                            .await
+                            .map_err(db_err_sqlx)?
                     }
-                    grant.retry(&tx).map_err(db_err)?
+                    _ => return Err("binding_denied".into()),
+                };
+                if result.get("error").is_some() {
+                    return Ok(result);
                 }
-                _ => return Err("binding_denied".into()),
+                let takeover_mount = if n == "work_slice.manage"
+                    && result.get("taken_over").and_then(Value::as_bool) == Some(true)
+                    && let Some(sid) = result.get("slice_id").and_then(Value::as_str)
+                {
+                    work_slices::toolkit::active_takeover_sqlx(&mut tx, bid, sid)
+                        .await
+                        .map_err(db_err_sqlx)?
+                } else {
+                    None
+                };
+                tx.commit().await.map_err(db_err_sqlx)?;
+                (result, takeover_mount)
             };
-            if result.get("error").is_some() {
-                return Ok(result);
-            }
-            let takeover_mount = if n == "work_slice.manage"
-                && result.get("taken_over").and_then(Value::as_bool) == Some(true)
-                && let Some(sid) = result.get("slice_id").and_then(Value::as_str)
-            {
-                work_slices::toolkit::active_takeover(&tx, bid, sid).map_err(db_err)?
-            } else {
-                None
-            };
-            tx.commit().map_err(db_err)?;
             let update_workdirs = takeover_mount.is_some() || is_cancel_slice;
             if let Some(target) = takeover_mount
                 && builds::git::exact(&target.path).is_ok()

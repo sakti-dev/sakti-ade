@@ -8,7 +8,7 @@ use crate::{
     db::plan::RecoveryTarget as Target,
     plan::native::{PiPreOffer, SessionPosition},
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use reylo::sqlx::{self, SqliteConnection};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
@@ -22,15 +22,16 @@ const DRIFT: &str =
 const RUNTIME: &str = "The original reviewer runtime, profile or exact model cannot be verified.";
 
 // A positive adapter witness alone does not supersede an independently recorded effect.
-pub(super) fn untouched(c: &Connection, id: &str) -> Res<bool> {
-    Ok(c.query_row(
+pub(super) async fn untouched_sqlx(c: &mut SqliteConnection, id: &str) -> Res<bool> {
+    Ok(sqlx::query_scalar(
         "SELECT NOT EXISTS(SELECT 1 FROM codemode_runs WHERE scope='verify' AND turn_id=?1)
         AND NOT EXISTS(SELECT 1 FROM conversation_tool_calls WHERE scope='verify' AND turn_id=?1)
         AND NOT EXISTS(SELECT 1 FROM codemode_pending_approvals WHERE scope='verify' AND turn_id=?1)
         AND NOT EXISTS(SELECT 1 FROM verify_runs WHERE run_id=?1 AND length(partial_text)>0)",
-        [id],
-        |r| r.get(0),
-    )?)
+    )
+    .bind(id)
+    .fetch_one(&mut *c)
+    .await?)
 }
 
 #[derive(PartialEq, Eq)]
@@ -45,16 +46,18 @@ enum Candidate {
     Ready(Box<(Snapshot, Proof)>),
 }
 
-fn candidate(c: &Connection, t: &Target, allow_park: bool) -> Res<Candidate> {
-    let mission: Option<String> = c
-        .query_row(
-            "SELECT b.mission_id FROM lifecycle_reviews r
+async fn candidate_sqlx(c: &mut SqliteConnection, t: &Target, allow_park: bool) -> Res<Candidate> {
+    let mission: Option<String> = sqlx::query_scalar(
+        "SELECT b.mission_id FROM lifecycle_reviews r
         JOIN build_authorizations b USING(build_id) WHERE r.review_id=?",
-            [&t.mission_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(s) = mission.map(|m| store::load(c, &m)).transpose()?.flatten() else {
+    )
+    .bind(&t.mission_id)
+    .fetch_optional(&mut *c)
+    .await?;
+    let Some(mission) = mission else {
+        return Ok(Candidate::Stale);
+    };
+    let Some(s) = store::load_sqlx(&mut *c, &mission).await? else {
         return Ok(Candidate::Stale);
     };
     let Some(r) = s.run.as_ref() else {
@@ -81,8 +84,13 @@ fn candidate(c: &Connection, t: &Target, allow_park: bool) -> Res<Candidate> {
     if sel.configuration.agent_id != "pi" {
         return Ok(Candidate::Blocked(RUNTIME));
     }
-    let eligible:bool=c.query_row("SELECT error_code IN ('host_interrupted','harness_timeout','harness_unavailable','invalid_response','policy_unsupported','provider_failed')
-        FROM verify_runs WHERE run_id=?", [&r.id], |r|r.get(0))?;
+    let eligible: bool = sqlx::query_scalar(
+        "SELECT error_code IN ('host_interrupted','harness_timeout','harness_unavailable','invalid_response','policy_unsupported','provider_failed')
+        FROM verify_runs WHERE run_id=?",
+    )
+    .bind(&r.id)
+    .fetch_one(&mut *c)
+    .await?;
     if !eligible {
         return Ok(Candidate::Blocked(UNSAFE));
     }
@@ -100,26 +108,30 @@ fn candidate(c: &Connection, t: &Target, allow_park: bool) -> Res<Candidate> {
         Option<String>,
         Option<String>,
     );
-    let raw:Option<JournalRow>=c.query_row(
+    let raw: Option<JournalRow> = sqlx::query_as(
         "SELECT witness,position,seal,selection,check_json,boundary FROM verify_native_attempts
          WHERE run_id=? AND review_id=? AND prompt_revision=? AND witness IS NOT NULL AND checkpoint IS NULL",
-        params![r.id,t.mission_id,native::hash(prompt.as_bytes())],|q|Ok((q.get(0)?,q.get(1)?,q.get(2)?,q.get(3)?,q.get(4)?,q.get(5)?))).optional()?;
+    )
+    .bind(&r.id)
+    .bind(&t.mission_id)
+    .bind(native::hash(prompt.as_bytes()))
+    .fetch_optional(&mut *c)
+    .await?;
     let Some((witness, position, seal, selection, checked, boundary)) = raw else {
         return Ok(Candidate::Blocked(UNSAFE));
     };
-    if !untouched(c, &r.id)? {
+    if !untouched_sqlx(&mut *c, &r.id).await? {
         return Ok(Candidate::Blocked(UNSAFE));
     }
     let pos: SessionPosition = serde_json::from_str(&position)?;
-    let current_boundary: Option<String> = c
-        .query_row(
-            "SELECT run_id FROM verify_runs WHERE review_id=? AND kind='review'
+    let current_boundary: Option<String> = sqlx::query_scalar(
+        "SELECT run_id FROM verify_runs WHERE review_id=? AND kind='review'
         AND state IN ('passed','findings') AND dispatch='dispatched' ORDER BY seq DESC LIMIT 1",
-            [&t.mission_id],
-            |q| q.get(0),
-        )
-        .optional()?;
-    let current_authority = match native::authority(c, &s) {
+    )
+    .bind(&t.mission_id)
+    .fetch_optional(&mut *c)
+    .await?;
+    let current_authority = match native::authority_sqlx(&mut *c, &s).await {
         Ok(a) => a,
         Err(STALE) => return Ok(Candidate::Blocked(DRIFT)),
         Err(e) => return Err(e),
@@ -151,8 +163,13 @@ fn candidate(c: &Connection, t: &Target, allow_park: bool) -> Res<Candidate> {
     let frozen_model = if let Some(m) = &sel.configuration.model {
         Some(m.clone())
     } else if let Some(last) = &boundary {
-        c.query_row("SELECT json_extract(checkpoint,'$.effective_model') FROM verify_native_attempts WHERE run_id=?",
-            [last],|r|r.get::<_,Option<String>>(0)).optional()?.flatten()
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT json_extract(checkpoint,'$.effective_model') FROM verify_native_attempts WHERE run_id=?",
+        )
+        .bind(last)
+        .fetch_optional(&mut *c)
+        .await?
+        .flatten()
     } else {
         None
     };
@@ -161,10 +178,19 @@ fn candidate(c: &Connection, t: &Target, allow_park: bool) -> Res<Candidate> {
     };
     // An interrupted continuation that covered a previous completed exchange
     // cannot switch to an unverified blank session.
-    if let Some(last)=&boundary && !c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM verify_native_attempts WHERE run_id=? AND review_id=? AND selection=?
-         AND checkpoint IS NOT NULL AND json_extract(position,'$.covered_exchange')=run_id)",
-        params![last,t.mission_id,selection], |r|r.get::<_,bool>(0))? {return Ok(Candidate::Blocked(RUNTIME))}
+    if let Some(last) = &boundary
+        && !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM verify_native_attempts WHERE run_id=? AND review_id=? AND selection=?
+             AND checkpoint IS NOT NULL AND json_extract(position,'$.covered_exchange')=run_id)",
+        )
+        .bind(last)
+        .bind(&t.mission_id)
+        .bind(&selection)
+        .fetch_one(&mut *c)
+        .await?
+    {
+        return Ok(Candidate::Blocked(RUNTIME));
+    }
     Ok(Candidate::Ready(Box::new((
         s,
         Proof {
@@ -175,25 +201,50 @@ fn candidate(c: &Connection, t: &Target, allow_park: bool) -> Res<Candidate> {
     ))))
 }
 
-fn membership(c: &Connection, request: &str, t: &Target) -> Res<Option<Value>> {
-    let found:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM workspace_recovery_requests r,json_each(r.targets) j
+async fn membership_sqlx(
+    c: &mut SqliteConnection,
+    request: &str,
+    t: &Target,
+) -> Res<Option<Value>> {
+    let found: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM workspace_recovery_requests r,json_each(r.targets) j
         WHERE r.request_id=?1 AND json_extract(j.value,'$.scope')='verify' AND json_extract(j.value,'$.mission_id')=?2
-        AND json_extract(j.value,'$.attempt_id')=?3)",params![request,t.mission_id,t.attempt_id],|r|r.get(0))?;
+        AND json_extract(j.value,'$.attempt_id')=?3)",
+    )
+    .bind(request)
+    .bind(&t.mission_id)
+    .bind(&t.attempt_id)
+    .fetch_one(&mut *c)
+    .await?;
     if t.scope != "verify" || !found {
         return Err(INVALID);
     }
-    Ok(c.query_row("SELECT outcome,reason FROM workspace_recovery_results WHERE request_id=? AND mission_id=? AND attempt_id=?",
-        params![request,t.mission_id,t.attempt_id],|r| Ok(json!({"scope":"verify","mission_id":t.mission_id,"attempt_id":t.attempt_id,
-            "outcome":r.get::<_,String>(0)?,"reason":r.get::<_,Option<String>>(1)?}))).optional()?)
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT outcome,reason FROM workspace_recovery_results WHERE request_id=? AND mission_id=? AND attempt_id=?",
+    )
+    .bind(request)
+    .bind(&t.mission_id)
+    .bind(&t.attempt_id)
+    .fetch_optional(&mut *c)
+    .await?;
+    Ok(row.map(|(outcome, reason)| {
+        json!({
+            "scope": "verify",
+            "mission_id": t.mission_id,
+            "attempt_id": t.attempt_id,
+            "outcome": outcome,
+            "reason": reason
+        })
+    }))
 }
 
-fn claim(
-    c: &Connection,
+async fn claim_sqlx(
+    c: &mut SqliteConnection,
     t: &Target,
     seen: &Candidate,
     allow_park: bool,
 ) -> Res<(&'static str, Option<&'static str>)> {
-    let now = candidate(c, t, allow_park)?;
+    let now = candidate_sqlx(&mut *c, t, allow_park).await?;
     match (&now, seen) {
         (Candidate::Stale, _) => Ok(("stale", Some(OLD))),
         (Candidate::Blocked(reason), _) | (_, Candidate::Blocked(reason)) => {
@@ -202,14 +253,20 @@ fn claim(
         (Candidate::Ready(current), Candidate::Ready(old)) if current == old => {
             let s = &current.0;
             let run = s.run.as_ref().ok_or(STALE)?;
-            let next = store::enqueue(c, &t.mission_id, false, None, Some(s.reviewer()?))?;
+            let next =
+                store::enqueue_sqlx(&mut *c, &t.mission_id, false, None, Some(s.reviewer()?))
+                    .await?;
             if let Some(q) = &run.follow_up {
-                chat::bind(c, &next, &q.root, q.ordinal, &q.prior)?;
+                chat::bind_sqlx(&mut *c, &next, &q.root, q.ordinal, &q.prior).await?;
             }
-            c.execute(
+            sqlx::query(
                 "INSERT INTO verify_native_successors(prior,successor,root_run_id) VALUES(?,?,?)",
-                params![run.id, next, chat::root(run)],
-            )?;
+            )
+            .bind(&run.id)
+            .bind(&next)
+            .bind(chat::root(run))
+            .execute(&mut *c)
+            .await?;
             Ok(("resumed", None))
         }
         _ => Ok(("stale", Some(OLD))),
@@ -279,20 +336,31 @@ impl Service {
     }
 
     async fn list_recovery(&self) -> Res<Vec<Value>> {
-        let rows=self.db(false,|c|{
-            let mut q=c.prepare("SELECT r.review_id,r.run_id FROM verify_runs r JOIN lifecycle_state s USING(review_id)
-                WHERE s.phase='verify' AND s.blocker IS NULL AND r.kind='review' AND r.state IN ('failed','interrupted')
-                AND r.error_code!='cancelled' AND r.seq=(SELECT max(v.seq) FROM verify_runs v WHERE v.review_id=r.review_id)
-                ORDER BY r.review_id")?;
-            let mut rows=Vec::new();
-            for data in q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?{
-                let (mid,attempt)=data?;
-                if !id(&mid)||!id(&attempt){continue}
-                let t=Target{scope:"verify".into(),mission_id:mid,attempt_id:attempt};
-                rows.push((candidate(c,&t,false)?,t));
-            }
-            Ok(rows)
-        }).await?;
+        let rows = self
+            .read(async |c| {
+                let ids: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT r.review_id,r.run_id FROM verify_runs r JOIN lifecycle_state s USING(review_id)
+                     WHERE s.phase='verify' AND s.blocker IS NULL AND r.kind='review' AND r.state IN ('failed','interrupted')
+                     AND r.error_code!='cancelled' AND r.seq=(SELECT max(v.seq) FROM verify_runs v WHERE v.review_id=r.review_id)
+                     ORDER BY r.review_id",
+                )
+                .fetch_all(&mut *c)
+                .await?;
+                let mut rows = Vec::new();
+                for (mid, attempt) in ids {
+                    if !id(&mid) || !id(&attempt) {
+                        continue;
+                    }
+                    let t = Target {
+                        scope: "verify".into(),
+                        mission_id: mid,
+                        attempt_id: attempt,
+                    };
+                    rows.push((candidate_sqlx(&mut *c, &t, false).await?, t));
+                }
+                Ok(rows)
+            })
+            .await?;
         let mut out = vec![];
         for (candidate, t) in rows {
             let reason = match self.external(candidate).await? {
@@ -320,12 +388,11 @@ impl Service {
     }
 
     async fn resume_exact(&self, request: String, t: Target) -> Res<Value> {
-        let (r, v) = (request.clone(), t.clone());
         let step = self
-            .db(false, move |c| {
-                Ok(match membership(c, &r, &v)? {
+            .read(async |c| {
+                Ok(match membership_sqlx(&mut *c, &request, &t).await? {
                     Some(old) => Err(old),
-                    None => Ok(candidate(c, &v, false)?),
+                    None => Ok(candidate_sqlx(&mut *c, &t, false).await?),
                 })
             })
             .await?;
@@ -333,13 +400,30 @@ impl Service {
             Err(old) => return Ok(old),
             Ok(s) => self.external(s).await?,
         };
-        self.db(true,move|c|{
-            if let Some(old)=membership(c,&request,&t)?{return Ok(old)}
-            let (out,reason)=claim(c,&t,&observed,false)?;
-            c.execute("INSERT INTO workspace_recovery_results(request_id,mission_id,attempt_id,outcome,reason) VALUES(?,?,?,?,?)",
-                params![request,t.mission_id,t.attempt_id,out,reason])?;
-            Ok(json!({"scope":"verify","mission_id":t.mission_id,"attempt_id":t.attempt_id,"outcome":out,"reason":reason}))
-        }).await
+        self.write(async |c| {
+            if let Some(old) = membership_sqlx(&mut *c, &request, &t).await? {
+                return Ok(old);
+            }
+            let (out, reason) = claim_sqlx(&mut *c, &t, &observed, false).await?;
+            sqlx::query(
+                "INSERT INTO workspace_recovery_results(request_id,mission_id,attempt_id,outcome,reason) VALUES(?,?,?,?,?)",
+            )
+            .bind(&request)
+            .bind(&t.mission_id)
+            .bind(&t.attempt_id)
+            .bind(out)
+            .bind(reason)
+            .execute(&mut *c)
+            .await?;
+            Ok(json!({
+                "scope": "verify",
+                "mission_id": t.mission_id,
+                "attempt_id": t.attempt_id,
+                "outcome": out,
+                "reason": reason
+            }))
+        })
+        .await
     }
 
     pub(super) async fn recover_command(
@@ -354,18 +438,17 @@ impl Service {
             attempt_id: s.run.as_ref().ok_or(STALE)?.id.clone(),
         };
         let parked = matches!(&intent.action, Action::Resume);
-        let probe = t.clone();
         let observed = if unchanged {
             self.external(
-                self.db(false, move |c| candidate(c, &probe, parked))
+                self.read(async |c| candidate_sqlx(c, &t, parked).await)
                     .await?,
             )
             .await?
         } else {
             Candidate::Blocked(DRIFT)
         };
-        self.db(true, move |c| {
-            let Some(current) = intent.preflight(c)? else {
+        self.write(async |c| {
+            let Some(current) = intent.preflight_sqlx(&mut *c).await? else {
                 return Ok(false);
             };
             if current.as_ref() != Some(&s) {
@@ -373,17 +456,15 @@ impl Service {
             }
             // Recovery never changes the lifecycle phase, discards an old
             // verdict, or clears a Mission-wide park as a side effect.
-            if !unchanged || claim(c, &t, &observed, parked)?.0 != "resumed" {
+            if !unchanged || claim_sqlx(&mut *c, &t, &observed, parked).await?.0 != "resumed" {
                 return Err(STALE);
             }
-            c.execute(
-                "INSERT INTO verify_requests(mission_id,request_id,payload) VALUES(?,?,?)",
-                params![
-                    intent.mission,
-                    intent.request.request_id,
-                    serde_json::to_string(&intent.action)?
-                ],
-            )?;
+            sqlx::query("INSERT INTO verify_requests(mission_id,request_id,payload) VALUES(?,?,?)")
+                .bind(&intent.mission)
+                .bind(&intent.request.request_id)
+                .bind(serde_json::to_string(&intent.action)?)
+                .execute(&mut *c)
+                .await?;
             Ok(true)
         })
         .await

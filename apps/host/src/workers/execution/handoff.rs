@@ -1,6 +1,6 @@
 use super::WorkerRun;
 use crate::lifecycle_contract::SliceDeclaration;
-use rusqlite::{Connection, Error, OptionalExtension, Result, params};
+use reylo::sqlx::{self, Row as _, SqliteConnection};
 use sakti_protocol::SpecificationRevision;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -18,63 +18,69 @@ pub(crate) struct Assignment {
     pub requirements: Requirements,
 }
 
-fn encode(value: &impl Serialize) -> Result<String> {
-    serde_json::to_string(value).map_err(|_| Error::InvalidQuery)
+fn encode_sqlx(value: &impl Serialize) -> sqlx::Result<String> {
+    serde_json::to_string(value)
+        .map_err(|_| sqlx::Error::Protocol("Invalid worker handoff JSON".into()))
 }
 
-fn decode<T: DeserializeOwned>(value: &str) -> Result<T> {
-    serde_json::from_str(value).map_err(|_| Error::InvalidQuery)
+fn decode_sqlx<T: DeserializeOwned>(value: &str) -> sqlx::Result<T> {
+    serde_json::from_str(value)
+        .map_err(|_| sqlx::Error::Protocol("Invalid worker handoff JSON".into()))
 }
 
 // Freeze the initial assignment before reserving the first run. An older
 // attempt with run history cannot be backfilled from today's slice.
-pub(super) fn capture(db: &Connection, run: &WorkerRun) -> Result<()> {
-    if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM worker_runs WHERE attempt_id=?)",
-        [&run.attempt.attempt_id],
-        |row| row.get::<_, bool>(0),
-    )? {
+pub(super) async fn capture(db: &mut SqliteConnection, run: &WorkerRun) -> sqlx::Result<()> {
+    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM worker_runs WHERE attempt_id=?)")
+        .bind(&run.attempt.attempt_id)
+        .fetch_one(&mut *db)
+        .await?
+    {
         return Ok(());
     }
-    let brief: String = db.query_row(
-        "SELECT brief_json FROM mission_approvals WHERE mission_id=?",
-        [&run.build.mission_id],
-        |row| row.get(0),
-    )?;
-    let requirements: Requirements = decode(&brief)?;
-    db.execute(
-        "INSERT INTO worker_handoffs VALUES(?,?,?,?)",
-        params![
-            run.attempt.attempt_id,
-            encode(&run.slice)?,
-            encode(&run.specification)?,
-            encode(&requirements)?
-        ],
-    )?;
+    let brief: String =
+        sqlx::query_scalar("SELECT brief_json FROM mission_approvals WHERE mission_id=?")
+            .bind(&run.build.mission_id)
+            .fetch_one(&mut *db)
+            .await?;
+    let requirements: Requirements = decode_sqlx(&brief)?;
+    sqlx::query("INSERT INTO worker_handoffs VALUES(?,?,?,?)")
+        .bind(&run.attempt.attempt_id)
+        .bind(encode_sqlx(&run.slice)?)
+        .bind(encode_sqlx(&run.specification)?)
+        .bind(encode_sqlx(&requirements)?)
+        .execute(db)
+        .await?;
     Ok(())
 }
 
-pub(crate) fn read(db: &Connection, attempt: &str) -> Result<Option<Assignment>> {
+pub(crate) async fn read_sqlx(
+    db: &mut SqliteConnection,
+    attempt: &str,
+) -> sqlx::Result<Option<Assignment>> {
     // Standalone adapter fixtures can exercise a pre-feature database.
     #[cfg(test)]
-    if !db.query_row(
+    if !sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='worker_handoffs' AND type='table')",
-        [],
-        |row| row.get::<_, bool>(0),
-    )? {
+    )
+    .fetch_one(&mut *db)
+    .await?
+    {
         return Ok(None);
     }
-    db.query_row(
+    let row = sqlx::query(
         "SELECT slice_json,specification_json,requirements_json
          FROM worker_handoffs WHERE attempt_id=?",
-        [attempt],
-        |row| {
-            Ok(Assignment {
-                slice: decode(&row.get::<_, String>(0)?)?,
-                specification: decode(&row.get::<_, String>(1)?)?,
-                requirements: decode(&row.get::<_, String>(2)?)?,
-            })
-        },
     )
-    .optional()
+    .bind(attempt)
+    .fetch_optional(db)
+    .await?;
+    row.map(|row| {
+        Ok(Assignment {
+            slice: decode_sqlx(&row.try_get::<String, _>(0)?)?,
+            specification: decode_sqlx(&row.try_get::<String, _>(1)?)?,
+            requirements: decode_sqlx(&row.try_get::<String, _>(2)?)?,
+        })
+    })
+    .transpose()
 }

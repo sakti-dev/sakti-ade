@@ -1,13 +1,16 @@
 //! Seed actual Host tables without running scheduler, Git, or providers.
-use crate::{mission_lifecycle, mission_verify, worker_execution, worker_integration};
+use crate::{mission_verify, worker_execution};
 use axum::{
     Router, ServiceExt,
     body::{Body, to_bytes},
     http::Request,
 };
-use rusqlite::{Connection, params};
+use reylo::sqlx::{
+    self, SqlitePool,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
 use serde_json::{Value, json};
-use std::{fs, future::poll_fn, path::PathBuf};
+use std::{fs, future::poll_fn, path::PathBuf, time::Duration};
 use uuid::Uuid;
 
 pub const M: &str = "11111111-1111-4111-8111-111111111111";
@@ -32,97 +35,124 @@ pub fn cases() -> Vec<Value> {
     .unwrap()
 }
 
-pub fn seed(db: &Connection) {
+pub async fn connect(file: &std::path::Path) -> SqlitePool {
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(file)
+                .create_if_missing(true)
+                .foreign_keys(true)
+                .busy_timeout(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap()
+}
+
+pub async fn seed(db: &SqlitePool) {
     for ddl in [
         "PRAGMA foreign_keys=ON;",
-        include_str!("../../sql/migrations/001b-plan.sql"),
+        include_str!("../fixtures/schema/plan.sql"),
         "CREATE UNIQUE INDEX only_one_running ON plan_turns(status) WHERE status='running';",
-        include_str!("../../sql/migrations/002a-explorations.sql"),
+        include_str!("../fixtures/schema/explorations.sql"),
         "DROP TABLE plan_turn_projects;",
-        include_str!("../../sql/migrations/003-agents.sql"),
-        include_str!("../../sql/migrations/004-missions.sql"),
-        include_str!("../../sql/migrations/005-delivery-gate.sql"),
-        include_str!("../../sql/migrations/006-specify.sql"),
-        include_str!("../../sql/migrations/007-build.sql"),
-        include_str!("../../sql/migrations/008-work-slices.sql"),
-        include_str!("../../sql/migrations/009-diffs.sql"),
-        include_str!("../../sql/migrations/010a-lifecycle.sql"),
+        include_str!("../fixtures/schema/agents.sql"),
+        include_str!("../fixtures/schema/missions.sql"),
+        include_str!("../fixtures/schema/delivery-gate.sql"),
+        include_str!("../fixtures/schema/specify.sql"),
+        include_str!("../fixtures/schema/build.sql"),
+        include_str!("../fixtures/schema/work-slices.sql"),
+        include_str!("../fixtures/schema/diffs.sql"),
+        include_str!("../fixtures/schema/lifecycle.sql"),
         worker_execution::SCHEMA,
-        worker_integration::SCHEMA,
+        include_str!("../fixtures/schema/integration.sql"),
         mission_verify::SCHEMA,
-        include_str!("../../sql/migrations/010e-merge.sql"),
-        mission_lifecycle::SCHEMA,
+        include_str!("../fixtures/schema/merge.sql"),
+        include_str!("../fixtures/schema/resumes.sql"),
         worker_execution::restricted::SCHEMA,
         "PRAGMA user_version=11;",
-        include_str!("../../sql/migrations/012-selection.sql"),
+        include_str!("../fixtures/schema/selection.sql"),
         "PRAGMA user_version=12;",
     ] {
-        db.execute_batch(ddl).unwrap();
+        sqlx::raw_sql(ddl).execute(db).await.unwrap();
     }
-    db.execute(
-        "INSERT INTO projects VALUES(?,'test','/repo','/repo/.git')",
-        [P],
-    )
-    .unwrap();
+    sqlx::query("INSERT INTO projects VALUES(?,'test','/repo','/repo/.git')")
+        .bind(P)
+        .execute(db)
+        .await
+        .unwrap();
     let member = json!({
         "project_id":P, "name":"test", "base_branch":"refs/heads/main",
         "base_commit":"a".repeat(40)
     });
     for mid in [M, N] {
-        db.execute("INSERT INTO mission_proposals VALUES(NULL,?1,?1,1)", [mid])
+        sqlx::query("INSERT INTO mission_proposals VALUES(NULL,?1,?1,1)")
+            .bind(mid)
+            .execute(db)
+            .await
             .unwrap();
-        db.execute(
-            "INSERT INTO mission_revisions VALUES(?1,1,'{}','[]')",
-            [mid],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO mission_approvals VALUES(NULL,?1,?1,1,?1,'{}',?2)",
-            [mid, SELECTED],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO mission_members VALUES(?,0,?,?)",
-            params![mid, P, member.to_string()],
-        )
-        .unwrap();
+        sqlx::query("INSERT INTO mission_revisions VALUES(?1,1,'{}','[]')")
+            .bind(mid)
+            .execute(db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO mission_approvals VALUES(NULL,?1,?1,1,?1,'{}',?2)")
+            .bind(mid)
+            .bind(SELECTED)
+            .execute(db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO mission_members VALUES(?,0,?,?)")
+            .bind(mid)
+            .bind(P)
+            .bind(member.to_string())
+            .execute(db)
+            .await
+            .unwrap();
     }
 }
 
-pub fn graph(db: &Connection, mid: &str, bid: &str) {
-    db.execute(
-        "INSERT INTO mission_delivery_gate VALUES(?,1,1,?)",
-        [mid, bid],
-    )
-    .unwrap();
+pub async fn graph(db: &SqlitePool, mid: &str, bid: &str) {
+    sqlx::query("INSERT INTO mission_delivery_gate VALUES(?,1,1,?)")
+        .bind(mid)
+        .bind(bid)
+        .execute(db)
+        .await
+        .unwrap();
     let content = json!({"markdown":"implement tests","projects":[]});
     let revision = json!({
         "mission_id":mid,"revision":1,"origin":"user",
         "source_turn_id":null,"content":content
     });
-    db.execute(
-        "INSERT INTO specify_revisions VALUES(?,1,'user',NULL,?)",
-        params![mid, content.to_string()],
-    )
-    .unwrap();
-    db.execute("INSERT INTO specify_approvals VALUES(?,1)", [mid])
+    sqlx::query("INSERT INTO specify_revisions VALUES(?,1,'user',NULL,?)")
+        .bind(mid)
+        .bind(content.to_string())
+        .execute(db)
+        .await
         .unwrap();
-    db.execute(
-        "INSERT INTO build_authorizations VALUES(?,?,1,?,'ready',NULL)",
-        params![bid, mid, revision.to_string()],
-    )
-    .unwrap();
+    sqlx::query("INSERT INTO specify_approvals VALUES(?,1)")
+        .bind(mid)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO build_authorizations VALUES(?,?,1,?,'ready',NULL)")
+        .bind(bid)
+        .bind(mid)
+        .bind(revision.to_string())
+        .execute(db)
+        .await
+        .unwrap();
     let location = json!({"root":"/repo","common":"/repo/.git","root_id":"a","common_id":"b"});
-    db.execute(
+    sqlx::query(
         "INSERT INTO build_members VALUES(?,?,'refs/heads/main',?,?,?,'dir','/tree','ready',NULL)",
-        params![
-            bid,
-            P,
-            "a".repeat(40),
-            format!("sakti/m/{mid}/{P}"),
-            location.to_string()
-        ],
     )
+    .bind(bid)
+    .bind(P)
+    .bind("a".repeat(40))
+    .bind(format!("sakti/m/{mid}/{P}"))
+    .bind(location.to_string())
+    .execute(db)
+    .await
     .unwrap();
     let slices = ["desktop", "api", "pending"].map(|key| {
         let title = if key == "desktop" {
@@ -132,47 +162,47 @@ pub fn graph(db: &Connection, mid: &str, bid: &str) {
         };
         json!({"id":key,"project_id":P,"title":title,"objective":SECRET,"depends_on":[]})
     });
-    db.execute(
-        "INSERT INTO slice_generations VALUES(?,?,'ready',NULL,?)",
-        params![bid, id(), json!({"slices":slices}).to_string()],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO lifecycle_state(build_id,phase,round,version) VALUES(?,'build',1,1)",
-        [bid],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO worker_modes VALUES(?,'ask_for_approval')",
-        [bid],
-    )
-    .unwrap();
+    sqlx::query("INSERT INTO slice_generations VALUES(?,?,'ready',NULL,?)")
+        .bind(bid)
+        .bind(id())
+        .bind(json!({"slices":slices}).to_string())
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO lifecycle_state(build_id,phase,round,version) VALUES(?,'build',1,1)")
+        .bind(bid)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO worker_modes VALUES(?,'ask_for_approval')")
+        .bind(bid)
+        .execute(db)
+        .await
+        .unwrap();
 }
 
-pub fn reserve(db: &Connection, slice: &str, aid: &str, error: Option<&str>) {
-    db.execute(
-        "INSERT INTO slice_attempts VALUES(?,?,?,?,?,?,?,'dir',?,?)",
-        params![
-            B,
-            slice,
-            P,
-            aid,
-            "a".repeat(40),
-            format!("sakti/w/{M}/{aid}"),
-            format!("/{SECRET}/{aid}"),
-            if error.is_some() {
-                "needs_attention"
-            } else {
-                "prepared"
-            },
-            error
-        ],
-    )
-    .unwrap();
+pub async fn reserve(db: &SqlitePool, slice: &str, aid: &str, error: Option<&str>) {
+    sqlx::query("INSERT INTO slice_attempts VALUES(?,?,?,?,?,?,?,'dir',?,?)")
+        .bind(B)
+        .bind(slice)
+        .bind(P)
+        .bind(aid)
+        .bind("a".repeat(40))
+        .bind(format!("sakti/w/{M}/{aid}"))
+        .bind(format!("/{SECRET}/{aid}"))
+        .bind(if error.is_some() {
+            "needs_attention"
+        } else {
+            "prepared"
+        })
+        .bind(error)
+        .execute(db)
+        .await
+        .unwrap();
 }
 
-pub fn worker(
-    db: &Connection,
+pub async fn worker(
+    db: &SqlitePool,
     bid: &str,
     slice: &str,
     aid: &str,
@@ -180,142 +210,168 @@ pub fn worker(
     error: Option<&str>,
 ) {
     let mid = if bid == B { M } else { N };
-    db.execute(
+    sqlx::query(
         "INSERT INTO lifecycle_worker_attempts VALUES(?,?,?,?,?,?,?,'dir',?,1,'ask_for_approval',?)",
-        params![
-            aid, bid, slice, P, "a".repeat(40), format!("sakti/w/{mid}/{aid}"),
-            format!("/{SECRET}/{aid}"), state, error
-        ],
     )
+    .bind(aid)
+    .bind(bid)
+    .bind(slice)
+    .bind(P)
+    .bind("a".repeat(40))
+    .bind(format!("sakti/w/{mid}/{aid}"))
+    .bind(format!("/{SECRET}/{aid}"))
+    .bind(state)
+    .bind(error)
+    .execute(db)
+    .await
     .unwrap();
-    db.execute(
-        "INSERT INTO worker_control(attempt_id,selection_json) VALUES(?,?)",
-        [aid, SELECTED],
-    )
-    .unwrap();
+    sqlx::query("INSERT INTO worker_control(attempt_id,selection_json) VALUES(?,?)")
+        .bind(aid)
+        .bind(SELECTED)
+        .execute(db)
+        .await
+        .unwrap();
 }
 
-pub fn bind(db: &Connection, slice: &str, aid: &str) {
-    db.execute(
-        "INSERT OR REPLACE INTO lifecycle_current_workers VALUES(?,?,?,?)",
-        [B, slice, P, aid],
-    )
-    .unwrap();
+pub async fn bind(db: &SqlitePool, slice: &str, aid: &str) {
+    sqlx::query("INSERT OR REPLACE INTO lifecycle_current_workers VALUES(?,?,?,?)")
+        .bind(B)
+        .bind(slice)
+        .bind(P)
+        .bind(aid)
+        .execute(db)
+        .await
+        .unwrap();
 }
 
-pub fn legacy(db: &Connection, aid: &str, op: &str, decision: Option<&str>) {
+pub async fn legacy(db: &SqlitePool, aid: &str, op: &str, decision: Option<&str>) {
     let permission = id();
-    db.execute(
-        "INSERT INTO worker_permissions VALUES(?,?,?,?,?,NULL)",
-        params![permission, aid, op, SECRET, decision],
-    )
-    .unwrap();
-    db.execute(
-        "UPDATE worker_control SET permission_id=?,checkpoint=? WHERE attempt_id=?",
-        [permission.as_str(), SECRET, aid],
-    )
-    .unwrap();
+    sqlx::query("INSERT INTO worker_permissions VALUES(?,?,?,?,?,NULL)")
+        .bind(&permission)
+        .bind(aid)
+        .bind(op)
+        .bind(SECRET)
+        .bind(decision)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE worker_control SET permission_id=?,checkpoint=? WHERE attempt_id=?")
+        .bind(permission.as_str())
+        .bind(SECRET)
+        .bind(aid)
+        .execute(db)
+        .await
+        .unwrap();
 }
 
 pub struct Fixture {
     pub root: PathBuf,
-    pub db: Connection,
+    pub db: SqlitePool,
     pub app: Router,
 }
 
 impl Fixture {
-    pub fn v12() -> Self {
+    pub async fn v12() -> Self {
         let root = std::env::temp_dir().join(format!("sakti-chat-{}", id()));
         fs::create_dir(&root).unwrap();
-        let db = Connection::open(root.join("host.sqlite3")).unwrap();
-        seed(&db);
-        graph(&db, M, B);
+        let db = connect(&root.join("host.sqlite3")).await;
+        seed(&db).await;
+        graph(&db, M, B).await;
         let app = crate::worker_chat::router(root.clone());
         Self { root, db, app }
     }
 
-    pub fn new() -> Self {
-        let f = Self::v12();
-        f.migrate();
+    pub async fn new() -> Self {
+        let f = Self::v12().await;
+        f.migrate().await;
         f
     }
 
-    pub fn migrate(&self) {
-        assert_eq!(self.count("PRAGMA user_version"), 12);
-        self.batch("BEGIN IMMEDIATE");
-        self.batch(crate::worker_chat::SCHEMA);
-        self.batch("PRAGMA user_version=13; COMMIT");
+    pub async fn migrate(&self) {
+        assert_eq!(self.count("PRAGMA user_version").await, 12);
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::raw_sql(include_str!("../fixtures/schema/chat.sql"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::raw_sql("PRAGMA user_version=13")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
     }
 
-    pub fn prepared() -> Self {
-        let f = Self::new();
-        reserve(&f.db, "api", A, None);
-        worker(&f.db, B, "api", A, "prepared", None);
-        bind(&f.db, "api", A);
+    pub async fn prepared() -> Self {
+        let f = Self::new().await;
+        reserve(&f.db, "api", A, None).await;
+        worker(&f.db, B, "api", A, "prepared", None).await;
+        bind(&f.db, "api", A).await;
         f
     }
 
-    pub fn retry(&self) {
-        self.db
-            .execute("DELETE FROM slice_attempts WHERE attempt_id=?", [A])
+    pub async fn retry(&self) {
+        sqlx::query("DELETE FROM slice_attempts WHERE attempt_id=?")
+            .bind(A)
+            .execute(&self.db)
+            .await
             .unwrap();
-        reserve(&self.db, "api", OTHER, None);
-        worker(&self.db, B, "api", OTHER, "prepared", None);
-        bind(&self.db, "api", OTHER);
-        self.db
-            .execute(
-                "UPDATE lifecycle_worker_attempts SET state='failed' WHERE attempt_id=?",
-                [A],
-            )
+        reserve(&self.db, "api", OTHER, None).await;
+        worker(&self.db, B, "api", OTHER, "prepared", None).await;
+        bind(&self.db, "api", OTHER).await;
+        sqlx::query("UPDATE lifecycle_worker_attempts SET state='failed' WHERE attempt_id=?")
+            .bind(A)
+            .execute(&self.db)
+            .await
             .unwrap();
     }
 
-    pub fn run(&self, generation: u32, text: &str, active: bool) -> String {
+    pub async fn run(&self, generation: u32, text: &str, active: bool) -> String {
         let op = id();
-        self.db
-            .execute(
-                "INSERT INTO worker_runs VALUES(?,?,?,'dispatched',?,NULL,NULL,?)",
-                params![op, A, generation, !active, text],
-            )
+        sqlx::query("INSERT INTO worker_runs VALUES(?,?,?,'dispatched',?,NULL,NULL,?)")
+            .bind(&op)
+            .bind(A)
+            .bind(generation)
+            .bind(!active)
+            .bind(text)
+            .execute(&self.db)
+            .await
             .unwrap();
-        self.db
-            .execute(
-                "UPDATE lifecycle_worker_attempts SET version=?,state=? WHERE attempt_id=?",
-                params![
-                    if active { generation } else { generation + 1 },
-                    if active { "running" } else { "prepared" },
-                    A
-                ],
-            )
+        sqlx::query("UPDATE lifecycle_worker_attempts SET version=?,state=? WHERE attempt_id=?")
+            .bind(if active { generation } else { generation + 1 })
+            .bind(if active { "running" } else { "prepared" })
+            .bind(A)
+            .execute(&self.db)
+            .await
             .unwrap();
-        self.db
-            .execute(
-                "UPDATE worker_control SET safe=? WHERE attempt_id=?",
-                params![!active, A],
-            )
+        sqlx::query("UPDATE worker_control SET safe=? WHERE attempt_id=?")
+            .bind(!active)
+            .bind(A)
+            .execute(&self.db)
+            .await
             .unwrap();
         op
     }
 
-    pub fn original(&self) {
-        self.run(2, "The previous check failed.", false);
+    pub async fn original(&self) {
+        self.run(2, "The previous check failed.", false).await;
     }
 
-    pub fn claim(&self, op: &str, status: &str) {
-        self.db
-            .execute(
-                "UPDATE worker_chat_messages SET status=?,operation_id=? WHERE request_id=?",
-                [status, op, R],
-            )
+    pub async fn claim(&self, op: &str, status: &str) {
+        sqlx::query("UPDATE worker_chat_messages SET status=?,operation_id=? WHERE request_id=?")
+            .bind(status)
+            .bind(op)
+            .bind(R)
+            .execute(&self.db)
+            .await
             .unwrap();
     }
 
-    pub fn batch(&self, sql: &str) {
-        self.db.execute_batch(sql).unwrap();
+    pub async fn batch(&self, sql: &'static str) {
+        sqlx::raw_sql(sql).execute(&self.db).await.unwrap();
     }
 
-    pub fn count(&self, sql: &str) -> i64 {
-        self.db.query_row(sql, [], |r| r.get(0)).unwrap()
+    pub async fn count(&self, sql: &'static str) -> i64 {
+        sqlx::query_scalar(sql).fetch_one(&self.db).await.unwrap()
     }
 
     pub async fn request(
@@ -387,14 +443,14 @@ impl Fixture {
             && let Some(replies) = expected.get_mut("replies").and_then(Value::as_array_mut)
         {
             for reply in replies {
-                let operation: String = self
-                    .db
-                    .query_row(
-                        "SELECT operation_id FROM worker_runs WHERE attempt_id=? AND generation=?",
-                        rusqlite::params![attempt, reply["generation"].as_u64().unwrap()],
-                        |r| r.get(0),
-                    )
-                    .unwrap();
+                let operation: String = sqlx::query_scalar(
+                    "SELECT operation_id FROM worker_runs WHERE attempt_id=? AND generation=?",
+                )
+                .bind(&attempt)
+                .bind(reply["generation"].as_u64().unwrap() as i64)
+                .fetch_one(&self.db)
+                .await
+                .unwrap();
                 reply["operation_id"] = json!(operation);
             }
         }

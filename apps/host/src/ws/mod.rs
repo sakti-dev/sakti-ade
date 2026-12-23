@@ -45,7 +45,7 @@ struct Registry {
     streams: HashMap<StreamKey, StreamState>,
     retired: HashMap<StreamKey, u64>,
     idle: VecDeque<StreamKey>,
-    history: Option<rusqlite::Connection>,
+    history: Option<history::Writer>,
 }
 
 impl Registry {
@@ -135,15 +135,8 @@ impl WsHub {
     }
 
     #[cfg_attr(test, allow(dead_code))]
-    pub(crate) fn with_history(path: &Path) -> rusqlite::Result<Self> {
-        let db = rusqlite::Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-        )?;
-        db.busy_timeout(std::time::Duration::from_millis(250))?;
-        db.prepare(
-            "SELECT scope,conversation,turn,seq,last_seq,envelope FROM chat_stream_events LIMIT 0",
-        )?;
+    pub(crate) fn with_history(path: &Path) -> reylo::sqlx::Result<Self> {
+        let db = history::Writer::open(path)?;
         let registry = Registry {
             history: Some(db),
             ..Registry::default()
@@ -186,7 +179,7 @@ impl WsHub {
                 registry
                     .history
                     .as_ref()
-                    .and_then(|db| history::head(db, scope, &key.id).ok().map(|head| head + 1))
+                    .and_then(|db| db.head(scope, &key.id).ok().map(|head| head + 1))
             })
             .unwrap_or(1);
         let env = CodemodeWsEnvelope {
@@ -198,7 +191,7 @@ impl WsHub {
             event,
         };
         if let Some(db) = &registry.history
-            && let Err(error) = history::record(db, &env)
+            && let Err(error) = db.record(&env)
         {
             tracing::error!(event = "chat_stream_record_failed", %error);
             return 0;
@@ -229,7 +222,7 @@ impl WsHub {
         let next_seq = registry
             .history
             .as_ref()
-            .and_then(|db| history::head(db, scope, &key.id).ok())
+            .and_then(|db| db.head(scope, &key.id).ok())
             .unwrap_or(0)
             + 1;
         let stream = registry.stream(&key, next_seq);

@@ -5,7 +5,10 @@ mod agent_toolkits_fixtures;
 #[allow(dead_code)]
 mod support;
 use agent_toolkits_fixtures::Host;
-use rusqlite::Connection;
+use reylo::sqlx::{
+    self, SqlitePool,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 use support::{Case, id};
@@ -86,11 +89,21 @@ fn logs(case: &Case) -> usize {
         .lines()
         .count()
 }
-fn count(c: &Case, sql: &str) -> i64 {
-    Connection::open(c.database())
+async fn db(c: &Case) -> SqlitePool {
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::new().filename(c.database()))
+        .await
         .unwrap()
-        .query_row(sql, [], |r| r.get(0))
-        .unwrap()
+}
+async fn count(c: &Case, sql: &'static str) -> i64 {
+    let pool = db(c).await;
+    let value = sqlx::query_scalar::<_, i64>(sql)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    value
 }
 async fn resume(host: &Host, case: &Case, row: &Value) {
     assert_eq!(logs(case), 0);
@@ -123,10 +136,13 @@ async fn exact_worker_notice_gets_one_advice_without_a_worker_action() {
     assert_eq!(result["advice"]["action"], "ask_user");
     assert_eq!(result["assessment_attempts"].as_array().unwrap().len(), 2);
     assert_eq!(
-        count(&case, "SELECT count(*) FROM assessment_advisories"),
+        count(&case, "SELECT count(*) FROM assessment_advisories").await,
         1
     );
-    assert_eq!(count(&case, "SELECT count(*) FROM worker_commands"), 0);
+    assert_eq!(
+        count(&case, "SELECT count(*) FROM worker_commands").await,
+        0
+    );
     assert_eq!(logs(&case), 1);
     h.stop().await;
 }
@@ -134,10 +150,12 @@ async fn exact_worker_notice_gets_one_advice_without_a_worker_action() {
 async fn changed_worker_evidence_blocks_preoffer_recovery() {
     let (case, h, _) = setup("worker", "before-offer").await;
     let row = appeared(&h, "resumable").await;
-    Connection::open(case.database())
-        .unwrap()
-        .execute("UPDATE worker_runs SET output='updated diagnosis'", [])
+    let pool = db(&case).await;
+    sqlx::query("UPDATE worker_runs SET output='updated diagnosis'")
+        .execute(&pool)
+        .await
         .unwrap();
+    pool.close().await;
     assert_eq!(
         appeared(&h, "blocked").await["mission_id"],
         row["mission_id"]
@@ -167,7 +185,7 @@ async fn partial_is_history_and_cannot_publish_or_be_reoffered() {
     );
     assert_eq!(logs(&case), 1);
     assert_eq!(
-        count(&case, "SELECT count(*) FROM assessment_advisories"),
+        count(&case, "SELECT count(*) FROM assessment_advisories").await,
         0
     );
     h.stop().await;
@@ -204,7 +222,7 @@ async fn changed_merge_checkout_blocks_the_original_assignment() {
     );
     assert_eq!(logs(&case), 0);
     assert_eq!(
-        count(&case, "SELECT count(*) FROM assessment_advisories"),
+        count(&case, "SELECT count(*) FROM assessment_advisories").await,
         0
     );
     h.stop().await;
@@ -212,7 +230,7 @@ async fn changed_merge_checkout_blocks_the_original_assignment() {
 #[tokio::test]
 async fn recovered_merge_candidate_is_advisory_not_acceptance() {
     let (case, h, url, row) = parked_merge().await;
-    let before = count(&case, "SELECT version FROM lifecycle_state");
+    let before = count(&case, "SELECT version FROM lifecycle_state").await;
     let head = || {
         Command::new("git")
             .arg("-C")
@@ -231,14 +249,18 @@ async fn recovered_merge_candidate_is_advisory_not_acceptance() {
         count(
             &case,
             "SELECT count(*) FROM mission_merge_steps WHERE state='accepted'"
-        ),
+        )
+        .await,
         0
     );
     assert_eq!(
-        count(&case, "SELECT count(*) FROM assessment_advisories"),
+        count(&case, "SELECT count(*) FROM assessment_advisories").await,
         1
     );
-    assert_eq!(count(&case, "SELECT version FROM lifecycle_state"), before);
+    assert_eq!(
+        count(&case, "SELECT version FROM lifecycle_state").await,
+        before
+    );
     assert_eq!(head(), oid);
     assert_eq!(logs(&case), 1);
     h.stop().await;

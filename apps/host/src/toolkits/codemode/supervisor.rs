@@ -12,10 +12,10 @@ use super::{
 };
 use crate::db::{
     self,
-    activity::{self, Scope},
+    activity::{self, Scope, queries},
     codemode as receipts,
 };
-use rusqlite::{Connection, params};
+use reylo::sqlx::{Connection as _, SqliteConnection};
 use sakti_codemode_helper::ipc::{self, *};
 use sakti_protocol::{
     CodemodeScriptStatus as Status, CodemodeScriptSummary, ToolActivity, ToolKind, ToolStatus,
@@ -292,11 +292,7 @@ impl CommandScope {
         if !d.current().await {
             return Err("Grant revoked".into());
         }
-        let a = a.clone();
-        if !tokio::task::spawn_blocking(move || a.still_allowed())
-            .await
-            .unwrap_or(false)
-        {
+        if !a.still_allowed().await {
             return Err("Permission mode changed".into());
         }
         let policy = d.effective_policy(&self.base);
@@ -341,12 +337,19 @@ struct Run {
     discovery: CodemodeRegistry,
 }
 impl Run {
-    fn notify(&self, c: &Connection) -> Result<()> {
-        let mut summary = receipts::list_runs_for_turn(c, self.ctx.scope, &self.ctx.turn_id)
-            .map_err(err)?
-            .into_iter()
-            .find(|s| s.script_id == self.id)
-            .ok_or("missing script receipt")?;
+    fn receipt(&self) -> receipts::NewRun<'_> {
+        receipts::NewRun {
+            script_id: &self.id,
+            scope: self.ctx.scope,
+            conversation_id: &self.ctx.conversation_id,
+            turn_id: &self.ctx.turn_id,
+            code: &self.input.code,
+            started_ms: self.began_ms,
+        }
+    }
+
+    async fn notify(&self, db: &mut SqliteConnection) -> Result<()> {
+        let mut summary = receipts::run_summary(db, &self.id).await.map_err(err)?;
         summary.label.clone_from(&self.input.label);
         self.ctx.events.on_script_updated(summary);
         Ok(())
@@ -552,10 +555,10 @@ impl Supervisor {
         }
         catalog.namespaces.extend(namespaces);
         let id = Uuid::new_v4().to_string();
-        let approval = authority
-            .map(|a| {
+        let approval = if let Some(authority) = authority {
+            Some(
                 ApprovalBroker::register(
-                    a,
+                    authority,
                     ctx.scope,
                     &ctx.conversation_id,
                     &ctx.turn_id,
@@ -563,8 +566,11 @@ impl Supervisor {
                     ctx.events.clone(),
                     session,
                 )
-            })
-            .transpose()?;
+                .await?,
+            )
+        } else {
+            None
+        };
         let run = Arc::new(Run {
             trace,
             previews,
@@ -622,14 +628,13 @@ impl Supervisor {
         let root = self.0.root.clone();
         let r = run.clone();
         let initial = async move {
-            tokio::task::spawn_blocking(move || -> Result<_> {
-                let c = db::open(root.join("host.sqlite3"),db::Policy::Worker).map_err(err)?;
-                let tx = db::begin_immediate(&c).map_err(err)?;
-                let ordinal = tx.query_row("SELECT coalesce(max(ordinal),0)+1 FROM codemode_runs WHERE scope=?1 AND turn_id=?2",params![r.ctx.scope.key(),r.ctx.turn_id],|v| v.get(0)).map_err(err)?;
-                receipts::insert_run(&tx,receipts::NewRun { script_id:&r.id,scope:r.ctx.scope,conversation_id:&r.ctx.conversation_id,turn_id:&r.ctx.turn_id,ordinal,code:&r.input.code,started_ms:r.began_ms }).map_err(err)?;
-                tx.commit().map_err(err)?;
-                r.notify(&c)
-            }).await.map_err(err)?
+            let mut db = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::Worker)
+                .await
+                .map_err(err)?;
+            receipts::admit_run(&mut db, r.receipt())
+                .await
+                .map_err(err)?;
+            r.notify(&mut db).await
         };
         let (permit, init) = tokio::join!(biased; permit,initial);
         init?;
@@ -677,9 +682,7 @@ impl Supervisor {
     }
     async fn finish(&self, r: Arc<Run>, result: ExecutionResult) -> Result<SupervisorOutcome> {
         let root = self.0.root.clone();
-        tokio::task::spawn_blocking(move || finish(&root, &r, result))
-            .await
-            .map_err(err)?
+        finish(&root, &r, result).await
     }
 }
 
@@ -701,10 +704,13 @@ async fn launch(
     revoke: watch::Sender<bool>,
 ) -> ExecutionResult {
     let failed = |msg: &str| terminal(FinishStatus::Failed, msg);
-    let setup = || -> Result<_> {
-        let c = db::open(inner.root.join("host.sqlite3"), db::Policy::Worker).map_err(err)?;
-        let store =
-            receipts::load_store_snapshot(&c, r.ctx.scope, &r.ctx.conversation_id).map_err(err)?;
+    let setup = async {
+        let mut data = db::connect_sqlite(&inner.root.join("host.sqlite3"), db::Policy::Worker)
+            .await
+            .map_err(err)?;
+        let store = receipts::load_store(&mut data, r.ctx.scope, &r.ctx.conversation_id)
+            .await
+            .map_err(err)?;
         let scratch = tempfile::Builder::new()
             .prefix("codemode-")
             .tempdir_in(&inner.root)
@@ -716,9 +722,9 @@ async fn launch(
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        Ok((cmd, scratch, store, c))
+        Ok::<_, String>((cmd, scratch, store))
     };
-    let Ok((cmd, _scratch, store, c)) = setup() else {
+    let Ok((cmd, _scratch, store)) = setup.await else {
         return failed("Could not prepare Code Mode helper");
     };
     if let Some(cause) = stop.borrow().clone() {
@@ -749,7 +755,7 @@ async fn launch(
         };
         let task = async {
             input.send(eval).await.map_err(err)?;
-            calls.drive(&c, &r, &input, frames, cap).await
+            calls.drive(&r, &input, frames, cap).await
         };
         let result = tokio::select! { biased;
             _ = interrupted(r.approval.as_ref()) => terminal(FinishStatus::Aborted,"Permission mode narrowed"),
@@ -784,7 +790,7 @@ async fn launch(
     }
     // Never detach an admitted filesystem mutation. Waiting for its syscall and
     // lock guard is intentional, even if the JS root no longer exists.
-    let drained = calls.drain(&c, &r).await;
+    let drained = calls.drain(&r).await;
     if !reaped || drained.is_err() {
         failed("Helper cleanup or child receipt settlement failed")
     } else {
@@ -827,11 +833,17 @@ struct Pending {
     started: Instant,
     tool: ToolActivity,
 }
+type Receipt<T> = (u64, tokio::task::JoinHandle<Result<T>>);
+
 #[derive(Default)]
 struct Calls {
     jobs: JoinSet<(u64, ToolOutcome)>,
     active: BTreeMap<u64, Pending>,
     seen: BTreeSet<u64>,
+    // Keep the handle until commit is acknowledged. The stop branch can drop
+    // drive while admission is waiting on SQLite.
+    admission: Option<Receipt<Option<Pending>>>,
+    settling: Option<Receipt<ToolActivity>>,
 }
 fn denied(message: &str) -> ToolOutcome {
     ToolOutcome::Err {
@@ -882,7 +894,6 @@ impl Calls {
     }
     async fn drive(
         &mut self,
-        c: &Connection,
         r: &Arc<Run>,
         input: &mpsc::Sender<HostToHelper>,
         mut frames: mpsc::Receiver<HelperToHost>,
@@ -915,16 +926,14 @@ impl Calls {
                             permit.send(HostToHelper::ToolResult{call_id,outcome});
                             continue;
                         }
-                        let Some(child) = self.start(c,r,&name,&args,call_id)? else {
+                        self.start(r,&name,&args,call_id);
+                        let Some(ordinal) = self.complete_admission(r).await? else {
                             let outcome=denied("Turn activity limit reached");
                             let permit=input.reserve().await.map_err(err)?;
                             trace_result(r,call_id,"denied tool",&outcome);
                             permit.send(HostToHelper::ToolResult{call_id,outcome});
                             continue;
                         };
-                        r.ctx.events.on_tool_started(child.tool.clone());
-                        let ordinal=child.tool.ordinal;
-                        self.active.insert(call_id,child);
                         let r = r.clone();
                         let cap = cap.clone();
                         // Assign tickets at ordered IPC receipt, not first poll of a spawned task.
@@ -939,7 +948,7 @@ impl Calls {
                 job = self.jobs.join_next(), if !self.jobs.is_empty() => {
                     let (id,outcome) = job.ok_or("lost task")?.map_err(err)?;
                     let name=self.active.get(&id).and_then(|p|p.tool.name.clone());
-                    self.settle(c,r,id,&outcome)?;
+                    self.settle(r,id,&outcome).await?;
                     let permit=input.reserve().await.map_err(err)?;
                     trace_result(r,id,name.as_deref().unwrap_or("tool result"),&outcome);
                     permit.send(HostToHelper::ToolResult{call_id:id,outcome});
@@ -948,14 +957,7 @@ impl Calls {
         }
     }
 
-    fn start(
-        &mut self,
-        c: &Connection,
-        r: &Run,
-        name: &str,
-        args: &Value,
-        call_id: u64,
-    ) -> Result<Option<Pending>> {
+    fn start(&mut self, r: &Arc<Run>, name: &str, args: &Value, call_id: u64) {
         let ctx = &r.ctx;
         let kind = match name {
             "read" | "ls" | "web_fetch" | "verify.commit" | "verify.diff" | "skill.read"
@@ -990,61 +992,105 @@ impl Calls {
                 .clone()
                 .unwrap_or_else(|| format!("{}:{call_id}", r.id))
         });
-        let tx = db::begin_immediate(c).map_err(err)?;
-        let ordinal = activity::start_child(
-            &tx,
-            ctx.scope,
-            &ctx.turn_id,
-            name,
-            activity::now(),
-            activity::ChildCallMeta {
-                kind: kind.clone(),
-                path: path.as_deref(),
-                parent_script_id: Some(&r.id),
-                project: project.as_deref(),
-                target_summary: Some(name),
-                detail_preview: None,
-                parallel_group: group.as_deref(),
-            },
-        )
-        .map_err(err)?;
-        let Some(ordinal) = ordinal else {
+        let group_members: Vec<_> = self
+            .active
+            .values()
+            .filter(|p| p.tool.parallel_group.is_none())
+            .map(|p| p.tool.ordinal)
+            .collect();
+        let r = r.clone();
+        let name = name.to_owned();
+        let task = tokio::spawn(async move {
+            let ctx = &r.ctx;
+            let ordinal = db::write_sqlite(
+                &ctx.policy.host_data_dir.join("host.sqlite3"),
+                db::Policy::Worker,
+                async |tx| {
+                    let ordinal = activity::start_child(
+                        tx,
+                        ctx.scope,
+                        &ctx.turn_id,
+                        &name,
+                        activity::now(),
+                        activity::ChildCallMeta {
+                            kind: kind.clone(),
+                            path: path.as_deref(),
+                            parent_script_id: Some(&r.id),
+                            project: project.as_deref(),
+                            target_summary: Some(&name),
+                            detail_preview: None,
+                            parallel_group: group.as_deref(),
+                        },
+                    )
+                    .await?;
+                    if let (Some(_), Some(group)) = (ordinal, &group) {
+                        for ordinal in group_members {
+                            queries::set_parallel_group::Query {
+                                scope: ctx.scope.key(),
+                                turn_id: &ctx.turn_id,
+                                ordinal: i64::from(ordinal),
+                                script_id: &r.id,
+                                parallel_group: Some(group),
+                            }
+                            .run(&mut *tx)
+                            .await?;
+                        }
+                    }
+                    Ok(ordinal)
+                },
+            )
+            .await
+            .map_err(err)?;
+            Ok(ordinal.map(|ordinal| Pending {
+                started: Instant::now(),
+                tool: ToolActivity {
+                    ordinal,
+                    kind,
+                    name: Some(name.clone()),
+                    path,
+                    status: ToolStatus::Running,
+                    explore_run: None,
+                    parent_script_id: Some(r.id.clone()),
+                    project,
+                    target_summary: Some(name),
+                    detail_preview: None,
+                    duration_ms: None,
+                    parallel_group: group,
+                },
+            }))
+        });
+        self.admission = Some((call_id, task));
+    }
+
+    async fn complete_admission(&mut self, r: &Run) -> Result<Option<u32>> {
+        let Some((id, task)) = self.admission.as_mut() else {
             return Ok(None);
         };
-        if let Some(group) = &group {
+        let id = *id;
+        let pending = task.await;
+        self.admission = None;
+        let Some(pending) = pending.map_err(err)?? else {
+            return Ok(None);
+        };
+        if let Some(group) = &pending.tool.parallel_group {
             for p in self
                 .active
                 .values_mut()
                 .filter(|p| p.tool.parallel_group.is_none())
             {
-                tx.execute("UPDATE conversation_tool_calls SET parallel_group=?1 WHERE scope=?2 AND turn_id=?3 AND ordinal=?4 AND parent_script_id=?5",params![group,ctx.scope.key(),ctx.turn_id,p.tool.ordinal,r.id]).map_err(err)?;
                 p.tool.parallel_group = Some(group.clone());
             }
         }
-        tx.commit().map_err(err)?;
-        Ok(Some(Pending {
-            started: Instant::now(),
-            tool: ToolActivity {
-                ordinal,
-                kind,
-                name: Some(name.to_owned()),
-                path,
-                status: ToolStatus::Running,
-                explore_run: None,
-                parent_script_id: Some(r.id.clone()),
-                project,
-                target_summary: Some(name.into()),
-                detail_preview: None,
-                duration_ms: None,
-                parallel_group: group,
-            },
-        }))
+        let ordinal = pending.tool.ordinal;
+        r.ctx.events.on_tool_started(pending.tool.clone());
+        self.active.insert(id, pending);
+        Ok(Some(ordinal))
     }
-    fn settle(&mut self, c: &Connection, r: &Run, id: u64, out: &ToolOutcome) -> Result<()> {
-        let p = self
-            .active
-            .get_mut(&id)
-            .ok_or("unrecognized call settlement")?;
+
+    async fn settle(&mut self, r: &Run, id: u64, out: &ToolOutcome) -> Result<()> {
+        let p = self.active.get(&id).ok_or("unrecognized call settlement")?;
+        let elapsed = ms(p.started.elapsed());
+        let mut tool = p.tool.clone();
         let (failed, preview) = match out {
             ToolOutcome::Ok { value } => (
                 false,
@@ -1066,51 +1112,85 @@ impl Calls {
                 }),
             ),
         };
-        // An output ID is a receipt, not a diagnostic preview. In particular a
-        // cancellation/mode change after admission must not replace it with a generic error.
-        let preview = if p.tool.name.as_deref() == Some("bash") {
-            let (saved, project, path): (Option<String>, Option<String>, Option<String>) = c.query_row(
-                "SELECT detail_preview, project, path FROM conversation_tool_calls WHERE scope=? AND turn_id=? AND ordinal=? AND parent_script_id=?",
-                params![r.ctx.scope.key(),r.ctx.turn_id,p.tool.ordinal,r.id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).map_err(err)?;
-            p.tool.project = project;
-            p.tool.path = path;
-            match saved.filter(|s| {
-                s.strip_prefix("Output ID: ")
-                    .is_some_and(crate::db::codemode::bash_output::valid_id)
-            }) {
-                Some(receipt) => Some(match preview {
-                    Some(detail) => format!("{receipt}\n{detail}"),
-                    None => receipt,
-                }),
-                None => preview,
-            }
-        } else {
-            preview
+        let scope = r.ctx.scope;
+        let turn = r.ctx.turn_id.clone();
+        let script = r.id.clone();
+        let file = r.ctx.policy.host_data_dir.join("host.sqlite3");
+        self.settling = Some((
+            id,
+            tokio::spawn(async move {
+                let mut db = db::connect_sqlite(&file, db::Policy::Worker)
+                    .await
+                    .map_err(err)?;
+                // Preserve the durable output ID even if cancellation replaced the tool result.
+                let preview = if tool.name.as_deref() == Some("bash") {
+                    let saved = queries::get_bash_call::Query {
+                        scope: scope.key(),
+                        turn_id: &turn,
+                        ordinal: i64::from(tool.ordinal),
+                        script_id: &script,
+                    }
+                    .run(&mut db)
+                    .await
+                    .map_err(err)?
+                    .ok_or("Missing Bash receipt")?;
+                    tool.project = saved.project;
+                    tool.path = saved.path;
+                    match saved.detail_preview.filter(|detail| {
+                        detail
+                            .strip_prefix("Output ID: ")
+                            .is_some_and(crate::db::codemode::bash_output::valid_id)
+                    }) {
+                        Some(receipt) => Some(match preview {
+                            Some(detail) => format!("{receipt}\n{detail}"),
+                            None => receipt,
+                        }),
+                        None => preview,
+                    }
+                } else {
+                    preview
+                };
+                activity::settle_child(
+                    &mut db,
+                    scope,
+                    &turn,
+                    tool.ordinal,
+                    failed,
+                    elapsed,
+                    preview.as_deref(),
+                )
+                .await
+                .map_err(err)?;
+                tool.status = if failed {
+                    ToolStatus::Failed
+                } else {
+                    ToolStatus::Completed
+                };
+                tool.duration_ms = Some(elapsed);
+                tool.detail_preview = preview;
+                Ok(tool)
+            }),
+        ));
+        self.complete_settlement(r).await
+    }
+
+    async fn complete_settlement(&mut self, r: &Run) -> Result<()> {
+        let Some((id, task)) = self.settling.as_mut() else {
+            return Ok(());
         };
-        let elapsed = ms(p.started.elapsed());
-        activity::settle_child(
-            c,
-            r.ctx.scope,
-            &r.ctx.turn_id,
-            p.tool.ordinal,
-            failed,
-            Some(elapsed),
-            preview.as_deref(),
-        )
-        .map_err(err)?;
-        p.tool.status = if failed {
-            ToolStatus::Failed
-        } else {
-            ToolStatus::Completed
-        };
-        p.tool.duration_ms = Some(elapsed);
-        p.tool.detail_preview = preview;
-        r.ctx.events.on_tool_finished(p.tool.clone());
+        let id = *id;
+        let finished = task.await;
+        self.settling = None;
+        r.ctx.events.on_tool_finished(finished.map_err(err)??);
         self.active.remove(&id);
         Ok(())
     }
-    async fn drain(&mut self, c: &Connection, r: &Run) -> Result<()> {
-        let mut error = None;
+
+    async fn drain(&mut self, r: &Run) -> Result<()> {
+        let mut error = self.complete_admission(r).await.err();
+        if let Err(e) = self.complete_settlement(r).await {
+            error = Some(e);
+        }
         while let Some(job) = self.jobs.join_next().await {
             if let Ok((id, outcome)) = job {
                 if let Some(t) = &r.trace {
@@ -1124,7 +1204,7 @@ impl Calls {
                         &json!({"helper_reply_sent":false,"outcome":outcome}),
                     );
                 }
-                if let Err(e) = self.settle(c, r, id, &outcome) {
+                if let Err(e) = self.settle(r, id, &outcome).await {
                     error = Some(e);
                 }
             }
@@ -1141,7 +1221,7 @@ impl Calls {
                     &json!({"helper_reply_sent":false,"status":"interrupted"}),
                 );
             }
-            if let Err(e) = self.settle(c, r, id, &denied("Script stopped")) {
+            if let Err(e) = self.settle(r, id, &denied("Script stopped")).await {
                 error = Some(e);
             }
         }
@@ -1244,13 +1324,15 @@ async fn dispatch(
             {
                 o.insert("project".into(), Value::String(p.project_id.clone()));
             }
-            let offer = lease.offer(
-                name,
-                (&display, bash_target.as_ref()),
-                line,
-                CALL_ORDINAL.with(|o| *o),
-                stop.clone(),
-            );
+            let offer = lease
+                .offer(
+                    name,
+                    (&display, bash_target.as_ref()),
+                    line,
+                    CALL_ORDINAL.with(|o| *o),
+                    stop.clone(),
+                )
+                .await;
             let mut wait = match offer {
                 Ok(Some(w)) => w,
                 Ok(None) => break,
@@ -1262,6 +1344,7 @@ async fn dispatch(
             r.clock.pause();
             if pipe.send(HostToHelper::PauseDeadline).await.is_err() {
                 lease.stop.send_replace(true);
+                wait.retire().await;
                 return denied("Helper unavailable");
             }
             if let Some(slots) = &lease.ctx.slot_releaser {
@@ -1277,6 +1360,7 @@ async fn dispatch(
             if stopped {
                 lease.stop.send_replace(true);
             }
+            wait.retire().await;
             if let Some(slots) = &lease.ctx.slot_releaser
                 && slots.reacquire_after_approval().await.is_err()
             {
@@ -1337,10 +1421,11 @@ async fn dispatch(
     {
         return denied("Grant revoked");
     }
-    if approvals::mutation(name) && r.approval.as_ref().is_some_and(|l| !l.still_allowed()) {
-        if let Some(l) = &r.approval {
-            l.stop.send_replace(true);
-        }
+    if approvals::mutation(name)
+        && let Some(lease) = &r.approval
+        && !lease.still_allowed().await
+    {
+        lease.stop.send_replace(true);
         return denied("Permission mode changed");
     }
     let command_scope = CommandScope {
@@ -1370,12 +1455,21 @@ async fn dispatch(
             t.project_id.clone(),
             t.alias.clone(),
         );
-        let recorded = tokio::task::spawn_blocking(move || -> rusqlite::Result<bool> {
-            let c=db::open(root.join("host.sqlite3"),db::Policy::Worker)?;
-            Ok(c.execute("UPDATE conversation_tool_calls SET project=?,path=? WHERE scope=? AND turn_id=? AND ordinal=? AND parent_script_id=? AND name='bash' AND failed IS NULL AND ended_ms IS NULL",
-                params![project,cwd,scope.key(),turn,ordinal,script])?==1)
-        }).await;
-        if !matches!(recorded, Ok(Ok(true))) {
+        let recorded = async {
+            let mut db = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::Worker).await?;
+            queries::set_bash_call_target::Query {
+                project: Some(&project),
+                path: Some(&cwd),
+                scope: scope.key(),
+                turn_id: &turn,
+                ordinal: i64::from(ordinal),
+                script_id: &script,
+            }
+            .run(&mut db)
+            .await
+        }
+        .await;
+        if !matches!(recorded, Ok(1)) {
             return denied("Bash tool activity no longer current");
         }
     }
@@ -1427,9 +1521,11 @@ async fn dispatch(
     } else {
         None
     };
-    if *stop.borrow()
-        || approvals::mutation(name) && r.approval.as_ref().is_some_and(|l| !l.still_allowed())
-    {
+    let allowed = match &r.approval {
+        Some(lease) if approvals::mutation(name) && !*stop.borrow() => lease.still_allowed().await,
+        _ => true,
+    };
+    if *stop.borrow() || !allowed {
         if let Some(l) = &r.approval {
             l.stop.send_replace(true);
         }
@@ -1468,9 +1564,11 @@ async fn dispatch(
     }
 }
 
-fn finish(root: &Path, r: &Run, result: ExecutionResult) -> Result<SupervisorOutcome> {
-    let c = db::open(root.join("host.sqlite3"), db::Policy::Worker).map_err(err)?;
-    let publish = |result: &ExecutionResult| -> Result<SupervisorOutcome> {
+async fn finish(root: &Path, r: &Run, result: ExecutionResult) -> Result<SupervisorOutcome> {
+    let publish = async |result: &ExecutionResult| -> Result<SupervisorOutcome> {
+        let mut db = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::Worker)
+            .await
+            .map_err(err)?;
         let elapsed = r.start.elapsed();
         let (status, format_status) = match result.status {
             FinishStatus::Completed => (Status::Completed, formatter::Status::Completed),
@@ -1498,13 +1596,13 @@ fn finish(root: &Path, r: &Run, result: ExecutionResult) -> Result<SupervisorOut
         };
         let mut formatted = render(None);
         let now = activity::now();
-        let mut tx = db::begin_immediate(&c).map_err(err)?;
+        let mut tx = db.begin_with("BEGIN IMMEDIATE").await.map_err(err)?;
         // Apply and validate the delta BEFORE publishing an overflow file; the whole
         // transaction rolls back on any failure, including an already-settled run.
         if status == Status::Completed
             && let Some(delta) = &result.store_writes
         {
-            receipts::commit_store_delta(
+            let bytes = receipts::apply_store_delta(
                 &mut tx,
                 r.ctx.scope,
                 &r.ctx.conversation_id,
@@ -1512,34 +1610,37 @@ fn finish(root: &Path, r: &Run, result: ExecutionResult) -> Result<SupervisorOut
                 &delta.delete,
                 now,
             )
+            .await
             .map_err(err)?;
-            let bytes:u64 = tx.query_row("SELECT coalesce(sum(length(CAST(key AS BLOB))+length(CAST(value_json AS BLOB))),0) FROM codemode_store WHERE scope=?1 AND conversation_id=?2",params![r.ctx.scope.key(),r.ctx.conversation_id],|row| row.get(0)).map_err(err)?;
-            if bytes > ipc::DEFAULT_MAX_STORE_TOTAL_BYTES as u64 {
+            if bytes > ipc::DEFAULT_MAX_STORE_TOTAL_BYTES as i64 {
                 return Err("Conversation store limit reached".into());
             }
         }
-        let artifact = if let Some(full) = formatted.overflow_full_text.take() {
+        let staged = if let Some(full) = formatted.overflow_full_text.take() {
             let id = Uuid::new_v4().to_string();
-            receipts::save_overflow_artifact(
-                &tx,
+            let file = receipts::stage_overflow(
+                &mut tx,
                 root,
+                receipts::OverflowOwner {
+                    scope: r.ctx.scope,
+                    conversation_id: &r.ctx.conversation_id,
+                    turn_id: &r.ctx.turn_id,
+                    script_id: &r.id,
+                },
                 &id,
-                r.ctx.scope,
-                &r.ctx.conversation_id,
-                &r.ctx.turn_id,
-                Some(&r.id),
-                full.as_bytes(),
+                full.into_bytes(),
                 now,
-            )?;
+            )
+            .await?;
             formatted = render(Some(&id));
-            Some(id)
+            Some((id, file))
         } else {
             None
         };
         let console_preview = (!console.is_empty()).then(|| clipped(&console.join("\n"), 4096));
         let value_preview = result.items.last().map(|s| clipped(s, 4096));
-        if !receipts::finish_run(
-            &tx,
+        if !receipts::settle_run(
+            &mut tx,
             &r.id,
             receipts::RunOutcome {
                 status,
@@ -1547,15 +1648,20 @@ fn finish(root: &Path, r: &Run, result: ExecutionResult) -> Result<SupervisorOut
                 return_preview: value_preview.as_deref(),
                 error_message: error.map(|e| e.message.as_str()),
                 error_line: error.and_then(|e| e.line).filter(|n| *n > 0),
-                overflow_artifact_id: artifact.as_deref(),
+                overflow_artifact_id: staged.as_ref().map(|(id, _)| id.as_str()),
                 ended_ms: now,
             },
         )
+        .await
         .map_err(err)?
         {
             return Err("Script already terminal".into());
         }
-        tx.commit().map_err(err)?;
+        tx.commit().await.map_err(err)?;
+        let artifact = staged.map(|(id, file)| {
+            file.keep();
+            id
+        });
         Ok(SupervisorOutcome {
             script_id: r.id.clone(),
             status,
@@ -1565,13 +1671,19 @@ fn finish(root: &Path, r: &Run, result: ExecutionResult) -> Result<SupervisorOut
             duration_ms: ms(elapsed),
         })
     };
-    let output = match publish(&result) {
+    let output = match publish(&result).await {
         Ok(output) => output,
-        Err(_) => publish(&terminal(
-            FinishStatus::Failed,
-            "Could not publish script outcome",
-        ))?,
+        Err(_) => {
+            publish(&terminal(
+                FinishStatus::Failed,
+                "Could not publish script outcome",
+            ))
+            .await?
+        }
     };
-    r.notify(&c)?;
+    let mut db = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::Worker)
+        .await
+        .map_err(err)?;
+    r.notify(&mut db).await?;
     Ok(output)
 }

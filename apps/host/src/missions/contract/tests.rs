@@ -1,7 +1,7 @@
 use lifecycle_contract::{
     CompletedAttempt, IntegrationReceipt, ReviewInput, ReviewVerdict, SliceDeclaration,
 };
-use rusqlite::{Connection, params};
+use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use serde_json::Value;
 
 #[test]
@@ -27,68 +27,100 @@ fn fixture_roundtrips_the_boundaries() {
     assert_eq!(rework[0].depends_on, [completion.key.slice_id]);
 }
 
-#[test]
-fn schema_links_immutable_attempt_and_integration_evidence() {
+#[tokio::test]
+async fn schema_links_immutable_attempt_and_integration_evidence() {
     let cases: Value = serde_json::from_str(include_str!("fixtures/cases.json")).unwrap();
     let completion: CompletedAttempt = serde_json::from_value(cases["completed"].clone()).unwrap();
     let receipt: IntegrationReceipt = serde_json::from_value(cases["integrated"].clone()).unwrap();
     let key = completion.key;
-    let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(
+    let mut db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+    sqlx::raw_sql(
         "PRAGMA foreign_keys=ON;
          CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY);
          CREATE TABLE build_members(build_id TEXT, project_id TEXT, PRIMARY KEY(build_id,project_id));",
     )
+    .execute(&mut db)
+    .await
     .unwrap();
-    db.execute_batch(include_str!("../../../sql/migrations/010a-lifecycle.sql"))
+    sqlx::raw_sql(include_str!("../../../tests/fixtures/schema/lifecycle.sql"))
+        .execute(&mut db)
+        .await
         .unwrap();
-    db.execute(
-        "INSERT INTO build_authorizations VALUES(?1)",
-        [&key.build_id],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO build_members VALUES(?1,?2)",
-        params![key.build_id, key.project_id],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO lifecycle_state(build_id,phase,round,version) VALUES(?1,'build',1,1)",
-        [&key.build_id],
-    )
-    .unwrap();
-    db.execute(
+    sqlx::query("INSERT INTO build_authorizations VALUES(?1)")
+        .bind(&key.build_id)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO build_members VALUES(?1,?2)")
+        .bind(&key.build_id)
+        .bind(&key.project_id)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO lifecycle_state(build_id,phase,round,version) VALUES(?1,'build',1,1)")
+        .bind(&key.build_id)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    sqlx::query(
         "INSERT INTO lifecycle_worker_attempts(
             attempt_id,build_id,slice_id,project_id,base_commit,branch,path,
             directory_id,state,version,permission_mode
         ) VALUES(?1,?2,?3,?4,?5,'worker-branch','/fixture/worker','42:73','completed',1,'full_access')",
-        params![key.attempt_id, key.build_id, key.slice_id, key.project_id, completion.base_commit],
-    ).unwrap();
-    let publish = || {
-        db.execute(
-            "INSERT INTO lifecycle_integrations VALUES(?1,?2,?3,?4,?5,?6)",
-            params![
-                key.build_id,
-                key.slice_id,
-                key.project_id,
-                key.attempt_id,
-                receipt.previous_mission_commit,
-                receipt.mission_commit
-            ],
-        )
-    };
+    )
+    .bind(&key.attempt_id)
+    .bind(&key.build_id)
+    .bind(&key.slice_id)
+    .bind(&key.project_id)
+    .bind(&completion.base_commit)
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let publish_sql = "INSERT INTO lifecycle_integrations VALUES(?1,?2,?3,?4,?5,?6)";
     assert!(
-        publish().is_err(),
+        sqlx::query(publish_sql)
+            .bind(&key.build_id)
+            .bind(&key.slice_id)
+            .bind(&key.project_id)
+            .bind(&key.attempt_id)
+            .bind(&receipt.previous_mission_commit)
+            .bind(&receipt.mission_commit)
+            .execute(&mut db)
+            .await
+            .is_err(),
         "a receipt requires a verified completion"
     );
-    db.execute(
-        "INSERT INTO lifecycle_completed_attempts VALUES(?1,?2)",
-        params![key.attempt_id, completion.result_commit],
-    )
-    .unwrap();
-    assert_eq!(publish().unwrap(), 1);
+    sqlx::query("INSERT INTO lifecycle_completed_attempts VALUES(?1,?2)")
+        .bind(&key.attempt_id)
+        .bind(&completion.result_commit)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query(publish_sql)
+            .bind(&key.build_id)
+            .bind(&key.slice_id)
+            .bind(&key.project_id)
+            .bind(&key.attempt_id)
+            .bind(&receipt.previous_mission_commit)
+            .bind(&receipt.mission_commit)
+            .execute(&mut db)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
     assert!(
-        publish().is_err(),
+        sqlx::query(publish_sql)
+            .bind(&key.build_id)
+            .bind(&key.slice_id)
+            .bind(&key.project_id)
+            .bind(&key.attempt_id)
+            .bind(&receipt.previous_mission_commit)
+            .bind(&receipt.mission_commit)
+            .execute(&mut db)
+            .await
+            .is_err(),
         "a slice can have only one winning receipt"
     );
 }

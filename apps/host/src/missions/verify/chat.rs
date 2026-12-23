@@ -1,7 +1,7 @@
 //! Run-scoped review questions. Only the normal Verify pump dispatches. The
 //! inbox is deliberately outside Snapshot equality: appending while the reviewer
 //! is reading evidence must not revoke its lease. A claimed question is inside it.
-use rusqlite::{Connection, OptionalExtension, params};
+use reylo::sqlx::{self, Row as _, SqliteConnection};
 use sakti_protocol::AgentSelection;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -64,58 +64,67 @@ impl Target {
     }
 
     // Historical containment is independent of the current delivery gate.
-    fn build(&self, db: &Connection) -> Res<String> {
-        store::mission_exists(db, &self.mission_id)?;
-        let (build, public): (String, bool) = db
-            .query_row(
-                "SELECT v.build_id,r.kind='review' AND a.run_id IS NULL AND n.successor IS NULL
-                 FROM verify_runs r JOIN lifecycle_reviews v USING(review_id)
-                 JOIN build_authorizations b USING(build_id)
-                 LEFT JOIN verify_chat_attempts a USING(run_id)
-                 LEFT JOIN verify_native_successors n ON n.successor=r.run_id
-                 WHERE b.mission_id=? AND v.review_id=? AND r.run_id=?",
-                params![self.mission_id, self.review_id, self.run_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .ok_or(Fault("review_not_found"))?;
+    async fn build_sqlx(&self, db: &mut SqliteConnection) -> Res<String> {
+        store::mission_exists_sqlx(&mut *db, &self.mission_id).await?;
+        let (build, public): (String, bool) = sqlx::query_as(
+            "SELECT v.build_id,r.kind='review' AND a.run_id IS NULL AND n.successor IS NULL
+             FROM verify_runs r JOIN lifecycle_reviews v USING(review_id)
+             JOIN build_authorizations b USING(build_id)
+             LEFT JOIN verify_chat_attempts a USING(run_id)
+             LEFT JOIN verify_native_successors n ON n.successor=r.run_id
+             WHERE b.mission_id=? AND v.review_id=? AND r.run_id=?",
+        )
+        .bind(&self.mission_id)
+        .bind(&self.review_id)
+        .bind(&self.run_id)
+        .fetch_optional(&mut *db)
+        .await?
+        .ok_or(Fault("review_not_found"))?;
         public.then_some(build).ok_or(STALE)
     }
 
-    fn active(&self, db: &Connection, build: &str) -> Res<Option<Snapshot>> {
-        if !db.query_row(
+    async fn active_sqlx(&self, db: &mut SqliteConnection, build: &str) -> Res<Option<Snapshot>> {
+        let active: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM lifecycle_state WHERE build_id=? AND review_id=?
              AND phase='verify' AND blocker IS NULL AND resume_required=0)",
-            params![build, self.review_id],
-            |r| r.get::<_, bool>(0),
-        )? {
+        )
+        .bind(build)
+        .bind(&self.review_id)
+        .fetch_one(&mut *db)
+        .await?;
+        if !active {
             return Ok(None);
         }
-        Ok(store::load(db, &self.mission_id)?.filter(|s| {
-            s.gate.build == build
-                && s.gate.review.as_ref() == Some(&self.review_id)
-                && !s.gate.parked
-                && s.reviewer().is_ok_and(review::valid_selection)
-                && s.run.as_ref().is_some_and(|r| {
-                    !r.leader
-                        && s.owns(r)
-                        && matches!(r.state.as_str(), "queued" | "running")
-                        && r.follow_up.as_ref().is_none_or(|q| q.authorized)
-                        && root(r) == self.run_id
-                })
-        }))
+        Ok(store::load_sqlx(&mut *db, &self.mission_id)
+            .await?
+            .filter(|s| {
+                s.gate.build == build
+                    && s.gate.review.as_ref() == Some(&self.review_id)
+                    && !s.gate.parked
+                    && s.reviewer().is_ok_and(review::valid_selection)
+                    && s.run.as_ref().is_some_and(|r| {
+                        !r.leader
+                            && s.owns(r)
+                            && matches!(r.state.as_str(), "queued" | "running")
+                            && r.follow_up.as_ref().is_none_or(|q| q.authorized)
+                            && root(r) == self.run_id
+                    })
+            }))
     }
 
-    fn replay(&self, db: &Connection, request: &SendMessage) -> Res<Option<Message>> {
-        let old: Option<(String, String, String, String)> = db
-            .query_row(
-                "SELECT b.mission_id,v.review_id,m.run_id,m.text FROM verify_chat_messages m
-                 JOIN verify_runs r USING(run_id) JOIN lifecycle_reviews v USING(review_id)
-                 JOIN build_authorizations b USING(build_id) WHERE m.request_id=?",
-                [&request.request_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()?;
+    async fn replay_sqlx(
+        &self,
+        db: &mut SqliteConnection,
+        request: &SendMessage,
+    ) -> Res<Option<Message>> {
+        let old: Option<(String, String, String, String)> = sqlx::query_as(
+            "SELECT b.mission_id,v.review_id,m.run_id,m.text FROM verify_chat_messages m
+             JOIN verify_runs r USING(run_id) JOIN lifecycle_reviews v USING(review_id)
+             JOIN build_authorizations b USING(build_id) WHERE m.request_id=?",
+        )
+        .bind(&request.request_id)
+        .fetch_optional(&mut *db)
+        .await?;
         let Some((mission, review, run, text)) = old else {
             return Ok(None);
         };
@@ -126,7 +135,8 @@ impl Target {
         {
             return Err(Fault("idempotency_conflict"));
         }
-        self.messages(db, 0, 1, Some(&request.request_id))?
+        self.messages_sqlx(&mut *db, 0, 1, Some(&request.request_id))
+            .await?
             .pop()
             .map(Some)
             .ok_or(DB)
@@ -134,45 +144,46 @@ impl Target {
 
     // Same BEGIN IMMEDIATE as store::finish. Replay first, even if a
     // concurrent submission won and published during the Git read.
-    pub(super) fn accept(
+    pub(super) async fn accept_sqlx(
         &self,
-        db: &Connection,
+        db: &mut SqliteConnection,
         request: &SendMessage,
         before: Option<&Snapshot>,
     ) -> Res<(bool, Message)> {
-        if let Some(old) = self.replay(db, request)? {
+        if let Some(old) = self.replay_sqlx(&mut *db, request).await? {
             return Ok((false, old));
         }
-        let now = self.active(db, &self.build(db)?)?.ok_or(STALE)?;
+        let build = self.build_sqlx(&mut *db).await?;
+        let now = self.active_sqlx(&mut *db, &build).await?.ok_or(STALE)?;
         if !before.is_some_and(|s| unchanged(s, &now)) {
             return Err(STALE);
         }
         let selection = now.reviewer()?;
-        db.execute(
+        sqlx::query(
             "INSERT INTO verify_chat_messages(run_id,sequence,request_id,text,seal,selection_json)
              SELECT ?1,coalesce(max(sequence),0)+1,?2,?3,?4,?5
              FROM verify_chat_messages WHERE run_id=?1",
-            params![
-                self.run_id,
-                request.request_id,
-                request.text,
-                now.seal.as_ref().ok_or(STALE)?,
-                serde_json::to_string(selection)?
-            ],
-        )?;
-        Ok((true, self.replay(db, request)?.ok_or(DB)?))
+        )
+        .bind(&self.run_id)
+        .bind(&request.request_id)
+        .bind(&request.text)
+        .bind(now.seal.as_ref().ok_or(STALE)?)
+        .bind(serde_json::to_string(selection)?)
+        .execute(&mut *db)
+        .await?;
+        Ok((true, self.replay_sqlx(&mut *db, request).await?.ok_or(DB)?))
     }
 
     // Each retry gets a fresh journal row. Project the newest attempt only,
     // retaining every prior partial transcript and dispatch receipt on disk.
-    fn messages(
+    async fn messages_sqlx(
         &self,
-        db: &Connection,
+        db: &mut SqliteConnection,
         after: i64,
         limit: u32,
         request: Option<&str>,
     ) -> Res<Vec<Message>> {
-        let mut q = db.prepare(
+        let rows = sqlx::query(
             "SELECT m.sequence,m.request_id,m.text,r.state,r.partial_text,r.error_code,
                     s.review_id IS v.review_id AND s.phase='verify' AND v.verdict_json IS NULL,
                     latest.state,latest.error_code,r.run_id IS latest.run_id
@@ -186,33 +197,39 @@ impl Target {
              LEFT JOIN verify_runs r ON r.run_id=a.run_id
              WHERE m.run_id=?1 AND m.sequence>?2 AND (?3 IS NULL OR m.request_id=?3)
              ORDER BY m.sequence LIMIT ?4",
-        )?;
-        let mut rows = q.query(params![self.run_id, after, request, limit])?;
+        )
+        .bind(&self.run_id)
+        .bind(after)
+        .bind(request)
+        .bind(limit)
+        .fetch_all(&mut *db)
+        .await?;
         let mut messages = Vec::new();
-        while let Some(r) = rows.next()? {
-            let state: Option<String> = r.get(3)?;
-            let text: Option<String> = r.get(4)?;
-            let active = r.get::<_, bool>(6)?;
-            let latest: String = r.get(7)?;
+        for r in rows {
+            let state: Option<String> = r.try_get(3)?;
+            let text: Option<String> = r.try_get(4)?;
+            let active: bool = r.try_get(6)?;
+            let latest: String = r.try_get(7)?;
             let (status, error_code) = match state.as_deref() {
                 Some("passed" | "findings") => ("completed", None),
-                Some("failed") => ("failed", r.get(5)?),
-                Some("interrupted") => ("interrupted", r.get(5)?),
-                _ if !active || (state.is_some() && !r.get::<_, bool>(9)?) => {
+                Some("failed") => ("failed", r.try_get(5)?),
+                Some("interrupted") => ("interrupted", r.try_get(5)?),
+                _ if !active || (state.is_some() && !r.try_get::<bool, _>(9)?) => {
                     ("interrupted", Some("stale_state".into()))
                 }
                 None if matches!(latest.as_str(), "failed" | "interrupted") => {
-                    ("interrupted", r.get(8)?)
+                    ("interrupted", r.try_get(8)?)
                 }
                 Some("running") => ("running", None),
                 None | Some("queued") => ("queued", None),
                 _ => return Err(DB),
             };
             let text = text.unwrap_or_default();
+            let sequence = u64::try_from(r.try_get::<i64, _>(0)?).map_err(|_| DB)?;
             messages.push(Message {
-                sequence: r.get(0)?,
-                request_id: r.get(1)?,
-                text: r.get(2)?,
+                sequence,
+                request_id: r.try_get(1)?,
+                text: r.try_get(2)?,
                 status,
                 reply_text: if review::safe(&text) {
                     text
@@ -251,23 +268,26 @@ impl Service {
             return Err(INVALID);
         }
         let after = i64::try_from(page.after_sequence.unwrap_or(0)).unwrap_or(i64::MAX);
-        let check = target.clone();
         let before = self
-            .db(false, move |db| check.active(db, &check.build(db)?))
+            .read(async |db| {
+                let build = target.build_sqlx(&mut *db).await?;
+                target.active_sqlx(db, &build).await
+            })
             .await?;
         let observed = match before {
             Some(s) => inspected(self, s).await,
             None => None,
         };
-        self.db(false, move |db| {
-            let build_id = target.build(db)?;
+        self.read(async |db| {
+            let build_id = target.build_sqlx(&mut *db).await?;
             let can_send = match observed {
                 Some(s) => target
-                    .active(db, &build_id)?
+                    .active_sqlx(&mut *db, &build_id)
+                    .await?
                     .is_some_and(|n| unchanged(&s, &n)),
                 None => false,
             };
-            let mut messages = target.messages(db, after, limit + 1, None)?;
+            let mut messages = target.messages_sqlx(db, after, limit + 1, None).await?;
             let next_cursor = if messages.len() > limit as usize {
                 messages.pop();
                 Some(messages.last().ok_or(DB)?.sequence)
@@ -299,21 +319,21 @@ impl Service {
         if request.text.len() > 8192 {
             return Err(Fault("request_too_large"));
         }
-        let (target, request, before) = self
-            .db(false, move |db| {
-                let before = if let Some(old) = target.replay(db, &request)? {
-                    Err(old)
+        let before = self
+            .read(async |db| {
+                if let Some(old) = target.replay_sqlx(&mut *db, &request).await? {
+                    Ok(Err(old))
                 } else {
-                    Ok(target.active(db, &target.build(db)?)?.ok_or(STALE)?)
-                };
-                Ok((target, request, before))
+                    let build = target.build_sqlx(&mut *db).await?;
+                    Ok(Ok(target.active_sqlx(db, &build).await?.ok_or(STALE)?))
+                }
             })
             .await?;
         let before = match before {
             Err(old) => return Ok((false, old)),
             Ok(s) => inspected(self, s).await,
         };
-        self.db(true, move |db| target.accept(db, &request, before.as_ref()))
+        self.write(async |db| target.accept_sqlx(db, &request, before.as_ref()).await)
             .await
     }
 }
@@ -335,74 +355,83 @@ pub(super) fn root(run: &Run) -> &str {
     )
 }
 
-pub(super) fn assigned(db: &Connection, s: &Snapshot) -> Res<Option<FollowUp>> {
+pub(super) async fn assigned_sqlx(
+    db: &mut SqliteConnection,
+    s: &Snapshot,
+) -> Res<Option<FollowUp>> {
     let run = s.run.as_ref().ok_or(DB)?;
-    let mut stmt = db.prepare(
+    let row = sqlx::query(
         "SELECT a.root_run_id,a.ordinal,a.prior_json,m.text,m.selection_json,m.seal,
                 origin.review_id,base.review_id,origin.kind,base.kind,c.receipt_json
          FROM verify_chat_attempts a JOIN verify_chat_messages m USING(ordinal)
          JOIN verify_runs origin ON origin.run_id=m.run_id
          JOIN verify_runs base ON base.run_id=a.root_run_id
          LEFT JOIN verify_check_receipts c ON c.run_id=base.run_id WHERE a.run_id=?",
-    )?;
-    let mut rows = stmt.query([&run.id])?;
-    let Some(row) = rows.next()? else {
+    )
+    .bind(&run.id)
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some(row) = row else {
         return Ok(None);
     };
     let rid = s.gate.review.as_deref().ok_or(DB)?;
-    let prior = review::parse(&row.get::<_, String>(2)?).ok_or(DB)?;
-    let frozen: AgentSelection = serde_json::from_str(&row.get::<_, String>(4)?)?;
+    let prior = review::parse(&row.try_get::<String, _>(2)?).ok_or(DB)?;
+    let frozen: AgentSelection = serde_json::from_str(&row.try_get::<String, _>(4)?)?;
     // Keep the row loadable on drift: normal invalidation must still be
     // able to retire the journal owner, but may not dispatch or publish.
-    let authorized = row.get::<_, String>(6)? == rid
-        && row.get::<_, String>(7)? == rid
-        && row.get::<_, String>(8)? == "review"
-        && row.get::<_, String>(9)? == "review"
-        && Some(row.get::<_, String>(5)?) == s.seal
+    let authorized = row.try_get::<String, _>(6)? == rid
+        && row.try_get::<String, _>(7)? == rid
+        && row.try_get::<String, _>(8)? == "review"
+        && row.try_get::<String, _>(9)? == "review"
+        && Some(row.try_get::<String, _>(5)?) == s.seal
         && review::valid(&prior, s.input.as_ref().ok_or(DB)?)
         && s.reviewer().is_ok_and(|current| current == &frozen);
     Ok(Some(FollowUp {
         authorized,
-        root: row.get(0)?,
-        ordinal: row.get(1)?,
-        text: row.get(3)?,
+        root: row.try_get(0)?,
+        ordinal: row.try_get(1)?,
+        text: row.try_get(3)?,
         prior,
         receipt: row
-            .get::<_, Option<String>>(10)?
+            .try_get::<Option<String>, _>(10)?
             .as_deref()
             .map(serde_json::from_str)
             .transpose()?,
     }))
 }
 
-pub(super) fn next(db: &Connection, rid: &str) -> Res<Option<i64>> {
-    Ok(db
-        .query_row(
-            "SELECT m.ordinal FROM verify_chat_messages m
-             JOIN verify_runs o ON o.run_id=m.run_id
-             WHERE o.review_id=? AND NOT EXISTS (
-                 SELECT 1 FROM verify_chat_attempts a JOIN verify_runs r USING(run_id)
-                 WHERE a.ordinal=m.ordinal AND r.review_id=o.review_id AND r.kind='review'
-                   AND r.dispatch='dispatched' AND r.state IN ('passed','findings'))
-             ORDER BY m.ordinal LIMIT 1",
-            [rid],
-            |r| r.get(0),
-        )
-        .optional()?)
+pub(super) async fn next_sqlx(db: &mut SqliteConnection, rid: &str) -> Res<Option<i64>> {
+    Ok(sqlx::query_scalar(
+        "SELECT m.ordinal FROM verify_chat_messages m
+         JOIN verify_runs o ON o.run_id=m.run_id
+         WHERE o.review_id=? AND NOT EXISTS (
+             SELECT 1 FROM verify_chat_attempts a JOIN verify_runs r USING(run_id)
+             WHERE a.ordinal=m.ordinal AND r.review_id=o.review_id AND r.kind='review'
+               AND r.dispatch='dispatched' AND r.state IN ('passed','findings'))
+         ORDER BY m.ordinal LIMIT 1",
+    )
+    .bind(rid)
+    .fetch_optional(&mut *db)
+    .await?)
 }
 
-pub(super) fn bind(
-    db: &Connection,
+pub(super) async fn bind_sqlx(
+    db: &mut SqliteConnection,
     attempt: &str,
     root: &str,
     ordinal: i64,
     prior: &ReviewVerdict,
 ) -> Res<()> {
-    db.execute(
+    sqlx::query(
         "INSERT INTO verify_chat_attempts(run_id,root_run_id,ordinal,prior_json)
          VALUES(?,?,?,?)",
-        params![attempt, root, ordinal, serde_json::to_string(prior)?],
-    )?;
+    )
+    .bind(attempt)
+    .bind(root)
+    .bind(ordinal)
+    .bind(serde_json::to_string(prior)?)
+    .execute(&mut *db)
+    .await?;
     Ok(())
 }
 

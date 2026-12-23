@@ -14,7 +14,10 @@ mod lifecycle_contract;
 #[path = "../src/missions/approval/mod.rs"]
 mod missions;
 use missions::{Missions, Ports};
-use rusqlite::Connection;
+use reylo::sqlx::{
+    self, SqlitePool,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
 use sakti_protocol::{
     ApproveMissionProposal, CreateMissionProposal, Exploration, LeaderAttemptStatus, PlanSnapshot,
     PlanTurn, PlanTurnErrorCode, PlanTurnStatus, ProposalInput,
@@ -77,37 +80,53 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    async fn new() -> Self {
         let root = std::env::temp_dir().join(format!("sakti-missions-{}", uid()));
         fs::create_dir(&root).unwrap();
         let req: CreateMissionProposal = serde_json::from_str(CREATE).unwrap();
         let approve: ApproveMissionProposal = serde_json::from_str(APPROVE).unwrap();
         let evidence: Exploration = serde_json::from_str(EVIDENCE).unwrap();
-        let connection = Connection::open(root.join("host.sqlite3")).unwrap();
+        let connection = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(root.join("host.sqlite3"))
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
         // Mount the router's current tables without changing the fixture's schema version.
-        connection.execute_batch("CREATE TABLE projects(project_id TEXT PRIMARY KEY,name TEXT NOT NULL,root_path TEXT NOT NULL,common_dir TEXT UNIQUE NOT NULL);
+        sqlx::raw_sql("CREATE TABLE projects(project_id TEXT PRIMARY KEY,name TEXT NOT NULL,root_path TEXT NOT NULL,common_dir TEXT UNIQUE NOT NULL);
             CREATE TABLE plan_turns(sequence INTEGER PRIMARY KEY,request_id TEXT UNIQUE NOT NULL,status TEXT NOT NULL,user_text TEXT NOT NULL,assistant_text TEXT NOT NULL,error_code TEXT,error_project_id TEXT);
             CREATE TABLE plan_turn_projects(request_id TEXT, project_id TEXT, name TEXT, commit_id TEXT,PRIMARY KEY(request_id,project_id));
-            CREATE TABLE explorations(exploration_id TEXT PRIMARY KEY,request_id TEXT NOT NULL UNIQUE); PRAGMA user_version=2;").unwrap();
-        connection
-            .execute_batch(include_str!("../sql/migrations/004-missions.sql"))
+            CREATE TABLE explorations(exploration_id TEXT PRIMARY KEY,request_id TEXT NOT NULL UNIQUE); PRAGMA user_version=2;")
+        .execute(&connection)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!("fixtures/schema/missions.sql"))
+            .execute(&connection)
+            .await
             .unwrap();
-        connection
-            .execute_batch(include_str!("../sql/migrations/005-delivery-gate.sql"))
+        sqlx::raw_sql(include_str!("fixtures/schema/delivery-gate.sql"))
+            .execute(&connection)
+            .await
             .unwrap();
-        connection
-            .execute_batch(include_str!("../sql/migrations/006-specify.sql"))
+        sqlx::raw_sql(include_str!("fixtures/schema/specify.sql"))
+            .execute(&connection)
+            .await
             .unwrap();
-        connection
-            .execute_batch(concat!(
-                include_str!("../sql/migrations/007-build.sql"),
-                include_str!("../sql/migrations/010a-lifecycle.sql"),
-                include_str!("../sql/migrations/010b-workers.sql"),
-                include_str!("../sql/migrations/startup-mission-permissions.sql"),
-            ))
-            .unwrap();
-        let version: i64 = connection
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
+        sqlx::raw_sql(concat!(
+            include_str!("fixtures/schema/build.sql"),
+            include_str!("fixtures/schema/lifecycle.sql"),
+            include_str!("fixtures/schema/workers.sql"),
+            include_str!("fixtures/schema/mission-permissions.sql"),
+        ))
+        .execute(&connection)
+        .await
+        .unwrap();
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&connection)
+            .await
             .unwrap();
         assert_eq!(version, 2);
         let mut locations = std::collections::BTreeMap::new();
@@ -116,19 +135,17 @@ impl Fixture {
             fs::create_dir(&path).unwrap();
             git(&path, &["init", "-q", "-b", "main"]);
             git(&path, &["commit", "--allow-empty", "-qm", "fixture"]);
-            connection
-                .execute(
-                    "INSERT INTO projects VALUES(?1,?2,?3,?4)",
-                    rusqlite::params![
-                        entry.project_id,
-                        entry.name,
-                        path.to_str(),
-                        path.join(".git").to_str()
-                    ],
-                )
+            sqlx::query("INSERT INTO projects VALUES(?1,?2,?3,?4)")
+                .bind(&entry.project_id)
+                .bind(&entry.name)
+                .bind(path.to_str())
+                .bind(path.join(".git").to_str())
+                .execute(&connection)
+                .await
                 .unwrap();
             locations.insert(entry.project_id.clone(), path);
         }
+        connection.close().await;
         let turn = PlanTurn {
             runtime_operation_id: None,
             request_id: req.origin_request_id,
@@ -233,16 +250,29 @@ impl Fixture {
         }
     }
 
-    fn service(&self) -> Missions {
-        missions::open(&self.root, self.ports.clone()).unwrap()
+    async fn service(&self) -> Missions {
+        missions::open(&self.root, self.ports.clone())
+            .await
+            .unwrap()
     }
 
-    fn db(&self) -> Connection {
-        Connection::open(self.root.join("host.sqlite3")).unwrap()
+    async fn db(&self) -> SqlitePool {
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(self.root.join("host.sqlite3"))
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap()
     }
 
-    fn count(&self, sql: &str) -> u32 {
-        self.db().query_row(sql, [], |r| r.get(0)).unwrap()
+    async fn count(&self, sql: &'static str) -> u32 {
+        let db = self.db().await;
+        let value = sqlx::query_scalar(sql).fetch_one(&db).await.unwrap();
+        db.close().await;
+        value
     }
 }
 
@@ -329,8 +359,8 @@ fn approve_body() -> Value {
 
 #[tokio::test]
 async fn approval_is_one_transaction_and_replays_before_revalidation() {
-    let f = Fixture::new();
-    let service = f.service();
+    let f = Fixture::new().await;
+    let service = f.service().await;
     assert!(service.suggested_leader().await.unwrap().is_some());
     let http = Http::new(service).await;
     let id = http.draft().await;
@@ -345,9 +375,9 @@ async fn approval_is_one_transaction_and_replays_before_revalidation() {
     let mission = &a.1["mission"];
     assert_eq!(mission["phase"], "specify");
     assert_eq!(mission["projects"].as_array().unwrap().len(), 2);
-    assert_eq!(f.count("SELECT COUNT(*) FROM mission_approvals"), 1);
-    assert_eq!(f.count("SELECT COUNT(*) FROM mission_members"), 2);
-    assert_eq!(f.count("SELECT COUNT(*) FROM mission_attempts"), 1);
+    assert_eq!(f.count("SELECT COUNT(*) FROM mission_approvals").await, 1);
+    assert_eq!(f.count("SELECT COUNT(*) FROM mission_members").await, 2);
+    assert_eq!(f.count("SELECT COUNT(*) FROM mission_attempts").await, 1);
     git(
         &f.root.join("API"),
         &["commit", "--allow-empty", "-qm", "new tip"],
@@ -355,7 +385,7 @@ async fn approval_is_one_transaction_and_replays_before_revalidation() {
     f.turns.lock().unwrap().clear();
     // A lost response still replays when its dependencies are unavailable.
     drop(http);
-    let reopened = f.service();
+    let reopened = f.service().await;
     let stored = reopened
         .lookup(mission["mission_id"].as_str().unwrap().to_owned())
         .await
@@ -379,8 +409,8 @@ async fn approval_is_one_transaction_and_replays_before_revalidation() {
 
 #[tokio::test]
 async fn moved_and_deleted_branches_require_an_explicit_revision() {
-    let f = Fixture::new();
-    let h = Http::new(f.service()).await;
+    let f = Fixture::new().await;
+    let h = Http::new(f.service().await).await;
     let id = h.draft().await;
     let proposal = format!("{PROPOSALS}/{id}");
     let approval = format!("{proposal}/approval");
@@ -398,7 +428,7 @@ async fn moved_and_deleted_branches_require_an_explicit_revision() {
     assert_eq!(changes[0]["expected_commit"], prior);
     assert_eq!(changes[0]["current_commit"], now);
     assert!(changes[1]["current_commit"].is_null());
-    assert_eq!(f.count("SELECT COUNT(*) FROM mission_attempts"), 0);
+    assert_eq!(f.count("SELECT COUNT(*) FROM mission_attempts").await, 0);
     git(&desktop, &["branch", "main", "other"]);
     let mut revision: Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/protocol/mission/revise-proposal.json"
@@ -427,7 +457,7 @@ async fn moved_and_deleted_branches_require_an_explicit_revision() {
         h.expect("PUT", &proposal, &revision, 409).await["code"],
         "proposal_approved"
     );
-    assert_eq!(f.count("SELECT COUNT(*) FROM mission_revisions"), 2);
+    assert_eq!(f.count("SELECT COUNT(*) FROM mission_revisions").await, 2);
     assert_eq!(git(&api, &["rev-parse", "HEAD"]), now);
 }
 
@@ -447,7 +477,7 @@ async fn wait_state(http: &Http, path: &str, expected: &str) -> Value {
 
 #[tokio::test]
 async fn running_is_interrupted_queued_is_dispatched_and_concurrent_retry_is_single() {
-    let mut f = Fixture::new();
+    let mut f = Fixture::new().await;
     let entered = Arc::new(tokio::sync::Notify::new());
     let real_port = f.ports.run_leader.clone();
     f.ports.run_leader = {
@@ -461,7 +491,7 @@ async fn running_is_interrupted_queued_is_dispatched_and_concurrent_retry_is_sin
             })
         })
     };
-    let service = f.service();
+    let service = f.service().await;
     let h = Http::new(service.clone()).await;
     let proposal = h.draft().await;
     let first = h
@@ -509,7 +539,7 @@ async fn running_is_interrupted_queued_is_dispatched_and_concurrent_retry_is_sin
     drop(shutdown);
     drop(h);
     f.ports.run_leader = real_port;
-    let service = f.service();
+    let service = f.service().await;
     let h = Http::new(service.clone()).await;
     let interrupted = h.expect("GET", &path, &Value::Null, 200).await;
     assert_eq!(interrupted["leader_attempt"]["status"], "interrupted");
@@ -555,7 +585,7 @@ async fn running_is_interrupted_queued_is_dispatched_and_concurrent_retry_is_sin
         h.expect("POST", &retry, &changed, 409).await["code"],
         "request_id_conflict"
     );
-    assert_eq!(f.count("SELECT COUNT(*) FROM mission_attempts"), 3);
+    assert_eq!(f.count("SELECT COUNT(*) FROM mission_attempts").await, 3);
     assert_eq!(f.runs.load(Ordering::SeqCst), 2);
     shutdown.send(true).unwrap();
     worker.await.unwrap().unwrap();
@@ -563,8 +593,8 @@ async fn running_is_interrupted_queued_is_dispatched_and_concurrent_retry_is_sin
 
 #[tokio::test]
 async fn preparation_is_structured_optional_and_origin_deduplicated() {
-    let f = Fixture::new();
-    let s = f.service();
+    let f = Fixture::new().await;
+    let s = f.service().await;
     let mut turn = f.turns.lock().unwrap()[0].clone();
     turn.status = PlanTurnStatus::Running;
     assert!(s.prepare_from_turn(turn.clone()).await.unwrap().is_none());
@@ -589,14 +619,14 @@ async fn preparation_is_structured_optional_and_origin_deduplicated() {
     let calls = f.prepare_calls.load(Ordering::SeqCst);
     assert_eq!(s.prepare_from_turn(turn).await.unwrap(), Some(draft));
     assert_eq!(f.prepare_calls.load(Ordering::SeqCst), calls);
-    assert_eq!(f.count("SELECT COUNT(*) FROM mission_proposals"), 1);
-    assert_eq!(f.count("SELECT COUNT(*) FROM mission_approvals"), 0);
-    let snapshot: String = f
-        .db()
-        .query_row("SELECT evidence_json FROM mission_revisions", [], |r| {
-            r.get(0)
-        })
+    assert_eq!(f.count("SELECT COUNT(*) FROM mission_proposals").await, 1);
+    assert_eq!(f.count("SELECT COUNT(*) FROM mission_approvals").await, 0);
+    let db = f.db().await;
+    let snapshot: String = sqlx::query_scalar("SELECT evidence_json FROM mission_revisions")
+        .fetch_one(&db)
+        .await
         .unwrap();
+    db.close().await;
     assert_eq!(
         serde_json::from_str::<Vec<Exploration>>(&snapshot).unwrap(),
         vec![f.evidence.lock().unwrap().clone()]
@@ -605,8 +635,8 @@ async fn preparation_is_structured_optional_and_origin_deduplicated() {
 
 #[tokio::test]
 async fn validation_and_pagination_report_frozen_errors_without_writes() {
-    let f = Fixture::new();
-    let h = Http::new(f.service()).await;
+    let f = Fixture::new().await;
+    let h = Http::new(f.service().await).await;
     let valid: Value = serde_json::from_str(CREATE).unwrap();
     let mut bad = valid.clone();
     bad["input"]["brief"]["title"] = json!("x".repeat(129));
@@ -643,7 +673,7 @@ async fn validation_and_pagination_report_frozen_errors_without_writes() {
         h.expect("POST", PROPOSALS, &unknown, 422).await["code"],
         "unknown_project"
     );
-    assert_eq!(f.count("SELECT COUNT(*) FROM mission_proposals"), 0);
+    assert_eq!(f.count("SELECT COUNT(*) FROM mission_proposals").await, 0);
     h.draft().await;
     let mut second = valid.clone();
     let new_origin = uid();

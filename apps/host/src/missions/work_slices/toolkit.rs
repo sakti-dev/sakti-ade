@@ -2,7 +2,7 @@
 //! IMMEDIATE transaction. The accepted baseline and repair-round rows are immutable.
 use std::{collections::BTreeSet, path::PathBuf};
 
-use rusqlite::{Connection, Error, OptionalExtension, Result, Transaction, params};
+use reylo::sqlx::{self, SqliteConnection};
 use sakti_scheduler::{Mission, SliceState, schedule};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -14,22 +14,85 @@ use super::{
 
 type Retired = BTreeSet<String>;
 
-pub(super) fn installed(db: &Connection) -> Result<bool> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table'
-         AND name='toolkit_slice_changes')",
-        [],
-        |row| row.get(0),
-    )
+const CHANGES_INSTALLED: &str = "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='toolkit_slice_changes')";
+const ROUND_CHANGES: &str = "SELECT slice_id,action,replacements FROM toolkit_slice_changes
+     WHERE build_id=? AND round=? ORDER BY rowid";
+const TAKEOVERS_INSTALLED: &str = "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table'
+         AND name='work_slice_takeovers')";
+const ACTIVE_TAKEOVERS_QUERY: &str =
+    "SELECT t.slice_id, t.project_id, t.attempt_id, a.path, a.directory_id, t.fenced_version
+         FROM work_slice_takeovers t
+         JOIN lifecycle_worker_attempts a
+           ON a.attempt_id = t.attempt_id
+          AND a.build_id = t.build_id
+          AND a.slice_id = t.slice_id
+          AND a.project_id = t.project_id
+         WHERE t.build_id = ? AND t.state = 'active'
+         ORDER BY t.slice_id";
+const ACTIVE_TAKEOVER_QUERY: &str =
+    "SELECT t.slice_id, t.project_id, t.attempt_id, a.path, a.directory_id, t.fenced_version
+         FROM work_slice_takeovers t
+         JOIN lifecycle_worker_attempts a
+           ON a.attempt_id = t.attempt_id
+          AND a.build_id = t.build_id
+          AND a.slice_id = t.slice_id
+          AND a.project_id = t.project_id
+         WHERE t.build_id = ? AND t.slice_id = ? AND t.state = 'active'";
+const HAS_ACTIVE_TAKEOVER_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM work_slice_takeovers WHERE build_id=? AND slice_id=? AND state='active')";
+const TAKEOVER_VIEW_QUERY: &str =
+    "SELECT owner_kind, state, reason, attempt_id, prior_version, fenced_version, summary, result_commit
+         FROM work_slice_takeovers WHERE build_id=? AND slice_id=?";
+const RETIRED_IDS_QUERY: &str = "SELECT slice_id FROM toolkit_slice_changes WHERE build_id=?";
+const OBSERVE_WORKER_QUERY: &str = "SELECT a.attempt_id,a.state,a.version,c.intent,c.safe
+         FROM lifecycle_current_workers w
+         JOIN lifecycle_worker_attempts a USING(attempt_id,build_id,slice_id,project_id)
+         JOIN worker_control c USING(attempt_id)
+         WHERE w.build_id=? AND w.slice_id=? AND w.project_id=?";
+const OBSERVE_FLAGS_QUERY: &str =
+    "SELECT EXISTS(SELECT 1 FROM lifecycle_integrations
+                       WHERE build_id=?1 AND slice_id=?2 AND project_id=?3),
+                EXISTS(SELECT 1 FROM wi_operations
+                       WHERE build_id=?1 AND slice_id=?2 AND project_id=?3
+                         AND state IN ('checking','applying','recovering')),
+                EXISTS(SELECT 1 FROM worker_runs r
+                       JOIN lifecycle_worker_attempts a USING(attempt_id)
+                       WHERE a.build_id=?1 AND a.slice_id=?2 AND a.project_id=?3 AND r.reaped=0),
+                EXISTS(SELECT 1 FROM lifecycle_worker_attempts a
+                      JOIN lifecycle_current_workers w USING(attempt_id,build_id,slice_id,project_id)
+                      WHERE a.build_id=?1 AND a.slice_id=?2 AND a.project_id=?3
+                        AND a.error_code IN ('reap_unconfirmed','dispatch_uncertain'))";
+const STATUS_GATE_QUERY: &str =
+    "SELECT phase,round,version,resume_required,blocker FROM lifecycle_state WHERE build_id=?";
+const MANAGE_ROUND_QUERY: &str = "SELECT l.round FROM lifecycle_state l
+         JOIN build_authorizations b USING(build_id)
+         JOIN mission_delivery_gate g USING(build_id,mission_id)
+         WHERE b.mission_id=? AND b.build_id=? AND b.state='ready'
+           AND b.revision=g.spec_revision AND b.revision=g.approved_revision
+           AND l.phase='build' AND l.resume_required=0";
+const ACTIVE_BUILD_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM lifecycle_state l
+         JOIN build_authorizations b USING(build_id)
+         JOIN mission_delivery_gate g USING(build_id,mission_id)
+         WHERE b.mission_id=? AND b.build_id=? AND b.state='ready'
+           AND b.revision=g.spec_revision AND b.revision=g.approved_revision
+           AND l.phase='build' AND l.resume_required=0)";
+const MERGED_PROJECT_QUERY: &str =
+    "SELECT EXISTS(SELECT 1 FROM lifecycle_merged_projects WHERE build_id=? AND project_id=?)";
+const DEPENDENCY_INTEGRATED_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM lifecycle_integrations
+             JOIN lifecycle_current_workers USING(attempt_id,build_id,slice_id,project_id)
+             JOIN lifecycle_worker_attempts USING(attempt_id,build_id,slice_id,project_id)
+             WHERE build_id=? AND slice_id=? AND state='completed')";
+
+#[allow(dead_code, reason = "Retained for future callers")]
+pub(super) async fn installed_sqlx(db: &mut SqliteConnection) -> sqlx::Result<bool> {
+    sqlx::query_scalar::<_, bool>(CHANGES_INSTALLED)
+        .fetch_one(&mut *db)
+        .await
 }
 
-pub(crate) fn takeovers_installed(db: &Connection) -> Result<bool> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table'
-         AND name='work_slice_takeovers')",
-        [],
-        |row| row.get(0),
-    )
+pub(crate) async fn takeovers_installed_sqlx(db: &mut SqliteConnection) -> sqlx::Result<bool> {
+    sqlx::query_scalar::<_, bool>(TAKEOVERS_INSTALLED)
+        .fetch_one(&mut *db)
+        .await
 }
 
 #[derive(Clone, Debug)]
@@ -42,145 +105,184 @@ pub(crate) struct TakeoverTarget {
     pub fenced_version: u64,
 }
 
-pub(crate) fn active_takeovers(db: &Connection, build: &str) -> Result<Vec<TakeoverTarget>> {
-    if !takeovers_installed(db)? {
+fn to_u64(v: i64) -> sqlx::Result<u64> {
+    u64::try_from(v).map_err(|_| store::invalid_query())
+}
+
+fn to_i64(v: u64) -> sqlx::Result<i64> {
+    i64::try_from(v).map_err(|_| store::invalid_query())
+}
+
+fn takeover_from_row(
+    (slice_id, project_id, attempt_id, path, directory_id, fenced_version): (
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+    ),
+) -> sqlx::Result<TakeoverTarget> {
+    Ok(TakeoverTarget {
+        slice_id,
+        project_id,
+        attempt_id,
+        path: PathBuf::from(path),
+        directory_id,
+        fenced_version: to_u64(fenced_version)?,
+    })
+}
+
+#[allow(dead_code, reason = "Retained for future callers")]
+pub(crate) async fn active_takeovers_sqlx(
+    db: &mut SqliteConnection,
+    build: &str,
+) -> sqlx::Result<Vec<TakeoverTarget>> {
+    if !takeovers_installed_sqlx(db).await? {
         return Ok(Vec::new());
     }
-    let mut stmt = db.prepare(
-        "SELECT t.slice_id, t.project_id, t.attempt_id, a.path, a.directory_id, t.fenced_version
-         FROM work_slice_takeovers t
-         JOIN lifecycle_worker_attempts a
-           ON a.attempt_id = t.attempt_id
-          AND a.build_id = t.build_id
-          AND a.slice_id = t.slice_id
-          AND a.project_id = t.project_id
-         WHERE t.build_id = ? AND t.state = 'active'
-         ORDER BY t.slice_id",
-    )?;
-    stmt.query_map([build], |r| {
-        Ok(TakeoverTarget {
-            slice_id: r.get(0)?,
-            project_id: r.get(1)?,
-            attempt_id: r.get(2)?,
-            path: PathBuf::from(r.get::<_, String>(3)?),
-            directory_id: r.get(4)?,
-            fenced_version: r.get(5)?,
-        })
-    })?
-    .collect()
+    let rows: Vec<(String, String, String, String, String, i64)> =
+        sqlx::query_as(ACTIVE_TAKEOVERS_QUERY)
+            .bind(build)
+            .fetch_all(&mut *db)
+            .await?;
+    rows.into_iter().map(takeover_from_row).collect()
 }
 
-pub(crate) fn active_takeover(
-    db: &Connection,
+pub(crate) async fn active_takeover_sqlx(
+    db: &mut SqliteConnection,
     build: &str,
     slice_id: &str,
-) -> Result<Option<TakeoverTarget>> {
-    if !takeovers_installed(db)? {
+) -> sqlx::Result<Option<TakeoverTarget>> {
+    if !takeovers_installed_sqlx(db).await? {
         return Ok(None);
     }
-    db.query_row(
-        "SELECT t.slice_id, t.project_id, t.attempt_id, a.path, a.directory_id, t.fenced_version
-         FROM work_slice_takeovers t
-         JOIN lifecycle_worker_attempts a
-           ON a.attempt_id = t.attempt_id
-          AND a.build_id = t.build_id
-          AND a.slice_id = t.slice_id
-          AND a.project_id = t.project_id
-         WHERE t.build_id = ? AND t.slice_id = ? AND t.state = 'active'",
-        params![build, slice_id],
-        |r| {
-            Ok(TakeoverTarget {
-                slice_id: r.get(0)?,
-                project_id: r.get(1)?,
-                attempt_id: r.get(2)?,
-                path: PathBuf::from(r.get::<_, String>(3)?),
-                directory_id: r.get(4)?,
-                fenced_version: r.get(5)?,
-            })
-        },
-    )
-    .optional()
+    let row: Option<(String, String, String, String, String, i64)> =
+        sqlx::query_as(ACTIVE_TAKEOVER_QUERY)
+            .bind(build)
+            .bind(slice_id)
+            .fetch_optional(&mut *db)
+            .await?;
+    row.map(takeover_from_row).transpose()
 }
 
-fn has_active_takeover(db: &Connection, build: &str, slice_id: &str) -> Result<bool> {
-    if !takeovers_installed(db)? {
+async fn has_active_takeover_sqlx(
+    db: &mut SqliteConnection,
+    build: &str,
+    slice_id: &str,
+) -> sqlx::Result<bool> {
+    if !takeovers_installed_sqlx(db).await? {
         return Ok(false);
     }
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM work_slice_takeovers WHERE build_id=? AND slice_id=? AND state='active')",
-        params![build, slice_id],
-        |r| r.get(0),
-    )
+    sqlx::query_scalar::<_, bool>(HAS_ACTIVE_TAKEOVER_QUERY)
+        .bind(build)
+        .bind(slice_id)
+        .fetch_one(&mut *db)
+        .await
 }
 
-fn takeover_view(db: &Connection, build: &str, slice_id: &str) -> Result<Option<Value>> {
-    if !takeovers_installed(db)? {
+async fn takeover_view_sqlx(
+    db: &mut SqliteConnection,
+    build: &str,
+    slice_id: &str,
+) -> sqlx::Result<Option<Value>> {
+    if !takeovers_installed_sqlx(db).await? {
         return Ok(None);
     }
-    db.query_row(
-        "SELECT owner_kind, state, reason, attempt_id, prior_version, fenced_version, summary, result_commit
-         FROM work_slice_takeovers WHERE build_id=? AND slice_id=?",
-        params![build, slice_id],
-        |r| {
-            let state: String = r.get(1)?;
-            Ok(json!({
-                "owner_kind": r.get::<_, String>(0)?,
-                "state": state,
-                "reason": r.get::<_, String>(2)?,
-                "attempt_id": r.get::<_, String>(3)?,
-                "prior_version": r.get::<_, u64>(4)?,
-                "fenced_version": r.get::<_, u64>(5)?,
-                "project": format!("slice:{slice_id}"),
-                "summary": r.get::<_, Option<String>>(6)?,
-                "result_commit": r.get::<_, Option<String>>(7)?,
-            }))
-        },
-    )
-    .optional()
+    type TakeoverViewRow = (
+        String,
+        String,
+        String,
+        String,
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+    );
+    let row: Option<TakeoverViewRow> = sqlx::query_as(TAKEOVER_VIEW_QUERY)
+        .bind(build)
+        .bind(slice_id)
+        .fetch_optional(&mut *db)
+        .await?;
+    match row {
+        Some((
+            owner_kind,
+            state,
+            reason,
+            attempt_id,
+            prior_version,
+            fenced_version,
+            summary,
+            result_commit,
+        )) => Ok(Some(json!({
+            "owner_kind": owner_kind,
+            "state": state,
+            "reason": reason,
+            "attempt_id": attempt_id,
+            "prior_version": to_u64(prior_version)?,
+            "fenced_version": to_u64(fenced_version)?,
+            "project": format!("slice:{slice_id}"),
+            "summary": summary,
+            "result_commit": result_commit,
+        }))),
+        None => Ok(None),
+    }
 }
 
-pub(crate) fn retired_ids(db: &Connection, build: &str) -> Result<BTreeSet<String>> {
-    if !installed(db)? {
+#[allow(dead_code, reason = "Retained for future callers")]
+pub(crate) async fn retired_ids_sqlx(
+    db: &mut SqliteConnection,
+    build: &str,
+) -> sqlx::Result<BTreeSet<String>> {
+    if !installed_sqlx(db).await? {
         return Ok(BTreeSet::new());
     }
-    db.prepare("SELECT slice_id FROM toolkit_slice_changes WHERE build_id=?")?
-        .query_map([build], |r| r.get(0))?
-        .collect()
+    let ids: Vec<String> = sqlx::query_scalar(RETIRED_IDS_QUERY)
+        .bind(build)
+        .fetch_all(&mut *db)
+        .await?;
+    Ok(ids.into_iter().collect())
 }
 
-pub(super) fn apply_round(
-    db: &Connection,
+pub(super) async fn apply_round_sqlx(
+    db: &mut SqliteConnection,
     build: &str,
     round: u32,
     graph: &mut Graph,
     retired: &mut Retired,
-) -> Result<()> {
-    if !installed(db)? {
+) -> sqlx::Result<()> {
+    if !sqlx::query_scalar::<_, bool>(CHANGES_INSTALLED)
+        .fetch_one(&mut *db)
+        .await?
+    {
         return Ok(());
     }
-    let mut q = db.prepare(
-        "SELECT slice_id,action,replacements FROM toolkit_slice_changes
-         WHERE build_id=? AND round=? ORDER BY rowid",
-    )?;
-    let mut rows = q.query(params![build, round])?;
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        let action: String = row.get(1)?;
-        let replacements: Option<String> = row.get(2)?;
+    let changes = sqlx::query_as(ROUND_CHANGES)
+        .bind(build)
+        .bind(round)
+        .fetch_all(db)
+        .await?;
+    apply_changes(graph, retired, changes)
+        .ok_or_else(|| sqlx::Error::Protocol("Invalid Work Slice adjustment".into()))
+}
+
+fn apply_changes(
+    graph: &mut Graph,
+    retired: &mut Retired,
+    changes: Vec<(String, String, Option<String>)>,
+) -> Option<()> {
+    for (id, action, replacements) in changes {
         match (action.as_str(), replacements) {
             ("cancel", None)
                 if graph.slices.iter().any(|s| s.id == id) && retired.insert(id.clone()) => {}
             ("split", Some(raw)) if raw.len() <= 32 * 1024 => {
-                let split = serde_json::from_str::<Vec<Declaration>>(&raw)
-                    .map_err(|_| Error::InvalidQuery)?;
-                split_graph(&mut graph.slices, retired, &id, split).ok_or(Error::InvalidQuery)?;
+                let split = serde_json::from_str::<Vec<Declaration>>(&raw).ok()?;
+                split_graph(&mut graph.slices, retired, &id, split)?;
             }
-            _ => return Err(Error::InvalidQuery),
+            _ => return None,
         }
     }
-    valid_graph(&graph.slices, retired)
-        .then_some(())
-        .ok_or(Error::InvalidQuery)
+    valid_graph(&graph.slices, retired).then_some(())
 }
 
 pub(super) fn valid_graph(graph: &[Declaration], retired: &Retired) -> bool {
@@ -311,50 +413,41 @@ impl Observed {
     }
 }
 
-pub(super) fn observe(db: &Connection, build: &str, slice: &Published) -> Result<Observed> {
-    let key = params![build, slice.declaration.id, slice.declaration.project_id];
-    let mut value = db
-        .query_row(
-            "SELECT a.attempt_id,a.state,a.version,c.intent,c.safe
-         FROM lifecycle_current_workers w
-         JOIN lifecycle_worker_attempts a USING(attempt_id,build_id,slice_id,project_id)
-         JOIN worker_control c USING(attempt_id)
-         WHERE w.build_id=? AND w.slice_id=? AND w.project_id=?",
-            key,
-            |r| {
-                Ok(Observed {
-                    attempt: Some(r.get(0)?),
-                    state: Some(r.get(1)?),
-                    version: Some(r.get(2)?),
-                    intent: r.get(3)?,
-                    safe: r.get(4)?,
-                    ..Observed::default()
-                })
-            },
-        )
-        .optional()?
-        .unwrap_or_default();
+pub(super) async fn observe_sqlx(
+    db: &mut SqliteConnection,
+    build: &str,
+    slice: &Published,
+) -> sqlx::Result<Observed> {
+    let row: Option<(String, String, i64, Option<String>, bool)> =
+        sqlx::query_as(OBSERVE_WORKER_QUERY)
+            .bind(build)
+            .bind(&slice.declaration.id)
+            .bind(&slice.declaration.project_id)
+            .fetch_optional(&mut *db)
+            .await?;
+    let mut value = match row {
+        Some((attempt, state, version, intent, safe)) => Observed {
+            attempt: Some(attempt),
+            state: Some(state),
+            version: Some(to_u64(version)?),
+            intent,
+            safe,
+            ..Observed::default()
+        },
+        None => Observed::default(),
+    };
     if let Some(id) = &value.attempt
         && slice.attempt.as_ref().is_none_or(|a| &a.attempt_id != id)
     {
-        return Err(Error::InvalidQuery);
+        return Err(store::invalid_query());
     }
-    let (integrated, integration, unreaped, uncertain) = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM lifecycle_integrations
-                       WHERE build_id=?1 AND slice_id=?2 AND project_id=?3),
-                EXISTS(SELECT 1 FROM wi_operations
-                       WHERE build_id=?1 AND slice_id=?2 AND project_id=?3
-                         AND state IN ('checking','applying','recovering')),
-                EXISTS(SELECT 1 FROM worker_runs r
-                       JOIN lifecycle_worker_attempts a USING(attempt_id)
-                       WHERE a.build_id=?1 AND a.slice_id=?2 AND a.project_id=?3 AND r.reaped=0),
-                EXISTS(SELECT 1 FROM lifecycle_worker_attempts a
-                      JOIN lifecycle_current_workers w USING(attempt_id,build_id,slice_id,project_id)
-                      WHERE a.build_id=?1 AND a.slice_id=?2 AND a.project_id=?3
-                        AND a.error_code IN ('reap_unconfirmed','dispatch_uncertain'))",
-        key,
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    )?;
+    let (integrated, integration, unreaped, uncertain): (bool, bool, bool, bool) =
+        sqlx::query_as(OBSERVE_FLAGS_QUERY)
+            .bind(build)
+            .bind(&slice.declaration.id)
+            .bind(&slice.declaration.project_id)
+            .fetch_one(&mut *db)
+            .await?;
     value.integrated = integrated;
     value.integration = integration || (value.state.as_deref() == Some("completed") && !integrated);
     value.unreaped = unreaped;
@@ -363,44 +456,62 @@ pub(super) fn observe(db: &Connection, build: &str, slice: &Published) -> Result
 }
 
 // Verify counts current retired Workers separately from active graph winners.
-pub(crate) fn retired_settled(
-    db: &Connection,
+#[allow(dead_code, reason = "Retained for future callers")]
+pub(crate) async fn retired_settled_sqlx(
+    db: &mut SqliteConnection,
     build: &str,
     slice: &Published,
-) -> Result<Option<bool>> {
-    let o = observe(db, build, slice)?;
+) -> sqlx::Result<Option<bool>> {
+    let o = observe_sqlx(db, build, slice).await?;
+    Ok(retired_settled_from_observed(slice, &o))
+}
+
+fn retired_settled_from_observed(slice: &Published, o: &Observed) -> Option<bool> {
     let terminal = matches!(
         o.state.as_deref(),
         None | Some("cancelled" | "failed" | "needs_attention")
     );
-    Ok((slice.retired
+    (slice.retired
         && slice.state != "preparing"
         && terminal
         && !o.integrated
         && !o.unsettled()
         && o.intent.is_none())
-    .then_some(o.attempt.is_some()))
+    .then_some(o.attempt.is_some())
 }
 
-pub(crate) fn status(tx: &Transaction<'_>, mission: &str, build: &str) -> Result<Value> {
-    let Lookup::Found(snapshot) = store::lookup(tx, mission)? else {
+#[allow(dead_code, reason = "Retained for future callers")]
+pub(crate) async fn status_sqlx(
+    tx: &mut SqliteConnection,
+    mission: &str,
+    build: &str,
+) -> sqlx::Result<Value> {
+    let Lookup::Found(snapshot) = store::lookup_sqlx(tx, mission).await? else {
         return Ok(json!({"error":"stale"}));
     };
-    if snapshot.build_id != build || !store::installed(tx)? {
+    if snapshot.build_id != build || !store::installed_sqlx(tx).await? {
         return Ok(json!({"error":"stale"}));
     }
-    let gate = tx.query_row(
-        "SELECT phase,round,version,resume_required,blocker FROM lifecycle_state WHERE build_id=?",
-        [build],
-        |r| Ok(json!({"phase":r.get::<_,String>(0)?,"round":r.get::<_,u32>(1)?,
-            "version":r.get::<_,u64>(2)?,"resume_required":r.get::<_,bool>(3)?,
-            "blocker":r.get::<_,Option<String>>(4)?})),
-    ).optional()?;
+    let gate_row: Option<(String, u32, i64, bool, Option<String>)> =
+        sqlx::query_as(STATUS_GATE_QUERY)
+            .bind(build)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let gate = match gate_row {
+        Some((phase, round, version, resume_required, blocker)) => Some(json!({
+            "phase": phase,
+            "round": round,
+            "version": to_u64(version)?,
+            "resume_required": resume_required,
+            "blocker": blocker,
+        })),
+        None => None,
+    };
     let mut slices = Vec::new();
     for s in &snapshot.slices {
-        let observed = observe(tx, build, s)?;
-        let takeover = takeover_view(tx, build, &s.declaration.id)?;
-        let mut item = serde_json::to_value(s).map_err(|_| Error::InvalidQuery)?;
+        let observed = observe_sqlx(tx, build, s).await?;
+        let takeover = takeover_view_sqlx(tx, build, &s.declaration.id).await?;
+        let mut item = serde_json::to_value(s).map_err(|_| store::invalid_query())?;
         item["worker_state"] = json!(observed.state);
         item["worker_version"] = json!(observed.version);
         item["worker_intent"] = json!(observed.intent);
@@ -467,18 +578,11 @@ pub(crate) fn parse_complete_takeover(
     Ok(req)
 }
 
-pub(crate) fn manage(
-    tx: &Transaction<'_>,
-    mission: &str,
-    build: &str,
-    args: &Value,
-) -> Result<Value> {
+fn validate_manage_request(args: &Value) -> Option<Request> {
     if !args.is_object() {
-        return Ok(json!({"error":"invalid"}));
+        return None;
     }
-    let Ok(request) = serde_json::from_value::<Request>(args.clone()) else {
-        return Ok(json!({"error":"invalid"}));
-    };
+    let request = serde_json::from_value::<Request>(args.clone()).ok()?;
     if !matches!(
         request.action.as_str(),
         "retry" | "cancel" | "split" | "take_over"
@@ -494,30 +598,68 @@ pub(crate) fn manage(
             .as_ref()
             .is_some_and(|s| serde_json::to_value(s).ok().as_ref() != args.get("subtasks"))
     {
-        return Ok(json!({"error":"invalid"}));
+        return None;
     }
-    let Some(round) = tx
-        .query_row(
-            "SELECT l.round FROM lifecycle_state l
-         JOIN build_authorizations b USING(build_id)
-         JOIN mission_delivery_gate g USING(build_id,mission_id)
-         WHERE b.mission_id=? AND b.build_id=? AND b.state='ready'
-           AND b.revision=g.spec_revision AND b.revision=g.approved_revision
-           AND l.phase='build' AND l.resume_required=0",
-            params![mission, build],
-            |r| r.get::<_, u32>(0),
+    Some(request)
+}
+
+fn takeover_worker_stopped(o: &Observed) -> bool {
+    matches!(
+        o.state.as_deref(),
+        Some("failed" | "cancelled" | "interrupted" | "paused")
+    ) || (o.state.as_deref() == Some("needs_attention") && o.safe)
+}
+
+fn retry_allowed(o: &Observed) -> bool {
+    !o.unsettled()
+        && o.intent.is_none()
+        && matches!(
+            o.state.as_deref(),
+            Some("cancelled" | "failed" | "needs_attention")
         )
-        .optional()?
+}
+
+fn cancel_slice_blocked(s: &Published, o: &Observed) -> bool {
+    o.integrated
+        || o.integration
+        || (!o.live() && (o.unreaped || o.uncertain))
+        || (o.attempt.is_none() && s.attempt.is_some() && s.state != "needs_attention")
+}
+
+fn split_slice_blocked(s: &Published, o: &Observed) -> bool {
+    o.unsettled()
+        || o.intent.is_some()
+        || (s.attempt.is_some()
+            && !matches!(o.state.as_deref(), Some("failed" | "cancelled") | None)
+            && !(o.state.as_deref() == Some("needs_attention") && o.safe))
+        || (s.attempt.is_some() && o.attempt.is_none() && s.state != "needs_attention")
+}
+
+#[allow(dead_code, reason = "Retained for future callers")]
+pub(crate) async fn manage_sqlx(
+    tx: &mut SqliteConnection,
+    mission: &str,
+    build: &str,
+    args: &Value,
+) -> sqlx::Result<Value> {
+    let Some(request) = validate_manage_request(args) else {
+        return Ok(json!({"error":"invalid"}));
+    };
+    let Some(round): Option<u32> = sqlx::query_scalar(MANAGE_ROUND_QUERY)
+        .bind(mission)
+        .bind(build)
+        .fetch_optional(&mut *tx)
+        .await?
     else {
         return Ok(json!({"error":"stale"}));
     };
-    let Lookup::Found(snapshot) = store::lookup(tx, mission)? else {
+    let Lookup::Found(snapshot) = store::lookup_sqlx(tx, mission).await? else {
         return Ok(json!({"error":"stale"}));
     };
-    if !installed(tx)? || snapshot.build_id != build || snapshot.graph_state != "ready" {
+    if !installed_sqlx(tx).await? || snapshot.build_id != build || snapshot.graph_state != "ready" {
         return Ok(json!({"error":"stale"}));
     }
-    if super::adjustment::pending(tx, build)? {
+    if super::adjustment::pending_sqlx(tx, build).await? {
         return Ok(json!({"error":"blocked","reason":"leader_adjustment_pending"}));
     }
     let id = &request.slice_id;
@@ -528,70 +670,72 @@ pub(crate) fn manage(
     else {
         return Ok(json!({"error":"stale"}));
     };
-    let merged = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM lifecycle_merged_projects WHERE build_id=? AND project_id=?)",
-        params![build, slice.declaration.project_id],
-        |r| r.get::<_, bool>(0),
-    )?;
-    let observed = observe(tx, build, slice)?;
+    let merged: bool = sqlx::query_scalar(MERGED_PROJECT_QUERY)
+        .bind(build)
+        .bind(&slice.declaration.project_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let observed = observe_sqlx(tx, build, slice).await?;
     if merged || observed.integrated || observed.integration {
         return Ok(json!({"error":"blocked","reason":"result_integrated_or_unsettled"}));
     }
     match request.action.as_str() {
-        "retry" => retry(tx, build, slice, observed),
-        "cancel" => cancel(tx, build, round, &snapshot, id),
-        "split" => split(
-            tx,
-            build,
-            round,
-            &snapshot,
-            slice,
-            observed,
-            request.subtasks.unwrap_or_default(),
-        ),
-        "take_over" => take_over(
-            tx,
-            build,
-            slice,
-            observed,
-            request.reason.as_deref().unwrap_or(""),
-        ),
+        "retry" => retry_sqlx(tx, build, slice, observed).await,
+        "cancel" => cancel_sqlx(tx, build, round, &snapshot, id).await,
+        "split" => {
+            split_sqlx(
+                tx,
+                build,
+                round,
+                &snapshot,
+                slice,
+                observed,
+                request.subtasks.unwrap_or_default(),
+            )
+            .await
+        }
+        "take_over" => {
+            take_over_sqlx(
+                tx,
+                build,
+                slice,
+                observed,
+                request.reason.as_deref().unwrap_or(""),
+            )
+            .await
+        }
         _ => Ok(json!({"error":"invalid"})),
     }
 }
 
-fn take_over(
-    tx: &Transaction<'_>,
+async fn take_over_sqlx(
+    tx: &mut SqliteConnection,
     build: &str,
     slice: &Published,
     o: Observed,
     reason: &str,
-) -> Result<Value> {
-    if !takeovers_installed(tx)? {
+) -> sqlx::Result<Value> {
+    if !takeovers_installed_sqlx(tx).await? {
         return Ok(json!({"error":"stale"}));
     }
-    let existing: Option<String> = tx
-        .query_row(
-            "SELECT state FROM work_slice_takeovers WHERE build_id=? AND slice_id=?",
-            params![build, slice.declaration.id],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT state FROM work_slice_takeovers WHERE build_id=? AND slice_id=?",
+    )
+    .bind(build)
+    .bind(&slice.declaration.id)
+    .fetch_optional(&mut *tx)
+    .await?;
     if existing.is_some() {
         return Ok(json!({"error":"blocked","reason":"takeover_already_recorded"}));
     }
-    let stopped_worker = matches!(
-        o.state.as_deref(),
-        Some("failed" | "cancelled" | "interrupted" | "paused")
-    ) || (o.state.as_deref() == Some("needs_attention") && o.safe);
-    if o.unsettled() || o.intent.is_some() || !stopped_worker {
+    if o.unsettled() || o.intent.is_some() || !takeover_worker_stopped(&o) {
         return Ok(json!({"error":"blocked","reason":"worker_not_stopped_for_takeover"}));
     }
     let Some(attempt_id) = o.attempt else {
         return Ok(json!({"error":"blocked","reason":"no_worker_attempt"}));
     };
     let Some(prior_version) = o.version else {
-        return Err(Error::InvalidQuery);
+        return Err(store::invalid_query());
     };
     let Some(attempt) = &slice.attempt else {
         return Ok(json!({"error":"blocked","reason":"no_worker_attempt"}));
@@ -602,41 +746,45 @@ fn take_over(
     if directory_id == "unreserved" || attempt.path.is_empty() {
         return Ok(json!({"error":"blocked","reason":"worktree_unavailable"}));
     }
-    let fenced_version = prior_version.checked_add(1).ok_or(Error::InvalidQuery)?;
-    if tx.execute(
+    let fenced_version = prior_version
+        .checked_add(1)
+        .ok_or_else(store::invalid_query)?;
+    if sqlx::query(
         "UPDATE lifecycle_worker_attempts
             SET state='cancelled', version=?, error_code='leader_takeover'
           WHERE attempt_id=? AND build_id=? AND slice_id=? AND project_id=? AND version=?",
-        params![
-            fenced_version,
-            attempt_id,
-            build,
-            slice.declaration.id,
-            slice.declaration.project_id,
-            prior_version
-        ],
-    )? != 1
+    )
+    .bind(to_i64(fenced_version)?)
+    .bind(&attempt_id)
+    .bind(build)
+    .bind(&slice.declaration.id)
+    .bind(&slice.declaration.project_id)
+    .bind(to_i64(prior_version)?)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        != 1
     {
-        return Err(Error::InvalidQuery);
+        return Err(store::invalid_query());
     }
-    tx.execute(
-        "UPDATE worker_control SET intent=NULL, safe=0 WHERE attempt_id=?",
-        [&attempt_id],
-    )?;
-    tx.execute(
+    sqlx::query("UPDATE worker_control SET intent=NULL, safe=0 WHERE attempt_id=?")
+        .bind(&attempt_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
         "INSERT INTO work_slice_takeovers
             (build_id, slice_id, project_id, attempt_id, prior_version, fenced_version, owner_kind, reason, state)
          VALUES (?, ?, ?, ?, ?, ?, 'leader', ?, 'active')",
-        params![
-            build,
-            slice.declaration.id,
-            slice.declaration.project_id,
-            attempt_id,
-            prior_version,
-            fenced_version,
-            reason
-        ],
-    )?;
+    )
+    .bind(build)
+    .bind(&slice.declaration.id)
+    .bind(&slice.declaration.project_id)
+    .bind(&attempt_id)
+    .bind(to_i64(prior_version)?)
+    .bind(to_i64(fenced_version)?)
+    .bind(reason)
+    .execute(&mut *tx)
+    .await?;
     Ok(json!({
         "taken_over": true,
         "slice_id": slice.declaration.id,
@@ -652,8 +800,9 @@ fn take_over(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn complete_takeover(
-    tx: &Transaction<'_>,
+#[allow(dead_code, reason = "Retained for future callers")]
+pub(crate) async fn complete_takeover_sqlx(
+    tx: &mut SqliteConnection,
     mission: &str,
     build: &str,
     slice_id: &str,
@@ -661,8 +810,8 @@ pub(crate) fn complete_takeover(
     summary: &str,
     checks: Option<&[Value]>,
     expected_fenced_version: u64,
-) -> Result<Value> {
-    if !takeovers_installed(tx)?
+) -> sqlx::Result<Value> {
+    if !takeovers_installed_sqlx(tx).await?
         || summary.trim().is_empty()
         || summary.len() > 4096
         || !crate::builds::git::oid(result_commit)
@@ -671,7 +820,7 @@ pub(crate) fn complete_takeover(
     }
     let checks_json = match checks {
         Some(list) => {
-            let raw = serde_json::to_string(list).map_err(|_| Error::InvalidQuery)?;
+            let raw = serde_json::to_string(list).map_err(|_| store::invalid_query())?;
             if raw.len() > 16 * 1024 {
                 return Ok(json!({"error":"invalid"}));
             }
@@ -679,26 +828,21 @@ pub(crate) fn complete_takeover(
         }
         None => None,
     };
-    let active_build: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM lifecycle_state l
-         JOIN build_authorizations b USING(build_id)
-         JOIN mission_delivery_gate g USING(build_id,mission_id)
-         WHERE b.mission_id=? AND b.build_id=? AND b.state='ready'
-           AND b.revision=g.spec_revision AND b.revision=g.approved_revision
-           AND l.phase='build' AND l.resume_required=0)",
-        params![mission, build],
-        |r| r.get(0),
-    )?;
+    let active_build: bool = sqlx::query_scalar(ACTIVE_BUILD_QUERY)
+        .bind(mission)
+        .bind(build)
+        .fetch_one(&mut *tx)
+        .await?;
     if !active_build {
         return Ok(json!({"error":"stale"}));
     }
-    let Lookup::Found(snapshot) = store::lookup(tx, mission)? else {
+    let Lookup::Found(snapshot) = store::lookup_sqlx(tx, mission).await? else {
         return Ok(json!({"error":"stale"}));
     };
-    if !installed(tx)? || snapshot.build_id != build || snapshot.graph_state != "ready" {
+    if !installed_sqlx(tx).await? || snapshot.build_id != build || snapshot.graph_state != "ready" {
         return Ok(json!({"error":"stale"}));
     }
-    if super::adjustment::pending(tx, build)? {
+    if super::adjustment::pending_sqlx(tx, build).await? {
         return Ok(json!({"error":"blocked","reason":"leader_adjustment_pending"}));
     }
     let Some(slice) = snapshot
@@ -708,16 +852,16 @@ pub(crate) fn complete_takeover(
     else {
         return Ok(json!({"error":"stale"}));
     };
-    let merged: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM lifecycle_merged_projects WHERE build_id=? AND project_id=?)",
-        params![build, slice.declaration.project_id],
-        |r| r.get(0),
-    )?;
-    let observed = observe(tx, build, slice)?;
+    let merged: bool = sqlx::query_scalar(MERGED_PROJECT_QUERY)
+        .bind(build)
+        .bind(&slice.declaration.project_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let observed = observe_sqlx(tx, build, slice).await?;
     if merged || observed.integrated || observed.integration || observed.unsettled() {
         return Ok(json!({"error":"blocked","reason":"result_integrated_or_unsettled"}));
     }
-    let Some(target) = active_takeover(tx, build, slice_id)? else {
+    let Some(target) = active_takeover_sqlx(tx, build, slice_id).await? else {
         return Ok(json!({"error":"blocked","reason":"no_active_takeover"}));
     };
     if target.fenced_version != expected_fenced_version
@@ -728,42 +872,47 @@ pub(crate) fn complete_takeover(
     }
     let next_version = expected_fenced_version
         .checked_add(1)
-        .ok_or(Error::InvalidQuery)?;
-    tx.execute(
-        "INSERT INTO lifecycle_completed_attempts(attempt_id, result_commit) VALUES(?, ?)",
-        params![target.attempt_id, result_commit],
-    )?;
-    if tx.execute(
+        .ok_or_else(store::invalid_query)?;
+    sqlx::query("INSERT INTO lifecycle_completed_attempts(attempt_id, result_commit) VALUES(?, ?)")
+        .bind(&target.attempt_id)
+        .bind(result_commit)
+        .execute(&mut *tx)
+        .await?;
+    if sqlx::query(
         "UPDATE lifecycle_worker_attempts
             SET state='completed', error_code=NULL, version=?
           WHERE attempt_id=? AND build_id=? AND slice_id=? AND project_id=? AND version=?",
-        params![
-            next_version,
-            target.attempt_id,
-            build,
-            slice_id,
-            target.project_id,
-            expected_fenced_version
-        ],
-    )? != 1
+    )
+    .bind(to_i64(next_version)?)
+    .bind(&target.attempt_id)
+    .bind(build)
+    .bind(slice_id)
+    .bind(&target.project_id)
+    .bind(to_i64(expected_fenced_version)?)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        != 1
     {
-        return Err(Error::InvalidQuery);
+        return Err(store::invalid_query());
     }
-    if tx.execute(
+    if sqlx::query(
         "UPDATE work_slice_takeovers
             SET state='completed', summary=?, checks_json=?, result_commit=?
           WHERE build_id=? AND slice_id=? AND attempt_id=? AND state='active'",
-        params![
-            summary,
-            checks_json,
-            result_commit,
-            build,
-            slice_id,
-            target.attempt_id
-        ],
-    )? != 1
+    )
+    .bind(summary)
+    .bind(checks_json)
+    .bind(result_commit)
+    .bind(build)
+    .bind(slice_id)
+    .bind(&target.attempt_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        != 1
     {
-        return Err(Error::InvalidQuery);
+        return Err(store::invalid_query());
     }
     Ok(json!({
         "completed": true,
@@ -776,53 +925,52 @@ pub(crate) fn complete_takeover(
     }))
 }
 
-fn retry(tx: &Transaction<'_>, build: &str, slice: &Published, o: Observed) -> Result<Value> {
-    if has_active_takeover(tx, build, &slice.declaration.id)? {
+async fn retry_sqlx(
+    tx: &mut SqliteConnection,
+    build: &str,
+    slice: &Published,
+    o: Observed,
+) -> sqlx::Result<Value> {
+    if has_active_takeover_sqlx(tx, build, &slice.declaration.id).await? {
         return Ok(json!({"error":"blocked","reason":"leader_takeover_active"}));
     }
-    if o.unsettled()
-        || o.intent.is_some()
-        || !matches!(
-            o.state.as_deref(),
-            Some("cancelled" | "failed" | "needs_attention")
-        )
-    {
+    if !retry_allowed(&o) {
         return Ok(json!({"error":"blocked","reason":"attempt_not_retryable"}));
     }
     let mut unmet = Vec::new();
     for dep in &slice.declaration.depends_on {
-        if !tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM lifecycle_integrations
-             JOIN lifecycle_current_workers USING(attempt_id,build_id,slice_id,project_id)
-             JOIN lifecycle_worker_attempts USING(attempt_id,build_id,slice_id,project_id)
-             WHERE build_id=? AND slice_id=? AND state='completed')",
-            params![build, dep],
-            |r| r.get::<_, bool>(0),
-        )? {
+        if !sqlx::query_scalar::<_, bool>(DEPENDENCY_INTEGRATED_QUERY)
+            .bind(build)
+            .bind(dep)
+            .fetch_one(&mut *tx)
+            .await?
+        {
             unmet.push(dep);
         }
     }
     if !unmet.is_empty() {
         return Ok(json!({"error":"blocked","reason":"unmet_prerequisites","slice_ids":unmet}));
     }
-    let id = o.attempt.ok_or(Error::InvalidQuery)?;
-    if tx.execute(
-        "UPDATE worker_control SET intent='retry' WHERE attempt_id=? AND intent IS NULL",
-        [&id],
-    )? != 1
+    let id = o.attempt.ok_or_else(store::invalid_query)?;
+    if sqlx::query("UPDATE worker_control SET intent='retry' WHERE attempt_id=? AND intent IS NULL")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        != 1
     {
-        return Err(Error::InvalidQuery);
+        return Err(store::invalid_query());
     }
     Ok(json!({"queued":true,"slice_id":slice.declaration.id,"attempt_id":id}))
 }
 
-fn cancel(
-    tx: &Transaction<'_>,
+async fn cancel_sqlx(
+    tx: &mut SqliteConnection,
     build: &str,
     round: u32,
     snapshot: &Snapshot,
     id: &str,
-) -> Result<Value> {
+) -> sqlx::Result<Value> {
     let affected = descendants(snapshot, id);
     let mut changes = Vec::new();
     let mut pending = Vec::new();
@@ -832,12 +980,8 @@ fn cancel(
         .iter()
         .filter(|s| affected.contains(&s.declaration.id))
     {
-        let o = observe(tx, build, s)?;
-        if o.integrated
-            || o.integration
-            || (!o.live() && (o.unreaped || o.uncertain))
-            || (o.attempt.is_none() && s.attempt.is_some() && s.state != "needs_attention")
-        {
+        let o = observe_sqlx(tx, build, s).await?;
+        if cancel_slice_blocked(s, &o) {
             return Ok(
                 json!({"error":"blocked","reason":"unsettled_slice","slice_id":s.declaration.id}),
             );
@@ -850,62 +994,67 @@ fn cancel(
     for (s, o) in changes {
         if let Some(attempt) = &o.attempt {
             if o.live() {
-                tx.execute(
-                    "UPDATE worker_control SET intent='cancel' WHERE attempt_id=?",
-                    [attempt],
-                )?;
-                tx.execute(
+                sqlx::query("UPDATE worker_control SET intent='cancel' WHERE attempt_id=?")
+                    .bind(attempt)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(
                     "UPDATE lifecycle_worker_attempts SET state='pausing' WHERE attempt_id=?",
-                    [attempt],
-                )?;
+                )
+                .bind(attempt)
+                .execute(&mut *tx)
+                .await?;
             } else {
-                tx.execute(
-                    "UPDATE worker_control SET intent=NULL WHERE attempt_id=?",
-                    [attempt],
-                )?;
+                sqlx::query("UPDATE worker_control SET intent=NULL WHERE attempt_id=?")
+                    .bind(attempt)
+                    .execute(&mut *tx)
+                    .await?;
                 // Retain terminal history and change only an actually open attempt.
-                tx.execute(
+                sqlx::query(
                     "UPDATE lifecycle_worker_attempts SET state='cancelled',
                        version=version+1,error_code='user_cancelled' WHERE attempt_id=?
                        AND state IN ('prepared','paused','interrupted','waiting_permission')",
-                    [attempt],
-                )?;
+                )
+                .bind(attempt)
+                .execute(&mut *tx)
+                .await?;
             }
         }
-        if takeovers_installed(tx)? {
-            tx.execute(
+        if takeovers_installed_sqlx(tx).await? {
+            sqlx::query(
                 "UPDATE work_slice_takeovers SET state='cancelled' WHERE build_id=? AND slice_id=? AND state='active'",
-                params![build, s.declaration.id],
-            )?;
+            )
+            .bind(build)
+            .bind(&s.declaration.id)
+            .execute(&mut *tx)
+            .await?;
         }
-        tx.execute(
+        sqlx::query(
             "INSERT INTO toolkit_slice_changes(build_id,slice_id,action,round)
              VALUES(?,?,'cancel',?)",
-            params![build, s.declaration.id, round],
-        )?;
+        )
+        .bind(build)
+        .bind(&s.declaration.id)
+        .bind(round)
+        .execute(&mut *tx)
+        .await?;
     }
     Ok(json!({"affected_slice_ids":affected,"awaiting_worker_stop":pending}))
 }
 
-fn split(
-    tx: &Transaction<'_>,
+async fn split_sqlx(
+    tx: &mut SqliteConnection,
     build: &str,
     round: u32,
     snapshot: &Snapshot,
     slice: &Published,
     o: Observed,
     proposed: Vec<Declaration>,
-) -> Result<Value> {
-    if has_active_takeover(tx, build, &slice.declaration.id)? {
+) -> sqlx::Result<Value> {
+    if has_active_takeover_sqlx(tx, build, &slice.declaration.id).await? {
         return Ok(json!({"error":"blocked","reason":"leader_takeover_active"}));
     }
-    if o.unsettled()
-        || o.intent.is_some()
-        || (slice.attempt.is_some()
-            && !matches!(o.state.as_deref(), Some("failed" | "cancelled") | None)
-            && !(o.state.as_deref() == Some("needs_attention") && o.safe))
-        || (slice.attempt.is_some() && o.attempt.is_none() && slice.state != "needs_attention")
-    {
+    if split_slice_blocked(slice, &o) {
         return Ok(json!({"error":"blocked","reason":"attempt_not_settled"}));
     }
     let id = &slice.declaration.id;
@@ -933,17 +1082,22 @@ fn split(
         .filter(|s| s.retired)
         .map(|s| s.declaration.id.clone())
         .collect::<BTreeSet<_>>();
-    let raw = serde_json::to_string(&proposed).map_err(|_| Error::InvalidQuery)?;
+    let raw = serde_json::to_string(&proposed).map_err(|_| store::invalid_query())?;
     if raw.len() > 32 * 1024
         || split_graph(&mut graph, &mut retired, id, proposed.clone()).is_none()
     {
         return Ok(json!({"error":"invalid","reason":"invalid_replacement_graph"}));
     }
-    tx.execute(
+    sqlx::query(
         "INSERT INTO toolkit_slice_changes(build_id,slice_id,action,round,replacements)
          VALUES(?,?,'split',?,?)",
-        params![build, id, round, raw],
-    )?;
+    )
+    .bind(build)
+    .bind(id)
+    .bind(round)
+    .bind(raw)
+    .execute(&mut *tx)
+    .await?;
     Ok(json!({"replaced_slice_id":id,"replacement_slice_ids":
         proposed.iter().map(|s| &s.id).collect::<Vec<_>>() }))
 }
@@ -951,57 +1105,68 @@ fn split(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusqlite::TransactionBehavior;
+    use reylo::sqlx::{Connection as _, sqlite::SqliteConnectOptions};
     use uuid::Uuid;
 
     struct Fixture {
-        db: Connection,
+        db: SqliteConnection,
         mission: String,
         build: String,
         project: String,
     }
 
     impl Fixture {
-        fn new() -> Self {
-            let db = Connection::open_in_memory().unwrap();
-            db.execute_batch(concat!(
-                "PRAGMA foreign_keys=ON;
-                 CREATE TABLE mission_approvals(sequence INTEGER PRIMARY KEY, mission_id TEXT UNIQUE);",
-                include_str!("../../../sql/migrations/005-delivery-gate.sql"),
-                include_str!("../../../sql/migrations/007-build.sql"),
-                include_str!("../../../sql/migrations/008-work-slices.sql"),
-                include_str!("../../../sql/migrations/010a-lifecycle.sql"),
-                include_str!("../../../sql/migrations/010b-workers.sql"),
-                include_str!("../../../sql/migrations/010c-integration.sql"),
+        async fn new() -> Self {
+            let options = SqliteConnectOptions::new()
+                .in_memory(true)
+                .foreign_keys(true);
+            let mut db = SqliteConnection::connect_with(&options).await.unwrap();
+            sqlx::raw_sql(concat!(
+                "CREATE TABLE mission_approvals(sequence INTEGER PRIMARY KEY, mission_id TEXT UNIQUE);",
+                include_str!("../../../tests/fixtures/schema/delivery-gate.sql"),
+                include_str!("../../../tests/fixtures/schema/build.sql"),
+                include_str!("../../../tests/fixtures/schema/work-slices.sql"),
+                include_str!("../../../tests/fixtures/schema/lifecycle.sql"),
+                include_str!("../../../tests/fixtures/schema/workers.sql"),
+                include_str!("../../../tests/fixtures/schema/integration.sql"),
                 "CREATE TABLE toolkit_slice_changes (
                       build_id TEXT NOT NULL, slice_id TEXT NOT NULL,
                       action TEXT NOT NULL, round INTEGER NOT NULL, replacements TEXT,
                       PRIMARY KEY(build_id,slice_id));",
-                include_str!("../../../sql/migrations/startup-work-slice-takeovers.sql"),
-            )).unwrap();
+                include_str!("../../../tests/fixtures/schema/work-slice-takeovers.sql"),
+            ))
+            .execute(&mut db)
+            .await
+            .unwrap();
             let mission = Uuid::new_v4().to_string();
             let build = Uuid::new_v4().to_string();
             let project = Uuid::new_v4().to_string();
-            db.execute(
-                "INSERT INTO mission_approvals(mission_id) VALUES(?)",
-                [&mission],
-            )
-            .unwrap();
-            db.execute(
-                "INSERT INTO mission_delivery_gate VALUES(?,1,1,?)",
-                params![mission, build],
-            )
-            .unwrap();
-            db.execute(
-                "INSERT INTO build_authorizations VALUES(?,?,1,'{}','ready',NULL)",
-                params![build, mission],
-            )
-            .unwrap();
-            db.execute(
+            sqlx::query("INSERT INTO mission_approvals(mission_id) VALUES(?)")
+                .bind(&mission)
+                .execute(&mut db)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO mission_delivery_gate VALUES(?,1,1,?)")
+                .bind(&mission)
+                .bind(&build)
+                .execute(&mut db)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO build_authorizations VALUES(?,?,1,'{}','ready',NULL)")
+                .bind(&build)
+                .bind(&mission)
+                .execute(&mut db)
+                .await
+                .unwrap();
+            sqlx::query(
                 "INSERT INTO build_members VALUES(?,?,'refs/heads/main',?,'m','{}',
                 'directory','/unused','ready',NULL)",
-                params![build, project, "a".repeat(40)],
             )
+            .bind(&build)
+            .bind(&project)
+            .bind("a".repeat(40))
+            .execute(&mut db)
+            .await
             .unwrap();
             let graph = json!({"slices":[
                 Self::decl(&project,"a",&[]),
@@ -1009,16 +1174,19 @@ mod tests {
                 Self::decl(&project,"c",&["b"]),
                 Self::decl(&project,"d",&[]),
             ]});
-            db.execute(
-                "INSERT INTO slice_generations VALUES(?,'generation','ready',NULL,?)",
-                params![build, graph.to_string()],
-            )
-            .unwrap();
-            db.execute(
+            sqlx::query("INSERT INTO slice_generations VALUES(?,'generation','ready',NULL,?)")
+                .bind(&build)
+                .bind(graph.to_string())
+                .execute(&mut db)
+                .await
+                .unwrap();
+            sqlx::query(
                 "INSERT INTO lifecycle_state(build_id,phase,round,version)
                 VALUES(?,'build',1,1)",
-                [&build],
             )
+            .bind(&build)
+            .execute(&mut db)
+            .await
             .unwrap();
             Self {
                 db,
@@ -1033,130 +1201,156 @@ mod tests {
                 "objective":format!("Complete {id}"),"depends_on":deps})
         }
 
-        fn reserve(&self, slice: &str, state: &str) -> String {
+        async fn reserve(&mut self, slice: &str, state: &str) -> String {
             let attempt = Uuid::new_v4().to_string();
             let branch = format!("sakti/w/{}/{}", self.mission, attempt);
             let path = format!("/unused/{attempt}");
             let tip = "a".repeat(40);
-            self.db
-                .execute(
-                    "INSERT INTO slice_attempts VALUES(?,?,?,?,?,?,?,'directory','prepared',NULL)",
-                    params![self.build, slice, self.project, attempt, tip, branch, path],
-                )
-                .unwrap();
-            self.db
-                .execute(
-                    "INSERT INTO lifecycle_worker_attempts VALUES(?,?,?,?,?,?,?,'directory',?,
+            sqlx::query(
+                "INSERT INTO slice_attempts VALUES(?,?,?,?,?,?,?,'directory','prepared',NULL)",
+            )
+            .bind(&self.build)
+            .bind(slice)
+            .bind(&self.project)
+            .bind(&attempt)
+            .bind(&tip)
+            .bind(&branch)
+            .bind(&path)
+            .execute(&mut self.db)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO lifecycle_worker_attempts VALUES(?,?,?,?,?,?,?,'directory',?,
                    1,'full_access',NULL)",
-                    params![
-                        attempt,
-                        self.build,
-                        slice,
-                        self.project,
-                        tip,
-                        branch,
-                        path,
-                        state
-                    ],
-                )
+            )
+            .bind(&attempt)
+            .bind(&self.build)
+            .bind(slice)
+            .bind(&self.project)
+            .bind(&tip)
+            .bind(&branch)
+            .bind(&path)
+            .bind(state)
+            .execute(&mut self.db)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO lifecycle_current_workers VALUES(?,?,?,?)")
+                .bind(&self.build)
+                .bind(slice)
+                .bind(&self.project)
+                .bind(&attempt)
+                .execute(&mut self.db)
+                .await
                 .unwrap();
-            self.db
-                .execute(
-                    "INSERT INTO lifecycle_current_workers VALUES(?,?,?,?)",
-                    params![self.build, slice, self.project, attempt],
-                )
-                .unwrap();
-            self.db
-                .execute(
-                    "INSERT INTO worker_control(attempt_id,selection_json) VALUES(?,'{}')",
-                    [&attempt],
-                )
+            sqlx::query("INSERT INTO worker_control(attempt_id,selection_json) VALUES(?,'{}')")
+                .bind(&attempt)
+                .execute(&mut self.db)
+                .await
                 .unwrap();
             attempt
         }
 
-        fn call(&mut self, args: Value) -> Value {
-            let tx = self
-                .db
-                .transaction_with_behavior(TransactionBehavior::Immediate)
+        async fn call(&mut self, args: Value) -> Value {
+            let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            let result = manage_sqlx(&mut tx, &self.mission, &self.build, &args)
+                .await
                 .unwrap();
-            let result = manage(&tx, &self.mission, &self.build, &args).unwrap();
-            tx.commit().unwrap();
+            tx.commit().await.unwrap();
             result
         }
 
-        fn snapshot(&self) -> Snapshot {
-            let Lookup::Found(snapshot) = store::lookup(&self.db, &self.mission).unwrap() else {
+        async fn snapshot(&mut self) -> Snapshot {
+            let Lookup::Found(snapshot) = store::lookup_sqlx(&mut self.db, &self.mission)
+                .await
+                .unwrap()
+            else {
                 panic!("missing graph")
             };
             snapshot
         }
     }
 
-    #[test]
-    fn leader_slice_retry_checks_dependencies_and_preserves_attempt() {
-        let mut f = Fixture::new();
-        let attempt = f.reserve("b", "failed");
-        let result = f.call(json!({"slice_id":"b","action":"retry"}));
+    #[tokio::test]
+    async fn leader_slice_retry_checks_dependencies_and_preserves_attempt() {
+        let mut f = Fixture::new().await;
+        let attempt = f.reserve("b", "failed").await;
+        let result = f.call(json!({"slice_id":"b","action":"retry"})).await;
         assert_eq!(result["reason"], "unmet_prerequisites");
         assert_eq!(result["slice_ids"], json!(["a"]));
-        let intent =
-            f.db.query_row(
-                "SELECT intent FROM worker_control WHERE attempt_id=?",
-                [&attempt],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .unwrap();
+        let intent: Option<String> =
+            sqlx::query_scalar("SELECT intent FROM worker_control WHERE attempt_id=?")
+                .bind(&attempt)
+                .fetch_one(&mut f.db)
+                .await
+                .unwrap();
         assert!(intent.is_none());
     }
 
-    #[test]
-    fn leader_slice_cancel_waits_for_reap_and_blocks_concurrent_integration() {
-        let mut f = Fixture::new();
-        let a = f.reserve("a", "running");
-        let c = f.reserve("c", "completed");
-        f.db.execute(
+    #[tokio::test]
+    async fn leader_slice_cancel_waits_for_reap_and_blocks_concurrent_integration() {
+        let mut f = Fixture::new().await;
+        let a = f.reserve("a", "running").await;
+        let c = f.reserve("c", "completed").await;
+        sqlx::query(
             "INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch)
              VALUES('run',?,1,'dispatched')",
-            [&a],
         )
+        .bind(&a)
+        .execute(&mut f.db)
+        .await
         .unwrap();
-        f.db.execute(
-            "INSERT INTO lifecycle_completed_attempts VALUES(?,?)",
-            params![c, "b".repeat(40)],
-        )
-        .unwrap();
-        f.db.execute("INSERT INTO wi_operations(operation_id,build_id,slice_id,project_id,attempt_id,evidence,state)
-             VALUES('integrate',?,'c',?,?,'{}','checking')", params![f.build,f.project,c]).unwrap();
+        sqlx::query("INSERT INTO lifecycle_completed_attempts VALUES(?,?)")
+            .bind(&c)
+            .bind("b".repeat(40))
+            .execute(&mut f.db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO wi_operations(operation_id,build_id,slice_id,project_id,attempt_id,evidence,state)
+             VALUES('integrate',?,'c',?,?,'{}','checking')")
+            .bind(&f.build)
+            .bind(&f.project)
+            .bind(&c)
+            .execute(&mut f.db)
+            .await
+            .unwrap();
         let request = json!({"slice_id":"a","action":"cancel"});
-        assert_eq!(f.call(request.clone())["reason"], "unsettled_slice");
-        assert!(retired_ids(&f.db, &f.build).unwrap().is_empty());
+        assert_eq!(f.call(request.clone()).await["reason"], "unsettled_slice");
+        assert!(
+            retired_ids_sqlx(&mut f.db, &f.build)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         // A different DB snapshot in which this completion never happened.
-        f.db.execute(
-            "DELETE FROM wi_operations WHERE operation_id='integrate'",
-            [],
-        )
-        .unwrap();
-        f.db.execute(
-            "DELETE FROM lifecycle_completed_attempts WHERE attempt_id=?",
-            [&c],
-        )
-        .unwrap();
-        f.db.execute(
-            "UPDATE lifecycle_worker_attempts SET state='failed' WHERE attempt_id=?",
-            [&c],
-        )
-        .unwrap();
-        let result = f.call(request);
+        sqlx::query("DELETE FROM wi_operations WHERE operation_id='integrate'")
+            .execute(&mut f.db)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM lifecycle_completed_attempts WHERE attempt_id=?")
+            .bind(&c)
+            .execute(&mut f.db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE lifecycle_worker_attempts SET state='failed' WHERE attempt_id=?")
+            .bind(&c)
+            .execute(&mut f.db)
+            .await
+            .unwrap();
+        let result = f.call(request).await;
         assert_eq!(result["affected_slice_ids"], json!(["a", "b", "c"]));
         assert_eq!(result["awaiting_worker_stop"], json!(["a"]));
-        let snapshot = f.snapshot();
+        let snapshot = f.snapshot().await;
         let a_item = snapshot
             .slices
             .iter()
             .find(|s| s.declaration.id == "a")
             .unwrap();
-        assert_eq!(retired_settled(&f.db, &f.build, a_item).unwrap(), None);
+        assert_eq!(
+            retired_settled_sqlx(&mut f.db, &f.build, a_item)
+                .await
+                .unwrap(),
+            None
+        );
         assert!(
             !snapshot
                 .slices
@@ -1165,66 +1359,78 @@ mod tests {
                 .unwrap()
                 .retired
         );
-        f.db.execute(
-            "UPDATE worker_runs SET reaped=1 WHERE operation_id='run'",
-            [],
-        )
-        .unwrap();
-        f.db.execute(
-            "UPDATE worker_control SET intent=NULL WHERE attempt_id=?",
-            [&a],
-        )
-        .unwrap();
-        f.db.execute(
-            "UPDATE lifecycle_worker_attempts SET state='cancelled' WHERE attempt_id=?",
-            [&a],
-        )
-        .unwrap();
+        sqlx::query("UPDATE worker_runs SET reaped=1 WHERE operation_id='run'")
+            .execute(&mut f.db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE worker_control SET intent=NULL WHERE attempt_id=?")
+            .bind(&a)
+            .execute(&mut f.db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE lifecycle_worker_attempts SET state='cancelled' WHERE attempt_id=?")
+            .bind(&a)
+            .execute(&mut f.db)
+            .await
+            .unwrap();
         assert_eq!(
-            retired_settled(&f.db, &f.build, a_item).unwrap(),
+            retired_settled_sqlx(&mut f.db, &f.build, a_item)
+                .await
+                .unwrap(),
             Some(true)
         );
     }
 
-    #[test]
-    fn leader_slice_split_rewires_both_edges_preserves_history_and_replays_next_round() {
-        let mut f = Fixture::new();
-        let a = f.reserve("a", "completed");
-        f.db.execute(
-            "INSERT INTO lifecycle_completed_attempts VALUES(?,?)",
-            params![a, "b".repeat(40)],
-        )
-        .unwrap();
-        f.db.execute(
-            "INSERT INTO lifecycle_integrations VALUES(?,'a',?,?,?,?)",
-            params![f.build, f.project, a, "a".repeat(40), "b".repeat(40)],
-        )
-        .unwrap();
-        let b = f.reserve("b", "failed");
+    #[tokio::test]
+    async fn leader_slice_split_rewires_both_edges_preserves_history_and_replays_next_round() {
+        let mut f = Fixture::new().await;
+        let a = f.reserve("a", "completed").await;
+        sqlx::query("INSERT INTO lifecycle_completed_attempts VALUES(?,?)")
+            .bind(&a)
+            .bind("b".repeat(40))
+            .execute(&mut f.db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO lifecycle_integrations VALUES(?,'a',?,?,?,?)")
+            .bind(&f.build)
+            .bind(&f.project)
+            .bind(&a)
+            .bind("a".repeat(40))
+            .bind("b".repeat(40))
+            .execute(&mut f.db)
+            .await
+            .unwrap();
+        let b = f.reserve("b", "failed").await;
         let cyclic = json!({"slice_id":"b","action":"split","subtasks":[
             Fixture::decl(&f.project,"x",&["y"]),
             Fixture::decl(&f.project,"y",&["x"]),
         ]});
-        assert_eq!(f.call(cyclic)["reason"], "invalid_replacement_graph");
-        assert!(retired_ids(&f.db, &f.build).unwrap().is_empty());
+        assert_eq!(f.call(cyclic).await["reason"], "invalid_replacement_graph");
+        assert!(
+            retired_ids_sqlx(&mut f.db, &f.build)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let split = json!({"slice_id":"b","action":"split","subtasks":[
             Fixture::decl(&f.project,"x",&[]),
             Fixture::decl(&f.project,"y",&["x"]),
         ]});
-        let result = f.call(split);
+        let result = f.call(split).await;
         assert_eq!(result["replacement_slice_ids"], json!(["x", "y"]));
         let repair = json!([Fixture::decl(&f.project, "later", &["x", "c"])]);
-        f.db.execute(
-            "UPDATE lifecycle_state SET round=2 WHERE build_id=?",
-            [&f.build],
-        )
-        .unwrap();
-        f.db.execute(
-            "INSERT INTO lifecycle_rework VALUES(?,2,?)",
-            params![f.build, repair.to_string()],
-        )
-        .unwrap();
-        let snap = f.snapshot();
+        sqlx::query("UPDATE lifecycle_state SET round=2 WHERE build_id=?")
+            .bind(&f.build)
+            .execute(&mut f.db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO lifecycle_rework VALUES(?,2,?)")
+            .bind(&f.build)
+            .bind(repair.to_string())
+            .execute(&mut f.db)
+            .await
+            .unwrap();
+        let snap = f.snapshot().await;
         let item = |id: &str| snap.slices.iter().find(|s| s.declaration.id == id).unwrap();
         assert_eq!(item("x").declaration.depends_on, ["a"]);
         assert_eq!(item("y").declaration.depends_on, ["x", "a"]);
@@ -1236,30 +1442,36 @@ mod tests {
         assert!(!item("d").retired);
     }
 
-    #[test]
-    fn leader_takeover_fences_worker_blocks_retry_and_completes_for_integration() {
-        let mut f = Fixture::new();
-        let a = f.reserve("a", "running");
+    #[tokio::test]
+    async fn leader_takeover_fences_worker_blocks_retry_and_completes_for_integration() {
+        let mut f = Fixture::new().await;
+        let a = f.reserve("a", "running").await;
         // Cannot steal an actively running Worker.
-        let denied = f.call(json!({
-            "slice_id": "a",
-            "action": "take_over",
-            "reason": "Want to take over while running"
-        }));
+        let denied = f
+            .call(json!({
+                "slice_id": "a",
+                "action": "take_over",
+                "reason": "Want to take over while running"
+            }))
+            .await;
         assert_eq!(denied["error"], "blocked");
         assert_eq!(denied["reason"], "worker_not_stopped_for_takeover");
 
         // Once the Worker fails and stops cleanly, Leader may take over.
-        f.db.execute(
+        sqlx::query(
             "UPDATE lifecycle_worker_attempts SET state='failed', error_code='protocol_error' WHERE attempt_id=?",
-            [&a],
         )
+        .bind(&a)
+        .execute(&mut f.db)
+        .await
         .unwrap();
-        let taken = f.call(json!({
-            "slice_id": "a",
-            "action": "take_over",
-            "reason": "Worker failed after partial progress; finishing small remainder"
-        }));
+        let taken = f
+            .call(json!({
+                "slice_id": "a",
+                "action": "take_over",
+                "reason": "Worker failed after partial progress; finishing small remainder"
+            }))
+            .await;
         assert_eq!(taken["taken_over"], true);
         assert_eq!(taken["slice_id"], "a");
         assert_eq!(taken["project"], "slice:a");
@@ -1269,21 +1481,20 @@ mod tests {
         assert_eq!(taken["fenced_version"], 2);
 
         // Prior Worker attempt is now fenced at version 2 with state='cancelled'.
-        let (state, version, err): (String, u64, Option<String>) = f
-            .db
-            .query_row(
-                "SELECT state, version, error_code FROM lifecycle_worker_attempts WHERE attempt_id=?",
-                [&a],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
+        let (state, version, err): (String, i64, Option<String>) = sqlx::query_as(
+            "SELECT state, version, error_code FROM lifecycle_worker_attempts WHERE attempt_id=?",
+        )
+        .bind(&a)
+        .fetch_one(&mut f.db)
+        .await
+        .unwrap();
         assert_eq!(state, "cancelled");
         assert_eq!(version, 2);
         assert_eq!(err.as_deref(), Some("leader_takeover"));
 
         // Retry and split are blocked while takeover is active.
         assert_eq!(
-            f.call(json!({"slice_id":"a","action":"retry"}))["reason"],
+            f.call(json!({"slice_id":"a","action":"retry"})).await["reason"],
             "leader_takeover_active"
         );
         assert_eq!(
@@ -1291,15 +1502,14 @@ mod tests {
                 "slice_id":"a",
                 "action":"split",
                 "subtasks":[Fixture::decl(&f.project,"a1",&[])]
-            }))["reason"],
+            }))
+            .await["reason"],
             "leader_takeover_active"
         );
 
         // orchestration.status surfaces owner_kind='leader' and active takeover details.
-        let tx =
-            f.db.transaction_with_behavior(TransactionBehavior::Immediate)
-                .unwrap();
-        let st = status(&tx, &f.mission, &f.build).unwrap();
+        let mut tx = f.db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let st = status_sqlx(&mut tx, &f.mission, &f.build).await.unwrap();
         let slice_a = st["slices"]
             .as_array()
             .unwrap()
@@ -1309,16 +1519,14 @@ mod tests {
         assert_eq!(slice_a["owner_kind"], "leader");
         assert_eq!(slice_a["takeover"]["state"], "active");
         assert_eq!(slice_a["takeover"]["project"], "slice:a");
-        tx.commit().unwrap();
+        tx.commit().await.unwrap();
 
         // Stale fenced version cannot complete takeover.
         let commit = "c".repeat(40);
         {
-            let tx =
-                f.db.transaction_with_behavior(TransactionBehavior::Immediate)
-                    .unwrap();
-            let stale = complete_takeover(
-                &tx,
+            let mut tx = f.db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            let stale = complete_takeover_sqlx(
+                &mut tx,
                 &f.mission,
                 &f.build,
                 "a",
@@ -1327,17 +1535,17 @@ mod tests {
                 None,
                 1,
             )
+            .await
             .unwrap();
             assert_eq!(stale["error"], "stale");
+            tx.rollback().await.unwrap();
         }
 
         // Exact fenced version completes takeover and feeds lifecycle_completed_attempts.
         {
-            let tx =
-                f.db.transaction_with_behavior(TransactionBehavior::Immediate)
-                    .unwrap();
-            let done = complete_takeover(
-                &tx,
+            let mut tx = f.db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            let done = complete_takeover_sqlx(
+                &mut tx,
                 &f.mission,
                 &f.build,
                 "a",
@@ -1346,25 +1554,31 @@ mod tests {
                 Some(&[json!({"command":"cargo test","exit_code":0})]),
                 2,
             )
+            .await
             .unwrap();
             assert_eq!(done["completed"], true);
             assert_eq!(done["result_commit"], commit);
             assert_eq!(done["integration_queued"], true);
-            tx.commit().unwrap();
+            tx.commit().await.unwrap();
         }
-        let (final_state, final_version, recorded_commit): (String, u64, String) =
-            f.db.query_row(
-                "SELECT a.state, a.version, c.result_commit
-                   FROM lifecycle_worker_attempts a
-                   JOIN lifecycle_completed_attempts c USING(attempt_id)
-                  WHERE a.attempt_id=?",
-                [&a],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
+        let (final_state, final_version, recorded_commit): (String, i64, String) = sqlx::query_as(
+            "SELECT a.state, a.version, c.result_commit
+               FROM lifecycle_worker_attempts a
+               JOIN lifecycle_completed_attempts c USING(attempt_id)
+              WHERE a.attempt_id=?",
+        )
+        .bind(&a)
+        .fetch_one(&mut f.db)
+        .await
+        .unwrap();
         assert_eq!(final_state, "completed");
         assert_eq!(final_version, 3);
         assert_eq!(recorded_commit, commit);
-        assert!(active_takeovers(&f.db, &f.build).unwrap().is_empty());
+        assert!(
+            active_takeovers_sqlx(&mut f.db, &f.build)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

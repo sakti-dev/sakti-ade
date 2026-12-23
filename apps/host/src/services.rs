@@ -7,6 +7,11 @@ pub(crate) mod leader_bindings;
 pub(crate) mod leader_rework;
 #[path = "toolkits/leader.rs"]
 mod toolkit_leader;
+#[rustfmt::skip]
+#[allow(dead_code, reason = "Reylo generates additional query methods")]
+#[allow(clippy::clone_on_copy, reason = "Reylo 0.13 clones borrowed query parameters")]
+#[path = "services/queries.rs"]
+mod queries;
 #[path = "workers/execution/production.rs"]
 mod worker_production;
 
@@ -19,7 +24,7 @@ use std::{
     sync::{Arc, OnceLock, Weak},
 };
 
-use rusqlite::params;
+use reylo::sqlx;
 use sakti_protocol::{
     AgentAvailability, AgentConfiguration, AgentSelection, LeaderAttempt, LeaderAttemptStatus,
     PlanTurn, PlanTurnErrorCode, PlanTurnStatus, ProposalInput,
@@ -64,13 +69,8 @@ impl Services {
         runtime: Harnesses,
         stop: watch::Receiver<bool>,
     ) -> Result<Self, String> {
-        let data = root.clone();
-        let agents = tokio::task::spawn_blocking(move || {
-            db::migrate_services(&data)?;
-            agents::open(&data)
-        })
-        .await
-        .map_err(|_| "Service startup failed")??;
+        db::recover_services(&root).await?;
+        let agents = agents::open(&root).await?;
         let plan_runtime = runtime.clone();
         let project_index_host = runtime.clone();
         plan.harness
@@ -110,10 +110,7 @@ impl Services {
             runtime.clone(),
             entry.clone(),
         );
-        let data = root.clone();
-        let missions = tokio::task::spawn_blocking(move || approval::open(&data, ports))
-            .await
-            .map_err(|_| "Mission startup failed")??;
+        let missions = approval::open(&root, ports).await?;
         let suggested = missions.suggested_leader().await?;
         tracing::debug!(
             event = "leader_default_loaded",
@@ -126,61 +123,59 @@ impl Services {
         let grant_map = rework_map.clone();
         let unified_runtime = runtime.clone();
         let unified_agents = agents.clone();
-        let (specify, builds) = tokio::task::spawn_blocking(move || {
-            // The hint reads only the durable Build ledger. A weak reference
-            // breaks ownership, and approved_revision never calls the hint.
-            let (ports, ledger) = ports;
-            let specify = specify::open(&data, ports)?;
-            let builds = Arc::new(builds::open(
+        let (ports, ledger) = ports;
+        let specify = specify::open(&data, ports).await?;
+        let builds = Arc::new(
+            builds::open(
                 &data,
                 build_ports(data.clone(), specify.clone(), build_missions),
-            )?);
-            let index_host = unified_runtime.clone();
-            builds
-                .warm_indexes
-                .set(Arc::new(move |project_id, worktree_root| {
-                    index_host.warm_indexes(&[toolkits::workspace::paths::ProjectMount {
-                        name: project_id.clone(),
-                        project_id,
-                        worktree_root,
-                        pinned_commit: None,
-                    }]);
-                }))
-                .map_err(|_| "Build index Host already set")?;
-            let weak = Arc::downgrade(&builds);
-            specify.install_unified(
-                Arc::new(move |turn| {
-                    let weak = weak.clone();
-                    let host = unified_runtime.clone();
-                    let agents = unified_agents.clone();
-                    let rework = grant_map.clone();
-                    Box::pin(async move {
-                        leader_bindings::bind(
-                            host,
-                            weak.upgrade().ok_or("host_stopped")?,
-                            agents,
-                            turn,
-                            rework,
-                        )
-                        .await
-                    })
-                }),
-                builds::leader_graph::settle,
-            )?;
-            builds
-                .graph_reservation
-                .set(builds::leader_graph::reserve)
-                .map_err(|_| "Graph reservation already installed")?;
-            entry
-                .set((Arc::downgrade(&builds), specify.downgrade()))
-                .map_err(|_| "Leader already installed")?;
-            ledger
-                .set(Arc::downgrade(&builds))
-                .map_err(|_| "Build ledger already set")?;
-            Ok::<_, String>((specify, builds))
-        })
-        .await
-        .map_err(|_| "Delivery startup failed")??;
+            )
+            .await?,
+        );
+        let index_host = unified_runtime.clone();
+        builds
+            .warm_indexes
+            .set(Arc::new(move |project_id, worktree_root| {
+                index_host.warm_indexes(&[toolkits::workspace::paths::ProjectMount {
+                    name: project_id.clone(),
+                    project_id,
+                    worktree_root,
+                    pinned_commit: None,
+                }]);
+            }))
+            .map_err(|_| "Build index Host already set")?;
+        let weak = Arc::downgrade(&builds);
+        specify.install_unified(
+            Arc::new(move |turn| {
+                let weak = weak.clone();
+                let host = unified_runtime.clone();
+                let agents = unified_agents.clone();
+                let rework = grant_map.clone();
+                Box::pin(async move {
+                    leader_bindings::bind(
+                        host,
+                        weak.upgrade().ok_or("host_stopped")?,
+                        agents,
+                        turn,
+                        rework,
+                    )
+                    .await
+                })
+            }),
+            |db, turn, success, launch| {
+                Box::pin(builds::leader_graph::settle(db, turn, success, launch))
+            },
+        )?;
+        builds
+            .graph_reservation
+            .set(|db, mission, build| Box::pin(builds::leader_graph::reserve(db, mission, build)))
+            .map_err(|_| "Graph reservation already installed")?;
+        entry
+            .set((Arc::downgrade(&builds), specify.downgrade()))
+            .map_err(|_| "Leader already installed")?;
+        ledger
+            .set(Arc::downgrade(&builds))
+            .map_err(|_| "Build ledger already set")?;
         let data = root.clone();
         let recovery_runtime = runtime.clone();
         let recovery_root = root.clone();
@@ -209,12 +204,17 @@ impl Services {
         let notice_specify = specify.clone();
         let notice_missions = missions.clone();
         let codemode_runtime = runtime.clone();
-        let (workers, integration, verify, merge) = tokio::task::spawn_blocking(move || {
+        let worker_data = data.clone();
+        let workers = tokio::task::spawn_blocking(move || {
             let port = worker_production::dispatch::codemode_port(runtime.clone(), backends);
             let gate = worker_production::native_gate(runtime, slots.clone());
-            let mut workers = worker_execution::open_with_slots(data.clone(), port, slots)?;
+            let mut workers = worker_execution::open_with_slots(worker_data, port, slots)?;
             workers.enable_native_workers(gate);
-            let integration = worker_integration::open(
+            Ok::<_, String>(workers)
+        })
+        .await
+        .map_err(|_| "Worker startup failed")??;
+        let integration = worker_integration::open(
                 data.clone(),
                 Arc::new(move |notice, stop| {
                     let specify = notice_specify.clone();
@@ -252,32 +252,28 @@ impl Services {
                         Ok(())
                     })
                 }),
-            )?;
-            let integration = integration.with_mission_lock(move |mission| {
-                integration_builds.merge_lock(mission)
-            });
-            let verify = mission_verify::open(
+            ).await?;
+        let integration =
+            integration.with_mission_lock(move |mission| integration_builds.merge_lock(mission));
+        let verify = mission_verify::open(
+            data.clone(),
+            mission_verify::Ports::scoped(
                 data.clone(),
-                mission_verify::Ports::scoped(
-                    data.clone(),
-                    independent_review,
-                    Some(Arc::new(move |request, validate| {
-                        leader_rework::bind(
-                            rework_map.clone(),
-                            repair_spec.clone(),
-                            repair_missions.clone(),
-                            request,
-                            validate,
-                        )
-                    })),
-                )
-                .with_codemode(codemode_runtime),
-            )?;
-            let merge = mission_merge::open(data, repair)?;
-            Ok::<_, String>((workers, integration, verify, merge))
-        })
-        .await
-        .map_err(|_| "Lifecycle startup failed")??;
+                independent_review,
+                Some(Arc::new(move |request, validate| {
+                    leader_rework::bind(
+                        rework_map.clone(),
+                        repair_spec.clone(),
+                        repair_missions.clone(),
+                        request,
+                        validate,
+                    )
+                })),
+            )
+            .with_codemode(codemode_runtime),
+        )
+        .await?;
+        let merge = mission_merge::open(data, repair).await?;
         let lifecycle = Lifecycle::new(
             root.clone(),
             workers.clone(),
@@ -418,32 +414,45 @@ fn merge_assessment_owner() -> toolkits::codemode::assessment::Owner {
             Box::pin(mission_merge::assessment_pins(root, op, parked, stop))
         }),
         assignment: |c, op, parked| {
-            let Some((r, authority)) = mission_merge::assessment_input(c, op, parked)? else {
-                return Ok(None);
-            };
-            let Some(pins) =
-                toolkits::codemode::assessment::approved_inputs(c, &r.input.build.mission_id)?
-            else {
-                return Ok(None);
-            };
-            Ok(Some(Assignment {
-                mission: r.input.build.mission_id.clone(),
-                selection: r.leader.clone(),
-                authority: format!("{pins}:{authority}"),
-                instructions: merge_instructions(&r),
-                prompt: "Assess the recorded merge conflict.".into(),
-            }))
+            Box::pin(async move {
+                let Some((r, authority)) =
+                    mission_merge::assessment_input_sqlx(&mut *c, op, parked).await?
+                else {
+                    return Ok(None);
+                };
+                let Some(pins) = toolkits::codemode::assessment::approved_inputs_sqlx(
+                    c,
+                    &r.input.build.mission_id,
+                )
+                .await?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(Assignment {
+                    mission: r.input.build.mission_id.clone(),
+                    selection: r.leader.clone(),
+                    authority: format!("{pins}:{authority}"),
+                    instructions: merge_instructions(&r),
+                    prompt: "Assess the recorded merge conflict.".into(),
+                }))
+            })
         },
         submission: merge_submission,
         // The original operation's advisory row is the sole publication. Never mark a
         // candidate accepted, schedule a repair, change a phase, or touch a Git ref here.
         publish: |c, parent, v| {
-            if mission_merge::assessment_input(c, parent, true)?.is_none()
-                || !(merge_submission(toolkits::Submitted::default()).validate)(v)
-            {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-            Ok(())
+            Box::pin(async move {
+                if mission_merge::assessment_input_sqlx(c, parent, true)
+                    .await?
+                    .is_none()
+                    || !(merge_submission(toolkits::Submitted::default()).validate)(v)
+                {
+                    return Err(reylo::sqlx::Error::Protocol(
+                        "Invalid merge assessment publication".into(),
+                    ));
+                }
+                Ok(())
+            })
         },
     }
 }
@@ -525,26 +534,30 @@ fn specify_ports(
         }),
         run,
         graph: |db, mission, build| {
-            use crate::missions::work_slices::store::{Lookup, lookup};
-            let Lookup::Found(graph) = lookup(db, mission)? else {
-                return Err(rusqlite::Error::InvalidQuery);
-            };
-            if graph.build_id != build {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-            // Include recent repairs first. Never export attempt paths or private settings.
-            let mut slices = Vec::new();
-            for item in graph.slices.iter().rev().filter(|s| !s.retired).take(64) {
-                let slice = item.slice();
-                slices.push(serde_json::json!({
-                    "id": slice.id, "project_id": slice.project_id, "title": slice.title,
-                    "depends_on": slice.depends_on, "preparation": item.state,
-                }));
-            }
-            Ok(serde_json::json!({
-                "graph_state": graph.graph_state, "recent_active_slices": slices,
-                "active_count": graph.slices.iter().filter(|s| !s.retired).count(),
-            }))
+            Box::pin(async move {
+                use crate::missions::work_slices::store::{Lookup, lookup_sqlx};
+                let Lookup::Found(graph) = lookup_sqlx(db, mission).await? else {
+                    return Err(reylo::sqlx::Error::Protocol(
+                        "Missing work slice graph".into(),
+                    ));
+                };
+                if graph.build_id != build {
+                    return Err(reylo::sqlx::Error::Protocol("Mismatched build ID".into()));
+                }
+                // Include recent repairs first. Never export attempt paths or private settings.
+                let mut slices = Vec::new();
+                for item in graph.slices.iter().rev().filter(|s| !s.retired).take(64) {
+                    let slice = item.slice();
+                    slices.push(serde_json::json!({
+                        "id": slice.id, "project_id": slice.project_id, "title": slice.title,
+                        "depends_on": slice.depends_on, "preparation": item.state,
+                    }));
+                }
+                Ok(serde_json::json!({
+                    "graph_state": graph.graph_state, "recent_active_slices": slices,
+                    "active_count": graph.slices.iter().filter(|s| !s.retired).count(),
+                }))
+            })
         },
         build_preparation: Arc::new(move |id| {
             let service = hint.get().and_then(Weak::upgrade);
@@ -689,25 +702,20 @@ async fn default_selection(
 }
 
 async fn project_location(root: PathBuf, id: String) -> Result<PathBuf, String> {
+    let mut db = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::ProjectLookup)
+        .await
+        .map_err(|_| "store_unavailable")?;
+    let row = queries::find_project_checkout::Query { project_id: &id }
+        .run(&mut db)
+        .await
+        .map_err(|_| "store_unavailable")?
+        .ok_or("unknown_project")?;
     tokio::task::spawn_blocking(move || {
-        let db = db::open(root.join("host.sqlite3"), db::Policy::ProjectLookup)
-            .map_err(|_| "store_unavailable")?;
-        let row = db
-            .query_row(
-                "SELECT root_path,common_dir FROM projects WHERE project_id=?1",
-                [&id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .map_err(|e| {
-                if matches!(e, rusqlite::Error::QueryReturnedNoRows) {
-                    "unknown_project"
-                } else {
-                    "store_unavailable"
-                }
-            })?;
-        let checkout =
-            projects::git::checkout(Path::new(&row.0)).map_err(|_| "project_unavailable")?;
-        if checkout.root != Path::new(&row.0) || checkout.common_dir != Path::new(&row.1) {
+        let checkout = projects::git::checkout(Path::new(&row.root_path))
+            .map_err(|_| "project_unavailable")?;
+        if checkout.root != Path::new(&row.root_path)
+            || checkout.common_dir != Path::new(&row.common_dir)
+        {
             return Err("project_unavailable".into());
         }
         Ok(checkout.root)
@@ -726,6 +734,7 @@ async fn prepare_completed(
     missions: Missions,
     mut stop: watch::Receiver<bool>,
 ) {
+    let database = root.join("host.sqlite3");
     while !*stop.borrow() {
         match plan.snapshot().await {
             Ok(snapshot) => {
@@ -737,36 +746,16 @@ async fn prepare_completed(
                     if *stop.borrow() {
                         break;
                     }
-                    let data = root.clone();
                     let id = turn.request_id.clone();
-                    let claimed = tokio::task::spawn_blocking(move || -> rusqlite::Result<bool> {
-                        let db = db::open(data.join("host.sqlite3"), db::Policy::Preparation)?;
-                        Ok(db.execute(
-                            "INSERT OR IGNORE INTO mission_preparations(request_id,state) VALUES (?1,'running')",
-                            [id],
-                        )? == 1)
-                    })
-                    .await;
-                    if !matches!(claimed, Ok(Ok(true))) {
+                    if !matches!(claim_preparation(&database, &id).await, Ok(true)) {
                         continue;
                     }
-                    let id = turn.request_id.clone();
                     let result = missions.prepare_from_turn(turn).await;
                     if let Err(code) = &result {
                         tracing::warn!(event="proposal_preparation_failed",request_id=%id,code=%code);
                     }
                     let state = if result.is_ok() { "done" } else { "failed" };
-                    let data = root.clone();
-                    let saved = tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
-                        let db = db::open(data.join("host.sqlite3"), db::Policy::Preparation)?;
-                        db.execute(
-                            "UPDATE mission_preparations SET state=?2 WHERE request_id=?1",
-                            params![id, state],
-                        )?;
-                        Ok(())
-                    })
-                    .await;
-                    if !matches!(saved, Ok(Ok(()))) {
+                    if finish_preparation(&database, &id, state).await.is_err() {
                         tracing::error!(event = "proposal_preparation_store_failed");
                     }
                 }
@@ -775,4 +764,22 @@ async fn prepare_completed(
         }
         tokio::select! { _=stop.changed()=>break, _=tokio::time::sleep(std::time::Duration::from_millis(500))=>{} }
     }
+}
+
+async fn claim_preparation(database: &Path, request_id: &str) -> sqlx::Result<bool> {
+    let mut db = db::connect_sqlite(database, db::Policy::Preparation).await?;
+    Ok(queries::claim_mission_preparation::Query {
+        request_id: Some(request_id),
+    }
+    .run(&mut db)
+    .await?
+        == 1)
+}
+
+async fn finish_preparation(database: &Path, request_id: &str, state: &str) -> sqlx::Result<()> {
+    let mut db = db::connect_sqlite(database, db::Policy::Preparation).await?;
+    queries::finish_mission_preparation::Query { request_id, state }
+        .run(&mut db)
+        .await?;
+    Ok(())
 }

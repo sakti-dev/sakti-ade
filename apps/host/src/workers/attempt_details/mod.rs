@@ -15,8 +15,8 @@ enum Error {
     Store,
 }
 
-impl From<rusqlite::Error> for Error {
-    fn from(_: rusqlite::Error) -> Self {
+impl From<reylo::sqlx::Error> for Error {
+    fn from(_: reylo::sqlx::Error) -> Self {
         Self::Store
     }
 }

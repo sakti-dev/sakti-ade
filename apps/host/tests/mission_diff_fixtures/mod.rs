@@ -7,7 +7,10 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::{Connection, params};
+use reylo::sqlx::{
+    self, SqlitePool,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, task::JoinHandle};
 use uuid::Uuid;
@@ -95,58 +98,91 @@ impl Fixture {
             "root": project, "common": common,
             "root_id": stamp(&project), "common_id": stamp(&common),
         });
-        let db = Connection::open(data.join("host.sqlite3")).unwrap();
-        db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
-        for schema in [
-            include_str!("../../sql/migrations/001b-plan.sql"),
-            include_str!("../../sql/migrations/004-missions.sql"),
-            include_str!("../../sql/migrations/005-delivery-gate.sql"),
-            include_str!("../../sql/migrations/007-build.sql"),
-            include_str!("../../sql/migrations/009-diffs.sql"),
-            include_str!("../../sql/migrations/startup-project-onboarding.sql"),
-        ] {
-            db.execute_batch(schema).unwrap();
-        }
-        db.execute_batch(
-            "INSERT INTO mission_proposals VALUES(1,'proposal','origin',1);
-             INSERT INTO mission_revisions VALUES('proposal',1,'{}','{}');",
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO mission_approvals VALUES(1,?,'proposal',1,'chat','{}','{}')",
-            [MISSION],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO mission_members VALUES(?,0,?,'{}')",
-            [MISSION, PROJECT],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO mission_delivery_gate VALUES(?,1,1,?)",
-            [MISSION, BUILD],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO build_authorizations VALUES(?,?,1,'{}','ready',NULL)",
-            [BUILD, MISSION],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO build_members
-             (build_id,project_id,base_branch,base_commit,branch,location,
-              directory_id,path,state)
-             VALUES(?,?,'refs/heads/main',?,?,?,?,?,'ready')",
-            params![
-                BUILD,
-                PROJECT,
-                base,
-                branch,
-                location.to_string(),
-                stamp(&tree),
-                tree.to_str().unwrap(),
-            ],
-        )
+        let db_path = data.join("host.sqlite3");
+        let seed_base = base.clone();
+        let seed_branch = branch.clone();
+        let seed_location = location.to_string();
+        let seed_tree_stamp = stamp(&tree);
+        let seed_tree_path = tree.to_str().unwrap().to_owned();
+        // Fixture creation stays synchronous for existing callers, including inside Tokio tests.
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let db = SqlitePoolOptions::new()
+                        .max_connections(1)
+                        .connect_with(
+                            SqliteConnectOptions::new()
+                                .filename(db_path)
+                                .create_if_missing(true)
+                                .foreign_keys(true),
+                        )
+                        .await
+                        .unwrap();
+                    for schema in [
+                        include_str!("../fixtures/schema/plan.sql"),
+                        include_str!("../fixtures/schema/missions.sql"),
+                        include_str!("../fixtures/schema/delivery-gate.sql"),
+                        include_str!("../fixtures/schema/build.sql"),
+                        include_str!("../fixtures/schema/diffs.sql"),
+                        include_str!("../fixtures/schema/project-onboarding.sql"),
+                    ] {
+                        sqlx::raw_sql(schema).execute(&db).await.unwrap();
+                    }
+                    sqlx::raw_sql(
+                        "INSERT INTO mission_proposals VALUES(1,'proposal','origin',1);
+                         INSERT INTO mission_revisions VALUES('proposal',1,'{}','{}');",
+                    )
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                    sqlx::query(
+                        "INSERT INTO mission_approvals VALUES(1,?,'proposal',1,'chat','{}','{}')",
+                    )
+                    .bind(MISSION)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                    sqlx::query("INSERT INTO mission_members VALUES(?,0,?,'{}')")
+                        .bind(MISSION)
+                        .bind(PROJECT)
+                        .execute(&db)
+                        .await
+                        .unwrap();
+                    sqlx::query("INSERT INTO mission_delivery_gate VALUES(?,1,1,?)")
+                        .bind(MISSION)
+                        .bind(BUILD)
+                        .execute(&db)
+                        .await
+                        .unwrap();
+                    sqlx::query("INSERT INTO build_authorizations VALUES(?,?,1,'{}','ready',NULL)")
+                        .bind(BUILD)
+                        .bind(MISSION)
+                        .execute(&db)
+                        .await
+                        .unwrap();
+                    sqlx::query(
+                        "INSERT INTO build_members
+                         (build_id,project_id,base_branch,base_commit,branch,location,
+                          directory_id,path,state)
+                         VALUES(?,?,'refs/heads/main',?,?,?,?,?,'ready')",
+                    )
+                    .bind(BUILD)
+                    .bind(PROJECT)
+                    .bind(seed_base)
+                    .bind(seed_branch)
+                    .bind(seed_location)
+                    .bind(seed_tree_stamp)
+                    .bind(seed_tree_path)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                    db.close().await;
+                });
+        })
+        .join()
         .unwrap();
         Self {
             data,
@@ -157,8 +193,17 @@ impl Fixture {
         }
     }
 
-    pub fn db(&self) -> Connection {
-        Connection::open(self.data.join("host.sqlite3")).unwrap()
+    pub async fn db(&self) -> SqlitePool {
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(self.data.join("host.sqlite3"))
+                    .create_if_missing(true)
+                    .foreign_keys(true),
+            )
+            .await
+            .unwrap()
     }
 
     pub async fn serve(&self) -> Http {
@@ -169,15 +214,17 @@ impl Fixture {
         mission_diffs::pending_wakes(&self.data).await.unwrap()
     }
 
-    pub fn counts(&self) -> (i64, i64, i64) {
-        self.db()
-            .query_row(
-                "SELECT count(*),coalesce(sum(active),0),
-                 (SELECT count(*) FROM mission_diff_pending_wakes) FROM mission_diff_incidents",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap()
+    pub async fn counts(&self) -> (i64, i64, i64) {
+        let db = self.db().await;
+        let counts = sqlx::query_as(
+            "SELECT count(*),coalesce(sum(active),0),
+             (SELECT count(*) FROM mission_diff_pending_wakes) FROM mission_diff_incidents",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        db.close().await;
+        counts
     }
 }
 

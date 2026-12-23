@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::Connection;
+use reylo::sqlx::{self, SqliteConnection};
 use serde_json::{Value, json};
 use tokio::{
     net::TcpListener,
@@ -78,19 +78,23 @@ impl Fixture {
     pub fn head(&self, i: usize) -> String {
         git(&self.repo(i), &["rev-parse", "refs/heads/main"])
     }
-    pub fn db(&self) -> Connection {
-        Connection::open(self.root.join("host.sqlite3")).unwrap()
-    }
-    pub fn count(&self) -> usize {
-        self.db()
-            .query_row("SELECT count(*) FROM lifecycle_merged_projects", [], |r| {
-                r.get(0)
-            })
+    pub async fn db(&self) -> SqliteConnection {
+        use crate::builds::db::{self, Policy};
+
+        db::connect_sqlite(&self.root.join("host.sqlite3"), Policy::Merge)
+            .await
             .unwrap()
     }
-    pub fn phase(&self) -> String {
-        self.db()
-            .query_row("SELECT phase FROM lifecycle_state", [], |r| r.get(0))
+    pub async fn count(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM lifecycle_merged_projects")
+            .fetch_one(&mut self.db().await)
+            .await
+            .unwrap()
+    }
+    pub async fn phase(&self) -> String {
+        sqlx::query_scalar("SELECT phase FROM lifecycle_state")
+            .fetch_one(&mut self.db().await)
+            .await
             .unwrap()
     }
 
@@ -139,7 +143,7 @@ impl Fixture {
             };
             Box::pin(async move { Ok(reply) })
         });
-        let service = merge::open(self.root.clone(), port).unwrap();
+        let service = merge::open(self.root.clone(), port).await.unwrap();
         Http::new(service, &self.input.build.mission_id).await
     }
 

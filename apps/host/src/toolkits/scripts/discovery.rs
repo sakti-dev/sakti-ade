@@ -7,12 +7,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rusqlite::params;
 use sakti_mission_diff::{WorktreeFiles, WorktreeIdentity, read_worktree_files};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Error, Result};
+use super::{Error, Result, queries};
 use crate::db;
 
 #[derive(Clone, Serialize)]
@@ -95,57 +94,46 @@ fn identity_matches(path: &Path, identity: &str) -> bool {
         .is_ok_and(|meta| meta.is_dir() && identity == format!("{}:{}", meta.dev(), meta.ino()))
 }
 
-pub(super) fn catalog(root: &Path, mission: &str, project: Option<&str>) -> Result<Vec<Project>> {
-    if Uuid::parse_str(mission).is_err() {
+pub(super) async fn catalog(
+    root: PathBuf,
+    mission_id: String,
+    project_id: Option<&str>,
+) -> Result<Vec<Project>> {
+    if Uuid::parse_str(&mission_id).is_err() {
         return Err(Error::Invalid);
     }
-    let db = db::open(root.join("host.sqlite3"), db::Policy::Observation)?;
-    if !db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM mission_approvals WHERE mission_id=?)",
-        [mission],
-        |row| row.get::<_, bool>(0),
-    )? {
+    let mut db = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::Observation).await?;
+    if !(queries::mission_exists::Query {
+        mission_id: &mission_id,
+    })
+    .run(&mut db)
+    .await?
+    .present
+    {
         return Err(Error::Unknown);
     }
-    let mut query = db.prepare(
-        "SELECT p.project_id,coalesce(json_extract(p.project_json,'$.name'),p.project_id),
-                m.state,m.base_commit,m.branch,m.location,m.directory_id,m.path,m.error
-           FROM mission_members p
-           LEFT JOIN mission_delivery_gate g USING(mission_id)
-           LEFT JOIN build_members m ON m.build_id=g.build_id AND m.project_id=p.project_id
-          WHERE p.mission_id=?1 AND (?2 IS NULL OR p.project_id=?2) ORDER BY p.ordinal",
-    )?;
-    let rows = query
-        .query_map(params![mission, project], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, Option<String>>(7)?,
-                row.get::<_, Option<String>>(8)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let rows = queries::list_mission_projects::Query {
+        mission_id: &mission_id,
+        project_id,
+    }
+    .run(&mut db)
+    .await?;
+    drop(db);
     let deadline = Instant::now() + Duration::from_secs(5);
-    Ok(rows
-        .into_iter()
-        .map(
-            |(id, name, state, base, branch, location, stamp, path, error)| {
+    tokio::task::spawn_blocking(move || {
+        rows.into_iter()
+            .map(|row| {
                 let mut project = Project {
-                    id,
-                    name,
+                    id: row.project_id,
+                    name: row.name,
                     notice: None,
                     directory: None,
                     scripts: Vec::new(),
                     splits: Vec::new(),
                     manager: "npm",
                 };
-                if state.as_deref() != Some("ready") {
-                    project.notice = Some(match error.as_deref() {
+                if row.state.as_deref() != Some("ready") {
+                    project.notice = Some(match row.error.as_deref() {
                         Some("project_unavailable") => "Sakti can’t access the Project checkout.",
                         Some(_) => "Sakti couldn’t prepare a working copy for this Mission.",
                         None => "The Mission’s working copy isn’t ready yet.",
@@ -156,16 +144,17 @@ pub(super) fn catalog(root: &Path, mission: &str, project: Option<&str>) -> Resu
                     Uuid::parse_str(&project.id).ok()?;
                     let directory = root
                         .join("missions")
-                        .join(mission)
+                        .join(&mission_id)
                         .join("worktrees")
                         .join(&project.id);
-                    if directory.as_os_str() != Path::new(path.as_deref()?).as_os_str()
-                        || !identity_matches(&directory, stamp.as_deref()?)
+                    let stamp = row.directory_id.as_deref()?;
+                    if directory.as_os_str() != Path::new(row.path.as_deref()?).as_os_str()
+                        || !identity_matches(&directory, stamp)
                     {
                         return None;
                     }
-                    let (device, inode) = stamp.as_deref()?.split_once(':')?;
-                    let location: Location = serde_json::from_str(location.as_deref()?).ok()?;
+                    let (device, inode) = stamp.split_once(':')?;
+                    let location: Location = serde_json::from_str(row.location.as_deref()?).ok()?;
                     if !identity_matches(&location.common, &location.common_id) {
                         return None;
                     }
@@ -174,8 +163,8 @@ pub(super) fn catalog(root: &Path, mission: &str, project: Option<&str>) -> Resu
                         canonical_common_dir: location.common,
                         device: device.parse().ok()?,
                         inode: inode.parse().ok()?,
-                        expected_ref: format!("refs/heads/{}", branch.as_deref()?),
-                        build_base_commit: base.clone()?,
+                        expected_ref: format!("refs/heads/{}", row.branch.as_deref()?),
+                        build_base_commit: row.base_commit?,
                     })
                 };
                 let Some(identity) = load() else {
@@ -184,22 +173,26 @@ pub(super) fn catalog(root: &Path, mission: &str, project: Option<&str>) -> Resu
                     return project;
                 };
                 populate(project, &identity, deadline)
-            },
-        )
-        .collect())
+            })
+            .collect()
+    })
+    .await
+    .map_err(|_| Error::Unavailable)
 }
 
-pub(super) fn project_catalog(root: &Path, project: &str) -> Result<Vec<Project>> {
+pub(super) async fn project_catalog(root: &Path, project: &str) -> Result<Vec<Project>> {
     if Uuid::parse_str(project).is_err() {
         return Err(Error::Invalid);
     }
-    let db = db::open(root.join("host.sqlite3"), db::Policy::Observation)?;
+    let mut db = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::Observation).await?;
     let deadline = Instant::now() + Duration::from_secs(5);
-    let (name, identity) = crate::projects::repository::registered(&db, project, deadline)
-        .map_err(|error| match error {
-            crate::projects::repository::Error::Unknown => Error::Unknown,
-            crate::projects::repository::Error::Unavailable => Error::Unavailable,
-        })?;
+    let (name, identity) =
+        crate::projects::repository::registered_async(&mut db, project, deadline)
+            .await
+            .map_err(|error| match error {
+                crate::projects::repository::Error::Unknown => Error::Unknown,
+                crate::projects::repository::Error::Unavailable => Error::Unavailable,
+            })?;
     let project = Project {
         id: project.to_owned(),
         name,
@@ -209,7 +202,9 @@ pub(super) fn project_catalog(root: &Path, project: &str) -> Result<Vec<Project>
         splits: Vec::new(),
         manager: "npm",
     };
-    Ok(vec![populate(project, &identity, deadline)])
+    tokio::task::spawn_blocking(move || vec![populate(project, &identity, deadline)])
+        .await
+        .map_err(|_| Error::Unavailable)
 }
 
 fn populate(mut project: Project, identity: &WorktreeIdentity, deadline: Instant) -> Project {

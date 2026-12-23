@@ -7,7 +7,10 @@ mod support;
 
 use agent_toolkits_fixtures::Host;
 use reqwest::Method;
-use rusqlite::{Connection, params};
+use reylo::sqlx::{
+    self,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt};
 use support::{Case, MISSION, id};
@@ -15,9 +18,9 @@ use support::{Case, MISSION, id};
 const LIST: &str = "/v1/workspace/recovery";
 const RESUME: &str = "/v1/workspace/recovery/resume-all";
 
-fn setup() -> (Case, Value) {
+async fn setup() -> (Case, Value) {
     let case = Case::new();
-    let mission = case.schema4_with_checkouts(false);
+    let mission = case.seed_with_checkouts(false);
     let python = fs::read_link(case.0.join("python3")).unwrap();
     let peer = case.0.join("onboarding-pi-peer"); // shared Host launcher override
     fs::write(
@@ -41,14 +44,25 @@ fn setup() -> (Case, Value) {
     )
     .unwrap();
     // This fixture's immutable initial selection is also the graph owner.
-    let db = Connection::open(case.database()).unwrap();
-    db.execute(
-        "UPDATE mission_approvals SET selection_json=?",
-        [json!({"profile_id":null,
-        "configuration":{"agent_id":"pi","model":"fixture/a","options":{}}})
-        .to_string()],
-    )
-    .unwrap();
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(case.database())
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE mission_approvals SET selection_json=?")
+        .bind(
+            json!({"profile_id":null,
+            "configuration":{"agent_id":"pi","model":"fixture/a","options":{}}})
+            .to_string(),
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
     (case, mission)
 }
 fn rows(case: &Case) -> Vec<Value> {
@@ -92,7 +106,7 @@ fn req(m: &Value, t: &Value) -> Value {
 }
 #[tokio::test]
 async fn model_switch_and_restart_preserve_authorized_history_without_repeating_standing_text() {
-    let (case, m) = setup();
+    let (case, m) = setup().await;
     let h = ready(&case).await;
     chat(&h, "Keep the green status light.", "a", "completed").await;
     chat(&h, "What color?", "a", "completed").await;
@@ -129,7 +143,7 @@ async fn model_switch_and_restart_preserve_authorized_history_without_repeating_
 }
 #[tokio::test]
 async fn recovery_replays_exact_receipt_but_not_prompt_and_never_retries_ambiguous_effects() {
-    let (case, m) = setup();
+    let (case, m) = setup().await;
     let h = ready(&case).await;
     chat(&h, "Keep the approved scope.", "a", "completed").await;
     fs::write(case.0.join("before-offer"), "").unwrap();
@@ -175,35 +189,50 @@ async fn recovery_replays_exact_receipt_but_not_prompt_and_never_retries_ambiguo
 }
 #[tokio::test]
 async fn stale_revision_and_unresolved_approvals_never_dispatch_or_move_receipts() {
-    let (case, m) = setup();
+    let (case, m) = setup().await;
     let h = ready(&case).await;
     fs::write(case.0.join("before-offer"), "").unwrap();
     let t = chat(&h, "Review these changes.", "a", "failed").await;
     let target = req(&m, &t);
-    let c = Connection::open(case.database()).unwrap();
+    let c = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(case.database())
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
     let approval = id();
-    c.execute("INSERT INTO codemode_pending_approvals(approval_id,scope,conversation_id,turn_id,script_id,tool_name,title,summary,
-        can_switch_mode,status,created_ms) VALUES (?1,'specify',?2,?3,'fixture','write','Write','Already pending',0,'pending',0)",
-        params![approval,m["conversation_id"].as_str().unwrap(),t["turn_id"].as_str().unwrap()]).unwrap();
+    sqlx::query("INSERT INTO codemode_pending_approvals(approval_id,scope,conversation_id,turn_id,script_id,tool_name,title,summary,
+        can_switch_mode,status,created_ms) VALUES (?1,'specify',?2,?3,'fixture','write','Write','Already pending',0,'pending',0)")
+        .bind(&approval)
+        .bind(m["conversation_id"].as_str().unwrap())
+        .bind(t["turn_id"].as_str().unwrap())
+        .execute(&c)
+        .await
+        .unwrap();
     assert_eq!(
         h.post(RESUME, &target, 200).await["results"][0]["outcome"],
         "blocked"
     );
     assert_eq!(
-        c.query_row(
+        sqlx::query_scalar::<_, String>(
             "SELECT status FROM codemode_pending_approvals WHERE approval_id=?",
-            [&approval],
-            |r| r.get::<_, String>(0)
         )
+        .bind(&approval)
+        .fetch_one(&c)
+        .await
         .unwrap(),
         "pending"
     );
     // Resolve the fixture card explicitly, not through workspace recovery.
-    c.execute(
-        "UPDATE codemode_pending_approvals SET status='denied' WHERE approval_id=?",
-        [&approval],
-    )
-    .unwrap();
+    sqlx::query("UPDATE codemode_pending_approvals SET status='denied' WHERE approval_id=?")
+        .bind(&approval)
+        .execute(&c)
+        .await
+        .unwrap();
+    c.close().await;
     let spec = format!("{MISSION}/specification");
     h.request(
         Method::PUT,
@@ -236,7 +265,7 @@ async fn stale_revision_and_unresolved_approvals_never_dispatch_or_move_receipts
 
 #[tokio::test]
 async fn specify_build_in_review_and_done_share_chat_not_old_authority() {
-    let (case, m) = setup();
+    let (case, m) = setup().await;
     let h = ready(&case).await;
     let spec_turn = chat(&h, "Keep the approved scope.", "a", "completed").await;
     let spec = format!("{MISSION}/specification");
@@ -264,41 +293,66 @@ async fn specify_build_in_review_and_done_share_chat_not_old_authority() {
         )
         .await;
     h.poll(&build, |v| v["status"] == "ready").await;
-    let db = Connection::open(case.database()).unwrap();
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(case.database())
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
     let bid = b["build_id"].as_str().unwrap();
-    db.execute(
+    sqlx::query(
         "INSERT OR IGNORE INTO lifecycle_state(build_id,phase,round,version) VALUES(?,'build',1,1)",
-        [bid],
     )
+    .bind(bid)
+    .execute(&db)
+    .await
     .unwrap();
-    support::until(
-        || {
-            db.query_row(
-                "SELECT NOT EXISTS(SELECT 1 FROM slice_generations WHERE state='planning')
-        AND NOT EXISTS(SELECT 1 FROM specify_turns WHERE state IN ('queued','running'))",
-                [],
-                |r| r.get::<_, bool>(0),
-            )
-            .unwrap()
-        },
-        "graph settled",
-    )
-    .await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let settled: i64 = sqlx::query_scalar(
+            "SELECT NOT EXISTS(SELECT 1 FROM slice_generations WHERE state='planning')
+             AND NOT EXISTS(SELECT 1 FROM specify_turns WHERE state IN ('queued','running'))",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        if settled != 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out: graph settled"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     let build_turn = chat(&h, "Discuss the active Build.", "a", "completed").await;
 
     // The lifecycle fixture owns phase advancement, not the Leader. Pause the
     // Host between transitions; keep the real Build and its immutable pins.
     h.stop().await;
-    assert_eq!(db.execute("UPDATE lifecycle_state SET phase='in_review',review_id=?,version=version+1 WHERE build_id=?",params![id(),bid]).unwrap(),1);
+    assert_eq!(
+        sqlx::query("UPDATE lifecycle_state SET phase='in_review',review_id=?,version=version+1 WHERE build_id=?")
+            .bind(id())
+            .bind(bid)
+            .execute(&db)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
     let h = ready(&case).await;
     let review_turn = chat(&h, "Review the frozen work.", "a", "completed").await;
     h.stop().await;
     assert_eq!(
-        db.execute(
-            "UPDATE lifecycle_state SET phase='done',version=version+1 WHERE build_id=?",
-            [bid]
-        )
-        .unwrap(),
+        sqlx::query("UPDATE lifecycle_state SET phase='done',version=version+1 WHERE build_id=?")
+            .bind(bid)
+            .execute(&db)
+            .await
+            .unwrap()
+            .rows_affected(),
         1
     );
     let h = ready(&case).await;
@@ -319,13 +373,12 @@ async fn specify_build_in_review_and_done_share_chat_not_old_authority() {
                 .iter()
                 .any(|r| r["turn_id"] == t["turn_id"])
         );
-        let input: String = db
-            .query_row(
-                "SELECT seal FROM leader_session_turns WHERE turn_id=?",
-                [t["turn_id"].as_str().unwrap()],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let input: String =
+            sqlx::query_scalar("SELECT seal FROM leader_session_turns WHERE turn_id=?")
+                .bind(t["turn_id"].as_str().unwrap())
+                .fetch_one(&db)
+                .await
+                .unwrap();
         let s: Value = serde_json::from_str(&input).unwrap();
         assert_eq!(s["position"]["conversation_id"], m["conversation_id"]);
         assert_eq!(s["stamp"]["delivery_phase"], phase);
@@ -339,22 +392,23 @@ async fn specify_build_in_review_and_done_share_chat_not_old_authority() {
         );
     }
     assert_eq!(
-        db.query_row(
-            "SELECT phase FROM lifecycle_state WHERE build_id=?",
-            [bid],
-            |r| r.get::<_, String>(0)
-        )
-        .unwrap(),
+        sqlx::query_scalar::<_, String>("SELECT phase FROM lifecycle_state WHERE build_id=?")
+            .bind(bid)
+            .fetch_one(&db)
+            .await
+            .unwrap(),
         "done"
     );
     assert_eq!(
-        db.query_row(
+        sqlx::query_scalar::<_, u32>(
             "SELECT count(*) FROM codemode_runs WHERE turn_id=? AND status='completed'",
-            [done["turn_id"].as_str().unwrap()],
-            |r| r.get::<_, u32>(0)
         )
+        .bind(done["turn_id"].as_str().unwrap())
+        .fetch_one(&db)
+        .await
         .unwrap(),
         1
     );
+    db.close().await;
     h.stop().await;
 }

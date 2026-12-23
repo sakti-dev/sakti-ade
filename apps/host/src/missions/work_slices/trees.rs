@@ -8,7 +8,7 @@ use crate::builds::{
     git::{self, G, Location, Stop},
     prepare::{registration, verify, verify_identity},
 };
-use rusqlite::{Error, TransactionBehavior, params};
+use reylo::sqlx;
 use sakti_protocol::{BuildPreparationError as E, BuildWorktree, WorktreePreparationStatus};
 use std::{
     fs,
@@ -69,36 +69,38 @@ impl Scheduler {
         git::tip(&loc.root, &format!("refs/heads/{}", member.branch), stop).await
     }
 
-    async fn stamp(&self, job: &Job, stamp: String) -> rusqlite::Result<()> {
+    async fn stamp(&self, job: &Job, stamp: String) -> sqlx::Result<()> {
         let saved = job.clone();
         self.store
-            .db(move |db| {
-                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            .write(crate::db::Policy::Worker, async move |tx| {
                 let target = &saved.target;
-                if store::ledger(&tx, &target.ledger.build)?.as_ref() != Some(&target.ledger)
-                    || tx.execute(
+                if store::ledger_sqlx(tx, &target.ledger.build).await?.as_ref()
+                    != Some(&target.ledger)
+                    || sqlx::query(
                         "UPDATE slice_attempts SET directory_id=?
                      WHERE attempt_id=? AND build_id=? AND slice_id=? AND path=? AND branch=?
                        AND base_commit=? AND state='preparing' AND directory_id IS NULL",
-                        params![
-                            stamp,
-                            saved.attempt.attempt_id,
-                            target.ledger.build,
-                            target.slice,
-                            saved.attempt.path,
-                            saved.attempt.branch,
-                            saved.attempt.base_commit
-                        ],
-                    )? != 1
+                    )
+                    .bind(&stamp)
+                    .bind(&saved.attempt.attempt_id)
+                    .bind(&target.ledger.build)
+                    .bind(&target.slice)
+                    .bind(&saved.attempt.path)
+                    .bind(&saved.attempt.branch)
+                    .bind(&saved.attempt.base_commit)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected()
+                        != 1
                 {
-                    return Err(Error::InvalidQuery);
+                    return Err(store::invalid_query());
                 }
-                tx.commit()
+                Ok(())
             })
             .await
     }
 
-    pub(crate) async fn prepare(&self, job: Job, stop: &Stop) -> rusqlite::Result<()> {
+    pub(crate) async fn prepare(&self, job: Job, stop: &Stop) -> sqlx::Result<()> {
         let outcome = self.reconcile(&job, stop).await;
         if stopping(stop) || matches!(outcome, Err(E::HostInterrupted)) {
             // Keep the same reservation. Startup will inspect Git rather than replay a command.
@@ -118,15 +120,15 @@ impl Scheduler {
             )
         });
         self.store
-            .db(move |db| {
-                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            .write(crate::db::Policy::Worker, async move |tx| {
                 if job.prepared
-                    && store::installed(&tx)?
-                    && tx.query_row(
+                    && store::installed_sqlx(tx).await?
+                    && sqlx::query_scalar::<_, bool>(
                         "SELECT EXISTS(SELECT 1 FROM lifecycle_worker_attempts WHERE attempt_id=?)",
-                        [&job.attempt.attempt_id],
-                        |r| r.get::<_, bool>(0),
-                    )?
+                    )
+                    .bind(&job.attempt.attempt_id)
+                    .fetch_one(&mut *tx)
+                    .await?
                 {
                     return Ok(());
                 }
@@ -135,14 +137,21 @@ impl Scheduler {
                 } else {
                     "preparing"
                 };
-                if tx.execute(
+                if sqlx::query(
                     "UPDATE slice_attempts SET state=?,error_code=? WHERE attempt_id=? AND state=?",
-                    params![state, error, job.attempt.attempt_id, previous],
-                )? != 1
+                )
+                .bind(state)
+                .bind(error)
+                .bind(&job.attempt.attempt_id)
+                .bind(previous)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                    != 1
                 {
-                    return Err(Error::InvalidQuery);
+                    return Err(store::invalid_query());
                 }
-                tx.commit()
+                Ok(())
             })
             .await?;
         if let (Some(warm_indexes), Some((Some(project), path))) = (self.warm_indexes.get(), warm) {

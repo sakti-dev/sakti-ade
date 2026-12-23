@@ -282,13 +282,23 @@ fn candidate(s: &Session) -> bool {
             || s.notice.as_deref() == Some("Host restarted. Send a message to continue."))
 }
 
-fn has_effects(conn: &Connection, mission: &str, attempt: &str) -> Result<bool> {
-    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM codemode_runs WHERE scope='onboarding' AND conversation_id=?1 AND turn_id=?2)
-        OR EXISTS(SELECT 1 FROM codemode_pending_approvals WHERE scope='onboarding' AND conversation_id=?1 AND turn_id=?2)",
-        (mission, attempt), |r| r.get(0))?)
+async fn has_effects(conn: &mut SqliteConnection, mission: &str, attempt: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM codemode_runs WHERE scope='onboarding' AND conversation_id=?1 AND turn_id=?2)
+         OR EXISTS(SELECT 1 FROM codemode_pending_approvals WHERE scope='onboarding' AND conversation_id=?1 AND turn_id=?2)",
+    )
+    .bind(mission)
+    .bind(attempt)
+    .fetch_one(conn)
+    .await?)
 }
 
-fn reason(conn: &Connection, root: &Path, mission: &str, s: &Session) -> Result<Option<String>> {
+async fn reason(
+    conn: &mut SqliteConnection,
+    root: &Path,
+    mission: &str,
+    s: &Session,
+) -> Result<Option<String>> {
     if s.restart_interrupted {
         return Ok(Some(UNKNOWN.into()));
     }
@@ -298,12 +308,14 @@ fn reason(conn: &Connection, root: &Path, mission: &str, s: &Session) -> Result<
     let Some(last) = s.history.last() else {
         return Ok(Some(UNKNOWN.into()));
     };
-    let approval: bool = conn.query_row(
+    let approval: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM codemode_pending_approvals
         WHERE scope='onboarding' AND conversation_id=? AND turn_id=?)",
-        (mission, &s.attempt),
-        |r| r.get(0),
-    )?;
+    )
+    .bind(mission)
+    .bind(&s.attempt)
+    .fetch_one(&mut *conn)
+    .await?;
     if approval
         || s.pending_dirty_commit.is_some()
         || s.integration_oid.is_some()
@@ -337,7 +349,11 @@ fn reason(conn: &Connection, root: &Path, mission: &str, s: &Session) -> Result<
                 .into(),
         ));
     }
-    if let Err(code) = witness.validate(root, seal.selection.configuration.model.as_deref()) {
+    let witness = witness.clone();
+    let root = root.to_owned();
+    let model = seal.selection.configuration.model.clone();
+    let validated = blocking(move || Ok(witness.validate(&root, model.as_deref()))).await?;
+    if let Err(code) = validated {
         return Ok(Some(
             match code {
                 Code::AuthRequired => {
@@ -351,7 +367,7 @@ fn reason(conn: &Connection, root: &Path, mission: &str, s: &Session) -> Result<
     if last.continuation_ids.last().or(last.turn_id.as_ref()) != Some(&s.attempt)
         || last.completed != Some(false)
         || !last.assistant.is_empty()
-        || has_effects(conn, mission, &s.attempt)?
+        || has_effects(conn, mission, &s.attempt).await?
     {
         return Ok(Some(UNKNOWN.into()));
     }
@@ -367,45 +383,38 @@ async fn list(State(service): State<Service>) -> Response {
         .cloned()
         .collect::<std::collections::HashSet<_>>();
     let roles = service.role_recovery.clone();
-    let rows = blocking(move || {
-        let conn = db::open(service.root.join("host.sqlite3"), db::Policy::Observation)?;
+    let rows = async {
+        let mut conn =
+            db::connect_sqlite(&service.root.join("host.sqlite3"), db::Policy::Observation).await?;
         // Materialize and drop the read statement first. reason() may inspect the
         // provider's private runtime on disk; don't pin a WAL snapshot across it.
-        let candidates = {
-            let mut stmt = conn.prepare(
-                "SELECT m.mission_id,p.project_id,p.name FROM onboarding_missions m
-                 JOIN projects p USING(project_id) JOIN project_onboarding o USING(project_id)
-                 WHERE json_extract(o.document,'$.state')='failed' ORDER BY m.mission_id",
-            )?;
-            stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        };
+        let candidates: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT m.mission_id,p.project_id,p.name FROM onboarding_missions m
+             JOIN projects p USING(project_id) JOIN project_onboarding o USING(project_id)
+             WHERE json_extract(o.document,'$.state')='failed' ORDER BY m.mission_id",
+        )
+        .fetch_all(&mut conn)
+        .await?;
         let mut items = vec![];
         for (mission, project, name) in candidates {
             if active.contains(&project) || !valid_id(&mission) {
                 continue;
             }
-            let Some(s) = load(&conn, &project)? else {
+            let Some(s) = load(&mut conn, &project).await? else {
                 continue;
             };
             if !candidate(&s) || !valid_id(&s.attempt) {
                 continue;
             }
-            let blocker = reason(&conn, &service.root, &mission, &s)?;
+            let blocker = reason(&mut conn, &service.root, &mission, &s).await?;
             items.push(
                 json!({"scope":"onboarding","mission_id":mission,"attempt_id":s.attempt,
                 "title":if name.trim().is_empty() {"Project onboarding"} else {&name},
                 "state":if blocker.is_some() {"blocked"} else {"resumable"}, "reason":blocker}),
             );
         }
-        Ok(items)
-    })
+        Ok::<_, Error>(items)
+    }
     .await;
     response(
         async {
@@ -471,35 +480,34 @@ async fn resume(
     )
 }
 
-fn db_at(service: &Service) -> Result<Connection> {
-    Ok(db::open(
-        service.root.join("host.sqlite3"),
-        db::Policy::Delivery,
-    )?)
+async fn db_at(service: &Service) -> Result<SqliteConnection> {
+    Ok(db::connect_sqlite(&service.root.join("host.sqlite3"), db::Policy::Delivery).await?)
 }
 
 async fn process(service: Service, sub: Submission) -> Result<Value> {
     let canonical = serde_json::to_string(&sub.items)?;
-    let svc = service.clone();
     let id = sub.request_id.clone();
-    blocking(move || {
-        let mut c = db_at(&svc)?;
-        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO workspace_recovery_requests VALUES (?,?)",
-            (&id, &canonical),
-        )?;
-        let saved: String = tx.query_row(
-            "SELECT targets FROM workspace_recovery_requests WHERE request_id=?",
-            [&id],
-            |r| r.get(0),
-        )?;
-        if saved != canonical {
-            return Err(Error::Conflict);
-        }
-        tx.commit()?;
-        Ok(())
-    })
+    db::write_sqlite_with(
+        &service.root.join("host.sqlite3"),
+        db::Policy::Delivery,
+        async |tx| {
+            sqlx::query("INSERT OR IGNORE INTO workspace_recovery_requests VALUES (?,?)")
+                .bind(&id)
+                .bind(&canonical)
+                .execute(&mut *tx)
+                .await?;
+            let saved: String = sqlx::query_scalar(
+                "SELECT targets FROM workspace_recovery_requests WHERE request_id=?",
+            )
+            .bind(&id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if saved != canonical {
+                return Err(Error::Conflict);
+            }
+            Ok::<_, Error>(())
+        },
+    )
     .await?;
     let mut results = Vec::new();
     for target in sub.items {
@@ -538,34 +546,35 @@ async fn process(service: Service, sub: Submission) -> Result<Value> {
 }
 
 async fn stored(service: &Service, request: &str, target: &Target) -> Result<Option<Value>> {
-    let root = service.root.clone();
-    let request = request.to_owned();
-    let target = target.clone();
-    blocking(move || {
-        let c = db::open(root.join("host.sqlite3"), db::Policy::Observation)?;
-        receipt(&c, &request, &target)
-    })
-    .await
+    let mut c =
+        db::connect_sqlite(&service.root.join("host.sqlite3"), db::Policy::Observation).await?;
+    receipt(&mut c, request, target).await
 }
 
-fn receipt(c: &Connection, id: &str, t: &Target) -> Result<Option<Value>> {
+async fn receipt(c: &mut SqliteConnection, id: &str, t: &Target) -> Result<Option<Value>> {
     // Scope lives in the immutable request, not the five-column legacy result.
     // Check the whole tuple even on an internal call with a cached result.
-    let member: bool = c.query_row(
+    let member: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM workspace_recovery_requests q,json_each(q.targets) j
          WHERE q.request_id=?1 AND json_extract(j.value,'$.scope')=?2
          AND json_extract(j.value,'$.mission_id')=?3 AND json_extract(j.value,'$.attempt_id')=?4)",
-        (id, &t.scope, &t.mission_id, &t.attempt_id),
-        |r| r.get(0),
-    )?;
+    )
+    .bind(id)
+    .bind(&t.scope)
+    .bind(&t.mission_id)
+    .bind(&t.attempt_id)
+    .fetch_one(&mut *c)
+    .await?;
     if !member {
         return Err(Error::Store);
     }
-    let saved = c.query_row(
+    let saved: Option<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT attempt_id,outcome,reason FROM workspace_recovery_results WHERE request_id=? AND mission_id=?",
-        (id, &t.mission_id),
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)),
-    ).optional()?;
+    )
+    .bind(id)
+    .bind(&t.mission_id)
+    .fetch_optional(&mut *c)
+    .await?;
     let Some((attempt, outcome, reason)) = saved else {
         return Ok(None);
     };
@@ -584,34 +593,31 @@ fn receipt(c: &Connection, id: &str, t: &Target) -> Result<Option<Value>> {
 }
 
 async fn one(service: &Service, request: String, target: Target) -> Result<Value> {
-    let svc = service.clone();
-    let id = request.clone();
-    let t = target.clone();
-    let (cached, project, frozen) = blocking(move || {
-        let c = db_at(&svc)?;
-        if let Some(v) = receipt(&c, &id, &t)? {
-            return Ok((Some(v), None, None));
-        }
-        let project: Option<String> = c
-            .query_row(
-                "SELECT project_id FROM onboarding_missions WHERE mission_id=?",
-                [&t.mission_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let frozen = if let Some(key) = &project
-            && let Some(s) = load(&c, key)?
-            && s.attempt == t.attempt_id
-            && candidate(&s)
-            && reason(&c, &svc.root, &t.mission_id, &s)?.is_none()
-        {
-            s.history.last().and_then(|e| e.selection.clone())
+    let (cached, project, frozen) = {
+        let mut c = db_at(service).await?;
+        if let Some(v) = receipt(&mut c, &request, &target).await? {
+            (Some(v), None, None)
         } else {
-            None
-        };
-        Ok((None, project, frozen))
-    })
-    .await?;
+            let project: Option<String> =
+                sqlx::query_scalar("SELECT project_id FROM onboarding_missions WHERE mission_id=?")
+                    .bind(&target.mission_id)
+                    .fetch_optional(&mut c)
+                    .await?;
+            let frozen = if let Some(key) = &project
+                && let Some(s) = load(&mut c, key).await?
+                && s.attempt == target.attempt_id
+                && candidate(&s)
+                && reason(&mut c, &service.root, &target.mission_id, &s)
+                    .await?
+                    .is_none()
+            {
+                s.history.last().and_then(|e| e.selection.clone())
+            } else {
+                None
+            };
+            (None, project, frozen)
+        }
+    };
     if let Some(v) = cached {
         return Ok(v);
     }
@@ -631,96 +637,120 @@ async fn one(service: &Service, request: String, target: Target) -> Result<Value
         }
         _ => None,
     };
-    let svc = service.clone();
     let mission = target.mission_id.clone();
-    let (result, launchable) = blocking(move || {
-        let mut c = db_at(&svc)?;
-        if let Some(v) = receipt(&c, &request, &target)? {
-            return Ok((v, None));
-        }
-        let mut prepared = None;
-        let mut outcome = "stale";
-        let mut message = Some(STALE.to_owned());
-        if let Some(key) = project
-            && !active
-            && mission_id(&c, &key)?.as_ref() == Some(&target.mission_id)
-            && let Some(old) = c
-                .query_row(
+    let (result, launchable) = {
+        let mut c = db_at(service).await?;
+        if let Some(v) = receipt(&mut c, &request, &target).await? {
+            (v, None)
+        } else {
+            let mut prepared = None;
+            let mut outcome = "stale";
+            let mut message = Some(STALE.to_owned());
+            if let Some(key) = project
+                && !active
+                && mission_id(&mut c, &key).await?.as_ref() == Some(&target.mission_id)
+                && let Some(old) = sqlx::query_scalar::<_, String>(
                     "SELECT document FROM project_onboarding WHERE project_id=?",
-                    [&key],
-                    |row| row.get::<_, String>(0),
                 )
-                .optional()?
-        {
-            let mut s: Session = serde_json::from_str(&old)?;
-            if candidate(&s) && s.attempt == target.attempt_id {
-                outcome = "blocked";
-                message = reason(&c, &svc.root, &target.mission_id, &s)?;
-                if message.is_none() {
-                    if let Some(sel) = approved {
-                        // Git inspection must not hold a SQLite write lock. The
-                        // mutation lock covers this project; CAS the exact saved
-                        // document and effect records in the short commit below.
-                        let next = (|| {
-                            let repo = checkout(&c, &key)?;
-                            let mid =
-                                Uuid::parse_str(&target.mission_id).map_err(|_| Error::Invalid)?;
-                            let path = svc
-                                .root
-                                .join("onboarding-worktrees")
-                                .join(&target.mission_id);
-                            let prompt = s.history.last().ok_or(Error::Conflict)?.user.clone();
-                            prepare_turn(
-                                &c, &svc.root, &key, mid, path, repo, &mut s, sel, prompt, true,
-                            )
-                        })();
-                        match next {
-                            Ok(Next::Run(req, turn)) => prepared = Some((key, old, s, req, turn)),
-                            Err(Error::Store) => return Err(Error::Store),
-                            _ => message = Some(DRAFT.into()),
+                .bind(&key)
+                .fetch_optional(&mut c)
+                .await?
+            {
+                let s: Session = serde_json::from_str(&old)?;
+                if candidate(&s) && s.attempt == target.attempt_id {
+                    outcome = "blocked";
+                    message = reason(&mut c, &service.root, &target.mission_id, &s).await?;
+                    if message.is_none() {
+                        if let Some(sel) = approved {
+                            // Git inspection must not hold a SQLite write lock. The
+                            // mutation lock covers this project; CAS the exact saved
+                            // document and effect records in the short commit below.
+                            let next = async {
+                                let repo = checkout(&mut c, &key).await?;
+                                let mid = Uuid::parse_str(&target.mission_id)
+                                    .map_err(|_| Error::Invalid)?;
+                                let path = service
+                                    .root
+                                    .join("onboarding-worktrees")
+                                    .join(&target.mission_id);
+                                let prompt = s.history.last().ok_or(Error::Conflict)?.user.clone();
+                                prepare_turn(
+                                    &mut c,
+                                    &service.root,
+                                    &key,
+                                    mid,
+                                    path,
+                                    repo,
+                                    s,
+                                    sel,
+                                    prompt,
+                                    true,
+                                )
+                                .await
+                            }
+                            .await;
+                            match next {
+                                Ok((s, Next::Run(req, turn))) => {
+                                    prepared = Some((key, old, s, req, turn))
+                                }
+                                Err(Error::Store) => return Err(Error::Store),
+                                _ => message = Some(DRAFT.into()),
+                            }
+                        } else {
+                            message = Some(SELECT.into());
                         }
-                    } else {
-                        message = Some(SELECT.into());
                     }
                 }
             }
+            drop(c);
+            db::write_sqlite_with(
+                &service.root.join("host.sqlite3"),
+                db::Policy::Delivery,
+                async |tx| {
+                    if let Some(v) = receipt(&mut *tx, &request, &target).await? {
+                        return Ok::<_, Error>((v, None));
+                    }
+                    let mut launchable = None;
+                    if let Some((key, old, s, req, turn)) = prepared {
+                        if has_effects(&mut *tx, &target.mission_id, &target.attempt_id).await? {
+                            message = Some(UNKNOWN.into());
+                        } else if mission_id(&mut *tx, &key).await?.as_ref()
+                            == Some(&target.mission_id)
+                            && sqlx::query(
+                                "UPDATE project_onboarding SET document=?1 WHERE project_id=?2 AND document=?3",
+                            )
+                            .bind(serde_json::to_string(&s)?)
+                            .bind(&key)
+                            .bind(&old)
+                            .execute(&mut *tx)
+                            .await?
+                            .rows_affected()
+                                == 1
+                        {
+                            launchable = Some((key, req, turn));
+                            outcome = "resumed";
+                        } else {
+                            outcome = "stale";
+                            message = Some(STALE.into());
+                        }
+                    }
+                    sqlx::query("INSERT INTO workspace_recovery_results VALUES (?,?,?,?,?)")
+                        .bind(&request)
+                        .bind(&target.mission_id)
+                        .bind(&target.attempt_id)
+                        .bind(outcome)
+                        .bind(&message)
+                        .execute(&mut *tx)
+                        .await?;
+                    let result = receipt(&mut *tx, &request, &target)
+                        .await?
+                        .ok_or(Error::Store)?;
+                    Ok((result, launchable))
+                },
+            )
+            .await?
         }
-        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(v) = receipt(&tx, &request, &target)? {
-            return Ok((v, None));
-        }
-        let mut launchable = None;
-        if let Some((key, old, s, req, turn)) = prepared {
-            if has_effects(&tx, &target.mission_id, &target.attempt_id)? {
-                message = Some(UNKNOWN.into());
-            } else if mission_id(&tx, &key)?.as_ref() == Some(&target.mission_id)
-                && tx.execute(
-                    "UPDATE project_onboarding SET document=?1 WHERE project_id=?2 AND document=?3",
-                    (serde_json::to_string(&s)?, &key, &old),
-                )? == 1
-            {
-                launchable = Some((key, req, turn));
-                outcome = "resumed";
-            } else {
-                outcome = "stale";
-                message = Some(STALE.into());
-            }
-        }
-        tx.execute(
-            "INSERT INTO workspace_recovery_results VALUES (?,?,?,?,?)",
-            (
-                &request,
-                &target.mission_id,
-                &target.attempt_id,
-                outcome,
-                &message,
-            ),
-        )?;
-        let result = receipt(&tx, &request, &target)?.ok_or(Error::Store)?;
-        tx.commit()?;
-        Ok((result, launchable))
-    })
-    .await?;
+    };
     if let Some((key, req, turn)) = launchable {
         launch(service.clone(), key, mission, *req, *turn).await;
     }
@@ -742,17 +772,10 @@ pub(super) async fn dispatchable(
     {
         return false;
     }
-    let (svc, key, mission, attempt, frozen) = (
-        service.clone(),
-        key.to_owned(),
-        mission.to_owned(),
-        attempt.to_owned(),
-        frozen.clone(),
-    );
-    blocking(move || {
-        let c = db_at(&svc)?;
-        let s = load(&c, &key)?.ok_or(Error::Conflict)?;
-        if mission_id(&c, &key)?.as_ref() != Some(&mission)
+    let check = async {
+        let mut c = db_at(service).await?;
+        let s = load(&mut c, key).await?.ok_or(Error::Conflict)?;
+        if mission_id(&mut c, key).await?.as_deref() != Some(mission)
             || s.attempt != attempt
             || s.state != Phase::Running
             || s.stop_requested
@@ -760,29 +783,36 @@ pub(super) async fn dispatchable(
             || s.pending_dirty_commit.is_some()
             || s.ready_payload.is_some()
         {
-            return Ok(false);
+            return Ok::<_, Error>(false);
         }
         let Some(last) = s.history.last() else {
             return Ok(false);
         };
-        if last.continuation_ids.last() != Some(&attempt)
-            || last.selection.as_ref() != Some(&frozen)
+        if last.continuation_ids.last().map(String::as_str) != Some(attempt)
+            || last.selection.as_ref() != Some(frozen)
             || !last.assistant.is_empty()
             || last.completed != Some(false)
         {
             return Ok(false);
         }
         for prior in last.turn_id.iter().chain(last.continuation_ids.iter()) {
-            if has_effects(&c, &mission, prior)? {
+            if has_effects(&mut c, mission, prior).await? {
                 return Ok(false);
             }
         }
-        let repo = checkout(&c, &key)?;
-        let path = svc.root.join("onboarding-worktrees").join(&mission);
-        let current = Seal::capture(&s, &repo, &path, &git::changes(&repo)?, &frozen);
-        Ok(current.is_some()
-            && current.as_ref() == s.recovery.as_ref().and_then(|e| e.seal.as_ref()))
-    })
-    .await
-    .unwrap_or(false)
+        let (repo_root, repo_common) = checkout_row(&mut c, key).await?;
+        drop(c);
+        let root = service.root.clone();
+        let mission = mission.to_owned();
+        let frozen = frozen.clone();
+        blocking(move || {
+            let repo = checked_checkout(&repo_root, &repo_common)?;
+            let path = root.join("onboarding-worktrees").join(&mission);
+            let current = Seal::capture(&s, &repo, &path, &git::changes(&repo)?, &frozen);
+            Ok(current.is_some()
+                && current.as_ref() == s.recovery.as_ref().and_then(|e| e.seal.as_ref()))
+        })
+        .await
+    };
+    check.await.unwrap_or(false)
 }

@@ -74,7 +74,7 @@ async fn snapshot(
     if !valid(&m) {
         return Err(Error::Invalid);
     }
-    let integrations = s.db(move |db| store::snapshot(db, &m)).await?;
+    let integrations = store::snapshot(&s.root.join("host.sqlite3"), &m).await?;
     Ok(reply(Status::OK, json!({ "integrations": integrations })))
 }
 
@@ -101,7 +101,10 @@ async fn retry(
         return Err(Error::Invalid);
     }
     let key = request.request_id.clone();
-    let Some(check) = s.db(move |db| store::probe(db, &m, &a, &key)).await? else {
+    let Some(check) = s
+        .read(async |db| store::retry(db, &m, &a, &key).await)
+        .await?
+    else {
         return Ok(reply(Status::OK, request));
     };
     // Disconnecting HTTP clients must not strand a Git process or release its
@@ -124,7 +127,7 @@ async fn retry(
     .map_err(|_| Error::Storage)??;
     let key = request.request_id.clone();
     let fresh = s
-        .db(move |db| store::accept(db, &check, &key, &tip))
+        .write(move |db| Box::pin(async move { store::accept(db, &check, &key, &tip).await }))
         .await?;
     Ok(reply(
         if fresh { Status::ACCEPTED } else { Status::OK },

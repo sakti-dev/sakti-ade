@@ -154,6 +154,27 @@
       "source": "mattpocock/skills",
       "sourceType": "github"
     },
+    "reylo": {
+      "commit": "07de2dc1ec1cda00fcc958eecb667bb2053c1a28",
+      "computedHash": "711c920fcc591c45d61b1498d387203a3f8219cddaa2ecf323fe7ff7ccdfbb70",
+      "skillPath": "skills/reylo/SKILL.md",
+      "source": "reylosql/reylo",
+      "sourceType": "github"
+    },
+    "reylo-docs": {
+      "commit": "07de2dc1ec1cda00fcc958eecb667bb2053c1a28",
+      "computedHash": "1251a28f32037934c322c2766761c8ad968be3b17fe1f95e85466b56471766bf",
+      "skillPath": ".agents/skills/reylo-docs/SKILL.md",
+      "source": "reylosql/reylo",
+      "sourceType": "github"
+    },
+    "reylo-migrate": {
+      "commit": "07de2dc1ec1cda00fcc958eecb667bb2053c1a28",
+      "computedHash": "c698da4f75e752d1e4c87638b1352d681cd1a364c173eb7aaaa9715c12855d22",
+      "skillPath": "skills/reylo-migrate/SKILL.md",
+      "source": "reylosql/reylo",
+      "sourceType": "github"
+    },
     "rust-best-practices": {
       "commit": "355776404b0a115df476401f86e3cbe2bc9cd15d",
       "computedHash": "98f6198b1bc00ccd4d81bfee80c496b43d4dbea4b4ce0635aa539b4351d103bb",

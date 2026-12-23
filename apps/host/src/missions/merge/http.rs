@@ -74,10 +74,7 @@ async fn body<T: DeserializeOwned>(r: Request) -> Res<T> {
 
 async fn current(State(s): State<Service>, k: Key) -> Res<Response> {
     let mid = id(&k.map_err(|_| INVALID)?.0)?;
-    Ok(json(
-        Status::OK,
-        s.db(move |db| store::snapshot(db, &mid)).await?,
-    ))
+    Ok(json(Status::OK, store::snapshot(&s.root, &mid).await?))
 }
 
 async fn approve(State(s): State<Service>, k: Key, r: Request) -> Res<Response> {
@@ -103,17 +100,22 @@ async fn submit(s: Service, k: Key, op: MergeRequest, project: Option<String>) -
     };
     let wake = s.wake.clone();
     let mission = mid.clone();
-    let new = s
-        .db(move |db| {
-            let new = store::authorize(db, &mid, &request, &review, project.as_deref())?;
-            // A request can disconnect while its blocking transaction is in progress.
-            // The pump also takes BEGIN IMMEDIATE and therefore sees the commit.
-            if new {
-                wake.notify_one();
-            }
-            Ok(new)
-        })
-        .await?;
+    let new = tokio::spawn(async move {
+        let new = s
+            .write(move |db| {
+                Box::pin(async move {
+                    store::authorize(db, &mid, &request, &review, project.as_deref()).await
+                })
+            })
+            .await?;
+        // Wake after commit, even when the HTTP waiter disconnects.
+        if new {
+            wake.notify_one();
+        }
+        Ok::<_, Error>(new)
+    })
+    .await
+    .map_err(|_| super::DB)??;
     tracing::info!(event = "merge_approval_resolved", mission_id = %mission,
         operation_id = %ack.request_id, replayed = !new);
     Ok(json(if new { Status::ACCEPTED } else { Status::OK }, ack))

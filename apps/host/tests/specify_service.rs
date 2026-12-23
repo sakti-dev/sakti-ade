@@ -24,7 +24,10 @@ mod projects;
 #[path = "../src/missions/specify/mod.rs"]
 mod specify;
 use reqwest::{Client, Method};
-use rusqlite::{Connection, params};
+use reylo::sqlx::{
+    self, SqlitePool,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
 use sakti_protocol::{LeaderAttemptStatus, Mission};
 use sakti_runtime_contract::{
     DispatchState, RunCompletion, RunErrorCode, RunEvent, RunFailure, RunPort, RunPurpose,
@@ -179,43 +182,73 @@ impl Fixture {
         let mut m: Mission = serde_json::from_str(MISSION).unwrap();
         m.leader_attempt.status = LeaderAttemptStatus::Completed;
         m.leader_attempt.assistant_text = "Specify is ready.".into();
-        let conn = Connection::open(root.join("host.sqlite3")).unwrap();
-        conn.execute_batch(
+        let conn = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(root.join("host.sqlite3"))
+                    .create_if_missing(true)
+                    .foreign_keys(true),
+            )
+            .await
+            .unwrap();
+        sqlx::raw_sql(
             "PRAGMA foreign_keys=ON;
              CREATE TABLE mission_approvals(mission_id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL);",
         )
+        .execute(&conn)
+        .await
         .unwrap();
-        conn.execute(
-            "INSERT INTO mission_approvals VALUES(?,?)",
-            params![m.mission_id, m.conversation_id],
-        )
-        .unwrap();
-        conn.execute_batch(include_str!("../sql/migrations/005-delivery-gate.sql"))
+        sqlx::query("INSERT INTO mission_approvals VALUES(?,?)")
+            .bind(&m.mission_id)
+            .bind(&m.conversation_id)
+            .execute(&conn)
+            .await
             .unwrap();
-        conn.execute_batch(include_str!("../sql/migrations/006-specify.sql"))
+        sqlx::raw_sql(include_str!("fixtures/schema/delivery-gate.sql"))
+            .execute(&conn)
+            .await
             .unwrap();
-        conn.execute_batch(include_str!(
-            "../sql/migrations/startup-specify-references.sql"
-        ))
-        .unwrap();
-        conn.execute_batch(include_str!("../sql/migrations/007-build.sql"))
+        sqlx::raw_sql(include_str!("fixtures/schema/specify.sql"))
+            .execute(&conn)
+            .await
             .unwrap();
-        conn.execute_batch(include_str!("../sql/migrations/008-work-slices.sql"))
+        sqlx::raw_sql(include_str!("fixtures/schema/leader-continuity.sql"))
+            .execute(&conn)
+            .await
             .unwrap();
-        conn.execute_batch(include_str!("../sql/migrations/010a-lifecycle.sql"))
+        sqlx::raw_sql(include_str!("fixtures/schema/specify-references.sql"))
+            .execute(&conn)
+            .await
             .unwrap();
-        conn.execute_batch(
+        sqlx::raw_sql(include_str!("fixtures/schema/build.sql"))
+            .execute(&conn)
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("fixtures/schema/work-slices.sql"))
+            .execute(&conn)
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("fixtures/schema/lifecycle.sql"))
+            .execute(&conn)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
             "CREATE TABLE mission_members(mission_id TEXT,project_id TEXT,PRIMARY KEY(mission_id,project_id));
              CREATE TABLE projects(project_id TEXT PRIMARY KEY,root_path TEXT,common_dir TEXT UNIQUE);",
         )
+        .execute(&conn)
+        .await
         .unwrap();
         for project in &m.projects {
-            conn.execute(
-                "INSERT INTO mission_members VALUES(?,?)",
-                params![m.mission_id, project.project_id],
-            )
-            .unwrap();
+            sqlx::query("INSERT INTO mission_members VALUES(?,?)")
+                .bind(&m.mission_id)
+                .bind(&project.project_id)
+                .execute(&conn)
+                .await
+                .unwrap();
         }
+        conn.close().await;
         let id = m.mission_id.clone();
         let m = Arc::new(Mutex::new(m));
         let m2 = m.clone();
@@ -248,17 +281,22 @@ impl Fixture {
                 })
             }),
             graph: |db, mission, build| {
-                db.query_row(
-                    "SELECT graph FROM slice_generations JOIN build_authorizations USING(build_id)
-                     WHERE mission_id=? AND build_id=?",
-                    params![mission, build],
-                    |row| Ok(serde_json::from_str(&row.get::<_, String>(0)?).unwrap()),
-                )
+                Box::pin(async move {
+                    let raw: String = sqlx::query_scalar(
+                        "SELECT graph FROM slice_generations JOIN build_authorizations USING(build_id)
+                         WHERE mission_id=? AND build_id=?",
+                    )
+                    .bind(mission)
+                    .bind(build)
+                    .fetch_one(db)
+                    .await?;
+                    Ok(serde_json::from_str(&raw).unwrap())
+                })
             },
             build_preparation: Arc::new(|_| Box::pin(async { Ok(None) })),
             run: peer.port(),
         };
-        let service = specify::open(&root, ports.clone()).unwrap();
+        let service = specify::open(&root, ports.clone()).await.unwrap();
         let (base, server) = Self::serve(&service, &id).await;
         Self {
             root,
@@ -278,8 +316,16 @@ impl Fixture {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (format!("http://{addr}/v1/missions/{id}"), server)
     }
-    fn db(&self) -> Connection {
-        Connection::open(self.root.join("host.sqlite3")).unwrap()
+    async fn db(&self) -> SqlitePool {
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(self.root.join("host.sqlite3"))
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap()
     }
     fn pump(&self) -> (watch::Sender<bool>, JoinHandle<Result<(), String>>) {
         let s = self.service.clone();
@@ -342,17 +388,26 @@ async fn stop_cancels_the_kickoff_behind_its_displayed_turn() {
     let f = Fixture::start().await;
     let mission = f.mission.lock().unwrap().clone();
     let id = &mission.leader_attempt.attempt_id;
-    let db = f.db();
-    db.execute(
+    let db = f.db().await;
+    sqlx::query(
         "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state)
          VALUES(?1,?2,?1,'kickoff',?3,0,'queued')",
-        params![id, mission.mission_id, serde_json::to_string(&mission.leader_selection).unwrap()],
-    ).unwrap();
-    db.execute(
-        "INSERT INTO specify_operations VALUES(?1,?2,'turn','{\"source\":\"kickoff\"}',?1)",
-        params![id, mission.mission_id],
     )
+    .bind(id)
+    .bind(&mission.mission_id)
+    .bind(serde_json::to_string(&mission.leader_selection).unwrap())
+    .execute(&db)
+    .await
     .unwrap();
+    sqlx::query(
+        "INSERT INTO specify_operations VALUES(?1,?2,'turn','{\"source\":\"kickoff\"}',?1)",
+    )
+    .bind(id)
+    .bind(&mission.mission_id)
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
     f.mission.lock().unwrap().leader_attempt.status = LeaderAttemptStatus::Running;
     let cancel = json!({"request_id":uid(),"expected_turn_id":mission.conversation_id});
     let settle_legacy_wrapper = async {
@@ -460,29 +515,30 @@ async fn completed_history_survives_switches_and_skips_failed_exchanges() {
     }
     stop.send_replace(true);
     driver.await.unwrap().unwrap();
-    let calls = f.peer.calls.lock().unwrap();
-    let a = calls.iter().find(|c| c.prompt == "A again").unwrap();
+    {
+        let calls = f.peer.calls.lock().unwrap();
+        let a = calls.iter().find(|c| c.prompt == "A again").unwrap();
+        assert_eq!(
+            a.history
+                .iter()
+                .map(|x| x.user.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "Search API and native Client share a contract.",
+                " A\n",
+                "B"
+            ]
+        );
+        assert_eq!(a.selection.configuration.agent_id, "codex");
+        assert_eq!(calls.iter().filter(|c| c.prompt == "preflight").count(), 1);
+    }
     assert_eq!(
-        a.history
-            .iter()
-            .map(|x| x.user.as_str())
-            .collect::<Vec<_>>(),
-        vec![
-            "Search API and native Client share a contract.",
-            " A\n",
-            "B"
-        ]
-    );
-    assert_eq!(a.selection.configuration.agent_id, "codex");
-    assert_eq!(calls.iter().filter(|c| c.prompt == "preflight").count(), 1);
-    assert_eq!(
-        f.db()
-            .query_row(
-                "SELECT dispatch_evidence FROM specify_turns WHERE prompt='preflight'",
-                [],
-                |r| r.get::<_, String>(0)
-            )
-            .unwrap(),
+        sqlx::query_scalar::<_, String>(
+            "SELECT dispatch_evidence FROM specify_turns WHERE prompt='preflight'",
+        )
+        .fetch_one(&f.db().await)
+        .await
+        .unwrap(),
         "not_dispatched"
     );
 }
@@ -529,7 +585,7 @@ async fn revision_cas_replay_gate_and_mirror_repair() {
     fs::write(&dest, "external edit").unwrap();
     let appendix = dest.with_file_name("33333333-3333-4333-8333-333333333333.md");
     fs::remove_file(&appendix).unwrap();
-    let _reopened = specify::open(&f.root, f.ports.clone()).unwrap();
+    let _reopened = specify::open(&f.root, f.ports.clone()).await.unwrap();
     assert_eq!(
         fs::read_to_string(&dest).unwrap(),
         v["content"]["markdown"].as_str().unwrap()
@@ -539,7 +595,7 @@ async fn revision_cas_replay_gate_and_mirror_repair() {
     fs::write(&outside, "not a specification").unwrap();
     fs::remove_file(&dest).unwrap();
     std::os::unix::fs::symlink(&outside, &dest).unwrap();
-    let _repair = specify::open(&f.root, f.ports.clone()).unwrap();
+    let _repair = specify::open(&f.root, f.ports.clone()).await.unwrap();
     assert_eq!(fs::read_to_string(&outside).unwrap(), "not a specification");
     assert!(
         !fs::symlink_metadata(&dest)
@@ -547,11 +603,11 @@ async fn revision_cas_replay_gate_and_mirror_repair() {
             .file_type()
             .is_symlink()
     );
-    f.db()
-        .execute(
-            "UPDATE mission_delivery_gate SET build_id=? WHERE mission_id=?",
-            params![uid(), m],
-        )
+    sqlx::query("UPDATE mission_delivery_gate SET build_id=? WHERE mission_id=?")
+        .bind(uid())
+        .bind(m)
+        .execute(&f.db().await)
+        .await
         .unwrap();
     assert_eq!(
         f.save(&draft(2, "blocked")).await.1["code"],
@@ -572,14 +628,13 @@ async fn revision_cas_replay_gate_and_mirror_repair() {
 async fn restart_dispatches_only_queued_and_keeps_partial() {
     let f = Fixture::start().await;
     let (_, t) = f.post("/turns", &submit("crashed")).await;
-    f.db()
-        .execute(
-            "UPDATE specify_turns SET state='running',reply='before crash' WHERE turn_id=?",
-            [t["turn_id"].as_str().unwrap()],
-        )
+    sqlx::query("UPDATE specify_turns SET state='running',reply='before crash' WHERE turn_id=?")
+        .bind(t["turn_id"].as_str().unwrap())
+        .execute(&f.db().await)
+        .await
         .unwrap();
     // No live old process; imitate crash after persistence but before terminal commit.
-    let _recovered = specify::open(&f.root, f.ports.clone()).unwrap();
+    let _recovered = specify::open(&f.root, f.ports.clone()).await.unwrap();
     assert_eq!(
         f.wait_turn(
             t["turn_id"].as_str().unwrap(),
@@ -590,7 +645,7 @@ async fn restart_dispatches_only_queued_and_keeps_partial() {
         "host_interrupted"
     );
     let (_, queued) = f.post("/turns", &submit("once")).await;
-    let restarted = specify::open(&f.root, f.ports.clone()).unwrap();
+    let restarted = specify::open(&f.root, f.ports.clone()).await.unwrap();
     let (stop, rx) = watch::channel(false);
     let driver = tokio::spawn(async move { restarted.run_pending(rx).await });
     f.wait_turn(queued["turn_id"].as_str().unwrap(), "completed", None)
@@ -618,88 +673,108 @@ impl Fixture {
 
     // Mirror the atomic authorization boundary. Leave the Mission port's
     // earlier Specify phase stale throughout; only the persisted ledger counts.
-    fn authorize(&self, build: &str, revision: &Value) {
-        let mut db = self.db();
-        let tx = db.transaction().unwrap();
+    async fn authorize(&self, build: &str, revision: &Value) {
+        let db = self.db().await;
+        let mut tx = db.begin().await.unwrap();
         let mid = revision["mission_id"].as_str().unwrap();
-        tx.execute(
-            "UPDATE mission_delivery_gate SET build_id=? WHERE mission_id=?",
-            params![build, mid],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO build_authorizations VALUES(?,?,1,?,'ready',NULL)",
-            params![build, mid, revision.to_string()],
-        )
-        .unwrap();
+        sqlx::query("UPDATE mission_delivery_gate SET build_id=? WHERE mission_id=?")
+            .bind(build)
+            .bind(mid)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO build_authorizations VALUES(?,?,1,?,'ready',NULL)")
+            .bind(build)
+            .bind(mid)
+            .bind(revision.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
         for (project, pin) in [(API, "c"), (DESKTOP, "d")] {
-            tx.execute(
+            sqlx::query(
                 "INSERT INTO build_members(build_id,project_id,base_branch,base_commit,branch,
                  location,directory_id,path,state)
                  VALUES(?,?,'refs/heads/main',?,'mission','{}','dir','/private','ready')",
-                params![build, project, pin.repeat(40)],
             )
+            .bind(build)
+            .bind(project)
+            .bind(pin.repeat(40))
+            .execute(&mut *tx)
+            .await
             .unwrap();
         }
         let graph = json!({"slices":[{
             "id":"api", "project_id":API, "title":"Check signatures",
             "objective":"Keep signatures compatible", "depends_on":[]
         }]});
-        tx.execute(
-            "INSERT INTO slice_generations VALUES(?,?,'ready',NULL,?)",
-            params![build, uid(), graph.to_string()],
-        )
-        .unwrap();
-        tx.commit().unwrap();
+        sqlx::query("INSERT INTO slice_generations VALUES(?,?,'ready',NULL,?)")
+            .bind(build)
+            .bind(uid())
+            .bind(graph.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        db.close().await;
     }
 
-    fn verifying(&self, build: &str) {
-        let mut db = self.db();
-        let tx = db.transaction().unwrap();
+    async fn verifying(&self, build: &str) {
+        let db = self.db().await;
+        let mut tx = db.begin().await.unwrap();
         let review = uid();
-        tx.execute(
+        sqlx::query(
             "INSERT INTO lifecycle_state(build_id,phase,round,version,review_id)
              VALUES(?,'verify',2,3,?)",
-            params![build, review],
         )
+        .bind(build)
+        .bind(&review)
+        .execute(&mut *tx)
+        .await
         .unwrap();
         let previous = json!({"verdict":"findings","findings":[{
             "project_id":API,"summary":"Header mismatch","evidence":"missing signature"
         }]});
-        tx.execute(
-            "INSERT INTO lifecycle_reviews VALUES(?,?,1,'{}',?)",
-            params![uid(), build, previous.to_string()],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO lifecycle_reviews VALUES(?,?,2,'private review evidence',NULL)",
-            params![review, build],
-        )
-        .unwrap();
-        tx.commit().unwrap();
-    }
-
-    fn passed(&self) {
-        let mut db = self.db();
-        let tx = db.transaction().unwrap();
-        tx.execute(
-            "UPDATE lifecycle_reviews SET verdict_json=? WHERE round=2",
-            [json!({"verdict":"passed","summary":"accepted"}).to_string()],
-        )
-        .unwrap();
-        tx.execute("UPDATE lifecycle_state SET phase='in_review',version=4", [])
+        sqlx::query("INSERT INTO lifecycle_reviews VALUES(?,?,1,'{}',?)")
+            .bind(uid())
+            .bind(build)
+            .bind(previous.to_string())
+            .execute(&mut *tx)
+            .await
             .unwrap();
-        tx.commit().unwrap();
+        sqlx::query("INSERT INTO lifecycle_reviews VALUES(?,?,2,'private review evidence',NULL)")
+            .bind(&review)
+            .bind(build)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        db.close().await;
     }
 
-    async fn during_validation(&self, q: &Value, transition: impl FnOnce()) -> (u16, Value) {
+    async fn passed(&self) {
+        let db = self.db().await;
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query("UPDATE lifecycle_reviews SET verdict_json=? WHERE round=2")
+            .bind(json!({"verdict":"passed","summary":"accepted"}).to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE lifecycle_state SET phase='in_review',version=4")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        db.close().await;
+    }
+
+    async fn during_validation(&self, q: &Value, transition: impl AsyncFnOnce()) -> (u16, Value) {
         let release = Arc::new(Notify::new());
         *self.peer.validation_pause.lock().unwrap() = Some(release.clone());
         let (result, ()) = tokio::join!(self.post("/turns", q), async {
             tokio::time::timeout(Duration::from_secs(4), self.peer.validating.notified())
                 .await
                 .unwrap();
-            transition();
+            transition().await;
             release.notify_one();
         });
         result
@@ -707,7 +782,7 @@ impl Fixture {
 
     async fn restart(&mut self) {
         self.server.abort();
-        self.service = specify::open(&self.root, self.ports.clone()).unwrap();
+        self.service = specify::open(&self.root, self.ports.clone()).await.unwrap();
         let mid = self.mission.lock().unwrap().mission_id.clone();
         (self.base, self.server) = Self::serve(&self.service, &mid).await;
     }
@@ -724,7 +799,7 @@ async fn leader_feedback_crosses_authorization_and_verify_without_editing_the_bu
         "profile_id":uid()
     });
     let (status, queued) = f
-        .during_validation(&first, || f.authorize(&build, &pinned))
+        .during_validation(&first, async || f.authorize(&build, &pinned).await)
         .await;
     assert_eq!(status, 202);
     assert_eq!(f.get("/conversation").await["can_message_leader"], true);
@@ -735,8 +810,9 @@ async fn leader_feedback_crosses_authorization_and_verify_without_editing_the_bu
     assert_eq!(f.save(&draft(1, "replacement")).await.0, 409);
     assert_eq!(f.post(APPROVE, &approval(1)).await.0, 409);
     f.restart().await;
-    f.db()
-        .execute_batch(include_str!("../sql/migrations/startup-toolkits.sql"))
+    sqlx::raw_sql(include_str!("fixtures/schema/toolkits.sql"))
+        .execute(&f.db().await)
+        .await
         .unwrap();
     f.service
         .install_tools(Arc::new(|_, _, _, _, _| panic!("draft tools after Build")))
@@ -752,7 +828,7 @@ async fn leader_feedback_crosses_authorization_and_verify_without_editing_the_bu
         .await;
     assert_eq!(f.post("/turns", &first).await, (200, finished.clone()));
 
-    f.verifying(&build);
+    f.verifying(&build).await;
     let feedback = submit("late");
     let (a, b) = tokio::join!(f.post("/turns", &feedback), f.post("/turns", &feedback));
     let mut statuses = [a.0, b.0];
@@ -768,7 +844,7 @@ async fn leader_feedback_crosses_authorization_and_verify_without_editing_the_bu
         "conversation_busy"
     );
 
-    f.passed();
+    f.passed().await;
     assert_eq!(f.get("/conversation").await["can_message_leader"], true);
     assert_eq!(
         f.post("/turns", &submit("another turn")).await.1["code"],
@@ -778,27 +854,19 @@ async fn leader_feedback_crosses_authorization_and_verify_without_editing_the_bu
     let last = f.wait_turn(id, "completed", Some("partial reply")).await;
     stop.send_replace(true);
     driver.await.unwrap().unwrap();
-    let db = f.db();
-    let protected: (String, String, String, String, String, u32) = db
-        .query_row(
-            "SELECT b.specification,p.base_commit,g.graph,s.phase,r.verdict_json,s.version
-             FROM build_authorizations b JOIN build_members p USING(build_id)
-             JOIN slice_generations g USING(build_id) JOIN lifecycle_state s USING(build_id)
-             JOIN lifecycle_reviews r USING(build_id,round,review_id)
-             WHERE b.build_id=? AND p.project_id=?",
-            params![build, API],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            },
-        )
-        .unwrap();
+    let db = f.db().await;
+    let protected: (String, String, String, String, String, u32) = sqlx::query_as(
+        "SELECT b.specification,p.base_commit,g.graph,s.phase,r.verdict_json,s.version
+         FROM build_authorizations b JOIN build_members p USING(build_id)
+         JOIN slice_generations g USING(build_id) JOIN lifecycle_state s USING(build_id)
+         JOIN lifecycle_reviews r USING(build_id,round,review_id)
+         WHERE b.build_id=? AND p.project_id=?",
+    )
+    .bind(&build)
+    .bind(API)
+    .fetch_one(&db)
+    .await
+    .unwrap();
     assert_eq!(serde_json::from_str::<Value>(&protected.0).unwrap(), pinned);
     assert_eq!(protected.1, "c".repeat(40));
     assert!(protected.2.contains("Check signatures"));
@@ -806,15 +874,21 @@ async fn leader_feedback_crosses_authorization_and_verify_without_editing_the_bu
     assert!(protected.4.contains("accepted"));
     assert_eq!(protected.5, 4);
     assert_eq!(f.get("/specification").await["current"], pinned);
-    db.execute(
+    sqlx::query(
         "INSERT INTO lifecycle_merged_projects
          SELECT build_id,?1,review_id,'refs/heads/main',?2,?3 FROM lifecycle_state",
-        params![API, "e".repeat(40), "f".repeat(40)],
     )
+    .bind(API)
+    .bind("e".repeat(40))
+    .bind("f".repeat(40))
+    .execute(&db)
+    .await
     .unwrap();
-    db.execute("UPDATE lifecycle_state SET phase='done',version=5", [])
+    sqlx::query("UPDATE lifecycle_state SET phase='done',version=5")
+        .execute(&db)
+        .await
         .unwrap();
-    drop(db);
+    db.close().await;
     f.restart().await;
     f.service
         .install_adjustments(Arc::new(|_, _, _| panic!("adjustment grant after Done")))
@@ -837,9 +911,9 @@ async fn leader_feedback_crosses_authorization_and_verify_without_editing_the_bu
     stop.send_replace(true);
     driver.await.unwrap().unwrap();
     assert_eq!(
-        f.db()
-            .query_row("SELECT phase FROM lifecycle_state", [], |row| row
-                .get::<_, String>(0))
+        sqlx::query_scalar::<_, String>("SELECT phase FROM lifecycle_state")
+            .fetch_one(&f.db().await)
+            .await
             .unwrap(),
         "done"
     );
@@ -886,28 +960,31 @@ async fn leader_feedback_crosses_authorization_and_verify_without_editing_the_bu
 #[tokio::test]
 async fn verify_completion_before_acceptance_keeps_the_same_leader_conversation() {
     let f = Fixture::start().await;
-    f.db()
-        .execute_batch(include_str!(
-            "../sql/migrations/startup-leader-adjustments.sql"
-        ))
+    sqlx::raw_sql(include_str!("fixtures/schema/leader-adjustments.sql"))
+        .execute(&f.db().await)
+        .await
         .unwrap();
     let peer = f.peer.clone();
     f.service
         .install_adjustments(Arc::new(move |db, _, turn| {
-            let admitted_phase: String = db.query_row(
-                "SELECT phase FROM leader_adjustment_messages WHERE turn_id=?",
-                [&turn.turn_id],
-                |row| row.get(0),
-            )?;
-            assert_eq!(admitted_phase, "in_review");
-            Ok(Some(peer.port()))
+            let peer = peer.clone();
+            Box::pin(async move {
+                let admitted_phase: String = sqlx::query_scalar(
+                    "SELECT phase FROM leader_adjustment_messages WHERE turn_id=?",
+                )
+                .bind(&turn.turn_id)
+                .fetch_one(db)
+                .await?;
+                assert_eq!(admitted_phase, "in_review");
+                Ok(Some(peer.port()))
+            })
         }))
         .unwrap();
     let build = uid();
-    f.authorize(&build, &f.pin().await);
-    f.verifying(&build);
+    f.authorize(&build, &f.pin().await).await;
+    f.verifying(&build).await;
     let q = submit("Please fix the export path before merging.");
-    let (status, accepted) = f.during_validation(&q, || f.passed()).await;
+    let (status, accepted) = f.during_validation(&q, async || f.passed().await).await;
     assert_eq!(status, 202);
     let chat = f.get("/conversation").await;
     assert_eq!(chat["turns"][1], accepted);
@@ -930,8 +1007,8 @@ async fn verify_completion_before_acceptance_keeps_the_same_leader_conversation(
 async fn interrupted_delivery_keeps_partial_and_queued_feedback_finishes_after_verify() {
     let mut f = Fixture::start().await;
     let build = uid();
-    f.authorize(&build, &f.pin().await);
-    f.verifying(&build);
+    f.authorize(&build, &f.pin().await).await;
+    f.verifying(&build).await;
     let held = submit("hold");
     let (_, queued) = f.post("/turns", &held).await;
     let id = queued["turn_id"].as_str().unwrap();
@@ -948,7 +1025,7 @@ async fn interrupted_delivery_keeps_partial_and_queued_feedback_finishes_after_v
     let q = submit("queued before completion");
     let (status, queued) = f.post("/turns", &q).await;
     assert_eq!(status, 202);
-    f.passed();
+    f.passed().await;
     f.restart().await;
     let (stop, driver) = f.pump();
     f.wait_turn(
@@ -1086,10 +1163,12 @@ async fn malformed_scope_budget_unknown_and_conflicting_identity_write_nothing()
         "mission_delivery_gate",
     ] {
         assert_eq!(
-            f.db()
-                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
-                    .get::<_, u32>(0))
-                .unwrap(),
+            sqlx::query_scalar::<_, u32>(sqlx::AssertSqlSafe(format!(
+                "SELECT count(*) FROM {table}"
+            )))
+            .fetch_one(&f.db().await)
+            .await
+            .unwrap(),
             0
         );
     }
@@ -1110,8 +1189,11 @@ async fn malformed_scope_budget_unknown_and_conflicting_identity_write_nothing()
 #[tokio::test]
 async fn failed_gate_write_rolls_back_new_revision_and_counter_does_not_wrap() {
     let f = Fixture::start().await;
-    let conn = f.db();
-    conn.execute_batch("CREATE TRIGGER forbid_gate BEFORE INSERT ON mission_delivery_gate BEGIN SELECT RAISE(ABORT,'rollback'); END;").unwrap();
+    let conn = f.db().await;
+    sqlx::raw_sql("CREATE TRIGGER forbid_gate BEFORE INSERT ON mission_delivery_gate BEGIN SELECT RAISE(ABORT,'rollback'); END;")
+        .execute(&conn)
+        .await
+        .unwrap();
     let q = draft(0, "original");
     assert_eq!(f.save(&q).await.0, 503);
     for table in [
@@ -1120,13 +1202,19 @@ async fn failed_gate_write_rolls_back_new_revision_and_counter_does_not_wrap() {
         "mission_delivery_gate",
     ] {
         assert_eq!(
-            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r
-                .get::<_, u32>(0))
-                .unwrap(),
+            sqlx::query_scalar::<_, u32>(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {table}"
+            )))
+            .fetch_one(&conn)
+            .await
+            .unwrap(),
             0
         );
     }
-    conn.execute_batch("DROP TRIGGER forbid_gate").unwrap();
+    sqlx::raw_sql("DROP TRIGGER forbid_gate")
+        .execute(&conn)
+        .await
+        .unwrap();
     assert_eq!(f.save(&q).await.0, 201);
     let a = approval(1);
     let s = draft(1, "new");
@@ -1144,11 +1232,11 @@ async fn failed_gate_write_rolls_back_new_revision_and_counter_does_not_wrap() {
             Value::Null
         }
     );
-    conn.execute(
-        "UPDATE mission_delivery_gate SET spec_revision=4294967295",
-        [],
-    )
-    .unwrap();
+    sqlx::query("UPDATE mission_delivery_gate SET spec_revision=4294967295")
+        .execute(&conn)
+        .await
+        .unwrap();
+    conn.close().await;
     assert_eq!(
         f.save(&draft(u32::MAX, "cannot wrap")).await.1["code"],
         "revision_exhausted"
@@ -1245,7 +1333,7 @@ fn referenced(n: u32, items: Vec<Value>) -> Value {
 }
 
 impl Fixture {
-    fn repo(&self, id: &str, text: &str) -> (PathBuf, String) {
+    async fn repo(&self, id: &str, text: &str) -> (PathBuf, String) {
         let repo = self.root.join(id);
         fs::create_dir_all(repo.join("docs")).unwrap();
         let repo = repo.canonicalize().unwrap();
@@ -1255,16 +1343,15 @@ impl Fixture {
         git(&repo, &["add", "-A"]);
         git(&repo, &["commit", "-qm", "first"]);
         let commit = git(&repo, &["rev-parse", "HEAD"]);
-        self.db()
-            .execute(
-                "INSERT INTO projects VALUES(?,?,?)",
-                params![
-                    id,
-                    repo.to_str().unwrap(),
-                    repo.join(".git").to_str().unwrap()
-                ],
-            )
+        let db = self.db().await;
+        sqlx::query("INSERT INTO projects VALUES(?,?,?)")
+            .bind(id)
+            .bind(repo.to_str().unwrap())
+            .bind(repo.join(".git").to_str().unwrap())
+            .execute(&db)
+            .await
             .unwrap();
+        db.close().await;
         (repo, commit)
     }
 
@@ -1284,8 +1371,8 @@ async fn referenced_preview_and_approval_use_the_pinned_bytes_after_restart() {
     let committed = "Exact criteria.\r\nKeep tabs:\t✓\r\n";
     let working = "Untracked desktop design.\n\n";
     let shared = "  Shared context, no final newline";
-    let (api, pin) = f.repo(API, committed);
-    let (desktop, _) = f.repo(DESKTOP, "not selected");
+    let (api, pin) = f.repo(API, committed).await;
+    let (desktop, _) = f.repo(DESKTOP, "not selected").await;
     fs::write(api.join(DOC), "later commit").unwrap();
     git(&api, &["commit", "-qam", "second"]);
     fs::write(api.join(DOC), "dirty checkout").unwrap();
@@ -1326,14 +1413,15 @@ async fn referenced_preview_and_approval_use_the_pinned_bytes_after_restart() {
             "id":original["id"],"source":original["source"],"purpose":original["purpose"],
             "audience_project_ids":original["audience_project_ids"],"version":version
         });
-        let (reference_id, raw, content, digest): (String, String, String, String) = f
-            .db()
-            .query_row(
+        let (reference_id, raw, content, digest): (String, String, String, String) =
+            sqlx::query_as(
                 "SELECT reference_id,metadata_json,content,sha256 FROM specify_revision_references
-                 WHERE mission_id=? AND revision=1 AND ordinal=?",
-                params![id, ordinal],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+             WHERE mission_id=? AND revision=1 AND ordinal=?",
             )
+            .bind(&id)
+            .bind(ordinal as i64)
+            .fetch_one(&f.db().await)
+            .await
             .unwrap();
         assert_eq!(original["id"], reference_id);
         assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), metadata);
@@ -1347,7 +1435,7 @@ async fn referenced_preview_and_approval_use_the_pinned_bytes_after_restart() {
     fs::remove_dir_all(api).unwrap();
     fs::remove_dir_all(desktop).unwrap();
     f.server.abort();
-    f.service = specify::open(&f.root, f.ports.clone()).unwrap();
+    f.service = specify::open(&f.root, f.ports.clone()).await.unwrap();
     (f.base, f.server) = Fixture::serve(&f.service, &id).await;
     assert_eq!(f.preview(1).await, preview);
     assert_eq!(f.put_refs(&q).await, (200, saved.clone()));
@@ -1412,9 +1500,9 @@ async fn leader_drafts_inherit_without_approval_or_new_authority() {
 #[tokio::test]
 async fn rejects_wrong_scope_unsafe_paths_nonregular_bytes_and_noncommit_inputs() {
     let f = Fixture::start().await;
-    let (api, commit) = f.repo(API, "in scope");
+    let (api, commit) = f.repo(API, "in scope").await;
     let other = uid();
-    let (_, foreign_commit) = f.repo(&other, "outside mission");
+    let (_, foreign_commit) = f.repo(&other, "outside mission").await;
     let worktree = json!({"kind":"worktree"});
     let git_input = json!({"kind":"git","commit":commit});
     let outside = f.root.join("outside.md");
@@ -1482,11 +1570,11 @@ async fn rejects_wrong_scope_unsafe_paths_nonregular_bytes_and_noncommit_inputs(
     let mut wrong = file(API, DOC, worktree.clone());
     wrong["audience_project_ids"] = json!([DESKTOP]); // criteria always global
     assert_eq!(f.put_refs(&referenced(0, vec![wrong])).await.0, 400);
-    f.db()
-        .execute(
-            "UPDATE projects SET common_dir=? WHERE project_id=?",
-            params![f.root.to_str().unwrap(), API],
-        )
+    sqlx::query("UPDATE projects SET common_dir=? WHERE project_id=?")
+        .bind(f.root.to_str().unwrap())
+        .bind(API)
+        .execute(&f.db().await)
+        .await
         .unwrap();
     let q = referenced(0, vec![file(API, DOC, worktree)]);
     assert_eq!(f.put_refs(&q).await.0, 400);
@@ -1496,7 +1584,7 @@ async fn rejects_wrong_scope_unsafe_paths_nonregular_bytes_and_noncommit_inputs(
 #[tokio::test]
 async fn attachment_errors_identify_only_a_safe_singleton_and_never_consume_the_request() {
     let f = Fixture::start().await;
-    let (api, _) = f.repo(API, "NOT_FOR_ERRORS");
+    let (api, _) = f.repo(API, "NOT_FOR_ERRORS").await;
     let absolute = api.join(DOC);
     let worktree = json!({"kind":"worktree"});
     for path in [absolute.to_str().unwrap(), "missing.md"] {
@@ -1625,11 +1713,13 @@ async fn bounds_apply_to_utf8_and_the_complete_serialized_array() {
 #[tokio::test]
 async fn reference_failure_rolls_back_gate_rows_and_replay_and_corruption_fails_closed() {
     let f = Fixture::start().await;
-    let db = f.db();
-    db.execute_batch(
+    let db = f.db().await;
+    sqlx::raw_sql(
         "CREATE TRIGGER reject_reference BEFORE INSERT ON specify_revision_references
          WHEN NEW.ordinal=1 BEGIN SELECT RAISE(ABORT,'second row'); END;",
     )
+    .execute(&db)
+    .await
     .unwrap();
     let q = referenced(0, vec![note("first", "1"), note("second", "2")]);
     let unavailable = (
@@ -1643,20 +1733,23 @@ async fn reference_failure_rolls_back_gate_rows_and_replay_and_corruption_fails_
         "specify_revisions",
         "specify_revision_references",
     ] {
-        let count: i64 = db
-            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
-            .unwrap();
+        let count: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+                .fetch_one(&db)
+                .await
+                .unwrap();
         assert_eq!(count, 0, "partial {table}");
     }
-    db.execute_batch("DROP TRIGGER reject_reference").unwrap();
-    assert_eq!(f.put_refs(&q).await.0, 201);
-    let raw: String = db
-        .query_row(
-            "SELECT metadata_json FROM specify_revision_references WHERE ordinal=0",
-            [],
-            |r| r.get(0),
-        )
+    sqlx::raw_sql("DROP TRIGGER reject_reference")
+        .execute(&db)
+        .await
         .unwrap();
+    assert_eq!(f.put_refs(&q).await.0, 201);
+    let raw: String =
+        sqlx::query_scalar("SELECT metadata_json FROM specify_revision_references WHERE ordinal=0")
+            .fetch_one(&db)
+            .await
+            .unwrap();
     for change in [
         "metadata_json='{}'",
         "metadata_json=json_set(metadata_json,'$.id','wrong')",
@@ -1667,23 +1760,28 @@ async fn reference_failure_rolls_back_gate_rows_and_replay_and_corruption_fails_
         "content='replaced'",
         "ordinal=3",
     ] {
-        db.execute(
-            &format!("UPDATE specify_revision_references SET {change} WHERE reference_id='first'"),
-            [],
-        )
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE specify_revision_references SET {change} WHERE reference_id='first'"
+        )))
+        .execute(&db)
+        .await
         .unwrap();
         let path = "/specification/revisions/1/references";
         assert_eq!(f.http(Method::GET, path, None).await.0, 503, "{change}");
         assert_eq!(f.put_refs(&q).await, unavailable);
         assert_eq!(f.post(APPROVE, &approval(1)).await.0, 503);
         assert_eq!(f.save(&draft(1, "don't propagate")).await.0, 503);
-        db.execute(
+        sqlx::query(
             "UPDATE specify_revision_references SET metadata_json=?,sha256=?,content='1',ordinal=0
              WHERE reference_id='first'",
-            params![raw, sha("1")],
         )
+        .bind(&raw)
+        .bind(sha("1"))
+        .execute(&db)
+        .await
         .unwrap();
     }
+    db.close().await;
     let state = f.get("/specification").await;
     assert_eq!(state["current"]["revision"], 1);
     assert_eq!(state["approved_revision"], Value::Null);

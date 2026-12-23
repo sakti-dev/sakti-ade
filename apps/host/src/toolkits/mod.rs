@@ -4,7 +4,6 @@ mod activity;
 pub(super) mod codedb_turns;
 pub(crate) mod codemode;
 mod domain;
-pub(crate) use domain::missions as captain_missions;
 pub(crate) mod mcp;
 mod schema;
 pub(crate) mod scripts;
@@ -24,7 +23,7 @@ use crate::db;
 #[cfg(test)]
 use crate::lifecycle_contract::{ReviewFinding, ReviewInput, ReviewVerdict, SliceDeclaration};
 use crate::plan::native::NativePlan;
-use rusqlite::{OptionalExtension, params};
+use reylo::sqlx;
 use sakti_protocol::{AgentSelection, ProposalInput};
 #[cfg(test)]
 use sakti_runtime_contract::RunPurpose;
@@ -68,20 +67,16 @@ impl Submission {
 }
 
 pub(crate) async fn proposal(root: &Path, origin: &str) -> Result<Option<ProposalInput>, String> {
-    let path = root.join("host.sqlite3");
-    let origin = origin.to_owned();
-    let body = tokio::task::spawn_blocking(move || {
-        let db = db::open(path, db::Policy::Observation)?;
-        db.query_row(
-            "SELECT proposal FROM toolkit_plan_decisions JOIN plan_turns USING(request_id)
-             WHERE request_id=? AND status='completed'",
-            [origin],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-    })
+    let mut db = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::Observation)
+        .await
+        .map_err(|_| "store_unavailable")?;
+    let body: Option<String> = sqlx::query_scalar(
+        "SELECT proposal FROM toolkit_plan_decisions JOIN plan_turns USING(request_id)
+         WHERE request_id=? AND status='completed'",
+    )
+    .bind(origin)
+    .fetch_optional(&mut db)
     .await
-    .map_err(|_| "store_unavailable")?
     .map_err(|_| "store_unavailable")?;
     body.map(|s| serde_json::from_str(&s).map_err(|_| "invalid_request".to_owned()))
         .transpose()
@@ -137,8 +132,15 @@ fn grant_for(
 }
 
 #[cfg(test)]
-pub(crate) type Explore =
-    fn(&rusqlite::Connection, &str, Option<&str>, &[String], &str) -> rusqlite::Result<Value>;
+pub(crate) type Explore = for<'a> fn(
+    &'a mut sqlx::SqliteConnection,
+    &'a str,
+    Option<&'a str>,
+    &'a [String],
+    &'a str,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = sqlx::Result<Value>> + Send + 'a>,
+>;
 #[cfg(test)]
 pub(crate) type Capture = Arc<OnceLock<Option<Vec<SliceDeclaration>>>>;
 #[cfg(test)]
@@ -312,21 +314,31 @@ pub(crate) struct WorkerModelView {
 }
 
 impl WorkerModelView {
-    pub(crate) fn load(
+    pub(crate) async fn load_sqlx(
         run: &crate::worker_execution::WorkerRun,
         current: crate::plan::native::TurnView,
     ) -> Option<Arc<Self>> {
-        let previous = db::open(run.data_root.join("host.sqlite3"), db::Policy::Observation)
-            .and_then(|c| c.query_row(
-            "SELECT d.operation_id, r.reaped=1 AND r.error_code IS NULL AND b.operation_id IS NOT NULL,
-                    r.reaped=1 AND r.error_code='runtime_timeout'
-             FROM worker_native_dispatches d JOIN worker_runs r USING(operation_id)
-             LEFT JOIN worker_native_boundaries b USING(operation_id)
-             WHERE d.attempt_id=? ORDER BY d.generation DESC LIMIT 1",
-            [&run.attempt.attempt_id], |r| Ok((r.get(0)?,r.get(1)?,r.get::<_,Option<bool>>(2)?.unwrap_or(false))))
-            .optional());
+        let previous: Result<Option<(String, bool, Option<bool>)>, sqlx::Error> = async {
+            let mut db =
+                db::connect_sqlite(&run.data_root.join("host.sqlite3"), db::Policy::Observation)
+                    .await?;
+            sqlx::query_as(
+                "SELECT d.operation_id, r.reaped=1 AND r.error_code IS NULL AND b.operation_id IS NOT NULL,
+                        r.reaped=1 AND r.error_code='runtime_timeout'
+                 FROM worker_native_dispatches d JOIN worker_runs r USING(operation_id)
+                 LEFT JOIN worker_native_boundaries b USING(operation_id)
+                 WHERE d.attempt_id=? ORDER BY d.generation DESC LIMIT 1",
+            )
+            .bind(&run.attempt.attempt_id)
+            .fetch_optional(&mut db)
+            .await
+        }
+        .await;
         let unknown = previous.is_err();
-        let prior: Option<(String, bool, bool)> = previous.ok().flatten();
+        let prior: Option<(String, bool, bool)> = previous
+            .ok()
+            .flatten()
+            .map(|(op, clean, timeout)| (op, clean, timeout.unwrap_or(false)));
         let receipt = prior.as_ref().and_then(|(op, clean, _)| {
             if !clean {
                 return None;
@@ -339,7 +351,7 @@ impl WorkerModelView {
             .update(receipt.as_ref())
             .map(|facts| {
                 if run.selection.configuration.agent_id == "mistral-vibe" {
-                    super::providers::vibe::continuity::worker_context(&facts)
+                    super::providers::vibe::continuity::turn_context_block(&facts)
                 } else {
                     Ok(format!(
                         "Current Host turn context (JSON string): {}",
@@ -631,24 +643,23 @@ impl Grant {
         if !matches!(c.scope, db::activity::Scope::Plan) {
             return Ok(request);
         }
-        let g = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let db =
-                db::open(g.root.join("host.sqlite3"), db::Policy::Observation).map_err(|_| ())?;
-            if !g.current(&db).map_err(|_| ())? {
-                return Err(());
-            }
-            let ids = if g.native_plan().is_some_and(|(_, p)| p.delivery.is_some()) {
-                crate::plan::codemode::frozen_handoff_ids(&db, &request.attempt_id)
-            } else {
-                crate::plan::codemode::inject_notifications(&db, &mut request)
-            }
+        let mut db = db::connect_sqlite(&self.root.join("host.sqlite3"), db::Policy::Observation)
+            .await
             .map_err(|_| ())?;
-            g.notifications.set(ids).map_err(|_| ())?;
-            Ok(request)
-        })
-        .await
-        .map_err(|_| ())?
+        if !self.current_sqlx(&mut db).await.map_err(|_| ())? {
+            return Err(());
+        }
+        let ids = if self
+            .native_plan()
+            .is_some_and(|(_, p)| p.delivery.is_some())
+        {
+            crate::plan::codemode::frozen_handoff_ids_sqlx(&mut db, &request.attempt_id).await
+        } else {
+            crate::plan::codemode::inject_notifications_sqlx(&mut db, &mut request).await
+        }
+        .map_err(|_| ())?;
+        self.notifications.set(ids).map_err(|_| ())?;
+        Ok(request)
     }
     pub(super) fn private_instructions(&self) -> bool {
         self.notifications.get().is_some_and(|v| !v.is_empty())
@@ -662,14 +673,12 @@ impl Grant {
         else {
             return Ok(());
         };
-        let root = self.root.clone();
-        let turn = self.operation.clone();
-        tokio::task::spawn_blocking(move || {
-            let db = db::open(root.join("host.sqlite3"), db::Policy::Delivery).map_err(|_| ())?;
-            crate::plan::codemode::accept_notifications(&db, &turn, &ids).map_err(|_| ())
-        })
-        .await
-        .map_err(|_| ())?
+        let mut db = db::connect_sqlite(&self.root.join("host.sqlite3"), db::Policy::Delivery)
+            .await
+            .map_err(|_| ())?;
+        crate::plan::codemode::accept_notifications_sqlx(&mut db, &self.operation, &ids)
+            .await
+            .map_err(|_| ())
     }
     pub(super) fn raw_slot(&self) -> Option<&OnceLock<db::conversation_context::raw::Trace>> {
         match &self.role {
@@ -936,68 +945,155 @@ impl Grant {
         format!("{}\n{guidance}", self.capabilities())
     }
 
-    fn current(&self, db: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    async fn current_sqlx(&self, db: &mut sqlx::SqliteConnection) -> sqlx::Result<bool> {
         if self.revoked.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let selection =
-            serde_json::to_string(&self.selection).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let selection = serde_json::to_string(&self.selection)
+            .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
         match &self.role {
-            Role::Codemode(c, owners)=> {
-                if self.stop.get().is_none_or(|s| *s.borrow() || s.has_changed().is_err()) {return Ok(false);}
+            Role::Codemode(c, owners) => {
+                if self
+                    .stop
+                    .get()
+                    .is_none_or(|s| *s.borrow() || s.has_changed().is_err())
+                {
+                    return Ok(false);
+                }
                 match c.scope {
                     db::activity::Scope::Verify if self.review_session() == Some("verify") => {
-                        Ok(snapshot::current(db, &self.operation, &selection)? &&
-                            db.query_row("SELECT EXISTS(SELECT 1 FROM verify_runs WHERE run_id=?1 AND review_id=?2)",
-                                params![self.operation, c.conversation_id], |r| r.get::<_,bool>(0))?)
+                        if !snapshot::current_sqlx(&mut *db, &self.operation, &selection).await? {
+                            return Ok(false);
+                        }
+                        sqlx::query_scalar(
+                            "SELECT EXISTS(SELECT 1 FROM verify_runs WHERE run_id=?1 AND review_id=?2)",
+                        )
+                        .bind(&self.operation)
+                        .bind(&c.conversation_id)
+                        .fetch_one(db)
+                        .await
                     }
-                    db::activity::Scope::Verify => snapshot::current(db,&self.operation,&selection),
-                    db::activity::Scope::Plan if self.continuity_role() == Some("captain") =>
-                        crate::plan::codemode::grant_current(db, &self.operation, &selection),
-                    db::activity::Scope::Plan => db.query_row("SELECT EXISTS(SELECT 1 FROM plan_turns t JOIN plan_answer_selections a USING(request_id)
-                        WHERE request_id=?1 AND t.status='running' AND a.selection_json=?2)",params![self.operation,selection],|r|r.get(0)),
+                    db::activity::Scope::Verify => {
+                        snapshot::current_sqlx(db, &self.operation, &selection).await
+                    }
+                    db::activity::Scope::Plan if self.continuity_role() == Some("captain") => {
+                        crate::plan::codemode::grant_current_sqlx(db, &self.operation, &selection)
+                            .await
+                    }
+                    db::activity::Scope::Plan => {
+                        sqlx::query_scalar(
+                            "SELECT EXISTS(SELECT 1 FROM plan_turns t JOIN plan_answer_selections a USING(request_id)
+                             WHERE request_id=?1 AND t.status='running' AND a.selection_json=?2)",
+                        )
+                        .bind(&self.operation)
+                        .bind(&selection)
+                        .fetch_one(db)
+                        .await
+                    }
                     db::activity::Scope::Subagent => {
                         let preset = match c.policy.role {
                             codemode::roles::CodemodeRole::SubagentExplore => "explore",
                             codemode::roles::CodemodeRole::SubagentGeneral => "general",
                             _ => return Ok(false),
                         };
-                        Ok(subagents::grant_current(db, &self.operation, &c.conversation_id, &self.selection)?
-                            && (self.review_session().is_none() || db.query_row(
-                                "SELECT EXISTS(SELECT 1 FROM subagent_runs WHERE id=?1 AND preset=?2)",
-                                params![c.conversation_id, preset], |r| r.get::<_, bool>(0))?))
+                        if !subagents::grant_current_sqlx(
+                            &mut *db,
+                            &self.operation,
+                            &c.conversation_id,
+                            &self.selection,
+                        )
+                        .await?
+                        {
+                            return Ok(false);
+                        }
+                        if self.review_session().is_none() {
+                            return Ok(true);
+                        }
+                        sqlx::query_scalar(
+                            "SELECT EXISTS(SELECT 1 FROM subagent_runs WHERE id=?1 AND preset=?2)",
+                        )
+                        .bind(&c.conversation_id)
+                        .bind(preset)
+                        .fetch_one(db)
+                        .await
                     }
                     // Role owners fence their mutations in their lifecycle transactions.
-                    db::activity::Scope::Specify if c.policy.role == codemode::roles::CodemodeRole::Assessment =>
-                        codemode::assessment::current_bound(db, &self.operation, &c.conversation_id, &self.selection, owners.as_ref()),
-                    db::activity::Scope::Specify => db.query_row("SELECT EXISTS(SELECT 1 FROM specify_turns WHERE turn_id=?1 AND state='running'
-                        AND cancel_requested=0 AND selection=?2)",params![self.operation,selection],|r|r.get(0)),
-                    db::activity::Scope::Onboarding => db.query_row("SELECT EXISTS(SELECT 1 FROM project_onboarding WHERE json_extract(document,'$.attempt')=?1
-                        AND json_extract(document,'$.state')='running')",[&self.operation],|r|r.get(0)),
-                    db::activity::Scope::Worker => db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM worker_runs r JOIN worker_control k USING(attempt_id)
-                         JOIN lifecycle_current_workers w USING(attempt_id) JOIN lifecycle_worker_attempts a USING(attempt_id)
-                         LEFT JOIN worker_operation_models m ON m.operation_id=r.operation_id
-                         WHERE r.operation_id=?1 AND r.attempt_id=?2 AND coalesce(m.selection,k.selection_json)=?3
-                         AND a.state='running' AND a.version=r.generation AND k.intent IS NULL AND r.reaped=0)",
-                        params![self.operation,c.conversation_id,selection], |r|r.get(0)),
-
+                    db::activity::Scope::Specify
+                        if c.policy.role == codemode::roles::CodemodeRole::Assessment =>
+                    {
+                        codemode::assessment::current_bound_sqlx(
+                            db,
+                            &self.operation,
+                            &c.conversation_id,
+                            &self.selection,
+                            owners.as_ref(),
+                        )
+                        .await
+                    }
+                    db::activity::Scope::Specify => {
+                        sqlx::query_scalar(
+                            "SELECT EXISTS(SELECT 1 FROM specify_turns WHERE turn_id=?1 AND state='running'
+                             AND cancel_requested=0 AND selection=?2)",
+                        )
+                        .bind(&self.operation)
+                        .bind(&selection)
+                        .fetch_one(db)
+                        .await
+                    }
+                    db::activity::Scope::Onboarding => {
+                        sqlx::query_scalar(
+                            "SELECT EXISTS(SELECT 1 FROM project_onboarding WHERE json_extract(document,'$.attempt')=?1
+                             AND json_extract(document,'$.state')='running')",
+                        )
+                        .bind(&self.operation)
+                        .fetch_one(db)
+                        .await
+                    }
+                    db::activity::Scope::Worker => {
+                        sqlx::query_scalar(
+                            "SELECT EXISTS(SELECT 1 FROM worker_runs r JOIN worker_control k USING(attempt_id)
+                             JOIN lifecycle_current_workers w USING(attempt_id) JOIN lifecycle_worker_attempts a USING(attempt_id)
+                             LEFT JOIN worker_operation_models m ON m.operation_id=r.operation_id
+                             WHERE r.operation_id=?1 AND r.attempt_id=?2 AND coalesce(m.selection,k.selection_json)=?3
+                             AND a.state='running' AND a.version=r.generation AND k.intent IS NULL AND r.reaped=0)",
+                        )
+                        .bind(&self.operation)
+                        .bind(&c.conversation_id)
+                        .bind(&selection)
+                        .fetch_one(db)
+                        .await
+                    }
                 }
             }
             #[cfg(test)]
-            Role::Plan { .. } => db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM plan_turns WHERE request_id=? AND status='running')",
-                [&self.operation], |r| r.get(0)),
+            Role::Plan { .. } => {
+                sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM plan_turns WHERE request_id=? AND status='running')",
+                )
+                .bind(&self.operation)
+                .fetch_one(db)
+                .await
+            }
             #[cfg(test)]
-            Role::Verify(_) => snapshot::current(db, &self.operation, &selection),
+            Role::Verify(_) => snapshot::current_sqlx(db, &self.operation, &selection).await,
             #[cfg(test)]
-            Role::Subagent(access) => Ok(access.parent.current(db)? && db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM subagent_runs WHERE id=? AND status='running')",
-                [&self.operation], |r| r.get::<_,bool>(0))?),
+            Role::Subagent(access) => {
+                if !Box::pin(access.parent.current_sqlx(&mut *db)).await? {
+                    return Ok(false);
+                }
+                sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM subagent_runs WHERE id=? AND status='running')",
+                )
+                .bind(&self.operation)
+                .fetch_one(db)
+                .await
+            }
             #[cfg(test)]
-            Role::Rework { input, findings, .. } => {
+            Role::Rework {
+                input, findings, ..
+            } => {
                 let key = &input.build;
-                db.query_row(
+                let row: Option<(String, String)> = sqlx::query_as(
                     "SELECT v.input_json,v.verdict_json FROM lifecycle_reviews v
                      JOIN lifecycle_state s USING(build_id,round,review_id)
                      JOIN verify_runs r USING(review_id)
@@ -1011,35 +1107,59 @@ impl Grant {
                        AND g.spec_revision=?6 AND g.approved_revision=?6
                        AND a.selection_json=?7 AND s.phase='build' AND s.resume_required=0
                        AND s.blocker='verify_rework'",
-                    params![self.operation,input.review_id,key.build_id,input.round,key.mission_id,
-                        key.spec_revision,selection],
-                    |r| {
-                        let seen = serde_json::from_str::<ReviewInput>(&r.get::<_,String>(0)?).ok();
-                        let verdict = serde_json::from_str::<ReviewVerdict>(&r.get::<_,String>(1)?).ok();
-                        Ok(seen.as_ref() == Some(input)
-                            && matches!(verdict,Some(ReviewVerdict::Findings{findings: f}) if &f == findings))
-                    },
-                ).optional().map(|v| v.unwrap_or(false))
+                )
+                .bind(&self.operation)
+                .bind(&input.review_id)
+                .bind(&key.build_id)
+                .bind(i64::from(input.round))
+                .bind(&key.mission_id)
+                .bind(i64::from(key.spec_revision))
+                .bind(&selection)
+                .fetch_optional(db)
+                .await?;
+                Ok(row.is_some_and(|(seen_raw, verdict_raw)| {
+                    let seen = serde_json::from_str::<ReviewInput>(&seen_raw).ok();
+                    let verdict = serde_json::from_str::<ReviewVerdict>(&verdict_raw).ok();
+                    seen.as_ref() == Some(input)
+                        && matches!(verdict, Some(ReviewVerdict::Findings { findings: f }) if &f == findings)
+                }))
             }
-            Role::Worker { attempt, mission, build, round, path } => db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM worker_runs r
-                 JOIN lifecycle_worker_attempts w USING(attempt_id)
-                 JOIN lifecycle_current_workers x USING(attempt_id,build_id,slice_id,project_id)
-                 JOIN worker_control k USING(attempt_id)
-                 JOIN slice_attempts a USING(attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id)
-                 JOIN lifecycle_state s USING(build_id)
-                 JOIN build_authorizations b USING(build_id)
-                 JOIN mission_delivery_gate g USING(mission_id,build_id)
-                 WHERE r.operation_id=? AND r.attempt_id=? AND b.mission_id=? AND b.build_id=?
-                   AND s.round=? AND k.selection_json=? AND k.intent IS NULL
-                   AND s.phase='build' AND s.resume_required=0 AND b.state='ready'
-                   AND g.approved_revision=b.revision AND g.spec_revision=b.revision
-                   AND w.state='running' AND r.generation=w.version AND r.reaped=0
-                   AND r.dispatch='dispatched' AND r.process_group IS NOT NULL
-                   AND w.permission_mode='full_access' AND a.state='prepared' AND w.path=?
-                   AND NOT EXISTS(SELECT 1 FROM toolkit_slice_changes c WHERE c.build_id=w.build_id AND c.slice_id=w.slice_id)
-                   AND NOT EXISTS(SELECT 1 FROM lifecycle_integrations i WHERE i.build_id=w.build_id AND i.slice_id=w.slice_id))",
-                params![self.operation,attempt,mission,build,round,selection,path], |r| r.get(0)),
+            Role::Worker {
+                attempt,
+                mission,
+                build,
+                round,
+                path,
+            } => {
+                sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM worker_runs r
+                     JOIN lifecycle_worker_attempts w USING(attempt_id)
+                     JOIN lifecycle_current_workers x USING(attempt_id,build_id,slice_id,project_id)
+                     JOIN worker_control k USING(attempt_id)
+                     JOIN slice_attempts a USING(attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id)
+                     JOIN lifecycle_state s USING(build_id)
+                     JOIN build_authorizations b USING(build_id)
+                     JOIN mission_delivery_gate g USING(mission_id,build_id)
+                     WHERE r.operation_id=? AND r.attempt_id=? AND b.mission_id=? AND b.build_id=?
+                       AND s.round=? AND k.selection_json=? AND k.intent IS NULL
+                       AND s.phase='build' AND s.resume_required=0 AND b.state='ready'
+                       AND g.approved_revision=b.revision AND g.spec_revision=b.revision
+                       AND w.state='running' AND r.generation=w.version AND r.reaped=0
+                       AND r.dispatch='dispatched' AND r.process_group IS NOT NULL
+                       AND w.permission_mode='full_access' AND a.state='prepared' AND w.path=?
+                       AND NOT EXISTS(SELECT 1 FROM toolkit_slice_changes c WHERE c.build_id=w.build_id AND c.slice_id=w.slice_id)
+                       AND NOT EXISTS(SELECT 1 FROM lifecycle_integrations i WHERE i.build_id=w.build_id AND i.slice_id=w.slice_id))",
+                )
+                .bind(&self.operation)
+                .bind(attempt)
+                .bind(mission)
+                .bind(build)
+                .bind(i64::from(*round))
+                .bind(&selection)
+                .bind(path)
+                .fetch_one(db)
+                .await
+            }
         }
     }
 
@@ -1047,22 +1167,26 @@ impl Grant {
         if !self.claimed.load(Ordering::Acquire) || self.revoked.load(Ordering::Acquire) {
             return false;
         }
-        let grant = self.clone();
-        let read = tokio::task::spawn_blocking(move || {
-            let db = db::open(grant.root.join("host.sqlite3"), db::Policy::Observation)?;
-            grant.current(&db)
-        });
-        matches!(read.await, Ok(Ok(true))) && !self.revoked.load(Ordering::Acquire)
+        let read = async {
+            let mut db =
+                db::connect_sqlite(&self.root.join("host.sqlite3"), db::Policy::Observation)
+                    .await?;
+            self.current_sqlx(&mut db).await
+        }
+        .await;
+        matches!(read, Ok(true)) && !self.revoked.load(Ordering::Acquire)
     }
 }
 
 // Only the Host can derive a Worker capability, from the exact launch record.
 // No provider request is permitted to choose an attempt, agent or checkout.
 pub(super) async fn worker(root: &Path, cwd: &Path, op: &str) -> Option<Arc<Grant>> {
-    let (root, cwd, operation) = (root.to_owned(), cwd.to_str()?.to_owned(), op.to_owned());
-    tokio::task::spawn_blocking(move || {
-        let db = db::open(root.join("host.sqlite3"),db::Policy::Observation).ok()?;
-        let (role,raw) = db.query_row(
+    let cwd = cwd.to_str()?.to_owned();
+    let mut db = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::Observation)
+        .await
+        .ok()?;
+    let (attempt, mission, build, round, raw): (String, String, String, i64, String) =
+        sqlx::query_as(
             "SELECT w.attempt_id,b.mission_id,b.build_id,s.round,k.selection_json FROM worker_runs r
              JOIN worker_control k USING(attempt_id)
              JOIN lifecycle_worker_attempts w USING(attempt_id)
@@ -1074,14 +1198,39 @@ pub(super) async fn worker(root: &Path, cwd: &Path, op: &str) -> Option<Arc<Gran
                AND NOT EXISTS(SELECT 1 FROM toolkit_worker_reports f WHERE f.operation_id=r.operation_id)
                AND w.permission_mode='full_access' AND k.intent IS NULL
                AND s.phase='build' AND s.resume_required=0",
-            params![operation,cwd],
-            |r| Ok((Role::Worker { attempt:r.get(0)?, mission:r.get(1)?, build:r.get(2)?, round:r.get(3)?, path:cwd.clone() },
-                r.get::<_,String>(4)?)),
-        ).ok()?;
-        let selection = serde_json::from_str(&raw).ok()?;
-        Some(Arc::new(Grant { root,#[cfg(test)] host:None,stop:OnceLock::new(),approval_session:Mutex::default(),operation,selection,role,onboarding_pi:None,#[cfg(test)] started_ms:0,worker_channel:None,
-            claimed:AtomicBool::new(true),revoked:AtomicBool::new(false),skills:OnceLock::new(),notifications:OnceLock::new(),index:OnceLock::new() }))
-    }).await.ok().flatten()
+        )
+        .bind(op)
+        .bind(&cwd)
+        .fetch_optional(&mut db)
+        .await
+        .ok()??;
+    let round = u32::try_from(round).ok()?;
+    let selection = serde_json::from_str(&raw).ok()?;
+    Some(Arc::new(Grant {
+        root: root.to_owned(),
+        #[cfg(test)]
+        host: None,
+        stop: OnceLock::new(),
+        approval_session: Mutex::default(),
+        operation: op.to_owned(),
+        selection,
+        role: Role::Worker {
+            attempt,
+            mission,
+            build,
+            round,
+            path: cwd,
+        },
+        onboarding_pi: None,
+        #[cfg(test)]
+        started_ms: 0,
+        worker_channel: None,
+        claimed: AtomicBool::new(true),
+        revoked: AtomicBool::new(false),
+        skills: OnceLock::new(),
+        notifications: OnceLock::new(),
+        index: OnceLock::new(),
+    }))
 }
 
 #[derive(PartialEq, Eq)]
@@ -1481,6 +1630,7 @@ impl Session {
 
 pub(crate) use skill_reader::{
     codemode_skill, codemode_skill_list, prompt_catalog as skill_prompt_catalog,
+    prompt_catalog_sqlx as skill_prompt_catalog_sqlx,
 };
 
 pub(crate) fn proposal_schema() -> Value {

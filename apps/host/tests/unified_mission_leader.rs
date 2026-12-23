@@ -14,9 +14,9 @@ mod unified_cases {
     };
     use missions::specify::{
         self,
-        unified::{LeaderPhase, stamp},
+        unified::{LeaderPhase, stamp_sqlx},
     };
-    use rusqlite::{Connection, params};
+    use reylo::sqlx::{self, SqliteConnection};
     use sakti_protocol::{
         BuildPreview, LeaderAttemptStatus, Mission, MissionTurn, MissionTurnOrigin,
         MissionTurnStatus,
@@ -99,13 +99,12 @@ mod unified_cases {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path().join("private");
             fs::create_dir(&root).unwrap();
-            let mut c = Connection::open(root.join("host.sqlite3")).unwrap();
-            let tx = c.transaction().unwrap();
-            db::plan::migrate(&tx).unwrap();
-            tx.commit().unwrap();
-            db::migrate_services(&root).unwrap();
-            db::activity::install(&c).unwrap();
-            db::codemode::install(&c).unwrap();
+            let database = root.join("host.sqlite3");
+            fs::File::create(&database).unwrap();
+            db::migrate::prepare(&database).await.unwrap();
+            let mut c = db::connect_sqlite(&database, db::Policy::ServiceStartup)
+                .await
+                .unwrap();
             let mut m: Mission = serde_json::from_str(include_str!(
                 "../../../tests/fixtures/protocol/mission/mission.json"
             ))
@@ -113,17 +112,33 @@ mod unified_cases {
             m.projects.truncate(n);
             m.leader_selection.configuration.agent_id = "pi".into();
             m.leader_attempt.status = LeaderAttemptStatus::Completed;
-            c.execute("INSERT INTO mission_proposals(proposal_id,origin_id,current_revision) VALUES(?,?,1)",params![m.proposal_id,uid()]).unwrap();
-            c.execute(
-                "INSERT INTO mission_revisions VALUES(?,1,'{}','[]')",
-                [&m.proposal_id],
-            )
-            .unwrap();
-            c.execute("INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?,?,1,?,?,?)",params![m.mission_id,m.proposal_id,m.conversation_id,json!(m.brief).to_string(),serde_json::to_string(&m.leader_selection).unwrap()]).unwrap();
-            c.execute(
+            sqlx::query("INSERT INTO mission_proposals(proposal_id,origin_id,current_revision) VALUES(?,?,1)")
+                .bind(&m.proposal_id)
+                .bind(uid())
+                .execute(&mut c)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO mission_revisions VALUES(?,1,'{}','[]')")
+                .bind(&m.proposal_id)
+                .execute(&mut c)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?,?,1,?,?,?)")
+                .bind(&m.mission_id)
+                .bind(&m.proposal_id)
+                .bind(&m.conversation_id)
+                .bind(json!(m.brief).to_string())
+                .bind(serde_json::to_string(&m.leader_selection).unwrap())
+                .execute(&mut c)
+                .await
+                .unwrap();
+            sqlx::query(
                 "INSERT INTO mission_attempts(attempt_id,mission_id,state) VALUES(?,?,'completed')",
-                params![m.leader_attempt.attempt_id, m.mission_id],
             )
+            .bind(&m.leader_attempt.attempt_id)
+            .bind(&m.mission_id)
+            .execute(&mut c)
+            .await
             .unwrap();
             let mut origin = BTreeMap::new();
             for (i, p) in m.projects.iter_mut().enumerate() {
@@ -134,23 +149,27 @@ mod unified_cases {
                 git(&tree, &["add", "README"]);
                 git(&tree, &["commit", "-qm", "base"]);
                 p.base_commit = git(&tree, &["rev-parse", "HEAD"]);
-                c.execute(
+                sqlx::query(
                     "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
-                    params![
-                        p.project_id,
-                        p.name,
-                        tree.to_str().unwrap(),
-                        tree.join(".git").to_str().unwrap()
-                    ],
                 )
+                .bind(&p.project_id)
+                .bind(&p.name)
+                .bind(tree.to_str().unwrap())
+                .bind(tree.join(".git").to_str().unwrap())
+                .execute(&mut c)
+                .await
                 .unwrap();
-                c.execute(
-                    "INSERT INTO mission_members VALUES(?,?,?,?)",
-                    params![m.mission_id, i as i64, p.project_id, json!(p).to_string()],
-                )
-                .unwrap();
+                sqlx::query("INSERT INTO mission_members VALUES(?,?,?,?)")
+                    .bind(&m.mission_id)
+                    .bind(i as i64)
+                    .bind(&p.project_id)
+                    .bind(json!(p).to_string())
+                    .execute(&mut c)
+                    .await
+                    .unwrap();
                 origin.insert(p.project_id.clone(), tree);
             }
+            drop(c);
             let preview: BuildPreview = serde_json::from_str(include_str!(
                 "../../../tests/fixtures/protocol/build/preview.json"
             ))
@@ -175,6 +194,7 @@ mod unified_cases {
                         }),
                     },
                 )
+                .await
                 .unwrap(),
             );
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -201,8 +221,10 @@ mod unified_cases {
                 sup,
             }
         }
-        fn db(&self) -> Connection {
-            Connection::open(self.root.join("host.sqlite3")).unwrap()
+        async fn db(&self) -> SqliteConnection {
+            db::connect_sqlite(&self.root.join("host.sqlite3"), db::Policy::Delivery)
+                .await
+                .unwrap()
         }
         fn tree(&self, i: usize) -> PathBuf {
             self.root
@@ -217,8 +239,8 @@ mod unified_cases {
             phase: LeaderPhase,
         ) -> (CodemodePortConfig, Arc<OnceLock<Value>>) {
             let id = uid();
-            let c = self.db();
-            let st = stamp(&c, &self.m.mission_id).unwrap();
+            let mut c = self.db().await;
+            let st = stamp_sqlx(&mut c, &self.m.mission_id).await.unwrap();
             assert_eq!(st.phase, phase);
             let turn = MissionTurn {
                 turn_id: id.clone(),
@@ -231,19 +253,33 @@ mod unified_cases {
                 status: MissionTurnStatus::Running,
                 error_code: None,
             };
-            c.execute("INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state) VALUES(?1,?2,?1,?3,?4,?5,'running')",params![id,self.m.mission_id,turn.user_text,serde_json::to_string(&turn.selection).unwrap(),st.revision]).unwrap();
-            c.execute(
-                "INSERT INTO specify_operations VALUES(?1,?2,'turn',?3,?1)",
-                params![
-                    id,
-                    self.m.mission_id,
-                    json!({"source":source,"accepted":st,"leader_request":"{}"}).to_string()
-                ],
-            )
-            .unwrap();
+            sqlx::query("INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state) VALUES(?1,?2,?1,?3,?4,?5,'running')")
+                .bind(&id)
+                .bind(&self.m.mission_id)
+                .bind(&turn.user_text)
+                .bind(serde_json::to_string(&turn.selection).unwrap())
+                .bind(i64::from(st.revision))
+                .execute(&mut c)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO specify_operations VALUES(?1,?2,'turn',?3,?1)")
+                .bind(&id)
+                .bind(&self.m.mission_id)
+                .bind(json!({"source":source,"accepted":st,"leader_request":"{}"}).to_string())
+                .execute(&mut c)
+                .await
+                .unwrap();
             if source == "graph" {
-                c.execute("INSERT INTO slice_generations(build_id,operation_id,state) VALUES(?,?,'planning')",params![st.build,id]).unwrap();
+                sqlx::query(
+                    "INSERT INTO slice_generations(build_id,operation_id,state) VALUES(?,?,'planning')",
+                )
+                .bind(&st.build)
+                .bind(&id)
+                .execute(&mut c)
+                .await
+                .unwrap();
             }
+            drop(c);
             let request = RunRequest {
                 attempt_id: id.clone(),
                 selection: turn.selection.clone(),
@@ -293,41 +329,40 @@ mod unified_cases {
             );
             out
         }
-        fn finish(&self, c: &CodemodePortConfig) {
-            self.db()
-                .execute(
-                    "UPDATE specify_turns SET state='completed',reply='answer' WHERE turn_id=?",
-                    [&c.turn_id],
-                )
-                .unwrap();
+        async fn finish(&self, c: &CodemodePortConfig) {
+            sqlx::query(
+                "UPDATE specify_turns SET state='completed',reply='answer' WHERE turn_id=?",
+            )
+            .bind(&c.turn_id)
+            .execute(&mut self.db().await)
+            .await
+            .unwrap();
         }
-        fn revision(&self) {
+        async fn revision(&self) {
             let preview: BuildPreview = serde_json::from_str(include_str!(
                 "../../../tests/fixtures/protocol/build/preview.json"
             ))
             .unwrap();
-            let c = self.db();
-            c.execute(
-                "INSERT INTO mission_delivery_gate VALUES(?,1,1,NULL)",
-                [&self.m.mission_id],
-            )
-            .unwrap();
-            c.execute(
-                "INSERT INTO specify_revisions VALUES(?,1,'user',NULL,?)",
-                params![
-                    self.m.mission_id,
-                    serde_json::to_string(&preview.specification.content).unwrap()
-                ],
-            )
-            .unwrap();
-            c.execute(
-                "INSERT INTO specify_approvals VALUES(?,1)",
-                [&self.m.mission_id],
-            )
-            .unwrap();
+            let mut c = self.db().await;
+            sqlx::query("INSERT INTO mission_delivery_gate VALUES(?,1,1,NULL)")
+                .bind(&self.m.mission_id)
+                .execute(&mut c)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO specify_revisions VALUES(?,1,'user',NULL,?)")
+                .bind(&self.m.mission_id)
+                .bind(serde_json::to_string(&preview.specification.content).unwrap())
+                .execute(&mut c)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO specify_approvals VALUES(?,1)")
+                .bind(&self.m.mission_id)
+                .execute(&mut c)
+                .await
+                .unwrap();
         }
         async fn approve(&self, dirty: bool) -> String {
-            self.revision();
+            self.revision().await;
             let client = reqwest::Client::new();
             let preview = value(
                 client
@@ -389,7 +424,13 @@ mod unified_cases {
             .unwrap();
             stop.0.send(true).unwrap();
             worker.await.unwrap().unwrap();
-            self.db().execute("INSERT INTO lifecycle_state(build_id,phase,round,version) VALUES(?,'build',1,1)",[&bid]).unwrap();
+            sqlx::query(
+                "INSERT INTO lifecycle_state(build_id,phase,round,version) VALUES(?,'build',1,1)",
+            )
+            .bind(&bid)
+            .execute(&mut self.db().await)
+            .await
+            .unwrap();
             bid
         }
     }
@@ -409,7 +450,7 @@ mod unified_cases {
                 let a = json!({"project":p.project_id,"path":f,"content":"reviewed bytes\n"});
                 h.js(&c, &format!("return await write({a})")).await;
             }
-            h.finish(&c);
+            h.finish(&c).await;
             let changes = value(
                 reqwest::get(format!("{}/specification/changes", h.url))
                     .await
@@ -450,40 +491,71 @@ mod unified_cases {
         let h = Case::new(1).await;
         let (c, _) = h.turn("human", LeaderPhase::Specify).await;
         h.js(&c, "return await read({path:'README'})").await;
-        h.finish(&c);
+        h.finish(&c).await;
         let bid = h.approve(false).await;
         let (b, _) = h.turn("human", LeaderPhase::Build).await;
         h.js(&b, "return 'build'").await;
-        h.finish(&b);
+        h.finish(&b).await;
         let p = &h.m.projects[0];
         let attempt = uid();
-        let db = h.db();
-        db.execute("INSERT INTO lifecycle_worker_attempts VALUES(?,?, 'A', ?,?,?,'/fixture-worker','1:2','completed',1,'full_access',NULL)",params![attempt,bid,p.project_id,p.base_commit,format!("branch-{attempt}")]).unwrap();
-        db.execute(
-            "INSERT INTO lifecycle_current_workers VALUES(?,'A',?,?)",
-            params![bid, p.project_id, attempt],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO lifecycle_completed_attempts VALUES(?,?)",
-            params![attempt, p.base_commit],
-        )
-        .unwrap();
-        db.execute("INSERT INTO wi_operations(operation_id,build_id,slice_id,project_id,attempt_id,evidence,state,error_code) VALUES(?,?,'A',?,?,'{}','conflict','integration_conflict')",params![uid(),bid,p.project_id,attempt]).unwrap();
+        let mut db = h.db().await;
+        sqlx::query("INSERT INTO lifecycle_worker_attempts VALUES(?,?, 'A', ?,?,?,'/fixture-worker','1:2','completed',1,'full_access',NULL)")
+            .bind(&attempt)
+            .bind(&bid)
+            .bind(&p.project_id)
+            .bind(&p.base_commit)
+            .bind(format!("branch-{attempt}"))
+            .execute(&mut db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO lifecycle_current_workers VALUES(?,'A',?,?)")
+            .bind(&bid)
+            .bind(&p.project_id)
+            .bind(&attempt)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO lifecycle_completed_attempts VALUES(?,?)")
+            .bind(&attempt)
+            .bind(&p.base_commit)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO wi_operations(operation_id,build_id,slice_id,project_id,attempt_id,evidence,state,error_code) VALUES(?,?,'A',?,?,'{}','conflict','integration_conflict')")
+            .bind(uid())
+            .bind(&bid)
+            .bind(&p.project_id)
+            .bind(&attempt)
+            .execute(&mut db)
+            .await
+            .unwrap();
         let (r, _) = h.turn("human", LeaderPhase::ConflictRecovery).await;
         h.js(&r, "return 'conflict'").await;
-        h.finish(&r);
-        db.execute(
-            "UPDATE lifecycle_state SET phase='done',version=version+1 WHERE build_id=?",
-            [&bid],
-        )
-        .unwrap();
+        h.finish(&r).await;
+        sqlx::query("UPDATE lifecycle_state SET phase='done',version=version+1 WHERE build_id=?")
+            .bind(&bid)
+            .execute(&mut db)
+            .await
+            .unwrap();
         let (d, _) = h.turn("human", LeaderPhase::Done).await;
         assert_eq!(c.conversation_id, d.conversation_id);
         assert_eq!(b.conversation_id, r.conversation_id);
-        let prior = specify::unified_history_for_test(&db, &h.m, &d.turn_id).unwrap();
-        let prior = prior.iter().map(|e| e.user.as_str()).collect::<Vec<_>>();
-        assert!(prior.ends_with(&["ask Specify", "ask Build", "ask ConflictRecovery"]));
+        let prior: Vec<String> = sqlx::query_scalar(
+            "SELECT prompt FROM specify_turns WHERE mission_id=? AND state='completed'
+             AND seq < (SELECT seq FROM specify_turns WHERE turn_id=?) ORDER BY seq",
+        )
+        .bind(&h.m.mission_id)
+        .bind(&d.turn_id)
+        .fetch_all(&mut db)
+        .await
+        .unwrap();
+        assert!(
+            prior
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .ends_with(&["ask Specify", "ask Build", "ask ConflictRecovery"])
+        );
         h.js(&d, "return await read({path:'README'})").await;
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -516,8 +588,16 @@ mod unified_cases {
                 _=&mut write=>panic!("write should be awaiting approval"),
                 card=tokio::time::timeout(Duration::from_secs(10),async{
                     loop {
-                        if let Some(c)=db::codemode::active_pending_approval_for_turn(
-                            &h.db(),db::activity::Scope::Specify,&c.turn_id).unwrap(){break c}
+                        if let Some(c) = db::codemode::active_pending_approval_for_turn_sqlx(
+                            &mut h.db().await,
+                            db::activity::Scope::Specify,
+                            &c.turn_id,
+                        )
+                        .await
+                        .unwrap()
+                        {
+                            break c;
+                        }
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                 })=>card.unwrap()
@@ -539,16 +619,22 @@ mod unified_cases {
             assert!(!h.tree(0).join("held").exists());
             drop(lock);
             write.await;
-            let db = h.db();
-            let tx = db.unchecked_transaction().unwrap();
-            builds::leader_graph::settle(&tx, &c.turn_id, true, launch.get()).unwrap();
-            tx.commit().unwrap();
+            let file = h.root.join("host.sqlite3");
+            db::write_sqlite(&file, db::Policy::Delivery, async |db| {
+                builds::leader_graph::settle(db, &c.turn_id, true, launch.get()).await
+            })
+            .await
+            .unwrap();
+            let mut db = db::connect_sqlite(&file, db::Policy::Observation)
+                .await
+                .unwrap();
             assert_eq!(
-                db.query_row(
-                    "SELECT state FROM slice_generations WHERE build_id=?",
-                    [bid],
-                    |r| r.get::<_, String>(0)
+                reylo::sqlx::query_scalar::<_, String>(
+                    "SELECT state FROM slice_generations WHERE build_id=?"
                 )
+                .bind(bid)
+                .fetch_one(&mut db)
+                .await
                 .unwrap(),
                 "ready"
             );
@@ -568,9 +654,20 @@ mod unified_cases {
         let id = tokio::select! {
             _=&mut run=>panic!("script status ran without approval"),
             id=tokio::time::timeout(Duration::from_secs(15),async{
-                loop{if let Some(card)=db::codemode::active_pending_approval_for_turn(&h.db(),db::activity::Scope::Specify,&c.turn_id).unwrap(){
-                    assert_eq!(card.tool_name,"script.manage");break card.approval_id
-                } tokio::time::sleep(Duration::from_millis(10)).await;}
+                loop {
+                    if let Some(card) = db::codemode::active_pending_approval_for_turn_sqlx(
+                        &mut h.db().await,
+                        db::activity::Scope::Specify,
+                        &c.turn_id,
+                    )
+                    .await
+                    .unwrap()
+                    {
+                        assert_eq!(card.tool_name, "script.manage");
+                        break card.approval_id;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
             })=>id.unwrap()
         };
         let base = h.url.split("/v1/missions/").next().unwrap();
@@ -595,12 +692,11 @@ mod unified_cases {
         let h = Case::new(1).await;
         let bid = h.approve(false).await;
         let (b, _) = h.turn("human", LeaderPhase::Build).await;
-        h.finish(&b);
-        h.db()
-            .execute(
-                "UPDATE lifecycle_state SET phase='done',version=version+1 WHERE build_id=?",
-                [bid],
-            )
+        h.finish(&b).await;
+        sqlx::query("UPDATE lifecycle_state SET phase='done',version=version+1 WHERE build_id=?")
+            .bind(bid)
+            .execute(&mut h.db().await)
+            .await
             .unwrap();
         let (_keep, signal) = watch::channel(false);
         assert!(

@@ -12,7 +12,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Action, Fault, INVALID, RequestId, Res, Service, chat, id, store};
+use super::{Action, Fault, INVALID, RequestId, Res, Service, chat, id};
 
 pub(crate) fn router(service: Service) -> Router {
     Router::new()
@@ -75,7 +75,7 @@ fn mission(route: Route) -> Res<String> {
 
 async fn view(State(s): State<Service>, path: Route) -> Res<Response> {
     let m = mission(path)?;
-    let data = s.db(false, move |db| store::view(db, &m)).await?;
+    let data = s.view(&m).await?;
     Ok(response(StatusCode::OK, data))
 }
 

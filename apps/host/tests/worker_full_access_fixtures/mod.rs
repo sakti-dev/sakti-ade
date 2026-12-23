@@ -153,9 +153,9 @@ fn script(path: &Path) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 impl Peer {
-    pub fn new(scenario: &str) -> Self {
-        let case = Case::new(&["api"]);
-        let aid = case.reserve("api");
+    pub async fn new(scenario: &str) -> Self {
+        let case = Case::new(&["api"]).await;
+        let aid = case.reserve("api").await;
         let cwd = case.path(&aid);
         let h = open(&case.data).unwrap();
         let dir = case
@@ -397,7 +397,7 @@ impl Peer {
 
 #[tokio::test]
 async fn no_launch_for_invalid_identity_restricted_mode_or_fallback_paths() {
-    let p = Peer::new("ok");
+    let p = Peer::new("ok").await;
     for case in [
         "cwd",
         "attempt",
@@ -442,7 +442,7 @@ async fn no_launch_for_invalid_identity_restricted_mode_or_fallback_paths() {
 #[tokio::test]
 async fn both_durable_acknowledgements_precede_prompt() {
     for control in ["deny_launch", "deny_dispatch"] {
-        let p = Peer::new("ok");
+        let p = Peer::new("ok").await;
         let o = p.drive(p.run.clone(), control).await;
         let expected = if AGENT == "codex" && control == "deny_dispatch" {
             D::Dispatched
@@ -456,16 +456,18 @@ async fn both_durable_acknowledgements_precede_prompt() {
 
 #[tokio::test]
 async fn no_fallback_for_auth_or_selection_failure() {
-    let p = Peer::new("ok");
+    let p = Peer::new("ok").await;
     fs::remove_file(p.base().join("worker-auth.json")).unwrap();
     assert!(adapter::capabilities(&p.h).ready);
     p.reject(E::AuthRequired, D::NotDispatched).await;
     assert!(!p.launched());
     Peer::new("auth")
+        .await
         .reject(E::AuthRequired, D::NotDispatched)
         .await;
     for case in ["wrong_model", "wrong_option"] {
         Peer::new(case)
+            .await
             .reject(E::UnsupportedConfiguration, D::NotDispatched)
             .await;
     }
@@ -480,9 +482,13 @@ async fn malformed_eof_and_excess_after_dispatch_are_never_replayed() {
         "secret_echo",
         "bad_exit",
     ] {
-        Peer::new(case).reject(E::Protocol, D::Dispatched).await;
+        Peer::new(case)
+            .await
+            .reject(E::Protocol, D::Dispatched)
+            .await;
     }
     Peer::new("large")
+        .await
         .reject(E::ReplyTooLarge, D::Dispatched)
         .await;
 }
@@ -490,7 +496,7 @@ async fn malformed_eof_and_excess_after_dispatch_are_never_replayed() {
 #[tokio::test]
 async fn stop_sender_loss_and_harness_shutdown_reap_both_processes() {
     for control in ["stop", "close", "shutdown"] {
-        let p = Peer::new("child");
+        let p = Peer::new("child").await;
         let o = p.drive(p.run.clone(), control).await;
         assert_eq!(
             o.result.unwrap_err(),
@@ -521,7 +527,7 @@ async fn stop_sender_loss_and_harness_shutdown_reap_both_processes() {
 #[tokio::test]
 async fn follow_up_is_one_untrusted_task_with_the_same_policy_and_dispatch_barriers() {
     use crate::worker_execution::{CompletedChatTurn, FollowUp};
-    let mut t = Peer::new("chat");
+    let mut t = Peer::new("chat").await;
     t.run.follow_up = Some(FollowUp {
         message_sequence: 7,
         text: "🦊 unique".into(),

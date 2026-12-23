@@ -1,8 +1,10 @@
-use rusqlite::{Connection, OptionalExtension};
-use sakti_protocol::{AgentAvailability, AgentCatalog, AgentConfiguration, AgentSelection};
+use reylo::sqlx::SqliteConnection;
+use sakti_protocol::{
+    AgentAvailability, AgentCatalog, AgentConfiguration, AgentDescriptor, AgentSelection,
+};
 use uuid::Uuid;
 
-use super::{Fault, Outcome};
+use super::{Fault, Outcome, model_preferences, queries, store};
 
 pub(super) fn uuid(id: &mut str) -> Outcome<()> {
     let value = Uuid::try_parse(id).map_err(|_| Fault::Invalid)?;
@@ -29,12 +31,10 @@ pub(super) fn agent_id(id: &str) -> Outcome<()> {
     Ok(())
 }
 
-pub(super) fn configuration(
-    db: &Connection,
+fn configuration_agent<'a>(
     config: &AgentConfiguration,
-    catalog: &AgentCatalog,
-    execution: bool,
-) -> Outcome<()> {
+    catalog: &'a AgentCatalog,
+) -> Outcome<&'a AgentDescriptor> {
     agent_id(&config.agent_id)?;
     if config.model.as_ref().is_some_and(|m| m.len() > 256)
         || config
@@ -61,10 +61,25 @@ pub(super) fn configuration(
     if agent.availability == AgentAvailability::Unsupported {
         return Err(Fault::Unsupported);
     }
-    if config.model.as_ref().is_some_and(|model| {
-        !agent.models.iter().any(|m| &m.model_id == model)
-            && !super::model_preferences::is_custom(db, &config.agent_id, model)
-    }) || config.options.iter().any(|(key, value)| {
+    Ok(agent)
+}
+
+fn unadvertised_model<'a>(
+    config: &'a AgentConfiguration,
+    agent: &AgentDescriptor,
+) -> Option<&'a str> {
+    config
+        .model
+        .as_deref()
+        .filter(|model| !agent.models.iter().any(|known| known.model_id == *model))
+}
+
+fn configuration_options(
+    config: &AgentConfiguration,
+    agent: &AgentDescriptor,
+    execution: bool,
+) -> Outcome<()> {
+    if config.options.iter().any(|(key, value)| {
         !agent
             .options
             .iter()
@@ -78,29 +93,51 @@ pub(super) fn configuration(
     Ok(())
 }
 
-pub(super) fn selection(
-    db: &Connection,
+pub(super) async fn configuration(
+    db: &mut SqliteConnection,
+    config: &AgentConfiguration,
+    catalog: &AgentCatalog,
+    execution: bool,
+) -> Outcome<()> {
+    let agent = configuration_agent(config, catalog)?;
+    if let Some(model) = unadvertised_model(config, agent)
+        && !model_preferences::is_custom_async(db, &config.agent_id, model).await
+    {
+        return Err(Fault::Unsupported);
+    }
+    configuration_options(config, agent, execution)
+}
+
+fn matching_profile(stored: Option<String>, config: &AgentConfiguration) -> Outcome<()> {
+    let stored = stored.ok_or(Fault::ProfileMismatch)?;
+    let stored: AgentConfiguration = serde_json::from_str(&stored).map_err(|_| Fault::Store)?;
+    if stored != *config {
+        return Err(Fault::ProfileMismatch);
+    }
+    Ok(())
+}
+
+pub(super) async fn selection(
+    db: &mut SqliteConnection,
     catalog: &AgentCatalog,
     selection: &AgentSelection,
     execution: bool,
 ) -> Outcome<()> {
-    configuration(db, &selection.configuration, catalog, execution)?;
-    if execution && !super::runtime_enabled(db, &selection.configuration.agent_id)? {
+    let config = &selection.configuration;
+    configuration(db, config, catalog, execution).await?;
+    if execution
+        && store::disabled_runtimes(db)
+            .await?
+            .contains(&config.agent_id)
+    {
         return Err(Fault::Unavailable);
     }
     if let Some(id) = &selection.profile_id {
-        let stored: Option<String> = db
-            .query_row(
-                "SELECT configuration FROM agents_profiles WHERE profile_id = ?",
-                [id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let stored = stored.ok_or(Fault::ProfileMismatch)?;
-        let stored: AgentConfiguration = serde_json::from_str(&stored).map_err(|_| Fault::Store)?;
-        if stored != selection.configuration {
-            return Err(Fault::ProfileMismatch);
-        }
+        let stored = queries::get_agent_profile_configuration::Query { profile_id: id }
+            .run(db)
+            .await?
+            .map(|row| row.configuration);
+        matching_profile(stored, config)?;
     }
     Ok(())
 }

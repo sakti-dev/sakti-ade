@@ -2,6 +2,7 @@ use crate::{
     agent_toolkits_fixtures::Host,
     support::{Case, id},
 };
+use reylo::sqlx;
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt};
 fn install(case: &Case) {
@@ -42,20 +43,23 @@ async fn actual_pi_wire() {
             .any(|t| t["request_id"] == logical && t["status"] == "completed")
     })
     .await;
-    let c = rusqlite::Connection::open(case.database()).unwrap();
-    let op: String = c
-        .query_row(
-            "SELECT operation_id FROM conversation_context_inputs ORDER BY ordinal DESC LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
+    let mut db = crate::db::connect_sqlite(&case.database(), crate::db::Policy::Delivery)
+        .await
         .unwrap();
+    let op = super::latest_context_operation(&mut db).await;
     super::assert_wire(&super::read_page(&host, &op).await, "pi");
     // A known pre-capture row is not an empty "recorded" turn; unknown IDs remain 404.
     for (agent, status) in [("pi", "not_recorded"), ("antigravity", "unsupported")] {
         let historical = id();
-        c.execute("INSERT INTO conversation_context_inputs(operation_id,purpose,captured_ms,selection) VALUES(?1,'captain',1,?2)",
-            [&historical,&json!({"agent_id":agent}).to_string()]).unwrap();
+        sqlx::query(
+            "INSERT INTO conversation_context_inputs(operation_id,purpose,captured_ms,selection)
+             VALUES(?1,'captain',1,?2)",
+        )
+        .bind(&historical)
+        .bind(json!({"agent_id":agent}).to_string())
+        .execute(&mut db)
+        .await
+        .unwrap();
         let page = host
             .get(&format!("/v1/conversation-context/{historical}/raw"))
             .await;

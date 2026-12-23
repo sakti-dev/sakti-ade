@@ -1,5 +1,5 @@
-use super::{Fault, Outcome};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use super::{Fault, Outcome, queries};
+use reylo::sqlx::{Connection as _, SqliteConnection};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -13,21 +13,21 @@ pub(super) struct Preferences {
     custom: Vec<String>,
 }
 
-pub(super) fn get(db: &Connection, agent: &str) -> Outcome<Preferences> {
-    let raw: Option<String> = db
-        .query_row(
-            "SELECT document FROM agent_model_preferences WHERE agent_id=?",
-            [agent],
-            |row| row.get(0),
-        )
-        .optional()?;
+fn decode(raw: Option<String>) -> Outcome<Preferences> {
     raw.map(|text| serde_json::from_str(&text).map_err(|_| Fault::Store))
         .transpose()
         .map(Option::unwrap_or_default)
 }
 
-pub(super) fn save(
-    db: &mut Connection,
+pub(super) async fn get(db: &mut SqliteConnection, agent: &str) -> Outcome<Preferences> {
+    let row = queries::get_agent_model_preferences::Query { agent_id: agent }
+        .run(db)
+        .await?;
+    decode(row.map(|row| row.document))
+}
+
+pub(super) async fn save(
+    db: &mut SqliteConnection,
     descriptor: &sakti_protocol::AgentDescriptor,
     mut next: Preferences,
 ) -> Outcome<Preferences> {
@@ -58,8 +58,8 @@ pub(super) fn save(
     {
         return Err(Fault::Invalid);
     }
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let previous = get(&tx, agent)?;
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let previous = get(&mut tx, agent).await?;
     if previous.revision != next.revision {
         return Err(Fault::Stale);
     }
@@ -70,12 +70,13 @@ pub(super) fn save(
     }
     next.revision = next.revision.checked_add(1).ok_or(Fault::Exhausted)?;
     let raw = serde_json::to_string(&next).map_err(|_| Fault::Store)?;
-    tx.execute(
-        "INSERT INTO agent_model_preferences(agent_id,document) VALUES(?,?)
-         ON CONFLICT(agent_id) DO UPDATE SET document=excluded.document",
-        (agent, raw),
-    )?;
-    tx.commit()?;
+    queries::save_agent_model_preferences::Query {
+        agent_id: agent,
+        document: &raw,
+    }
+    .run(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(next)
 }
 
@@ -83,16 +84,25 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 256 && id.trim() == id && !id.chars().any(char::is_control)
 }
 
-pub(crate) fn is_custom(db: &Connection, agent: &str, model: &str) -> bool {
+pub(super) async fn is_custom_async(db: &mut SqliteConnection, agent: &str, model: &str) -> bool {
     matches!(agent, "codex" | "pi" | "mistral-vibe")
-        && get(db, agent).is_ok_and(|prefs| prefs.custom.iter().any(|id| id == model))
+        && get(db, agent)
+            .await
+            .is_ok_and(|prefs| prefs.custom.iter().any(|id| id == model))
 }
 
 #[cfg_attr(
     test,
     allow(dead_code, reason = "Agents-only fixtures omit runtime adapters")
 )]
-pub(crate) fn is_custom_at(root: &std::path::Path, agent: &str, model: &str) -> bool {
-    crate::db::open(root.join("host.sqlite3"), crate::db::Policy::Observation)
-        .is_ok_and(|db| is_custom(&db, agent, model))
+pub(crate) async fn is_custom_at(root: &std::path::Path, agent: &str, model: Option<&str>) -> bool {
+    let Some(model) = model else {
+        return false;
+    };
+    let Ok(mut db) =
+        crate::db::connect_sqlite(&root.join("host.sqlite3"), crate::db::Policy::Observation).await
+    else {
+        return false;
+    };
+    is_custom_async(&mut db, agent, model).await
 }

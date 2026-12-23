@@ -284,7 +284,7 @@ This phase follows strict safety ordering: **prove every replacement first, then
      - Record an explicit ownership transition (`owner_kind = 'leader'`, preserving the prior Worker attempt ID and checkpoint commit/tree reference for auditability).
      - Expose the slice's worktree/branch (preserving any usable Worker commits and uncommitted checkpointed changes) to the Leader's turn grant, and trigger CodeDB readiness/invalidation on that checkout.
   3. Add a completion path (e.g., `work_slice.complete_takeover` or reusing `work_slice.manage({ action: "complete_takeover", slice_id, summary, checks })`) that validates the Leader's clean commit on the slice branch, integrates it through the **same** integration pipeline, and routes the combined Mission candidate through **fresh Verify** (never bypassing Verify or human merge approval).
-  4. Persist schema migration cleanly in `apps/host/src/db/` and add upgrade coverage in `apps/host/tests/host_db_upgrade.rs`.
+  4. Persist schema migration cleanly in `apps/host/src/db/` and add upgrade coverage in `apps/host/tests/host_db_migrations.rs`.
 
 ### Step 5B: Prompt & Documentation Alignment
 - Update every role prompt in `crates/runtime-contract/src/prompts.rs` (`COMMON`, `CAPTAIN`, `ONBOARDING`, `SPECIFY`, `BUILD_GRAPH`, `BUILD_LEADER`, `WORKER`, `VERIFY`, `REWORK`, `DELIVERY`, `MERGE_ASSESSMENT`, `EXPLORE_SUBAGENT`) so:

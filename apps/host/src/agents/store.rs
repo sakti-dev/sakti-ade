@@ -1,113 +1,197 @@
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use reylo::sqlx::{Connection as _, Executor as _, SqlStr, SqliteConnection};
 use sakti_protocol::{
-    AgentAvailability, AgentPreference, AgentPreferences, AgentProfile, AgentProfiles,
-    AgentRoleCapabilities, AgentRoleCapability, AgentRoleReadiness, CreateAgentProfile,
-    RecordAgentSelection, UpdateAgentPreferences,
+    AgentAvailability, AgentCatalog, AgentDescriptor, AgentPreference, AgentPreferences,
+    AgentProfile, AgentProfiles, AgentRoleCapabilities, AgentRoleCapability, AgentRoleReadiness,
+    AgentSelection, CreateAgentProfile, RecordAgentSelection, UpdateAgentPreferences,
 };
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::{Discovery, Fault, Outcome, validation};
+use super::{Discovery, Fault, Outcome, queries, read_only_policy, validation};
 
 fn encode(value: &impl Serialize) -> Outcome<String> {
     serde_json::to_string(value).map_err(|_| Fault::Store)
 }
 
-fn profile_row(row: &Row<'_>) -> rusqlite::Result<AgentProfile> {
-    let json: String = row.get(2)?;
-    let selection = serde_json::from_str(&json).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
-    })?;
+fn decode_selection(raw: Option<String>) -> Outcome<Option<AgentSelection>> {
+    raw.as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| Fault::Store)
+}
+
+fn profile(profile_id: String, name: String, configuration: &str) -> Outcome<AgentProfile> {
     Ok(AgentProfile {
-        profile_id: row.get(0)?,
-        name: row.get(1)?,
-        selection,
+        profile_id,
+        name,
+        selection: serde_json::from_str(configuration).map_err(|_| Fault::Store)?,
     })
 }
 
-pub(super) fn profiles(db: &Connection) -> Outcome<AgentProfiles> {
-    let mut query =
-        db.prepare("SELECT profile_id,name,configuration FROM agents_profiles ORDER BY sequence")?;
-    let profiles = query
-        .query_map([], profile_row)?
-        .collect::<Result<_, _>>()?;
+pub(super) async fn check(db: &mut SqliteConnection) -> Outcome<()> {
+    revision(db).await?;
+    for sql in [
+        queries::list_agent_profiles::SQL,
+        queries::list_agent_rankings::SQL,
+        queries::get_agent_operation::SQL,
+    ] {
+        db.prepare(SqlStr::from_static(sql)).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn profiles(db: &mut SqliteConnection) -> Outcome<AgentProfiles> {
+    let profiles = queries::list_agent_profiles::Query
+        .run(db)
+        .await?
+        .into_iter()
+        .map(|row| profile(row.profile_id, row.name, &row.configuration))
+        .collect::<Outcome<_>>()?;
     Ok(AgentProfiles { profiles })
 }
 
-pub(super) fn preferences(db: &Connection) -> Outcome<AgentPreferences> {
-    let (revision, raw): (u32, Option<String>) = db.query_row(
-        "SELECT revision,default_selection FROM agents_preferences WHERE singleton=1",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let default_selection = raw
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()
-        .map_err(|_| Fault::Store)?;
-    let mut query = db.prepare("SELECT agent_id,pinned,explicit_selections FROM agents_ranking
-        WHERE pinned=1 OR explicit_selections>0 ORDER BY pinned DESC,explicit_selections DESC,agent_id ASC")?;
-    let agents = query
-        .query_map([], |r| {
+async fn table_exists(db: &mut SqliteConnection, name: &str) -> Outcome<bool> {
+    Ok(queries::agents_table_exists::Query { name }
+        .run(db)
+        .await?
+        .installed)
+}
+
+pub(super) async fn disabled_runtimes(db: &mut SqliteConnection) -> Outcome<Vec<String>> {
+    // Standalone service fixtures can precede the enablement table.
+    if !table_exists(db, "agents_disabled").await? {
+        return Ok(Vec::new());
+    }
+    Ok(queries::list_disabled_agents::Query
+        .run(db)
+        .await?
+        .into_iter()
+        .map(|row| row.agent_id)
+        .collect())
+}
+
+pub(super) async fn role_selection(
+    db: &mut SqliteConnection,
+    role: &str,
+) -> Outcome<Option<AgentSelection>> {
+    if !table_exists(db, "agent_role_preferences").await? {
+        return Ok(None);
+    }
+    let row = queries::get_agent_role_preference::Query { role }
+        .run(db)
+        .await?;
+    decode_selection(row.map(|row| row.selection_json))
+}
+
+async fn saved_preferences(
+    db: &mut SqliteConnection,
+) -> Outcome<queries::get_agent_preferences::Row> {
+    queries::get_agent_preferences::Query
+        .run(db)
+        .await?
+        .ok_or(Fault::Store)
+}
+
+async fn revision(db: &mut SqliteConnection) -> Outcome<u32> {
+    u32::try_from(saved_preferences(db).await?.revision).map_err(|_| Fault::Store)
+}
+
+pub(super) async fn preferences(db: &mut SqliteConnection) -> Outcome<AgentPreferences> {
+    let saved = saved_preferences(db).await?;
+    let revision = u32::try_from(saved.revision).map_err(|_| Fault::Store)?;
+    let default_selection = decode_selection(saved.default_selection)?;
+    let agents = queries::list_agent_rankings::Query
+        .run(&mut *db)
+        .await?
+        .into_iter()
+        .map(|row| {
             Ok(AgentPreference {
-                agent_id: r.get(0)?,
-                pinned: r.get(1)?,
-                explicit_selections: r.get(2)?,
+                agent_id: row.agent_id,
+                pinned: row.pinned != 0,
+                explicit_selections: u32::try_from(row.explicit_selections)
+                    .map_err(|_| Fault::Store)?,
             })
-        })?
-        .collect::<Result<_, _>>()?;
+        })
+        .collect::<Outcome<_>>()?;
     Ok(AgentPreferences {
         revision,
         default_selection,
-        plan_selection: super::role_selection(db, "plan")?,
-        verify_selection: super::role_selection(db, "verify")?,
+        plan_selection: role_selection(db, "plan").await?,
+        verify_selection: role_selection(db, "verify").await?,
         agents,
-        disabled_agent_ids: super::disabled_runtimes(db)?,
+        disabled_agent_ids: disabled_runtimes(db).await?,
     })
 }
 
-pub(super) fn role_capabilities(
-    db: &Connection,
+async fn readiness(
+    db: &mut SqliteConnection,
+    catalog: &AgentCatalog,
+    agent: &AgentDescriptor,
+    selected: Option<&AgentSelection>,
+    disabled: &[String],
+    auth_required: &[String],
+) -> AgentRoleReadiness {
+    use AgentRoleReadiness::*;
+    if disabled.contains(&agent.agent_id) {
+        return RuntimeUnavailable;
+    }
+    if !read_only_policy(&agent.agent_id) {
+        return PolicyUnsupported;
+    }
+    match agent.availability {
+        AgentAvailability::Unsupported => return AdapterIncompatible,
+        AgentAvailability::Unavailable if auth_required.contains(&agent.agent_id) => {
+            return AuthenticationRequired;
+        }
+        AgentAvailability::Unavailable => return RuntimeUnavailable,
+        AgentAvailability::Available => {}
+    }
+    if let Some(selection) = selected.filter(|s| s.configuration.agent_id == agent.agent_id)
+        && validation::selection(db, catalog, selection, true)
+            .await
+            .is_err()
+    {
+        return SelectionUnavailable;
+    }
+    AuthenticationUnverified
+}
+
+pub(super) async fn role_capabilities(
+    db: &mut SqliteConnection,
     discovery: &Discovery,
 ) -> Outcome<AgentRoleCapabilities> {
-    let plan = super::plan_preference(db)?;
-    let verify = super::role_selection(db, "verify")?;
-    let catalog = discovery.catalog();
-    let disabled = super::disabled_runtimes(db)?;
+    let plan = match role_selection(db, "plan").await? {
+        some @ Some(_) => some,
+        None => decode_selection(saved_preferences(db).await?.default_selection)?
+            .filter(|selection| read_only_policy(&selection.configuration.agent_id)),
+    };
+    let verify = role_selection(db, "verify").await?;
+    let disabled = disabled_runtimes(db).await?;
+    let (catalog, auth_required) = discovery.role_catalog(disabled.clone()).await?;
     let mut agents = Vec::with_capacity(catalog.agents.len());
     for agent in &catalog.agents {
-        let readiness = |selected: Option<&sakti_protocol::AgentSelection>| {
-            use AgentRoleReadiness::*;
-            if disabled.contains(&agent.agent_id) {
-                RuntimeUnavailable
-            } else if !super::read_only_policy(&agent.agent_id) {
-                PolicyUnsupported
-            } else if agent.availability == AgentAvailability::Unsupported {
-                AdapterIncompatible
-            } else if agent.availability != AgentAvailability::Available {
-                if crate::catalog::requires_auth(&discovery.0, &agent.agent_id) {
-                    AuthenticationRequired
-                } else {
-                    RuntimeUnavailable
-                }
-            } else if selected
-                .filter(|s| s.configuration.agent_id == agent.agent_id)
-                .is_some_and(|s| {
-                    !matches!(
-                        super::read_only_selection_available(db, &catalog, s),
-                        Ok(true)
-                    )
-                })
-            {
-                SelectionUnavailable
-            } else {
-                AuthenticationUnverified
-            }
-        };
+        let plan = readiness(
+            db,
+            &catalog,
+            agent,
+            plan.as_ref(),
+            &disabled,
+            &auth_required,
+        )
+        .await;
+        let verify = readiness(
+            db,
+            &catalog,
+            agent,
+            verify.as_ref(),
+            &disabled,
+            &auth_required,
+        )
+        .await;
         agents.push(AgentRoleCapability {
             agent_id: agent.agent_id.clone(),
-            plan: readiness(plan.as_ref()),
-            verify: readiness(verify.as_ref()),
+            plan,
+            verify,
         });
     }
     Ok(AgentRoleCapabilities { agents })
@@ -121,52 +205,57 @@ enum Replay {
     Profile(String),
 }
 
-fn replay(db: &Connection, id: &str, route: &str, payload: &str) -> Outcome<Replay> {
-    let existing: Option<(String, String, Option<String>)> = db
-        .query_row(
-            "SELECT action,payload,profile_id FROM agents_operations WHERE request_id=?",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
+async fn replay(
+    db: &mut SqliteConnection,
+    id: &str,
+    route: &str,
+    payload: &str,
+) -> Outcome<Replay> {
+    let existing = queries::get_agent_operation::Query { request_id: id }
+        .run(db)
+        .await?;
     match existing {
         None => Ok(Replay::Fresh),
-        Some((action, body, profile)) if action == route && body == payload => {
-            Ok(profile.map_or(Replay::Preferences, Replay::Profile))
+        Some(row) if row.action == route && row.payload == payload => {
+            Ok(row.profile_id.map_or(Replay::Preferences, Replay::Profile))
         }
         Some(_) => Err(Fault::Conflict),
     }
 }
 
-fn record(
-    db: &Connection,
+async fn record(
+    db: &mut SqliteConnection,
     id: &str,
     route: &str,
     payload: &str,
-    profile: Option<&str>,
+    profile_id: Option<&str>,
 ) -> Outcome<()> {
-    db.execute(
-        "INSERT INTO agents_operations(request_id,action,payload,profile_id) VALUES(?,?,?,?)",
-        params![id, route, payload, profile],
-    )?;
+    queries::insert_agent_operation::Query {
+        request_id: id,
+        action: route,
+        payload,
+        profile_id,
+    }
+    .run(db)
+    .await?;
     Ok(())
 }
 
-pub(super) fn create(
-    db: &mut Connection,
+pub(super) async fn create(
+    db: &mut SqliteConnection,
     discovery: &Discovery,
     mut input: CreateAgentProfile,
 ) -> Outcome<(bool, AgentProfile)> {
     validation::uuid(&mut input.request_id)?;
     let body = encode(&input)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    match replay(&tx, &input.request_id, "profile", &body)? {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    match replay(&mut tx, &input.request_id, "profile", &body).await? {
         Replay::Profile(id) => {
-            let profile = tx.query_row(
-                "SELECT profile_id,name,configuration FROM agents_profiles WHERE profile_id=?",
-                [&id],
-                profile_row,
-            )?;
+            let stored = queries::get_agent_profile::Query { profile_id: &id }
+                .run(&mut *tx)
+                .await?
+                .ok_or(Fault::Store)?;
+            let profile = profile(stored.profile_id, stored.name, &stored.configuration)?;
             return Ok((false, profile));
         }
         Replay::Preferences => return Err(Fault::Store),
@@ -178,8 +267,12 @@ pub(super) fn create(
     if input.name.trim().is_empty() || input.name.chars().any(char::is_control) {
         return Err(Fault::Invalid);
     }
-    validation::configuration(&tx, &input.selection, &discovery.catalog(), false)?;
-    let count: usize = tx.query_row("SELECT count(*) FROM agents_profiles", [], |r| r.get(0))?;
+    let catalog = discovery.catalog().await?;
+    validation::configuration(&mut tx, &input.selection, &catalog, false).await?;
+    let count = queries::count_agent_profiles::Query
+        .run(&mut *tx)
+        .await?
+        .total;
     if count >= 128 {
         return Err(Fault::ProfileLimit);
     }
@@ -188,39 +281,38 @@ pub(super) fn create(
         name: input.name,
         selection: input.selection,
     };
-    tx.execute(
-        "INSERT INTO agents_profiles(profile_id,name,configuration) VALUES(?,?,?)",
-        params![
-            profile.profile_id,
-            profile.name,
-            encode(&profile.selection)?
-        ],
-    )?;
+    queries::insert_agent_profile::Query {
+        profile_id: &profile.profile_id,
+        name: &profile.name,
+        configuration: &encode(&profile.selection)?,
+    }
+    .run(&mut *tx)
+    .await?;
     record(
-        &tx,
+        &mut tx,
         &input.request_id,
         "profile",
         &body,
         Some(&profile.profile_id),
-    )?;
-    tx.commit()?;
+    )
+    .await?;
+    tx.commit().await?;
     Ok((true, profile))
 }
 
-fn bump(db: &Connection) -> Outcome<()> {
-    if db.execute(
-        "UPDATE agents_preferences SET revision=revision+1
-        WHERE singleton=1 AND revision<4294967295",
-        [],
-    )? != 1
+async fn bump(db: &mut SqliteConnection) -> Outcome<()> {
+    if queries::bump_agent_preferences_revision::Query
+        .run(db)
+        .await?
+        != 1
     {
         return Err(Fault::Exhausted);
     }
     Ok(())
 }
 
-pub(super) fn update(
-    db: &mut Connection,
+pub(super) async fn update(
+    db: &mut SqliteConnection,
     discovery: &Discovery,
     mut input: UpdateAgentPreferences,
 ) -> Outcome<AgentPreferences> {
@@ -242,54 +334,51 @@ pub(super) fn update(
     }
     input.pinned_agent_ids.sort_unstable();
     let body = encode(&input)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     if !matches!(
-        replay(&tx, &input.request_id, "preferences", &body)?,
+        replay(&mut tx, &input.request_id, "preferences", &body).await?,
         Replay::Fresh
     ) {
-        return preferences(&tx);
+        return preferences(&mut tx).await;
     }
-    let revision: u32 = tx.query_row(
-        "SELECT revision FROM agents_preferences WHERE singleton=1",
-        [],
-        |r| r.get(0),
-    )?;
-    if input.expected_revision != revision {
+    if input.expected_revision != revision(&mut tx).await? {
         return Err(Fault::Stale);
     }
-    let catalog = discovery.catalog();
+    let catalog = discovery.catalog().await?;
     if let Some(change) = &input.runtime_enablement {
         validation::agent_id(&change.agent_id)?;
         if !catalog.agents.iter().any(|a| a.agent_id == change.agent_id) {
             return Err(Fault::Unknown);
         }
         if change.enabled {
-            tx.execute(
-                "DELETE FROM agents_disabled WHERE agent_id=?",
-                [&change.agent_id],
-            )?;
+            queries::enable_agent::Query {
+                agent_id: &change.agent_id,
+            }
+            .run(&mut *tx)
+            .await?;
         } else {
-            tx.execute(
-                "INSERT OR IGNORE INTO agents_disabled VALUES(?)",
-                [&change.agent_id],
-            )?;
+            queries::disable_agent::Query {
+                agent_id: &change.agent_id,
+            }
+            .run(&mut *tx)
+            .await?;
         }
         // Enablement can change even when saved profile or model metadata is stale.
-        bump(&tx)?;
-        record(&tx, &input.request_id, "preferences", &body, None)?;
-        let result = preferences(&tx)?;
-        tx.commit()?;
+        bump(&mut tx).await?;
+        record(&mut tx, &input.request_id, "preferences", &body, None).await?;
+        let result = preferences(&mut tx).await?;
+        tx.commit().await?;
         return Ok(result);
     }
     if let Some(selection) = &input.default_selection {
-        validation::selection(&tx, &catalog, selection, false)?;
+        validation::selection(&mut tx, &catalog, selection, false).await?;
     }
     for selection in [&input.plan_selection, &input.verify_selection]
         .into_iter()
         .filter_map(|update| update.as_ref().and_then(Option::as_ref))
     {
-        validation::selection(&tx, &catalog, selection, false)?;
-        if !super::read_only_policy(&selection.configuration.agent_id) {
+        validation::selection(&mut tx, &catalog, selection, false).await?;
+        if !read_only_policy(&selection.configuration.agent_id) {
             return Err(Fault::Unsupported);
         }
     }
@@ -301,60 +390,60 @@ pub(super) fn update(
         validation::agent_id(id)?;
         if !catalog.agents.iter().any(|a| &a.agent_id == id) {
             // A disappearing runtime must not make a previously pinned ID impossible to keep.
-            let pinned: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM agents_ranking WHERE agent_id=? AND pinned=1)",
-                [id],
-                |r| r.get(0),
-            )?;
+            let pinned = queries::agent_is_pinned::Query { agent_id: id }
+                .run(&mut *tx)
+                .await?
+                .pinned;
             if !pinned {
                 return Err(Fault::Unknown);
             }
         }
     }
-    bump(&tx)?;
+    bump(&mut tx).await?;
     let default = input.default_selection.as_ref().map(encode).transpose()?;
-    tx.execute(
-        "UPDATE agents_preferences SET default_selection=? WHERE singleton=1",
-        [default],
-    )?;
+    queries::set_agent_default::Query {
+        default_selection: default.as_deref(),
+    }
+    .run(&mut *tx)
+    .await?;
     for (role, update) in [
         ("plan", &input.plan_selection),
         ("verify", &input.verify_selection),
     ] {
         match update {
             Some(Some(selection)) => {
-                tx.execute(
-                    "INSERT INTO agent_role_preferences(role,selection_json) VALUES(?,?)
-                     ON CONFLICT(role) DO UPDATE SET selection_json=excluded.selection_json",
-                    params![role, encode(selection)?],
-                )?;
+                queries::set_agent_role_preference::Query {
+                    role,
+                    selection_json: &encode(selection)?,
+                }
+                .run(&mut *tx)
+                .await?;
             }
             Some(None) => {
-                tx.execute("DELETE FROM agent_role_preferences WHERE role=?", [role])?;
+                queries::delete_agent_role_preference::Query { role }
+                    .run(&mut *tx)
+                    .await?;
             }
             None => {}
         }
     }
-    tx.execute("UPDATE agents_ranking SET pinned=0 WHERE pinned=1", [])?;
+    queries::clear_agent_pins::Query.run(&mut *tx).await?;
     for id in &input.pinned_agent_ids {
-        tx.execute(
-            "INSERT INTO agents_ranking(agent_id,pinned) VALUES(?,1)
-            ON CONFLICT(agent_id) DO UPDATE SET pinned=1",
-            [id],
-        )?;
+        queries::pin_agent::Query { agent_id: id }
+            .run(&mut *tx)
+            .await?;
     }
-    tx.execute(
-        "DELETE FROM agents_ranking WHERE pinned=0 AND explicit_selections=0",
-        [],
-    )?;
-    record(&tx, &input.request_id, "preferences", &body, None)?;
-    let result = preferences(&tx)?;
-    tx.commit()?;
+    queries::delete_unused_agent_rankings::Query
+        .run(&mut *tx)
+        .await?;
+    record(&mut tx, &input.request_id, "preferences", &body, None).await?;
+    let result = preferences(&mut tx).await?;
+    tx.commit().await?;
     Ok(result)
 }
 
-pub(super) fn select(
-    db: &mut Connection,
+pub(super) async fn select(
+    db: &mut SqliteConnection,
     discovery: &Discovery,
     mut input: RecordAgentSelection,
 ) -> Outcome<AgentPreferences> {
@@ -363,20 +452,23 @@ pub(super) fn select(
         validation::uuid(id)?;
     }
     let body = encode(&input)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     if !matches!(
-        replay(&tx, &input.request_id, "selection", &body)?,
+        replay(&mut tx, &input.request_id, "selection", &body).await?,
         Replay::Fresh
     ) {
-        return preferences(&tx);
+        return preferences(&mut tx).await;
     }
-    validation::selection(&tx, &discovery.catalog(), &input.selection, false)?;
-    bump(&tx)?;
-    tx.execute("INSERT INTO agents_ranking(agent_id,explicit_selections) VALUES(?,1)
-        ON CONFLICT(agent_id) DO UPDATE SET explicit_selections=min(explicit_selections+1,4294967295)",
-        [&input.selection.configuration.agent_id])?;
-    record(&tx, &input.request_id, "selection", &body, None)?;
-    let result = preferences(&tx)?;
-    tx.commit()?;
+    let catalog = discovery.catalog().await?;
+    validation::selection(&mut tx, &catalog, &input.selection, false).await?;
+    bump(&mut tx).await?;
+    queries::increment_agent_selections::Query {
+        agent_id: &input.selection.configuration.agent_id,
+    }
+    .run(&mut *tx)
+    .await?;
+    record(&mut tx, &input.request_id, "selection", &body, None).await?;
+    let result = preferences(&mut tx).await?;
+    tx.commit().await?;
     Ok(result)
 }

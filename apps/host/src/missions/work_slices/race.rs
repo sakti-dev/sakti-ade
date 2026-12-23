@@ -1,144 +1,179 @@
 //! Separate SQLite connections race on the same stale recommendation.
 use super::{
-    claims::{candidate, claim},
+    claims::{candidate_sqlx, claim_sqlx},
     store,
 };
-use rusqlite::{Connection, params};
-use std::{collections::BTreeSet, fs, sync::Barrier, thread, time::Duration};
+use reylo::sqlx::{
+    self, Connection as _,
+    sqlite::{SqliteConnectOptions, SqliteConnection},
+};
+use std::{collections::BTreeSet, fs, path::Path, sync::Arc, time::Duration};
+use tokio::{sync::Barrier, task::JoinSet};
 use uuid::Uuid;
 
-fn connect(path: &std::path::Path) -> Connection {
-    let db = Connection::open(path).unwrap();
-    db.pragma_update(None, "foreign_keys", true).unwrap();
-    db.busy_timeout(Duration::from_secs(5)).unwrap();
-    db
+async fn connect(path: &Path) -> SqliteConnection {
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_secs(5));
+    SqliteConnection::connect_with(&options).await.unwrap()
 }
 
-fn seed(db: &mut Connection) -> String {
+async fn seed(db: &mut SqliteConnection, path: &Path) -> String {
     let mid = Uuid::new_v4().to_string();
     let bid = Uuid::new_v4().to_string();
     let pid = Uuid::new_v4().to_string();
-    db.execute(
-        "INSERT INTO mission_approvals(mission_id) VALUES(?)",
-        [&mid],
-    )
-    .unwrap();
-    db.execute("INSERT INTO mission_members VALUES(?,?)", [&mid, &pid])
+    sqlx::query("INSERT INTO mission_approvals(mission_id) VALUES(?)")
+        .bind(&mid)
+        .execute(&mut *db)
+        .await
         .unwrap();
-    db.execute(
-        "INSERT INTO mission_delivery_gate VALUES(?,1,1,?)",
-        [&mid, &bid],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO build_authorizations VALUES(?,?,1,'{}','ready',NULL)",
-        [&bid, &mid],
-    )
-    .unwrap();
-    db.execute(
+    sqlx::query("INSERT INTO mission_members VALUES(?,?)")
+        .bind(&mid)
+        .bind(&pid)
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO mission_delivery_gate VALUES(?,1,1,?)")
+        .bind(&mid)
+        .bind(&bid)
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO build_authorizations VALUES(?,?,1,'{}','ready',NULL)")
+        .bind(&bid)
+        .bind(&mid)
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    sqlx::query(
         "INSERT INTO build_members VALUES(?,?,'refs/heads/main',?,?,'{}','dir','/owned','ready',NULL)",
-        params![bid, pid, "a".repeat(40), format!("sakti/m/{mid}/{pid}")],
-    ).unwrap();
-    let intent = store::begin(db).unwrap().unwrap();
-    assert!(store::begin(db).unwrap().is_none());
+    )
+    .bind(&bid)
+    .bind(&pid)
+    .bind("a".repeat(40))
+    .bind(format!("sakti/m/{mid}/{pid}"))
+    .execute(&mut *db)
+    .await
+    .unwrap();
+    let intent = Arc::new(store::begin_sqlx(db).await.unwrap().unwrap());
+    assert!(store::begin_sqlx(db).await.unwrap().is_none());
     let slices = ["a", "b", "c"].map(|id| {
         serde_json::json!({
             "id":id, "project_id":pid,"title":"Title","objective":"Work","depends_on":[]
         })
     });
-    let accepted = Ok(serde_json::json!({"slices":slices}).to_string());
-    let path = std::path::PathBuf::from(db.path().unwrap());
-    let barrier = Barrier::new(2);
-    let publications = thread::scope(|scope| {
-        let writers: Vec<_> = (0..2)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut connection = connect(&path);
-                    barrier.wait();
-                    store::finish(&mut connection, &intent, &accepted).is_ok()
-                })
-            })
-            .collect();
-        writers
-            .into_iter()
-            .filter_map(|writer| writer.join().unwrap().then_some(()))
-            .count()
-    });
+    let accepted = Arc::new(Ok(serde_json::json!({"slices":slices}).to_string()));
+    let barrier = Arc::new(Barrier::new(2));
+    let mut writers = JoinSet::new();
+    for _ in 0..2 {
+        let path = path.to_path_buf();
+        let intent = intent.clone();
+        let accepted = accepted.clone();
+        let barrier = barrier.clone();
+        writers.spawn(async move {
+            let mut connection = connect(&path).await;
+            barrier.wait().await;
+            store::finish_sqlx(&mut connection, &intent, &accepted)
+                .await
+                .is_ok()
+        });
+    }
+    let mut publications = 0;
+    while let Some(res) = writers.join_next().await {
+        if res.unwrap() {
+            publications += 1;
+        }
+    }
     assert_eq!(publications, 1);
     mid
 }
 
-#[test]
-fn contention_reserves_once_and_rotates_only_on_committed_claims() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn contention_reserves_once_and_rotates_only_on_committed_claims() {
     let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
     fs::create_dir(&root).unwrap();
     let path = root.join("claims.db");
-    let mut db = connect(&path);
-    db.execute_batch(concat!(
+    let mut db = connect(&path).await;
+    sqlx::raw_sql(concat!(
         "CREATE TABLE mission_approvals(sequence INTEGER PRIMARY KEY,mission_id TEXT UNIQUE);
          CREATE TABLE mission_members(mission_id TEXT,project_id TEXT);",
-        include_str!("../../../sql/migrations/005-delivery-gate.sql"),
-        include_str!("../../../sql/migrations/007-build.sql"),
-        include_str!("../../../sql/migrations/008-work-slices.sql")
+        include_str!("../../../tests/fixtures/schema/delivery-gate.sql"),
+        include_str!("../../../tests/fixtures/schema/build.sql"),
+        include_str!("../../../tests/fixtures/schema/work-slices.sql")
     ))
+    .execute(&mut db)
+    .await
     .unwrap();
-    let first = seed(&mut db);
+    let first = seed(&mut db, &path).await;
     let skip = BTreeSet::new();
     for expected in ["a", "b"] {
-        let barrier = Barrier::new(4);
-        let winners = thread::scope(|s| {
-            let racers: Vec<_> = (0..4)
-                .map(|_| {
-                    s.spawn(|| {
-                        let mut c = connect(&path);
-                        let job = candidate(&c, &skip).unwrap().unwrap();
-                        barrier.wait();
-                        assert_eq!(job.slice, expected);
-                        claim(&mut c, &root, &job, &skip, &"b".repeat(40)).unwrap()
-                    })
-                })
-                .collect();
-            racers.into_iter().filter_map(|r| r.join().unwrap()).count()
-        });
+        let barrier = Arc::new(Barrier::new(4));
+        let mut racers = JoinSet::new();
+        for _ in 0..4 {
+            let path = path.clone();
+            let root = root.clone();
+            let skip = skip.clone();
+            let barrier = barrier.clone();
+            racers.spawn(async move {
+                let mut c = connect(&path).await;
+                let job = candidate_sqlx(&mut c, &skip).await.unwrap().unwrap();
+                barrier.wait().await;
+                assert_eq!(job.slice, expected);
+                claim_sqlx(&mut c, &root, &job, &skip, &"b".repeat(40))
+                    .await
+                    .unwrap()
+            });
+        }
+        let mut winners = 0;
+        while let Some(res) = racers.join_next().await {
+            if res.unwrap().is_some() {
+                winners += 1;
+            }
+        }
         assert_eq!(winners, 1);
     }
-    let second = seed(&mut db);
-    assert!(candidate(&db, &skip).unwrap().is_none());
-    let cursor = |c: &Connection| {
-        c.query_row("SELECT last_mission FROM slice_cursor", [], |r| {
-            r.get::<_, String>(0)
-        })
-        .unwrap()
+    let second = seed(&mut db, &path).await;
+    assert!(candidate_sqlx(&mut db, &skip).await.unwrap().is_none());
+    let cursor = async |c: &mut SqliteConnection| -> String {
+        sqlx::query_scalar("SELECT last_mission FROM slice_cursor")
+            .fetch_one(c)
+            .await
+            .unwrap()
     };
-    assert_eq!(cursor(&db), first);
-    db.execute(
+    assert_eq!(cursor(&mut db).await, first);
+    sqlx::query(
         "UPDATE slice_attempts SET state='needs_attention',error_code='needs_attention'
                 WHERE slice_id='a'",
-        [],
     )
+    .execute(&mut db)
+    .await
     .unwrap();
-    let next = candidate(&db, &skip).unwrap().unwrap();
+    let next = candidate_sqlx(&mut db, &skip).await.unwrap().unwrap();
     assert_eq!(next.ledger.mission, second);
-    assert_eq!(cursor(&db), first);
-    db.execute(
-        "UPDATE build_members SET directory_id='changed' WHERE build_id=?",
-        [&next.ledger.build],
-    )
-    .unwrap();
+    assert_eq!(cursor(&mut db).await, first);
+    sqlx::query("UPDATE build_members SET directory_id='changed' WHERE build_id=?")
+        .bind(&next.ledger.build)
+        .execute(&mut db)
+        .await
+        .unwrap();
     assert!(
-        claim(&mut db, &root, &next, &skip, &"a".repeat(40))
+        claim_sqlx(&mut db, &root, &next, &skip, &"a".repeat(40))
+            .await
             .unwrap()
             .is_none()
     );
-    assert_eq!(cursor(&db), first);
-    let fresh = candidate(&db, &skip).unwrap().unwrap();
+    assert_eq!(cursor(&mut db).await, first);
+    let fresh = candidate_sqlx(&mut db, &skip).await.unwrap().unwrap();
     assert!(
-        claim(&mut db, &root, &fresh, &skip, &"a".repeat(40))
+        claim_sqlx(&mut db, &root, &fresh, &skip, &"a".repeat(40))
+            .await
             .unwrap()
             .is_some()
     );
-    assert_eq!(cursor(&db), second);
-    assert!(candidate(&db, &skip).unwrap().is_none());
+    assert_eq!(cursor(&mut db).await, second);
+    assert!(candidate_sqlx(&mut db, &skip).await.unwrap().is_none());
     drop(db);
     fs::remove_dir_all(root).unwrap();
 }

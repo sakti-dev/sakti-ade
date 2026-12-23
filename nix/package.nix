@@ -17,6 +17,22 @@ let
   codedb = pkgs.runCommand "sakti-codedb-0.2.5866" {} ''
     install -Dm755 ${codedbSource} "$out/bin/codedb"
   '';
+  reylo = pkgs.stdenvNoCC.mkDerivation {
+    pname = "reylo";
+    version = "0.13.0";
+    src = pkgs.fetchurl (if pkgs.stdenv.hostPlatform.isAarch64 then {
+      url = "https://registry.npmjs.org/@reylosql/engine-linux-arm64/-/engine-linux-arm64-0.13.0.tgz";
+      sha256 = "bdc446ab646725be5776693da90280ead1df1b6d1c84a4116cf56b92c97a3469";
+    } else {
+      url = "https://registry.npmjs.org/@reylosql/engine-linux-x64/-/engine-linux-x64-0.13.0.tgz";
+      sha256 = "3855bf2e26c0fc8f3a4a1b23744d3ea13f1152b29db9e336ed4ef7ef0672c222";
+    });
+    nativeBuildInputs = [ pkgs.autoPatchelfHook ];
+    buildInputs = [ pkgs.stdenv.cc.cc.lib ];
+    installPhase = ''
+      install -Dm755 bin/reylo "$out/bin/reylo"
+    '';
+  };
 
   host = pkgs.rustPlatform.buildRustPackage {
     pname = "sakti-host";
@@ -30,7 +46,7 @@ let
     # Host CI covers the subprocess integration tests.
     doCheck = false;
     nativeBuildInputs = [ pkgs.makeWrapper pkgs.pkg-config pkgs.clang ];
-    buildInputs = [ pkgs.sqlite ];
+    buildInputs = [ pkgs.sqlite pkgs.aws-lc pkgs.zstd ];
     postFixup = ''
       wrapProgram "$out/bin/sakti-host" --suffix PATH : ${lib.makeBinPath runtimeTools} \
         --set-default SAKTI_CODEDB_BIN ${codedb}/bin/codedb
@@ -149,5 +165,5 @@ let
   '';
 in
 {
-  inherit sakti host codedb;
+  inherit sakti host codedb reylo;
 }

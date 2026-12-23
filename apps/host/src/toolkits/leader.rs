@@ -2,13 +2,19 @@
 //! One frozen, no-native-tools Leader invocation per durable message. A restart
 //! interrupts already claimed prompts; never infer delivery from queue insertion.
 use crate::{db, workers::chat};
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use reylo::sqlx;
 use sakti_protocol::AgentSelection;
 use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::sync::watch;
+
+#[rustfmt::skip]
+#[allow(dead_code, reason = "Reylo generates additional query methods")]
+#[allow(clippy::clone_on_copy, reason = "Reylo 0.13 clones borrowed query parameters")]
+#[path = "leader_queries.rs"]
+mod queries;
 
 struct Turn {
     id: String,
@@ -18,50 +24,28 @@ struct Turn {
     slice: String,
 }
 
-fn claim(root: &Path) -> rusqlite::Result<Option<Turn>> {
-    let mut db = db::open(root.join("host.sqlite3"), db::Policy::Worker)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute(
-        "UPDATE toolkit_leader_turns SET state='blocked',error_code='stale_build'
-        WHERE state='queued' AND NOT EXISTS(SELECT 1 FROM lifecycle_state s
-          WHERE s.build_id=toolkit_leader_turns.build_id AND s.phase='build'
-            AND s.round=toolkit_leader_turns.round AND s.review_id IS NULL)",
-        [],
-    )?;
-    let turn = tx
-        .query_row(
-            "SELECT t.turn_id,t.mission_id,a.selection_json,t.message,w.slice_id
-         FROM toolkit_leader_turns t JOIN lifecycle_state s USING(build_id,round)
-         JOIN build_authorizations b USING(build_id,mission_id)
-         JOIN mission_delivery_gate g USING(mission_id,build_id)
-         JOIN mission_approvals a USING(mission_id)
-         JOIN lifecycle_worker_attempts w USING(build_id,attempt_id)
-         JOIN worker_runs r ON r.operation_id=t.source_operation AND r.attempt_id=t.attempt_id
-         WHERE t.state='queued' AND s.phase='build' AND s.resume_required=0 AND s.review_id IS NULL
-           AND b.state='ready' AND g.spec_revision=b.revision AND g.approved_revision=b.revision
-         ORDER BY t.seq LIMIT 1",
-            [],
-            |r| {
-                let selection = serde_json::from_str(&r.get::<_, String>(2)?)
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
-                Ok(Turn {
-                    id: r.get(0)?,
-                    mission: r.get(1)?,
-                    selection,
-                    message: r.get(3)?,
-                    slice: r.get(4)?,
-                })
-            },
-        )
-        .optional()?;
-    if let Some(item) = &turn {
-        tx.execute(
-            "UPDATE toolkit_leader_turns SET state='running' WHERE turn_id=? AND state='queued'",
-            [&item.id],
-        )?;
-    }
-    tx.commit()?;
-    Ok(turn)
+async fn claim(database: &Path) -> reylo::sqlx::Result<Option<Turn>> {
+    db::write_sqlite(database, db::Policy::Worker, async |tx| {
+        queries::block_stale_turns::Query.run(&mut *tx).await?;
+        let Some(row) = queries::next_worker_message::Query.run(&mut *tx).await? else {
+            return Ok(None);
+        };
+        let selection = serde_json::from_str(&row.selection_json)
+            .map_err(|error| reylo::sqlx::Error::Decode(Box::new(error)))?;
+        queries::claim_worker_message::Query {
+            turn_id: &row.turn_id,
+        }
+        .run(tx)
+        .await?;
+        Ok(Some(Turn {
+            id: row.turn_id,
+            mission: row.mission_id,
+            selection,
+            message: row.message,
+            slice: row.slice_id,
+        }))
+    })
+    .await
 }
 
 pub(super) async fn run_pending(
@@ -70,16 +54,22 @@ pub(super) async fn run_pending(
     specify: crate::missions::specify::Specify,
     stop: watch::Receiver<bool>,
 ) -> Result<(), String> {
+    let database = root.join("host.sqlite3");
     while !*stop.borrow() {
-        let dir = root.clone();
-        let graph = tokio::task::spawn_blocking(move || {
-            let c = db::open(dir.join("host.sqlite3"), db::Policy::Worker)?;
-            crate::builds::leader_graph::next(&c)
-        })
-        .await
-        .map_err(|_| "graph_scan_failed")?
-        .map_err(|_| "graph_store_unavailable")?;
-        if let Some((mid, op, bid)) = graph {
+        let mut db = db::connect_sqlite(&database, db::Policy::Worker)
+            .await
+            .map_err(|_| "graph_store_unavailable")?;
+        let graph = queries::next_leader_graph::Query
+            .run(&mut db)
+            .await
+            .map_err(|_| "graph_store_unavailable")?;
+        drop(db);
+        if let Some(queries::next_leader_graph::Row {
+            mission_id: mid,
+            operation_id: op,
+            build_id: bid,
+        }) = graph
+        {
             let mission = missions.lookup(mid).await?;
             let selection = mission.leader_selection.clone();
             let prompt = sakti_runtime_contract::prompts::leader_build_graph_request(&bid);
@@ -93,11 +83,7 @@ pub(super) async fn run_pending(
                 Err(e) => return Err(e),
             }
         }
-        let dir = root.clone();
-        let next = tokio::task::spawn_blocking(move || claim(&dir))
-            .await
-            .map_err(|_| "Leader queue stopped")?;
-        let Ok(Some(turn)) = next else {
+        let Ok(Some(turn)) = claim(&database).await else {
             tokio::select! {
                 ()=crate::builds::git::stopped(stop.clone())=>break,
                 ()=tokio::time::sleep(Duration::from_millis(750))=>continue,
@@ -127,30 +113,49 @@ pub(super) async fn run_pending(
         } else {
             "completed"
         };
-        let dir = root.clone();
-        tokio::task::spawn_blocking(move||{
-            let mut db=db::open(dir.join("host.sqlite3"),db::Policy::Worker)?;
-            let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let mut state=state;let mut error=error;
-            if state=="completed" && let Some(text)=reply{
+        db::write_sqlite(&database, db::Policy::Worker, async move |tx| {
+            let mut state = state;
+            let mut error = error;
+            if state == "completed"
+                && let Some(text) = reply
+            {
                 // Host decides the sole recipient from the original run. Never grant a
                 // Worker-originated prompt generic messaging or graph mutation authority.
-                let target=tx.query_row("SELECT t.mission_id,w.slice_id,w.attempt_id
-                    FROM toolkit_leader_turns t JOIN lifecycle_state s USING(build_id,round)
-                    JOIN lifecycle_current_workers w USING(build_id,attempt_id)
-                    JOIN worker_runs r ON r.operation_id=t.source_operation AND r.attempt_id=w.attempt_id
-                    WHERE t.turn_id=? AND t.state='running' AND s.phase='build' AND s.review_id IS NULL
-                          AND s.resume_required=0 AND s.blocker IS NULL",[&id],
-                    |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?;
-                let queued=if let Some((mid,sid,aid))=target {
-                    chat::toolkit_message(&tx,&mid,&sid,&aid,&text)?["queued"].as_bool()==Some(true)
-                }else{false};
-                if !queued{state="blocked";error=Some("worker_reply_not_queued")}
+                let target: Option<(String, String, String)> = sqlx::query_as(
+                    "SELECT t.mission_id,w.slice_id,w.attempt_id
+                     FROM toolkit_leader_turns t JOIN lifecycle_state s USING(build_id,round)
+                     JOIN lifecycle_current_workers w USING(build_id,attempt_id)
+                     JOIN worker_runs r ON r.operation_id=t.source_operation AND r.attempt_id=w.attempt_id
+                     WHERE t.turn_id=? AND t.state='running' AND s.phase='build' AND s.review_id IS NULL
+                           AND s.resume_required=0 AND s.blocker IS NULL",
+                )
+                .bind(&id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let queued = if let Some((mid, sid, aid)) = target {
+                    chat::toolkit_message_sqlx(&mut *tx, &mid, &sid, &aid, &text).await?["queued"]
+                        .as_bool()
+                        == Some(true)
+                } else {
+                    false
+                };
+                if !queued {
+                    state = "blocked";
+                    error = Some("worker_reply_not_queued");
+                }
             }
-            tx.execute("UPDATE toolkit_leader_turns SET state=?,error_code=? WHERE turn_id=? AND state='running'",
-                params![state,error,id])?;
-            tx.commit()
-        }).await.map_err(|_|"Leader queue stopped")?.map_err(|_|"Leader message store unavailable")?;
+            sqlx::query(
+                "UPDATE toolkit_leader_turns SET state=?,error_code=? WHERE turn_id=? AND state='running'",
+            )
+            .bind(state)
+            .bind(error)
+            .bind(&id)
+            .execute(tx)
+            .await?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| "Leader message store unavailable")?;
     }
     Ok(())
 }

@@ -2,7 +2,7 @@ use crate::{
     lifecycle_contract::{BuildKey, CompletedAttempt, IntegrationReceipt},
     worker_integration::{self as wi, LeaderPort, Notice, Service},
 };
-use rusqlite::Connection;
+use reylo::sqlx::{self, SqliteConnection};
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -111,37 +111,52 @@ impl Fixture {
         receipt
     }
 
-    pub fn db(&self) -> Connection {
-        let db = Connection::open(self.data.join("host.sqlite3")).unwrap();
-        db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
-        db
-    }
-
-    pub fn count(&self, from: &str) -> i64 {
-        self.db()
-            .query_row(&format!("SELECT count(*) FROM {from}"), [], |r| r.get(0))
+    pub async fn db(&self) -> SqliteConnection {
+        crate::db::connect_sqlite(&self.data.join("host.sqlite3"), crate::db::Policy::Delivery)
+            .await
             .unwrap()
     }
 
-    pub fn ready(&self) -> bool {
+    pub async fn count(&self, from: &'static str) -> i64 {
+        // These clauses are fixed test assertions, not parameters or HTTP inputs.
+        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT count(*) FROM ");
+        query.push(from);
+        query
+            .build_query_scalar()
+            .fetch_one(&mut self.db().await)
+            .await
+            .unwrap()
+    }
+
+    pub async fn execute(&self, sql: &'static str) {
+        sqlx::raw_sql(sql)
+            .execute(&mut self.db().await)
+            .await
+            .unwrap();
+    }
+
+    pub async fn ready(&self) -> bool {
         self.count(
             "lifecycle_integrations JOIN lifecycle_current_workers
              USING(build_id,slice_id,attempt_id,project_id) WHERE slice_id='api'",
-        ) == 1
+        )
+        .await
+            == 1
     }
 
-    pub fn open(&self) -> Service {
-        wi::open(self.data.clone(), recording(self.log.clone())).unwrap()
+    pub async fn open(&self) -> Service {
+        wi::open(self.data.clone(), recording(self.log.clone()))
+            .await
+            .unwrap()
     }
 
-    pub fn park(&self) {
-        self.db()
-            .execute_batch(
-                "INSERT OR IGNORE INTO lifecycle_state(build_id,phase,round,version)
+    pub async fn park(&self) {
+        self.execute(
+            "INSERT OR IGNORE INTO lifecycle_state(build_id,phase,round,version)
              SELECT build_id,'build',1,1 FROM build_authorizations;
              UPDATE lifecycle_state SET resume_required=1,version=version+1;",
-            )
-            .unwrap();
+        )
+        .await;
     }
 }
 
@@ -151,9 +166,9 @@ impl Drop for Fixture {
     }
 }
 
-pub async fn wait(predicate: impl Fn() -> bool) {
+pub async fn wait(predicate: impl AsyncFn() -> bool) {
     tokio::time::timeout(Duration::from_secs(30), async {
-        while !predicate() {
+        while !predicate().await {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     })

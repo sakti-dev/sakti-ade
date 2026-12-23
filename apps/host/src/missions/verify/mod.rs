@@ -14,7 +14,6 @@ mod store;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use rusqlite::{Connection, TransactionBehavior};
 use serde::Serialize;
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -24,12 +23,14 @@ pub(crate) use http::router;
 pub(crate) use review::{Ports, ReviewPort, ReviewRequest, ReworkPort, ReworkRequest};
 pub(crate) use snapshot_read::{SnapshotGrant, SnapshotRead};
 
+#[cfg(test)]
 pub(crate) use store::SCHEMA;
-pub(crate) const CHAT_SCHEMA: &str =
-    include_str!("../../../sql/migrations/startup-verify-chat.sql");
+#[cfg(test)]
+pub(crate) const CHAT_SCHEMA: &str = include_str!("../../../tests/fixtures/schema/verify-chat.sql");
+#[cfg(test)]
 pub(crate) const CHECK_SCHEMA: &str =
-    include_str!("../../../sql/migrations/startup-verify-checks.sql");
-use store::{Snapshot, connect};
+    include_str!("../../../tests/fixtures/schema/verify-checks.sql");
+use store::Snapshot;
 
 #[derive(Clone)]
 pub(crate) struct Service {
@@ -44,8 +45,8 @@ const DB: Fault = Fault("store_unavailable");
 const STALE: Fault = Fault("stale_state");
 const INVALID: Fault = Fault("invalid_request");
 
-impl From<rusqlite::Error> for Fault {
-    fn from(_: rusqlite::Error) -> Self {
+impl From<reylo::sqlx::Error> for Fault {
+    fn from(_: reylo::sqlx::Error) -> Self {
         DB
     }
 }
@@ -66,18 +67,24 @@ fn uuid() -> String {
     Uuid::new_v4().to_string()
 }
 
-pub(crate) fn open(root: PathBuf, ports: Ports) -> Result<Service, String> {
-    if !root.canonicalize().is_ok_and(|p| p == root) {
+pub(crate) async fn open(root: PathBuf, ports: Ports) -> Result<Service, String> {
+    if !tokio::fs::canonicalize(&root)
+        .await
+        .is_ok_and(|p| p == root)
+    {
         return Err(DB.0.into());
     }
     // Called once at startup. Even a queued intent needs renewed authorization.
-    let db = connect(&root).map_err(|e| e.0)?;
-    db.execute(
+    let mut db = crate::db::connect_sqlite(&root.join("host.sqlite3"), crate::db::Policy::Delivery)
+        .await
+        .map_err(|_| DB.0)?;
+    reylo::sqlx::query(
         "UPDATE verify_runs SET state='interrupted',error_code='host_interrupted',
          dispatch=CASE state WHEN 'queued' THEN 'not_dispatched' ELSE 'dispatched' END
          WHERE state IN ('queued','running')",
-        [],
     )
+    .execute(&mut db)
+    .await
     .map_err(|_| DB.0)?;
     Ok(Service {
         root: Arc::new(root),
@@ -111,30 +118,50 @@ fn stopped(stop: &watch::Receiver<bool>) -> bool {
 }
 
 impl Service {
-    async fn db<T: Send + 'static>(
+    async fn view(&self, mission: &str) -> Res<serde_json::Value> {
+        use reylo::sqlx::Connection as _;
+
+        let mut db = crate::db::connect_sqlite(
+            &self.root.join("host.sqlite3"),
+            crate::db::Policy::Observation,
+        )
+        .await?;
+        let mut tx = db.begin().await?;
+        let value = store::view(&mut tx, mission).await?;
+        tx.commit().await?;
+        Ok(value)
+    }
+
+    async fn read<T>(
         &self,
-        write: bool,
-        op: impl FnOnce(&Connection) -> Res<T> + Send + 'static,
+        op: impl AsyncFnOnce(&mut reylo::sqlx::SqliteConnection) -> Res<T>,
     ) -> Res<T> {
-        let root = self.root.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut db = connect(&root)?;
-            let tx = if write {
-                crate::db::begin_immediate(&db)?
-            } else {
-                db.transaction_with_behavior(TransactionBehavior::Deferred)?
-            };
-            let result = op(&tx)?;
-            tx.commit()?;
-            Ok(result)
-        })
+        use reylo::sqlx::Connection as _;
+
+        let mut db =
+            crate::db::connect_sqlite(&self.root.join("host.sqlite3"), crate::db::Policy::Delivery)
+                .await?;
+        let mut tx = db.begin().await?;
+        let result = op(&mut tx).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    async fn write<T>(
+        &self,
+        op: impl AsyncFnOnce(&mut reylo::sqlx::SqliteConnection) -> Res<T>,
+    ) -> Res<T> {
+        crate::db::write_sqlite_with(
+            &self.root.join("host.sqlite3"),
+            crate::db::Policy::Delivery,
+            op,
+        )
         .await
-        .map_err(|_| DB)?
     }
 
     async fn snapshot(&self, mission: &str) -> Res<Option<Snapshot>> {
-        let m = mission.to_owned();
-        self.db(false, move |db| store::load(db, &m)).await
+        self.read(async |db| store::load_sqlx(db, mission).await)
+            .await
     }
 
     pub(crate) async fn resume(&self, mission_id: &str, request_id: &str) -> Result<(), String> {
@@ -159,8 +186,10 @@ impl Service {
             request,
             action,
         };
-        let check = intent.clone();
-        let Some(before) = self.db(false, move |db| check.preflight(db)).await? else {
+        let Some(before) = self
+            .read(async |db| intent.preflight_sqlx(db).await)
+            .await?
+        else {
             return Ok(false);
         };
         // Resume can be a durable no-op (e.g. boot between last receipt and queue).
@@ -182,13 +211,16 @@ impl Service {
         {
             return self.recover_command(intent, s.clone(), unchanged).await;
         }
-        self.db(true, move |db| intent.apply(db, before, unchanged))
+        self.write(async |db| intent.apply_sqlx(db, before, unchanged).await)
             .await?
     }
 
     pub(crate) async fn run_pending(&self, mut stop: watch::Receiver<bool>) -> Result<(), String> {
         while !stopped(&stop) {
-            let missions = self.db(false, store::pending).await.map_err(|e| e.0)?;
+            let missions = self
+                .read(async |db| store::pending_sqlx(db).await)
+                .await
+                .map_err(|e| e.0)?;
             for m in missions {
                 if stopped(&stop) {
                     return Ok(());
@@ -229,7 +261,7 @@ impl Service {
             if stopped(stop) {
                 return Ok(());
             }
-            self.db(true, move |db| store::queue(db, &s, observation))
+            self.write(async |db| store::queue_sqlx(db, &s, observation).await)
                 .await?;
             s = self.snapshot(mission).await?.ok_or(STALE)?;
         }
@@ -244,7 +276,8 @@ impl Service {
             Ok(p) if s.matches(&p) => p,
             _ => {
                 let review_id = s.gate.review.clone();
-                self.db(true, move |db| store::invalidate(db, &s)).await?;
+                self.write(async |db| store::invalidate_sqlx(db, &s).await)
+                    .await?;
                 tracing::warn!(
                     event = "verify_inputs_invalidated",
                     mission_id = mission,
@@ -254,7 +287,8 @@ impl Service {
             }
         };
         let claim = s.clone();
-        self.db(true, move |db| store::claim(db, &claim)).await?;
+        self.write(async |db| store::claim_sqlx(db, &claim).await)
+            .await?;
         let run = s.run.as_mut().ok_or(DB)?;
         run.state = "running".into();
         let attempt_id = run.id.clone();
@@ -271,19 +305,17 @@ impl Service {
                 .is_ok_and(|p| s.matches(&p));
         let shutdown = stopped(stop);
         let terminal = self
-            .db(true, move |db| {
-                store::finish(db, &s, outcome, current, shutdown)?;
-                Ok(db.query_row(
-                    "SELECT state,error_code,dispatch FROM verify_runs WHERE run_id=?",
-                    [&s.run.as_ref().ok_or(DB)?.id],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, Option<String>>(1)?,
-                            row.get::<_, Option<String>>(2)?,
-                        ))
-                    },
-                ))
+            .write(async |db| {
+                store::finish_sqlx(&mut *db, &s, outcome, current, shutdown).await?;
+                let run_id = &s.run.as_ref().ok_or(DB)?.id;
+                Ok(
+                    reylo::sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+                        "SELECT state,error_code,dispatch FROM verify_runs WHERE run_id=?",
+                    )
+                    .bind(run_id)
+                    .fetch_one(db)
+                    .await,
+                )
             })
             .await?;
         let Ok((state, code, dispatch)) = terminal else {

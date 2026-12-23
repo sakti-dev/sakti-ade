@@ -1,33 +1,56 @@
-use std::{fs, path::Path};
+use std::path::Path;
 
-use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
+use reylo::sqlx::{self, Connection as _};
 use sakti_protocol::ManagedSkill;
 use uuid::Uuid;
 
 use super::{Error, installer::SkillKey};
-use crate::db::{Policy, open};
+use crate::{
+    db::{Policy, connect_sqlite},
+    projects::skill_access::queries,
+};
 
-pub(super) fn list(root: &Path) -> Result<Vec<ManagedSkill>, Error> {
-    let db = open(root.join("host.sqlite3"), Policy::ChatRead).map_err(db_error)?;
-    let mut stmt = db
-        .prepare("SELECT id, source, slug, name, enabled FROM managed_skills ORDER BY source, slug")
+pub(super) async fn list(root: &Path) -> Result<Vec<ManagedSkill>, Error> {
+    let mut db = connect_sqlite(&root.join("host.sqlite3"), Policy::ChatRead)
+        .await
         .map_err(db_error)?;
-    let result = stmt.query_map([], row).map_err(db_error)?;
-    result.collect::<rusqlite::Result<_>>().map_err(db_error)
+    let skills = queries::list_managed_skills::Query
+        .run(&mut db)
+        .await
+        .map_err(db_error)?;
+    Ok(skills
+        .into_iter()
+        .map(|row| ManagedSkill {
+            id: row.id,
+            source: row.source,
+            slug: row.slug,
+            name: row.name,
+            enabled: row.enabled != 0,
+        })
+        .collect())
 }
 
-pub(super) fn find(root: &Path, key: &SkillKey) -> Result<Option<ManagedSkill>, Error> {
-    let db = open(root.join("host.sqlite3"), Policy::ChatRead).map_err(db_error)?;
-    db.query_row(
-        "SELECT id, source, slug, name, enabled FROM managed_skills WHERE source=?1 AND slug=?2",
-        params![key.source, key.slug],
-        row,
-    )
-    .optional()
-    .map_err(db_error)
+pub(super) async fn find(root: &Path, key: &SkillKey) -> Result<Option<ManagedSkill>, Error> {
+    let mut db = connect_sqlite(&root.join("host.sqlite3"), Policy::ChatRead)
+        .await
+        .map_err(db_error)?;
+    let skill = queries::find_managed_skill::Query {
+        source: &key.source,
+        slug: &key.slug,
+    }
+    .run(&mut db)
+    .await
+    .map_err(db_error)?;
+    Ok(skill.map(|row| ManagedSkill {
+        id: row.id,
+        source: row.source,
+        slug: row.slug,
+        name: row.name,
+        enabled: row.enabled != 0,
+    }))
 }
 
-pub(super) fn publish(
+pub(super) async fn publish(
     root: &Path,
     key: SkillKey,
     name: String,
@@ -40,47 +63,56 @@ pub(super) fn publish(
         name,
         enabled: false,
     };
-    let mut db = open(root.join("host.sqlite3"), Policy::ApprovalOrLifecycle).map_err(db_error)?;
-    let tx = db
-        .transaction_with_behavior(TransactionBehavior::Immediate)
+    let mut db = connect_sqlite(&root.join("host.sqlite3"), Policy::ApprovalOrLifecycle)
+        .await
         .map_err(db_error)?;
-    tx.execute(
-        "INSERT INTO managed_skills(id, source, slug, name) VALUES(?1, ?2, ?3, ?4)",
-        params![skill.id, skill.source, skill.slug, skill.name],
-    )
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await.map_err(db_error)?;
+    queries::insert_managed_skill::Query {
+        id: &skill.id,
+        source: &skill.source,
+        slug: &skill.slug,
+        name: &skill.name,
+    }
+    .run(&mut *tx)
+    .await
     .map_err(db_error)?;
     let destination = root.join("skills").join(&skill.id);
-    fs::rename(files, &destination).map_err(|_| Error::Unavailable)?;
-    if let Err(error) = tx.commit() {
-        let _ = fs::remove_dir_all(destination);
+    tokio::fs::rename(files, &destination)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    if let Err(error) = tx.commit().await {
+        let _ = tokio::fs::remove_dir_all(destination).await;
         return Err(db_error(error));
     }
     Ok(skill)
 }
 
-pub(super) fn set_enabled(root: &Path, id: Uuid, enabled: bool) -> Result<ManagedSkill, Error> {
-    let db = open(root.join("host.sqlite3"), Policy::ApprovalOrLifecycle).map_err(db_error)?;
-    db.query_row(
-        "UPDATE managed_skills SET enabled=?2 WHERE id=?1 RETURNING id, source, slug, name, enabled",
-        params![id.to_string(), enabled],
-        row,
-    )
-    .optional()
+pub(super) async fn set_enabled(
+    root: &Path,
+    id: Uuid,
+    enabled: bool,
+) -> Result<ManagedSkill, Error> {
+    let mut db = connect_sqlite(&root.join("host.sqlite3"), Policy::ApprovalOrLifecycle)
+        .await
+        .map_err(db_error)?;
+    let row = queries::set_managed_skill_enabled::Query {
+        id: &id.to_string(),
+        enabled: i64::from(enabled),
+    }
+    .run(&mut db)
+    .await
     .map_err(db_error)?
-    .ok_or(Error::NotFound)
-}
-
-fn row(row: &Row<'_>) -> rusqlite::Result<ManagedSkill> {
+    .ok_or(Error::NotFound)?;
     Ok(ManagedSkill {
-        id: row.get(0)?,
-        source: row.get(1)?,
-        slug: row.get(2)?,
-        name: row.get(3)?,
-        enabled: row.get(4)?,
+        id: row.id,
+        source: row.source,
+        slug: row.slug,
+        name: row.name,
+        enabled: row.enabled != 0,
     })
 }
 
-pub(super) fn db_error(error: rusqlite::Error) -> Error {
+pub(super) fn db_error(error: sqlx::Error) -> Error {
     tracing::warn!(event = "managed_skills_store_failed", %error);
     Error::Unavailable
 }

@@ -1,5 +1,5 @@
 use super::skill_inventory;
-use rusqlite::{Connection, OptionalExtension};
+use reylo::sqlx::{self, SqliteConnection};
 use sakti_protocol::LocalSkill;
 use std::{
     collections::HashSet,
@@ -13,57 +13,67 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+#[rustfmt::skip]
+#[allow(dead_code, unused_imports, reason = "Standalone fixtures use a subset of the generated queries")]
+#[allow(clippy::clone_on_copy, reason = "Reylo 0.13 clones borrowed query parameters")]
+#[path = "skill_queries.rs"]
+pub(crate) mod queries;
+
 const MAX_BYTES: u64 = 12 * 1024;
 
-pub(crate) fn enabled_skills(
-    db: &Connection,
-    root: &Path,
-    roots: &[PathBuf],
-) -> Option<Vec<(LocalSkill, PathBuf)>> {
-    let mut stmt = db.prepare(
-                "SELECT id, source, slug, name FROM managed_skills WHERE enabled=1 ORDER BY source, slug, id",
-            ).ok()?;
-    let entries = stmt
-        .query_map([], |row| {
-            Ok(LocalSkill {
-                id: row.get(0)?,
-                source: row.get(1)?,
-                slug: row.get(2)?,
-                name: row.get(3)?,
-                enabled: true,
-            })
-        })
-        .ok()?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .ok()?;
-    let mut entries: Vec<_> = entries
+pub(crate) async fn read_enabled(db: &mut SqliteConnection) -> sqlx::Result<EnabledSkills> {
+    let managed = queries::list_enabled_managed_skills::Query
+        .run(&mut *db)
+        .await?
         .into_iter()
-        .filter_map(|skill| {
-            let directory = managed_path(root, &skill.id)?;
-            std::fs::symlink_metadata(directory.join("SKILL.md"))
-                .ok()?
-                .is_file()
-                .then_some((skill, directory))
+        .map(|row| LocalSkill {
+            id: row.id,
+            source: Some(row.source),
+            slug: row.slug,
+            name: row.name,
+            enabled: true,
         })
         .collect();
-    let mut stmt = db.prepare("SELECT id FROM local_skill_enablement").ok()?;
-    let enabled = stmt
-        .query_map([], |row| row.get::<_, String>(0))
-        .ok()?
-        .collect::<rusqlite::Result<HashSet<_>>>()
-        .ok()?;
-    if !enabled.is_empty() {
-        entries.extend(
-            skill_inventory::scan(roots)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|(mut skill, directory)| {
-                    skill.enabled = enabled.contains(&skill.id);
-                    skill.enabled.then_some((skill, directory))
-                }),
-        );
+    let local = queries::list_local_skill_enablement::Query
+        .run(db)
+        .await?
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    Ok(EnabledSkills { managed, local })
+}
+
+pub(crate) struct EnabledSkills {
+    managed: Vec<LocalSkill>,
+    local: HashSet<String>,
+}
+
+impl EnabledSkills {
+    pub(crate) fn paths(self, root: &Path, roots: &[PathBuf]) -> Vec<(LocalSkill, PathBuf)> {
+        let mut entries: Vec<_> = self
+            .managed
+            .into_iter()
+            .filter_map(|skill| {
+                let directory = managed_path(root, &skill.id)?;
+                std::fs::symlink_metadata(directory.join("SKILL.md"))
+                    .ok()?
+                    .is_file()
+                    .then_some((skill, directory))
+            })
+            .collect();
+        if !self.local.is_empty() {
+            entries.extend(
+                skill_inventory::scan(roots)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|(mut skill, directory)| {
+                        skill.enabled = self.local.contains(&skill.id);
+                        skill.enabled.then_some((skill, directory))
+                    }),
+            );
+        }
+        entries
     }
-    Some(entries)
 }
 
 fn managed_path(root: &Path, id: &str) -> Option<PathBuf> {
@@ -71,16 +81,20 @@ fn managed_path(root: &Path, id: &str) -> Option<PathBuf> {
     (parsed.to_string() == id).then(|| root.join("skills").join(id))
 }
 
-pub(crate) fn enabled(db: &Connection, id: &str, local: bool) -> Option<bool> {
-    let sql = if local {
-        "SELECT 1 FROM local_skill_enablement WHERE id=?1"
+pub(crate) async fn enabled(db: &mut SqliteConnection, id: &str, local: bool) -> Option<bool> {
+    if local {
+        queries::local_skill_enabled::Query { id }
+            .run(db)
+            .await
+            .ok()
+            .map(|row| row.is_some_and(|row| row.enabled != 0))
     } else {
-        "SELECT enabled FROM managed_skills WHERE id=?1"
-    };
-    db.query_row(sql, [id], |row| row.get::<_, bool>(0))
-        .optional()
-        .ok()
-        .map(|value| value.unwrap_or(false))
+        queries::managed_skill_enabled::Query { id }
+            .run(db)
+            .await
+            .ok()
+            .map(|row| row.is_some_and(|row| row.enabled != 0))
+    }
 }
 
 pub(crate) fn read_file(directory: &Path, path: &str) -> Option<String> {

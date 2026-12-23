@@ -604,13 +604,14 @@ pub(super) async fn execute(service: &Service, s: &Snapshot, pins: Pins, stop: &
             codemode: None,
         };
         let prepared = service
-            .db(false, move |db| {
-                request.references = reference_delivery::approved(
+            .read(async move |db| {
+                request.references = reference_delivery::approved_sqlx(
                     db,
                     &request.input.build.build_id,
                     &request.specification,
                     None,
-                )?;
+                )
+                .await?;
                 // Preserve git::inspect's combined evidence budget as well as
                 // the adapter's final 128 KiB framed instructions check.
                 if !request.references.is_empty() {
@@ -653,7 +654,7 @@ pub(super) async fn execute(service: &Service, s: &Snapshot, pins: Pins, stop: &
                 // provider turn. Its already completed exact receipt is required.
                 let op = run.id.clone();
                 match service
-                    .db(false, move |db| super::native::prior_check(db, &op))
+                    .read(async move |db| super::native::prior_check_sqlx(db, &op).await)
                     .await
                 {
                     Ok(Some(receipt)) if receipt.passed_for(check, member, pin) => {
@@ -694,7 +695,7 @@ pub(super) async fn execute(service: &Service, s: &Snapshot, pins: Pins, stop: &
     let previous_repair_objectives = if run.leader {
         let snapshot = s.clone();
         match service
-            .db(false, move |db| store::repair_history(db, &snapshot))
+            .read(async move |db| store::repair_history_sqlx(db, &snapshot).await)
             .await
         {
             Ok(history) => history,
@@ -787,11 +788,7 @@ pub(super) async fn execute(service: &Service, s: &Snapshot, pins: Pins, stop: &
             } else {
                 text.push_str(&delta);
                 let run_id = run.id.clone();
-                if service
-                    .db(true, move |db| store::append(db, &run_id, &delta))
-                    .await
-                    .is_err()
-                {
+                if store::append(&service.root, &run_id, &delta).await.is_err() {
                     error = Some("store_unavailable");
                 }
             }

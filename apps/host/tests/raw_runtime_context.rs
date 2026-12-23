@@ -15,6 +15,15 @@ mod support;
 #[path = "raw_runtime_context_fixtures/vibe.rs"]
 mod vibe_raw;
 
+async fn latest_context_operation(db: &mut reylo::sqlx::SqliteConnection) -> String {
+    reylo::sqlx::query_scalar(
+        "SELECT operation_id FROM conversation_context_inputs ORDER BY ordinal DESC LIMIT 1",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
 async fn read_page(host: &agent_toolkits_fixtures::Host, op: &str) -> serde_json::Value {
     host.poll(&format!("/v1/conversation-context/{op}/raw"), |p| {
         p["events"]

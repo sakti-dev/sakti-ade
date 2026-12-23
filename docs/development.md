@@ -33,6 +33,22 @@ The Leader receives previous repair objectives when the same approved script rev
 
 If an automatic Pi Worker in Full Access times out after committing, **Resume All** can reopen its saved session on the same Work Slice. Host requires proof that the original process stopped and that the Worker worktree is clean at the recorded commit. The resumed turn confirms that commit before Host publishes it for integration. A missing session or a changed worktree leaves the attempt blocked for inspection.
 
+## Host schema and typed queries
+
+Edit `apps/host/reylo/schema.sql` for schema changes. From `apps/host`, use a disposable SQLite file and commit the generated migration and updated lock.
+
+```sh
+reylo migrate deploy --url sqlite:./dev.sqlite3
+reylo migrate new add_mission_labels --url sqlite:./dev.sqlite3
+reylo migrate dev --url sqlite:./dev.sqlite3
+```
+
+After editing a typed query, regenerate its Rust module against the migrated schema. Host CI verifies the checked-in generated modules.
+
+```sh
+reylo generate:rust-sqlx src/plan/queries --out src/plan/plan_queries.rs --url sqlite:./dev.sqlite3
+```
+
 ## Build and test
 
 Host CI runs the deterministic Mission lifecycle tests before packaging a release. The workspace suite covers two Missions sharing a Host, Worker restart recovery, and merge. The lifecycle check also runs the Bubblewrap-backed repair and retry tests explicitly. Live provider tests remain opt-in.

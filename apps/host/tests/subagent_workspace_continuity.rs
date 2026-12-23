@@ -5,6 +5,10 @@ mod agent_toolkits_fixtures;
 #[allow(dead_code)]
 mod support;
 use agent_toolkits_fixtures::Host;
+use reylo::sqlx::{
+    self, SqlitePool,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt};
 use support::{Case, id};
@@ -65,8 +69,15 @@ async fn target(h: &Host) -> Value {
         .unwrap();
     json!({"scope":"subagent","mission_id":row["mission_id"],"attempt_id":row["attempt_id"]})
 }
-fn db(c: &Case) -> rusqlite::Connection {
-    rusqlite::Connection::open_with_flags(c.database(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+async fn db(c: &Case) -> SqlitePool {
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(c.database())
+                .read_only(true),
+        )
+        .await
         .unwrap()
 }
 async fn exact(preset: &str) {
@@ -97,11 +108,17 @@ async fn exact(preset: &str) {
     let delivered = fs::read_to_string(c.0.join("parent-receipts")).unwrap();
     assert_eq!(delivered.lines().count(), 1);
     assert!(delivered.contains(child));
-    let (count,ordinal,reply,rows,cp):(u32,u32,String,u32,u32)=db(&c).query_row(
+    let pool = db(&c).await;
+    let (count, ordinal, reply, rows, cp): (i64, i64, String, i64, i64) = sqlx::query_as(
         "SELECT count(*),parent_ordinal,reply,(SELECT count(*) FROM subagent_attempts WHERE child_id=?1),
          (SELECT count(*) FROM subagent_attempts WHERE child_id=?1 AND prior IS NOT NULL AND checkpoint IS NOT NULL)
-         FROM subagent_runs WHERE id=?1 AND status='completed' AND result_json IS NOT NULL",[child],
-        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap();
+         FROM subagent_runs WHERE id=?1 AND status='completed' AND result_json IS NOT NULL",
+    )
+    .bind(child)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
     assert_eq!((count, rows, cp), (1, 2, 1));
     assert!(ordinal > 0);
     assert_eq!(reply, "checked once");
@@ -166,10 +183,15 @@ async fn accepted_partial_never_becomes_evidence_for_another_offer() {
     let h = start(&c).await;
     h.poll("/v1/plan", |v| v["turns"][0]["status"] == "completed")
         .await;
-    let db = db(&c);
-    let (child,op,record,partial,finalized):(String,String,String,String,bool)=db.query_row(
-        "SELECT x.child_id,x.attempt_id,x.state,x.reply,s.result_json IS NOT NULL FROM subagent_attempts x JOIN subagent_runs s ON x.child_id=s.id",
-        [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap();
+    let pool = db(&c).await;
+    let (child, op, record, partial, finalized): (String, String, String, String, bool) =
+        sqlx::query_as(
+            "SELECT x.child_id,x.attempt_id,x.state,x.reply,s.result_json IS NOT NULL FROM subagent_attempts x JOIN subagent_runs s ON x.child_id=s.id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
     assert_eq!(record, "ambiguous");
     assert_eq!(partial, "partial only");
     assert!(!finalized);

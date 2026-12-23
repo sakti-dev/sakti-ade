@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use rusqlite::{Connection, params};
+use reylo::sqlx::{self, Connection as _, SqliteConnection, sqlite::SqliteConnectOptions};
 use sakti_runtime_contract::{RunCompletion, RunEvent, RunPort, RunPurpose};
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, sync::watch};
@@ -58,6 +58,80 @@ fn stamp(path: &Path) -> String {
     format!("{}:{}", m.dev(), m.ino())
 }
 
+pub async fn connect_db(path: &Path) -> SqliteConnection {
+    SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .foreign_keys(true),
+    )
+    .await
+    .unwrap()
+}
+
+fn on_sqlx_thread<T: Send + 'static>(
+    fut: impl std::future::Future<Output = T> + Send + 'static,
+) -> T {
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(fut)
+    })
+    .join()
+    .unwrap()
+}
+
+struct Integrated {
+    pid: String,
+    slice: String,
+    attempt: String,
+    base: String,
+    tip: String,
+}
+
+async fn insert_integration(db: &mut SqliteConnection, row: Integrated) {
+    sqlx::query(
+        "INSERT INTO lifecycle_worker_attempts VALUES(?,?,?,?,?,?,?,?,'completed',1,'full_access',NULL)",
+    )
+    .bind(&row.attempt)
+    .bind(B)
+    .bind(&row.slice)
+    .bind(&row.pid)
+    .bind(&row.base)
+    .bind(format!("w/{}", row.attempt))
+    .bind(format!("workers/{}", row.attempt))
+    .bind("1:2")
+    .execute(&mut *db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO lifecycle_current_workers VALUES(?,?,?,?)")
+        .bind(B)
+        .bind(&row.slice)
+        .bind(&row.pid)
+        .bind(&row.attempt)
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO lifecycle_completed_attempts VALUES(?,?)")
+        .bind(&row.attempt)
+        .bind(&row.tip)
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO lifecycle_integrations VALUES(?,?,?,?,?,?)")
+        .bind(B)
+        .bind(&row.slice)
+        .bind(&row.pid)
+        .bind(&row.attempt)
+        .bind(&row.base)
+        .bind(&row.tip)
+        .execute(&mut *db)
+        .await
+        .unwrap();
+}
+
 pub struct Fixture {
     base: PathBuf,
     pub root: PathBuf,
@@ -77,49 +151,22 @@ impl Fixture {
         let root = base.join("host");
         let f = Self { base, root };
         fs::create_dir_all(f.tree(P).parent().unwrap()).unwrap();
-        let db = f.db();
-        db.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
         let host = Path::new(env!("CARGO_MANIFEST_DIR"));
         let paths: Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/mission-service-schema-paths.json"
         )))
         .unwrap();
-        for path in paths["verify"].as_array().unwrap() {
-            let sql = fs::read_to_string(host.join(path.as_str().unwrap())).unwrap();
-            db.execute_batch(&sql).unwrap();
-        }
-        db.execute_batch(verify::SCHEMA).unwrap();
-        db.execute_batch(verify::CHECK_SCHEMA).unwrap();
-        db.execute_batch(verify::CHAT_SCHEMA).unwrap();
+        let schemas: Vec<String> = paths["verify"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|path| fs::read_to_string(host.join(path.as_str().unwrap())).unwrap())
+            .collect();
         assert_eq!(cases()["build"]["mission_id"], M);
-        db.execute_batch(
-            "INSERT INTO mission_proposals VALUES(1,'p','o',1);
-             INSERT INTO mission_revisions VALUES('p',1,'{}','{}');",
-        )
-        .unwrap();
         let leader = json!({"configuration":{"agent_id":"vibe","model":null,"options":{}},"profile_id":null});
-        db.execute(
-            "INSERT INTO mission_approvals VALUES(1,?,'p',1,'chat','{}',?)",
-            params![M, leader.to_string()],
-        )
-        .unwrap();
-        db.execute("INSERT INTO mission_delivery_gate VALUES(?,1,1,?)", [M, B])
-            .unwrap();
         let content = json!({"markdown":"acceptance criteria","projects":[]});
         let spec = json!({"mission_id":M,"revision":1,"origin":"user","source_turn_id":null,"content":content});
-        db.execute(
-            "INSERT INTO specify_revisions VALUES(?,1,'user',NULL,?)",
-            params![M, content.to_string()],
-        )
-        .unwrap();
-        db.execute("INSERT INTO specify_approvals VALUES(?,1)", [M])
-            .unwrap();
-        db.execute(
-            "INSERT INTO build_authorizations VALUES(?,?,1,?,'ready',NULL)",
-            params![B, M, spec.to_string()],
-        )
-        .unwrap();
         let projects = if two_projects {
             &[(P, "api"), (Q, "app")][..]
         } else {
@@ -132,16 +179,7 @@ impl Fixture {
             slices.push(json!({"id":"app","project_id":Q,"title":"Client","objective":"Read","depends_on":["api"]}));
         }
         let graph = json!({"slices":slices});
-        db.execute(
-            "INSERT INTO slice_generations VALUES(?,?,'ready',NULL,?)",
-            params![B, id(), graph.to_string()],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO lifecycle_state VALUES(?,'build',1,1,NULL,0,NULL)",
-            [B],
-        )
-        .unwrap();
+        let mut project_rows = Vec::new();
         for (i, &(pid, slice)) in projects.iter().enumerate() {
             let root = f.repo(pid);
             fs::create_dir(&root).unwrap();
@@ -167,30 +205,130 @@ impl Fixture {
             let common = root.join(".git");
             let location = json!({"root":root,"common":common,"root_id":stamp(&root),"common_id":stamp(&common)});
             let project = json!({"project_id":pid,"name":slice,"base_branch":"refs/heads/main","base_commit":base});
-            db.execute(
-                "INSERT INTO mission_members VALUES(?,?,?,?)",
-                params![M, i, pid, project.to_string()],
-            )
-            .unwrap();
-            db.execute(
-                "INSERT INTO build_members VALUES(?,?,'refs/heads/main',?,?,?,?,?,'ready',NULL)",
-                params![
-                    B,
-                    pid,
-                    base,
-                    branch,
-                    location.to_string(),
-                    stamp(&tree),
-                    tree.to_str().unwrap()
-                ],
-            )
-            .unwrap();
-            f.integrate(pid, slice);
+            let integrated = f.prepare_integration(pid, slice);
+            project_rows.push((
+                i64::try_from(i).unwrap(),
+                pid.to_owned(),
+                project.to_string(),
+                base,
+                branch,
+                location.to_string(),
+                stamp(&tree),
+                tree.to_str().unwrap().to_owned(),
+                integrated,
+            ));
         }
+        let db_path = f.root.join("host.sqlite3");
+        let leader_json = leader.to_string();
+        let content_json = content.to_string();
+        let spec_json = spec.to_string();
+        let graph_json = graph.to_string();
+        let gen_id = id();
+        on_sqlx_thread(async move {
+            let mut db = connect_db(&db_path).await;
+            sqlx::raw_sql("PRAGMA journal_mode=WAL;")
+                .execute(&mut db)
+                .await
+                .unwrap();
+            for sql in schemas {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                    .execute(&mut db)
+                    .await
+                    .unwrap();
+            }
+            for sql in [verify::SCHEMA, verify::CHECK_SCHEMA, verify::CHAT_SCHEMA] {
+                sqlx::raw_sql(sql).execute(&mut db).await.unwrap();
+            }
+            sqlx::raw_sql(
+                "INSERT INTO mission_proposals VALUES(1,'p','o',1);
+                 INSERT INTO mission_revisions VALUES('p',1,'{}','{}');",
+            )
+            .execute(&mut db)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO mission_approvals VALUES(1,?,'p',1,'chat','{}',?)")
+                .bind(M)
+                .bind(&leader_json)
+                .execute(&mut db)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO mission_delivery_gate VALUES(?,1,1,?)")
+                .bind(M)
+                .bind(B)
+                .execute(&mut db)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO specify_revisions VALUES(?,1,'user',NULL,?)")
+                .bind(M)
+                .bind(&content_json)
+                .execute(&mut db)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO specify_approvals VALUES(?,1)")
+                .bind(M)
+                .execute(&mut db)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO build_authorizations VALUES(?,?,1,?,'ready',NULL)")
+                .bind(B)
+                .bind(M)
+                .bind(&spec_json)
+                .execute(&mut db)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO slice_generations VALUES(?,?,'ready',NULL,?)")
+                .bind(B)
+                .bind(&gen_id)
+                .bind(&graph_json)
+                .execute(&mut db)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO lifecycle_state VALUES(?,'build',1,1,NULL,0,NULL)")
+                .bind(B)
+                .execute(&mut db)
+                .await
+                .unwrap();
+            for (
+                ordinal,
+                pid,
+                project,
+                base,
+                branch,
+                location,
+                tree_stamp,
+                tree_path,
+                integrated,
+            ) in project_rows
+            {
+                sqlx::query("INSERT INTO mission_members VALUES(?,?,?,?)")
+                    .bind(M)
+                    .bind(ordinal)
+                    .bind(&pid)
+                    .bind(&project)
+                    .execute(&mut db)
+                    .await
+                    .unwrap();
+                sqlx::query(
+                    "INSERT INTO build_members VALUES(?,?,'refs/heads/main',?,?,?,?,?,'ready',NULL)",
+                )
+                .bind(B)
+                .bind(&pid)
+                .bind(&base)
+                .bind(&branch)
+                .bind(&location)
+                .bind(&tree_stamp)
+                .bind(&tree_path)
+                .execute(&mut db)
+                .await
+                .unwrap();
+                insert_integration(&mut db, integrated).await;
+            }
+            db.close().await.unwrap();
+        });
         f
     }
 
-    pub fn integrate(&self, pid: &str, slice: &str) {
+    fn prepare_integration(&self, pid: &str, slice: &str) -> Integrated {
         let tree = self.tree(pid);
         let base = git(&tree, &["rev-parse", "HEAD"]);
         fs::write(tree.join("tracked"), format!("integrated {slice}\n")).unwrap();
@@ -204,38 +342,54 @@ impl Fixture {
         } else {
             id()
         };
-        let db = self.db();
-        db.execute("INSERT INTO lifecycle_worker_attempts VALUES(?,?,?,?,?,?,?,?,'completed',1,'full_access',NULL)",
-                   params![attempt,B,slice,pid,base,format!("w/{attempt}"),format!("workers/{attempt}"),"1:2"]).unwrap();
-        db.execute(
-            "INSERT INTO lifecycle_current_workers VALUES(?,?,?,?)",
-            params![B, slice, pid, attempt],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO lifecycle_completed_attempts VALUES(?,?)",
-            params![attempt, tip],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO lifecycle_integrations VALUES(?,?,?,?,?,?)",
-            params![B, slice, pid, attempt, base, tip],
-        )
-        .unwrap();
+        Integrated {
+            pid: pid.to_owned(),
+            slice: slice.to_owned(),
+            attempt,
+            base,
+            tip,
+        }
     }
 
-    pub fn db(&self) -> Connection {
-        let db = Connection::open(self.root.join("host.sqlite3")).unwrap();
-        db.pragma_update(None, "foreign_keys", true).unwrap();
-        db
+    pub fn integrate(&self, pid: &str, slice: &str) {
+        let row = self.prepare_integration(pid, slice);
+        let db_path = self.root.join("host.sqlite3");
+        on_sqlx_thread(async move {
+            let mut db = connect_db(&db_path).await;
+            insert_integration(&mut db, row).await;
+            db.close().await.unwrap();
+        });
+    }
+
+    pub async fn db(&self) -> SqliteConnection {
+        connect_db(&self.root.join("host.sqlite3")).await
     }
 
     pub fn sql(&self, sql: &str) {
-        self.db().execute_batch(sql).unwrap();
+        let db_path = self.root.join("host.sqlite3");
+        let sql = sql.to_owned();
+        on_sqlx_thread(async move {
+            let mut db = connect_db(&db_path).await;
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(&mut db)
+                .await
+                .unwrap();
+            db.close().await.unwrap();
+        });
     }
 
     pub fn get(&self, sql: &str) -> String {
-        self.db().query_row(sql, [], |r| r.get(0)).unwrap()
+        let db_path = self.root.join("host.sqlite3");
+        let sql = sql.to_owned();
+        on_sqlx_thread(async move {
+            let mut db = connect_db(&db_path).await;
+            let value = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+            db.close().await.unwrap();
+            value
+        })
     }
 
     pub fn phase(&self) -> String {
@@ -254,8 +408,8 @@ impl Fixture {
         self.base.join(pid)
     }
 
-    pub fn open(&self, ports: Ports) -> Service {
-        verify::open(self.root.clone(), ports).unwrap()
+    pub async fn open(&self, ports: Ports) -> Service {
+        verify::open(self.root.clone(), ports).await.unwrap()
     }
 }
 

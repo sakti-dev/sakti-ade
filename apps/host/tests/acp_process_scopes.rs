@@ -30,6 +30,7 @@ use harnesses::process::{
     scopes::{self, Live, Manager, Receipt},
 };
 use harnesses::{recover_owned_scopes, worker_scope_proven_empty};
+use reylo::sqlx;
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -38,7 +39,7 @@ use std::{
 };
 use tokio::{process::Command, sync::watch};
 use worker_execution::WorkerPort;
-use worker_execution_fixtures::{Case, id, start, stop, wait};
+use worker_execution_fixtures::{Case, id, start, stop, wait, wait_async};
 
 #[derive(Default)]
 struct View {
@@ -120,7 +121,7 @@ fn receipt(root: &Path, op: &str) -> PathBuf {
 #[tokio::test]
 async fn denied_admission_never_executes_or_switches_backends() {
     for missing_pid in [true, false] {
-        let f = Case::new(&["api"]);
+        let f = Case::new(&["api"]).await;
         let m = fake(&f.data);
         let op = id();
         {
@@ -144,7 +145,7 @@ async fn denied_admission_never_executes_or_switches_backends() {
 
 #[tokio::test]
 async fn durable_binding_before_exec_and_no_recovery_during_live_launch() {
-    let f = Case::new(&["api"]);
+    let f = Case::new(&["api"]).await;
     let m = fake(&f.data);
     let op = id();
     assert_eq!(worker_scope_proven_empty(&f.data, &op).unwrap(), None);
@@ -168,7 +169,7 @@ async fn durable_binding_before_exec_and_no_recovery_during_live_launch() {
 
 #[tokio::test]
 async fn lost_manager_replacement_and_other_root_never_authorize_kill() {
-    let (a, b) = (Case::new(&["a"]), Case::new(&["b"]));
+    let (a, b) = (Case::new(&["a"]).await, Case::new(&["b"]).await);
     let m = fake(&a.data);
     let other = fake(&b.data);
     let op = id();
@@ -201,7 +202,7 @@ async fn lost_manager_replacement_and_other_root_never_authorize_kill() {
 
 #[tokio::test]
 async fn unsupported_before_launch_keeps_group_only_supervision() {
-    let f = Case::new(&["api"]);
+    let f = Case::new(&["api"]).await;
     let m = Arc::new(Fake::default());
     m.0.lock().unwrap().offline = true;
     scopes::recover(&f.data, m.clone()).unwrap();
@@ -221,43 +222,51 @@ fn parked() -> WorkerPort {
 
 #[tokio::test]
 async fn cleanup_failure_holds_a_worker_even_without_a_recorded_group() {
-    let f = Case::new(&["api"]);
-    let attempt = f.reserve("api");
+    let f = Case::new(&["api"]).await;
+    let attempt = f.reserve("api").await;
     let m = fake(&f.data);
     m.0.lock().unwrap().denied = true;
-    let service = f.service(Arc::new(|run, _, _| {
-        Box::pin(async move {
-            let tree = Tree::managed(
-                peer(&run.data_root),
-                &run.data_root,
-                Some(&run.operation_id),
-            )
-            .unwrap();
-            assert!(tree.reap().await.is_err());
-            // Even losing ReapFailed cannot free an unproven slot.
-            Ok(())
-        })
-    }));
+    let service = f
+        .service(Arc::new(|run, _, _| {
+            Box::pin(async move {
+                let tree = Tree::managed(
+                    peer(&run.data_root),
+                    &run.data_root,
+                    Some(&run.operation_id),
+                )
+                .unwrap();
+                assert!(tree.reap().await.is_err());
+                // Even losing ReapFailed cannot free an unproven slot.
+                Ok(())
+            })
+        }))
+        .await;
     let pump = start(&service);
     f.wait(&attempt, "needs_attention").await;
     stop(pump).await;
-    let row = || {
-        f.db()
-            .query_row("SELECT operation_id,reaped FROM worker_runs", [], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
-            })
-            .unwrap()
-    };
-    let (op, reaped) = row();
+    let db = f.db().await;
+    let (op, reaped): (String, bool) =
+        sqlx::query_as("SELECT operation_id,reaped FROM worker_runs")
+            .fetch_one(&db)
+            .await
+            .unwrap();
     assert!(!reaped);
-    drop(f.service(parked()));
-    assert!(!row().1);
+    drop(f.service(parked()).await);
+    let reaped: bool = sqlx::query_scalar("SELECT reaped FROM worker_runs")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(!reaped);
     m.0.lock().unwrap().denied = false;
     scopes::recover(&f.data, m.clone()).unwrap();
     assert_eq!(worker_scope_proven_empty(&f.data, &op).unwrap(), Some(true));
-    drop(f.service(parked()));
-    assert!(row().1);
-    assert_eq!(f.count("lifecycle_completed_attempts"), 0);
+    drop(f.service(parked()).await);
+    let reaped: bool = sqlx::query_scalar("SELECT reaped FROM worker_runs")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(reaped);
+    assert_eq!(f.count("lifecycle_completed_attempts").await, 0);
 }
 
 fn install_peer(f: &Case) {
@@ -274,26 +283,24 @@ fn install_peer(f: &Case) {
 #[tokio::test]
 async fn managed_worker_cancel_and_shutdown_reap_all_three_members() {
     for shutdown in [false, true] {
-        let f = Case::new(&["api"]);
-        f.reserve("api");
+        let f = Case::new(&["api"]).await;
+        f.reserve("api").await;
         let manager = fake(&f.data);
         install_peer(&f);
         let h = harnesses::open(&f.data).unwrap();
-        let service = f.service(worker_execution::managed_port(h.clone()));
+        let service = f.service(worker_execution::managed_port(h.clone())).await;
         let pump = start(&service);
         wait(|| f.data.join("prompt").exists()).await;
         if shutdown {
             h.shutdown().await.unwrap();
         }
         stop(pump).await;
-        let row: (String, bool, String) = f
-            .db()
-            .query_row(
-                "SELECT operation_id,reaped,dispatch FROM worker_runs",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
+        let db = f.db().await;
+        let row: (String, bool, String) =
+            sqlx::query_as("SELECT operation_id,reaped,dispatch FROM worker_runs")
+                .fetch_one(&db)
+                .await
+                .unwrap();
         assert!(row.1);
         assert_eq!(row.2, "dispatched");
         assert_eq!(
@@ -321,8 +328,8 @@ async fn managed_vibe_worker_joins_lifecycle_and_codedb() {
 async fn vibe_lifecycle(codedb: bool) {
     use std::os::unix::fs::PermissionsExt;
 
-    let f = Case::for_bridge(&["api"]);
-    let attempt = f.reserve("api");
+    let f = Case::for_bridge(&["api"]).await;
+    let attempt = f.reserve("api").await;
     let manager = fake(&f.data);
     install_peer(&f);
     let active: serde_json::Value = serde_json::from_slice(
@@ -370,22 +377,22 @@ async fn vibe_lifecycle(codedb: bool) {
         None
     };
     let h = harnesses::open(&f.data).unwrap();
-    let service = f.service(worker_execution::managed_port(h.clone()));
-    f.db()
-        .execute_batch(include_str!(
-            "../sql/migrations/startup-toolkit-lifecycle.sql"
-        ))
+    let service = f.service(worker_execution::managed_port(h.clone())).await;
+    let db = f.db().await;
+    sqlx::raw_sql(include_str!("fixtures/schema/toolkit-lifecycle.sql"))
+        .execute(&db)
+        .await
         .unwrap();
     let pump = start(&service);
-    wait(|| {
+    wait_async(|| async {
         f.data.join("lifecycle-report").exists()
-            && f.db()
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM worker_runs WHERE attempt_id=? AND reaped=1)",
-                    [&attempt],
-                    |r| r.get::<_, bool>(0),
-                )
-                .unwrap()
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM worker_runs WHERE attempt_id=? AND reaped=1)",
+            )
+            .bind(&attempt)
+            .fetch_one(&db)
+            .await
+            .unwrap()
     })
     .await;
     stop(pump).await;
@@ -397,19 +404,17 @@ async fn vibe_lifecycle(codedb: bool) {
         String,
         bool,
         String,
-    ) = f
-        .db()
-        .query_row(
-            "SELECT r.operation_id,r.attempt_id,r.report,w.reaped,w.dispatch
-             FROM toolkit_worker_reports r JOIN worker_runs w USING(operation_id,attempt_id)",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
-        .unwrap();
+    ) = sqlx::query_as(
+        "SELECT r.operation_id,r.attempt_id,r.report,w.reaped,w.dispatch
+         FROM toolkit_worker_reports r JOIN worker_runs w USING(operation_id,attempt_id)",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
     assert_eq!(observed_attempt, attempt);
     assert!(report.contains("scoped worker report"));
-    assert_eq!(f.count("toolkit_worker_reports"), 1);
-    assert_eq!(f.count("toolkit_receipts"), 1);
+    assert_eq!(f.count("toolkit_worker_reports").await, 1);
+    assert_eq!(f.count("toolkit_receipts").await, 1);
     assert!(reaped);
     assert_eq!(dispatched, "dispatched");
     assert_eq!(
@@ -421,7 +426,7 @@ async fn vibe_lifecycle(codedb: bool) {
 
 #[tokio::test]
 async fn missing_receipt_is_not_legacy_and_never_authorizes_dispatch() {
-    let f = Case::new(&["api"]);
+    let f = Case::new(&["api"]).await;
     let m = fake(&f.data);
     let op = id();
     let tree = Tree::managed(peer(&f.data), &f.data, Some(&op)).unwrap();
@@ -437,7 +442,7 @@ async fn missing_receipt_is_not_legacy_and_never_authorizes_dispatch() {
 
 #[tokio::test]
 async fn successful_kill_is_not_empty_proof_and_restart_finishes_once() {
-    let f = Case::new(&["api"]);
+    let f = Case::new(&["api"]).await;
     let m = fake(&f.data);
     let op = id();
     let tree = Tree::managed(peer(&f.data), &f.data, Some(&op)).unwrap();
@@ -460,7 +465,7 @@ async fn successful_kill_is_not_empty_proof_and_restart_finishes_once() {
 
 #[tokio::test]
 async fn dropping_the_adapter_reaps_and_does_not_leak_a_live_scope() {
-    let f = Case::new(&["api"]);
+    let f = Case::new(&["api"]).await;
     let m = fake(&f.data);
     let op = id();
     let tree = Tree::managed(peer(&f.data), &f.data, Some(&op)).unwrap();
@@ -520,9 +525,9 @@ async fn real_user_manager_crash() {
         return;
     }
 
-    let (f, other) = (Case::new(&["api"]), Case::new(&["api"]));
-    let attempt = f.reserve("api");
-    drop(f.service(parked()));
+    let (f, other) = (Case::new(&["api"]).await, Case::new(&["api"]).await);
+    let attempt = f.reserve("api").await;
+    drop(f.service(parked()).await);
     install_peer(&f);
     fs::write(f.data.join("require-membership"), "").unwrap();
     fs::write(other.data.join("require-membership"), "").unwrap();
@@ -543,9 +548,10 @@ async fn real_user_manager_crash() {
         .spawn()
         .unwrap();
     wait(|| f.data.join("prompt").exists()).await;
-    let op: String = f
-        .db()
-        .query_row("SELECT operation_id FROM worker_runs", [], |r| r.get(0))
+    let db = f.db().await;
+    let op: String = sqlx::query_scalar("SELECT operation_id FROM worker_runs")
+        .fetch_one(&db)
+        .await
         .unwrap();
     let group = membership(&f.data, &op);
     assert_ne!(group, adjacent);
@@ -558,19 +564,18 @@ async fn real_user_manager_crash() {
         worker_scope_proven_empty(&f.data, &op).unwrap(),
         Some(false)
     );
-    let sent: String = f
-        .db()
-        .query_row("SELECT dispatch FROM worker_runs", [], |r| r.get(0))
+    let sent: String = sqlx::query_scalar("SELECT dispatch FROM worker_runs")
+        .fetch_one(&db)
+        .await
         .unwrap();
     assert_eq!(sent, "dispatched");
     // Model an ambiguous durable send and a recycled numeric group only after
     // proving the real managed peer traversed both gates and read the prompt.
     let reused = sibling.child.id().unwrap();
-    f.db()
-        .execute(
-            "UPDATE worker_runs SET dispatch='unknown',process_group=?",
-            [reused],
-        )
+    sqlx::query("UPDATE worker_runs SET dispatch='unknown',process_group=?")
+        .bind(i64::from(reused))
+        .execute(&db)
+        .await
         .unwrap();
     let _restart = locked(&f.data);
     assert_eq!(worker_scope_proven_empty(&f.data, &op).unwrap(), Some(true));
@@ -579,24 +584,22 @@ async fn real_user_manager_crash() {
         Ok(text) => assert!(text.lines().any(|s| s == "populated 0")),
         Err(e) => assert_eq!(e.kind(), io::ErrorKind::NotFound),
     }
-    let service = f.service(parked());
+    let service = f.service(parked()).await;
     f.wait(&attempt, "interrupted").await;
-    let row: (bool, String) = f
-        .db()
-        .query_row("SELECT reaped,error_code FROM worker_runs", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+    let row: (bool, String) = sqlx::query_as("SELECT reaped,error_code FROM worker_runs")
+        .fetch_one(&db)
+        .await
         .unwrap();
     assert_eq!(row, (true, "dispatch_uncertain".into()));
     service
         .resume(mission_diff_fixtures::MISSION, &id())
         .await
         .unwrap();
-    f.release_gate();
+    f.release_gate().await;
     let pump = start(&service);
     tokio::time::sleep(Duration::from_millis(250)).await;
     stop(pump).await;
-    assert_eq!(f.count("worker_runs"), 1);
+    assert_eq!(f.count("worker_runs").await, 1);
     assert_eq!(membership(&other.data, &op2), adjacent);
     sibling.verify().unwrap();
     sibling.reap().await.unwrap();

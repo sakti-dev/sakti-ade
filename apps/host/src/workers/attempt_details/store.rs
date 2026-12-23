@@ -8,36 +8,35 @@ use super::{
 use crate::{
     db,
     lifecycle_contract::WorkerState,
-    work_slices::store::{Lookup, Published, Snapshot, lookup},
+    work_slices::store::{Lookup, Published, Snapshot, lookup_sqlx},
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use sakti_protocol::AgentSelection;
 use serde::de::DeserializeOwned;
 use std::path::PathBuf;
 
 /// One deferred, read-only snapshot, including lookup of the accepted graph.
 /// No worker open/reconcile, CREATE flag, migration or filesystem inspection of trees.
-pub(super) async fn read<T: Send + 'static>(
+pub(super) async fn read<T>(
     root: PathBuf,
-    project: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    project: impl AsyncFnOnce(&mut SqliteConnection) -> Result<T>,
 ) -> Result<T> {
-    tokio::task::spawn_blocking(move || {
-        let file = root.join("host.sqlite3");
-        if !file.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
-            return Err(Error::Store);
-        }
-        let mut db = db::open(file, db::Policy::Observation)?;
-        let tx = db.transaction()?;
-        let result = project(&tx)?;
-        tx.commit()?;
-        Ok(result)
-    })
-    .await
-    .map_err(|_| Error::Store)?
+    let file = root.join("host.sqlite3");
+    if !tokio::fs::symlink_metadata(&file)
+        .await
+        .is_ok_and(|meta| meta.is_file())
+    {
+        return Err(Error::Store);
+    }
+    let mut db = db::connect_sqlite(&file, db::Policy::Observation).await?;
+    let mut tx = db.begin().await?;
+    let result = project(&mut tx).await?;
+    tx.commit().await?;
+    Ok(result)
 }
 
-fn graph(db: &Connection, mid: &str) -> Result<Option<Snapshot>> {
-    match lookup(db, mid)? {
+async fn graph(db: &mut SqliteConnection, mid: &str) -> Result<Option<Snapshot>> {
+    match lookup_sqlx(db, mid).await? {
         Lookup::MissingMission => Err(Error::MissingMission),
         Lookup::MissingBuild => Ok(None),
         Lookup::Found(snapshot) => Ok(Some(snapshot)),
@@ -92,7 +91,6 @@ struct Entry {
 
 /// Derived from Published, never from a client-supplied build or project ID.
 struct Slice<'a> {
-    db: &'a Connection,
     build: &'a str,
     id: String,
     project: String,
@@ -101,13 +99,12 @@ struct Slice<'a> {
 }
 
 impl<'a> Slice<'a> {
-    fn new(db: &'a Connection, build: &'a str, published: Published) -> Result<Self> {
+    fn new(build: &'a str, published: Published) -> Result<Self> {
         let declaration = published.slice();
         if !canonical(&declaration.project_id) {
             return Err(Error::Store);
         }
         Ok(Self {
-            db,
             build,
             id: declaration.id,
             title: declaration.title,
@@ -116,47 +113,51 @@ impl<'a> Slice<'a> {
         })
     }
 
-    fn find(db: &'a Connection, build: &'a str, slices: Vec<Published>, sid: &str) -> Result<Self> {
+    fn find(build: &'a str, slices: Vec<Published>, sid: &str) -> Result<Self> {
         let published = slices
             .into_iter()
             .find(|s| s.slice().id == sid)
             .ok_or(Error::MissingSlice)?;
-        Self::new(db, build, published)
+        Self::new(build, published)
     }
 
-    fn current(&self) -> Result<Option<Entry>> {
-        let binding = self
-            .db
-            .query_row(
-                "SELECT x.attempt_id, x.project_id, w.attempt_id IS NOT NULL
+    async fn current(&self, db: &mut SqliteConnection) -> Result<Option<Entry>> {
+        let binding: Option<(String, String, bool)> = sqlx::query_as(
+            "SELECT x.attempt_id, x.project_id, w.attempt_id IS NOT NULL
              FROM lifecycle_current_workers x LEFT JOIN lifecycle_worker_attempts w
                USING(build_id,slice_id,project_id,attempt_id)
              WHERE x.build_id=? AND x.slice_id=?",
-                params![self.build, self.id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, bool>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
+        )
+        .bind(self.build)
+        .bind(&self.id)
+        .fetch_optional(&mut *db)
+        .await?;
         let id = match &binding {
             Some((id, project, true)) if project == &self.project => Some(id.as_str()),
             Some(_) => return Err(Error::Store),
             None => self.reservation.as_deref(),
         };
-        id.map(|id| self.entry(id)?.ok_or(Error::Store)).transpose()
+        match id {
+            Some(id) => self.entry(db, id).await?.map(Some).ok_or(Error::Store),
+            None => Ok(None),
+        }
     }
 
     // One identity drives both joins: older attempts never inherit a replacement's
     // preparation, error, control or receipt, even when the slice ID is reused.
-    fn entry(&self, aid: &str) -> Result<Option<Entry>> {
+    async fn entry(&self, db: &mut SqliteConnection, aid: &str) -> Result<Option<Entry>> {
         if !canonical(aid) {
             return Err(Error::Store);
         }
-        let mut statement = self.db.prepare_cached(
+        type Evidence = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            bool,
+            bool,
+        );
+        let row: Option<Evidence> = sqlx::query_as(
             "WITH key(build_id,slice_id,project_id,attempt_id) AS (VALUES(?1,?2,?3,?4))
              SELECT a.state,a.error_code,w.state,w.error_code,i.attempt_id IS NOT NULL,
                     coalesce(k.intent IN ('retry','cancel'),0)
@@ -166,16 +167,22 @@ impl<'a> Slice<'a> {
              LEFT JOIN lifecycle_integrations i USING(build_id,slice_id,project_id,attempt_id)
              LEFT JOIN worker_control k ON k.attempt_id=w.attempt_id
              WHERE a.attempt_id IS NOT NULL OR w.attempt_id IS NOT NULL",
-        )?;
-        let mut rows = statement.query(params![self.build, self.id, self.project, aid])?;
-        let Some(row) = rows.next()? else {
+        )
+        .bind(self.build)
+        .bind(&self.id)
+        .bind(&self.project)
+        .bind(aid)
+        .fetch_optional(db)
+        .await?;
+        let Some((preparation, preparation_error, worker, worker_error, integrated, retiring)) =
+            row
+        else {
             return Ok(None);
         };
-        let preparation_state = row.get::<_, Option<String>>(0)?.map(field).transpose()?;
-        let preparation_error = row.get::<_, Option<String>>(1)?.map(code);
-        let worker_state = row.get::<_, Option<String>>(2)?.map(field).transpose()?;
-        let worker_error = row.get::<_, Option<String>>(3)?.map(code);
-        let integrated = row.get(4)?;
+        let preparation_state = preparation.map(field).transpose()?;
+        let preparation_error = preparation_error.map(code);
+        let worker_state = worker.map(field).transpose()?;
+        let worker_error = worker_error.map(code);
         if integrated && worker_state != Some(WorkerState::Completed) {
             return Err(Error::Store);
         }
@@ -189,29 +196,29 @@ impl<'a> Slice<'a> {
             },
             preparation_error,
             worker_error,
-            retiring: row.get(5)?,
+            retiring,
         }))
     }
 
-    fn conflict(&self, aid: &str) -> Result<bool> {
-        // Same authority as wi_current: explicit retry supersedes conflict;
-        // a Leader notice on its own proves nothing about the current operation.
-        Ok(self
-            .db
-            .query_row(
-                "SELECT q.state='conflict' AND r.previous IS NULL
+    async fn conflict(&self, db: &mut SqliteConnection, aid: &str) -> Result<bool> {
+        // Explicit retry supersedes conflict. A Leader notice does not establish the current operation.
+        Ok(sqlx::query_scalar(
+            "SELECT q.state='conflict' AND r.previous IS NULL
              FROM wi_operations q LEFT JOIN wi_retries r ON r.previous=q.operation_id
              WHERE q.build_id=? AND q.slice_id=? AND q.project_id=? AND q.attempt_id=?
              ORDER BY q.seq DESC LIMIT 1",
-                params![self.build, self.id, self.project, aid],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(false))
+        )
+        .bind(self.build)
+        .bind(&self.id)
+        .bind(&self.project)
+        .bind(aid)
+        .fetch_optional(db)
+        .await?
+        .unwrap_or(false))
     }
 
-    fn pending(&self, aid: &str) -> Result<bool> {
-        Ok(self.db.query_row(
+    async fn pending(&self, db: &mut SqliteConnection, aid: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar(
             "SELECT EXISTS(
                 SELECT 1 FROM worker_live_actions
                 WHERE attempt_id=?1 AND automatic=0 AND decision IS NULL
@@ -224,12 +231,17 @@ impl<'a> Slice<'a> {
                   AND p.decision IS NULL AND p.applied_by IS NULL AND k.intent IS NULL
                   AND r.generation=(SELECT max(generation) FROM worker_runs WHERE attempt_id=?1)
              )",
-            [aid],
-            |row| row.get(0),
-        )?)
+        )
+        .bind(aid)
+        .fetch_one(db)
+        .await?)
     }
 
-    fn reason(&self, entry: &Entry) -> Result<Option<(Source, &'static str)>> {
+    async fn reason(
+        &self,
+        db: &mut SqliteConnection,
+        entry: &Entry,
+    ) -> Result<Option<(Source, &'static str)>> {
         use WorkerState::*;
         let row = &entry.summary;
         if row.integrated || entry.retiring || row.worker_state == Some(Cancelled) {
@@ -237,11 +249,12 @@ impl<'a> Slice<'a> {
         }
         if row.worker_state == Some(Completed) {
             return Ok(self
-                .conflict(&row.attempt_id)?
+                .conflict(db, &row.attempt_id)
+                .await?
                 .then_some((Source::Integration, "integration_conflict")));
         }
         if matches!(row.worker_state, Some(Running | WaitingPermission))
-            && self.pending(&row.attempt_id)?
+            && self.pending(db, &row.attempt_id).await?
         {
             return Ok(Some((Source::Permission, "permission_required")));
         }
@@ -264,8 +277,8 @@ impl<'a> Slice<'a> {
     }
 }
 
-pub(super) fn blockers(db: &Connection, mid: String) -> Result<MissionBlockers> {
-    let graph = graph(db, &mid)?;
+pub(super) async fn blockers(db: &mut SqliteConnection, mid: String) -> Result<MissionBlockers> {
+    let graph = graph(db, &mid).await?;
     let mut result = MissionBlockers {
         mission_id: mid,
         build_id: None,
@@ -273,9 +286,9 @@ pub(super) fn blockers(db: &Connection, mid: String) -> Result<MissionBlockers> 
     };
     if let Some(graph) = graph {
         for item in graph.slices {
-            let slice = Slice::new(db, &graph.build_id, item)?;
-            if let Some(entry) = slice.current()?
-                && let Some((source, code)) = slice.reason(&entry)?
+            let slice = Slice::new(&graph.build_id, item)?;
+            if let Some(entry) = slice.current(db).await?
+                && let Some((source, code)) = slice.reason(db, &entry).await?
             {
                 result.blockers.push(Blocker {
                     slice_id: slice.id,
@@ -291,26 +304,25 @@ pub(super) fn blockers(db: &Connection, mid: String) -> Result<MissionBlockers> 
     Ok(result)
 }
 
-pub(super) fn history(
-    db: &Connection,
+pub(super) async fn history(
+    db: &mut SqliteConnection,
     mid: String,
     sid: String,
     cursor: Option<&str>,
     limit: usize,
 ) -> Result<SliceAttempts> {
-    let graph = graph(db, &mid)?.ok_or(Error::MissingSlice)?;
-    let slice = Slice::find(db, &graph.build_id, graph.slices, &sid)?;
-    let current = slice.current()?.map(|entry| entry.summary);
+    let graph = graph(db, &mid).await?.ok_or(Error::MissingSlice)?;
+    let slice = Slice::find(&graph.build_id, graph.slices, &sid)?;
+    let current = slice.current(db).await?.map(|entry| entry.summary);
     // A cursor can become current between pages, but it must still belong to
     // this exact slice. Its UUID is an ordering key, never a creation time.
     if let Some(id) = cursor
-        && slice.entry(id)?.is_none()
+        && slice.entry(db, id).await?.is_none()
     {
         return Err(Error::Invalid);
     }
-    let ids = db
-        .prepare(
-            "WITH ids AS (
+    let ids: Vec<String> = sqlx::query_scalar(
+        "WITH ids AS (
             SELECT attempt_id FROM lifecycle_worker_attempts
               WHERE build_id=?1 AND slice_id=?2 AND project_id=?3 AND attempt_id>?4
             UNION
@@ -318,22 +330,18 @@ pub(super) fn history(
               WHERE build_id=?1 AND slice_id=?2 AND project_id=?3 AND attempt_id>?4
          )
          SELECT attempt_id FROM ids WHERE attempt_id IS NOT ?5 ORDER BY attempt_id LIMIT ?6",
-        )?
-        .query_map(
-            params![
-                graph.build_id,
-                sid,
-                slice.project,
-                cursor.unwrap_or(""),
-                current.as_ref().map(|row| row.attempt_id.as_str()),
-                limit + 1
-            ],
-            |row| row.get::<_, String>(0),
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    )
+    .bind(&graph.build_id)
+    .bind(&sid)
+    .bind(&slice.project)
+    .bind(cursor.unwrap_or(""))
+    .bind(current.as_ref().map(|row| row.attempt_id.as_str()))
+    .bind(i64::try_from(limit + 1).map_err(|_| Error::Invalid)?)
+    .fetch_all(&mut *db)
+    .await?;
     let mut previous = Vec::with_capacity(limit.min(ids.len()));
     for id in ids.iter().take(limit) {
-        previous.push(slice.entry(id)?.ok_or(Error::Store)?.summary);
+        previous.push(slice.entry(db, id).await?.ok_or(Error::Store)?.summary);
     }
     let next_cursor = if ids.len() > limit {
         Some(previous.last().ok_or(Error::Store)?.attempt_id.clone())
@@ -350,19 +358,23 @@ pub(super) fn history(
     })
 }
 
-fn selection(db: &Connection, aid: &str) -> Result<(Option<String>, Option<String>)> {
-    let raw = db
-        .query_row(
-            "SELECT CASE WHEN length(CAST(selection_json AS BLOB))<=65536
+async fn selection(
+    db: &mut SqliteConnection,
+    aid: &str,
+) -> Result<(Option<String>, Option<String>)> {
+    let row: Option<(Option<String>,)> = sqlx::query_as(
+        "SELECT CASE WHEN length(CAST(selection_json AS BLOB))<=65536
                  THEN selection_json END FROM worker_control WHERE attempt_id=?",
-            [aid],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?;
-    let Some(raw) = raw else {
+    )
+    .bind(aid)
+    .fetch_optional(db)
+    .await?;
+    let Some((raw,)) = row else {
         return Ok((None, None));
     };
-    let saved: AgentSelection = serde_json::from_str(&raw).map_err(|_| Error::Store)?;
+    let saved: AgentSelection =
+        serde_json::from_str(raw.as_deref().ok_or(Error::Store)?).map_err(|_| Error::Store)?;
+    let raw = raw.ok_or(Error::Store)?;
     // Serde alone accepts positional arrays and missing optional fields. Only
     // return the two requested values from an actual frozen selection.
     if serde_json::to_value(&saved).map_err(|_| Error::Store)?
@@ -390,31 +402,31 @@ fn selection(db: &Connection, aid: &str) -> Result<(Option<String>, Option<Strin
     Ok((Some(config.agent_id), config.model))
 }
 
-fn latest_run(db: &Connection, aid: &str) -> Result<Option<Run>> {
-    let mut q = db.prepare(
+async fn latest_run(db: &mut SqliteConnection, aid: &str) -> Result<Option<Run>> {
+    let row: Option<(i64, String, Option<String>)> = sqlx::query_as(
         "SELECT generation,dispatch,error_code FROM worker_runs
          WHERE attempt_id=? ORDER BY generation DESC LIMIT 1",
-    )?;
-    let mut rows = q.query([aid])?;
-    let Some(r) = rows.next()? else {
+    )
+    .bind(aid)
+    .fetch_optional(db)
+    .await?;
+    let Some((generation, dispatch, error)) = row else {
         return Ok(None);
     };
-    let generation = r.get(0)?;
+    let generation = u64::try_from(generation).map_err(|_| Error::Store)?;
     if generation == 0 {
         return Err(Error::Store);
     }
     Ok(Some(Run {
         generation,
-        dispatch: field(r.get(1)?)?,
-        error_code: r.get::<_, Option<String>>(2)?.map(code),
+        dispatch: field(dispatch)?,
+        error_code: error.map(code),
     }))
 }
 
-fn permission(db: &Connection, aid: &str) -> Result<Option<Permission>> {
-    // A run may have many v11 requests. A still-open request follows settled
-    // requests. Without that evidence, conflicting decisions within one
-    // generation have no reliable chronology. Do not invent a latest answer.
-    let mut q = db.prepare(
+async fn permission(db: &mut SqliteConnection, aid: &str) -> Result<Option<Permission>> {
+    // Conflicting decisions in one generation have no reliable chronology.
+    let rows: Vec<(i64, bool, Option<String>)> = sqlx::query_as(
         "WITH permissions AS (
            SELECT attempt_id,operation_id,decision,0 AS active
              FROM worker_permissions WHERE attempt_id=?1
@@ -425,37 +437,44 @@ fn permission(db: &Connection, aid: &str) -> Result<Option<Permission>> {
          SELECT DISTINCT r.generation,p.active,p.decision
            FROM permissions p JOIN worker_runs r USING(attempt_id,operation_id)
            WHERE r.attempt_id=?1 ORDER BY r.generation DESC,p.active DESC LIMIT 2",
-    )?;
-    let mut rows = q.query([aid])?;
-    let Some(first) = rows.next()? else {
+    )
+    .bind(aid)
+    .fetch_all(db)
+    .await?;
+    let mut rows = rows.into_iter();
+    let Some((generation, active, decision)) = rows.next() else {
         return Ok(None);
     };
-    let key = (first.get::<_, u64>(0)?, first.get::<_, bool>(1)?);
-    let decision = first.get::<_, Option<String>>(2)?.map(field).transpose()?;
-    if let Some(other) = rows.next()?
-        && key == (other.get::<_, u64>(0)?, other.get::<_, bool>(1)?)
+    let generation = u64::try_from(generation).map_err(|_| Error::Store)?;
+    let decision = decision.map(field).transpose()?;
+    if let Some((other, status, _)) = rows.next()
+        && (generation, active) == (u64::try_from(other).map_err(|_| Error::Store)?, status)
     {
         return Ok(None);
     }
     Ok(Some(Permission { decision }))
 }
 
-pub(super) fn detail(
-    db: &Connection,
+pub(super) async fn detail(
+    db: &mut SqliteConnection,
     mid: String,
     sid: String,
     aid: &str,
 ) -> Result<AttemptDetail> {
-    let graph = graph(db, &mid)?.ok_or(Error::MissingSlice)?;
-    let slice = Slice::find(db, &graph.build_id, graph.slices, &sid)?;
-    let attempt = slice.entry(aid)?.ok_or(Error::MissingAttempt)?.summary;
+    let graph = graph(db, &mid).await?.ok_or(Error::MissingSlice)?;
+    let slice = Slice::find(&graph.build_id, graph.slices, &sid)?;
+    let attempt = slice
+        .entry(db, aid)
+        .await?
+        .ok_or(Error::MissingAttempt)?
+        .summary;
     // Only the exact scoped lifecycle row permits attaching evidence by its
     // globally unique ID. A reservation alone never borrows another session.
     let ((agent_id, model), latest_run, latest_permission) = if attempt.worker_state.is_some() {
         (
-            selection(db, aid)?,
-            latest_run(db, aid)?,
-            permission(db, aid)?,
+            selection(db, aid).await?,
+            latest_run(db, aid).await?,
+            permission(db, aid).await?,
         )
     } else {
         ((None, None), None, None)

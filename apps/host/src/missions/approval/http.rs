@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use reylo::sqlx::{self, SqliteConnection};
 use sakti_protocol::{
     ApproveMissionProposal, CreateMissionProposal, MissionBoard, MissionDetail, MissionProposals,
     Missions as MissionList, RetryMissionLeader, ReviseMissionProposal,
@@ -135,7 +135,7 @@ async fn proposal(State(s): State<Missions>, path: Key) -> Res<Response> {
     let id = key(path)?;
     Ok(json(
         StatusCode::OK,
-        s.read(move |c| store::proposal(c, &id)).await?,
+        s.read(async move |c| store::proposal(c, &id).await).await?,
     ))
 }
 
@@ -178,18 +178,16 @@ async fn mission(State(s): State<Missions>, path: Key) -> Res<Response> {
     let id = key(path)?;
     Ok(json(
         StatusCode::OK,
-        s.read(move |c| {
-            let detail = mission_detail(c, &id)?;
+        s.read(async move |c| {
+            let detail = mission_detail(c, &id).await?;
             let mut value = serde_json::to_value(&detail).map_err(|_| super::STORE)?;
             if matches!(detail, MissionDetail::Delivery(_)) {
-                let build_mode = c.query_row(
+                let build_mode: Option<String> = sqlx::query_scalar(
                     "SELECT w.mode FROM mission_delivery_gate g JOIN worker_modes w USING(build_id) WHERE g.mission_id=?",
-                    [&id],
-                    |row| row.get::<_, String>(0),
-                ).optional()?;
+                ).bind(&id).fetch_optional(&mut *c).await?;
                 let mode = match build_mode {
                     Some(mode) => Some(mode),
-                    None => crate::db::mission_permissions::initial_mode(c, &id)?,
+                    None => crate::db::mission_permissions::initial_mode_sqlx(c, &id).await?,
                 };
                 if let Some(mode) = mode {
                     value["permission_mode"] = mode.into();
@@ -200,11 +198,13 @@ async fn mission(State(s): State<Missions>, path: Key) -> Res<Response> {
     ))
 }
 
-fn mission_detail(c: &Connection, id: &str) -> Res<MissionDetail> {
-    if let Some(mission) = board::detail(c, id)? {
+async fn mission_detail(c: &mut SqliteConnection, id: &str) -> Res<MissionDetail> {
+    if let Some(mission) = board::detail(c, id).await? {
         return Ok(MissionDetail::Onboarding(mission));
     }
-    Ok(MissionDetail::Delivery(Box::new(store::mission(c, id)?)))
+    Ok(MissionDetail::Delivery(Box::new(
+        store::mission(c, id).await?,
+    )))
 }
 
 async fn retry(State(s): State<Missions>, path: Key, request: Request) -> Res<Response> {
@@ -239,9 +239,9 @@ type Paging = Result<Query<Page>, axum::extract::rejection::QueryRejection>;
 type MissionKeys = (Vec<(String, bool)>, Option<String>);
 
 impl Page {
-    fn mission_keys(&self, c: &Connection) -> Res<MissionKeys> {
-        if !board::installed(c)? {
-            let (keys, cursor) = self.keys(c, false)?;
+    async fn mission_keys(&self, c: &mut SqliteConnection) -> Res<MissionKeys> {
+        if !board::installed(c).await? {
+            let (keys, cursor) = self.keys(c, false).await?;
             return Ok((keys.into_iter().map(|id| (id, false)).collect(), cursor));
         }
         let limit = self.limit.unwrap_or(50);
@@ -253,40 +253,42 @@ impl Page {
             None => (0, 0),
             Some(cursor) => {
                 let (prefix, tail) = cursor.split_once(':').ok_or(INVALID)?;
-                let (kind, table) = match prefix {
-                    "m" => (0, "mission_approvals"),
-                    "o" => (1, "onboarding_missions"),
+                let (kind, cursor_exists) = match prefix {
+                    "m" => (
+                        0,
+                        "SELECT EXISTS(SELECT 1 FROM mission_approvals WHERE sequence=?)",
+                    ),
+                    "o" => (
+                        1,
+                        "SELECT EXISTS(SELECT 1 FROM onboarding_missions WHERE sequence=?)",
+                    ),
                     _ => return Err(INVALID),
                 };
                 let seq = tail.parse::<i64>().map_err(|_| INVALID)?;
                 if seq <= 0 || seq.to_string() != tail {
                     return Err(INVALID);
                 }
-                if !c.query_row(
-                    &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE sequence=?)"),
-                    [seq],
-                    |row| row.get::<_, bool>(0),
-                )? {
+                if !sqlx::query_scalar::<_, bool>(cursor_exists)
+                    .bind(seq)
+                    .fetch_one(&mut *c)
+                    .await?
+                {
                     return Err(INVALID);
                 }
                 (kind, seq)
             }
         };
-        let mut stmt = c.prepare(
+        let mut rows: Vec<(bool, i64, String)> = sqlx::query_as(
             "SELECT kind,sequence,mission_id FROM (
                SELECT 0 AS kind,sequence,mission_id FROM mission_approvals
                UNION ALL SELECT 1,sequence,mission_id FROM onboarding_missions
              ) WHERE (kind,sequence)>(?1,?2) ORDER BY kind,sequence LIMIT ?3",
-        )?;
-        let mut rows = stmt
-            .query_map(params![kind, after, limit + 1], |row| {
-                Ok((
-                    row.get::<_, bool>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        )
+        .bind(kind)
+        .bind(after)
+        .bind(limit + 1)
+        .fetch_all(c)
+        .await?;
         let cursor = if rows.len() > limit as usize {
             rows.pop();
             rows.last().map(|(onboarding, seq, _)| {
@@ -301,7 +303,11 @@ impl Page {
         ))
     }
 
-    fn keys(&self, c: &Connection, proposals: bool) -> Res<(Vec<String>, Option<String>)> {
+    async fn keys(
+        &self,
+        c: &mut SqliteConnection,
+        proposals: bool,
+    ) -> Res<(Vec<String>, Option<String>)> {
         let limit = self.limit.unwrap_or(50);
         if !(1..=100).contains(&limit) {
             return Err(INVALID);
@@ -333,16 +339,16 @@ impl Page {
         };
         if after != 0 {
             let valid: bool = if proposals {
-                c.query_row(
+                sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM mission_proposals WHERE sequence=?1 AND (?2 IS NULL OR origin_id=?2))",
-                    params![after, self.origin_request_id], |r| r.get(0),
-                )?
+                ).bind(after).bind(&self.origin_request_id).fetch_one(&mut *c).await?
             } else {
-                c.query_row(
+                sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM mission_approvals WHERE sequence=?1)",
-                    [after],
-                    |r| r.get(0),
-                )?
+                )
+                .bind(after)
+                .fetch_one(&mut *c)
+                .await?
             };
             if !valid {
                 return Err(INVALID);
@@ -359,12 +365,12 @@ impl Page {
                 None,
             )
         };
-        let mut stmt = c.prepare(sql)?;
-        let mut rows = stmt
-            .query_map(params![after, limit + 1, args_origin], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut rows: Vec<(i64, String)> = sqlx::query_as(sql)
+            .bind(after)
+            .bind(limit + 1)
+            .bind(args_origin)
+            .fetch_all(c)
+            .await?;
         let cursor = if rows.len() > limit as usize {
             rows.pop();
             rows.last().map(|(seq, _)| format!("{prefix}{seq}"))
@@ -378,13 +384,14 @@ impl Page {
 async fn proposals(State(s): State<Missions>, q: Paging) -> Res<Response> {
     let Query(page) = q.map_err(|_| Code("invalid_request"))?;
     let result = s
-        .read(move |c| {
-            let (keys, next_cursor) = page.keys(c, true)?;
+        .read(async move |c| {
+            let (keys, next_cursor) = page.keys(c, true).await?;
+            let mut proposals = Vec::with_capacity(keys.len());
+            for id in keys {
+                proposals.push(store::proposal(c, &id).await?);
+            }
             Ok(MissionProposals {
-                proposals: keys
-                    .into_iter()
-                    .map(|id| store::proposal(c, &id))
-                    .collect::<Res<_>>()?,
+                proposals,
                 next_cursor,
             })
         })
@@ -396,32 +403,28 @@ async fn missions(State(s): State<Missions>, q: Paging) -> Res<Response> {
     let Query(page) = q.map_err(|_| INVALID)?;
     if let Some(MissionView::Board) = page.view {
         let result = s
-            .read(move |c| {
-                let (keys, next_cursor) = page.mission_keys(c)?;
-                Ok(MissionBoard {
-                    cards: keys
-                        .iter()
-                        .map(|(id, setup)| {
-                            if *setup {
-                                board::onboarding_card(c, id).map_err(Into::into)
-                            } else {
-                                board::card(c, id)
-                            }
-                        })
-                        .collect::<Res<_>>()?,
-                    next_cursor,
-                })
+            .read(async move |c| {
+                let (keys, next_cursor) = page.mission_keys(c).await?;
+                let mut cards = Vec::with_capacity(keys.len());
+                for (id, setup) in keys {
+                    cards.push(if setup {
+                        board::onboarding_card(c, &id).await?
+                    } else {
+                        board::card(c, &id).await?
+                    });
+                }
+                Ok(MissionBoard { cards, next_cursor })
             })
             .await?;
         return Ok(json(StatusCode::OK, result));
     }
     let result = s
-        .read(move |c| {
-            let (keys, next_cursor) = page.mission_keys(c)?;
-            let missions = keys
-                .into_iter()
-                .map(|(id, _)| mission_detail(c, &id))
-                .collect::<Res<Vec<_>>>()?;
+        .read(async move |c| {
+            let (keys, next_cursor) = page.mission_keys(c).await?;
+            let mut missions = Vec::with_capacity(keys.len());
+            for (id, _) in keys {
+                missions.push(mission_detail(c, &id).await?);
+            }
             Ok(MissionList {
                 missions,
                 next_cursor,

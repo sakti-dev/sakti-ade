@@ -19,7 +19,7 @@ use crate::{
     lifecycle_contract::PermissionMode,
     projects::{git::GitCheckout, workflow_skills},
 };
-use rusqlite::Connection;
+use reylo::sqlx::{self, SqliteConnection};
 use sakti_protocol::{AgentSelection, ToolActivity, ToolStatus};
 use sakti_runtime_contract::prompts::tools as tool_prompts;
 use serde::Deserialize;
@@ -110,18 +110,24 @@ impl SupervisorEvents for OnboardingDispatcher {
         }
     }
 }
-fn prior_inspection(
-    c: &Connection,
+async fn prior_inspection(
+    c: &mut SqliteConnection,
     mission: &str,
     project: &str,
     project_name: &str,
-) -> rusqlite::Result<bool> {
-    c.query_row("SELECT EXISTS(SELECT 1 FROM conversation_tool_calls t JOIN codemode_runs r
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM conversation_tool_calls t JOIN codemode_runs r
         ON r.script_id=t.parent_script_id AND r.scope=t.scope AND r.turn_id=t.turn_id
         WHERE t.scope='onboarding' AND r.conversation_id=?1 AND t.project IN (?2,?3) AND t.failed=0
         AND (t.path IS NULL OR substr(t.path,1,1)!='/')
         AND (t.name IN ('read','ls','find','grep') OR t.name GLOB 'git.*' OR t.name GLOB 'git_*' OR t.name GLOB 'codedb.*' OR t.name GLOB 'codedb_*'))",
-        (mission, project, project_name), |r| r.get(0))
+    )
+    .bind(mission)
+    .bind(project)
+    .bind(project_name)
+    .fetch_one(c)
+    .await
 }
 
 #[derive(Deserialize)]
@@ -177,16 +183,77 @@ impl OnboardingDispatcher {
             supervisor: self.supervisor.clone(),
         }
     }
-    fn db(&self) -> Result<Connection, String> {
-        db::open(
-            self.policy.host_data_dir.join("host.sqlite3"),
+    async fn db(&self) -> Result<SqliteConnection, String> {
+        db::connect_sqlite(
+            &self.policy.host_data_dir.join("host.sqlite3"),
             db::Policy::Observation,
         )
+        .await
         .map_err(|_| "Onboarding store unavailable".into())
     }
-    fn main_status(
+    async fn check_grant(
         &self,
-        c: &Connection,
+        c: &mut SqliteConnection,
+        project_id: &str,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        if *cancel.borrow() {
+            return Err("Onboarding turn stopped".into());
+        }
+        let root = self.repo.root.to_str().ok_or("Invalid checkout identity")?;
+        let common = self
+            .repo
+            .common_dir
+            .to_str()
+            .ok_or("Invalid checkout identity")?;
+        let current: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM onboarding_missions m JOIN project_onboarding o USING(project_id)
+              JOIN projects p USING(project_id)
+              WHERE m.mission_id=?1 AND m.project_id=?2 AND json_extract(o.document,'$.attempt')=?3
+                AND p.root_path=?4 AND p.common_dir=?5
+                AND json_extract(o.document,'$.state')='running' AND coalesce(json_extract(o.document,'$.stop_requested'),0)=0)",
+        )
+        .bind(&self.mission)
+        .bind(project_id)
+        .bind(&self.turn)
+        .bind(root)
+        .bind(common)
+        .fetch_one(c)
+        .await
+        .map_err(|_| "Cannot verify onboarding turn")?;
+        if !current {
+            return Err("Onboarding grant is no longer current".into());
+        }
+        Ok(())
+    }
+    async fn check_checkout(&self, worktree_root: &Path) -> Result<(GitCheckout, String), String> {
+        let repo = self.repo.clone();
+        let checkout_ids = self.checkout_ids;
+        let base = self.base.clone();
+        let worktree_root = worktree_root.to_owned();
+        tokio::task::spawn_blocking(move || {
+            // Never follow a replacement registration. Resolve only the pinned
+            // root, with the same inode tuple used by this turn’s authority.
+            if CheckoutIds::read(&repo, &worktree_root).ok() != Some(checkout_ids) {
+                return Err("The registered onboarding checkout changed".into());
+            }
+            let main = crate::projects::git::checkout(&repo.root)
+                .map_err(|_| "Main checkout unavailable")?;
+            if main.root != repo.root
+                || main.common_dir != repo.common_dir
+                || !git::identify(&main, &worktree_root).is_ok_and(|draft| draft.commit == base)
+            {
+                return Err("The registered onboarding checkout changed".into());
+            }
+            let branch = git::branch(&main).map_err(|_| "Main branch unavailable")?;
+            Ok((main, branch))
+        })
+        .await
+        .map_err(|_| "Onboarding check interrupted".to_owned())?
+    }
+    async fn main_status(
+        &self,
+        c: &mut SqliteConnection,
         args: &Value,
         cancel: &watch::Receiver<bool>,
     ) -> Result<Value, String> {
@@ -196,44 +263,16 @@ impl OnboardingDispatcher {
         let [mount] = self.policy.projects.as_slice() else {
             return Err("Expected one onboarding Project".into());
         };
-        let checked = || -> Result<(GitCheckout, String), String> {
-            if *cancel.borrow() {
-                return Err("Onboarding turn stopped".into());
-            }
-            let current: bool = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM onboarding_missions m JOIN project_onboarding o USING(project_id)
-                  JOIN projects p USING(project_id)
-                  WHERE m.mission_id=?1 AND m.project_id=?2 AND json_extract(o.document,'$.attempt')=?3
-                    AND p.root_path=?4 AND p.common_dir=?5
-                    AND json_extract(o.document,'$.state')='running' AND coalesce(json_extract(o.document,'$.stop_requested'),0)=0)",
-                rusqlite::params![self.mission, mount.project_id, self.turn,
-                    self.repo.root.to_str().ok_or("Invalid checkout identity")?,
-                    self.repo.common_dir.to_str().ok_or("Invalid checkout identity")?],
-                |r| r.get(0),
-            ).map_err(|_| "Cannot verify onboarding turn")?;
-            if !current {
-                return Err("Onboarding grant is no longer current".into());
-            }
-            // Never follow a replacement registration. Resolve only the pinned
-            // root, with the same inode tuple used by this turn’s authority.
-            if CheckoutIds::read(&self.repo, &mount.worktree_root).ok() != Some(self.checkout_ids) {
-                return Err("The registered onboarding checkout changed".into());
-            }
-            let main = crate::projects::git::checkout(&self.repo.root)
-                .map_err(|_| "Main checkout unavailable")?;
-            if main.root != self.repo.root
-                || main.common_dir != self.repo.common_dir
-                || !git::identify(&main, &mount.worktree_root)
-                    .is_ok_and(|draft| draft.commit == self.base)
-            {
-                return Err("The registered onboarding checkout changed".into());
-            }
-            let branch = git::branch(&main).map_err(|_| "Main branch unavailable")?;
-            Ok((main, branch))
-        };
-        let (main, branch) = checked()?;
-        let changes = git::changes(&main).map_err(|_| "Cannot inspect main checkout changes")?;
-        let (after, after_branch) = checked()?;
+        self.check_grant(&mut *c, &mount.project_id, cancel).await?;
+        let (main, branch) = self.check_checkout(&mount.worktree_root).await?;
+        let main_for_changes = main.clone();
+        let changes = tokio::task::spawn_blocking(move || {
+            git::changes(&main_for_changes).map_err(|_| "Cannot inspect main checkout changes")
+        })
+        .await
+        .map_err(|_| "Onboarding check interrupted".to_owned())??;
+        self.check_grant(&mut *c, &mount.project_id, cancel).await?;
+        let (after, after_branch) = self.check_checkout(&mount.worktree_root).await?;
         if after.commit != main.commit || after_branch != branch || *cancel.borrow() {
             return Err("Onboarding turn or main checkout changed during inspection".into());
         }
@@ -258,7 +297,7 @@ impl OnboardingDispatcher {
         )
     }
 
-    fn next(
+    async fn next(
         &self,
         name: &str,
         args: Value,
@@ -267,7 +306,7 @@ impl OnboardingDispatcher {
         if *cancel.borrow() {
             return Err("Onboarding turn stopped".into());
         }
-        let c = self.db()?;
+        let mut c = self.db().await?;
         let reviewing = name == "onboarding.ready";
         if let Some(decision) = self.decision.get() {
             return Ok(if reviewing {
@@ -277,19 +316,27 @@ impl OnboardingDispatcher {
             });
         }
         if name == "onboarding.main_status" {
-            return self.main_status(&c, &args, cancel);
+            return self.main_status(&mut c, &args, cancel).await;
         }
         let mount = &self.policy.projects[0];
         let path = &mount.worktree_root;
-        let main = crate::projects::git::checkout(&self.repo.root)
-            .map_err(|_| "Main checkout unavailable")?;
-        if main.root != self.repo.root
-            || main.common_dir != self.repo.common_dir
-            || !git::identify(&main, path).is_ok_and(|t| t.commit == self.base)
-        {
+        let verify_repo = self.repo.clone();
+        let verify_path = path.clone();
+        let verify_base = self.base.clone();
+        let main = tokio::task::spawn_blocking(move || {
+            let main = crate::projects::git::checkout(&verify_repo.root)
+                .map_err(|_| "Main checkout unavailable")?;
+            let valid = main.root == verify_repo.root
+                && main.common_dir == verify_repo.common_dir
+                && git::identify(&main, &verify_path).is_ok_and(|t| t.commit == verify_base);
+            Ok::<_, String>(valid.then_some(main))
+        })
+        .await
+        .map_err(|_| "Onboarding check interrupted".to_owned())??;
+        let Some(main) = main else {
             let reject = if reviewing { reject_review } else { reject };
             return Ok(reject("The pinned onboarding worktree changed."));
-        }
+        };
         let (decision, result) = match name {
             "onboarding.commit_existing_changes" => {
                 let Ok(a) = serde_json::from_value::<DirtyArgs>(args) else {
@@ -301,19 +348,31 @@ impl OnboardingDispatcher {
                         "Supply a meaningful commit message of at most 2048 bytes.",
                     ));
                 }
-                if main.commit != self.base
-                    || !git::branch(&main).is_ok_and(|b| b == self.branch)
-                    || !git::pristine(path).unwrap_or(false)
-                {
-                    return Ok(reject(
-                        "Main must still match the base and the draft must be clean before proposing a dirty commit.",
-                    ));
-                }
-                let notice =
-                    git::changes(&main).map_err(|_| "Cannot inspect main checkout changes")?;
-                if !notice.can_commit || notice.entries.is_empty() {
-                    return Ok(reject("There are no safely committable existing changes."));
-                }
+                let base = self.base.clone();
+                let branch = self.branch.clone();
+                let path = path.clone();
+                let notice = tokio::task::spawn_blocking(move || {
+                    if main.commit != base
+                        || !git::branch(&main).is_ok_and(|b| b == branch)
+                        || !git::pristine(&path).unwrap_or(false)
+                    {
+                        return Ok::<_, String>(Err(
+                            "Main must still match the base and the draft must be clean before proposing a dirty commit.",
+                        ));
+                    }
+                    let notice =
+                        git::changes(&main).map_err(|_| "Cannot inspect main checkout changes")?;
+                    if !notice.can_commit || notice.entries.is_empty() {
+                        return Ok(Err("There are no safely committable existing changes."));
+                    }
+                    Ok(Ok(notice))
+                })
+                .await
+                .map_err(|_| "Onboarding check interrupted".to_owned())??;
+                let notice = match notice {
+                    Ok(notice) => notice,
+                    Err(reason) => return Ok(reject(reason)),
+                };
                 let result = json!({"pending_confirmation": true, "message": message, "dirty_entries": notice.entries });
                 (
                     Decision::Dirty(PendingDirtyCommit {
@@ -331,14 +390,14 @@ impl OnboardingDispatcher {
                         "Supply summary, captain_handoff and four workflow_skills lists in Captain, Specify, Build, Verify order. allow_no_changes and validate_only are optional booleans.",
                     ));
                 };
-                let pending_dirty_commit = c
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM project_onboarding WHERE project_id=?
+                let pending_dirty_commit: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM project_onboarding WHERE project_id=?
                      AND json_extract(document,'$.pending_dirty_commit') IS NOT NULL)",
-                        [&mount.project_id],
-                        |r| r.get::<_, bool>(0),
-                    )
-                    .map_err(|_| "Cannot verify the previous onboarding commit proposal")?;
+                )
+                .bind(&mount.project_id)
+                .fetch_one(&mut c)
+                .await
+                .map_err(|_| "Cannot verify the previous onboarding commit proposal")?;
                 if pending_dirty_commit {
                     return Ok(reject_review(
                         "The user must resolve the pending main-checkout commit proposal before a review can be staged.",
@@ -359,27 +418,39 @@ impl OnboardingDispatcher {
                     ));
                 }
                 if !self.inspected_repo.load(Ordering::Acquire)
-                    && !prior_inspection(&c, &self.mission, &mount.project_id, &mount.name)
+                    && !prior_inspection(&mut c, &self.mission, &mount.project_id, &mount.name)
+                        .await
                         .map_err(|_| "Cannot verify inspection history")?
                 {
                     return Ok(reject_review(
                         "Inspect this repository with a workspace read, search, Git or CodeDB call first.",
                     ));
                 }
-                let Ok(diff) = git::worktree_diff(path, &self.base) else {
-                    return Ok(reject_review(
-                        "Cannot freeze a complete review of the worktree. Remove ignored scratch files or explicitly unignore intended additions. Check for conflicts, excluded transforms or concurrent edits, then retry.",
-                    ));
-                };
-                if !git::has_agents(path, &diff.tree_oid).unwrap_or(false) {
-                    return Ok(reject_review(
-                        "A regular, tracked-or-addable AGENTS.md is required at the onboarding worktree root. Create it with the agreed project instructions.",
-                    ));
-                }
-                let Ok(scripts) = git::scripts(path, &diff.tree_oid) else {
-                    return Ok(reject_review(
-                        "A valid .agents/sakti.json is required in the onboarding worktree. Create or fix it with the agreed scripts, or use {\"scripts\":[]} if the user chose no scripts. The file must be regular and tracked or addable.",
-                    ));
+                let diff_path = path.clone();
+                let diff_base = self.base.clone();
+                let inspected = tokio::task::spawn_blocking(move || {
+                    let Ok(diff) = git::worktree_diff(&diff_path, &diff_base) else {
+                        return Err(
+                            "Cannot freeze a complete review of the worktree. Remove ignored scratch files or explicitly unignore intended additions. Check for conflicts, excluded transforms or concurrent edits, then retry.",
+                        );
+                    };
+                    if !git::has_agents(&diff_path, &diff.tree_oid).unwrap_or(false) {
+                        return Err(
+                            "A regular, tracked-or-addable AGENTS.md is required at the onboarding worktree root. Create it with the agreed project instructions.",
+                        );
+                    }
+                    let Ok(scripts) = git::scripts(&diff_path, &diff.tree_oid) else {
+                        return Err(
+                            "A valid .agents/sakti.json is required in the onboarding worktree. Create or fix it with the agreed scripts, or use {\"scripts\":[]} if the user chose no scripts. The file must be regular and tracked or addable.",
+                        );
+                    };
+                    Ok((diff, scripts))
+                })
+                .await
+                .map_err(|_| "Onboarding check interrupted".to_owned())?;
+                let (diff, scripts) = match inspected {
+                    Ok(values) => values,
+                    Err(reason) => return Ok(reject_review(reason)),
                 };
                 let Some(names) = a
                     .workflow_skills
@@ -390,7 +461,8 @@ impl OnboardingDispatcher {
                     ));
                 };
                 let workflow =
-                    match workflow_skills::select(&c, &self.policy.host_data_dir, &names) {
+                    match workflow_skills::select(&mut c, &self.policy.host_data_dir, &names).await
+                    {
                         Ok(workflow) => serde_json::to_value(workflow)
                             .map_err(|_| "Cannot serialize workflow")?,
                         Err(reason) => return Ok(reject_review(&reason)),
@@ -509,22 +581,16 @@ impl DomainDispatcher for OnboardingDispatcher {
                 )
                 .await;
             }
-            let this = self.clone();
-            let name = name.to_owned();
-            tokio::task::spawn_blocking(move || {
-                let receipt = this.next(&name, args, &cancel)?;
-                if name == "onboarding.ready"
-                    && let Ok(mut rejection) = this.review_rejection.lock()
-                {
-                    *rejection = receipt["reason"]
-                        .as_str()
-                        .filter(|_| receipt["status"] == "rejected")
-                        .map(str::to_owned);
-                }
-                Ok(receipt)
-            })
-            .await
-            .map_err(|_| "Onboarding check interrupted".to_owned())?
+            let receipt = self.next(name, args, &cancel).await?;
+            if name == "onboarding.ready"
+                && let Ok(mut rejection) = self.review_rejection.lock()
+            {
+                *rejection = receipt["reason"]
+                    .as_str()
+                    .filter(|_| receipt["status"] == "rejected")
+                    .map(str::to_owned);
+            }
+            Ok(receipt)
         })
     }
 }

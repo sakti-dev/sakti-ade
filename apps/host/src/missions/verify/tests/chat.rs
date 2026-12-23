@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use reylo::sqlx;
 use sakti_runtime_contract::{
     DispatchState, RunCompletion, RunErrorCode, RunEvent, RunFailure, RunPort, RunPurpose,
 };
@@ -44,10 +45,14 @@ async fn current(s: &Service) -> String {
 }
 
 async fn queue(f: &Fixture, s: &Service) -> String {
-    let snapshot = store::load(&f.db(), M).unwrap().unwrap();
+    let snapshot = s
+        .read(async |db| store::load_sqlx(db, M).await)
+        .await
+        .unwrap()
+        .unwrap();
     let (_keep, stop) = watch::channel(false);
     let input = pins::inspect(&f.root, &snapshot, &stop).await.unwrap();
-    s.db(true, move |db| store::queue(db, &snapshot, Ok(input)))
+    s.write(async move |db| store::queue_sqlx(db, &snapshot, Ok(input)).await)
         .await
         .unwrap();
     current(s).await
@@ -80,24 +85,26 @@ async fn accept_during_review_and_during_follow_up_fences_pass_and_survives_rest
     const SECOND: &str = "Check an empty list too.\n";
     let f = Fixture::new();
     f.sql(references::SCHEMA);
-    references::insert(
-        &f.db(),
+    let mut db = f.db().await;
+    references::insert_sqlx(
+        &mut db,
         M,
         0,
         json!({"id":"criteria","purpose":"context","audience_project_ids":[],
                "source":{"kind":"mission","name":"criteria.md"}}),
         "Frozen approval context",
-    );
+    )
+    .await;
+    drop(db);
     f.sql(include_str!(
-        "../../../../sql/migrations/startup-agent-roles.sql"
+        "../../../../tests/fixtures/schema/agent-roles.sql"
     ));
     let selection = json!({"configuration":{"agent_id":"pi","model":"example/frozen",
                            "options":{"thinking":"low"}},"profile_id":null});
-    f.db()
-        .execute(
-            "INSERT INTO agent_role_preferences VALUES('verify',?)",
-            [selection.to_string()],
-        )
+    sqlx::query("INSERT INTO agent_role_preferences VALUES('verify',?)")
+        .bind(selection.to_string())
+        .execute(&mut f.db().await)
+        .await
         .unwrap();
     let tip = git(&f.tree(P), &["rev-parse", "HEAD"]);
     let started = Arc::new(Notify::new());
@@ -155,7 +162,7 @@ async fn accept_during_review_and_during_follow_up_fences_pass_and_survives_rest
             harness
         },
     ));
-    let s = f.open(ports);
+    let s = f.open(ports).await;
     let task = start(&s);
     entered(&started).await;
     let url = current(&s).await;
@@ -201,7 +208,7 @@ async fn accept_during_review_and_during_follow_up_fences_pass_and_survives_rest
         f.get("SELECT CAST(count(DISTINCT run_id) AS TEXT) FROM verify_chat_attempts"),
         "2"
     );
-    let s = f.open(pass());
+    let s = f.open(pass()).await;
     let after = get(&s, &url).await;
     assert_eq!(after["can_send"], false);
     assert_eq!(after["messages"][1]["status"], "completed");
@@ -225,7 +232,7 @@ async fn accept_during_review_and_during_follow_up_fences_pass_and_survives_rest
 #[tokio::test]
 async fn wrong_targets_limits_and_moved_pins_fail_before_dispatch() {
     let f = Fixture::new();
-    let s = f.open(pass());
+    let s = f.open(pass()).await;
     let url = queue(&f, &s).await;
     let rid = f.get("SELECT review_id FROM lifecycle_state");
     let run = f.get("SELECT run_id FROM verify_runs");
@@ -296,7 +303,7 @@ async fn failed_primary_then_invalid_supplement_requires_retry_and_keeps_attempt
             _ => panic!("unrequested dispatch"),
         },
     );
-    let s = f.open(ports);
+    let s = f.open(ports).await;
     let old = queue(&f, &s).await;
     let rid = f.get("SELECT review_id FROM lifecycle_state");
     let req = body("don't skip");
@@ -343,7 +350,7 @@ async fn uncertain_supplement_keeps_partial_and_never_replays_without_explicit_r
             std::future::pending().await
         })
     });
-    let s = f.open(ports);
+    let s = f.open(ports).await;
     let url = queue(&f, &s).await;
     let req = body("also inspect expiry");
     post(&s, &url, &req, 202).await;
@@ -353,7 +360,7 @@ async fn uncertain_supplement_keeps_partial_and_never_replays_without_explicit_r
         let persisted = "SELECT CAST(count(*) AS TEXT) FROM verify_runs
                          WHERE partial_text='partial response'";
         while f.get(persisted) == "0" {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -367,7 +374,7 @@ async fn uncertain_supplement_keeps_partial_and_never_replays_without_explicit_r
         assert_eq!(req.follow_up.as_deref(), Some("also inspect expiry"));
         good(req, tx, stop)
     });
-    let s = f.open(ports);
+    let s = f.open(ports).await;
     tick(&s).await;
     let saved = post(&s, &url, &req, 200).await;
     assert_eq!(saved["status"], "interrupted");
@@ -410,7 +417,7 @@ async fn findings_win_in_either_order_and_repair_run_never_owns_chat() {
                 pass(req, tx, stop)
             }
         });
-        let s = f.open(ports);
+        let s = f.open(ports).await;
         let url = queue(&f, &s).await;
         let req = body("check empty response");
         post(&s, &url, &req, 202).await;
@@ -453,7 +460,7 @@ async fn replacement_owns_publication_even_if_old_supplement_returns_pass() {
             ready.await
         })
     });
-    let s = f.open(ports);
+    let s = f.open(ports).await;
     let old = queue(&f, &s).await;
     let req = body("old pins only");
     post(&s, &old, &req, 202).await;
@@ -492,7 +499,7 @@ async fn restoring_the_same_seal_does_not_replay_a_failed_follow_up() {
         }
         good(req, tx, stop)
     });
-    let s = f.open(ports);
+    let s = f.open(ports).await;
     let url = queue(&f, &s).await;
     let rid = f.get("SELECT review_id FROM lifecycle_state");
     let req = body("check this pin");
@@ -524,7 +531,7 @@ async fn follow_up_reuses_the_single_approved_check_receipt() {
         .unwrap();
         git(root, &["add", "verify.sh"]);
     });
-    super::approve_check(&f, "verify.sh");
+    super::approve_check(&f, "verify.sh").await;
     let mut ports = pass();
     let good = ports.review;
     let tip = git(&f.tree(P), &["rev-parse", "HEAD"]);
@@ -534,7 +541,7 @@ async fn follow_up_reuses_the_single_approved_check_receipt() {
         assert_eq!(context["check_receipt"]["exit_code"], 0);
         good(req, tx, stop)
     });
-    let s = f.open(ports);
+    let s = f.open(ports).await;
     let url = queue(&f, &s).await;
     post(&s, &url, &body("check candidate"), 202).await;
     tick(&s).await;
@@ -553,7 +560,7 @@ async fn follow_up_reuses_the_single_approved_check_receipt() {
 #[tokio::test]
 async fn publication_between_inspection_and_admission_rejects_the_delayed_write() {
     let f = Fixture::new();
-    let s = f.open(pass());
+    let s = f.open(pass()).await;
     let url = queue(&f, &s).await;
     // Hold the exact snapshot a POST had inspected before its final write.
     let before = s.snapshot(M).await.unwrap().unwrap();
@@ -569,7 +576,7 @@ async fn publication_between_inspection_and_admission_rejects_the_delayed_write(
     tick(&s).await;
     assert_eq!(f.phase(), "in_review");
     let delayed = s
-        .db(true, move |db| target.accept(db, &message, Some(&before)))
+        .write(async move |db| target.accept_sqlx(db, &message, Some(&before)).await)
         .await;
     assert!(matches!(delayed, Err(STALE)));
     assert_eq!(get(&s, &url).await["messages"], json!([]));
@@ -582,30 +589,48 @@ async fn publication_between_inspection_and_admission_rejects_the_delayed_write(
 async fn a_claimed_successor_reuses_only_the_exact_prior_check() {
     for drift in [false, true] {
         let f = Fixture::with_projects(false, |_, _| {});
-        super::approve_check(&f, "verify.sh");
-        let service = f.open(pass());
+        super::approve_check(&f, "verify.sh").await;
+        let service = f.open(pass()).await;
         queue(&f, &service).await;
-        let db = f.db();
-        let (first, rid, seal): (String, String, String) = db
-            .query_row(
-                "SELECT run_id,review_id,seal FROM verify_runs JOIN verify_inputs USING(review_id)",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
+        let mut db = f.db().await;
+        let (first, rid, seal): (String, String, String) = sqlx::query_as(
+            "SELECT run_id,review_id,seal FROM verify_runs JOIN verify_inputs USING(review_id)",
+        )
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
         let checked = git(&f.tree(P), &["rev-parse", "HEAD"]);
         let base = git(&f.repo(P), &["rev-parse", "HEAD"]);
         let receipt = json!({"project_id": P, "script":"verify.sh", "script_commit":base,
             "checked_commit":if drift { &base } else { &checked }, "exit_code":0});
-        db.execute("UPDATE verify_runs SET state='failed',error_code='policy_unsupported',dispatch='not_dispatched' WHERE run_id=?", [&first]).unwrap();
-        db.execute("INSERT INTO verify_native_attempts(run_id,review_id,seal,selection,position,check_json,prompt_revision)
-            VALUES(?,?,?,'{}','{}',?,?)", rusqlite::params![first,rid,seal,receipt.to_string(),"0".repeat(64)]).unwrap();
-        let next = store::enqueue(&db, &rid, false, None, None).unwrap();
-        db.execute(
-            "INSERT INTO verify_native_successors VALUES(?,?,?)",
-            rusqlite::params![first, next, first],
+        sqlx::query("UPDATE verify_runs SET state='failed',error_code='policy_unsupported',dispatch='not_dispatched' WHERE run_id=?")
+            .bind(&first)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO verify_native_attempts(run_id,review_id,seal,selection,position,check_json,prompt_revision)
+             VALUES(?,?,?,'{}','{}',?,?)",
         )
+        .bind(&first)
+        .bind(&rid)
+        .bind(&seal)
+        .bind(receipt.to_string())
+        .bind("0".repeat(64))
+        .execute(&mut db)
+        .await
         .unwrap();
+        let next = store::enqueue_sqlx(&mut db, &rid, false, None, None)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO verify_native_successors VALUES(?,?,?)")
+            .bind(&first)
+            .bind(&next)
+            .bind(&first)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        drop(db);
         tick(&service).await;
         let view = get(&service, "").await;
         assert_eq!(view["run_id"], first);

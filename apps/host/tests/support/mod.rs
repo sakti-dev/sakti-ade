@@ -277,121 +277,234 @@ pub const MISSION: &str = "/v1/missions/00000003-1111-4111-8111-111111111111";
 pub const EXPLORATION: &str = "20000001-1111-4111-8111-111111111111";
 
 impl Case {
-    pub fn schema4(&self) -> Value {
+    pub fn seed_mission(&self) -> Value {
         self.seed(false)
     }
 
-    pub fn schema4_with_checkouts(&self, failed: bool) -> Value {
+    pub fn seed_with_checkouts(&self, failed: bool) -> Value {
         self.repositories();
         let mut mission = self.seed(failed);
-        let db = rusqlite::Connection::open(self.database()).unwrap();
+        let database = self.database();
+        let mut updates = Vec::new();
         for member in mission["projects"].as_array_mut().unwrap() {
             let path = self.0.join(member["name"].as_str().unwrap());
             let commit = git(&path, &["rev-parse", "refs/heads/main"]);
             member["base_commit"] = json!(commit);
-            db.execute(
-                "UPDATE mission_members SET project_json=? WHERE project_id=?",
-                rusqlite::params![member.to_string(), member["project_id"].as_str().unwrap()],
-            )
-            .unwrap();
+            updates.push((
+                member.to_string(),
+                member["project_id"].as_str().unwrap().to_owned(),
+            ));
         }
+        // Keep fixture seeding synchronous, including inside Tokio tests.
+        std::thread::spawn(move || {
+            use reylo::sqlx::{
+                self,
+                sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+            };
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let db = SqlitePoolOptions::new()
+                        .max_connections(1)
+                        .connect_with(
+                            SqliteConnectOptions::new()
+                                .filename(database)
+                                .create_if_missing(true),
+                        )
+                        .await
+                        .unwrap();
+                    for (project_json, project_id) in updates {
+                        sqlx::query("UPDATE mission_members SET project_json=? WHERE project_id=?")
+                            .bind(project_json)
+                            .bind(project_id)
+                            .execute(&db)
+                            .await
+                            .unwrap();
+                    }
+                    db.close().await;
+                });
+        })
+        .join()
+        .unwrap();
         mission
     }
 
     pub fn seed(&self, failed: bool) -> Value {
-        let db = rusqlite::Connection::open(self.database()).unwrap();
-        db.execute_batch(concat!(
-            "PRAGMA foreign_keys=ON;",
-            include_str!("../../sql/migrations/001b-plan.sql"),
-            "CREATE UNIQUE INDEX only_one_running ON plan_turns(status) WHERE status='running';",
-            include_str!("../../sql/migrations/002a-explorations.sql"),
-            "DROP TABLE plan_turn_projects;",
-            include_str!("../../sql/migrations/003-agents.sql"),
-            include_str!("../../sql/migrations/004-missions.sql"),
-            "CREATE TABLE mission_preparations (
-                request_id TEXT PRIMARY KEY REFERENCES plan_turns(request_id),
-                state TEXT NOT NULL CHECK(state IN ('skipped','running','done','failed'))
-             ); PRAGMA user_version=4;"
-        ))
-        .unwrap();
+        let database = self.database();
         let mut m = fixture("mission/mission");
         let p = fixture("mission/proposal");
-        let pid = p["proposal_id"].as_str().unwrap();
-        let origin = p["origin_request_id"].as_str().unwrap();
-        let mid = m["mission_id"].as_str().unwrap();
-        let selection = &m["leader_selection"];
-        db.execute(
-            "INSERT INTO plan_turns(request_id,status,user_text,assistant_text)
-                    VALUES(?,'completed','Legacy question','Legacy findings')",
-            [origin],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO mission_preparations VALUES(?,'done')",
-            [origin],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO explorations(exploration_id,request_id,status,findings_text)
-                    VALUES(?,?,'completed','Legacy findings')",
-            [EXPLORATION, origin],
-        )
-        .unwrap();
-        db.execute("INSERT INTO agents_profiles(profile_id,name,configuration) VALUES(?,'Legacy profile',?)",
-            [id(), selection["configuration"].to_string()]).unwrap();
-        db.execute(
-            "INSERT INTO mission_proposals(proposal_id,origin_id,current_revision) VALUES(?,?,1)",
-            [pid, origin],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO mission_revisions VALUES(?,1,?,'[]')",
-            rusqlite::params![pid, p.to_string()],
-        )
-        .unwrap();
-        db.execute("INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
-                    VALUES(?,?,1,?,?,?)", rusqlite::params![mid, pid, m["conversation_id"].as_str(),
-                        m["brief"].to_string(), selection.to_string()]).unwrap();
-        for (n, project) in m["projects"].as_array().unwrap().iter().enumerate() {
-            let key = project["project_id"].as_str().unwrap();
-            let name = project["name"].as_str().unwrap();
-            let root = self.0.join(name);
-            db.execute(
-                "INSERT INTO projects VALUES(?,?,?,?)",
-                rusqlite::params![key, name, root.to_str(), root.join(".git").to_str()],
-            )
-            .unwrap();
-            db.execute(
-                "INSERT INTO exploration_projects VALUES(?,?,?,?)",
-                rusqlite::params![EXPLORATION, key, name, project["base_commit"].as_str()],
-            )
-            .unwrap();
-            db.execute(
-                "INSERT INTO mission_members VALUES(?,?,?,?)",
-                rusqlite::params![mid, n as i64, key, project.to_string()],
-            )
-            .unwrap();
-        }
-        db.execute(
-            "INSERT INTO mission_attempts(attempt_id,mission_id,state,reply)
-                    VALUES(?,?,'completed','Legacy Leader reply')",
-            [m["leader_attempt"]["attempt_id"].as_str().unwrap(), mid],
-        )
+        let pid = p["proposal_id"].as_str().unwrap().to_owned();
+        let origin = p["origin_request_id"].as_str().unwrap().to_owned();
+        let mid = m["mission_id"].as_str().unwrap().to_owned();
+        let profile_id = id();
+        let conversation_id = m["conversation_id"].as_str().map(str::to_owned);
+        let brief_json = m["brief"].to_string();
+        let selection_json = m["leader_selection"].to_string();
+        let profile_config = m["leader_selection"]["configuration"].to_string();
+        let proposal_json = p.to_string();
+        let attempt_id = m["leader_attempt"]["attempt_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let projects: Vec<_> = m["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(n, project)| {
+                let key = project["project_id"].as_str().unwrap().to_owned();
+                let name = project["name"].as_str().unwrap().to_owned();
+                let root = self.0.join(&name);
+                let root_str = root.to_str().map(str::to_owned);
+                let common_dir = root.join(".git").to_str().map(str::to_owned);
+                let base_commit = project["base_commit"].as_str().map(str::to_owned);
+                let project_json = project.to_string();
+                (
+                    n as i64,
+                    key,
+                    name,
+                    root_str,
+                    common_dir,
+                    base_commit,
+                    project_json,
+                )
+            })
+            .collect();
+        // These fixtures seed synchronously, including inside Tokio tests.
+        std::thread::spawn(move || {
+            use reylo::sqlx::{
+                self,
+                sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+            };
+            const MIGRATIONS: reylo::migrate::Migrator = reylo::migrate!();
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let db = SqlitePoolOptions::new()
+                        .max_connections(1)
+                        .connect_with(
+                            SqliteConnectOptions::new()
+                                .filename(database)
+                                .create_if_missing(true)
+                                .foreign_keys(true),
+                        )
+                        .await
+                        .unwrap();
+                    MIGRATIONS.run(&db).await.unwrap();
+                    sqlx::query(
+                        "INSERT INTO plan_turns(request_id,status,user_text,assistant_text)
+                                VALUES(?,'completed','Legacy question','Legacy findings')",
+                    )
+                    .bind(&origin)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                    sqlx::query("INSERT INTO mission_preparations VALUES(?,'done')")
+                        .bind(&origin)
+                        .execute(&db)
+                        .await
+                        .unwrap();
+                    sqlx::query(
+                        "INSERT INTO explorations(exploration_id,request_id,status,findings_text)
+                                VALUES(?,?,'completed','Legacy findings')",
+                    )
+                    .bind(EXPLORATION)
+                    .bind(&origin)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                    sqlx::query(
+                        "INSERT INTO agents_profiles(profile_id,name,configuration) VALUES(?,'Legacy profile',?)",
+                    )
+                    .bind(&profile_id)
+                    .bind(&profile_config)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                    sqlx::query(
+                        "INSERT INTO mission_proposals(proposal_id,origin_id,current_revision) VALUES(?,?,1)",
+                    )
+                    .bind(&pid)
+                    .bind(&origin)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                    sqlx::query("INSERT INTO mission_revisions VALUES(?,1,?,'[]')")
+                        .bind(&pid)
+                        .bind(&proposal_json)
+                        .execute(&db)
+                        .await
+                        .unwrap();
+                    sqlx::query(
+                        "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
+                                VALUES(?,?,1,?,?,?)",
+                    )
+                    .bind(&mid)
+                    .bind(&pid)
+                    .bind(&conversation_id)
+                    .bind(&brief_json)
+                    .bind(&selection_json)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                    for (n, key, name, root_str, common_dir, base_commit, project_json) in projects {
+                        sqlx::query("INSERT INTO projects VALUES(?,?,?,?)")
+                            .bind(&key)
+                            .bind(&name)
+                            .bind(&root_str)
+                            .bind(&common_dir)
+                            .execute(&db)
+                            .await
+                            .unwrap();
+                        sqlx::query("INSERT INTO exploration_projects VALUES(?,?,?,?)")
+                            .bind(EXPLORATION)
+                            .bind(&key)
+                            .bind(&name)
+                            .bind(&base_commit)
+                            .execute(&db)
+                            .await
+                            .unwrap();
+                        sqlx::query("INSERT INTO mission_members VALUES(?,?,?,?)")
+                            .bind(&mid)
+                            .bind(n)
+                            .bind(&key)
+                            .bind(&project_json)
+                            .execute(&db)
+                            .await
+                            .unwrap();
+                    }
+                    sqlx::query(
+                        "INSERT INTO mission_attempts(attempt_id,mission_id,state,reply)
+                                VALUES(?,?,'completed','Legacy Leader reply')",
+                    )
+                    .bind(&attempt_id)
+                    .bind(&mid)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                    if failed {
+                        sqlx::query(
+                            "UPDATE mission_attempts SET state='failed',reply='',error_code='harness_unavailable'",
+                        )
+                        .execute(&db)
+                        .await
+                        .unwrap();
+                    }
+                    db.close().await;
+                });
+        })
+        .join()
         .unwrap();
         if failed {
-            db.execute("UPDATE mission_attempts SET state='failed',reply='',error_code='harness_unavailable'", []).unwrap();
             return fixture("mission/leader-failed");
         }
         m["leader_attempt"]["status"] = json!("completed");
         m["leader_attempt"]["assistant_text"] = json!("Legacy Leader reply");
         m
-    }
-
-    pub fn version(&self) -> u32 {
-        rusqlite::Connection::open(self.database())
-            .unwrap()
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .unwrap()
     }
 
     pub fn messages(&self, text: &str) -> Vec<Value> {

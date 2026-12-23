@@ -11,7 +11,7 @@ use crate::{
         },
     },
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use reylo::sqlx::{self, SqliteConnection};
 use sakti_protocol::AgentSelection;
 use sakti_runtime_contract::{DispatchState, RunErrorCode, RunFailure, RunPort};
 use serde::{Deserialize, Serialize};
@@ -23,18 +23,18 @@ use std::{
 };
 use tokio::sync::watch;
 
-pub(super) type Db<T> = rusqlite::Result<T>;
+pub(super) type Db<T> = sqlx::Result<T>;
 pub(super) fn encode<T: Serialize>(value: &T) -> Db<String> {
-    serde_json::to_string(value).map_err(|_| rusqlite::Error::InvalidQuery)
+    serde_json::to_string(value).map_err(|error| sqlx::Error::Encode(Box::new(error)))
 }
 pub(super) fn decode<T: serde::de::DeserializeOwned>(s: &str) -> Db<T> {
-    serde_json::from_str(s).map_err(|_| rusqlite::Error::InvalidQuery)
+    serde_json::from_str(s).map_err(|error| sqlx::Error::Decode(Box::new(error)))
 }
 pub(super) fn hash(s: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(s.as_ref()))
 }
 pub(super) fn invalid<T>() -> Db<T> {
-    Err(rusqlite::Error::InvalidQuery)
+    Err(sqlx::Error::Protocol("Invalid Leader session state".into()))
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,29 +149,30 @@ impl Seal {
         }
         true
     }
-    pub(super) fn current(&self, db: &Connection, root: &Path) -> Db<bool> {
+    pub(super) async fn current_sqlx(&self, db: &mut SqliteConnection, root: &Path) -> Db<bool> {
         let mid = &self.mission;
-        let mode = mode(db, mid, self.stamp.build.as_deref())?;
-        if unified::stamp(db, mid)? != self.stamp
+        let mode = mode(db, mid, self.stamp.build.as_deref()).await?;
+        if unified::stamp_sqlx(db, mid).await? != self.stamp
             || self.mode != mode
-            || registry_digest(db, mid)? != self.registry
+            || registry_digest(db, mid).await? != self.registry
         {
             return Ok(false);
         }
-        let mut s = db.prepare(
+        let ids: Vec<String> = sqlx::query_scalar(
             "SELECT project_id FROM mission_members WHERE mission_id=? ORDER BY ordinal",
-        )?;
-        let ids = s
-            .query_map([mid], |r| r.get::<_, String>(0))?
-            .collect::<Db<Vec<_>>>()?;
+        )
+        .bind(mid)
+        .fetch_all(&mut *db)
+        .await?;
         let skills = if self.stamp.delivery_phase == "specify" {
-            crate::projects::workflow_skills::instructions(
+            crate::projects::workflow_skills::instructions_async(
                 db,
                 root,
                 &ids,
                 crate::projects::workflow_skills::Role::Specify,
             )
-            .map_err(|_| rusqlite::Error::InvalidQuery)?
+            .await
+            .map_err(|_| sqlx::Error::Protocol("Invalid workflow skills".into()))?
         } else {
             String::new()
         };
@@ -183,47 +184,42 @@ impl Seal {
 }
 // Include the deny set as well as granted mounts. Registering/removing a
 // Project changes the external-read boundary even for an unchanged Mission.
-fn registry_digest(c: &Connection, mid: &str) -> Db<String> {
-    let mut all =
-        c.prepare("SELECT project_id,root_path,common_dir FROM projects ORDER BY project_id")?;
-    let deny = all
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<Db<Vec<_>>>()?;
-    let mut members = c.prepare(
+async fn registry_digest(db: &mut SqliteConnection, mid: &str) -> Db<String> {
+    let deny: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT project_id,root_path,common_dir FROM projects ORDER BY project_id")
+            .fetch_all(&mut *db)
+            .await?;
+    let members: Vec<(String, String, String, String)> = sqlx::query_as(
         "SELECT m.project_id,m.project_json,p.root_path,p.common_dir FROM mission_members m
         JOIN projects p USING(project_id) WHERE m.mission_id=? ORDER BY m.ordinal",
-    )?;
-    let owned = members
-        .query_map([mid], |r| {
-            let root: String = r.get(2)?;
-            let common: String = r.get(3)?;
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
+    )
+    .bind(mid)
+    .fetch_all(&mut *db)
+    .await?;
+    let owned: Vec<_> = members
+        .into_iter()
+        .map(|(project_id, project_json, root, common)| {
+            (
+                project_id,
+                project_json,
                 git::stamp(Path::new(&root)).ok(),
                 git::stamp(Path::new(&common)).ok(),
-            ))
-        })?
-        .collect::<Db<Vec<_>>>()?;
+            )
+        })
+        .collect();
     Ok(hash(encode(&(owned, deny))?))
 }
-fn mode(c: &Connection, mission: &str, build: Option<&str>) -> Db<Option<String>> {
+async fn mode(db: &mut SqliteConnection, mission: &str, build: Option<&str>) -> Db<Option<String>> {
     if let Some(b) = build
-        && let Some(mode) = c
-            .query_row("SELECT mode FROM worker_modes WHERE build_id=?", [b], |r| {
-                r.get(0)
-            })
-            .optional()?
+        && let Some(mode) =
+            sqlx::query_scalar::<_, String>("SELECT mode FROM worker_modes WHERE build_id=?")
+                .bind(b)
+                .fetch_optional(&mut *db)
+                .await?
     {
         return Ok(Some(mode));
     }
-    db::mission_permissions::initial_mode(c, mission)
+    db::mission_permissions::initial_mode_sqlx(db, mission).await
 }
 
 fn private_cwd(root: &Path, conversation: &str) -> Option<PathBuf> {
@@ -240,21 +236,26 @@ fn private_cwd(root: &Path, conversation: &str) -> Option<PathBuf> {
     Some(cwd)
 }
 
-fn prior(
-    c: &Connection,
+async fn prior(
+    db: &mut SqliteConnection,
     run: &Run,
     covered: &str,
     pos: &SessionPosition,
 ) -> Db<Option<(Checkpoint, SessionPosition, ContinuityState)>> {
     let id = &run.turn.turn.turn_id;
-    let raw = c.query_row(
+    let raw: Option<(String, String, String)> = sqlx::query_as(
         "SELECT n.checkpoint,n.position,n.continuity FROM leader_session_turns n
          JOIN specify_turns t USING(turn_id) WHERE t.turn_id=?1 AND t.mission_id=?2 AND t.state='completed'
          AND n.checkpoint IS NOT NULL AND n.position IS NOT NULL AND n.continuity IS NOT NULL
          AND NOT EXISTS (SELECT 1 FROM specify_turns x WHERE x.mission_id=t.mission_id
             AND x.seq>t.seq AND x.seq<(SELECT seq FROM specify_turns WHERE turn_id=?3)
             AND NOT EXISTS (SELECT 1 FROM leader_session_turns w WHERE w.turn_id=x.turn_id AND w.witness IS NOT NULL))",
-        params![covered, run.turn.mission.mission_id, id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?;
+    )
+    .bind(covered)
+    .bind(&run.turn.mission.mission_id)
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
     let Some((cp, pos_raw, st)) = raw else {
         return Ok(None);
     };
@@ -279,21 +280,25 @@ struct Dispatch {
     seal: Seal,
     delivery: InstructionDelivery,
 }
-fn prepare(
-    c: &mut Connection,
+async fn prepare(
+    tx: &mut SqliteConnection,
     run: &Run,
     p: &sakti_runtime_contract::prompts::LeaderRuntimePrompt,
     mounts: Vec<Mount>,
     tool_authority: &str,
 ) -> Db<Dispatch> {
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if !run.current(&tx)? {
+    if !run.current_sqlx(tx).await? {
         return invalid();
     }
     let turn = &run.turn.turn;
     let m = &run.turn.mission;
-    let covered: Option<String>=tx.query_row("SELECT turn_id FROM specify_turns WHERE mission_id=?1 AND state='completed' AND seq<(SELECT seq FROM specify_turns WHERE turn_id=?2) ORDER BY seq DESC LIMIT 1",
-        params![m.mission_id,turn.turn_id],|r|r.get(0)).optional()?;
+    let covered: Option<String> = sqlx::query_scalar(
+        "SELECT turn_id FROM specify_turns WHERE mission_id=?1 AND state='completed' AND seq<(SELECT seq FROM specify_turns WHERE turn_id=?2) ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(&m.mission_id)
+    .bind(&turn.turn_id)
+    .fetch_optional(&mut *tx)
+    .await?;
     let covered = covered.unwrap_or_else(|| {
         if m.leader_attempt.status == sakti_protocol::LeaderAttemptStatus::Completed {
             m.leader_attempt.attempt_id.clone()
@@ -301,8 +306,8 @@ fn prepare(
             String::new()
         }
     });
-    let mode = mode(&tx, &m.mission_id, run.stamp.build.as_deref())?;
-    let registry = registry_digest(&tx, &m.mission_id)?;
+    let mode = mode(tx, &m.mission_id, run.stamp.build.as_deref()).await?;
+    let registry = registry_digest(tx, &m.mission_id).await?;
     let auth = serde_json::json!([
         registry,
         run.policy.allowed_external_roots,
@@ -326,7 +331,7 @@ fn prepare(
         context_revision: hash(&p.context),
         covered_exchange: covered.clone(),
     };
-    let previous = prior(&tx, run, &covered, &position)?;
+    let previous = prior(tx, run, &covered, &position).await?;
     let (cp, old, state) = match previous {
         Some((cp, p, s)) => (Some(Arc::new(cp)), Some(p), s),
         None => (None, None, ContinuityState::default()),
@@ -355,7 +360,7 @@ fn prepare(
             .map(|v| encode(v.as_ref()).map(hash))
             .transpose()?,
     };
-    let required = recovery::prior_proof(&tx, &turn.turn_id, &seal)?;
+    let required = recovery::prior_proof(tx, &turn.turn_id, &seal).await?;
     let native = matches!(
         turn.selection.configuration.agent_id.as_str(),
         "codex" | "pi"
@@ -388,11 +393,11 @@ fn prepare(
         refresh_reason: reason,
         ..NativePlan::default()
     };
-    tx.execute(
-        "INSERT INTO leader_session_turns(turn_id,seal) VALUES (?,?)",
-        params![turn.turn_id, encode(&seal)?],
-    )?;
-    tx.commit()?;
+    sqlx::query("INSERT INTO leader_session_turns(turn_id,seal) VALUES (?,?)")
+        .bind(&turn.turn_id)
+        .bind(encode(&seal)?)
+        .execute(tx)
+        .await?;
     Ok(Dispatch {
         session,
         state,
@@ -435,15 +440,15 @@ pub(super) async fn bind(
     }
     mounts.sort_by(|a, b| a.project.cmp(&b.project));
     let description = config.descriptor_description();
+    let standing = p.standing.clone();
     let for_db = run.clone();
-    let (d, p) = tokio::task::spawn_blocking(move || {
-        let mut c = for_db.db()?;
-        let d = prepare(&mut c, &for_db, &p, mounts, &description)?;
-        Ok::<_, rusqlite::Error>((d, p))
-    })
+    let d = db::write_sqlite(
+        &for_db.root.join("host.sqlite3"),
+        db::Policy::Delivery,
+        async move |tx| prepare(tx, &for_db, &p, mounts, &description).await,
+    )
     .await
-    .map_err(|_| "leader_state_unavailable")?
-    .map_err(super::db_err)?;
+    .map_err(super::db_err_sqlx)?;
     let d = Arc::new(d);
     let inner =
         port::codemode_port_with_session(&run.host, &id, sel, config, Some(d.session.clone()));
@@ -453,7 +458,7 @@ pub(super) async fn bind(
             run.clone(),
             inner.clone(),
             cwd.clone(),
-            p.standing.clone(),
+            standing.clone(),
         );
         Box::pin(async move {
             let fail = |dispatch| RunFailure {
@@ -473,18 +478,29 @@ pub(super) async fn bind(
             {
                 return Err(fail(DispatchState::NotDispatched));
             }
-            if stopped
-                || !run.db().and_then(|c| run.current(&c)).unwrap_or(false)
-                || (d.session.required_onboarding_identity.is_some()
-                    && (!d.seal.clean_mounts(&run.root).await
-                        || !(run.validate_agent)(req.selection.clone())
+            let live = async {
+                let mut db = run.db_sqlx().await.ok()?;
+                run.current_sqlx(&mut db).await.ok()
+            }
+            .await
+            .unwrap_or(false);
+            let recovery_ok = if d.session.required_onboarding_identity.is_some() {
+                d.seal.clean_mounts(&run.root).await
+                    && (run.validate_agent)(req.selection.clone())
+                        .await
+                        .is_ok_and(|s| s == req.selection)
+                    && async {
+                        let mut db = run.db_sqlx().await.ok()?;
+                        recovery::still_dispatchable(&mut db, &run, &d.seal)
                             .await
-                            .is_ok_and(|s| s == req.selection)
-                        || !run
-                            .db()
-                            .and_then(|c| recovery::still_dispatchable(&c, &run, &d.seal))
-                            .unwrap_or(false)))
-            {
+                            .ok()
+                    }
+                    .await
+                    .unwrap_or(false)
+            } else {
+                true
+            };
+            if stopped || !live || !recovery_ok {
                 return Err(fail(DispatchState::NotDispatched));
             }
             req.cwd = cwd;
@@ -502,24 +518,24 @@ pub(super) async fn bind(
                     )
             });
             let success = result.is_ok();
-            tokio::task::spawn_blocking(move || {
-                let c = run.db()?;
-                let witness = if safe_error {
-                    d.session.stopped_before_offer.get()
-                } else {
-                    None
-                };
-                persist(&c, &run.turn.turn.turn_id, &d, success, witness)
-            })
-            .await
-            .map_err(|_| fail(DispatchState::Dispatched))?
-            .map_err(|_| fail(DispatchState::Dispatched))?;
+            let witness = if safe_error {
+                d.session.stopped_before_offer.get()
+            } else {
+                None
+            };
+            let mut db = run
+                .db_sqlx()
+                .await
+                .map_err(|_| fail(DispatchState::Dispatched))?;
+            persist(&mut db, &run.turn.turn.turn_id, &d, success, witness)
+                .await
+                .map_err(|_| fail(DispatchState::Dispatched))?;
             result
         })
     }))
 }
-fn persist(
-    c: &Connection,
+async fn persist(
+    db: &mut SqliteConnection,
     id: &str,
     d: &Dispatch,
     success: bool,
@@ -533,9 +549,19 @@ fn persist(
     let mut pos = d.seal.position.clone();
     pos.covered_exchange = id.to_owned();
     let state = continuity::accepted_state(&d.state, &d.session, d.delivery);
-    if c.execute("UPDATE leader_session_turns SET checkpoint=?1,position=?2,continuity=?3,witness=?4
+    let updated = sqlx::query(
+        "UPDATE leader_session_turns SET checkpoint=?1,position=?2,continuity=?3,witness=?4
         WHERE turn_id=?5 AND EXISTS (SELECT 1 FROM specify_turns WHERE turn_id=?5 AND state='running')",
-        params![cp.map(encode).transpose()?,cp.map(|_|encode(&pos)).transpose()?,cp.map(|_|encode(&state)).transpose()?,
-            witness.map(encode).transpose()?,id])?!=1 {return invalid();}
+    )
+    .bind(cp.map(encode).transpose()?)
+    .bind(cp.map(|_| encode(&pos)).transpose()?)
+    .bind(cp.map(|_| encode(&state)).transpose()?)
+    .bind(witness.map(encode).transpose()?)
+    .bind(id)
+    .execute(db)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return invalid();
+    }
     Ok(())
 }

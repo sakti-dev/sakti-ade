@@ -5,7 +5,7 @@
 commit for a normal PR) on a fresh Ubuntu 24.04 x86_64 runner.
 
 1. **Checks** runs formatting, Clippy with warnings denied, the locked workspace
-   suite and all three smoke scripts. This includes `host_db_upgrade`,
+   suite, Reylo schema and generated query checks, and all three smoke scripts. This includes `host_db_migrations`,
    `single_project_mission_lifecycle`, `two_project_mission_lifecycle` and
    deterministic Worker recovery. No ignored provider suites, login or API keys.
 2. **Release** builds only after checks pass. It packages Cargo's optimized

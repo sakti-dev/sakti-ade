@@ -7,7 +7,7 @@
 mod builds;
 
 use builds::{Builds, Ports};
-use rusqlite::{Connection, params};
+use reylo::sqlx::{self, SqliteConnection};
 use sakti_protocol::{BuildPreparation, BuildPreparationStatus as B, BuildPreview, Mission};
 use serde_json::{Value, json};
 use std::{
@@ -59,7 +59,7 @@ struct Fixture {
     ports: Ports,
 }
 impl Fixture {
-    fn new() -> Self {
+    async fn new() -> Self {
         let base = std::env::temp_dir().join(format!("sakti-build-test-{}", Uuid::new_v4()));
         let data = base.join("data");
         fs::create_dir_all(&data).unwrap();
@@ -72,19 +72,25 @@ impl Fixture {
         ))
         .unwrap();
         let mid = mission.mission_id.clone();
-        let db = Connection::open(data.join("host.sqlite3")).unwrap();
-        db.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE mission_approvals(mission_id TEXT PRIMARY KEY NOT NULL);").unwrap();
-        db.execute_batch(include_str!("../sql/migrations/005-delivery-gate.sql"))
-            .unwrap();
-        db.execute_batch(include_str!("../sql/migrations/007-build.sql"))
-            .unwrap();
-        db.execute("INSERT INTO mission_approvals VALUES(?)", [&mid])
-            .unwrap();
-        db.execute(
-            "INSERT INTO mission_delivery_gate VALUES(?,1,1,NULL)",
-            [&mid],
-        )
+        let mut db = fixture_database(&data.join("host.sqlite3")).await;
+        sqlx::raw_sql(concat!(
+            "CREATE TABLE mission_approvals(mission_id TEXT PRIMARY KEY NOT NULL);",
+            include_str!("fixtures/schema/delivery-gate.sql"),
+            include_str!("fixtures/schema/build.sql"),
+        ))
+        .execute(&mut db)
+        .await
         .unwrap();
+        sqlx::query("INSERT INTO mission_approvals VALUES(?)")
+            .bind(&mid)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO mission_delivery_gate VALUES(?,1,1,NULL)")
+            .bind(&mid)
+            .execute(&mut db)
+            .await
+            .unwrap();
         let mut roots = BTreeMap::new();
         for p in &mission.projects {
             let root = base.join(&p.project_id);
@@ -126,11 +132,11 @@ impl Fixture {
             ports,
         }
     }
-    fn service(&self) -> Builds {
-        builds::open(&self.data, self.ports.clone()).unwrap()
+    async fn service(&self) -> Builds {
+        builds::open(&self.data, self.ports.clone()).await.unwrap()
     }
-    fn db(&self) -> Connection {
-        Connection::open(self.data.join("host.sqlite3")).unwrap()
+    async fn db(&self) -> SqliteConnection {
+        fixture_database(&self.data.join("host.sqlite3")).await
     }
     fn tree(&self, p: &str) -> PathBuf {
         self.data
@@ -148,6 +154,12 @@ impl Fixture {
             .await;
         json!({"request_id":Uuid::new_v4().to_string(),"specification_revision":prev["specification"]["revision"],"projects":prev["projects"]})
     }
+}
+
+async fn fixture_database(file: &Path) -> SqliteConnection {
+    builds::db::connect_sqlite(file, builds::db::Policy::Preparation)
+        .await
+        .unwrap()
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -232,8 +244,8 @@ async fn state(s: &Builds, mid: &str, want: B) -> BuildPreparation {
 
 #[tokio::test]
 async fn review_rejects_stale_scope_deleted_ref_and_rolls_back() {
-    let f = Fixture::new();
-    let service = f.service();
+    let f = Fixture::new().await;
+    let service = f.service().await;
     let h = Http::new(service).await;
     let path = f.route("build");
     let op = f.review(&h).await;
@@ -252,32 +264,31 @@ async fn review_rejects_stale_scope_deleted_ref_and_rolls_back() {
     stale["specification_revision"] = json!(7);
     let v = h.req("POST", &path, stale, 409).await;
     assert_eq!(v["code"], "specification_conflict");
-    f.db()
-        .execute(
-            "UPDATE mission_delivery_gate SET approved_revision=NULL",
-            [],
-        )
+    sqlx::query("UPDATE mission_delivery_gate SET approved_revision=NULL")
+        .execute(&mut f.db().await)
+        .await
         .unwrap();
     h.req("POST", &path, op.clone(), 422).await;
-    f.db()
-        .execute("UPDATE mission_delivery_gate SET approved_revision=1", [])
+    sqlx::query("UPDATE mission_delivery_gate SET approved_revision=1")
+        .execute(&mut f.db().await)
+        .await
         .unwrap();
     git(root, &["branch", "-m", "other"]);
     assert_eq!(
         h.req("POST", &path, op, 422).await["code"],
         "base_unavailable"
     );
-    let count: i64 = f
-        .db()
-        .query_row("SELECT COUNT(*) FROM build_members", [], |r| r.get(0))
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM build_members")
+        .fetch_one(&mut f.db().await)
+        .await
         .unwrap();
     assert_eq!(count, 0);
     assert!(!f.data.join("missions").exists());
 }
 #[tokio::test]
 async fn two_repos_exact_once_dirty_sources_and_private_appendices() {
-    let f = Fixture::new();
-    let s = f.service();
+    let f = Fixture::new().await;
+    let s = f.service().await;
     let h = Http::new(s.clone()).await;
     let path = f.route("build");
     let op = f.review(&h).await;
@@ -316,8 +327,8 @@ async fn two_repos_exact_once_dirty_sources_and_private_appendices() {
 #[tokio::test]
 async fn restart_reconciles_intent_git_and_path_windows() {
     for point in ["after_intent", "after_git", "after_path"] {
-        let f = Fixture::new();
-        let s = f.service();
+        let f = Fixture::new().await;
+        let s = f.service().await;
         *s.inject.lock().unwrap() = Some(point);
         let h = Http::new(s.clone()).await;
         let op = f.review(&h).await;
@@ -332,7 +343,7 @@ async fn restart_reconciles_intent_git_and_path_windows() {
         for root in f.roots.values() {
             git(root, &["commit", "--allow-empty", "-qm", "new upstream"]);
         }
-        let s = f.service();
+        let s = f.service().await;
         let h = Http::new(s.clone()).await;
         let op = json!({ "request_id": Uuid::new_v4().to_string(), "expected_build_id": accepted["build_id"] });
         h.req("POST", &f.route("build/retry"), op.clone(), 202)
@@ -351,8 +362,8 @@ async fn restart_reconciles_intent_git_and_path_windows() {
 }
 #[tokio::test]
 async fn retain_foreign_path_and_edited_ready_sibling() {
-    let f = Fixture::new();
-    let s = f.service();
+    let f = Fixture::new().await;
+    let s = f.service().await;
     let h = Http::new(s.clone()).await;
     let op = f.review(&h).await;
     let approved = h.req("POST", &f.route("build"), op, 202).await;
@@ -395,8 +406,8 @@ async fn retain_foreign_path_and_edited_ready_sibling() {
 #[tokio::test]
 async fn symlink_parent_never_receives_worktree_and_tracked_agent_files_are_preserved() {
     for alias in [true, false] {
-        let f = Fixture::new();
-        let s = f.service();
+        let f = Fixture::new().await;
+        let s = f.service().await;
         let h = Http::new(s.clone()).await;
         let root = f.roots.values().next().unwrap();
         if alias {
@@ -436,25 +447,29 @@ async fn symlink_parent_never_receives_worktree_and_tracked_agent_files_are_pres
 }
 #[tokio::test]
 async fn db_failure_after_gate_update_rolls_back_entire_authorization() {
-    let f = Fixture::new();
-    let s = f.service();
+    let f = Fixture::new().await;
+    let s = f.service().await;
     let h = Http::new(s).await;
-    f.db().execute_batch("CREATE TRIGGER reject_insert BEFORE INSERT ON build_members BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+    sqlx::raw_sql(
+        "CREATE TRIGGER reject_insert BEFORE INSERT ON build_members
+         BEGIN SELECT RAISE(ABORT,'injected'); END;",
+    )
+    .execute(&mut f.db().await)
+    .await
+    .unwrap();
     let op = f.review(&h).await;
     h.req("POST", &f.route("build"), op, 503).await;
-    let db = f.db();
-    let gate: Option<String> = db
-        .query_row(
-            "SELECT build_id FROM mission_delivery_gate WHERE mission_id=?",
-            params![f.mid],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let mut db = f.db().await;
+    let gate: Option<String> =
+        sqlx::query_scalar("SELECT build_id FROM mission_delivery_gate WHERE mission_id=?")
+            .bind(&f.mid)
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
     assert!(gate.is_none());
-    let n: i64 = db
-        .query_row("SELECT count(*) FROM build_authorizations", [], |r| {
-            r.get(0)
-        })
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM build_authorizations")
+        .fetch_one(&mut db)
+        .await
         .unwrap();
     assert_eq!(n, 0);
 }
@@ -462,8 +477,8 @@ async fn db_failure_after_gate_update_rolls_back_entire_authorization() {
 #[tokio::test]
 async fn collisions_and_changed_registered_identity_require_intervention() {
     for changed_root in [false, true] {
-        let f = Fixture::new();
-        let s = f.service();
+        let f = Fixture::new().await;
+        let s = f.service().await;
         let h = Http::new(s.clone()).await;
         let op = f.review(&h).await;
         let accepted = h.req("POST", &f.route("build"), op.clone(), 202).await;
@@ -500,8 +515,8 @@ async fn collisions_and_changed_registered_identity_require_intervention() {
 
 #[tokio::test]
 async fn startup_audit_preserves_clean_advance_and_dirty_worktree() {
-    let f = Fixture::new();
-    let s = f.service();
+    let f = Fixture::new().await;
+    let s = f.service().await;
     let h = Http::new(s.clone()).await;
     let op = f.review(&h).await;
     h.req("POST", &f.route("build"), op, 202).await;
@@ -522,10 +537,11 @@ async fn startup_audit_preserves_clean_advance_and_dirty_worktree() {
     );
     let commit = git(&first, &["rev-parse", "HEAD"]);
     // A Host crash can leave the Build preparing while its members are ready.
-    f.db()
-        .execute("UPDATE build_authorizations SET state='preparing'", [])
+    sqlx::query("UPDATE build_authorizations SET state='preparing'")
+        .execute(&mut f.db().await)
+        .await
         .unwrap();
-    let restarted = f.service();
+    let restarted = f.service().await;
     let interrupted = state(&restarted, &f.mid, B::Interrupted).await;
     let h = Http::new(restarted.clone()).await;
     h.req(
@@ -544,7 +560,7 @@ async fn startup_audit_preserves_clean_advance_and_dirty_worktree() {
 
     let dirty = first.join("local-notes.txt");
     fs::write(&dirty, "keep this work").unwrap();
-    let restarted = f.service();
+    let restarted = f.service().await;
     let w = Worker::start(restarted.clone());
     let b = state(&restarted, &f.mid, B::Failed).await;
     w.stop().await;
@@ -559,7 +575,7 @@ async fn startup_audit_preserves_clean_advance_and_dirty_worktree() {
 #[tokio::test]
 async fn edit_during_base_validation_cannot_authorize_stale_revision() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let mut f = Fixture::new();
+    let mut f = Fixture::new().await;
     let flag = Arc::new(AtomicBool::new(false));
     let db = f.data.join("host.sqlite3");
     let old = f.ports.project_location.clone();
@@ -572,27 +588,25 @@ async fn edit_during_base_validation_cannot_authorize_stale_revision() {
             Box::pin(async move {
                 let root = result.await?;
                 if flag.swap(false, Ordering::SeqCst) {
-                    Connection::open(db)
-                        .unwrap()
-                        .execute("UPDATE mission_delivery_gate SET spec_revision=2", [])
+                    sqlx::query("UPDATE mission_delivery_gate SET spec_revision=2")
+                        .execute(&mut fixture_database(&db).await)
+                        .await
                         .unwrap();
                 }
                 Ok(root)
             })
         })
     };
-    let h = Http::new(f.service()).await;
+    let h = Http::new(f.service().await).await;
     let op = f.review(&h).await;
     flag.store(true, Ordering::SeqCst);
     assert_eq!(
         h.req("POST", &f.route("build"), op, 422).await["code"],
         "specification_not_approved"
     );
-    let locked: Option<String> = f
-        .db()
-        .query_row("SELECT build_id FROM mission_delivery_gate", [], |r| {
-            r.get(0)
-        })
+    let locked: Option<String> = sqlx::query_scalar("SELECT build_id FROM mission_delivery_gate")
+        .fetch_one(&mut f.db().await)
+        .await
         .unwrap();
     assert!(locked.is_none());
     assert!(!f.data.join("missions").exists());
@@ -600,8 +614,8 @@ async fn edit_during_base_validation_cannot_authorize_stale_revision() {
 
 #[tokio::test]
 async fn malformed_and_oversized_requests_do_not_touch_gate() {
-    let f = Fixture::new();
-    let h = Http::new(f.service()).await;
+    let f = Fixture::new().await;
+    let h = Http::new(f.service().await).await;
     let mut op = f.review(&h).await;
     let path = f.route("build");
     let mut changed = op.clone();
@@ -618,8 +632,8 @@ async fn malformed_and_oversized_requests_do_not_touch_gate() {
 
 #[tokio::test]
 async fn configured_checkout_driver_is_refused_not_executed() {
-    let f = Fixture::new();
-    let s = f.service();
+    let f = Fixture::new().await;
+    let s = f.service().await;
     let h = Http::new(s.clone()).await;
     let root = f.roots.values().next().unwrap();
     fs::write(root.join(".gitattributes"), "README filter=managed-test\n").unwrap();

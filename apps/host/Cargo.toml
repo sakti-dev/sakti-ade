@@ -20,7 +20,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-rusqlite = { version = "0.37", features = ["bundled"] }
+reylo = { version = "=0.13.0", default-features = false, features = ["sqlx_0_9", "sqlite", "migrate"] }
+futures-util = { version = "0.3", default-features = false }
 toml_edit = "0.23"
 http-body-util = "0.1"
 nanoid = "0.5"

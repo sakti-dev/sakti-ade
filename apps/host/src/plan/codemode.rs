@@ -19,7 +19,7 @@ use crate::{
     },
     projects,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use sakti_protocol::{AgentSelection, PlanTurn, ProjectSnapshot, ProposalInput};
 use sakti_runtime_contract::prompts::tools as tool_prompts;
 use sakti_runtime_contract::{RunPort, RunRequest};
@@ -61,35 +61,39 @@ pub(crate) struct CaptainDispatcher {
 fn rejected(why: &str) -> Value {
     json!({"code":"precondition_failed","reason":why})
 }
-fn current(c: &Connection, turn: &str, stop: &watch::Receiver<bool>) -> rusqlite::Result<bool> {
+async fn current_sqlx(
+    db: &mut SqliteConnection,
+    turn: &str,
+    stop: &watch::Receiver<bool>,
+) -> sqlx::Result<bool> {
     if *stop.borrow() || stop.has_changed().is_err() {
         return Ok(false);
     }
-    active_attempt(c, turn)
+    active_attempt_sqlx(db, turn).await
 }
-fn active_attempt(c: &Connection, op: &str) -> rusqlite::Result<bool> {
-    let installed: bool = c.query_row(
+async fn active_attempt_sqlx(db: &mut SqliteConnection, op: &str) -> sqlx::Result<bool> {
+    let installed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='captain_attempts')",
-        [],
-        |r| r.get(0),
-    )?;
+    )
+    .fetch_one(&mut *db)
+    .await?;
     if !installed {
-        return c.query_row(
+        return sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM plan_turns WHERE request_id=? AND status='running')",
-            [op],
-            |r| r.get(0),
-        );
-    }
-    let raw: Option<String> = c
-        .query_row(
-            "SELECT s.selection_json FROM plan_answer_selections s LEFT JOIN captain_attempts a
-        ON a.logical_id=s.request_id WHERE coalesce(a.attempt_id,s.request_id)=?",
-            [op],
-            |r| r.get(0),
         )
-        .optional()?;
+        .bind(op)
+        .fetch_one(db)
+        .await;
+    }
+    let raw: Option<String> = sqlx::query_scalar(
+        "SELECT s.selection_json FROM plan_answer_selections s LEFT JOIN captain_attempts a
+        ON a.logical_id=s.request_id WHERE coalesce(a.attempt_id,s.request_id)=?",
+    )
+    .bind(op)
+    .fetch_optional(&mut *db)
+    .await?;
     match raw {
-        Some(raw) => grant_current(c, op, &raw),
+        Some(raw) => grant_current_sqlx(db, op, &raw).await,
         None => Ok(false),
     }
 }
@@ -104,55 +108,117 @@ fn label<'a>(a: &'a Value, k: &str, max: usize) -> Option<&'a str> {
     a[k].as_str()
         .filter(|s| !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control))
 }
-fn projects_in(
-    c: &Connection,
+async fn projects_in_sqlx(
+    db: &mut SqliteConnection,
     scope: &[String],
     stop: &watch::Receiver<bool>,
     branches: bool,
 ) -> Result<Vec<Value>, String> {
-    let mut q=c.prepare("SELECT p.project_id,p.name,p.root_path,coalesce(json_extract(o.document,'$.state')='done',0)
-        FROM projects p LEFT JOIN project_onboarding o USING(project_id)
-        WHERE ?1='[]' OR p.project_id IN(SELECT value FROM json_each(?1)) ORDER BY p.rowid LIMIT 129").map_err(|_|"Registry unavailable")?;
-    let rows = q
-        .query_map([json!(scope).to_string()], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, bool>(3)?,
-            ))
-        })
-        .map_err(|_| "Registry unavailable")?;
-    let mut out = vec![];
-    let deadline = Instant::now() + Duration::from_secs(12);
-    for row in rows {
-        let (id, name, root, done) = row.map_err(|_| "Registry unavailable")?;
-        if out.len() >= 128 {
-            return Err("Project registry exceeds limit".into());
-        }
-        if *stop.borrow() || stop.has_changed().is_err() || Instant::now() >= deadline {
-            return Err("Project lookup stopped".into());
-        }
-        let (branch, local_branches) = if branches {
-            (
-                projects::git::default_branch(Path::new(&root))
-                    .ok()
-                    .flatten(),
-                projects::git::local_branches(Path::new(&root)).unwrap_or_default(),
-            )
-        } else {
-            (None, Vec::new())
-        };
-        out.push(json!({
-            "project_id": id,
-            "name": name,
-            "root_path": root,
-            "default_branch": branch,
-            "branches": local_branches,
-            "onboarded": done,
-        }));
+    let scope_json = json!(scope).to_string();
+    let rows: Vec<(String, String, String, i64)> = sqlx::query_as(
+        "SELECT p.project_id,p.name,p.root_path,coalesce(json_extract(o.document,'$.state')='done',0)
+         FROM projects p LEFT JOIN project_onboarding o USING(project_id)
+         WHERE ?1='[]' OR p.project_id IN(SELECT value FROM json_each(?1)) ORDER BY p.rowid LIMIT 129",
+    )
+    .bind(scope_json)
+    .fetch_all(db)
+    .await
+    .map_err(|_| "Registry unavailable")?;
+    if rows.len() > 128 {
+        return Err("Project registry exceeds limit".into());
     }
-    Ok(out)
+    let deadline = Instant::now() + Duration::from_secs(12);
+    if !branches {
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, name, root, done) in rows {
+            if *stop.borrow() || stop.has_changed().is_err() || Instant::now() >= deadline {
+                return Err("Project lookup stopped".into());
+            }
+            out.push(json!({
+                "project_id": id,
+                "name": name,
+                "root_path": root,
+                "default_branch": Value::Null,
+                "branches": [],
+                "onboarded": done != 0,
+            }));
+        }
+        return Ok(out);
+    }
+    let stop = stop.clone();
+    tokio::task::spawn_blocking(move || -> Result<Vec<Value>, String> {
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, name, root, done) in rows {
+            if *stop.borrow() || stop.has_changed().is_err() || Instant::now() >= deadline {
+                return Err("Project lookup stopped".into());
+            }
+            let branch = projects::git::default_branch(Path::new(&root))
+                .ok()
+                .flatten();
+            let local_branches =
+                projects::git::local_branches(Path::new(&root)).unwrap_or_default();
+            out.push(json!({
+                "project_id": id,
+                "name": name,
+                "root_path": root,
+                "default_branch": branch,
+                "branches": local_branches,
+                "onboarded": done != 0,
+            }));
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|_| "Project lookup stopped".to_owned())?
+}
+async fn captain_missions_sqlx(
+    db: &mut SqliteConnection,
+    projects: &[(String, String)],
+    target: Option<&str>,
+) -> sqlx::Result<Value> {
+    let allowed: Vec<_> = projects.iter().map(|(id, _)| id).collect();
+    let allowed_json = json!(allowed).to_string();
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT a.mission_id,a.brief_json,coalesce(s.phase,'specify'),
+           (SELECT json_group_array(project_id) FROM mission_members WHERE mission_id=a.mission_id)
+         FROM mission_approvals a LEFT JOIN mission_delivery_gate g USING(mission_id)
+         LEFT JOIN lifecycle_state s USING(build_id)
+         WHERE (?1 IS NULL OR a.mission_id=?1)
+           AND EXISTS(SELECT 1 FROM mission_members WHERE mission_id=a.mission_id)
+           AND NOT EXISTS(SELECT 1 FROM mission_members m LEFT JOIN projects p USING(project_id)
+             WHERE m.mission_id=a.mission_id AND (p.project_id IS NULL OR m.project_id NOT IN (SELECT value FROM json_each(?2))))
+         ORDER BY a.sequence DESC LIMIT 32",
+    )
+    .bind(target)
+    .bind(allowed_json)
+    .fetch_all(db)
+    .await?;
+    let mut found = Vec::new();
+    for (mission_id, brief_json, phase, project_ids_json) in rows {
+        let decode = |raw: &str| {
+            serde_json::from_str::<Value>(raw).map_err(|error| sqlx::Error::Decode(Box::new(error)))
+        };
+        let brief = decode(&brief_json)?;
+        let mut item = json!({
+            "mission_id": mission_id,
+            "phase": phase,
+            "title": brief["title"],
+            "project_ids": decode(&project_ids_json)?,
+        });
+        if target.is_some() {
+            item["brief"] = brief;
+            return Ok(if item.to_string().len() <= 32768 {
+                item
+            } else {
+                json!({"error":"reply_too_large"})
+            });
+        }
+        found.push(item);
+    }
+    if target.is_some() {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    Ok(json!({"missions": found}))
 }
 impl CaptainDispatcher {
     async fn handle(
@@ -183,86 +249,285 @@ impl CaptainDispatcher {
         if name == "skill.list" {
             return toolkits::codemode_skill_list(self.host.root(), a).await;
         }
-        let root = self.host.root();
+        let file = self.host.root().join("host.sqlite3");
         let turn = self.turn.clone();
         let scoped = self.scope.clone();
-        let name = name.to_owned();
         let gate = self.proposal.clone();
         let validate = self.validate;
         let exploration = self.exploration.clone();
         let policy = self.policy.clone();
-        tokio::task::spawn_blocking(move||->Result<Value,String>{
-            let c=db::open(root.join("host.sqlite3"),db::Policy::Delivery).map_err(|_|"Store unavailable")?;
-            if !current(&c,&turn,&stop).map_err(|_|"Store unavailable")? {return Err("Captain grant revoked".into());}
-            match name.as_str(){
-                "project.list" if fields(&a,&[],&[])=>Ok(json!({"projects":projects_in(&c,&scoped,&stop,true)?})),
-                "project.open" if fields(&a,&["project"],&[])=>{
-                    let key=label(&a,"project",256).ok_or("Invalid Project")?;
-                    let all=projects_in(&c,&scoped,&stop,true)?;
-                    if let Some(p)=all.iter().find(|p|p["project_id"]==key){return Ok(p.clone());}
-                    let mut names=all.into_iter().filter(|p|p["name"]==key);
-                    let project=names.next().ok_or("Unknown Project")?;
-                    if names.next().is_some(){return Err("Ambiguous Project name".into());}Ok(project)
+        let mut db = db::connect_sqlite(&file, db::Policy::Delivery)
+            .await
+            .map_err(|_| "Store unavailable")?;
+        if !current_sqlx(&mut db, &turn, &stop)
+            .await
+            .map_err(|_| "Store unavailable")?
+        {
+            return Err("Captain grant revoked".into());
+        }
+        match name {
+            "project.list" if fields(&a, &[], &[]) => Ok(json!({
+                "projects": projects_in_sqlx(&mut db, &scoped, &stop, true).await?
+            })),
+            "project.open" if fields(&a, &["project"], &[]) => {
+                let key = label(&a, "project", 256).ok_or("Invalid Project")?;
+                let all = projects_in_sqlx(&mut db, &scoped, &stop, true).await?;
+                if let Some(p) = all.iter().find(|p| p["project_id"] == key) {
+                    return Ok(p.clone());
                 }
-                "project.register" if scoped.is_empty() && fields(&a,&["path"],&[])=>{
-                    let raw=label(&a,"path",4096).ok_or("Invalid path")?;
-                    if !Path::new(raw).is_absolute() || policy.resolve_read(raw,None).is_err(){return Err("Project path denied".into());}
-                    let ck=projects::git::checkout(Path::new(raw)).map_err(|_|"Not a Git checkout")?;
-                    let path=ck.root.to_str().ok_or("Non-UTF-8 root")?;
-                    if path!=raw || policy.resolve_read(path,None).is_err(){return Err("Expected exact permitted checkout root".into());}
-                    let name=ck.root.file_name().and_then(|v|v.to_str()).ok_or("Invalid Project name")?;
-                    let common=ck.common_dir.to_str().ok_or("Invalid common directory")?;
-                    let tx=db::begin_immediate(&c).map_err(|_|"Store unavailable")?;
-                    if !current(&tx,&turn,&stop).map_err(|_|"Store unavailable")? {return Err("Captain stopped".into());}
-                    let saved:Option<(String,String)>=tx.query_row("SELECT project_id,root_path FROM projects WHERE common_dir=?",[common],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|"Store unavailable")?;
-                    let id=if let Some((id,old))=saved{if old!=path{return Err("Checkout already registered elsewhere".into());}id}else{
-                        let id=uuid::Uuid::new_v4().to_string();
-                        tx.execute("INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",params![id,name,path,common]).map_err(|_|"Registration failed")?;id
-                    };
-                    tx.commit().map_err(|_|"Registration failed")?;
-                    Ok(json!({"project_id":id,"name":name,"root_path":path,"default_branch":projects::git::default_branch(&ck.root).ok().flatten()}))
+                let mut names = all.into_iter().filter(|p| p["name"] == key);
+                let project = names.next().ok_or("Unknown Project")?;
+                if names.next().is_some() {
+                    return Err("Ambiguous Project name".into());
                 }
-                "project.init" | "project.clone" if scoped.is_empty()=>{
-                    let init=name=="project.init";
-                    if !(if init{fields(&a,&["destination","name"],&["default_branch"])}else{fields(&a,&["destination","url"],&[])}) {return Err("Invalid confirmation request".into());}
-                    let dest=label(&a,"destination",4096).ok_or("Invalid destination")?;
-                    let path=Path::new(dest);
-                    if !path.is_absolute() || policy.resolve_read(dest,None).is_err() || path.parent().is_none() || path.parent().is_none_or(|v|v.canonicalize().as_deref().ok()!=Some(v))
-                        || match path.symlink_metadata(){Ok(m)=>!m.is_dir() || path.read_dir().map_or(true,|mut e|e.next().is_some()),Err(e)=>e.kind()!=std::io::ErrorKind::NotFound}
-                         {return Err("Expected a new or empty permitted directory".into());}
-                    if init{
-                        label(&a,"name",128).ok_or("Invalid name")?;
-                        let branch=if a.get("default_branch").is_some(){label(&a,"default_branch",255).ok_or("Invalid branch")?}else{"main"};
-                        let full=if branch.starts_with("refs/heads/"){branch.to_owned()}else{format!("refs/heads/{branch}")};
-                        if !crate::builds::git::branch(&full){return Err("Invalid branch".into());}a["default_branch"]=json!(full);
-                    }else{let url=label(&a,"url",2048).ok_or("Invalid URL")?;
-                        if !["https://","ssh://","git@"].iter().any(|p|url.strip_prefix(p).is_some_and(|v|!v.is_empty())){return Err("Invalid URL scheme".into());}}
-                    a["pending_confirmation"]=json!(true);a["action"]=json!(name);Ok(a)
-                }
-                "mission.list"|"mission.get"=>{
-                    let target=if name=="mission.get" && fields(&a,&["mission_id"],&[]){Some(label(&a,"mission_id",36).ok_or("Invalid Mission")?)}else if name=="mission.list" && fields(&a,&[],&[]){None}else{return Err("Invalid arguments".into())};
-                    let members=projects_in(&c,&scoped,&stop,false)?.iter().map(|p|(p["project_id"].as_str().unwrap_or("").to_owned(),String::new())).collect::<Vec<_>>();
-                    toolkits::captain_missions(&c,&members,target).map_err(|_|"Mission unavailable".into())
-                }
-                "mission.propose"=>{
-                    if !fields(&a,&["brief","projects"],&["leader_selection"]){return Ok(rejected("Invalid proposal shape"));}
-                    if a.get("leader_selection").is_none(){a["leader_selection"]=Value::Null;}
-                    let Ok(input)=serde_json::from_value::<ProposalInput>(a.clone())else{return Ok(rejected("Invalid brief or Projects"));};
-                    if json!(input)!=a || !validate(&input) || input.brief.exploration_ids.iter().any(|e|Some(e)!=exploration.as_ref()) {return Ok(rejected("Invalid brief, selection, or Project branch"));}
-                    for p in &input.projects{
-                        if !scoped.is_empty() && !scoped.contains(&p.project_id) || !crate::builds::git::branch(&p.base_branch){return Ok(rejected("Project or branch outside grant"));}
-                        let registered=projects::repository::registered(&c,&p.project_id,Instant::now()+Duration::from_secs(8));
-                        let Ok((_,identity))=registered else{return Ok(rejected("Project not registered or checkout changed"));};
-                        let mut cmd=projects::git::command().map_err(|_|"Git unavailable")?;
-                        if projects::git::run(cmd.arg("-C").arg(identity.canonical_root).args(["show-ref","--verify","--hash",&p.base_branch]), &[],1024,false,Instant::now()+Duration::from_secs(8)).is_err(){return Ok(rejected("Branch does not exist"));}
-                    }
-                    if !current(&c,&turn,&stop).map_err(|_|"Store unavailable")?{return Err("Captain stopped".into());}
-                    if gate.set(Some(input)).is_err(){return Ok(rejected("A proposal is already staged"));}
-                    Ok(json!({"staged":true,"requires_human_approval":true}))
-                }
-                _=>Err("Unavailable or invalid Captain binding".into())
+                Ok(project)
             }
-        }).await.map_err(|_|"Captain binding interrupted")?
+            "project.register" if scoped.is_empty() && fields(&a, &["path"], &[]) => {
+                let raw = label(&a, "path", 4096).ok_or("Invalid path")?.to_owned();
+                drop(db);
+                // Git and filesystem checks run off the async executor and outside BEGIN IMMEDIATE.
+                let (ck_root, project_name, path, common) =
+                    tokio::task::spawn_blocking(move || -> Result<_, String> {
+                        if !Path::new(&raw).is_absolute()
+                            || policy.resolve_read(&raw, None).is_err()
+                        {
+                            return Err("Project path denied".into());
+                        }
+                        let ck = projects::git::checkout(Path::new(&raw))
+                            .map_err(|_| "Not a Git checkout")?;
+                        let path = ck.root.to_str().ok_or("Non-UTF-8 root")?;
+                        if path != raw || policy.resolve_read(path, None).is_err() {
+                            return Err("Expected exact permitted checkout root".into());
+                        }
+                        let project_name = ck
+                            .root
+                            .file_name()
+                            .and_then(|v| v.to_str())
+                            .ok_or("Invalid Project name")?
+                            .to_owned();
+                        let common = ck
+                            .common_dir
+                            .to_str()
+                            .ok_or("Invalid common directory")?
+                            .to_owned();
+                        let path = path.to_owned();
+                        Ok((ck.root, project_name, path, common))
+                    })
+                    .await
+                    .map_err(|_| "Captain binding interrupted")??;
+                enum RegisterError {
+                    Sqlx,
+                    Msg(&'static str),
+                }
+                impl From<sqlx::Error> for RegisterError {
+                    fn from(_: sqlx::Error) -> Self {
+                        Self::Sqlx
+                    }
+                }
+                let reg_name = project_name.clone();
+                let reg_path = path.clone();
+                let id = db::write_sqlite_with(&file, db::Policy::Delivery, async move |tx| {
+                    if !current_sqlx(tx, &turn, &stop).await? {
+                        return Err(RegisterError::Msg("Captain stopped"));
+                    }
+                    let saved: Option<(String, String)> = sqlx::query_as(
+                        "SELECT project_id,root_path FROM projects WHERE common_dir=?",
+                    )
+                    .bind(&common)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    let id = if let Some((id, old)) = saved {
+                        if old != reg_path {
+                            return Err(RegisterError::Msg(
+                                "Checkout already registered elsewhere",
+                            ));
+                        }
+                        id
+                    } else {
+                        let id = uuid::Uuid::new_v4().to_string();
+                        sqlx::query(
+                            "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
+                        )
+                        .bind(&id)
+                        .bind(&reg_name)
+                        .bind(&reg_path)
+                        .bind(&common)
+                        .execute(&mut *tx)
+                        .await?;
+                        id
+                    };
+                    Ok::<_, RegisterError>(id)
+                })
+                .await
+                .map_err(|error| match error {
+                    RegisterError::Msg(message) => message.to_owned(),
+                    RegisterError::Sqlx => "Registration failed".to_owned(),
+                })?;
+                let default_branch = tokio::task::spawn_blocking(move || {
+                    projects::git::default_branch(&ck_root).ok().flatten()
+                })
+                .await
+                .map_err(|_| "Captain binding interrupted")?;
+                Ok(json!({
+                    "project_id": id,
+                    "name": project_name,
+                    "root_path": path,
+                    "default_branch": default_branch,
+                }))
+            }
+            "project.init" | "project.clone" if scoped.is_empty() => {
+                drop(db);
+                let init = name == "project.init";
+                let valid = if init {
+                    fields(&a, &["destination", "name"], &["default_branch"])
+                } else {
+                    fields(&a, &["destination", "url"], &[])
+                };
+                if !valid {
+                    return Err("Invalid confirmation request".into());
+                }
+                let action_name = name.to_owned();
+                tokio::task::spawn_blocking(move || -> Result<Value, String> {
+                    let dest = label(&a, "destination", 4096).ok_or("Invalid destination")?;
+                    let path = Path::new(dest);
+                    if !path.is_absolute()
+                        || policy.resolve_read(dest, None).is_err()
+                        || path.parent().is_none()
+                        || path
+                            .parent()
+                            .is_none_or(|v| v.canonicalize().as_deref().ok() != Some(v))
+                        || match path.symlink_metadata() {
+                            Ok(m) => {
+                                !m.is_dir()
+                                    || path.read_dir().map_or(true, |mut e| e.next().is_some())
+                            }
+                            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+                        }
+                    {
+                        return Err("Expected a new or empty permitted directory".into());
+                    }
+                    if init {
+                        label(&a, "name", 128).ok_or("Invalid name")?;
+                        let branch = if a.get("default_branch").is_some() {
+                            label(&a, "default_branch", 255).ok_or("Invalid branch")?
+                        } else {
+                            "main"
+                        };
+                        let full = if branch.starts_with("refs/heads/") {
+                            branch.to_owned()
+                        } else {
+                            format!("refs/heads/{branch}")
+                        };
+                        if !crate::builds::git::branch(&full) {
+                            return Err("Invalid branch".into());
+                        }
+                        a["default_branch"] = json!(full);
+                    } else {
+                        let url = label(&a, "url", 2048).ok_or("Invalid URL")?;
+                        if !["https://", "ssh://", "git@"]
+                            .iter()
+                            .any(|p| url.strip_prefix(p).is_some_and(|v| !v.is_empty()))
+                        {
+                            return Err("Invalid URL scheme".into());
+                        }
+                    }
+                    a["pending_confirmation"] = json!(true);
+                    a["action"] = json!(action_name);
+                    Ok(a)
+                })
+                .await
+                .map_err(|_| "Captain binding interrupted")?
+            }
+            "mission.list" | "mission.get" => {
+                let target = if name == "mission.get" && fields(&a, &["mission_id"], &[]) {
+                    Some(label(&a, "mission_id", 36).ok_or("Invalid Mission")?)
+                } else if name == "mission.list" && fields(&a, &[], &[]) {
+                    None
+                } else {
+                    return Err("Invalid arguments".into());
+                };
+                let members = projects_in_sqlx(&mut db, &scoped, &stop, false)
+                    .await?
+                    .iter()
+                    .map(|p| {
+                        (
+                            p["project_id"].as_str().unwrap_or("").to_owned(),
+                            String::new(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                captain_missions_sqlx(&mut db, &members, target)
+                    .await
+                    .map_err(|_| "Mission unavailable".into())
+            }
+            "mission.propose" => {
+                if !fields(&a, &["brief", "projects"], &["leader_selection"]) {
+                    return Ok(rejected("Invalid proposal shape"));
+                }
+                if a.get("leader_selection").is_none() {
+                    a["leader_selection"] = Value::Null;
+                }
+                let Ok(input) = serde_json::from_value::<ProposalInput>(a.clone()) else {
+                    return Ok(rejected("Invalid brief or Projects"));
+                };
+                if json!(input) != a
+                    || !validate(&input)
+                    || input
+                        .brief
+                        .exploration_ids
+                        .iter()
+                        .any(|e| Some(e) != exploration.as_ref())
+                {
+                    return Ok(rejected("Invalid brief, selection, or Project branch"));
+                }
+                for p in &input.projects {
+                    if !scoped.is_empty() && !scoped.contains(&p.project_id)
+                        || !crate::builds::git::branch(&p.base_branch)
+                    {
+                        return Ok(rejected("Project or branch outside grant"));
+                    }
+                    let registered = projects::repository::registered_async(
+                        &mut db,
+                        &p.project_id,
+                        Instant::now() + Duration::from_secs(8),
+                    )
+                    .await;
+                    let Ok((_, identity)) = registered else {
+                        return Ok(rejected("Project not registered or checkout changed"));
+                    };
+                    let branch = p.base_branch.clone();
+                    let ref_ok = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+                        let mut cmd = projects::git::command().map_err(|_| "Git unavailable")?;
+                        Ok(projects::git::run(
+                            cmd.arg("-C")
+                                .arg(identity.canonical_root)
+                                .args(["show-ref", "--verify", "--hash", &branch]),
+                            &[],
+                            1024,
+                            false,
+                            Instant::now() + Duration::from_secs(8),
+                        )
+                        .is_ok())
+                    })
+                    .await
+                    .map_err(|_| "Captain binding interrupted")??;
+                    if !ref_ok {
+                        return Ok(rejected("Branch does not exist"));
+                    }
+                }
+                if !current_sqlx(&mut db, &turn, &stop)
+                    .await
+                    .map_err(|_| "Store unavailable")?
+                {
+                    return Err("Captain stopped".into());
+                }
+                if gate.set(Some(input)).is_err() {
+                    return Ok(rejected("A proposal is already staged"));
+                }
+                Ok(json!({"staged":true,"requires_human_approval":true}))
+            }
+            _ => Err("Unavailable or invalid Captain binding".into()),
+        }
     }
 }
 impl DomainDispatcher for CaptainDispatcher {
@@ -411,13 +676,9 @@ pub(crate) fn captain_port(
                 return Err(fail());
             }
             let file = host.root().join("host.sqlite3");
-            let (mut native, history) = tokio::task::spawn_blocking(move || {
-                let mut db = db::open(file, db::Policy::Delivery)?;
-                super::recovery::prepare(&mut db, prep)
-            })
-            .await
-            .map_err(|_| fail())?
-            .map_err(|_| fail())?;
+            let (mut native, history) = super::recovery::prepare(&file, prep)
+                .await
+                .map_err(|_| fail())?;
             if *stop.borrow() {
                 return Err(fail());
             }
@@ -448,41 +709,46 @@ pub(crate) fn captain_port(
     });
     (port, result)
 }
-pub(crate) fn grant_current(
-    c: &Connection,
+pub(crate) async fn grant_current_sqlx(
+    db: &mut SqliteConnection,
     operation: &str,
     selection: &str,
-) -> rusqlite::Result<bool> {
-    super::recovery::grant_is_current(c, operation, selection)
+) -> sqlx::Result<bool> {
+    super::recovery::grant_is_current_sqlx(db, operation, selection).await
 }
-pub(crate) fn frozen_handoff_ids(c: &Connection, operation: &str) -> rusqlite::Result<Vec<String>> {
-    let raw: String = c.query_row(
-        "SELECT handoffs FROM captain_attempts WHERE attempt_id=?",
-        [operation],
-        |r| r.get(0),
-    )?;
+pub(crate) async fn frozen_handoff_ids_sqlx(
+    db: &mut SqliteConnection,
+    operation: &str,
+) -> sqlx::Result<Vec<String>> {
+    let raw: String =
+        sqlx::query_scalar("SELECT handoffs FROM captain_attempts WHERE attempt_id=?")
+            .bind(operation)
+            .fetch_one(db)
+            .await?;
     super::store::decode_json(&raw)
 }
-pub(super) fn handoffs(
-    c: &Connection,
+pub(super) async fn handoffs_sqlx(
+    db: &mut SqliteConnection,
     logical: &str,
     projects: &[String],
     frozen: Option<&[String]>,
-) -> rusqlite::Result<(Vec<String>, String)> {
+) -> sqlx::Result<(Vec<String>, String)> {
     let mut ids = Vec::new();
     let mut xml = String::new();
-    for note in db::codemode::list_undelivered_onboarding_notifications(c)? {
+    for note in db::codemode::list_undelivered_onboarding_notifications_sqlx(&mut *db).await? {
         if !projects.contains(&note.project_id)
             || frozen.is_some_and(|ids| !ids.contains(&note.notification_id))
         {
             continue;
         }
-        let held: bool = c.query_row(
+        let held: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM captain_handoff_reservations
             WHERE notification_id=? AND logical_id<>?)",
-            (&note.notification_id, logical),
-            |r| r.get(0),
-        )?;
+        )
+        .bind(&note.notification_id)
+        .bind(logical)
+        .fetch_one(&mut *db)
+        .await?;
         if held {
             continue;
         }
@@ -555,17 +821,20 @@ pub(crate) fn build_onboarding_notifications_xml(
     }
     Some(xml)
 }
-pub(crate) fn inject_notifications(
-    c: &Connection,
+pub(crate) async fn inject_notifications_sqlx(
+    db: &mut SqliteConnection,
     request: &mut RunRequest,
-) -> rusqlite::Result<Vec<String>> {
+) -> sqlx::Result<Vec<String>> {
     if !matches!(request.purpose, sakti_runtime_contract::RunPurpose::Plan) {
-        return Err(rusqlite::Error::InvalidQuery);
+        return Err(sqlx::Error::Protocol("Expected Plan run purpose".into()));
     }
-    let notes = db::codemode::list_undelivered_onboarding_notifications(c)?;
+    let notes = db::codemode::list_undelivered_onboarding_notifications_sqlx(db).await?;
+    Ok(append_notifications(&notes, request))
+}
+fn append_notifications(notes: &[OnboardingNotification], request: &mut RunRequest) -> Vec<String> {
     let mut ids = vec![];
     let mut bytes = 0;
-    for n in &notes {
+    for n in notes {
         let Some(xml) = build_onboarding_notifications_xml(std::slice::from_ref(n)) else {
             continue;
         };
@@ -582,7 +851,7 @@ pub(crate) fn inject_notifications(
         request.instructions.push_str(&xml);
         ids.push(n.notification_id.clone());
     }
-    Ok(ids)
+    ids
 }
 
 pub(crate) fn captain_config(
@@ -650,16 +919,17 @@ pub(crate) fn captain_config(
     }
 }
 
-pub(crate) fn accept_notifications(
-    db: &Connection,
+pub(crate) async fn accept_notifications_sqlx(
+    db: &mut SqliteConnection,
     turn: &str,
     ids: &[String],
-) -> rusqlite::Result<()> {
-    let tx = db::begin_immediate(db)?;
-    let active = active_attempt(&tx, turn)?;
+) -> sqlx::Result<()> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let active = active_attempt_sqlx(&mut tx, turn).await?;
     if !active {
-        return Err(rusqlite::Error::InvalidQuery);
+        return Err(sqlx::Error::Protocol("Captain grant revoked".into()));
     }
-    db::codemode::mark_onboarding_notifications_delivered(&tx, ids, db::activity::now())?;
-    tx.commit()
+    db::codemode::mark_onboarding_notifications_delivered_sqlx(&mut tx, ids, db::activity::now())
+        .await?;
+    tx.commit().await
 }

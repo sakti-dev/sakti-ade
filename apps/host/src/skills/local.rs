@@ -7,12 +7,14 @@ use axum::{
     response::Response,
     routing::{get, put},
 };
-use rusqlite::Connection;
 use sakti_protocol::{LOCAL_SKILLS_PATH, LocalSkill, LocalSkills, SetSkillEnabled};
 
 use super::{Error, blocking, reply, store::db_error};
-use crate::db::{Policy, open};
 use crate::harnesses::toolkits::skill_inventory;
+use crate::{
+    db::{Policy, connect_sqlite},
+    projects::skill_access::queries,
+};
 
 #[derive(Clone)]
 struct Local {
@@ -32,7 +34,7 @@ pub(super) fn router(root: PathBuf) -> Router {
 }
 
 async fn list(State(local): State<Local>) -> Result<Response, Error> {
-    let skills = blocking(move || local.list()).await?;
+    let skills = local.list().await?;
     Ok(reply(StatusCode::OK, LocalSkills { skills }))
 }
 
@@ -45,54 +47,62 @@ async fn set_enabled(
         return Err(Error::InvalidRequest);
     }
     let Json(request) = body.map_err(|_| Error::InvalidRequest)?;
-    let skill = blocking(move || local.set_enabled(&id, request.enabled)).await?;
+    let skill = local.set_enabled(&id, request.enabled).await?;
     Ok(reply(StatusCode::OK, skill))
 }
 
 impl Local {
-    fn list(&self) -> Result<Vec<LocalSkill>, Error> {
-        let mut skills: Vec<_> = skill_inventory::scan(&self.roots)
-            .map_err(|_| Error::Unavailable)?
-            .into_iter()
-            .map(|(skill, _)| skill)
-            .collect();
-        let db = open(&self.database, Policy::ChatRead).map_err(db_error)?;
-        let mut stmt = db
-            .prepare("SELECT id FROM local_skill_enablement")
+    async fn inventory(&self) -> Result<Vec<LocalSkill>, Error> {
+        let roots = self.roots.clone();
+        blocking(move || {
+            Ok(skill_inventory::scan(&roots)
+                .map_err(|_| Error::Unavailable)?
+                .into_iter()
+                .map(|(skill, _)| skill)
+                .collect())
+        })
+        .await
+    }
+
+    async fn list(&self) -> Result<Vec<LocalSkill>, Error> {
+        let mut skills = self.inventory().await?;
+        let mut db = connect_sqlite(&self.database, Policy::ChatRead)
+            .await
             .map_err(db_error)?;
-        let enabled = stmt
-            .query_map([], |row| row.get::<_, String>(0))
+        let enabled: HashSet<_> = queries::list_local_skill_enablement::Query
+            .run(&mut db)
+            .await
             .map_err(db_error)?
-            .collect::<rusqlite::Result<HashSet<_>>>()
-            .map_err(db_error)?;
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
         for skill in &mut skills {
             skill.enabled = enabled.contains(&skill.id);
         }
         Ok(skills)
     }
 
-    fn set_enabled(&self, id: &str, enabled: bool) -> Result<LocalSkill, Error> {
-        let mut skill = skill_inventory::scan(&self.roots)
-            .map_err(|_| Error::Unavailable)?
+    async fn set_enabled(&self, id: &str, enabled: bool) -> Result<LocalSkill, Error> {
+        let mut skill = self
+            .inventory()
+            .await?
             .into_iter()
-            .map(|(skill, _)| skill)
             .find(|skill| skill.id == id)
             .ok_or(Error::NotFound)?;
-        let db = open(&self.database, Policy::ApprovalOrLifecycle).map_err(db_error)?;
-        save_preference(&db, id, enabled)?;
+        let mut db = connect_sqlite(&self.database, Policy::ApprovalOrLifecycle)
+            .await
+            .map_err(db_error)?;
+        if enabled {
+            queries::enable_local_skill::Query { id }.run(&mut db).await
+        } else {
+            queries::disable_local_skill::Query { id }
+                .run(&mut db)
+                .await
+        }
+        .map_err(db_error)?;
         skill.enabled = enabled;
         Ok(skill)
     }
-}
-
-fn save_preference(db: &Connection, id: &str, enabled: bool) -> Result<(), Error> {
-    let sql = if enabled {
-        "INSERT INTO local_skill_enablement(id) VALUES (?1) ON CONFLICT(id) DO NOTHING"
-    } else {
-        "DELETE FROM local_skill_enablement WHERE id = ?1"
-    };
-    db.execute(sql, [id]).map_err(db_error)?;
-    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -100,8 +110,8 @@ mod tests {
     use super::*;
     use std::fs;
 
-    #[test]
-    fn inventory_uses_existing_skills_and_keeps_preferences_across_aliases() {
+    #[tokio::test]
+    async fn inventory_uses_existing_skills_and_keeps_preferences_across_aliases() {
         let root = tempfile::tempdir().unwrap();
         let agents = root.path().join(".agents");
         let config = root.path().join("config/agents");
@@ -126,18 +136,22 @@ mod tests {
         let original = r#"{"version":3,"skills":{"tracked":{"source":"Example/Skills"},"gone":{"source":"example/skills"},"empty":{"source":"example/skills"}}}"#;
         fs::write(&lock, original).unwrap();
         let database = root.path().join("host.sqlite3");
-        Connection::open(&database)
-            .unwrap()
-            .execute_batch(include_str!(
-                "../../sql/migrations/startup-managed-skills.sql"
-            ))
+        let mut db = connect_sqlite(&database, Policy::ServiceStartup)
+            .await
             .unwrap();
+        reylo::sqlx::raw_sql(include_str!(
+            "../../tests/fixtures/schema/managed-skills.sql"
+        ))
+        .execute(&mut db)
+        .await
+        .unwrap();
+        drop(db);
         let local = Local {
             database: database.clone(),
             roots: vec![agents.clone(), config.clone()],
         };
 
-        let listed = local.list().unwrap();
+        let listed = local.list().await.unwrap();
         assert_eq!(
             listed.len(),
             3,
@@ -153,7 +167,7 @@ mod tests {
             listed.iter().filter(|skill| skill.source.is_none()).count(),
             2
         );
-        local.set_enabled(&tracked.id, true).unwrap();
+        local.set_enabled(&tracked.id, true).await.unwrap();
 
         let reopened = Local {
             database,
@@ -162,6 +176,7 @@ mod tests {
         assert!(
             reopened
                 .list()
+                .await
                 .unwrap()
                 .iter()
                 .any(|skill| skill.id == tracked.id && skill.enabled)
@@ -170,14 +185,30 @@ mod tests {
         assert!(
             reopened
                 .list()
+                .await
                 .unwrap()
                 .iter()
                 .any(|skill| skill.id == tracked.id && skill.enabled)
         );
+        assert!(
+            !reopened
+                .set_enabled(&tracked.id, false)
+                .await
+                .unwrap()
+                .enabled
+        );
+        assert!(
+            reopened
+                .list()
+                .await
+                .unwrap()
+                .iter()
+                .all(|skill| !skill.enabled)
+        );
         assert_eq!(fs::read_to_string(lock).unwrap(), original);
         fs::remove_file(agents.join("skills/tracked/SKILL.md")).unwrap();
         assert!(matches!(
-            reopened.set_enabled(&tracked.id, false),
+            reopened.set_enabled(&tracked.id, false).await,
             Err(Error::NotFound)
         ));
     }

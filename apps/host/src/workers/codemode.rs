@@ -24,7 +24,7 @@ use crate::{
     worker_execution::{SlotController, WorkerEvent, WorkerPort, WorkerRun, WorkerSlot, activity},
     worker_runtime_contract::{Enforcement, Mode, ModeCapability, ProviderCapability, Resume},
 };
-use rusqlite::{Connection, params};
+use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use sakti_protocol::{ToolActivity, ToolStatus};
 use sakti_runtime_contract::{
     DispatchState, RunErrorCode as E, RunEvent, RunFailure, RunPurpose, RunRequest,
@@ -199,39 +199,15 @@ struct WorkerDispatcher {
     completed: OnceLock<String>,
     write_lock: Arc<Mutex<()>>,
 }
-impl WorkerDispatcher {
-    fn db(&self) -> Result<Connection, String> {
-        db::open(self.run.data_root.join("host.sqlite3"), db::Policy::Worker)
-            .map_err(|_| "Worker data unavailable".into())
-    }
-    fn valid(&self) -> bool {
-        self.valid_dispatch("dispatched")
-    }
-
-    fn valid_dispatch(&self, dispatch: &str) -> bool {
-        self.db()
-            .ok()
-            .is_some_and(|c| live_dispatch(&c, &self.run, dispatch).unwrap_or(false))
-            && git::exact(&self.run.cwd).is_ok()
-            && git::stamp(&self.run.cwd).ok().as_ref() == Some(&self.stamp)
-            && self.binding.current(&self.run)
+struct TxError(String);
+impl From<sqlx::Error> for TxError {
+    fn from(_: sqlx::Error) -> Self {
+        Self("Worker store busy".into())
     }
 }
-fn live(c: &Connection, r: &WorkerRun) -> rusqlite::Result<bool> {
-    live_dispatch(c, r, "dispatched")
-}
 
-fn live_dispatch(c: &Connection, r: &WorkerRun, dispatch: &str) -> rusqlite::Result<bool> {
-    if c.is_autocommit() {
-        let tx = c.unchecked_transaction()?;
-        let ok = live_dispatch(&tx, r, dispatch)?;
-        tx.commit()?;
-        return Ok(ok);
-    }
-    let phase_allowed = crate::worker_execution::workspace::dispatch_phase(c, r)?;
-    let selection =
-        serde_json::to_string(&r.selection).map_err(|_| rusqlite::Error::InvalidQuery)?;
-    c.query_row("SELECT EXISTS(SELECT 1 FROM worker_runs r JOIN worker_control k USING(attempt_id)
+const LIVE_DISPATCH_SQL: &str =
+    "SELECT EXISTS(SELECT 1 FROM worker_runs r JOIN worker_control k USING(attempt_id)
       JOIN lifecycle_current_workers x USING(attempt_id) JOIN lifecycle_worker_attempts a USING(attempt_id,build_id,slice_id,project_id)
       JOIN lifecycle_state s USING(build_id) JOIN build_authorizations b USING(build_id)
       LEFT JOIN worker_operation_models m ON m.operation_id=r.operation_id
@@ -239,10 +215,69 @@ fn live_dispatch(c: &Connection, r: &WorkerRun, dispatch: &str) -> rusqlite::Res
       AND a.state='running' AND r.generation=a.version AND r.reaped=0 AND r.dispatch=?9
       AND k.intent IS NULL AND s.phase='build' AND ?10 AND coalesce(m.selection,k.selection_json)=?7
       AND CASE coalesce((SELECT mode FROM worker_modes WHERE build_id=x.build_id),'full_access')
-          WHEN 'full_access' THEN 2 WHEN 'accept_edits' THEN 1 WHEN 'ask_for_approval' THEN 0 ELSE -1 END >= ?8)",
-      params![r.operation_id,r.attempt.attempt_id,r.build.build_id,r.build.mission_id,r.attempt.project_id,r.slice.id,selection,match r.permission_mode {
-          crate::lifecycle_contract::PermissionMode::FullAccess=>2,crate::lifecycle_contract::PermissionMode::AcceptEdits=>1,
-          crate::lifecycle_contract::PermissionMode::AskForApproval=>0}, dispatch, phase_allowed],|r|r.get(0))
+          WHEN 'full_access' THEN 2 WHEN 'accept_edits' THEN 1 WHEN 'ask_for_approval' THEN 0 ELSE -1 END >= ?8)";
+
+fn mode_rank(mode: crate::lifecycle_contract::PermissionMode) -> i64 {
+    match mode {
+        crate::lifecycle_contract::PermissionMode::FullAccess => 2,
+        crate::lifecycle_contract::PermissionMode::AcceptEdits => 1,
+        crate::lifecycle_contract::PermissionMode::AskForApproval => 0,
+    }
+}
+
+impl WorkerDispatcher {
+    async fn valid(&self) -> bool {
+        self.valid_dispatch("dispatched").await
+    }
+
+    async fn valid_dispatch(&self, dispatch: &str) -> bool {
+        let Ok(mut conn) =
+            db::connect_sqlite(&self.run.data_root.join("host.sqlite3"), db::Policy::Worker).await
+        else {
+            return false;
+        };
+        let Ok(mut tx) = conn.begin().await else {
+            return false;
+        };
+        let ok = live_dispatch_sqlx(&mut tx, &self.run, dispatch)
+            .await
+            .unwrap_or(false);
+        let _ = tx.commit().await;
+        ok && git::exact(&self.run.cwd).is_ok()
+            && git::stamp(&self.run.cwd).ok().as_ref() == Some(&self.stamp)
+            && self.binding.current(&self.run)
+    }
+}
+
+async fn dispatch_phase_sqlx(c: &mut SqliteConnection, r: &WorkerRun) -> sqlx::Result<bool> {
+    crate::worker_execution::workspace::dispatch_phase_sqlx(c, r).await
+}
+
+async fn live_sqlx(c: &mut SqliteConnection, r: &WorkerRun) -> sqlx::Result<bool> {
+    live_dispatch_sqlx(c, r, "dispatched").await
+}
+
+async fn live_dispatch_sqlx(
+    c: &mut SqliteConnection,
+    r: &WorkerRun,
+    dispatch: &str,
+) -> sqlx::Result<bool> {
+    let phase_allowed = dispatch_phase_sqlx(&mut *c, r).await?;
+    let selection = serde_json::to_string(&r.selection)
+        .map_err(|_| sqlx::Error::Protocol("invalid selection".into()))?;
+    sqlx::query_scalar(LIVE_DISPATCH_SQL)
+        .bind(&r.operation_id)
+        .bind(&r.attempt.attempt_id)
+        .bind(&r.build.build_id)
+        .bind(&r.build.mission_id)
+        .bind(&r.attempt.project_id)
+        .bind(&r.slice.id)
+        .bind(selection)
+        .bind(mode_rank(r.permission_mode))
+        .bind(dispatch)
+        .bind(phase_allowed)
+        .fetch_one(c)
+        .await
 }
 
 fn field<'a>(a: &'a Value, k: &str, max: usize) -> Result<&'a str, String> {
@@ -256,18 +291,18 @@ fn exact(a: &Value, keys: &[&str]) -> bool {
 }
 impl DomainDispatcher for WorkerDispatcher {
     fn admission_current(&self) -> Reply<'_, bool> {
-        Box::pin(async { self.valid_dispatch("unknown") })
+        Box::pin(async { self.valid_dispatch("unknown").await })
     }
     fn approval_context(&self) -> Option<Arc<ApprovalContext>> {
         Some(self.approved.clone())
     }
     fn current(&self) -> Reply<'_, bool> {
-        Box::pin(async { self.valid() })
+        Box::pin(async { self.valid().await })
     }
     fn core_write_guard<'a>(&'a self, mut cancel: watch::Receiver<bool>) -> WriteLeaseFuture<'a> {
         Box::pin(async move {
             let guard = tokio::select! {biased; _=cancel.wait_for(|v|*v)=>return Err("Worker stopped".into()),g=self.write_lock.clone().lock_owned()=>g};
-            if !self.valid() || self.completed.get().is_some() {
+            if !self.valid().await || self.completed.get().is_some() {
                 return Err("Worker grant closed".into());
             }
             Ok(Box::new(guard) as Box<dyn Send>)
@@ -334,7 +369,7 @@ impl DomainDispatcher for WorkerDispatcher {
     ) -> Reply<'a, Result<Value, String>> {
         Box::pin(async move {
             if role != CodemodeRole::BuildWorker
-                || !self.valid()
+                || !self.valid().await
                 || *cancel.borrow()
                 || self.completed.get().is_some()
             {
@@ -355,9 +390,10 @@ impl DomainDispatcher for WorkerDispatcher {
                 .await;
             }
             let _lock = self.write_lock.lock().await;
-            if self.completed.get().is_some() || *cancel.borrow() || !self.valid() {
+            if self.completed.get().is_some() || *cancel.borrow() || !self.valid().await {
                 return Err("Worker grant closed".into());
             }
+            let file = self.run.data_root.join("host.sqlite3");
             if name == "worker.complete" {
                 if !exact(&args, &["report"]) {
                     return Err("Expected report".into());
@@ -370,61 +406,91 @@ impl DomainDispatcher for WorkerDispatcher {
                 if let Err(reason) = checkpoint::seal(&self.run, &self.stamp, &cancel).await {
                     return Ok(json!({"code":"precondition_failed","reason":reason}));
                 }
-                if *cancel.borrow() || !self.valid() {
+                if *cancel.borrow() || !self.valid().await {
                     return Err("Worker grant closed".into());
                 }
-                let conn = self.db()?;
-                let tx = db::begin_immediate(&conn).map_err(|_| "Worker store busy")?;
-                if !live(&tx, &self.run).unwrap_or(false) {
-                    return Err("Worker grant closed".into());
-                }
-                tx.execute("INSERT INTO toolkit_worker_reports(operation_id,attempt_id,report) VALUES(?,?,?)",
-                    params![self.run.operation_id,self.run.attempt.attempt_id,args.to_string()]).map_err(|_|"Report already submitted")?;
-                tx.commit().map_err(|_| "Cannot record report")?;
+                let encoded = args.to_string();
+                let run = &self.run;
+                db::write_sqlite_with(&file, db::Policy::Worker, async |tx| {
+                    if !live_sqlx(&mut *tx, run).await.unwrap_or(false) {
+                        return Err(TxError("Worker grant closed".into()));
+                    }
+                    sqlx::query(
+                        "INSERT INTO toolkit_worker_reports(operation_id,attempt_id,report) VALUES(?,?,?)",
+                    )
+                    .bind(&run.operation_id)
+                    .bind(&run.attempt.attempt_id)
+                    .bind(encoded)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|_| TxError("Report already submitted".into()))?;
+                    Ok(())
+                })
+                .await
+                .map_err(|e| e.0)?;
                 self.completed
                     .set(report.into())
                     .map_err(|_| "Report already submitted")?;
                 return Ok(json!({"recorded":true,"verificationRequired":true}));
             }
-            let conn = self.db()?;
-            let tx = db::begin_immediate(&conn).map_err(|_| "Worker store busy")?;
-            if !live(&tx, &self.run).unwrap_or(false) {
-                return Err("Worker grant closed".into());
-            }
-            let result = match name {
-                "worker.update_todos"
-                    if exact(&args, &["todos"])
-                        && args["todos"].as_array().is_some_and(|xs| {
-                            xs.len() <= 32
-                                && xs.iter().all(|x| {
-                                    exact(x, &["text", "done"])
-                                        && field(x, "text", 256).is_ok()
-                                        && x["done"].is_boolean()
-                                })
-                        }) =>
-                {
-                    tx.execute("INSERT INTO toolkit_worker_todos VALUES(?,?,?) ON CONFLICT(attempt_id) DO UPDATE SET operation_id=excluded.operation_id,items=excluded.items",
-                        params![self.run.attempt.attempt_id,self.run.operation_id,args["todos"].to_string()]).map_err(|_|"Cannot save checklist")?;
-                    json!({"updated":true})
+            let run = &self.run;
+            db::write_sqlite_with(&file, db::Policy::Worker, async |tx| {
+                if !live_sqlx(&mut *tx, run).await.unwrap_or(false) {
+                    return Err(TxError("Worker grant closed".into()));
                 }
-                "worker.message_leader"
-                    if exact(&args, &["kind", "text"])
-                        && field(&args, "text", 4096).is_ok()
-                        && matches!(
-                            args["kind"].as_str(),
-                            Some("progress" | "question" | "blocker")
-                        ) =>
-                {
-                    let id = uuid::Uuid::new_v4().to_string();
-                    tx.execute("INSERT INTO toolkit_leader_turns(turn_id,mission_id,build_id,round,source_operation,attempt_id,message,state)
-                        SELECT ?1,?2,build_id,round,?3,?4,?5,'queued' FROM lifecycle_state WHERE build_id=?6",
-                        params![id,self.run.build.mission_id,self.run.operation_id,self.run.attempt.attempt_id,args.to_string(),self.run.build.build_id]).map_err(|_|"Cannot queue Leader note")?;
-                    json!({"queued":true,"delivered":false,"turn_id":id})
-                }
-                _ => return Err("Invalid Worker tool arguments".into()),
-            };
-            tx.commit().map_err(|_| "Cannot commit Worker action")?;
-            Ok(result)
+                let result = match name {
+                    "worker.update_todos"
+                        if exact(&args, &["todos"])
+                            && args["todos"].as_array().is_some_and(|xs| {
+                                xs.len() <= 32
+                                    && xs.iter().all(|x| {
+                                        exact(x, &["text", "done"])
+                                            && field(x, "text", 256).is_ok()
+                                            && x["done"].is_boolean()
+                                    })
+                            }) =>
+                    {
+                        sqlx::query(
+                            "INSERT INTO toolkit_worker_todos VALUES(?,?,?) ON CONFLICT(attempt_id) DO UPDATE SET operation_id=excluded.operation_id,items=excluded.items",
+                        )
+                        .bind(&run.attempt.attempt_id)
+                        .bind(&run.operation_id)
+                        .bind(args["todos"].to_string())
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|_| TxError("Cannot save checklist".into()))?;
+                        json!({"updated":true})
+                    }
+                    "worker.message_leader"
+                        if exact(&args, &["kind", "text"])
+                            && field(&args, "text", 4096).is_ok()
+                            && matches!(
+                                args["kind"].as_str(),
+                                Some("progress" | "question" | "blocker")
+                            ) =>
+                    {
+                        let id = uuid::Uuid::new_v4().to_string();
+                        sqlx::query(
+                            "INSERT INTO toolkit_leader_turns(turn_id,mission_id,build_id,round,source_operation,attempt_id,message,state)
+                             SELECT ?1,?2,build_id,round,?3,?4,?5,'queued' FROM lifecycle_state WHERE build_id=?6",
+                        )
+                        .bind(&id)
+                        .bind(&run.build.mission_id)
+                        .bind(&run.operation_id)
+                        .bind(&run.attempt.attempt_id)
+                        .bind(args.to_string())
+                        .bind(&run.build.build_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|_| TxError("Cannot queue Leader note".into()))?;
+                        json!({"queued":true,"delivered":false,"turn_id":id})
+                    }
+                    _ => return Err(TxError("Invalid Worker tool arguments".into())),
+                };
+                Ok(result)
+            })
+            .await
+            .map_err(|e| e.0)
         })
     }
 }
@@ -497,37 +563,95 @@ fn assembled(
             let slot = slots
                 .operation(&run.operation_id)
                 .ok_or_else(|| pre(E::PolicyUnsupported))?;
+            let (stamp, common, roots) = {
+                let cwd_check = run.cwd.clone();
+                tokio::task::spawn_blocking(move || git::exact(&cwd_check).map(|_| ()))
+                    .await
+                    .map_err(|_| pre(E::Unavailable))?
+                    .map_err(|_| pre(E::PolicyUnsupported))?;
+                let mut db =
+                    db::connect_sqlite(&run.data_root.join("host.sqlite3"), db::Policy::Worker)
+                        .await
+                        .map_err(|_| pre(E::Unavailable))?;
+                let stamp: String = sqlx::query_scalar(
+                    "SELECT directory_id FROM lifecycle_worker_attempts WHERE attempt_id=?1 AND build_id=?2 AND path=?3",
+                )
+                .bind(&run.attempt.attempt_id)
+                .bind(&run.build.build_id)
+                .bind(run.cwd.to_str())
+                .fetch_one(&mut db)
+                .await
+                .map_err(|_| pre(E::PolicyUnsupported))?;
+                let common: String =
+                    sqlx::query_scalar("SELECT common_dir FROM projects WHERE project_id=?")
+                        .bind(&run.attempt.project_id)
+                        .fetch_one(&mut db)
+                        .await
+                        .map_err(|_| pre(E::PolicyUnsupported))?;
+                let roots: Vec<PathBuf> = sqlx::query_scalar::<_, String>(
+                    "SELECT root_path FROM projects UNION SELECT common_dir FROM projects",
+                )
+                .fetch_all(&mut db)
+                .await
+                .map_err(|_| pre(E::Unavailable))?
+                .into_iter()
+                .map(PathBuf::from)
+                .collect();
+                (stamp, common, roots)
+            };
             let r = run.clone();
             let native_store = store.clone();
-            let (cwd,_scratch,stamp,binding,prompt,roots,supervisor)=tokio::task::spawn_blocking(move||{
-                git::exact(&r.cwd).map_err(|_|E::PolicyUnsupported)?;
-                let db=db::open(r.data_root.join("host.sqlite3"),db::Policy::Worker).map_err(|_|E::Unavailable)?;
-                let stamp:String=db.query_row("SELECT directory_id FROM lifecycle_worker_attempts WHERE attempt_id=?1 AND build_id=?2 AND path=?3",
-                    params![r.attempt.attempt_id,r.build.build_id,r.cwd.to_str()],|r|r.get(0)).map_err(|_|E::PolicyUnsupported)?;
-                if git::stamp(&r.cwd).ok().as_ref()!=Some(&stamp){return Err(E::PolicyUnsupported)}
-                let common: String=db.query_row("SELECT common_dir FROM projects WHERE project_id=?",[&r.attempt.project_id],|row|row.get(0)).map_err(|_|E::PolicyUnsupported)?;
-                let binding=Binding::capture(&r,common.into()).ok_or(E::PolicyUnsupported)?;
-                let roots=db.prepare("SELECT root_path FROM projects UNION SELECT common_dir FROM projects").and_then(|mut s|s.query_map([],|r|r.get::<_,String>(0).map(PathBuf::from))?.collect::<rusqlite::Result<Vec<_>>>()).map_err(|_|E::Unavailable)?;
-                let supervisor=match helper {None=>Supervisor::new(&r.data_root),Some(bin)=>Supervisor::with_helper_bin(&r.data_root,&bin)}.map_err(|_|E::Unavailable)?;
-                let (cwd, scratch) = if let Some(store) = &native_store {
-                    let cwd = store.join("cwd");
-                    match fs::DirBuilder::new().mode(0o700).create(&cwd) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                        Err(_) => return Err(E::PolicyUnsupported),
+            let (cwd, _scratch, stamp, binding, roots, supervisor) =
+                tokio::task::spawn_blocking(move || {
+                    if git::stamp(&r.cwd).ok().as_ref() != Some(&stamp) {
+                        return Err(E::PolicyUnsupported);
                     }
-                    harnesses::roles::private_empty(&cwd)?;
-                    (cwd, None)
-                } else {
-                    let path = r.data_root.join(format!("worker-{}",r.operation_id));
-                    fs::DirBuilder::new().mode(0o700).create(&path).map_err(|_|E::PolicyUnsupported)?;
-                    let scratch = PrivateDir(path.clone(),git::stamp(&path).map_err(|_|E::PolicyUnsupported)?);
-                    (path, Some(scratch))
-                };
-                let prompt=r.task_prompt(sakti_runtime_contract::prompts::worker_task(&json!({"operation":r.operation_id,"build":r.build,
-                    "attempt":r.attempt,"slice":r.slice,"specification":r.specification})),native_store.is_some())?;
-                Ok((cwd,scratch,stamp,binding,prompt,roots,supervisor))
-            }).await.map_err(|_|pre(E::Unavailable))?.map_err(pre)?;
+                    let binding =
+                        Binding::capture(&r, common.into()).ok_or(E::PolicyUnsupported)?;
+                    let supervisor = match helper {
+                        None => Supervisor::new(&r.data_root),
+                        Some(bin) => Supervisor::with_helper_bin(&r.data_root, &bin),
+                    }
+                    .map_err(|_| E::Unavailable)?;
+                    let (cwd, scratch) = if let Some(store) = &native_store {
+                        let cwd = store.join("cwd");
+                        match fs::DirBuilder::new().mode(0o700).create(&cwd) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                            Err(_) => return Err(E::PolicyUnsupported),
+                        }
+                        harnesses::roles::private_empty(&cwd)?;
+                        (cwd, None)
+                    } else {
+                        let path = r.data_root.join(format!("worker-{}", r.operation_id));
+                        fs::DirBuilder::new()
+                            .mode(0o700)
+                            .create(&path)
+                            .map_err(|_| E::PolicyUnsupported)?;
+                        let scratch = PrivateDir(
+                            path.clone(),
+                            git::stamp(&path).map_err(|_| E::PolicyUnsupported)?,
+                        );
+                        (path, Some(scratch))
+                    };
+                    Ok((cwd, scratch, stamp, binding, roots, supervisor))
+                })
+                .await
+                .map_err(|_| pre(E::Unavailable))?
+                .map_err(pre)?;
+            let prompt = run
+                .task_prompt_sqlx(
+                    sakti_runtime_contract::prompts::worker_task(&json!({
+                        "operation": run.operation_id,
+                        "build": run.build,
+                        "attempt": run.attempt,
+                        "slice": run.slice,
+                        "specification": run.specification
+                    })),
+                    store.is_some(),
+                )
+                .await
+                .map_err(pre)?;
             let ch = Arc::new(Events {
                 id: run.attempt.attempt_id.clone(),
                 op: run.operation_id.clone(),
@@ -545,9 +669,12 @@ fn assembled(
                     let b = switch.clone();
                     let r = sr.clone();
                     Box::pin(async move {
-                        b.commit_switch(&r.build.mission_id, &r.build.build_id, mode, |tx| {
-                            live(tx, &r)
+                        let mission_id = r.build.mission_id.clone();
+                        let build_id = r.build.build_id.clone();
+                        b.commit_switch_sqlx(&mission_id, &build_id, mode, async move |tx| {
+                            live_sqlx(tx, &r).await
                         })
+                        .await
                     })
                 })),
                 slot_releaser: Some(Arc::new(Pause {
@@ -601,14 +728,10 @@ fn assembled(
                 let current = config
                     .model_turn_view()
                     .ok_or_else(|| pre(E::PolicyUnsupported))?;
-                let r = run.clone();
                 Some(
-                    tokio::task::spawn_blocking(move || {
-                        toolkits::WorkerModelView::load(&r, current)
-                    })
-                    .await
-                    .map_err(|_| pre(E::Unavailable))?
-                    .ok_or_else(|| pre(E::Unavailable))?,
+                    toolkits::WorkerModelView::load_sqlx(&run, current)
+                        .await
+                        .ok_or_else(|| pre(E::Unavailable))?,
                 )
             } else {
                 None
@@ -642,7 +765,9 @@ fn assembled(
             let invoke = async move { provider(req, tx, stop).await };
             let (result, ()) = tokio::join!(invoke, relay);
             // A completed turn may be followed by another turn in the same native session.
-            broker.interrupt_conversation(Scope::Worker, &run.attempt.attempt_id, result.is_err());
+            broker
+                .interrupt_conversation(Scope::Worker, &run.attempt.attempt_id, result.is_err())
+                .await;
             result?;
             if let Some(report) = domain.completed.get() {
                 let (tx, rx) = oneshot::channel();

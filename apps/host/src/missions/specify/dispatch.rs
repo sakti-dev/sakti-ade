@@ -3,7 +3,7 @@ use super::{
     references, store,
 };
 use crate::projects::workflow_skills::{self, Role};
-use rusqlite::{Connection, OptionalExtension, params};
+use reylo::sqlx::{self, SqliteConnection};
 use sakti_protocol::{Mission, MissionPhase, MissionTurn, SpecificationContent};
 use sakti_runtime_contract::{
     DispatchState, RunErrorCode as E, RunEvent, RunPort, RunPurpose, RunRequest,
@@ -17,17 +17,18 @@ struct Job {
     turn: MissionTurn,
     revision: u32,
 }
-fn claim(c: &Connection) -> ResultOf<Option<Job>> {
-    let row=c.query_row("SELECT mission_id,turn_id,revision_at_submit FROM specify_turns WHERE state='queued' ORDER BY seq LIMIT 1",[],
-        |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u32>(2)?))).optional()?;
+async fn claim(db: &mut SqliteConnection) -> ResultOf<Option<Job>> {
+    let row: Option<(String, String, u32)> = sqlx::query_as(
+        "UPDATE specify_turns SET state='running'
+         WHERE seq=(SELECT seq FROM specify_turns WHERE state='queued' ORDER BY seq LIMIT 1)
+         AND state='queued' RETURNING mission_id,turn_id,revision_at_submit",
+    )
+    .fetch_optional(&mut *db)
+    .await?;
     let Some((mission, id, revision)) = row else {
         return Ok(None);
     };
-    c.execute(
-        "UPDATE specify_turns SET state='running' WHERE turn_id=? AND state='queued'",
-        [&id],
-    )?;
-    let turn = store::turn(c, &mission, &id)?;
+    let turn = store::turn_sqlx(db, &mission, &id).await?;
     Ok(Some(Job {
         id,
         mission,
@@ -81,7 +82,11 @@ impl Specify {
             if *stop.borrow() {
                 return Ok(());
             }
-            if let Some(job) = self.write(claim).await.map_err(|e| e.code())? {
+            if let Some(job) = self
+                .write_sqlx(|db| Box::pin(claim(db)))
+                .await
+                .map_err(|e| e.code())?
+            {
                 self.execute(job, stop.clone())
                     .await
                     .map_err(|e| e.code())?;
@@ -96,13 +101,13 @@ impl Specify {
     }
 
     async fn cancelled(&self, id: &str) -> ResultOf<bool> {
-        let id = id.to_owned();
-        self.read(move |c| {
-            Ok(c.query_row(
-                "SELECT cancel_requested FROM specify_turns WHERE turn_id=?",
-                [id],
-                |r| r.get(0),
-            )?)
+        self.read_sqlx(async |db| {
+            Ok(
+                sqlx::query_scalar("SELECT cancel_requested FROM specify_turns WHERE turn_id=?")
+                    .bind(id)
+                    .fetch_one(db)
+                    .await?,
+            )
         })
         .await
     }
@@ -121,56 +126,65 @@ impl Specify {
         let adjusted = self.0.adjustments.get().cloned();
         let turn = job.turn.clone();
         let skills = skills.to_owned();
-        let (history, phase, instructions, intervention) = self
-            .read(move |c| {
-                // Re-evaluate the one-way Build gate even for a recovered queue.
-                // A previously accepted message can still finish after Verify,
-                // but a pinned Build can never regain the draft grant.
-                let (phase, instructions, intervention) = match store::channel(c, &m2.mission_id)? {
+        // Re-evaluate the one-way Build gate even for a recovered queue.
+        let specify = self
+            .read_sqlx(
+                async |db| match store::channel_sqlx(db, &m2.mission_id).await? {
                     store::Channel::Specify(_) => {
-                        let rev = (n != 0)
-                            .then(|| store::revision(c, &m2.mission_id, n))
-                            .transpose()?;
-                        let refs = if n == 0 {
-                            Vec::new()
+                        let (revision, refs) = if n == 0 {
+                            (None, Vec::new())
                         } else {
-                            references::load(c, &m2.mission_id, n)?
+                            (
+                                Some(store::revision_sqlx(db, &m2.mission_id, n).await?),
+                                references::load_sqlx(db, &m2.mission_id, n).await?,
+                            )
                         };
-                        (
-                            MissionPhase::Specify,
-                            context::instructions(&m2, rev.as_ref(), &refs, false, &skills)?,
-                            None,
-                        )
+                        let instructions =
+                            context::instructions(&m2, revision.as_ref(), &refs, false, &skills)?;
+                        let history = store::history_sqlx(db, &m2, &id).await?;
+                        Ok(Some((history, MissionPhase::Specify, instructions, None)))
                     }
-                    store::Channel::Delivery(d) => {
-                        let intervention = match adjusted {
-                            Some(install)
-                                if matches!(
-                                    d.phase,
-                                    MissionPhase::Build
-                                        | MissionPhase::Verify
-                                        | MissionPhase::InReview
-                                ) =>
-                            {
-                                install(c, &m2, &turn)?
-                            }
-                            _ => None,
-                        };
-                        let mut instructions =
-                            store::delivery_context(c, &m2, &d, &ports, intervention.is_some())?;
-                        instructions.push_str(&skills);
-                        (d.phase, instructions, intervention)
-                    }
-                    store::Channel::Unbound => return Err(STORE),
-                };
-                Ok((
-                    store::history(c, &m2, &id)?,
-                    phase,
-                    instructions,
-                    intervention,
-                ))
-            })
+                    store::Channel::Delivery(_) => Ok(None),
+                    store::Channel::Unbound => Err(STORE),
+                },
+            )
             .await?;
+        let (history, phase, instructions, intervention) = if let Some(preparation) = specify {
+            preparation
+        } else {
+            // A Build cannot return to Specify. Re-read the delivery phase with its
+            // graph and adjustment grant in the transaction used by those ports.
+            self.read_sqlx(async move |db| {
+                let store::Channel::Delivery(delivery) =
+                    store::channel_sqlx(db, &m2.mission_id).await?
+                else {
+                    return Err(STORE);
+                };
+                let intervention = match adjusted {
+                    Some(install)
+                        if matches!(
+                            delivery.phase,
+                            MissionPhase::Build | MissionPhase::Verify | MissionPhase::InReview
+                        ) =>
+                    {
+                        install(db, &m2, &turn).await?
+                    }
+                    _ => None,
+                };
+                let mut instructions = store::delivery_context_sqlx(
+                    db,
+                    &m2,
+                    &delivery,
+                    &ports,
+                    intervention.is_some(),
+                )
+                .await?;
+                instructions.push_str(&skills);
+                let history = store::history_sqlx(db, &m2, &id).await?;
+                Ok((history, delivery.phase, instructions, intervention))
+            })
+            .await?
+        };
         m.phase = phase;
         let root = self.0.root.clone();
         let cwd = tokio::task::spawn_blocking(move || artifacts::runtime_dir(&root))
@@ -219,12 +233,17 @@ impl Specify {
         } else if let Err(message) = &skills {
             let id = job.id.clone();
             let message = message.clone();
-            self.write(move |c| {
-                c.execute(
-                    "UPDATE specify_turns SET reply=? WHERE turn_id=? AND state='running'",
-                    params![message, id],
-                )?;
-                Ok(())
+            self.write_sqlx(move |db| {
+                Box::pin(async move {
+                    sqlx::query(
+                        "UPDATE specify_turns SET reply=? WHERE turn_id=? AND state='running'",
+                    )
+                    .bind(message)
+                    .bind(id)
+                    .execute(db)
+                    .await?;
+                    Ok(())
+                })
             })
             .await?;
             End::Fail(E::UnsupportedConfiguration, DispatchState::NotDispatched)
@@ -333,12 +352,10 @@ impl Specify {
         let expected = job.revision;
         let finish_unified = self.0.finish_unified.get().copied();
         let (completed, saved) = self
-            .write(move |c| {
-                let user: bool = c.query_row(
+            .write_sqlx(move |db| Box::pin(async move {
+                let user: bool = sqlx::query_scalar(
                     "SELECT cancel_requested FROM specify_turns WHERE turn_id=? AND mission_id=?",
-                    params![id, mission],
-                    |r| r.get(0),
-                )?;
+                ).bind(&id).bind(&mission).fetch_one(&mut *db).await?;
                 let (state, err, evidence) = if user {
                     End::Cancelled
                 } else if *stopping.borrow() {
@@ -349,29 +366,28 @@ impl Specify {
                 .fields();
                 let saved = match proposed {
                     Some(candidate) if state == "completed" && review.is_none() => {
-                        store::publish_references(c, &mission, &id, &selection, candidate)?
+                        store::publish_references(db, &mission, &id, &selection, candidate).await?
                     }
                     _ => match structured_draft {
                         Some(mut content)
                             if state == "completed"
-                                && store::editable(c, &mission).is_ok_and(|n| n == expected) =>
+                                && store::editable_sqlx(db, &mission).await.is_ok_and(|n| n == expected) =>
                         {
                             if expected != 0 && content.verification_check.is_none() {
                                 content.verification_check =
-                                    store::revision(c, &mission, expected)?
+                                    store::revision_sqlx(db, &mission, expected).await?
                                         .content
                                         .verification_check;
                             }
-                            Some(store::save(c, &mission, expected, &content, None, Some(&id))?.1)
+                            Some(save_leader_markdown(db, &mission, expected, &content, &id).await?)
                         }
                         _ => None,
                     },
                 };
-                if c.execute(
+                if sqlx::query(
                     "UPDATE specify_turns SET state=?,error=?,dispatch_evidence=?
                      WHERE turn_id=? AND state='running'",
-                    params![state, err, evidence, id],
-                )? != 1
+                ).bind(state).bind(err).bind(evidence).bind(&id).execute(&mut *db).await?.rows_affected() != 1
                 {
                     return Err(STORE);
                 }
@@ -380,26 +396,27 @@ impl Specify {
                     // exchange boundary, even after switching back to its model.
                     // Keep its metadata and every turn/receipt, not N full copies
                     // of an ever-growing provider transcript.
-                    c.execute("UPDATE leader_session_turns SET checkpoint=NULL WHERE checkpoint IS NOT NULL
+                    sqlx::query("UPDATE leader_session_turns SET checkpoint=NULL WHERE checkpoint IS NOT NULL
                         AND turn_id IN (SELECT t.turn_id FROM specify_turns t WHERE t.mission_id=?1
-                        AND t.seq<(SELECT seq FROM specify_turns WHERE turn_id=?2))",params![mission,id])?;
+                        AND t.seq<(SELECT seq FROM specify_turns WHERE turn_id=?2))")
+                        .bind(&mission).bind(&id).execute(&mut *db).await?;
                 }
                 if let Some(finish) = finish_unified {
                     let matched = if launch.get().is_some() {
-                        let (_, accepted) = super::unified::accepted(c, &id)?;
-                        accepted == Some(super::unified::stamp(c, &mission)?)
+                        let (_, accepted) = super::unified::accepted_sqlx(db, &id).await?;
+                        accepted == Some(super::unified::stamp_sqlx(db, &mission).await?)
                     } else {
                         true
                     };
-                    finish(c, &id, state == "completed" && matched, launch.get())?;
+                    finish(db, &id, state == "completed" && matched, launch.get()).await?;
                 }
-                crate::db::activity::finish(c, crate::db::activity::Scope::Specify, &id)?;
+                crate::db::activity::finish_sqlx(db, crate::db::activity::Scope::Specify, &id).await?;
                 if state == "completed"
                     && let Some(revision) = review
                 {
                     // A simultaneous save or Build wins. Never retarget a stale
                     // request or run the automatic draft pass over its revision.
-                    c.execute(
+                    sqlx::query(
                         "INSERT INTO toolkit_build_requests(mission_id,revision,turn_id)
                          SELECT t.mission_id,g.spec_revision,t.turn_id FROM specify_turns t
                          JOIN mission_delivery_gate g USING(mission_id)
@@ -407,11 +424,10 @@ impl Specify {
                          AND t.cancel_requested=0 AND t.revision_at_submit=?3
                          AND g.spec_revision=?3 AND g.build_id IS NULL
                          ON CONFLICT(mission_id,revision) DO NOTHING",
-                        params![id, mission, revision],
-                    )?;
+                    ).bind(&id).bind(&mission).bind(revision).execute(db).await?;
                 }
                 Ok((state == "completed", saved))
-            })
+            }))
             .await?;
         if let Some(revision) = saved {
             self.materialize(revision).await;
@@ -446,18 +462,15 @@ impl Specify {
         )
         .await;
         req.instructions = self
-            .read(move |c| {
-                let cur = store::editable(c, &mission)?;
-                if cur != n {
-                    return Err(Fault::Stale(Box::new(store::specification(c, &mission)?)));
-                }
-                let current = (n != 0)
-                    .then(|| store::revision(c, &mission, n))
-                    .transpose()?;
-                let refs = if n == 0 {
-                    Vec::new()
+            .read_sqlx(async move |db| {
+                store::check_expected_sqlx(db, &mission, n).await?;
+                let (current, refs) = if n == 0 {
+                    (None, Vec::new())
                 } else {
-                    references::load(c, &mission, n)?
+                    (
+                        Some(store::revision_sqlx(db, &mission, n).await?),
+                        references::load_sqlx(db, &mission, n).await?,
+                    )
                 };
                 let skills = skills.map_err(|_| Fault::Code("draft_failed"))?;
                 context::instructions(&draft_mission, current.as_ref(), &refs, true, &skills)
@@ -505,8 +518,12 @@ impl Specify {
         context::validate_content(&mut content)?;
         context::scope(&content, &m)?;
         let id = job.id.clone();
-        let (_, r) = self
-            .write(move |c| store::save(c, &m.mission_id, n, &content, None, Some(&id)))
+        let r = self
+            .write_sqlx(move |db| {
+                Box::pin(
+                    async move { save_leader_markdown(db, &m.mission_id, n, &content, &id).await },
+                )
+            })
             .await?;
         self.materialize(r).await;
         Ok(())
@@ -551,10 +568,17 @@ impl Specify {
                         output.push_str(&s);
                         if persist {
                             let id=id.to_owned();
-                            if self.write(move|c|{
-                                if c.execute("UPDATE specify_turns SET reply=reply || ? WHERE turn_id=? AND state='running'",params![s,id])?!=1{return Err(STORE);}
+                            if self.write_sqlx(move |db| Box::pin(async move {
+                                let change = sqlx::query(
+                                    "UPDATE specify_turns SET reply=reply || ? WHERE turn_id=? AND state='running'",
+                                )
+                                .bind(s)
+                                .bind(id)
+                                .execute(db)
+                                .await?;
+                                if change.rows_affected() != 1 {return Err(STORE);}
                                 Ok(())
-                            }).await.is_err(){write_failed=true;kill.send_replace(true);}
+                            })).await.is_err(){write_failed=true;kill.send_replace(true);}
                         }
                     }
                 },
@@ -582,4 +606,18 @@ impl Specify {
         });
         Ok((end, output))
     }
+}
+
+async fn save_leader_markdown(
+    db: &mut SqliteConnection,
+    mission: &str,
+    previous: u32,
+    content: &SpecificationContent,
+    turn: &str,
+) -> ResultOf<sakti_protocol::SpecificationRevision> {
+    let saved = store::append_revision(db, mission, previous, content, Some(turn)).await?;
+    if previous != 0 {
+        references::inherit_sqlx(db, mission, previous, saved.revision).await?;
+    }
+    Ok(saved)
 }

@@ -25,7 +25,7 @@ The current Host no longer generates checkout-local specification files. See
 | Specify | apps/host/src/missions/specify/**; apps/host/tests/specify_service.rs; apps/client/src/domains/mission/specify/**; apps/client/src/domains/mission/specify/__tests__/Specify.test.tsx |
 | Worktrees | apps/host/src/missions/build/**; apps/host/tests/builds_service.rs; apps/client/src/domains/mission/build/**; apps/client/src/domains/mission/build/__tests__/Builds.test.tsx |
 | Adapters | apps/host/src/harnesses/**; apps/host/src/agents/discovery.rs; apps/host/src/agents/validation.rs; apps/host/tests/harnesses_service.rs; apps/host/tests/agents_service.rs; apps/client/src/domains/agents/**; apps/client/src/domains/agents/__tests__/Agents.test.tsx |
-| Integrator | apps/host/src/missions/approval/** and its tests; apps/host/src/missions.rs and apps/host/sql/migrations/004-missions.sql; plan/**; services.rs/main.rs/http.rs; App.tsx, MissionScreen.tsx and other existing mission Client files; nsh.json; root manifests/locks/flake; shared contracts/fixtures/docs |
+| Integrator | apps/host/src/missions/approval/** and its tests; apps/host/src/missions.rs and apps/host/reylo/schema.sql; plan/**; services.rs/main.rs/http.rs; App.tsx, MissionScreen.tsx and other existing mission Client files; nsh.json; root manifests/locks/flake; shared contracts/fixtures/docs |
 
 Every task consumes the shared Rust types, TS declarations, fixtures and runtime
 port read-only. Each service is testable with injected callbacks from this
@@ -41,7 +41,7 @@ only when the real services are joined, not to begin implementation against fixt
 - `contracts/{agent-selection,specify,build,installation}.ts`: shared Client structural types.
 - `crates/runtime-contract/src/lib.rs`: actual non-wire async RunPort, events and
   cancellation/dispatch errors. This crate deliberately has no provider code.
-- `apps/host/sql/migrations/005-delivery-gate.sql`: shared transactional authority between Specify
+- `mission_delivery_gate`: shared transactional authority between Specify
   approval and Build authorization. It is not a worker-private schema.
 - `tests/fixtures/protocol/{specify,build,adapters}/`: common response/input cases.
 - `contracts/agents/registry-baseline.json`: snapshot of the four requested ACP
@@ -148,11 +148,9 @@ revision accessible. Show an explicit stale/conflict state in the editor.
 
 ## Shared delivery gate and race rules
 
-Apply `apps/host/sql/migrations/005-delivery-gate.sql` at schema4->5. Specify schema is5->6; Builds
-schema is6->7. Worker SQL lives at apps/host/sql/migrations/006-specify.sql and
-apps/host/sql/migrations/007-build.sql. Only the integrator changes user_version, under the existing Host
-process lock. Both services require schemas already applied; their test databases
-apply the shared gate plus owned schema and a minimal Mission fixture.
+Reylo creates the delivery gate and the Specify and Build tables before either
+service starts. Standalone tests install a subset of those tables with a Mission
+fixture.
 
 Specify creates a gate row on first save, owns spec_revision/approved_revision,
 and updates it in the same transaction as revision/approval writes. Builds alone

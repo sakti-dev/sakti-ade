@@ -13,7 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use sakti_protocol::AgentSelection;
 use sakti_runtime_contract::prompts;
 use sakti_runtime_contract::{ContextExchange, RunEvent, RunPurpose, RunRequest};
@@ -51,8 +51,8 @@ enum Error {
     Store,
 }
 
-impl From<rusqlite::Error> for Error {
-    fn from(_: rusqlite::Error) -> Self {
+impl From<sqlx::Error> for Error {
+    fn from(_: sqlx::Error) -> Self {
         Self::Store
     }
 }
@@ -324,28 +324,25 @@ fn routes(service: Service) -> Router {
         .with_state(service)
 }
 
-fn mission_id(conn: &Connection, project: &str) -> rusqlite::Result<Option<String>> {
-    conn.query_row(
-        "SELECT mission_id FROM onboarding_missions WHERE project_id=?",
-        [project],
-        |row| row.get(0),
-    )
-    .optional()
+const MISSION_ID: &str = "SELECT mission_id FROM onboarding_missions WHERE project_id=?";
+const CHECKOUT: &str = "SELECT root_path, common_dir FROM projects WHERE project_id=?";
+const SESSION_DOCUMENT: &str = "SELECT document FROM project_onboarding WHERE project_id=?";
+
+async fn mission_id(conn: &mut SqliteConnection, project: &str) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(MISSION_ID)
+        .bind(project)
+        .fetch_optional(conn)
+        .await
 }
 
 async fn mission_project(service: &Service, id: String) -> Result<String> {
-    let root = service.root.clone();
-    blocking(move || {
-        let conn = db::open(root.join("host.sqlite3"), db::Policy::Observation)?;
-        conn.query_row(
-            "SELECT project_id FROM onboarding_missions WHERE mission_id=?",
-            [&id],
-            |row| row.get(0),
-        )
-        .optional()?
+    let mut db =
+        db::connect_sqlite(&service.root.join("host.sqlite3"), db::Policy::Observation).await?;
+    sqlx::query_scalar("SELECT project_id FROM onboarding_missions WHERE mission_id=?")
+        .bind(id)
+        .fetch_optional(&mut db)
+        .await?
         .ok_or(Error::Unknown)
-    })
-    .await
 }
 
 async fn mission_status(
@@ -365,33 +362,38 @@ async fn mission_mutate(
     mutate(State(service), RoutePath(project), Json(action)).await
 }
 
-fn checkout(conn: &Connection, project: &str) -> Result<GitCheckout> {
-    let (path, common): (String, String) = conn
-        .query_row(
-            "SELECT root_path, common_dir FROM projects WHERE project_id=?",
-            [project],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?
-        .ok_or(Error::Unknown)?;
+async fn checkout_row(conn: &mut SqliteConnection, project: &str) -> Result<(String, String)> {
+    sqlx::query_as(CHECKOUT)
+        .bind(project)
+        .fetch_optional(conn)
+        .await?
+        .ok_or(Error::Unknown)
+}
+
+async fn checkout(conn: &mut SqliteConnection, project: &str) -> Result<GitCheckout> {
+    let (path, common) = checkout_row(conn, project).await?;
+    blocking(move || checked_checkout(&path, &common)).await
+}
+
+fn checked_checkout(path: &str, common: &str) -> Result<GitCheckout> {
     let repo =
-        crate::projects::git::checkout(std::path::Path::new(&path)).map_err(|_| Error::Conflict)?;
-    if repo.root.as_os_str() != path.as_str() || repo.common_dir.as_os_str() != common.as_str() {
+        crate::projects::git::checkout(std::path::Path::new(path)).map_err(|_| Error::Conflict)?;
+    if repo.root.as_os_str() != path || repo.common_dir.as_os_str() != common {
         return Err(Error::Conflict);
     }
     Ok(repo)
 }
 
-fn load(conn: &Connection, project: &str) -> Result<Option<Session>> {
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT document FROM project_onboarding WHERE project_id=?",
-            [project],
-            |r| r.get(0),
-        )
-        .optional()?;
+async fn load(conn: &mut SqliteConnection, project: &str) -> Result<Option<Session>> {
+    let raw: Option<String> = sqlx::query_scalar(SESSION_DOCUMENT)
+        .bind(project)
+        .fetch_optional(conn)
+        .await?;
+    decode_session(raw.as_deref())
+}
+
+fn decode_session(raw: Option<&str>) -> Result<Option<Session>> {
     let mut session: Option<Session> = raw
-        .as_deref()
         .map(serde_json::from_str)
         .transpose()
         .map_err(Error::from)?;
@@ -405,22 +407,34 @@ fn load(conn: &Connection, project: &str) -> Result<Option<Session>> {
     Ok(session)
 }
 
-fn save(conn: &Connection, project: &str, session: &Session) -> Result<()> {
-    conn.execute(
+async fn save(conn: &mut SqliteConnection, project: &str, session: &Session) -> Result<()> {
+    sqlx::query(
         "INSERT INTO project_onboarding VALUES (?1,?2) ON CONFLICT(project_id) DO UPDATE SET document=excluded.document",
-        (project, serde_json::to_string(session)?),
-    )?;
+    )
+    .bind(project)
+    .bind(serde_json::to_string(session)?)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
-fn publish_reply(conn: &Connection, project: &str, attempt: &str, text: &str) -> Result<()> {
-    conn.execute(
+async fn publish_reply(
+    conn: &mut SqliteConnection,
+    project: &str,
+    attempt: &str,
+    text: &str,
+) -> Result<()> {
+    sqlx::query(
         "UPDATE project_onboarding
          SET document=json_set(document, '$.history[#-1].assistant', ?3)
          WHERE project_id=?1 AND json_extract(document, '$.attempt')=?2
            AND json_extract(document, '$.state')='running'",
-        rusqlite::params![project, attempt, text],
-    )?;
+    )
+    .bind(project)
+    .bind(attempt)
+    .bind(text)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
@@ -448,12 +462,10 @@ async fn collect_reply(
                 None => return (text, overflow),
             },
             _ = flush.tick(), if dirty => {
-                let (root, project, active_attempt, snapshot) =
-                    (root.clone(), project.to_owned(), attempt.to_owned(), text.clone());
-                let result = blocking(move || {
-                    let conn = db::open(root.join("host.sqlite3"), db::Policy::Delivery)?;
-                    publish_reply(&conn, &project, &active_attempt, &snapshot)
-                }).await;
+                let result = async {
+                    let mut conn = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::Delivery).await?;
+                    publish_reply(&mut conn, project, attempt, &text).await
+                }.await;
                 dirty = result.is_err();
                 if dirty {
                     tracing::warn!(event = "onboarding_partial_save_failed", %attempt);
@@ -467,10 +479,33 @@ async fn status(
     State(service): State<Service>,
     RoutePath(project): RoutePath<String>,
 ) -> Result<Json<Value>> {
+    let mut db =
+        db::connect_sqlite(&service.root.join("host.sqlite3"), db::Policy::Observation).await?;
+    let mut tx = db.begin().await?;
+    let raw: Option<String> = sqlx::query_scalar(SESSION_DOCUMENT)
+        .bind(&project)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let session = decode_session(raw.as_deref())?;
+    let mission_id: Option<String> = sqlx::query_scalar(MISSION_ID)
+        .bind(&project)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let validate_checkout = session.as_ref().is_none_or(|session| {
+        session.worktree_path.is_some() && !matches!(session.state, Phase::Done | Phase::Cancelled)
+    });
+    let checkout = if validate_checkout {
+        let (path, common): (String, String) = sqlx::query_as(CHECKOUT)
+            .bind(&project)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::Unknown)?;
+        Some((path, common))
+    } else {
+        None
+    };
+    tx.commit().await?;
     blocking(move || {
-        let conn = db::open(service.root.join("host.sqlite3"), db::Policy::Observation)?;
-        let session = load(&conn, &project)?;
-        let mission_id = mission_id(&conn, &project)?;
         if let Some(session) = session {
             let mut visible = json!({
                 "state": session.state, "attempt": session.attempt, "history": session.history,
@@ -486,13 +521,14 @@ async fn status(
                 visible["changes"]=ready.diff.snapshot.clone();
                 visible["summary"]=json!(ready.summary);
             }
-            if let Some(path)=&session.worktree_path && !matches!(session.state,Phase::Done|Phase::Cancelled) {
-                let repo=checkout(&conn,&project)?;
-                git::identify(&repo,path)?;
+            if let (Some(worktree), Some((path, common))) = (&session.worktree_path, checkout) {
+                let repo = checked_checkout(&path, &common)?;
+                git::identify(&repo, worktree)?;
             }
             return Ok(Json(json!({"mission_id":mission_id,"session":visible})));
         }
-        let repo = checkout(&conn, &project)?;
+        let (path, common) = checkout.ok_or(Error::Unknown)?;
+        let repo = checked_checkout(&path, &common)?;
         let (agents, config) = git::existing_setup(&repo.root)?;
         // Legacy Clients auto-start when the preflight entries are empty.
         // Real dirty evidence is captured at Start, not exposed as a modal.
@@ -510,11 +546,12 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
         .map_err(|_| Error::Store)?
 }
 
-fn insert_mission(conn: &Connection, project: &str, mission: &str) -> Result<()> {
-    conn.execute(
-        "INSERT INTO onboarding_missions(mission_id,project_id) VALUES(?,?)",
-        (mission, project),
-    )?;
+async fn insert_mission(conn: &mut SqliteConnection, project: &str, mission: &str) -> Result<()> {
+    sqlx::query("INSERT INTO onboarding_missions(mission_id,project_id) VALUES(?,?)")
+        .bind(mission)
+        .bind(project)
+        .execute(conn)
+        .await?;
     Ok(())
 }
 
@@ -590,14 +627,18 @@ async fn mutate_owned(
         {
             // Persist the human stop *before* notifying the owner. A disconnected
             // HTTP waiter or a Host crash must not turn Cancel into a retry.
-            let (root, key, id) = (service.root.clone(), project.clone(), id);
-            blocking(move || {
-                let c = db::open(root.join("host.sqlite3"), db::Policy::Delivery)?;
-                c.execute("UPDATE project_onboarding SET document=json_set(document,'$.stop_requested',json('true'))
-                    WHERE project_id=? AND json_extract(document,'$.attempt')=?
-                      AND json_extract(document,'$.state')='running'", (&key,&id))?;
-                Ok(())
-            }).await?;
+            let mut db =
+                db::connect_sqlite(&service.root.join("host.sqlite3"), db::Policy::Delivery)
+                    .await?;
+            sqlx::query(
+                "UPDATE project_onboarding SET document=json_set(document,'$.stop_requested',json('true'))
+                 WHERE project_id=? AND json_extract(document,'$.attempt')=?
+                   AND json_extract(document,'$.state')='running'",
+            )
+            .bind(&project)
+            .bind(id)
+            .execute(&mut db)
+            .await?;
             cancel.send_replace(true);
             finished
                 .wait_for(|done| *done)
@@ -607,56 +648,81 @@ async fn mutate_owned(
     }
     let root = service.root.clone();
     let key = project.clone();
-    let (id, next) = blocking(move || {
-        let mut conn = db::open(root.join("host.sqlite3"), db::Policy::Delivery)?;
-        let repo = checkout(&conn, &key)?;
-        let saved = load(&conn, &key)?;
-        let existing = mission_id(&conn, &key)?;
+    let (id, next) = async {
+        let mut conn = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::Delivery).await?;
+        let repo = checkout(&mut conn, &key).await?;
+        let saved = load(&mut conn, &key).await?;
+        let existing = mission_id(&mut conn, &key).await?;
         let id = match existing {
             Some(id) => id,
-            None if matches!(&action, Action::Prepare { .. }|Action::Start { .. }) => {
+            None if matches!(&action, Action::Prepare { .. } | Action::Start { .. }) => {
                 let id = Uuid::new_v4().to_string();
-                insert_mission(&conn, &key, &id)?;
+                insert_mission(&mut conn, &key, &id).await?;
                 id
             }
             _ => return Err(Error::Unknown),
         };
-        let mission = Uuid::parse_str(&id).ok().filter(|parsed| parsed.to_string() == id)
+        let mission = Uuid::parse_str(&id)
+            .ok()
+            .filter(|parsed| parsed.to_string() == id)
             .ok_or(Error::Conflict)?;
         let path = root.join("onboarding-worktrees").join(&id);
-        if let Some(s) = &saved && let Some(p) = &s.worktree_path {
+        if let Some(s) = &saved
+            && let Some(p) = &s.worktree_path
+        {
             if p != &path {
                 return Err(Error::Conflict);
             }
-            if path.try_exists().map_err(|_| Error::Conflict)? && s.worktree_identity.is_some_and(|identity| worktree_identity(&path).ok() != Some(identity)) {
-                return Err(Error::Conflict);
-            }
+            let check_path = path.clone();
+            let expected_identity = s.worktree_identity;
+            blocking(move || {
+                if check_path.try_exists().map_err(|_| Error::Conflict)?
+                    && expected_identity.is_some_and(|identity| {
+                        worktree_identity(&check_path).ok() != Some(identity)
+                    })
+                {
+                    return Err(Error::Conflict);
+                }
+                Ok(())
+            })
+            .await?;
         }
-        let (mut session, prompt) = match action {
+        let (session, prompt) = match action {
             Action::Prepare { .. } if saved.is_some() => return Ok((id, Next::Idle("prepared"))),
-            Action::Start { commit_existing: true, .. } => return Err(Error::Conflict),
+            Action::Start {
+                commit_existing: true,
+                ..
+            } => return Err(Error::Conflict),
             Action::Prepare { permission_mode } | Action::Start { permission_mode, .. } => {
                 if saved.is_some() {
                     return Err(Error::Conflict);
                 }
-                let mut session = start_session(&repo, &path)?;
+                let start_repo = repo.clone();
+                let start_path = path.clone();
+                let mut session = blocking(move || start_session(&start_repo, &start_path)).await?;
                 session.permission_mode = permission_mode.unwrap_or_else(default_permission_mode);
                 (session, prompts::onboarding_kickoff().to_owned())
             }
             Action::Message { text, .. } => {
                 let mut s = saved.ok_or(Error::Conflict)?;
-                let unsettled_tools: bool = conn.query_row(
+                let unsettled_tools: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM codemode_pending_approvals
                      WHERE scope='onboarding' AND conversation_id=?1 AND status='pending')
                      OR EXISTS(SELECT 1 FROM codemode_runs
                      WHERE scope='onboarding' AND conversation_id=?1 AND status='running')",
-                    [&id], |r| r.get(0),
-                )?;
+                )
+                .bind(&id)
+                .fetch_one(&mut conn)
+                .await?;
                 if unsettled_tools {
                     return Err(Error::Unsettled);
                 }
-                if s.pending_dirty_commit.as_ref().is_some_and(|p| p.authorized_oid.is_some()) || s.integration_oid.is_some()
-                    || !matches!(s.state, Phase::Ready|Phase::Discussing|Phase::Failed) {
+                if s.pending_dirty_commit
+                    .as_ref()
+                    .is_some_and(|p| p.authorized_oid.is_some())
+                    || s.integration_oid.is_some()
+                    || !matches!(s.state, Phase::Ready | Phase::Discussing | Phase::Failed)
+                {
                     return Err(Error::Conflict);
                 }
                 if text.trim().is_empty() || text.len() > 8192 {
@@ -665,13 +731,33 @@ async fn mutate_owned(
                 // Legacy drafts must never be silently replaced. Older confirmed
                 // reviews point at a differently named worktree; require recovery.
                 if s.worktree_path.is_none() {
-                    let old: bool = conn.query_row("SELECT coalesce(json_extract(document,'$.review.confirmed'),0) FROM project_onboarding WHERE project_id=?", [&key], |r| r.get(0))?;
-                    if old || s.base_commit.as_ref().is_some_and(|b|!b.is_empty() && b != &repo.commit) || s.branch != git::branch(&repo)? {
-                        return Err(Error::Conflict);
-                    }
-                    s.base_commit = Some(git::create_worktree(&repo, &path)?);
+                    let old: bool = sqlx::query_scalar(
+                        "SELECT coalesce(json_extract(document,'$.review.confirmed'),0) FROM project_onboarding WHERE project_id=?",
+                    )
+                    .bind(&key)
+                    .fetch_one(&mut conn)
+                    .await?;
+                    let base_commit = s.base_commit.clone();
+                    let expected_branch = s.branch.clone();
+                    let wt_repo = repo.clone();
+                    let wt_path = path.clone();
+                    let (base, identity) = blocking(move || {
+                        if old
+                            || base_commit
+                                .as_ref()
+                                .is_some_and(|b| !b.is_empty() && b != &wt_repo.commit)
+                            || expected_branch != git::branch(&wt_repo)?
+                        {
+                            return Err(Error::Conflict);
+                        }
+                        let base = git::create_worktree(&wt_repo, &wt_path)?;
+                        let identity = worktree_identity(&wt_path)?;
+                        Ok((base, identity))
+                    })
+                    .await?;
+                    s.base_commit = Some(base);
                     s.worktree_path = Some(path.clone());
-                    s.worktree_identity = Some(worktree_identity(&path)?);
+                    s.worktree_identity = Some(identity);
                 }
                 // A new picker choice is not a rejection or approval. Retain the
                 // staged proposal and review evidence; only a fresh ready tool
@@ -679,10 +765,16 @@ async fn mutate_owned(
                 // Recovery fences govern replay. For a new message after an
                 // interrupted turn, start from completed exchanges and the
                 // saved draft without reopening an ambiguous provider session.
-                let legacy_unknown = s.state == Phase::Failed && s.admission.is_none()
+                let legacy_unknown = s.state == Phase::Failed
+                    && s.admission.is_none()
                     && (s.recovery.as_ref().is_some_and(|e| e.witness.is_none())
-                        || s.notice.as_deref() == Some("Host restarted. Send a message to continue."));
-                if s.uncertain_dispatch || s.restart_interrupted || s.stop_requested || legacy_unknown {
+                        || s.notice.as_deref()
+                            == Some("Host restarted. Send a message to continue."));
+                if s.uncertain_dispatch
+                    || s.restart_interrupted
+                    || s.stop_requested
+                    || legacy_unknown
+                {
                     s.position = None;
                     s.native_checkpoint = None;
                     s.pi_checkpoint = None;
@@ -690,30 +782,38 @@ async fn mutate_owned(
                 }
                 (s, text)
             }
-            Action::SetPermissionMode { attempt, permission_mode } => {
+            Action::SetPermissionMode {
+                attempt,
+                permission_mode,
+            } => {
                 let mut s = saved.ok_or(Error::Conflict)?;
-                if s.attempt != attempt || s.integration_oid.is_some()
-                    || !matches!(s.state, Phase::Ready | Phase::Discussing | Phase::Failed) {
+                if s.attempt != attempt
+                    || s.integration_oid.is_some()
+                    || !matches!(s.state, Phase::Ready | Phase::Discussing | Phase::Failed)
+                {
                     return Err(Error::Conflict);
                 }
                 s.permission_mode = permission_mode;
-                save(&conn, &key, &s)?;
+                save(&mut conn, &key, &s).await?;
                 return Ok((id, Next::Idle("permission_mode_saved")));
             }
             Action::Confirm { proposal_id } => {
                 let mut s = saved.ok_or(Error::Conflict)?;
-                confirm(&conn, &key, &repo, &path, &mut s, &proposal_id)?;
+                confirm(&mut conn, &key, &repo, &path, &mut s, &proposal_id).await?;
                 return Ok((id, Next::Idle("confirmed")));
             }
             Action::Reject { proposal_id } => {
                 let mut s = saved.ok_or(Error::Conflict)?;
                 let p = s.pending_dirty_commit.as_ref().ok_or(Error::Conflict)?;
-                if p.id != proposal_id || p.authorized_oid.is_some() || s.state != Phase::Discussing {
+                if p.id != proposal_id
+                    || p.authorized_oid.is_some()
+                    || s.state != Phase::Discussing
+                {
                     return Err(Error::Conflict);
                 }
                 s.pending_dirty_commit = None;
                 s.notice = Some("Existing checkout changes were left untouched.".into());
-                save(&conn, &key, &s)?;
+                save(&mut conn, &key, &s).await?;
                 return Ok((id, Next::Idle("rejected")));
             }
             Action::Complete { attempt } => {
@@ -721,12 +821,19 @@ async fn mutate_owned(
                 if s.attempt != attempt {
                     return Err(Error::Conflict);
                 }
-                complete(&mut conn, &root, &key, &repo, &path, &mut s)?;
+                complete(&mut conn, &root, &key, &repo, &path, &mut s).await?;
                 return Ok((id, Next::Idle("complete")));
             }
             Action::Cancel { attempt } => {
                 let mut s = saved.ok_or(Error::Conflict)?;
-                if s.attempt != attempt || s.state == Phase::Done || s.integration_oid.is_some() || s.pending_dirty_commit.as_ref().and_then(|p| p.authorized_oid.as_deref()).is_some_and(|oid| oid != repo.commit) {
+                if s.attempt != attempt
+                    || s.state == Phase::Done
+                    || s.integration_oid.is_some()
+                    || s.pending_dirty_commit
+                        .as_ref()
+                        .and_then(|p| p.authorized_oid.as_deref())
+                        .is_some_and(|oid| oid != repo.commit)
+                {
                     return Err(Error::Conflict);
                 }
                 if s.state == Phase::Cancelled && s.worktree_path.is_none() {
@@ -738,23 +845,40 @@ async fn mutate_owned(
                 s.state = Phase::Cancelled;
                 s.ready_payload = None;
                 s.pending_dirty_commit = None;
-                save(&conn, &key, &s)?;
-                cleanup(&conn, &key, &repo, &path, &mut s)?;
+                save(&mut conn, &key, &s).await?;
+                cleanup(&mut conn, &key, repo, path, &mut s).await?;
                 return Ok((id, Next::Idle("cancelled")));
             }
             Action::Stop { attempt } => {
                 let s = saved.ok_or(Error::Conflict)?;
-                if s.attempt != attempt || s.state == Phase::Running
-                    || s.stop_requested || s.uncertain_dispatch || s.restart_interrupted {
+                if s.attempt != attempt
+                    || s.state == Phase::Running
+                    || s.stop_requested
+                    || s.uncertain_dispatch
+                    || s.restart_interrupted
+                {
                     return Err(Error::Unsettled);
                 }
                 return Ok((id, Next::Idle("stopped")));
             }
         };
-        let next = prepare_turn(&conn, &root, &key, mission, path, repo, &mut session, selection.ok_or(Error::Runtime)?, prompt, false)?;
-        save(&conn, &key, &session)?;
+        let (session, next) = prepare_turn(
+            &mut conn,
+            &root,
+            &key,
+            mission,
+            path,
+            repo,
+            session,
+            selection.ok_or(Error::Runtime)?,
+            prompt,
+            false,
+        )
+        .await?;
+        save(&mut conn, &key, &session).await?;
         Ok((id, next))
-    }).await?;
+    }
+    .await?;
     match next {
         Next::Idle(status) => Ok((
             StatusCode::OK,
@@ -771,169 +895,179 @@ async fn mutate_owned(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_turn(
-    conn: &Connection,
+async fn prepare_turn(
+    conn: &mut SqliteConnection,
     root: &std::path::Path,
     key: &str,
     mission: Uuid,
     path: PathBuf,
     repo: GitCheckout,
-    session: &mut Session,
+    mut session: Session,
     selection: AgentSelection,
     prompt: String,
     continuation: bool,
-) -> Result<Next> {
-    let base = session.base_commit.clone().ok_or(Error::Conflict)?;
-    if git::identify(&repo, &path)?.commit != base {
-        return Err(Error::Conflict);
-    }
-    let dirty = git::changes(&repo)?;
-    let checkout_ids = codemode::CheckoutIds::read(&repo, &path)?;
-    let dirty_context = session::main_context(&git::branch(&repo)?, &repo.commit, &base, &dirty);
+) -> Result<(Session, Next)> {
     let skills = workflow_skills::round(conn, root)
+        .await
         .map_or_else(|| "No enabled managed skills.".into(), |(_, text)| text);
-    let mut other_roots = conn
-        .prepare("SELECT root_path FROM projects ORDER BY project_id")?
-        .query_map([], |r| r.get::<_, String>(0).map(PathBuf::from))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut other_roots: Vec<PathBuf> =
+        sqlx::query_scalar::<_, String>("SELECT root_path FROM projects ORDER BY project_id")
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
     other_roots.sort();
-    let name = project_name(conn, key)?;
-    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
-    let agent = selection.configuration.agent_id.as_str();
-    let cwd = match agent {
-        "pi" => crate::harnesses::toolkits::codemode::port::onboarding_pi_cwd(root, mission),
-        "codex" | "mistral-vibe" => root.join(format!("onboarding-{agent}-{mission}")),
-        _ => return Err(Error::Runtime),
-    };
-    let current_row = if continuation { 1 } else { 0 };
-    let incomplete = session
-        .history
-        .iter()
-        .take(session.history.len().saturating_sub(current_row))
-        .filter(|e| e.completed != Some(true))
-        .count();
-    let context = session::prompt_context(session, key, &name, dirty_context, incomplete);
-    let authority = json!({
-        "v":1, "role":"onboarding", "mission":mission.to_string(), "project":key, "name":name, "home":home_dir, "main":repo.root,
-        "common":repo.common_dir, "main_identity":checkout_ids.main,
-        "common_identity":checkout_ids.common,
-        "branch":session.branch, "base":base, "worktree":path, "worktree_identity":checkout_ids.draft,
-        "other_roots":other_roots, "mode":session.permission_mode,
-        "workflow":session.workflow, "draft_skills":session.draft_workflow_skills,
-    });
-    let native = session::Prepared::new(
-        session,
-        mission,
-        &selection,
-        authority,
-        context,
-        continuation,
-    )?;
-    // A stored legacy checkpoint without verified coverage is never reopened.
-    // Superseding an ordinary exchange may drop an inapplicable Pi seal, but
-    // explicit recovery must match the original document and seal unmodified.
-    if continuation
-        && session.pi_checkpoint.as_ref().is_some_and(|cp| {
-            native.plan.previous.is_none() || cp.runtime.as_deref() == Some("pi-native-rpc-v1")
-        })
-    {
-        return Err(Error::Conflict);
-    }
-    if !continuation {
-        session.dispatch_binding = None;
-    }
-    if !continuation && native.plan.previous.is_none() {
-        session.pi_checkpoint = None;
-    }
-    let admission = session::rev(&serde_json::to_vec(&json!([
-        native.position,
-        skills,
-        selection,
-        prompts::onboarding_standing()
-    ]))?);
-    if continuation
-        && session
-            .admission
-            .as_ref()
-            .is_some_and(|old| old != &admission)
-    {
-        return Err(Error::Conflict);
-    }
-    let seal = recovery::Seal::capture(session, &repo, &path, &dirty, &selection);
-    if continuation
-        && session
-            .recovery
-            .as_ref()
-            .and_then(|e| e.seal.as_ref())
-            .is_none_or(|old| Some(old) != seal.as_ref())
-    {
-        return Err(Error::Conflict);
-    }
-    session.dirty_checkout = (!dirty.entries.is_empty()).then_some(dirty);
-    session.admission = Some(admission);
-    let attempt = Uuid::new_v4().to_string();
-    use std::os::unix::fs::DirBuilderExt;
-    match fs::DirBuilder::new().mode(0o700).create(&cwd) {
-        Ok(()) => (),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
-        Err(_) => return Err(Error::Store),
-    }
-    crate::harnesses::roles::private_empty(&cwd).map_err(|_| Error::Conflict)?;
-    let history = session::history(session);
-    let policy = Arc::new(crate::harnesses::toolkits::workspace::paths::PathPolicy {
-        role: codemode::ROLE,
-        host_data_dir: root.to_owned(),
-        home_dir,
-        projects: vec![crate::harnesses::toolkits::workspace::paths::ProjectMount {
-            project_id: key.to_owned(),
-            name,
-            worktree_root: path,
-            pinned_commit: None,
-        }],
-        other_registered_project_roots: other_roots,
-        allowed_external_roots: None,
-    });
-    let turn = Turn {
-        checkout_ids,
-        continuation,
-        permission_mode: session.permission_mode,
-        draft_workflow_skills: session.draft_workflow_skills.clone(),
-        repo,
-        base,
-        branch: session.branch.clone(),
-        policy,
-        native,
-    };
-    session.attempt = attempt.clone();
-    session.state = Phase::Running;
-    session.notice = None;
-    session.restart_interrupted = false;
-    session.stop_requested = false;
-    session.recovery = Some(recovery::Evidence::armed(seal));
-    if continuation {
-        let entry = session.history.last_mut().ok_or(Error::Conflict)?;
-        entry.continuation_ids.push(attempt.clone());
-    } else {
-        session.history.push(Exchange {
-            continuation_ids: vec![],
-            turn_id: Some(attempt.clone()),
-            selection: Some(selection.clone()),
-            completed: Some(false),
-            user: prompt.clone(),
-            assistant: String::new(),
+    let name = project_name(conn, key).await?;
+    let root = root.to_owned();
+    let key = key.to_owned();
+    blocking(move || {
+        let base = session.base_commit.clone().ok_or(Error::Conflict)?;
+        if git::identify(&repo, &path)?.commit != base {
+            return Err(Error::Conflict);
+        }
+        let dirty = git::changes(&repo)?;
+        let checkout_ids = codemode::CheckoutIds::read(&repo, &path)?;
+        let dirty_context =
+            session::main_context(&git::branch(&repo)?, &repo.commit, &base, &dirty);
+        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+        let agent = selection.configuration.agent_id.as_str();
+        let cwd = match agent {
+            "pi" => crate::harnesses::toolkits::codemode::port::onboarding_pi_cwd(&root, mission),
+            "codex" | "mistral-vibe" => root.join(format!("onboarding-{agent}-{mission}")),
+            _ => return Err(Error::Runtime),
+        };
+        let current_row = if continuation { 1 } else { 0 };
+        let incomplete = session
+            .history
+            .iter()
+            .take(session.history.len().saturating_sub(current_row))
+            .filter(|e| e.completed != Some(true))
+            .count();
+        let context = session::prompt_context(&session, &key, &name, dirty_context, incomplete);
+        let authority = json!({
+            "v":1, "role":"onboarding", "mission":mission.to_string(), "project":key, "name":name, "home":home_dir, "main":repo.root,
+            "common":repo.common_dir, "main_identity":checkout_ids.main,
+            "common_identity":checkout_ids.common,
+            "branch":session.branch, "base":base, "worktree":path, "worktree_identity":checkout_ids.draft,
+            "other_roots":other_roots, "mode":session.permission_mode,
+            "workflow":session.workflow, "draft_skills":session.draft_workflow_skills,
         });
-    }
-    let request = RunRequest {
-        attempt_id: attempt,
-        selection,
-        data_dir: root.to_owned(),
-        cwd,
-        purpose: RunPurpose::Onboarding,
-        instructions: prompts::onboarding_turn(&skills),
-        history,
-        prompt,
-    };
-    Ok(Next::Run(Box::new(request), Box::new(turn)))
+        let native = session::Prepared::new(
+            &session,
+            mission,
+            &selection,
+            authority,
+            context,
+            continuation,
+        )?;
+        // A stored legacy checkpoint without verified coverage is never reopened.
+        // Superseding an ordinary exchange may drop an inapplicable Pi seal, but
+        // explicit recovery must match the original document and seal unmodified.
+        if continuation
+            && session.pi_checkpoint.as_ref().is_some_and(|cp| {
+                native.plan.previous.is_none() || cp.runtime.as_deref() == Some("pi-native-rpc-v1")
+            })
+        {
+            return Err(Error::Conflict);
+        }
+        if !continuation {
+            session.dispatch_binding = None;
+        }
+        if !continuation && native.plan.previous.is_none() {
+            session.pi_checkpoint = None;
+        }
+        let admission = session::rev(&serde_json::to_vec(&json!([
+            native.position,
+            skills,
+            selection,
+            prompts::onboarding_standing()
+        ]))?);
+        if continuation
+            && session
+                .admission
+                .as_ref()
+                .is_some_and(|old| old != &admission)
+        {
+            return Err(Error::Conflict);
+        }
+        let seal = recovery::Seal::capture(&session, &repo, &path, &dirty, &selection);
+        if continuation
+            && session
+                .recovery
+                .as_ref()
+                .and_then(|e| e.seal.as_ref())
+                .is_none_or(|old| Some(old) != seal.as_ref())
+        {
+            return Err(Error::Conflict);
+        }
+        session.dirty_checkout = (!dirty.entries.is_empty()).then_some(dirty);
+        session.admission = Some(admission);
+        let attempt = Uuid::new_v4().to_string();
+        use std::os::unix::fs::DirBuilderExt;
+        match fs::DirBuilder::new().mode(0o700).create(&cwd) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(_) => return Err(Error::Store),
+        }
+        crate::harnesses::roles::private_empty(&cwd).map_err(|_| Error::Conflict)?;
+        let history = session::history(&session);
+        let policy = Arc::new(crate::harnesses::toolkits::workspace::paths::PathPolicy {
+            role: codemode::ROLE,
+            host_data_dir: root.clone(),
+            home_dir,
+            projects: vec![crate::harnesses::toolkits::workspace::paths::ProjectMount {
+                project_id: key,
+                name,
+                worktree_root: path,
+                pinned_commit: None,
+            }],
+            other_registered_project_roots: other_roots,
+            allowed_external_roots: None,
+        });
+        let turn = Turn {
+            checkout_ids,
+            continuation,
+            permission_mode: session.permission_mode,
+            draft_workflow_skills: session.draft_workflow_skills.clone(),
+            repo,
+            base,
+            branch: session.branch.clone(),
+            policy,
+            native,
+        };
+        session.attempt = attempt.clone();
+        session.state = Phase::Running;
+        session.notice = None;
+        session.restart_interrupted = false;
+        session.stop_requested = false;
+        session.recovery = Some(recovery::Evidence::armed(seal));
+        if continuation {
+            let entry = session.history.last_mut().ok_or(Error::Conflict)?;
+            entry.continuation_ids.push(attempt.clone());
+        } else {
+            session.history.push(Exchange {
+                continuation_ids: vec![],
+                turn_id: Some(attempt.clone()),
+                selection: Some(selection.clone()),
+                completed: Some(false),
+                user: prompt.clone(),
+                assistant: String::new(),
+            });
+        }
+        let request = RunRequest {
+            attempt_id: attempt,
+            selection,
+            data_dir: root,
+            cwd,
+            purpose: RunPurpose::Onboarding,
+            instructions: prompts::onboarding_turn(&skills),
+            history,
+            prompt,
+        };
+        Ok((session, Next::Run(Box::new(request), Box::new(turn))))
+    })
+    .await
 }
 
 async fn launch(
@@ -974,11 +1108,12 @@ async fn launch(
     });
 }
 
-fn project_name(conn: &Connection, key: &str) -> Result<String> {
+async fn project_name(conn: &mut SqliteConnection, key: &str) -> Result<String> {
     Ok(
-        conn.query_row("SELECT name FROM projects WHERE project_id=?", [key], |r| {
-            r.get(0)
-        })?,
+        sqlx::query_scalar("SELECT name FROM projects WHERE project_id=?")
+            .bind(key)
+            .fetch_one(conn)
+            .await?,
     )
 }
 
@@ -991,28 +1126,32 @@ fn worktree_identity(path: &std::path::Path) -> Result<(u64, u64)> {
     Ok((m.dev(), m.ino()))
 }
 
-fn cleanup(
-    conn: &Connection,
+async fn cleanup(
+    conn: &mut SqliteConnection,
     key: &str,
-    repo: &GitCheckout,
-    path: &std::path::Path,
+    repo: GitCheckout,
+    path: PathBuf,
     s: &mut Session,
 ) -> Result<()> {
     if s.worktree_path.is_none() {
         return Ok(());
     }
-    if s.worktree_path.as_deref() != Some(path) {
+    if s.worktree_path.as_deref() != Some(path.as_path()) {
         return Err(Error::Conflict);
     }
-    if path.try_exists().map_err(|_| Error::Conflict)?
-        && s.worktree_identity != Some(worktree_identity(path)?)
-    {
-        return Err(Error::Conflict);
-    }
-    git::remove_worktree(repo, path)?;
+    let expected_identity = s.worktree_identity;
+    blocking(move || {
+        if path.try_exists().map_err(|_| Error::Conflict)?
+            && expected_identity != Some(worktree_identity(&path)?)
+        {
+            return Err(Error::Conflict);
+        }
+        git::remove_worktree(&repo, &path)
+    })
+    .await?;
     s.worktree_path = None;
     s.worktree_identity = None;
-    save(conn, key, s)
+    save(conn, key, s).await
 }
 
 fn default_permission_mode() -> PermissionMode {
@@ -1055,8 +1194,8 @@ fn start_session(repo: &GitCheckout, path: &std::path::Path) -> Result<Session> 
     })
 }
 
-fn confirm(
-    conn: &Connection,
+async fn confirm(
+    conn: &mut SqliteConnection,
     key: &str,
     repo: &GitCheckout,
     path: &std::path::Path,
@@ -1069,10 +1208,11 @@ fn confirm(
     {
         return Ok(());
     }
-    if s.state != Phase::Discussing
-        || s.worktree_path.as_deref() != Some(path)
-        || git::branch(repo)? != s.branch
-    {
+    let branch_repo = repo.clone();
+    let expected_branch = s.branch.clone();
+    let matches_branch =
+        blocking(move || Ok(git::branch(&branch_repo)? == expected_branch)).await?;
+    if s.state != Phase::Discussing || s.worktree_path.as_deref() != Some(path) || !matches_branch {
         return Err(Error::Conflict);
     }
     let base = s.base_commit.clone().ok_or(Error::Conflict)?;
@@ -1085,26 +1225,51 @@ fn confirm(
     let target = match p.authorized_oid {
         Some(oid) => oid,
         None => {
-            // Refuse before committing if any isolated draft bytes would be displaced.
-            if repo.commit != base
-                || git::identify(repo, path)?.commit != base
-                || !git::pristine(path)?
-            {
-                return Err(Error::Conflict);
-            }
-            let oid = git::dirty_candidate(repo, &p.notice.token, &p.message)?;
+            let repo = repo.clone();
+            let path = path.to_owned();
+            let base = base.clone();
+            let token = p.notice.token.clone();
+            let message = p.message.clone();
+            let oid = blocking(move || {
+                // Refuse before committing if any isolated draft bytes would be displaced.
+                if repo.commit != base
+                    || git::identify(&repo, &path)?.commit != base
+                    || !git::pristine(&path)?
+                {
+                    return Err(Error::Conflict);
+                }
+                git::dirty_candidate(&repo, &token, &message)
+            })
+            .await?;
             s.pending_dirty_commit
                 .as_mut()
                 .ok_or(Error::Conflict)?
                 .authorized_oid = Some(oid.clone());
-            save(conn, key, s)?;
+            save(conn, key, s).await?;
             oid
         }
     };
-    git::commit_main_checkout_changes(repo, path, &s.branch, &base, &p.notice.token, &target)?;
-    if let Err(e) = git::repin_worktree(repo, path, &base, &target) {
+    let commit_repo = repo.clone();
+    let commit_path = path.to_owned();
+    let commit_branch = s.branch.clone();
+    let commit_base = base.clone();
+    let commit_token = p.notice.token.clone();
+    let commit_target = target.clone();
+    let repin_err = blocking(move || {
+        git::commit_main_checkout_changes(
+            &commit_repo,
+            &commit_path,
+            &commit_branch,
+            &commit_base,
+            &commit_token,
+            &commit_target,
+        )?;
+        Ok(git::repin_worktree(&commit_repo, &commit_path, &commit_base, &commit_target).err())
+    })
+    .await?;
+    if let Some(e) = repin_err {
         s.notice = Some("Your confirmed main-checkout commit succeeded. The draft could not be repinned without affecting local edits. Resolve those edits and retry confirmation, or cancel the isolated draft.".into());
-        save(conn, key, s)?;
+        save(conn, key, s).await?;
         return Err(e);
     }
     s.confirmed_dirty_commit = Some((id.to_owned(), target.clone()));
@@ -1115,11 +1280,11 @@ fn confirm(
         "Committed the confirmed existing changes: {}",
         p.message
     ));
-    save(conn, key, s)
+    save(conn, key, s).await
 }
 
-fn complete(
-    conn: &mut Connection,
+async fn complete(
+    conn: &mut SqliteConnection,
     root: &std::path::Path,
     key: &str,
     repo: &GitCheckout,
@@ -1127,91 +1292,137 @@ fn complete(
     s: &mut Session,
 ) -> Result<()> {
     if s.state == Phase::Done {
-        return cleanup(conn, key, repo, path, s);
+        return cleanup(conn, key, repo.clone(), path.to_owned(), s).await;
     }
     if s.state != Phase::Ready || s.worktree_path.as_deref() != Some(path) {
         return Err(Error::Conflict);
     }
     let base = s.base_commit.clone().ok_or(Error::Conflict)?;
     let ready = s.ready_payload.clone().ok_or(Error::Conflict)?;
-    let workflow = ready
-        .workflow_skills
-        .as_ref()
-        .map(|n| workflow_skills::select(conn, root, n).map_err(|_| Error::Conflict))
-        .transpose()?;
+    let workflow = match &ready.workflow_skills {
+        Some(n) => Some(
+            workflow_skills::select(conn, root, n)
+                .await
+                .map_err(|_| Error::Conflict)?,
+        ),
+        None => None,
+    };
     if workflow.as_ref().map(serde_json::to_value).transpose()? != ready.workflow {
         return Err(Error::Conflict);
     }
     if !ready.diff.has_changes && !ready.allow_no_changes {
         return Err(Error::Conflict);
     }
-    if git::identify(repo, path)?.commit != base || git::branch(repo)? != s.branch {
-        return Err(Error::Conflict);
-    }
+    let check_repo = repo.clone();
+    let check_path = path.to_owned();
+    let check_base = base.clone();
+    let check_branch = s.branch.clone();
+    blocking(move || {
+        if git::identify(&check_repo, &check_path)?.commit != check_base
+            || git::branch(&check_repo)? != check_branch
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    })
+    .await?;
     let (expected_head, target) = match &s.integration_oid {
         Some(oid) => (
             s.integration_base.clone().unwrap_or_else(|| base.clone()),
             oid.clone(),
         ),
         None => {
-            if git::worktree_diff(path, &base)? != ready.diff {
-                return Err(Error::Conflict);
-            }
-            let oid = git::completion_candidate(repo, &base, &ready.diff)?;
+            let diff_repo = repo.clone();
+            let diff_path = path.to_owned();
+            let diff_base = base.clone();
+            let expected_diff = ready.diff.clone();
+            let oid = blocking(move || {
+                if git::worktree_diff(&diff_path, &diff_base)? != expected_diff {
+                    return Err(Error::Conflict);
+                }
+                git::completion_candidate(&diff_repo, &diff_base, &expected_diff)
+            })
+            .await?;
             s.integration_base = Some(repo.commit.clone());
             s.integration_oid = Some(oid.clone());
-            save(conn, key, s)?;
+            save(conn, key, s).await?;
             (repo.commit.clone(), oid)
         }
     };
-    if let Err(e) = git::commit_and_integrate_worktree(
-        repo,
-        path,
-        &base,
-        &s.branch,
-        &ready.diff,
-        &expected_head,
-        &target,
-    ) {
-        // A known non-integration may be revised or cancelled. Uncertain outcomes keep their journal.
-        if crate::projects::git::checkout(&repo.root).is_ok_and(|r| {
-            r.commit == expected_head && git::branch(&r).is_ok_and(|b| b == s.branch)
-        }) {
+    let int_repo = repo.clone();
+    let int_path = path.to_owned();
+    let int_base = base.clone();
+    let int_branch = s.branch.clone();
+    let int_diff = ready.diff.clone();
+    let int_expected = expected_head.clone();
+    let int_target = target.clone();
+    let integrate_outcome = blocking(move || {
+        match git::commit_and_integrate_worktree(
+            &int_repo,
+            &int_path,
+            &int_base,
+            &int_branch,
+            &int_diff,
+            &int_expected,
+            &int_target,
+        ) {
+            Ok(()) => Ok(None),
+            Err(e) => {
+                // A known non-integration may be revised or cancelled. Uncertain outcomes keep their journal.
+                let unchanged = crate::projects::git::checkout(&int_repo.root).is_ok_and(|r| {
+                    r.commit == int_expected && git::branch(&r).is_ok_and(|b| b == int_branch)
+                });
+                Ok(Some((e, unchanged)))
+            }
+        }
+    })
+    .await?;
+    if let Some((e, unchanged)) = integrate_outcome {
+        if unchanged {
             s.integration_base = None;
             s.integration_oid = None;
-            save(conn, key, s)?;
+            save(conn, key, s).await?;
         }
         return Err(e);
     }
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut names = std::collections::BTreeSet::new();
     for name in ready.workflow_skills.iter().flatten().flatten() {
         names.insert(name);
     }
-    db::codemode::insert_onboarding_notification(
-        &tx,
+    let notification_id = s.attempt.clone();
+    let root_path = repo.root.to_str().ok_or(Error::Conflict)?.to_owned();
+    let branch = s.branch.trim_start_matches("refs/heads/").to_owned();
+    let changed_files = ready.diff.changed_files.iter().map(|p| json!(p)).collect();
+    let scripts = ready.scripts;
+    let workflow_skills_json = names.into_iter().map(|n| json!(n)).collect();
+    let created_ms = db::activity::now();
+    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+    let project_name = project_name(&mut tx, key).await?;
+    db::codemode::insert_onboarding_notification_sqlx(
+        &mut tx,
         &db::codemode::OnboardingNotification {
-            notification_id: s.attempt.clone(),
+            notification_id,
             project_id: key.into(),
-            project_name: project_name(&tx, key)?,
-            root_path: repo.root.to_str().ok_or(Error::Conflict)?.into(),
-            branch: s.branch.trim_start_matches("refs/heads/").into(),
+            project_name,
+            root_path,
+            branch,
             commit_oid: target,
             summary: ready.summary,
             captain_handoff: ready.captain_handoff,
-            changed_files: ready.diff.changed_files.iter().map(|p| json!(p)).collect(),
-            scripts: ready.scripts,
-            workflow_skills: names.into_iter().map(|n| json!(n)).collect(),
-            created_ms: db::activity::now(),
+            changed_files,
+            scripts,
+            workflow_skills: workflow_skills_json,
+            created_ms,
         },
-    )?;
+    )
+    .await?;
     if workflow.is_some() {
         s.workflow = workflow;
     }
     s.state = Phase::Done;
-    save(&tx, key, s)?;
-    tx.commit()?;
-    cleanup(conn, key, repo, path, s)
+    save(&mut tx, key, s).await?;
+    tx.commit().await?;
+    cleanup(conn, key, repo.clone(), path.to_owned(), s).await
 }
 
 async fn run(
@@ -1299,16 +1510,30 @@ async fn run(
                 );
                 let (root_dir, project_id, attempt_id) =
                     (service.root.clone(), key.to_owned(), attempt.clone());
-                let may_offer = blocking(move || {
-                    let c = db::open(root_dir.join("host.sqlite3"), db::Policy::Delivery)?;
-                    Ok(c.execute("UPDATE project_onboarding SET document=json_set(document,'$.dispatch_binding',?3)
-                        WHERE project_id=?1 AND json_extract(document,'$.attempt')=?2
-                        AND json_extract(document,'$.state')='running'
-                        AND COALESCE(json_extract(document,'$.stop_requested'),0)=0
-                        AND (json_extract(document,'$.dispatch_binding') IS NULL
-                            OR json_extract(document,'$.dispatch_binding')=?3)",
-                        (&project_id,&attempt_id,&binding))? == 1)
-                }).await.unwrap_or(false);
+                let may_offer = async {
+                    let mut c =
+                        db::connect_sqlite(&root_dir.join("host.sqlite3"), db::Policy::Delivery)
+                            .await?;
+                    Ok::<_, Error>(
+                        sqlx::query(
+                            "UPDATE project_onboarding SET document=json_set(document,'$.dispatch_binding',?3)
+                             WHERE project_id=?1 AND json_extract(document,'$.attempt')=?2
+                             AND json_extract(document,'$.state')='running'
+                             AND COALESCE(json_extract(document,'$.stop_requested'),0)=0
+                             AND (json_extract(document,'$.dispatch_binding') IS NULL
+                                 OR json_extract(document,'$.dispatch_binding')=?3)",
+                        )
+                        .bind(&project_id)
+                        .bind(&attempt_id)
+                        .bind(&binding)
+                        .execute(&mut c)
+                        .await?
+                        .rows_affected()
+                            == 1,
+                    )
+                }
+                .await
+                .unwrap_or(false);
                 let port = if !may_offer {
                     crate::harnesses::toolkits::codemode::port::unavailable()
                 } else {
@@ -1370,119 +1595,160 @@ async fn run(
     let root = service.root.clone();
     let key = key.to_owned();
     let mission = mission.to_owned();
-    let saved = blocking(move || {
-        let mut db = db::open(root.join("host.sqlite3"), db::Policy::Delivery)?;
-        let conn = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut s = load(&conn, &key)?.ok_or(Error::Conflict)?;
-        if s.state != Phase::Running || s.attempt != attempt {
-            return Err(Error::Conflict);
-        }
-        if let Some(last) = s.history.last_mut() {
-            last.assistant = text;
-            last.completed = Some(reply.is_ok());
-        }
-        match reply {
-            Err(_)
-                if s.stop_requested
-                    && *stop.borrow()
-                    && failure.as_ref().is_none_or(|f| {
-                        f.code == sakti_runtime_contract::RunErrorCode::Cancelled
-                    }) =>
+    let saved = async {
+        let ready_check = if reply.is_ok()
+            && let Some(codemode::Decision::Ready(ready)) = decision.get()
+        {
+            let mut obs =
+                db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::Observation).await?;
+            let current = load(&mut obs, &key).await?.ok_or(Error::Conflict)?;
+            if current.state == Phase::Running
+                && current.attempt == attempt
+                && current.pending_dirty_commit.is_none()
             {
-                s.state = Phase::Failed;
-                s.position = None;
-                s.native_checkpoint = None;
-                s.pi_checkpoint = None;
-                s.stop_requested = false;
-                s.uncertain_dispatch = false;
-                s.recovery = None;
-                s.admission = None;
-                s.ready_payload = None;
-                s.notice = Some("Stopped by you. The onboarding draft is saved.".into());
+                let (repo_root, repo_common) = checkout_row(&mut obs, &key).await?;
+                drop(obs);
+                let base_checked = current.base_commit.clone();
+                let wt_path = root.join("onboarding-worktrees").join(&mission);
+                let expected_diff = ready.diff.clone();
+                let fresh = match base_checked.clone() {
+                    Some(base) => blocking(move || {
+                        let repo = checked_checkout(&repo_root, &repo_common)?;
+                        Ok(git::identify(&repo, &wt_path).is_ok_and(|t| t.commit == base)
+                            && git::worktree_diff(&wt_path, &base)
+                                .is_ok_and(|d| d == expected_diff))
+                    })
+                    .await
+                    .unwrap_or(false),
+                    None => return Err(Error::Conflict),
+                };
+                Some((base_checked, fresh))
+            } else {
+                None
             }
-            Err(reason) => {
-                s.state = Phase::Failed;
-                let witnessed = turn.native.plan.stopped_before_offer.get().cloned();
-                s.uncertain_dispatch = failure.as_ref().is_some_and(|f| {
-                    f.dispatch == sakti_runtime_contract::DispatchState::Dispatched
-                });
-                // A known terminal semantic failure without a usable checkpoint
-                // may start a new human turn (not an automatic replay).
-                let rejected_binding = witnessed.is_none()
-                    && failure.as_ref().is_some_and(|f| {
-                        matches!(
-                            f.code,
-                            sakti_runtime_contract::RunErrorCode::AuthRequired
-                                | sakti_runtime_contract::RunErrorCode::UnsupportedConfiguration
-                                | sakti_runtime_contract::RunErrorCode::PolicyUnsupported
-                                | sakti_runtime_contract::RunErrorCode::Protocol
-                        )
-                    });
-                if rejected_binding
-                    || s.uncertain_dispatch
-                    || (gate && helper_available && failure.is_none())
-                {
-                    s.position = None;
+        } else {
+            None
+        };
+        let decision = decision.clone();
+        let review_rejection = review_rejection.clone();
+        let attempt = attempt.clone();
+        db::write_sqlite_with(
+            &root.join("host.sqlite3"),
+            db::Policy::Delivery,
+            async |tx| {
+                let mut s = load(&mut *tx, &key).await?.ok_or(Error::Conflict)?;
+                if s.state != Phase::Running || s.attempt != attempt {
+                    return Err(Error::Conflict);
                 }
-                if let Some(evidence) = &mut s.recovery {
-                    evidence.finish(failure.as_ref(), witnessed, reason);
-                    // A semantic refusal, oversized successful response, or human cancellation
-                    // isn't an interrupted invocation. Never offer to repeat it.
-                    if gate && helper_available && failure.is_none() {
+                if let Some(last) = s.history.last_mut() {
+                    last.assistant = text;
+                    last.completed = Some(reply.is_ok());
+                }
+                match reply {
+                    Err(_)
+                        if s.stop_requested
+                            && *stop.borrow()
+                            && failure.as_ref().is_none_or(|f| {
+                                f.code == sakti_runtime_contract::RunErrorCode::Cancelled
+                            }) =>
+                    {
+                        s.state = Phase::Failed;
+                        s.position = None;
+                        s.native_checkpoint = None;
+                        s.pi_checkpoint = None;
+                        s.stop_requested = false;
+                        s.uncertain_dispatch = false;
                         s.recovery = None;
+                        s.admission = None;
+                        s.ready_payload = None;
+                        s.notice = Some("Stopped by you. The onboarding draft is saved.".into());
                     }
-                }
-                s.notice = Some(reason.into());
-            }
-            Ok(()) => {
-                s.stop_requested = false;
-                s.recovery = None;
-                s.uncertain_dispatch = false;
-                turn.native.commit(&mut s);
-                s.state = Phase::Discussing;
-                match decision.get() {
-                    Some(_) if s.pending_dirty_commit.is_some() => {
-                        // A proposal offered on an earlier turn needs an explicit
-                        // confirm/reject. A new model cannot supersede it.
-                        s.notice = Some(
-                            "Review the existing commit proposal before staging another change."
-                                .into(),
-                        );
-                    }
-                    Some(codemode::Decision::Ready(ready)) => {
-                        let path = root.join("onboarding-worktrees").join(&mission);
-                        let repo = checkout(&conn, &key)?;
-                        let base = s.base_commit.as_deref().ok_or(Error::Conflict)?;
-                        // Later tools in this same provider turn may have mutated
-                        // the draft after ready; never show a stale approval.
-                        if git::identify(&repo, &path).is_ok_and(|t| t.commit == base)
-                            && git::worktree_diff(&path, base).is_ok_and(|d| d == ready.diff)
+                    Err(reason) => {
+                        s.state = Phase::Failed;
+                        let witnessed = turn.native.plan.stopped_before_offer.get().cloned();
+                        s.uncertain_dispatch = failure.as_ref().is_some_and(|f| {
+                            f.dispatch == sakti_runtime_contract::DispatchState::Dispatched
+                        });
+                        // A known terminal semantic failure without a usable checkpoint
+                        // may start a new human turn (not an automatic replay).
+                        let rejected_binding = witnessed.is_none()
+                            && failure.as_ref().is_some_and(|f| {
+                                matches!(
+                                    f.code,
+                                    sakti_runtime_contract::RunErrorCode::AuthRequired
+                                        | sakti_runtime_contract::RunErrorCode::UnsupportedConfiguration
+                                        | sakti_runtime_contract::RunErrorCode::PolicyUnsupported
+                                        | sakti_runtime_contract::RunErrorCode::Protocol
+                                )
+                            });
+                        if rejected_binding
+                            || s.uncertain_dispatch
+                            || (gate && helper_available && failure.is_none())
                         {
-                            s.draft_workflow_skills = ready.workflow_skills.clone();
-                            s.ready_payload = Some((**ready).clone());
-                            s.state = Phase::Ready;
-                        } else {
-                            s.notice = Some(
-                                "The draft changed after review. Ask to refresh Changes.".into(),
-                            );
+                            s.position = None;
+                        }
+                        if let Some(evidence) = &mut s.recovery {
+                            evidence.finish(failure.as_ref(), witnessed, reason);
+                            // A semantic refusal, oversized successful response, or human cancellation
+                            // isn't an interrupted invocation. Never offer to repeat it.
+                            if gate && helper_available && failure.is_none() {
+                                s.recovery = None;
+                            }
+                        }
+                        s.notice = Some(reason.into());
+                    }
+                    Ok(()) => {
+                        s.stop_requested = false;
+                        s.recovery = None;
+                        s.uncertain_dispatch = false;
+                        turn.native.commit(&mut s);
+                        s.state = Phase::Discussing;
+                        match decision.get() {
+                            Some(_) if s.pending_dirty_commit.is_some() => {
+                                // A proposal offered on an earlier turn needs an explicit
+                                // confirm/reject. A new model cannot supersede it.
+                                s.notice = Some(
+                                    "Review the existing commit proposal before staging another change."
+                                        .into(),
+                                );
+                            }
+                            Some(codemode::Decision::Ready(ready)) => {
+                                // Later tools in this same provider turn may have mutated
+                                // the draft after ready; never show a stale approval.
+                                if ready_check.as_ref().is_some_and(|(base, fresh)| {
+                                    *fresh && base.as_deref() == s.base_commit.as_deref()
+                                }) {
+                                    s.draft_workflow_skills = ready.workflow_skills.clone();
+                                    s.ready_payload = Some((**ready).clone());
+                                    s.state = Phase::Ready;
+                                } else {
+                                    s.notice = Some(
+                                        "The draft changed after review. Ask to refresh Changes."
+                                            .into(),
+                                    );
+                                }
+                            }
+                            Some(codemode::Decision::Dirty(p)) => {
+                                s.pending_dirty_commit = Some(p.clone())
+                            }
+                            None => {
+                                if let Ok(mut rejection) = review_rejection.lock()
+                                    && let Some(reason) = rejection.take()
+                                {
+                                    s.notice = Some(format!("Onboarding review rejected. {reason}"));
+                                }
+                            }
                         }
                     }
-                    Some(codemode::Decision::Dirty(p)) => s.pending_dirty_commit = Some(p.clone()),
-                    None => {
-                        if let Ok(mut rejection) = review_rejection.lock()
-                            && let Some(reason) = rejection.take()
-                        {
-                            s.notice = Some(format!("Onboarding review rejected. {reason}"));
-                        }
-                    }
                 }
-            }
-        }
+                save(&mut *tx, &key, &s).await?;
+                Ok::<_, Error>(())
+            },
+        )
+        .await?;
         let _ = fs::remove_dir(cwd);
-        save(&conn, &key, &s)?;
-        conn.commit()?;
-        Ok(())
-    })
+        Ok::<_, Error>(())
+    }
     .await;
     if saved.is_err() {
         tracing::error!(event = "onboarding_save_failed");
@@ -1496,10 +1762,14 @@ mod tests {
     async fn onboarding_publishes_partial_replies_before_provider_completion() {
         let directory = tempfile::tempdir().unwrap();
         let root = Arc::new(directory.path().to_owned());
-        let conn = Connection::open(root.join("host.sqlite3")).unwrap();
-        conn.execute_batch(
+        let mut conn = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::ProjectLookup)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
             "CREATE TABLE project_onboarding (project_id TEXT PRIMARY KEY, document TEXT NOT NULL);",
         )
+        .execute(&mut conn)
+        .await
         .unwrap();
         let session = serde_json::from_value(json!({
             "branch": "refs/heads/main",
@@ -1512,7 +1782,7 @@ mod tests {
             "notice": null
         }))
         .unwrap();
-        save(&conn, "project", &session).unwrap();
+        save(&mut conn, "project", &session).await.unwrap();
 
         let (send, events) = mpsc::channel(16);
         let collect = tokio::spawn({
@@ -1523,7 +1793,7 @@ mod tests {
             send.send(RunEvent::TextDelta(delta.into())).await.unwrap();
             tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
-                    let session = load(&conn, "project").unwrap().unwrap();
+                    let session = load(&mut conn, "project").await.unwrap().unwrap();
                     assert_eq!(session.state, Phase::Running);
                     assert_eq!(session.history[0].assistant, "Earlier reply");
                     if session.history[1].assistant == expected {
@@ -1535,9 +1805,14 @@ mod tests {
             .await
             .expect("partial reply should be visible while the provider is still running");
         }
-        publish_reply(&conn, "project", "previous", "Stale reply").unwrap();
+        let mut writer = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::Delivery)
+            .await
+            .unwrap();
+        publish_reply(&mut writer, "project", "previous", "Stale reply")
+            .await
+            .unwrap();
         assert_eq!(
-            load(&conn, "project").unwrap().unwrap().history[1].assistant,
+            load(&mut conn, "project").await.unwrap().unwrap().history[1].assistant,
             "First and second"
         );
         drop(send);

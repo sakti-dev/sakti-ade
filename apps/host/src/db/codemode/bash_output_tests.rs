@@ -1,16 +1,25 @@
 use super::*;
+use reylo::sqlx::Connection as _;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::symlink;
 
-fn db(root: &Path) -> Connection {
-    Connection::open(root.join("host.sqlite3")).unwrap()
+async fn db(root: &Path) -> SqliteConnection {
+    super::super::super::connect_sqlite(
+        &root.join("host.sqlite3"),
+        super::super::super::Policy::ServiceStartup,
+    )
+    .await
+    .unwrap()
 }
-fn setup() -> tempfile::TempDir {
+
+async fn setup() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
-    super::super::install(&db(root.path())).unwrap();
+    let mut c = db(root.path()).await;
+    super::super::install_sqlx(&mut c).await.unwrap();
     fs::create_dir_all(root.path().join("checkout/src")).unwrap();
     root
 }
+
 fn owner(root: &Path, ordinal: u32) -> Owner {
     Owner {
         scope: Scope::Worker,
@@ -23,24 +32,34 @@ fn owner(root: &Path, ordinal: u32) -> Owner {
         cwd: root.join("checkout/src"),
     }
 }
+
 fn start(root: &Path, ordinal: u32) -> Writer {
     Writer::start(root, owner(root, ordinal), "printf logs").unwrap()
 }
-fn read(root: &Path, id: &str) -> (Log, Vec<u8>) {
-    let (log, mut file) = open(root, Scope::Worker, "chat", id).unwrap().unwrap();
+
+async fn read(root: &Path, id: &str) -> (Log, Vec<u8>) {
+    let (log, mut file) = read_saved(root, Scope::Worker, "chat", id)
+        .await
+        .unwrap()
+        .unwrap();
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).unwrap();
     (log, bytes)
 }
 
-#[test]
-fn complete_file_reopens_scoped_and_keeps_legacy_namespace_separate() {
-    let tmp = setup();
+#[tokio::test]
+async fn complete_file_reopens_scoped_and_keeps_legacy_namespace_separate() {
+    let tmp = setup().await;
     let root = tmp.path();
     let mut w = start(root, 1);
     let id = w.id().to_owned();
     assert!(valid_id(&id));
-    assert!(lookup(root, Scope::Worker, "chat", &id).unwrap().is_none());
+    assert!(
+        read_saved(root, Scope::Worker, "chat", &id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(Writer::start(root, owner(root, 1), "again").is_err());
     let body = b"prefix\xe2\x82\xac\x00\xff\n";
     for chunk in body.chunks(2) {
@@ -48,8 +67,15 @@ fn complete_file_reopens_scoped_and_keeps_legacy_namespace_separate() {
     }
     let result = w.finish(Status::Completed, Some(17)).unwrap();
     assert_eq!(result.id, id);
-    super::super::install(&db(root)).unwrap();
-    let (log, bytes) = read(root, &id);
+    let mut c = db(root).await;
+    super::super::install_sqlx(&mut c).await.unwrap();
+    let (log, mut file) = read_saved(root, Scope::Worker, "chat", &id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).unwrap();
+    drop(file);
     assert_eq!(bytes, body);
     let database = fs::read(root.join("host.sqlite3")).unwrap();
     assert!(!database.windows(body.len()).any(|w| w == body));
@@ -63,44 +89,58 @@ fn complete_file_reopens_scoped_and_keeps_legacy_namespace_separate() {
         (Scope::Worker, "chat", "../unrelated"),
         (Scope::Worker, "chat", "old"),
     ] {
-        assert!(open(root, scope, chat, candidate).unwrap().is_none());
-        assert!(lookup(root, scope, chat, candidate).unwrap().is_none());
+        assert!(
+            read_saved(root, scope, chat, candidate)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
-    let c = db(root);
     assert!(
-        super::super::read_overflow_slice(&c, root, &id, 0, 128)
+        super::super::read_overflow(root.to_owned(), id.clone(), 0, 128)
+            .await
             .unwrap()
             .is_none()
     );
     // Even a deliberately colliding *string* cannot alias a different table or file suffix.
-    super::super::save_overflow_artifact(
-        &c,
+    let mut tx = c.begin().await.unwrap();
+    let artifact = super::super::stage_overflow(
+        &mut tx,
         root,
+        super::super::OverflowOwner {
+            scope: Scope::Worker,
+            conversation_id: "chat",
+            turn_id: "turn",
+            script_id: "script",
+        },
         &id,
-        Scope::Worker,
-        "chat",
-        "turn",
-        None,
-        b"legacy",
+        b"legacy".to_vec(),
         1,
     )
+    .await
     .unwrap();
+    tx.commit().await.unwrap();
+    artifact.keep();
     assert_eq!(
-        super::super::read_overflow_slice(&c, root, &id, 0, 128)
+        super::super::read_overflow(root.to_owned(), id.clone(), 0, 128)
+            .await
             .unwrap()
             .unwrap()
             .content,
         "legacy"
     );
-    assert_eq!(read(root, &id).1, body);
-    let (_, mut fd) = open(root, Scope::Worker, "chat", &id).unwrap().unwrap();
+    assert_eq!(read(root, &id).await.1, body);
+    let (_, mut fd) = read_saved(root, Scope::Worker, "chat", &id)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(fd.write_all(b"!").is_err());
     assert_eq!(fd.seek(SeekFrom::Start(0)).unwrap(), 0);
 }
 
-#[test]
-fn caps_preserve_original_exit_and_partial_terminal_status() {
-    let tmp = setup();
+#[tokio::test]
+async fn caps_preserve_original_exit_and_partial_terminal_status() {
+    let tmp = setup().await;
     let root = tmp.path();
     for (i, status, exit) in [
         (1, Status::Completed, Some(31)),
@@ -114,7 +154,7 @@ fn caps_preserve_original_exit_and_partial_terminal_status() {
         }
         w.append(b"tail").unwrap();
         let id = w.finish(status, exit).unwrap().id;
-        let (log, bytes) = read(root, &id);
+        let (log, bytes) = read(root, &id).await;
         assert!(log.truncated);
         assert_eq!((log.status, log.exit_code), (status, exit));
         assert_eq!(bytes.len(), CAP);
@@ -125,7 +165,7 @@ fn caps_preserve_original_exit_and_partial_terminal_status() {
     partial.mark_incomplete();
     partial.append(b"tail").unwrap();
     let id = partial.finish(Status::Completed, Some(19)).unwrap().id;
-    let (log, bytes) = read(root, &id);
+    let (log, bytes) = read(root, &id).await;
     assert_eq!(
         (log.status, log.exit_code, log.truncated),
         (Status::Completed, Some(19), true)
@@ -136,7 +176,7 @@ fn caps_preserve_original_exit_and_partial_terminal_status() {
     let id = dropped.id().to_owned();
     dropped.append(b"before cancel").unwrap();
     drop(dropped);
-    let (log, bytes) = read(root, &id);
+    let (log, bytes) = read(root, &id).await;
     assert_eq!(
         (log.status, log.exit_code, log.truncated),
         (Status::Interrupted, None, true)
@@ -156,9 +196,9 @@ fn crash_child() {
     std::process::exit(73);
 }
 
-#[test]
-fn restart_recovers_abandoned_prefix_and_removes_only_its_own_orphans() {
-    let tmp = setup();
+#[tokio::test]
+async fn restart_recovers_abandoned_prefix_and_removes_only_its_own_orphans() {
+    let tmp = setup().await;
     let root = tmp.path();
     let module = module_path!().split_once("::").unwrap().1;
     let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -167,15 +207,19 @@ fn restart_recovers_abandoned_prefix_and_removes_only_its_own_orphans() {
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(73));
-    let c = db(root);
-    let id: String = c
-        .query_row(
-            "SELECT id FROM codemode_bash_output WHERE ordinal=7 AND state='writing'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(lookup(root, Scope::Worker, "chat", &id).unwrap().is_none());
+    let mut c = db(root).await;
+    let id: String = sqlx::query_scalar(
+        "SELECT id FROM codemode_bash_output WHERE ordinal=7 AND state='writing'",
+    )
+    .fetch_one(&mut c)
+    .await
+    .unwrap();
+    assert!(
+        read_saved(root, Scope::Worker, "chat", &id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let (dir, at) = artifact_dir(root, false).unwrap();
     let orphan = at.join(filename(&new_id()));
     OpenOptions::new()
@@ -188,19 +232,21 @@ fn restart_recovers_abandoned_prefix_and_removes_only_its_own_orphans() {
     let previous = start(root, 8).finish(Status::Completed, Some(0)).unwrap();
     let old_id = "run-37338170-f921-4ec0-bad6-ecdfbd74fed3";
     fs::rename(at.join(filename(&previous.id)), at.join(filename(old_id))).unwrap();
-    c.execute(
-        "UPDATE codemode_bash_output SET id=?1 WHERE id=?2",
-        params![old_id, previous.id],
-    )
-    .unwrap();
+    sqlx::query("UPDATE codemode_bash_output SET id=?1 WHERE id=?2")
+        .bind(old_id)
+        .bind(&previous.id)
+        .execute(&mut c)
+        .await
+        .unwrap();
     assert!(
-        lookup(root, Scope::Worker, "chat", old_id)
+        read_saved(root, Scope::Worker, "chat", old_id)
+            .await
             .unwrap()
             .is_none()
     );
-    super::super::install(&c).unwrap();
-    super::super::install(&c).unwrap();
-    let (log, bytes) = read(root, &id);
+    super::super::install_sqlx(&mut c).await.unwrap();
+    super::super::install_sqlx(&mut c).await.unwrap();
+    let (log, bytes) = read(root, &id).await;
     assert_eq!(bytes, b"durable prefix\xfe");
     assert_eq!(
         (log.status, log.exit_code, log.truncated),
@@ -208,31 +254,31 @@ fn restart_recovers_abandoned_prefix_and_removes_only_its_own_orphans() {
     );
     assert!(!orphan.exists());
     assert!(!at.join(filename(old_id)).exists());
-    assert_eq!(
-        c.query_row(
-            "SELECT count(*) FROM codemode_bash_output WHERE ordinal=8",
-            [],
-            |r| r.get::<_, u32>(0)
-        )
-        .unwrap(),
-        0
-    );
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM codemode_bash_output WHERE ordinal=8")
+            .fetch_one(&mut c)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 0);
     assert_eq!(fs::read(at.join("legacy.txt")).unwrap(), b"safe");
     drop(dir);
 }
 
-#[test]
-fn retention_skips_active_readers_writers_and_rejects_saturation() {
-    let tmp = setup();
+#[tokio::test]
+async fn retention_skips_active_readers_writers_and_rejects_saturation() {
+    let tmp = setup().await;
     let root = tmp.path();
     let mut first = start(root, 1);
     first.append(b"reader").unwrap();
     let first = first.finish(Status::Completed, Some(0)).unwrap().id;
-    let (_, mut lease) = open(root, Scope::Worker, "chat", &first).unwrap().unwrap();
+    let (_, mut lease) = read_saved(root, Scope::Worker, "chat", &first)
+        .await
+        .unwrap()
+        .unwrap();
     let writers: Vec<_> = (2..=SLOTS as u32).map(|i| start(root, i)).collect();
-    let c = db(root);
+    let mut c = db(root).await;
     // A repeated install never steals a live writer, even in the same process.
-    super::super::install(&c).unwrap();
+    super::super::install_sqlx(&mut c).await.unwrap();
     assert!(Writer::start(root, owner(root, 99), "busy").is_err());
     assert_eq!(
         fs::read_dir(root.join("codemode-artifacts"))
@@ -241,17 +287,21 @@ fn retention_skips_active_readers_writers_and_rejects_saturation() {
         SLOTS
     );
     assert!(
-        lookup(root, Scope::Worker, "chat", writers[0].id())
+        read_saved(root, Scope::Worker, "chat", writers[0].id())
+            .await
             .unwrap()
             .is_none()
     );
     let mut bytes = Vec::new();
     lease.read_to_end(&mut bytes).unwrap();
     assert_eq!(bytes, b"reader");
+    // Release LOCK_SH explicitly so a concurrent fork()/pre_exec cannot keep it pinned.
+    let _ = unlock(&lease);
     drop(lease);
     let last = start(root, 99);
     assert!(
-        lookup(root, Scope::Worker, "chat", &first)
+        read_saved(root, Scope::Worker, "chat", &first)
+            .await
             .unwrap()
             .is_none()
     );
@@ -262,16 +312,17 @@ fn retention_skips_active_readers_writers_and_rejects_saturation() {
         SLOTS
     );
     assert!(
-        open(root, Scope::Worker, "chat", last.id())
+        read_saved(root, Scope::Worker, "chat", last.id())
+            .await
             .unwrap()
             .is_none()
     );
     drop(writers);
 }
 
-#[test]
-fn private_file_and_worktree_identity_are_not_replaceable_by_path() {
-    let tmp = setup();
+#[tokio::test]
+async fn private_file_and_worktree_identity_are_not_replaceable_by_path() {
+    let tmp = setup().await;
     let root = tmp.path();
     let expected = owner(root, 1);
     let rootfd = File::open(&expected.worktree_root).unwrap();
@@ -283,14 +334,16 @@ fn private_file_and_worktree_identity_are_not_replaceable_by_path() {
     fs::create_dir(&expected.cwd).unwrap();
     assert!(!log.matches_dirs(&rootfd, &File::open(&expected.cwd).unwrap()));
     assert!(
-        open(root, Scope::Worker, "chat", &log.id)
+        read_saved(root, Scope::Worker, "chat", &log.id)
+            .await
             .unwrap()
             .is_none()
     );
     fs::remove_dir(&expected.cwd).unwrap();
     fs::rename(root.join("old-cwd"), &expected.cwd).unwrap();
     assert!(
-        lookup(root, Scope::Worker, "chat", &log.id)
+        read_saved(root, Scope::Worker, "chat", &log.id)
+            .await
             .unwrap()
             .is_some()
     );
@@ -298,10 +351,18 @@ fn private_file_and_worktree_identity_are_not_replaceable_by_path() {
     let original = root.join("original");
     fs::rename(&path, &original).unwrap();
     symlink(&original, &path).unwrap();
-    assert!(open(root, Scope::Worker, "chat", &log.id).is_err());
+    assert!(
+        read_saved(root, Scope::Worker, "chat", &log.id)
+            .await
+            .is_err()
+    );
     fs::remove_file(&path).unwrap();
     fs::hard_link(&original, &path).unwrap();
-    assert!(open(root, Scope::Worker, "chat", &log.id).is_err());
+    assert!(
+        read_saved(root, Scope::Worker, "chat", &log.id)
+            .await
+            .is_err()
+    );
     fs::remove_file(&path).unwrap();
     OpenOptions::new()
         .create_new(true)
@@ -310,7 +371,8 @@ fn private_file_and_worktree_identity_are_not_replaceable_by_path() {
         .open(&path)
         .unwrap();
     assert!(
-        open(root, Scope::Worker, "chat", &log.id)
+        read_saved(root, Scope::Worker, "chat", &log.id)
+            .await
             .unwrap()
             .is_none()
     );

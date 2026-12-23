@@ -11,6 +11,7 @@ use harnesses::toolkits::{
     },
     workspace::paths::{PathPolicy, ProjectMount},
 };
+use reylo::sqlx::{self, Connection as _};
 use sakti_protocol::{AgentConfiguration, AgentSelection};
 use sakti_runtime_contract::{
     ContextExchange, DispatchState, RunErrorCode as E, RunEvent, RunPurpose, RunRequest,
@@ -49,7 +50,7 @@ struct App {
     mission: String,
 }
 impl App {
-    fn new() -> Self {
+    async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("host");
         let project = dir.path().join("project");
@@ -70,22 +71,31 @@ impl App {
             "executable":peer,"fingerprint":[stat.dev(),stat.ino(),stat.ctime(),stat.ctime_nsec()],
             "descriptor":{"agent_id":"mistral-vibe","name":"fixture","availability":"available","models":[],"options":[]}
         }).to_string()).unwrap();
-        let c = db::open(root.join("host.sqlite3"), db::Policy::ServiceStartup).unwrap();
-        c.execute_batch("CREATE TABLE projects(project_id TEXT PRIMARY KEY); INSERT INTO projects VALUES('project');").unwrap();
-        c.execute_batch(include_str!(
-            "../../sql/migrations/startup-project-onboarding.sql"
-        ))
-        .unwrap();
-        c.execute(
-            "INSERT INTO onboarding_missions(mission_id,project_id) VALUES(?1,'project')",
-            [&mission],
+        let mut c = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::ServiceStartup)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE projects(project_id TEXT PRIMARY KEY); INSERT INTO projects VALUES('project');",
         )
+        .execute(&mut c)
+        .await
         .unwrap();
-        db::activity::install(&c).unwrap();
-        db::codemode::install(&c).unwrap();
-        let tx = db::begin_immediate(&c).unwrap();
-        db::conversation_context::install(&tx).unwrap();
-        tx.commit().unwrap();
+        sqlx::raw_sql(include_str!("../fixtures/schema/project-onboarding.sql"))
+            .execute(&mut c)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO onboarding_missions(mission_id,project_id) VALUES(?1,'project')")
+            .bind(&mission)
+            .execute(&mut c)
+            .await
+            .unwrap();
+        db::activity::install_sqlx(&mut c).await.unwrap();
+        db::codemode::install_sqlx(&mut c).await.unwrap();
+        let mut tx = c.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        db::conversation_context::install_sqlx(&mut tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
         Self {
             _dir: dir,
             root,
@@ -106,13 +116,18 @@ impl App {
         _error: Option<(E, DispatchState)>,
     ) -> String {
         fs::write(self.peer.with_extension("case"), case).unwrap();
-        let c = db::open(self.root.join("host.sqlite3"), db::Policy::Delivery).unwrap();
+        let mut c = db::connect_sqlite(&self.root.join("host.sqlite3"), db::Policy::Delivery)
+            .await
+            .unwrap();
         let op = Uuid::new_v4().to_string();
-        c.execute(
+        sqlx::query(
             "INSERT OR REPLACE INTO project_onboarding(project_id,document) VALUES('project',?1)",
-            [json!({"attempt":op,"state":"running"}).to_string()],
         )
+        .bind(json!({"attempt":op,"state":"running"}).to_string())
+        .execute(&mut c)
+        .await
         .unwrap();
+        drop(c);
         let plan = NativePlan {
             delivery: Some(delivery),
             turn_context: (delivery != D::Retained).then(|| "changed <workspace>".into()),
@@ -190,11 +205,15 @@ impl App {
 
 #[tokio::test]
 async fn actual_vibe_wire() {
-    let app = App::new();
+    let app = App::new().await;
     let op = app.run("initial", None, D::FallbackInitial, None).await;
-    let c = db::open(app.root.join("host.sqlite3"), db::Policy::Observation).unwrap();
+    let mut c = db::connect_sqlite(&app.root.join("host.sqlite3"), db::Policy::Observation)
+        .await
+        .unwrap();
     for _ in 0..100 {
-        if let Some(v) = db::conversation_context::raw::page(&c, &op, 0).unwrap()
+        if let Some(v) = db::conversation_context::raw::page(&mut c, &op, 0)
+            .await
+            .unwrap()
             && v["events"]
                 .as_array()
                 .unwrap()

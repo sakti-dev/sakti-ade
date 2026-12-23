@@ -1,19 +1,50 @@
 //! Only this Host operation can write Git metadata. Shell/file bindings may not.
 //! The explicit completion gate snapshots a linked Worker checkout, never a Project
 //! checkout, using a private index and a CAS on its exact Worker ref.
-use super::{WorkerRun, live};
+use super::{WorkerRun, live_sqlx};
 use crate::{
     builds::{git, prepare},
     db,
 };
-use rusqlite::params;
+use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use sakti_protocol::{BuildWorktree, WorktreePreparationStatus};
 use std::{
     fs,
+    future::Future,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 use tokio::sync::watch;
+
+const WORKTREE_ROW_SQL: &str =
+    "SELECT p.root_path,p.common_dir,a.base_commit,a.branch,a.directory_id FROM lifecycle_worker_attempts a
+     JOIN projects p USING(project_id) WHERE a.attempt_id=?1 AND a.project_id=?2 AND a.build_id=?3 AND a.path=?4";
+type WorktreeRow = (PathBuf, PathBuf, String, String, String);
+
+async fn fetch_worktree_row(
+    conn: &mut SqliteConnection,
+    build_id: &str,
+    project_id: &str,
+    attempt_id: &str,
+    cwd: &Path,
+) -> Result<WorktreeRow, String> {
+    let (root, common, pin, branch, directory): (String, String, String, String, String) =
+        sqlx::query_as(WORKTREE_ROW_SQL)
+            .bind(attempt_id)
+            .bind(project_id)
+            .bind(build_id)
+            .bind(cwd.to_str())
+            .fetch_one(conn)
+            .await
+            .map_err(|_| BLOCK)?;
+    Ok((
+        PathBuf::from(root),
+        PathBuf::from(common),
+        pin,
+        branch,
+        directory,
+    ))
+}
 
 const BLOCK: &str = "Cannot checkpoint the assigned Worker worktree";
 fn identical(a: &Path, b: &Path) -> bool {
@@ -153,16 +184,50 @@ pub(super) async fn seal(
     stamp: &str,
     stop: &watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let _ = seal_worktree(
-        &r.data_root,
+    if *stop.borrow() || stop.has_changed().is_err() {
+        return Err(BLOCK.into());
+    }
+    let row = {
+        let mut c = db::connect_sqlite(&r.data_root.join("host.sqlite3"), db::Policy::Worker)
+            .await
+            .map_err(|_| BLOCK)?;
+        let mut tx = c.begin().await.map_err(|_| BLOCK)?;
+        if !live_sqlx(&mut tx, r).await.unwrap_or(false) {
+            return Err(BLOCK.into());
+        }
+        let row = fetch_worktree_row(
+            &mut tx,
+            &r.build.build_id,
+            &r.attempt.project_id,
+            &r.attempt.attempt_id,
+            &r.cwd,
+        )
+        .await?;
+        let _ = tx.commit().await;
+        row
+    };
+    let revalidate = || async {
+        let Ok(mut c) =
+            db::connect_sqlite(&r.data_root.join("host.sqlite3"), db::Policy::Worker).await
+        else {
+            return false;
+        };
+        let Ok(mut tx) = c.begin().await else {
+            return false;
+        };
+        let ok = live_sqlx(&mut tx, r).await.unwrap_or(false);
+        let _ = tx.commit().await;
+        ok
+    };
+    let _ = seal_worktree_git(
         &r.build.mission_id,
-        &r.build.build_id,
         &r.attempt.project_id,
         &r.attempt.attempt_id,
         &r.cwd,
         stamp,
         "Checkpoint assigned Worker slice",
-        |c| live(c, r).unwrap_or(false),
+        row,
+        revalidate,
         stop,
     )
     .await?;
@@ -179,33 +244,55 @@ pub(crate) async fn seal_worktree(
     cwd: &Path,
     stamp: &str,
     commit_message: &str,
-    still_valid: impl Fn(&rusqlite::Connection) -> bool,
+    still_valid: impl AsyncFn(&mut SqliteConnection) -> bool,
     stop: &watch::Receiver<bool>,
 ) -> Result<String, String> {
     if *stop.borrow() || stop.has_changed().is_err() {
         return Err(BLOCK.into());
     }
-    let (root, common, pin, branch, directory) = {
-        let c = db::open(data_root.join("host.sqlite3"), db::Policy::Worker).map_err(|_| BLOCK)?;
-        if !still_valid(&c) {
+    let row = {
+        let mut conn = db::connect_sqlite(&data_root.join("host.sqlite3"), db::Policy::Worker)
+            .await
+            .map_err(|_| BLOCK)?;
+        if !still_valid(&mut conn).await {
             return Err(BLOCK.into());
         }
-        c.query_row(
-            "SELECT p.root_path,p.common_dir,a.base_commit,a.branch,a.directory_id FROM lifecycle_worker_attempts a
-            JOIN projects p USING(project_id) WHERE a.attempt_id=?1 AND a.project_id=?2 AND a.build_id=?3 AND a.path=?4",
-            params![attempt_id, project_id, build_id, cwd.to_str()],
-            |row| {
-                Ok((
-                    PathBuf::from(row.get::<_, String>(0)?),
-                    PathBuf::from(row.get::<_, String>(1)?),
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            },
-        )
-        .map_err(|_| BLOCK)?
+        fetch_worktree_row(&mut conn, build_id, project_id, attempt_id, cwd).await?
     };
+    let revalidate = || async {
+        let Ok(mut conn) =
+            db::connect_sqlite(&data_root.join("host.sqlite3"), db::Policy::Worker).await
+        else {
+            return false;
+        };
+        still_valid(&mut conn).await
+    };
+    seal_worktree_git(
+        mission_id,
+        project_id,
+        attempt_id,
+        cwd,
+        stamp,
+        commit_message,
+        row,
+        revalidate,
+        stop,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn seal_worktree_git<Fut: Future<Output = bool>>(
+    mission_id: &str,
+    project_id: &str,
+    attempt_id: &str,
+    cwd: &Path,
+    stamp: &str,
+    commit_message: &str,
+    (root, common, pin, branch, directory): WorktreeRow,
+    revalidate: impl FnOnce() -> Fut,
+    stop: &watch::Receiver<bool>,
+) -> Result<String, String> {
     if !git::oid(&pin)
         || directory != stamp
         || branch != format!("sakti/w/{mission_id}/{attempt_id}")
@@ -294,11 +381,8 @@ pub(crate) async fn seal_worktree(
     if snapshot(cwd, &temp.path().join("verify"), &parent, stop).await? != tree_id {
         return Err("Worker changed while checkpointing".into());
     }
-    {
-        let c = db::open(data_root.join("host.sqlite3"), db::Policy::Worker).map_err(|_| BLOCK)?;
-        if !still_valid(&c) || *stop.borrow() {
-            return Err(BLOCK.into());
-        }
+    if !revalidate().await || *stop.borrow() {
+        return Err(BLOCK.into());
     }
     // Hold the worktree's HEAD and index locks through publication. The main
     // checkout is used only to address the exact ref; no checkout files are touched.

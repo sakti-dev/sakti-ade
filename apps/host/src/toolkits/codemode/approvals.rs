@@ -6,7 +6,7 @@ use crate::{
     db::{
         self,
         activity::{self, Scope},
-        codemode,
+        codemode::{self, approvals as ledger},
     },
     lifecycle_contract::PermissionMode,
 };
@@ -18,7 +18,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use sakti_protocol::{
     ApprovalDecision as Decision, ApprovalDecisionRequest as DecisionRequest,
     ApprovalDecisionResponse, ApprovalStatus as Status, PendingApprovalCard as Card,
@@ -170,7 +170,7 @@ static HOSTS: LazyLock<Mutex<BTreeMap<PathBuf, Weak<ApprovalBroker>>>> =
     LazyLock::new(Mutex::default);
 pub(crate) struct ApprovalBroker {
     root: PathBuf,
-    state: Mutex<LiveState>,
+    state: tokio::sync::Mutex<LiveState>,
 }
 #[derive(Default)]
 struct LiveState {
@@ -230,39 +230,62 @@ struct Pending {
     session_target: Option<bash::ApprovalTarget>,
     answer: Mutex<Option<oneshot::Sender<DecisionResult>>>,
     claimed: AtomicBool,
+    abandoned: AtomicBool,
     stop: watch::Receiver<bool>,
 }
 tokio::task_local! { static SWITCH: Arc<Pending>; }
 pub(super) struct Wait {
     p: Arc<Pending>,
     pub(super) rx: oneshot::Receiver<DecisionResult>,
+    retired: bool,
+}
+impl Wait {
+    pub(super) async fn retire(&mut self) {
+        self.p.abandoned.store(true, Ordering::Release);
+        self.p.lease.ctx.broker.retire(&self.p.id, false).await;
+        self.retired = true;
+    }
 }
 impl Drop for Wait {
     fn drop(&mut self) {
-        self.p.lease.ctx.broker.interrupt_id(&self.p.id);
+        if self.retired {
+            return;
+        }
+        self.p.abandoned.store(true, Ordering::Release);
+        let pending = self.p.clone();
+        tokio::spawn(async move {
+            pending.lease.ctx.broker.retire(&pending.id, false).await;
+        });
     }
 }
 fn db_err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
-fn persisted(
-    c: &Connection,
+const PERSISTED_MODE: &str =
+    "SELECT w.mode FROM mission_delivery_gate g LEFT JOIN worker_modes w USING(build_id)
+     WHERE g.mission_id=? AND g.build_id IS NOT NULL";
+
+async fn persisted(
+    db: &mut SqliteConnection,
     mid: &str,
     default: PermissionMode,
-) -> rusqlite::Result<PermissionMode> {
-    let raw:Option<Option<String>>=c.query_row(
-        "SELECT w.mode FROM mission_delivery_gate g LEFT JOIN worker_modes w USING(build_id) WHERE g.mission_id=? AND g.build_id IS NOT NULL",
-        [mid],|r|r.get(0)).optional()?;
-    match raw {
-        Some(Some(s)) => parse_mode(&s).ok_or(rusqlite::Error::InvalidQuery),
+) -> sqlx::Result<PermissionMode> {
+    match sqlx::query_scalar::<_, Option<String>>(PERSISTED_MODE)
+        .bind(mid)
+        .fetch_optional(db)
+        .await?
+    {
+        Some(Some(mode)) => {
+            parse_mode(&mode).ok_or_else(|| sqlx::Error::Protocol("Invalid permission mode".into()))
+        }
         Some(None) => Ok(default),
-        None => Err(rusqlite::Error::QueryReturnedNoRows),
+        None => Err(sqlx::Error::RowNotFound),
     }
 }
 impl ApprovalContext {
-    fn persisted_mode(&self, c: &Connection) -> rusqlite::Result<PermissionMode> {
+    async fn persisted_mode(&self, db: &mut SqliteConnection) -> sqlx::Result<PermissionMode> {
         if self.can_switch_mode || self.mode_switcher.is_some() {
-            persisted(c, &self.mission_id, self.initial_mode)
+            persisted(db, &self.mission_id, self.initial_mode).await
         } else {
             Ok(self.initial_mode)
         }
@@ -278,15 +301,16 @@ impl ApprovalBroker {
         map.retain(|_, w| w.strong_count() > 0);
         let b = Arc::new(Self {
             root: root.clone(),
-            state: Mutex::default(),
+            state: tokio::sync::Mutex::default(),
         });
         map.insert(root, Arc::downgrade(&b));
         b
     }
-    fn conn(&self) -> rusqlite::Result<Connection> {
-        db::open(self.root.join("host.sqlite3"), db::Policy::Worker)
+    async fn connect(&self) -> sqlx::Result<SqliteConnection> {
+        db::connect_sqlite(&self.root.join("host.sqlite3"), db::Policy::Worker).await
     }
-    pub(super) fn register(
+
+    pub(super) async fn register(
         ctx: Arc<ApprovalContext>,
         scope: Scope,
         cid: &str,
@@ -296,7 +320,7 @@ impl ApprovalBroker {
         session: Option<&str>,
     ) -> Result<Arc<Lease>, String> {
         let broker = ctx.broker.clone();
-        let mut state = broker.state.lock().map_err(db_err)?;
+        let mut state = broker.state.lock().await;
         state.runs.retain(|_, v| v.strong_count() > 0);
         state.queues.retain(|_, v| v.strong_count() > 0);
         let key = (scope.key(), turn.to_owned());
@@ -308,9 +332,8 @@ impl ApprovalBroker {
         state.queues.insert(key, Arc::downgrade(&queue));
         // Reconcile a mode PUT that committed after dispatch but before this
         // script registered. A missing row retains the adapter's initial default.
-        let mode = ctx
-            .persisted_mode(&broker.conn().map_err(db_err)?)
-            .map_err(db_err)?;
+        let mut conn = broker.connect().await.map_err(db_err)?;
+        let mode = ctx.persisted_mode(&mut conn).await.map_err(db_err)?;
         if narrower(ctx.initial_mode, mode) {
             return Err("permission mode narrowed before dispatch".into());
         }
@@ -329,20 +352,23 @@ impl ApprovalBroker {
         state.runs.insert(script.to_owned(), Arc::downgrade(&run));
         Ok(run)
     }
-    pub(crate) fn on_permission_mode_changed(
+    pub(crate) async fn on_permission_mode_changed(
         &self,
         mid: &str,
         old: PermissionMode,
         new: PermissionMode,
     ) {
         let (narrow, ids) = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.lock().await;
             if old != new {
                 state.session_grants.retain(|grant| grant.mission != mid);
             }
             // Several PUTs may commit before their notifications run. Never let an
             // older broadening notification overwrite a later, stricter database value.
-            let observed = self.conn().and_then(|c| persisted(&c, mid, new)).ok();
+            let observed = match self.connect().await {
+                Ok(mut conn) => persisted(&mut conn, mid, new).await.ok(),
+                Err(_) => None,
+            };
             let mode = observed.unwrap_or(PermissionMode::AskForApproval);
             let narrow = narrower(old, new) || observed.is_none() || narrower(new, mode);
             for r in state.runs.values().filter_map(Weak::upgrade).filter(|r| {
@@ -362,17 +388,17 @@ impl ApprovalBroker {
             (narrow, ids)
         };
         for id in ids {
-            self.retire(&id, !narrow);
+            self.retire(&id, !narrow).await;
         }
     }
-    pub(crate) fn interrupt_conversation(
+    pub(crate) async fn interrupt_conversation(
         &self,
         scope: Scope,
         cid: &str,
         clear_session_grants: bool,
     ) {
         let ids = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.lock().await;
             if clear_session_grants {
                 state
                     .session_grants
@@ -391,28 +417,28 @@ impl ApprovalBroker {
                 .collect::<Vec<_>>()
         };
         for id in ids {
-            self.interrupt_id(&id);
+            self.retire(&id, false).await;
         }
     }
-    fn interrupt_id(&self, id: &str) {
-        self.retire(id, false)
-    }
-    fn retire(&self, id: &str, recheck: bool) {
+    async fn retire(&self, id: &str, recheck: bool) {
         let p = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(p) = state.pending.remove(id) else {
+            let mut state = self.state.lock().await;
+            let Some(p) = state.pending.get(id).cloned() else {
                 return;
             };
-            let update = || -> rusqlite::Result<()> {
-                let c = self.conn()?;
-                let tx = db::begin_immediate(&c)?;
-                tx.execute("UPDATE codemode_pending_approvals SET status='interrupted',resolved_ms=max(created_ms,?) WHERE approval_id=? AND status='pending'",params![activity::now(),id])?;
-                p.clear(&tx)?;
-                tx.commit()
-            };
-            if update().is_err() {
+            let updated = db::write_sqlite(
+                &self.root.join("host.sqlite3"),
+                db::Policy::Worker,
+                async |tx| {
+                    ledger::interrupt(tx, id, activity::now()).await?;
+                    p.clear_sqlx(tx).await
+                },
+            )
+            .await;
+            if updated.is_err() {
                 tracing::warn!(event = "codemode_approval_interrupt_persistence_failed");
             }
+            state.pending.remove(id);
             p
         };
         p.complete(
@@ -422,70 +448,106 @@ impl ApprovalBroker {
             } else {
                 DecisionResult::Stopped
             },
-        );
+        )
+        .await;
     }
     // Called only by the approval endpoint's exact task-local decision. Both
     // the durable mode and consumed approval are committed or neither is.
-    pub(crate) fn commit_switch(
+    pub(crate) async fn commit_switch_sqlx(
         &self,
         mid: &str,
         build: &str,
         new: PermissionMode,
-        valid: impl FnOnce(&Connection) -> rusqlite::Result<bool>,
+        valid: impl AsyncFnOnce(&mut SqliteConnection) -> sqlx::Result<bool>,
     ) -> Result<(), String> {
+        struct SwitchError(String);
+        impl From<sqlx::Error> for SwitchError {
+            fn from(error: sqlx::Error) -> Self {
+                Self(db_err(error))
+            }
+        }
         let p = SWITCH
             .try_with(Arc::clone)
             .map_err(|_| "no live switch request")?;
         let (old, status) = {
-            let mut state = self.state.lock().map_err(db_err)?;
+            let mut state = self.state.lock().await;
             if p.lease.ctx.mission_id != mid
                 || !state.pending.get(&p.id).is_some_and(|q| Arc::ptr_eq(q, &p))
                 || p.stopped()
             {
                 return Err("stale approval".into());
             }
-            let c = self.conn().map_err(db_err)?;
-            let tx = db::begin_immediate(&c).map_err(db_err)?;
-            let exact:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM mission_delivery_gate WHERE mission_id=? AND build_id=?)",
-                params![mid,build],|r|r.get(0)).map_err(db_err)?;
-            if !exact || !valid(&tx).map_err(db_err)? {
-                return Err("stale mission mode".into());
-            }
-            let raw: Option<String> = tx
-                .query_row(
-                    "SELECT mode FROM worker_modes WHERE build_id=?",
-                    [build],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(db_err)?;
-            let old = match raw {
-                Some(v) => parse_mode(&v).ok_or("invalid mode")?,
-                None => p.issued_mode,
-            };
-            if old != p.issued_mode {
-                return Err("mission permission mode changed".into());
-            }
-            let req = DecisionRequest {
-                decision: Decision::SwitchMode,
-                note: None,
-                mode: Some(mode_key(new).into()),
-            };
-            let status = if narrower(old, new) {
-                if tx.execute("UPDATE codemode_pending_approvals SET status='interrupted',switched_mode=?,resolved_ms=max(created_ms,?) WHERE approval_id=? AND status='pending'",params![mode_key(new),activity::now(),p.id]).map_err(db_err)?!=1{return Err("stale approval".into())}
-                Status::Interrupted
-            } else {
-                codemode::resolve_approval(&tx, &p.id, &req, activity::now())
-                    .map_err(db_err)?
-                    .ok_or("stale approval")?
-            };
-            tx.execute("INSERT INTO worker_modes(build_id,mode) VALUES(?,?) ON CONFLICT(build_id) DO UPDATE SET mode=excluded.mode",params![build,mode_key(new)]).map_err(db_err)?;
-            p.clear(&tx).map_err(db_err)?;
-            tx.commit().map_err(db_err)?;
+            let (old, status) = db::write_sqlite_with(
+                &self.root.join("host.sqlite3"),
+                db::Policy::Worker,
+                async |tx| -> Result<(PermissionMode, Status), SwitchError> {
+                    let exact: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM mission_delivery_gate WHERE mission_id=? AND build_id=?)",
+                    )
+                    .bind(mid)
+                    .bind(build)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if !exact || !valid(&mut *tx).await? {
+                        return Err(SwitchError("stale mission mode".into()));
+                    }
+                    let raw: Option<String> = sqlx::query_scalar(
+                        "SELECT mode FROM worker_modes WHERE build_id=?",
+                    )
+                    .bind(build)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    let old = match raw {
+                        Some(v) => parse_mode(&v)
+                            .ok_or_else(|| SwitchError("invalid mode".into()))?,
+                        None => p.issued_mode,
+                    };
+                    if old != p.issued_mode {
+                        return Err(SwitchError("mission permission mode changed".into()));
+                    }
+                    let req = DecisionRequest {
+                        decision: Decision::SwitchMode,
+                        note: None,
+                        mode: Some(mode_key(new).into()),
+                    };
+                    let status = if narrower(old, new) {
+                        let now_ms = i64::try_from(activity::now())
+                            .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
+                        let updated = sqlx::query(
+                            "UPDATE codemode_pending_approvals SET status='interrupted',switched_mode=?,resolved_ms=max(created_ms,?) WHERE approval_id=? AND status='pending'",
+                        )
+                        .bind(mode_key(new))
+                        .bind(now_ms)
+                        .bind(&p.id)
+                        .execute(&mut *tx)
+                        .await?
+                        .rows_affected();
+                        if updated != 1 {
+                            return Err(SwitchError("stale approval".into()));
+                        }
+                        Status::Interrupted
+                    } else {
+                        ledger::resolve(&mut *tx, &p.id, &req, activity::now())
+                            .await?
+                            .ok_or_else(|| SwitchError("stale approval".into()))?
+                    };
+                    sqlx::query(
+                        "INSERT INTO worker_modes(build_id,mode) VALUES(?,?) ON CONFLICT(build_id) DO UPDATE SET mode=excluded.mode",
+                    )
+                    .bind(build)
+                    .bind(mode_key(new))
+                    .execute(&mut *tx)
+                    .await?;
+                    p.clear_sqlx(&mut *tx).await?;
+                    Ok((old, status))
+                },
+            )
+            .await
+            .map_err(|e| e.0)?;
             state.pending.remove(&p.id);
             (old, status)
         };
-        self.on_permission_mode_changed(mid, old, new);
+        self.on_permission_mode_changed(mid, old, new).await;
         p.complete(
             status,
             if status == Status::Interrupted {
@@ -493,31 +555,35 @@ impl ApprovalBroker {
             } else {
                 DecisionResult::Recheck
             },
-        );
+        )
+        .await;
         Ok(())
     }
 }
 impl Lease {
-    fn notify_script(&self, c: &Connection) {
-        if let Ok(rows) = codemode::list_runs_for_turn(c, self.scope, &self.turn)
-            && let Some(script) = rows.into_iter().find(|s| s.script_id == self.script)
-        {
+    async fn notify_script(&self, db: &mut SqliteConnection) {
+        if let Ok(script) = codemode::run_summary(db, &self.script).await {
             self.events.on_script_updated(script);
         }
     }
+
     pub(super) fn will_pause(&self, name: &str) -> bool {
         needs_approval(*self.mode.lock().unwrap_or_else(|e| e.into_inner()), name)
     }
-    pub(super) fn still_allowed(&self) -> bool {
+
+    pub(super) async fn still_allowed(&self) -> bool {
         if *self.stop.borrow() {
             return false;
         }
         let old = *self.mode.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut db) = self.ctx.broker.connect().await else {
+            return false;
+        };
         self.ctx
-            .broker
-            .conn()
-            .and_then(|c| self.ctx.persisted_mode(&c))
+            .persisted_mode(&mut db)
+            .await
             .is_ok_and(|now| !narrower(old, now))
+            && !*self.stop.borrow()
     }
     pub(super) async fn script_turn(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.queue.script.clone().lock_owned().await
@@ -541,7 +607,7 @@ impl Lease {
             _next: send,
         }
     }
-    pub(super) fn offer(
+    pub(super) async fn offer(
         self: &Arc<Self>,
         name: &str,
         (args, target): (&Value, Option<&bash::ApprovalTarget>),
@@ -550,11 +616,11 @@ impl Lease {
         stop: watch::Receiver<bool>,
     ) -> Result<Option<Wait>, String> {
         let broker = &self.ctx.broker;
-        let mut state = broker.state.lock().map_err(db_err)?;
-        let c = broker.conn().map_err(db_err)?;
-        let tx = db::begin_immediate(&c).map_err(db_err)?;
+        let mut state = broker.state.lock().await;
+        let mut db = broker.connect().await.map_err(db_err)?;
+        let mut tx = db.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
         let prior = *self.mode.lock().map_err(db_err)?;
-        let mode = self.ctx.persisted_mode(&tx).map_err(db_err)?;
+        let mode = self.ctx.persisted_mode(&mut tx).await.map_err(db_err)?;
         if narrower(prior, mode) {
             self.stop.send_replace(true);
             return Err("mission permission mode narrowed".into());
@@ -640,13 +706,13 @@ impl Lease {
             status: Status::Pending,
             created_ms: activity::now(),
         };
-        codemode::insert_pending_approval(&tx, &card).map_err(db_err)?;
-        if !codemode::set_run_paused_line(&tx, &self.script, line).map_err(db_err)? {
+        if !ledger::offer(&mut tx, &card, ordinal)
+            .await
+            .map_err(db_err)?
+        {
             return Err("script no longer active".into());
         }
-        activity::set_pending_approval(&tx, self.scope, &self.turn, ordinal, true)
-            .map_err(db_err)?;
-        tx.commit().map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         let (answer, rx) = oneshot::channel();
         let p = Arc::new(Pending {
             lease: self.clone(),
@@ -656,30 +722,40 @@ impl Lease {
             session_target,
             answer: Mutex::new(Some(answer)),
             claimed: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
             stop,
         });
         state.pending.insert(id, p.clone());
         // Publish before allowing the competing HTTP decision to settle.
-        self.notify_script(&c);
+        self.notify_script(&mut db).await;
         self.events.on_approval_pending(card, ordinal);
-        Ok(Some(Wait { p, rx }))
+        Ok(Some(Wait {
+            p,
+            rx,
+            retired: false,
+        }))
     }
 }
 impl Pending {
     fn stopped(&self) -> bool {
-        *self.stop.borrow() || *self.lease.stop.borrow()
+        self.abandoned.load(Ordering::Acquire) || *self.stop.borrow() || *self.lease.stop.borrow()
     }
-    fn clear(&self, tx: &Connection) -> rusqlite::Result<()> {
-        tx.execute(
-            "UPDATE codemode_runs SET paused_line=NULL WHERE script_id=?",
-            [&self.lease.script],
-        )?;
-        activity::set_pending_approval(tx, self.lease.scope, &self.lease.turn, self.ordinal, false)
+    async fn clear_sqlx(&self, db: &mut SqliteConnection) -> sqlx::Result<()> {
+        ledger::clear_pause(db, &self.lease.script).await?;
+        ledger::set_pending(
+            db,
+            self.lease.scope.key(),
+            &self.lease.turn,
+            self.ordinal,
+            false,
+        )
+        .await
     }
-    fn complete(&self, s: Status, out: DecisionResult) {
+
+    async fn complete(&self, s: Status, out: DecisionResult) {
         self.lease.events.on_approval_resolved(&self.id, s);
-        if let Ok(c) = self.lease.ctx.broker.conn() {
-            self.lease.notify_script(&c);
+        if let Ok(mut db) = self.lease.ctx.broker.connect().await {
+            self.lease.notify_script(&mut db).await;
         }
         if let Some(tx) = self.answer.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = tx.send(out);
@@ -748,7 +824,11 @@ async fn decide(
     {
         return err(StatusCode::BAD_REQUEST);
     }
-    let result = decide_inner(&broker, &id, &req).await;
+    // Complete accepted decisions even if the HTTP client disconnects.
+    let decision_id = id.clone();
+    let result = tokio::spawn(async move { decide_inner(&broker, &decision_id, &req).await })
+        .await
+        .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR));
     match result {
         Ok(status) => (
             no_store,
@@ -769,28 +849,42 @@ async fn decide_inner(
     let bad = StatusCode::INTERNAL_SERVER_ERROR;
     let conflict = StatusCode::CONFLICT;
     let p = {
-        let mut state = b.state.lock().map_err(|_| bad)?;
-        let c = b.conn().map_err(|_| bad)?;
-        let tx = db::begin_immediate(&c).map_err(|_| bad)?;
-        let card = codemode::get_approval(&tx, id)
+        let mut state = b.state.lock().await;
+        let mut db = b.connect().await.map_err(|_| bad)?;
+        let mut tx = db.begin_with("BEGIN IMMEDIATE").await.map_err(|_| bad)?;
+        let card = ledger::get(&mut tx, id)
+            .await
             .map_err(|_| bad)?
             .ok_or(StatusCode::NOT_FOUND)?;
         if card.status != Status::Pending {
             return Err(conflict);
         }
         let Some(p) = state.pending.get(id).cloned() else {
-            tx.execute("UPDATE codemode_pending_approvals SET status='interrupted',resolved_ms=max(created_ms,?) WHERE approval_id=? AND status='pending'",params![activity::now(),id]).map_err(|_|bad)?;
-            tx.execute(
-                "UPDATE codemode_runs SET paused_line=NULL WHERE script_id=?",
-                [&card.script_id],
+            ledger::interrupt(&mut tx, id, activity::now())
+                .await
+                .map_err(|_| bad)?;
+            ledger::clear_pause(&mut tx, &card.script_id)
+                .await
+                .map_err(|_| bad)?;
+            sqlx::query(
+                "UPDATE conversation_tool_calls SET pending_approval=0
+                        WHERE scope=? AND turn_id=? AND parent_script_id=? AND pending_approval=1",
             )
+            .bind(&card.scope)
+            .bind(&card.turn_id)
+            .bind(&card.script_id)
+            .execute(&mut *tx)
+            .await
             .map_err(|_| bad)?;
-            tx.execute("UPDATE conversation_tool_calls SET pending_approval=0 WHERE scope=? AND turn_id=? AND parent_script_id=? AND pending_approval=1",
-                params![card.scope.as_str(),card.turn_id,card.script_id]).map_err(|_|bad)?;
-            tx.commit().map_err(|_| bad)?;
+            tx.commit().await.map_err(|_| bad)?;
             return Err(conflict);
         };
-        let current = p.lease.ctx.persisted_mode(&tx).map_err(|_| conflict)?;
+        let current = p
+            .lease
+            .ctx
+            .persisted_mode(&mut tx)
+            .await
+            .map_err(|_| conflict)?;
         if p.stopped() || current != p.issued_mode {
             if narrower(p.issued_mode, current) {
                 p.lease.stop.send_replace(true);
@@ -820,11 +914,12 @@ async fn decide_inner(
             } else {
                 None
             };
-            let status = codemode::resolve_approval(&tx, id, req, activity::now())
+            let status = ledger::resolve(&mut tx, id, req, activity::now())
+                .await
                 .map_err(|_| bad)?
                 .ok_or(conflict)?;
-            p.clear(&tx).map_err(|_| bad)?;
-            tx.commit().map_err(|_| bad)?;
+            p.clear_sqlx(&mut tx).await.map_err(|_| bad)?;
+            tx.commit().await.map_err(|_| bad)?;
             state.pending.remove(id);
             let receipt = if let Some(grant) = grant {
                 const MAX_SESSION_GRANTS: usize = 256;
@@ -844,7 +939,8 @@ async fn decide_inner(
                 } else {
                     DecisionResult::Deny(req.note.clone())
                 },
-            );
+            )
+            .await;
             return Ok(receipt);
         }
         p
@@ -872,8 +968,9 @@ async fn decide_inner(
     .await
     .map_err(|_| bad)?;
     result.map_err(|_| conflict)?;
-    let c = b.conn().map_err(|_| bad)?;
-    let status = codemode::get_approval(&c, id)
+    let mut db = b.connect().await.map_err(|_| bad)?;
+    let status = ledger::get(&mut db, id)
+        .await
         .map_err(|_| bad)?
         .ok_or(conflict)?
         .status;

@@ -29,38 +29,67 @@ use std::{
 };
 
 use mission_diff_fixtures::{BUILD, Fixture, Http, MISSION, OTHER, PROJECT, git};
-use rusqlite::{Connection, params};
+use reylo::sqlx::{
+    self,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
 use sakti_mission_diff::{DiffError, read_diff};
 use serde_json::json;
+
+fn exec_sql_sync(path: &std::path::Path, sql: &str) {
+    let path = path.to_path_buf();
+    let sql = sql.to_owned();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let db = SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .connect_with(SqliteConnectOptions::new().filename(path))
+                    .await
+                    .unwrap();
+                sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                db.close().await;
+            });
+    })
+    .join()
+    .unwrap();
+}
 
 #[tokio::test]
 async fn mission_git_collects_current_workers_and_omits_integrated_attempts() {
     let f = Fixture::new();
-    let db = f.db();
+    let db = f.db().await;
     for schema in [
-        include_str!("../sql/migrations/008-work-slices.sql"),
-        include_str!("../sql/migrations/010a-lifecycle.sql"),
-        include_str!("../sql/migrations/startup-toolkit-lifecycle.sql"),
+        include_str!("fixtures/schema/work-slices.sql"),
+        include_str!("fixtures/schema/lifecycle.sql"),
+        include_str!("fixtures/schema/toolkit-lifecycle.sql"),
     ] {
-        db.execute_batch(schema).unwrap();
+        sqlx::raw_sql(schema).execute(&db).await.unwrap();
     }
-    db.execute(
-        "UPDATE mission_members SET project_json=? WHERE mission_id=?",
-        params![json!({"name":"API"}).to_string(), MISSION],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO slice_generations VALUES(?,'generation','ready',NULL,?)",
-        params![
-            BUILD,
+    sqlx::query("UPDATE mission_members SET project_json=? WHERE mission_id=?")
+        .bind(json!({"name":"API"}).to_string())
+        .bind(MISSION)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO slice_generations VALUES(?,'generation','ready',NULL,?)")
+        .bind(BUILD)
+        .bind(
             json!({"slices":[
                 {"id":"one","title":"API implementation"},
                 {"id":"two","title":"Release smoke tests"}
             ]})
-            .to_string()
-        ],
-    )
-    .unwrap();
+            .to_string(),
+        )
+        .execute(&db)
+        .await
+        .unwrap();
 
     fs::write(f.tree.join("integrated.txt"), "Mission result\n").unwrap();
     git(&f.tree, &["add", "integrated.txt"]);
@@ -83,16 +112,32 @@ async fn mission_git_collects_current_workers_and_omits_integrated_attempts() {
             git(PathBuf::from(path).as_path(), &["add", "tracked"]);
         }
         let metadata = fs::metadata(path).unwrap();
-        db.execute(
+        sqlx::query(
             "INSERT INTO lifecycle_worker_attempts VALUES(?,?,?,?,?,?,?,?,'running',1,'full_access',NULL)",
-            params![id, BUILD, slice, PROJECT, f.base, branch, path,
-                format!("{}:{}", std::os::unix::fs::MetadataExt::dev(&metadata), std::os::unix::fs::MetadataExt::ino(&metadata))],
-        ).unwrap();
-        db.execute(
-            "INSERT INTO lifecycle_current_workers VALUES(?,?,?,?)",
-            params![BUILD, slice, PROJECT, id],
         )
+        .bind(id)
+        .bind(BUILD)
+        .bind(slice)
+        .bind(PROJECT)
+        .bind(&f.base)
+        .bind(&branch)
+        .bind(path)
+        .bind(format!(
+            "{}:{}",
+            std::os::unix::fs::MetadataExt::dev(&metadata),
+            std::os::unix::fs::MetadataExt::ino(&metadata)
+        ))
+        .execute(&db)
+        .await
         .unwrap();
+        sqlx::query("INSERT INTO lifecycle_current_workers VALUES(?,?,?,?)")
+            .bind(BUILD)
+            .bind(slice)
+            .bind(PROJECT)
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
     }
 
     let http = f.serve().await;
@@ -116,16 +161,22 @@ async fn mission_git_collects_current_workers_and_omits_integrated_attempts() {
     assert!(!snapshot.to_string().contains(f.data.to_str().unwrap()));
     http.mission_route(OTHER, "git", 404).await;
 
-    db.execute(
-        "INSERT INTO lifecycle_completed_attempts VALUES(?,?)",
-        params![one, mission_tip],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO lifecycle_integrations VALUES(?,?,?,?,?,?)",
-        params![BUILD, "one", PROJECT, one, f.base, mission_tip],
-    )
-    .unwrap();
+    sqlx::query("INSERT INTO lifecycle_completed_attempts VALUES(?,?)")
+        .bind(one)
+        .bind(&mission_tip)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO lifecycle_integrations VALUES(?,?,?,?,?,?)")
+        .bind(BUILD)
+        .bind("one")
+        .bind(PROJECT)
+        .bind(one)
+        .bind(&f.base)
+        .bind(&mission_tip)
+        .execute(&db)
+        .await
+        .unwrap();
     let updated = read().await;
     let workers = updated["projects"][0]["workers"].as_array().unwrap();
     assert_eq!(workers.len(), 1);
@@ -143,16 +194,16 @@ async fn mission_git_collects_current_workers_and_omits_integrated_attempts() {
     );
 
     let review = "eed01234-0000-4000-8000-000000000003";
-    db.execute(
-        "INSERT INTO lifecycle_state VALUES(?,'in_review',1,1,?,0,NULL)",
-        params![BUILD, review],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO lifecycle_reviews VALUES(?,?,1,?,NULL)",
-        params![
-            review,
-            BUILD,
+    sqlx::query("INSERT INTO lifecycle_state VALUES(?,'in_review',1,1,?,0,NULL)")
+        .bind(BUILD)
+        .bind(review)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO lifecycle_reviews VALUES(?,?,1,?,NULL)")
+        .bind(review)
+        .bind(BUILD)
+        .bind(
             json!({
               "build": {"mission_id":MISSION,"build_id":BUILD,"spec_revision":1},
               "review_id":review,"round":1,"projects":[{
@@ -160,10 +211,11 @@ async fn mission_git_collects_current_workers_and_omits_integrated_attempts() {
                "target_commit":f.base,"merged_commit":null,
               }],
             })
-            .to_string()
-        ],
-    )
-    .unwrap();
+            .to_string(),
+        )
+        .execute(&db)
+        .await
+        .unwrap();
     fs::write(f.tree.join("unreviewed"), "local edit").unwrap();
     let read_review = || async {
         http.mission_route(MISSION, &format!("git?review={review}"), 200)
@@ -190,8 +242,9 @@ async fn files_use_only_the_ready_mission_worktree_even_when_build_failed() {
     fs::write(f.tree.join("status.txt"), "v2").unwrap();
     fs::write(f.tree.join("private.ignored"), "ignored").unwrap();
     symlink(&f.project, f.tree.join("outside")).unwrap();
-    f.db()
-        .execute_batch("UPDATE build_authorizations SET state='failed',error='project_unavailable'")
+    sqlx::raw_sql("UPDATE build_authorizations SET state='failed',error='project_unavailable'")
+        .execute(&f.db().await)
+        .await
         .unwrap();
     let http = f.serve().await;
     let list = http.route(MISSION, PROJECT, "files", 200).await;
@@ -210,8 +263,9 @@ async fn files_use_only_the_ready_mission_worktree_even_when_build_failed() {
         .await;
     http.route(MISSION, PROJECT, "files?path=.git", 400).await;
     http.route(MISSION, OTHER, "files", 404).await;
-    f.db()
-        .execute_batch("UPDATE build_members SET state='creating'")
+    sqlx::raw_sql("UPDATE build_members SET state='creating'")
+        .execute(&f.db().await)
+        .await
         .unwrap();
     http.route(MISSION, PROJECT, "files", 409).await;
     assert!(f.wakes().await.is_empty());
@@ -318,20 +372,26 @@ async fn malformed_missing_and_not_ready_are_not_incidents() {
             json!({"code":code})
         );
     }
-    let db = f.db();
-    db.execute_batch("UPDATE build_members SET state='creating';")
+    let db = f.db().await;
+    sqlx::raw_sql("UPDATE build_members SET state='creating';")
+        .execute(&db)
+        .await
         .unwrap();
     http.error(409, "worktree_not_ready").await;
-    db.execute_batch(
+    sqlx::raw_sql(
         "UPDATE build_members SET state='ready';
          UPDATE build_authorizations SET state='preparing';",
     )
+    .execute(&db)
+    .await
     .unwrap();
     http.error(409, "worktree_not_ready").await;
-    db.execute_batch(
+    sqlx::raw_sql(
         "DELETE FROM build_members; DELETE FROM build_authorizations;
          UPDATE mission_delivery_gate SET build_id=NULL;",
     )
+    .execute(&db)
+    .await
     .unwrap();
     http.error(404, "build_not_found").await;
     assert!(f.wakes().await.is_empty());
@@ -363,18 +423,18 @@ async fn concurrent_outage_reopen_recovery_and_recurrence() {
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].mission_id, MISSION);
     assert_eq!(first[0].project_id, PROJECT);
-    assert_eq!(f.counts(), (1, 1, 1));
+    assert_eq!(f.counts().await, (1, 1, 1));
     drop(http);
     let http = f.serve().await;
     http.error(503, "worktree_unavailable").await;
     assert_eq!(f.wakes().await, first);
     fs::rename(&moved, &f.tree).unwrap();
     http.snapshot().await;
-    assert_eq!(f.counts(), (1, 0, 1));
+    assert_eq!(f.counts().await, (1, 0, 1));
     fs::rename(&f.tree, &moved).unwrap();
     http.error(503, "worktree_unavailable").await;
     let second = f.wakes().await;
-    assert_eq!(f.counts(), (2, 1, 2));
+    assert_eq!(f.counts().await, (2, 1, 2));
     assert_eq!(second[0], first[0]);
     assert_ne!(second[1].incident_id, first[0].incident_id);
 }
@@ -405,31 +465,44 @@ async fn a_stale_success_cannot_close_a_newer_outage() {
         new.error(503, "worktree_unavailable").await;
         resume.send(()).unwrap();
     });
-    assert_eq!(f.counts(), (1, 1, 1));
+    assert_eq!(f.counts().await, (1, 1, 1));
 }
 
 #[tokio::test]
 async fn pinned_base_and_wake_insertion_rollback() {
     let f = Fixture::new();
-    let db = f.db();
-    db.execute("UPDATE build_members SET base_commit=?", ["0".repeat(40)])
+    let db = f.db().await;
+    sqlx::query("UPDATE build_members SET base_commit=?")
+        .bind("0".repeat(40))
+        .execute(&db)
+        .await
         .unwrap();
-    db.execute_batch(
+    sqlx::raw_sql(
         "CREATE TRIGGER refuse_wake BEFORE INSERT ON mission_diff_pending_wakes
          BEGIN SELECT RAISE(ABORT, 'private store detail'); END;",
     )
+    .execute(&db)
+    .await
     .unwrap();
     let http = f.serve().await;
     http.error(503, "store_unavailable").await;
-    assert_eq!(f.counts(), (0, 0, 0));
-    db.execute_batch("DROP TRIGGER refuse_wake;").unwrap();
+    assert_eq!(f.counts().await, (0, 0, 0));
+    sqlx::raw_sql("DROP TRIGGER refuse_wake;")
+        .execute(&db)
+        .await
+        .unwrap();
     http.error(503, "base_unavailable").await;
     assert_eq!(f.wakes().await.len(), 1);
-    db.execute("UPDATE build_members SET base_commit=?", [&f.base])
+    sqlx::query("UPDATE build_members SET base_commit=?")
+        .bind(&f.base)
+        .execute(&db)
+        .await
         .unwrap();
     http.snapshot().await;
-    assert_eq!(f.counts(), (1, 0, 1));
-    db.execute_batch("DROP TABLE mission_diff_pending_wakes; DROP TABLE mission_diff_incidents;")
+    assert_eq!(f.counts().await, (1, 0, 1));
+    sqlx::raw_sql("DROP TABLE mission_diff_pending_wakes; DROP TABLE mission_diff_incidents;")
+        .execute(&db)
+        .await
         .unwrap();
     http.error(503, "store_unavailable").await;
 }
@@ -453,16 +526,13 @@ async fn stale_build_or_identity_cannot_open_an_incident_or_return_a_snapshot() 
         let calls = AtomicUsize::new(0);
         let http = Http::new(mission_diffs::with_reader(f.data.clone(), move |_, _| {
             if calls.fetch_add(1, Ordering::SeqCst) == 1 {
-                Connection::open(&db)
-                    .unwrap()
-                    .execute_batch(change)
-                    .unwrap();
+                exec_sql_sync(&db, change);
             }
             Err(DiffError::WorktreeUnavailable)
         }))
         .await;
         http.error(409, "changed_during_read").await;
-        assert_eq!(f.counts(), (0, 0, 0));
+        assert_eq!(f.counts().await, (0, 0, 0));
     }
     let f = Fixture::new();
     let db = f.data.join("host.sqlite3");
@@ -470,10 +540,7 @@ async fn stale_build_or_identity_cannot_open_an_incident_or_return_a_snapshot() 
         f.data.clone(),
         move |id, limits| {
             let diff = read_diff(id, limits)?;
-            Connection::open(&db)
-                .unwrap()
-                .execute_batch("UPDATE build_members SET state='creating';")
-                .unwrap();
+            exec_sql_sync(&db, "UPDATE build_members SET state='creating';");
             Ok(diff)
         },
     ))
@@ -512,26 +579,31 @@ async fn transient_evidence_never_wakes() {
         &["config", "filter.example.clean", "not-a-program"],
     );
     f.serve().await.error(503, "diff_failed").await;
-    assert_eq!(f.counts(), (0, 0, 0));
+    assert_eq!(f.counts().await, (0, 0, 0));
 }
 
 #[tokio::test]
 async fn pending_is_ordered_bounded_and_non_consuming() {
     let f = Fixture::new();
-    let db = f.db();
+    let db = f.db().await;
     for n in 0..101 {
         let id = uuid::Uuid::from_u128(101 - n).to_string();
-        db.execute(
+        sqlx::query(
             "INSERT INTO mission_diff_incidents(incident_id,mission_id,project_id,build_id,reason,active)
              VALUES(?,?,?,?,'base_unavailable',0)",
-            params![id, MISSION, PROJECT, BUILD],
         )
+        .bind(&id)
+        .bind(MISSION)
+        .bind(PROJECT)
+        .bind(BUILD)
+        .execute(&db)
+        .await
         .unwrap();
-        db.execute(
-            "INSERT INTO mission_diff_pending_wakes(incident_id) VALUES(?)",
-            [&id],
-        )
-        .unwrap();
+        sqlx::query("INSERT INTO mission_diff_pending_wakes(incident_id) VALUES(?)")
+            .bind(&id)
+            .execute(&db)
+            .await
+            .unwrap();
     }
     let wakes = f.wakes().await;
     assert_eq!(wakes.len(), 100);

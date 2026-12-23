@@ -41,12 +41,14 @@ use std::{
     sync::{Arc, Weak},
 };
 
+use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use sakti_protocol::{
     BuildConflict, BuildPreparation, Mission, SpecificationConflict, SpecificationRevision,
 };
 use tokio::sync::{Mutex, Notify, watch};
 
 pub(crate) use http::router;
+type WriteFuture<'a, T> = Pin<Box<dyn Future<Output = Res<T>> + Send + 'a>>;
 pub(crate) type PortFuture<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
 type Lookup<T> = Arc<dyn Fn(String) -> PortFuture<T> + Send + Sync>;
 type ApprovedRevision =
@@ -60,7 +62,11 @@ pub(crate) struct Ports {
     pub(crate) project_location: Lookup<PathBuf>,
 }
 
-type ReserveGraph = fn(&rusqlite::Transaction<'_>, &str, &str) -> rusqlite::Result<()>;
+type ReserveGraph = for<'a> fn(
+    &'a mut SqliteConnection,
+    &'a str,
+    &'a str,
+) -> Pin<Box<dyn Future<Output = sqlx::Result<()>> + Send + 'a>>;
 #[derive(Clone)]
 pub(crate) struct Builds {
     pub(crate) data: Arc<PathBuf>,
@@ -88,8 +94,8 @@ type Res<T> = Result<T, Error>;
 const DB: Error = Error::Code("store_unavailable");
 const INVALID: Error = Error::Code("invalid_request");
 
-impl From<rusqlite::Error> for Error {
-    fn from(_: rusqlite::Error) -> Self {
+impl From<sqlx::Error> for Error {
+    fn from(_: sqlx::Error) -> Self {
         DB
     }
 }
@@ -116,18 +122,21 @@ fn id(s: &str) -> Res<String> {
 }
 
 /// Open after schema 7 migration, under the integration owner's exclusive Host process lock.
-pub(crate) fn open(data_dir: &Path, ports: Ports) -> Result<Builds, String> {
+pub(crate) async fn open(data_dir: &Path, ports: Ports) -> Result<Builds, String> {
     let data = data_dir.canonicalize().map_err(|_| "store_unavailable")?;
-    let db = store::connect(&data).map_err(|_| "store_unavailable")?;
+    let mut db = store::connect_sqlx(&data)
+        .await
+        .map_err(|_| "store_unavailable")?;
     // Untouched authorizations can dispatch. Once any member started, recovery requires Retry.
-    db.execute(
+    sqlx::query(
         "UPDATE build_authorizations SET state='interrupted',error='host_interrupted'
          WHERE state='preparing' AND EXISTS (
              SELECT 1 FROM build_members m
              WHERE m.build_id=build_authorizations.build_id AND m.state!='pending'
          )",
-        [],
     )
+    .execute(&mut db)
+    .await
     .map_err(|_| "store_unavailable")?;
     Ok(Builds {
         data: Arc::new(data),
@@ -165,11 +174,12 @@ impl Builds {
         mission_id: String,
     ) -> Result<Option<BuildPreparation>, String> {
         let mid = id(&mission_id).map_err(|_| "invalid_request")?;
-        self.db(move |db| {
-            let tx = db.transaction()?;
-            store::current(&tx, &mid)
-        })
-        .await
-        .map_err(|_| "store_unavailable".into())
+        let mut db = store::connect_sqlx(&self.data)
+            .await
+            .map_err(|_| "store_unavailable")?;
+        let mut tx = db.begin().await.map_err(|_| "store_unavailable")?;
+        store::current(&mut tx, &mid)
+            .await
+            .map_err(|_| "store_unavailable".into())
     }
 }

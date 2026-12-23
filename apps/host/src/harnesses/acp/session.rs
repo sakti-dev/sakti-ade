@@ -404,9 +404,12 @@ pub(in super::super) async fn exchange_codemode(
             rpc.options = new.get("configOptions").cloned();
             let initial_model = short(&new["models"]["currentModelId"], 256).map(str::to_owned);
             let d = descriptor(rec, &new, &new["configOptions"])?;
-            let custom = input.config.model.as_deref().is_some_and(|model| {
-                crate::agents::model_preferences::is_custom_at(root, rec.key(), model)
-            });
+            let custom = crate::agents::model_preferences::is_custom_at(
+                root,
+                rec.key(),
+                input.config.model.as_deref(),
+            )
+            .await;
             apply(&mut rpc, &new, &id, input.config, &d, custom).await?;
             read_only_settings(&rpc, input.config)?;
             Ok::<_, E>((
@@ -507,9 +510,26 @@ pub(in super::super) async fn exchange_codemode(
         } else {
             None
         };
+        // An adapter without loadSession still receives the pinned turn facts
+        // in its fresh session. Leave the separate history and user blocks intact.
+        let fallback_prompt = if worker_prompt.is_none()
+            && rendered.is_none()
+            && let Some((_, plan)) = grant.native_plan()
+            && let Some(context) = &plan.turn_context
+        {
+            let mut blocks = input.prompt.clone();
+            let standing = blocks[0]["text"].as_str().ok_or(E::Protocol)?;
+            let context = providers::vibe::continuity::turn_context_block(context)?;
+            blocks[0]["text"] = json!(format!("{standing}\n\n{context}"));
+            Some(blocks)
+        } else {
+            None
+        };
         let prompt = worker_prompt
             .as_ref()
-            .unwrap_or_else(|| rendered.as_ref().map_or(&input.prompt, |r| &r.blocks));
+            .or_else(|| rendered.as_ref().map(|r| &r.blocks))
+            .or(fallback_prompt.as_ref())
+            .unwrap_or(&input.prompt);
         let params = json!({"sessionId":session,"prompt":prompt});
         if serde_json::to_vec(&params).map_err(|_| E::Protocol)?.len() > 256 * 1024 {
             return Err(E::ReplyTooLarge);
@@ -989,9 +1009,12 @@ pub(in super::super) async fn exchange_inner(
             }
             let d = descriptor(rec, &new, &new["configOptions"])?;
             if let Some(i) = input {
-                let custom = i.config.model.as_deref().is_some_and(|model| {
-                    crate::agents::model_preferences::is_custom_at(root, rec.key(), model)
-                });
+                let custom = crate::agents::model_preferences::is_custom_at(
+                    root,
+                    rec.key(),
+                    i.config.model.as_deref(),
+                )
+                .await;
                 apply(&mut rpc, &new, &id, i.config, &d, custom).await?;
                 if role.is_some() {
                     read_only_settings(&rpc, i.config)?;

@@ -3,6 +3,11 @@
 mod discovery;
 mod http;
 pub(crate) mod model_preferences;
+#[rustfmt::skip]
+#[allow(dead_code, reason = "Reylo generates additional query methods")]
+#[allow(clippy::clone_on_copy, reason = "Reylo 0.13 clones borrowed query parameters")]
+#[path = "agent_queries.rs"]
+mod queries;
 mod store;
 mod validation;
 
@@ -12,7 +17,7 @@ use std::{
     sync::Arc,
 };
 
-use rusqlite::Connection;
+use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use sakti_protocol::{AgentCatalog, AgentPreferences, AgentSelection};
 
 pub(crate) use http::router;
@@ -27,93 +32,74 @@ fn read_only_policy(agent: &str) -> bool {
     )) && matches!(agent, "mistral-vibe" | "pi" | "codex")
 }
 
-pub(crate) fn disabled_runtimes(db: &Connection) -> rusqlite::Result<Vec<String>> {
-    // Standalone Plan and older service fixtures have no enablement table.
-    let installed: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agents_disabled')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !installed {
-        return Ok(Vec::new());
-    }
-    db.prepare("SELECT agent_id FROM agents_disabled ORDER BY agent_id")?
-        .query_map([], |row| row.get(0))?
-        .collect()
+#[cfg_attr(
+    test,
+    allow(
+        dead_code,
+        reason = "Only the joined Host uses asynchronous Plan selection"
+    )
+)]
+pub(crate) async fn plan_runtime_enabled(
+    db: &mut SqliteConnection,
+    agent: &str,
+) -> sqlx::Result<bool> {
+    store::disabled_runtimes(db)
+        .await
+        .map(|disabled| !disabled.iter().any(|id| id == agent))
+        .map_err(|_| sqlx::Error::Protocol("Could not read runtime enablement".into()))
 }
 
-pub(crate) fn runtime_enabled(db: &Connection, agent: &str) -> rusqlite::Result<bool> {
-    Ok(!disabled_runtimes(db)?.iter().any(|id| id == agent))
-}
-
-pub(crate) fn read_only_selection_available(
-    db: &Connection,
+#[cfg_attr(
+    test,
+    allow(
+        dead_code,
+        reason = "Only the joined Host uses asynchronous Plan selection"
+    )
+)]
+pub(crate) async fn plan_selection_available(
+    db: &mut SqliteConnection,
     catalog: &AgentCatalog,
     selection: &AgentSelection,
-) -> rusqlite::Result<bool> {
+) -> sqlx::Result<bool> {
     if !read_only_policy(&selection.configuration.agent_id) {
         return Ok(false);
     }
-    match validation::selection(db, catalog, selection, true) {
+    match validation::selection(db, catalog, selection, true).await {
         Ok(()) => Ok(true),
-        Err(Fault::Store) => Err(rusqlite::Error::InvalidQuery),
+        Err(Fault::Store) => Err(sqlx::Error::Protocol(
+            "Could not validate Plan selection".into(),
+        )),
         Err(_) => Ok(false),
     }
 }
 
-pub(crate) fn role_selection(
-    db: &Connection,
-    role: &str,
-) -> rusqlite::Result<Option<AgentSelection>> {
-    use rusqlite::{Error, OptionalExtension};
-
-    let installed: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
-                       WHERE type='table' AND name='agent_role_preferences')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !installed {
-        return Ok(None);
-    }
-    let raw: Option<String> = db
-        .query_row(
-            "SELECT selection_json FROM agent_role_preferences WHERE role=?",
-            [role],
-            |r| r.get(0),
-        )
-        .optional()?;
-    raw.as_deref()
-        .map(serde_json::from_str)
-        .transpose()
-        .map_err(|_| Error::InvalidQuery)
-}
-
-pub(crate) fn plan_preference(db: &Connection) -> rusqlite::Result<Option<AgentSelection>> {
-    if let Some(selection) = role_selection(db, "plan")? {
+#[cfg_attr(
+    test,
+    allow(
+        dead_code,
+        reason = "Only the joined Host uses asynchronous Plan selection"
+    )
+)]
+pub(crate) async fn current_plan_preference(
+    db: &mut SqliteConnection,
+) -> sqlx::Result<Option<AgentSelection>> {
+    if let Some(selection) = store::role_selection(db, "plan")
+        .await
+        .map_err(|_| sqlx::Error::Protocol("Could not read Plan model preference".into()))?
+    {
         return Ok(Some(selection));
     }
-    // The standalone Plan service can start before agent preferences exist.
-    let installed: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
-                       WHERE type='table' AND name='agents_preferences')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !installed {
-        return Ok(None);
-    }
-    let saved: Option<String> = db.query_row(
-        "SELECT default_selection FROM agents_preferences WHERE singleton=1",
-        [],
-        |row| row.get(0),
-    )?;
-    let choice: Option<AgentSelection> = saved
+    let row = queries::get_agent_preferences::Query
+        .run(db)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
+    let selection: Option<AgentSelection> = row
+        .default_selection
         .as_deref()
         .map(serde_json::from_str)
         .transpose()
-        .map_err(|_| rusqlite::Error::InvalidQuery)?;
-    Ok(choice.filter(|selection| read_only_policy(&selection.configuration.agent_id)))
+        .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+    Ok(selection.filter(|selection| read_only_policy(&selection.configuration.agent_id)))
 }
 
 use discovery::Discovery;
@@ -159,65 +145,47 @@ impl Fault {
     }
 }
 
-impl From<rusqlite::Error> for Fault {
-    fn from(_: rusqlite::Error) -> Self {
+impl From<reylo::sqlx::Error> for Fault {
+    fn from(_: reylo::sqlx::Error) -> Self {
         Self::Store
     }
 }
 
 type Outcome<T> = Result<T, Fault>;
 
-fn connect(path: &Path) -> Outcome<Connection> {
-    // Never create an empty Host database as a side effect of service startup.
-    db::open(path, db::Policy::PlanOrAgents).map_err(Into::into)
-}
-
-pub(crate) fn open(data_dir: &Path) -> Result<Agents, String> {
-    open_with(data_dir, Discovery(data_dir.to_owned())).map_err(|e| e.code().to_owned())
-}
-
-fn open_with(root: &Path, discovery: Discovery) -> Outcome<Agents> {
-    let database = root.join("host.sqlite3");
-    let db = connect(&database)?;
-    db.query_row(
-        "SELECT revision, default_selection FROM agents_preferences WHERE singleton=1",
-        [],
-        |r| r.get::<_, u32>(0),
-    )?;
-    db.prepare("SELECT profile_id,name,configuration,sequence FROM agents_profiles")?;
-    db.prepare("SELECT agent_id,pinned,explicit_selections FROM agents_ranking")?;
-    db.prepare("SELECT request_id,action,payload,profile_id FROM agents_operations")?;
-    Ok(Agents(Arc::new(State {
-        database,
-        discovery,
-    })))
+pub(crate) async fn open(data_dir: &Path) -> Result<Agents, String> {
+    let service = Agents(Arc::new(State {
+        database: data_dir.join("host.sqlite3"),
+        discovery: Discovery(data_dir.to_owned()),
+    }));
+    async {
+        let mut db = service.connect().await?;
+        store::check(&mut db).await
+    }
+    .await
+    .map_err(|fault| fault.code().to_owned())?;
+    Ok(service)
 }
 
 impl Agents {
-    async fn run<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&mut Connection, &Discovery) -> Outcome<T> + Send + 'static,
-    ) -> Outcome<T> {
-        let state = Arc::clone(&self.0);
-        tokio::task::spawn_blocking(move || {
-            let mut db = connect(&state.database)?;
-            f(&mut db, &state.discovery)
-        })
-        .await
-        .map_err(|_| Fault::Store)?
+    async fn connect(&self) -> Outcome<SqliteConnection> {
+        db::connect_plan_or_agents(&self.0.database)
+            .await
+            .map_err(Into::into)
     }
 
     pub(crate) async fn catalog(&self) -> Result<AgentCatalog, String> {
-        self.run(|db, discovery| {
-            let mut catalog = discovery.catalog();
-            let disabled = disabled_runtimes(db)?;
+        async {
+            let mut db = self.connect().await?;
+            let mut catalog = self.0.discovery.catalog().await?;
+            let disabled = store::disabled_runtimes(&mut db).await?;
             for agent in &mut catalog.agents {
                 if disabled.contains(&agent.agent_id) {
                     agent.availability = sakti_protocol::AgentAvailability::Unavailable;
                 }
             }
-            Ok(catalog)
-        })
+            Ok::<_, Fault>(catalog)
+        }
         .await
         .map_err(|error| error.code().to_owned())
     }
@@ -229,11 +197,11 @@ impl Agents {
     }
 
     async fn read_preferences(&self) -> Outcome<AgentPreferences> {
-        self.run(|db, _| {
-            let tx = db.transaction()?;
-            store::preferences(&tx)
-        })
-        .await
+        let mut db = self.connect().await?;
+        let mut tx = db.begin().await?;
+        let preferences = store::preferences(&mut tx).await?;
+        tx.commit().await?;
+        Ok(preferences)
     }
 
     pub(crate) async fn validate(
@@ -241,13 +209,15 @@ impl Agents {
         mut selection: AgentSelection,
         for_execution: bool,
     ) -> Result<AgentSelection, String> {
-        self.run(move |db, discover| {
+        async {
+            let mut db = self.connect().await?;
             if let Some(id) = selection.profile_id.as_mut() {
                 validation::uuid(id)?;
             }
-            validation::selection(db, &discover.catalog(), &selection, for_execution)?;
-            Ok(selection)
-        })
+            let catalog = self.0.discovery.catalog().await?;
+            validation::selection(&mut db, &catalog, &selection, for_execution).await?;
+            Ok::<_, Fault>(selection)
+        }
         .await
         .map_err(|e| e.code().to_owned())
     }

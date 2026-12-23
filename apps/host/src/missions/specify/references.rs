@@ -2,7 +2,7 @@
 //! previews, approvals and subsequent drafts read the same immutable SQLite rows.
 use super::{CheckReferences, INVALID, LARGE, ResultOf, STORE, Specify, context, store};
 use crate::{builds::git, projects};
-use rusqlite::{Connection, OptionalExtension, params};
+use reylo::sqlx::{self, Row as _, SqliteConnection};
 use sakti_protocol::{Mission, SpecificationContent, SpecificationRevision};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -245,12 +245,7 @@ fn budget(items: &[Resolved]) -> ResultOf<()> {
     Ok(())
 }
 
-fn members(c: &Connection, mission: &str) -> ResultOf<BTreeSet<String>> {
-    let mut stmt =
-        c.prepare("SELECT project_id FROM mission_members WHERE mission_id=? LIMIT 9")?;
-    let ids = stmt
-        .query_map([mission], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+fn validate_members(ids: BTreeSet<String>) -> ResultOf<BTreeSet<String>> {
     if !(1..=8).contains(&ids.len())
         || ids
             .iter()
@@ -267,28 +262,34 @@ struct Registration {
     common: PathBuf,
 }
 
-fn registration(c: &Connection, id: &str) -> ResultOf<Registration> {
-    c.query_row(
-        "SELECT root_path,common_dir FROM projects WHERE project_id=?",
-        [id],
-        |r| {
-            Ok(Registration {
-                root: PathBuf::from(r.get::<_, String>(0)?),
-                common: PathBuf::from(r.get::<_, String>(1)?),
-            })
-        },
-    )
-    .optional()?
-    .ok_or(INVALID)
+async fn registration_sqlx(db: &mut SqliteConnection, id: &str) -> ResultOf<Registration> {
+    let (root, common): (String, String) =
+        sqlx::query_as("SELECT root_path,common_dir FROM projects WHERE project_id=?")
+            .bind(id)
+            .fetch_optional(db)
+            .await?
+            .ok_or(INVALID)?;
+    Ok(Registration {
+        root: root.into(),
+        common: common.into(),
+    })
 }
 
-// Perform the entire scope check before the first Git or filesystem read.
-fn preflight(c: &Connection, m: &Mission, q: &Draft) -> ResultOf<BTreeMap<String, Registration>> {
-    store::check_expected(c, &m.mission_id, q.expected_revision)?;
+async fn preflight(
+    db: &mut SqliteConnection,
+    m: &Mission,
+    q: &Draft,
+) -> ResultOf<BTreeMap<String, Registration>> {
+    store::check_expected_sqlx(db, &m.mission_id, q.expected_revision).await?;
     if q.references.len() > COUNT {
         return Err(LARGE);
     }
-    let approved = members(c, &m.mission_id)?;
+    let ids =
+        sqlx::query_scalar("SELECT project_id FROM mission_members WHERE mission_id=? LIMIT 9")
+            .bind(&m.mission_id)
+            .fetch_all(&mut *db)
+            .await?;
+    let approved = validate_members(ids.into_iter().collect())?;
     if m.projects
         .iter()
         .map(|p| p.project_id.clone())
@@ -301,17 +302,17 @@ fn preflight(c: &Connection, m: &Mission, q: &Draft) -> ResultOf<BTreeMap<String
     let mut locations = BTreeMap::new();
     for item in &q.references {
         if let Source::Project { project_id, .. } = &item.source {
-            locations.insert(project_id.clone(), registration(c, project_id)?);
+            locations.insert(project_id.clone(), registration_sqlx(db, project_id).await?);
         }
     }
     Ok(locations)
 }
 
 fn validate_items(items: &[Selection], approved: &BTreeSet<String>) -> ResultOf<()> {
+    let mut ids = BTreeSet::new();
     if items.len() > COUNT {
         return Err(LARGE);
     }
-    let mut ids = BTreeSet::new();
     for item in items {
         if !ids.insert(&item.id) {
             return Err(INVALID);
@@ -349,13 +350,13 @@ pub(super) async fn capture_leader(
     let turn_id = turn.turn_id.clone();
     let selection = turn.selection.clone();
     let prior = service
-        .read(move |c| {
-            store::check_leader(c, &id, &turn_id, &selection, expected)?;
-            store::check_expected(c, &id, expected)?;
+        .read_sqlx(async move |db| {
+            store::check_leader(db, &id, &turn_id, &selection, expected).await?;
+            store::check_expected_sqlx(db, &id, expected).await?;
             if expected == 0 {
                 return Ok(None);
             }
-            Ok(Some(store::revision(c, &id, expected)?.content))
+            Ok(Some(store::revision_sqlx(db, &id, expected).await?.content))
         })
         .await?;
     let mut content = prior.unwrap_or_else(|| SpecificationContent {
@@ -383,8 +384,8 @@ pub(super) struct Captured {
 
 pub(super) async fn capture(s: &Specify, m: Mission, q: Draft) -> ResultOf<Captured> {
     let (q, locations) = s
-        .read(move |c| {
-            let locations = preflight(c, &m, &q)?;
+        .read_sqlx(async move |db| {
+            let locations = preflight(db, &m, &q).await?;
             Ok((q, locations))
         })
         .await?;
@@ -454,19 +455,28 @@ pub(super) async fn capture(s: &Specify, m: Mission, q: Draft) -> ResultOf<Captu
 }
 
 impl Captured {
-    pub(super) fn save(self, c: &Connection, op: &store::Op) -> ResultOf<(bool, Preview)> {
-        self.insert(c, &op.mission, Some(op), None)
+    pub(super) async fn save(
+        self,
+        db: &mut SqliteConnection,
+        op: &store::Op,
+    ) -> ResultOf<(bool, Preview)> {
+        let (created, specification) =
+            store::insert_revision_sqlx(db, op, self.expected, &self.content).await?;
+        let preview = self.persist(db, specification, created).await?;
+        Ok((created, preview))
     }
 
-    pub(super) fn save_leader(
+    pub(super) async fn save_leader(
         self,
-        c: &Connection,
+        db: &mut SqliteConnection,
         mission: &str,
         turn: &str,
         selection: &sakti_protocol::AgentSelection,
     ) -> ResultOf<(SpecificationRevision, String)> {
-        store::check_leader(c, mission, turn, selection, self.expected)?;
-        let (_, preview) = self.insert(c, mission, None, Some(turn))?;
+        store::check_leader(db, mission, turn, selection, self.expected).await?;
+        let specification =
+            store::append_revision(db, mission, self.expected, &self.content, Some(turn)).await?;
+        let preview = self.persist(db, specification, true).await?;
         let sources: Vec<_> = preview
             .references
             .iter()
@@ -480,136 +490,178 @@ impl Captured {
         Ok((preview.specification, notice))
     }
 
-    fn insert(
+    async fn persist(
         self,
-        c: &Connection,
-        mission: &str,
-        op: Option<&store::Op>,
-        source: Option<&str>,
-    ) -> ResultOf<(bool, Preview)> {
-        let (created, specification) =
-            store::insert_revision(c, mission, self.expected, &self.content, op, source)?;
+        db: &mut SqliteConnection,
+        specification: SpecificationRevision,
+        created: bool,
+    ) -> ResultOf<Preview> {
         if created {
             for (id, location) in self.locations {
-                if registration(c, &id)? != location {
+                if registration_sqlx(db, &id).await? != location {
                     return Err(STORE);
                 }
             }
             for (ordinal, item) in self.references.iter().enumerate() {
-                if c.execute(
-                    "INSERT INTO specify_revision_references
-                     (mission_id,revision,ordinal,reference_id,metadata_json,content,sha256)
-                     VALUES(?,?,?,?,?,?,?)",
-                    params![
-                        mission,
-                        specification.revision,
-                        ordinal,
-                        item.metadata.id,
-                        serde_json::to_string(&item.metadata)?,
-                        item.text,
-                        digest(&item.text)
-                    ],
-                )? != 1
-                {
+                let ordinal = i64::try_from(ordinal).map_err(|_| STORE)?;
+                let change = sqlx::query(INSERT_REFERENCE)
+                    .bind(&specification.mission_id)
+                    .bind(specification.revision)
+                    .bind(ordinal)
+                    .bind(&item.metadata.id)
+                    .bind(serde_json::to_string(&item.metadata)?)
+                    .bind(&item.text)
+                    .bind(digest(&item.text))
+                    .execute(&mut *db)
+                    .await?;
+                if change.rows_affected() != 1 {
                     return Err(STORE);
                 }
             }
         }
-        let references = load(c, mission, specification.revision)?;
+        let references = load_sqlx(db, &specification.mission_id, specification.revision).await?;
         if created && self.references != references {
             return Err(STORE);
         }
-        Ok((
-            created,
-            Preview {
-                specification,
-                references,
-            },
-        ))
+        Ok(Preview {
+            specification,
+            references,
+        })
     }
 }
 
-pub(super) fn replay(c: &Connection, op: &store::Op) -> ResultOf<Option<Preview>> {
-    let Some(specification) = store::replay_revision(c, op)? else {
+const INSERT_REFERENCE: &str = "INSERT INTO specify_revision_references
+     (mission_id,revision,ordinal,reference_id,metadata_json,content,sha256) VALUES(?,?,?,?,?,?,?)";
+
+pub(super) async fn replay(db: &mut SqliteConnection, op: &store::Op) -> ResultOf<Option<Preview>> {
+    let Some(specification) = store::replay_revision_sqlx(db, op).await? else {
         return Ok(None);
     };
-    let references = load(c, &op.mission, specification.revision)?;
+    let references = load_sqlx(db, &op.mission, specification.revision).await?;
     Ok(Some(Preview {
         specification,
         references,
     }))
 }
 
-pub(super) fn inherit(c: &Connection, m: &str, prior: u32, next: u32) -> ResultOf<()> {
-    let rows = load(c, m, prior)?;
-    if !rows.is_empty()
-        && c.execute(
-            "INSERT INTO specify_revision_references
+const INHERIT: &str = "INSERT INTO specify_revision_references
          (mission_id,revision,ordinal,reference_id,metadata_json,content,sha256)
          SELECT mission_id,?3,ordinal,reference_id,metadata_json,content,sha256
-         FROM specify_revision_references WHERE mission_id=?1 AND revision=?2 ORDER BY ordinal",
-            params![m, prior, next],
-        )? != rows.len()
-    {
-        return Err(STORE);
+         FROM specify_revision_references WHERE mission_id=?1 AND revision=?2 ORDER BY ordinal";
+
+pub(super) async fn inherit_sqlx(
+    db: &mut SqliteConnection,
+    mission: &str,
+    prior: u32,
+    next: u32,
+) -> ResultOf<()> {
+    let references = load_sqlx(db, mission, prior).await?;
+    if !references.is_empty() {
+        let result = sqlx::query(INHERIT)
+            .bind(mission)
+            .bind(prior)
+            .bind(next)
+            .execute(db)
+            .await?;
+        if result.rows_affected() != references.len() as u64 {
+            return Err(STORE);
+        }
     }
     Ok(())
 }
 
-pub(super) fn load(c: &Connection, m: &str, n: u32) -> ResultOf<Vec<Resolved>> {
-    let mut stmt = c.prepare(
-        "SELECT ordinal,reference_id,metadata_json,content,sha256
-         FROM specify_revision_references WHERE mission_id=? AND revision=?
+pub(super) async fn load_sqlx(
+    db: &mut SqliteConnection,
+    mission: &str,
+    revision: u32,
+) -> ResultOf<Vec<Resolved>> {
+    // Reject oversized values and invalid storage classes before they leave SQLite.
+    let rows = sqlx::query(
+        "SELECT ordinal,
+                CASE WHEN typeof(reference_id)='text' AND length(CAST(reference_id AS BLOB))<=64 THEN reference_id END,
+                CASE WHEN typeof(metadata_json)='text' AND length(CAST(metadata_json AS BLOB))<=?3 THEN metadata_json END,
+                CASE WHEN typeof(content)='text' AND length(CAST(content AS BLOB))<=?4 THEN content END,
+                CASE WHEN typeof(sha256)='text' AND length(CAST(sha256 AS BLOB))<=64 THEN sha256 END
+         FROM specify_revision_references WHERE mission_id=?1 AND revision=?2
          ORDER BY ordinal LIMIT 9",
-    )?;
-    let mut rows = stmt.query(params![m, n])?;
+    )
+    .bind(mission)
+    .bind(revision)
+    .bind(ARRAY_BYTES as i64)
+    .bind(TEXT_BYTES as i64)
+    .fetch_all(&mut *db)
+    .await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let approved =
+        sqlx::query_scalar("SELECT project_id FROM mission_members WHERE mission_id=? LIMIT 9")
+            .bind(mission)
+            .fetch_all(&mut *db)
+            .await?;
+    let approved = validate_members(approved.into_iter().collect())?;
     let mut references = Vec::new();
-    let mut approved = BTreeSet::new();
-    let mut ids = BTreeSet::new();
-    while let Some(row) = rows.next()? {
-        if references.is_empty() {
-            approved = members(c, m)?;
-        }
-        let field = |i: usize| row.get_ref(i)?.as_str().map_err(|_| STORE);
-        let raw = field(2)?;
-        let text = field(3)?;
-        if references.len() >= COUNT
-            || row.get::<_, usize>(0)? != references.len()
-            || raw.len() > ARRAY_BYTES
-            || check_text(text).is_err()
-        {
-            return Err(STORE);
-        }
-        let metadata: Metadata = serde_json::from_str(raw)?;
-        let hash = digest(text);
-        if metadata.id != field(1)?
-            || hash != field(4)?
-            || !ids.insert(metadata.id.clone())
-            || serde_json::to_value(&metadata)? != serde_json::from_str::<serde_json::Value>(raw)?
-        {
-            return Err(STORE);
-        }
-        validate(
-            &metadata.id,
-            &metadata.source,
-            metadata.purpose,
-            &metadata.audience_project_ids,
+    for row in rows {
+        let ordinal = usize::try_from(row.try_get::<i64, _>(0)?).map_err(|_| STORE)?;
+        let required = |column| row.try_get::<Option<&str>, _>(column)?.ok_or(STORE);
+        let reference = parse_reference(
+            ordinal,
+            required(1)?,
+            required(2)?,
+            required(3)?,
+            required(4)?,
+            &references,
             &approved,
-        )
-        .map_err(|_| STORE)?;
-        match &metadata.version {
-            Version::Snapshot { sha256 } if sha256 == &hash => {}
-            Version::Git { commit }
-                if matches!(&metadata.source, Source::Project { .. }) && valid_commit(commit) => {}
-            _ => return Err(STORE),
-        }
-        references.push(Resolved {
-            metadata,
-            text: text.to_owned(),
-        });
+        )?;
+        references.push(reference);
     }
     budget(&references).map_err(|_| STORE)?;
     Ok(references)
+}
+
+fn parse_reference(
+    ordinal: usize,
+    id: &str,
+    raw: &str,
+    text: &str,
+    stored_hash: &str,
+    prior: &[Resolved],
+    approved: &BTreeSet<String>,
+) -> ResultOf<Resolved> {
+    if prior.len() >= COUNT
+        || ordinal != prior.len()
+        || raw.len() > ARRAY_BYTES
+        || check_text(text).is_err()
+    {
+        return Err(STORE);
+    }
+    let metadata: Metadata = serde_json::from_str(raw)?;
+    let hash = digest(text);
+    if metadata.id != id
+        || hash != stored_hash
+        || prior.iter().any(|row| row.metadata.id == id)
+        || serde_json::to_value(&metadata)? != serde_json::from_str::<serde_json::Value>(raw)?
+    {
+        return Err(STORE);
+    }
+    validate(
+        &metadata.id,
+        &metadata.source,
+        metadata.purpose,
+        &metadata.audience_project_ids,
+        approved,
+    )
+    .map_err(|_| STORE)?;
+    match &metadata.version {
+        Version::Snapshot { sha256 } if sha256 == &hash => {}
+        Version::Git { commit }
+            if matches!(&metadata.source, Source::Project { .. }) && valid_commit(commit) => {}
+        _ => return Err(STORE),
+    }
+    Ok(Resolved {
+        metadata,
+        text: text.to_owned(),
+    })
 }
 
 fn descriptor(file: &File) -> PathBuf {

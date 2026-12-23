@@ -37,20 +37,19 @@ mod worker_recovery_fixtures;
 
 use builds::db;
 use harnesses::catalog;
-use rusqlite::{Connection, params};
+use reylo::sqlx::{
+    self, ConnectOptions as _, Connection as _, SqliteConnection, sqlite::SqliteConnectOptions,
+};
 use sakti_runtime_contract::{DispatchState, RunPurpose};
 use serde_json::{Value, json};
-use std::{
-    os::unix::fs::PermissionsExt,
-    sync::{Arc, Barrier},
-};
+use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 use worker_attempt_details_fixtures::{A, F, M, N, OTHER, R, SECRET, SELECTED, id, legacy};
-use worker_recovery::inspect;
+use worker_recovery::inspect_sqlx;
 use worker_recovery_fixtures::*;
 
 #[tokio::test]
 async fn frozen_scope_get_has_no_side_effects_and_no_foreign_or_raw_data() {
-    let f = fixture();
+    let f = fixture().await;
     let path = path();
     for index in [0, 3] {
         let case = &cases()[index];
@@ -87,24 +86,27 @@ async fn frozen_scope_get_has_no_side_effects_and_no_foreign_or_raw_data() {
         );
     }
     f.request("HEAD", &path, 405).await;
-    assert_eq!(count(&f.db), 0);
-    f.db.execute_batch("DROP TABLE worker_recovery_notices")
+    assert_eq!(count(&f.db).await, 0);
+    sqlx::raw_sql("DROP TABLE worker_recovery_notices")
+        .execute(&f.db)
+        .await
         .unwrap();
     f.error(&path, 503, "store_unavailable").await;
 }
 
-#[test]
-fn exact_attempt_keys_utf8_suffix_and_sensitive_evidence_omission() {
-    let f = fixture();
+#[tokio::test]
+async fn exact_attempt_keys_utf8_suffix_and_sensitive_evidence_omission() {
+    let f = fixture().await;
     let (mut b, mut a) = keys();
-    let db = &f.db;
+    let mut conn = f.db.acquire().await.unwrap();
     let tail = format!("{}!", "界".repeat(3000));
-    db.execute(
-        "UPDATE worker_runs SET output=? WHERE attempt_id=?",
-        params![tail, A],
-    )
-    .unwrap();
-    let evidence = inspect(db, &b, &a).unwrap().unwrap();
+    sqlx::query("UPDATE worker_runs SET output=? WHERE attempt_id=?")
+        .bind(&tail)
+        .bind(A)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let evidence = inspect_sqlx(&mut conn, &b, &a).await.unwrap().unwrap();
     assert_eq!(evidence.title, "API check");
     assert_eq!(evidence.dependencies, ["desktop"]);
     assert_eq!(evidence.error_code, "protocol_error");
@@ -123,30 +125,39 @@ fn exact_attempt_keys_utf8_suffix_and_sensitive_evidence_omission() {
         ".env.local",
         "PRIVATE_FIXTURE_ONLY",
     ] {
-        db.execute(
-            "UPDATE worker_runs SET output=? WHERE attempt_id=?",
-            params![unsafe_text, A],
-        )
-        .unwrap();
-        assert!(inspect(db, &b, &a).unwrap().unwrap().last_reply.is_none());
+        sqlx::query("UPDATE worker_runs SET output=? WHERE attempt_id=?")
+            .bind(unsafe_text)
+            .bind(A)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        assert!(
+            inspect_sqlx(&mut conn, &b, &a)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_reply
+                .is_none()
+        );
     }
     a.project_id = OTHER.into();
-    assert!(inspect(db, &b, &a).unwrap().is_none());
+    assert!(inspect_sqlx(&mut conn, &b, &a).await.unwrap().is_none());
     a = keys().1;
     a.attempt_id = F.into();
-    assert!(inspect(db, &b, &a).unwrap().is_none());
+    assert!(inspect_sqlx(&mut conn, &b, &a).await.unwrap().is_none());
     a = keys().1;
     b.spec_revision += 1;
-    assert!(inspect(db, &b, &a).unwrap().is_none());
+    assert!(inspect_sqlx(&mut conn, &b, &a).await.unwrap().is_none());
     b = keys().0;
     b.mission_id = N.into();
-    assert!(inspect(db, &b, &a).unwrap().is_none());
+    assert!(inspect_sqlx(&mut conn, &b, &a).await.unwrap().is_none());
 }
 
-#[test]
-fn ineligible_errors_and_unproven_authority_never_enqueue() {
-    let mut f = fixture();
-    let db = &mut f.db;
+#[tokio::test]
+async fn ineligible_errors_and_unproven_authority_never_enqueue() {
+    let f = fixture().await;
+    let db = &f.db;
+    let mut conn = db.acquire().await.unwrap();
     let (b, a) = keys();
     for code in [
         "auth_required",
@@ -164,19 +175,42 @@ fn ineligible_errors_and_unproven_authority_never_enqueue() {
         "invalid_permission",
         "stale_state",
     ] {
-        db.execute("UPDATE lifecycle_worker_attempts SET error_code=?", [code])
+        sqlx::query("UPDATE lifecycle_worker_attempts SET error_code=?")
+            .bind(code)
+            .execute(&mut *conn)
+            .await
             .unwrap();
-        db.execute("UPDATE worker_runs SET error_code=?", [code])
+        sqlx::query("UPDATE worker_runs SET error_code=?")
+            .bind(code)
+            .execute(&mut *conn)
+            .await
             .unwrap();
-        discover(db).unwrap();
-        assert_eq!(count(db), 0, "{code}");
+        discover(&mut conn).await.unwrap();
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM worker_recovery_notices")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(n, 0, "{code}");
     }
     for code in ["reply_too_large", "dirty_worktree", "protocol_error"] {
-        db.execute("UPDATE lifecycle_worker_attempts SET error_code=?", [code])
+        sqlx::query("UPDATE lifecycle_worker_attempts SET error_code=?")
+            .bind(code)
+            .execute(&mut *conn)
+            .await
             .unwrap();
-        db.execute("UPDATE worker_runs SET error_code=?", [code])
+        sqlx::query("UPDATE worker_runs SET error_code=?")
+            .bind(code)
+            .execute(&mut *conn)
+            .await
             .unwrap();
-        assert_eq!(inspect(db, &b, &a).unwrap().unwrap().error_code, code);
+        assert_eq!(
+            inspect_sqlx(&mut conn, &b, &a)
+                .await
+                .unwrap()
+                .unwrap()
+                .error_code,
+            code
+        );
     }
     for edit in [
         "DELETE FROM lifecycle_integrations",
@@ -203,67 +237,77 @@ fn ineligible_errors_and_unproven_authority_never_enqueue() {
            printf('%064d',0),printf('%064d',0),'private','ask_for_approval','{}','/p','d',
            NULL,'a','b',1,1,0,NULL,'open' FROM worker_runs",
     ] {
-        db.execute_batch("SAVEPOINT broken").unwrap();
-        db.execute_batch(edit).unwrap();
-        assert!(inspect(db, &b, &a).unwrap().is_none(), "{edit}");
-        db.execute_batch("ROLLBACK TO broken; RELEASE broken")
-            .unwrap();
+        let mut tx = conn.begin().await.unwrap();
+        sqlx::raw_sql(edit).execute(&mut *tx).await.unwrap();
+        assert!(
+            inspect_sqlx(&mut tx, &b, &a).await.unwrap().is_none(),
+            "{edit}"
+        );
+        tx.rollback().await.unwrap();
     }
-    let op: String = db
-        .query_row(
-            "SELECT operation_id FROM worker_runs WHERE attempt_id=?",
-            [A],
-            |r| r.get(0),
-        )
+    let op: String = sqlx::query_scalar("SELECT operation_id FROM worker_runs WHERE attempt_id=?")
+        .bind(A)
+        .fetch_one(&mut *conn)
+        .await
         .unwrap();
-    legacy(db, A, &op, None);
-    db.execute_batch("UPDATE worker_control SET checkpoint=NULL,permission_id=NULL")
+    drop(conn);
+    legacy(db, A, &op, None).await;
+    sqlx::raw_sql("UPDATE worker_control SET checkpoint=NULL,permission_id=NULL")
+        .execute(db)
+        .await
         .unwrap();
-    discover(db).unwrap();
-    assert_eq!(count(db), 0);
+    let mut conn = db.acquire().await.unwrap();
+    discover(&mut conn).await.unwrap();
+    drop(conn);
+    assert_eq!(count(db).await, 0);
 }
 
-fn discover(db: &mut Connection) -> rusqlite::Result<()> {
+async fn discover(db: &mut SqliteConnection) -> sqlx::Result<()> {
     let mut cursor = String::new();
-    while let Some(next) = worker_recovery::scan(db, &cursor)? {
+    while let Some(next) = worker_recovery::scan_sqlx(db, &cursor).await? {
         cursor = next;
     }
     Ok(())
 }
 
-#[test]
-fn competing_discovery_scans_freeze_one_notice() {
-    let f = fixture();
-    let barrier = Arc::new(Barrier::new(4));
+#[tokio::test]
+async fn competing_discovery_scans_freeze_one_notice() {
+    let f = fixture().await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(4));
     let scans: Vec<_> = (0..4)
         .map(|_| {
             let barrier = barrier.clone();
             let file = f.root.join("host.sqlite3");
-            std::thread::spawn(move || {
-                let mut db = Connection::open(file).unwrap();
-                barrier.wait();
-                discover(&mut db).unwrap();
+            tokio::spawn(async move {
+                let mut db = SqliteConnectOptions::new()
+                    .filename(file)
+                    .busy_timeout(Duration::from_secs(5))
+                    .connect()
+                    .await
+                    .unwrap();
+                barrier.wait().await;
+                discover(&mut db).await.unwrap();
             })
         })
         .collect();
     for scan in scans {
-        scan.join().unwrap();
+        scan.await.unwrap();
     }
-    assert_eq!(count(&f.db), 1);
-    assert!(
-        f.db.query_row(
-            "SELECT attempt_id=? AND worker_version=3 AND phase_version=1
+    assert_eq!(count(&f.db).await, 1);
+    let ok: bool = sqlx::query_scalar(
+        "SELECT attempt_id=? AND worker_version=3 AND phase_version=1
           AND error_code='protocol_error' AND state='queued' FROM worker_recovery_notices",
-            [A],
-            |r| r.get::<_, bool>(0),
-        )
-        .unwrap()
-    );
+    )
+    .bind(A)
+    .fetch_one(&f.db)
+    .await
+    .unwrap();
+    assert!(ok);
 }
 
 #[tokio::test]
 async fn real_dispatch_commits_once_and_never_controls_the_worker() {
-    let f = fixture();
+    let f = fixture().await;
     let mut pump = Pump::start(&f);
     let (request, reply) = pump.call().await;
     assert_eq!(request.purpose, RunPurpose::Specify);
@@ -290,21 +334,21 @@ async fn real_dispatch_commits_once_and_never_controls_the_worker() {
     assert_eq!(f.get(&path()).await, expected);
     assert!(!request.cwd.exists());
     pump.end().await;
-    assert_eq!(count(&f.db), 1);
-    assert!(
-        f.db.query_row(
-            "SELECT state='failed' AND version=3 AND intent IS NULL AND NOT EXISTS
+    assert_eq!(count(&f.db).await, 1);
+    let ok: bool = sqlx::query_scalar(
+        "SELECT state='failed' AND version=3 AND intent IS NULL AND NOT EXISTS
          (SELECT 1 FROM worker_commands) AND NOT EXISTS (SELECT 1 FROM lifecycle_leader_events)
          FROM lifecycle_worker_attempts JOIN worker_control USING(attempt_id) WHERE attempt_id=?",
-            [A],
-            |r| r.get::<_, bool>(0),
-        )
-        .unwrap()
-    );
-    retry(&f.db);
+    )
+    .bind(A)
+    .fetch_one(&f.db)
+    .await
+    .unwrap();
+    assert!(ok);
+    retry(&f.db).await;
     assert_eq!(f.get(&path()).await, cases()[2]["response_body"]);
     assert_eq!(f.get(&path().replace(A, R)).await["state"], "none");
-    assert_eq!(state(&f.db), "ready"); // GET suppressed the stale result without writing.
+    assert_eq!(state(&f.db).await, "ready"); // GET suppressed the stale result without writing.
 }
 
 #[tokio::test]
@@ -321,19 +365,19 @@ async fn retry_phase_restart_version_and_result_races_suppress_late_publication(
         "UPDATE worker_runs SET dispatch='unknown'",
         "UPDATE mission_delivery_gate SET approved_revision=NULL",
     ] {
-        let f = fixture();
+        let f = fixture().await;
         if change.contains("changed prefix") {
-            f.db.execute_batch(
-                "UPDATE worker_runs SET output='previous prefix' || printf('%08192d',0)",
-            )
-            .unwrap();
+            sqlx::raw_sql("UPDATE worker_runs SET output='previous prefix' || printf('%08192d',0)")
+                .execute(&f.db)
+                .await
+                .unwrap();
         }
         let mut pump = Pump::start(&f);
         let (_, barrier) = pump.call().await;
         if change == "retry" {
-            retry(&f.db);
+            retry(&f.db).await;
         } else {
-            f.db.execute_batch(change).unwrap();
+            sqlx::raw_sql(change).execute(&f.db).await.unwrap();
         }
         barrier.send(Ok(ASK.into())).unwrap();
         wait_state(&f.db, "stale").await;
@@ -345,18 +389,31 @@ async fn retry_phase_restart_version_and_result_races_suppress_late_publication(
 #[tokio::test]
 async fn queued_restart_waits_for_resume_and_rechecks_frozen_versions() {
     for stale in [false, true] {
-        let mut f = fixture();
-        discover(&mut f.db).unwrap();
-        f.db.execute_batch("UPDATE lifecycle_state SET resume_required=1")
+        let f = fixture().await;
+        let mut conn = f.db.acquire().await.unwrap();
+        discover(&mut conn).await.unwrap();
+        sqlx::raw_sql("UPDATE lifecycle_state SET resume_required=1")
+            .execute(&mut *conn)
+            .await
             .unwrap();
-        assert!(worker_recovery::claim(&mut f.db).unwrap().is_none());
-        assert_eq!(state(&f.db), "queued");
+        assert!(
+            worker_recovery::claim_sqlx(&mut conn)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(conn);
+        assert_eq!(state(&f.db).await, "queued");
         if stale {
-            f.db.execute_batch("UPDATE lifecycle_state SET version=version+1")
+            sqlx::raw_sql("UPDATE lifecycle_state SET version=version+1")
+                .execute(&f.db)
+                .await
                 .unwrap();
         }
         let mut pump = Pump::start(&f);
-        f.db.execute_batch("UPDATE lifecycle_state SET resume_required=0")
+        sqlx::raw_sql("UPDATE lifecycle_state SET resume_required=0")
+            .execute(&f.db)
+            .await
             .unwrap();
         if stale {
             wait_state(&f.db, "stale").await;
@@ -372,10 +429,10 @@ async fn queued_restart_waits_for_resume_and_rechecks_frozen_versions() {
 #[tokio::test]
 async fn in_flight_death_and_shutdown_are_durable_and_never_replayed() {
     for crash in [true, false] {
-        let f = fixture();
+        let f = fixture().await;
         let mut pump = Pump::start(&f);
         let (_, _barrier) = pump.call().await;
-        assert_eq!(state(&f.db), "dispatching");
+        assert_eq!(state(&f.db).await, "dispatching");
         if crash {
             pump.task.abort();
             assert!(pump.task.await.unwrap_err().is_cancelled());
@@ -385,22 +442,22 @@ async fn in_flight_death_and_shutdown_are_durable_and_never_replayed() {
         let restarted = Pump::start(&f);
         wait_state(&f.db, "unavailable").await;
         restarted.end().await;
-        assert_eq!(count(&f.db), 1);
+        assert_eq!(count(&f.db).await, 1);
         assert_eq!(f.get(&path()).await["advice"], Value::Null);
     }
 }
 
 #[tokio::test]
 async fn advice_publication_retries_a_busy_store_without_replaying_the_turn() {
-    let f = fixture();
+    let f = fixture().await;
     let mut pump = Pump::start(&f);
     let (_, response) = pump.call().await;
-    f.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let tx = f.db.begin_with("BEGIN IMMEDIATE").await.unwrap();
     response.send(Ok(ASK.into())).unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
-    f.db.execute_batch("COMMIT").unwrap();
+    tx.commit().await.unwrap();
     wait_state(&f.db, "ready").await;
-    assert_eq!(count(&f.db), 1);
+    assert_eq!(count(&f.db).await, 1);
     pump.end().await;
 }
 
@@ -426,7 +483,7 @@ async fn malformed_oversize_or_uncertain_replies_are_terminal_unavailable() {
         Ok(ASK.replace("null", r#""git reset --hard""#)),
         Ok(ASK.replace("null", r#""https://example.invalid""#)),
     ] {
-        let f = fixture();
+        let f = fixture().await;
         let mut pump = Pump::start(&f);
         pump.call().await.1.send(bad).unwrap();
         wait_state(&f.db, "unavailable").await;
@@ -439,40 +496,58 @@ async fn malformed_oversize_or_uncertain_replies_are_terminal_unavailable() {
 
 #[tokio::test]
 async fn revalidate_on_claim_and_again_on_read_without_reflecting_stored_data() {
-    let mut f = fixture();
-    discover(&mut f.db).unwrap();
-    retry(&f.db);
-    assert!(worker_recovery::claim(&mut f.db).unwrap().is_none());
-    assert_eq!(state(&f.db), "stale");
+    let f = fixture().await;
+    let mut conn = f.db.acquire().await.unwrap();
+    discover(&mut conn).await.unwrap();
+    drop(conn);
+    retry(&f.db).await;
+    let mut conn = f.db.acquire().await.unwrap();
+    assert!(
+        worker_recovery::claim_sqlx(&mut conn)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(conn);
+    assert_eq!(state(&f.db).await, "stale");
 
-    let mut f = fixture();
-    discover(&mut f.db).unwrap();
+    let f = fixture().await;
+    let mut conn = f.db.acquire().await.unwrap();
+    discover(&mut conn).await.unwrap();
+    drop(conn);
     let unsafe_advice = ASK.replace("null", r#""/private/PRIVATE_FIXTURE_ONLY""#);
-    f.db.execute(
-        "UPDATE worker_recovery_notices SET state='ready',advice_json=?",
-        [unsafe_advice],
-    )
-    .unwrap();
+    sqlx::query("UPDATE worker_recovery_notices SET state='ready',advice_json=?")
+        .bind(unsafe_advice)
+        .execute(&f.db)
+        .await
+        .unwrap();
     f.error(&path(), 503, "store_unavailable").await;
-    assert_eq!(state(&f.db), "ready");
+    assert_eq!(state(&f.db).await, "ready");
 }
 
-#[test]
-fn proven_non_dispatch_never_reads_an_earlier_generations_text() {
-    let mut f = fixture();
-    f.db.execute_batch(
+#[tokio::test]
+async fn proven_non_dispatch_never_reads_an_earlier_generations_text() {
+    let f = fixture().await;
+    sqlx::raw_sql(
         "UPDATE worker_runs SET dispatch='not_dispatched',process_group=NULL,output='';
          UPDATE lifecycle_worker_attempts SET state='needs_attention',error_code='dirty_worktree' WHERE slice_id='api';
          UPDATE worker_runs SET error_code='dirty_worktree';
          UPDATE worker_control SET safe=1;",
-    ).unwrap();
-    worker_attempt_details_fixtures::run(&f.db, A, 1, None);
+    )
+    .execute(&f.db)
+    .await
+    .unwrap();
+    worker_attempt_details_fixtures::run(&f.db, A, 1, None).await;
     let (b, a) = keys();
-    let packet = inspect(&f.db, &b, &a).unwrap().unwrap();
+    let mut conn = f.db.acquire().await.unwrap();
+    let packet = inspect_sqlx(&mut conn, &b, &a).await.unwrap().unwrap();
     assert!(packet.last_reply.is_none());
     assert_eq!(packet.error_code, "dirty_worktree");
-    f.db.execute_batch("UPDATE worker_control SET safe=0")
+    sqlx::raw_sql("UPDATE worker_control SET safe=0")
+        .execute(&mut *conn)
+        .await
         .unwrap();
-    discover(&mut f.db).unwrap();
-    assert_eq!(count(&f.db), 0);
+    discover(&mut conn).await.unwrap();
+    drop(conn);
+    assert_eq!(count(&f.db).await, 0);
 }

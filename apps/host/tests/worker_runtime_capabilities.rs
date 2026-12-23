@@ -30,6 +30,7 @@ use dispatch::{Backend, CapabilityProbe, managed_port_with_backends, router};
 use harnesses::catalog;
 use lifecycle_contract::{AttemptKey, BuildKey, PermissionMode, SliceDeclaration};
 use mission_diff_fixtures::{BUILD, MISSION, PROJECT};
+use reylo::sqlx;
 use sakti_protocol::{AgentConfiguration, AgentSelection};
 use sakti_runtime_contract::{DispatchState, RunErrorCode as Code, RunFailure};
 use serde_json::{Value, json};
@@ -62,8 +63,8 @@ fn probe(value: ProviderCapability) -> CapabilityProbe {
     Arc::new(move |_| value.clone())
 }
 
-fn run(f: &Case, agent: &str) -> WorkerRun {
-    let attempt_id = f.reserve("api");
+async fn run(f: &Case, agent: &str) -> WorkerRun {
+    let attempt_id = f.reserve("api").await;
     WorkerRun {
         native_epoch: None,
         required_skills: String::new(),
@@ -156,8 +157,8 @@ fn install(f: &Case, mode: &str) -> PathBuf {
 
 #[tokio::test]
 async fn distinct_ports_receive_exact_frozen_attempts_without_using_a_default() {
-    let f = Case::new(&["api"]);
-    let mut request = run(&f, "pi");
+    let f = Case::new(&["api"]).await;
+    let mut request = run(&f, "pi").await;
     let pi = Calls::default();
     let other = Calls::default();
     let port = managed_port_with_backends(
@@ -190,8 +191,8 @@ async fn distinct_ports_receive_exact_frozen_attempts_without_using_a_default() 
 
 #[tokio::test]
 async fn unavailable_unsupported_and_changed_identity_never_fall_back() {
-    let f = Case::new(&["api"]);
-    let mut request = run(&f, "pi");
+    let f = Case::new(&["api"]).await;
+    let mut request = run(&f, "pi").await;
     let h = harnesses::open(&f.data).unwrap();
     let calls = Calls::default();
     let descriptor = Arc::new(Mutex::new(provider("pi")));
@@ -228,8 +229,8 @@ async fn unavailable_unsupported_and_changed_identity_never_fall_back() {
 
 #[tokio::test]
 async fn exact_restricted_policy_is_required_and_cannot_be_inferred_from_ready() {
-    let f = Case::new(&["api"]);
-    let mut request = run(&f, "pi");
+    let f = Case::new(&["api"]).await;
+    let mut request = run(&f, "pi").await;
     let h = harnesses::open(&f.data).unwrap();
     let calls = Calls::default();
     let mut pi: ProviderCapability =
@@ -263,8 +264,8 @@ async fn exact_restricted_policy_is_required_and_cannot_be_inferred_from_ready()
 
 #[tokio::test]
 async fn malformed_requests_never_enter_the_adapter() {
-    let f = Case::new(&["api"]);
-    let request = run(&f, "pi");
+    let f = Case::new(&["api"]).await;
+    let request = run(&f, "pi").await;
     let calls = Calls::default();
     let port = managed_port_with_backends(
         harnesses::open(&f.data).unwrap(),
@@ -328,8 +329,8 @@ async fn malformed_requests_never_enter_the_adapter() {
 
 #[tokio::test]
 async fn post_dispatch_failure_is_not_retried_or_reclassified() {
-    let f = Case::new(&["api"]);
-    let request = run(&f, "pi");
+    let f = Case::new(&["api"]).await;
+    let request = run(&f, "pi").await;
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     let failure = RunFailure {
@@ -361,33 +362,36 @@ async fn composed_vibe_preserves_the_real_acknowledgements_and_mode_echo() {
         "wrong-option",
         "wrong-version",
     ] {
-        let f = Case::new(&["api"]);
-        let attempt = f.reserve("api");
+        let f = Case::new(&["api"]).await;
+        let attempt = f.reserve("api").await;
         let h = harnesses::open(&f.data).unwrap();
         let bin = install(&f, mode);
+        let db = f.db().await;
         if mode == "wrong-model" {
-            f.db()
-                .execute(
-                    "UPDATE mission_approvals SET selection_json=json_set(
-                     selection_json,'$.configuration.model','not-offered')",
-                    [],
-                )
-                .unwrap();
+            sqlx::query(
+                "UPDATE mission_approvals SET selection_json=json_set(
+                 selection_json,'$.configuration.model','not-offered')",
+            )
+            .execute(&db)
+            .await
+            .unwrap();
         } else if mode == "wrong-option" {
-            f.db()
-                .execute(
-                    "UPDATE mission_approvals SET selection_json=json_set(
-                     selection_json,'$.configuration.options.thinking','not-offered')",
-                    [],
-                )
-                .unwrap();
+            sqlx::query(
+                "UPDATE mission_approvals SET selection_json=json_set(
+                 selection_json,'$.configuration.options.thinking','not-offered')",
+            )
+            .execute(&db)
+            .await
+            .unwrap();
         } else if mode == "wrong-version" {
             let path = f.data.join("harnesses/mistral-vibe/active.json");
             let mut active: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             active["version"] = json!("other");
             fs::write(path, active.to_string()).unwrap();
         }
-        let service = f.service(managed_port_with_backends(h.clone(), vec![]));
+        let service = f
+            .service(managed_port_with_backends(h.clone(), vec![]))
+            .await;
         let pump = start(&service);
         let state = match mode {
             "full_access" => "completed",
@@ -451,7 +455,7 @@ fn files(path: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 
 #[tokio::test]
 async fn catalog_round_trips_without_probe_or_writes_and_rereads_installation() {
-    let f = Case::new(&["api"]);
+    let f = Case::new(&["api"]).await;
     let h = harnesses::open(&f.data).unwrap();
     let bin = install(&f, "full_access");
     let pi = serde_json::from_value(fixture()["catalog"]["providers"][1].clone()).unwrap();
@@ -474,7 +478,7 @@ async fn catalog_round_trips_without_probe_or_writes_and_rereads_installation() 
 
 #[tokio::test]
 async fn sorted_modes_and_providers_and_no_untrusted_failure_text() {
-    let f = Case::new(&["api"]);
+    let f = Case::new(&["api"]).await;
     let h = harnesses::open(&f.data).unwrap();
     let mut pi = provider("pi");
     for mode in [Mode::AcceptEdits, Mode::AskForApproval] {
@@ -516,42 +520,44 @@ async fn sorted_modes_and_providers_and_no_untrusted_failure_text() {
     );
 }
 
-fn profile_fixture(f: &Case, profile: &str, model: &str) {
-    let db = f.db();
-    db.execute_batch(
+async fn profile_fixture(f: &Case, profile: &str, model: &str) {
+    let db = f.db().await;
+    sqlx::raw_sql(
         "CREATE TABLE IF NOT EXISTS agents_profiles(
              sequence INTEGER PRIMARY KEY, profile_id TEXT UNIQUE, name TEXT, configuration TEXT)",
     )
+    .execute(&db)
+    .await
     .unwrap();
-    db.execute(
-        "INSERT INTO agents_profiles(profile_id,name,configuration) VALUES(?,'test',?)",
-        [
-            profile,
-            &json!({"agent_id":"mistral-vibe","model":model,"options":{}}).to_string(),
-        ],
-    )
-    .unwrap();
+    sqlx::query("INSERT INTO agents_profiles(profile_id,name,configuration) VALUES(?,'test',?)")
+        .bind(profile)
+        .bind(json!({"agent_id":"mistral-vibe","model":model,"options":{}}).to_string())
+        .execute(&db)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn changed_inherited_profile_does_not_authorize_a_worker() {
-    let f = Case::new(&["api"]);
+    let f = Case::new(&["api"]).await;
     let profile = id();
-    profile_fixture(&f, &profile, "different");
-    f.db()
-        .execute(
-            "UPDATE mission_approvals SET selection_json=json_set(selection_json,'$.profile_id',?)",
-            [&profile],
-        )
-        .unwrap();
-    let attempt = f.reserve("api");
+    profile_fixture(&f, &profile, "different").await;
+    let db = f.db().await;
+    sqlx::query(
+        "UPDATE mission_approvals SET selection_json=json_set(selection_json,'$.profile_id',?)",
+    )
+    .bind(&profile)
+    .execute(&db)
+    .await
+    .unwrap();
+    let attempt = f.reserve("api").await;
     let h = harnesses::open(&f.data).unwrap();
     install(&f, "full_access");
-    let s = f.service(managed_port_with_backends(h, vec![]));
+    let s = f.service(managed_port_with_backends(h, vec![])).await;
     let pump = start(&s);
     f.wait(&attempt, "needs_attention").await;
     stop(pump).await;
-    assert_eq!(f.count("worker_runs"), 0);
+    assert_eq!(f.count("worker_runs").await, 0);
 }
 
 #[tokio::test]
@@ -562,33 +568,38 @@ async fn same_project_two_assignments_and_unchanged_default_use_distinct_managed
         &["api", "tests", "legacy"],
         &[("api", pi.clone()), ("tests", codex.clone())],
         false,
-    );
+    )
+    .await;
     let profile = id();
-    profile_fixture(&f, &profile, "large");
-    f.db()
-        .execute(
-            "UPDATE mission_approvals SET selection_json=json_set(selection_json,'$.profile_id',?)",
-            [&profile],
-        )
-        .unwrap();
-    let a = f.reserve("api");
-    let b = f.reserve("tests");
+    profile_fixture(&f, &profile, "large").await;
+    let db = f.db().await;
+    sqlx::query(
+        "UPDATE mission_approvals SET selection_json=json_set(selection_json,'$.profile_id',?)",
+    )
+    .bind(&profile)
+    .execute(&db)
+    .await
+    .unwrap();
+    let a = f.reserve("api").await;
+    let b = f.reserve("tests").await;
     let h = harnesses::open(&f.data).unwrap();
     install(&f, "full_access");
     let left = Calls::default();
     let right = Calls::default();
-    let s = f.service(managed_port_with_backends(
-        h,
-        vec![
-            backend(probe(provider("pi")), &left),
-            backend(probe(provider("codex")), &right),
-        ],
-    ));
+    let s = f
+        .service(managed_port_with_backends(
+            h,
+            vec![
+                backend(probe(provider("pi")), &left),
+                backend(probe(provider("codex")), &right),
+            ],
+        ))
+        .await;
     let pump = start(&s);
     f.wait(&a, "completed").await;
     f.wait(&b, "completed").await;
-    f.receipt("api");
-    f.receipt("tests");
+    f.receipt("api").await;
+    f.receipt("tests").await;
     let legacy = f.claim().await;
     f.wait(&legacy.attempt_id, "completed").await;
     stop(pump).await;
@@ -606,14 +617,12 @@ async fn same_project_two_assignments_and_unchanged_default_use_distinct_managed
         list["workers"][2]["selection"],
         json!({"agent_id":"mistral-vibe","model":"large","source":"mission_default","frozen":true})
     );
-    let original: String = f
-        .db()
-        .query_row(
-            "SELECT selection_json FROM worker_control WHERE attempt_id=?",
-            [&legacy.attempt_id],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let original: String =
+        sqlx::query_scalar("SELECT selection_json FROM worker_control WHERE attempt_id=?")
+            .bind(&legacy.attempt_id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&original).unwrap()["profile_id"],
         profile
@@ -627,16 +636,18 @@ async fn unsupported_and_unavailable_slice_never_fall_back() {
         ("ask_for_approval", "paused", "policy_unsupported"),
     ] {
         let worker = json!({"agent_id":"codex","model":null,"options":{}});
-        let f = Case::assigned(&["api"], &[("api", worker)], false);
-        let key = f.reserve("api");
+        let f = Case::assigned(&["api"], &[("api", worker)], false).await;
+        let key = f.reserve("api").await;
         let mut descriptor = provider("codex");
         descriptor.ready = false;
         descriptor.blocker = Some("runtime_unavailable".into());
         let calls = Calls::default();
-        let s = f.service(managed_port_with_backends(
-            harnesses::open(&f.data).unwrap(),
-            vec![backend(probe(descriptor), &calls)],
-        ));
+        let s = f
+            .service(managed_port_with_backends(
+                harnesses::open(&f.data).unwrap(),
+                vec![backend(probe(descriptor), &calls)],
+            ))
+            .await;
         let http = f.http(&s).await;
         if mode != "full_access" {
             http.mode(mode).await;

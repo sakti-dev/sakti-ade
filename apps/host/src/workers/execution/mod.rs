@@ -30,8 +30,8 @@ use crate::{
     worker_runtime_contract::PermissionProof,
 };
 pub(crate) use http::router;
+use reylo::sqlx::{self, SqliteConnection};
 pub(crate) use runtime::managed_port;
-use rusqlite::{Connection, TransactionBehavior};
 use sakti_protocol::{AgentSelection, SpecificationRevision};
 use sakti_runtime_contract::RunFailure;
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
@@ -40,10 +40,11 @@ use tokio::{
     task::JoinSet,
 };
 
+#[cfg(test)]
 pub(crate) const SCHEMA: &str = concat!(
-    include_str!("../../../sql/migrations/010b-workers.sql"),
-    include_str!("../../../sql/migrations/startup-worker-user-controls.sql"),
-    include_str!("../../../sql/migrations/startup-worker-handoffs.sql"),
+    include_str!("../../../tests/fixtures/schema/workers.sql"),
+    include_str!("../../../tests/fixtures/schema/worker-user-controls.sql"),
+    include_str!("../../../tests/fixtures/schema/worker-handoffs.sql"),
 );
 
 #[derive(Clone)]
@@ -144,6 +145,35 @@ pub(crate) fn open(root: PathBuf, port: WorkerPort) -> Result<Service, String> {
     open_with_slots(root, port, Arc::default())
 }
 
+pub(super) fn contended(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|e| e.code())
+        .and_then(|code| code.parse::<i32>().ok())
+        .is_some_and(|code| matches!(code & 0xff, 5 | 6))
+}
+
+#[cfg(test)]
+pub(super) fn block_on_thread<T: Send + 'static>(
+    fut: impl Future<Output = sqlx::Result<T>> + Send + 'static,
+) -> sqlx::Result<T> {
+    block_on_thread_impl(fut)
+}
+
+fn block_on_thread_impl<T: Send + 'static>(
+    fut: impl Future<Output = sqlx::Result<T>> + Send + 'static,
+) -> sqlx::Result<T> {
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(sqlx::Error::Io)?;
+        rt.block_on(fut)
+    })
+    .join()
+    .map_err(|_| sqlx::Error::Protocol("blocking sqlite worker panicked".into()))?
+}
+
 pub(crate) fn open_with_slots(
     root: PathBuf,
     port: WorkerPort,
@@ -152,16 +182,20 @@ pub(crate) fn open_with_slots(
     if !root.is_absolute() || root.canonicalize().ok().as_ref() != Some(&root) {
         return Err("invalid_configuration".into());
     }
-    let recover = || -> rusqlite::Result<()> {
-        let mut c = db::open(root.join("host.sqlite3"), db::Policy::Worker)?;
+    let root_dir = root.clone();
+    block_on_thread_impl(async move {
+        let file = root_dir.join("host.sqlite3");
+        let mut c = db::connect_sqlite(&file, db::Policy::Worker).await?;
         // Read any live proof outside the transaction. The Host lock and
         // startup order exclude launches until this recovery has completed.
-        let evidence = store::scope_evidence(&c, &root)?;
-        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        store::recover(&tx, &evidence)?;
-        tx.commit()
-    };
-    recover().map_err(|_| "store_unavailable")?;
+        let evidence = store::scope_evidence(&mut c, &root_dir).await?;
+        drop(c);
+        db::write_sqlite(&file, db::Policy::Worker, async move |tx| {
+            store::recover(tx, &evidence).await
+        })
+        .await
+    })
+    .map_err(|_| "store_unavailable")?;
     Ok(Service {
         db: slices::Store(Arc::new(root)),
         port,
@@ -184,27 +218,20 @@ impl Service {
     pub(crate) fn slots(&self) -> Arc<SlotController> {
         self.slots.clone()
     }
-    async fn write<T: Send + 'static>(
+    async fn write<T>(
         &self,
-        f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
-    ) -> rusqlite::Result<T> {
-        self.db
-            .db(move |c| {
-                // Competing service transactions may hold the write lock past
-                // the normal busy timeout. Retry admission before invoking f,
-                // which may consume an event or a dispatch acknowledgement.
-                let tx = db::begin_immediate(c)?;
-                let value = f(&tx)?;
-                tx.commit()?;
-                Ok(value)
-            })
-            .await
+        f: impl AsyncFnOnce(&mut SqliteConnection) -> sqlx::Result<T>,
+    ) -> sqlx::Result<T> {
+        self.db.write(db::Policy::Worker, f).await
     }
 
     pub(crate) async fn resume(&self, mission_id: &str, request_id: &str) -> Result<(), String> {
         let mid = slices::uuid(mission_id).ok_or("invalid_request")?;
         let request = slices::uuid(request_id).ok_or("invalid_request")?;
-        match self.write(move |c| store::resume(c, &mid, &request)).await {
+        match self
+            .write(async move |c| store::resume(c, &mid, &request).await)
+            .await
+        {
             Ok(true) => Ok(()),
             Ok(false) => Err("mission_not_found".into()),
             Err(_) => Err("store_unavailable".into()),
@@ -233,15 +260,15 @@ impl Service {
                 let claimed = if let Some(job) = exact {
                     Ok(Some(job))
                 } else {
-                    self.write(move |c| {
+                    self.write(async move |c| {
                         if stopping(&latched) {
                             return Ok(None);
                         }
                         #[cfg(test)]
-                        if conformance::held(c)? {
+                        if conformance::held(&mut *c).await? {
                             return Ok(None);
                         }
-                        store::claim(c, slot, &paused)
+                        store::claim(c, slot, &paused).await
                     })
                     .await
                 };
@@ -257,11 +284,11 @@ impl Service {
                             }
                             let gate = stop.clone();
                             failed = self
-                                .write(move |c| {
+                                .write(async move |c| {
                                     if stopping(&gate) {
                                         return Ok(());
                                     }
-                                    store::finalize(c, &job, observed)
+                                    store::finalize(c, &job, observed).await
                                 })
                                 .await
                                 .is_err();
@@ -311,7 +338,7 @@ impl Service {
         job: store::Job,
         host: git::Stop,
         cancel: git::Stop,
-    ) -> rusqlite::Result<()> {
+    ) -> sqlx::Result<()> {
         use tracing::Instrument;
 
         let span = tracing::info_span!("worker_attempt", mission_id = %job.run.build.mission_id,
@@ -337,13 +364,13 @@ impl Service {
         job: store::Job,
         host: git::Stop,
         cancel: git::Stop,
-    ) -> rusqlite::Result<()> {
+    ) -> sqlx::Result<()> {
         let mut exit = store::Exit::default();
         let agent_id = job.run.selection.configuration.agent_id.clone();
-        let enabled = self
-            .db
-            .db(move |db| crate::agents::runtime_enabled(db, &agent_id))
-            .await?;
+        let enabled = {
+            let mut db = self.db.connect(db::Policy::Worker).await?;
+            crate::agents::plan_runtime_enabled(&mut db, &agent_id).await?
+        };
         if !enabled {
             exit.error = Some("runtime_unavailable");
         } else if let Err(code) = runtime::check(&job, false, &host).await {
@@ -358,7 +385,10 @@ impl Service {
             if let Err(code) = prepared {
                 // A known scoped binding cannot fall through to a legacy port.
                 exit.error = Some(code);
-            } else if self.write(move |c| store::begin(c, &saved)).await? {
+            } else if self
+                .write(async move |c| store::begin(c, &saved).await)
+                .await?
+            {
                 exit.native = prepared.ok().flatten();
                 if !stopping(&host) && !stopping(&cancel) {
                     self.drive(&job, &host, &cancel, &mut exit).await;
@@ -433,9 +463,9 @@ impl Service {
             }
         }
         let (state, code, attempt_updated) = self
-            .write(move |c| {
+            .write(async move |c| {
                 exit.interrupted = stopping(&host) || stopping(&cancel);
-                store::finish(c, &job, &exit)
+                store::finish(c, &job, &exit).await
             })
             .await?;
         if let Some(code) = code {

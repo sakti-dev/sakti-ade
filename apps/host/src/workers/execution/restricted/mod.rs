@@ -1,7 +1,8 @@
 //! Historical permission ledger identity; no executable policy bridge.
 use super::WorkerRun;
 use sha2::{Digest, Sha256};
-pub(crate) const SCHEMA: &str = include_str!("../../../../sql/migrations/011-permissions.sql");
+#[cfg(test)]
+pub(crate) const SCHEMA: &str = include_str!("../../../../tests/fixtures/schema/permissions.sql");
 
 pub(super) fn context(run: &WorkerRun, directory: &str) -> Option<String> {
     let data = serde_json::to_vec(&(

@@ -1,7 +1,7 @@
 //! Process-local instrumentation for a single ignored Host unit test. Standalone
 //! adapter tests also mount worker_execution, but never arm these hooks.
 use super::{PermissionMode, WorkerRun};
-use rusqlite::Connection;
+use reylo::sqlx::{self, SqliteConnection};
 use sakti_runtime_contract::RunErrorCode;
 use serde::Deserialize;
 use std::{
@@ -90,25 +90,25 @@ pub(crate) fn arm() {
     if case.phase == Phase::Setup {
         assert!(fs::read_dir(&root).unwrap().next().is_none());
     } else {
-        let db = Connection::open_with_flags(
-            root.join("host.sqlite3"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap();
-        let ok: bool = db
-            .query_row(
+        let file = root.join("host.sqlite3");
+        let attempt = case.attempt.clone();
+        let repo = parent.join("repo").to_str().map(str::to_owned);
+        let mode_name = super::store::mode_name(case.mode);
+        let ok = super::block_on_thread(async move {
+            let mut db = crate::db::connect_sqlite(&file, crate::db::Policy::Observation).await?;
+            sqlx::query_scalar::<_, bool>(
                 "SELECT (SELECT count(*) FROM projects)=1 AND
                  (SELECT count(*) FROM lifecycle_worker_attempts)=1 AND EXISTS(
                    SELECT 1 FROM lifecycle_worker_attempts JOIN projects USING(project_id)
                    WHERE attempt_id=? AND root_path=? AND permission_mode=?)",
-                rusqlite::params![
-                    case.attempt,
-                    parent.join("repo").to_str(),
-                    super::store::mode_name(case.mode)
-                ],
-                |r| r.get(0),
             )
-            .unwrap();
+            .bind(&attempt)
+            .bind(repo.as_deref())
+            .bind(mode_name)
+            .fetch_one(&mut db)
+            .await
+        })
+        .unwrap();
         assert!(ok);
     }
     assert!(LIVE.set(case).is_ok());
@@ -116,19 +116,21 @@ pub(crate) fn arm() {
 
 // Never claim a second job in the first Host. HTTP can still commit the
 // queued message. The reopened Host has no such hold.
-pub(super) fn held(c: &Connection) -> rusqlite::Result<bool> {
+pub(super) async fn held(db: &mut SqliteConnection) -> sqlx::Result<bool> {
     if LIVE.get().is_some_and(|case| case.phase == Phase::Cleanup) {
         return Ok(true);
     }
     if LIVE.get().is_some_and(|case| case.phase == Phase::First) {
-        return c.query_row("SELECT EXISTS(SELECT 1 FROM worker_runs)", [], |r| r.get(0));
+        return sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM worker_runs)")
+            .fetch_one(db)
+            .await;
     }
     if LIVE.get().is_some_and(|case| case.phase == Phase::Recovery)
-        && c.query_row(
+        && sqlx::query_scalar::<_, bool>(
             "SELECT count(*)>=4 FROM mission_resumes WHERE completed=1",
-            [],
-            |r| r.get::<_, bool>(0),
-        )?
+        )
+        .fetch_one(db)
+        .await?
     {
         tracing::info!(event = "conformance_recovery_poll");
     }

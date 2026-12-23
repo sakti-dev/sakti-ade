@@ -5,7 +5,7 @@ use crate::{
     worker_attempt_details_fixtures::*,
     worker_recovery,
 };
-use rusqlite::{Connection, params};
+use reylo::sqlx::{self, SqlitePool};
 use sakti_runtime_contract::{
     DispatchState, RunCompletion, RunErrorCode, RunEvent, RunFailure, RunPort, RunRequest,
 };
@@ -48,46 +48,56 @@ pub fn keys() -> (BuildKey, AttemptKey) {
     )
 }
 
-pub fn fixture() -> Fixture {
-    let mut f = Fixture::new();
+pub async fn fixture() -> Fixture {
+    let mut f = Fixture::new().await;
     let db = &f.db;
-    db.execute_batch(include_str!("../../sql/migrations/012-selection.sql"))
+    sqlx::raw_sql(include_str!("../fixtures/schema/selection.sql"))
+        .execute(db)
+        .await
         .unwrap();
-    db.execute_batch("PRAGMA user_version=12;").unwrap();
-    graph(db, M, B);
-    graph(db, N, OTHER);
-    db.execute(
-        "INSERT INTO projects VALUES(?,'test','/repo','/repo/.git')",
-        [P],
-    )
-    .unwrap();
+    sqlx::raw_sql("PRAGMA user_version=12;")
+        .execute(db)
+        .await
+        .unwrap();
+    graph(db, M, B).await;
+    graph(db, N, OTHER).await;
+    sqlx::query("INSERT INTO projects VALUES(?,'test','/repo','/repo/.git')")
+        .bind(P)
+        .execute(db)
+        .await
+        .unwrap();
     let project = json!({"project_id":P,"name":"test","base_branch":"refs/heads/main",
         "base_commit":"a".repeat(40)});
-    db.execute(
-        "UPDATE mission_members SET project_json=?",
-        [project.to_string()],
-    )
-    .unwrap();
+    sqlx::query("UPDATE mission_members SET project_json=?")
+        .bind(project.to_string())
+        .execute(db)
+        .await
+        .unwrap();
     let location = json!({"root":"/repo","common":"/repo/.git","root_id":"1:2","common_id":"1:3"});
-    db.execute(
-        "UPDATE build_members SET location=?",
-        [location.to_string()],
-    )
-    .unwrap();
+    sqlx::query("UPDATE build_members SET location=?")
+        .bind(location.to_string())
+        .execute(db)
+        .await
+        .unwrap();
     let content = json!({"markdown":SECRET,"projects":[]});
     let spec = json!({"mission_id":M,"revision":1,"origin":"user",
         "source_turn_id":null,"content":content});
-    db.execute(
-        "UPDATE build_authorizations SET specification=? WHERE build_id=?",
-        params![spec.to_string(), B],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO specify_revisions VALUES(?,1,'user',NULL,?)",
-        params![M, content.to_string()],
-    )
-    .unwrap();
-    db.execute("INSERT INTO specify_approvals VALUES(?,1)", [M])
+    sqlx::query("UPDATE build_authorizations SET specification=? WHERE build_id=?")
+        .bind(spec.to_string())
+        .bind(B)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO specify_revisions VALUES(?,1,'user',NULL,?)")
+        .bind(M)
+        .bind(content.to_string())
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO specify_approvals VALUES(?,1)")
+        .bind(M)
+        .execute(db)
+        .await
         .unwrap();
     // Override only the Worker; the Leader must still use the approved PI profile.
     let declared = json!({"agent_id":"codex","model":null,"options":{}});
@@ -96,90 +106,141 @@ pub fn fixture() -> Fixture {
         {"id":"api","title":"API check","objective":SECRET,"project_id":P,
          "depends_on":["desktop"],"worker":declared}
     ]});
-    db.execute("DELETE FROM slice_generations WHERE build_id=?", [B])
+    sqlx::query("DELETE FROM slice_generations WHERE build_id=?")
+        .bind(B)
+        .execute(db)
+        .await
         .unwrap();
-    db.execute(
-        "INSERT INTO slice_generations VALUES(?,?,'ready',NULL,?)",
-        params![B, id(), graph.to_string()],
-    )
-    .unwrap();
+    sqlx::query("INSERT INTO slice_generations VALUES(?,?,'ready',NULL,?)")
+        .bind(B)
+        .bind(id())
+        .bind(graph.to_string())
+        .execute(db)
+        .await
+        .unwrap();
     let dependency = id();
-    reserve(db, "desktop", &dependency, None);
-    worker(db, B, "desktop", &dependency, "completed", None);
-    bind(db, "desktop", &dependency);
-    db.execute(
-        "INSERT INTO lifecycle_completed_attempts VALUES(?,?)",
-        params![dependency, "a".repeat(40)],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO lifecycle_integrations VALUES(?,'desktop',?,?,?,?)",
-        params![B, P, dependency, "a".repeat(40), "a".repeat(40)],
-    )
-    .unwrap();
-    reserve(db, "api", A, None);
-    db.execute(
+    reserve(db, "desktop", &dependency, None).await;
+    worker(db, B, "desktop", &dependency, "completed", None).await;
+    bind(db, "desktop", &dependency).await;
+    sqlx::query("INSERT INTO lifecycle_completed_attempts VALUES(?,?)")
+        .bind(&dependency)
+        .bind("a".repeat(40))
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO lifecycle_integrations VALUES(?,'desktop',?,?,?,?)")
+        .bind(B)
+        .bind(P)
+        .bind(&dependency)
+        .bind("a".repeat(40))
+        .bind("a".repeat(40))
+        .execute(db)
+        .await
+        .unwrap();
+    reserve(db, "api", A, None).await;
+    sqlx::query(
         "INSERT INTO lifecycle_worker_attempts
          SELECT attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,
                 'failed',3,'ask_for_approval','protocol_error' FROM slice_attempts WHERE attempt_id=?",
-        [A],
     )
+    .bind(A)
+    .execute(db)
+    .await
     .unwrap();
-    db.execute(
-        "INSERT INTO worker_control(attempt_id,selection_json,safe) VALUES(?,?,0)",
-        params![
-            A,
-            json!({"profile_id":null,"configuration":declared}).to_string()
-        ],
-    )
-    .unwrap();
-    bind(db, "api", A);
-    let op = run(db, A, 2, Some("protocol_error"));
-    db.execute(
+    sqlx::query("INSERT INTO worker_control(attempt_id,selection_json,safe) VALUES(?,?,0)")
+        .bind(A)
+        .bind(json!({"profile_id":null,"configuration":declared}).to_string())
+        .execute(db)
+        .await
+        .unwrap();
+    bind(db, "api", A).await;
+    let op = run(db, A, 2, Some("protocol_error")).await;
+    sqlx::query(
         "UPDATE worker_runs SET dispatch='dispatched',process_group=321,output='check failed'
          WHERE operation_id=?",
-        [op],
     )
+    .bind(op)
+    .execute(db)
+    .await
     .unwrap();
-    worker(db, B, "api", F, "failed", Some("protocol_error"));
-    run(db, F, 2, Some("protocol_error")); // historical, private sentinel output
-    db.execute_batch(worker_recovery::SCHEMA).unwrap();
+    worker(db, B, "api", F, "failed", Some("protocol_error")).await;
+    run(db, F, 2, Some("protocol_error")).await; // historical, private sentinel output
+    sqlx::raw_sql(include_str!("../fixtures/schema/recovery.sql"))
+        .execute(db)
+        .await
+        .unwrap();
     f.app = worker_recovery::router(f.root.clone());
     f
 }
 
-pub fn retry(db: &Connection) {
-    db.execute_batch(
-        "BEGIN IMMEDIATE;
-         DELETE FROM lifecycle_current_workers WHERE slice_id='api';
+pub async fn retry(db: &SqlitePool) {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::raw_sql(
+        "DELETE FROM lifecycle_current_workers WHERE slice_id='api';
          DELETE FROM slice_attempts WHERE slice_id='api';",
     )
+    .execute(&mut *tx)
+    .await
     .unwrap();
-    reserve(db, "api", R, None);
-    worker(db, B, "api", R, "prepared", None);
-    bind(db, "api", R);
-    db.execute_batch("COMMIT").unwrap();
-}
-
-pub fn count(db: &Connection) -> i64 {
-    db.query_row("SELECT count(*) FROM worker_recovery_notices", [], |r| {
-        r.get(0)
-    })
-    .unwrap()
-}
-
-pub fn state(db: &Connection) -> String {
-    db.query_row(
-        "SELECT state FROM worker_recovery_notices WHERE attempt_id=?",
-        [A],
-        |r| r.get(0),
+    sqlx::query("INSERT INTO slice_attempts VALUES(?,?,?,?,?,?,?,'dir','prepared',NULL)")
+        .bind(B)
+        .bind("api")
+        .bind(P)
+        .bind(R)
+        .bind("a".repeat(40))
+        .bind(format!("sakti/w/{M}/{R}"))
+        .bind(format!("/{SECRET}/{R}"))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO lifecycle_worker_attempts VALUES(?,?,?,?,?,?,?,'dir','prepared',1,'ask_for_approval',NULL)",
     )
-    .unwrap()
+    .bind(R)
+    .bind(B)
+    .bind("api")
+    .bind(P)
+    .bind("a".repeat(40))
+    .bind(format!("sakti/w/{M}/{R}"))
+    .bind(format!("/{SECRET}/{R}"))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO worker_control(attempt_id,selection_json) VALUES(?,?)")
+        .bind(R)
+        .bind(SELECTED)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT OR REPLACE INTO lifecycle_current_workers VALUES(?,?,?,?)")
+        .bind(B)
+        .bind("api")
+        .bind(P)
+        .bind(R)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
 }
 
-pub async fn wait_state(db: &Connection, target: &str) {
+pub async fn count(db: &SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM worker_recovery_notices")
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+pub async fn state(db: &SqlitePool) -> String {
+    sqlx::query_scalar("SELECT state FROM worker_recovery_notices WHERE attempt_id=?")
+        .bind(A)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+pub async fn wait_state(db: &SqlitePool, target: &str) {
     timeout(DEADLINE, async {
-        while count(db) == 0 || state(db) != target {
+        while count(db).await == 0 || state(db).await != target {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })

@@ -3,6 +3,10 @@
 mod support;
 
 use reqwest::{Client, Method};
+use reylo::sqlx::{
+    self,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -57,24 +61,27 @@ fn graph() -> Value {
     ]})
 }
 
-fn case(answer: &str) -> Case {
+async fn case(answer: &str) -> Case {
     let c = Case::new();
     c.repositories();
-    c.schema4();
+    c.seed_mission();
     // A non-default frozen model must be honored, including after restart.
-    let db = rusqlite::Connection::open(c.database()).unwrap();
-    db.execute(
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(c.database())
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+    sqlx::query(
         "UPDATE mission_approvals SET selection_json=json_set(selection_json,'$.configuration.model','large')",
-        [],
     )
+    .execute(&db)
+    .await
     .unwrap();
-    db.execute_batch(concat!(
-        include_str!("../sql/migrations/005-delivery-gate.sql"),
-        include_str!("../sql/migrations/006-specify.sql"),
-        include_str!("../sql/migrations/007-build.sql"),
-        "PRAGMA user_version=7;"
-    ))
-    .unwrap();
+    db.close().await;
     fs::write(c.0.join("answer"), answer).unwrap();
     let python = fs::read_link(c.0.join("python3")).unwrap();
     let peer = c.0.join("leader");
@@ -151,7 +158,6 @@ impl Host {
             "Host startup",
         )
         .await;
-        assert_eq!(c.version(), 15);
         host
     }
 
@@ -265,7 +271,7 @@ async fn leader_graph_requires_ready_build_and_rejects_invalid_submissions_atomi
         cycle.to_string(),
         extra.to_string(),
     ] {
-        let c = case(&answer);
+        let c = case(&answer).await;
         let host = Host::start(&c).await;
         c.hold("worktree");
         let build = host.build().await;
@@ -310,7 +316,8 @@ fn worker(c: &Case, slice: &Value) -> std::path::PathBuf {
 async fn resume_all_releases_a_review_parked_before_its_first_queue() {
     let c = case(&json!({"slices":[
         {"id":"api","project_id":API,"title":"API","objective":"Inspect the result","depends_on":[]}
-    ]}).to_string());
+    ]}).to_string())
+    .await;
     let host = Host::start(&c).await;
     host.build().await;
     let graph = host
@@ -322,40 +329,61 @@ async fn resume_all_releases_a_review_parked_before_its_first_queue() {
     host.exit(false).await;
     // Seed the committed boundary after the last integration but before its review is queued.
     {
-        let mut db = rusqlite::Connection::open(c.database()).unwrap();
-        let tx = db.transaction().unwrap();
-        tx.execute(
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(c.database())
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query(
             "INSERT OR IGNORE INTO lifecycle_worker_attempts(
                  attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,
                  state,version,permission_mode)
              SELECT attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,
                  'completed',1,'full_access' FROM slice_attempts WHERE attempt_id=?",
-            [key],
         )
+        .bind(key)
+        .execute(&mut *tx)
+        .await
         .unwrap();
-        tx.execute(
+        sqlx::query(
             "UPDATE lifecycle_worker_attempts SET state='completed',error_code=NULL WHERE attempt_id=?",
-            [key],
-        ).unwrap();
-        tx.execute(
+        )
+        .bind(key)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
             "INSERT OR IGNORE INTO lifecycle_current_workers
              SELECT build_id,slice_id,project_id,attempt_id FROM lifecycle_worker_attempts WHERE attempt_id=?",
-            [key],
-        ).unwrap();
-        tx.execute(
+        )
+        .bind(key)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
             "INSERT INTO lifecycle_completed_attempts
              SELECT attempt_id,base_commit FROM lifecycle_worker_attempts WHERE attempt_id=?",
-            [key],
         )
+        .bind(key)
+        .execute(&mut *tx)
+        .await
         .unwrap();
-        tx.execute(
+        sqlx::query(
             "INSERT INTO lifecycle_integrations
              SELECT build_id,slice_id,project_id,attempt_id,base_commit,base_commit
              FROM lifecycle_worker_attempts WHERE attempt_id=?",
-            [key],
         )
+        .bind(key)
+        .execute(&mut *tx)
+        .await
         .unwrap();
-        tx.commit().unwrap();
+        tx.commit().await.unwrap();
+        db.close().await;
     }
     fs::write(
         c.0.join("answer"),
@@ -440,7 +468,7 @@ async fn resume_all_releases_a_review_parked_before_its_first_queue() {
 async fn same_project_roots_are_isolated_and_prepared_is_not_success() {
     let mut answer = graph();
     answer["slices"][0]["worker"] = json!({"agent_id":"mistral-vibe","model":"small","options":{}});
-    let c = case(&answer.to_string());
+    let c = case(&answer.to_string()).await;
     let repo = c.0.join("API");
     let pin = git(&repo, &["rev-parse", "HEAD"]);
     let index = fs::read(repo.join(".git/index")).unwrap();
@@ -535,11 +563,20 @@ async fn same_project_roots_are_isolated_and_prepared_is_not_success() {
     let prompts = graph_prompts();
     assert_eq!(prompts.len(), 1);
     assert_eq!(prompts[0]["model"], "large");
-    assert!(
-        Path::new(prompts[0]["cwd"].as_str().unwrap())
-            .starts_with(c.0.join("data/specify-runtime"))
+    let mission = fixture("mission/mission");
+    let conversation = mission["conversation_id"].as_str().unwrap();
+    assert_eq!(
+        Path::new(prompts[0]["cwd"].as_str().unwrap()),
+        c.0.join("data")
+            .join(format!("specify-runtime-{conversation}"))
     );
-    let context = prompts[0]["params"]["prompt"][0]["text"].as_str().unwrap();
+    let context = prompts[0]["params"]["prompt"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
         context.contains("Shared search") && context.contains(&pin) && context.contains(API),
         "{context}"
@@ -555,10 +592,10 @@ async fn same_project_roots_are_isolated_and_prepared_is_not_success() {
     host.exit(false).await;
 }
 
-fn gated_case() -> Case {
+async fn gated_case() -> Case {
     let mut answer = graph();
     answer["slices"].as_array_mut().unwrap().truncate(1);
-    let c = case(&answer.to_string());
+    let c = case(&answer.to_string()).await;
     c.install_git_shim(include_str!("work_slice_fixtures/git.py"));
     c
 }
@@ -566,7 +603,7 @@ fn gated_case() -> Case {
 #[tokio::test]
 async fn kill_after_claim_and_after_git_recovers_same_attempt_without_repinning() {
     for point in ["claim", "created"] {
-        let c = gated_case();
+        let c = gated_case().await;
         c.hold(point);
         let host = Host::start(&c).await;
         host.build().await;
@@ -611,7 +648,7 @@ async fn kill_after_claim_and_after_git_recovers_same_attempt_without_repinning(
 
 #[tokio::test]
 async fn foreign_contents_in_reserved_directory_require_intervention() {
-    let c = gated_case();
+    let c = gated_case().await;
     c.hold("claim");
     let host = Host::start(&c).await;
     host.build().await;
@@ -642,7 +679,7 @@ async fn foreign_contents_in_reserved_directory_require_intervention() {
 #[tokio::test]
 async fn dispatched_leader_is_terminal_on_crash_or_bounded_shutdown() {
     for crash in [true, false] {
-        let c = case(&graph().to_string());
+        let c = case(&graph().to_string()).await;
         c.hold("leader");
         let host = Host::start(&c).await;
         host.build().await;
@@ -665,7 +702,7 @@ async fn dispatched_leader_is_terminal_on_crash_or_bounded_shutdown() {
 
 #[tokio::test]
 async fn sanitized_errors_and_no_public_writer() {
-    let c = case("null");
+    let c = case("null").await;
     let host = Host::start(&c).await;
     let path = format!("{MISSION}/work-slices");
     for (target, status, code) in [
@@ -691,10 +728,20 @@ async fn sanitized_errors_and_no_public_writer() {
         host.request(Method::POST, &path, graph(), 405).await,
         json!({"code":"invalid_request"})
     );
-    rusqlite::Connection::open(c.database())
-        .unwrap()
-        .execute_batch("ALTER TABLE slice_generations RENAME TO unavailable")
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(c.database())
+                .create_if_missing(true),
+        )
+        .await
         .unwrap();
+    sqlx::raw_sql("ALTER TABLE slice_generations RENAME TO unavailable")
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
     assert_eq!(
         host.request(Method::GET, &path, Value::Null, 503).await,
         json!({"code":"store_unavailable"})
@@ -703,26 +750,41 @@ async fn sanitized_errors_and_no_public_writer() {
     host.exit(true).await;
 }
 
-fn one_project_case() -> Case {
+async fn one_project_case() -> Case {
     let graph = json!({"slices":[{"id":"api","project_id":API,"title":"API",
         "objective":"Check the result","depends_on":[]}]});
-    let c = case(&graph.to_string());
-    let db = rusqlite::Connection::open(c.database()).unwrap();
-    db.execute("DELETE FROM mission_members WHERE project_id<>?", [API])
+    let c = case(&graph.to_string()).await;
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(c.database())
+                .create_if_missing(true),
+        )
+        .await
         .unwrap();
-    db.execute(
-        "DELETE FROM exploration_projects WHERE project_id<>?",
-        [API],
-    )
-    .unwrap();
-    db.execute("DELETE FROM projects WHERE project_id<>?", [API])
+    sqlx::query("DELETE FROM mission_members WHERE project_id<>?")
+        .bind(API)
+        .execute(&db)
+        .await
         .unwrap();
+    sqlx::query("DELETE FROM exploration_projects WHERE project_id<>?")
+        .bind(API)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM projects WHERE project_id<>?")
+        .bind(API)
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
     c
 }
 
 #[tokio::test]
 async fn worker_chat_restarts_on_the_same_attempt_then_finishes_into_verify() {
-    let c = one_project_case();
+    let c = one_project_case().await;
     let bin = provision_worker(&c);
     fs::write(bin.join("hold-initial"), "").unwrap();
     let host = Host::start(&c).await;
@@ -812,7 +874,7 @@ async fn worker_chat_restarts_on_the_same_attempt_then_finishes_into_verify() {
 
 #[tokio::test]
 async fn worker_failure_gets_one_read_only_leader_recommendation() {
-    let c = one_project_case();
+    let c = one_project_case().await;
     let bin = provision_worker(&c);
     fs::write(bin.join("hold-initial"), "").unwrap();
     fs::write(bin.join("fail-turn"), "").unwrap();
@@ -868,18 +930,18 @@ async fn worker_failure_gets_one_read_only_leader_recommendation() {
     let reopened = host.get(&part).await;
     // A startup audit can invalidate the frozen phase. Neither outcome
     // may dispatch the recommendation a second time.
-    assert!(
-        reopened == notice
-            || reopened == json!({"attempt_id":attempt,"state":"stale","advice":null}),
-        "{reopened}"
-    );
+    let mut stale = json!({"attempt_id":attempt,"state":"stale","advice":null});
+    if let Some(attempts) = notice.get("assessment_attempts") {
+        stale["assessment_attempts"] = attempts.clone();
+    }
+    assert!(reopened == notice || reopened == stale, "{reopened}");
     assert_eq!(c.prompts().len(), 2);
     host.exit(false).await;
 }
 
 #[tokio::test]
 async fn leader_takeover_fences_worker_finishes_slice_and_runs_fresh_verify() {
-    let c = one_project_case();
+    let c = one_project_case().await;
     let bin = provision_worker(&c);
     fs::write(bin.join("hold-initial"), "").unwrap();
     fs::write(bin.join("fail-turn"), "").unwrap();
@@ -903,14 +965,22 @@ async fn leader_takeover_fences_worker_finishes_slice_and_runs_fresh_verify() {
         .unwrap()
         .to_owned();
     // Simulate partial Worker work left behind in the Worker's worktree before failing.
-    let worker_cwd: String = rusqlite::Connection::open(c.database())
-        .unwrap()
-        .query_row(
-            "SELECT path FROM lifecycle_worker_attempts WHERE attempt_id=?",
-            [&attempt],
-            |r| r.get(0),
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(c.database())
+                .create_if_missing(true),
         )
+        .await
         .unwrap();
+    let worker_cwd: String =
+        sqlx::query_scalar("SELECT path FROM lifecycle_worker_attempts WHERE attempt_id=?")
+            .bind(&attempt)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    db.close().await;
     fs::write(
         PathBuf::from(&worker_cwd).join("partial.txt"),
         "worker-partial\n",

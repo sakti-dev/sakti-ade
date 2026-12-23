@@ -3,6 +3,10 @@
 mod mission;
 mod onboarding;
 mod project;
+#[rustfmt::skip]
+#[allow(dead_code, reason = "Reylo generates additional query methods")]
+#[allow(clippy::clone_on_copy, reason = "Reylo 0.13 clones borrowed query parameters")]
+mod queries;
 mod store;
 pub(crate) mod wire;
 
@@ -109,10 +113,7 @@ pub(crate) struct PendingWake {
     reason = "Reserved for the future Leader notification consumer"
 )]
 pub(crate) async fn pending_wakes(data_dir: &Path) -> Result<Vec<PendingWake>> {
-    let data = data_dir.to_owned();
-    tokio::task::spawn_blocking(move || store::pending(&data))
-        .await
-        .map_err(|_| Error::StoreUnavailable)?
+    store::pending(data_dir).await
 }
 
 struct Service {
@@ -189,10 +190,10 @@ async fn snapshot(
         .await
         .map_err(|_| Error::DiffTimeout)?
         .map_err(|_| Error::DiffFailed)?;
-    tokio::task::spawn_blocking(move || {
-        // Disconnecting a client does not cancel blocking work or free its slot.
+    tokio::spawn(async move {
+        // The request can disconnect while a Git read still owns the permit.
         let _permit = permit;
-        let diff = service.read(&key, deadline)?;
+        let diff = service.read(&key, deadline).await?;
         Ok(response(StatusCode::OK, wire::snapshot(diff)))
     })
     .await
@@ -221,21 +222,31 @@ async fn files(
         .await
         .map_err(|_| Error::DiffTimeout)?
         .map_err(|_| Error::DiffFailed)?;
-    tokio::task::spawn_blocking(move || {
+    tokio::spawn(async move {
         let _permit = permit;
-        let db = store::connect(&service.data)?;
-        if let Some(before) = onboarding::worktree(&db, &service.data, &key)? {
-            let result = read_worktree_files(&before.identity, query.path.as_deref(), deadline);
-            before.recheck(&db, &service.data, &key)?;
+        let mut db = store::connect(&service.data).await?;
+        if let Some(before) = onboarding::worktree(&mut db, &service.data, &key).await? {
+            let identity = before.identity.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                read_worktree_files(&identity, query.path.as_deref(), deadline)
+            })
+            .await
+            .map_err(|_| Error::DiffFailed)?;
+            before.recheck(&mut db, &service.data, &key).await?;
             return file_response(result);
         }
-        let before = store::observe_member(&db, &key, false)?;
+        let before = store::observe_member(&mut db, &key, false).await?;
         let (identity, common_id) = service.identity(&key, &before.record)?;
         if !same_common(&identity, common_id) {
             return Err(Error::WorktreeUnavailable);
         }
-        let result = read_worktree_files(&identity, query.path.as_deref(), deadline);
-        let after = store::observe_member(&db, &key, false);
+        let (identity, result) = tokio::task::spawn_blocking(move || {
+            let result = read_worktree_files(&identity, query.path.as_deref(), deadline);
+            (identity, result)
+        })
+        .await
+        .map_err(|_| Error::DiffFailed)?;
+        let after = store::observe_member(&mut db, &key, false).await;
         match after {
             Ok(now) if now.record == before.record && same_common(&identity, common_id) => (),
             Err(Error::StoreUnavailable) => return Err(Error::StoreUnavailable),
@@ -322,35 +333,39 @@ impl Service {
         Ok((identity, common_id))
     }
 
-    fn read(&self, key: &Key, deadline: Instant) -> Result<MissionDiff> {
-        let mut db = store::connect(&self.data)?;
-        let before = store::observe(&db, key)?;
+    async fn read(&self, key: &Key, deadline: Instant) -> Result<MissionDiff> {
+        let mut db = store::connect(&self.data).await?;
+        let before = store::observe(&mut db, key).await?;
         let (identity, common_id) = self.identity(key, &before.record)?;
         let read = || {
-            let verified = same_common(&identity, common_id);
-            let timeout = deadline.saturating_duration_since(Instant::now());
-            if timeout.is_zero() {
-                return Err(DiffError::TimedOut);
-            }
-            if !verified {
-                return Err(DiffError::WorktreeUnavailable);
-            }
-            let outcome = (self.reader)(&identity, Limits { timeout, ..LIMITS });
-            if Instant::now() >= deadline {
-                return Err(DiffError::TimedOut);
-            }
-            if !same_common(&identity, common_id) {
-                return Err(DiffError::ChangedDuringRead);
-            }
-            outcome
+            let identity = identity.clone();
+            let reader = self.reader.clone();
+            tokio::task::spawn_blocking(move || {
+                let verified = same_common(&identity, common_id);
+                let timeout = deadline.saturating_duration_since(Instant::now());
+                if timeout.is_zero() {
+                    return Err(DiffError::TimedOut);
+                }
+                if !verified {
+                    return Err(DiffError::WorktreeUnavailable);
+                }
+                let outcome = reader(&identity, Limits { timeout, ..LIMITS });
+                if Instant::now() >= deadline {
+                    return Err(DiffError::TimedOut);
+                }
+                if !same_common(&identity, common_id) {
+                    return Err(DiffError::ChangedDuringRead);
+                }
+                outcome
+            })
         };
 
-        let mut result = read();
+        let mut result = read().await.map_err(|_| Error::DiffFailed)?;
         if let Err(first @ (DiffError::WorktreeUnavailable | DiffError::BaseUnavailable)) = result {
-            store::recheck(&db, key, &before)?;
+            store::recheck(&mut db, key, &before).await?;
             // Confirm the same failure independently, sharing one deadline.
             // A successful second probe is conflicting evidence, not recovery.
-            result = match read() {
+            result = match read().await.map_err(|_| Error::DiffFailed)? {
                 Err(second) if second == first => Err(first),
                 Ok(_) | Err(DiffError::WorktreeUnavailable | DiffError::BaseUnavailable) => {
                     Err(DiffError::ChangedDuringRead)
@@ -358,7 +373,7 @@ impl Service {
                 Err(other) => Err(other),
             };
         }
-        store::finish(&mut db, key, &before, result.as_ref().err().copied())?;
+        store::finish(&mut db, key, &before, result.as_ref().err().copied()).await?;
         result.map_err(Error::from)
     }
 }

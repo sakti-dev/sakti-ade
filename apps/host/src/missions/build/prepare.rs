@@ -4,7 +4,7 @@ use super::{
     git::{self, G, Stop},
     store,
 };
-use rusqlite::{OptionalExtension, params};
+use reylo::sqlx;
 use sakti_protocol::{
     BuildPreparation, BuildPreparationError as E, BuildWorktree, SpecificationRevision,
     WorktreePreparationStatus as S,
@@ -140,26 +140,22 @@ impl Builds {
             if *stop.borrow() {
                 return Ok(());
             }
-            let next = self
-                .db(move |db| {
-                    let sql = match audit_cursor {
-                        Some(_) => {
-                            "SELECT rowid,mission_id FROM build_authorizations
-                        WHERE rowid>?1 AND state IN ('preparing','ready') ORDER BY rowid LIMIT 1"
-                        }
-                        None => {
-                            "SELECT rowid,mission_id FROM build_authorizations
-                        WHERE rowid>?1 AND state='preparing' ORDER BY rowid LIMIT 1"
-                        }
-                    };
-                    Ok(db
-                        .query_row(sql, [audit_cursor.unwrap_or(0)], |r| {
-                            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-                        })
-                        .optional()?)
-                })
+            let sql = if audit_cursor.is_some() {
+                "SELECT rowid,mission_id FROM build_authorizations
+                 WHERE rowid>? AND state IN ('preparing','ready') ORDER BY rowid LIMIT 1"
+            } else {
+                "SELECT rowid,mission_id FROM build_authorizations
+                 WHERE rowid>? AND state='preparing' ORDER BY rowid LIMIT 1"
+            };
+            let mut db = store::connect_sqlx(&self.data)
                 .await
                 .map_err(|_| "store_unavailable")?;
+            let next: Option<(i64, String)> = sqlx::query_as(sql)
+                .bind(audit_cursor.unwrap_or(0))
+                .fetch_optional(&mut db)
+                .await
+                .map_err(|_| "store_unavailable")?;
+            drop(db);
             if let Some((sequence, mission)) = next {
                 if audit_cursor.is_some() {
                     audit_cursor = Some(sequence);
@@ -200,12 +196,18 @@ impl Builds {
             return Err(DB);
         }
         let bid = b.build_id.clone();
-        let spec=self.db(move|c|{
+        let spec = self.write(move |tx| Box::pin(async move {
             // State must not claim "ready" while a previously ready member is being audited.
-            c.execute("UPDATE build_authorizations SET state='preparing',error=NULL WHERE build_id=? AND state='ready'",[&bid])?;
-            let raw:String=c.query_row("SELECT specification FROM build_authorizations WHERE build_id=?",[bid],|r|r.get(0))?;
-            serde_json::from_str::<SpecificationRevision>(&raw).map_err(|_|DB)
-        }).await?;
+            sqlx::query("UPDATE build_authorizations SET state='preparing',error=NULL WHERE build_id=? AND state='ready'")
+                .bind(&bid)
+                .execute(&mut *tx)
+                .await?;
+            let raw: String = sqlx::query_scalar("SELECT specification FROM build_authorizations WHERE build_id=?")
+                .bind(bid)
+                .fetch_one(tx)
+                .await?;
+            serde_json::from_str::<SpecificationRevision>(&raw).map_err(|_| DB)
+        })).await?;
         if spec.mission_id != mid || spec.revision != b.specification_revision {
             return Err(DB);
         }
@@ -252,9 +254,18 @@ impl Builds {
     async fn member(&self, b: &BuildPreparation, p: &BuildWorktree, stop: &Stop) -> G<()> {
         let bid = b.build_id.clone();
         let pid = p.project_id.clone();
-        let (loc_json,mut reservation):(String,Option<String>)=self.db({let b=bid.clone();let p=pid.clone();
-            move|c|Ok(c.query_row("SELECT location,directory_id FROM build_members WHERE build_id=? AND project_id=?",params![b,p],|r|Ok((r.get(0)?,r.get(1)?)))?)
-        }).await.map_err(|_|E::GitFailed)?;
+        let mut db = store::connect_sqlx(&self.data)
+            .await
+            .map_err(|_| E::GitFailed)?;
+        let (loc_json, mut reservation): (String, Option<String>) = sqlx::query_as(
+            "SELECT location,directory_id FROM build_members WHERE build_id=? AND project_id=?",
+        )
+        .bind(&bid)
+        .bind(&pid)
+        .fetch_one(&mut db)
+        .await
+        .map_err(|_| E::GitFailed)?;
+        drop(db);
         let expected: git::Location =
             serde_json::from_str(&loc_json).map_err(|_| E::ProjectUnavailable)?;
         let root = tokio::select! {
@@ -311,17 +322,17 @@ impl Builds {
                 return Err(E::WorktreeChanged);
             }
             verify_identity(&loc, &tree, p, &early, stop).await?;
-            let key = bid.clone();
-            let raw = self
-                .db(move |c| {
-                    Ok(c.query_row(
-                        "SELECT payload FROM build_operations WHERE build_id=? AND kind='approve'",
-                        [key],
-                        |r| r.get::<_, String>(0),
-                    )?)
-                })
+            let mut db = store::connect_sqlx(&self.data)
                 .await
                 .map_err(|_| E::GitFailed)?;
+            let raw: String = sqlx::query_scalar(
+                "SELECT payload FROM build_operations WHERE build_id=? AND kind='approve'",
+            )
+            .bind(&bid)
+            .fetch_one(&mut db)
+            .await
+            .map_err(|_| E::GitFailed)?;
+            drop(db);
             let accepted: super::approval::ReviewedBuild =
                 serde_json::from_str(&raw).map_err(|_| E::WorktreeChanged)?;
             if p.status != S::Ready
@@ -388,8 +399,7 @@ impl Builds {
                 observed.base_commit = commit.clone();
             }
             if reservation.is_none() {
-                let (save, b, project) = (early.clone(), bid.clone(), pid.clone());
-                self.db(move|c|{if c.execute("UPDATE build_members SET directory_id=? WHERE build_id=? AND project_id=? AND directory_id IS NULL",params![save,b,project])?!=1{return Err(DB)}Ok(())}).await.map_err(|_|E::GitFailed)?;
+                self.save_directory(&bid, &pid, &early).await?;
                 reservation = Some(early);
             }
         }
@@ -401,8 +411,7 @@ impl Builds {
                 }
                 let dir = par.reserve(&pid)?;
                 let stamp = dir.identity()?;
-                let captured = stamp.clone();
-                self.db({let b=bid.clone();let p=pid.clone();move|c|{if c.execute("UPDATE build_members SET directory_id=? WHERE build_id=? AND project_id=? AND directory_id IS NULL",params![captured,b,p])?!=1{return Err(DB)}Ok(())}}).await.map_err(|_|E::GitFailed)?;
+                self.save_directory(&bid, &pid, &stamp).await?;
                 reservation = Some(stamp);
             }
             Some(stamp) => {
@@ -448,22 +457,44 @@ impl Builds {
             }
         }
         verify(&loc, &tree, &observed, &stamp, stop).await?;
-        let path = tree.to_str().ok_or(E::PathTaken)?.to_owned();
-        self.db(move |c| {
-            c.execute(
-                "UPDATE build_members SET path=? WHERE build_id=? AND project_id=?",
-                params![path, bid, pid],
-            )?;
-            Ok(())
-        })
-        .await
-        .map_err(|_| E::GitFailed)?;
+        let path = tree.to_str().ok_or(E::PathTaken)?;
+        let mut db = store::connect_sqlx(&self.data)
+            .await
+            .map_err(|_| E::GitFailed)?;
+        sqlx::query("UPDATE build_members SET path=? WHERE build_id=? AND project_id=?")
+            .bind(path)
+            .bind(&bid)
+            .bind(&pid)
+            .execute(&mut db)
+            .await
+            .map_err(|_| E::GitFailed)?;
+        drop(db);
         if self.fault("after_path") {
             return Err(E::HostInterrupted);
         }
         verify(&loc, &tree, &observed, &stamp, stop).await?;
         Ok(())
     }
+    async fn save_directory(&self, build: &str, project: &str, stamp: &str) -> G<()> {
+        let mut db = store::connect_sqlx(&self.data)
+            .await
+            .map_err(|_| E::GitFailed)?;
+        let changed = sqlx::query(
+            "UPDATE build_members SET directory_id=? WHERE build_id=? AND project_id=? AND directory_id IS NULL",
+        )
+        .bind(stamp)
+        .bind(build)
+        .bind(project)
+        .execute(&mut db)
+        .await
+        .map_err(|_| E::GitFailed)?
+        .rows_affected();
+        if changed != 1 {
+            return Err(E::GitFailed);
+        }
+        Ok(())
+    }
+
     fn fault(&self, _point: &str) -> bool {
         #[cfg(test)]
         {

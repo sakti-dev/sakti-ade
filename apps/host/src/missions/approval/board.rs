@@ -1,5 +1,5 @@
 //! Read-only board projection. Commands continue to use the lifecycle routes.
-use rusqlite::{Connection, OptionalExtension};
+use reylo::sqlx::{self, SqliteConnection};
 use sakti_protocol::{
     LeaderAttemptStatus, MissionCard, MissionCardProject, MissionCardStatus as Status,
     MissionColumn as Column, MissionPhase as Phase, OnboardingMission, OnboardingWorkflow,
@@ -7,8 +7,8 @@ use sakti_protocol::{
 
 use super::{Res, store};
 
-pub(super) fn card(db: &Connection, id: &str) -> Res<MissionCard> {
-    let mission = store::mission(db, id)?;
+pub(super) async fn card(db: &mut SqliteConnection, id: &str) -> Res<MissionCard> {
+    let mission = store::mission(db, id).await?;
     let (column, status) = match mission.phase {
         Phase::Onboarding => return Err(super::Code("store_unavailable")),
         Phase::Specify => (
@@ -19,13 +19,14 @@ pub(super) fn card(db: &Connection, id: &str) -> Res<MissionCard> {
             ) {
                 Status::Blocked
             } else {
-                specify_status(db, id)?
+                specify_status(db, id).await?
             },
         ),
-        Phase::Build | Phase::Verify => {
-            (Column::InProgress, progress_status(db, id, mission.phase)?)
-        }
-        Phase::InReview => (Column::InReview, merge_status(db, id)?),
+        Phase::Build | Phase::Verify => (
+            Column::InProgress,
+            progress_status(db, id, mission.phase).await?,
+        ),
+        Phase::InReview => (Column::InReview, merge_status(db, id).await?),
         Phase::Done => (Column::Done, Status::Done),
     };
     Ok(MissionCard {
@@ -55,13 +56,14 @@ pub(super) fn card(db: &Connection, id: &str) -> Res<MissionCard> {
     })
 }
 
-fn specify_status(db: &Connection, id: &str) -> Res<Status> {
-    let (revision, approved): (Option<u32>, Option<u32>) = db.query_row(
+async fn specify_status(db: &mut SqliteConnection, id: &str) -> Res<Status> {
+    let (revision, approved): (Option<u32>, Option<u32>) = sqlx::query_as(
         "SELECT g.spec_revision,g.approved_revision FROM mission_approvals a
          LEFT JOIN mission_delivery_gate g USING(mission_id) WHERE a.mission_id=?",
-        [id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await?;
     Ok(match revision {
         None => Status::Specifying,
         Some(_) if revision == approved => Status::ReadyToBuild,
@@ -69,8 +71,8 @@ fn specify_status(db: &Connection, id: &str) -> Res<Status> {
     })
 }
 
-fn progress_status(db: &Connection, id: &str, phase: Phase) -> Res<Status> {
-    let (parked, blocker, preparation, verify_failed, permission, worker_blocked) = db.query_row(
+async fn progress_status(db: &mut SqliteConnection, id: &str, phase: Phase) -> Res<Status> {
+    let (parked, blocker, preparation, verify_failed, permission, worker_blocked): (bool, Option<String>, String, bool, bool, bool) = sqlx::query_as(
         "SELECT coalesce(s.resume_required,0),s.blocker,b.state,
             coalesce((SELECT state IN ('failed','interrupted') FROM verify_runs
                       WHERE review_id=s.review_id ORDER BY seq DESC LIMIT 1),0),
@@ -88,11 +90,7 @@ fn progress_status(db: &Connection, id: &str, phase: Phase) -> Res<Status> {
          FROM mission_delivery_gate g JOIN build_authorizations b USING(build_id,mission_id)
          LEFT JOIN lifecycle_state s USING(build_id)
          WHERE g.mission_id=?",
-        [id],
-        |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?,
-            row.get::<_, String>(2)?, row.get::<_, bool>(3)?, row.get::<_, bool>(4)?,
-            row.get::<_, bool>(5)?)),
-    )?;
+    ).bind(id).fetch_one(db).await?;
     Ok(match (phase, blocker.as_deref()) {
         _ if parked => Status::ResumeRequired,
         _ if permission => Status::AwaitingPermission,
@@ -108,17 +106,19 @@ fn progress_status(db: &Connection, id: &str, phase: Phase) -> Res<Status> {
     })
 }
 
-fn merge_status(db: &Connection, id: &str) -> Res<Status> {
-    let (blocker, state, reason): (Option<String>, Option<String>, Option<String>) = db.query_row(
-        "SELECT s.blocker,o.state,o.reason FROM mission_delivery_gate g
+async fn merge_status(db: &mut SqliteConnection, id: &str) -> Res<Status> {
+    let (blocker, state, reason): (Option<String>, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT s.blocker,o.state,o.reason FROM mission_delivery_gate g
          JOIN lifecycle_state s USING(build_id)
          LEFT JOIN mission_merge_operations o ON o.seq=(
            SELECT max(seq) FROM mission_merge_operations
            WHERE build_id=s.build_id AND review_id=s.review_id)
          WHERE g.mission_id=?",
-        [id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
+        )
+        .bind(id)
+        .fetch_one(db)
+        .await?;
     Ok(
         match (blocker.as_deref(), state.as_deref(), reason.as_deref()) {
             (Some("merge_active"), _, _) | (_, Some("queued" | "running" | "recovering"), _) => {
@@ -131,20 +131,22 @@ fn merge_status(db: &Connection, id: &str) -> Res<Status> {
     )
 }
 
-pub(crate) fn installed(db: &Connection) -> rusqlite::Result<bool> {
-    db.query_row(
+pub(crate) async fn installed(db: &mut SqliteConnection) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='onboarding_missions')",
-        [],
-        |row| row.get(0),
-    )
+    ).fetch_one(db).await
 }
 
-pub(crate) fn detail(db: &Connection, id: &str) -> rusqlite::Result<Option<OnboardingMission>> {
-    if !installed(db)? {
+pub(crate) async fn detail(
+    db: &mut SqliteConnection,
+    id: &str,
+) -> sqlx::Result<Option<OnboardingMission>> {
+    if !installed(db).await? {
         return Ok(None);
     }
-    Ok(
-        projection(db, id)?.map(|(project, state)| OnboardingMission {
+    Ok(projection(db, id)
+        .await?
+        .map(|(project, state)| OnboardingMission {
             mission_id: id.into(),
             workflow: OnboardingWorkflow::Onboarding,
             phase: if state.as_deref() == Some("done") {
@@ -154,34 +156,29 @@ pub(crate) fn detail(db: &Connection, id: &str) -> rusqlite::Result<Option<Onboa
             },
             title: "Project Onboarding".into(),
             project,
-        }),
-    )
+        }))
 }
 
-fn projection(
-    db: &Connection,
+async fn projection(
+    db: &mut SqliteConnection,
     id: &str,
-) -> rusqlite::Result<Option<(MissionCardProject, Option<String>)>> {
-    db.query_row(
+) -> sqlx::Result<Option<(MissionCardProject, Option<String>)>> {
+    let row: Option<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT p.project_id,p.name,json_extract(s.document,'$.state')
          FROM onboarding_missions m JOIN projects p USING(project_id)
          LEFT JOIN project_onboarding s USING(project_id) WHERE m.mission_id=?",
-        [id],
-        |row| {
-            Ok((
-                MissionCardProject {
-                    project_id: row.get(0)?,
-                    name: row.get(1)?,
-                },
-                row.get(2)?,
-            ))
-        },
     )
-    .optional()
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|(project_id, name, state)| (MissionCardProject { project_id, name }, state)))
 }
 
-pub(crate) fn onboarding_card(db: &Connection, id: &str) -> rusqlite::Result<MissionCard> {
-    let (project, state) = projection(db, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+pub(crate) async fn onboarding_card(
+    db: &mut SqliteConnection,
+    id: &str,
+) -> sqlx::Result<MissionCard> {
+    let (project, state) = projection(db, id).await?.ok_or(sqlx::Error::RowNotFound)?;
     let (phase, column, status, needs_attention) = match state.as_deref() {
         Some("done") => (Phase::Done, Column::Done, Status::Done, false),
         Some("ready") => (

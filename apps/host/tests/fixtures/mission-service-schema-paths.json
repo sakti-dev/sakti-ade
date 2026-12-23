@@ -1,17 +1,17 @@
 {
   "verify": [
-    "sql/migrations/004-missions.sql",
-    "sql/migrations/005-delivery-gate.sql",
-    "sql/migrations/006-specify.sql",
-    "sql/migrations/007-build.sql",
-    "sql/migrations/008-work-slices.sql",
-    "sql/migrations/010a-lifecycle.sql"
+    "tests/fixtures/schema/missions.sql",
+    "tests/fixtures/schema/delivery-gate.sql",
+    "tests/fixtures/schema/specify.sql",
+    "tests/fixtures/schema/build.sql",
+    "tests/fixtures/schema/work-slices.sql",
+    "tests/fixtures/schema/lifecycle.sql"
   ],
   "merge": [
-    "sql/migrations/004-missions.sql",
-    "sql/migrations/005-delivery-gate.sql",
-    "sql/migrations/007-build.sql",
-    "sql/migrations/010a-lifecycle.sql",
-    "sql/migrations/010e-merge.sql"
+    "tests/fixtures/schema/missions.sql",
+    "tests/fixtures/schema/delivery-gate.sql",
+    "tests/fixtures/schema/build.sql",
+    "tests/fixtures/schema/lifecycle.sql",
+    "tests/fixtures/schema/merge.sql"
   ]
 }

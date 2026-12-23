@@ -18,7 +18,7 @@ mod cases {
         support::Case,
     };
     use reqwest::Client;
-    use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+    use reylo::sqlx::{self, Connection as _, SqliteConnection};
     use serde_json::{Value, json};
     use std::path::{Path, PathBuf};
     use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
@@ -85,9 +85,6 @@ mod cases {
         role: &'static str,
     }
     impl Owner {
-        fn conn(&self) -> Connection {
-            db::open(self.root.join("host.sqlite3"), db::Policy::Delivery).unwrap()
-        }
         fn hooks(root: &Path, role: &'static str, fault: Fault) -> (ListHook, ResumeHook) {
             let owner = Self {
                 root: root.into(),
@@ -96,18 +93,27 @@ mod cases {
             };
             callbacks(
                 &owner,
-                |o| async move { o.list() },
-                |o, id, target| async move { o.claim(id, target) },
+                |o| async move { o.list().await },
+                |o, id, target| async move { o.claim(id, target).await },
             )
         }
-        fn list(&self) -> Result<Vec<Value>, String> {
-            let c = db::open(self.root.join("host.sqlite3"), db::Policy::Observation).unwrap();
-            let mut stmt=c.prepare("SELECT target,attempt FROM fixture_targets WHERE role=? AND state='offered' ORDER BY target").unwrap();
-            let mut out=stmt.query_map([self.role],|r| {
-                let target:String=r.get(0)?;
-                Ok(json!({"scope":self.role,"mission_id":target,"attempt_id":r.get::<_,String>(1)?,
-                    "title":"Example Mission","state":"resumable","reason":null}))
-            }).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        async fn list(&self) -> Result<Vec<Value>, String> {
+            let mut db =
+                db::connect_sqlite(&self.root.join("host.sqlite3"), db::Policy::Observation)
+                    .await
+                    .unwrap();
+            let rows = sqlx::query_as::<_, (String, String)>(
+                "SELECT target,attempt FROM fixture_targets WHERE role=? AND state='offered' ORDER BY target",
+            ).bind(self.role).fetch_all(&mut db).await.unwrap();
+            let mut out: Vec<_> = rows
+                .into_iter()
+                .map(|(target, attempt)| {
+                    json!({
+                        "scope":self.role, "mission_id":target, "attempt_id":attempt,
+                        "title":"Example Mission", "state":"resumable", "reason":null
+                    })
+                })
+                .collect();
             if self.role == "verify" && !out.is_empty() {
                 if self.fault == Fault::WrongRole {
                     out[0]["scope"] = json!("worker");
@@ -118,36 +124,50 @@ mod cases {
             }
             Ok(out)
         }
-        fn claim(&self, id_req: String, t: Target) -> Result<Value, String> {
+        async fn claim(&self, id_req: String, t: Target) -> Result<Value, String> {
             assert_eq!(t.scope, self.role);
-            let mut c = self.conn();
-            let tx = c
-                .transaction_with_behavior(TransactionBehavior::Immediate)
+            let mut db = db::connect_sqlite(&self.root.join("host.sqlite3"), db::Policy::Delivery)
+                .await
                 .unwrap();
-            // Exactly one synthetic parent, but a separate target and physical attempt for each child.
-            let row: Option<String> = tx
-                .query_row(
-                    "SELECT state FROM fixture_targets WHERE role=? AND target=? AND attempt=?",
-                    (self.role, &t.mission_id, &t.attempt_id),
-                    |r| r.get(0),
-                )
-                .optional()
-                .unwrap();
+            let mut tx = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            // Exactly one synthetic parent, with a separate target and physical attempt for each child.
+            let row: Option<String> = sqlx::query_scalar(
+                "SELECT state FROM fixture_targets WHERE role=? AND target=? AND attempt=?",
+            )
+            .bind(self.role)
+            .bind(&t.mission_id)
+            .bind(&t.attempt_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .unwrap();
             let (outcome, reason) = match row.as_deref() {
                 Some("offered") => {
-                    assert_eq!(tx.execute("UPDATE fixture_targets SET state='launched',launches=launches+1 WHERE role=? AND target=? AND attempt=? AND state='offered'",
-                        (self.role,&t.mission_id,&t.attempt_id)).unwrap(),1);
+                    let launched = sqlx::query(
+                        "UPDATE fixture_targets SET state='launched',launches=launches+1
+                         WHERE role=? AND target=? AND attempt=? AND state='offered'",
+                    )
+                    .bind(self.role)
+                    .bind(&t.mission_id)
+                    .bind(&t.attempt_id)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                    assert_eq!(launched.rows_affected(), 1);
                     ("resumed", None)
                 }
                 Some("blocked") => ("blocked", Some("The evidence changed.")),
                 _ => ("stale", Some("The original attempt ended.")),
             };
-            tx.execute(
-                "INSERT INTO workspace_recovery_results VALUES (?,?,?,?,?)",
-                params![id_req, t.mission_id, t.attempt_id, outcome, reason],
-            )
-            .unwrap();
-            tx.commit().unwrap();
+            sqlx::query("INSERT INTO workspace_recovery_results VALUES (?,?,?,?,?)")
+                .bind(id_req)
+                .bind(&t.mission_id)
+                .bind(&t.attempt_id)
+                .bind(outcome)
+                .bind(reason)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
             if self.fault == Fault::LoseFirst && self.role == "worker" {
                 return Err("reply lost".into());
             }
@@ -194,7 +214,7 @@ mod cases {
             let (stop, rx) = watch::channel(false);
             let router = onboarding::router_with_recovery(
                 root.into(),
-                agents::open(root).unwrap(),
+                agents::open(root).await.unwrap(),
                 harnesses::open(root).unwrap(),
                 rx,
                 roles,
@@ -227,18 +247,18 @@ mod cases {
         }
     }
 
-    fn setup(root: &Path) -> Connection {
-        let c = db::open(root.join("host.sqlite3"), db::Policy::ServiceStartup).unwrap();
-        c.execute_batch("CREATE TABLE projects(project_id TEXT PRIMARY KEY,name TEXT);
-            CREATE TABLE fixture_targets(parent TEXT NOT NULL,role TEXT NOT NULL,target TEXT PRIMARY KEY,attempt TEXT NOT NULL,
-              state TEXT NOT NULL, launches INTEGER NOT NULL DEFAULT 0);").unwrap();
-        for sql in [
-            include_str!("../sql/migrations/003-agents.sql"),
-            include_str!("../sql/migrations/startup-project-onboarding.sql"),
-            include_str!("../sql/migrations/startup-workspace-recovery.sql"),
-        ] {
-            c.execute_batch(sql).unwrap();
-        }
+    async fn setup(root: &Path) -> SqliteConnection {
+        let mut db = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::ServiceStartup)
+            .await
+            .unwrap();
+        sqlx::raw_sql(concat!(
+            "CREATE TABLE projects(project_id TEXT PRIMARY KEY,name TEXT);
+             CREATE TABLE fixture_targets(parent TEXT NOT NULL,role TEXT NOT NULL,target TEXT PRIMARY KEY,
+                attempt TEXT NOT NULL,state TEXT NOT NULL,launches INTEGER NOT NULL DEFAULT 0);",
+            include_str!("fixtures/schema/agents.sql"),
+            include_str!("fixtures/schema/project-onboarding.sql"),
+            include_str!("fixtures/schema/workspace-recovery.sql"),
+        )).execute(&mut db).await.unwrap();
         for (n, role) in [
             (1, "worker"),
             (2, "worker"),
@@ -246,42 +266,42 @@ mod cases {
             (4, "assessment"),
             (5, "subagent"),
         ] {
-            c.execute("INSERT INTO fixture_targets(parent,role,target,attempt,state) VALUES (?,?,?,?,'offered')",
-                (id(999),role,id(n),id(n+100))).unwrap();
+            sqlx::query("INSERT INTO fixture_targets(parent,role,target,attempt,state) VALUES (?,?,?,?,'offered')")
+                .bind(id(999)).bind(role).bind(id(n)).bind(id(n+100)).execute(&mut db).await.unwrap();
         }
-        c
+        db
+    }
+
+    async fn launched(db: &mut SqliteConnection) -> i64 {
+        sqlx::query_scalar("SELECT coalesce(sum(launches),0) FROM fixture_targets")
+            .fetch_one(db)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
     async fn mixed_retry_after_commit_loss_never_claims_unclicked_sibling() {
         let dir = tempfile::tempdir().unwrap();
-        let c = setup(dir.path());
+        let mut db = setup(dir.path()).await;
         let app = App::open(dir.path(), Fault::LoseFirst).await;
         let list = app.call(None, 200).await;
         assert_eq!(list["items"].as_array().unwrap().len(), 5);
         let req =
             json!({"request_id":id(90),"items":[t("assessment",4),t("verify",3),t("worker",1)]});
-        c.execute(
-            "UPDATE fixture_targets SET state='blocked' WHERE target=?",
-            [id(3)],
-        )
-        .unwrap();
-        c.execute(
-            "UPDATE fixture_targets SET attempt=? WHERE target=?",
-            (id(88), id(4)),
-        )
-        .unwrap();
-        let launched = || {
-            c.query_row(
-                "SELECT coalesce(sum(launches),0) FROM fixture_targets",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap()
-        };
-        assert_eq!(launched(), 0);
+        sqlx::query("UPDATE fixture_targets SET state='blocked' WHERE target=?")
+            .bind(id(3))
+            .execute(&mut db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE fixture_targets SET attempt=? WHERE target=?")
+            .bind(id(88))
+            .bind(id(4))
+            .execute(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(launched(&mut db).await, 0);
         app.call(Some(&req), 503).await;
-        assert_eq!(launched(), 1);
+        assert_eq!(launched(&mut db).await, 1);
         drop(app);
         let app = App::open(dir.path(), Fault::None).await;
         app.call(None, 200).await;
@@ -294,14 +314,13 @@ mod cases {
         let mut rebound = req.clone();
         rebound["items"][2]["scope"] = json!("verify");
         app.call(Some(&rebound), 409).await;
-        assert_eq!(launched(), 1);
+        assert_eq!(launched(&mut db).await, 1);
         assert_eq!(
-            c.query_row(
-                "SELECT launches FROM fixture_targets WHERE target=?",
-                [id(2)],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
+            sqlx::query_scalar::<_, i64>("SELECT launches FROM fixture_targets WHERE target=?")
+                .bind(id(2))
+                .fetch_one(&mut db)
+                .await
+                .unwrap(),
             0
         );
     }
@@ -309,7 +328,7 @@ mod cases {
     #[tokio::test]
     async fn invalid_registration_duplicate_namespace_and_unconfirmed_receipt_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
-        let c = setup(dir.path());
+        let mut db = setup(dir.path()).await;
         for fault in [Fault::WrongRole, Fault::Duplicate] {
             let app = App::open(dir.path(), fault).await;
             assert!(app.call(None, 503).await.get("items").is_none());
@@ -324,12 +343,10 @@ mod cases {
                 .await;
         }
         assert_eq!(
-            c.query_row(
-                "SELECT count(*) FROM workspace_recovery_requests",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM workspace_recovery_requests")
+                .fetch_one(&mut db)
+                .await
+                .unwrap(),
             0
         );
         let req = json!({"request_id":id(82),"items":[t("worker",1)]});

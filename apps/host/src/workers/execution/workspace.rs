@@ -5,38 +5,38 @@ use super::{
     store::{self, Job},
 };
 use crate::{
-    db::plan::RecoveryTarget as Target,
+    db::{self, plan::RecoveryTarget as Target},
     lifecycle_contract::{AttemptKey, BuildKey},
     work_slices::store as slices,
 };
-use rusqlite::{Connection, Error, OptionalExtension, Result as Db, Transaction, params};
+use reylo::sqlx::{self, Connection as _, Row as _, SqliteConnection};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use uuid::Uuid;
 
-pub(crate) fn install(tx: &Transaction<'_>) -> Db<()> {
-    tx.execute_batch(include_str!("workspace.sql"))?;
-    for sql in [
-        "SELECT build_id,slice_id,target FROM worker_workspace_targets",
-        "SELECT operation_id,authority,round,phase_version,offered,skills FROM worker_workspace_seals",
-        "SELECT prior,successor,target,request_id,round,phase_version FROM worker_workspace_claims",
-    ] {
-        tx.prepare(sql)?;
-    }
-    Ok(())
+fn invalid_query() -> sqlx::Error {
+    sqlx::Error::Protocol("invalid worker workspace query".into())
 }
-fn table(c: &Connection, t: &str) -> Db<bool> {
-    c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
-        [t],
-        |r| r.get(0),
-    )
+
+fn to_i64(value: u64) -> sqlx::Result<i64> {
+    i64::try_from(value).map_err(|error| sqlx::Error::Encode(Box::new(error)))
+}
+
+fn to_u64(value: i64) -> sqlx::Result<u64> {
+    u64::try_from(value).map_err(|error| sqlx::Error::Decode(Box::new(error)))
+}
+
+async fn table(c: &mut SqliteConnection, t: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)")
+        .bind(t)
+        .fetch_one(c)
+        .await
 }
 pub(super) fn digest(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
-fn authority(c: &Connection, j: &Job) -> Db<String> {
+async fn authority(c: &mut SqliteConnection, j: &Job) -> sqlx::Result<String> {
     let r = &j.run;
     let members: Vec<_> = j
         .ledger
@@ -54,16 +54,24 @@ fn authority(c: &Connection, j: &Job) -> Db<String> {
             )
         })
         .collect();
-    let assignment = handoff::read(c, &r.attempt.attempt_id)?.ok_or(Error::InvalidQuery)?;
-    let refs = crate::builds::reference_delivery::approved(
-        c,
+    let assignment = handoff::read_sqlx(&mut *c, &r.attempt.attempt_id)
+        .await?
+        .ok_or_else(invalid_query)?;
+    let refs = crate::builds::reference_delivery::approved_sqlx(
+        &mut *c,
         &r.build.build_id,
         &r.specification,
         Some(&r.attempt.project_id),
-    )?;
-    let workflow: Option<String> = if table(c, "project_onboarding")? {
-        c.query_row("SELECT json_extract(document,'$.workflow') FROM project_onboarding WHERE project_id=? AND json_extract(document,'$.state')='done'",
-            [&r.attempt.project_id],|row|row.get(0)).optional()?.flatten()
+    )
+    .await?;
+    let workflow: Option<String> = if table(&mut *c, "project_onboarding").await? {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT json_extract(document,'$.workflow') FROM project_onboarding WHERE project_id=? AND json_extract(document,'$.state')='done'",
+        )
+        .bind(&r.attempt.project_id)
+        .fetch_optional(c)
+        .await?
+        .flatten()
     } else {
         None
     };
@@ -91,19 +99,22 @@ fn authority(c: &Connection, j: &Job) -> Db<String> {
             workflow,
         ),
     ))
-    .map_err(|_| Error::InvalidQuery)?;
+    .map_err(|_| invalid_query())?;
     Ok(digest(&bytes))
 }
-pub(super) fn capture(c: &Connection, j: &Job) -> Db<()> {
-    if table(c, "worker_workspace_seals")? {
-        if handoff::read(c, &j.run.attempt.attempt_id)?.is_none() {
+pub(super) async fn capture(c: &mut SqliteConnection, j: &Job) -> sqlx::Result<()> {
+    if table(&mut *c, "worker_workspace_seals").await? {
+        if handoff::read_sqlx(&mut *c, &j.run.attempt.attempt_id)
+            .await?
+            .is_none()
+        {
             return if j.workspace {
-                Err(Error::InvalidQuery)
+                Err(invalid_query())
             } else {
                 Ok(())
             };
         }
-        let sealed = match authority(c, j) {
+        let sealed = match authority(&mut *c, j).await {
             Ok(hash) => hash,
             // A missing/corrupt optional context must not shut down the existing
             // Worker scheduler. The dispatch path retains its own error surface,
@@ -111,79 +122,102 @@ pub(super) fn capture(c: &Connection, j: &Job) -> Db<()> {
             Err(_) if !j.workspace => return Ok(()),
             Err(e) => return Err(e),
         };
-        c.execute("INSERT INTO worker_workspace_seals(operation_id,authority,round,phase_version) VALUES(?,?,?,?)",
-            params![j.run.operation_id,sealed,j.phase.0,j.phase.1])?;
+        sqlx::query(
+            "INSERT INTO worker_workspace_seals(operation_id,authority,round,phase_version) VALUES(?,?,?,?)",
+        )
+        .bind(&j.run.operation_id)
+        .bind(sealed)
+        .bind(i64::from(j.phase.0))
+        .bind(to_i64(j.phase.1)?)
+        .execute(c)
+        .await?;
     }
     Ok(())
 }
-pub(super) fn offer(c: &Connection, j: &Job, skills: &str) -> Db<bool> {
-    if !table(c, "worker_workspace_seals")? {
+pub(super) async fn offer(c: &mut SqliteConnection, j: &Job, skills: &str) -> sqlx::Result<bool> {
+    if !table(&mut *c, "worker_workspace_seals").await? {
         return Ok(!j.workspace);
     }
-    if !c.query_row(
+    if !sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM worker_workspace_seals WHERE operation_id=?)",
-        [&j.run.operation_id],
-        |r| r.get::<_, bool>(0),
-    )? {
+    )
+    .bind(&j.run.operation_id)
+    .fetch_one(&mut *c)
+    .await?
+    {
         return Ok(!j.workspace);
     }
-    if !store::valid(c, j, "running")? {
+    if !store::valid(&mut *c, j, "running").await? {
         return Ok(false);
     }
+    let seal = authority(&mut *c, j).await?;
     // New opted-in successor must retain the original proven instructions.
-    Ok(c.execute("UPDATE worker_workspace_seals SET offered=1,skills=?2 WHERE operation_id=?1 AND offered=0 AND authority=?3
-        AND NOT EXISTS (SELECT 1 FROM worker_workspace_claims x JOIN worker_workspace_seals p ON p.operation_id=x.prior
-          WHERE x.successor=?1 AND coalesce(p.skills,?4)!=?2)",
-        params![j.run.operation_id,skills,authority(c,j)?,digest(b"")])?==1)
+    Ok(sqlx::query(
+        "UPDATE worker_workspace_seals SET offered=1,skills=?2 WHERE operation_id=?1 AND offered=0 AND authority=?3
+         AND NOT EXISTS (SELECT 1 FROM worker_workspace_claims x JOIN worker_workspace_seals p ON p.operation_id=x.prior
+           WHERE x.successor=?1 AND coalesce(p.skills,?4)!=?2)",
+    )
+    .bind(&j.run.operation_id)
+    .bind(skills)
+    .bind(seal)
+    .bind(digest(b""))
+    .execute(c)
+    .await?
+    .rows_affected()
+        == 1)
 }
-fn parked_operation(c: &Connection, r: &WorkerRun) -> Db<bool> {
-    if !table(c, "worker_workspace_claims")? {
+async fn parked_operation(c: &mut SqliteConnection, r: &WorkerRun) -> sqlx::Result<bool> {
+    if !table(&mut *c, "worker_workspace_claims").await? {
         return Ok(false);
     }
-    c.query_row("SELECT EXISTS(SELECT 1 FROM worker_workspace_claims q
-      JOIN worker_workspace_targets t USING(target) JOIN lifecycle_state s ON s.build_id=t.build_id
-      JOIN worker_runs n ON n.operation_id=q.successor
-      JOIN lifecycle_current_workers x ON x.attempt_id=n.attempt_id AND x.build_id=t.build_id AND x.slice_id=t.slice_id
-      JOIN workspace_recovery_results a ON a.request_id=q.request_id AND a.mission_id=q.target AND a.attempt_id=q.prior AND a.outcome='resumed'
-      WHERE q.successor=? AND n.attempt_id=? AND x.build_id=? AND x.slice_id=? AND x.project_id=?
-        AND q.round=s.round AND q.phase_version=s.version AND s.phase='build' AND s.blocker IS NULL AND s.review_id IS NULL)",
-        params![r.operation_id,r.attempt.attempt_id,r.build.build_id,r.slice.id,r.slice.project_id],|row|row.get(0))
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM worker_workspace_claims q
+         JOIN worker_workspace_targets t USING(target) JOIN lifecycle_state s ON s.build_id=t.build_id
+         JOIN worker_runs n ON n.operation_id=q.successor
+         JOIN lifecycle_current_workers x ON x.attempt_id=n.attempt_id AND x.build_id=t.build_id AND x.slice_id=t.slice_id
+         JOIN workspace_recovery_results a ON a.request_id=q.request_id AND a.mission_id=q.target AND a.attempt_id=q.prior AND a.outcome='resumed'
+         WHERE q.successor=? AND n.attempt_id=? AND x.build_id=? AND x.slice_id=? AND x.project_id=?
+           AND q.round=s.round AND q.phase_version=s.version AND s.phase='build' AND s.blocker IS NULL AND s.review_id IS NULL)",
+    )
+    .bind(&r.operation_id)
+    .bind(&r.attempt.attempt_id)
+    .bind(&r.build.build_id)
+    .bind(&r.slice.id)
+    .bind(&r.slice.project_id)
+    .fetch_one(c)
+    .await
 }
 // A claimed physical operation may never fall back to Mission-wide authority.
-pub(crate) fn dispatch_phase(c: &Connection, r: &WorkerRun) -> Db<bool> {
-    if table(c, "worker_workspace_claims")?
-        && c.query_row(
+pub(crate) async fn dispatch_phase_sqlx(
+    c: &mut SqliteConnection,
+    r: &WorkerRun,
+) -> sqlx::Result<bool> {
+    if table(&mut *c, "worker_workspace_claims").await?
+        && sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM worker_workspace_claims WHERE successor=?)",
-            [&r.operation_id],
-            |row| row.get::<_, bool>(0),
-        )?
+        )
+        .bind(&r.operation_id)
+        .fetch_one(&mut *c)
+        .await?
     {
-        if !parked_operation(c, r)?
-            || !crate::agents::runtime_enabled(c, &r.selection.configuration.agent_id)?
+        if !parked_operation(&mut *c, r).await?
+            || !crate::agents::plan_runtime_enabled(&mut *c, &r.selection.configuration.agent_id)
+                .await?
         {
             return Ok(false);
         }
-        let Some(ledger) = store::authorized(c, &r.build.mission_id)? else {
+        let Some(ledger) = store::authorized(&mut *c, &r.build.mission_id).await? else {
             return Ok(false);
         };
-        let Some((branch, pin, directory, generation, round, version)) = c
-            .query_row(
+        let Some((branch, pin, directory, generation, round, version)) =
+            sqlx::query_as::<_, (String, String, String, i64, u32, i64)>(
                 "SELECT w.branch,w.base_commit,w.directory_id,n.generation,q.round,q.phase_version
-             FROM worker_workspace_claims q JOIN worker_runs n ON n.operation_id=q.successor
-             JOIN lifecycle_worker_attempts w USING(attempt_id) WHERE q.successor=?",
-                [&r.operation_id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                    ))
-                },
+                 FROM worker_workspace_claims q JOIN worker_runs n ON n.operation_id=q.successor
+                 JOIN lifecycle_worker_attempts w USING(attempt_id) WHERE q.successor=?",
             )
-            .optional()?
+            .bind(&r.operation_id)
+            .fetch_optional(&mut *c)
+            .await?
         else {
             return Ok(false);
         };
@@ -193,30 +227,36 @@ pub(crate) fn dispatch_phase(c: &Connection, r: &WorkerRun) -> Db<bool> {
             branch,
             pin,
             directory,
-            generation,
-            phase: (round, version),
+            generation: to_u64(generation)?,
+            phase: (round, to_u64(version)?),
             workspace: true,
             previous_selection: r.selection.clone(),
             boundary: None,
             finalize: false,
             binding: None,
         };
-        return store::valid(c, &job, "running");
+        return store::valid(c, &job, "running").await;
     }
-    c.query_row("SELECT EXISTS(SELECT 1 FROM lifecycle_state WHERE build_id=? AND phase='build' AND resume_required=0)",
-        [&r.build.build_id],|row|row.get(0))
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM lifecycle_state WHERE build_id=? AND phase='build' AND resume_required=0)",
+    )
+    .bind(&r.build.build_id)
+    .fetch_one(c)
+    .await
 }
-pub(super) fn running_authority(c: &Connection, j: &Job) -> Db<bool> {
-    let Ok(seal) = authority(c, j) else {
+
+pub(super) async fn running_authority(c: &mut SqliteConnection, j: &Job) -> sqlx::Result<bool> {
+    let Ok(seal) = authority(&mut *c, j).await else {
         return Ok(false);
     };
-    Ok(parked_operation(c, &j.run)?
-        && c.query_row(
+    Ok(parked_operation(&mut *c, &j.run).await?
+        && sqlx::query_scalar::<_, bool>(
             "SELECT authority=?2 FROM worker_workspace_seals WHERE operation_id=?1",
-            params![j.run.operation_id, seal],
-            |r| r.get::<_, bool>(0),
         )
-        .optional()?
+        .bind(&j.run.operation_id)
+        .bind(seal)
+        .fetch_optional(c)
+        .await?
         .unwrap_or(false))
 }
 
@@ -242,18 +282,31 @@ struct Candidate {
     op: String,
     title: String,
 }
-fn candidates(c: &Connection) -> Db<Vec<Candidate>> {
-    c.prepare("SELECT t.target,r.operation_id,w.slice_id
-      FROM worker_workspace_targets t JOIN lifecycle_current_workers x USING(build_id,slice_id)
-      JOIN lifecycle_worker_attempts w USING(attempt_id,build_id,slice_id,project_id)
-      JOIN worker_control k USING(attempt_id) JOIN worker_runs r USING(attempt_id)
-      WHERE w.state IN ('interrupted','paused','needs_attention','failed') AND k.intent IS NULL
-        AND coalesce(w.error_code,'') NOT IN ('user_cancelled','replaced','retired')
-        AND NOT EXISTS(SELECT 1 FROM worker_user_pauses p WHERE p.attempt_id=w.attempt_id)
-        AND NOT EXISTS(SELECT 1 FROM worker_runs n WHERE n.attempt_id=w.attempt_id AND n.generation>r.generation)
-      ORDER BY t.target")?.query_map([],|r|Ok(Candidate{target:r.get(0)?,op:r.get(1)?,title:r.get(2)?}))?.collect()
+async fn candidates(c: &mut SqliteConnection) -> sqlx::Result<Vec<Candidate>> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT t.target,r.operation_id,w.slice_id
+         FROM worker_workspace_targets t JOIN lifecycle_current_workers x USING(build_id,slice_id)
+         JOIN lifecycle_worker_attempts w USING(attempt_id,build_id,slice_id,project_id)
+         JOIN worker_control k USING(attempt_id) JOIN worker_runs r USING(attempt_id)
+         WHERE w.state IN ('interrupted','paused','needs_attention','failed') AND k.intent IS NULL
+           AND coalesce(w.error_code,'') NOT IN ('user_cancelled','replaced','retired')
+           AND NOT EXISTS(SELECT 1 FROM worker_user_pauses p WHERE p.attempt_id=w.attempt_id)
+           AND NOT EXISTS(SELECT 1 FROM worker_runs n WHERE n.attempt_id=w.attempt_id AND n.generation>r.generation)
+         ORDER BY t.target",
+    )
+    .fetch_all(c)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(target, op, title)| Candidate { target, op, title })
+        .collect())
 }
-fn effects(c: &Connection, id: &str, op: &str, timeout: bool) -> Db<bool> {
+async fn effects(
+    c: &mut SqliteConnection,
+    id: &str,
+    op: &str,
+    timeout: bool,
+) -> sqlx::Result<bool> {
     for (t, sql, key) in [
         (
             "codemode_runs",
@@ -316,18 +369,25 @@ fn effects(c: &Connection, id: &str, op: &str, timeout: bool) -> Db<bool> {
         if timeout && t == "codemode_runs" {
             continue;
         }
-        if timeout && t == "worker_activity_tools" && table(c, t)? {
-            if c.query_row(
+        if timeout && t == "worker_activity_tools" && table(&mut *c, t).await? {
+            if sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS(SELECT 1 FROM worker_activity_tools
                  WHERE operation_id=? AND status!='completed')",
-                [key],
-                |r| r.get::<_, bool>(0),
-            )? {
+            )
+            .bind(key)
+            .fetch_one(&mut *c)
+            .await?
+            {
                 return Ok(true);
             }
             continue;
         }
-        if table(c, t)? && c.query_row(sql, [key], |r| r.get::<_, bool>(0))? {
+        if table(&mut *c, t).await?
+            && sqlx::query_scalar::<_, bool>(sql)
+                .bind(key)
+                .fetch_one(&mut *c)
+                .await?
+        {
             return Ok(true);
         }
     }
@@ -335,35 +395,62 @@ fn effects(c: &Connection, id: &str, op: &str, timeout: bool) -> Db<bool> {
 }
 // Pure database reads. Reconstructed from existing durable owner rows, never from request paths.
 // A standalone pre-Wave operation without a strong seal remains visible but blocked.
-fn check(c: &Connection, root: &Path, target: &str, prior: &str, next: &str) -> Db<Check> {
-    let row=c.query_row("SELECT x.attempt_id,x.build_id,x.slice_id,x.project_id,b.mission_id,w.version,r.generation,
-        w.base_commit,w.branch,w.path,w.directory_id,w.permission_mode,w.state,w.error_code,k.safe,k.checkpoint,k.permission_id,
-        r.dispatch,r.process_group,r.reaped,r.output,s.phase,s.round,s.version,s.resume_required,s.blocker,s.review_id
-      FROM worker_workspace_targets t JOIN lifecycle_current_workers x USING(build_id,slice_id)
-      JOIN lifecycle_worker_attempts w USING(attempt_id,build_id,slice_id,project_id)
-      JOIN slice_attempts a USING(attempt_id,build_id,slice_id,project_id,branch,base_commit,path,directory_id)
-      JOIN worker_control k USING(attempt_id) JOIN worker_runs r USING(attempt_id)
-      JOIN build_authorizations b USING(build_id) JOIN lifecycle_state s USING(build_id)
-      WHERE t.target=? AND r.operation_id=? AND k.intent IS NULL AND a.state='prepared'
-       AND NOT EXISTS(SELECT 1 FROM worker_user_pauses u WHERE u.attempt_id=x.attempt_id)
-       AND NOT EXISTS(SELECT 1 FROM worker_runs n WHERE n.attempt_id=x.attempt_id AND n.generation>r.generation)
-       AND NOT EXISTS(SELECT 1 FROM lifecycle_integrations i WHERE i.build_id=x.build_id AND i.slice_id=x.slice_id)
-       AND NOT EXISTS(SELECT 1 FROM lifecycle_completed_attempts p WHERE p.attempt_id=x.attempt_id)",
-       params![target,prior],|r| Ok((
-        (r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?),
-        (r.get::<_,u64>(5)?,r.get::<_,u64>(6)?,r.get::<_,String>(7)?,r.get::<_,String>(8)?,r.get::<_,String>(9)?,r.get::<_,String>(10)?,r.get::<_,String>(11)?),
-        (r.get::<_,String>(12)?,r.get::<_,Option<String>>(13)?,r.get::<_,bool>(14)?,r.get::<_,Option<String>>(15)?,r.get::<_,Option<String>>(16)?,r.get::<_,String>(17)?,r.get::<_,Option<i64>>(18)?,r.get::<_,bool>(19)?,r.get::<_,String>(20)?),
-        (r.get::<_,String>(21)?,r.get::<_,u32>(22)?,r.get::<_,u64>(23)?,r.get::<_,bool>(24)?,r.get::<_,Option<String>>(25)?,r.get::<_,Option<String>>(26)?)
-       ))).optional()?;
-    let Some((
-        (id, build, slice, project, mission),
-        (v, g, pin, branch, path, directory, mode),
-        (state, code, safe, checkpoint, permission, dispatch, pid, reaped, output),
-        (phase, round, version, parked, blocker, review),
-    )) = row
-    else {
+async fn check(
+    c: &mut SqliteConnection,
+    root: &Path,
+    target: &str,
+    prior: &str,
+    next: &str,
+) -> sqlx::Result<Check> {
+    let row = sqlx::query(
+        "SELECT x.attempt_id,x.build_id,x.slice_id,x.project_id,b.mission_id,w.version,r.generation,
+           w.base_commit,w.branch,w.path,w.directory_id,w.permission_mode,w.state,w.error_code,k.safe,k.checkpoint,k.permission_id,
+           r.dispatch,r.process_group,r.reaped,r.output,s.phase,s.round,s.version,s.resume_required,s.blocker,s.review_id
+         FROM worker_workspace_targets t JOIN lifecycle_current_workers x USING(build_id,slice_id)
+         JOIN lifecycle_worker_attempts w USING(attempt_id,build_id,slice_id,project_id)
+         JOIN slice_attempts a USING(attempt_id,build_id,slice_id,project_id,branch,base_commit,path,directory_id)
+         JOIN worker_control k USING(attempt_id) JOIN worker_runs r USING(attempt_id)
+         JOIN build_authorizations b USING(build_id) JOIN lifecycle_state s USING(build_id)
+         WHERE t.target=? AND r.operation_id=? AND k.intent IS NULL AND a.state='prepared'
+          AND NOT EXISTS(SELECT 1 FROM worker_user_pauses u WHERE u.attempt_id=x.attempt_id)
+          AND NOT EXISTS(SELECT 1 FROM worker_runs n WHERE n.attempt_id=x.attempt_id AND n.generation>r.generation)
+          AND NOT EXISTS(SELECT 1 FROM lifecycle_integrations i WHERE i.build_id=x.build_id AND i.slice_id=x.slice_id)
+          AND NOT EXISTS(SELECT 1 FROM lifecycle_completed_attempts p WHERE p.attempt_id=x.attempt_id)",
+    )
+    .bind(target)
+    .bind(prior)
+    .fetch_optional(&mut *c)
+    .await?;
+    let Some(row) = row else {
         return Ok(Check::Stale);
     };
+    let id: String = row.try_get(0)?;
+    let build: String = row.try_get(1)?;
+    let slice: String = row.try_get(2)?;
+    let project: String = row.try_get(3)?;
+    let mission: String = row.try_get(4)?;
+    let v = to_u64(row.try_get(5)?)?;
+    let g = to_u64(row.try_get(6)?)?;
+    let pin: String = row.try_get(7)?;
+    let branch: String = row.try_get(8)?;
+    let path: String = row.try_get(9)?;
+    let directory: String = row.try_get(10)?;
+    let mode: String = row.try_get(11)?;
+    let state: String = row.try_get(12)?;
+    let code: Option<String> = row.try_get(13)?;
+    let safe: bool = row.try_get(14)?;
+    let checkpoint: Option<String> = row.try_get(15)?;
+    let permission: Option<String> = row.try_get(16)?;
+    let dispatch: String = row.try_get(17)?;
+    let pid: Option<i64> = row.try_get(18)?;
+    let reaped: bool = row.try_get(19)?;
+    let output: String = row.try_get(20)?;
+    let phase: String = row.try_get(21)?;
+    let round: u32 = row.try_get(22)?;
+    let version = to_u64(row.try_get(23)?)?;
+    let parked: bool = row.try_get(24)?;
+    let blocker: Option<String> = row.try_get(25)?;
+    let review: Option<String> = row.try_get(26)?;
     if !matches!(
         state.as_str(),
         "interrupted" | "paused" | "needs_attention" | "failed"
@@ -371,20 +458,27 @@ fn check(c: &Connection, root: &Path, target: &str, prior: &str, next: &str) -> 
     {
         return Ok(Check::Stale);
     }
-    if c.query_row(
+    if sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM worker_workspace_claims WHERE successor=?)",
-        [prior],
-        |r| r.get::<_, bool>(0),
-    )? {
+    )
+    .bind(prior)
+    .fetch_one(&mut *c)
+    .await?
+    {
         return Ok(Check::Blocked(GAP));
     }
-    let seal=c.query_row("SELECT authority,round,phase_version,offered FROM worker_workspace_seals WHERE operation_id=?",[prior],
-        |r|Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?,r.get::<_,u64>(2)?,r.get::<_,bool>(3)?))).optional()?;
+    let seal: Option<(String, u32, i64, bool)> = sqlx::query_as(
+        "SELECT authority,round,phase_version,offered FROM worker_workspace_seals WHERE operation_id=?",
+    )
+    .bind(prior)
+    .fetch_optional(&mut *c)
+    .await?;
     let Some((seal, old_round, old_version, offered)) = seal else {
         return Ok(Check::Blocked(
             "This historical Worker has no frozen dispatch seal.",
         ));
     };
+    let old_version = to_u64(old_version)?;
     if phase != "build"
         || blocker.is_some()
         || review.is_some()
@@ -413,31 +507,40 @@ fn check(c: &Connection, root: &Path, target: &str, prior: &str, next: &str) -> 
     if !pristine && !timeout {
         return Ok(Check::Blocked(UNSAFE));
     }
-    if effects(c, &id, prior, timeout)? {
+    if effects(&mut *c, &id, prior, timeout).await? {
         return Ok(Check::Blocked(EFFECT));
     }
-    if pristine && c.query_row("SELECT EXISTS(SELECT 1 FROM worker_runs WHERE attempt_id=? AND operation_id!=? AND (dispatch!='not_dispatched' OR reaped=0))",params![id,prior],|r|r.get::<_,bool>(0))? {return Ok(Check::Blocked(UNSAFE));}
-    let Some(ledger) = store::authorized(c, &mission)? else {
+    if pristine
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM worker_runs WHERE attempt_id=? AND operation_id!=? AND (dispatch!='not_dispatched' OR reaped=0))",
+        )
+        .bind(&id)
+        .bind(prior)
+        .fetch_one(&mut *c)
+        .await?
+    {
+        return Ok(Check::Blocked(UNSAFE));
+    }
+    let Some(ledger) = store::authorized(&mut *c, &mission).await? else {
         return Ok(Check::Blocked(PHASE));
     };
-    let Some((decl, selection)) = store::current_selection(c, &mission, &build, &id)? else {
+    let Some((decl, selection)) = store::current_selection(&mut *c, &mission, &build, &id).await?
+    else {
         return Ok(Check::Blocked(PHASE));
     };
     if ledger.build != build
-        || !store::dependencies(c, &build, &decl)?
-        || mode != store::mode(c, &build)?
-        || selection != chat::effective_selection(c, &id)?
-        || !crate::agents::runtime_enabled(c, &selection.configuration.agent_id)?
+        || !store::dependencies(&mut *c, &build, &decl).await?
+        || mode != store::mode(&mut *c, &build).await?
+        || selection != chat::effective_selection(&mut *c, &id).await?
+        || !crate::agents::plan_runtime_enabled(&mut *c, &selection.configuration.agent_id).await?
     {
         return Ok(Check::Blocked(AUTH));
     }
-    let source: Option<String> = c
-        .query_row(
-            "SELECT selection FROM worker_operation_models WHERE operation_id=?",
-            [prior],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let source: Option<String> =
+        sqlx::query_scalar("SELECT selection FROM worker_operation_models WHERE operation_id=?")
+            .bind(prior)
+            .fetch_optional(&mut *c)
+            .await?;
     if !source
         .map(store::parse::<sakti_protocol::AgentSelection>)
         .transpose()?
@@ -470,7 +573,7 @@ fn check(c: &Connection, root: &Path, target: &str, prior: &str, next: &str) -> 
         answer: None,
         follow_up: None,
     };
-    let binding = native_resume::binding(c, &run)?;
+    let binding = native_resume::binding(&mut *c, &run).await?;
     if timeout && !binding.as_ref().is_some_and(|b| b.recovers(prior))
         || pristine && binding.is_some()
     {
@@ -484,71 +587,108 @@ fn check(c: &Connection, root: &Path, target: &str, prior: &str, next: &str) -> 
         pin,
         boundary: None,
         finalize: false,
-        generation: v.checked_add(1).ok_or(Error::InvalidQuery)?,
+        generation: v.checked_add(1).ok_or_else(invalid_query)?,
         binding,
         previous_selection: selection,
         phase: (round, version),
         workspace: true,
     };
-    if !authority(c, &job).is_ok_and(|value| value == seal) {
+    if !authority(c, &job).await.is_ok_and(|value| value == seal) {
         return Ok(Check::Blocked(AUTH));
     }
     Ok(Check::Ready(Box::new(job)))
 }
 
-fn member(c: &Connection, r: &str, t: &Target) -> Db<()> {
+async fn member(c: &mut SqliteConnection, r: &str, t: &Target) -> sqlx::Result<()> {
     if t.scope != "worker"
         || [r, &t.mission_id, &t.attempt_id]
             .iter()
             .any(|s| slices::uuid(s).as_deref() != Some(*s))
     {
-        return Err(Error::InvalidQuery);
+        return Err(invalid_query());
     }
-    let ok=c.query_row("SELECT EXISTS(SELECT 1 FROM workspace_recovery_requests p,json_each(p.targets) j
-        WHERE p.request_id=?1 AND json_extract(j.value,'$.scope')='worker' AND json_extract(j.value,'$.mission_id')=?2 AND json_extract(j.value,'$.attempt_id')=?3)",
-        params![r,t.mission_id,t.attempt_id],|row|row.get::<_,bool>(0))?;
-    if ok { Ok(()) } else { Err(Error::InvalidQuery) }
+    let ok: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM workspace_recovery_requests p,json_each(p.targets) j
+         WHERE p.request_id=?1 AND json_extract(j.value,'$.scope')='worker' AND json_extract(j.value,'$.mission_id')=?2 AND json_extract(j.value,'$.attempt_id')=?3)",
+    )
+    .bind(r)
+    .bind(&t.mission_id)
+    .bind(&t.attempt_id)
+    .fetch_one(c)
+    .await?;
+    if ok { Ok(()) } else { Err(invalid_query()) }
 }
 fn receipt(t: &Target, kind: &str, reason: Option<&str>) -> Value {
     json!({"scope":"worker","mission_id":t.mission_id,"attempt_id":t.attempt_id,"outcome":kind,"reason":reason})
 }
-fn saved(c: &Connection, r: &str, t: &Target) -> Db<Option<Value>> {
-    member(c, r, t)?;
-    c.query_row("SELECT outcome,reason FROM workspace_recovery_results WHERE request_id=? AND mission_id=? AND attempt_id=?",
-        params![r,t.mission_id,t.attempt_id],|row|Ok(receipt(t,&row.get::<_,String>(0)?,row.get::<_,Option<String>>(1)?.as_deref()))).optional()
+async fn saved(c: &mut SqliteConnection, r: &str, t: &Target) -> sqlx::Result<Option<Value>> {
+    member(&mut *c, r, t).await?;
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT outcome,reason FROM workspace_recovery_results WHERE request_id=? AND mission_id=? AND attempt_id=?",
+    )
+    .bind(r)
+    .bind(&t.mission_id)
+    .bind(&t.attempt_id)
+    .fetch_optional(c)
+    .await?;
+    Ok(row.map(|(outcome, reason)| receipt(t, &outcome, reason.as_deref())))
 }
-fn admission(c: &Connection, r: &str, t: &Target, job: &Job) -> Db<()> {
+async fn admission(c: &mut SqliteConnection, r: &str, t: &Target, job: &Job) -> sqlx::Result<()> {
     let run = &job.run;
-    if c.execute(
+    if sqlx::query(
         "UPDATE lifecycle_worker_attempts SET state='starting',version=?,error_code=NULL
-        WHERE attempt_id=? AND state='interrupted' AND version=?",
-        params![job.generation, run.attempt.attempt_id, job.generation - 1],
-    )? != 1
+         WHERE attempt_id=? AND state='interrupted' AND version=?",
+    )
+    .bind(to_i64(job.generation)?)
+    .bind(&run.attempt.attempt_id)
+    .bind(to_i64(job.generation - 1)?)
+    .execute(&mut *c)
+    .await?
+    .rows_affected()
+        != 1
     {
-        return Err(Error::InvalidQuery);
+        return Err(invalid_query());
     }
-    c.execute("INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch) VALUES(?,?,?,'not_dispatched')",
-        params![run.operation_id,run.attempt.attempt_id,job.generation])?;
-    chat::bind_model(c, run, &job.previous_selection)?;
-    capture(c, job)?;
-    c.execute("INSERT INTO worker_workspace_claims(prior,successor,target,request_id,round,phase_version) VALUES(?,?,?,?,?,?)",
-        params![t.attempt_id,run.operation_id,t.mission_id,r,job.phase.0,job.phase.1])?;
+    sqlx::query(
+        "INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch) VALUES(?,?,?,'not_dispatched')",
+    )
+    .bind(&run.operation_id)
+    .bind(&run.attempt.attempt_id)
+    .bind(to_i64(job.generation)?)
+    .execute(&mut *c)
+    .await?;
+    chat::bind_model(&mut *c, run, &job.previous_selection).await?;
+    capture(&mut *c, job).await?;
+    sqlx::query(
+        "INSERT INTO worker_workspace_claims(prior,successor,target,request_id,round,phase_version) VALUES(?,?,?,?,?,?)",
+    )
+    .bind(&t.attempt_id)
+    .bind(&run.operation_id)
+    .bind(&t.mission_id)
+    .bind(r)
+    .bind(i64::from(job.phase.0))
+    .bind(to_i64(job.phase.1)?)
+    .execute(c)
+    .await?;
     Ok(())
 }
 
 impl Service {
-    async fn workspace_check(&self, target: String, prior: String, next: String) -> Db<Check> {
+    async fn workspace_check(
+        &self,
+        target: String,
+        prior: String,
+        next: String,
+    ) -> sqlx::Result<Check> {
         let root = self.db.0.clone();
         let op = prior.clone();
-        let check = self
-            .db
-            .db(move |db| {
-                let tx = db.transaction()?;
-                let checked = check(&tx, &root, &target, &prior, &next)?;
-                tx.commit()?;
-                Ok(checked)
-            })
-            .await?;
+        let check = {
+            let mut db = self.db.connect(db::Policy::Worker).await?;
+            let mut tx = db.begin().await?;
+            let checked = check(&mut tx, &root, &target, &prior, &next).await?;
+            tx.commit().await?;
+            checked
+        };
         let Check::Ready(job) = check else {
             return Ok(check);
         };
@@ -585,8 +725,20 @@ impl Service {
             Ok(v) => digest(v.as_bytes()),
             Err(_) => return Ok(Check::Blocked(AUTH)),
         };
-        if !self.db.db(move |c| c.query_row("SELECT coalesce(skills,?2)=?3 FROM worker_workspace_seals WHERE operation_id=?1",
-            params![op,digest(b""),required],|r|r.get::<_,bool>(0))).await?{return Ok(Check::Blocked(AUTH));}
+        let skills_ok: bool = {
+            let mut c = self.db.connect(db::Policy::Worker).await?;
+            sqlx::query_scalar(
+                "SELECT coalesce(skills,?2)=?3 FROM worker_workspace_seals WHERE operation_id=?1",
+            )
+            .bind(&op)
+            .bind(digest(b""))
+            .bind(required)
+            .fetch_one(&mut c)
+            .await?
+        };
+        if !skills_ok {
+            return Ok(Check::Blocked(AUTH));
+        }
         if job.binding.is_some() {
             let inspect = job.clone();
             if !tokio::task::spawn_blocking(move || matches!(gate.prepare(&inspect), Ok(Some(_))))
@@ -600,7 +752,12 @@ impl Service {
     }
 
     pub(crate) async fn list_workspace_recovery(&self) -> Result<Vec<Value>, String> {
-        let rows = self.db.db(|c| candidates(c)).await.map_err(unavailable)?;
+        let rows = async {
+            let mut c = self.db.connect(db::Policy::Worker).await?;
+            candidates(&mut c).await
+        }
+        .await
+        .map_err(unavailable)?;
         let mut out = Vec::new();
         for row in rows {
             let next = Uuid::new_v4().to_string();
@@ -631,13 +788,13 @@ impl Service {
             .map_err(|_| "Worker recovery interrupted".to_owned())?
     }
     async fn workspace_resume(&self, r: String, t: Target) -> Result<Value, String> {
-        let rt = (r.clone(), t.clone());
-        if let Some(existing) = self
-            .db
-            .db(move |c| saved(c, &rt.0, &rt.1))
-            .await
-            .map_err(unavailable)?
-        {
+        let existing = async {
+            let mut c = self.db.connect(db::Policy::Worker).await?;
+            saved(&mut c, &r, &t).await
+        }
+        .await
+        .map_err(unavailable)?;
+        if let Some(existing) = existing {
             return Ok(existing);
         }
         let next = Uuid::new_v4().to_string();
@@ -648,27 +805,57 @@ impl Service {
         let root = self.db.0.clone();
         let paused = serde_json::to_string(&self.slots.paused())
             .map_err(|_| "Worker capacity unavailable".to_string())?;
-        let (record,job)=self.write(move |c|{
-            if let Some(existing)=saved(c,&r,&t)? {return Ok((existing,None));}
-            let current=check(c,&root,&t.mission_id,&t.attempt_id,&next)?;
-            let (kind,reason,job)=match (current,observed){
-                (Check::Stale,_)|(_,Check::Stale)=>("stale",Some(STALE),None),
-                (Check::Blocked(reason),_)|(_,Check::Blocked(reason))=>("blocked",Some(reason),None),
-                (Check::Ready(now),Check::Ready(old)) if now.phase==old.phase && now.generation==old.generation
-                  && now.binding==old.binding && now.ledger==old.ledger && now.directory==old.directory
-                  && now.pin==old.pin && now.branch==old.branch && now.run.cwd==old.run.cwd
-                  && now.run.selection==old.run.selection && now.run.attempt==old.run.attempt => {
-                    if c.query_row("SELECT count(*) FROM worker_runs WHERE reaped=0 AND operation_id NOT IN (SELECT value FROM json_each(?))",
-                        [paused],|row|row.get::<_,u64>(0))?>=2{return Err(Error::InvalidQuery);}
-                    admission(c,&r,&t,&now)?;
-                    ("resumed",None,Some(now))
+        let (record, job) = self
+            .write(async move |c| {
+                if let Some(existing) = saved(&mut *c, &r, &t).await? {
+                    return Ok((existing, None));
                 }
-                _=>("stale",Some(STALE),None),
-            };
-            c.execute("INSERT INTO workspace_recovery_results(request_id,mission_id,attempt_id,outcome,reason) VALUES(?,?,?,?,?)",
-                params![r,t.mission_id,t.attempt_id,kind,reason])?;
-            Ok((receipt(&t,kind,reason),job))
-        }).await.map_err(unavailable)?;
+                let current = check(&mut *c, &root, &t.mission_id, &t.attempt_id, &next).await?;
+                let (kind, reason, job) = match (current, observed) {
+                    (Check::Stale, _) | (_, Check::Stale) => ("stale", Some(STALE), None),
+                    (Check::Blocked(reason), _) | (_, Check::Blocked(reason)) => {
+                        ("blocked", Some(reason), None)
+                    }
+                    (Check::Ready(now), Check::Ready(old))
+                        if now.phase == old.phase
+                            && now.generation == old.generation
+                            && now.binding == old.binding
+                            && now.ledger == old.ledger
+                            && now.directory == old.directory
+                            && now.pin == old.pin
+                            && now.branch == old.branch
+                            && now.run.cwd == old.run.cwd
+                            && now.run.selection == old.run.selection
+                            && now.run.attempt == old.run.attempt =>
+                    {
+                        let active: i64 = sqlx::query_scalar(
+                            "SELECT count(*) FROM worker_runs WHERE reaped=0 AND operation_id NOT IN (SELECT value FROM json_each(?))",
+                        )
+                        .bind(paused)
+                        .fetch_one(&mut *c)
+                        .await?;
+                        if to_u64(active)? >= 2 {
+                            return Err(invalid_query());
+                        }
+                        admission(&mut *c, &r, &t, &now).await?;
+                        ("resumed", None, Some(now))
+                    }
+                    _ => ("stale", Some(STALE), None),
+                };
+                sqlx::query(
+                    "INSERT INTO workspace_recovery_results(request_id,mission_id,attempt_id,outcome,reason) VALUES(?,?,?,?,?)",
+                )
+                .bind(&r)
+                .bind(&t.mission_id)
+                .bind(&t.attempt_id)
+                .bind(kind)
+                .bind(reason)
+                .execute(c)
+                .await?;
+                Ok((receipt(&t, kind, reason), job))
+            })
+            .await
+            .map_err(unavailable)?;
         if let Some(job) = job {
             self.workspace_jobs
                 .lock()
@@ -678,7 +865,7 @@ impl Service {
         Ok(record)
     }
 }
-fn unavailable(_: Error) -> String {
+fn unavailable(_: sqlx::Error) -> String {
     "Worker recovery store or capacity unavailable".into()
 }
 
@@ -689,9 +876,11 @@ fn unavailable(_: Error) -> String {
     dead_code,
     reason = "Only the isolated Worker workspace harness selects this crash cut"
 )]
-pub(crate) fn reserve_without_launch(c: &mut Connection) -> Db<(String, String)> {
-    let tx = crate::db::begin_immediate(c)?;
-    let j = store::claim(&tx, true, &[])?.ok_or(Error::InvalidQuery)?;
-    tx.commit()?;
+pub(crate) async fn reserve_without_launch_sqlx(file: &Path) -> sqlx::Result<(String, String)> {
+    let j = db::write_sqlite(file, db::Policy::Worker, async move |db| {
+        store::claim(db, true, &[]).await
+    })
+    .await?
+    .ok_or_else(invalid_query)?;
     Ok((j.run.attempt.attempt_id, j.run.operation_id))
 }

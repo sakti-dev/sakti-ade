@@ -40,7 +40,7 @@ use harnesses::{
     },
 };
 use mission_diff_fixtures::{BUILD, MISSION, git};
-use rusqlite::params;
+use reylo::sqlx;
 use sakti_runtime_contract::{
     DispatchState, RunErrorCode, RunEvent, RunFailure, RunPort, RunPurpose, RunRequest,
 };
@@ -58,7 +58,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use worker_execution::{Service, SlotController};
-use worker_execution_fixtures::{Case, id, start, stop, wait};
+use worker_execution_fixtures::{Case, id, start, stop, wait_async};
 
 fn helper() -> PathBuf {
     if let Some(bin) = std::env::var_os("SAKTI_CODEMODE_HELPER_BIN") {
@@ -177,21 +177,28 @@ fn controlled(script: String, allow_interrupt: bool, expected: &'static str) -> 
     })
 }
 
-fn service(f: &Case, factory: Factory) -> Service {
-    let c = f.db();
-    c.execute_batch(include_str!("../sql/migrations/010a-lifecycle.sql"))
+async fn service(f: &Case, factory: Factory) -> Service {
+    let mut c = f.conn().await;
+    sqlx::raw_sql(include_str!("fixtures/schema/lifecycle.sql"))
+        .execute(&mut c)
+        .await
         .unwrap();
-    c.execute_batch(worker_execution::SCHEMA).unwrap();
-    c.execute_batch(include_str!("../sql/migrations/011-permissions.sql"))
+    sqlx::raw_sql(worker_execution::SCHEMA)
+        .execute(&mut c)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("fixtures/schema/permissions.sql"))
+        .execute(&mut c)
+        .await
         .unwrap();
     for schema in [
-        include_str!("../sql/migrations/startup-project-onboarding.sql"),
-        include_str!("../sql/migrations/startup-managed-skills.sql"),
-        include_str!("../sql/migrations/startup-agent-enablement.sql"),
-        include_str!("../sql/migrations/startup-toolkit-lifecycle.sql"),
-        include_str!("../sql/migrations/startup-worker-activity.sql"),
+        include_str!("fixtures/schema/project-onboarding.sql"),
+        include_str!("fixtures/schema/managed-skills.sql"),
+        include_str!("fixtures/schema/agent-enablement.sql"),
+        include_str!("fixtures/schema/toolkit-lifecycle.sql"),
+        include_str!("fixtures/schema/worker-activity.sql"),
     ] {
-        c.execute_batch(schema).unwrap();
+        sqlx::raw_sql(schema).execute(&mut c).await.unwrap();
     }
     let skill = id();
     let dir = f.data.join("skills").join(&skill);
@@ -201,13 +208,13 @@ fn service(f: &Case, factory: Factory) -> Service {
         "---\nname: wave4-skill\ndescription: Wave four test.\n---\nworker-skill-proof",
     )
     .unwrap();
-    c.execute(
-        "INSERT INTO managed_skills VALUES(?,'fixture/repo','wave4-skill','Wave 4',1)",
-        [&skill],
-    )
-    .unwrap();
-    db::activity::install(&c).unwrap();
-    db::codemode::install(&c).unwrap();
+    sqlx::query("INSERT INTO managed_skills VALUES(?,'fixture/repo','wave4-skill','Wave 4',1)")
+        .bind(&skill)
+        .execute(&mut c)
+        .await
+        .unwrap();
+    db::activity::install_sqlx(&mut c).await.unwrap();
+    db::codemode::install_sqlx(&mut c).await.unwrap();
     let slots = Arc::new(SlotController::default());
     harnesses::recover_owned_scopes(&f.data).unwrap();
     let host = harnesses::open(&f.data).unwrap();
@@ -232,14 +239,13 @@ async fn approval_endpoint(f: &Case) -> (String, tokio::task::JoinHandle<()>) {
     )
 }
 async fn approve(f: &Case, url: &str) -> usize {
-    let ids = f
-        .db()
-        .prepare("SELECT approval_id FROM codemode_pending_approvals WHERE status='pending'")
-        .unwrap()
-        .query_map([], |r| r.get::<_, String>(0))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
+    let db = f.db().await;
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT approval_id FROM codemode_pending_approvals WHERE status='pending'",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
     let c = reqwest::Client::builder().no_proxy().build().unwrap();
     for id in &ids {
         let response = c
@@ -297,8 +303,9 @@ async fn worker_wire_child() {
                     json!({"agent_id":agent,"model":model,"options":options}),
                 )],
                 true,
-            );
-            let a = f.reserve("api");
+            )
+            .await;
+            let a = f.reserve("api").await;
             let external = f.data.parent().unwrap().join("extern.txt");
             fs::write(&external, "external-ok").unwrap();
             let home = std::env::var_os("HOME")
@@ -334,20 +341,22 @@ async fn worker_wire_child() {
                         cfg,
                     )
                 }),
-            );
+            )
+            .await;
             svc.resume(MISSION, &id()).await.unwrap();
-            f.release_gate();
-            f.db()
-                .execute(
-                    "INSERT OR REPLACE INTO worker_modes(build_id,mode) VALUES(?,?)",
-                    params![BUILD, mode],
-                )
+            f.release_gate().await;
+            let db = f.db().await;
+            sqlx::query("INSERT OR REPLACE INTO worker_modes(build_id,mode) VALUES(?,?)")
+                .bind(BUILD)
+                .bind(mode)
+                .execute(&db)
+                .await
                 .unwrap();
             let (url, server) = approval_endpoint(&f).await;
             let pump = start(&svc);
             let cards = timeout(Duration::from_secs(50), async {
                 let mut n = 0;
-                while f.count("worker_runs WHERE reaped=1") == 0 {
+                while f.count("worker_runs WHERE reaped=1").await == 0 {
                     n += approve(&f, &url).await;
                     sleep(Duration::from_millis(15)).await;
                 }
@@ -374,10 +383,19 @@ async fn worker_wire_child() {
             assert_eq!(git(&f.project, &["rev-parse", "HEAD"]), f.base);
             assert_eq!(git(&f.tree, &["rev-parse", "HEAD"]), f.base);
             assert_eq!(fs::read_to_string(&external).unwrap(), "external-ok");
-            assert_eq!(f.count("toolkit_worker_reports"), 1);
-            assert_eq!(f.count("toolkit_worker_todos"), 1);
-            assert_eq!(f.count("toolkit_leader_turns WHERE state='queued'"), 1);
-            assert_eq!(f.count("worker_runs WHERE reaped=1 AND dispatch='dispatched' AND output='exact worker report'"),1);
+            assert_eq!(f.count("toolkit_worker_reports").await, 1);
+            assert_eq!(f.count("toolkit_worker_todos").await, 1);
+            assert_eq!(
+                f.count("toolkit_leader_turns WHERE state='queued'").await,
+                1
+            );
+            assert_eq!(
+                f.count(
+                    "worker_runs WHERE reaped=1 AND dispatch='dispatched' AND output='exact worker report'"
+                )
+                .await,
+                1
+            );
         }
     }
 }
@@ -387,8 +405,13 @@ async fn two_real_suspensions_admit_a_third_slice_then_all_resume() {
         &["a", "b", "c"],
         &["a", "b", "c"].map(|k| (k, config("pi"))),
         true,
-    );
-    let ids = ["a", "b", "c"].map(|k| f.reserve(k));
+    )
+    .await;
+    let ids = [
+        f.reserve("a").await,
+        f.reserve("b").await,
+        f.reserve("c").await,
+    ];
     let svc = service(
         &f,
         controlled(
@@ -398,20 +421,27 @@ async fn two_real_suspensions_admit_a_third_slice_then_all_resume() {
             false,
             "pi",
         ),
-    );
+    )
+    .await;
     svc.resume(MISSION, &id()).await.unwrap();
-    f.release_gate();
-    f.db()
-        .execute(
-            "INSERT OR REPLACE INTO worker_modes VALUES(?,'ask_for_approval')",
-            [BUILD],
-        )
+    f.release_gate().await;
+    let db = f.db().await;
+    sqlx::query("INSERT OR REPLACE INTO worker_modes VALUES(?,'ask_for_approval')")
+        .bind(BUILD)
+        .execute(&db)
+        .await
         .unwrap();
     let (url, server) = approval_endpoint(&f).await;
     let pump = start(&svc);
-    wait(|| f.count("codemode_pending_approvals WHERE status='pending'") == 3).await;
+    wait_async(|| async {
+        f.count("codemode_pending_approvals WHERE status='pending'")
+            .await
+            == 3
+    })
+    .await;
     assert_eq!(
-        f.count("worker_runs WHERE dispatch='dispatched' AND reaped=0"),
+        f.count("worker_runs WHERE dispatch='dispatched' AND reaped=0")
+            .await,
         3
     );
     assert_eq!(approve(&f, &url).await, 3);
@@ -491,8 +521,8 @@ fn three_worker_wires_three_modes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn narrowing_interrupts_suspended_worker_and_rejects_stale_decision() {
-    let f = Case::assigned(&["api"], &[("api", config("pi"))], true);
-    let a = f.reserve("api");
+    let f = Case::assigned(&["api"], &[("api", config("pi"))], true).await;
+    let a = f.reserve("api").await;
     let svc = service(
         &f,
         controlled(
@@ -502,29 +532,31 @@ async fn narrowing_interrupts_suspended_worker_and_rejects_stale_decision() {
             true,
             "pi",
         ),
-    );
+    )
+    .await;
     svc.resume(MISSION, &id()).await.unwrap();
-    f.release_gate();
-    f.db()
-        .execute(
-            "INSERT OR REPLACE INTO worker_modes VALUES(?,'accept_edits')",
-            [BUILD],
-        )
+    f.release_gate().await;
+    let db = f.db().await;
+    sqlx::query("INSERT OR REPLACE INTO worker_modes VALUES(?,'accept_edits')")
+        .bind(BUILD)
+        .execute(&db)
+        .await
         .unwrap();
     let (url, server) = approval_endpoint(&f).await;
     let http = f.http(&svc).await;
     let pump = start(&svc);
-    wait(|| f.count("codemode_pending_approvals WHERE status='pending'") == 1).await;
-    let card: String = f
-        .db()
-        .query_row(
-            "SELECT approval_id FROM codemode_pending_approvals",
-            [],
-            |r| r.get(0),
-        )
+    wait_async(|| async {
+        f.count("codemode_pending_approvals WHERE status='pending'")
+            .await
+            == 1
+    })
+    .await;
+    let card: String = sqlx::query_scalar("SELECT approval_id FROM codemode_pending_approvals")
+        .fetch_one(&db)
+        .await
         .unwrap();
     http.mode("ask_for_approval").await;
-    wait(|| f.count("worker_runs WHERE reaped=1") == 1).await;
+    wait_async(|| async { f.count("worker_runs WHERE reaped=1").await == 1 }).await;
     let stale = reqwest::Client::builder()
         .no_proxy()
         .build()
@@ -537,10 +569,11 @@ async fn narrowing_interrupts_suspended_worker_and_rejects_stale_decision() {
         .unwrap();
     assert_eq!(stale.status(), 409);
     assert_eq!(
-        f.count("codemode_pending_approvals WHERE status='interrupted'"),
+        f.count("codemode_pending_approvals WHERE status='interrupted'")
+            .await,
         1
     );
-    assert_eq!(f.count("toolkit_worker_reports"), 0);
+    assert_eq!(f.count("toolkit_worker_reports").await, 0);
     assert_eq!(
         fs::read_to_string(f.path(&a).join("tracked")).unwrap(),
         "base\n"

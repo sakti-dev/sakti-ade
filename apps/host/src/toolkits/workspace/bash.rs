@@ -165,20 +165,22 @@ pub(in super::super) async fn prepare(
     conversation: String,
     args: Value,
 ) -> Result<ApprovalTarget> {
+    if !capabilities(policy.role).allow_bash {
+        return Err("bash not granted".into());
+    }
+    let (input, pipe) = parse(&policy, &args)?;
+    let log = if let Input::Saved(id) = &input {
+        Some(
+            store::read_saved(&policy.host_data_dir, scope, &conversation, id)
+                .await
+                .map_err(|_| GONE)?
+                .ok_or(GONE)?
+                .0,
+        )
+    } else {
+        None
+    };
     blocking(move || {
-        if !capabilities(policy.role).allow_bash {
-            return Err("bash not granted".into());
-        }
-        let (input, pipe) = parse(&policy, &args)?;
-        let log = if let Input::Saved(id) = &input {
-            Some(
-                store::lookup(&policy.host_data_dir, scope, &conversation, id)
-                    .map_err(|_| GONE)?
-                    .ok_or(GONE)?,
-            )
-        } else {
-            None
-        };
         let dirs = policy.bash_workdirs();
         let resolve_root = |m: &paths::ProjectMount| -> Result<_> {
             let fd = paths::open_object(&m.worktree_root, &m.worktree_root)
@@ -776,26 +778,10 @@ fn start_log(
     if !writer.matches_dirs(&t.mount_fd, &t.cwd_fd) {
         return Err(STALE.into());
     }
-    let c = crate::db::open(root.join("host.sqlite3"), crate::db::Policy::Worker)
-        .map_err(|_| "Cannot attach Bash output receipt")?;
-    let n = c
-        .execute(
-            "UPDATE conversation_tool_calls SET detail_preview=?1
-         WHERE scope=?2 AND turn_id=?3 AND ordinal=?4 AND parent_script_id=?5 AND name='bash'
-           AND failed IS NULL AND ended_ms IS NULL
-           AND EXISTS (SELECT 1 FROM codemode_runs WHERE script_id=?5 AND scope=?2
-                       AND turn_id=?3 AND conversation_id=?6 AND status='running')",
-            rusqlite::params![
-                format!("Output ID: {}", writer.id()),
-                scope.scope.key(),
-                scope.turn,
-                scope.ordinal,
-                scope.script,
-                scope.conversation
-            ],
-        )
-        .map_err(|_| "Cannot attach Bash output receipt")?;
-    if n != 1 {
+    if !tokio::runtime::Handle::current()
+        .block_on(writer.attach(root))
+        .map_err(|_| "Cannot attach Bash output receipt")?
+    {
         return Err("Bash tool activity no longer current".into());
     }
     Ok(writer)
@@ -1012,23 +998,19 @@ async fn open_saved(
     id: &str,
 ) -> Result<(Log, fs::File)> {
     scope.check_bash(args).await?;
-    let (root, scope_id, cid, t, id) = (
-        scope.policy.host_data_dir.clone(),
+    let (log, file) = store::read_saved(
+        &scope.policy.host_data_dir,
         scope.scope,
-        scope.conversation.clone(),
-        t.clone(),
-        id.to_owned(),
-    );
-    blocking(move || {
-        let (log, file) = store::open(&root, scope_id, &cid, &id)
-            .map_err(|_| GONE)?
-            .ok_or(GONE)?;
-        if !t.owns(&log) {
-            return Err(GONE.into());
-        }
-        Ok((log, file))
-    })
+        &scope.conversation,
+        id,
+    )
     .await
+    .map_err(|_| GONE)?
+    .ok_or(GONE)?;
+    if !t.owns(&log) {
+        return Err(GONE.into());
+    }
+    Ok((log, file))
 }
 
 pub(crate) async fn execute(

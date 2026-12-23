@@ -1,10 +1,16 @@
 //! Resolve a registered checkout for the read-only worktree readers.
 use std::{fs, os::unix::fs::MetadataExt, path::Path, time::Instant};
 
-use rusqlite::{Connection, OptionalExtension};
+use reylo::sqlx::SqliteConnection;
 use sakti_mission_diff::WorktreeIdentity;
 
 use super::git;
+
+#[rustfmt::skip]
+#[allow(dead_code, reason = "Reylo generates additional query methods")]
+#[allow(clippy::clone_on_copy, reason = "Reylo 0.13 clones borrowed query parameters")]
+#[path = "repository_queries.rs"]
+mod queries;
 
 #[derive(Debug)]
 pub(crate) enum Error {
@@ -12,21 +18,30 @@ pub(crate) enum Error {
     Unavailable,
 }
 
-pub(crate) fn registered(
-    db: &Connection,
-    project: &str,
+pub(crate) async fn registered_async(
+    db: &mut SqliteConnection,
+    project_id: &str,
     deadline: Instant,
 ) -> Result<(String, WorktreeIdentity), Error> {
-    use Error::{Unavailable, Unknown};
-    let (name, path, common): (String, String, String) = db
-        .query_row(
-            "SELECT name, root_path, common_dir FROM projects WHERE project_id=?",
-            [project],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()
-        .map_err(|_| Unavailable)?
-        .ok_or(Unknown)?;
+    let row = queries::get_registered_checkout::Query { project_id }
+        .run(db)
+        .await
+        .map_err(|_| Error::Unavailable)?
+        .ok_or(Error::Unknown)?;
+    tokio::task::spawn_blocking(move || {
+        verify_checkout(row.root_path, row.common_dir, deadline)
+            .map(|identity| (row.name, identity))
+    })
+    .await
+    .map_err(|_| Error::Unavailable)?
+}
+
+fn verify_checkout(
+    path: String,
+    common: String,
+    deadline: Instant,
+) -> Result<WorktreeIdentity, Error> {
+    use Error::Unavailable;
     let repo = git::checkout(Path::new(&path)).map_err(|_| Unavailable)?;
     if repo.root != Path::new(&path) || repo.common_dir != Path::new(&common) {
         return Err(Unavailable);
@@ -54,15 +69,12 @@ pub(crate) fn registered(
     if branch != "HEAD" && !branch.starts_with("refs/heads/") {
         return Err(Unavailable);
     }
-    Ok((
-        name,
-        WorktreeIdentity {
-            canonical_root: repo.root,
-            canonical_common_dir: repo.common_dir,
-            device: stat.dev(),
-            inode: stat.ino(),
-            expected_ref: branch.to_owned(),
-            build_base_commit: repo.commit,
-        },
-    ))
+    Ok(WorktreeIdentity {
+        canonical_root: repo.root,
+        canonical_common_dir: repo.common_dir,
+        device: stat.dev(),
+        inode: stat.ino(),
+        expected_ref: branch.to_owned(),
+        build_base_commit: repo.commit,
+    })
 }

@@ -1,7 +1,7 @@
 //! SQLite is authoritative. Publish each readable file by same-directory rename.
 //! Linux procfd anchors and O_NOFOLLOW prevent traversal through replaced components.
 use super::{Fault, ResultOf, STORE, Specify, context, store};
-use rusqlite::{Connection, OptionalExtension};
+use reylo::sqlx::{self, SqliteConnection};
 use sakti_protocol::SpecificationRevision;
 use std::{
     fs::{self, File, OpenOptions},
@@ -101,21 +101,28 @@ pub(super) fn mirror(root: &Path, r: &SpecificationRevision) -> ResultOf<()> {
     }
     Ok(())
 }
-pub(super) fn repair_all(root: &Path, c: &Connection) -> ResultOf<()> {
+pub(super) async fn repair_all(root: &Path, db: &mut SqliteConnection) -> ResultOf<()> {
     // Release each read statement before touching the filesystem. No SQLite snapshot or lock
     // is held across mirror I/O, and memory is bounded even after years of edits.
     let mut cursor = 0_i64;
     let mut failed = false;
     loop {
-        let next=c.query_row(
-            "SELECT rowid,mission_id,revision FROM specify_revisions WHERE rowid>? ORDER BY rowid LIMIT 1",
-            [cursor],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,u32>(2)?))
-        ).optional()?;
-        let Some((seq, m, n)) = next else {
+        let next = sqlx::query_as::<_, (i64, String, u32, String, Option<String>, String)>(
+            "SELECT rowid,mission_id,revision,origin,source_turn_id,content
+             FROM specify_revisions WHERE rowid>? ORDER BY rowid LIMIT 1",
+        )
+        .bind(cursor)
+        .fetch_optional(&mut *db)
+        .await?;
+        let Some((seq, mission, number, origin, source, content)) = next else {
             break;
         };
-        let revision = store::revision(c, &m, n)?;
-        if mirror(root, &revision).is_err() {
+        let revision = store::parse_revision(mission, number, (origin, source, content))?;
+        let root = root.to_owned();
+        if !matches!(
+            tokio::task::spawn_blocking(move || mirror(&root, &revision)).await,
+            Ok(Ok(()))
+        ) {
             failed = true;
         }
         cursor = seq;

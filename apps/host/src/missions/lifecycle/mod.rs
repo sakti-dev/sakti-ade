@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use serde_json::json;
 use tokio::sync::{Mutex, watch};
 use uuid::{Uuid, Variant};
@@ -18,6 +18,11 @@ use crate::{
     lifecycle_contract::{BuildKey, Phase, PhaseSnapshot, RequestId},
     mission_verify, worker_execution, worker_integration,
 };
+
+#[rustfmt::skip]
+#[allow(dead_code, reason = "Reylo generates additional query methods")]
+#[allow(clippy::clone_on_copy, reason = "Reylo 0.13 clones borrowed query parameters")]
+mod queries;
 
 #[derive(Clone)]
 pub(crate) struct Lifecycle {
@@ -47,55 +52,13 @@ impl Lifecycle {
         }
     }
 
-    async fn db<T: Send + 'static>(
-        &self,
-        action: impl FnOnce(&mut Connection) -> Result<T, Error> + Send + 'static,
-    ) -> Result<T, Error> {
-        let root = self.root.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut db = db::open(root.join("host.sqlite3"), db::Policy::ApprovalOrLifecycle)?;
-            action(&mut db)
-        })
-        .await
-        .map_err(|_| Error::Store)?
-    }
-}
-
-pub(crate) const SCHEMA: &str = include_str!("../../../sql/migrations/010f-resumes.sql");
-
-pub(crate) fn park(tx: &Transaction<'_>) -> rusqlite::Result<()> {
-    tx.execute_batch("
-        INSERT OR IGNORE INTO lifecycle_state(build_id,phase,round,version)
-            SELECT build_id,'build',1,1 FROM mission_delivery_gate WHERE build_id IS NOT NULL;
-
-        WITH required AS (
-            SELECT build_id, json_extract(slice.value,'$.id') AS slice_id
-            FROM slice_generations, json_each(graph,'$.slices') AS slice
-            WHERE state='ready'
-            UNION ALL
-            SELECT build_id, json_extract(slice.value,'$.id')
-            FROM lifecycle_rework, json_each(graph_json) AS slice
+    async fn db(&self) -> Result<SqliteConnection, Error> {
+        Ok(db::connect_sqlite(
+            &self.root.join("host.sqlite3"),
+            db::Policy::ApprovalOrLifecycle,
         )
-        UPDATE lifecycle_state SET resume_required=1,version=version+1
-        WHERE resume_required=0 AND (
-            EXISTS(SELECT 1 FROM lifecycle_worker_attempts w WHERE w.build_id=lifecycle_state.build_id
-               AND w.state IN ('starting','running','pausing','interrupted'))
-            OR EXISTS(SELECT 1 FROM wi_operations i WHERE i.build_id=lifecycle_state.build_id
-               AND i.state IN ('checking','applying','recovering'))
-            OR EXISTS(SELECT 1 FROM verify_runs v JOIN lifecycle_reviews r USING(review_id)
-               WHERE r.build_id=lifecycle_state.build_id AND v.state IN ('queued','running'))
-            OR (phase='build' AND blocker IS NULL AND review_id IS NULL
-                AND EXISTS(SELECT 1 FROM required WHERE required.build_id=lifecycle_state.build_id)
-                AND NOT EXISTS(
-                    SELECT 1 FROM required
-                    WHERE required.build_id=lifecycle_state.build_id AND NOT EXISTS(
-                        SELECT 1 FROM lifecycle_integrations i
-                        JOIN lifecycle_current_workers w USING(build_id,slice_id,project_id,attempt_id)
-                        WHERE i.build_id=required.build_id AND i.slice_id=required.slice_id
-                    )
-                )
-            )
-        );")
+        .await?)
+    }
 }
 
 #[derive(Debug)]
@@ -107,8 +70,8 @@ enum Error {
     Store,
 }
 
-impl From<rusqlite::Error> for Error {
-    fn from(_: rusqlite::Error) -> Self {
+impl From<sqlx::Error> for Error {
+    fn from(_: sqlx::Error) -> Self {
         Self::Store
     }
 }
@@ -141,19 +104,15 @@ fn id(value: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn snapshot(db: &Connection, mission: String) -> Result<PhaseSnapshot, Error> {
-    let mut query = db.prepare(
-        "SELECT b.build_id,b.revision,COALESCE(s.phase,'build'),COALESCE(s.round,1),
-           COALESCE(s.version,1),s.review_id,s.blocker,COALESCE(s.resume_required,0)
-         FROM mission_approvals a
-         LEFT JOIN mission_delivery_gate g USING(mission_id)
-         LEFT JOIN build_authorizations b USING(mission_id,build_id)
-         LEFT JOIN lifecycle_state s ON s.build_id=b.build_id WHERE a.mission_id=?",
-    )?;
-    let mut rows = query.query([&mission])?;
-    let row = rows.next()?.ok_or(Error::NoMission)?;
-    let build_id: String = row.get::<_, Option<String>>(0)?.ok_or(Error::NoBuild)?;
-    let phase = match row.get_ref(2)?.as_str().map_err(|_| Error::Store)? {
+async fn snapshot(db: &mut SqliteConnection, mission: &str) -> Result<PhaseSnapshot, Error> {
+    let row = queries::get_lifecycle::Query {
+        mission_id: mission,
+    }
+    .run(db)
+    .await?
+    .ok_or(Error::NoMission)?;
+    let build_id = row.build_id.ok_or(Error::NoBuild)?;
+    let phase = match row.phase.as_str() {
         "build" => Phase::Build,
         "verify" => Phase::Verify,
         "in_review" => Phase::InReview,
@@ -162,16 +121,17 @@ fn snapshot(db: &Connection, mission: String) -> Result<PhaseSnapshot, Error> {
     };
     Ok(PhaseSnapshot {
         build: BuildKey {
-            mission_id: mission,
+            mission_id: mission.to_owned(),
             build_id,
-            spec_revision: row.get(1)?,
+            spec_revision: u32::try_from(row.revision.ok_or(Error::Store)?)
+                .map_err(|_| Error::Store)?,
         },
         phase,
-        round: row.get(3)?,
-        version: row.get(4)?,
-        review_id: row.get(5)?,
-        blocker: row.get(6)?,
-        resume_required: row.get(7)?,
+        round: u32::try_from(row.round).map_err(|_| Error::Store)?,
+        version: u64::try_from(row.version).map_err(|_| Error::Store)?,
+        review_id: row.review_id,
+        blocker: row.blocker,
+        resume_required: row.resume_required != 0,
     })
 }
 
@@ -188,7 +148,7 @@ async fn current(
     Route(mission): Route<String>,
 ) -> Result<Response, Error> {
     id(&mission)?;
-    let result = service.db(move |db| snapshot(db, mission)).await?;
+    let result = snapshot(&mut service.db().await?, &mission).await?;
     Ok(response(StatusCode::OK, json!(result)))
 }
 
@@ -208,43 +168,7 @@ async fn resume(
     .map_err(|_| Error::Store)?
     .map_err(|_| Error::Store)?;
     let _lock = service.resume_lock.lock().await;
-    let m = mission.clone();
-    let r = request.request_id.clone();
-    let Some((build, parked)) = service
-        .db(move |db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let existing = tx.query_row(
-            "SELECT build_id,completed FROM mission_resumes WHERE mission_id=? AND request_id=?",
-            params![m,r],
-            |row| Ok((row.get::<_, String>(0)?,row.get::<_,bool>(1)?)),
-        ).optional()?;
-            if matches!(existing, Some((_, true))) {
-                return Ok(None);
-            }
-            let state = snapshot(&tx, m.clone())?;
-            if matches!(state.phase, Phase::InReview | Phase::Done) {
-                return Err(Error::Stale);
-            }
-            let build = state.build.build_id;
-            if !tx.query_row(
-                "SELECT state='ready' FROM build_authorizations WHERE build_id=?",
-                [&build],
-                |row| row.get::<_, bool>(0),
-            )? {
-                return Err(Error::Stale);
-            }
-            if existing.is_some_and(|(old, _)| old != build) {
-                return Err(Error::Stale);
-            }
-            tx.execute(
-            "INSERT OR IGNORE INTO mission_resumes(mission_id,request_id,build_id) VALUES(?,?,?)",
-            params![m,r,build],
-        )?;
-            tx.commit()?;
-            Ok(Some((build, state.resume_required)))
-        })
-        .await?
-    else {
+    let Some(state) = reserve(&service, &mission, &request.request_id).await? else {
         return Ok(response(StatusCode::OK, json!(request)));
     };
 
@@ -253,7 +177,7 @@ async fn resume(
         .resume(&mission, &request.request_id)
         .await
         .map_err(|_| Error::Store)?;
-    if parked {
+    if state.resume_required {
         service
             .integration
             .resume(mission.clone(), request.clone())
@@ -265,31 +189,83 @@ async fn resume(
         .resume(&mission, &request.request_id)
         .await
         .map_err(|_| Error::Store)?;
-    let r = request.request_id.clone();
-    service
-        .db(move |db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let state = snapshot(&tx, mission.clone())?;
-            if state.build.build_id != build || matches!(state.phase, Phase::InReview | Phase::Done)
-            {
-                return Err(Error::Stale);
-            }
-            let unparked = tx.execute(
-                "UPDATE lifecycle_state SET resume_required=0,version=version+1
-             WHERE build_id=? AND version=? AND phase IN ('build','verify')
-               AND round=? AND resume_required=1",
-                params![build, state.version, state.round],
-            )?;
-            if unparked == 1 {
-                crate::work_slices::adjustment::resumed(&tx, &build, state.version)?;
-            }
-            tx.execute(
-                "UPDATE mission_resumes SET completed=1 WHERE mission_id=? AND request_id=?",
-                params![mission, r],
-            )?;
-            tx.commit()?;
-            Ok(())
-        })
-        .await?;
+    complete(&service, &state.build, &request.request_id).await?;
     Ok(response(StatusCode::ACCEPTED, json!(request)))
+}
+
+async fn reserve(
+    service: &Lifecycle,
+    mission_id: &str,
+    request_id: &str,
+) -> Result<Option<PhaseSnapshot>, Error> {
+    let mut db = service.db().await?;
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let existing = queries::get_resume::Query {
+        mission_id,
+        request_id,
+    }
+    .run(&mut *tx)
+    .await?;
+    if existing.as_ref().is_some_and(|row| row.completed != 0) {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    let state = snapshot(&mut tx, mission_id).await?;
+    let build_id = state.build.build_id.as_str();
+    if matches!(state.phase, Phase::InReview | Phase::Done)
+        || existing.is_some_and(|row| row.build_id != build_id)
+        || !(queries::is_build_ready::Query { build_id })
+            .run(&mut *tx)
+            .await?
+            .ready
+    {
+        return Err(Error::Stale);
+    }
+    queries::reserve_resume::Query {
+        mission_id,
+        request_id,
+        build_id,
+    }
+    .run(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(state))
+}
+
+async fn complete(service: &Lifecycle, build: &BuildKey, request_id: &str) -> Result<(), Error> {
+    let mut db = service.db().await?;
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let state = snapshot(&mut tx, &build.mission_id).await?;
+    if state.build.build_id != build.build_id
+        || matches!(state.phase, Phase::InReview | Phase::Done)
+    {
+        return Err(Error::Stale);
+    }
+    let build_id = build.build_id.as_str();
+    let version = i64::try_from(state.version).map_err(|_| Error::Store)?;
+    let unparked = queries::unpark_lifecycle::Query {
+        build_id,
+        version,
+        round: i64::from(state.round),
+    }
+    .run(&mut *tx)
+    .await?;
+    // Rebind only the exact park and resume increments, in the same transaction.
+    if unparked == 1 && version > 0 {
+        queries::rebind_parked_adjustment::Query {
+            build_id,
+            previous_version: version - 1,
+            resumed_version: version.checked_add(1).ok_or(Error::Store)?,
+        }
+        .run(&mut *tx)
+        .await?;
+    }
+    queries::complete_resume::Query {
+        mission_id: &build.mission_id,
+        request_id,
+    }
+    .run(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }

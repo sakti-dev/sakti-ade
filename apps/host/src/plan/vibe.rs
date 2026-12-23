@@ -235,9 +235,8 @@ async fn execute(
     request.selection = answer;
     let (run, pending) = if let Some(tools) = harness.plan_tools.get() {
         let registry = store.projects().await.map_err(|_| Code::HarnessFailed)?;
-        let id = turn.request_id.clone();
         request.attempt_id = store
-            .run(move |db| super::recovery::physical(db, &id))
+            .physical_attempt(&turn.request_id)
             .await
             .map_err(|_| Code::HarnessFailed)?;
         let binding = super::codemode::CaptainBinding {

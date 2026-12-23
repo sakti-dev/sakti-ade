@@ -22,7 +22,7 @@ fn launch(root: &Path, op: &str) -> Result<Tree, Code> {
 
 #[tokio::test]
 async fn admission_requires_a_manager_and_verified_binding() {
-    let f = Case::new(&["api"]);
+    let f = Case::new(&["api"]).await;
     let manager = Arc::new(Fake::default());
     manager.0.lock().unwrap().offline = true;
     scopes::recover(&f.data, manager.clone()).unwrap();
@@ -33,7 +33,7 @@ async fn admission_requires_a_manager_and_verified_binding() {
     assert_eq!(manager.0.lock().unwrap().starts, 0);
 
     for admission in [false, true] {
-        let f = Case::new(&["api"]);
+        let f = Case::new(&["api"]).await;
         let manager = fake(&f.data);
         let op = id();
         {
@@ -51,7 +51,7 @@ async fn admission_requires_a_manager_and_verified_binding() {
 
     // The gate succeeded, then exec failed. A bound receipt alone is not
     // proof of cleanup; wait for independent startup reconciliation.
-    let f = Case::new(&["api"]);
+    let f = Case::new(&["api"]).await;
     let manager = fake(&f.data);
     let op = id();
     let missing = Command::new(f.data.join("missing-provider"));
@@ -194,7 +194,7 @@ async fn bad_operation_never_releases_its_slot_or_poison_siblings() {
         Fault::Proof,
         Fault::Stuck,
     ] {
-        let f = Case::new(&["api"]);
+        let f = Case::new(&["api"]).await;
         let m = Multi::installed(&f.data);
         let (a, b) = (id(), id());
         let one = launch(&f.data, &a).unwrap();
@@ -237,7 +237,7 @@ async fn bad_operation_never_releases_its_slot_or_poison_siblings() {
 
 #[tokio::test]
 async fn abandoned_reap_has_one_owner_and_never_blocks_the_executor() {
-    let f = Case::new(&["api"]);
+    let f = Case::new(&["api"]).await;
     let m = Multi::installed(&f.data);
     let op = id();
     let tree = launch(&f.data, &op).unwrap();
@@ -268,7 +268,7 @@ async fn abandoned_reap_has_one_owner_and_never_blocks_the_executor() {
 #[tokio::test]
 async fn inventory_or_owner_change_is_root_fatal() {
     for foreign_owner in [false, true] {
-        let f = Case::new(&["api"]);
+        let f = Case::new(&["api"]).await;
         let m = Multi::installed(&f.data);
         let op = id();
         let tree = launch(&f.data, &op).unwrap();
@@ -352,7 +352,7 @@ fn assert_drained(root: &Path, op: &str) {
 #[tokio::test]
 #[ignore = "requires delegated cgroup v2, user systemd and Python 3"]
 async fn real_user_manager_mixed_jobs() {
-    let f = Case::new(&["api"]);
+    let f = Case::new(&["api"]).await;
     let root = &f.data;
     let _lock = real_root(root).await;
     let legacy = Tree::spawn(peer(root)).unwrap();
@@ -403,8 +403,8 @@ async fn real_user_manager_detached_crash() {
         std::future::pending::<()>().await;
         return;
     }
-    let f = Case::new(&["api"]);
-    let other = Case::new(&["api"]);
+    let f = Case::new(&["api"]).await;
+    let other = Case::new(&["api"]).await;
     let _other = real_root(&other.data).await;
     let sibling = id();
     // This also makes this test process the outer subreaper for the killed

@@ -290,9 +290,8 @@ pub(in super::super::super) fn render(
     })
 }
 
-/// Strict Worker Ready uses a task body, not the role session renderer. Keep
-/// the same escaped context grammar for its changed facts.
-pub(in super::super::super) fn worker_context(value: &str) -> Result<String, E> {
+/// Render Host facts in the same escaped envelope for retained and fresh sessions.
+pub(in super::super::super) fn turn_context_block(value: &str) -> Result<String, E> {
     let mut block = String::new();
     field(&mut block, "sakti_turn_context", value)?;
     Ok(block)

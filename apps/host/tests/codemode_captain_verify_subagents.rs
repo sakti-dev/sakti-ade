@@ -34,7 +34,7 @@ use harnesses::{
         workspace::paths::{PathPolicy, ProjectMount},
     },
 };
-use rusqlite::{Connection, params};
+use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use sakti_protocol::{
     AgentSelection, CodemodeScriptStatus, PlanTurn, ProjectSnapshot, ProposalInput,
 };
@@ -84,7 +84,7 @@ fn selection() -> AgentSelection {
     .unwrap()
 }
 impl Fixture {
-    fn new() -> Self {
+    async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("host");
         let repo = dir.path().join("repo");
@@ -105,23 +105,34 @@ impl Fixture {
                 "baseline",
             ],
         );
-        let db = db::open(root.join("host.sqlite3"), db::Policy::ServiceStartup).unwrap();
-        let tx = db::begin_immediate(&db).unwrap();
-        db::plan::migrate(&tx).unwrap();
-        tx.commit().unwrap();
-        db.execute_batch(include_str!(
-            "../sql/migrations/startup-project-onboarding.sql"
-        ))
-        .unwrap();
-        db::activity::install(&db).unwrap();
-        db::codemode::install(&db).unwrap();
+        let mut db = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::ServiceStartup)
+            .await
+            .unwrap();
+        let mut tx = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        db::plan::create_fixture_sqlx(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+        sqlx::raw_sql(include_str!("fixtures/schema/project-onboarding.sql"))
+            .execute(&mut db)
+            .await
+            .unwrap();
+        db::activity::install_sqlx(&mut db).await.unwrap();
+        db::codemode::install_sqlx(&mut db).await.unwrap();
         let turn_id = id();
-        db.execute(
+        sqlx::query(
             "INSERT INTO plan_turns(request_id,status,user_text) VALUES(?1,'running','hello')",
-            [&turn_id],
         )
+        .bind(&turn_id)
+        .execute(&mut db)
+        .await
         .unwrap();
-        db.execute("INSERT INTO plan_answer_selections(request_id,selection_json,configured,explicit) VALUES(?1,?2,1,1)",params![turn_id,serde_json::to_string(&selection()).unwrap()]).unwrap();
+        sqlx::query(
+            "INSERT INTO plan_answer_selections(request_id,selection_json,configured,explicit) VALUES(?1,?2,1,1)",
+        )
+        .bind(&turn_id)
+        .bind(serde_json::to_string(&selection()).unwrap())
+        .execute(&mut db)
+        .await
+        .unwrap();
         let turn=serde_json::from_value(json!({"request_id":turn_id,"status":"running","user_text":"hello","assistant_text":"","error_code":null})).unwrap();
         let host = harnesses::open(&root).unwrap();
         let helper = std::env::var_os("SAKTI_CODEMODE_HELPER_BIN")
@@ -149,8 +160,10 @@ impl Fixture {
             turn,
         }
     }
-    fn db(&self) -> Connection {
-        db::open(self.root.join("host.sqlite3"), db::Policy::Delivery).unwrap()
+    async fn db(&self) -> SqliteConnection {
+        db::connect_sqlite(&self.root.join("host.sqlite3"), db::Policy::Delivery)
+            .await
+            .unwrap()
     }
     fn captain(&self, capture: Arc<OnceLock<Option<ProposalInput>>>) -> CodemodePortConfig {
         plan::codemode::captain_config(
@@ -199,7 +212,7 @@ impl Fixture {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn captain_discovers_projects_and_stages_one_validated_proposal() {
     let _suite = SUITE.lock().await;
-    let f = Fixture::new();
+    let f = Fixture::new().await;
     let result: Arc<OnceLock<Option<ProposalInput>>> = Arc::default();
     let cfg = f.captain(result.clone());
     let a = f.dir.path().join("new");
@@ -233,9 +246,11 @@ return "captain passed";
     );
     assert!(result.get().unwrap().as_ref().unwrap().projects[0].base_branch == "refs/heads/main");
     assert!(!a.exists() && !b.exists());
+    let mut db = f.db().await;
     assert_eq!(
-        f.db()
-            .query_row("SELECT count(*) FROM projects", [], |r| r.get::<_, u32>(0))
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM projects")
+            .fetch_one(&mut db)
+            .await
             .unwrap(),
         1
     );
@@ -244,8 +259,8 @@ return "captain passed";
 #[tokio::test]
 async fn accepted_captain_injects_only_hidden_records_once() {
     let _suite = SUITE.lock().await;
-    let f = Fixture::new();
-    let c = f.db();
+    let f = Fixture::new().await;
+    let mut c = f.db().await;
     let note = |id: &str| db::codemode::OnboardingNotification {
         notification_id: id.into(),
         project_id: "p".into(),
@@ -260,9 +275,13 @@ async fn accepted_captain_injects_only_hidden_records_once() {
         workflow_skills: vec![],
         created_ms: 1,
     };
-    db::codemode::insert_onboarding_notification(&c, &note("first")).unwrap();
+    db::codemode::insert_onboarding_notification_sqlx(&mut c, &note("first"))
+        .await
+        .unwrap();
     let mut req = f.request(&f.turn.request_id);
-    let ids = plan::codemode::inject_notifications(&c, &mut req).unwrap();
+    let ids = plan::codemode::inject_notifications_sqlx(&mut c, &mut req)
+        .await
+        .unwrap();
     assert_eq!(req.prompt, "hello");
     assert!(req.instructions.contains("<sakti_project_onboarded>"));
     assert!(
@@ -271,15 +290,22 @@ async fn accepted_captain_injects_only_hidden_records_once() {
     );
     assert!(!json!(f.turn).to_string().contains("captain_handoff"));
     assert_eq!(
-        db::codemode::list_undelivered_onboarding_notifications(&c)
+        db::codemode::list_undelivered_onboarding_notifications_sqlx(&mut c)
+            .await
             .unwrap()
             .len(),
         1
     );
-    db::codemode::insert_onboarding_notification(&c, &note("arrived-after-preparation")).unwrap();
-    plan::codemode::accept_notifications(&c, &f.turn.request_id, &ids).unwrap();
+    db::codemode::insert_onboarding_notification_sqlx(&mut c, &note("arrived-after-preparation"))
+        .await
+        .unwrap();
+    plan::codemode::accept_notifications_sqlx(&mut c, &f.turn.request_id, &ids)
+        .await
+        .unwrap();
     let mut second = f.request(&id());
-    let pending = plan::codemode::inject_notifications(&c, &mut second).unwrap();
+    let pending = plan::codemode::inject_notifications_sqlx(&mut c, &mut second)
+        .await
+        .unwrap();
     assert_eq!(pending, vec!["arrived-after-preparation"]);
     assert_eq!(
         second
@@ -288,13 +314,12 @@ async fn accepted_captain_injects_only_hidden_records_once() {
             .count(),
         1
     );
-    let public: String = c
-        .query_row(
-            "SELECT user_text||assistant_text FROM plan_turns WHERE request_id=?",
-            [&f.turn.request_id],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let public: String =
+        sqlx::query_scalar("SELECT user_text||assistant_text FROM plan_turns WHERE request_id=?")
+            .bind(&f.turn.request_id)
+            .fetch_one(&mut c)
+            .await
+            .unwrap();
     assert_eq!(public, "hello");
 }
 
@@ -344,7 +369,7 @@ impl DomainDispatcher for ChildProvider {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parallel_children_obey_external_roots_and_have_durable_activity() {
     let _suite = SUITE.lock().await;
-    let f = Fixture::new();
+    let f = Fixture::new().await;
     let mut cfg = f.captain(Arc::default());
     let ext = f.dir.path().join("external");
     fs::create_dir(&ext).unwrap();
@@ -408,18 +433,34 @@ async fn parallel_children_obey_external_roots_and_have_durable_activity() {
     let js=r#"const [x,y]=await Promise.all([subagent.run({preset:"explore",task:"inspect",paths:[EXT]}),subagent.run({preset:"general",task:"reason"})]);
     if (!x.summary.includes("child evidence")||!y.summary.includes("general reasoning")||x.child_run_id===y.child_run_id||x.truncated||y.truncated) throw Error("child failures");return "parallel complete";"#.replace("EXT",&json!(ext).to_string());
     assert!(f.run(&cfg, &js).await.contains("parallel complete"));
-    let c = f.db();
-    assert_eq!(c.query_row("SELECT count(*) FROM subagent_runs WHERE status='completed' AND parent_ordinal IS NOT NULL",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+    let mut c = f.db().await;
     assert_eq!(
-        c.query_row(
-            "SELECT count(*) FROM codemode_runs WHERE scope='subagent' AND status='completed'",
-            [],
-            |r| r.get::<_, i64>(0)
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM subagent_runs WHERE status='completed' AND parent_ordinal IS NOT NULL",
         )
+        .fetch_one(&mut c)
+        .await
         .unwrap(),
         2
     );
-    assert_eq!(c.query_row("SELECT count(DISTINCT parallel_group) FROM conversation_tool_calls WHERE scope='plan' AND name='subagent.run'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM codemode_runs WHERE scope='subagent' AND status='completed'",
+        )
+        .fetch_one(&mut c)
+        .await
+        .unwrap(),
+        2
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(DISTINCT parallel_group) FROM conversation_tool_calls WHERE scope='plan' AND name='subagent.run'",
+        )
+        .fetch_one(&mut c)
+        .await
+        .unwrap(),
+        1
+    );
     let (_keep, rx) = watch::channel(false);
     let secret = run_codemode_subagent(
         &f.host,
@@ -456,7 +497,7 @@ async fn parallel_children_obey_external_roots_and_have_durable_activity() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verify_inspects_exact_pin_and_rejects_uninspected_or_invalid_verdict() {
     let _suite = SUITE.lock().await;
-    let f = Fixture::new();
+    let f = Fixture::new().await;
     let oid = git(&f.repo, &["rev-parse", "HEAD"]);
     fs::write(f.repo.join("note.txt"), "dirty ignored\n").unwrap();
     let p = id();
@@ -500,34 +541,53 @@ return "checked frozen candidate";
 #[tokio::test]
 async fn renewed_captain_grant_uses_only_its_current_physical_attempt_and_frozen_handoffs() {
     let _suite = SUITE.lock().await;
-    let f = Fixture::new();
-    let c = f.db();
+    let f = Fixture::new().await;
+    let mut c = f.db().await;
     let logical = &f.turn.request_id;
     let next = id();
     let selection = serde_json::to_string(&selection()).unwrap();
     // Unknown or superseded grants must not become live even under the same
     // logical UUID, unchanged model and still-running logical turn.
-    c.execute(
+    sqlx::query(
         "INSERT INTO captain_attempts(logical_id,attempt_id,handoffs,registry_revision)
          VALUES(?,?,'[\"one\"]','not-the-current-mount-revision')",
-        (logical, &next),
     )
+    .bind(logical)
+    .bind(&next)
+    .execute(&mut c)
+    .await
     .unwrap();
-    assert!(!plan::codemode::grant_current(&c, logical, &selection).unwrap());
-    assert!(!plan::codemode::grant_current(&c, &next, &selection).unwrap());
+    assert!(
+        !plan::codemode::grant_current_sqlx(&mut c, logical, &selection)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !plan::codemode::grant_current_sqlx(&mut c, &next, &selection)
+            .await
+            .unwrap()
+    );
     assert_eq!(
-        plan::codemode::frozen_handoff_ids(&c, &next).unwrap(),
+        plan::codemode::frozen_handoff_ids_sqlx(&mut c, &next)
+            .await
+            .unwrap(),
         vec![String::from("one")]
     );
-    assert!(plan::codemode::frozen_handoff_ids(&c, logical).is_err());
-    c.execute(
-        "INSERT INTO projects VALUES(?1,'API',?2,?3)",
-        params![
-            id(),
-            f.repo.to_str().unwrap(),
-            f.repo.join(".git").to_str().unwrap()
-        ],
-    )
-    .unwrap();
-    assert!(!plan::codemode::grant_current(&c, &next, &selection).unwrap());
+    assert!(
+        plan::codemode::frozen_handoff_ids_sqlx(&mut c, logical)
+            .await
+            .is_err()
+    );
+    sqlx::query("INSERT INTO projects VALUES(?1,'API',?2,?3)")
+        .bind(id())
+        .bind(f.repo.to_str().unwrap())
+        .bind(f.repo.join(".git").to_str().unwrap())
+        .execute(&mut c)
+        .await
+        .unwrap();
+    assert!(
+        !plan::codemode::grant_current_sqlx(&mut c, &next, &selection)
+            .await
+            .unwrap()
+    );
 }

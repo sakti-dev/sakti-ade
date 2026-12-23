@@ -7,11 +7,12 @@ use crate::{
         git::{self, Location, Stop},
         prepare::{verify, verify_identity},
     },
+    db,
     harnesses::{Harnesses, WorkerSignal},
     lifecycle_contract::PermissionMode,
     work_slices::{store::uuid, trees},
 };
-use rusqlite::params;
+use reylo::sqlx;
 use sakti_protocol::{BuildWorktree, WorktreePreparationStatus};
 use sakti_runtime_contract::{DispatchState, RunErrorCode as Code, RunFailure};
 use serde_json::json;
@@ -84,16 +85,10 @@ pub(crate) fn managed_port(harnesses: Harnesses) -> WorkerPort {
             {
                 return Err(pre(Code::UnsupportedConfiguration));
             }
-            let (run, prompt) = tokio::task::spawn_blocking(move || {
-                let input = json!({"operation":run.operation_id,"build":run.build,"attempt":run.attempt,
-                                   "slice":run.slice,"specification":run.specification});
-                let prompt = sakti_runtime_contract::prompts::worker_task(&input);
-                let prompt = run.task_prompt(prompt, false)?;
-                Ok::<_, Code>((run, prompt))
-            })
-            .await
-            .map_err(|_| pre(Code::Unavailable))?
-            .map_err(pre)?;
+            let input = json!({"operation":run.operation_id,"build":run.build,"attempt":run.attempt,
+                               "slice":run.slice,"specification":run.specification});
+            let prompt = sakti_runtime_contract::prompts::worker_task(&input);
+            let prompt = run.task_prompt_sqlx(prompt, false).await.map_err(pre)?;
             if *stop.borrow() || stop.has_changed().is_err() || events.is_closed() {
                 return Err(pre(Code::Cancelled));
             }
@@ -277,7 +272,9 @@ impl Service {
     ) -> Result<(), &'static str> {
         let saved = job.clone();
         let accepted = self
-            .write(move |c| store::request_action(c, &saved, &proof, &summary, automatic))
+            .write(async move |c| {
+                store::request_action(c, &saved, &proof, &summary, automatic).await
+            })
             .await
             .map_err(|_| "invalid_permission")?;
         if ack.send(accepted).is_err() || !accepted {
@@ -303,11 +300,12 @@ impl Service {
         }
         let op = job.run.operation_id.clone();
         let key = proof.clone();
-        let Some(allow) = self
-            .db
-            .db(move |c| store::decision(c, &op, &key))
-            .await
-            .map_err(|_| "stale_state")?
+        let Some(allow) = async {
+            let mut c = self.db.connect(db::Policy::Worker).await?;
+            store::decision(&mut c, &op, &key).await
+        }
+        .await
+        .map_err(|_| "stale_state")?
         else {
             return Ok(());
         };
@@ -321,11 +319,11 @@ impl Service {
         let saved = job.clone();
         let gate = (host.clone(), local.clone());
         let claimed = self
-            .write(move |c| {
+            .write(async move |c| {
                 if super::stopping(&gate.0) || super::stopping(&gate.1) {
                     return Ok(false);
                 }
-                store::authorize(c, &saved, &proof, allow)
+                store::authorize(c, &saved, &proof, allow).await
             })
             .await
             .map_err(|_| "store_unavailable")?;
@@ -395,13 +393,18 @@ impl Service {
                     self.native.verify(job, turn, false).await?;
                 }
                 let accepted = self
-                    .write(move |c| {
-                        let recorded = c.execute(
+                    .write(async move |c| {
+                        let recorded = sqlx::query(
                             "UPDATE worker_runs SET process_group=?
                         WHERE operation_id=? AND process_group IS NULL AND reaped=0",
-                            params![pid, id],
-                        )? == 1;
-                        Ok(recorded && store::valid(c, &saved, "running")?)
+                        )
+                        .bind(i64::from(pid))
+                        .bind(&id)
+                        .execute(&mut *c)
+                        .await?
+                        .rows_affected()
+                            == 1;
+                        Ok(recorded && store::valid(c, &saved, "running").await?)
                     })
                     .await
                     .map_err(|_| "store_unavailable")?;
@@ -435,10 +438,10 @@ impl Service {
                 }
                 let gates = (host.clone(), local.clone());
                 let accepted = self
-                    .write(move |c| {
+                    .write(async move |c| {
                         Ok(!super::stopping(&gates.0)
                             && !super::stopping(&gates.1)
-                            && native_resume::dispatch(c, &saved, native.as_ref())?)
+                            && native_resume::dispatch(c, &saved, native.as_ref()).await?)
                     })
                     .await
                     .map_err(|_| "store_unavailable")?;
@@ -453,10 +456,13 @@ impl Service {
             }
             WorkerEvent::Activity(event) => {
                 if let Some(started) = exit.activity_start
-                    && self
-                        .write(move |c| super::activity::record(c, &id, started, event))
-                        .await
-                        .is_err()
+                    && db::write_sqlite(
+                        &self.db.0.join("host.sqlite3"),
+                        db::Policy::Worker,
+                        async move |db| super::activity::record(db, &id, started, event).await,
+                    )
+                    .await
+                    .is_err()
                 {
                     tracing::warn!(event = "worker_activity_store_unavailable");
                 }
@@ -465,16 +471,25 @@ impl Service {
                 let native = exit.native.clone();
                 if text.len() > 32768
                     || !self
-                        .write(move |c| {
+                        .write(async move |c| {
                             if let Some(turn) = native
-                                && !turn.public(c, &saved, &text)?
+                                && !turn.public(&mut *c, &saved, &text).await?
                             {
                                 return Ok(false);
                             }
-                            Ok(c.execute(
-                    "UPDATE worker_runs SET output=output || ? WHERE operation_id=? AND reaped=0
-                     AND length(CAST(output AS BLOB)) + ? <= 32768",
-                    params![text,id,text.len()])?==1)
+                            let len = i64::try_from(text.len())
+                                .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
+                            Ok(sqlx::query(
+                                "UPDATE worker_runs SET output=output || ? WHERE operation_id=? AND reaped=0
+                                 AND length(CAST(output AS BLOB)) + ? <= 32768",
+                            )
+                            .bind(&text)
+                            .bind(&id)
+                            .bind(len)
+                            .execute(c)
+                            .await?
+                            .rows_affected()
+                                == 1)
                         })
                         .await
                         .map_err(|_| "store_unavailable")?
@@ -487,15 +502,20 @@ impl Service {
                     || report.trim().is_empty()
                     || report.len() > 32768
                     || !self
-                        .write(move |c| {
-                            Ok(store::valid(c, &saved, "running")?
-                                && c.execute(
+                        .write(async move |c| {
+                            Ok(store::valid(&mut *c, &saved, "running").await?
+                                && sqlx::query(
                                     "UPDATE worker_runs SET output=?2
                         WHERE operation_id=?1 AND reaped=0 AND dispatch='dispatched'
                         AND EXISTS(SELECT 1 FROM toolkit_worker_reports f WHERE f.operation_id=?1
                             AND json_extract(f.report,'$.report')=?2)",
-                                    params![id, report],
-                                )? == 1)
+                                )
+                                .bind(&id)
+                                .bind(&report)
+                                .execute(c)
+                                .await?
+                                .rows_affected()
+                                    == 1)
                         })
                         .await
                         .map_err(|_| "store_unavailable")?
@@ -533,11 +553,17 @@ impl Service {
                     return Err("invalid_permission");
                 }
                 let request = permission_id.clone();
-                self.write(move |c| {
-                    c.execute(
-                    "INSERT INTO worker_permissions(permission_id,attempt_id,operation_id,summary)
-                     VALUES(?,?,?,?)", params![request,attempt,id,summary],
-                )
+                self.write(async move |c| {
+                    sqlx::query(
+                        "INSERT INTO worker_permissions(permission_id,attempt_id,operation_id,summary)
+                         VALUES(?,?,?,?)",
+                    )
+                    .bind(&request)
+                    .bind(&attempt)
+                    .bind(&id)
+                    .bind(&summary)
+                    .execute(c)
+                    .await
                 })
                 .await
                 .map_err(|_| "invalid_permission")?;
@@ -572,11 +598,12 @@ impl Service {
                     // A pause/cancel or superseding generation may have won
                     // while inventory rehashed the installation.
                     let saved = job.clone();
-                    match self
-                        .db
-                        .db(move |c| native_resume::current(c, &saved, false))
-                        .await
-                    {
+                    let current = async {
+                        let mut c = self.db.connect(db::Policy::Worker).await?;
+                        native_resume::current(&mut c, &saved, false).await
+                    }
+                    .await;
+                    match current {
                         Ok(true) => (port, job.run.native_input()),
                         result => {
                             exit.error = Some(if result.is_err() {
@@ -607,11 +634,14 @@ impl Service {
             Err(message) => {
                 let operation = run.operation_id.clone();
                 let _ = self
-                    .write(move |c| {
-                        c.execute(
+                    .write(async move |c| {
+                        sqlx::query(
                             "UPDATE worker_runs SET output=? WHERE operation_id=? AND reaped=0",
-                            params![message, operation],
                         )
+                        .bind(&message)
+                        .bind(&operation)
+                        .execute(c)
+                        .await
                     })
                     .await;
                 exit.error = Some("unsupported_configuration");
@@ -627,11 +657,11 @@ impl Service {
         let skills = super::workspace::digest(run.required_skills.as_bytes());
         let gates = (host.clone(), local.clone());
         if !self
-            .write(move |c| {
+            .write(async move |c| {
                 if super::stopping(&gates.0) || super::stopping(&gates.1) {
                     return Ok(false);
                 }
-                super::workspace::offer(c, &saved, &skills)
+                super::workspace::offer(c, &saved, &skills).await
             })
             .await
             .unwrap_or(false)
@@ -681,14 +711,19 @@ impl Service {
                 () = git::stopped(local.clone()), if !*stop.borrow() => halt = true,
                 _ = poll.tick(), if !*stop.borrow() => {
                     let saved = job.clone();
-                    match self.db.db(move |c| store::valid(c,&saved,"running")).await {
+                    let still_valid = async {
+                        let mut c = self.db.connect(db::Policy::Worker).await?;
+                        store::valid(&mut c, &saved, "running").await
+                    }
+                    .await;
+                    match still_valid {
                         Ok(true) => {
                             if let Err(code) = self.poll_action(job, exit, host, local).await {
                                 exit.error = Some(code);
                                 halt = true;
                             }
                         }
-                        Err(error) if crate::db::contended(&error) => {}
+                        Err(error) if super::contended(&error) => {}
                         _ => halt = true,
                     }
                 }

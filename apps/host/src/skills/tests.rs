@@ -46,10 +46,17 @@ async fn installs_one_complete_skill_and_persists_enablement() {
     let checkout = tempfile::tempdir().unwrap();
     fixture(checkout.path(), "selected", "selected");
     fixture(checkout.path(), "other", "other");
-    let db = rusqlite::Connection::open(root.path().join("host.sqlite3")).unwrap();
-    db.execute_batch(include_str!(
-        "../../sql/migrations/startup-managed-skills.sql"
+    let mut db = crate::db::connect_sqlite(
+        &root.path().join("host.sqlite3"),
+        crate::db::Policy::ServiceStartup,
+    )
+    .await
+    .unwrap();
+    reylo::sqlx::raw_sql(include_str!(
+        "../../tests/fixtures/schema/managed-skills.sql"
     ))
+    .execute(&mut db)
+    .await
     .unwrap();
     drop(db);
 
@@ -58,7 +65,21 @@ async fn installs_one_complete_skill_and_persists_enablement() {
     let (files, title) = installer::copy_selected(&stage, checkout.path(), &key)
         .await
         .unwrap();
-    let installed = store::publish(root.path(), key.clone(), title, &files).unwrap();
+    assert!(matches!(
+        store::publish(
+            root.path(),
+            key.clone(),
+            title.clone(),
+            &stage.path().join("missing")
+        )
+        .await,
+        Err(Error::Unavailable)
+    ));
+    assert!(store::find(root.path(), &key).await.unwrap().is_none());
+
+    let installed = store::publish(root.path(), key.clone(), title, &files)
+        .await
+        .unwrap();
     drop(stage);
 
     let directory = root.path().join("skills").join(&installed.id);
@@ -68,12 +89,31 @@ async fn installs_one_complete_skill_and_persists_enablement() {
         "Usage notes"
     );
     assert_eq!(fs::read_dir(root.path().join("skills")).unwrap().count(), 1);
-    assert_eq!(store::list(root.path()).unwrap(), vec![installed.clone()]);
+    assert_eq!(
+        store::list(root.path()).await.unwrap(),
+        vec![installed.clone()]
+    );
     assert!(!installed.enabled);
     let id = uuid::Uuid::parse_str(&installed.id).unwrap();
-    assert!(store::set_enabled(root.path(), id, true).unwrap().enabled);
-    assert!(store::find(root.path(), &key).unwrap().unwrap().enabled);
-    assert!(!store::set_enabled(root.path(), id, false).unwrap().enabled);
+    assert!(
+        store::set_enabled(root.path(), id, true)
+            .await
+            .unwrap()
+            .enabled
+    );
+    assert!(
+        store::find(root.path(), &key)
+            .await
+            .unwrap()
+            .unwrap()
+            .enabled
+    );
+    assert!(
+        !store::set_enabled(root.path(), id, false)
+            .await
+            .unwrap()
+            .enabled
+    );
 }
 
 #[cfg(unix)]

@@ -2,28 +2,41 @@
 //! history, authentication data, and complete RPC frames are outside this store.
 #[path = "raw_context.rs"]
 pub(crate) mod raw;
+#[rustfmt::skip]
+#[allow(dead_code, unused_imports, reason = "Standalone fixtures use a subset of the generated queries")]
+#[allow(clippy::clone_on_copy, reason = "Reylo 0.13 clones borrowed query parameters")]
+#[path = "context_queries.rs"]
+pub(crate) mod queries;
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Transaction, params};
+use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use sakti_protocol::AgentConfiguration;
 use serde_json::Value;
 
-use super::{Policy, activity::now, open};
+use super::{Policy, activity::now, connect_sqlite};
 
-pub(crate) fn install(tx: &Transaction<'_>) -> rusqlite::Result<()> {
-    tx.execute_batch(include_str!(
-        "../../sql/migrations/startup-conversation-context.sql"
-    ))?;
-    tx.execute(
+#[cfg(test)]
+pub(crate) async fn install_sqlx(db: &mut SqliteConnection) -> sqlx::Result<()> {
+    sqlx::raw_sql(include_str!(
+        "../../tests/fixtures/schema/conversation-context.sql"
+    ))
+    .execute(&mut *db)
+    .await?;
+    sqlx::query(
         "UPDATE conversation_context_tools SET status='interrupted' WHERE status='running'",
-        [],
-    )?;
-    tx.prepare("SELECT operation_id,purpose,captured_ms,selection,effective_model,instructions,input,usage FROM conversation_context_inputs")?;
-    tx.prepare("SELECT input_ordinal,tool,started_ms,ended_ms,arguments,result,status FROM conversation_context_tools")?;
-    tx.prepare("SELECT input_ordinal,instruction_delivery,instruction_refresh_reason,session_transition FROM conversation_context_delivery")?;
-    tx.prepare("SELECT operation_id,runtime,closed FROM context_raw_operations")?;
-    tx.prepare("SELECT operation_id,seq,event FROM context_raw_events")?;
+    )
+    .execute(&mut *db)
+    .await?;
+    for probe in [
+        "SELECT operation_id,purpose,captured_ms,selection,effective_model,instructions,input,usage FROM conversation_context_inputs LIMIT 0",
+        "SELECT input_ordinal,tool,started_ms,ended_ms,arguments,result,status FROM conversation_context_tools LIMIT 0",
+        "SELECT input_ordinal,instruction_delivery,instruction_refresh_reason,session_transition FROM conversation_context_delivery LIMIT 0",
+        "SELECT operation_id,runtime,closed FROM context_raw_operations LIMIT 0",
+        "SELECT operation_id,seq,event FROM context_raw_events LIMIT 0",
+    ] {
+        sqlx::query(probe).fetch_optional(&mut *db).await?;
+    }
     Ok(())
 }
 
@@ -80,46 +93,54 @@ pub(crate) async fn capture(
     delivery: Option<Delivery>,
 ) {
     let path = root.join("host.sqlite3");
-    let operation = operation.to_owned();
     let selection = serde_json::to_string(config).expect("configuration contains only strings");
-    let effective_model = effective_model
-        .filter(|model| !model.is_empty() && model.len() <= 512)
-        .map(str::to_owned);
-    let instructions = instructions.map(str::to_owned);
+    let effective_model = effective_model.filter(|model| !model.is_empty() && model.len() <= 512);
     let input = bounded_json(input, INPUT_LIMIT);
-    let saved = tokio::task::spawn_blocking(move || {
-        if !path.try_exists()? {
-            return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
+    let saved = async {
+        let Some(mut db) = capture_connection(&path).await? else {
+            return Ok(());
+        };
+        let mut tx = db.begin().await?;
+        let row = queries::insert_input::Query {
+            operation_id: operation,
+            purpose,
+            captured_ms: timestamp()?,
+            selection: &selection,
+            effective_model,
+            instructions,
+            input: input.as_deref(),
         }
-        let mut db = open(path, Policy::Worker)?;
-        let tx = db.transaction()?;
-        tx.execute(
-            "INSERT INTO conversation_context_inputs
-                (operation_id,purpose,captured_ms,selection,effective_model,instructions,input)
-             VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![
-                operation,
-                purpose,
-                now(),
-                selection,
-                effective_model,
-                instructions,
-                input
-            ],
-        )?;
+        .run(&mut *tx)
+        .await?;
         if let Some(delivery) = delivery {
-            tx.execute(
-                "INSERT INTO conversation_context_delivery(input_ordinal,instruction_delivery,instruction_refresh_reason,session_transition) VALUES(?1,?2,?3,?4)",
-                params![tx.last_insert_rowid(), delivery.kind, delivery.refresh_reason, delivery.transition],
-            )?;
+            queries::insert_delivery::Query {
+                input_ordinal: row.ordinal,
+                instruction_delivery: delivery.kind,
+                instruction_refresh_reason: delivery.refresh_reason,
+                session_transition: delivery.transition,
+            }
+            .run(&mut *tx)
+            .await?;
         }
-        tx.commit()?;
-        Ok(())
-    })
+        tx.commit().await
+    }
     .await;
-    if !matches!(saved, Ok(Ok(()))) {
+    if saved.is_err() {
         tracing::warn!(event = "conversation_context_input_write_failed", purpose);
     }
+}
+
+// Some adapters run without a Host database, including the standalone runtime fixtures.
+async fn capture_connection(path: &Path) -> sqlx::Result<Option<SqliteConnection>> {
+    match connect_sqlite(path, Policy::Worker).await {
+        Ok(db) => Ok(Some(db)),
+        Err(_) if matches!(path.try_exists(), Ok(false)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn timestamp() -> sqlx::Result<i64> {
+    i64::try_from(now()).map_err(|error| sqlx::Error::Encode(Box::new(error)))
 }
 
 pub(crate) struct ToolCall {
@@ -135,26 +156,26 @@ impl ToolCall {
         arguments: &Value,
     ) -> Option<Self> {
         let path = root.join("host.sqlite3");
-        let (operation, name) = (operation.to_owned(), name.to_owned());
         let arguments = bounded_json(arguments, TOOL_LIMIT);
-        let saved = tokio::task::spawn_blocking(move || {
-            let db = open(&path, Policy::Worker)?;
-            let inserted = db.execute(
-                "INSERT INTO conversation_context_tools
-                    (input_ordinal,tool,started_ms,arguments,status)
-                 SELECT ordinal,?2,?3,?4,'running' FROM conversation_context_inputs
-                 WHERE operation_id=?1 ORDER BY ordinal DESC LIMIT 1",
-                params![operation, name, now(), arguments],
-            )?;
-            Ok::<_, rusqlite::Error>((inserted != 0).then(|| Self {
+        let saved = async {
+            let mut db = connect_sqlite(&path, Policy::Worker).await?;
+            let row = queries::start_tool::Query {
+                tool: name,
+                started_ms: timestamp()?,
+                arguments: arguments.as_deref(),
+                operation_id: operation,
+            }
+            .run(&mut db)
+            .await?;
+            Ok::<_, sqlx::Error>(row.map(|row| Self {
                 path,
-                ordinal: db.last_insert_rowid(),
+                ordinal: row.ordinal,
             }))
-        })
+        }
         .await;
         match saved {
-            Ok(Ok(call)) => call,
-            _ => {
+            Ok(call) => call,
+            Err(_) => {
                 tracing::warn!(event = "conversation_context_tool_start_failed");
                 None
             }
@@ -168,16 +189,19 @@ impl ToolCall {
             "completed"
         };
         let result = result.and_then(|value| bounded_json(value, TOOL_LIMIT));
-        let saved = tokio::task::spawn_blocking(move || {
-            let db = open(self.path, Policy::Worker)?;
-            db.execute(
-                "UPDATE conversation_context_tools SET ended_ms=?1,result=?2,status=?3
-                 WHERE ordinal=?4 AND status='running'",
-                params![now(), result, status, self.ordinal],
-            )
-        })
+        let saved = async {
+            let mut db = connect_sqlite(&self.path, Policy::Worker).await?;
+            queries::finish_tool::Query {
+                ended_ms: Some(timestamp()?),
+                result: result.as_deref(),
+                status,
+                ordinal: self.ordinal,
+            }
+            .run(&mut db)
+            .await
+        }
         .await;
-        if !matches!(saved, Ok(Ok(1))) {
+        if !matches!(saved, Ok(1)) {
             tracing::warn!(event = "conversation_context_tool_finish_failed");
         }
     }
@@ -217,22 +241,20 @@ pub(crate) fn acp_usage(update: &Value) -> Option<Value> {
 
 pub(crate) async fn usage(root: &Path, operation: &str, usage: Value) {
     let path = root.join("host.sqlite3");
-    let operation = operation.to_owned();
-    let saved = tokio::task::spawn_blocking(move || {
-        if !path.try_exists()? {
-            return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
+    let saved = async {
+        let Some(mut db) = capture_connection(&path).await? else {
+            return Ok(());
+        };
+        queries::update_usage::Query {
+            usage: Some(&usage.to_string()),
+            operation_id: operation,
         }
-        let db = open(path, Policy::Worker)?;
-        db.execute(
-            "UPDATE conversation_context_inputs SET usage=?2 WHERE ordinal=(
-                 SELECT max(ordinal) FROM conversation_context_inputs WHERE operation_id=?1
-             )",
-            params![operation, usage.to_string()],
-        )?;
-        Ok(())
-    })
+        .run(&mut db)
+        .await?;
+        Ok::<_, sqlx::Error>(())
+    }
     .await;
-    if !matches!(saved, Ok(Ok(()))) {
+    if saved.is_err() {
         tracing::warn!(event = "conversation_context_usage_write_failed");
     }
 }

@@ -50,21 +50,16 @@ async fn slice(
     {
         return (StatusCode::BAD_REQUEST, headers).into_response();
     }
-    let result = tokio::task::spawn_blocking(move || {
-        let c = db::open(root.join("host.sqlite3"), db::Policy::Observation).ok()?;
-        db::codemode::read_overflow_slice(
-            &c,
-            &root,
-            &id,
-            page.offset.unwrap_or(0),
-            page.limit.unwrap_or(40_960),
-        )
-        .ok()
-    })
+    let result = db::codemode::read_overflow(
+        root,
+        id,
+        page.offset.unwrap_or(0),
+        page.limit.unwrap_or(40_960),
+    )
     .await;
     match result {
-        Ok(Some(Some(body))) => (headers, Json(body)).into_response(),
-        Ok(Some(None)) => (StatusCode::NOT_FOUND, headers).into_response(),
-        _ => (StatusCode::INTERNAL_SERVER_ERROR, headers).into_response(),
+        Ok(Some(body)) => (headers, Json(body)).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, headers).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, headers).into_response(),
     }
 }

@@ -3,10 +3,9 @@
 use super::super::{
     Policy,
     activity::{Scope, now},
-    begin_immediate, open as connect,
 };
-use super::artifact_dir;
-use rusqlite::{Connection, OptionalExtension, params};
+use super::{artifact_dir, queries};
+use reylo::sqlx::{self, SqliteConnection};
 use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
@@ -19,6 +18,7 @@ use std::{
         },
     },
     path::{Component, Path, PathBuf},
+    sync::{OnceLock, mpsc},
 };
 const CAP: usize = 2 * 1024 * 1024;
 // Reserve a whole slot, even for an empty file or an active writer. At most
@@ -32,10 +32,10 @@ const ID_CHARS: [char; 32] = [
 const ID_SUFFIX_LEN: usize = 12;
 pub(crate) const ID_LEN: usize = ID_PREFIX.len() + ID_SUFFIX_LEN;
 const UNAVAILABLE: &str = "Bash output unavailable";
-const DDL: &str = include_str!("../../../sql/migrations/startup-codemode-bash-output.sql");
-const RECEIPT: &str = "SELECT conversation_id,turn_id,script_id,ordinal,project_id,root_path,
-    cwd_path,root_identity,cwd_identity,command,state,exit_code,truncated,file_identity,total_bytes
-    FROM codemode_bash_output WHERE scope=?1 AND conversation_id=?2 AND id=?3 AND state!='writing'";
+#[cfg(test)]
+const DDL: &str = include_str!("../../../tests/fixtures/schema/codemode-bash-output.sql");
+#[cfg(test)]
+const RECEIPT: &str = queries::get_bash_output::SQL;
 
 fn unavailable(_: impl std::fmt::Display) -> String {
     UNAVAILABLE.into()
@@ -70,12 +70,12 @@ impl Status {
             Self::TimedOut => "timed_out",
         }
     }
-    fn parse(s: &str) -> rusqlite::Result<Self> {
+    fn parse(s: &str) -> Result<Self, String> {
         match s {
             "completed" => Ok(Self::Completed),
             "interrupted" => Ok(Self::Interrupted),
             "timed_out" => Ok(Self::TimedOut),
-            _ => Err(rusqlite::Error::InvalidQuery),
+            _ => Err(UNAVAILABLE.into()),
         }
     }
 }
@@ -208,50 +208,199 @@ fn lock(file: &File, exclusive: bool) -> io::Result<bool> {
     }
 }
 
-fn delete_row(c: &Connection, id: &str) -> rusqlite::Result<()> {
-    c.execute("DELETE FROM codemode_bash_output WHERE id=?1", [id])?;
-    Ok(())
+fn unlock(file: &File) -> io::Result<()> {
+    // SAFETY: the borrowed file descriptor stays open for the duration of flock.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
-// Called under IMMEDIATE admission transaction. Physical-before-logical eviction
-// means a crash can leave a missing body but never an unaccounted large body.
-// Startup retires any such row; readers never reopen a different object.
-fn reserve(c: &Connection, dir: &File, at: &Path) -> Result<(), String> {
-    let mut q = c
-        .prepare(
-            "SELECT id,file_identity FROM codemode_bash_output
-        WHERE state!='writing' ORDER BY ended_ms,id",
-        )
-        .map_err(unavailable)?;
-    let rows = q
-        .query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+type ReceiptJob = Box<dyn FnOnce(&tokio::runtime::Runtime) + Send>;
+
+// Spool admission and Drop both require a synchronous receipt acknowledgement.
+// Keep the SQLx runtime independent of the async callers that wait for it.
+fn receipt_task<T: Send + 'static>(
+    task: impl Future<Output = Result<T, String>> + Send + 'static,
+) -> Result<T, String> {
+    static SENDER: OnceLock<Result<mpsc::Sender<ReceiptJob>, String>> = OnceLock::new();
+    let sender = SENDER
+        .get_or_init(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(unavailable)?;
+            let (sender, jobs) = mpsc::channel::<ReceiptJob>();
+            std::thread::Builder::new()
+                .name("bash-output-receipts".into())
+                .spawn(move || {
+                    for job in jobs {
+                        job(&runtime);
+                    }
+                })
+                .map_err(unavailable)?;
+            Ok(sender)
         })
+        .as_ref()
+        .map_err(|error| error.clone())?;
+    let (reply, result) = mpsc::sync_channel(1);
+    sender
+        .send(Box::new(move |runtime| {
+            let _ = reply.send(runtime.block_on(task));
+        }))
         .map_err(unavailable)?;
+    result.recv().map_err(unavailable)?
+}
+
+fn encoded_integer(value: u64) -> sqlx::Result<i64> {
+    i64::try_from(value).map_err(|error| sqlx::Error::Encode(Box::new(error)))
+}
+
+// Under IMMEDIATE admission, remove the body before deleting its receipt. A
+// crash can leave a missing body but never an unaccounted large body.
+async fn evict(db: &mut SqliteConnection, dir: &File, at: &Path) -> sqlx::Result<()> {
+    let rows = queries::list_evictable_bash_outputs::Query
+        .run(&mut *db)
+        .await?;
     for row in rows {
-        let (id, saved) = row.map_err(unavailable)?;
-        match spool(dir, at, &id) {
+        match spool(dir, at, &row.id) {
             Ok(file) => {
-                if !lock(&file, true).map_err(unavailable)? {
+                if !lock(&file, true)? {
                     continue;
                 }
-                if identity(&file).map_err(unavailable)? != saved {
-                    return Err(UNAVAILABLE.into());
+                if identity(&file)? != row.file_identity {
+                    return Err(invalid().into());
                 }
-                fs::remove_file(at.join(filename(&id))).map_err(unavailable)?;
-                dir.sync_all().map_err(unavailable)?;
+                fs::remove_file(at.join(filename(&row.id)))?;
+                dir.sync_all()?;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(unavailable(e)),
+            Err(e) => return Err(e.into()),
         }
-        delete_row(c, &id).map_err(unavailable)?;
+        queries::remove_bash_output::Query { id: &row.id }
+            .run(db)
+            .await?;
         return Ok(());
     }
-    Err("Bash output storage busy; retry after active commands or readers finish".into())
+    Err(
+        io::Error::other("Bash output storage busy; retry after active commands or readers finish")
+            .into(),
+    )
+}
+
+struct UncommittedSpool {
+    directory: File,
+    path: Option<PathBuf>,
+}
+
+impl Drop for UncommittedSpool {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+async fn allocate(root: PathBuf, owner: Owner, command: String) -> Result<(File, Log), String> {
+    let dirs = Dirs::at(&owner).map_err(unavailable)?;
+    // Never create private state inside a caller's checkout.
+    let home = fs::canonicalize(&root).map_err(unavailable)?;
+    if home.starts_with(&owner.worktree_root)
+        || owner
+            .worktree_root
+            .starts_with(home.join("codemode-artifacts"))
+    {
+        return Err(UNAVAILABLE.into());
+    }
+    let database = root.join("host.sqlite3");
+    let (id, file, mut spool) = super::super::write_sqlite(&database, Policy::Worker, async |db| {
+        let (dir, at) = artifact_dir(&root, true)?;
+        // Reserve the call key before pruning so duplicates cannot evict another log.
+        for _ in 0..8 {
+            let id = new_id();
+            let inserted = queries::reserve_bash_output::Query {
+                id: &id,
+                scope: owner.scope.key(),
+                conversation_id: &owner.conversation_id,
+                turn_id: &owner.turn_id,
+                script_id: &owner.script_id,
+                ordinal: i64::from(owner.ordinal),
+                project_id: &owner.project_id,
+                root_path: owner.worktree_root.as_os_str().as_bytes().to_vec(),
+                cwd_path: owner.cwd.as_os_str().as_bytes().to_vec(),
+                root_identity: dirs.0.clone(),
+                cwd_identity: dirs.1.clone(),
+                command: &command,
+                started_ms: encoded_integer(now())?,
+            }
+            .run(&mut *db)
+            .await?;
+            if inserted == 0 {
+                continue;
+            }
+            let path = at.join(filename(&id));
+            let file = match OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    queries::remove_bash_output::Query { id: &id }
+                        .run(&mut *db)
+                        .await?;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let spool = UncommittedSpool {
+                directory: dir,
+                path: Some(path),
+            };
+            if !lock(&file, true)? {
+                return Err(invalid().into());
+            }
+            spool.directory.sync_all()?;
+            File::open(proc_fd(&spool.directory).join(".."))?.sync_all()?;
+            queries::identify_bash_output::Query {
+                id: &id,
+                file_identity: identity(&file)?,
+            }
+            .run(&mut *db)
+            .await?;
+            let total = queries::count_bash_outputs::Query
+                .run(&mut *db)
+                .await?
+                .total;
+            if total > SLOTS as i64 {
+                evict(db, &spool.directory, &at).await?;
+            }
+            return Ok((id, file, spool));
+        }
+        Err(invalid().into())
+    })
+    .await
+    .map_err(unavailable)?;
+    spool.path = None;
+    Ok((
+        file,
+        Log {
+            id,
+            owner,
+            command,
+            dirs,
+            status: Status::Interrupted,
+            exit_code: None,
+            truncated: false,
+        },
+    ))
 }
 
 pub(crate) struct Writer {
-    db: Connection,
+    root: PathBuf,
     file: File,
     log: Log,
     bytes: usize,
@@ -259,6 +408,24 @@ pub(crate) struct Writer {
     faulted: bool,
 }
 impl Writer {
+    pub(crate) async fn attach(&self, root: &Path) -> reylo::sqlx::Result<bool> {
+        let owner = &self.log.owner;
+        let mut db =
+            super::super::connect_sqlite(&root.join("host.sqlite3"), Policy::Worker).await?;
+        let preview = format!("Output ID: {}", self.log.id);
+        Ok(queries::attach_bash_receipt::Query {
+            scope: owner.scope.key(),
+            turn_id: &owner.turn_id,
+            ordinal: i64::from(owner.ordinal),
+            script_id: &owner.script_id,
+            conversation_id: &owner.conversation_id,
+            preview: Some(&preview),
+        }
+        .run(&mut db)
+        .await?
+            == 1)
+    }
+
     pub(crate) fn start(root: &Path, owner: Owner, command: &str) -> Result<Self, String> {
         if command.trim().is_empty()
             || command.len() > 16384
@@ -274,97 +441,12 @@ impl Writer {
         {
             return Err(UNAVAILABLE.into());
         }
-        let dirs = Dirs::at(&owner).map_err(unavailable)?;
-        // Never create private state inside a caller's checkout. Resolve the Host
-        // directory (not caller-controlled path components) before creating a spool.
-        let home = fs::canonicalize(root).map_err(unavailable)?;
-        if home.starts_with(&owner.worktree_root)
-            || owner
-                .worktree_root
-                .starts_with(home.join("codemode-artifacts"))
-        {
-            return Err(UNAVAILABLE.into());
-        }
-        let db = connect(root.join("host.sqlite3"), Policy::Worker).map_err(unavailable)?;
-        let tx = begin_immediate(&db).map_err(unavailable)?;
-        let (dir, at) = artifact_dir(root, true).map_err(unavailable)?;
-        // Allocate the call key before pruning: a duplicate reservation must not evict an older log.
-        let mut reservation = None;
-        for _ in 0..8 {
-            let id = new_id();
-            let inserted = tx.execute("INSERT INTO codemode_bash_output(id,scope,conversation_id,turn_id,script_id,
-            ordinal,project_id,root_path,cwd_path,root_identity,cwd_identity,file_identity,
-            command,state,started_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,x'',?12,'writing',?13)
-            ON CONFLICT(id) DO NOTHING",
-            params![id, owner.scope.key(), owner.conversation_id, owner.turn_id, owner.script_id,
-                owner.ordinal, owner.project_id, owner.worktree_root.as_os_str().as_bytes(),
-                owner.cwd.as_os_str().as_bytes(), dirs.0, dirs.1, command, now()]).map_err(unavailable)?;
-            if inserted == 0 {
-                continue;
-            }
-            let path = at.join(filename(&id));
-            match OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&path)
-            {
-                Ok(file) => {
-                    reservation = Some((id, path, file));
-                    break;
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    delete_row(&tx, &id).map_err(unavailable)?;
-                }
-                Err(e) => return Err(unavailable(e)),
-            }
-        }
-        let (id, path, file) = reservation.ok_or(UNAVAILABLE)?;
-        let publish = || -> Result<(), String> {
-            if !lock(&file, true).map_err(unavailable)? {
-                return Err(UNAVAILABLE.into());
-            }
-            dir.sync_all().map_err(unavailable)?;
-            // The first spool may also have created the private directory.
-            File::open(proc_fd(&dir).join(".."))
-                .and_then(|parent| parent.sync_all())
-                .map_err(unavailable)?;
-            tx.execute(
-                "UPDATE codemode_bash_output SET file_identity=?2 WHERE id=?1",
-                params![id, identity(&file).map_err(unavailable)?],
-            )
-            .map_err(unavailable)?;
-            // The new reservation counts as one slot. Only evict after its
-            // empty body and metadata exist; no command can write pre-commit.
-            if tx
-                .query_row(
-                    "SELECT count(*) > ?1 FROM codemode_bash_output",
-                    [SLOTS],
-                    |r| r.get::<_, bool>(0),
-                )
-                .map_err(unavailable)?
-            {
-                reserve(&tx, &dir, &at)?;
-            }
-            tx.commit().map_err(unavailable)
-        };
-        if let Err(e) = publish() {
-            let _ = fs::remove_file(path);
-            return Err(e);
-        }
+        let root = root.to_owned();
+        let (file, log) = receipt_task(allocate(root.clone(), owner, command.to_owned()))?;
         Ok(Self {
-            db,
+            root,
             file,
-            log: Log {
-                id,
-                owner,
-                command: command.to_owned(),
-                dirs,
-                status: Status::Interrupted,
-                exit_code: None,
-                truncated: false,
-            },
+            log,
             bytes: 0,
             settled: false,
             faulted: false,
@@ -405,24 +487,31 @@ impl Writer {
         if bytes > CAP as u64 {
             return Err(UNAVAILABLE.into());
         }
-        let n = self
-            .db
-            .execute(
-                "UPDATE codemode_bash_output SET state=?2,exit_code=?3,total_bytes=?4,
-            truncated=?5,ended_ms=max(started_ms,?6) WHERE id=?1 AND state='writing'",
-                params![
-                    self.log.id,
-                    status.key(),
-                    exit,
-                    bytes,
-                    self.log.truncated,
-                    now()
-                ],
-            )
-            .map_err(unavailable)?;
+        let database = self.root.join("host.sqlite3");
+        let id = self.log.id.clone();
+        let truncated = self.log.truncated;
+        let n = receipt_task(async move {
+            let mut db = super::super::connect_sqlite(&database, Policy::Worker)
+                .await
+                .map_err(unavailable)?;
+            queries::settle_bash_output::Query {
+                id: &id,
+                state: status.key(),
+                exit_code: exit.map(i64::from),
+                total_bytes: encoded_integer(bytes).map_err(unavailable)?,
+                truncated: i64::from(truncated),
+                ended_ms: encoded_integer(now()).map_err(unavailable)?,
+            }
+            .run(&mut db)
+            .await
+            .map_err(unavailable)
+        })?;
         if n != 1 {
             return Err(UNAVAILABLE.into());
         }
+        // Release LOCK_EX on the open file description now that the row is terminal;
+        // a concurrent fork()/pre_exec may briefly hold an O_CLOEXEC duplicate.
+        let _ = unlock(&self.file);
         self.log.status = status;
         self.log.exit_code = exit;
         Ok(())
@@ -442,48 +531,65 @@ impl Drop for Writer {
     }
 }
 
-fn scoped(
+pub(crate) async fn read_saved(
     root: &Path,
     scope: Scope,
-    conversation: &str,
+    conversation_id: &str,
     id: &str,
 ) -> Result<Option<(Log, File)>, String> {
-    if !valid_id(id) || conversation.is_empty() {
+    if !valid_id(id) || conversation_id.is_empty() {
         return Ok(None);
     }
-    let db = connect(root.join("host.sqlite3"), Policy::Observation).map_err(unavailable)?;
-    let row = db
-        .query_row(RECEIPT, params![scope.key(), conversation, id], |r| {
-            let path = |i: usize| {
-                r.get::<_, Vec<u8>>(i)
-                    .map(|b| PathBuf::from(OsString::from_vec(b)))
-            };
-            let owner = Owner {
-                scope,
-                conversation_id: r.get(0)?,
-                turn_id: r.get(1)?,
-                script_id: r.get(2)?,
-                ordinal: r.get(3)?,
-                project_id: r.get(4)?,
-                worktree_root: path(5)?,
-                cwd: path(6)?,
-            };
-            let log = Log {
-                id: id.to_owned(),
-                owner,
-                dirs: Dirs(r.get(7)?, r.get(8)?),
-                command: r.get(9)?,
-                status: Status::parse(&r.get::<_, String>(10)?)?,
-                exit_code: r.get(11)?,
-                truncated: r.get(12)?,
-            };
-            Ok((log, r.get::<_, Vec<u8>>(13)?, r.get::<_, u64>(14)?))
-        })
-        .optional()
+    let mut db = super::super::connect_sqlite(&root.join("host.sqlite3"), Policy::Observation)
+        .await
         .map_err(unavailable)?;
-    let Some((log, file_id, bytes)) = row else {
+    let Some(row) = (queries::get_bash_output::Query {
+        scope: scope.key(),
+        conversation_id,
+        id,
+    })
+    .run(&mut db)
+    .await
+    .map_err(unavailable)?
+    else {
         return Ok(None);
     };
+    let log = Log {
+        id: id.to_owned(),
+        owner: Owner {
+            scope,
+            conversation_id: row.conversation_id,
+            turn_id: row.turn_id,
+            script_id: row.script_id,
+            ordinal: u32::try_from(row.ordinal).map_err(unavailable)?,
+            project_id: row.project_id,
+            worktree_root: PathBuf::from(OsString::from_vec(row.root_path)),
+            cwd: PathBuf::from(OsString::from_vec(row.cwd_path)),
+        },
+        dirs: Dirs(row.root_identity, row.cwd_identity),
+        command: row.command,
+        status: Status::parse(&row.state)?,
+        exit_code: row
+            .exit_code
+            .map(i32::try_from)
+            .transpose()
+            .map_err(unavailable)?,
+        truncated: row.truncated != 0,
+    };
+    let bytes = u64::try_from(row.total_bytes).map_err(unavailable)?;
+    let root = root.to_owned();
+    drop(db);
+    tokio::task::spawn_blocking(move || checked_file(&root, log, &row.file_identity, bytes))
+        .await
+        .map_err(unavailable)?
+}
+
+fn checked_file(
+    root: &Path,
+    log: Log,
+    file_id: &[u8],
+    bytes: u64,
+) -> Result<Option<(Log, File)>, String> {
     let Ok(dirs) = Dirs::at(&log.owner) else {
         return Ok(None);
     };
@@ -491,7 +597,7 @@ fn scoped(
         return Ok(None);
     }
     let (dir, at) = artifact_dir(root, false).map_err(unavailable)?;
-    let file = match spool(&dir, &at, id) {
+    let file = match spool(&dir, &at, &log.id) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(unavailable(e)),
@@ -511,111 +617,145 @@ fn scoped(
     Ok(Some((log, file)))
 }
 
-pub(crate) fn lookup(
-    root: &Path,
-    scope: Scope,
-    conversation_id: &str,
-    id: &str,
-) -> Result<Option<Log>, String> {
-    Ok(scoped(root, scope, conversation_id, id)?.map(|(log, _)| log))
-}
-pub(crate) fn open(
-    root: &Path,
-    scope: Scope,
-    conversation_id: &str,
-    id: &str,
-) -> Result<Option<(Log, File)>, String> {
-    scoped(root, scope, conversation_id, id)
-}
-
-// Called inside Host startup's existing transaction, before dispatch. Only this
-// namespace is swept; legacy overflow files/receipts are never touched.
-pub(super) fn install(c: &Connection) -> rusqlite::Result<()> {
-    c.execute_batch(DDL)?;
-    c.prepare(RECEIPT)?;
-    // Validate the shape as well as column names: a colliding table lacking
-    // unique keys or lifecycle constraints is not a successful migration.
-    let sql: String = c.query_row(
+#[cfg(test)]
+pub(super) async fn install_sqlx(db: &mut SqliteConnection) -> sqlx::Result<()> {
+    sqlx::raw_sql(DDL).execute(&mut *db).await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("{RECEIPT} LIMIT 0")))
+        .fetch_optional(&mut *db)
+        .await?;
+    let sql: String = sqlx::query_scalar(
         "SELECT sql FROM sqlite_schema WHERE type='table' AND name='codemode_bash_output'",
-        [],
-        |r| r.get(0),
-    )?;
+    )
+    .fetch_one(&mut *db)
+    .await?;
     fn body(sql: &str) -> Option<&str> {
         sql.split_once('(')
             .map(|(_, body)| body.trim_end().trim_end_matches(';'))
     }
     if body(DDL) != body(&sql) {
-        return Err(rusqlite::Error::InvalidQuery);
+        return Err(sqlx::Error::Protocol(
+            "Incompatible codemode_bash_output schema".into(),
+        ));
     }
-    let name: Vec<u8> = c.query_row(
-        "SELECT CAST(file AS BLOB) FROM pragma_database_list WHERE name='main'",
-        [],
-        |r| r.get(0),
-    )?;
-    let db_path = PathBuf::from(OsString::from_vec(name));
-    if db_path
-        .file_name()
-        .is_none_or(|name| name != "host.sqlite3")
-    {
+    let name: Vec<u8> =
+        sqlx::query_scalar("SELECT CAST(file AS BLOB) FROM pragma_database_list WHERE name='main'")
+            .fetch_one(&mut *db)
+            .await?;
+    use std::os::unix::ffi::OsStrExt;
+    let db_path = std::path::Path::new(std::ffi::OsStr::from_bytes(&name));
+    if db_path.file_name().is_none_or(|n| n != "host.sqlite3") {
         return Ok(());
     }
-    let root = db_path.parent().ok_or(rusqlite::Error::InvalidQuery)?;
-    let fail = |_: io::Error| rusqlite::Error::InvalidQuery;
+    let root = db_path
+        .parent()
+        .ok_or_else(|| sqlx::Error::Protocol("Missing database parent".into()))?;
+    let stored: Vec<RecoveryReceipt> = sqlx::query_as::<_, (String, String, Vec<u8>)>(
+        include_str!("../recovery_queries/list_bash_receipts.sql"),
+    )
+    .fetch_all(&mut *db)
+    .await?
+    .into_iter()
+    .map(|(id, state, file_identity)| RecoveryReceipt {
+        id,
+        state,
+        file_identity,
+    })
+    .collect();
+    for action in recover_files(root, stored)
+        .map_err(|error| sqlx::Error::Io(std::io::Error::other(error)))?
+    {
+        match action {
+            RecoveryAction::Delete(id) => {
+                queries::remove_bash_output::Query { id: &id }
+                    .run(&mut *db)
+                    .await?;
+            }
+            RecoveryAction::Interrupt { id, len, ended_ms } => {
+                sqlx::query(
+                    "UPDATE codemode_bash_output
+                     SET state = 'interrupted', exit_code = NULL, truncated = 1,
+                         total_bytes = ?1, ended_ms = MAX(started_ms, ?2)
+                     WHERE id = ?3 AND state = 'writing'",
+                )
+                .bind(len)
+                .bind(ended_ms)
+                .bind(&id)
+                .execute(&mut *db)
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct RecoveryReceipt {
+    pub id: String,
+    pub state: String,
+    pub file_identity: Vec<u8>,
+}
+
+pub(crate) enum RecoveryAction {
+    Delete(String),
+    Interrupt { id: String, len: i64, ended_ms: i64 },
+}
+
+/// Reconcile the private spool namespace before committing the matching receipt changes.
+/// The caller holds the Host lock and the SQLite write transaction throughout.
+pub(crate) fn recover_files(
+    root: &Path,
+    stored: Vec<RecoveryReceipt>,
+) -> io::Result<Vec<RecoveryAction>> {
     let (dir, at) = match artifact_dir(root, false) {
         Ok(dir) => dir,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            c.execute("DELETE FROM codemode_bash_output", [])?;
-            return Ok(());
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(stored
+                .into_iter()
+                .map(|receipt| RecoveryAction::Delete(receipt.id))
+                .collect());
         }
-        Err(e) => return Err(fail(e)),
+        Err(error) => return Err(error),
     };
-    let stored = {
-        let mut q =
-            c.prepare("SELECT id,state,file_identity FROM codemode_bash_output ORDER BY id")?;
-        q.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Vec<u8>>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for (id, state, saved) in stored {
+    let mut actions = Vec::new();
+    let mut retained = std::collections::BTreeSet::new();
+    for RecoveryReceipt {
+        id,
+        state,
+        file_identity,
+    } in stored
+    {
         let file = match spool(&dir, &at, &id) {
             Ok(file) => file,
-            Err(e)
+            Err(error)
                 if matches!(
-                    e.kind(),
+                    error.kind(),
                     io::ErrorKind::NotFound | io::ErrorKind::InvalidData
                 ) =>
             {
-                delete_row(c, &id)?;
+                actions.push(RecoveryAction::Delete(id));
                 continue;
             }
-            Err(e) => return Err(fail(e)),
+            Err(error) => return Err(error),
         };
-        if identity(&file).map_err(fail)? != saved {
-            // A replacement object is never the retained body. Expire this
-            // receipt; the orphan sweep handles the private name separately.
-            delete_row(c, &id)?;
+        if identity(&file)? != file_identity {
+            actions.push(RecoveryAction::Delete(id));
             continue;
         }
-        if state == "writing" && lock(&file, true).map_err(fail)? {
-            file.set_permissions(fs::Permissions::from_mode(0o400))
-                .map_err(fail)?;
-            file.sync_all().map_err(fail)?;
-            let len = file.metadata().map_err(fail)?.len();
-            // An uncertain exit or missing tail is never presented as a complete log.
-            c.execute("UPDATE codemode_bash_output SET state='interrupted',exit_code=NULL,
-                truncated=1,total_bytes=?2,ended_ms=max(started_ms,?3) WHERE id=?1 AND state='writing'",
-                params![id, len, now()])?;
+        if state == "writing" && lock(&file, true)? {
+            file.set_permissions(fs::Permissions::from_mode(0o400))?;
+            file.sync_all()?;
+            let len = i64::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
+            let ended_ms = i64::try_from(now()).map_err(io::Error::other)?;
+            actions.push(RecoveryAction::Interrupt {
+                id: id.clone(),
+                len,
+                ended_ms,
+            });
         }
+        retained.insert(id);
     }
-    for entry in fs::read_dir(&at).map_err(fail)? {
-        let entry = entry.map_err(fail)?;
+    for entry in fs::read_dir(&at)? {
+        let entry = entry?;
         let name = entry.file_name();
-        // Sweep retired formats as well as current IDs within the Bash spool namespace.
         let Some(id) = name
             .to_str()
             .and_then(|s| s.strip_suffix(".bashlog"))
@@ -623,30 +763,23 @@ pub(super) fn install(c: &Connection) -> rusqlite::Result<()> {
         else {
             continue;
         };
-        let found: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM codemode_bash_output WHERE id=?1)",
-            [id],
-            |r| r.get(0),
-        )?;
-        if !found {
-            match open_spool(&dir, &entry.path()) {
-                Ok(file) if lock(&file, true).map_err(fail)? => {
-                    fs::remove_file(at.join(filename(id))).map_err(fail)?;
+        if retained.contains(id) {
+            continue;
+        }
+        match open_spool(&dir, &entry.path()) {
+            Ok(file) if lock(&file, true)? => fs::remove_file(at.join(filename(id)))?,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                // Unlink an unsafe leaf without following it or descending into a directory.
+                if !entry.file_type()?.is_dir() {
+                    fs::remove_file(at.join(filename(id)))?;
                 }
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                    // Unlink an unsafe leaf without opening a target or
-                    // descending into an unexpected directory.
-                    if !entry.file_type().map_err(fail)?.is_dir() {
-                        fs::remove_file(at.join(filename(id))).map_err(fail)?;
-                    }
-                }
-                Err(e) => return Err(fail(e)),
             }
+            Err(error) => return Err(error),
         }
     }
-    dir.sync_all().map_err(fail)?;
-    Ok(())
+    dir.sync_all()?;
+    Ok(actions)
 }
 
 #[cfg(test)]

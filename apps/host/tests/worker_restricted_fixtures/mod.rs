@@ -2,6 +2,7 @@ use crate::{
     worker_execution::{Service, WorkerEvent, WorkerPort, restricted},
     worker_execution_fixtures::{Case, Http},
 };
+use reylo::sqlx;
 use sakti_runtime_contract::{DispatchState, RunErrorCode, RunFailure};
 use std::sync::Arc;
 use tokio::{
@@ -9,27 +10,30 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 
-pub fn setup(names: &[&str]) -> Case {
-    let f = Case::for_bridge(names);
-    f.db()
-        .execute(
-            "UPDATE mission_approvals SET selection_json=json_set(
-             selection_json,'$.configuration.agent_id','pi')",
-            [],
-        )
-        .unwrap();
+pub async fn setup(names: &[&str]) -> Case {
+    let f = Case::for_bridge(names).await;
+    let db = f.db().await;
+    sqlx::query(
+        "UPDATE mission_approvals SET selection_json=json_set(
+         selection_json,'$.configuration.agent_id','pi')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
     f
 }
 
-pub fn service(f: &Case, case: &'static str) -> (Service, mpsc::Receiver<String>) {
-    let result = v11(f, case);
-    f.db()
-        .execute_batch(include_str!("../../sql/migrations/012-selection.sql"))
+pub async fn service(f: &Case, case: &'static str) -> (Service, mpsc::Receiver<String>) {
+    let result = v11(f, case).await;
+    let db = f.db().await;
+    sqlx::raw_sql(include_str!("../fixtures/schema/selection.sql"))
+        .execute(&db)
+        .await
         .unwrap();
     result
 }
 
-pub fn v11(f: &Case, case: &'static str) -> (Service, mpsc::Receiver<String>) {
+pub async fn v11(f: &Case, case: &'static str) -> (Service, mpsc::Receiver<String>) {
     let (result, rx) = mpsc::channel(8);
     // Exercise the historical v11 HTTP/SQLite contract, not a provider hook.
     let port: WorkerPort = Arc::new(move |run, events, mut stop| {
@@ -106,8 +110,12 @@ pub fn v11(f: &Case, case: &'static str) -> (Service, mpsc::Receiver<String>) {
             outcome
         })
     });
-    let s = f.service(port);
-    f.db().execute_batch(restricted::SCHEMA).unwrap();
+    let s = f.service(port).await;
+    let db = f.db().await;
+    sqlx::raw_sql(restricted::SCHEMA)
+        .execute(&db)
+        .await
+        .unwrap();
     (s, rx)
 }
 

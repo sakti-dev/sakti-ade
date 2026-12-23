@@ -6,7 +6,7 @@ use crate::{
     mission_verify::ReworkRequest,
     missions::{approval::Missions, specify::Specify},
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use reylo::sqlx::{self, SqliteConnection};
 use sakti_protocol::MissionTurnStatus;
 use sakti_runtime_contract::{
     DispatchState, RunCompletion, RunErrorCode, RunEvent, RunFailure, RunPort,
@@ -25,21 +25,41 @@ pub(crate) struct Rework {
     input: ReviewInput,
     findings: Vec<ReviewFinding>,
 }
-impl Rework {
-    pub fn current(&self, c: &Connection, run: &str, sel: &str) -> rusqlite::Result<bool> {
-        let i = &self.input;
-        let k = &i.build;
-        c.query_row("SELECT v.input_json,v.verdict_json FROM lifecycle_reviews v JOIN lifecycle_state s USING(build_id,round,review_id)
+const CURRENT_QUERY: &str = "SELECT v.input_json,v.verdict_json FROM lifecycle_reviews v JOIN lifecycle_state s USING(build_id,round,review_id)
          JOIN verify_runs r USING(review_id) JOIN build_authorizations b USING(build_id) JOIN mission_delivery_gate g USING(build_id,mission_id)
          JOIN mission_approvals a USING(mission_id) WHERE r.run_id=?1 AND r.kind='leader' AND r.state='running'
          AND r.seq=(SELECT max(seq) FROM verify_runs WHERE review_id=v.review_id) AND v.review_id=?2 AND v.build_id=?3 AND v.round=?4
          AND b.mission_id=?5 AND b.state='ready' AND b.revision=?6 AND g.spec_revision=?6 AND g.approved_revision=?6
-         AND a.selection_json=?7 AND s.phase='build' AND s.resume_required=0 AND s.blocker='verify_rework'",
-         params![run,i.review_id,k.build_id,i.round,k.mission_id,k.spec_revision,sel],|r|{
-            let input=serde_json::from_str::<ReviewInput>(&r.get::<_,String>(0)?).ok();
-            let findings=serde_json::from_str::<ReviewVerdict>(&r.get::<_,String>(1)?).ok();
-            Ok(input.as_ref()==Some(i) && matches!(findings,Some(ReviewVerdict::Findings{findings}) if findings==self.findings))
-         }).optional().map(|v|v.unwrap_or(false))
+         AND a.selection_json=?7 AND s.phase='build' AND s.resume_required=0 AND s.blocker='verify_rework'";
+
+impl Rework {
+    fn matches_row(&self, input_json: &str, verdict_json: &str) -> bool {
+        let input = serde_json::from_str::<ReviewInput>(input_json).ok();
+        let findings = serde_json::from_str::<ReviewVerdict>(verdict_json).ok();
+        input.as_ref() == Some(&self.input)
+            && matches!(findings, Some(ReviewVerdict::Findings { findings }) if findings == self.findings)
+    }
+
+    pub async fn current_sqlx(
+        &self,
+        db: &mut SqliteConnection,
+        run: &str,
+        sel: &str,
+    ) -> sqlx::Result<bool> {
+        let i = &self.input;
+        let k = &i.build;
+        let row: Option<(String, String)> = sqlx::query_as(CURRENT_QUERY)
+            .bind(run)
+            .bind(&i.review_id)
+            .bind(&k.build_id)
+            .bind(i.round)
+            .bind(&k.mission_id)
+            .bind(k.spec_revision)
+            .bind(sel)
+            .fetch_optional(db)
+            .await?;
+        Ok(row
+            .is_some_and(|(input_json, verdict_json)| self.matches_row(&input_json, &verdict_json)))
     }
 }
 pub(super) fn bind(
@@ -79,20 +99,23 @@ pub(super) fn bind(
             {
                 return Err(failed(DispatchState::NotDispatched));
             }
-            let c = db::open(req.data_dir.join("host.sqlite3"), db::Policy::Delivery)
-                .map_err(|_| failed(DispatchState::NotDispatched))?;
+            let mut conn =
+                db::connect_sqlite(&req.data_dir.join("host.sqlite3"), db::Policy::Delivery)
+                    .await
+                    .map_err(|_| failed(DispatchState::NotDispatched))?;
             if !grant
-                .current(
-                    &c,
+                .current_sqlx(
+                    &mut conn,
                     &id,
                     &serde_json::to_string(&req.selection)
                         .map_err(|_| failed(DispatchState::NotDispatched))?,
                 )
+                .await
                 .map_err(|_| failed(DispatchState::NotDispatched))?
             {
                 return Err(failed(DispatchState::NotDispatched));
             }
-            drop(c);
+            drop(conn);
             let m = missions
                 .lookup(mid)
                 .await

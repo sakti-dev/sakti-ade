@@ -5,7 +5,7 @@ use crate::plan::{
     continuity as instructions,
     native::{ContinuityState, SessionPosition},
 };
-use rusqlite::Result as Db;
+use reylo::sqlx::{self, SqliteConnection};
 use sakti_protocol::{CodemodeWsEvent, SubagentRun, ToolStatus};
 use sakti_runtime_contract::{DispatchState, RunErrorCode};
 use sha2::{Digest, Sha256};
@@ -58,29 +58,167 @@ impl Drop for Remove {
 pub(super) fn digest(b: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(b))
 }
-pub(super) fn invalid() -> Error {
-    Error::InvalidQuery
-}
 pub(super) fn uuid(s: &str) -> bool {
     Uuid::parse_str(s).is_ok_and(|v| {
         v.get_version_num() == 4 && v.get_variant() == uuid::Variant::RFC4122 && v.to_string() == s
     })
 }
-// Only this role's durable parent operation can supply authority; no attempt IDs
-// or paths from the recovery request are used to compose a provider grant.
-pub(super) fn parent_stamp(
-    c: &Connection,
-    scope: &str,
-    parent: &str,
-    selection: &str,
-) -> Db<Option<String>> {
-    let raw:Option<String>=match scope{
-        "plan"=>{
-            if !crate::plan::codemode::grant_current(c,parent,selection)? {return Ok(None)}
-            c.query_row("SELECT json_array(a.logical_id,a.attempt_id,a.registry_revision,a.inputs_revision,
-                a.project_ids,a.position) FROM captain_attempts a WHERE a.attempt_id=?",[parent],|r|r.get(0)).optional()?.or_else(||Some(json!(["legacy",parent,selection]).to_string()))
+pub(super) fn invalid_sqlx() -> sqlx::Error {
+    sqlx::Error::Protocol("Invalid subagent state".into())
+}
+fn int_encode(value: u64) -> sqlx::Result<i64> {
+    i64::try_from(value).map_err(|error| sqlx::Error::Encode(Box::new(error)))
+}
+const PLAN_LEGACY_GRANT: &str =
+    "SELECT EXISTS(SELECT 1 FROM plan_turns JOIN plan_answer_selections USING(request_id)
+        WHERE request_id=? AND status='running' AND selection_json=?)";
+async fn plan_registry_revision_sqlx(
+    db: &mut SqliteConnection,
+    logical: &str,
+) -> sqlx::Result<String> {
+    let rows: Vec<(String, String, String, String, Option<String>, bool)> = sqlx::query_as(
+        "SELECT p.project_id,p.name,p.root_path,p.common_dir,
+          x.commit_id, (x.project_id IS NOT NULL OR NOT EXISTS(SELECT 1 FROM explorations WHERE request_id=?1))
+          FROM projects p LEFT JOIN exploration_projects x ON x.project_id=p.project_id
+          AND x.exploration_id=(SELECT exploration_id FROM explorations WHERE request_id=?1) ORDER BY p.project_id LIMIT 129",
+    )
+    .bind(logical)
+    .fetch_all(&mut *db)
+    .await?;
+    let kind: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM explorations WHERE request_id=?)")
+            .bind(logical)
+            .fetch_one(db)
+            .await?;
+    tokio::task::spawn_blocking(move || {
+        let mut stamp = Vec::new();
+        for (index, (project_id, name, root_path, common, pin, active)) in
+            rows.into_iter().enumerate()
+        {
+            if index >= 128 {
+                return Err(invalid_sqlx());
+            }
+            let fsid = |s: &str| -> sqlx::Result<(u64, u64)> {
+                let path = Path::new(s);
+                if path.canonicalize().ok().as_deref() != Some(path) {
+                    return Err(invalid_sqlx());
+                }
+                let m = fs::symlink_metadata(path).map_err(|_| invalid_sqlx())?;
+                if !m.is_dir() {
+                    return Err(invalid_sqlx());
+                }
+                Ok((m.dev(), m.ino()))
+            };
+            let entry = if active {
+                let p = sakti_protocol::Project {
+                    project_id,
+                    name,
+                    root_path,
+                };
+                let dotgit = Path::new(&p.root_path).join(".git");
+                let m = fs::symlink_metadata(&dotgit).map_err(|_| invalid_sqlx())?;
+                let link = if m.is_file() && m.len() <= 8192 {
+                    let f = fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                        .open(&dotgit)
+                        .map_err(|_| invalid_sqlx())?;
+                    if !f
+                        .metadata()
+                        .is_ok_and(|s| s.is_file() && s.ino() == m.ino() && s.dev() == m.dev())
+                    {
+                        return Err(invalid_sqlx());
+                    }
+                    let mut bytes = Vec::new();
+                    f.take(8193)
+                        .read_to_end(&mut bytes)
+                        .map_err(|_| invalid_sqlx())?;
+                    if bytes.len() > 8192 {
+                        return Err(invalid_sqlx());
+                    }
+                    Some(digest(&bytes))
+                } else if m.is_dir() {
+                    None
+                } else {
+                    return Err(invalid_sqlx());
+                };
+                json!([
+                    p,
+                    common,
+                    fsid(&p.root_path)?,
+                    fsid(&common)?,
+                    [m.dev(), m.ino(), link],
+                    pin
+                ])
+            } else {
+                json!(["excluded", project_id, root_path])
+            };
+            stamp.push(entry);
         }
-        "onboarding"=>c.query_row("SELECT json_array(m.mission_id,p.project_id,
+        let encoded = serde_json::to_string(&(
+            "captain-mounts-v1",
+            kind,
+            std::env::var_os("HOME").map(|h| digest(h.as_encoded_bytes())),
+            stamp,
+        ))
+        .map_err(|_| invalid_sqlx())?;
+        Ok(digest(encoded.as_bytes()))
+    })
+    .await
+    .map_err(|_| invalid_sqlx())?
+}
+async fn plan_grant_current_sqlx(
+    db: &mut SqliteConnection,
+    operation: &str,
+    selection: &str,
+) -> sqlx::Result<bool> {
+    let installed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='captain_attempts')",
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    if !installed {
+        return sqlx::query_scalar(PLAN_LEGACY_GRANT)
+            .bind(operation)
+            .bind(selection)
+            .fetch_one(db)
+            .await;
+    }
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT a.logical_id,a.registry_revision FROM captain_attempts a
+         JOIN plan_turns t ON t.request_id=a.logical_id JOIN plan_answer_selections s USING(request_id)
+         WHERE a.attempt_id=? AND t.status='running' AND s.selection_json=?",
+    )
+    .bind(operation)
+    .bind(selection)
+    .fetch_optional(&mut *db)
+    .await?;
+    match row {
+        Some((id, Some(revision))) => Ok(plan_registry_revision_sqlx(db, &id).await? == revision),
+        Some((_id, None)) => Ok(false),
+        None => {
+            // Only legacy fixture/legacy rows, never a superseded physical attempt.
+            let owns: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM captain_attempts WHERE logical_id=?)",
+            )
+            .bind(operation)
+            .fetch_one(&mut *db)
+            .await?;
+            if owns {
+                return Ok(false);
+            }
+            sqlx::query_scalar(PLAN_LEGACY_GRANT)
+                .bind(operation)
+                .bind(selection)
+                .fetch_one(db)
+                .await
+        }
+    }
+}
+const PARENT_STAMP_PLAN: &str =
+    "SELECT json_array(a.logical_id,a.attempt_id,a.registry_revision,a.inputs_revision,
+                a.project_ids,a.position) FROM captain_attempts a WHERE a.attempt_id=?";
+const PARENT_STAMP_ONBOARDING: &str = "SELECT json_array(m.mission_id,p.project_id,
             json_extract(p.document,'$.attempt'),json_extract(p.document,'$.branch'),json_extract(p.document,'$.base_commit'),
             json_extract(p.document,'$.worktree_identity'),json_extract(p.document,'$.permission_mode'),
             json_extract(p.document,'$.dispatch_binding'),json_extract(p.document,'$.catalog_revision'),
@@ -91,16 +229,47 @@ pub(super) fn parent_stamp(
             AND json_extract(p.document,'$.history[#-1].selection.configuration.agent_id')=json_extract(?2,'$.configuration.agent_id')
             AND json_extract(p.document,'$.history[#-1].selection.configuration.model') IS json_extract(?2,'$.configuration.model')
             AND json_extract(p.document,'$.history[#-1].selection.profile_id') IS json_extract(?2,'$.profile_id')
-            AND json_extract(p.document,'$.history[#-1].selection.configuration.options') IS json_extract(?2,'$.configuration.options')",
-            (parent,selection),|r|r.get(0)).optional()?,
-        "specify"=>c.query_row("SELECT json_array(t.turn_id,t.mission_id,a.conversation_id,t.selection,
+            AND json_extract(p.document,'$.history[#-1].selection.configuration.options') IS json_extract(?2,'$.configuration.options')";
+const PARENT_STAMP_SPECIFY: &str = "SELECT json_array(t.turn_id,t.mission_id,a.conversation_id,t.selection,
             t.revision_at_submit,g.spec_revision,g.approved_revision,g.build_id,s.phase,s.version,s.review_id,
             coalesce(s.resume_required,0),s.blocker,p.mode) FROM specify_turns t JOIN mission_approvals a USING(mission_id)
             LEFT JOIN mission_delivery_gate g USING(mission_id) LEFT JOIN lifecycle_state s ON s.build_id=g.build_id
             LEFT JOIN mission_permission_modes p USING(mission_id)
-            WHERE t.turn_id=? AND t.selection=? AND t.state='running' AND t.cancel_requested=0",
-            (parent,selection),|r|r.get(0)).optional()?,
-        _=>None,
+            WHERE t.turn_id=? AND t.selection=? AND t.state='running' AND t.cancel_requested=0";
+// Only this role's durable parent operation can supply authority; no attempt IDs
+// or paths from the recovery request are used to compose a provider grant.
+pub(super) async fn parent_stamp_sqlx(
+    db: &mut SqliteConnection,
+    scope: &str,
+    parent: &str,
+    selection: &str,
+) -> sqlx::Result<Option<String>> {
+    let raw: Option<String> = match scope {
+        "plan" => {
+            if !plan_grant_current_sqlx(&mut *db, parent, selection).await? {
+                return Ok(None);
+            }
+            sqlx::query_scalar(PARENT_STAMP_PLAN)
+                .bind(parent)
+                .fetch_optional(db)
+                .await?
+                .or_else(|| Some(json!(["legacy", parent, selection]).to_string()))
+        }
+        "onboarding" => {
+            sqlx::query_scalar(PARENT_STAMP_ONBOARDING)
+                .bind(parent)
+                .bind(selection)
+                .fetch_optional(db)
+                .await?
+        }
+        "specify" => {
+            sqlx::query_scalar(PARENT_STAMP_SPECIFY)
+                .bind(parent)
+                .bind(selection)
+                .fetch_optional(db)
+                .await?
+        }
+        _ => None,
     };
     Ok(raw.map(digest))
 }
@@ -294,126 +463,198 @@ impl Live {
             );
         }
     }
-    pub(super) fn db(&self) -> Db<Connection> {
-        db::open(self.host.root().join("host.sqlite3"), db::Policy::Delivery)
+    pub(super) fn db_path(&self) -> PathBuf {
+        self.host.root().join("host.sqlite3")
     }
-    pub(super) fn durable(&self, c: &Connection) -> Db<bool> {
-        let row=c.query_row("SELECT a.parent_stamp,a.assignment_stamp,a.policy_stamp FROM subagent_assignments a
-            JOIN subagent_runs s ON s.id=a.child_id WHERE s.id=?1 AND s.parent_scope=?2 AND s.parent_id=?3
-            AND s.parent_ordinal IS ?4 AND s.preset=?5 AND s.arguments=?6 AND s.title=?7 AND s.task=?8
-            AND a.parent_conversation=?9 AND a.mounts=?10 AND a.cancelled=0 AND a.selection_json=?11",
-            params![self.id,self.parent_scope.key(),self.parent,self.ordinal,self.preset(),self.args.to_string(),self.title(),
-                self.prompt(),self.conversation,self.mounts().to_string(),serde_json::to_string(&self.selection).map_err(|_|invalid())?],
-            |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?;
+    pub(super) async fn durable_sqlx(&self, db: &mut SqliteConnection) -> sqlx::Result<bool> {
+        let selection = serde_json::to_string(&self.selection).map_err(|_| invalid_sqlx())?;
+        let row: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT a.parent_stamp,a.assignment_stamp,a.policy_stamp FROM subagent_assignments a
+             JOIN subagent_runs s ON s.id=a.child_id WHERE s.id=?1 AND s.parent_scope=?2 AND s.parent_id=?3
+             AND s.parent_ordinal IS ?4 AND s.preset=?5 AND s.arguments=?6 AND s.title=?7 AND s.task=?8
+             AND a.parent_conversation=?9 AND a.mounts=?10 AND a.cancelled=0 AND a.selection_json=?11",
+        )
+        .bind(&self.id)
+        .bind(self.parent_scope.key())
+        .bind(&self.parent)
+        .bind(self.ordinal.map(i64::from))
+        .bind(self.preset())
+        .bind(self.args.to_string())
+        .bind(self.title())
+        .bind(self.prompt())
+        .bind(&self.conversation)
+        .bind(self.mounts().to_string())
+        .bind(&selection)
+        .fetch_optional(&mut *db)
+        .await?;
         let Some((parent, assignment, scope)) = row else {
             return Ok(false);
         };
         // A fixture/legacy Plan without a recorded position still runs once
         // under its live fence; it never acquires a recovery witness.
-        let selection = serde_json::to_string(&self.selection).map_err(|_| invalid())?;
-        let current = parent_stamp(c, self.parent_scope.key(), &self.parent, &selection)?;
+        let current =
+            parent_stamp_sqlx(db, self.parent_scope.key(), &self.parent, &selection).await?;
         Ok(current.as_deref() == Some(parent.as_str())
             && assignment == self.assignment()
             && self.current_scope().is_some_and(|v| v == scope))
     }
-    fn reserve(&self, initial: &str) -> Db<Option<Value>> {
-        let c = self.db()?;
-        let tx = db::begin_immediate(&c)?;
-        if self.stopped() {
-            return Err(invalid());
-        }
+    async fn reserve_sqlx(&self, initial: &str) -> sqlx::Result<Option<Value>> {
         let scope = self.parent_scope.key();
         let preset = self.preset();
         let args = self.args.to_string();
-        let saved: Option<(String, Option<String>, String, Option<u32>)> = tx
-            .query_row(
+        let title = self.title();
+        let prompt = self.prompt();
+        let mounts = self.mounts().to_string();
+        let assignment = self.assignment();
+        let started = int_encode(self.started)?;
+        let selection = serde_json::to_string(&self.selection).map_err(|_| invalid_sqlx())?;
+        let ordinal = self.ordinal.map(i64::from);
+        db::write_sqlite(&self.db_path(), db::Policy::Delivery, async |tx| {
+            if self.stopped() {
+                return Err(invalid_sqlx());
+            }
+            let saved: Option<(String, Option<String>, String, Option<i64>)> = sqlx::query_as(
                 "SELECT status,result_json,id,parent_ordinal FROM subagent_runs
-            WHERE parent_scope=? AND parent_id=? AND preset=? AND arguments=?",
-                params![scope, self.parent, preset, args],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                 WHERE parent_scope=? AND parent_id=? AND preset=? AND arguments=?",
             )
-            .optional()?;
-        if let Some((status, result, id, ordinal)) = saved {
-            if ordinal != self.ordinal {
-                return Err(invalid());
+            .bind(scope)
+            .bind(&self.parent)
+            .bind(preset)
+            .bind(&args)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((status, result, id, saved_ordinal)) = saved {
+                if saved_ordinal != ordinal {
+                    return Err(invalid_sqlx());
+                }
+                let Some(parent) =
+                    parent_stamp_sqlx(&mut *tx, scope, &self.parent, &selection).await?
+                else {
+                    return Err(invalid_sqlx());
+                };
+                let scope_stamp = self.current_scope().ok_or_else(invalid_sqlx)?;
+                let owns: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM subagent_assignments WHERE child_id=? AND
+                     selection_json=? AND parent_stamp=? AND policy_stamp=? AND parent_conversation=? AND cancelled=0)",
+                )
+                .bind(&id)
+                .bind(&selection)
+                .bind(&parent)
+                .bind(&scope_stamp)
+                .bind(&self.conversation)
+                .fetch_one(&mut *tx)
+                .await?;
+                if status != "completed" || !owns {
+                    return Err(invalid_sqlx());
+                }
+                let value: Value = serde_json::from_str(&result.ok_or_else(invalid_sqlx)?)
+                    .map_err(|_| invalid_sqlx())?;
+                if value["child_run_id"] != id
+                    || !value["summary"].is_string()
+                    || !value["truncated"].is_boolean()
+                {
+                    return Err(invalid_sqlx());
+                }
+                return Ok(Some(value));
             }
-            let selection = serde_json::to_string(&self.selection).map_err(|_| invalid())?;
-            let Some(parent) = parent_stamp(&tx, scope, &self.parent, &selection)? else {
-                return Err(invalid());
-            };
-            let scope = self.current_scope().ok_or_else(invalid)?;
-            let owns:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM subagent_assignments WHERE child_id=? AND
-                selection_json=? AND parent_stamp=? AND policy_stamp=? AND parent_conversation=? AND cancelled=0)",
-                params![id,selection,parent,scope,self.conversation],|r|r.get(0))?;
-            if status != "completed" || !owns {
-                return Err(invalid());
+            let n: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM subagent_runs WHERE parent_scope=? AND parent_id=?",
+            )
+            .bind(scope)
+            .bind(&self.parent)
+            .fetch_one(&mut *tx)
+            .await?;
+            if n >= MAX_CHILDREN as i64 {
+                return Err(invalid_sqlx());
             }
-            let value: Value =
-                serde_json::from_str(&result.ok_or_else(invalid)?).map_err(|_| invalid())?;
-            if value["child_run_id"] != id
-                || !value["summary"].is_string()
-                || !value["truncated"].is_boolean()
-            {
-                return Err(invalid());
-            }
-            return Ok(Some(value));
-        }
-        let n: usize = tx.query_row(
-            "SELECT count(*) FROM subagent_runs WHERE parent_scope=? AND parent_id=?",
-            (scope, &self.parent),
-            |r| r.get(0),
-        )?;
-        if n >= MAX_CHILDREN {
-            return Err(invalid());
-        }
-        let selection = serde_json::to_string(&self.selection).map_err(|_| invalid())?;
-        let stamp = parent_stamp(&tx, scope, &self.parent, &selection)?.ok_or_else(invalid)?;
-        tx.execute("INSERT INTO subagent_runs(id,parent_scope,parent_id,parent_ordinal,preset,arguments,title,task,status,started_ms)
-            VALUES(?,?,?,?,?,?,?,?,'running',?)",params![self.id,scope,self.parent,self.ordinal,preset,args,self.title(),self.prompt(),self.started])?;
-        tx.execute("INSERT INTO subagent_assignments(child_id,current_attempt,parent_conversation,parent_stamp,assignment_stamp,policy_stamp,selection_json,mounts)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![self.id,initial,self.conversation,stamp,self.assignment(),self.scope_stamp().ok_or_else(invalid)?,selection,self.mounts().to_string()])?;
-        tx.execute(
-            "INSERT INTO subagent_attempts(attempt_id,child_id,state) VALUES(?,?,'admitted')",
-            (initial, &self.id),
-        )?;
-        tx.commit()?;
-        Ok(None)
+            let stamp = parent_stamp_sqlx(&mut *tx, scope, &self.parent, &selection)
+                .await?
+                .ok_or_else(invalid_sqlx)?;
+            let policy_stamp = self.scope_stamp().ok_or_else(invalid_sqlx)?;
+            sqlx::query(
+                "INSERT INTO subagent_runs(id,parent_scope,parent_id,parent_ordinal,preset,arguments,title,task,status,started_ms)
+                 VALUES(?,?,?,?,?,?,?,?,'running',?)",
+            )
+            .bind(&self.id)
+            .bind(scope)
+            .bind(&self.parent)
+            .bind(ordinal)
+            .bind(preset)
+            .bind(&args)
+            .bind(&title)
+            .bind(&prompt)
+            .bind(started)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO subagent_assignments(child_id,current_attempt,parent_conversation,parent_stamp,assignment_stamp,policy_stamp,selection_json,mounts)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            )
+            .bind(&self.id)
+            .bind(initial)
+            .bind(&self.conversation)
+            .bind(&stamp)
+            .bind(&assignment)
+            .bind(&policy_stamp)
+            .bind(&selection)
+            .bind(&mounts)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO subagent_attempts(attempt_id,child_id,state) VALUES(?,?,'admitted')",
+            )
+            .bind(initial)
+            .bind(&self.id)
+            .execute(tx)
+            .await?;
+            Ok(None)
+        })
+        .await
     }
 }
-// Called by Grant::current. A legacy operation maps only to its matching
+const GRANT_INSTALLED: &str =
+    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='subagent_assignments')";
+const GRANT_ASSIGNMENT: &str =
+    "SELECT s.parent_scope,s.parent_id,a.parent_stamp,a.selection_json,a.current_attempt,
+     a.cancelled=0 AND s.status='running' AND x.state='executing' FROM subagent_assignments a
+     JOIN subagent_runs s ON s.id=a.child_id JOIN subagent_attempts x ON x.attempt_id=a.current_attempt
+     WHERE a.child_id=?";
+const GRANT_LEGACY: &str =
+    "SELECT EXISTS(SELECT 1 FROM subagent_runs WHERE id=? AND status='running')";
+// Called by Grant::current_sqlx. A legacy operation maps only to its matching
 // logical run; a superseded physical ID cannot take the legacy branch.
-pub(crate) fn grant_current(
-    c: &Connection,
+pub(crate) async fn grant_current_sqlx(
+    db: &mut SqliteConnection,
     op: &str,
     id: &str,
     selection: &AgentSelection,
-) -> Db<bool> {
-    let installed: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='subagent_assignments')",
-        [],
-        |r| r.get(0),
-    )?;
+) -> sqlx::Result<bool> {
+    let installed: bool = sqlx::query_scalar(GRANT_INSTALLED)
+        .fetch_one(&mut *db)
+        .await?;
     if installed {
-        let row:Option<(String,String,String,String,String,bool)>=c.query_row(
-            "SELECT s.parent_scope,s.parent_id,a.parent_stamp,a.selection_json,a.current_attempt,
-             a.cancelled=0 AND s.status='running' AND x.state='executing' FROM subagent_assignments a
-             JOIN subagent_runs s ON s.id=a.child_id JOIN subagent_attempts x ON x.attempt_id=a.current_attempt
-             WHERE a.child_id=?",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
+        let row: Option<(String, String, String, String, String, bool)> =
+            sqlx::query_as(GRANT_ASSIGNMENT)
+                .bind(id)
+                .fetch_optional(&mut *db)
+                .await?;
         if let Some((scope, parent, stamp, raw, current, ok)) = row {
             return Ok(ok
                 && current == op
                 && serde_json::to_string(selection).ok().as_ref() == Some(&raw)
-                && parent_stamp(c, &scope, &parent, &raw)?.as_deref() == Some(stamp.as_str()));
+                && parent_stamp_sqlx(db, &scope, &parent, &raw)
+                    .await?
+                    .as_deref()
+                    == Some(stamp.as_str()));
         }
     }
     if op != id {
         return Ok(false);
     }
-    c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM subagent_runs WHERE id=? AND status='running')",
-        [id],
-        |r| r.get(0),
-    )
+    sqlx::query_scalar(GRANT_LEGACY)
+        .bind(id)
+        .fetch_one(db)
+        .await
 }
 struct Fence(Weak<Live>, String);
 impl DomainDispatcher for Fence {
@@ -429,15 +670,15 @@ impl DomainDispatcher for Fence {
                 return false;
             }
             let op = self.1.clone();
-            tokio::task::spawn_blocking(move || {
-                l.db()
-                    .and_then(
-                        |c| Ok(l.durable(&c)? && grant_current(&c, &op, &l.id, &l.selection)?),
-                    )
-                    .unwrap_or(false)
-            })
-            .await
-            .unwrap_or(false)
+            let Ok(mut db) = db::connect_sqlite(&l.db_path(), db::Policy::Delivery).await else {
+                return false;
+            };
+            match l.durable_sqlx(&mut db).await {
+                Ok(true) => grant_current_sqlx(&mut db, &op, &l.id, &l.selection)
+                    .await
+                    .unwrap_or(false),
+                _ => false,
+            }
         })
     }
     fn dispatch<'a>(
@@ -450,30 +691,34 @@ impl DomainDispatcher for Fence {
         Box::pin(async { Err("No child domain tools".into()) })
     }
 }
-fn cancel(l: &Live) -> Db<()> {
-    let c = l.db()?;
-    let tx = db::begin_immediate(&c)?;
-    tx.execute(
-        "UPDATE subagent_assignments SET cancelled=1 WHERE child_id=? AND EXISTS
-        (SELECT 1 FROM subagent_runs WHERE id=?1 AND status!='completed')",
-        [&l.id],
-    )?;
-    tx.execute(
-        "UPDATE subagent_attempts SET state='cancelled' WHERE attempt_id=(SELECT current_attempt
-        FROM subagent_assignments WHERE child_id=? AND cancelled=1)",
-        [&l.id],
-    )?;
-    tx.execute("UPDATE subagent_runs SET status='interrupted',ended_ms=max(started_ms,?2) WHERE id=?1 AND status!='completed'",
-        (&l.id,db::activity::now()))?;
-    tx.commit()
-}
-pub(super) async fn lane<T: Send + 'static>(
-    f: impl FnOnce() -> Db<T> + Send + 'static,
-) -> Result<T, String> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|_| "Child storage interrupted")?
-        .map_err(|_| "Child storage unavailable".into())
+async fn cancel_sqlx(l: &Live) -> Result<(), String> {
+    let now_ms = int_encode(db::activity::now()).map_err(|_| "Child storage unavailable")?;
+    db::write_sqlite(&l.db_path(), db::Policy::Delivery, async |tx| {
+        sqlx::query(
+            "UPDATE subagent_assignments SET cancelled=1 WHERE child_id=? AND EXISTS
+             (SELECT 1 FROM subagent_runs WHERE id=?1 AND status!='completed')",
+        )
+        .bind(&l.id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE subagent_attempts SET state='cancelled' WHERE attempt_id=(SELECT current_attempt
+             FROM subagent_assignments WHERE child_id=? AND cancelled=1)",
+        )
+        .bind(&l.id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE subagent_runs SET status='interrupted',ended_ms=max(started_ms,?2) WHERE id=?1 AND status!='completed'",
+        )
+        .bind(&l.id)
+        .bind(now_ms)
+        .execute(tx)
+        .await?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| "Child storage unavailable".into())
 }
 enum Finish {
     Complete(Value),
@@ -488,12 +733,10 @@ pub(super) async fn run(
         return Err("Parent stopped".into());
     }
     let mut op = Uuid::new_v4().to_string();
-    if let Some(done) = lane({
-        let l = l.clone();
-        let initial = op.clone();
-        move || l.reserve(&initial)
-    })
-    .await?
+    if let Some(done) = l
+        .reserve_sqlx(&op)
+        .await
+        .map_err(|_| "Child storage unavailable")?
     {
         return Ok(done);
     }
@@ -518,11 +761,7 @@ pub(super) async fn run(
             }
         }
     }
-    lane({
-        let l = l.clone();
-        move || cancel(&l)
-    })
-    .await?;
+    cancel_sqlx(&l).await?;
     Err("Parent stopped before child completion".into())
 }
 async fn execute(l: &Arc<Live>, op: &str, witness: Option<PiPreOffer>) -> Result<Finish, String> {
@@ -570,22 +809,43 @@ async fn execute(l: &Arc<Live>, op: &str, witness: Option<PiPreOffer>) -> Result
     let op = op.to_owned();
     let cwd_id = if session.is_some() { &l.id } else { &op };
     let cwd = l.host.root().join(format!("subagent-{cwd_id}"));
-    let allowed=lane({let l=l.clone();let op=op.clone();let cwd=cwd.clone();move||{
-        if replacement {if !l.pins_available()||super::super::super::roles::private_empty(&cwd).is_err(){return Ok(false)}}
-        else if fs::DirBuilder::new().mode(0o700).create(&cwd).is_err(){return Ok(false)}
-        let c=l.db()?;let tx=db::begin_immediate(&c)?;
-        if l.stopped()||!l.durable(&tx)?{return Ok(false)}
-        let ok=tx.execute("UPDATE subagent_attempts SET state='executing' WHERE attempt_id=?1 AND state='admitted'
-            AND child_id IN (SELECT a.child_id FROM subagent_assignments a JOIN subagent_runs s ON s.id=a.child_id
-            WHERE a.child_id=?2 AND a.current_attempt=?1 AND a.cancelled=0 AND s.status='running')",(&op,&l.id))?==1;
-        tx.commit()?;Ok(ok)
-    }}).await?;
-    if !allowed || !l.live().await {
-        lane({
-            let l = l.clone();
-            move || cancel(&l)
+    let dir_ok = tokio::task::spawn_blocking({
+        let l = l.clone();
+        let cwd = cwd.clone();
+        move || {
+            if replacement {
+                l.pins_available() && super::super::super::roles::private_empty(&cwd).is_ok()
+            } else {
+                fs::DirBuilder::new().mode(0o700).create(&cwd).is_ok()
+            }
+        }
+    })
+    .await
+    .map_err(|_| "Child storage interrupted")?;
+    let allowed = if dir_ok {
+        db::write_sqlite(&l.db_path(), db::Policy::Delivery, async |tx| {
+            if l.stopped() || !l.durable_sqlx(&mut *tx).await? {
+                return Ok(false);
+            }
+            let changed = sqlx::query(
+                "UPDATE subagent_attempts SET state='executing' WHERE attempt_id=?1 AND state='admitted'
+                 AND child_id IN (SELECT a.child_id FROM subagent_assignments a JOIN subagent_runs s ON s.id=a.child_id
+                 WHERE a.child_id=?2 AND a.current_attempt=?1 AND a.cancelled=0 AND s.status='running')",
+            )
+            .bind(&op)
+            .bind(&l.id)
+            .execute(tx)
+            .await?
+            .rows_affected();
+            Ok(changed == 1)
         })
-        .await?;
+        .await
+        .map_err(|_| "Child storage unavailable")?
+    } else {
+        false
+    };
+    if !allowed || !l.live().await {
+        cancel_sqlx(l).await?;
         return Ok(Finish::Failed);
     }
     let port = (l.bind)(&l.host, &op, l.selection.clone(), cfg, session);
@@ -618,17 +878,29 @@ async fn execute(l: &Arc<Live>, op: &str, witness: Option<PiPreOffer>) -> Result
             }
             if saved.is_none_or(|t| t.elapsed() >= Duration::from_millis(200)) {
                 saved = Some(Instant::now());
-                let (l, op, part) = (l.clone(), op.clone(), reply.clone());
-                let _=lane(move||{
-                    let c=l.db()?;let tx=db::begin_immediate(&c)?;
-                    if tx.execute("UPDATE subagent_attempts SET reply=?2 WHERE attempt_id=?1 AND state='executing'",
-                        (&op,&part))?==1{
-                        tx.execute("UPDATE subagent_runs SET reply=?2 WHERE id=?1 AND status='running'
-                            AND EXISTS(SELECT 1 FROM subagent_assignments WHERE child_id=?1 AND current_attempt=?3 AND cancelled=0)",
-                            (&l.id,&part,&op))?;
+                let _ = db::write_sqlite(&l.db_path(), db::Policy::Delivery, async |tx| {
+                    let changed = sqlx::query(
+                        "UPDATE subagent_attempts SET reply=?2 WHERE attempt_id=?1 AND state='executing'",
+                    )
+                    .bind(&op)
+                    .bind(&reply)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                    if changed == 1 {
+                        sqlx::query(
+                            "UPDATE subagent_runs SET reply=?2 WHERE id=?1 AND status='running'
+                             AND EXISTS(SELECT 1 FROM subagent_assignments WHERE child_id=?1 AND current_attempt=?3 AND cancelled=0)",
+                        )
+                        .bind(&l.id)
+                        .bind(&reply)
+                        .bind(&op)
+                        .execute(tx)
+                        .await?;
                     }
-                    tx.commit()
-                }).await;
+                    Ok(())
+                })
+                .await;
             }
         }
         (reply, truncated)
@@ -673,28 +945,89 @@ async fn execute(l: &Arc<Live>, op: &str, witness: Option<PiPreOffer>) -> Result
         "The provider may have accepted the prompt or run a tool. Replay is unsafe."
     };
     let ended = db::activity::now().max(l.started);
-    let outcome=lane({let l=l.clone();let op=op.clone();let reply=reply.clone();move||{
-        let c=l.db()?;let tx=db::begin_immediate(&c)?;
-        let live=live && !l.stopped() && l.durable(&tx)? && grant_current(&tx,&op,&l.id,&l.selection)?;
-        let proof=proof.filter(|_|live);
-        let (state,status)=if !live{("cancelled","interrupted")}else if ok{("completed","completed")}
-            else if proof.is_some() && recovery::no_effects(&tx,&op)?{("pre_offer","interrupted")}else{("ambiguous","failed")};
-        let value=json!({"summary":reply,"child_run_id":l.id,"truncated":truncated});
-        let (cp,position,progress)=if state=="completed" && let Some(cp)=native.completed.get(){
-            let state=instructions::accepted_state(&prior_state,&native,delivery);
-            let position=SessionPosition{covered_exchange:op.clone(),..pos};
-            (Some(json!(cp).to_string()),Some(json!(position).to_string()),Some(json!(state).to_string()))
-        }else{(None,None,None)};
-        if tx.execute("UPDATE subagent_attempts SET state=?2,reply=?3,witness=?4,checkpoint=?5,position=?6,continuity=?7,blocker=?9
-            WHERE attempt_id=?1 AND state='executing' AND EXISTS(SELECT 1 FROM subagent_assignments
-            WHERE child_id=?8 AND current_attempt=?1 AND cancelled=0)",
-            params![op,state,reply,proof.map(|p|json!(p).to_string()),cp,position,progress,l.id,(state=="ambiguous").then_some(blocked)])?!=1{return Err(invalid())}
-        if state=="cancelled"{tx.execute("UPDATE subagent_assignments SET cancelled=1 WHERE child_id=?",[&l.id])?;}
-        db::activity::finish(&tx,Scope::Subagent,&op)?;
-        if tx.execute("UPDATE subagent_runs SET status=?2,reply=?3,result_json=?4,ended_ms=?5
-            WHERE id=?1 AND status='running'",params![l.id,status,reply,(state=="completed").then(||value.to_string()),ended])?!=1{return Err(invalid())}
-        tx.commit()?;Ok(match state{"completed"=>Finish::Complete(value),"pre_offer"=>Finish::Park,_=>Finish::Failed})
-    }}).await?;
+    let ended_ms = int_encode(ended).map_err(|_| "Child storage unavailable")?;
+    let outcome = db::write_sqlite(&l.db_path(), db::Policy::Delivery, async |tx| {
+        let live = live
+            && !l.stopped()
+            && l.durable_sqlx(&mut *tx).await?
+            && grant_current_sqlx(&mut *tx, &op, &l.id, &l.selection).await?;
+        let proof = proof.filter(|_| live);
+        let (state, status) = if !live {
+            ("cancelled", "interrupted")
+        } else if ok {
+            ("completed", "completed")
+        } else if proof.is_some() && recovery::no_effects_sqlx(&mut *tx, &op).await? {
+            ("pre_offer", "interrupted")
+        } else {
+            ("ambiguous", "failed")
+        };
+        let value = json!({"summary":reply,"child_run_id":l.id,"truncated":truncated});
+        let (cp, position, progress) = if state == "completed"
+            && let Some(cp) = native.completed.get()
+        {
+            let state = instructions::accepted_state(&prior_state, &native, delivery);
+            let position = SessionPosition {
+                covered_exchange: op.clone(),
+                ..pos
+            };
+            (
+                Some(json!(cp).to_string()),
+                Some(json!(position).to_string()),
+                Some(json!(state).to_string()),
+            )
+        } else {
+            (None, None, None)
+        };
+        let changed = sqlx::query(
+            "UPDATE subagent_attempts SET state=?2,reply=?3,witness=?4,checkpoint=?5,position=?6,continuity=?7,blocker=?9
+             WHERE attempt_id=?1 AND state='executing' AND EXISTS(SELECT 1 FROM subagent_assignments
+             WHERE child_id=?8 AND current_attempt=?1 AND cancelled=0)",
+        )
+        .bind(&op)
+        .bind(state)
+        .bind(&reply)
+        .bind(proof.map(|p| json!(p).to_string()))
+        .bind(cp)
+        .bind(position)
+        .bind(progress)
+        .bind(&l.id)
+        .bind((state == "ambiguous").then_some(blocked))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if changed != 1 {
+            return Err(invalid_sqlx());
+        }
+        if state == "cancelled" {
+            sqlx::query("UPDATE subagent_assignments SET cancelled=1 WHERE child_id=?")
+                .bind(&l.id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        db::activity::finish_sqlx(&mut *tx, Scope::Subagent, &op).await?;
+        let updated = sqlx::query(
+            "UPDATE subagent_runs SET status=?2,reply=?3,result_json=?4,ended_ms=?5
+             WHERE id=?1 AND status='running'",
+        )
+        .bind(&l.id)
+        .bind(status)
+        .bind(&reply)
+        .bind((state == "completed").then(|| value.to_string()))
+        .bind(ended_ms)
+        .execute(tx)
+        .await?
+        .rows_affected();
+        if updated != 1 {
+            return Err(invalid_sqlx());
+        }
+        Ok(match state {
+            "completed" => Finish::Complete(value),
+            "pre_offer" => Finish::Park,
+            _ => Finish::Failed,
+        })
+    })
+    .await
+    .map_err(|_| "Child storage unavailable")?;
     let st = match &outcome {
         Finish::Complete(_) => ToolStatus::Completed,
         Finish::Park => ToolStatus::Interrupted,

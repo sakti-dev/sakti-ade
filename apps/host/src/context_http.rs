@@ -9,12 +9,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::db::{self, Policy};
+use crate::db::{self, Policy, conversation_context::queries};
 
 pub(crate) fn router(root: PathBuf) -> Router {
     Router::new()
@@ -49,18 +49,10 @@ async fn context(
     if page.after_tool.is_some_and(|after| after < 0) {
         return Err(error(StatusCode::BAD_REQUEST, "invalid_tool_cursor"));
     }
-    let value = tokio::task::spawn_blocking(move || {
-        let mut db = db::open(root.join("host.sqlite3"), Policy::Observation)?;
-        let tx = db.transaction()?;
-        let value = read(&tx, &operation, page.after_tool.unwrap_or_default())?;
-        tx.commit()?;
-        Ok::<_, rusqlite::Error>(value)
-    })
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .ok_or_else(|| error(StatusCode::SERVICE_UNAVAILABLE, "context_unavailable"))?
-    .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown_operation"))?;
+    let value = read_context(root, &operation, page.after_tool.unwrap_or_default())
+        .await
+        .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "context_unavailable"))?
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown_operation"))?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response())
 }
 
@@ -69,32 +61,6 @@ async fn context(
 struct RawCursor {
     after: Option<u64>,
 }
-
-// Check immutable operation identities/selections only; never materialize conversation text
-// or scan native session files to manufacture an apparent historical capture.
-const RAW_KNOWN: &str = r#"
-SELECT json_extract(selection,'$.agent_id') FROM conversation_context_inputs WHERE operation_id=?1
-UNION ALL SELECT json_extract(coalesce(m.selection,k.selection_json),'$.configuration.agent_id')
- FROM worker_runs w LEFT JOIN worker_operation_models m USING(operation_id) LEFT JOIN worker_control k ON k.attempt_id=w.attempt_id WHERE w.operation_id=?1
-UNION ALL SELECT json_extract(selection,'$.configuration.agent_id') FROM specify_turns WHERE turn_id=?1
-UNION ALL SELECT json_extract(a.selection_json,'$.configuration.agent_id') FROM mission_attempts m
- JOIN mission_approvals a USING(mission_id) WHERE m.attempt_id=?1
-UNION ALL SELECT json_extract(s.selection_json,'$.configuration.agent_id') FROM plan_turns p
- LEFT JOIN plan_answer_selections s USING(request_id) WHERE p.request_id=?1
-UNION ALL SELECT json_extract(s.selection_json,'$.configuration.agent_id') FROM captain_attempts c
- LEFT JOIN plan_answer_selections s ON s.request_id=c.logical_id WHERE c.attempt_id=?1
-UNION ALL SELECT coalesce(json_extract(n.selection,'$.configuration.agent_id'),json_extract(m.selection_json,'$.configuration.agent_id'))
- FROM verify_runs v LEFT JOIN verify_native_attempts n USING(run_id) LEFT JOIN verify_chat_attempts a USING(run_id)
- LEFT JOIN verify_chat_messages m ON m.ordinal=a.ordinal WHERE v.run_id=?1
-UNION ALL SELECT json_extract(s.selection_json,'$.configuration.agent_id') FROM subagent_attempts a
- JOIN subagent_assignments s USING(child_id) WHERE a.attempt_id=?1
-UNION ALL SELECT json_extract(s.selection,'$.configuration.agent_id') FROM assessment_attempts a
- JOIN assessment_sessions s ON s.id=a.session WHERE a.id=?1
-UNION ALL SELECT json_extract(h.value,'$.selection.configuration.agent_id') FROM project_onboarding o,
- json_each(o.document,'$.history') h WHERE json_extract(h.value,'$.turn_id')=?1 OR EXISTS(
- SELECT 1 FROM json_each(h.value,'$.continuation_ids') ids WHERE ids.value=?1)
-UNION ALL SELECT NULL FROM project_onboarding WHERE json_extract(document,'$.attempt')=?1
-LIMIT 1"#;
 
 async fn raw_context(
     State(root): State<PathBuf>,
@@ -124,28 +90,41 @@ async fn raw_context(
         );
     }
     let op = id.to_string();
-    let result=tokio::task::spawn_blocking(move||{
-        let mut c=db::open(root.join("host.sqlite3"),Policy::Observation)?;
-        let tx=c.transaction()?;
-        let result=if let Some(page)=db::conversation_context::raw::page(&tx,&op,after)?{ Some(page) }
-        else{
-            let runtime:Option<Option<String>>=tx.query_row(RAW_KNOWN,[&op],|r|r.get(0)).optional()?;
-            runtime.map(|name|{
-                let rt=name.as_deref().filter(|v|matches!(*v,"pi"|"codex"|"mistral-vibe"));
-                let status=if name.is_some() && rt.is_none(){"unsupported"}else{"not_recorded"};
-                json!({"operation_id":op,"runtime":rt,"capture_status":status,"events":[],"next_after":null})
-            })
-        };
-        tx.commit()?; Ok::<_,rusqlite::Error>(result)
-    }).await;
-    match result {
-        Ok(Ok(Some(value))) => respond(StatusCode::OK, value),
-        Ok(Ok(None)) => respond(StatusCode::NOT_FOUND, json!({"code":"unknown_operation"})),
+    // The cursor limit above keeps this conversion within both SQLite and JS integer bounds.
+    match read_raw(root, &op, after as i64).await {
+        Ok(Some(value)) => respond(StatusCode::OK, value),
+        Ok(None) => respond(StatusCode::NOT_FOUND, json!({"code":"unknown_operation"})),
         _ => respond(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"code":"context_unavailable"}),
         ),
     }
+}
+
+async fn read_raw(root: PathBuf, op: &str, after: i64) -> sqlx::Result<Option<Value>> {
+    let mut db = db::connect_sqlite(&root.join("host.sqlite3"), Policy::Observation).await?;
+    let mut tx = db.begin().await?;
+    let result = if let Some(page) = db::conversation_context::raw::page(&mut tx, op, after).await?
+    {
+        Some(page)
+    } else {
+        // Use saved inputs and operation identities for known turns without captures.
+        queries::raw_known::Query { operation_id: op }
+            .run(&mut *tx)
+            .await?
+            .map(|row| {
+                let name = row.runtime.as_deref();
+                let runtime = name.filter(|v| matches!(*v, "pi" | "codex" | "mistral-vibe"));
+                let status = if name.is_some() && runtime.is_none() {
+                    "unsupported"
+                } else {
+                    "not_recorded"
+                };
+                json!({"operation_id":op,"runtime":runtime,"capture_status":status,"events":[],"next_after":null})
+            })
+    };
+    tx.commit().await?;
+    Ok(result)
 }
 
 #[derive(Deserialize)]
@@ -162,140 +141,120 @@ async fn worker_operations(
     let attempt = Uuid::parse_str(&attempt)
         .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid_attempt_id"))?
         .to_string();
-    let value = tokio::task::spawn_blocking(move || {
-        let db = db::open(root.join("host.sqlite3"), Policy::Observation)?;
-        read_worker_operations(&db, &attempt, page.after_generation)
-    })
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .ok_or_else(|| error(StatusCode::SERVICE_UNAVAILABLE, "context_unavailable"))?
-    .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown_attempt"))?;
+    let load = async {
+        let mut db = db::connect_sqlite(&root.join("host.sqlite3"), Policy::Observation).await?;
+        read_worker_operations(&mut db, &attempt, page.after_generation).await
+    };
+    let value = load
+        .await
+        .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "context_unavailable"))?
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown_attempt"))?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response())
 }
 
-fn read_worker_operations(
-    db: &Connection,
+async fn read_worker_operations(
+    db: &mut SqliteConnection,
     attempt: &str,
     after: u32,
-) -> rusqlite::Result<Option<Value>> {
-    let exists = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM lifecycle_worker_attempts WHERE attempt_id=?1)",
-        [attempt],
-        |row| row.get::<_, bool>(0),
-    )?;
-    if !exists {
+) -> sqlx::Result<Option<Value>> {
+    let attempt_exists = queries::worker_attempt_exists::Query {
+        attempt_id: attempt,
+    }
+    .run(&mut *db)
+    .await?
+    .is_some();
+    if !attempt_exists {
         return Ok(None);
     }
     const LIMIT: usize = 64;
-    let mut query = db.prepare(
-        "SELECT operation_id,generation FROM worker_runs
-         WHERE attempt_id=?1 AND generation>?2 ORDER BY generation LIMIT ?3",
-    )?;
-    let mut operations = query
-        .query_map(params![attempt, after, LIMIT + 1], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut operations = queries::worker_operations::Query {
+        attempt_id: attempt,
+        after: i64::from(after),
+        limit: LIMIT as i64 + 1,
+    }
+    .run(db)
+    .await?;
     let next = if operations.len() > LIMIT {
         operations.pop();
-        operations.last().map(|(_, generation)| *generation)
+        operations.last().map(|row| row.generation)
     } else {
         None
     };
-    let operations: Vec<_> = operations
+    let operations = operations
         .into_iter()
-        .map(|(operation, generation)| json!({"operation_id":operation,"generation":generation}))
-        .collect();
+        .map(|row| {
+            let operation = row
+                .operation_id
+                .ok_or_else(|| sqlx::Error::Decode(Box::new(sqlx::error::UnexpectedNullError)))?;
+            let generation = u32::try_from(row.generation)
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+            Ok(json!({"operation_id":operation,"generation":generation}))
+        })
+        .collect::<sqlx::Result<Vec<_>>>()?;
     Ok(Some(
         json!({"operations":operations,"next_after_generation":next}),
     ))
 }
 
-const TRANSCRIPT: &str = "
-SELECT json_object('role','captain','user',user_text,'assistant',assistant_text,'state',status,'error',error_code)
-  FROM plan_turns WHERE request_id=?1
-UNION ALL
-SELECT json_object('role','leader','user',prompt,'assistant',reply,'state',state,'error',error)
-  FROM specify_turns WHERE turn_id=?1
-UNION ALL
-SELECT json_object('role','leader','assistant',reply,'state',state,'error',error_code)
-  FROM mission_attempts WHERE attempt_id=?1
-UNION ALL
-SELECT json_object('role','worker','attempt_id',w.attempt_id,'user',m.text,'assistant',w.output,
-                   'state',m.status,'dispatch',w.dispatch,'reaped',json(iif(w.reaped=1,'true','false')),'error',w.error_code)
-  FROM worker_runs w LEFT JOIN worker_chat_messages m ON m.operation_id=w.operation_id
-  WHERE w.operation_id=?1
-UNION ALL
-SELECT json_object('role','verify','user',m.text,'assistant',v.partial_text,
-                   'state',v.state,'dispatch',v.dispatch,'error',v.error_code)
-  FROM verify_runs v LEFT JOIN verify_chat_attempts a ON a.run_id=v.run_id
-  LEFT JOIN verify_chat_messages m ON m.ordinal=a.ordinal WHERE v.run_id=?1
-LIMIT 1";
-
 const TOOL_PAGE: usize = 16;
 
-fn read(db: &Connection, operation: &str, after: i64) -> rusqlite::Result<Option<Value>> {
-    let transcript: Option<String> = db
-        .query_row(TRANSCRIPT, [operation], |row| row.get(0))
-        .optional()?;
-    let input: Option<String> = db
-        .query_row(
-            "SELECT json_object('purpose',purpose,'captured_ms',captured_ms,'selection',json(selection),
-                                'effective_model',effective_model,'host_instructions',instructions,'adapter_input',json(input),'usage',json(usage),
-                                'instruction_delivery',d.instruction_delivery,'instruction_refresh_reason',d.instruction_refresh_reason,
-                                'session_transition',d.session_transition)
-             FROM conversation_context_inputs i LEFT JOIN conversation_context_delivery d ON d.input_ordinal=i.ordinal
-             WHERE i.operation_id=?1 ORDER BY i.ordinal DESC LIMIT 1",
-            [operation],
-            |row| row.get(0),
-        )
-        .optional()?;
+async fn read_context(root: PathBuf, operation: &str, after: i64) -> sqlx::Result<Option<Value>> {
+    let mut db = db::connect_sqlite(&root.join("host.sqlite3"), Policy::Observation).await?;
+    let mut tx = db.begin().await?;
+    let query = queries::transcript::Query {
+        operation_id: operation,
+    };
+    let transcript = query
+        .run(&mut *tx)
+        .await?
+        .map(|row| decode(&row.transcript))
+        .transpose()?;
+    let input = queries::prepared_input::Query {
+        operation_id: operation,
+    }
+    .run(&mut *tx)
+    .await?
+    .map(|row| decode(&row.prepared_input))
+    .transpose()?;
     if transcript.is_none() && input.is_none() {
         return Ok(None);
     }
 
-    let mut query = db.prepare(
-        "SELECT t.ordinal,json_object('id',t.ordinal,'name',t.tool,'started_ms',t.started_ms,
-                                     'ended_ms',t.ended_ms,'status',t.status,
-                                     'arguments',json(t.arguments),'result',json(t.result))
-         FROM conversation_context_inputs i JOIN conversation_context_tools t ON t.input_ordinal=i.ordinal
-         WHERE i.operation_id=?1 AND t.ordinal>?2 ORDER BY t.ordinal LIMIT ?3",
-    )?;
-    let mut tools = query
-        .query_map(params![operation, after, TOOL_PAGE + 1], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut tools = queries::context_tools::Query {
+        operation_id: operation,
+        after,
+        limit: TOOL_PAGE as i64 + 1,
+    }
+    .run(&mut *tx)
+    .await?;
     let next = if tools.len() > TOOL_PAGE {
         tools.pop();
-        tools.last().map(|(id, _)| *id)
+        tools.last().map(|row| row.ordinal)
     } else {
         None
     };
     let tools = tools
         .into_iter()
-        .map(|(_, raw)| decode(&raw))
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let worker_activity: Option<String> = db.query_row(
-        "SELECT json_object('started_ms',r.started_ms,'ended_ms',r.ended_ms,'tools',json((
-             SELECT json_group_array(json_object('id',ordinal,'kind',kind,'path',path,'status',status) ORDER BY ordinal)
-             FROM worker_activity_tools WHERE operation_id=r.operation_id
-         ))) FROM worker_activity_runs r WHERE r.operation_id=?1",
-        [operation], |row| row.get(0),
-    ).optional()?;
+        .map(|row| decode(&row.tool))
+        .collect::<sqlx::Result<Vec<_>>>()?;
+    let worker_activity = queries::worker_activity::Query {
+        operation_id: operation,
+    }
+    .run(&mut *tx)
+    .await?
+    .map(|row| decode(&row.worker_activity))
+    .transpose()?;
+    tx.commit().await?;
     Ok(Some(json!({
         "operation_id": operation,
-        "transcript": transcript.as_deref().map(decode).transpose()?,
-        "prepared_input": input.as_deref().map(decode).transpose()?,
+        "transcript": transcript,
+        "prepared_input": input,
         "sakti_tool_calls": tools,
         "next_after_tool": next,
-        "worker_activity": worker_activity.as_deref().map(decode).transpose()?,
+        "worker_activity": worker_activity,
     })))
 }
 
-fn decode(raw: &str) -> rusqlite::Result<Value> {
-    serde_json::from_str(raw).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
-    })
+fn decode(raw: &str) -> sqlx::Result<Value> {
+    serde_json::from_str(raw).map_err(|error| sqlx::Error::Decode(Box::new(error)))
 }

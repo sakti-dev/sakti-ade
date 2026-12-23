@@ -19,7 +19,9 @@ use crate::{
 };
 
 pub(crate) use http::router;
-pub(crate) use store::{SCHEMA, assessment_input, assessment_pins};
+#[cfg(test)]
+pub(crate) use store::SCHEMA;
+pub(crate) use store::{assessment_input_sqlx, assessment_pins};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Conflict {
@@ -112,8 +114,8 @@ const DB: Error = Error("store_unavailable");
 const STALE: Error = Error("stale_state");
 const INVALID: Error = Error("invalid_request");
 
-impl From<rusqlite::Error> for Error {
-    fn from(_: rusqlite::Error) -> Self {
+impl From<reylo::sqlx::Error> for Error {
+    fn from(_: reylo::sqlx::Error) -> Self {
         DB
     }
 }
@@ -126,11 +128,15 @@ fn id(raw: &str) -> Res<String> {
     Ok(u.to_string())
 }
 
-pub(crate) fn open(root: PathBuf, repair: RepairPort) -> Result<Service, String> {
-    crate::builds::git::exact(&root).map_err(|_| DB.0)?;
+pub(crate) async fn open(root: PathBuf, repair: RepairPort) -> Result<Service, String> {
+    let check_root = root.clone();
+    tokio::task::spawn_blocking(move || crate::builds::git::exact(&check_root).map(|_| ()))
+        .await
+        .map_err(|_| DB.0)?
+        .map_err(|_| DB.0)?;
     // Even queued work from a previous Host needs explicit re-approval. Do not race
     // the Build startup audit by checking repositories until the pump is mounted.
-    store::park(&root).map_err(|e| e.0)?;
+    store::park(&root).await.map_err(|_| DB.0)?;
     Ok(Service {
         root: Arc::new(root),
         repair,
@@ -147,7 +153,11 @@ impl Service {
     pub(crate) async fn run_pending(&self, stop: Stop) -> Result<(), String> {
         let _owner = self.owner.try_lock().map_err(|_| "merge_in_progress")?;
         while !stopping(&stop) {
-            if let Some(job) = self.db(store::claim).await.map_err(|e| e.0)? {
+            if let Some(job) = self
+                .write(|db| Box::pin(store::claim(db)))
+                .await
+                .map_err(|e| e.0)?
+            {
                 let input = &job.scope.input;
                 tracing::info!(event = "merge_operation_started", mission_id = %input.build.mission_id,
                     build_id = %input.build.build_id, review_id = %input.review_id,
@@ -156,9 +166,11 @@ impl Service {
                     Ok(()) => {}
                     Err(Error("stale_state")) => {
                         let stale = job.clone();
-                        self.db(move |db| store::quarantine(db, &stale))
-                            .await
-                            .map_err(|e| e.0)?;
+                        self.write(move |db| {
+                            Box::pin(async move { store::quarantine(db, &stale).await })
+                        })
+                        .await
+                        .map_err(|e| e.0)?;
                     }
                     Err(e) => {
                         tracing::error!(event = "merge_operation_failed", mission_id = %input.build.mission_id,
@@ -179,15 +191,18 @@ impl Service {
 
     async fn log_outcome(&self, job: &Job) {
         let operation = job.id.clone();
-        let state = self
-            .db(move |db| {
-                Ok(db.query_row(
-                    "SELECT state FROM mission_merge_operations WHERE operation_id=?",
-                    [&operation],
-                    |row| row.get::<_, String>(0),
-                )?)
-            })
-            .await;
+        let state = async {
+            use crate::db::{self, Policy};
+            let mut db =
+                db::connect_sqlite(&self.root.join("host.sqlite3"), Policy::Observation).await?;
+            reylo::sqlx::query_scalar::<_, String>(
+                "SELECT state FROM mission_merge_operations WHERE operation_id=?",
+            )
+            .bind(operation)
+            .fetch_one(&mut db)
+            .await
+        }
+        .await;
         let input = &job.scope.input;
         match state.as_deref() {
             Ok(state @ ("done" | "awaiting_approval")) => {
@@ -198,8 +213,8 @@ impl Service {
             Ok(state) => tracing::warn!(event = "merge_operation_stopped",
                 mission_id = %input.build.mission_id, build_id = %input.build.build_id,
                 review_id = %input.review_id, operation_id = %job.id, state),
-            Err(e) => {
-                tracing::error!(event = "merge_outcome_unavailable", operation_id = %job.id, code = e.0)
+            Err(_) => {
+                tracing::error!(event = "merge_outcome_unavailable", operation_id = %job.id, code = DB.0)
             }
         }
     }

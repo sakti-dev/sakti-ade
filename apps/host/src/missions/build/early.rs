@@ -388,7 +388,13 @@ impl Builds {
                     return Err(E::WorktreeChanged);
                 }
                 let (bid, pid) = (b.build_id.clone(), p.project_id.clone());
-                let (raw,stamp):(String,String)=self.db(move|c|Ok(c.query_row("SELECT location,directory_id FROM build_members WHERE build_id=? AND project_id=?",rusqlite::params![bid,pid],|r|Ok((r.get(0)?,r.get(1)?)))?)).await.map_err(|_|E::WorktreeChanged)?;
+                let mut db = super::store::connect_sqlx(&self.data)
+                    .await
+                    .map_err(|_| E::WorktreeChanged)?;
+                let (raw, stamp): (String, String) = reylo::sqlx::query_as(
+                    "SELECT location,directory_id FROM build_members WHERE build_id=? AND project_id=?",
+                ).bind(bid).bind(pid).fetch_one(&mut db).await.map_err(|_| E::WorktreeChanged)?;
+                drop(db);
                 let loc: git::Location =
                     serde_json::from_str(&raw).map_err(|_| E::WorktreeChanged)?;
                 let actual = git::location(

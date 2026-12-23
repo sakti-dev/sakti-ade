@@ -6,9 +6,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use reylo::sqlx::Connection as _;
 use sakti_protocol::{
     AGENT_PREFERENCES_PATH, AGENT_PROFILES_PATH, AGENT_ROLE_CAPABILITIES_PATH, AGENTS_PATH,
-    CreateAgentProfile, RecordAgentSelection, UpdateAgentPreferences,
+    AgentDescriptor, CreateAgentProfile, RecordAgentSelection, UpdateAgentPreferences,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -115,24 +116,26 @@ async fn catalog(State(service): State<Agents>) -> Outcome<Response> {
     Ok(response(StatusCode::OK, catalog))
 }
 
+async fn model_preference_agent(service: &Agents, id: String) -> Outcome<AgentDescriptor> {
+    service
+        .0
+        .discovery
+        .catalog()
+        .await?
+        .agents
+        .into_iter()
+        .find(|agent| agent.agent_id == id)
+        .ok_or(Fault::Unknown)
+}
+
 async fn model_preferences_get(
     State(service): State<Agents>,
     Path(id): Path<String>,
 ) -> Outcome<Response> {
     validation::agent_id(&id)?;
-    let prefs = service
-        .run(move |db, catalog| {
-            if !catalog
-                .catalog()
-                .agents
-                .iter()
-                .any(|agent| agent.agent_id == id)
-            {
-                return Err(Fault::Unknown);
-            }
-            model_preferences::get(db, &id)
-        })
-        .await?;
+    let mut db = service.connect().await?;
+    let agent = model_preference_agent(&service, id).await?;
+    let prefs = model_preferences::get(&mut db, &agent.agent_id).await?;
     Ok(response(StatusCode::OK, prefs))
 }
 
@@ -143,40 +146,30 @@ async fn model_preferences_put(
 ) -> Outcome<Response> {
     validation::agent_id(&id)?;
     let input = body(request).await?;
-    let prefs = service
-        .run(move |db, catalog| {
-            let agent = catalog
-                .catalog()
-                .agents
-                .into_iter()
-                .find(|agent| agent.agent_id == id)
-                .ok_or(Fault::Unknown)?;
-            model_preferences::save(db, &agent, input)
-        })
-        .await?;
+    let mut db = service.connect().await?;
+    let agent = model_preference_agent(&service, id).await?;
+    let prefs = model_preferences::save(&mut db, &agent, input).await?;
     Ok(response(StatusCode::OK, prefs))
 }
 
 async fn roles(State(service): State<Agents>) -> Outcome<Response> {
-    let capabilities = service
-        .run(|db, discover| {
-            let tx = db.transaction()?;
-            store::role_capabilities(&tx, discover)
-        })
-        .await?;
+    let mut db = service.connect().await?;
+    let mut tx = db.begin().await?;
+    let capabilities = store::role_capabilities(&mut tx, &service.0.discovery).await?;
+    tx.commit().await?;
     Ok(response(StatusCode::OK, capabilities))
 }
 
 async fn profiles(State(service): State<Agents>) -> Outcome<Response> {
-    let profiles = service.run(|db, _| store::profiles(db)).await?;
+    let mut db = service.connect().await?;
+    let profiles = store::profiles(&mut db).await?;
     Ok(response(StatusCode::OK, profiles))
 }
 
 async fn create(State(service): State<Agents>, request: Request) -> Outcome<Response> {
     let input: CreateAgentProfile = body(request).await?;
-    let (new, profile) = service
-        .run(move |db, discover| store::create(db, discover, input))
-        .await?;
+    let mut db = service.connect().await?;
+    let (new, profile) = store::create(&mut db, &service.0.discovery, input).await?;
     Ok(response(
         if new {
             StatusCode::CREATED
@@ -194,16 +187,14 @@ async fn preferences(State(service): State<Agents>) -> Outcome<Response> {
 
 async fn update(State(service): State<Agents>, request: Request) -> Outcome<Response> {
     let input: UpdateAgentPreferences = body(request).await?;
-    let result = service
-        .run(move |db, discover| store::update(db, discover, input))
-        .await?;
+    let mut db = service.connect().await?;
+    let result = store::update(&mut db, &service.0.discovery, input).await?;
     Ok(response(StatusCode::OK, result))
 }
 
 async fn select(State(service): State<Agents>, request: Request) -> Outcome<Response> {
     let input: RecordAgentSelection = body(request).await?;
-    let result = service
-        .run(move |db, discover| store::select(db, discover, input))
-        .await?;
+    let mut db = service.connect().await?;
+    let result = store::select(&mut db, &service.0.discovery, input).await?;
     Ok(response(StatusCode::OK, result))
 }

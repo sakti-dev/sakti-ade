@@ -5,9 +5,7 @@ use crate::db;
 #[cfg(test)]
 use crate::projects::git;
 #[cfg(test)]
-use rusqlite::TransactionBehavior;
-use rusqlite::{Connection, OptionalExtension};
-use rusqlite::{Error, params};
+use reylo::sqlx::{self, Connection as _};
 #[cfg(test)]
 use sakti_runtime_contract::prompts;
 use sakti_runtime_contract::{RunEvent, RunPurpose, RunRequest};
@@ -105,18 +103,20 @@ impl Access {
         let commit = pin.commit.clone();
         let id = id.to_owned();
         let child = child.clone();
-        tokio::task::spawn_blocking(move || {
-            let db = db::open(child.root.join("host.sqlite3"), db::Policy::Observation).ok()?;
-            if !child.current(&db).ok()? {
-                return None;
-            }
-            let (root, common) = db
-                .query_row(
-                    "SELECT root_path,common_dir FROM projects WHERE project_id=?",
-                    [&id],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                )
+        let mut db = db::connect_sqlite(&child.root.join("host.sqlite3"), db::Policy::Observation)
+            .await
+            .ok()?;
+        if !child.current_sqlx(&mut db).await.ok()? {
+            return None;
+        }
+        let (root, common): (String, String) =
+            sqlx::query_as("SELECT root_path,common_dir FROM projects WHERE project_id=?")
+                .bind(&id)
+                .fetch_one(&mut db)
+                .await
                 .ok()?;
+        let id_git = id.clone();
+        let result = tokio::task::spawn_blocking(move || {
             let root = std::path::Path::new(&root);
             let mut checkout = git::checkout(root).ok()?;
             if checkout.root != root || checkout.common_dir != std::path::Path::new(&common) {
@@ -124,15 +124,15 @@ impl Access {
             }
             checkout.commit = commit;
             let candidates = git::candidates(&checkout).ok()?;
-            let result = if let Some(path) = path {
+            if let Some(path) = path {
                 let content = candidates
                     .into_iter()
                     .find(|candidate| candidate.path == path)
                     .and_then(|candidate| git::text(&checkout, &candidate).ok().flatten());
-                match content {
-                    Some(text) => json!({"project_id":id,"commit":checkout.commit,"path":path,"text":text}),
+                Some(match content {
+                    Some(text) => json!({"project_id":id_git,"commit":checkout.commit,"path":path,"text":text}),
                     None => json!({"error":"file_unavailable"}),
-                }
+                })
             } else {
                 let query = query?;
                 let paths: Vec<_> = candidates
@@ -141,17 +141,17 @@ impl Access {
                     .take(65)
                     .map(|candidate| candidate.path)
                     .collect();
-                json!({"project_id":id,"commit":checkout.commit,"paths": &paths[..paths.len().min(64)],
-                    "truncated":paths.len() > 64})
-            };
-            if !child.current(&db).ok()? {
-                return None;
+                Some(json!({"project_id":id_git,"commit":checkout.commit,"paths": &paths[..paths.len().min(64)],
+                    "truncated":paths.len() > 64}))
             }
-            Some(result)
         })
         .await
         .ok()
-        .flatten()
+        .flatten()?;
+        if !child.current_sqlx(&mut db).await.ok()? {
+            return None;
+        }
+        Some(result)
     }
 }
 
@@ -171,13 +171,14 @@ enum Reservation {
 }
 
 #[cfg(test)]
-fn reserve(
+async fn reserve(
     parent: &Grant,
     preset: Preset,
     args: &Value,
     ordinal: Option<u32>,
-) -> rusqlite::Result<Reservation> {
-    let task: Task = serde_json::from_value(args.clone()).map_err(|_| Error::InvalidQuery)?;
+) -> sqlx::Result<Reservation> {
+    let invalid = || sqlx::Error::Protocol("invalid subagent reservation".into());
+    let task: Task = serde_json::from_value(args.clone()).map_err(|_| invalid())?;
     let (scope, mission, reader) = match &parent.role {
         Role::Plan {
             projects, explore, ..
@@ -188,31 +189,34 @@ fn reserve(
         {
             ("plan", None, *explore)
         }
-        _ => return Err(Error::InvalidQuery),
+        _ => return Err(invalid()),
     };
     let key = args.to_string();
-    let mut db = db::open(parent.root.join("host.sqlite3"), db::Policy::Delivery)?;
-    let recall = |c: &Connection| -> rusqlite::Result<Option<Value>> {
-        let saved = c
-            .query_row(
-                "SELECT id,result_json FROM subagent_runs
+    let mut db =
+        db::connect_sqlite(&parent.root.join("host.sqlite3"), db::Policy::Delivery).await?;
+    let recall = async |c: &mut sqlx::SqliteConnection| -> sqlx::Result<Option<Value>> {
+        let saved: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT id,result_json FROM subagent_runs
              WHERE parent_scope=?1 AND parent_id=?2 AND preset=?3 AND arguments=?4",
-                params![scope, parent.operation, preset.key(), key],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
-            )
-            .optional()?;
+        )
+        .bind(scope)
+        .bind(&parent.operation)
+        .bind(preset.key())
+        .bind(&key)
+        .fetch_optional(c)
+        .await?;
         saved
             .map(|(id, result)| match result {
-                Some(raw) => serde_json::from_str(&raw).map_err(|_| Error::InvalidQuery),
+                Some(raw) => serde_json::from_str(&raw).map_err(|_| invalid()),
                 None => Ok(json!({"subagent_id":id,"status":"running"})),
             })
             .transpose()
     };
 
-    if !parent.current(&db)? {
-        return Err(Error::InvalidQuery);
+    if !parent.current_sqlx(&mut db).await? {
+        return Err(invalid());
     }
-    if let Some(result) = recall(&db)? {
+    if let Some(result) = recall(&mut db).await? {
         return Ok(Reservation::Replay(result));
     }
     // Git resolution happens outside the writer transaction. Recheck the parent before admission.
@@ -220,33 +224,36 @@ fn reserve(
         json!({"projects":[],"evidence":[]})
     } else {
         reader(
-            &db,
+            &mut db,
             &parent.operation,
             mission,
             &task.project_ids,
             &task.question,
-        )?
+        )
+        .await?
     };
     if seed.get("error").is_some() {
         return if seed["error"] == "project_not_permitted" {
-            Err(Error::InvalidQuery)
+            Err(invalid())
         } else {
             Ok(Reservation::Replay(seed))
         };
     }
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if !parent.current(&tx)? {
-        return Err(Error::InvalidQuery);
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    if !parent.current_sqlx(&mut tx).await? {
+        return Err(invalid());
     }
-    if let Some(result) = recall(&tx)? {
+    if let Some(result) = recall(&mut tx).await? {
         return Ok(Reservation::Replay(result));
     }
-    let count: usize = tx.query_row(
+    let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM subagent_runs WHERE parent_scope=? AND parent_id=?",
-        params![scope, parent.operation],
-        |r| r.get(0),
-    )?;
-    if count >= MAX_CHILDREN {
+    )
+    .bind(scope)
+    .bind(&parent.operation)
+    .fetch_one(&mut *tx)
+    .await?;
+    if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_CHILDREN {
         return Ok(Reservation::Replay(json!({"error":"subagent_limit"})));
     }
     let id = Uuid::new_v4().to_string();
@@ -258,12 +265,23 @@ fn reserve(
         Some(handoff) => format!("{}\n\nContext from parent:\n{handoff}", task.question),
         None => task.question.clone(),
     };
-    tx.execute(
+    let now_ms = i64::try_from(db::activity::now()).map_err(|_| invalid())?;
+    sqlx::query(
         "INSERT INTO subagent_runs(id,parent_scope,parent_id,parent_ordinal,preset,arguments,title,task,status,started_ms)
          VALUES(?,?,?,?,?,?,?,?,'running',?)",
-        params![id,scope,parent.operation,ordinal,preset.key(),key,title,transcript_task,db::activity::now()],
-    )?;
-    tx.commit()?;
+    )
+    .bind(&id)
+    .bind(scope)
+    .bind(&parent.operation)
+    .bind(ordinal.map(i64::from))
+    .bind(preset.key())
+    .bind(&key)
+    .bind(&title)
+    .bind(&transcript_task)
+    .bind(now_ms)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(Reservation::Start(Run {
         id,
         title,
@@ -309,13 +327,9 @@ pub(super) async fn delegate(
     let args = args.clone();
     // Own the child from reservation through terminal write even if the provider drops the tool call.
     let result = tokio::spawn(async move {
-        let reader = parent.clone();
-        let reservation = tokio::task::spawn_blocking(move || {
-            reserve(&reader, preset, &args, activity.map(|(_, ordinal)| ordinal))
-        })
-        .await
-        .ok()?
-        .ok()?;
+        let reservation = reserve(&parent, preset, &args, activity.map(|(_, ordinal)| ordinal))
+            .await
+            .ok()?;
         match reservation {
             Reservation::Replay(value) => Some(value),
             Reservation::Start(run) => execute(parent, host, parent_stop, observer, run).await,
@@ -348,18 +362,27 @@ async fn execute(
         json!({"subagent_id":id,"status":status,"error":"subagent_unavailable"})
     };
     let stored = result.to_string();
-    tokio::task::spawn_blocking(move || {
-        let db = db::open(root.join("host.sqlite3"), db::Policy::Delivery)?;
-        db.execute(
+    let now_ms = i64::try_from(db::activity::now()).ok()?;
+    db::write_sqlite(
+        &root.join("host.sqlite3"),
+        db::Policy::Delivery,
+        async move |tx| {
+            sqlx::query(
             "UPDATE subagent_runs SET status=?2,reply=?3,result_json=?4,ended_ms=max(started_ms,?5)
              WHERE id=?1 AND status='running'",
-            params![id, status, reply, stored, db::activity::now()],
         )
-    })
+        .bind(id)
+        .bind(status)
+        .bind(reply)
+        .bind(stored)
+        .bind(now_ms)
+        .execute(tx)
+        .await
+        },
+    )
     .await
-    .ok()?
     .ok()
-    .filter(|changed| *changed == 1)?;
+    .filter(|result| result.rows_affected() == 1)?;
     Some(result)
 }
 
@@ -426,14 +449,17 @@ async fn invoke(
             if saved.is_none_or(|time| time.elapsed() >= Duration::from_millis(200)) {
                 saved = Some(Instant::now());
                 let (root, id, text) = (parent.root.clone(), run.id.clone(), reply.clone());
-                let _ = tokio::task::spawn_blocking(move || {
-                    let db = db::open(root.join("host.sqlite3"), db::Policy::Delivery)?;
-                    db.execute(
+                if let Ok(mut db) =
+                    db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::Delivery).await
+                {
+                    let _ = sqlx::query(
                         "UPDATE subagent_runs SET reply=?2 WHERE id=?1 AND status='running'",
-                        params![id, text],
                     )
-                })
-                .await;
+                    .bind(id)
+                    .bind(text)
+                    .execute(&mut db)
+                    .await;
+                }
             }
         }
         reply
@@ -633,7 +659,7 @@ use crate::plan::native::{NativePlan, PiPreOffer};
 use std::path::{Path, PathBuf};
 mod continuity;
 mod recovery;
-pub(crate) use continuity::grant_current;
+pub(crate) use continuity::grant_current_sqlx;
 #[cfg_attr(
     test,
     allow(

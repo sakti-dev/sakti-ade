@@ -5,7 +5,10 @@ mod agent_toolkits_fixtures;
 #[allow(dead_code)]
 mod support;
 use agent_toolkits_fixtures::Host;
-use rusqlite::{Connection, params};
+use reylo::sqlx::{
+    self, SqlitePool,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -32,10 +35,21 @@ fn tag(c: &Case, name: &str) {
 fn req(t: &Value) -> Value {
     json!({"request_id":id(),"items":[{"scope":"verify","mission_id":t["mission_id"],"attempt_id":t["attempt_id"]}]})
 }
+async fn db(c: &Case) -> SqlitePool {
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(c.database())
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap()
+}
 
 async fn fixture(stop: &str) -> (Case, Host) {
     let case = Case::new();
-    let mission = case.schema4_with_checkouts(false);
+    let mission = case.seed_with_checkouts(false);
     let mid = mission["mission_id"].as_str().unwrap();
     let python = fs::read_link(case.0.join("python3")).unwrap();
     let exe = case.0.join("onboarding-pi-peer");
@@ -67,43 +81,60 @@ async fn fixture(stop: &str) -> (Case, Host) {
 
     // Install an already approved Build fixture with real retained worktrees and
     // completed integration receipts. The operation under test is independent Verify.
-    let mut c = Connection::open(case.database()).unwrap();
-    c.pragma_update(None, "foreign_keys", true).unwrap();
-    let tx = c.transaction().unwrap();
+    let pool = db(&case).await;
+    let mut tx = pool.begin().await.unwrap();
     let bid = id();
-    let rev: u32 = tx
-        .query_row(
-            "SELECT coalesce(max(revision),0)+1 FROM specify_revisions WHERE mission_id=?",
-            [mid],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let rev: i64 = sqlx::query_scalar(
+        "SELECT coalesce(max(revision),0)+1 FROM specify_revisions WHERE mission_id=?",
+    )
+    .bind(mid)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
     let content = json!({"markdown":"Review the exact source change.","projects":[]});
     let spec = json!({"mission_id":mid,"revision":rev,"origin":"user","source_turn_id":null,"content":content});
-    tx.execute(
+    sqlx::query(
         "INSERT INTO specify_revisions(mission_id,revision,origin,content) VALUES(?,?,'user',?)",
-        params![mid, rev, content.to_string()],
     )
+    .bind(mid)
+    .bind(rev)
+    .bind(content.to_string())
+    .execute(&mut *tx)
+    .await
     .unwrap();
-    tx.execute(
-        "INSERT INTO specify_approvals VALUES(?,?)",
-        params![mid, rev],
-    )
-    .unwrap();
-    tx.execute("INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES(?,?,?,?)
-        ON CONFLICT(mission_id) DO UPDATE SET spec_revision=excluded.spec_revision,approved_revision=excluded.approved_revision,build_id=excluded.build_id",params![mid,rev,rev,bid]).unwrap();
-    tx.execute(
-        "INSERT INTO build_authorizations VALUES(?,?,?,?,'ready',NULL)",
-        params![bid, mid, rev, spec.to_string()],
-    )
-    .unwrap();
-    tx.execute(
-        "INSERT INTO lifecycle_state(build_id,phase,round,version) VALUES(?,'build',1,1)",
-        [&bid],
-    )
-    .unwrap();
-    tx.execute("INSERT OR REPLACE INTO agent_role_preferences VALUES('verify',?)",
-        [json!({"configuration":{"agent_id":"pi","model":"fixture/a","options":{}},"profile_id":null}).to_string()]).unwrap();
+    sqlx::query("INSERT INTO specify_approvals VALUES(?,?)")
+        .bind(mid)
+        .bind(rev)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES(?,?,?,?)
+        ON CONFLICT(mission_id) DO UPDATE SET spec_revision=excluded.spec_revision,approved_revision=excluded.approved_revision,build_id=excluded.build_id")
+        .bind(mid)
+        .bind(rev)
+        .bind(rev)
+        .bind(&bid)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO build_authorizations VALUES(?,?,?,?,'ready',NULL)")
+        .bind(&bid)
+        .bind(mid)
+        .bind(rev)
+        .bind(spec.to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO lifecycle_state(build_id,phase,round,version) VALUES(?,'build',1,1)")
+        .bind(&bid)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT OR REPLACE INTO agent_role_preferences VALUES('verify',?)")
+        .bind(json!({"configuration":{"agent_id":"pi","model":"fixture/a","options":{}},"profile_id":null}).to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     let mut slices = Vec::new();
     let mut attempts = Vec::new();
     for (n, p) in mission["projects"].as_array().unwrap().iter().enumerate() {
@@ -136,18 +167,18 @@ async fn fixture(stop: &str) -> (Case, Host) {
         let common = repo.join(".git");
         let loc =
             json!({"root":repo,"common":common,"root_id":stamp(&repo),"common_id":stamp(&common)});
-        tx.execute(
+        sqlx::query(
             "INSERT INTO build_members VALUES(?,?,'refs/heads/main',?,?,?,?,?,'ready',NULL)",
-            params![
-                bid,
-                pid,
-                base,
-                branch,
-                loc.to_string(),
-                stamp(&work),
-                work.to_str().unwrap()
-            ],
         )
+        .bind(&bid)
+        .bind(pid)
+        .bind(base)
+        .bind(&branch)
+        .bind(loc.to_string())
+        .bind(stamp(&work))
+        .bind(work.to_str().unwrap())
+        .execute(&mut *tx)
+        .await
         .unwrap();
         let slice = format!("review-{n}");
         let attempt = id();
@@ -181,38 +212,67 @@ async fn fixture(stop: &str) -> (Case, Host) {
             worker,
         ));
     }
-    tx.execute(
-        "INSERT INTO slice_generations VALUES(?,?,'ready',NULL,?)",
-        params![bid, id(), json!({"slices":slices}).to_string()],
-    )
-    .unwrap();
+    sqlx::query("INSERT INTO slice_generations VALUES(?,?,'ready',NULL,?)")
+        .bind(&bid)
+        .bind(id())
+        .bind(json!({"slices":slices}).to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     for (pid, base, tip, slice, attempt, branch, worker) in attempts {
         let path = worker.to_str().unwrap();
         let directory = stamp(&worker);
-        tx.execute(
-            "INSERT INTO slice_attempts VALUES(?,?,?,?,?,?,?,?,'prepared',NULL)",
-            params![bid, slice, pid, attempt, base, branch, path, directory],
-        )
-        .unwrap();
-        tx.execute("INSERT INTO lifecycle_worker_attempts VALUES(?,?,?,?,?,?,?,?,'completed',1,'full_access',NULL)",params![attempt,bid,slice,pid,base,branch,path,directory]).unwrap();
-        tx.execute(
-            "INSERT INTO lifecycle_current_workers VALUES(?,?,?,?)",
-            params![bid, slice, pid, attempt],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO lifecycle_completed_attempts VALUES(?,?)",
-            params![attempt, tip],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO lifecycle_integrations VALUES(?,?,?,?,?,?)",
-            params![bid, slice, pid, attempt, base, tip],
-        )
-        .unwrap();
+        sqlx::query("INSERT INTO slice_attempts VALUES(?,?,?,?,?,?,?,?,'prepared',NULL)")
+            .bind(&bid)
+            .bind(&slice)
+            .bind(&pid)
+            .bind(&attempt)
+            .bind(&base)
+            .bind(&branch)
+            .bind(path)
+            .bind(&directory)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO lifecycle_worker_attempts VALUES(?,?,?,?,?,?,?,?,'completed',1,'full_access',NULL)")
+            .bind(&attempt)
+            .bind(&bid)
+            .bind(&slice)
+            .bind(&pid)
+            .bind(&base)
+            .bind(&branch)
+            .bind(path)
+            .bind(&directory)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO lifecycle_current_workers VALUES(?,?,?,?)")
+            .bind(&bid)
+            .bind(&slice)
+            .bind(&pid)
+            .bind(&attempt)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO lifecycle_completed_attempts VALUES(?,?)")
+            .bind(&attempt)
+            .bind(&tip)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO lifecycle_integrations VALUES(?,?,?,?,?,?)")
+            .bind(&bid)
+            .bind(&slice)
+            .bind(&pid)
+            .bind(&attempt)
+            .bind(&base)
+            .bind(&tip)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
     }
-    tx.commit().unwrap();
-    drop(c);
+    tx.commit().await.unwrap();
+    pool.close().await;
     tag(&case, stop);
     let h = Host::start(&case).await;
     h.post(
@@ -266,13 +326,13 @@ async fn unoffered_same_candidate_resumes_once_and_reaches_only_in_review() {
         h.post(POST, &req(&t), 200).await["results"][0]["outcome"],
         "stale"
     );
-    let db = Connection::open(c.database()).unwrap();
-    assert_eq!(
-        db.query_row("SELECT phase FROM lifecycle_state", [], |r| r
-            .get::<_, String>(0))
-            .unwrap(),
-        "in_review"
-    );
+    let pool = db(&c).await;
+    let phase: String = sqlx::query_scalar("SELECT phase FROM lifecycle_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    assert_eq!(phase, "in_review");
     assert_eq!(prompts(&c), 1);
     h.stop().await;
 }
@@ -369,44 +429,46 @@ async fn a_recovered_question_loads_the_proven_completed_boundary() {
 async fn cancelled_and_superseded_journals_never_admit_a_new_review() {
     let (c, h) = fixture("before-offer").await;
     let target = item(&h, "resumable").await;
-    let db = Connection::open(c.database()).unwrap();
+    let pool = db(&c).await;
     let old = target["attempt_id"].as_str().unwrap();
     // The cancellation is durable before the POST, even if an older GET saw
     // an unoffered witness. The Host must re-read both under its write lock.
-    db.execute(
-        "UPDATE verify_runs SET error_code='cancelled' WHERE run_id=?",
-        [old],
-    )
-    .unwrap();
+    sqlx::query("UPDATE verify_runs SET error_code='cancelled' WHERE run_id=?")
+        .bind(old)
+        .execute(&pool)
+        .await
+        .unwrap();
     assert_eq!(
         h.post(POST, &req(&target), 200).await["results"][0]["outcome"],
         "blocked"
     );
     assert_eq!(prompts(&c), 0);
     // A changed revision or superseding lifecycle gate no longer owns this review.
-    db.execute(
-        "UPDATE mission_delivery_gate SET spec_revision=spec_revision+1",
-        [],
-    )
-    .unwrap();
+    sqlx::query("UPDATE mission_delivery_gate SET spec_revision=spec_revision+1")
+        .execute(&pool)
+        .await
+        .unwrap();
     assert_eq!(
         h.post(POST, &req(&target), 200).await["results"][0]["outcome"],
         "blocked"
     );
     // Neither an obsolete review nor a guessed target can authorize a successor.
-    db.execute("UPDATE lifecycle_state SET phase='build',review_id=NULL,resume_required=1,version=version+1",[]).unwrap();
+    sqlx::query(
+        "UPDATE lifecycle_state SET phase='build',review_id=NULL,resume_required=1,version=version+1",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     assert_eq!(
         h.post(POST, &req(&target), 200).await["results"][0]["outcome"],
         "stale"
     );
     assert_eq!(prompts(&c), 0);
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM verify_native_successors", [], |r| r
-            .get::<_, i64>(
-            0
-        ))
-        .unwrap(),
-        0
-    );
+    let successors: i64 = sqlx::query_scalar("SELECT count(*) FROM verify_native_successors")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    assert_eq!(successors, 0);
     h.stop().await;
 }

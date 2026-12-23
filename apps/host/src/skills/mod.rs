@@ -64,7 +64,7 @@ pub(crate) fn router(root: PathBuf) -> Router {
 }
 
 async fn list(State(state): State<Skills>) -> Result<Response, Error> {
-    let skills = blocking(move || store::list(&state.root)).await?;
+    let skills = store::list(&state.root).await?;
     Ok(reply(StatusCode::OK, ManagedSkills { skills }))
 }
 
@@ -75,23 +75,22 @@ async fn install(
     let Json(request) = body.map_err(|_| Error::InvalidRequest)?;
     let key = installer::SkillKey::parse(&request)?;
     let permit = state.install.try_lock_owned().map_err(|_| Error::Busy)?;
-    let root = state.root.clone();
-    let lookup = key.clone();
-    if let Some(existing) = blocking(move || store::find(&root, &lookup)).await? {
+    if let Some(existing) = store::find(&state.root, &key).await? {
         return Ok(reply(StatusCode::OK, existing));
     }
     let root = state.root.clone();
     let stage = blocking(move || installer::staging(&root)).await?;
     let checkout = installer::checkout(&stage, &key).await?;
     let (files, name) = installer::copy_selected(&stage, &checkout, &key).await?;
-    let installed = blocking(move || {
+    let installed = tokio::spawn(async move {
         // Keep the permit and staging files alive through publication even if
         // the HTTP client disconnects while SQLite is committing the record.
         let _install = permit;
         let _stage = stage;
-        store::publish(&state.root, key, name, &files)
+        store::publish(&state.root, key, name, &files).await
     })
-    .await?;
+    .await
+    .map_err(|_| Error::Unavailable)??;
     Ok(reply(StatusCode::CREATED, installed))
 }
 
@@ -102,7 +101,7 @@ async fn set_enabled(
 ) -> Result<Response, Error> {
     let id = uuid::Uuid::parse_str(&id).map_err(|_| Error::InvalidRequest)?;
     let Json(request) = body.map_err(|_| Error::InvalidRequest)?;
-    let skill = blocking(move || store::set_enabled(&state.root, id, request.enabled)).await?;
+    let skill = store::set_enabled(&state.root, id, request.enabled).await?;
     Ok(reply(StatusCode::OK, skill))
 }
 

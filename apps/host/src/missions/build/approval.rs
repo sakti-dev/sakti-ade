@@ -1,5 +1,5 @@
 use super::{Builds, DB, Error, INVALID, Res, git, id, store};
-use rusqlite::{TransactionBehavior, params};
+use reylo::sqlx::{self, Connection as _};
 use sakti_protocol::{
     ApproveBuild, BuildConflict, BuildConflictCode, BuildPreparation, BuildPreparationStatus as B,
     BuildPreview, MissionPhase, MissionSpecification, ProposalProject, RetryBuildPreparation,
@@ -56,11 +56,9 @@ impl Builds {
         if mission.mission_id != mid {
             return Err(DB);
         }
-        let m = mid.to_owned();
-        let (revision, approved, bid) = self
-            .db(move |c| store::gate(c, &m))
-            .await?
-            .ok_or(UNAPPROVED)?;
+        let mut db = store::connect_sqlx(&self.data).await?;
+        let (revision, approved, bid) = store::gate(&mut db, mid).await?.ok_or(UNAPPROVED)?;
+        drop(db);
         if approved != Some(revision) {
             return Err(UNAPPROVED);
         }
@@ -130,12 +128,9 @@ impl Builds {
         kind: &'static str,
         payload: &str,
     ) -> Res<Option<BuildPreparation>> {
-        let (m, r, p) = (mid.to_owned(), rid.to_owned(), payload.to_owned());
-        self.db(move |c| {
-            let t = c.transaction()?;
-            store::replay(&t, &m, &r, kind, &p)
-        })
-        .await
+        let mut db = store::connect_sqlx(&self.data).await?;
+        let mut tx = db.begin().await?;
+        store::replay(&mut tx, mid, rid, kind, payload).await
     }
     pub(super) async fn approve(
         &self,
@@ -232,23 +227,53 @@ impl Builds {
             }
         }
         let m = mid.clone();
-        let result = self.db(move|c| {
-            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if let Some(b) = store::replay(&tx, &m, &op.request_id, "approve", &payload)? { return Ok((false, b)) }
-            let build_id = uuid::Uuid::new_v4().to_string();
-            if tx.execute("UPDATE mission_delivery_gate SET build_id=?1 WHERE mission_id=?2 AND spec_revision=?3 AND approved_revision=?3 AND build_id IS NULL", params![build_id, m, op.specification_revision])? != 1 {
-                return Err(if store::gate(&tx, &m)?.is_some_and(|v|v.2.is_some()) { Error::Code("build_in_progress") } else { Error::Code("review_again") })
+        let result = self.write(move |tx| Box::pin(async move {
+            if let Some(b) = store::replay(tx, &m, &op.request_id, "approve", &payload).await? {
+                return Ok((false, b));
             }
-            tx.execute("INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state) VALUES(?,?,?,?,'preparing')", params![build_id, m, op.specification_revision, store::encode(&preview.specification)?])?;
+            let build_id = uuid::Uuid::new_v4().to_string();
+            let changed = sqlx::query(
+                "UPDATE mission_delivery_gate SET build_id=?1
+                 WHERE mission_id=?2 AND spec_revision=?3 AND approved_revision=?3 AND build_id IS NULL",
+            )
+            .bind(&build_id)
+            .bind(&m)
+            .bind(op.specification_revision)
+            .execute(&mut *tx).await?.rows_affected();
+            if changed != 1 {
+                return Err(if store::gate(tx, &m).await?.is_some_and(|v| v.2.is_some()) {
+                    Error::Code("build_in_progress")
+                } else {
+                    Error::Code("review_again")
+                });
+            }
+            sqlx::query("INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state) VALUES(?,?,?,?,'preparing')")
+                .bind(&build_id)
+                .bind(&m)
+                .bind(op.specification_revision)
+                .bind(store::encode(&preview.specification)?)
+                .execute(&mut *tx)
+                .await?;
             for (p, loc) in op.projects.iter().zip(locations) {
                 let branch = format!("sakti/m/{m}/{}", p.project_id);
-                tx.execute("INSERT INTO build_members(build_id,project_id,base_branch,base_commit,branch,location,state) VALUES(?,?,?,?,?,?,'pending')", params![build_id, p.project_id, p.base_branch, p.base_commit, branch, store::encode(&loc)?])?;
+                sqlx::query("INSERT INTO build_members(build_id,project_id,base_branch,base_commit,branch,location,state) VALUES(?,?,?,?,?,?,'pending')")
+                    .bind(&build_id)
+                    .bind(&p.project_id)
+                    .bind(&p.base_branch)
+                    .bind(&p.base_commit)
+                    .bind(branch)
+                    .bind(store::encode(&loc)?)
+                    .execute(&mut *tx)
+                    .await?;
             }
-            tx.execute("INSERT INTO build_operations VALUES(?,?,'approve',?)", params![op.request_id, build_id, payload])?;
-            let b = store::current(&tx, &m)?.ok_or(DB)?;
-            tx.commit()?;
-            Ok((true, b))
-        }).await;
+            sqlx::query("INSERT INTO build_operations VALUES(?,?,'approve',?)")
+                .bind(op.request_id)
+                .bind(&build_id)
+                .bind(payload)
+                .execute(&mut *tx)
+                .await?;
+            Ok((true, store::current(tx, &m).await?.ok_or(DB)?))
+        })).await;
         if matches!(&result, Err(Error::Code("review_again"))) {
             return Err(stale(self.preview(&mid).await?.0));
         }
@@ -272,22 +297,25 @@ impl Builds {
             .await
             .map_err(Error::callback)?;
         let result = self
-            .db(move |c| {
-                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                if let Some(b) = store::replay(&tx, &mid, &op.request_id, "retry", &payload)? {
-                    return Ok((false, b));
-                }
-                let b = store::current(&tx, &mid)?.ok_or(Error::Code("build_not_found"))?;
-                if b.build_id != op.expected_build_id {
-                    return Err(Error::Code("build_approval_conflict"));
-                }
-                if !matches!(b.status, B::Failed | B::Interrupted) {
-                    return Err(Error::Code("build_in_progress"));
-                }
-                store::stage_retry(&tx, &op, &payload)?;
-                let b = store::current(&tx, &mid)?.ok_or(DB)?;
-                tx.commit()?;
-                Ok((true, b))
+            .write(move |tx| {
+                Box::pin(async move {
+                    if let Some(b) =
+                        store::replay(tx, &mid, &op.request_id, "retry", &payload).await?
+                    {
+                        return Ok((false, b));
+                    }
+                    let b = store::current(tx, &mid)
+                        .await?
+                        .ok_or(Error::Code("build_not_found"))?;
+                    if b.build_id != op.expected_build_id {
+                        return Err(Error::Code("build_approval_conflict"));
+                    }
+                    if !matches!(b.status, B::Failed | B::Interrupted) {
+                        return Err(Error::Code("build_in_progress"));
+                    }
+                    store::stage_retry_sqlx(tx, &op, &payload).await?;
+                    Ok((true, store::current(tx, &mid).await?.ok_or(DB)?))
+                })
             })
             .await?;
         if result.0 {

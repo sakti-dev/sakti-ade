@@ -130,23 +130,28 @@ fn op<T: Serialize>(mission: &str, id: &str, kind: &'static str, payload: &T) ->
 }
 async fn prior_turn(s: &Specify, o: &Op) -> ResultOf<Option<MissionTurn>> {
     let o = o.clone();
-    s.read(move |c| {
-        o.replay(c)?
-            .map(|key| store::turn(c, &o.mission, &key))
-            .transpose()
+    s.read_sqlx(async move |db| {
+        let Some(key) = o.replay_sqlx(db).await? else {
+            return Ok(None);
+        };
+        Ok(Some(store::turn_sqlx(db, &o.mission, &key).await?))
     })
     .await
 }
 async fn prior_revision(s: &Specify, o: &Op) -> ResultOf<Option<SpecificationRevision>> {
     let o = o.clone();
-    s.read(move |c| store::replay_revision(c, &o)).await
+    s.read_sqlx(async move |db| store::replay_revision_sqlx(db, &o).await)
+        .await
 }
 async fn conversation(
     State(s): State<Specify>,
     Path(id): Path<String>,
 ) -> ResultOf<Json<MissionConversation>> {
     let m = s.mission(&context::uuid(&id)?).await?;
-    Ok(Json(s.read(move |c| store::conversation(c, &m)).await?))
+    Ok(Json(
+        s.read_sqlx(async move |db| store::conversation(db, &m).await)
+            .await?,
+    ))
 }
 async fn submit(
     State(s): State<Specify>,
@@ -177,12 +182,14 @@ async fn submit(
     let check = m.clone();
     let requested = q.selection.clone();
     let selection = s
-        .read(move |c| {
-            store::channel(c, &check.mission_id)?.message_revision()?;
-            store::idle(c, &check)?;
+        .read_sqlx(async move |db| {
+            store::channel_sqlx(db, &check.mission_id)
+                .await?
+                .message_revision()?;
+            store::idle(db, &check).await?;
             match requested {
                 Some(v) => Ok(v),
-                None => store::latest_selection(c, &check),
+                None => store::latest_selection(db, &check).await,
             }
         })
         .await?;
@@ -193,7 +200,9 @@ async fn submit(
         return Err(Fault::Code("unsupported_configuration"));
     }
     let (new, t) = s
-        .write(move |c| store::accept(c, &m, &identity, &q, &resolved))
+        .write_sqlx(move |db| {
+            Box::pin(async move { store::accept(db, &m, &identity, &q, &resolved).await })
+        })
         .await?;
     s.0.wake.notify_one();
     Ok((
@@ -232,8 +241,12 @@ async fn cancel(
             } else {
                 q.expected_turn_id.clone()
             };
-            s.write(move |c| store::cancel(c, &identity, &target, &mission.conversation_id))
-                .await?
+            s.write_sqlx(move |db| {
+                Box::pin(async move {
+                    store::cancel(db, &identity, &target, &mission.conversation_id).await
+                })
+            })
+            .await?
         }
     };
     // No Client-held stop sender. Dropping this waiter does not change durable cancellation.
@@ -242,7 +255,9 @@ async fn cancel(
         tokio::time::sleep(Duration::from_millis(25)).await;
         let m = id.clone();
         let target = target.clone();
-        t = s.read(move |c| store::turn(c, &m, &target)).await?;
+        t = s
+            .read_sqlx(async move |db| store::turn_sqlx(db, &m, &target).await)
+            .await?;
     }
     if let Some(objective) = objective {
         // The approval supervisor owns the kickoff wrapper. Wait for it to
@@ -283,18 +298,17 @@ async fn specification(
     s.mission(&id).await?;
     let has_review_requests = s.0.unified.get().is_some() || s.0.tools.get().is_some();
     let state = s
-        .read(move |c| {
-            let specification = store::specification(c, &id)?;
+        .read_sqlx(async move |db| {
+            let specification = store::specification_sqlx(db, &id).await?;
             let requested_build_revision = if has_review_requests {
-                use rusqlite::OptionalExtension;
-                c.query_row(
+                reylo::sqlx::query_scalar(
                     "SELECT revision FROM toolkit_build_requests r
                      JOIN mission_delivery_gate g USING(mission_id)
                      WHERE r.mission_id=? AND r.revision=g.spec_revision AND g.build_id IS NULL",
-                    [&id],
-                    |r| r.get(0),
                 )
-                .optional()?
+                .bind(&id)
+                .fetch_optional(db)
+                .await?
             } else {
                 None
             };
@@ -320,7 +334,10 @@ async fn revision(
     let id = context::uuid(&id)?;
     let n = revision_number(&n)?;
     s.mission(&id).await?;
-    Ok(Json(s.read(move |c| store::revision(c, &id, n)).await?))
+    let revision = s
+        .read_sqlx(async move |db| store::revision_sqlx(db, &id, n).await)
+        .await?;
+    Ok(Json(revision))
 }
 async fn preview(
     State(s): State<Specify>,
@@ -330,9 +347,9 @@ async fn preview(
     let n = revision_number(&n)?;
     s.mission(&id).await?;
     let references = s
-        .read(move |c| {
-            store::revision(c, &id, n)?;
-            references::load(c, &id, n)
+        .read_sqlx(async move |db| {
+            store::revision_sqlx(db, &id, n).await?;
+            references::load_sqlx(db, &id, n).await
         })
         .await?;
     Ok(Json(json!({ "references": references })))
@@ -391,7 +408,7 @@ async fn save_referenced(
     let guard = s.0.resolving.lock().await;
     let check = identity.clone();
     if let Some(previous) = s
-        .read(move |c| references::replay(c, &check))
+        .read_sqlx(async move |db| references::replay(db, &check).await)
         .await
         .map_err(Fault::reference_storage)?
     {
@@ -405,7 +422,7 @@ async fn save_referenced(
         .map_err(|_| STORE.reference_error("reference_capture_timeout", None))?
         .map_err(|fault| capture_failure(fault, reference_id.as_deref()))?;
     let (created, preview) = s
-        .write(move |c| captured.save(c, &identity))
+        .write_sqlx(move |db| Box::pin(async move { captured.save(db, &identity).await }))
         .await
         .map_err(Fault::reference_storage)?;
     drop(guard);
@@ -435,15 +452,10 @@ async fn save(
     context::scope(&q.content, &m)?;
     s.writable_hint(&m).await?;
     let (new, r) = s
-        .write(move |c| {
-            store::save(
-                c,
-                &id,
-                q.expected_revision,
-                &q.content,
-                Some(&identity),
-                None,
-            )
+        .write_sqlx(move |db| {
+            Box::pin(async move {
+                store::save_sqlx(db, &identity, q.expected_revision, &q.content).await
+            })
         })
         .await?;
     s.materialize(r.clone()).await;
@@ -474,7 +486,9 @@ async fn approve(
     let m = s.mission(&id).await?;
     s.writable_hint(&m).await?;
     Ok(Json(
-        s.write(move |c| store::approve(c, &identity, q.revision))
-            .await?,
+        s.write_sqlx(move |db| {
+            Box::pin(async move { store::approve(db, &identity, q.revision).await })
+        })
+        .await?,
     ))
 }

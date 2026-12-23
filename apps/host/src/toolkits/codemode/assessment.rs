@@ -11,19 +11,14 @@ use crate::{
     db::activity::Scope,
     harnesses::{Harnesses, toolkits::Submission},
 };
+use reylo::sqlx::{self, SqliteConnection};
 use sakti_runtime_contract::prompts::tools as tool_prompts;
 use sakti_runtime_contract::{RunPort, RunRequest};
 use serde_json::{Value, json};
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio::sync::watch;
 
-fn legacy_current(
-    db: &rusqlite::Connection,
-    operation: &str,
-    mission: &str,
-) -> rusqlite::Result<bool> {
-    db.query_row(
-        "SELECT EXISTS(
+const LEGACY_CURRENT: &str = "SELECT EXISTS(
            SELECT 1 FROM mission_merge_operations
            WHERE operation_id=?1 AND mission_id=?2 AND state='running' AND repair_project IS NOT NULL
            UNION ALL
@@ -33,27 +28,36 @@ fn legacy_current(
            JOIN build_authorizations b USING(build_id)
            WHERE n.notice_id=?1 AND b.mission_id=?2 AND n.state='dispatching'
            AND w.version=n.worker_version AND l.version=n.phase_version
-           AND l.phase='build' AND l.resume_required=0)",
-        [operation, mission],
-        |row| row.get(0),
-    )
+           AND l.phase='build' AND l.resume_required=0)";
+
+async fn legacy_current_sqlx(
+    db: &mut SqliteConnection,
+    operation: &str,
+    mission: &str,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(LEGACY_CURRENT)
+        .bind(operation)
+        .bind(mission)
+        .fetch_one(db)
+        .await
 }
 
 mod journal;
 mod recovery;
 use journal::Task;
-pub(crate) use journal::{Assignment, Owner, Owners, approved_inputs, install};
+pub(crate) use journal::{Assignment, Owner, Owners, approved_inputs_sqlx, install};
 pub(crate) use recovery::{list_workspace_recovery, resume_workspace_recovery};
-pub(crate) fn current_bound(
-    db: &rusqlite::Connection,
+
+pub(crate) async fn current_bound_sqlx(
+    db: &mut SqliteConnection,
     operation: &str,
     target: &str,
     selection: &sakti_protocol::AgentSelection,
     owners: Option<&Owners>,
-) -> rusqlite::Result<bool> {
+) -> sqlx::Result<bool> {
     match owners {
-        Some(owners) => journal::current(db, owners, operation, target, selection),
-        None => legacy_current(db, operation, target),
+        Some(owners) => journal::current_sqlx(db, owners, operation, target, selection).await,
+        None => legacy_current_sqlx(db, operation, target).await,
     }
 }
 
@@ -167,21 +171,53 @@ impl DomainDispatcher for Assessment {
     }
 }
 
+const HISTORY_INSTALLED: &str =
+    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='assessment_attempts')";
+const HISTORY_ROWS: &str = "SELECT a.id,a.previous,a.state,a.partial FROM assessment_attempts a JOIN assessment_sessions s ON s.id=a.session
+        WHERE s.parent=? ORDER BY a.rowid";
+
 // Older standalone fixtures can open before this feature is installed. No raw prompts,
 // provider history, credentials, instructions or private protocol frames appear here.
-pub(crate) fn history(db: &rusqlite::Connection, parent: &str) -> rusqlite::Result<Vec<Value>> {
-    let installed:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='assessment_attempts')",[],|r|r.get(0))?;
+pub(crate) async fn history_sqlx(
+    db: &mut SqliteConnection,
+    parent: &str,
+) -> sqlx::Result<Vec<Value>> {
+    let installed: bool = sqlx::query_scalar(HISTORY_INSTALLED)
+        .fetch_one(&mut *db)
+        .await?;
     if !installed {
         return Ok(vec![]);
     }
-    db.prepare("SELECT a.id,a.previous,a.state,a.partial FROM assessment_attempts a JOIN assessment_sessions s ON s.id=a.session
-        WHERE s.parent=? ORDER BY a.rowid")?.query_map([parent],|r|Ok(json!({"attempt_id":r.get::<_,String>(0)?,
-            "previous_attempt_id":r.get::<_,Option<String>>(1)?,"state":r.get::<_,String>(2)?,"text":r.get::<_,String>(3)?})))?.collect()
+    let rows: Vec<(String, Option<String>, String, String)> = sqlx::query_as(HISTORY_ROWS)
+        .bind(parent)
+        .fetch_all(db)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(attempt_id, previous_attempt_id, state, text)| {
+            json!({
+                "attempt_id": attempt_id,
+                "previous_attempt_id": previous_attempt_id,
+                "state": state,
+                "text": text,
+            })
+        })
+        .collect())
 }
 
 pub(crate) async fn parkable(host: &Harnesses, parent: String) -> bool {
-    journal::sql(host.root(),move |c| c.query_row(
+    let Ok(mut db) =
+        crate::db::connect_sqlite(&journal::db_path(&host.root()), crate::db::Policy::Delivery)
+            .await
+    else {
+        return false;
+    };
+    sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM assessment_sessions s JOIN assessment_attempts a ON a.id=s.active AND a.session=s.id
          WHERE s.parent=? AND s.kind='merge' AND a.state='interrupted' AND a.witness IS NOT NULL AND a.submission IS NULL AND a.partial='')",
-        [parent],|r|r.get(0))).await.unwrap_or(false)
+    )
+    .bind(parent)
+    .fetch_one(&mut db)
+    .await
+    .unwrap_or(false)
 }

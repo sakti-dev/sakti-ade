@@ -195,22 +195,22 @@ impl Harnesses {
                     let rec = registry::get(&req.selection.configuration.agent_id)
                         .ok_or_else(|| pre(E::Unavailable))?;
                     let database = h.0.root.join("host.sqlite3");
-                    let enabled = tokio::task::spawn_blocking(move || {
-                        match std::fs::metadata(&database) {
-                            // Standalone harnesses have no Host database.
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-                            Err(_) => Err(E::Unavailable),
-                            Ok(_) => {
-                                let db = crate::db::open(database, crate::db::Policy::Observation)
-                                    .map_err(|_| E::Unavailable)?;
-                                crate::agents::runtime_enabled(&db, rec.key())
-                                    .map_err(|_| E::Unavailable)
-                            }
+                    let enabled = match tokio::fs::metadata(&database).await {
+                        // Standalone harnesses have no Host database.
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                        Err(_) => return Err(pre(E::Unavailable)),
+                        Ok(_) => {
+                            let mut db = crate::db::connect_sqlite(
+                                &database,
+                                crate::db::Policy::Observation,
+                            )
+                            .await
+                            .map_err(|_| pre(E::Unavailable))?;
+                            crate::agents::plan_runtime_enabled(&mut db, rec.key())
+                                .await
+                                .map_err(|_| pre(E::Unavailable))?
                         }
-                    })
-                    .await
-                    .map_err(|_| pre(E::Unavailable))?
-                    .map_err(pre)?;
+                    };
                     if !enabled {
                         return Err(pre(E::Unavailable));
                     }
@@ -502,11 +502,18 @@ mod index_gate_tests {
         std::fs::create_dir(&source).expect("checkout directory without a Git view");
         std::fs::create_dir_all(root.join("tools/bin")).expect("tool directory");
         std::fs::write(root.join("tools/bin/codedb"), b"fixture").expect("enable test admission");
-        let db = rusqlite::Connection::open(root.join("host.sqlite3")).expect("fixture database");
-        db.execute_batch(
+        let mut db = crate::db::connect_sqlite(
+            &root.join("host.sqlite3"),
+            crate::db::Policy::ServiceStartup,
+        )
+        .await
+        .expect("fixture database");
+        reylo::sqlx::raw_sql(
             "CREATE TABLE subagent_runs(id TEXT PRIMARY KEY, status TEXT);
              INSERT INTO subagent_runs VALUES ('run', 'running');",
         )
+        .execute(&mut db)
+        .await
         .expect("active subagent grant");
         drop(db);
         let cwd = root.join("subagent-run");

@@ -4,9 +4,8 @@ mod store;
 mod wire;
 
 pub(crate) use http::router;
-#[cfg_attr(test, allow(unused_imports))]
-pub(crate) use store::toolkit_message;
-pub(crate) const SCHEMA: &str = include_str!("../../../sql/migrations/013-chat.sql");
+#[allow(unused_imports)]
+pub(crate) use store::toolkit_message_sqlx;
 
 enum Error {
     Invalid,
@@ -22,8 +21,8 @@ enum Error {
     Store,
 }
 
-impl From<rusqlite::Error> for Error {
-    fn from(_: rusqlite::Error) -> Self {
+impl From<reylo::sqlx::Error> for Error {
+    fn from(_: reylo::sqlx::Error) -> Self {
         Self::Store
     }
 }

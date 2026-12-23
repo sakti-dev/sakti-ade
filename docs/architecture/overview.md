@@ -22,7 +22,7 @@ Paths are relative to `apps/host/src/`.
 | `harnesses/providers/` | Pi, Codex, Vibe, and Antigravity own their launch configuration, provider protocols, resume handling, and extensions. Each provider keeps its focused tests and fixtures nearby. |
 | `harnesses/`, `worker_credentials/` | Shared provider catalog, installation, turn inputs and results, ACP transport, process supervision, and Worker credential settings. |
 | `projects/git.rs`, Mission `git.rs` modules | Git operations and checks, from Project lookup to Mission worktrees, integration, Verify, and merge. The owning workflow decides when to call them. |
-| `db/` | Apply the two startup migration phases, embed the ordered SQL in `apps/host/sql/migrations/`, and configure each SQLite handle. Stores retain their runtime queries. |
+| `db/` | Apply the embedded Reylo migrations, recover interrupted work, and configure SQLite handles. |
 | `main.rs`, `services.rs` | Start and stop the locked Host, assemble ports, enforce the recovery/audit barriers, and mount the routers. |
 
 Internal contract suites and their fixtures live with their owners; the existing Cargo test targets load them from `apps/host/tests/`. Tests that launch the real `sakti-host` binary, including `single_project_mission_lifecycle`, remain integration targets.

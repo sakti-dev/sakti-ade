@@ -2,20 +2,20 @@
 use crate::db;
 use std::path::Path;
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use sakti_mission_diff::DiffError;
 use uuid::Uuid;
 
-use super::{DiffServiceError as Error, Key, PendingWake, Result};
+use super::{DiffServiceError as Error, Key, PendingWake, Result, queries};
 
-impl From<rusqlite::Error> for Error {
-    fn from(_: rusqlite::Error) -> Self {
+impl From<sqlx::Error> for Error {
+    fn from(_: sqlx::Error) -> Self {
         Self::StoreUnavailable
     }
 }
 
-pub(super) fn connect(data: &Path) -> Result<Connection> {
-    db::open(data.join("host.sqlite3"), db::Policy::Delivery).map_err(Into::into)
+pub(super) async fn connect(data: &Path) -> Result<SqliteConnection> {
+    Ok(db::connect_sqlite(&data.join("host.sqlite3"), db::Policy::Delivery).await?)
 }
 
 // Compare the exact strings, including the *whole* serialized Location and
@@ -39,71 +39,81 @@ pub(super) struct Observation {
     latest: Option<(i64, bool)>,
 }
 
-pub(super) fn observe(db: &Connection, key: &Key) -> Result<Observation> {
-    observe_member(db, key, true)
+pub(super) async fn observe(db: &mut SqliteConnection, key: &Key) -> Result<Observation> {
+    observe_member(db, key, true).await
 }
 
-pub(super) fn observe_member(
-    db: &Connection,
+pub(super) async fn observe_member(
+    db: &mut SqliteConnection,
     key: &Key,
     require_ready_build: bool,
 ) -> Result<Observation> {
     // LEFT JOINs distinguish absence from an unready member, in one snapshot.
     // Membership is the approved Build's, not today's global Project registry.
-    let mut query = db.prepare(
-        "SELECT b.build_id,b.revision,b.state AS build_state,m.project_id,
-                m.state AS member_state,m.base_branch,m.base_commit,m.branch,
-                m.location,m.directory_id,m.path,i.sequence,i.active
-           FROM mission_approvals a
-           LEFT JOIN mission_delivery_gate g ON g.mission_id=a.mission_id
-           LEFT JOIN build_authorizations b
-             ON b.mission_id=a.mission_id AND b.build_id=g.build_id
-           LEFT JOIN build_members m ON m.build_id=b.build_id AND m.project_id=?2
-           LEFT JOIN mission_diff_incidents i ON i.sequence=(
-               SELECT sequence FROM mission_diff_incidents
-                WHERE mission_id=?1 AND project_id=?2 ORDER BY sequence DESC LIMIT 1
-           )
-          WHERE a.mission_id=?1",
-    )?;
-    let mut rows = query.query(params![key.mission, key.project])?;
-    let row = rows.next()?.ok_or(Error::MissionNotFound)?;
-    let build = row
-        .get::<_, Option<String>>("build_id")?
-        .ok_or(Error::BuildNotFound)?;
-    if row.get::<_, Option<String>>("project_id")?.is_none() {
+    let row = queries::observe_member::Query {
+        mission_id: &key.mission,
+        project_id: &key.project,
+    }
+    .run(db)
+    .await?
+    .ok_or(Error::MissionNotFound)?;
+    let build = row.build_id.ok_or(Error::BuildNotFound)?;
+    if row.project_id.is_none() {
         return Err(Error::ProjectNotInMission);
     }
-    if (require_ready_build && row.get::<_, String>("build_state")? != "ready")
-        || row.get::<_, String>("member_state")? != "ready"
+    if (require_ready_build && row.build_state.as_deref() != Some("ready"))
+        || row.member_state.as_deref() != Some("ready")
     {
         return Err(Error::WorktreeNotReady);
     }
+    let (
+        Some(revision),
+        Some(base_branch),
+        Some(base),
+        Some(branch),
+        Some(location),
+        Some(directory),
+        Some(path),
+    ) = (
+        row.revision,
+        row.base_branch,
+        row.base_commit,
+        row.branch,
+        row.location,
+        row.directory_id,
+        row.path,
+    )
+    else {
+        return Err(Error::StoreUnavailable);
+    };
     let record = Record {
         build,
-        revision: row.get("revision")?,
-        base_branch: row.get("base_branch")?,
-        base: row.get("base_commit")?,
-        branch: row.get("branch")?,
-        location: row.get("location")?,
-        directory: row.get("directory_id")?,
-        path: row.get("path")?,
+        revision: u32::try_from(revision).map_err(|_| Error::StoreUnavailable)?,
+        base_branch,
+        base,
+        branch,
+        location,
+        directory,
+        path,
     };
-    let latest = row
-        .get::<_, Option<i64>>("sequence")?
-        .zip(row.get::<_, Option<bool>>("active")?);
+    let latest = row.sequence.zip(row.active.map(|active| active != 0));
     Ok(Observation { record, latest })
 }
 
-pub(super) fn recheck(db: &Connection, key: &Key, before: &Observation) -> Result<Observation> {
-    match observe(db, key) {
+pub(super) async fn recheck(
+    db: &mut SqliteConnection,
+    key: &Key,
+    before: &Observation,
+) -> Result<Observation> {
+    match observe(db, key).await {
         Ok(now) if now.record == before.record => Ok(now),
         Err(Error::StoreUnavailable) => Err(Error::StoreUnavailable),
         _ => Err(Error::ChangedDuringRead),
     }
 }
 
-pub(super) fn finish(
-    db: &mut Connection,
+pub(super) async fn finish(
+    db: &mut SqliteConnection,
     key: &Key,
     before: &Observation,
     failure: Option<DiffError>,
@@ -112,57 +122,55 @@ pub(super) fn finish(
         Some(DiffError::WorktreeUnavailable) => Some("worktree_unavailable"),
         Some(DiffError::BaseUnavailable) => Some("base_unavailable"),
         None => None,
-        Some(_) => return recheck(db, key, before).map(|_| ()),
+        Some(_) => return recheck(db, key, before).await.map(|_| ()),
     };
 
     // Acquiring the writer slot BEFORE selecting prevents a Build change
     // between the final comparison and either transition, across connections.
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let now = recheck(&tx, key, before)?;
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let now = recheck(&mut tx, key, before).await?;
     let active = now.latest.filter(|(_, active)| *active);
     if now.latest != before.latest && !(reason.is_some() && active.is_some()) {
         return Err(Error::ChangedDuringRead);
     }
     match (reason, active) {
         (Some(code), None) => {
-            let incident = Uuid::new_v4().to_string();
-            tx.execute(
-                "INSERT INTO mission_diff_incidents
-                 (incident_id,mission_id,project_id,build_id,reason) VALUES(?,?,?,?,?)",
-                params![incident, key.mission, key.project, now.record.build, code],
-            )?;
-            tx.execute(
-                "INSERT INTO mission_diff_pending_wakes(incident_id) VALUES(?)",
-                [&incident],
-            )?;
+            let incident_id = &Uuid::new_v4().to_string();
+            queries::insert_incident::Query {
+                incident_id,
+                mission_id: &key.mission,
+                project_id: &key.project,
+                build_id: &now.record.build,
+                reason: code,
+            }
+            .run(&mut *tx)
+            .await?;
+            queries::queue_incident::Query { incident_id }
+                .run(&mut *tx)
+                .await?;
         }
         (None, Some((sequence, _))) => {
-            tx.execute(
-                "UPDATE mission_diff_incidents SET active=0 WHERE sequence=? AND active=1",
-                [sequence],
-            )?;
+            queries::resolve_incident::Query { sequence }
+                .run(&mut *tx)
+                .await?;
         }
         _ => {}
     }
-    tx.commit()?;
+    tx.commit().await?;
     Ok(())
 }
 
 #[allow(dead_code, reason = "Called by the reserved Leader notification seam")]
-pub(super) fn pending(data: &Path) -> Result<Vec<PendingWake>> {
-    let db = connect(data)?;
-    let mut stmt = db.prepare(
-        "SELECT i.incident_id,i.mission_id,i.project_id
-           FROM mission_diff_pending_wakes w
-           JOIN mission_diff_incidents i USING(incident_id)
-          ORDER BY w.sequence LIMIT 100",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok(PendingWake {
-            incident_id: row.get(0)?,
-            mission_id: row.get(1)?,
-            project_id: row.get(2)?,
+pub(super) async fn pending(data: &Path) -> Result<Vec<PendingWake>> {
+    let mut db = connect(data).await?;
+    Ok(queries::list_pending::Query
+        .run(&mut db)
+        .await?
+        .into_iter()
+        .map(|row| PendingWake {
+            incident_id: row.incident_id,
+            mission_id: row.mission_id,
+            project_id: row.project_id,
         })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+        .collect())
 }

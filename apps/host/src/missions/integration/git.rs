@@ -350,7 +350,7 @@ async fn authorized(service: &Service, job: &Job) -> G<()> {
     let job = job.clone();
     ensure(
         service
-            .db(move |db| store::authorized(db, &job))
+            .write(move |db| Box::pin(async move { store::authorized(db, &job).await }))
             .await
             .map_err(|_| E::WorktreeChanged)?,
     )

@@ -1,6 +1,9 @@
 //! SQLite setup shared by the Host and standalone service test crates.
-//! The caller owns the blocking boundary, transactions, retries and error mapping.
-use rusqlite::{Connection, Error, ErrorCode, OpenFlags, Result, Transaction, TransactionBehavior};
+//! The caller owns transactions, retries and error mapping.
+use reylo::sqlx::{
+    self, Connection as _,
+    sqlite::{SqliteConnectOptions, SqliteConnection},
+};
 use std::{path::Path, time::Duration};
 
 #[path = "activity.rs"]
@@ -24,37 +27,20 @@ pub(crate) mod codemode;
     )
 )]
 pub(crate) mod conversation_context;
+#[path = "migrate.rs"]
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "Only the Host and Plan mount database startup")
+)]
+pub(crate) mod migrate;
 #[path = "mission_permissions.rs"]
 pub(crate) mod mission_permissions;
 #[path = "plan.rs"]
 pub(crate) mod plan;
 
-pub(crate) const CURRENT_VERSION: u32 = 15;
-
-pub(crate) fn contended(error: &Error) -> bool {
-    matches!(
-        error.sqlite_error_code(),
-        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
-    )
-}
-
-#[allow(
-    dead_code,
-    reason = "Standalone service tests mount different write paths"
-)]
-pub(crate) fn begin_immediate(db: &Connection) -> Result<Transaction<'_>> {
-    let begin = || Transaction::new_unchecked(db, TransactionBehavior::Immediate);
-    match begin() {
-        Err(error) if contended(&error) => begin(),
-        result => result,
-    }
-}
-
-/// Preserve the existing distinctions between service handles. In particular,
-/// an absent busy timeout or foreign-key pragma means "leave the default alone".
+/// Connection policy for service-specific write durability, contention and read-only access.
 #[derive(Clone, Copy)]
 pub(crate) enum Policy {
-    PlanStartup,
     ServiceStartup,
     ProjectLookup,
     Preparation,
@@ -67,32 +53,88 @@ pub(crate) enum Policy {
     Observation,
 }
 
-pub(crate) fn open(file: impl AsRef<Path>, policy: Policy) -> Result<Connection> {
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "Standalone test binaries mount individual stores")
+)]
+pub(crate) async fn connect_plan_or_agents(file: &Path) -> sqlx::Result<SqliteConnection> {
+    connect_sqlite(file, Policy::PlanOrAgents).await
+}
+
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "Standalone test binaries mount individual stores")
+)]
+pub(crate) async fn connect_sqlite(file: &Path, policy: Policy) -> sqlx::Result<SqliteConnection> {
     use Policy::*;
 
-    let db = match policy {
-        PlanStartup | ServiceStartup | ProjectLookup | Preparation => Connection::open(file)?,
-        Observation | ChatRead => {
-            Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?
-        }
-        PlanOrAgents | ApprovalOrLifecycle | Delivery | Merge | Worker => {
-            Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE)?
-        }
-    };
-    let timeout = match policy {
-        PlanStartup | PlanOrAgents | ProjectLookup => None,
-        ServiceStartup | Preparation | ApprovalOrLifecycle => Some(5),
-        Delivery | Merge => Some(3),
-        Worker | ChatRead | Observation => Some(2),
-    };
-    if let Some(seconds) = timeout {
-        db.busy_timeout(Duration::from_secs(seconds))?;
-    }
-    if !matches!(policy, ProjectLookup | Preparation | Observation) {
-        db.pragma_update(None, "foreign_keys", true)?;
-    }
+    let mut options = SqliteConnectOptions::new()
+        .filename(file)
+        .create_if_missing(matches!(
+            policy,
+            ServiceStartup | ProjectLookup | Preparation
+        ))
+        .read_only(matches!(policy, ChatRead | Observation))
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_secs(policy.timeout_seconds()));
     if matches!(policy, Merge) {
-        db.pragma_update(None, "synchronous", "FULL")?;
+        options = options.synchronous(reylo::sqlx::sqlite::SqliteSynchronous::Full);
     }
-    Ok(db)
+    SqliteConnection::connect_with(&options).await
+}
+
+/// Retry admission only. Once the action starts, its result belongs to that transaction.
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "Standalone fixtures mount individual stores")
+)]
+pub(crate) async fn write_sqlite<T>(
+    file: &Path,
+    policy: Policy,
+    action: impl AsyncFnOnce(&mut SqliteConnection) -> sqlx::Result<T>,
+) -> sqlx::Result<T> {
+    write_sqlite_with(file, policy, action).await
+}
+
+pub(crate) async fn write_sqlite_with<T, E: From<sqlx::Error>>(
+    file: &Path,
+    policy: Policy,
+    action: impl AsyncFnOnce(&mut SqliteConnection) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    let mut retried = false;
+    loop {
+        let mut db = connect_sqlite(file, policy).await?;
+        match db.begin_with("BEGIN IMMEDIATE").await {
+            Ok(mut tx) => {
+                let value = action(&mut tx).await?;
+                tx.commit().await?;
+                return Ok(value);
+            }
+            Err(error)
+                if !retried
+                    && error
+                        .as_database_error()
+                        .and_then(|e| e.code())
+                        .and_then(|code| code.parse::<i32>().ok())
+                        .is_some_and(|code| matches!(code & 0xff, 5 | 6)) =>
+            {
+                retried = true;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+impl Policy {
+    fn timeout_seconds(self) -> u64 {
+        match self {
+            Self::PlanOrAgents
+            | Self::ProjectLookup
+            | Self::ServiceStartup
+            | Self::Preparation
+            | Self::ApprovalOrLifecycle => 5,
+            Self::Delivery | Self::Merge => 3,
+            Self::Worker | Self::ChatRead | Self::Observation => 2,
+        }
+    }
 }

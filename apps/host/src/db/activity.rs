@@ -1,13 +1,22 @@
 //! Durable public receipts for calls made through the Host's toolkit gateway.
+#[cfg(test)]
 use super::codemode;
-use rusqlite::{Connection, OptionalExtension, Result, params};
+use reylo::sqlx::{self, SqliteConnection};
 use sakti_protocol::{
-    ConversationScope, SubagentRun, ToolActivity, ToolKind, ToolStatus, TurnActivity,
+    ApprovalStatus, CodemodeScriptStatus, CodemodeScriptSummary, ConversationScope,
+    PendingApprovalCard, SubagentRun, ToolActivity, ToolKind, ToolStatus, TurnActivity,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[rustfmt::skip]
+#[allow(dead_code, unused_imports, reason = "Service fixtures mount only a subset of these queries")]
+#[allow(clippy::clone_on_copy, reason = "Reylo 0.13 clones borrowed query parameters")]
+#[path = "activity_queries.rs"]
+pub(crate) mod queries;
+
 const DISPLAY_LIMIT: usize = 64;
-const SCHEMA: &str = include_str!("../../sql/migrations/startup-conversation-activity.sql");
+#[cfg(test)]
+const SCHEMA: &str = include_str!("../../tests/fixtures/schema/conversation-activity.sql");
 
 #[derive(Clone, Copy)]
 pub(crate) enum Scope {
@@ -55,65 +64,39 @@ pub(crate) fn now() -> u64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn install(c: &Connection) -> Result<()> {
-    if c.is_autocommit() {
-        let tx = c.unchecked_transaction()?;
-        install_inner(&tx)?;
-        return tx.commit();
-    }
-    install_inner(c)
-}
-
-fn install_inner(c: &Connection) -> Result<()> {
-    let legacy: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='conversation_tool_calls'
-         AND (instr(sql,?1)=0 OR instr(sql,'parent_script_id')=0))",
-        ["'onboarding'"],
-        |row| row.get(0),
-    )?;
-    if legacy {
-        c.execute_batch(
-            "ALTER TABLE conversation_tool_calls RENAME TO old_conversation_tool_calls",
-        )?;
-    }
-    c.execute_batch(SCHEMA)?;
-    if legacy {
-        c.execute_batch(
-            "INSERT INTO conversation_tool_calls(scope,turn_id,ordinal,name,started_ms,ended_ms,failed)
-             SELECT scope,turn_id,ordinal,name,started_ms,ended_ms,failed FROM old_conversation_tool_calls;
-             DROP TABLE old_conversation_tool_calls;",
-        )?;
-    }
-    c.prepare(
+#[cfg(test)]
+pub(crate) async fn install_sqlx(db: &mut SqliteConnection) -> sqlx::Result<()> {
+    sqlx::raw_sql(SCHEMA).execute(&mut *db).await?;
+    sqlx::query(
         "SELECT scope,turn_id,ordinal,name,started_ms,ended_ms,failed,kind,path,parent_script_id,
                 project,target_summary,detail_preview,duration_ms,parallel_group,pending_approval
-         FROM conversation_tool_calls",
-    )?;
-    c.execute_batch(include_str!("../../sql/migrations/startup-subagents.sql"))?;
-    c.prepare(
+         FROM conversation_tool_calls LIMIT 0",
+    )
+    .fetch_optional(&mut *db)
+    .await?;
+    sqlx::raw_sql(include_str!("../../tests/fixtures/schema/subagents.sql"))
+        .execute(&mut *db)
+        .await?;
+    sqlx::query(
         "SELECT id,parent_scope,parent_id,parent_ordinal,preset,arguments,title,task,reply,status,started_ms,ended_ms,result_json
-         FROM subagent_runs",
-    )?;
-    c.execute("UPDATE subagent_runs SET status='interrupted',ended_ms=max(started_ms,?1) WHERE status='running'", [now()])?;
+         FROM subagent_runs LIMIT 0",
+    )
+    .fetch_optional(&mut *db)
+    .await?;
+    let ended_ms = i64::try_from(now()).map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
+    sqlx::query(
+        "UPDATE subagent_runs SET status='interrupted',ended_ms=max(started_ms,?1) WHERE status='running'",
+    )
+    .bind(ended_ms)
+    .execute(db)
+    .await?;
     Ok(())
 }
 
-pub(crate) fn installed(c: &Connection) -> Result<bool> {
-    c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='conversation_tool_calls' AND type='table')",
-        [],
-        |row| row.get(0),
-    )
-}
+const INSTALLED: &str = "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='conversation_tool_calls' AND type='table')";
 
-pub(crate) fn start(
-    c: &Connection,
-    scope: Scope,
-    id: &str,
-    name: &str,
-    started: u64,
-) -> Result<Option<u32>> {
-    start_call(c, scope, id, name, started, None)
+pub(crate) async fn installed_sqlx(db: &mut SqliteConnection) -> sqlx::Result<bool> {
+    sqlx::query_scalar(INSTALLED).fetch_one(db).await
 }
 
 pub(crate) struct ChildCallMeta<'a> {
@@ -126,243 +109,286 @@ pub(crate) struct ChildCallMeta<'a> {
     pub(crate) parallel_group: Option<&'a str>,
 }
 
-pub(crate) fn start_child(
-    c: &Connection,
+pub(crate) async fn start_child(
+    db: &mut SqliteConnection,
     scope: Scope,
     id: &str,
     name: &str,
     started: u64,
     meta: ChildCallMeta<'_>,
-) -> Result<Option<u32>> {
-    start_call(c, scope, id, name, started, Some(meta))
+) -> sqlx::Result<Option<u32>> {
+    let row = queries::start_child::Query {
+        scope: scope.key(),
+        turn_id: id,
+        name,
+        started_ms: i64::try_from(started).map_err(|error| sqlx::Error::Encode(Box::new(error)))?,
+        kind: Some(meta.kind.as_str()),
+        path: meta.path,
+        parent_script_id: meta.parent_script_id,
+        project: meta.project,
+        target_summary: meta.target_summary,
+        detail_preview: meta.detail_preview,
+        parallel_group: meta.parallel_group,
+        limit: (DISPLAY_LIMIT + 1) as i64,
+    }
+    .run(db)
+    .await?;
+    row.map(|row| u32::try_from(row.ordinal).map_err(|error| sqlx::Error::Decode(Box::new(error))))
+        .transpose()
 }
 
-fn start_call(
-    c: &Connection,
-    scope: Scope,
-    id: &str,
-    name: &str,
-    started: u64,
-    meta: Option<ChildCallMeta<'_>>,
-) -> Result<Option<u32>> {
-    let meta = meta.as_ref();
-    c.query_row(
-        "INSERT INTO conversation_tool_calls(scope,turn_id,ordinal,name,started_ms,kind,path,
-             parent_script_id,project,target_summary,detail_preview,parallel_group)
-         SELECT ?1,?2,next,?3,?4,?6,?7,?8,?9,?10,?11,?12 FROM (
-             SELECT coalesce(max(ordinal),0)+1 AS next FROM conversation_tool_calls
-             WHERE scope=?1 AND turn_id=?2
-         ) WHERE next<=?5 RETURNING ordinal",
-        params![
-            scope.key(),
-            id,
-            name,
-            started,
-            DISPLAY_LIMIT + 1,
-            meta.map(|m| m.kind.as_str()),
-            meta.and_then(|m| m.path),
-            meta.and_then(|m| m.parent_script_id),
-            meta.and_then(|m| m.project),
-            meta.and_then(|m| m.target_summary),
-            meta.and_then(|m| m.detail_preview),
-            meta.and_then(|m| m.parallel_group),
-        ],
-        |row| row.get(0),
-    )
-    .optional()
-}
-
-pub(crate) fn set_pending_approval(
-    c: &Connection,
-    scope: Scope,
-    id: &str,
-    ordinal: u32,
-    pending: bool,
-) -> Result<()> {
-    c.execute(
-        "UPDATE conversation_tool_calls SET pending_approval=?4
-         WHERE scope=?1 AND turn_id=?2 AND ordinal=?3 AND failed IS NULL AND ended_ms IS NULL",
-        params![scope.key(), id, ordinal, pending],
-    )?;
-    Ok(())
-}
-
-pub(crate) fn settle_child(
-    c: &Connection,
+pub(crate) async fn settle_child(
+    db: &mut SqliteConnection,
     scope: Scope,
     id: &str,
     ordinal: u32,
     failed: bool,
-    duration_ms: Option<u64>,
+    duration_ms: u64,
     detail_preview: Option<&str>,
-) -> Result<()> {
-    c.execute(
-        "UPDATE conversation_tool_calls SET failed=?4,duration_ms=?5,
-             detail_preview=coalesce(?6,detail_preview),pending_approval=NULL
-         WHERE scope=?1 AND turn_id=?2 AND ordinal=?3 AND failed IS NULL AND ended_ms IS NULL",
-        params![
-            scope.key(),
-            id,
-            ordinal,
-            failed,
-            duration_ms,
-            detail_preview
-        ],
-    )?;
+) -> sqlx::Result<()> {
+    queries::settle_child::Query {
+        scope: scope.key(),
+        turn_id: id,
+        ordinal: i64::from(ordinal),
+        failed: Some(i64::from(failed)),
+        duration_ms: Some(
+            i64::try_from(duration_ms).map_err(|error| sqlx::Error::Encode(Box::new(error)))?,
+        ),
+        detail_preview,
+    }
+    .run(db)
+    .await?;
     Ok(())
 }
 
-pub(crate) fn settle(
-    c: &Connection,
+pub(crate) async fn settle(
+    db: &mut SqliteConnection,
     scope: Scope,
     id: &str,
     ordinal: u32,
     failed: bool,
-) -> Result<()> {
-    c.execute(
-        "UPDATE conversation_tool_calls SET failed=?4
-         WHERE scope=?1 AND turn_id=?2 AND ordinal=?3 AND failed IS NULL AND ended_ms IS NULL",
-        params![scope.key(), id, ordinal, failed],
-    )?;
+) -> sqlx::Result<()> {
+    queries::settle_tool::Query {
+        scope: scope.key(),
+        turn_id: id,
+        ordinal: i64::from(ordinal),
+        failed: Some(i64::from(failed)),
+    }
+    .run(db)
+    .await?;
     Ok(())
 }
 
-pub(crate) fn finish(c: &Connection, scope: Scope, id: &str) -> Result<()> {
-    if installed(c)? {
-        c.execute(
+pub(crate) async fn finish_sqlx(
+    db: &mut SqliteConnection,
+    scope: Scope,
+    id: &str,
+) -> sqlx::Result<()> {
+    if installed_sqlx(&mut *db).await? {
+        sqlx::query(
             "UPDATE conversation_tool_calls SET ended_ms=max(started_ms,?3)
              WHERE scope=?1 AND turn_id=?2 AND ended_ms IS NULL",
-            params![scope.key(), id, now()],
-        )?;
+        )
+        .bind(scope.key())
+        .bind(id)
+        .bind(i64::try_from(now()).map_err(|error| sqlx::Error::Encode(Box::new(error)))?)
+        .execute(db)
+        .await?;
     }
     Ok(())
 }
 
-pub(crate) fn read(
-    c: &Connection,
+pub(crate) async fn read_sqlx(
+    db: &mut SqliteConnection,
     scope: Scope,
     id: &str,
     running: bool,
-) -> Result<Option<TurnActivity>> {
-    let mut query = c.prepare_cached(
-        "SELECT ordinal,name,failed,started_ms,ended_ms,kind,path,parent_script_id,project,
-                target_summary,detail_preview,duration_ms,parallel_group,pending_approval
-         FROM conversation_tool_calls
-         WHERE scope=?1 AND turn_id=?2 ORDER BY ordinal LIMIT ?3",
-    )?;
-    let mut rows = query.query(params![scope.key(), id, DISPLAY_LIMIT + 1])?;
-    let mut activity = None;
-    while let Some(row) = rows.next()? {
-        let started_ms = row.get(3)?;
-        let ended_ms = row.get(4)?;
-        let activity = activity.get_or_insert_with(|| TurnActivity {
-            started_ms,
-            ended_ms,
-            calls: Vec::new(),
-            truncated: false,
-            scripts: Vec::new(),
-            pending_approval: None,
-        });
-        if activity.calls.len() == DISPLAY_LIMIT {
-            activity.truncated = true;
-            break;
-        }
-        let ordinal = row.get(0)?;
-        let name: String = row.get(1)?;
-        activity.calls.push(ToolActivity {
-            ordinal,
-            kind: match row.get::<_, Option<String>>(5)?.as_deref() {
-                Some("read") => ToolKind::Read,
-                Some("edit") => ToolKind::Edit,
-                Some("write") => ToolKind::Write,
-                Some("search") => ToolKind::Search,
-                Some("command") => ToolKind::Command,
-                Some("other") | None => ToolKind::Other,
-                _ => return Err(rusqlite::Error::InvalidQuery),
-            },
-            explore_run: if matches!(
-                name.as_str(),
-                "explore" | "delegate_subagent" | "subagent" | "subagent.run"
-            ) {
-                subagent(c, scope, id, ordinal)?
-            } else {
-                None
-            },
-            name: Some(name),
-            path: row.get(6)?,
-            parent_script_id: row.get(7)?,
-            project: row.get(8)?,
-            target_summary: row.get(9)?,
-            detail_preview: row.get(10)?,
-            duration_ms: row.get(11)?,
-            parallel_group: row.get(12)?,
-            status: match row.get(2)? {
-                Some(false) => ToolStatus::Completed,
-                Some(true) => ToolStatus::Failed,
-                None if running && row.get::<_, Option<bool>>(13)? == Some(true) => {
-                    ToolStatus::PendingApproval
-                }
-                None if running => ToolStatus::Running,
-                None => ToolStatus::Interrupted,
-            },
-        });
+) -> sqlx::Result<Option<TurnActivity>> {
+    let scope = scope.key();
+    let rows = queries::list_tool_activity::Query {
+        scope,
+        turn_id: id,
+        limit: (DISPLAY_LIMIT + 1) as i64,
     }
-    if codemode::installed(c)? {
-        let scripts = codemode::list_runs_for_turn(c, scope, id)?;
-        let approval = codemode::active_pending_approval_for_turn(c, scope, id)?;
-        if !scripts.is_empty() || approval.is_some() {
-            // A script can produce console output or pause without emitting a child call.
-            let (first, last) = codemode::turn_window(c, scope, id)?;
-            let first = first
-                .or_else(|| approval.as_ref().map(|a| a.created_ms))
-                .ok_or(rusqlite::Error::InvalidQuery)?;
-            let turn = activity.get_or_insert_with(|| TurnActivity {
-                started_ms: first,
-                ended_ms: last,
-                calls: Vec::new(),
-                truncated: false,
+    .run(&mut *db)
+    .await?;
+    let mut activity = rows
+        .first()
+        .map(|row| {
+            Ok::<_, sqlx::Error>(TurnActivity {
+                started_ms: number(row.started_ms)?,
+                ended_ms: row.ended_ms.map(number).transpose()?,
+                calls: Vec::with_capacity(rows.len().min(DISPLAY_LIMIT)),
+                truncated: rows.len() > DISPLAY_LIMIT,
                 scripts: Vec::new(),
                 pending_approval: None,
+            })
+        })
+        .transpose()?;
+    if let Some(turn) = &mut activity {
+        for row in rows.into_iter().take(DISPLAY_LIMIT) {
+            let explore_run = if matches!(
+                row.name.as_str(),
+                "explore" | "delegate_subagent" | "subagent" | "subagent.run"
+            ) {
+                let query = queries::get_activity_subagent::Query {
+                    parent_scope: scope,
+                    parent_id: id,
+                    parent_ordinal: row.ordinal,
+                };
+                query
+                    .run(&mut *db)
+                    .await?
+                    .map(|row| {
+                        Ok::<_, sqlx::Error>(SubagentRun {
+                            id: row.id,
+                            preset: row.preset,
+                            title: row.title,
+                            task: row.task,
+                            reply: row.reply,
+                            status: match row.status.as_str() {
+                                "running" => ToolStatus::Running,
+                                "completed" => ToolStatus::Completed,
+                                "failed" => ToolStatus::Failed,
+                                _ => ToolStatus::Interrupted,
+                            },
+                            started_ms: number(row.started_ms)?,
+                            ended_ms: row.ended_ms.map(number).transpose()?,
+                        })
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
+            turn.calls.push(ToolActivity {
+                ordinal: number(row.ordinal)?,
+                kind: match row.kind.as_deref() {
+                    Some("read") => ToolKind::Read,
+                    Some("edit") => ToolKind::Edit,
+                    Some("write") => ToolKind::Write,
+                    Some("search") => ToolKind::Search,
+                    Some("command") => ToolKind::Command,
+                    Some("other") | None => ToolKind::Other,
+                    _ => return Err(sqlx::Error::Protocol("Invalid tool activity kind".into())),
+                },
+                explore_run,
+                name: Some(row.name),
+                path: row.path,
+                parent_script_id: row.parent_script_id,
+                project: row.project,
+                target_summary: row.target_summary,
+                detail_preview: row.detail_preview,
+                duration_ms: row.duration_ms.map(number).transpose()?,
+                parallel_group: row.parallel_group,
+                status: match row.failed {
+                    Some(0) => ToolStatus::Completed,
+                    Some(_) => ToolStatus::Failed,
+                    None if running && row.pending_approval.is_some_and(|value| value != 0) => {
+                        ToolStatus::PendingApproval
+                    }
+                    None if running => ToolStatus::Running,
+                    None => ToolStatus::Interrupted,
+                },
             });
-            turn.started_ms = turn.started_ms.min(first);
-            turn.ended_ms = turn.ended_ms.zip(last).map(|(a, b)| a.max(b));
-            if approval.is_some() {
-                turn.ended_ms = None;
-            }
-            turn.scripts = scripts;
-            turn.pending_approval = approval;
         }
+    }
+    #[cfg(test)]
+    if !codemode::installed_sqlx(&mut *db).await? {
+        return Ok(activity);
+    }
+    let scripts = queries::list_turn_scripts::Query { scope, turn_id: id }
+        .run(&mut *db)
+        .await?
+        .into_iter()
+        .map(|row| {
+            Ok(CodemodeScriptSummary {
+                script_id: row.script_id,
+                label: None,
+                line_count: number(row.line_count)?,
+                status: CodemodeScriptStatus::parse(&row.status)
+                    .ok_or_else(|| sqlx::Error::Protocol("Invalid script status".into()))?,
+                duration_ms: row.duration_ms.map(number).transpose()?,
+                code: row.code,
+                console_output: row.console_output,
+                return_preview: row.return_preview,
+                error_message: row.error_message,
+                error_line: row.error_line.map(number).transpose()?,
+                paused_line: row.paused_line.map(number).transpose()?,
+                overflow_artifact_id: row.overflow_artifact_id,
+            })
+        })
+        .collect::<sqlx::Result<Vec<_>>>()?;
+    let approval = queries::get_turn_approval::Query { scope, turn_id: id }
+        .run(&mut *db)
+        .await?
+        .map(|row| {
+            Ok::<_, sqlx::Error>(PendingApprovalCard {
+                approval_id: row.approval_id,
+                scope: ConversationScope::parse(&row.scope)
+                    .ok_or_else(|| sqlx::Error::Protocol("Invalid approval scope".into()))?,
+                conversation_id: row.conversation_id,
+                turn_id: row.turn_id,
+                script_id: row.script_id,
+                tool_name: row.tool_name,
+                title: row.title,
+                summary: row.summary,
+                project: row.project,
+                command: row.command,
+                cwd: row.cwd,
+                path: row.path,
+                diff_preview: row.diff_preview,
+                paused_line: row.paused_line.map(number).transpose()?,
+                current_mode: row.current_mode,
+                can_switch_mode: row.can_switch_mode != 0,
+                can_approve_for_session: false,
+                status: ApprovalStatus::Pending,
+                created_ms: number(row.created_ms)?,
+            })
+        })
+        .transpose()?;
+    if !scripts.is_empty() || approval.is_some() {
+        let window = queries::get_script_window::Query { scope, turn_id: id }
+            .run(db)
+            .await?;
+        let first = window
+            .started_ms
+            .map(number)
+            .transpose()?
+            .or_else(|| approval.as_ref().map(|card| card.created_ms))
+            .ok_or(sqlx::Error::RowNotFound)?;
+        let last = window.ended_ms.map(number).transpose()?;
+        merge_scripts(&mut activity, first, last, scripts, approval);
     }
     Ok(activity)
 }
 
-fn subagent(
-    c: &Connection,
-    scope: Scope,
-    parent: &str,
-    ordinal: u32,
-) -> Result<Option<SubagentRun>> {
-    c.query_row(
-        "SELECT id,preset,title,task,reply,status,started_ms,ended_ms FROM subagent_runs
-         WHERE parent_scope=?1 AND parent_id=?2 AND parent_ordinal=?3",
-        params![scope.key(), parent, ordinal],
-        |r| {
-            Ok(SubagentRun {
-                id: r.get(0)?,
-                preset: r.get(1)?,
-                title: r.get(2)?,
-                task: r.get(3)?,
-                reply: r.get(4)?,
-                status: match r.get::<_, String>(5)?.as_str() {
-                    "running" => ToolStatus::Running,
-                    "completed" => ToolStatus::Completed,
-                    "failed" => ToolStatus::Failed,
-                    _ => ToolStatus::Interrupted,
-                },
-                started_ms: r.get(6)?,
-                ended_ms: r.get(7)?,
-            })
-        },
-    )
-    .optional()
+fn number<T>(value: i64) -> sqlx::Result<T>
+where
+    T: TryFrom<i64, Error = std::num::TryFromIntError>,
+{
+    T::try_from(value).map_err(|error| sqlx::Error::Decode(Box::new(error)))
+}
+
+fn merge_scripts(
+    activity: &mut Option<TurnActivity>,
+    first: u64,
+    last: Option<u64>,
+    scripts: Vec<CodemodeScriptSummary>,
+    approval: Option<PendingApprovalCard>,
+) {
+    let turn = activity.get_or_insert_with(|| TurnActivity {
+        started_ms: first,
+        ended_ms: last,
+        calls: Vec::new(),
+        truncated: false,
+        scripts: Vec::new(),
+        pending_approval: None,
+    });
+    turn.started_ms = turn.started_ms.min(first);
+    turn.ended_ms = turn.ended_ms.zip(last).map(|(a, b)| a.max(b));
+    if approval.is_some() {
+        turn.ended_ms = None;
+    }
+    turn.scripts = scripts;
+    turn.pending_approval = approval;
 }

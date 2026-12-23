@@ -36,6 +36,7 @@ use harnesses::{
     },
 };
 use plan::native::{Checkpoint, InstructionDelivery, NativePlan};
+use reylo::sqlx::{self, Connection as _};
 use sakti_protocol::{AgentConfiguration, AgentSelection};
 use sakti_runtime_contract::{DispatchState as D, RunPurpose, RunRequest};
 use serde_json::{Value, json};
@@ -168,44 +169,53 @@ async fn pi_review_in_disposable_home() {
     let logical = uuid();
     let work = data.join(format!("verify-session-{logical}"));
     fs::DirBuilder::new().mode(0o700).create(&work).unwrap();
-    let mut conn = rusqlite::Connection::open(data.join("host.sqlite3")).unwrap();
-    db::activity::install(&conn).unwrap();
-    db::codemode::install(&conn).unwrap();
-    let tx = conn.transaction().unwrap();
-    db::conversation_context::install(&tx).unwrap();
-    tx.commit().unwrap();
-    conn.execute_batch(include_str!("review_session_adapters_fixtures/verify.sql"))
+    let mut conn = db::connect_sqlite(&data.join("host.sqlite3"), db::Policy::ServiceStartup)
+        .await
         .unwrap();
-    conn.execute(
-        "INSERT INTO lifecycle_reviews VALUES(?,'build',1,NULL)",
-        [&logical],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO lifecycle_state VALUES(?,'build',1,'verify',NULL,0)",
-        [&logical],
-    )
-    .unwrap();
+    db::activity::install_sqlx(&mut conn).await.unwrap();
+    db::codemode::install_sqlx(&mut conn).await.unwrap();
+    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    db::conversation_context::install_sqlx(&mut tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    sqlx::raw_sql(include_str!("review_session_adapters_fixtures/verify.sql"))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO lifecycle_reviews VALUES(?,'build',1,NULL)")
+        .bind(&logical)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO lifecycle_state VALUES(?,'build',1,'verify',NULL,0)")
+        .bind(&logical)
+        .execute(&mut conn)
+        .await
+        .unwrap();
 
     let mut previous: Option<Arc<Checkpoint>> = None;
     let mut witness = None;
     for case in ["good", "bad-id", "bad-state", "no-bridge", "good", "lost"] {
         let op = uuid();
-        conn.execute(
-            "UPDATE verify_runs SET state='interrupted' WHERE state='running'",
-            [],
-        )
-        .unwrap();
-        conn.execute(
+        sqlx::query("UPDATE verify_runs SET state='interrupted' WHERE state='running'")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query(
             "INSERT INTO verify_runs(run_id,review_id,kind,state) VALUES(?,?,'review','running')",
-            [&op, &logical],
         )
+        .bind(&op)
+        .bind(&logical)
+        .execute(&mut conn)
+        .await
         .unwrap();
-        conn.execute(
-            "INSERT INTO verify_reviewer_bindings VALUES(?,?)",
-            rusqlite::params![op, serde_json::to_string(&selection).unwrap()],
-        )
-        .unwrap();
+        sqlx::query("INSERT INTO verify_reviewer_bindings VALUES(?,?)")
+            .bind(&op)
+            .bind(serde_json::to_string(&selection).unwrap())
+            .execute(&mut conn)
+            .await
+            .unwrap();
         let config = CodemodePortConfig {
             scope: db::activity::Scope::Verify,
             conversation_id: logical.clone(),
@@ -264,13 +274,16 @@ async fn pi_review_in_disposable_home() {
                 if let Some(old) = previous.as_deref() {
                     assert_eq!(old.session_id, cp.session_id);
                 }
-                let (body, instructions, transition): (String, String, String) = conn.query_row(
-                  "SELECT input,instructions,session_transition FROM conversation_context_inputs i
-                   JOIN conversation_context_delivery d ON d.input_ordinal=i.ordinal
-                   WHERE operation_id=?1 AND purpose='verify' AND effective_model='fixture/review'
-                     AND instruction_delivery='native'",
-                  [&op], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-              ).unwrap();
+                let (body, instructions, transition): (String, String, String) = sqlx::query_as(
+                    "SELECT input,instructions,session_transition FROM conversation_context_inputs i
+                     JOIN conversation_context_delivery d ON d.input_ordinal=i.ordinal
+                     WHERE operation_id=?1 AND purpose='verify' AND effective_model='fixture/review'
+                       AND instruction_delivery='native'",
+                )
+                .bind(&op)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
                 assert_eq!(
                     serde_json::from_str::<Value>(&body).unwrap(),
                     json!({"type":"prompt","message":"Read the frozen file."})

@@ -3,7 +3,6 @@
 use super::Grant;
 #[cfg(test)]
 use super::{Harnesses, Role, Submission, bind, bounded, exact};
-use rusqlite::{Connection, params};
 #[cfg(test)]
 use sakti_protocol::AgentSelection;
 #[cfg(test)]
@@ -101,9 +100,7 @@ impl Grant {
     }
 }
 
-pub(super) fn current(db: &Connection, run: &str, selection: &str) -> rusqlite::Result<bool> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM verify_runs r
+const CURRENT: &str = "SELECT EXISTS(SELECT 1 FROM verify_runs r
          JOIN verify_reviewer_bindings k USING(run_id)
          JOIN lifecycle_reviews v USING(review_id)
          JOIN lifecycle_state s USING(review_id,build_id,round)
@@ -114,10 +111,18 @@ pub(super) fn current(db: &Connection, run: &str, selection: &str) -> rusqlite::
            AND r.seq=(SELECT max(seq) FROM verify_runs WHERE review_id=v.review_id)
            AND v.verdict_json IS NULL AND s.phase='verify' AND s.blocker IS NULL
            AND s.resume_required=0 AND b.state='ready'
-           AND b.revision=g.approved_revision AND b.revision=g.spec_revision)",
-        params![run, selection],
-        |row| row.get(0),
-    )
+           AND b.revision=g.approved_revision AND b.revision=g.spec_revision)";
+
+pub(super) async fn current_sqlx(
+    db: &mut reylo::sqlx::SqliteConnection,
+    run: &str,
+    selection: &str,
+) -> reylo::sqlx::Result<bool> {
+    reylo::sqlx::query_scalar(CURRENT)
+        .bind(run)
+        .bind(selection)
+        .fetch_one(db)
+        .await
 }
 
 #[cfg(test)]

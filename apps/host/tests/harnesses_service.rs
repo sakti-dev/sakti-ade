@@ -24,6 +24,10 @@ mod worker_execution;
 mod worker_runtime_contract;
 use builds::db;
 use harnesses::catalog;
+use reylo::sqlx::{
+    self,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
 use sakti_protocol::{AgentAvailability, AgentConfiguration, AgentSelection};
 use sakti_runtime_contract::{
     ContextExchange, DispatchState as D, RunErrorCode as E, RunEvent, RunPort, RunPurpose,
@@ -307,7 +311,7 @@ async fn role_ports_reject_unproven_tools_private_cwd_drift_and_stale_probe() {
 
 // Exercise the real role SQL, private cwd checks, ACP loop and callback.
 // A test port cannot bypass the extension/claim checks by guessing a UUID.
-fn review_request(host: &Host, agent: &str) -> RunRequest {
+async fn review_request(host: &Host, agent: &str) -> RunRequest {
     let mut request = host.request();
     request.purpose = RunPurpose::Verify;
     request.selection.configuration.agent_id = agent.into();
@@ -315,16 +319,25 @@ fn review_request(host: &Host, agent: &str) -> RunRequest {
     request.cwd = host.root.join(format!("verify-{}", request.attempt_id));
     fs::create_dir(&request.cwd).unwrap();
     fs::set_permissions(&request.cwd, fs::Permissions::from_mode(0o700)).unwrap();
-    let db = rusqlite::Connection::open(host.root.join("host.sqlite3")).unwrap();
-    db.execute_batch(concat!(
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(host.root.join("host.sqlite3"))
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+    sqlx::raw_sql(concat!(
         "PRAGMA foreign_keys=ON;",
-        include_str!("../sql/migrations/004-missions.sql"),
-        include_str!("../sql/migrations/005-delivery-gate.sql"),
-        include_str!("../sql/migrations/006-specify.sql"),
-        include_str!("../sql/migrations/007-build.sql"),
-        include_str!("../sql/migrations/010a-lifecycle.sql"),
-        include_str!("../sql/migrations/010d-verify.sql"),
-        include_str!("../sql/migrations/startup-agent-roles.sql"),
+        include_str!("fixtures/schema/missions.sql"),
+        include_str!("fixtures/schema/delivery-gate.sql"),
+        include_str!("fixtures/schema/specify.sql"),
+        include_str!("fixtures/schema/build.sql"),
+        include_str!("fixtures/schema/lifecycle.sql"),
+        include_str!("fixtures/schema/verify.sql"),
+        include_str!("fixtures/schema/agent-roles.sql"),
         "INSERT INTO mission_proposals VALUES(1,'p','o',1);
          INSERT INTO mission_revisions VALUES('p',1,'{}','[]');
          INSERT INTO mission_approvals VALUES(1,'m','p',1,'c','{}','{}');
@@ -336,25 +349,28 @@ fn review_request(host: &Host, agent: &str) -> RunRequest {
          INSERT INTO lifecycle_reviews VALUES('r','b',1,'{}',NULL);
          INSERT INTO verify_inputs VALUES('r',lower(hex(zeroblob(32))));"
     ))
+    .execute(&db)
+    .await
     .unwrap();
-    db.execute(
+    sqlx::query(
         "INSERT INTO verify_runs(run_id,review_id,kind,state) VALUES(?,'r','review','running')",
-        [&request.attempt_id],
     )
+    .bind(&request.attempt_id)
+    .execute(&db)
+    .await
     .unwrap();
-    db.execute(
-        "INSERT INTO verify_reviewer_bindings VALUES(?,?)",
-        rusqlite::params![
-            request.attempt_id,
-            serde_json::to_string(&request.selection).unwrap()
-        ],
-    )
-    .unwrap();
+    sqlx::query("INSERT INTO verify_reviewer_bindings VALUES(?,?)")
+        .bind(&request.attempt_id)
+        .bind(serde_json::to_string(&request.selection).unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
     request
 }
 
 async fn exercise_review(host: &Host, agent: &str, mode: &str, calls: usize) {
-    let request = review_request(host, agent);
+    let request = review_request(host, agent).await;
     let observed = Arc::new(AtomicUsize::new(0));
     let counter = observed.clone();
     let db = host.root.join("host.sqlite3");
@@ -373,10 +389,16 @@ async fn exercise_review(host: &Host, agent: &str, mode: &str, calls: usize) {
                 }
                 assert_eq!(path, "docs/check.txt");
                 if park {
-                    rusqlite::Connection::open(db)
-                        .unwrap()
-                        .execute("UPDATE lifecycle_state SET resume_required=1", [])
+                    let pool = SqlitePoolOptions::new()
+                        .max_connections(1)
+                        .connect_with(SqliteConnectOptions::new().filename(db))
+                        .await
                         .unwrap();
+                    sqlx::query("UPDATE lifecycle_state SET resume_required=1")
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                    pool.close().await;
                 }
                 Ok(format!("{project}/{path}: frozen"))
             })
@@ -452,7 +474,7 @@ async fn snapshot_pi_child() {
         exercise_review(&host, "pi", mode, calls).await;
     }
     let host = Host::new();
-    let request = review_request(&host, "pi");
+    let request = review_request(&host, "pi").await;
     fs::write(bin.join("mode"), "cancel").unwrap();
     let (stop, rx) = watch::channel(false);
     let (tx, _) = mpsc::channel(1);

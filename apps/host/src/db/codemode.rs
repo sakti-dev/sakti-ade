@@ -1,8 +1,8 @@
 //! Code Mode's durable receipts and conversation-local scratch state.
-use super::activity::{self, Scope};
-use rusqlite::{
-    Connection, Error, OptionalExtension, Result, Row, Transaction, params, types::Type,
-};
+#[cfg(test)]
+use super::activity;
+use super::activity::Scope;
+use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use sakti_protocol::{
     ApprovalDecision, ApprovalDecisionRequest, ApprovalStatus, CodemodeOverflowSlice,
     CodemodeScriptStatus, CodemodeScriptSummary, ConversationScope, PendingApprovalCard,
@@ -10,66 +10,76 @@ use sakti_protocol::{
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
 
+#[path = "codemode/approvals.rs"]
+pub(crate) mod approvals;
+
 #[path = "codemode/bash_output.rs"]
 pub(crate) mod bash_output;
 
-const SCHEMA: &str = include_str!("../../sql/migrations/startup-codemode.sql");
+#[rustfmt::skip]
+#[allow(dead_code, reason = "Reylo generates additional query methods")]
+#[allow(clippy::clone_on_copy, reason = "Reylo 0.13 clones borrowed query parameters")]
+#[path = "codemode_queries.rs"]
+mod queries;
 
-/// Startup only, under the exclusive Host lock, before dispatch.
-pub(crate) fn install(c: &Connection) -> Result<()> {
-    if c.is_autocommit() {
-        let tx = c.unchecked_transaction()?;
-        install_inner(&tx)?;
-        return tx.commit();
-    }
-    install_inner(c)
-}
+#[cfg(test)]
+const SCHEMA: &str = include_str!("../../tests/fixtures/schema/codemode.sql");
 
-fn install_inner(c: &Connection) -> Result<()> {
-    c.execute_batch(SCHEMA)?;
-    bash_output::install(c)?;
-    for sql in [
+#[cfg(test)]
+pub(crate) async fn install_sqlx(db: &mut SqliteConnection) -> sqlx::Result<()> {
+    sqlx::raw_sql(SCHEMA).execute(&mut *db).await?;
+    bash_output::install_sqlx(&mut *db).await?;
+    for probe in [
         "SELECT script_id,scope,conversation_id,turn_id,ordinal,code,line_count,status,
           console_output,return_preview,error_message,error_line,paused_line,overflow_artifact_id,
-          started_ms,ended_ms FROM codemode_runs",
-        "SELECT scope,conversation_id,key,value_json,updated_ms FROM codemode_store",
+          started_ms,ended_ms FROM codemode_runs LIMIT 0",
+        "SELECT scope,conversation_id,key,value_json,updated_ms FROM codemode_store LIMIT 0",
         "SELECT artifact_id,scope,conversation_id,turn_id,script_id,relative_path,total_bytes,
-          created_ms FROM codemode_overflow_artifacts",
+          created_ms FROM codemode_overflow_artifacts LIMIT 0",
         "SELECT approval_id,scope,conversation_id,turn_id,script_id,tool_name,title,summary,
           project,command,cwd,path,diff_preview,paused_line,current_mode,can_switch_mode,status,
-          decision_note,switched_mode,created_ms,resolved_ms FROM codemode_pending_approvals",
+          decision_note,switched_mode,created_ms,resolved_ms FROM codemode_pending_approvals LIMIT 0",
         "SELECT notification_id,project_id,project_name,root_path,branch,commit_oid,summary,
           captain_handoff,changed_files_json,scripts_json,workflow_skills_json,created_ms,
-          delivered_ms FROM project_onboarding_notifications",
+          delivered_ms FROM project_onboarding_notifications LIMIT 0",
     ] {
-        c.prepare(sql)?;
+        sqlx::query(probe).fetch_optional(&mut *db).await?;
     }
-    let now = activity::now();
-    c.execute(
-        "UPDATE codemode_runs SET status='interrupted',ended_ms=max(started_ms,?1),paused_line=NULL
-         WHERE status='running'",
-        [now],
-    )?;
-    c.execute(
-        "UPDATE codemode_pending_approvals SET status='interrupted',resolved_ms=max(created_ms,?1)
-         WHERE status='pending'",
-        [now],
-    )?;
+    let ended_ms = integer(activity::now())?;
+    sqlx::query(
+        "UPDATE codemode_runs
+         SET status = 'interrupted', ended_ms = MAX(started_ms, ?1), paused_line = NULL
+         WHERE status = 'running'",
+    )
+    .bind(ended_ms)
+    .execute(&mut *db)
+    .await?;
+    sqlx::query(
+        "UPDATE codemode_pending_approvals
+         SET status = 'interrupted', resolved_ms = MAX(created_ms, ?1)
+         WHERE status = 'pending'",
+    )
+    .bind(ended_ms)
+    .execute(&mut *db)
+    .await?;
     Ok(())
 }
 
-pub(crate) fn installed(c: &Connection) -> Result<bool> {
-    c.query_row(
-        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN
+const INSTALLED_TABLE_COUNT: &str =
+    "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN
          ('codemode_runs','codemode_store','codemode_overflow_artifacts',
-          'codemode_pending_approvals','project_onboarding_notifications')",
-        [],
-        |r| match r.get::<_, u32>(0)? {
-            0 => Ok(false),
-            5 => Ok(true),
-            _ => Err(Error::InvalidQuery),
-        },
-    )
+          'codemode_pending_approvals','project_onboarding_notifications')";
+
+#[cfg(test)]
+pub(crate) async fn installed_sqlx(db: &mut SqliteConnection) -> sqlx::Result<bool> {
+    match sqlx::query_scalar::<_, u32>(INSTALLED_TABLE_COUNT)
+        .fetch_one(db)
+        .await?
+    {
+        0 => Ok(false),
+        5 => Ok(true),
+        _ => Err(sqlx::Error::Protocol("Incomplete Code Mode schema".into())),
+    }
 }
 
 pub(crate) struct NewRun<'a> {
@@ -77,34 +87,68 @@ pub(crate) struct NewRun<'a> {
     pub(crate) scope: Scope,
     pub(crate) conversation_id: &'a str,
     pub(crate) turn_id: &'a str,
-    pub(crate) ordinal: u32,
     pub(crate) code: &'a str,
     pub(crate) started_ms: u64,
 }
 
-pub(crate) fn insert_run(c: &Connection, run: NewRun<'_>) -> Result<()> {
-    c.execute(
-        "INSERT INTO codemode_runs(script_id,scope,conversation_id,turn_id,ordinal,code,line_count,
-         status,started_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,'running',?8)",
-        params![
-            run.script_id,
-            run.scope.key(),
-            run.conversation_id,
-            run.turn_id,
-            run.ordinal,
-            run.code,
-            run.code.lines().count(),
-            run.started_ms,
-        ],
-    )?;
-    Ok(())
+pub(crate) async fn admit_run(db: &mut SqliteConnection, run: NewRun<'_>) -> sqlx::Result<()> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let scope = run.scope.key();
+    let next = queries::next_run_ordinal::Query {
+        scope,
+        turn_id: run.turn_id,
+    }
+    .run(&mut *tx)
+    .await?;
+    queries::insert_run::Query {
+        script_id: run.script_id,
+        scope,
+        conversation_id: run.conversation_id,
+        turn_id: run.turn_id,
+        ordinal: next.ordinal,
+        code: run.code,
+        line_count: integer(run.code.lines().count())?,
+        started_ms: integer(run.started_ms)?,
+    }
+    .run(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
-pub(crate) fn set_run_paused_line(c: &Connection, id: &str, line: Option<u32>) -> Result<bool> {
-    Ok(c.execute(
-        "UPDATE codemode_runs SET paused_line=?2 WHERE script_id=?1 AND status='running'",
-        params![id, line],
-    )? == 1)
+fn integer(value: impl TryInto<i64, Error = std::num::TryFromIntError>) -> sqlx::Result<i64> {
+    value
+        .try_into()
+        .map_err(|error| sqlx::Error::Encode(Box::new(error)))
+}
+
+pub(crate) async fn run_summary(
+    db: &mut SqliteConnection,
+    script_id: &str,
+) -> sqlx::Result<CodemodeScriptSummary> {
+    fn decode<T: TryFrom<i64, Error = std::num::TryFromIntError>>(value: i64) -> sqlx::Result<T> {
+        value
+            .try_into()
+            .map_err(|error| sqlx::Error::Decode(Box::new(error)))
+    }
+    let row = queries::get_run_summary::Query { script_id }
+        .run(db)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
+    Ok(CodemodeScriptSummary {
+        script_id: row.script_id,
+        label: None,
+        line_count: decode(row.line_count)?,
+        status: CodemodeScriptStatus::parse(&row.status)
+            .ok_or_else(|| sqlx::Error::Protocol("Invalid script status".into()))?,
+        duration_ms: row.duration_ms.map(decode).transpose()?,
+        code: row.code,
+        console_output: row.console_output,
+        return_preview: row.return_preview,
+        error_message: row.error_message,
+        error_line: row.error_line.map(decode).transpose()?,
+        paused_line: row.paused_line.map(decode).transpose()?,
+        overflow_artifact_id: row.overflow_artifact_id,
+    })
 }
 
 pub(crate) struct RunOutcome<'a> {
@@ -118,224 +162,153 @@ pub(crate) struct RunOutcome<'a> {
 }
 
 /// Returns false if already terminal. Commit a success and its store delta in the same transaction.
-pub(crate) fn finish_run(c: &Connection, id: &str, out: RunOutcome<'_>) -> Result<bool> {
+pub(crate) async fn settle_run(
+    db: &mut SqliteConnection,
+    id: &str,
+    out: RunOutcome<'_>,
+) -> sqlx::Result<bool> {
     if out.status == CodemodeScriptStatus::Running {
-        return Err(Error::InvalidQuery);
+        return Err(sqlx::Error::Protocol(
+            "Cannot settle a running script".into(),
+        ));
     }
-    Ok(c.execute(
-        "UPDATE codemode_runs SET status=?2,console_output=?3,return_preview=?4,error_message=?5,
-         error_line=?6,overflow_artifact_id=?7,ended_ms=max(started_ms,?8),paused_line=NULL
-         WHERE script_id=?1 AND status='running'",
-        params![
-            id,
-            out.status.as_str(),
-            out.console_output,
-            out.return_preview,
-            out.error_message,
-            out.error_line,
-            out.overflow_artifact_id,
-            out.ended_ms,
-        ],
-    )? == 1)
+    Ok(queries::finish_run::Query {
+        script_id: id,
+        status: out.status.as_str(),
+        console_output: out.console_output,
+        return_preview: out.return_preview,
+        error_message: out.error_message,
+        error_line: out.error_line.map(i64::from),
+        overflow_artifact_id: out.overflow_artifact_id,
+        ended_ms: integer(out.ended_ms)?,
+    }
+    .run(db)
+    .await?
+        == 1)
 }
 
-pub(super) fn turn_window(
-    c: &Connection,
-    scope: Scope,
-    turn_id: &str,
-) -> Result<(Option<u64>, Option<u64>)> {
-    c.query_row(
-        "SELECT min(started_ms),CASE WHEN count(ended_ms)=count(*) THEN max(ended_ms) END
-         FROM codemode_runs WHERE scope=?1 AND turn_id=?2",
-        params![scope.key(), turn_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )
-}
-
-pub(crate) fn list_runs_for_turn(
-    c: &Connection,
-    scope: Scope,
-    turn_id: &str,
-) -> Result<Vec<CodemodeScriptSummary>> {
-    let mut q = c.prepare(
-        "SELECT script_id,line_count,status,ended_ms-started_ms,code,console_output,return_preview,
-         error_message,error_line,paused_line,overflow_artifact_id FROM codemode_runs
-         WHERE scope=?1 AND turn_id=?2 ORDER BY ordinal,script_id",
-    )?;
-    q.query_map(params![scope.key(), turn_id], |r| {
-        Ok(CodemodeScriptSummary {
-            script_id: r.get(0)?,
-            label: None,
-            line_count: r.get(1)?,
-            status: CodemodeScriptStatus::parse(&r.get::<_, String>(2)?)
-                .ok_or(Error::InvalidQuery)?,
-            duration_ms: r.get(3)?,
-            code: r.get(4)?,
-            console_output: r.get(5)?,
-            return_preview: r.get(6)?,
-            error_message: r.get(7)?,
-            error_line: r.get(8)?,
-            paused_line: r.get(9)?,
-            overflow_artifact_id: r.get(10)?,
-        })
-    })?
-    .collect()
-}
-
-fn json_column<T: serde::de::DeserializeOwned>(r: &Row<'_>, i: usize) -> Result<T> {
-    serde_json::from_str(&r.get::<_, String>(i)?)
-        .map_err(|err| Error::FromSqlConversionFailure(i, Type::Text, Box::new(err)))
-}
-
-pub(crate) fn load_store_snapshot(
-    c: &Connection,
+pub(crate) async fn load_store(
+    db: &mut SqliteConnection,
     scope: Scope,
     conversation_id: &str,
-) -> Result<BTreeMap<String, Value>> {
-    let mut q = c.prepare(
-        "SELECT key,value_json FROM codemode_store WHERE scope=?1 AND conversation_id=?2",
-    )?;
-    q.query_map(params![scope.key(), conversation_id], |r| {
-        Ok((r.get(0)?, json_column(r, 1)?))
-    })?
+) -> sqlx::Result<BTreeMap<String, Value>> {
+    queries::load_store_snapshot::Query {
+        scope: scope.key(),
+        conversation_id,
+    }
+    .run(db)
+    .await?
+    .into_iter()
+    .map(|row| {
+        let value = serde_json::from_str(&row.value_json)
+            .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+        Ok((row.key, value))
+    })
     .collect()
 }
 
-pub(crate) fn commit_store_delta(
-    tx: &mut Transaction<'_>,
+pub(crate) async fn apply_store_delta(
+    db: &mut SqliteConnection,
     scope: Scope,
     conversation_id: &str,
     set: &BTreeMap<String, Value>,
     delete: &[String],
     now_ms: u64,
-) -> Result<()> {
-    // No partial delta can leak even if the caller handles an error and commits its outer tx.
-    let sp = tx.savepoint()?;
+) -> sqlx::Result<i64> {
+    let scope = scope.key();
+    let updated_ms = integer(now_ms)?;
+    let mut savepoint = db.begin().await?;
     for (key, value) in set {
-        sp.execute(
-            "INSERT INTO codemode_store(scope,conversation_id,key,value_json,updated_ms)
-             VALUES(?1,?2,?3,?4,?5) ON CONFLICT(scope,conversation_id,key) DO UPDATE SET
-             value_json=excluded.value_json,updated_ms=excluded.updated_ms",
-            params![scope.key(), conversation_id, key, value.to_string(), now_ms],
-        )?;
+        queries::write_store_value::Query {
+            scope,
+            conversation_id,
+            key,
+            value_json: &value.to_string(),
+            updated_ms,
+        }
+        .run(&mut *savepoint)
+        .await?;
     }
     for key in delete {
-        sp.execute(
-            "DELETE FROM codemode_store WHERE scope=?1 AND conversation_id=?2 AND key=?3",
-            params![scope.key(), conversation_id, key],
-        )?;
+        queries::delete_store_value::Query {
+            scope,
+            conversation_id,
+            key,
+        }
+        .run(&mut *savepoint)
+        .await?;
     }
-    sp.commit()
-}
-
-pub(crate) fn insert_pending_approval(c: &Connection, card: &PendingApprovalCard) -> Result<()> {
-    if card.status != ApprovalStatus::Pending {
-        return Err(Error::InvalidQuery);
+    let row = queries::count_store_bytes::Query {
+        scope,
+        conversation_id,
     }
-    c.execute(
-        "INSERT INTO codemode_pending_approvals(approval_id,scope,conversation_id,turn_id,script_id,
-         tool_name,title,summary,project,command,cwd,path,diff_preview,paused_line,current_mode,
-         can_switch_mode,status,created_ms) VALUES
-         (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,'pending',?17)",
-        params![
-            card.approval_id, card.scope.as_str(), card.conversation_id, card.turn_id,
-            card.script_id, card.tool_name, card.title, card.summary, card.project, card.command,
-            card.cwd, card.path, card.diff_preview, card.paused_line, card.current_mode,
-            card.can_switch_mode, card.created_ms,
-        ],
-    )?;
-    Ok(())
+    .run(&mut *savepoint)
+    .await?;
+    savepoint.commit().await?;
+    Ok(row.bytes)
 }
 
-const APPROVAL: &str =
-    "SELECT approval_id,scope,conversation_id,turn_id,script_id,tool_name,title,summary,
-     project,command,cwd,path,diff_preview,paused_line,current_mode,can_switch_mode,status,created_ms
-     FROM codemode_pending_approvals";
-
-fn approval(r: &Row<'_>) -> Result<PendingApprovalCard> {
-    Ok(PendingApprovalCard {
-        approval_id: r.get(0)?,
-        scope: ConversationScope::parse(&r.get::<_, String>(1)?).ok_or(Error::InvalidQuery)?,
-        conversation_id: r.get(2)?,
-        turn_id: r.get(3)?,
-        script_id: r.get(4)?,
-        tool_name: r.get(5)?,
-        title: r.get(6)?,
-        summary: r.get(7)?,
-        project: r.get(8)?,
-        command: r.get(9)?,
-        cwd: r.get(10)?,
-        path: r.get(11)?,
-        diff_preview: r.get(12)?,
-        paused_line: r.get(13)?,
-        current_mode: r.get(14)?,
-        can_switch_mode: r.get(15)?,
-        can_approve_for_session: false,
-        status: ApprovalStatus::parse(&r.get::<_, String>(16)?).ok_or(Error::InvalidQuery)?,
-        created_ms: r.get(17)?,
-    })
-}
-
-pub(crate) fn get_approval(c: &Connection, id: &str) -> Result<Option<PendingApprovalCard>> {
-    c.query_row(&format!("{APPROVAL} WHERE approval_id=?1"), [id], approval)
-        .optional()
-}
-
-pub(crate) fn active_pending_approval_for_turn(
-    c: &Connection,
+pub(crate) async fn active_pending_approval_for_turn_sqlx(
+    db: &mut SqliteConnection,
     scope: Scope,
     turn_id: &str,
-) -> Result<Option<PendingApprovalCard>> {
-    c.query_row(
-        &format!(
-            "{APPROVAL} WHERE scope=?1 AND turn_id=?2 AND status='pending'
-                  ORDER BY created_ms,approval_id LIMIT 1"
-        ),
-        params![scope.key(), turn_id],
-        approval,
-    )
-    .optional()
+) -> sqlx::Result<Option<PendingApprovalCard>> {
+    let row = super::activity::queries::get_turn_approval::Query {
+        scope: scope.key(),
+        turn_id,
+    }
+    .run(db)
+    .await?;
+    row.map(|row| {
+        Ok(PendingApprovalCard {
+            approval_id: row.approval_id,
+            scope: ConversationScope::parse(&row.scope)
+                .ok_or_else(|| sqlx::Error::Protocol("Invalid approval scope".into()))?,
+            conversation_id: row.conversation_id,
+            turn_id: row.turn_id,
+            script_id: row.script_id,
+            tool_name: row.tool_name,
+            title: row.title,
+            summary: row.summary,
+            project: row.project,
+            command: row.command,
+            cwd: row.cwd,
+            path: row.path,
+            diff_preview: row.diff_preview,
+            paused_line: row
+                .paused_line
+                .map(u32::try_from)
+                .transpose()
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
+            current_mode: row.current_mode,
+            can_switch_mode: row.can_switch_mode != 0,
+            can_approve_for_session: false,
+            status: ApprovalStatus::Pending,
+            created_ms: u64::try_from(row.created_ms)
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
+        })
+    })
+    .transpose()
 }
 
-/// Atomic compare-and-set. A stale/duplicate decision cannot resume a second call.
-pub(crate) fn resolve_approval(
-    c: &Connection,
-    id: &str,
-    request: &ApprovalDecisionRequest,
-    now_ms: u64,
-) -> Result<Option<ApprovalStatus>> {
-    let status = match (request.decision, request.mode.as_deref()) {
+fn approval_status(request: &ApprovalDecisionRequest) -> Option<ApprovalStatus> {
+    match (request.decision, request.mode.as_deref()) {
         (ApprovalDecision::ApproveOnce | ApprovalDecision::ApproveForSession, None) => {
-            ApprovalStatus::Approved
+            Some(ApprovalStatus::Approved)
         }
-        (ApprovalDecision::Deny, None) => ApprovalStatus::Denied,
+        (ApprovalDecision::Deny, None) => Some(ApprovalStatus::Denied),
         (
             ApprovalDecision::SwitchMode,
             Some("ask_for_approval" | "accept_edits" | "full_access"),
-        ) => ApprovalStatus::ModeSwitched,
-        _ => return Err(Error::InvalidQuery),
-    };
-    let changed = c.execute(
-        "UPDATE codemode_pending_approvals SET status=?2,decision_note=?3,switched_mode=?4,
-         resolved_ms=max(created_ms,?5) WHERE approval_id=?1 AND status='pending'
-         AND (?2!='mode_switched' OR can_switch_mode=1)",
-        params![id, status.as_str(), request.note, request.mode, now_ms],
-    )?;
-    Ok((changed == 1).then_some(status))
+        ) => Some(ApprovalStatus::ModeSwitched),
+        _ => None,
+    }
 }
 
-pub(crate) fn interrupt_pending_approvals_for_conversation(
-    c: &Connection,
-    scope: Scope,
-    conversation_id: &str,
-    now_ms: u64,
-) -> Result<usize> {
-    c.execute(
-        "UPDATE codemode_pending_approvals SET status='interrupted',resolved_ms=max(created_ms,?3)
-         WHERE scope=?1 AND conversation_id=?2 AND status='pending'",
-        params![scope.key(), conversation_id, now_ms],
-    )
-}
+const RESOLVE_APPROVAL: &str =
+    "UPDATE codemode_pending_approvals SET status=?2,decision_note=?3,switched_mode=?4,
+     resolved_ms=max(created_ms,?5) WHERE approval_id=?1 AND status='pending'
+     AND (?2!='mode_switched' OR can_switch_mode=1)";
 
 pub(crate) struct OnboardingNotification {
     pub(crate) notification_id: String,
@@ -352,65 +325,113 @@ pub(crate) struct OnboardingNotification {
     pub(crate) created_ms: u64,
 }
 
-pub(crate) fn insert_onboarding_notification(
-    c: &Connection,
+pub(crate) async fn insert_onboarding_notification_sqlx(
+    db: &mut SqliteConnection,
     n: &OnboardingNotification,
-) -> Result<()> {
-    let json = |v: &[Value]| {
-        serde_json::to_string(v).map_err(|e| Error::ToSqlConversionFailure(Box::new(e)))
+) -> sqlx::Result<()> {
+    let encode = |v: &[Value]| {
+        serde_json::to_string(v).map_err(|error| sqlx::Error::Encode(Box::new(error)))
     };
-    c.execute(
+    sqlx::query(
         "INSERT INTO project_onboarding_notifications(notification_id,project_id,project_name,root_path,
          branch,commit_oid,summary,captain_handoff,changed_files_json,scripts_json,workflow_skills_json,
          created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-        params![
-            n.notification_id, n.project_id, n.project_name, n.root_path, n.branch, n.commit_oid,
-            n.summary, n.captain_handoff, json(&n.changed_files)?, json(&n.scripts)?,
-            json(&n.workflow_skills)?, n.created_ms,
-        ],
-    )?;
+    )
+    .bind(&n.notification_id)
+    .bind(&n.project_id)
+    .bind(&n.project_name)
+    .bind(&n.root_path)
+    .bind(&n.branch)
+    .bind(&n.commit_oid)
+    .bind(&n.summary)
+    .bind(&n.captain_handoff)
+    .bind(encode(&n.changed_files)?)
+    .bind(encode(&n.scripts)?)
+    .bind(encode(&n.workflow_skills)?)
+    .bind(integer(n.created_ms)?)
+    .execute(db)
+    .await?;
     Ok(())
 }
 
-pub(crate) fn list_undelivered_onboarding_notifications(
-    c: &Connection,
-) -> Result<Vec<OnboardingNotification>> {
-    let mut q = c.prepare(
+pub(crate) async fn list_undelivered_onboarding_notifications_sqlx(
+    db: &mut SqliteConnection,
+) -> sqlx::Result<Vec<OnboardingNotification>> {
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+    )> = sqlx::query_as(
         "SELECT notification_id,project_id,project_name,root_path,branch,commit_oid,summary,
          captain_handoff,changed_files_json,scripts_json,workflow_skills_json,created_ms
          FROM project_onboarding_notifications WHERE delivered_ms IS NULL ORDER BY created_ms,notification_id",
-    )?;
-    q.query_map([], |r| {
-        Ok(OnboardingNotification {
-            notification_id: r.get(0)?,
-            project_id: r.get(1)?,
-            project_name: r.get(2)?,
-            root_path: r.get(3)?,
-            branch: r.get(4)?,
-            commit_oid: r.get(5)?,
-            summary: r.get(6)?,
-            captain_handoff: r.get(7)?,
-            changed_files: json_column(r, 8)?,
-            scripts: json_column(r, 9)?,
-            workflow_skills: json_column(r, 10)?,
-            created_ms: r.get(11)?,
-        })
-    })?
-    .collect()
+    )
+    .fetch_all(db)
+    .await?;
+    let decode =
+        |raw: &str| serde_json::from_str(raw).map_err(|error| sqlx::Error::Decode(Box::new(error)));
+    rows.into_iter()
+        .map(
+            |(
+                notification_id,
+                project_id,
+                project_name,
+                root_path,
+                branch,
+                commit_oid,
+                summary,
+                captain_handoff,
+                changed_files_json,
+                scripts_json,
+                workflow_skills_json,
+                created_ms,
+            )| {
+                Ok(OnboardingNotification {
+                    notification_id,
+                    project_id,
+                    project_name,
+                    root_path,
+                    branch,
+                    commit_oid,
+                    summary,
+                    captain_handoff,
+                    changed_files: decode(&changed_files_json)?,
+                    scripts: decode(&scripts_json)?,
+                    workflow_skills: decode(&workflow_skills_json)?,
+                    created_ms: u64::try_from(created_ms)
+                        .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
+                })
+            },
+        )
+        .collect()
 }
 
 /// Mark only the items actually injected, in the caller's acceptance transaction.
-pub(crate) fn mark_onboarding_notifications_delivered(
-    tx: &Transaction<'_>,
+pub(crate) async fn mark_onboarding_notifications_delivered_sqlx(
+    db: &mut SqliteConnection,
     ids: &[String],
     now_ms: u64,
-) -> Result<()> {
+) -> sqlx::Result<()> {
+    let now_ms = integer(now_ms)?;
     for id in ids {
-        tx.execute(
+        sqlx::query(
             "UPDATE project_onboarding_notifications SET delivered_ms=max(created_ms,?2)
              WHERE notification_id=?1 AND delivered_ms IS NULL",
-            params![id, now_ms],
-        )?;
+        )
+        .bind(id)
+        .bind(now_ms)
+        .execute(&mut *db)
+        .await?;
     }
     Ok(())
 }
@@ -479,86 +500,128 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Wave 1 artifact storage contract"
-)]
-pub(crate) fn save_overflow_artifact(
-    c: &Connection,
-    data_root: &Path,
-    artifact_id: &str,
-    scope: Scope,
-    conversation_id: &str,
-    turn_id: &str,
-    script_id: Option<&str>,
-    content: &[u8],
-    now_ms: u64,
-) -> std::result::Result<String, String> {
-    use std::io::Write;
-    let name = artifact_name(artifact_id)?;
-    std::str::from_utf8(content).map_err(err)?;
-    // A missing file does not free a previously receipted ID for reuse.
-    let reserved: bool = c
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM codemode_overflow_artifacts WHERE artifact_id=?1)",
-            [artifact_id],
-            |r| r.get(0),
-        )
-        .map_err(err)?;
-    if reserved {
-        return Err("artifact ID already recorded".into());
-    }
-    let (directory, anchored) = artifact_dir(data_root, true).map_err(err)?;
-    let dest = anchored.join(&name);
-    let mut temp = tempfile::NamedTempFile::new_in(anchored).map_err(err)?;
-    temp.write_all(content).map_err(err)?;
-    temp.as_file().sync_all().map_err(err)?;
-    // persist_noclobber atomically publishes only if the destination did not already exist.
-    temp.persist_noclobber(&dest).map_err(err)?;
-    let publish = || -> std::result::Result<String, String> {
-        directory.sync_all().map_err(err)?;
-        c.execute(
-            "INSERT INTO codemode_overflow_artifacts(artifact_id,scope,conversation_id,turn_id,
-             script_id,relative_path,total_bytes,created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![
-                artifact_id,
-                scope.key(),
-                conversation_id,
-                turn_id,
-                script_id,
-                name,
-                content.len(),
-                now_ms,
-            ],
-        )
-        .map_err(err)?;
-        Ok(artifact_id.to_owned())
-    };
-    let result = publish();
-    if result.is_err() {
-        // Our no-replace publish succeeded, but this new file has no committed receipt.
-        let _ = std::fs::remove_file(dest);
-    }
-    result
+pub(crate) struct ArtifactFile {
+    _directory: std::fs::File,
+    path: std::path::PathBuf,
+    keep: bool,
 }
 
-pub(crate) fn read_overflow_slice(
-    c: &Connection,
-    data_root: &Path,
+impl ArtifactFile {
+    fn publish(root: &Path, name: &str, content: &[u8]) -> std::result::Result<Self, String> {
+        use std::io::Write;
+        std::str::from_utf8(content).map_err(err)?;
+        let (directory, anchored) = artifact_dir(root, true).map_err(err)?;
+        let path = anchored.join(name);
+        let mut temp = tempfile::NamedTempFile::new_in(anchored).map_err(err)?;
+        temp.write_all(content).map_err(err)?;
+        temp.as_file().sync_all().map_err(err)?;
+        temp.persist_noclobber(&path).map_err(err)?;
+        let artifact = Self {
+            _directory: directory,
+            path,
+            keep: false,
+        };
+        artifact._directory.sync_all().map_err(err)?;
+        Ok(artifact)
+    }
+
+    pub(crate) fn keep(mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for ArtifactFile {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub(crate) struct OverflowOwner<'a> {
+    pub(crate) scope: Scope,
+    pub(crate) conversation_id: &'a str,
+    pub(crate) turn_id: &'a str,
+    pub(crate) script_id: &'a str,
+}
+
+pub(crate) async fn stage_overflow(
+    db: &mut SqliteConnection,
+    root: &Path,
+    owner: OverflowOwner<'_>,
     artifact_id: &str,
-    offset_bytes: u64,
-    limit_bytes: u64,
+    content: Vec<u8>,
+    ended_ms: u64,
+) -> std::result::Result<ArtifactFile, String> {
+    let name = artifact_name(artifact_id)?;
+    let total_bytes = integer(content.len()).map_err(err)?;
+    // Reserve the receipt before publishing so an existing receipt cannot be overwritten.
+    queries::insert_overflow_receipt::Query {
+        artifact_id,
+        scope: owner.scope.key(),
+        conversation_id: owner.conversation_id,
+        turn_id: owner.turn_id,
+        script_id: Some(owner.script_id),
+        relative_path: &name,
+        total_bytes,
+        created_ms: integer(ended_ms).map_err(err)?,
+    }
+    .run(db)
+    .await
+    .map_err(err)?;
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || ArtifactFile::publish(&root, &name, &content))
+        .await
+        .map_err(err)?
+}
+
+pub(crate) async fn read_overflow(
+    data_root: std::path::PathBuf,
+    artifact_id: String,
+    offset: u64,
+    limit: u64,
 ) -> std::result::Result<Option<CodemodeOverflowSlice>, String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let expected = artifact_name(artifact_id)?;
-    let row = c.query_row(
-        "SELECT relative_path,total_bytes FROM codemode_overflow_artifacts WHERE artifact_id=?1",
-        [artifact_id],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)),
-    ).optional().map_err(err)?;
-    let Some((name, total)) = row else {
+    let expected = artifact_name(&artifact_id)?;
+    let mut db = super::connect_sqlite(&data_root.join("host.sqlite3"), super::Policy::Observation)
+        .await
+        .map_err(err)?;
+    let Some(row) = (queries::get_overflow_receipt::Query {
+        artifact_id: &artifact_id,
+    })
+    .run(&mut db)
+    .await
+    .map_err(err)?
+    else {
         return Ok(None);
     };
+    let total = u64::try_from(row.total_bytes).map_err(err)?;
+    drop(db);
+    tokio::task::spawn_blocking(move || {
+        read_artifact(
+            &data_root,
+            &artifact_id,
+            &expected,
+            row.relative_path,
+            total,
+            offset,
+            limit,
+        )
+    })
+    .await
+    .map_err(err)
+    .and_then(|result| result.map(Some))
+}
+
+fn read_artifact(
+    data_root: &Path,
+    artifact_id: &str,
+    expected: &str,
+    name: String,
+    total: u64,
+    offset_bytes: u64,
+    limit_bytes: u64,
+) -> std::result::Result<CodemodeOverflowSlice, String> {
+    use std::io::{Read, Seek, SeekFrom};
     if name != expected {
         return Err("invalid stored artifact path".into());
     }
@@ -602,14 +665,14 @@ pub(crate) fn read_overflow_slice(
     };
     let offset = start + skip as u64;
     let returned = content.len() as u64;
-    Ok(Some(CodemodeOverflowSlice {
+    Ok(CodemodeOverflowSlice {
         artifact_id: artifact_id.to_owned(),
         content: content.to_owned(),
         offset_bytes: offset,
         returned_bytes: returned,
         total_bytes: total,
         truncated: offset + returned < total,
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -618,10 +681,74 @@ mod tests {
     use sakti_protocol::{ToolKind, ToolStatus};
     use serde_json::json;
 
-    fn db() -> Connection {
-        let db = Connection::open_in_memory().unwrap();
-        install(&db).unwrap();
-        db
+    async fn open_db() -> (tempfile::TempDir, std::path::PathBuf, SqliteConnection) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.sqlite3");
+        let mut db = super::super::connect_sqlite(&path, super::super::Policy::ServiceStartup)
+            .await
+            .unwrap();
+        install_sqlx(&mut db).await.unwrap();
+        (dir, path, db)
+    }
+
+    async fn insert_pending_approval(db: &mut SqliteConnection, card: &PendingApprovalCard) {
+        assert_eq!(card.status, ApprovalStatus::Pending);
+        sqlx::query(
+            "INSERT INTO codemode_pending_approvals(approval_id,scope,conversation_id,turn_id,script_id,
+             tool_name,title,summary,project,command,cwd,path,diff_preview,paused_line,current_mode,
+             can_switch_mode,status,created_ms) VALUES
+             (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,'pending',?17)",
+        )
+        .bind(&card.approval_id)
+        .bind(card.scope.as_str())
+        .bind(&card.conversation_id)
+        .bind(&card.turn_id)
+        .bind(&card.script_id)
+        .bind(&card.tool_name)
+        .bind(&card.title)
+        .bind(&card.summary)
+        .bind(&card.project)
+        .bind(&card.command)
+        .bind(&card.cwd)
+        .bind(&card.path)
+        .bind(&card.diff_preview)
+        .bind(card.paused_line)
+        .bind(&card.current_mode)
+        .bind(card.can_switch_mode)
+        .bind(integer(card.created_ms).unwrap())
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    async fn list_runs(
+        db: &mut SqliteConnection,
+        scope: Scope,
+        turn_id: &str,
+    ) -> Vec<CodemodeScriptSummary> {
+        activity::queries::list_turn_scripts::Query {
+            scope: scope.key(),
+            turn_id,
+        }
+        .run(db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| CodemodeScriptSummary {
+            script_id: row.script_id,
+            label: None,
+            line_count: u32::try_from(row.line_count).unwrap(),
+            status: CodemodeScriptStatus::parse(&row.status).unwrap(),
+            duration_ms: row.duration_ms.map(|v| u64::try_from(v).unwrap()),
+            code: row.code,
+            console_output: row.console_output,
+            return_preview: row.return_preview,
+            error_message: row.error_message,
+            error_line: row.error_line.map(|v| u32::try_from(v).unwrap()),
+            paused_line: row.paused_line.map(|v| u32::try_from(v).unwrap()),
+            overflow_artifact_id: row.overflow_artifact_id,
+        })
+        .collect()
     }
 
     fn run(id: &str) -> NewRun<'_> {
@@ -630,7 +757,6 @@ mod tests {
             scope: Scope::Worker,
             conversation_id: "conversation",
             turn_id: "turn",
-            ordinal: 1,
             code: "console.log(1);\nreturn 2;",
             started_ms: 7,
         }
@@ -660,70 +786,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn legacy_v15_activity_upgrade_is_lossless_and_repeatable() {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(
-            "PRAGMA user_version=15;
-             CREATE TABLE conversation_tool_calls(
-               scope TEXT NOT NULL CHECK(scope IN ('plan','specify')),turn_id TEXT NOT NULL,
-               ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 1 AND 65),
-               name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 64),
-               started_ms INTEGER NOT NULL CHECK(started_ms >= 0),
-               ended_ms INTEGER CHECK(ended_ms >= started_ms),failed INTEGER CHECK(failed IN (0,1)),
-               PRIMARY KEY(scope,turn_id,ordinal)) STRICT;
-             INSERT INTO conversation_tool_calls VALUES('plan','prior',1,'read',3,5,1),
-               ('specify','prior',1,'write',8,NULL,NULL);",
-        )
-        .unwrap();
-        activity::install(&db).unwrap();
-        assert!(!installed(&db).unwrap()); // Standalone service fixture: only activity installed.
-        for key in [
-            "plan",
-            "onboarding",
-            "specify",
-            "worker",
-            "verify",
-            "subagent",
-        ] {
-            let scope = Scope::from_protocol(ConversationScope::parse(key).unwrap());
-            assert_eq!(scope.key(), key);
-            assert_eq!(activity::start(&db, scope, "now", "x", 8).unwrap(), Some(1));
-        }
-        activity::install(&db).unwrap();
-        let old = activity::read(&db, Scope::Plan, "prior", false)
-            .unwrap()
-            .unwrap();
-        assert_eq!((old.started_ms, old.ended_ms), (3, Some(5)));
-        assert_eq!(old.calls[0].name.as_deref(), Some("read"));
-        assert_eq!(old.calls[0].ordinal, 1);
-        assert_eq!(old.calls[0].status, ToolStatus::Failed);
-        assert_eq!(old.calls[0].kind, ToolKind::Other);
-        assert!(old.scripts.is_empty());
-        let open = activity::read(&db, Scope::Specify, "prior", true)
-            .unwrap()
-            .unwrap();
-        assert_eq!(open.ended_ms, None);
-        assert_eq!(open.calls[0].status, ToolStatus::Running);
+    #[tokio::test]
+    async fn recovery_parks_only_live_receipts_and_never_replays() {
+        let (_dir, _path, mut db) = open_db().await;
+        admit_run(&mut db, run("s")).await.unwrap();
         assert_eq!(
-            db.query_row("SELECT count(*) FROM conversation_tool_calls", [], |r| r
-                .get::<_, u32>(0))
-                .unwrap(),
-            8
+            sqlx::query(
+                "UPDATE codemode_runs SET paused_line=?2 WHERE script_id=?1 AND status='running'",
+            )
+            .bind("s")
+            .bind(2_i64)
+            .execute(&mut db)
+            .await
+            .unwrap()
+            .rows_affected(),
+            1
         );
-        assert_eq!(
-            db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
-                .unwrap(),
-            15
-        );
-    }
-
-    #[test]
-    fn recovery_parks_only_live_receipts_and_never_replays() {
-        let db = db();
-        insert_run(&db, run("s")).unwrap();
-        assert!(set_run_paused_line(&db, "s", Some(2)).unwrap());
-        insert_pending_approval(&db, &card("wait")).unwrap();
+        insert_pending_approval(&mut db, &card("wait")).await;
         let finish = || RunOutcome {
             status: CodemodeScriptStatus::Completed,
             console_output: Some("1"),
@@ -733,18 +812,11 @@ mod tests {
             overflow_artifact_id: None,
             ended_ms: 11,
         };
-        insert_run(
-            &db,
-            NewRun {
-                ordinal: 2,
-                ..run("done")
-            },
-        )
-        .unwrap();
-        assert!(finish_run(&db, "done", finish()).unwrap());
-        assert!(!finish_run(&db, "done", finish()).unwrap());
-        install(&db).unwrap();
-        let runs = list_runs_for_turn(&db, Scope::Worker, "turn").unwrap();
+        admit_run(&mut db, run("done")).await.unwrap();
+        assert!(settle_run(&mut db, "done", finish()).await.unwrap());
+        assert!(!settle_run(&mut db, "done", finish()).await.unwrap());
+        install_sqlx(&mut db).await.unwrap();
+        let runs = list_runs(&mut db, Scope::Worker, "turn").await;
         assert_eq!(runs[0].status, CodemodeScriptStatus::Interrupted);
         assert!(runs[0].duration_ms.is_some());
         assert_eq!(runs[0].paused_line, None);
@@ -752,24 +824,45 @@ mod tests {
         assert_eq!(runs[1].duration_ms, Some(4));
         assert_eq!(runs[1].console_output.as_deref(), Some("1"));
         assert_eq!(
-            get_approval(&db, "wait").unwrap().unwrap().status,
+            approvals::get(&mut db, "wait")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
             ApprovalStatus::Interrupted
         );
         assert!(
-            active_pending_approval_for_turn(&db, Scope::Worker, "turn")
+            active_pending_approval_for_turn_sqlx(&mut db, Scope::Worker, "turn")
+                .await
                 .unwrap()
                 .is_none()
         );
-        install(&db).unwrap();
-        assert_eq!(
-            list_runs_for_turn(&db, Scope::Worker, "turn").unwrap(),
-            runs
-        );
+        install_sqlx(&mut db).await.unwrap();
+        assert_eq!(list_runs(&mut db, Scope::Worker, "turn").await, runs);
     }
 
-    #[test]
-    fn approval_transitions_are_scoped_one_shot_decisions() {
-        let db = db();
+    #[tokio::test]
+    async fn approval_transitions_are_scoped_one_shot_decisions() {
+        async fn interrupt_for_conversation(
+            db: &mut SqliteConnection,
+            scope: Scope,
+            conversation_id: &str,
+            now_ms: u64,
+        ) -> u64 {
+            sqlx::query(
+                "UPDATE codemode_pending_approvals SET status='interrupted',resolved_ms=max(created_ms,?3)
+                 WHERE scope=?1 AND conversation_id=?2 AND status='pending'",
+            )
+            .bind(scope.key())
+            .bind(conversation_id)
+            .bind(integer(now_ms).unwrap())
+            .execute(db)
+            .await
+            .unwrap()
+            .rows_affected()
+        }
+
+        let (_dir, _path, mut db) = open_db().await;
         for (id, decision, mode, expected) in [
             (
                 "allow",
@@ -785,92 +878,127 @@ mod tests {
                 ApprovalStatus::ModeSwitched,
             ),
         ] {
-            insert_pending_approval(&db, &card(id)).unwrap();
+            insert_pending_approval(&mut db, &card(id)).await;
             let request = ApprovalDecisionRequest {
                 decision,
                 mode,
                 note: Some("human".into()),
             };
             assert_eq!(
-                resolve_approval(&db, id, &request, 9).unwrap(),
+                approvals::resolve(&mut db, id, &request, 9).await.unwrap(),
                 Some(expected)
             );
-            assert_eq!(resolve_approval(&db, id, &request, 12).unwrap(), None);
-            assert_eq!(get_approval(&db, id).unwrap().unwrap().status, expected);
+            assert_eq!(
+                approvals::resolve(&mut db, id, &request, 12).await.unwrap(),
+                None
+            );
+            assert_eq!(
+                approvals::get(&mut db, id).await.unwrap().unwrap().status,
+                expected
+            );
         }
         let mut locked = card("locked");
         locked.can_switch_mode = false;
-        insert_pending_approval(&db, &locked).unwrap();
+        insert_pending_approval(&mut db, &locked).await;
         let req = ApprovalDecisionRequest {
             decision: ApprovalDecision::SwitchMode,
             note: None,
             mode: Some("full_access".into()),
         };
-        assert_eq!(resolve_approval(&db, "locked", &req, 9).unwrap(), None);
         assert_eq!(
-            interrupt_pending_approvals_for_conversation(&db, Scope::Plan, "conversation", 5)
+            approvals::resolve(&mut db, "locked", &req, 9)
+                .await
                 .unwrap(),
+            None
+        );
+        assert_eq!(
+            interrupt_for_conversation(&mut db, Scope::Plan, "conversation", 5).await,
             0
         );
         assert_eq!(
-            interrupt_pending_approvals_for_conversation(&db, Scope::Worker, "conversation", 5)
-                .unwrap(),
+            interrupt_for_conversation(&mut db, Scope::Worker, "conversation", 5).await,
             1
         );
         assert_eq!(
-            get_approval(&db, "locked").unwrap().unwrap().status,
+            approvals::get(&mut db, "locked")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
             ApprovalStatus::Interrupted
         );
     }
 
-    #[test]
-    fn store_applies_a_delta_atomically_and_survives_reopen() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("host.sqlite3");
-        let mut db = Connection::open(&path).unwrap();
-        install(&db).unwrap();
-        let mut tx = db.transaction().unwrap();
+    #[tokio::test]
+    async fn store_applies_a_delta_atomically_and_survives_reopen() {
+        let (_dir, path, fixture) = open_db().await;
+        fixture.close().await.unwrap();
+        let open = || super::super::connect_sqlite(&path, super::super::Policy::Worker);
+        let mut db = open().await.unwrap();
+        let mut tx = db.begin().await.unwrap();
         let initial = BTreeMap::from([("a".into(), json!(1)), ("b".into(), json!(2))]);
-        commit_store_delta(&mut tx, Scope::Plan, "c", &initial, &[], 1).unwrap();
-        commit_store_delta(&mut tx, Scope::Worker, "c", &initial, &[], 1).unwrap();
-        tx.commit().unwrap();
+        apply_store_delta(&mut tx, Scope::Plan, "c", &initial, &[], 1)
+            .await
+            .unwrap();
+        apply_store_delta(&mut tx, Scope::Worker, "c", &initial, &[], 1)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
 
-        let mut tx = db.transaction().unwrap();
+        let mut tx = db.begin().await.unwrap();
         let modified = BTreeMap::from([("a".into(), json!({"nested":[1,null]}))]);
-        commit_store_delta(&mut tx, Scope::Plan, "c", &modified, &["b".into()], 2).unwrap();
-        tx.execute_batch(
+        apply_store_delta(&mut tx, Scope::Plan, "c", &modified, &["b".into()], 2)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
             "CREATE TEMP TRIGGER fail_second BEFORE INSERT ON codemode_store WHEN NEW.key='y'
              BEGIN SELECT RAISE(ABORT,'fault'); END;",
         )
+        .execute(&mut *tx)
+        .await
         .unwrap();
         let invalid = BTreeMap::from([("x".into(), json!(1)), ("y".into(), json!(1))]);
-        assert!(commit_store_delta(&mut tx, Scope::Plan, "c", &invalid, &[], 3).is_err());
-        tx.commit().unwrap(); // Even committing the outer tx must not publish the first set.
-        drop(db);
+        assert!(
+            apply_store_delta(&mut tx, Scope::Plan, "c", &invalid, &[], 3)
+                .await
+                .is_err()
+        );
+        tx.commit().await.unwrap(); // Even committing the outer tx must not publish the first set.
+        db.close().await.unwrap();
 
-        let db = Connection::open(&path).unwrap();
+        let mut db = open().await.unwrap();
         assert_eq!(
-            load_store_snapshot(&db, Scope::Plan, "c").unwrap(),
+            load_store(&mut db, Scope::Plan, "c").await.unwrap(),
             modified
         );
         assert_eq!(
-            load_store_snapshot(&db, Scope::Worker, "c").unwrap(),
+            load_store(&mut db, Scope::Worker, "c").await.unwrap(),
             initial
         );
         assert!(
-            load_store_snapshot(&db, Scope::Plan, "other")
+            load_store(&mut db, Scope::Plan, "other")
+                .await
                 .unwrap()
                 .is_empty()
         );
     }
 
-    #[test]
-    fn turn_projection_includes_scripts_approvals_and_child_receipts() {
-        let db = db();
-        activity::install(&db).unwrap();
-        insert_run(&db, run("s")).unwrap();
+    #[tokio::test]
+    async fn turn_projection_includes_scripts_approvals_and_child_receipts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("activity.sqlite3");
+        let mut writer = super::super::connect_sqlite(&path, super::super::Policy::ServiceStartup)
+            .await
+            .unwrap();
+        install_sqlx(&mut writer).await.unwrap();
+        activity::install_sqlx(&mut writer).await.unwrap();
+        let mut reader = super::super::connect_sqlite(&path, super::super::Policy::Observation)
+            .await
+            .unwrap();
+        admit_run(&mut writer, run("s")).await.unwrap();
         // Scripts with no inner tools must remain visible, not disappear with an empty calls list.
-        let empty = activity::read(&db, Scope::Worker, "turn", true)
+        let empty = activity::read_sqlx(&mut reader, Scope::Worker, "turn", true)
+            .await
             .unwrap()
             .unwrap();
         assert_eq!(empty.started_ms, 7);
@@ -878,7 +1006,7 @@ mod tests {
         assert_eq!(empty.scripts[0].line_count, 2);
 
         let ordinal = activity::start_child(
-            &db,
+            &mut writer,
             Scope::Worker,
             "turn",
             "subagent",
@@ -893,17 +1021,24 @@ mod tests {
                 parallel_group: Some("g"),
             },
         )
+        .await
         .unwrap()
         .unwrap();
-        db.execute(
+        sqlx::query(
             "INSERT INTO subagent_runs(id,parent_scope,parent_id,parent_ordinal,preset,arguments,title,
              task,status,started_ms) VALUES('sub','worker','turn',?1,'explore','{}','look','read','running',10)",
-            [ordinal],
-        ).unwrap();
+        )
+        .bind(i64::from(ordinal))
+        .execute(&mut writer)
+        .await
+        .unwrap();
         let pending = card("wait");
-        insert_pending_approval(&db, &pending).unwrap();
-        activity::set_pending_approval(&db, Scope::Worker, "turn", ordinal, true).unwrap();
-        let snapshot = activity::read(&db, Scope::Worker, "turn", true)
+        insert_pending_approval(&mut writer, &pending).await;
+        approvals::set_pending(&mut writer, Scope::Worker.key(), "turn", ordinal, true)
+            .await
+            .unwrap();
+        let snapshot = activity::read_sqlx(&mut reader, Scope::Worker, "turn", true)
+            .await
             .unwrap()
             .unwrap();
         assert_eq!(snapshot.pending_approval, Some(pending));
@@ -918,85 +1053,180 @@ mod tests {
         assert_eq!(child.parallel_group.as_deref(), Some("g"));
         assert_eq!(child.parent_script_id.as_deref(), Some("s"));
         assert_eq!(child.explore_run.as_ref().unwrap().id, "sub");
-        let idle = activity::read(&db, Scope::Worker, "turn", false)
+        let idle = activity::read_sqlx(&mut reader, Scope::Worker, "turn", false)
+            .await
             .unwrap()
             .unwrap();
         assert_eq!(idle.calls[0].status, ToolStatus::Interrupted);
         activity::settle_child(
-            &db,
+            &mut writer,
             Scope::Worker,
             "turn",
             ordinal,
             false,
-            Some(20),
+            20,
             Some("ok"),
         )
+        .await
         .unwrap();
-        let done = activity::read(&db, Scope::Worker, "turn", true)
+        let done = activity::read_sqlx(&mut reader, Scope::Worker, "turn", true)
+            .await
             .unwrap()
             .unwrap();
         assert_eq!(done.calls[0].status, ToolStatus::Completed);
         assert_eq!(done.calls[0].duration_ms, Some(20));
         assert_eq!(done.calls[0].detail_preview.as_deref(), Some("ok"));
         assert!(
-            activity::read(&db, Scope::Verify, "turn", true)
+            activity::read_sqlx(&mut reader, Scope::Verify, "turn", true)
+                .await
                 .unwrap()
                 .is_none()
         );
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn overflow_slices_respect_utf8_and_never_follow_or_overwrite_paths() {
-        use std::os::unix::fs::symlink;
-        let db = db();
-        let root = tempfile::tempdir().unwrap();
-        let save = |id, content: &[u8]| {
-            save_overflow_artifact(
-                &db,
-                root.path(),
-                id,
-                Scope::Worker,
-                "c",
-                "t",
-                None,
-                content,
-                3,
-            )
+    #[tokio::test]
+    async fn overflow_file_is_retained_only_after_receipt_commit() {
+        let (root, _path, mut db) = open_db().await;
+        let owner = || OverflowOwner {
+            scope: Scope::Worker,
+            conversation_id: "chat",
+            turn_id: "turn",
+            script_id: "script",
         };
-        let read = |id, off, n| read_overflow_slice(&db, root.path(), id, off, n);
-        assert!(read("missing", 0, 1).unwrap().is_none());
-        assert!(save("../escape", b"x").is_err());
-        assert!(read("../escape", 0, 1).is_err());
+        let mut tx = db.begin().await.unwrap();
+        let artifact = stage_overflow(
+            &mut tx,
+            root.path(),
+            owner(),
+            "output",
+            b"first".to_vec(),
+            1,
+        )
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+        drop(artifact);
+        assert!(!root.path().join("codemode-artifacts/output.txt").exists());
+        assert!(
+            read_overflow(root.path().to_owned(), "output".into(), 0, 40)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let mut tx = db.begin().await.unwrap();
+        let artifact = stage_overflow(
+            &mut tx,
+            root.path(),
+            owner(),
+            "output",
+            b"second".to_vec(),
+            2,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        artifact.keep();
+        assert_eq!(
+            read_overflow(root.path().to_owned(), "output".into(), 0, 40)
+                .await
+                .unwrap()
+                .unwrap()
+                .content,
+            "second"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn overflow_slices_respect_utf8_and_never_follow_or_overwrite_paths() {
+        use std::os::unix::fs::symlink;
+
+        async fn save(
+            db: &mut SqliteConnection,
+            data_root: &Path,
+            artifact_id: &str,
+            content: &[u8],
+        ) -> std::result::Result<String, String> {
+            let name = artifact_name(artifact_id)?;
+            // A missing file does not free a previously receipted ID for reuse.
+            let reserved: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM codemode_overflow_artifacts WHERE artifact_id=?1)",
+            )
+            .bind(artifact_id)
+            .fetch_one(&mut *db)
+            .await
+            .map_err(err)?;
+            if reserved {
+                return Err("artifact ID already recorded".into());
+            }
+            let artifact = ArtifactFile::publish(data_root, &name, content)?;
+            queries::insert_overflow_receipt::Query {
+                artifact_id,
+                scope: Scope::Worker.key(),
+                conversation_id: "c",
+                turn_id: "t",
+                script_id: None,
+                relative_path: &name,
+                total_bytes: integer(content.len()).map_err(err)?,
+                created_ms: 3,
+            }
+            .run(db)
+            .await
+            .map_err(err)?;
+            artifact.keep();
+            Ok(artifact_id.to_owned())
+        }
+
+        let (root, _path, mut db) = open_db().await;
+        let read = |id: &str, off, n| read_overflow(root.path().to_owned(), id.to_owned(), off, n);
+        assert!(read("missing", 0, 1).await.unwrap().is_none());
+        assert!(save(&mut db, root.path(), "../escape", b"x").await.is_err());
+        assert!(read("../escape", 0, 1).await.is_err());
 
         let outside = tempfile::tempdir().unwrap();
         let dir = root.path().join("codemode-artifacts");
         symlink(outside.path(), &dir).unwrap();
-        assert!(save("bad", b"x").is_err());
+        assert!(save(&mut db, root.path(), "bad", b"x").await.is_err());
         assert!(!outside.path().join("bad.txt").exists());
         std::fs::remove_file(&dir).unwrap();
 
         let content = "a€水😀xyz";
-        assert_eq!(save("one", content.as_bytes()).unwrap(), "one");
-        assert!(save("one", b"overwrite").is_err());
-        let slice = read("one", 2, 5).unwrap().unwrap(); // inside €; do not split 😀 at right
+        assert_eq!(
+            save(&mut db, root.path(), "one", content.as_bytes())
+                .await
+                .unwrap(),
+            "one"
+        );
+        assert!(
+            save(&mut db, root.path(), "one", b"overwrite")
+                .await
+                .is_err()
+        );
+        let slice = read("one", 2, 5).await.unwrap().unwrap(); // inside €; do not split 😀 at right
         assert_eq!(
             (slice.offset_bytes, slice.returned_bytes, slice.total_bytes),
             (4, 3, 14)
         );
         assert_eq!(slice.content, "水");
         assert!(slice.truncated);
-        let tail = read("one", 7, u64::MAX).unwrap().unwrap();
+        let tail = read("one", 7, u64::MAX).await.unwrap().unwrap();
         assert_eq!(tail.content, "😀xyz");
         assert!(!tail.truncated);
-        let eof = read("one", u64::MAX, u64::MAX).unwrap().unwrap();
+        let eof = read("one", u64::MAX, u64::MAX).await.unwrap().unwrap();
         assert_eq!(
             (eof.offset_bytes, eof.returned_bytes, eof.truncated),
             (14, 0, false)
         );
-        save("large", &vec![b'x'; 100_000]).unwrap();
+        save(&mut db, root.path(), "large", &vec![b'x'; 100_000])
+            .await
+            .unwrap();
         assert_eq!(
-            read("large", 0, u64::MAX).unwrap().unwrap().returned_bytes,
+            read("large", 0, u64::MAX)
+                .await
+                .unwrap()
+                .unwrap()
+                .returned_bytes,
             MAX_SLICE_BYTES
         );
 
@@ -1004,26 +1234,38 @@ mod tests {
         let target = outside.path().join("secret");
         std::fs::write(&target, content).unwrap();
         std::fs::remove_file(&file).unwrap();
-        assert!(save("one", b"replace missing file under prior receipt").is_err());
+        assert!(
+            save(
+                &mut db,
+                root.path(),
+                "one",
+                b"replace missing file under prior receipt",
+            )
+            .await
+            .is_err()
+        );
         assert!(!file.exists());
         std::fs::hard_link(&target, &file).unwrap();
-        assert!(read("one", 0, 20).is_err());
+        assert!(read("one", 0, 20).await.is_err());
         std::fs::remove_file(&file).unwrap();
         symlink(&target, &file).unwrap();
-        assert!(read("one", 0, 20).is_err());
-        assert!(save("one", b"overwrite").is_err());
+        assert!(read("one", 0, 20).await.is_err());
+        assert!(
+            save(&mut db, root.path(), "one", b"overwrite")
+                .await
+                .is_err()
+        );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), content);
-        db.execute(
-            "UPDATE codemode_overflow_artifacts SET relative_path='../secret'",
-            [],
-        )
-        .unwrap();
-        assert!(read("one", 0, 1).is_err());
+        sqlx::query("UPDATE codemode_overflow_artifacts SET relative_path='../secret'")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        assert!(read("one", 0, 1).await.is_err());
     }
 
-    #[test]
-    fn onboarding_handoff_is_bounded_and_delivered_only_once() {
-        let mut db = db();
+    #[tokio::test]
+    async fn onboarding_handoff_is_bounded_and_delivered_only_once() {
+        let (_dir, _path, mut db) = open_db().await;
         let mut n = OnboardingNotification {
             notification_id: "n".into(),
             project_id: "p".into(),
@@ -1038,21 +1280,32 @@ mod tests {
             workflow_skills: vec![json!("review")],
             created_ms: 5,
         };
-        insert_onboarding_notification(&db, &n).unwrap();
+        insert_onboarding_notification_sqlx(&mut db, &n)
+            .await
+            .unwrap();
         n.notification_id = "oversize".into();
         n.captain_handoff.push('x');
-        assert!(insert_onboarding_notification(&db, &n).is_err());
-        let seen = list_undelivered_onboarding_notifications(&db).unwrap();
+        assert!(
+            insert_onboarding_notification_sqlx(&mut db, &n)
+                .await
+                .is_err()
+        );
+        let seen = list_undelivered_onboarding_notifications_sqlx(&mut db)
+            .await
+            .unwrap();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].captain_handoff.len(), 16_384);
         assert_eq!(seen[0].changed_files, n.changed_files);
         assert_eq!(seen[0].scripts, n.scripts);
         assert_eq!(seen[0].workflow_skills, n.workflow_skills);
-        let tx = db.transaction().unwrap();
-        mark_onboarding_notifications_delivered(&tx, &["n".into()], 3).unwrap();
-        tx.commit().unwrap();
+        let mut tx = db.begin().await.unwrap();
+        mark_onboarding_notifications_delivered_sqlx(&mut tx, &["n".into()], 3)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
         assert!(
-            list_undelivered_onboarding_notifications(&db)
+            list_undelivered_onboarding_notifications_sqlx(&mut db)
+                .await
                 .unwrap()
                 .is_empty()
         );

@@ -1,21 +1,22 @@
 //! Lossy evidence only. One physical turn owns its producer; granted bridges clone the
 //! same handle. Producers never call SQLite, wait for a writer or grant execution.
-use super::{Policy, now, open};
-use rusqlite::{Connection, OptionalExtension, params};
+use super::{Policy, connect_sqlite, now, queries};
+use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use serde_json::{Value, json};
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-        mpsc,
+        atomic::{AtomicI64, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
+use tokio::{runtime, sync::mpsc, time::timeout};
 
 const PAYLOAD: usize = 64 * 1024;
 const OP_BYTES: usize = 2 * 1024 * 1024;
-const MAX_SEQ: u64 = 4096;
+const MAX_SEQ: i64 = 4096;
 const PREVIEW: usize = 16 * 1024;
 const MARK: &str = "[redacted]";
 const CUT: &str = "… [truncated]";
@@ -324,20 +325,20 @@ pub(crate) struct Trace(Arc<Shared>);
 struct Shared {
     overflow: Option<(String, &'static str)>,
     root: PathBuf,
-    tx: mpsc::SyncSender<Row>,
+    tx: mpsc::Sender<Row>,
     seq: Mutex<Cursor>,
-    gap: Arc<AtomicU64>,
+    gap: Arc<AtomicI64>,
 }
 #[derive(Default)]
 struct Cursor {
     terminal: bool,
     awaiting_prompt: bool,
-    seq: u64,
+    seq: i64,
     bytes: usize,
     tentative: Option<Vec<Row>>,
 }
 struct Row {
-    n: u64,
+    n: i64,
     body: String,
     end: bool,
 }
@@ -368,25 +369,53 @@ impl Drop for AdapterTrace {
     }
 }
 type LostStream = (PathBuf, String, &'static str);
-static OVERFLOW: OnceLock<Option<mpsc::SyncSender<LostStream>>> = OnceLock::new();
-fn record_overflow(root: &Path, id: &str, runtime: &'static str) {
-    let sender=OVERFLOW.get_or_init(||{
-        let(tx,rx)=mpsc::sync_channel::<LostStream>(64);
-        std::thread::Builder::new().name("sakti-inspect-gap".into()).spawn(move||{
-            for(path,id,runtime)in rx {
-                let save=||->rusqlite::Result<()>{
-                    let db=open(path,Policy::Worker)?;
-                    let tx=db.unchecked_transaction()?;
-                    tx.execute("INSERT INTO context_raw_operations(operation_id,runtime,closed) VALUES(?,?,1)",params![id,runtime])?;
-                    tx.execute("INSERT INTO context_raw_events VALUES(?,1,?)",params![id,gap_body(1)])?;
-                    tx.commit()
-                };
-                let _=save();
+struct WriterRuntime {
+    handle: runtime::Handle,
+    overflow: mpsc::Sender<LostStream>,
+}
+
+fn writer_runtime() -> Option<&'static WriterRuntime> {
+    static WRITER_RUNTIME: OnceLock<Option<WriterRuntime>> = OnceLock::new();
+    WRITER_RUNTIME
+        .get_or_init(|| {
+            let runtime = runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .ok()?;
+            let handle = runtime.handle().clone();
+            let (overflow, rx) = mpsc::channel(64);
+            // Capture can outlive the runtime hosting the adapter that produced it.
+            std::thread::Builder::new()
+                .name("sakti-inspect".into())
+                .spawn(move || runtime.block_on(write_overflows(rx)))
+                .ok()?;
+            Some(WriterRuntime { handle, overflow })
+        })
+        .as_ref()
+}
+
+async fn write_overflows(mut rx: mpsc::Receiver<LostStream>) {
+    while let Some((path, id, runtime)) = rx.recv().await {
+        let save = async {
+            let mut db = connect_sqlite(&path, Policy::Worker).await?;
+            let mut tx = db.begin().await?;
+            queries::insert_raw_operation::Query {
+                operation_id: &id,
+                runtime,
+                closed: 1,
             }
-        }).ok().map(|_|tx)
-    });
-    if let Some(tx) = sender {
-        let _ = tx.try_send((root.join("host.sqlite3"), id.to_owned(), runtime));
+            .run(&mut *tx)
+            .await?;
+            queries::insert_raw_event::Query {
+                operation_id: &id,
+                seq: 1,
+                event: &gap_body(1),
+            }
+            .run(&mut *tx)
+            .await?;
+            tx.commit().await
+        };
+        let _ = save.await;
     }
 }
 static WRITERS: AtomicUsize = AtomicUsize::new(0);
@@ -407,13 +436,14 @@ impl Trace {
         if uuid::Uuid::parse_str(id).ok()?.to_string() != id {
             return None;
         }
+        let writer_runtime = writer_runtime()?;
         if WRITERS
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < 64).then_some(n + 1)
             })
             .is_err()
         {
-            let (tx, _rx) = mpsc::sync_channel(0);
+            let (tx, _rx) = mpsc::channel(1);
             return Some(Self(Arc::new(Shared {
                 root: root.to_owned(),
                 overflow: Some((id.into(), runtime)),
@@ -426,18 +456,15 @@ impl Trace {
             })));
         }
         let slot = Slot;
-        let (tx, rx) = mpsc::sync_channel(32);
-        let gap = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = mpsc::channel(32);
+        let gap = Arc::new(AtomicI64::new(0));
         let last = gap.clone();
         let path = root.join("host.sqlite3");
         let operation = id.to_owned();
-        std::thread::Builder::new()
-            .name("sakti-inspect".into())
-            .spawn(move || {
-                let _slot = slot;
-                let _ = writer(&path, &operation, runtime, &rx, &last);
-            })
-            .ok()?;
+        drop(writer_runtime.handle.spawn(async move {
+            let _slot = slot;
+            let _ = writer(&path, &operation, runtime, rx, &last).await;
+        }));
         Some(Self(Arc::new(Shared {
             overflow: None,
             root: root.to_owned(),
@@ -497,7 +524,13 @@ impl Trace {
             cur.awaiting_prompt = false;
             if let Some((id, rt)) = &self.0.overflow {
                 self.0.gap.store(1, Ordering::Release);
-                record_overflow(&self.0.root, id, rt);
+                if let Some(runtime) = writer_runtime() {
+                    let _ = runtime.overflow.try_send((
+                        self.0.root.join("host.sqlite3"),
+                        id.clone(),
+                        rt,
+                    ));
+                }
                 return;
             }
         }
@@ -562,69 +595,75 @@ impl Trace {
         }
     }
 }
-fn gap_body(n: u64) -> String {
+fn gap_body(n: i64) -> String {
     json!({"seq":n,"observed_ms":now().max(1),"channel":"adapter","direction":null,"kind":"capture_gap",
         "label":"Observation interrupted or capacity reached","script_id":null,"call_id":null,"payload":null,"redacted":false,"truncated":false}).to_string()
 }
-fn gap(c: &Connection, id: &str, n: u64) -> rusqlite::Result<()> {
-    let tx = c.unchecked_transaction()?;
-    tx.execute(
-        "INSERT INTO context_raw_events(operation_id,seq,event) VALUES (?,?,?)",
-        params![id, n, gap_body(n)],
-    )?;
-    tx.execute(
-        "UPDATE context_raw_operations SET closed=1 WHERE operation_id=?",
-        [id],
-    )?;
-    tx.commit()
+async fn gap(db: &mut SqliteConnection, id: &str, n: i64) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    queries::insert_raw_event::Query {
+        operation_id: id,
+        seq: n,
+        event: &gap_body(n),
+    }
+    .run(&mut *tx)
+    .await?;
+    queries::close_raw_operation::Query { operation_id: id }
+        .run(&mut *tx)
+        .await?;
+    tx.commit().await
 }
-fn writer(
+
+async fn writer(
     path: &Path,
     id: &str,
     runtime: &str,
-    rx: &mpsc::Receiver<Row>,
-    lost: &AtomicU64,
-) -> rusqlite::Result<()> {
-    let db = open(path, Policy::Worker)?;
+    mut rx: mpsc::Receiver<Row>,
+    lost: &AtomicI64,
+) -> sqlx::Result<()> {
+    let mut db = connect_sqlite(path, Policy::Worker).await?;
     let mut next = 1;
     let mut ended = false;
     loop {
-        let row = match rx.recv_timeout(std::time::Duration::from_millis(100)) {
-            Ok(row) => row,
-            Err(mpsc::RecvTimeoutError::Timeout) if lost.load(Ordering::Acquire) != next => {
-                continue;
-            }
-            Err(_) => {
+        let row = match timeout(Duration::from_millis(100), rx.recv()).await {
+            Ok(Some(row)) => row,
+            Err(_) if lost.load(Ordering::Acquire) != next => continue,
+            Ok(None) | Err(_) => {
                 if next > 1 && (!ended || lost.load(Ordering::Acquire) == next) {
-                    gap(&db, id, next)?
+                    gap(&mut db, id, next).await?;
                 }
                 return Ok(());
             }
         };
-        let save = || -> rusqlite::Result<()> {
-            let tx = db.unchecked_transaction()?;
+        let save = async {
+            let mut tx = db.begin().await?;
             if next == 1 {
                 // Refuse a second stream for a reused physical ID, including after restart.
-                tx.execute(
-                    "INSERT INTO context_raw_operations(operation_id,runtime) VALUES (?,?)",
-                    params![id, runtime],
-                )?;
+                queries::insert_raw_operation::Query {
+                    operation_id: id,
+                    runtime,
+                    closed: 0,
+                }
+                .run(&mut *tx)
+                .await?;
             }
-            tx.execute(
-                "INSERT INTO context_raw_events(operation_id,seq,event) VALUES (?,?,?)",
-                params![id, row.n, row.body],
-            )?;
+            queries::insert_raw_event::Query {
+                operation_id: id,
+                seq: row.n,
+                event: &row.body,
+            }
+            .run(&mut *tx)
+            .await?;
             if row.end {
-                tx.execute(
-                    "UPDATE context_raw_operations SET closed=1 WHERE operation_id=?",
-                    [id],
-                )?;
+                queries::close_raw_operation::Query { operation_id: id }
+                    .run(&mut *tx)
+                    .await?;
             }
-            tx.commit()
+            tx.commit().await
         };
-        if save().is_err() {
+        if save.await.is_err() {
             if next > 1 {
-                let _ = gap(&db, id, next);
+                let _ = gap(&mut db, id, next).await;
             }
             return Ok(());
         }
@@ -632,25 +671,29 @@ fn writer(
         ended |= row.end;
     }
 }
-pub(crate) fn page(c: &Connection, op: &str, after: u64) -> rusqlite::Result<Option<Value>> {
-    let Some(runtime) = c
-        .query_row(
-            "SELECT runtime FROM context_raw_operations WHERE operation_id=?",
-            [op],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
+pub(crate) async fn page(
+    db: &mut SqliteConnection,
+    op: &str,
+    after: i64,
+) -> sqlx::Result<Option<Value>> {
+    let Some(runtime) = (queries::raw_runtime::Query { operation_id: op })
+        .run(&mut *db)
+        .await?
     else {
         return Ok(None);
     };
-    let mut q = c.prepare(
-        "SELECT event FROM context_raw_events WHERE operation_id=? AND seq>? ORDER BY seq LIMIT 33",
-    )?;
-    let mut events = Vec::new();
-    for row in q.query_map(params![op, after], |r| r.get::<_, String>(0))? {
-        let ev = serde_json::from_str::<Value>(&row?).map_err(|_| rusqlite::Error::InvalidQuery)?;
-        events.push(ev);
+    let mut events = queries::raw_events::Query {
+        operation_id: op,
+        after,
     }
+    .run(db)
+    .await?
+    .into_iter()
+    .map(|row| {
+        serde_json::from_str::<Value>(&row.event)
+            .map_err(|error| sqlx::Error::Decode(Box::new(error)))
+    })
+    .collect::<sqlx::Result<Vec<_>>>()?;
     let next = if events.len() > 32 {
         events.pop();
         events.last().and_then(|v| v["seq"].as_u64())
@@ -658,7 +701,7 @@ pub(crate) fn page(c: &Connection, op: &str, after: u64) -> rusqlite::Result<Opt
         None
     };
     Ok(Some(
-        json!({"operation_id":op,"runtime":runtime,"capture_status":"recorded","events":events,"next_after":next}),
+        json!({"operation_id":op,"runtime":runtime.runtime,"capture_status":"recorded","events":events,"next_after":next}),
     ))
 }
 
@@ -667,7 +710,7 @@ mod bounds_tests {
     use super::*;
 
     fn lane(size: usize) -> (Trace, mpsc::Receiver<Row>) {
-        let (tx, rx) = mpsc::sync_channel(size);
+        let (tx, rx) = mpsc::channel(size);
         (
             Trace(Arc::new(Shared {
                 overflow: None,
@@ -734,7 +777,7 @@ mod bounds_tests {
 
     #[test]
     fn parallel_observations_share_contiguous_order_and_one_gap() {
-        let (t, rx) = lane(32);
+        let (t, mut rx) = lane(32);
         std::thread::scope(|scope| {
             for n in 0..4 {
                 let t = t.clone();
@@ -745,7 +788,10 @@ mod bounds_tests {
                 });
             }
         });
-        let ns: Vec<_> = rx.try_iter().map(|row| row.n).collect();
+        let mut ns = Vec::new();
+        while let Ok(row) = rx.try_recv() {
+            ns.push(row.n);
+        }
         assert_eq!(ns, (1..=32).collect::<Vec<_>>());
         assert_eq!(t.0.gap.load(Ordering::Acquire), 33);
         emit(&t, &json!(1));
@@ -754,7 +800,7 @@ mod bounds_tests {
 
     #[test]
     fn byte_and_sequence_limits_reserve_a_single_loss_marker() {
-        let (t, rx) = lane(2);
+        let (t, mut rx) = lane(2);
         let body = json!("x".repeat(PAYLOAD - 2));
         for _ in 0..100 {
             emit(&t, &body);
@@ -762,7 +808,7 @@ mod bounds_tests {
         }
         let n = t.0.gap.load(Ordering::Acquire);
         assert!(n > 1 && n < 100 && t.0.seq.lock().unwrap().bytes <= OP_BYTES - 512);
-        let (t, rx) = lane(1);
+        let (t, mut rx) = lane(1);
         for _ in 0..MAX_SEQ + 2 {
             emit(&t, &Value::Null);
             let _ = rx.try_recv();
@@ -770,40 +816,46 @@ mod bounds_tests {
         assert_eq!(t.0.gap.load(Ordering::Acquire), MAX_SEQ);
     }
 
-    #[test]
-    fn restart_adds_one_gap_and_pages_do_not_mix_operations() {
-        let mut c = Connection::open_in_memory().unwrap();
+    #[tokio::test]
+    async fn restart_adds_one_gap_and_pages_do_not_mix_operations() {
+        let mut c = SqliteConnection::connect(":memory:").await.unwrap();
         let a = uuid::Uuid::new_v4().to_string();
         let b = uuid::Uuid::new_v4().to_string();
-        let ddl = include_str!("../../sql/migrations/startup-conversation-context.sql");
-        c.execute_batch(ddl).unwrap();
+        let ddl = include_str!("../../tests/fixtures/schema/conversation-context.sql");
+        sqlx::raw_sql(ddl).execute(&mut c).await.unwrap();
         for op in [&a, &b] {
-            c.execute(
-                "INSERT INTO context_raw_operations(operation_id,runtime) VALUES(?,'pi')",
-                [op],
-            )
+            queries::insert_raw_operation::Query {
+                operation_id: op,
+                runtime: "pi",
+                closed: 0,
+            }
+            .run(&mut c)
+            .await
             .unwrap();
             for n in 1..=35 {
-                c.execute(
-                    "INSERT INTO context_raw_events VALUES(?,?,?)",
-                    params![op, n, json!({"seq":n,"payload":op}).to_string()],
-                )
+                queries::insert_raw_event::Query {
+                    operation_id: op,
+                    seq: n,
+                    event: &json!({"seq":n,"payload":op}).to_string(),
+                }
+                .run(&mut c)
+                .await
                 .unwrap();
             }
         }
-        let tx = c.transaction().unwrap();
-        tx.execute_batch(ddl).unwrap();
-        tx.commit().unwrap();
-        c.execute_batch(ddl).unwrap();
-        let p = page(&c, &a, 0).unwrap().unwrap();
+        let mut tx = c.begin().await.unwrap();
+        sqlx::raw_sql(ddl).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        sqlx::raw_sql(ddl).execute(&mut c).await.unwrap();
+        let p = page(&mut c, &a, 0).await.unwrap().unwrap();
         assert_eq!(p["next_after"], 32);
         assert_eq!(p["events"].as_array().unwrap().len(), 32);
-        let p = page(&c, &a, 32).unwrap().unwrap();
+        let p = page(&mut c, &a, 32).await.unwrap().unwrap();
         let events = p["events"].as_array().unwrap();
         assert_eq!(events.len(), 4);
         assert!(events[..3].iter().all(|e| e["payload"] == a));
         assert_eq!(events[3]["kind"], "capture_gap");
         assert!(p["next_after"].is_null());
-        assert!(page(&c, "unknown", 0).unwrap().is_none());
+        assert!(page(&mut c, "unknown", 0).await.unwrap().is_none());
     }
 }

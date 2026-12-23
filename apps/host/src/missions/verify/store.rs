@@ -1,8 +1,6 @@
 //! SQLite authority. Evidence is produced between read and write snapshots.
 //! Every writer compares the entire observed ledger, not just the last phase.
-use std::path::Path;
-
-use rusqlite::{Connection, OptionalExtension, params};
+use reylo::sqlx::{self, Row as _, SqliteConnection};
 use sakti_protocol::{AgentSelection, ProposalProject, SpecificationOrigin, SpecificationRevision};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,11 +17,8 @@ use crate::{
     },
 };
 
-pub(crate) const SCHEMA: &str = include_str!("../../../sql/migrations/010d-verify.sql");
-
-pub(super) fn connect(root: &Path) -> Res<Connection> {
-    db::open(root.join("host.sqlite3"), db::Policy::Delivery).map_err(Into::into)
-}
+#[cfg(test)]
+pub(crate) const SCHEMA: &str = include_str!("../../../tests/fixtures/schema/verify.sql");
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Gate {
@@ -37,33 +32,33 @@ pub(super) struct Gate {
 }
 
 impl Gate {
-    fn change(
+    async fn change_sqlx(
         &self,
-        db: &Connection,
+        db: &mut SqliteConnection,
         phase: &str,
         round: u32,
         review: Option<&str>,
         blocker: Option<&str>,
     ) -> Res<()> {
-        if db.execute(
+        let change = sqlx::query(
             "UPDATE lifecycle_state SET phase=?,round=?,review_id=?,blocker=?,version=version+1
              WHERE build_id=? AND phase=? AND round=? AND version=? AND review_id IS ?
                AND blocker IS ? AND resume_required=? AND version<9223372036854775807",
-            params![
-                phase,
-                round,
-                review,
-                blocker,
-                self.build,
-                self.phase,
-                self.round,
-                self.version,
-                self.review,
-                self.blocker,
-                self.parked
-            ],
-        )? != 1
-        {
+        )
+        .bind(phase)
+        .bind(round)
+        .bind(review)
+        .bind(blocker)
+        .bind(&self.build)
+        .bind(&self.phase)
+        .bind(self.round)
+        .bind(self.version)
+        .bind(self.review.as_deref())
+        .bind(self.blocker.as_deref())
+        .bind(self.parked)
+        .execute(&mut *db)
+        .await?;
+        if change.rows_affected() != 1 {
             return Err(STALE);
         }
         Ok(())
@@ -111,33 +106,164 @@ struct Original {
     slices: Vec<SliceDeclaration>,
 }
 
-fn ledger(db: &Connection, m: &str, g: &Gate) -> Res<Option<Ledger>> {
-    let b = &g.build;
-    if crate::work_slices::adjustment::pending(db, b)? {
+async fn adjustment_pending_sqlx(db: &mut SqliteConnection, build: &str) -> Res<bool> {
+    let installed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+         WHERE type='table' AND name='leader_adjustments')",
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    if !installed {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM leader_adjustments WHERE build_id=? AND state!='applied')",
+    )
+    .bind(build)
+    .fetch_one(&mut *db)
+    .await?)
+}
+
+async fn retired_ids_sqlx(
+    db: &mut SqliteConnection,
+    build: &str,
+) -> Res<std::collections::BTreeSet<String>> {
+    let installed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='toolkit_slice_changes')",
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    if !installed {
+        return Ok(std::collections::BTreeSet::new());
+    }
+    let ids: Vec<String> =
+        sqlx::query_scalar("SELECT slice_id FROM toolkit_slice_changes WHERE build_id=?")
+            .bind(build)
+            .fetch_all(&mut *db)
+            .await?;
+    Ok(ids.into_iter().collect())
+}
+
+async fn retired_settled_sqlx(
+    db: &mut SqliteConnection,
+    build: &str,
+    slice: &crate::work_slices::store::Published,
+) -> Res<Option<bool>> {
+    let decl = slice.slice();
+    let row: Option<(String, String, i64, Option<String>, bool)> = sqlx::query_as(
+        "SELECT a.attempt_id,a.state,a.version,c.intent,c.safe
+         FROM lifecycle_current_workers w
+         JOIN lifecycle_worker_attempts a USING(attempt_id,build_id,slice_id,project_id)
+         JOIN worker_control c USING(attempt_id)
+         WHERE w.build_id=? AND w.slice_id=? AND w.project_id=?",
+    )
+    .bind(build)
+    .bind(&decl.id)
+    .bind(&decl.project_id)
+    .fetch_optional(&mut *db)
+    .await?;
+    let (attempt, state, intent) = match row {
+        Some((id, state, version, intent, _safe)) => {
+            u64::try_from(version).map_err(|_| DB)?;
+            if slice.attempt.as_ref().is_none_or(|a| a.attempt_id != id) {
+                return Err(DB);
+            }
+            (Some(id), Some(state), intent)
+        }
+        None => (None, None, None),
+    };
+    let (integrated, integration, unreaped, uncertain): (bool, bool, bool, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM lifecycle_integrations
+                       WHERE build_id=?1 AND slice_id=?2 AND project_id=?3),
+                EXISTS(SELECT 1 FROM wi_operations
+                       WHERE build_id=?1 AND slice_id=?2 AND project_id=?3
+                         AND state IN ('checking','applying','recovering')),
+                EXISTS(SELECT 1 FROM worker_runs r
+                       JOIN lifecycle_worker_attempts a USING(attempt_id)
+                       WHERE a.build_id=?1 AND a.slice_id=?2 AND a.project_id=?3 AND r.reaped=0),
+                EXISTS(SELECT 1 FROM lifecycle_worker_attempts a
+                      JOIN lifecycle_current_workers w USING(attempt_id,build_id,slice_id,project_id)
+                      WHERE a.build_id=?1 AND a.slice_id=?2 AND a.project_id=?3
+                        AND a.error_code IN ('reap_unconfirmed','dispatch_uncertain'))",
+    )
+    .bind(build)
+    .bind(&decl.id)
+    .bind(&decl.project_id)
+    .fetch_one(&mut *db)
+    .await?;
+    let live = matches!(state.as_deref(), Some("starting" | "running" | "pausing"));
+    let integration = integration || (state.as_deref() == Some("completed") && !integrated);
+    let unsettled = live || unreaped || integration || uncertain;
+    let terminal = matches!(
+        state.as_deref(),
+        None | Some("cancelled" | "failed" | "needs_attention")
+    );
+    Ok((slice.retired
+        && slice.state != "preparing"
+        && terminal
+        && !integrated
+        && !unsettled
+        && intent.is_none())
+    .then_some(attempt.is_some()))
+}
+
+async fn role_selection_sqlx(db: &mut SqliteConnection, role: &str) -> Res<Option<AgentSelection>> {
+    let installed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agent_role_preferences')",
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    if !installed {
         return Ok(None);
     }
-    let Some((revision, frozen, selection, origin, source, content, graph, count)) = db.query_row(
-        "SELECT b.revision,b.specification,a.selection_json,r.origin,r.source_turn_id,
-                r.content,s.graph,(SELECT count(*) FROM mission_members WHERE mission_id=b.mission_id)
-         FROM build_authorizations b JOIN mission_delivery_gate d USING(mission_id,build_id)
-         JOIN mission_approvals a USING(mission_id)
-         JOIN specify_approvals p ON p.mission_id=b.mission_id AND p.revision=b.revision
-         JOIN specify_revisions r ON r.mission_id=b.mission_id AND r.revision=b.revision
-         JOIN slice_generations s USING(build_id)
-         WHERE b.mission_id=? AND b.build_id=? AND b.state='ready' AND s.state='ready'
-           AND d.approved_revision=b.revision AND d.spec_revision=b.revision
-           AND NOT EXISTS(SELECT 1 FROM build_members WHERE build_id=b.build_id AND state!='ready')
-           AND NOT EXISTS(SELECT 1 FROM lifecycle_worker_attempts WHERE build_id=b.build_id
-               AND state NOT IN ('completed','failed','cancelled','interrupted'))
-           AND (SELECT count(*) FROM build_members WHERE build_id=b.build_id)=
-               (SELECT count(*) FROM mission_members WHERE mission_id=b.mission_id)",
-        params![m, b],
-        |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?, r.get::<_, usize>(7)?)),
-    ).optional()? else {
+    let raw: Option<String> =
+        sqlx::query_scalar("SELECT selection_json FROM agent_role_preferences WHERE role = ?")
+            .bind(role)
+            .fetch_optional(&mut *db)
+            .await?;
+    Ok(raw.as_deref().map(serde_json::from_str).transpose()?)
+}
+
+async fn ledger_sqlx(db: &mut SqliteConnection, m: &str, g: &Gate) -> Res<Option<Ledger>> {
+    let b = &g.build;
+    if adjustment_pending_sqlx(&mut *db, b).await? {
+        return Ok(None);
+    }
+    type LedgerRow = (
+        u32,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        i64,
+    );
+    let row: Option<LedgerRow> =
+        sqlx::query_as(
+            "SELECT b.revision,b.specification,a.selection_json,r.origin,r.source_turn_id,
+                    r.content,s.graph,(SELECT count(*) FROM mission_members WHERE mission_id=b.mission_id)
+             FROM build_authorizations b JOIN mission_delivery_gate d USING(mission_id,build_id)
+             JOIN mission_approvals a USING(mission_id)
+             JOIN specify_approvals p ON p.mission_id=b.mission_id AND p.revision=b.revision
+             JOIN specify_revisions r ON r.mission_id=b.mission_id AND r.revision=b.revision
+             JOIN slice_generations s USING(build_id)
+             WHERE b.mission_id=? AND b.build_id=? AND b.state='ready' AND s.state='ready'
+               AND d.approved_revision=b.revision AND d.spec_revision=b.revision
+               AND NOT EXISTS(SELECT 1 FROM build_members WHERE build_id=b.build_id AND state!='ready')
+               AND NOT EXISTS(SELECT 1 FROM lifecycle_worker_attempts WHERE build_id=b.build_id
+                   AND state NOT IN ('completed','failed','cancelled','interrupted'))
+               AND (SELECT count(*) FROM build_members WHERE build_id=b.build_id)=
+                   (SELECT count(*) FROM mission_members WHERE mission_id=b.mission_id)",
+        )
+        .bind(m)
+        .bind(b)
+        .fetch_optional(&mut *db)
+        .await?;
+    let Some((revision, frozen, selection, origin, source, content, graph, count)) = row else {
         return Ok(None);
     };
+    let count = usize::try_from(count).map_err(|_| DB)?;
     if !id(m) || !id(b) || !(1..=8).contains(&count) {
         return Ok(None);
     }
@@ -158,7 +284,7 @@ fn ledger(db: &Connection, m: &str, g: &Gate) -> Res<Option<Ledger>> {
     }
 
     let mut members = Vec::new();
-    let mut stmt = db.prepare(
+    let rows = sqlx::query(
         "SELECT t.project_id,t.base_branch,t.base_commit,t.branch,t.location,t.directory_id,
                 t.path,a.project_json,x.review_id,x.target_branch,
                 x.reviewed_mission_commit,x.merged_commit,v.input_json,v.verdict_json
@@ -166,27 +292,30 @@ fn ledger(db: &Connection, m: &str, g: &Gate) -> Res<Option<Ledger>> {
          LEFT JOIN lifecycle_merged_projects x USING(build_id,project_id)
          LEFT JOIN lifecycle_reviews v ON v.review_id=x.review_id AND v.build_id=t.build_id
          WHERE t.build_id=? ORDER BY t.project_id",
-    )?;
-    let mut rows = stmt.query(params![m, b])?;
+    )
+    .bind(m)
+    .bind(b)
+    .fetch_all(&mut *db)
+    .await?;
     let key = BuildKey {
         mission_id: m.into(),
         build_id: b.clone(),
         spec_revision: revision,
     };
-    while let Some(r) = rows.next()? {
+    for r in rows {
         let mut member = Member {
-            id: r.get(0)?,
-            target: r.get(1)?,
-            base: r.get(2)?,
-            branch: r.get(3)?,
-            location: r.get(4)?,
-            directory: r.get(5)?,
-            path: r.get(6)?,
-            head: r.get(2)?,
-            merged: r.get(11)?,
+            id: r.try_get(0)?,
+            target: r.try_get(1)?,
+            base: r.try_get(2)?,
+            branch: r.try_get(3)?,
+            location: r.try_get(4)?,
+            directory: r.try_get(5)?,
+            path: r.try_get(6)?,
+            head: r.try_get(2)?,
+            merged: r.try_get(11)?,
             proof: None,
         };
-        let project: ProposalProject = serde_json::from_str(&r.get::<_, String>(7)?)?;
+        let project: ProposalProject = serde_json::from_str(&r.try_get::<String, _>(7)?)?;
         if !id(&member.id)
             || project.project_id != member.id
             || project.base_branch != member.target
@@ -198,16 +327,16 @@ fn ledger(db: &Connection, m: &str, g: &Gate) -> Res<Option<Ledger>> {
             return Ok(None);
         }
         if let Some(merged) = &member.merged {
-            let rid: String = r.get(8)?;
-            let input: ReviewInput = serde_json::from_str(&r.get::<_, String>(12)?)?;
-            let verdict: ReviewVerdict = serde_json::from_str(&r.get::<_, String>(13)?)?;
-            let reviewed: String = r.get(10)?;
+            let rid: String = r.try_get(8)?;
+            let input: ReviewInput = serde_json::from_str(&r.try_get::<String, _>(12)?)?;
+            let verdict: ReviewVerdict = serde_json::from_str(&r.try_get::<String, _>(13)?)?;
+            let reviewed: String = r.try_get(10)?;
             if !id(&rid)
                 || !oid(merged)
                 || input.review_id != rid
                 || input.build != key
                 || input.round > g.round
-                || member.target != r.get::<_, String>(9)?
+                || member.target != r.try_get::<String, _>(9)?
                 || !matches!(&verdict, ReviewVerdict::Passed { summary } if !summary.trim().is_empty())
                 || !input.projects.iter().any(|p| {
                     p.project_id == member.id
@@ -226,12 +355,12 @@ fn ledger(db: &Connection, m: &str, g: &Gate) -> Res<Option<Ledger>> {
         return Ok(None);
     }
 
-    use crate::work_slices::{store as slices, toolkit};
-    let retired = toolkit::retired_ids(db, b)?;
+    use crate::work_slices::store as slices;
+    let retired = retired_ids_sqlx(&mut *db, b).await?;
     let mut retired_current = 0;
     let mut accepted = Vec::new();
     if !retired.is_empty() {
-        let slices::Lookup::Found(projected) = slices::lookup(db, m)? else {
+        let slices::Lookup::Found(projected) = slices::lookup_sqlx(&mut *db, m).await? else {
             return Ok(None);
         };
         if projected.build_id != *b || projected.graph_state != "ready" {
@@ -240,7 +369,7 @@ fn ledger(db: &Connection, m: &str, g: &Gate) -> Res<Option<Ledger>> {
         let mut accounted = 0;
         for item in &projected.slices {
             if item.retired {
-                let Some(current) = toolkit::retired_settled(db, b, item)? else {
+                let Some(current) = retired_settled_sqlx(&mut *db, b, item).await? else {
                     return Ok(None);
                 };
                 accounted += 1;
@@ -255,11 +384,13 @@ fn ledger(db: &Connection, m: &str, g: &Gate) -> Res<Option<Ledger>> {
             return Ok(None);
         }
     } else {
-        if db.query_row(
+        let unsettled: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM slice_attempts WHERE build_id=? AND state!='prepared')",
-            [b],
-            |r| r.get::<_, bool>(0),
-        )? {
+        )
+        .bind(b)
+        .fetch_one(&mut *db)
+        .await?;
+        if unsettled {
             return Ok(None);
         }
         // Preserve the original per-round Verify validation when no Build
@@ -270,19 +401,19 @@ fn ledger(db: &Connection, m: &str, g: &Gate) -> Res<Option<Ledger>> {
         if !review::extend(&mut accepted, original, &members, false) {
             return Ok(None);
         }
-        let mut q = db.prepare(
+        let rework: Vec<(u32, String)> = sqlx::query_as(
             "SELECT round,graph_json FROM lifecycle_rework WHERE build_id=? ORDER BY round",
-        )?;
-        let mut rows = q.query([b])?;
+        )
+        .bind(b)
+        .fetch_all(&mut *db)
+        .await?;
         let mut round = 1u32;
-        while let Some(r) = rows.next()? {
+        for (row_round, graph_json) in rework {
             round = round.checked_add(1).ok_or(DB)?;
-            let Some(extra) = review::parse(&r.get::<_, String>(1)?) else {
+            let Some(extra) = review::parse(&graph_json) else {
                 return Ok(None);
             };
-            if round != r.get::<_, u32>(0)?
-                || !review::extend(&mut accepted, extra, &members, false)
-            {
+            if round != row_round || !review::extend(&mut accepted, extra, &members, false) {
                 return Ok(None);
             }
         }
@@ -293,34 +424,45 @@ fn ledger(db: &Connection, m: &str, g: &Gate) -> Res<Option<Ledger>> {
 
     // Integration appends immutable receipts in commit order. A joined completion
     // must belong to the current winner; no guessed success from a Git tip.
-    let mut stmt = db.prepare(
-        "SELECT i.slice_id,i.project_id,i.attempt_id,w.base_commit,c.result_commit,
-                i.previous_mission_commit,i.mission_commit
-         FROM lifecycle_integrations i
-         JOIN lifecycle_current_workers u USING(build_id,slice_id,project_id,attempt_id)
-         JOIN lifecycle_worker_attempts w USING(build_id,slice_id,project_id,attempt_id)
-         JOIN lifecycle_completed_attempts c USING(attempt_id)
-         WHERE i.build_id=? AND w.state='completed' ORDER BY i.rowid",
-    )?;
-    let receipts = stmt
-        .query_map([b], |r| {
-            Ok(Receipt {
-                slice: r.get(0)?,
-                project: r.get(1)?,
-                attempt: r.get(2)?,
-                base: r.get(3)?,
-                result: r.get(4)?,
-                before: r.get(5)?,
-                after: r.get(6)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let counts: (usize, usize) = db.query_row(
+    let receipt_rows: Vec<(String, String, String, String, String, String, String)> =
+        sqlx::query_as(
+            "SELECT i.slice_id,i.project_id,i.attempt_id,w.base_commit,c.result_commit,
+                    i.previous_mission_commit,i.mission_commit
+             FROM lifecycle_integrations i
+             JOIN lifecycle_current_workers u USING(build_id,slice_id,project_id,attempt_id)
+             JOIN lifecycle_worker_attempts w USING(build_id,slice_id,project_id,attempt_id)
+             JOIN lifecycle_completed_attempts c USING(attempt_id)
+             WHERE i.build_id=? AND w.state='completed' ORDER BY i.rowid",
+        )
+        .bind(b)
+        .fetch_all(&mut *db)
+        .await?;
+    let receipts: Vec<Receipt> = receipt_rows
+        .into_iter()
+        .map(
+            |(slice, project, attempt, base, result, before, after)| Receipt {
+                slice,
+                project,
+                attempt,
+                base,
+                result,
+                before,
+                after,
+            },
+        )
+        .collect();
+    let counts: (i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM lifecycle_current_workers WHERE build_id=?),
                 (SELECT count(*) FROM lifecycle_integrations WHERE build_id=?)",
-        params![b, b],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    )
+    .bind(b)
+    .bind(b)
+    .fetch_one(&mut *db)
+    .await?;
+    let counts = (
+        usize::try_from(counts.0).map_err(|_| DB)?,
+        usize::try_from(counts.1).map_err(|_| DB)?,
+    );
     if receipts.len() != accepted.len()
         || counts != (accepted.len() + retired_current, accepted.len())
     {
@@ -431,8 +573,8 @@ impl Snapshot {
                 .is_none_or(|question| question.authorized)
     }
 
-    pub(super) fn check(&self, db: &Connection) -> Res<()> {
-        if load(db, &self.mission)?.as_ref() != Some(self) {
+    pub(super) async fn check_sqlx(&self, db: &mut SqliteConnection) -> Res<()> {
+        if load_sqlx(db, &self.mission).await?.as_ref() != Some(self) {
             return Err(STALE);
         }
         Ok(())
@@ -446,78 +588,86 @@ impl Snapshot {
     }
 }
 
-pub(super) fn load(db: &Connection, mission: &str) -> Res<Option<Snapshot>> {
-    let gate = db
-        .query_row(
-            "SELECT s.build_id,s.phase,s.round,s.version,s.review_id,s.resume_required,s.blocker
+pub(super) async fn load_sqlx(db: &mut SqliteConnection, mission: &str) -> Res<Option<Snapshot>> {
+    type GateRow = (
+        String,
+        String,
+        u32,
+        i64,
+        Option<String>,
+        bool,
+        Option<String>,
+    );
+    let gate_row: Option<GateRow> = sqlx::query_as(
+        "SELECT s.build_id,s.phase,s.round,s.version,s.review_id,s.resume_required,s.blocker
          FROM lifecycle_state s JOIN build_authorizations b USING(build_id) WHERE b.mission_id=?",
-            [mission],
-            |r| {
-                Ok(Gate {
-                    build: r.get(0)?,
-                    phase: r.get(1)?,
-                    round: r.get(2)?,
-                    version: r.get(3)?,
-                    review: r.get(4)?,
-                    parked: r.get(5)?,
-                    blocker: r.get(6)?,
-                })
-            },
-        )
-        .optional()?;
-    let Some(gate) = gate else { return Ok(None) };
-    let ledger = ledger(db, mission, &gate)?;
+    )
+    .bind(mission)
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some((build, phase, round, version, review, parked, blocker)) = gate_row else {
+        return Ok(None);
+    };
+    let gate = Gate {
+        build,
+        phase,
+        round,
+        version,
+        review,
+        parked,
+        blocker,
+    };
+    let ledger = ledger_sqlx(&mut *db, mission, &gate).await?;
     let (mut input, mut verdict, mut seal, mut run) = (None, None, None, None);
     if let Some(rid) = &gate.review {
-        let (raw, result, digest): (String, Option<String>, Option<String>) = db.query_row(
+        let (raw, result, digest): (String, Option<String>, Option<String>) = sqlx::query_as(
             "SELECT input_json,verdict_json,seal FROM lifecycle_reviews
              LEFT JOIN verify_inputs USING(review_id) WHERE review_id=? AND build_id=? AND round=?",
-            params![rid, gate.build, gate.round],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
+        )
+        .bind(rid)
+        .bind(&gate.build)
+        .bind(gate.round)
+        .fetch_one(&mut *db)
+        .await?;
         input = Some(serde_json::from_str(&raw)?);
         verdict = result.as_deref().map(serde_json::from_str).transpose()?;
         seal = digest;
-        run = db
-            .query_row(
-                "SELECT run_id,kind='leader',state,direction FROM verify_runs
+        let run_row: Option<(String, bool, String, Option<String>)> = sqlx::query_as(
+            "SELECT run_id,kind='leader',state,direction FROM verify_runs
              WHERE review_id=? ORDER BY seq DESC LIMIT 1",
-                [rid],
-                |r| {
-                    Ok(Run {
-                        id: r.get(0)?,
-                        leader: r.get(1)?,
-                        state: r.get(2)?,
-                        direction: r.get(3)?,
-                        reviewer: None,
-                        follow_up: None,
-                        logical_root: None,
-                    })
-                },
-            )
-            .optional()?;
+        )
+        .bind(rid)
+        .fetch_optional(&mut *db)
+        .await?;
+        run = run_row.map(|(id, leader, state, direction)| Run {
+            id,
+            leader,
+            state,
+            direction,
+            reviewer: None,
+            follow_up: None,
+            logical_root: None,
+        });
         if let Some(run) = &mut run
             && !run.leader
-            && reviewer_schema(db)?
+            && reviewer_schema_sqlx(&mut *db).await?
         {
-            let binding: Option<String> = db
-                .query_row(
-                    "SELECT selection_json FROM verify_reviewer_bindings WHERE run_id=?",
-                    [&run.id],
-                    |r| r.get(0),
-                )
-                .optional()?;
+            let binding: Option<String> = sqlx::query_scalar(
+                "SELECT selection_json FROM verify_reviewer_bindings WHERE run_id=?",
+            )
+            .bind(&run.id)
+            .fetch_optional(&mut *db)
+            .await?;
             run.reviewer = binding.as_deref().map(serde_json::from_str).transpose()?;
         }
     }
     if let Some(run) = run.as_mut().filter(|r| !r.leader) {
-        run.logical_root = db
-            .query_row(
-                "SELECT root_run_id FROM verify_native_successors WHERE successor=?",
-                [&run.id],
-                |r| r.get(0),
-            )
-            .optional()?;
+        run.logical_root = sqlx::query_scalar(
+            "SELECT root_run_id FROM verify_native_successors WHERE successor=?",
+        )
+        .bind(&run.id)
+        .fetch_optional(&mut *db)
+        .await?;
     }
     let mut snapshot = Snapshot {
         mission: mission.into(),
@@ -529,210 +679,253 @@ pub(super) fn load(db: &Connection, mission: &str) -> Res<Option<Snapshot>> {
         run,
     };
     if snapshot.run.as_ref().is_some_and(|r| !r.leader) {
-        let assigned = chat::assigned(db, &snapshot)?;
+        let assigned = chat::assigned_sqlx(&mut *db, &snapshot).await?;
         snapshot.run.as_mut().ok_or(DB)?.follow_up = assigned;
     }
     Ok(Some(snapshot))
 }
 
-pub(super) fn pending(db: &Connection) -> Res<Vec<String>> {
-    let mut q = db.prepare(
+pub(super) async fn pending_sqlx(db: &mut SqliteConnection) -> Res<Vec<String>> {
+    Ok(sqlx::query_scalar(
         "SELECT b.mission_id FROM lifecycle_state s JOIN build_authorizations b USING(build_id)
          WHERE s.resume_required=0 AND
          ((s.phase='build' AND s.blocker IS NULL AND s.review_id IS NULL) OR
           (s.phase IN ('build','verify') AND EXISTS
             (SELECT 1 FROM verify_runs WHERE review_id=s.review_id AND state='queued')))
          ORDER BY b.rowid",
-    )?;
-    Ok(q.query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?)
+    )
+    .fetch_all(&mut *db)
+    .await?)
 }
 
-fn reviewer_schema(db: &Connection) -> Res<bool> {
-    Ok(db.query_row(
+async fn reviewer_schema_sqlx(db: &mut SqliteConnection) -> Res<bool> {
+    Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='verify_reviewer_bindings')",
-        [],
-        |r| r.get(0),
-    )?)
+    )
+    .fetch_one(&mut *db)
+    .await?)
 }
 
-pub(super) fn enqueue(
-    db: &Connection,
+pub(super) async fn enqueue_sqlx(
+    db: &mut SqliteConnection,
     rid: &str,
     leader: bool,
     direction: Option<&str>,
     reviewer: Option<&AgentSelection>,
 ) -> Res<String> {
     let run = uuid();
-    db.execute(
+    sqlx::query(
         "INSERT INTO verify_runs(run_id,review_id,kind,direction,state) VALUES(?,?,?,?,'queued')",
-        params![
-            run,
-            rid,
-            if leader { "leader" } else { "review" },
-            direction
-        ],
-    )?;
+    )
+    .bind(&run)
+    .bind(rid)
+    .bind(if leader { "leader" } else { "review" })
+    .bind(direction)
+    .execute(&mut *db)
+    .await?;
     if let Some(selection) = reviewer
         && !leader
-        && reviewer_schema(db)?
+        && reviewer_schema_sqlx(&mut *db).await?
     {
-        db.execute(
-            "INSERT INTO verify_reviewer_bindings(run_id,selection_json) VALUES(?,?)",
-            params![run, serde_json::to_string(selection)?],
-        )?;
+        sqlx::query("INSERT INTO verify_reviewer_bindings(run_id,selection_json) VALUES(?,?)")
+            .bind(&run)
+            .bind(serde_json::to_string(selection)?)
+            .execute(&mut *db)
+            .await?;
     }
     Ok(run)
 }
 
-pub(super) fn queue(
-    db: &Connection,
+pub(super) async fn queue_sqlx(
+    db: &mut SqliteConnection,
     s: &Snapshot,
     pins: Result<git::Pins, git::Blocked>,
 ) -> Res<()> {
-    s.check(db)?;
+    s.check_sqlx(&mut *db).await?;
     let g = &s.gate;
     if !s.ready() {
         return Err(STALE);
     }
     let mut p = match pins {
         Err(e) => {
-            db.execute(
+            sqlx::query(
                 "INSERT INTO verify_waiting VALUES(?,?,?) ON CONFLICT(build_id) DO UPDATE SET
                  error_code=excluded.error_code,project_id=excluded.project_id",
-                params![g.build, e.code, e.project],
-            )?;
+            )
+            .bind(&g.build)
+            .bind(e.code)
+            .bind(&e.project)
+            .execute(&mut *db)
+            .await?;
             return Ok(());
         }
         Ok(p) => p,
     };
-    db.execute("DELETE FROM verify_waiting WHERE build_id=?", [&g.build])?;
-    let prior: Option<String> = db.query_row(
+    sqlx::query("DELETE FROM verify_waiting WHERE build_id=?")
+        .bind(&g.build)
+        .execute(&mut *db)
+        .await?;
+    let prior: Option<String> = sqlx::query_scalar(
         "SELECT review_id FROM lifecycle_reviews JOIN verify_inputs USING(review_id)
          WHERE build_id=? AND round=? AND seal=? AND verdict_json IS NULL ORDER BY lifecycle_reviews.rowid DESC LIMIT 1",
-        params![g.build, g.round, p.seal], |r| r.get(0),
-    ).optional()?;
+    )
+    .bind(&g.build)
+    .bind(g.round)
+    .bind(&p.seal)
+    .fetch_optional(&mut *db)
+    .await?;
     let restored = prior.is_some();
     if let Some(review_id) = prior {
         p.input.review_id = review_id;
     } else {
-        db.execute(
-            "INSERT INTO lifecycle_reviews VALUES(?,?,?,?,NULL)",
-            params![
-                p.input.review_id,
-                g.build,
-                g.round,
-                serde_json::to_string(&p.input)?
-            ],
-        )?;
-        db.execute(
-            "INSERT INTO verify_inputs VALUES(?,?)",
-            params![p.input.review_id, p.seal],
-        )?;
+        sqlx::query("INSERT INTO lifecycle_reviews VALUES(?,?,?,?,NULL)")
+            .bind(&p.input.review_id)
+            .bind(&g.build)
+            .bind(g.round)
+            .bind(serde_json::to_string(&p.input)?)
+            .execute(&mut *db)
+            .await?;
+        sqlx::query("INSERT INTO verify_inputs VALUES(?,?)")
+            .bind(&p.input.review_id)
+            .bind(&p.seal)
+            .execute(&mut *db)
+            .await?;
     }
-    g.change(db, "verify", g.round, Some(&p.input.review_id), None)?;
+    g.change_sqlx(&mut *db, "verify", g.round, Some(&p.input.review_id), None)
+        .await?;
     // If invalidation temporarily hid this very seal, re-expose the failed
     // attempt. Only explicit Retry may authorize its unresolved questions.
     // A temporarily missing ledger/dirty worktree must not convert an old
     // ambiguous offer into a new automatic attempt when the same pins return.
-    if (restored && db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM verify_runs WHERE review_id=? AND kind='review' AND state IN ('failed','interrupted'))",
-        [&p.input.review_id], |r| r.get::<_,bool>(0))?)
-        || chat::next(db, &p.input.review_id)?.is_some() {
+    let prior_failed = restored
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM verify_runs WHERE review_id=? AND kind='review' AND state IN ('failed','interrupted'))",
+        )
+        .bind(&p.input.review_id)
+        .fetch_one(&mut *db)
+        .await?;
+    if prior_failed
+        || chat::next_sqlx(&mut *db, &p.input.review_id)
+            .await?
+            .is_some()
+    {
         return Ok(());
     }
     let ledger = s.ledger.as_ref().ok_or(STALE)?;
-    let selected = crate::agents::role_selection(db, "verify")?;
-    enqueue(
-        db,
+    let selected = role_selection_sqlx(&mut *db, "verify").await?;
+    enqueue_sqlx(
+        &mut *db,
         &p.input.review_id,
         false,
         None,
         Some(selected.as_ref().unwrap_or(&ledger.leader)),
-    )?;
+    )
+    .await?;
     Ok(())
 }
 
-pub(super) fn claim(db: &Connection, s: &Snapshot) -> Res<()> {
-    s.check(db)?;
+pub(super) async fn claim_sqlx(db: &mut SqliteConnection, s: &Snapshot) -> Res<()> {
+    s.check_sqlx(&mut *db).await?;
     let run = s.run.as_ref().ok_or(STALE)?;
-    if !s.queued()
-        || db.execute(
-            "UPDATE verify_runs SET state='running' WHERE run_id=? AND state='queued'",
-            [&run.id],
-        )? != 1
-    {
+    if !s.queued() {
+        return Err(STALE);
+    }
+    let change =
+        sqlx::query("UPDATE verify_runs SET state='running' WHERE run_id=? AND state='queued'")
+            .bind(&run.id)
+            .execute(&mut *db)
+            .await?;
+    if change.rows_affected() != 1 {
         return Err(STALE);
     }
     Ok(())
 }
 
-pub(super) fn append(db: &Connection, run: &str, delta: &str) -> Res<()> {
-    if db.execute(
-        "UPDATE verify_runs SET partial_text=partial_text||? WHERE run_id=? AND state='running'",
-        params![delta, run],
-    )? != 1
-    {
-        return Err(STALE);
-    }
-    Ok(())
+pub(super) async fn append(root: &std::path::Path, run: &str, delta: &str) -> Res<()> {
+    let file = root.join("host.sqlite3");
+    let (run, delta) = (run.to_owned(), delta.to_owned());
+    tokio::spawn(async move {
+        db::write_sqlite_with(&file, db::Policy::Delivery, async |db| {
+            let change = reylo::sqlx::query(
+                "UPDATE verify_runs SET partial_text=partial_text||? WHERE run_id=? AND state='running'",
+            )
+            .bind(&delta)
+            .bind(&run)
+            .execute(db)
+            .await?;
+            if change.rows_affected() != 1 {
+                return Err(STALE);
+            }
+            Ok(())
+        }).await
+    }).await.map_err(|_| DB)?
 }
 
-fn terminal(db: &Connection, run: &Run, state: &str, code: Option<&str>, sent: bool) -> Res<()> {
-    if db.execute(
+async fn terminal_sqlx(
+    db: &mut SqliteConnection,
+    run: &Run,
+    state: &str,
+    code: Option<&str>,
+    sent: bool,
+) -> Res<()> {
+    let change = sqlx::query(
         "UPDATE verify_runs SET state=?,error_code=?,dispatch=? WHERE run_id=? AND state=?",
-        params![
-            state,
-            code,
-            if sent { "dispatched" } else { "not_dispatched" },
-            run.id,
-            run.state
-        ],
-    )? != 1
-    {
+    )
+    .bind(state)
+    .bind(code)
+    .bind(if sent { "dispatched" } else { "not_dispatched" })
+    .bind(&run.id)
+    .bind(&run.state)
+    .execute(&mut *db)
+    .await?;
+    if change.rows_affected() != 1 {
         return Err(STALE);
     }
     Ok(())
 }
 
-pub(super) fn invalidate(db: &Connection, s: &Snapshot) -> Res<()> {
+pub(super) async fn invalidate_sqlx(db: &mut SqliteConnection, s: &Snapshot) -> Res<()> {
     let run = s.run.as_ref().ok_or(STALE)?;
-    let now = load(db, &s.mission)?.ok_or(STALE)?;
+    let now = load_sqlx(&mut *db, &s.mission).await?.ok_or(STALE)?;
     if now.gate != s.gate || now.run != s.run || !s.owns(run) {
         return Err(STALE);
     }
     if matches!(run.state.as_str(), "queued" | "running") {
-        terminal(
-            db,
+        terminal_sqlx(
+            &mut *db,
             run,
             "failed",
             Some("stale_state"),
             run.state == "running",
-        )?;
+        )
+        .await?;
     }
     // A stale Leader cannot authorize a new graph or silently drop findings.
     if run.leader {
-        s.gate.change(
-            db,
-            "build",
-            s.gate.round,
-            s.gate.review.as_deref(),
-            Some("verify_stale"),
-        )
+        s.gate
+            .change_sqlx(
+                &mut *db,
+                "build",
+                s.gate.round,
+                s.gate.review.as_deref(),
+                Some("verify_stale"),
+            )
+            .await
     } else {
-        s.gate.change(db, "build", s.gate.round, None, None)
+        s.gate
+            .change_sqlx(&mut *db, "build", s.gate.round, None, None)
+            .await
     }
 }
 
-fn window(db: &Connection, build: &str) -> Res<(u32, u32, Option<String>)> {
-    Ok(db
-        .query_row(
-            "SELECT start_round,allowance,direction FROM verify_windows WHERE build_id=?",
-            [build],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?
-        .unwrap_or((1, 3, None)))
+async fn window_sqlx(db: &mut SqliteConnection, build: &str) -> Res<(u32, u32, Option<String>)> {
+    Ok(sqlx::query_as(
+        "SELECT start_round,allowance,direction FROM verify_windows WHERE build_id=?",
+    )
+    .bind(build)
+    .fetch_optional(&mut *db)
+    .await?
+    .unwrap_or((1, 3, None)))
 }
 
 fn normalize(text: &str) -> String {
@@ -743,14 +936,16 @@ fn normalize(text: &str) -> String {
         .join(" ")
 }
 
-fn finding_signature(db: &Connection, s: &Snapshot) -> Res<Option<String>> {
+async fn finding_signature_sqlx(db: &mut SqliteConnection, s: &Snapshot) -> Res<Option<String>> {
     if let Some(review_id) = &s.gate.review {
-        let receipt: Option<String> = db.query_row(
+        let receipt: Option<String> = sqlx::query_scalar(
             "SELECT c.receipt_json FROM verify_check_receipts c JOIN verify_runs r USING(run_id)
              WHERE r.review_id=? AND r.kind='review' AND r.state='findings'
                AND r.dispatch='not_dispatched' ORDER BY r.seq DESC LIMIT 1",
-            [review_id], |r| r.get(0),
-        ).optional()?;
+        )
+        .bind(review_id)
+        .fetch_optional(&mut *db)
+        .await?;
         if let Some(receipt) = receipt {
             let receipt: super::check::Receipt = serde_json::from_str(&receipt)?;
             let identity = receipt.failure_identity().ok_or(DB)?;
@@ -782,28 +977,38 @@ fn finding_signature(db: &Connection, s: &Snapshot) -> Res<Option<String>> {
 
 type Objectives = std::collections::BTreeSet<(String, String)>;
 
-fn prior_objectives(db: &Connection, s: &Snapshot, start: u32, signature: &str) -> Res<Objectives> {
+async fn prior_objectives_sqlx(
+    db: &mut SqliteConnection,
+    s: &Snapshot,
+    start: u32,
+    signature: &str,
+) -> Res<Objectives> {
     let mut prior = Objectives::new();
-    let mut q = db.prepare(
+    let rows: Vec<String> = sqlx::query_scalar(
         "SELECT objectives FROM verify_rounds WHERE build_id=? AND round>? AND findings=?",
-    )?;
-    let mut rows = q.query(params![s.gate.build, start, signature])?;
-    while let Some(row) = rows.next()? {
-        prior.extend(serde_json::from_str::<Objectives>(
-            &row.get::<_, String>(0)?,
-        )?);
+    )
+    .bind(&s.gate.build)
+    .bind(start)
+    .bind(signature)
+    .fetch_all(&mut *db)
+    .await?;
+    for raw in rows {
+        prior.extend(serde_json::from_str::<Objectives>(&raw)?);
     }
     Ok(prior)
 }
 
-pub(super) fn repair_history(db: &Connection, s: &Snapshot) -> Res<Vec<(String, String)>> {
-    let Some(signature) = finding_signature(db, s)? else {
+pub(super) async fn repair_history_sqlx(
+    db: &mut SqliteConnection,
+    s: &Snapshot,
+) -> Res<Vec<(String, String)>> {
+    let Some(signature) = finding_signature_sqlx(&mut *db, s).await? else {
         return Ok(Vec::new());
     };
-    let start = window(db, &s.gate.build)?.0;
+    let start = window_sqlx(&mut *db, &s.gate.build).await?.0;
     let mut remaining = 4096usize;
     let mut history = Vec::new();
-    for objective in prior_objectives(db, s, start, &signature)? {
+    for objective in prior_objectives_sqlx(db, s, start, &signature).await? {
         let cost = serde_json::to_vec(&objective)?.len() + 1;
         let Some(next) = remaining.checked_sub(cost) else {
             break;
@@ -814,84 +1019,106 @@ pub(super) fn repair_history(db: &Connection, s: &Snapshot) -> Res<Vec<(String, 
     Ok(history)
 }
 
-fn accept_graph(db: &Connection, s: &Snapshot, run: &Run, graph: Vec<SliceDeclaration>) -> Res<()> {
+async fn reject_graph_sqlx(
+    db: &mut SqliteConnection,
+    g: &Gate,
+    run: &Run,
+    reason: &str,
+) -> Res<()> {
+    terminal_sqlx(&mut *db, run, "failed", Some(reason), true).await?;
+    g.change_sqlx(
+        &mut *db,
+        "build",
+        g.round,
+        g.review.as_deref(),
+        Some(reason),
+    )
+    .await
+}
+
+async fn accept_graph_sqlx(
+    db: &mut SqliteConnection,
+    s: &Snapshot,
+    run: &Run,
+    graph: Vec<SliceDeclaration>,
+) -> Res<()> {
     let l = s.ledger.as_ref().ok_or(STALE)?;
     let g = &s.gate;
-    let reject = |reason| -> Res<()> {
-        terminal(db, run, "failed", Some(reason), true)?;
-        g.change(db, "build", g.round, g.review.as_deref(), Some(reason))
-    };
-    let (start, budget, _) = window(db, &g.build)?;
+    let (start, budget, _) = window_sqlx(&mut *db, &g.build).await?;
     if g.round.checked_sub(start).is_none_or(|n| n >= budget) {
-        return reject("verify_budget");
+        return reject_graph_sqlx(&mut *db, g, run, "verify_budget").await;
     }
-    let retired = crate::work_slices::toolkit::retired_ids(db, &g.build)?;
+    let retired = retired_ids_sqlx(&mut *db, &g.build).await?;
     let mut all = l.graph.clone();
     if graph.iter().any(|d| retired.contains(&d.id))
         || !review::extend(&mut all, graph.clone(), &l.members, true)
     {
-        return reject("verify_invalid_graph");
+        return reject_graph_sqlx(&mut *db, g, run, "verify_invalid_graph").await;
     }
-    let signature = finding_signature(db, s)?;
+    let signature = finding_signature_sqlx(&mut *db, s).await?;
     let objectives: std::collections::BTreeSet<_> = graph
         .iter()
         .map(|d| (d.project_id.clone(), normalize(&d.objective)))
         .collect();
     if let Some(signature) = &signature
-        && objectives.is_subset(&prior_objectives(db, s, start, signature)?)
+        && objectives.is_subset(&prior_objectives_sqlx(&mut *db, s, start, signature).await?)
     {
-        return reject("verify_no_progress");
+        return reject_graph_sqlx(&mut *db, g, run, "verify_no_progress").await;
     }
     let next = g.round.checked_add(1).ok_or(DB)?;
-    db.execute(
-        "INSERT INTO lifecycle_rework VALUES(?,?,?)",
-        params![g.build, next, serde_json::to_string(&graph)?],
-    )?;
-    db.execute(
-        "INSERT INTO verify_rounds VALUES(?,?,?,?,?)",
-        params![
-            g.build,
-            next,
-            run.id,
-            signature.as_deref().unwrap_or("[]"),
-            serde_json::to_string(&objectives)?
-        ],
-    )?;
-    terminal(db, run, "accepted", None, true)?;
-    g.change(db, "build", next, None, None)
+    sqlx::query("INSERT INTO lifecycle_rework VALUES(?,?,?)")
+        .bind(&g.build)
+        .bind(next)
+        .bind(serde_json::to_string(&graph)?)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query("INSERT INTO verify_rounds VALUES(?,?,?,?,?)")
+        .bind(&g.build)
+        .bind(next)
+        .bind(&run.id)
+        .bind(signature.as_deref().unwrap_or("[]"))
+        .bind(serde_json::to_string(&objectives)?)
+        .execute(&mut *db)
+        .await?;
+    terminal_sqlx(&mut *db, run, "accepted", None, true).await?;
+    g.change_sqlx(&mut *db, "build", next, None, None).await
 }
 
-pub(super) fn finish(
-    db: &Connection,
+pub(super) async fn finish_sqlx(
+    db: &mut SqliteConnection,
     s: &Snapshot,
     outcome: review::Outcome,
     current: bool,
     shutdown: bool,
 ) -> Res<()> {
     let run = s.run.as_ref().ok_or(DB)?;
-    let now = load(db, &s.mission)?.ok_or(STALE)?;
+    let now = load_sqlx(&mut *db, &s.mission).await?.ok_or(STALE)?;
     if run.state != "running" || !s.owns(run) {
         return Err(STALE);
     }
     if now.run != s.run {
         // Release only our own still-running journal entry. The replacement
         // gate, claim and verdict belong to a different invocation.
-        return terminal(db, run, "interrupted", Some("stale_state"), true);
+        return terminal_sqlx(&mut *db, run, "interrupted", Some("stale_state"), true).await;
     }
     if shutdown || now.gate != s.gate {
-        return terminal(db, run, "interrupted", Some("host_interrupted"), true);
+        return terminal_sqlx(&mut *db, run, "interrupted", Some("host_interrupted"), true).await;
     }
     if !current || &now != s {
-        return invalidate(db, s);
+        return invalidate_sqlx(&mut *db, s).await;
     }
     let g = &s.gate;
     let rid = g.review.as_deref().ok_or(STALE)?;
     match outcome {
-        review::Outcome::Failure(code, sent) => terminal(db, run, "failed", Some(code), sent),
-        review::Outcome::Graph(graph) if run.leader => accept_graph(db, s, run, graph),
+        review::Outcome::Failure(code, sent) => {
+            terminal_sqlx(&mut *db, run, "failed", Some(code), sent).await
+        }
+        review::Outcome::Graph(graph) if run.leader => {
+            accept_graph_sqlx(&mut *db, s, run, graph).await
+        }
         review::Outcome::Verdict(v, receipt) if !run.leader => {
-            if !super::native::owns_publication(db, s, &run.id)? {
-                return terminal(db, run, "failed", Some("stale_state"), true);
+            if !super::native::owns_publication_sqlx(&mut *db, s, &run.id).await? {
+                return terminal_sqlx(&mut *db, run, "failed", Some("stale_state"), true).await;
             }
             let reviewer_dispatched = receipt.as_ref().is_none_or(super::check::Receipt::passed);
             if let Some(receipt) = receipt
@@ -899,22 +1126,25 @@ pub(super) fn finish(
             {
                 // The primary logical run owns the check, including when an
                 // unoffered physical attempt already ran it before recovery.
-                db.execute(
-                    "INSERT INTO verify_check_receipts VALUES(?,?)",
-                    params![chat::root(run), serde_json::to_string(&receipt)?],
-                )?;
+                sqlx::query("INSERT INTO verify_check_receipts VALUES(?,?)")
+                    .bind(chat::root(run))
+                    .bind(serde_json::to_string(&receipt)?)
+                    .execute(&mut *db)
+                    .await?;
             }
             if !reviewer_dispatched && matches!(&v, ReviewVerdict::Passed { .. }) {
-                return terminal(db, run, "failed", Some("invalid_response"), false);
+                return terminal_sqlx(&mut *db, run, "failed", Some("invalid_response"), false)
+                    .await;
             }
             let Some(v) = chat::combine(run, v) else {
-                return terminal(
-                    db,
+                return terminal_sqlx(
+                    &mut *db,
                     run,
                     "failed",
                     Some("reply_too_large"),
                     reviewer_dispatched,
-                );
+                )
+                .await;
             };
             // A check failure from the approved baseline script remains an
             // immediate finding, not permission to contact a model. Otherwise
@@ -923,28 +1153,45 @@ pub(super) fn finish(
                 ReviewVerdict::Passed { .. } => "passed",
                 ReviewVerdict::Findings { .. } => "findings",
             };
-            terminal(db, run, state, None, reviewer_dispatched)?;
-            if reviewer_dispatched && let Some(ordinal) = chat::next(db, rid)? {
-                let attempt = enqueue(db, rid, false, None, Some(s.reviewer()?))?;
-                return chat::bind(db, &attempt, chat::root(run), ordinal, &v);
+            terminal_sqlx(&mut *db, run, state, None, reviewer_dispatched).await?;
+            if reviewer_dispatched && let Some(ordinal) = chat::next_sqlx(&mut *db, rid).await? {
+                let attempt = enqueue_sqlx(&mut *db, rid, false, None, Some(s.reviewer()?)).await?;
+                return chat::bind_sqlx(&mut *db, &attempt, chat::root(run), ordinal, &v).await;
             }
-            if db.execute(
+            let change = sqlx::query(
                 "UPDATE lifecycle_reviews SET verdict_json=? WHERE review_id=? AND build_id=?
                  AND round=? AND verdict_json IS NULL",
-                params![serde_json::to_string(&v)?, rid, g.build, g.round],
-            )? != 1
-            {
+            )
+            .bind(serde_json::to_string(&v)?)
+            .bind(rid)
+            .bind(&g.build)
+            .bind(g.round)
+            .execute(&mut *db)
+            .await?;
+            if change.rows_affected() != 1 {
                 return Err(STALE);
             }
             match v {
-                ReviewVerdict::Passed { .. } => g.change(db, "in_review", g.round, Some(rid), None),
+                ReviewVerdict::Passed { .. } => {
+                    g.change_sqlx(&mut *db, "in_review", g.round, Some(rid), None)
+                        .await
+                }
                 ReviewVerdict::Findings { .. } => {
-                    let (start, budget, direction) = window(db, &g.build)?;
+                    let (start, budget, direction) = window_sqlx(&mut *db, &g.build).await?;
                     if g.round.checked_sub(start).is_none_or(|n| n >= budget) {
-                        return g.change(db, "build", g.round, Some(rid), Some("verify_budget"));
+                        return g
+                            .change_sqlx(
+                                &mut *db,
+                                "build",
+                                g.round,
+                                Some(rid),
+                                Some("verify_budget"),
+                            )
+                            .await;
                     }
-                    g.change(db, "build", g.round, Some(rid), Some("verify_rework"))?;
-                    enqueue(db, rid, true, direction.as_deref(), None)?;
+                    g.change_sqlx(&mut *db, "build", g.round, Some(rid), Some("verify_rework"))
+                        .await?;
+                    enqueue_sqlx(&mut *db, rid, true, direction.as_deref(), None).await?;
                     Ok(())
                 }
             }
@@ -962,15 +1209,15 @@ pub(super) struct Intent {
 
 impl Intent {
     // None: replay; Some(None): record only; Some(Some(snapshot)): validate Git.
-    pub fn preflight(&self, db: &Connection) -> Res<Option<Option<Snapshot>>> {
+    pub async fn preflight_sqlx(&self, db: &mut SqliteConnection) -> Res<Option<Option<Snapshot>>> {
         let m = &self.mission;
-        let previous: Option<String> = db
-            .query_row(
-                "SELECT payload FROM verify_requests WHERE mission_id=? AND request_id=?",
-                params![m, self.request.request_id],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT payload FROM verify_requests WHERE mission_id=? AND request_id=?",
+        )
+        .bind(m)
+        .bind(&self.request.request_id)
+        .fetch_optional(&mut *db)
+        .await?;
         if let Some(old) = previous {
             return if old == serde_json::to_string(&self.action)? {
                 Ok(None)
@@ -978,17 +1225,21 @@ impl Intent {
                 Err(Fault("idempotency_conflict"))
             };
         }
-        mission_exists(db, m)?;
-        if let Some(rid) = self.action.review_id()
-            && !db.query_row(
+        mission_exists_sqlx(&mut *db, m).await?;
+        if let Some(rid) = self.action.review_id() {
+            let exists: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM lifecycle_reviews JOIN build_authorizations USING(build_id)
                  WHERE mission_id=? AND review_id=?)",
-                params![m, rid], |r| r.get::<_, bool>(0),
-            )?
-        {
-            return Err(Fault("review_not_found"));
+            )
+            .bind(m)
+            .bind(rid)
+            .fetch_one(&mut *db)
+            .await?;
+            if !exists {
+                return Err(Fault("review_not_found"));
+            }
         }
-        let snapshot = load(db, m)?;
+        let snapshot = load_sqlx(&mut *db, m).await?;
         if matches!(self.action, Action::Resume) {
             return Ok(Some(snapshot.filter(|s| {
                 s.run
@@ -1038,13 +1289,13 @@ impl Intent {
 
     // Outer error rolls back. A stale input on an interrupted review instead
     // commits the move to Build, then reports conflict to an explicit retry.
-    pub fn apply(
+    pub async fn apply_sqlx(
         &self,
-        db: &Connection,
+        db: &mut SqliteConnection,
         before: Option<Snapshot>,
         unchanged: bool,
     ) -> Res<Res<bool>> {
-        let Some(current) = self.preflight(db)? else {
+        let Some(current) = self.preflight_sqlx(&mut *db).await? else {
             return Ok(Ok(false));
         };
         if current != before {
@@ -1058,18 +1309,24 @@ impl Intent {
                 if matches!(self.action, Action::Rework { .. }) {
                     return Err(STALE);
                 }
-                invalidate(db, &s)?;
+                invalidate_sqlx(&mut *db, &s).await?;
                 if !matches!(self.action, Action::Resume) {
                     return Ok(Err(STALE));
                 }
             } else if let Action::Rework { direction, .. } = &self.action {
-                db.execute(
+                sqlx::query(
                     "INSERT INTO verify_windows VALUES(?,?,3,?,?) ON CONFLICT(build_id) DO UPDATE SET
                      start_round=excluded.start_round,direction=excluded.direction,request_id=excluded.request_id",
-                    params![g.build, g.round, direction, self.request.request_id],
-                )?;
-                g.change(db, "build", g.round, Some(rid), Some("verify_rework"))?;
-                enqueue(db, rid, true, Some(direction), None)?;
+                )
+                .bind(&g.build)
+                .bind(g.round)
+                .bind(direction)
+                .bind(&self.request.request_id)
+                .execute(&mut *db)
+                .await?;
+                g.change_sqlx(&mut *db, "build", g.round, Some(rid), Some("verify_rework"))
+                    .await?;
+                enqueue_sqlx(&mut *db, rid, true, Some(direction), None).await?;
             } else {
                 // Retry and Resume All continue this review, never a new
                 // preference. Pre-upgrade runs used the frozen Leader.
@@ -1082,42 +1339,58 @@ impl Intent {
                             .unwrap_or(&s.ledger.as_ref().ok_or(STALE)?.leader),
                     )
                 };
-                let attempt = enqueue(db, rid, run.leader, run.direction.as_deref(), reviewer)?;
+                let attempt = enqueue_sqlx(
+                    &mut *db,
+                    rid,
+                    run.leader,
+                    run.direction.as_deref(),
+                    reviewer,
+                )
+                .await?;
                 if let Some(check) = &run.follow_up {
-                    chat::bind(db, &attempt, &check.root, check.ordinal, &check.prior)?;
+                    chat::bind_sqlx(&mut *db, &attempt, &check.root, check.ordinal, &check.prior)
+                        .await?;
                 }
             }
         }
-        db.execute(
-            "INSERT INTO verify_requests VALUES(?,?,?)",
-            params![
-                self.mission,
-                self.request.request_id,
-                serde_json::to_string(&self.action)?
-            ],
-        )?;
+        sqlx::query("INSERT INTO verify_requests VALUES(?,?,?)")
+            .bind(&self.mission)
+            .bind(&self.request.request_id)
+            .bind(serde_json::to_string(&self.action)?)
+            .execute(&mut *db)
+            .await?;
         Ok(Ok(true))
     }
 }
 
-pub(super) fn mission_exists(db: &Connection, m: &str) -> Res<()> {
-    if !db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM mission_approvals WHERE mission_id=?)",
-        [m],
-        |r| r.get::<_, bool>(0),
-    )? {
+pub(super) async fn mission_exists_sqlx(db: &mut SqliteConnection, m: &str) -> Res<()> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mission_approvals WHERE mission_id=?)")
+            .bind(m)
+            .fetch_one(&mut *db)
+            .await?;
+    if !exists {
         return Err(Fault("mission_not_found"));
     }
     Ok(())
 }
 
-pub(super) fn view(db: &Connection, m: &str) -> Res<Value> {
-    mission_exists(db, m)?;
+pub(super) async fn view(db: &mut reylo::sqlx::SqliteConnection, m: &str) -> Res<Value> {
+    use reylo::sqlx::{self, Row as _};
+    let exists = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM mission_approvals WHERE mission_id=?)",
+    )
+    .bind(m)
+    .fetch_one(&mut *db)
+    .await?;
+    if !exists {
+        return Err(Fault("mission_not_found"));
+    }
     let mut out = json!({
         "review":null, "run_id":null, "state":"waiting", "verdict":null,
         "partial_text":"", "error_code":null, "blocking_project_id":null
     });
-    let mut q = db.prepare(
+    let row = sqlx::query(
         "SELECT v.input_json,v.verdict_json,r.state,r.partial_text,r.error_code,w.error_code,
                 w.project_id,s.blocker,s.review_id,v.review_id,l.error_code,c.receipt_json,
                 coalesce(a.root_run_id,n.root_run_id,r.run_id)
@@ -1130,34 +1403,33 @@ pub(super) fn view(db: &Connection, m: &str) -> Res<Value> {
          LEFT JOIN verify_check_receipts c ON c.run_id=coalesce(a.root_run_id,n.root_run_id,r.run_id)
          LEFT JOIN verify_runs l ON l.seq=(SELECT max(seq) FROM verify_runs WHERE review_id=v.review_id)
          WHERE b.mission_id=? ORDER BY (v.review_id=s.review_id) DESC,r.seq DESC LIMIT 1",
-    )?;
-    let mut rows = q.query([m])?;
-    if let Some(r) = rows.next()? {
-        let mut error: Option<String> = r.get(5)?;
-        out["blocking_project_id"] = json!(r.get::<_, Option<String>>(6)?);
-        if let Some(state) = r.get::<_, Option<String>>(2)? {
-            let input: ReviewInput = serde_json::from_str(&r.get::<_, String>(0)?)?;
+    ).bind(m).fetch_optional(&mut *db).await?;
+    if let Some(r) = row {
+        let mut error: Option<String> = r.try_get(5)?;
+        out["blocking_project_id"] = json!(r.try_get::<Option<String>, _>(6)?);
+        if let Some(state) = r.try_get::<Option<String>, _>(2)? {
+            let input: ReviewInput = serde_json::from_str(&r.try_get::<String, _>(0)?)?;
             let result: Option<ReviewVerdict> = r
-                .get::<_, Option<String>>(1)?
+                .try_get::<Option<String>, _>(1)?
                 .as_deref()
                 .map(serde_json::from_str)
                 .transpose()?;
-            let active = r.get::<_, Option<String>>(8)? == r.get::<_, Option<String>>(9)?;
-            let blocker: Option<String> = r.get(7)?;
-            let text: String = r.get(3)?;
+            let active = r.try_get::<Option<String>, _>(8)? == r.try_get::<Option<String>, _>(9)?;
+            let blocker: Option<String> = r.try_get(7)?;
+            let text: String = r.try_get(3)?;
             let stale = !active && state == "passed";
             if stale {
                 error = Some("stale_state".into());
             } else if active {
                 error = blocker
                     .filter(|v| v.starts_with("verify_") && v != "verify_rework")
-                    .or(r.get(10)?)
-                    .or(r.get(4)?);
+                    .or(r.try_get(10)?)
+                    .or(r.try_get(4)?);
             } else {
-                error = error.or(r.get(4)?);
+                error = error.or(r.try_get(4)?);
             }
             out["review"] = json!(input);
-            out["run_id"] = json!(r.get::<_, String>(12)?);
+            out["run_id"] = json!(r.try_get::<String, _>(12)?);
             out["state"] = json!(if stale { "failed" } else { &state });
             out["partial_text"] = json!(if review::safe(&text) {
                 &text
@@ -1166,25 +1438,27 @@ pub(super) fn view(db: &Connection, m: &str) -> Res<Value> {
             });
             // Keep earlier physical attempts inspectable without presenting
             // their partial text as part of the new verdict or seeding it.
-            if let Some(rid) = r.get::<_, Option<String>>(9)? {
-                let mut prior = db.prepare(
+            if let Some(rid) = r.try_get::<Option<String>, _>(9)? {
+                let prior = sqlx::query_as::<_, (String, String, String, Option<String>, String)>(
                     "SELECT v.run_id,v.partial_text,v.state,v.error_code,n.successor
-                    FROM verify_native_successors n JOIN verify_runs v ON v.run_id=n.prior
-                    WHERE v.review_id=? ORDER BY v.seq DESC LIMIT 8",
-                )?;
-                let history = prior.query_map([rid], |row| {
-                    let text:String=row.get(1)?;
-                    Ok(json!({"run_id":row.get::<_,String>(0)?, "state":row.get::<_,String>(2)?,
-                        "error_code":row.get::<_,Option<String>>(3)?, "successor":row.get::<_,String>(4)?,
-                        "partial_text":if review::safe(&text){text}else{"[redacted]".into()}}))
-                })?.collect::<rusqlite::Result<Vec<_>>>()?;
+                     FROM verify_native_successors n JOIN verify_runs v ON v.run_id=n.prior
+                     WHERE v.review_id=? ORDER BY v.seq DESC LIMIT 8",
+                )
+                .bind(rid)
+                .fetch_all(&mut *db)
+                .await?;
+                let history: Vec<Value> = prior.into_iter()
+                    .map(|(run, text, state, error, successor)| json!({
+                        "run_id": run, "state": state, "error_code": error, "successor": successor,
+                        "partial_text": if review::safe(&text) { text } else { "[redacted]".into() },
+                    })).collect();
                 if !history.is_empty() {
                     out["prior_attempts"] = json!(history);
                 }
             }
             if !stale {
                 out["verdict"] = json!(result);
-                if let Some(receipt) = r.get::<_, Option<String>>(11)? {
+                if let Some(receipt) = r.try_get::<Option<String>, _>(11)? {
                     out["check_receipt"] = serde_json::from_str(&receipt)?;
                 }
             }

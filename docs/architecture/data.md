@@ -14,22 +14,21 @@ Each accepted turn and assistant chunk is committed before it is returned or obs
 
 ## SQLite startup
 
-The Host embeds SQL from `apps/host/sql/migrations/` at compile time. The order is explicit in `apps/host/src/db/`, not inferred from a directory listing. Runtime queries and recovery decisions stay with their domain owners.
+Reylo manages the Host schema under the existing process lock. The binary embeds the schema, migration files, and lock from `apps/host/reylo/`. Reylo applies each pending migration with its history entry in one transaction and checks for schema drift before the Host serves requests.
 
-1. Under the process lock, Plan starts an immediate transaction. The Plan migrator accepts versions 0 through 15. It converts a legacy transcript or initializes a new database, then backfills one Exploration per scoped turn at v2. Plan commits the upgrade and interruption recovery together before provider preflight.
-2. After preflight, Services starts a **separate** immediate transaction. It applies outstanding steps from v3 through v15. The six v10 batches share one version update. Lifecycle parking, interrupted slice planning and Mission preparation compatibility run before commit, including on a current database. A late failure rolls back this whole second transaction, not the earlier Plan commit.
+The Host initializes an empty database from the Reylo baseline. Startup refuses a pre-Reylo database before opening provider sessions. Start with a fresh Sakti data directory for the cutover.
 
-`db/shared.rs` preserves connection policy per caller. Most stores open an existing file with foreign keys enabled. The Merge journal requests FULL synchronous writes. Read-only views never create a database. Store code still chooses the blocking boundary and transaction mode.
+The startup recovery transaction parks unfinished work and preserves its history. Reylo's history tracks schema versions.
 
-The Verify and Merge fixture lists in `apps/host/tests/fixtures/mission-service-schema-paths.json` are relative to `apps/host`; Verify applies its own schema last. The real-binary upgrade suite instead owns independent frozen historical SQL. Do not update those snapshots to match a new migration.
+Generated Reylo queries over SQLx serve Project registration, Captain turns, Agent settings, managed skills, Context Inspector, the chat stream journal, Mission lifecycle, Files and Git views, and script discovery. Code Mode commits the script outcome, scratch-store delta, and overflow receipt in one transaction. Its child tool receipts use SQLx for admission, parallel grouping, and settlement. Approval offers, one-shot decisions, and interruption cleanup also use SQLx. The chat stream persists events before broadcasting them. SQLx records Worker tool activity, claims Leader queue entries, and manages Bash output receipts. Onboarding uses SQLx for status and partial replies. Work Slice and Worker attempt views read from a single SQLite snapshot. All Mission, Worker, runtime-tool, and test persistence runs through SQLx over Reylo-managed SQLite schemas. The Merge journal requests FULL synchronous writes, and read-only views open existing databases.
+
+The SQL snippets in `apps/host/tests/fixtures/schema/` build isolated service test fixtures. The real-binary migration tests start the Host with its embedded schema.
 
 ## Mission specifications
 
 The Host stores the specification, approved reference contents, and Verify verdicts in SQLite. It mirrors specification revisions under `missions/<mission-id>/` in its application data directory. The Host passes pinned references directly to Build and Verify. Workflow-owned files stay at their normal paths in Git.
 
 Build, integration, Verify, and merge use the registered Git worktree identity, commits, and saved approvals. They require no generated files in the checkout and do not create `.agents/missions/` or modify the repository's Git excludes. Edits to the approved specification go through the Mission.
-
-The current Build schema is for fresh Host data. It omits the old projection field without migrating pre-release Build records or deleting files from old worktrees.
 
 ## Electron archive
 
@@ -39,6 +38,6 @@ The first Rust release starts with a fresh data directory. The Electron applicat
 
 Registration normalizes the confirmed local checkout with Git. The private deduplication key is its canonical common directory. A linked worktree or path alias returns the first registered UUID, name and root; another clone remains independent. An unavailable registered root, or one resolving to a different root or common directory, is not silently substituted.
 
-SQLite migrates the original version-zero transcript through schema 1, adds separate Exploration records at schema 2, Agents storage at schema 3, and Mission storage at schema 4 under the existing process lock. Turn order, exact text, partial replies and errors survive. Accepted scoped turns create their Exploration and sorted Project membership in the same transaction; unscoped turns have no Exploration. Membership is stored once in exploration_projects and projected into both wire views. Each commit is recorded once before inventory reaches Vibe. Visible chunks and terminal states update the turn and its Exploration atomically. Unresolved commits stay null on failure/interruption; a failed Project is identified by its ID.
+Accepted scoped turns create their Exploration and sorted Project membership in the same transaction. Unscoped turns have no Exploration. Membership is stored once in `exploration_projects` and projected into both wire views. Each commit is recorded once before inventory reaches Vibe. Visible chunks and terminal states update the turn and its Exploration atomically. Unresolved commits stay null on failure or interruption, and the recorded Project ID identifies a failed checkout.
 
 The Host alone reads regular tracked text blobs at those recorded commits. An isolated selection session receives only a bounded Project inventory and eligible conversation history. Its private reply can only select exact advertised paths; it is not saved as an answer. A separate answer session receives bounded, labeled evidence, never a checkout root. The full visible transcript is independent of model context: a completed exchange is replayable only when every Project in its saved scope belongs to the current turn.

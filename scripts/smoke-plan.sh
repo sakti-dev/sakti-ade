@@ -191,12 +191,12 @@ poll_turn '.turns | length == 6 and (.[5] | .status == "completed" and .assistan
 
 stop_host TERM
 
-# Upgrade a different database with the actual schema at 2a1803e, not an
-# approximation created by (or downgraded from) this Host. In particular its
-# CHECK constraint predates project_unavailable, and row ordering is durable.
-data="$scratch/upgrade-data"
+# Seed transcript rows in a second Reylo-managed database.
+data="$scratch/scoped-data"
 export SAKTI_HOST_DATA_DIR="$data"
 mkdir "$data"
+start_host
+stop_host TERM
 legacy=16ecbd21-4b83-41a1-81ac-000000000001
 legacy_running=16ecbd21-4b83-41a1-81ac-000000000002
 wide=16ecbd21-4b83-41a1-81ac-000000000003
@@ -207,27 +207,10 @@ unavailable=16ecbd21-4b83-41a1-81ac-000000000007
 python3 - "$data/host.sqlite3" "$legacy" "$legacy_running" <<'PY'
 import sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as db:
-    db.executescript("""
-        CREATE TABLE plan_turns (
-            sequence INTEGER PRIMARY KEY,
-            request_id TEXT NOT NULL UNIQUE,
-            status TEXT NOT NULL,
-            user_text TEXT NOT NULL,
-            assistant_text TEXT NOT NULL DEFAULT '',
-            error_code TEXT,
-            CHECK (
-                (status IN ('running', 'completed') AND error_code IS NULL)
-                OR (status = 'interrupted' AND error_code IS NOT NULL AND error_code = 'host_interrupted')
-                OR (status = 'failed' AND error_code IS NOT NULL AND error_code IN
-                    ('harness_unavailable', 'harness_auth_required', 'harness_failed',
-                     'harness_timeout', 'reply_too_large'))
-            )
-        );
-        CREATE UNIQUE INDEX only_one_running ON plan_turns(status) WHERE status = 'running';
-    """)
-    db.executemany("INSERT INTO plan_turns VALUES (?,?,?,?,?,?)",
-                   [(1, sys.argv[2], "completed", "Legacy greeting", "Legacy answer", None),
-                    (2, sys.argv[3], "running", "Legacy unfinished", "private old partial", None)])
+    db.executemany(
+        "INSERT INTO plan_turns (sequence,request_id,status,user_text,assistant_text) VALUES (?,?,?,?,?)",
+        [(1, sys.argv[2], "completed", "Legacy greeting", "Legacy answer"),
+         (2, sys.argv[3], "running", "Legacy unfinished", "private old partial")])
 PY
 
 # No network, user Git templates, hooks, or global identity are required.
@@ -470,52 +453,6 @@ expect_body --arg id "$desktop_id" '.turns[-1] | .error_code == "project_unavail
 scoped 200 "$unavailable" 'Must fail unavailable.' "$wide_scope"
 check_detail
 
-stop_host TERM
-# Build a real v1 database directly from its frozen legacy DDL, not by
-# downgrading a v2 DB. Saved names differ from today's registry on purpose.
-data="$scratch/v1-data"
-export SAKTI_HOST_DATA_DIR="$data"
-mkdir "$data"
-v1_schema="$repo/apps/host/sql/migrations/001b-plan.sql"
-python3 - "$data/host.sqlite3" "$v1_schema" "$wide" "$unavailable" "$plain" "$narrow" "$api_id" "$desktop_id" "$api_v1" <<'PY'
-import pathlib, sqlite3, sys
-path, schema, done, failed, plain, running, api, desktop, pin = sys.argv[1:]
-with sqlite3.connect(path) as db:
-    db.execute("PRAGMA foreign_keys=ON")
-    db.executescript(pathlib.Path(schema).read_text())
-    db.executescript("""
-        CREATE UNIQUE INDEX only_one_running ON plan_turns(status) WHERE status='running';
-        PRAGMA user_version=1;
-    """)
-    for project, name in [(api, "renamed api"), (desktop, "renamed desktop")]:
-        db.execute("INSERT INTO projects VALUES(?,?,?,?)", (project, name, "/unused/"+name, "/unused/"+name+"/.git"))
-    db.executemany("INSERT INTO plan_turns VALUES(?,?,?,?,?,?,?)", [
-        (2, done, "completed", "  v1 done  ", "  exact findings\n", None, None),
-        (8, failed, "failed", "v1 failure", "failure partial", "project_unavailable", desktop),
-        (10, plain, "completed", "legacy unscoped", "plain answer", None, None),
-        (15, running, "running", "v1 pending", "résumé\npartial", None, None)])
-    db.executemany("INSERT INTO plan_turn_projects VALUES(?,?,?,?)", [
-        (done, api, "saved api", pin), (failed, api, "saved api", pin),
-        (failed, desktop, "saved desktop", None), (running, api, "saved api", pin)])
-PY
-start_host
-get_plan
-expect_body --arg done "$wide" --arg failed "$unavailable" --arg plain "$plain" --arg running "$narrow" '
-    [.turns[].request_id] == [$done,$failed,$plain,$running] and
-    (.turns[2] | has("exploration_id") and .exploration_id == null and .project_scope == [])'
-scoped 200 "$wide" '  v1 done  ' "$api_scope"
-check_detail
-expect_body --arg id "$api_id" --arg pin "$api_v1" '.status == "completed" and .findings_text == "  exact findings\n"
-    and .project_scope == [{project_id:$id,name:"saved api",commit:$pin}]'
-scoped 200 "$unavailable" 'v1 failure' "$wide_scope"
-check_detail
-expect_body --arg id "$desktop_id" '.status == "failed" and .error_code == "project_unavailable"
-    and .error_project_id == $id and .findings_text == "failure partial"
-    and any(.project_scope[]; .project_id == $id and .name == "saved desktop" and .commit == null)'
-scoped 200 "$narrow" 'v1 pending' "$api_scope"
-check_detail
-expect_body --arg pin "$api_v1" '.status == "interrupted" and .error_code == "host_interrupted" and .error_project_id == null
-    and .findings_text == "résumé\npartial" and .project_scope[0].commit == $pin'
 get_plan
 before_restart=$(jq -c . "$body")
 stop_host TERM
@@ -525,17 +462,12 @@ expect_body --argjson original "$before_restart" '. == $original'
 python3 - "$data/host.sqlite3" <<'PY'
 import sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as db:
-    # This smoke also runs in the joined service batch, after migrations 2→3→4.
-    assert db.execute("PRAGMA user_version").fetchone()[0] >= 2
     assert db.execute("PRAGMA foreign_key_check").fetchall() == []
-    assert db.execute("SELECT count(*) FROM explorations").fetchone() == (3,)
-    assert db.execute("SELECT count(*) FROM exploration_projects").fetchone() == (4,)
-    assert db.execute("SELECT count(*) FROM sqlite_schema WHERE name='plan_turn_projects'").fetchone() == (0,)
-    # This disposable DB has no work pending. Force the real store read to fail.
+    assert db.execute("SELECT count(*) FROM __reylo_migrations WHERE name='init.sql'").fetchone() == (1,)
     db.execute("ALTER TABLE explorations RENAME TO smoke_unavailable")
 PY
-link=$(jq -r '.turns[0].exploration_id' "$body")
+link=$wide_link
 request 503 "/v1/explorations/$link"
 assert_json '. == {"code":"store_unavailable"}'
 stop_host TERM
-printf '%s\n' 'Plan smoke passed, including scoped Exploration, replay and v0/v1 migration'
+printf '%s\n' 'Plan smoke passed, including scoped Exploration, replay and Reylo startup'

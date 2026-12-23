@@ -7,8 +7,20 @@ use super::{
 use crate::{
     builds::git, harnesses::Harnesses, lifecycle_contract::PermissionMode, work_slices::store::uuid,
 };
-use rusqlite::{Connection, Error, OptionalExtension, Result as DbResult, params};
+use reylo::sqlx::{self, Row as _, SqliteConnection};
 use sha2::{Digest, Sha256};
+
+fn invalid_query() -> sqlx::Error {
+    sqlx::Error::Protocol("invalid worker native resume query".into())
+}
+
+fn to_i64(value: u64) -> sqlx::Result<i64> {
+    i64::try_from(value).map_err(|error| sqlx::Error::Encode(Box::new(error)))
+}
+
+fn to_u64(value: i64) -> sqlx::Result<u64> {
+    u64::try_from(value).map_err(|error| sqlx::Error::Decode(Box::new(error)))
+}
 use std::{
     fs, io,
     os::unix::fs::{DirBuilderExt, MetadataExt},
@@ -127,38 +139,44 @@ pub(super) struct Binding {
     completed_vibe_scripts: Option<std::collections::BTreeSet<String>>,
 }
 
+#[cfg(test)]
 pub(crate) const TIMEOUT_SCHEMA: &str =
-    include_str!("../../../sql/migrations/startup-worker-timeout-resume.sql");
+    include_str!("../../../tests/fixtures/schema/worker-timeout-resume.sql");
 
-pub(super) fn timeout_installed(c: &Connection) -> DbResult<bool> {
-    c.query_row(
+pub(super) async fn timeout_installed(c: &mut SqliteConnection) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema
          WHERE type='table' AND name='worker_native_timeout_recoveries')",
-        [],
-        |r| r.get(0),
     )
+    .fetch_one(c)
+    .await
 }
 
-pub(super) fn binding(c: &Connection, run: &WorkerRun) -> DbResult<Option<Binding>> {
-    if !c.query_row(
+pub(super) async fn binding(
+    c: &mut SqliteConnection,
+    run: &WorkerRun,
+) -> sqlx::Result<Option<Binding>> {
+    if !sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table'
          AND name='worker_native_dispatches')",
-        [],
-        |r| r.get::<_, bool>(0),
-    )? {
+    )
+    .fetch_one(&mut *c)
+    .await?
+    {
         // Standalone fixtures omit migrations. Never downgrade a broken v15.
-        let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut *c)
+            .await?;
         return if version >= 15 {
-            Err(Error::InvalidQuery)
+            Err(invalid_query())
         } else {
             Ok(None)
         };
     }
     // Start with the latest dispatch. A dirty or interrupted newer operation
     // must not revive an older turn.
-    let row = c
-        .query_row(
-            "SELECT d.operation_id,d.generation,d.native_id,d.fingerprint,
+    let row = sqlx::query(
+        "SELECT d.operation_id,d.generation,d.native_id,d.fingerprint,
             coalesce(r.dispatch='dispatched' AND r.reaped=1
             AND r.process_group IS NOT NULL
             AND NOT EXISTS (SELECT 1 FROM worker_runs n WHERE n.attempt_id=d.attempt_id
@@ -178,83 +196,89 @@ pub(super) fn binding(c: &Connection, run: &WorkerRun) -> DbResult<Option<Bindin
          LEFT JOIN worker_stop_boundaries h USING(operation_id)
          JOIN worker_control k USING(attempt_id)
          WHERE d.attempt_id=?2 ORDER BY d.generation DESC LIMIT 1",
-            params![run.operation_id, run.attempt.attempt_id],
-            |r| {
-                Ok((
-                    Binding {
-                        operation: r.get(0)?,
-                        generation: r.get(1)?,
-                        id: r.get(2)?,
-                        fingerprint: r.get(3)?,
-                        clean: r.get(5)?,
-                        selection: r
-                            .get::<_, Option<String>>(7)?
-                            .map(store::parse)
-                            .transpose()?,
-                        epoch: r.get(8)?,
-                        adapter: r.get(9)?,
-                        stopped: r.get(10)?,
-                        recovery: None,
-                        completed_scripts: None,
-                        completed_vibe_scripts: None,
-                    },
-                    r.get::<_, bool>(4)?,
-                    r.get::<_, Option<String>>(6)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((mut binding, reaped, tip)) = row else {
+    )
+    .bind(&run.operation_id)
+    .bind(&run.attempt.attempt_id)
+    .fetch_optional(&mut *c)
+    .await?;
+    let Some(row) = row else {
         return Ok(None);
     };
-    if c.query_row(
+    let mut binding = Binding {
+        operation: row.try_get(0)?,
+        generation: to_u64(row.try_get(1)?)?,
+        id: row.try_get(2)?,
+        fingerprint: row.try_get(3)?,
+        clean: row.try_get(5)?,
+        selection: row
+            .try_get::<Option<String>, _>(7)?
+            .map(store::parse)
+            .transpose()?,
+        epoch: row.try_get(8)?,
+        adapter: row.try_get(9)?,
+        stopped: row.try_get(10)?,
+        recovery: None,
+        completed_scripts: None,
+        completed_vibe_scripts: None,
+    };
+    let reaped: bool = row.try_get(4)?;
+    let tip: Option<String> = row.try_get(6)?;
+    if sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(
             SELECT 1 FROM worker_runs r JOIN worker_operation_models m USING(operation_id)
             WHERE r.attempt_id=? AND r.generation>? AND r.dispatch='dispatched'
               AND m.session_epoch=r.operation_id AND m.session_epoch IS NOT ?
               AND NOT EXISTS(SELECT 1 FROM worker_native_dispatches n WHERE n.operation_id=r.operation_id)
         )",
-        params![run.attempt.attempt_id, binding.generation, binding.epoch],
-        |r| r.get::<_, bool>(0),
-    )? {
+    )
+    .bind(&run.attempt.attempt_id)
+    .bind(to_i64(binding.generation)?)
+    .bind(binding.epoch.as_deref())
+    .fetch_one(&mut *c)
+    .await?
+    {
         return Ok(None);
     }
     if reaped
         && let Some(tip) = tip
-        && timeout_installed(c)?
+        && timeout_installed(&mut *c).await?
     {
-        binding.recovery = c
-            .query_row(
-                "SELECT clean_oid FROM worker_native_timeout_recoveries
+        binding.recovery = sqlx::query_scalar(
+            "SELECT clean_oid FROM worker_native_timeout_recoveries
              WHERE operation_id=? AND clean_oid=?",
-                params![binding.operation, tip],
-                |r| r.get(0),
-            )
-            .optional()?;
+        )
+        .bind(&binding.operation)
+        .bind(&tip)
+        .fetch_optional(&mut *c)
+        .await?;
         if binding.recovery.is_some() {
-            let has_scripts: bool = c.query_row(
+            let has_scripts: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='codemode_runs' AND type='table')",
-                [],
-                |r| r.get(0),
-            )?;
+            )
+            .fetch_one(&mut *c)
+            .await?;
             binding.completed_scripts = if has_scripts {
-                c.query_row(
+                let count: Option<i64> = sqlx::query_scalar(
                     "SELECT CASE WHEN count(*)=count(ended_ms) AND
                        count(*)=count(CASE WHEN status='completed' THEN 1 END)
                        THEN count(*) END FROM codemode_runs WHERE scope='worker' AND turn_id=?",
-                    [&binding.operation],
-                    |r| r.get(0),
-                )?
+                )
+                .bind(&binding.operation)
+                .fetch_one(&mut *c)
+                .await?;
+                count.map(to_u64).transpose()?
             } else {
                 Some(0)
             };
             if binding.adapter == "mistral-vibe" && binding.completed_scripts.is_some() {
                 binding.completed_vibe_scripts = Some(if has_scripts {
-                    c.prepare(
+                    let ids: Vec<String> = sqlx::query_scalar(
                         "SELECT script_id FROM codemode_runs WHERE scope='worker' AND turn_id=?",
-                    )?
-                    .query_map([&binding.operation], |r| r.get(0))?
-                    .collect::<DbResult<_>>()?
+                    )
+                    .bind(&binding.operation)
+                    .fetch_all(&mut *c)
+                    .await?;
+                    ids.into_iter().collect()
                 } else {
                     Default::default()
                 });
@@ -445,23 +469,27 @@ impl Turn {
 
     // Check accumulated output too: a provider could split a private value
     // between deltas. Never expose a native handle, even on a failed reply.
-    pub(super) fn public(&self, c: &Connection, job: &Job, text: &str) -> DbResult<bool> {
-        c.query_row(
+    pub(super) async fn public(
+        &self,
+        c: &mut SqliteConnection,
+        job: &Job,
+        text: &str,
+    ) -> sqlx::Result<bool> {
+        sqlx::query_scalar(
             "SELECT instr(output||?1,?2)=0 AND instr(output||?1,?3)=0
                AND (?4 IS NULL OR instr(output||?1,?4)=0)
              FROM worker_runs WHERE operation_id=?5 AND attempt_id=?6 AND generation=?7
                AND reaped=0 AND dispatch='dispatched'",
-            params![
-                text,
-                self.ready.as_ref().ok_or(Error::InvalidQuery)?,
-                self.dir.to_str().ok_or(Error::InvalidQuery)?,
-                job.binding.as_ref().map(|b| &b.id),
-                job.run.operation_id,
-                job.run.attempt.attempt_id,
-                job.generation
-            ],
-            |r| r.get(0),
         )
+        .bind(text)
+        .bind(self.ready.as_ref().ok_or_else(invalid_query)?)
+        .bind(self.dir.to_str().ok_or_else(invalid_query)?)
+        .bind(job.binding.as_ref().map(|b| b.id.as_str()))
+        .bind(&job.run.operation_id)
+        .bind(&job.run.attempt.attempt_id)
+        .bind(to_i64(job.generation)?)
+        .fetch_one(c)
+        .await
     }
 }
 
@@ -727,21 +755,24 @@ fn recovery_matches(run: &WorkerRun, dir: &Path, old: &Binding) -> bool {
     }
 }
 
-pub(super) fn current(c: &Connection, job: &Job, launched: bool) -> DbResult<bool> {
-    Ok(store::valid(c, job, "running")?
-        && binding(c, &job.run)? == job.binding
-        && c.query_row(
+pub(super) async fn current(
+    c: &mut SqliteConnection,
+    job: &Job,
+    launched: bool,
+) -> sqlx::Result<bool> {
+    Ok(store::valid(&mut *c, job, "running").await?
+        && binding(&mut *c, &job.run).await? == job.binding
+        && sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM worker_runs WHERE operation_id=? AND attempt_id=?
              AND generation=? AND dispatch='unknown' AND reaped=0 AND (process_group IS NOT NULL)=?
              AND error_code IS NULL AND output='')",
-            params![
-                job.run.operation_id,
-                job.run.attempt.attempt_id,
-                job.generation,
-                launched
-            ],
-            |r| r.get::<_, bool>(0),
-        )?)
+        )
+        .bind(&job.run.operation_id)
+        .bind(&job.run.attempt.attempt_id)
+        .bind(to_i64(job.generation)?)
+        .bind(launched)
+        .fetch_one(c)
+        .await?)
 }
 
 impl Service {
@@ -839,10 +870,10 @@ impl Service {
         let saved = job.clone();
         let gates = (host.clone(), local.clone());
         let accepted = self
-            .write(move |c| {
+            .write(async move |c| {
                 if super::stopping(&gates.0)
                     || super::stopping(&gates.1)
-                    || !current(c, &saved, true)?
+                    || !current(&mut *c, &saved, true).await?
                 {
                     return Ok(false);
                 }
@@ -850,24 +881,29 @@ impl Service {
                     && !handoff
                 {
                     if missing {
-                        return Ok(c.execute(
+                        return Ok(sqlx::query(
                             "INSERT OR IGNORE INTO worker_native_missing
                          (previous_operation,attempt_id,operation_id,generation) VALUES(?,?,?,?)",
-                            params![
-                                old.operation,
-                                saved.run.attempt.attempt_id,
-                                saved.run.operation_id,
-                                saved.generation
-                            ],
-                        )? == 1);
+                        )
+                        .bind(&old.operation)
+                        .bind(&saved.run.attempt.attempt_id)
+                        .bind(&saved.run.operation_id)
+                        .bind(to_i64(saved.generation)?)
+                        .execute(c)
+                        .await?
+                        .rows_affected()
+                            == 1);
                     }
                     // A previous interrupted reconstruction cannot authorize a second open.
-                    if c.query_row(
+                    if sqlx::query_scalar::<_, bool>(
                         "SELECT EXISTS(SELECT 1 FROM worker_native_missing
                      WHERE previous_operation=? AND operation_id!=?)",
-                        params![old.operation, saved.run.operation_id],
-                        |r| r.get::<_, bool>(0),
-                    )? {
+                    )
+                    .bind(&old.operation)
+                    .bind(&saved.run.operation_id)
+                    .fetch_one(c)
+                    .await?
+                    {
                         return Ok(false);
                     }
                 }
@@ -886,16 +922,23 @@ impl Service {
 
 // This is the dispatch writer, not a second acknowledgement. Failure of
 // either write aborts both. The reply is visible immediately after commit.
-pub(super) fn dispatch(c: &Connection, job: &Job, turn: Option<&Turn>) -> DbResult<bool> {
+pub(super) async fn dispatch(
+    c: &mut SqliteConnection,
+    job: &Job,
+    turn: Option<&Turn>,
+) -> sqlx::Result<bool> {
     let run = &job.run;
     let chat = run.follow_up.is_some();
     if let Some(turn) = turn {
-        if turn.operation != run.operation_id || turn.ready.is_none() || !current(c, job, true)? {
+        if turn.operation != run.operation_id
+            || turn.ready.is_none()
+            || !current(&mut *c, job, true).await?
+        {
             return Ok(false);
         }
     } else {
-        let current = binding(c, run)?;
-        if !store::valid(c, job, "running")?
+        let current = binding(&mut *c, run).await?;
+        if !store::valid(&mut *c, job, "running").await?
             || current != job.binding
             || current
                 .as_ref()
@@ -904,12 +947,17 @@ pub(super) fn dispatch(c: &Connection, job: &Job, turn: Option<&Turn>) -> DbResu
             return Ok(false);
         }
     }
-    if c.execute(
+    if sqlx::query(
         "UPDATE worker_runs SET dispatch='dispatched'
          WHERE operation_id=? AND dispatch='unknown' AND reaped=0
            AND (?=0 OR process_group IS NOT NULL)",
-        params![run.operation_id, chat || job.workspace],
-    )? != 1
+    )
+    .bind(&run.operation_id)
+    .bind(chat || job.workspace)
+    .execute(&mut *c)
+    .await?
+    .rows_affected()
+        != 1
     {
         return Ok(false);
     }
@@ -922,45 +970,52 @@ pub(super) fn dispatch(c: &Connection, job: &Job, turn: Option<&Turn>) -> DbResu
                 "native_resume"
             }
         });
-        c.execute(
+        sqlx::query(
             "INSERT INTO worker_native_dispatches(attempt_id,operation_id,generation,
              adapter,native_id,fingerprint,origin,previous_operation) VALUES(?,?,?,?,?,?,?,?)",
-            params![
-                run.attempt.attempt_id,
-                run.operation_id,
-                job.generation,
-                run.selection.configuration.agent_id,
-                turn.ready.as_deref().ok_or(Error::InvalidQuery)?,
-                turn.committed_fingerprint(),
-                origin,
-                previous.map(|previous| &previous.operation)
-            ],
-        )?;
+        )
+        .bind(&run.attempt.attempt_id)
+        .bind(&run.operation_id)
+        .bind(to_i64(job.generation)?)
+        .bind(&run.selection.configuration.agent_id)
+        .bind(turn.ready.as_deref().ok_or_else(invalid_query)?)
+        .bind(turn.committed_fingerprint())
+        .bind(origin)
+        .bind(previous.map(|previous| previous.operation.as_str()))
+        .execute(c)
+        .await?;
     }
     Ok(true)
 }
 
 // Called after chat::advance and the reap CAS, still in the same IMMEDIATE
 // transaction. A successful port return alone can never publish a binding.
-pub(super) fn advance(c: &Connection, job: &Job, turn: &Turn, oid: &str) -> DbResult<()> {
+pub(super) async fn advance(
+    c: &mut SqliteConnection,
+    job: &Job,
+    turn: &Turn,
+    oid: &str,
+) -> sqlx::Result<()> {
     if turn.operation != job.run.operation_id {
-        return Err(Error::InvalidQuery);
+        return Err(invalid_query());
     }
-    if c.execute(
+    if sqlx::query(
         "INSERT INTO worker_native_boundaries(attempt_id,operation_id,generation,clean_oid)
          SELECT attempt_id,operation_id,generation,? FROM worker_native_dispatches
          WHERE attempt_id=? AND operation_id=? AND generation=? AND fingerprint=? AND native_id=?",
-        params![
-            oid,
-            job.run.attempt.attempt_id,
-            job.run.operation_id,
-            job.generation,
-            turn.committed_fingerprint(),
-            turn.ready.as_deref().ok_or(Error::InvalidQuery)?
-        ],
-    )? != 1
+    )
+    .bind(oid)
+    .bind(&job.run.attempt.attempt_id)
+    .bind(&job.run.operation_id)
+    .bind(to_i64(job.generation)?)
+    .bind(turn.committed_fingerprint())
+    .bind(turn.ready.as_deref().ok_or_else(invalid_query)?)
+    .execute(c)
+    .await?
+    .rows_affected()
+        != 1
     {
-        return Err(Error::InvalidQuery);
+        return Err(invalid_query());
     }
     Ok(())
 }

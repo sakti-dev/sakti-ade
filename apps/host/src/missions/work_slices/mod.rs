@@ -8,7 +8,10 @@ pub(crate) mod store;
 pub(crate) mod toolkit;
 pub(crate) mod trees;
 
-use crate::builds::{self, git};
+use crate::{
+    builds::{self, git},
+    db,
+};
 use axum::{
     Json, Router,
     extract::{Path, State, rejection::PathRejection},
@@ -16,6 +19,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use reylo::sqlx::{self, Connection as _};
 use serde::Serialize;
 use serde_json::json;
 use std::sync::Arc;
@@ -70,17 +74,18 @@ async fn current(
     let Some(mid) = path.ok().and_then(|p| store::uuid(&p.0)) else {
         return error(Status::BAD_REQUEST, "invalid_request");
     };
-    let result = service
-        .store
-        .db(move |db| {
-            let tx = db.transaction()?;
-            let mut lookup = store::lookup(&tx, &mid)?;
-            if let Lookup::Found(graph) = &mut lookup {
-                store::project(&tx, &mid, graph)?;
-            }
-            Ok(lookup)
-        })
-        .await;
+    let result = async {
+        let mut db =
+            db::connect_sqlite(&service.store.0.join("host.sqlite3"), db::Policy::ChatRead).await?;
+        let mut tx = db.begin().await?;
+        let mut lookup = store::lookup_sqlx(&mut tx, &mid).await?;
+        if let Lookup::Found(graph) = &mut lookup {
+            store::project(&mut tx, &mid, graph).await?;
+        }
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(lookup)
+    }
+    .await;
     match result {
         Ok(Lookup::Found(snapshot)) => response(Status::OK, snapshot),
         Ok(Lookup::MissingMission) => error(Status::NOT_FOUND, "mission_not_found"),

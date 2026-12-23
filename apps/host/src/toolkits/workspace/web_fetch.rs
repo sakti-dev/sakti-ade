@@ -5,6 +5,7 @@
 //! (`d2bc257862`), strengthened with explicit DNS resolution + socket pinning and
 //! fail-closed private-network blocking on every request and redirect hop.
 
+use reylo::sqlx::Connection as _;
 use std::{
     io::Read,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -555,26 +556,44 @@ pub(crate) async fn execute_inner(
                     .char_indices()
                     .nth(max_chars)
                     .map_or(full.len(), |(idx, _)| idx);
-                let saved_id = COMMAND_SCOPE.try_with(Clone::clone).ok().and_then(|scope| {
-                    let conn =
-                        crate::db::open(root.join("host.sqlite3"), crate::db::Policy::Worker)
-                            .ok()?;
-                    let id = Uuid::new_v4().to_string();
-                    crate::db::codemode::save_overflow_artifact(
-                        &conn,
-                        root,
-                        &id,
-                        scope.scope,
-                        &scope.conversation,
-                        &scope.turn,
-                        Some(&scope.script),
-                        full.as_bytes(),
-                        crate::db::activity::now(),
-                    )
-                    .ok()?;
-                    Some(id)
-                });
-                (full[..end_byte].to_owned(), true, saved_id)
+                let content = full[..end_byte].to_owned();
+                let saved_id = async {
+                    use crate::db::{self, codemode};
+                    let scope = COMMAND_SCOPE.try_with(Clone::clone).ok()?;
+                    let root = root.to_owned();
+                    // Keep the receipt commit and file retention together even if the tool is cancelled.
+                    tokio::spawn(async move {
+                        let mut conn =
+                            db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::Worker)
+                                .await
+                                .ok()?;
+                        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.ok()?;
+                        let id = Uuid::new_v4().to_string();
+                        let artifact = codemode::stage_overflow(
+                            &mut tx,
+                            &root,
+                            codemode::OverflowOwner {
+                                scope: scope.scope,
+                                conversation_id: &scope.conversation,
+                                turn_id: &scope.turn,
+                                script_id: &scope.script,
+                            },
+                            &id,
+                            full.into_bytes(),
+                            db::activity::now(),
+                        )
+                        .await
+                        .ok()?;
+                        tx.commit().await.ok()?;
+                        artifact.keep();
+                        Some(id)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                }
+                .await;
+                (content, true, saved_id)
             } else {
                 (full, page.truncated, None)
             };

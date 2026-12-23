@@ -7,15 +7,9 @@ mod store;
 
 use crate::db;
 use crate::lifecycle_contract::RequestId;
-use rusqlite::{Connection, TransactionBehavior};
+use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use sakti_runtime_contract::RunFailure;
-use std::{
-    future::Future,
-    path::{Path, PathBuf},
-    pin::Pin,
-    sync::Arc,
-    time::Duration,
-};
+use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 use tokio::{sync::Mutex, task::JoinSet};
 use uuid::Uuid;
 
@@ -25,8 +19,6 @@ pub(crate) use leader::Notice;
 
 type Delivery = Pin<Box<dyn Future<Output = Result<(), RunFailure>> + Send>>;
 pub(crate) type LeaderPort = Arc<dyn Fn(Notice, Stop) -> Delivery + Send + Sync>;
-
-pub(crate) const SCHEMA: &str = include_str!("../../../sql/migrations/010c-integration.sql");
 
 #[derive(Debug)]
 enum Error {
@@ -38,13 +30,14 @@ enum Error {
     Storage,
 }
 
-impl From<rusqlite::Error> for Error {
-    fn from(_: rusqlite::Error) -> Self {
+impl From<sqlx::Error> for Error {
+    fn from(_: sqlx::Error) -> Self {
         Self::Storage
     }
 }
 
 type Res<T> = Result<T, Error>;
+type Write<'a, T> = Pin<Box<dyn Future<Output = Res<T>> + Send + 'a>>;
 
 fn valid(s: &str) -> bool {
     Uuid::try_parse(s).is_ok_and(|id| {
@@ -70,28 +63,30 @@ pub(crate) struct Service {
     probe_stop: tokio::sync::watch::Sender<bool>,
 }
 
-fn connect(root: &Path) -> Res<Connection> {
-    db::open(root.join("host.sqlite3"), db::Policy::Delivery).map_err(Into::into)
-}
-
 /// Once per locked Host, after marking interrupted Missions resume_required.
 /// Neither recovery nor a Resume hook starts work synchronously.
-pub(crate) fn open(root: PathBuf, leader: LeaderPort) -> Result<Service, String> {
-    let root = root.canonicalize().map_err(|_| "store_unavailable")?;
-    let recover = || -> Res<()> {
-        let mut db = connect(&root)?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(
-            "UPDATE wi_delivery SET state='uncertain',reason='host_interrupted'
+pub(crate) async fn open(root: PathBuf, leader: LeaderPort) -> Result<Service, String> {
+    let root = tokio::fs::canonicalize(root)
+        .await
+        .map_err(|_| "store_unavailable")?;
+    db::write_sqlite(
+        &root.join("host.sqlite3"),
+        db::Policy::Delivery,
+        async |db| {
+            sqlx::raw_sql(
+                "UPDATE wi_delivery SET state='uncertain',reason='host_interrupted'
                WHERE state='dispatching';
              UPDATE wi_operations SET state='recovering' WHERE state='applying';
              UPDATE wi_operations SET state='needs_attention',error_code='host_interrupted'
                WHERE state='checking';",
-        )?;
-        tx.commit()?;
-        Ok(())
-    };
-    recover().map_err(|_| "store_unavailable")?;
+            )
+            .execute(db)
+            .await?;
+            Ok(())
+        },
+    )
+    .await
+    .map_err(|_| "store_unavailable")?;
     Ok(Service {
         root,
         leader,
@@ -114,15 +109,25 @@ impl Service {
         self.mission_lock = Some(Arc::new(lock));
         self
     }
-    async fn db<T, F>(&self, f: F) -> Res<T>
-    where
-        T: Send + 'static,
-        F: FnOnce(&mut Connection) -> Res<T> + Send + 'static,
-    {
-        let root = self.root.clone();
-        tokio::task::spawn_blocking(move || f(&mut connect(&root)?))
-            .await
-            .map_err(|_| Error::Storage)?
+    async fn read<T>(&self, query: impl AsyncFnOnce(&mut SqliteConnection) -> Res<T>) -> Res<T> {
+        let mut db =
+            db::connect_sqlite(&self.root.join("host.sqlite3"), db::Policy::Observation).await?;
+        let mut tx = db.begin().await?;
+        let result = query(&mut tx).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    async fn write<T: Send + 'static>(
+        &self,
+        action: impl for<'a> FnOnce(&'a mut SqliteConnection) -> Write<'a, T> + Send + 'static,
+    ) -> Res<T> {
+        let file = self.root.join("host.sqlite3");
+        tokio::spawn(async move {
+            db::write_sqlite_with(&file, db::Policy::Delivery, async |db| action(db).await).await
+        })
+        .await
+        .map_err(|_| Error::Storage)?
     }
 
     pub(crate) async fn resume(
@@ -133,9 +138,11 @@ impl Service {
         if !valid(&mission_id) || !valid(&request.request_id) {
             return Err("invalid_request".into());
         }
-        self.db(move |db| store::resume(db, &mission_id, &request.request_id))
-            .await
-            .map_err(|e| e.code().into())
+        self.write(move |db| {
+            Box::pin(async move { store::resume(db, &mission_id, &request.request_id).await })
+        })
+        .await
+        .map_err(|e| e.code().into())
     }
 
     async fn integrate(&self, mut job: store::Job, stop: Stop) -> Res<()> {
@@ -150,7 +157,11 @@ impl Service {
                     if stopping(&stop) {
                         return Ok(());
                     }
-                    return self.db(move |db| store::block(db, &job, failure)).await;
+                    return self
+                        .write(move |db| {
+                            Box::pin(async move { store::block(db, &job, failure).await })
+                        })
+                        .await;
                 }
             };
             if stopping(&stop) {
@@ -158,7 +169,10 @@ impl Service {
             }
             job.plan = Some(plan);
             let check = job.clone();
-            if !self.db(move |db| store::intent(db, &check)).await? {
+            if !self
+                .write(move |db| Box::pin(async move { store::intent(db, &check).await }))
+                .await?
+            {
                 return Ok(());
             }
             // Even a failed command can leave a committed ref. Only the same
@@ -172,7 +186,8 @@ impl Service {
         if stopping(&stop) {
             return Ok(());
         }
-        self.db(move |db| store::finish(db, &job, proven)).await
+        self.write(move |db| Box::pin(async move { store::finish(db, &job, proven).await }))
+            .await
     }
 
     /// The SQLite partial unique index is the project lock, across all lanes.
@@ -185,9 +200,10 @@ impl Service {
         let mut tasks = JoinSet::new();
         let mut delivering = false;
         let mut failed = false;
+        let file = self.root.join("host.sqlite3");
         while !failed && !stopping(&stop) {
             if !delivering {
-                match self.db(leader::claim).await {
+                match db::write_sqlite_with(&file, db::Policy::Delivery, leader::claim).await {
                     Ok(Some(notice)) => {
                         let service = self.clone();
                         let signal = stop.clone();
@@ -202,7 +218,7 @@ impl Service {
                 }
             }
             while tasks.len() < 4 + usize::from(delivering) && !stopping(&stop) {
-                match self.db(store::claim).await {
+                match db::write_sqlite_with(&file, db::Policy::Delivery, store::claim).await {
                     Ok(Some(job)) => {
                         let service = self.clone();
                         let signal = stop.clone();

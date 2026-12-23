@@ -9,6 +9,7 @@ include!("../src/main.rs");
 mod cases {
     use crate::{db, onboarding::fixture, projects};
     use reqwest::{Client, StatusCode};
+    use reylo::sqlx::{self, SqliteConnection};
     use serde_json::{Value, json};
     use std::{
         fs,
@@ -74,6 +75,7 @@ mod cases {
         ) -> (String, JoinHandle<()>, watch::Sender<bool>) {
             let (stop, rx) = watch::channel(false);
             let router = fixture::router(root.into(), driver, rx)
+                .await
                 .merge(crate::missions::diffs::router(root.into()));
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!(
@@ -99,32 +101,41 @@ mod cases {
             git(&repo, &["add", "."]);
             git(&repo, &["commit", "-qm", "baseline"]);
             let id = Uuid::new_v4().to_string();
-            let c = db::open(root.join("host.sqlite3"), db::Policy::ServiceStartup).unwrap();
-            c.execute_batch("CREATE TABLE projects(project_id TEXT PRIMARY KEY,name TEXT NOT NULL,root_path TEXT NOT NULL,common_dir TEXT UNIQUE NOT NULL);").unwrap();
-            c.execute_batch(include_str!("../sql/migrations/003-agents.sql"))
+            let mut c = db::connect_sqlite(&root.join("host.sqlite3"), db::Policy::ServiceStartup)
+                .await
                 .unwrap();
-            c.execute_batch(include_str!(
-                "../sql/migrations/startup-project-onboarding.sql"
-            ))
-            .unwrap();
-            c.execute_batch(include_str!(
-                "../sql/migrations/startup-workspace-recovery.sql"
-            ))
-            .unwrap();
-            c.execute_batch(include_str!("../sql/migrations/startup-managed-skills.sql"))
-                .unwrap();
-            db::activity::install(&c).unwrap();
-            db::codemode::install(&c).unwrap();
-            let checkout = projects::git::checkout(&repo).unwrap();
-            c.execute(
-                "INSERT INTO projects VALUES (?1,'Fixture',?2,?3)",
-                (
-                    &id,
-                    repo.to_str().unwrap(),
-                    checkout.common_dir.to_str().unwrap(),
-                ),
+            sqlx::raw_sql(
+                "CREATE TABLE projects(project_id TEXT PRIMARY KEY,name TEXT NOT NULL,root_path TEXT NOT NULL,common_dir TEXT UNIQUE NOT NULL);",
             )
+            .execute(&mut c)
+            .await
             .unwrap();
+            sqlx::raw_sql(include_str!("fixtures/schema/agents.sql"))
+                .execute(&mut c)
+                .await
+                .unwrap();
+            sqlx::raw_sql(include_str!("fixtures/schema/project-onboarding.sql"))
+                .execute(&mut c)
+                .await
+                .unwrap();
+            sqlx::raw_sql(include_str!("fixtures/schema/workspace-recovery.sql"))
+                .execute(&mut c)
+                .await
+                .unwrap();
+            sqlx::raw_sql(include_str!("fixtures/schema/managed-skills.sql"))
+                .execute(&mut c)
+                .await
+                .unwrap();
+            db::activity::install_sqlx(&mut c).await.unwrap();
+            db::codemode::install_sqlx(&mut c).await.unwrap();
+            let checkout = projects::git::checkout(&repo).unwrap();
+            sqlx::query("INSERT INTO projects VALUES (?1,'Fixture',?2,?3)")
+                .bind(&id)
+                .bind(repo.to_str().unwrap())
+                .bind(checkout.common_dir.to_str().unwrap())
+                .execute(&mut c)
+                .await
+                .unwrap();
             let skill = Uuid::new_v4().to_string();
             let skill_dir = root.join("skills").join(&skill);
             fs::create_dir_all(&skill_dir).unwrap();
@@ -133,11 +144,11 @@ mod cases {
                 "---\nname: tdd\ndescription: Test first.\n---\nWrite a failing test.",
             )
             .unwrap();
-            c.execute(
-                "INSERT INTO managed_skills VALUES (?1,'unit/fixture','tdd','TDD',1)",
-                [skill],
-            )
-            .unwrap();
+            sqlx::query("INSERT INTO managed_skills VALUES (?1,'unit/fixture','tdd','TDD',1)")
+                .bind(skill)
+                .execute(&mut c)
+                .await
+                .unwrap();
             drop(c);
             let driver = fixture::Driver {
                 helper: helper(),
@@ -159,10 +170,9 @@ mod cases {
         }
         async fn restart(&mut self) {
             self.server.abort();
-            self.conn_for_startup()
-                .execute_batch(include_str!(
-                    "../sql/migrations/startup-workspace-recovery.sql"
-                ))
+            sqlx::raw_sql(include_str!("fixtures/schema/workspace-recovery.sql"))
+                .execute(&mut self.conn_for_startup().await)
+                .await
                 .unwrap();
             let (url, server, stop) = Self::serve(&self.root, self.driver.clone(), &self.id).await;
             self.url = url;
@@ -172,11 +182,15 @@ mod cases {
         fn queue(&self, code: &str) {
             self.driver.scripts.lock().unwrap().push_back(code.into());
         }
-        fn conn_for_startup(&self) -> rusqlite::Connection {
-            db::open(self.root.join("host.sqlite3"), db::Policy::ServiceStartup).unwrap()
+        async fn conn_for_startup(&self) -> SqliteConnection {
+            db::connect_sqlite(&self.root.join("host.sqlite3"), db::Policy::ServiceStartup)
+                .await
+                .unwrap()
         }
-        fn conn(&self) -> rusqlite::Connection {
-            db::open(self.root.join("host.sqlite3"), db::Policy::Observation).unwrap()
+        async fn conn(&self) -> SqliteConnection {
+            db::connect_sqlite(&self.root.join("host.sqlite3"), db::Policy::Observation)
+                .await
+                .unwrap()
         }
         async fn post(&self, v: Value, expected: StatusCode) -> Value {
             let r = self
@@ -263,16 +277,17 @@ mod cases {
         .await;
         let running = app.status().await;
         let attempt = running["session"]["attempt"].as_str().unwrap();
-        let pending = || {
-            db::codemode::active_pending_approval_for_turn(
-                &app.conn(),
+        let pending = async || {
+            db::codemode::active_pending_approval_for_turn_sqlx(
+                &mut app.conn().await,
                 db::activity::Scope::Onboarding,
                 attempt,
             )
+            .await
             .unwrap()
         };
         tokio::time::timeout(Duration::from_secs(15), async {
-            while pending().is_none() {
+            while pending().await.is_none() {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })
@@ -280,7 +295,7 @@ mod cases {
         .expect("the running turn must request approval");
         app.post(json!({"action":"stop","attempt":attempt}), StatusCode::OK)
             .await;
-        assert!(pending().is_none());
+        assert!(pending().await.is_none());
         assert!(app.draft(&running).is_dir());
         app.queue("return 'Continuing the discussion.';");
         app.post(
@@ -304,14 +319,15 @@ mod cases {
             "Keep this draft"
         );
         // Reproduce a Host exit before the dispatched turn's final save.
-        app.conn_for_startup()
-            .execute(
-                "UPDATE project_onboarding SET document=json_set(document,'$.state','running',
-                '$.uncertain_dispatch',json('false'))
-                 WHERE project_id=?",
-                [&app.id],
-            )
-            .unwrap();
+        sqlx::query(
+            "UPDATE project_onboarding SET document=json_set(document,'$.state','running',
+             '$.uncertain_dispatch',json('false'))
+             WHERE project_id=?",
+        )
+        .bind(&app.id)
+        .execute(&mut app.conn_for_startup().await)
+        .await
+        .unwrap();
         app.restart().await;
         assert_eq!(app.status().await["session"]["state"], "failed");
         let recovery_url =
@@ -330,18 +346,19 @@ mod cases {
         assert_eq!(recovery["items"][0]["state"], "blocked");
         assert_eq!(app.driver.prompts.lock().unwrap().len(), 1);
 
-        let set_script_status = |status| {
-            app.conn_for_startup()
-                .execute(
-                    "UPDATE codemode_runs SET status=? WHERE scope='onboarding' AND turn_id=?",
-                    (status, failed["session"]["attempt"].as_str().unwrap()),
-                )
+        let set_script_status = async |status: &str| {
+            sqlx::query("UPDATE codemode_runs SET status=? WHERE scope='onboarding' AND turn_id=?")
+                .bind(status)
+                .bind(failed["session"]["attempt"].as_str().unwrap())
+                .execute(&mut app.conn_for_startup().await)
+                .await
                 .unwrap()
+                .rows_affected()
         };
-        assert_eq!(set_script_status("running"), 1);
+        assert_eq!(set_script_status("running").await, 1);
         let message = json!({"action":"message","text":"Continue with the existing draft."});
         app.post(message.clone(), StatusCode::CONFLICT).await;
-        assert_eq!(set_script_status("failed"), 1);
+        assert_eq!(set_script_status("failed").await, 1);
 
         app.queue("return 'Continuing with the saved draft.'");
         app.post(message, StatusCode::ACCEPTED).await;
@@ -404,8 +421,14 @@ mod cases {
         let prompts = app.driver.prompts.lock().unwrap().len();
         // Simulate a legacy disk image with an unacknowledged, partial turn:
         // startup is allowed to classify, never to invoke it.
-        app.conn_for_startup().execute("UPDATE project_onboarding SET document=json_set(json_remove(document,'$.recovery'),
-            '$.state','running','$.history[#-1].assistant','partial') WHERE project_id=?",[&app.id]).unwrap();
+        sqlx::query(
+            "UPDATE project_onboarding SET document=json_set(json_remove(document,'$.recovery'),
+             '$.state','running','$.history[#-1].assistant','partial') WHERE project_id=?",
+        )
+        .bind(&app.id)
+        .execute(&mut app.conn_for_startup().await)
+        .await
+        .unwrap();
         app.restart().await;
         let r = get(&app).send().await.unwrap();
         let rows: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
@@ -420,27 +443,32 @@ mod cases {
         let next = Uuid::new_v4().to_string();
         let req = json!({"request_id":id,"items":[target]});
         {
-            let c = app.conn_for_startup();
+            let mut c = app.conn_for_startup().await;
             let canonical = format!(
                 r#"[{{"scope":"onboarding","mission_id":{},"attempt_id":{}}}]"#,
                 target["mission_id"], target["attempt_id"]
             );
-            c.execute(
-                "INSERT INTO workspace_recovery_requests VALUES (?,?)",
-                (&id, &canonical),
+            sqlx::query("INSERT INTO workspace_recovery_requests VALUES (?,?)")
+                .bind(&id)
+                .bind(&canonical)
+                .execute(&mut c)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO workspace_recovery_results VALUES (?,?,?,'resumed',NULL)")
+                .bind(&id)
+                .bind(target["mission_id"].as_str().unwrap())
+                .bind(target["attempt_id"].as_str().unwrap())
+                .execute(&mut c)
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE project_onboarding SET document=json_set(document,'$.attempt',?,'$.state','running') WHERE project_id=?",
             )
+            .bind(&next)
+            .bind(&app.id)
+            .execute(&mut c)
+            .await
             .unwrap();
-            c.execute(
-                "INSERT INTO workspace_recovery_results VALUES (?,?,?,'resumed',NULL)",
-                (
-                    &id,
-                    target["mission_id"].as_str().unwrap(),
-                    target["attempt_id"].as_str().unwrap(),
-                ),
-            )
-            .unwrap();
-            c.execute("UPDATE project_onboarding SET document=json_set(document,'$.attempt',?,'$.state','running') WHERE project_id=?",
-                (&next,&app.id)).unwrap();
         }
         app.restart().await;
         let r = app
@@ -459,13 +487,14 @@ mod cases {
         assert_eq!(rows["items"][0]["attempt_id"], next);
         assert_eq!(rows["items"][0]["state"], "blocked");
         // Lost human cancel waiter: the durable stop fence survives restart.
-        app.conn_for_startup()
-            .execute(
-                "UPDATE project_onboarding SET document=json_set(document,'$.state','running',
-            '$.stop_requested',json('true')) WHERE project_id=?",
-                [&app.id],
-            )
-            .unwrap();
+        sqlx::query(
+            "UPDATE project_onboarding SET document=json_set(document,'$.state','running',
+             '$.stop_requested',json('true')) WHERE project_id=?",
+        )
+        .bind(&app.id)
+        .execute(&mut app.conn_for_startup().await)
+        .await
+        .unwrap();
         app.restart().await;
         let r = get(&app).send().await.unwrap();
         assert_eq!(
@@ -747,7 +776,7 @@ await err(ready,"already");return "Reviewed";
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn onboarding_ready_accepts_skills_beyond_the_recommendation_list() {
         let app = App::new().await;
-        let c = app.conn_for_startup();
+        let mut c = app.conn_for_startup().await;
         for index in 0..25 {
             let name = format!("extra-{index:02}");
             let id = Uuid::new_v4().to_string();
@@ -758,11 +787,12 @@ await err(ready,"already");return "Reviewed";
                 format!("---\nname: {name}\n---\nFixture."),
             )
             .unwrap();
-            c.execute(
-                "INSERT INTO managed_skills VALUES (?1,'unit/fixture',?2,?2,1)",
-                (&id, &name),
-            )
-            .unwrap();
+            sqlx::query("INSERT INTO managed_skills VALUES (?1,'unit/fixture',?2,?2,1)")
+                .bind(&id)
+                .bind(&name)
+                .execute(&mut c)
+                .await
+                .unwrap();
         }
         drop(c);
         let ready = app.start(r#"
@@ -778,19 +808,22 @@ return text(r);
 "#, "ready").await;
         assert_eq!(ready["session"]["summary"], "Keep the agreed workflow");
         let complete = json!({"action":"complete","attempt":ready["session"]["attempt"]});
-        let set_enabled = |enabled| {
-            app.conn_for_startup()
-                .execute(
-                    "UPDATE managed_skills SET enabled=? WHERE slug='extra-24'",
-                    [enabled],
-                )
+        let set_enabled = async |enabled: i64| {
+            sqlx::query("UPDATE managed_skills SET enabled=? WHERE slug='extra-24'")
+                .bind(enabled)
+                .execute(&mut app.conn_for_startup().await)
+                .await
                 .unwrap()
+                .rows_affected()
         };
-        assert_eq!(set_enabled(0), 1);
+        assert_eq!(set_enabled(0).await, 1);
         app.post(complete.clone(), StatusCode::CONFLICT).await;
-        assert_eq!(set_enabled(1), 1);
+        assert_eq!(set_enabled(1).await, 1);
         app.post(complete, StatusCode::OK).await;
-        let row = db::codemode::list_undelivered_onboarding_notifications(&app.conn()).unwrap();
+        let row =
+            db::codemode::list_undelivered_onboarding_notifications_sqlx(&mut app.conn().await)
+                .await
+                .unwrap();
         assert_eq!(row[0].workflow_skills, vec![json!("extra-24")]);
     }
 
@@ -988,7 +1021,9 @@ return "Discuss only";
             fs::read_to_string(a.repo.join("unrelated")).unwrap(),
             "my draft"
         );
-        let all = db::codemode::list_undelivered_onboarding_notifications(&a.conn()).unwrap();
+        let all = db::codemode::list_undelivered_onboarding_notifications_sqlx(&mut a.conn().await)
+            .await
+            .unwrap();
         assert_eq!(all.len(), 1);
         let n = &all[0];
         assert_eq!(n.project_id, a.id);
@@ -1070,7 +1105,9 @@ return "Reviewed";
         a.post(complete, StatusCode::OK).await;
         assert_eq!(git(&a.repo, &["rev-parse", "HEAD"]), head);
         let notifications =
-            db::codemode::list_undelivered_onboarding_notifications(&a.conn()).unwrap();
+            db::codemode::list_undelivered_onboarding_notifications_sqlx(&mut a.conn().await)
+                .await
+                .unwrap();
         assert_eq!(notifications.len(), 1);
         assert_eq!(notifications[0].commit_oid, head);
     }
@@ -1084,13 +1121,14 @@ return "Reviewed";
         git(&a.repo, &["add", "unrelated"]);
         git(&a.repo, &["commit", "-qm", "Advance main"]);
         let advanced = git(&a.repo, &["rev-parse", "HEAD"]);
-        a.conn_for_startup()
-            .execute_batch(
-                "CREATE TRIGGER fixture_fail_completion BEFORE UPDATE ON project_onboarding
+        sqlx::raw_sql(
+            "CREATE TRIGGER fixture_fail_completion BEFORE UPDATE ON project_onboarding
              WHEN json_extract(NEW.document,'$.state')='done'
              BEGIN SELECT RAISE(ABORT,'fixture completion write interrupted'); END;",
-            )
-            .unwrap();
+        )
+        .execute(&mut a.conn_for_startup().await)
+        .await
+        .unwrap();
         a.post(complete.clone(), StatusCode::SERVICE_UNAVAILABLE)
             .await;
         let integrated = git(&a.repo, &["rev-parse", "HEAD"]);
@@ -1098,13 +1136,15 @@ return "Reviewed";
         assert_eq!(a.status().await["session"]["state"], "ready");
         assert!(a.draft(&s).exists());
         assert!(
-            db::codemode::list_undelivered_onboarding_notifications(&a.conn())
+            db::codemode::list_undelivered_onboarding_notifications_sqlx(&mut a.conn().await)
+                .await
                 .unwrap()
                 .is_empty()
         );
 
-        a.conn_for_startup()
-            .execute_batch("DROP TRIGGER fixture_fail_completion")
+        sqlx::raw_sql("DROP TRIGGER fixture_fail_completion")
+            .execute(&mut a.conn_for_startup().await)
+            .await
             .unwrap();
         fs::write(a.repo.join("after-integration"), "another unrelated commit").unwrap();
         git(&a.repo, &["add", "after-integration"]);
@@ -1116,7 +1156,9 @@ return "Reviewed";
         assert_eq!(a.status().await["session"]["state"], "done");
         assert!(!a.draft(&s).exists());
         let notifications =
-            db::codemode::list_undelivered_onboarding_notifications(&a.conn()).unwrap();
+            db::codemode::list_undelivered_onboarding_notifications_sqlx(&mut a.conn().await)
+                .await
+                .unwrap();
         assert_eq!(notifications.len(), 1);
         assert_eq!(notifications[0].commit_oid, integrated);
     }
@@ -1200,7 +1242,8 @@ return "Reviewed";
             "Local guide\n"
         );
         assert!(
-            db::codemode::list_undelivered_onboarding_notifications(&a.conn())
+            db::codemode::list_undelivered_onboarding_notifications_sqlx(&mut a.conn().await)
+                .await
                 .unwrap()
                 .is_empty()
         );

@@ -1,61 +1,170 @@
-use std::path::Path;
+use std::{path::Path, sync::mpsc, time::Duration};
 
-use rusqlite::{Connection, OptionalExtension, Result, params};
+use futures_util::TryStreamExt;
+use reylo::sqlx::{self, Connection as _, SqliteConnection, sqlite::SqliteConnectOptions};
 use sakti_protocol::{CodemodeWsEnvelope as Envelope, CodemodeWsEvent as Event, ConversationScope};
 use serde::Serialize;
 
-pub(super) fn head(db: &Connection, scope: ConversationScope, id: &str) -> Result<u64> {
-    db.query_row(
-        "SELECT coalesce((SELECT last_seq FROM chat_stream_events WHERE scope=?1 AND conversation=?2 ORDER BY seq DESC LIMIT 1),0)",
-        params![scope.as_str(), id],
-        |row| row.get(0),
+#[rustfmt::skip]
+#[allow(dead_code, reason = "Reylo generates additional query methods")]
+#[allow(clippy::clone_on_copy, reason = "Reylo 0.13 clones borrowed query parameters")]
+#[path = "queries.rs"]
+mod queries;
+
+// Live publishers use a synchronous callback. The writer owns an independent
+// runtime so the callback can wait for durable storage even on a Tokio worker.
+pub(super) struct Writer {
+    requests: mpsc::Sender<Request>,
+}
+
+enum Request {
+    Head(
+        ConversationScope,
+        String,
+        mpsc::SyncSender<sqlx::Result<u64>>,
+    ),
+    Record(Box<Envelope>, mpsc::SyncSender<sqlx::Result<()>>),
+}
+
+fn writer_closed() -> sqlx::Error {
+    sqlx::Error::Protocol("Chat stream writer closed".into())
+}
+
+impl Writer {
+    pub(super) fn open(path: &Path) -> sqlx::Result<Self> {
+        let (requests, receiver) = mpsc::channel();
+        let (ready, startup) = mpsc::sync_channel(1);
+        let path = path.to_owned();
+        std::thread::Builder::new()
+            .name("chat-stream-writer".into())
+            .spawn(move || {
+                let started = (|| {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    let db = runtime.block_on(open_writer(&path))?;
+                    Ok::<_, sqlx::Error>((runtime, db))
+                })();
+                match started {
+                    Ok((runtime, mut db)) => {
+                        if ready.send(Ok(())).is_err() {
+                            return;
+                        }
+                        for request in receiver {
+                            match request {
+                                Request::Head(scope, id, reply) => {
+                                    let _ = reply.send(runtime.block_on(head(
+                                        &mut db,
+                                        scope.as_str(),
+                                        &id,
+                                    )));
+                                }
+                                Request::Record(event, reply) => {
+                                    let _ = reply.send(runtime.block_on(record(&mut db, &event)));
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                    }
+                }
+            })?;
+        startup.recv().map_err(|_| writer_closed())??;
+        Ok(Self { requests })
+    }
+
+    pub(super) fn head(&self, scope: ConversationScope, id: &str) -> sqlx::Result<u64> {
+        self.request(|reply| Request::Head(scope, id.to_owned(), reply))
+    }
+
+    pub(super) fn record(&self, event: &Envelope) -> sqlx::Result<()> {
+        self.request(|reply| Request::Record(Box::new(event.clone()), reply))
+    }
+
+    fn request<T>(
+        &self,
+        build: impl FnOnce(mpsc::SyncSender<sqlx::Result<T>>) -> Request,
+    ) -> sqlx::Result<T> {
+        let (reply, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(build(reply))
+            .map_err(|_| writer_closed())?;
+        result.recv().map_err(|_| writer_closed())?
+    }
+}
+
+async fn open_writer(path: &Path) -> sqlx::Result<SqliteConnection> {
+    let mut db = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(path)
+            .busy_timeout(Duration::from_millis(250)),
     )
+    .await?;
+    sqlx::query(
+        "SELECT scope, conversation, turn, seq, last_seq, envelope FROM chat_stream_events LIMIT 0",
+    )
+    .execute(&mut db)
+    .await?;
+    Ok(db)
 }
 
-fn encode(event: &Envelope) -> Result<String> {
-    serde_json::to_string(event)
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+async fn head(db: &mut SqliteConnection, scope: &str, conversation: &str) -> sqlx::Result<u64> {
+    let row = queries::read_head::Query {
+        scope,
+        conversation,
+    }
+    .run(db)
+    .await?;
+    u64::try_from(row.cursor).map_err(|error| sqlx::Error::Decode(Box::new(error)))
 }
 
-fn decode(json: &str) -> Result<Envelope> {
-    serde_json::from_str(json).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
-    })
+fn encode(event: &Envelope) -> sqlx::Result<String> {
+    serde_json::to_string(event).map_err(|error| sqlx::Error::Encode(Box::new(error)))
 }
 
-pub(super) fn record(db: &Connection, event: &Envelope) -> Result<()> {
+async fn record(db: &mut SqliteConnection, event: &Envelope) -> sqlx::Result<()> {
     let scope = event.scope.as_str();
-    if let Event::TextDelta { delta } = &event.event {
-        let previous: Option<(u64, String)> = db
-            .query_row(
-                "SELECT seq,envelope FROM (
-                SELECT seq,envelope,turn,last_seq FROM chat_stream_events
-                WHERE scope=?1 AND conversation=?2 ORDER BY seq DESC LIMIT 1
-             ) WHERE turn=?3 AND last_seq=?4",
-                params![scope, event.id, event.turn_id, event.seq - 1],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if let Some((seq, json)) = previous {
-            let mut previous = decode(&json)?;
-            if let Event::TextDelta { delta: text } = &mut previous.event
-                && text.len() + delta.len() <= 8192
-            {
-                text.push_str(delta);
-                db.execute(
-                    "UPDATE chat_stream_events SET last_seq=?4,envelope=?5
-                     WHERE scope=?1 AND conversation=?2 AND seq=?3",
-                    params![scope, event.id, seq, event.seq, encode(&previous)?],
-                )?;
-                return Ok(());
+    let conversation = &event.id;
+    let turn = &event.turn_id;
+    let seq = i64::try_from(event.seq).map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
+    if let Event::TextDelta { delta } = &event.event
+        && let Some(row) = (queries::latest_delta::Query {
+            scope,
+            conversation,
+            turn,
+            previous_seq: seq - 1,
+        })
+        .run(&mut *db)
+        .await?
+    {
+        let mut previous: Envelope = serde_json::from_str(&row.envelope)
+            .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+        if let Event::TextDelta { delta: text } = &mut previous.event
+            && text.len() + delta.len() <= 8192
+        {
+            text.push_str(delta);
+            queries::extend_delta::Query {
+                scope,
+                conversation,
+                seq: row.seq,
+                last_seq: seq,
+                envelope: &encode(&previous)?,
             }
+            .run(db)
+            .await?;
+            return Ok(());
         }
     }
-    db.execute(
-        "INSERT INTO chat_stream_events(scope,conversation,turn,seq,last_seq,envelope)
-         VALUES(?1,?2,?3,?4,?4,?5)",
-        params![scope, event.id, event.turn_id, event.seq, encode(event)?],
-    )?;
+    queries::insert_event::Query {
+        scope,
+        conversation,
+        turn,
+        seq,
+        envelope: &encode(event)?,
+    }
+    .run(db)
+    .await?;
     Ok(())
 }
 
@@ -66,52 +175,55 @@ pub(super) struct Snapshot {
     pub(super) events: Vec<Envelope>,
 }
 
-pub(super) fn snapshot(
+pub(super) async fn snapshot(
     path: &Path,
     scope: ConversationScope,
     id: &str,
     before: Option<u64>,
-) -> Result<Snapshot> {
+) -> sqlx::Result<Snapshot> {
     const PAGE_TURNS: usize = 16;
     const PAGE_BYTES: usize = 1024 * 1024;
-    let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    db.busy_timeout(std::time::Duration::from_secs(2))?;
-    let tx = db.transaction()?;
-    let cursor = head(&tx, scope, id)?;
-    let mut turns = tx.prepare(
-        "SELECT turn,min(seq) AS first FROM chat_stream_events WHERE scope=?1 AND conversation=?2
-         GROUP BY turn HAVING first<?3 ORDER BY first DESC LIMIT ?4",
-    )?;
-    let candidates = turns
-        .query_map(
-            params![
-                scope.as_str(),
-                id,
-                before.unwrap_or(cursor + 1),
-                PAGE_TURNS + 1
-            ],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?)),
-        )?
-        .collect::<Result<Vec<_>>>()?;
-    let mut query = tx.prepare(
-        "SELECT envelope FROM chat_stream_events
-         WHERE scope=?1 AND conversation=?2 AND turn=?3 ORDER BY seq",
-    )?;
+    let mut db = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true)
+            .busy_timeout(Duration::from_secs(2)),
+    )
+    .await?;
+    let mut tx = db.begin().await?;
+    let scope = scope.as_str();
+    let cursor = head(&mut tx, scope, id).await?;
+    let before = i64::try_from(before.unwrap_or(cursor + 1))
+        .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
+    let candidates = queries::list_turns::Query {
+        scope,
+        conversation: id,
+        before,
+        limit: (PAGE_TURNS + 1) as i64,
+    }
+    .run(&mut *tx)
+    .await?;
     let mut events = Vec::new();
     let mut size = 0;
     let mut accepted = 0;
-    for (turn, _) in candidates.iter().take(PAGE_TURNS) {
+    for candidate in candidates.iter().take(PAGE_TURNS) {
+        let query = queries::read_turn_events::Query {
+            scope,
+            conversation: id,
+            turn: &candidate.turn,
+        };
+        let mut rows = query.stream(&mut *tx);
         let mut turn_events = Vec::new();
         let mut turn_size = 0;
-        for json in query.query_map(params![scope.as_str(), id, turn], |row| {
-            row.get::<_, String>(0)
-        })? {
-            let json = json?;
-            turn_size += json.len();
+        while let Some(row) = rows.try_next().await? {
+            turn_size += row.envelope.len();
             if turn_size + size > PAGE_BYTES {
                 break;
             }
-            turn_events.push(decode(&json)?);
+            turn_events.push(
+                serde_json::from_str::<Envelope>(&row.envelope)
+                    .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
+            );
         }
         if turn_size + size > PAGE_BYTES {
             if accepted == 0 {
@@ -127,10 +239,15 @@ pub(super) fn snapshot(
     }
     events.sort_unstable_by_key(|event| event.seq);
     let before = if accepted < candidates.len() {
-        accepted.checked_sub(1).map(|index| candidates[index].1)
+        accepted
+            .checked_sub(1)
+            .map(|index| u64::try_from(candidates[index].first))
+            .transpose()
+            .map_err(|error| sqlx::Error::Decode(Box::new(error)))?
     } else {
         None
     };
+    tx.commit().await?;
     Ok(Snapshot {
         cursor,
         before,
@@ -142,34 +259,46 @@ pub(super) fn snapshot(
 mod tests {
     use super::*;
 
-    #[test]
-    fn pages_whole_turns_and_keeps_the_stream_cursor_after_reopen() {
+    #[tokio::test]
+    async fn pages_whole_turns_and_keeps_the_stream_cursor_after_reopen() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("chat.sqlite3");
-        let db = Connection::open(&path).unwrap();
-        db.execute_batch(include_str!("../../sql/migrations/startup-chat-stream.sql"))
+        let mut db = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!("../../tests/fixtures/schema/chat-stream.sql"))
+            .execute(&mut db)
+            .await
             .unwrap();
+        db.close().await.unwrap();
+        let db = Writer::open(&path).unwrap();
         let scope = ConversationScope::Plan;
         for seq in 1_u64..=34 {
-            record(
-                &db,
-                &Envelope {
-                    scope,
-                    id: "captain".into(),
-                    turn_id: format!("turn-{}", seq.div_ceil(2)),
-                    seq,
-                    ts_ms: 1000 + seq,
-                    event: Event::TextDelta { delta: "x".into() },
-                },
-            )
+            db.record(&Envelope {
+                scope,
+                id: "captain".into(),
+                turn_id: format!("turn-{}", seq.div_ceil(2)),
+                seq,
+                ts_ms: 1000 + seq,
+                event: Event::TextDelta { delta: "x".into() },
+            })
             .unwrap();
         }
+        assert_eq!(db.head(scope, "captain").unwrap(), 34);
         drop(db);
-        let latest = snapshot(&path, scope, "captain", None).unwrap();
+        let reopened = Writer::open(&path).unwrap();
+        assert_eq!(reopened.head(scope, "captain").unwrap(), 34);
+        let latest = snapshot(&path, scope, "captain", None).await.unwrap();
         assert_eq!(latest.cursor, 34);
         assert_eq!(latest.before, Some(3));
         assert_eq!(latest.events.len(), 16);
-        let older = snapshot(&path, scope, "captain", latest.before).unwrap();
+        let older = snapshot(&path, scope, "captain", latest.before)
+            .await
+            .unwrap();
         assert_eq!(older.cursor, latest.cursor);
         assert_eq!(older.before, None);
         assert_eq!(older.events.len(), 1);
@@ -179,6 +308,7 @@ mod tests {
         );
         assert!(
             snapshot(&path, ConversationScope::Specify, "captain", None)
+                .await
                 .unwrap()
                 .events
                 .is_empty()

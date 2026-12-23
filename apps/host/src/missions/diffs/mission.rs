@@ -10,7 +10,7 @@ use axum::{
     http::StatusCode,
     response::Response,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use reylo::sqlx::{Connection as _, SqliteConnection};
 use sakti_mission_diff::{Limits, WorktreeIdentity};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 use crate::lifecycle_contract::{ReviewInput, ReviewedProject};
 
 use super::{
-    Error, LIMITS, Location, Result, Service, id, onboarding, response, same_common, stamp, store,
-    wire,
+    Error, LIMITS, Location, Result, Service, id, onboarding, queries, response, same_common,
+    stamp, store, wire,
 };
 
 const MAX_WORKERS: usize = 64;
@@ -59,57 +59,53 @@ struct Ledger {
 }
 
 impl Ledger {
-    fn read(db: &Connection, mission: &str, scope: &Scope) -> Result<Self> {
-        let tx = db.unchecked_transaction()?;
-        let build = tx
-            .query_row(
-                "SELECT g.build_id FROM mission_approvals a
-                   LEFT JOIN mission_delivery_gate g USING(mission_id)
-                  WHERE a.mission_id=?1",
-                [mission],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .ok_or(Error::MissionNotFound)?;
-        let projects = {
-            let mut statement = tx.prepare(
-                "SELECT p.project_id, coalesce(json_extract(p.project_json,'$.name'),p.project_id),
-                        m.state, m.base_commit, m.branch, m.directory_id, m.path, m.location
-                   FROM mission_members p
-                   LEFT JOIN build_members m ON m.build_id=?2 AND m.project_id=p.project_id
-                  WHERE p.mission_id=?1 ORDER BY p.ordinal",
-            )?;
-            statement
-                .query_map(params![mission, build], |row| {
-                    let ready = row.get::<_, Option<String>>(2)?.as_deref() == Some("ready");
-                    Ok(Project {
-                        id: row.get(0)?,
-                        name: row.get(1)?,
-                        tree: if ready {
-                            Some(Tree {
-                                base: row.get(3)?,
-                                branch: row.get(4)?,
-                                directory: row.get(5)?,
-                                path: row.get::<_, Option<String>>(6)?.map(PathBuf::from),
-                            })
-                        } else {
-                            None
-                        },
-                        location: row.get(7)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
+    async fn read(db: &mut SqliteConnection, mission_id: &str, scope: &Scope) -> Result<Self> {
+        let mut tx = db.begin().await?;
+        let build = queries::get_build::Query { mission_id }
+            .run(&mut *tx)
+            .await?
+            .ok_or(Error::MissionNotFound)?
+            .build_id;
+        let projects = queries::list_projects::Query {
+            mission_id,
+            build_id: build.as_deref(),
+        }
+        .run(&mut *tx)
+        .await?
+        .into_iter()
+        .map(|row| {
+            let tree = if row.state.as_deref() == Some("ready") {
+                Some(Tree {
+                    base: row.base_commit.ok_or(Error::StoreUnavailable)?,
+                    branch: row.branch.ok_or(Error::StoreUnavailable)?,
+                    directory: row.directory_id,
+                    path: row.path.map(PathBuf::from),
+                })
+            } else {
+                None
+            };
+            Ok(Project {
+                id: row.project_id,
+                name: row.name,
+                tree,
+                location: row.location,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
         let mut workers = match (build.as_deref(), scope) {
-            (Some(build), Scope::Mission) => Self::workers(&tx, build)?,
+            (Some(build), Scope::Mission) => Self::workers(&mut tx, build).await?,
             (Some(build), Scope::Worker(attempt)) => {
-                vec![Self::worker(&tx, build, attempt)?.ok_or(Error::WorktreeUnavailable)?]
+                vec![
+                    Self::worker(&mut tx, build, attempt)
+                        .await?
+                        .ok_or(Error::WorktreeUnavailable)?,
+                ]
             }
             _ => Vec::new(),
         };
         let incomplete = workers.len() > MAX_WORKERS;
         workers.truncate(MAX_WORKERS);
-        tx.commit()?;
+        tx.commit().await?;
         Ok(Self {
             build,
             projects,
@@ -118,80 +114,51 @@ impl Ledger {
         })
     }
 
-    fn worker(db: &Connection, build: &str, attempt: &str) -> Result<Option<Worker>> {
-        let row = db
-            .query_row(
-                "SELECT project_id,slice_id,base_commit,branch,directory_id,path
-               FROM lifecycle_worker_attempts WHERE build_id=?1 AND attempt_id=?2
-              UNION ALL
-             SELECT project_id,slice_id,base_commit,branch,directory_id,path
-               FROM slice_attempts WHERE build_id=?1 AND attempt_id=?2 AND state='prepared'
-              LIMIT 1",
-                params![build, attempt],
-                |row| {
-                    Ok(Worker {
-                        attempt: attempt.to_owned(),
-                        project: row.get(0)?,
-                        title: row.get(1)?,
-                        tree: Tree {
-                            base: row.get(2)?,
-                            branch: row.get(3)?,
-                            directory: row.get(4)?,
-                            path: row.get::<_, Option<String>>(5)?.map(PathBuf::from),
-                        },
-                    })
-                },
-            )
-            .optional()?;
-        Ok(row)
+    async fn worker(
+        db: &mut SqliteConnection,
+        build_id: &str,
+        attempt_id: &str,
+    ) -> Result<Option<Worker>> {
+        let row = queries::get_worker::Query {
+            build_id,
+            attempt_id,
+        }
+        .run(db)
+        .await?;
+        Ok(row.map(|row| Worker {
+            attempt: attempt_id.to_owned(),
+            project: row.project_id,
+            title: row.slice_id,
+            tree: Tree {
+                base: row.base_commit,
+                branch: row.branch,
+                directory: row.directory_id,
+                path: Some(PathBuf::from(row.path)),
+            },
+        }))
     }
 
-    fn workers(db: &Connection, build: &str) -> Result<Vec<Worker>> {
-        let mut query = db.prepare(
-            "WITH candidates AS (
-                 SELECT w.attempt_id,w.project_id,w.slice_id,w.base_commit,w.branch,w.directory_id,w.path
-                   FROM lifecycle_current_workers c
-                   JOIN lifecycle_worker_attempts w USING(attempt_id,build_id,slice_id,project_id)
-                  WHERE c.build_id=?1
-                 UNION ALL
-                 SELECT a.attempt_id,a.project_id,a.slice_id,a.base_commit,a.branch,a.directory_id,a.path
-                   FROM slice_attempts a
-                  WHERE a.build_id=?1 AND a.state='prepared'
-                    AND NOT EXISTS (SELECT 1 FROM lifecycle_current_workers c
-                                     WHERE c.build_id=a.build_id AND c.slice_id=a.slice_id)
-             ), declarations AS (
-                 SELECT entry.value FROM slice_generations g, json_each(g.graph,'$.slices') entry
-                  WHERE g.build_id=?1
-                 UNION ALL
-                 SELECT entry.value FROM lifecycle_rework r, json_each(r.graph_json) entry
-                  WHERE r.build_id=?1
-                 UNION ALL
-                 SELECT entry.value FROM toolkit_slice_changes t, json_each(t.replacements) entry
-                  WHERE t.build_id=?1 AND t.action='split'
-             )
-             SELECT c.attempt_id,c.project_id,
-                    coalesce((SELECT json_extract(value,'$.title') FROM declarations
-                               WHERE json_extract(value,'$.id')=c.slice_id LIMIT 1),c.slice_id),
-                    c.base_commit,c.branch,c.directory_id,c.path
-               FROM candidates c
-              WHERE NOT EXISTS (SELECT 1 FROM lifecycle_integrations i
-                                 WHERE i.build_id=?1 AND i.attempt_id=c.attempt_id)
-              ORDER BY c.project_id,c.slice_id,c.attempt_id LIMIT ?2",
-        )?;
-        let rows = query.query_map(params![build, (MAX_WORKERS + 1) as i64], |row| {
-            Ok(Worker {
-                attempt: row.get(0)?,
-                project: row.get(1)?,
-                title: row.get(2)?,
+    async fn workers(db: &mut SqliteConnection, build_id: &str) -> Result<Vec<Worker>> {
+        let rows = queries::list_workers::Query {
+            build_id,
+            limit: (MAX_WORKERS + 1) as i64,
+        }
+        .run(db)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| Worker {
+                attempt: row.attempt_id,
+                project: row.project_id,
+                title: row.title,
                 tree: Tree {
-                    base: row.get(3)?,
-                    branch: row.get(4)?,
-                    directory: row.get(5)?,
-                    path: row.get::<_, Option<String>>(6)?.map(PathBuf::from),
+                    base: row.base_commit,
+                    branch: row.branch,
+                    directory: row.directory_id,
+                    path: Some(PathBuf::from(row.path)),
                 },
             })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            .collect())
     }
 }
 
@@ -350,25 +317,23 @@ enum Scope {
     Review(String),
 }
 
-fn review_input(
-    db: &Connection,
+async fn review_input(
+    db: &mut SqliteConnection,
     scope: &Scope,
     build: Option<&str>,
 ) -> Result<Option<ReviewInput>> {
-    let Scope::Review(review) = scope else {
+    let Scope::Review(review_id) = scope else {
         return Ok(None);
     };
-    let bytes: String = db
-        .query_row(
-            "SELECT r.input_json FROM lifecycle_state s
-           JOIN lifecycle_reviews r USING(build_id,review_id)
-          WHERE s.build_id=?1 AND s.review_id=?2 AND s.phase='in_review'",
-            params![build, review],
-            |row| row.get(0),
-        )
-        .optional()?
-        .ok_or(Error::ChangedDuringRead)?;
-    serde_json::from_str(&bytes)
+    let build_id = build.ok_or(Error::ChangedDuringRead)?;
+    let row = queries::get_review::Query {
+        build_id,
+        review_id,
+    }
+    .run(db)
+    .await?
+    .ok_or(Error::ChangedDuringRead)?;
+    serde_json::from_str(&row.input_json)
         .map(Some)
         .map_err(|_| Error::DiffFailed)
 }
@@ -391,16 +356,17 @@ pub(super) async fn snapshot(
         .await
         .map_err(|_| Error::DiffTimeout)?
         .map_err(|_| Error::DiffFailed)?;
-    tokio::task::spawn_blocking(move || {
+    tokio::spawn(async move {
         let _permit = permit;
-        let db = store::connect(&service.data)?;
+        let mut db = store::connect(&service.data).await?;
         if matches!(scope, Scope::Mission)
-            && let Some(snapshot) = onboarding::git_snapshot(&db, &service, &mission, deadline)?
+            && let Some(snapshot) =
+                onboarding::git_snapshot(&mut db, &service, &mission, deadline).await?
         {
             return Ok(response(StatusCode::OK, snapshot));
         }
-        let before = Ledger::read(&db, &mission, &scope)?;
-        let review = review_input(&db, &scope, before.build.as_deref())?;
+        let before = Ledger::read(&mut db, &mission, &scope).await?;
+        let review = review_input(&mut db, &scope, before.build.as_deref()).await?;
         if let Some(review) = &review
             && (review.build.mission_id != mission
                 || review.projects.len() != before.projects.len()
@@ -414,44 +380,44 @@ pub(super) async fn snapshot(
             return Err(Error::ChangedDuringRead);
         }
         let root = service.data.join("missions").join(&mission);
-        let mut reader = Reader {
-            service: &service,
-            deadline,
-            entries: MAX_ENTRIES,
-            bytes: PATCH_BUDGET,
-        };
-        let projects: Vec<_> = before
-            .projects
-            .iter()
-            .filter(|project| {
-                !matches!(scope, Scope::Worker(_))
-                    || before
-                        .workers
-                        .iter()
-                        .any(|worker| worker.project == project.id)
-            })
-            .filter_map(|project| {
-                let reviewed = if let Some(review) = &review {
-                    Some(
-                        review
-                            .projects
+        let worker_only = matches!(scope, Scope::Worker(_));
+        let (before, review, projects) = tokio::task::spawn_blocking(move || {
+            let mut reader = Reader {
+                service: &service,
+                deadline,
+                entries: MAX_ENTRIES,
+                bytes: PATCH_BUDGET,
+            };
+            let projects: Vec<_> = before
+                .projects
+                .iter()
+                .filter(|project| {
+                    !worker_only
+                        || before
+                            .workers
                             .iter()
-                            .find(|entry| entry.project_id == project.id)?,
-                    )
-                } else {
-                    None
-                };
-                Some(reader.project(
-                    project,
-                    &before.workers,
-                    &root,
-                    reviewed,
-                    matches!(scope, Scope::Worker(_)),
-                ))
-            })
-            .collect();
-        if before != Ledger::read(&db, &mission, &scope)?
-            || review != review_input(&db, &scope, before.build.as_deref())?
+                            .any(|worker| worker.project == project.id)
+                })
+                .filter_map(|project| {
+                    let reviewed = if let Some(review) = &review {
+                        Some(
+                            review
+                                .projects
+                                .iter()
+                                .find(|entry| entry.project_id == project.id)?,
+                        )
+                    } else {
+                        None
+                    };
+                    Some(reader.project(project, &before.workers, &root, reviewed, worker_only))
+                })
+                .collect();
+            (before, review, projects)
+        })
+        .await
+        .map_err(|_| Error::DiffFailed)?;
+        if before != Ledger::read(&mut db, &mission, &scope).await?
+            || review != review_input(&mut db, &scope, before.build.as_deref()).await?
         {
             return Err(Error::ChangedDuringRead);
         }

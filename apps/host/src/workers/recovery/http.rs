@@ -7,6 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use reylo::sqlx::Connection as _;
 use serde::Serialize;
 use serde_json::json;
 use std::path::PathBuf;
@@ -62,18 +63,13 @@ async fn recovery(
     {
         return Err(ReadError::Invalid);
     }
-    let value = tokio::task::spawn_blocking(move || {
-        let file = root.join("host.sqlite3");
-        if !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
-            return Err(ReadError::Store);
-        }
-        let mut db = db::open(file, db::Policy::Observation)?;
-        let tx = db.transaction()?;
-        let result = store::read(&tx, &mid, &sid, aid)?;
-        tx.commit()?;
-        Ok(result)
-    })
-    .await
-    .map_err(|_| ReadError::Store)??;
+    let file = root.join("host.sqlite3");
+    if !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Err(ReadError::Store);
+    }
+    let mut db = db::connect_sqlite(&file, db::Policy::Observation).await?;
+    let mut tx = db.begin().await?;
+    let value = store::read(&mut tx, &mid, &sid, aid).await?;
+    tx.commit().await?;
     Ok(response(StatusCode::OK, value))
 }
