@@ -169,11 +169,11 @@ nix develop -c forge test --locked -p sakti-host --test agent_toolkits -- \
 
 ## Read Host logs
 
-`./scripts/dev.sh` keeps Host data under `${XDG_DATA_HOME:-$HOME/.local/share}/sakti-code/` unless `SAKTI_HOST_DATA_DIR` is set. It prints the log path and captures Host stderr in `host.ndjson` under `${XDG_STATE_HOME:-$HOME/.local/state}/sakti-code/dev/`. The next dev Host launch moves that file to `host.previous.ndjson`, replacing the older run. Client output stays in the terminal. Stop any Host already running on port 47735 before starting dev.
+`./scripts/dev.sh` keeps Host data under `${XDG_DATA_HOME:-$HOME/.local/share}/sakti-code/` unless `SAKTI_HOST_DATA_DIR` is set. It prints the log path and captures Host stderr in `host.ndjson` under `${XDG_STATE_HOME:-$HOME/.local/state}/sakti-code/dev/`. The next dev Host launch moves that file to `host.previous.ndjson`, replacing the older run. Client output stays in the terminal. Dev launches gracefully replace a recognized Sakti instance on port 47735, including a suspended launch.
 
 For a production session, start the standalone `sakti-host` and open the packaged Client. They keep production state and logs under `~/.sakti/`. [Production data paths](architecture/data.md#host-data-directory)
 
-Run `./scripts/dev.sh --prod` to use the same Host database and Client state with a Forge debug build and the NSH development host. Stop the installed app first. This mode writes to your live data, uses `~/.sakti/logs/host.ndjson` through the Host's production logger, and captures NSH dev output in `~/.sakti/logs/client/dev.log`.
+Run `./scripts/dev.sh --prod` to use the same Host database and Client state with a Forge debug build and the NSH development host. This mode writes to your live data, uses `~/.sakti/logs/host.ndjson` through the Host's production logger, and captures NSH dev output in `~/.sakti/logs/client/dev.log`.
 
 The x86-64 Linux flake package builds the Host from the workspace lockfile and the NSH release runner from [its separate lockfile](../nix/client-Cargo.lock). When changing the NSH version or a native extension dependency, regenerate the runner with NSH in the default development shell and copy `apps/client/.nsh/rust/Cargo.lock` to `nix/client-Cargo.lock`. Run `nix build .#sakti` to check both production binaries.
 

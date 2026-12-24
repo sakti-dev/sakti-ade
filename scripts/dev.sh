@@ -84,6 +84,54 @@ host_ready() {
         [ "$marker" = "$dev_launch_id" ]
 }
 
+stop_previous_host() {
+    listeners=$(ss -H -ltnp "sport = :${host_address##*:}") ||
+        fail "Could not inspect listeners at $host_address."
+    [ -n "$listeners" ] || return 0
+
+    # Only replace a single Sakti listener visible to this user.
+    previous_pid=$(printf '%s\n' "$listeners" |
+        sed -n 's/.*users:(("sakti-host",pid=\([0-9][0-9]*\),fd=[0-9][0-9]*))$/\1/p')
+    case "$previous_pid" in
+        ''|*[!0-9]*) fail "Port $host_address is occupied by another process." ;;
+    esac
+    [ "$(printf '%s\n' "$listeners" | wc -l)" -eq 1 ] ||
+        fail "More than one process is listening on port ${host_address##*:}."
+    executable=$(readlink "/proc/$previous_pid/exe") || fail "Could not verify the existing Host."
+    case "$executable" in
+        */target/debug/sakti-host|*/target/debug/sakti-host' (deleted)'|/nix/store/*/bin/sakti-host) ;;
+        *) fail "The process at $host_address is not a recognized Sakti Host." ;;
+    esac
+
+    # A foreground Sakti launch owns its job group, including the desktop Client.
+    targets=$previous_pid
+    set -- $(ps -p "$previous_pid" -o ppid=,pgid=)
+    if [ "$#" -eq 2 ]; then
+        case "$(cat "/proc/$1/comm" 2>/dev/null || :)" in
+            dev.sh|sakti)
+                if [ "$1" = "$2" ]; then
+                    targets=-$1
+                else
+                    targets="$1 $(ps --ppid "$1" -o pid= || :)"
+                fi
+                ;;
+        esac
+    fi
+    printf 'Stopping previous Sakti instance at %s…\n' "$host_address"
+    # targets contains only process IDs from ps, or a single job group.
+    # shellcheck disable=SC2086
+    kill -TERM -- $targets 2>/dev/null || :
+    # A Ctrl+Z-suspended job cannot process SIGTERM until it resumes.
+    # shellcheck disable=SC2086
+    kill -CONT -- $targets 2>/dev/null || :
+    remaining=30
+    while state=$(ps -p "$previous_pid" -o stat=) && [ "${state#Z}" = "$state" ]; do
+        [ "$remaining" -gt 0 ] || fail "The previous Sakti Host did not exit after SIGTERM."
+        sleep 1
+        remaining=$((remaining - 1))
+    done
+}
+
 start_host() {
     case "${XDG_STATE_HOME:-}" in
         /*) state_dir=$XDG_STATE_HOME ;;
@@ -94,15 +142,12 @@ start_host() {
     else
         log_dir="$state_dir/sakti-code/dev"
     fi
-    (umask 077 && mkdir -p -- "$log_dir")
-    # Serialize rotation and startup across dev launches from different worktrees.
-    exec 9>>"$log_dir/launch.lock"
+    (umask 077 && mkdir -p -- "$log_dir" "$state_dir/sakti-code")
+    # Both modes share one address, so serialize replacement across both modes and worktrees.
+    exec 9>>"$state_dir/sakti-code/dev-launch.lock"
     flock -x 9
-    if curl --noproxy 127.0.0.1 --max-time 1 -fsS -o /dev/null \
-        "http://$host_address/v1/health" 2>/dev/null; then
-        fail "A Sakti Host is already running at $host_address. Stop it before starting dev."
-    fi
     forge build --locked --target-dir target -p sakti-host -p sakti-codemode-helper
+    stop_previous_host
     host_log="$log_dir/host.ndjson"
     if "$production"; then
         printf 'Host log: %s\n' "$host_log"
@@ -121,7 +166,6 @@ start_host() {
         sleep 1
         remaining=$((remaining - 1))
     done
-    exec 9>&-
 }
 
 start_development_host() {
@@ -150,11 +194,12 @@ if "$production"; then
         log=$1
         shift
         exec "$@" > >(tee -a -- "$log") 2>&1
-    ' bash "$client_log" "$nsh_binary" run apps/client --target linux --verbose &
+    ' bash "$client_log" "$nsh_binary" run apps/client --target linux --verbose 9>&- &
 else
-    "$nsh_binary" run apps/client --target linux &
+    "$nsh_binary" run apps/client --target linux 9>&- &
 fi
 client_pid=$!
+exec 9>&-
 client_status=0
 wait "$client_pid" || client_status=$?
 client_pid=

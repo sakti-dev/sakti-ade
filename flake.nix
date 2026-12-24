@@ -81,7 +81,7 @@
           inherit pkgs nshRuntimeLibraries nshCore nshBase nshLinux;
         };
       in {
-        devShells.default = shell [ pkgs.forge pkgs.uv pkgs.oxfmt pkgs.oxlint pkgs.util-linux production.reylo ] {
+        devShells.default = shell [ pkgs.forge pkgs.uv pkgs.oxfmt pkgs.oxlint pkgs.util-linux pkgs.iproute2 pkgs.procps production.reylo ] {
           CARGO = "${nshCargo}";
           SAKTI_CODEDB_BIN = "${production.codedb}/bin/codedb";
           # pkg-config inputs for the custom NSH Linux host and its GTK picker.
