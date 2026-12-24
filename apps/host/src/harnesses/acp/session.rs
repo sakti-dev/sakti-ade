@@ -579,6 +579,10 @@ pub(in super::super) async fn exchange_codemode(
         let frame_timeout = Duration::from_secs(630);
         let mut total = 0;
         let mut nonblank = false;
+        // ACP names no assistant-message boundary. Text emitted before the last
+        // tool call is narration; only the text after it can be the final report.
+        let mut final_segment = String::new();
+        let mut tool_mark = rpc.tool_updates;
         loop {
             match toolkits::active_timeout(frame_timeout, rpc.next(id))
                 .await
@@ -599,6 +603,11 @@ pub(in super::super) async fn exchange_codemode(
                         return Err(E::ReplyTooLarge);
                     }
                     nonblank |= !t.trim().is_empty();
+                    if rpc.tool_updates != tool_mark {
+                        tool_mark = rpc.tool_updates;
+                        final_segment.clear();
+                    }
+                    final_segment.push_str(&t);
                     if stream_text && !t.is_empty() {
                         crate::harnesses::turn::emit_text(input.tx, t)
                             .await
@@ -622,6 +631,17 @@ pub(in super::super) async fn exchange_codemode(
                     bridge.finish().await;
                     if grant.snapshot_rejected() {
                         return Err(E::Protocol);
+                    }
+                    // The prompt ended this turn successfully; publish the boundary
+                    // evidence now so an interrupted turn never claims a report. Text
+                    // that a later tool call superseded is narration, never a report.
+                    let settled_text = (rpc.tool_updates == tool_mark
+                        && !final_segment.trim().is_empty())
+                    .then(|| std::mem::take(&mut final_segment));
+                    if let Some(final_message) = settled_text
+                        && let Some((_, plan)) = grant.native_plan()
+                    {
+                        let _ = plan.final_message.set(final_message);
                     }
                     break;
                 }

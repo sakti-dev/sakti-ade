@@ -184,17 +184,25 @@ async fn accepted_partial_never_becomes_evidence_for_another_offer() {
     h.poll("/v1/plan", |v| v["turns"][0]["status"] == "completed")
         .await;
     let pool = db(&c).await;
-    let (child, op, record, partial, finalized): (String, String, String, String, bool) =
-        sqlx::query_as(
-            "SELECT x.child_id,x.attempt_id,x.state,x.reply,s.result_json IS NOT NULL FROM subagent_attempts x JOIN subagent_runs s ON x.child_id=s.id",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let (child, op, record, partial, finalized, report): (
+        String,
+        String,
+        String,
+        String,
+        bool,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT x.child_id,x.attempt_id,x.state,x.reply,s.result_json IS NOT NULL,x.final_report FROM subagent_attempts x JOIN subagent_runs s ON x.child_id=s.id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     pool.close().await;
     assert_eq!(record, "ambiguous");
     assert_eq!(partial, "partial only");
     assert!(!finalized);
+    // A provider failure after partial prose is never a final report.
+    assert_eq!(report, None);
     assert!(!c.0.join("parent-receipts").exists());
     let r=h.post(RESUME,&json!({"request_id":id(),"items":[{"scope":"subagent","mission_id":child,"attempt_id":op}]}),200).await;
     assert_ne!(r["results"][0]["outcome"], "resumed");
@@ -303,5 +311,195 @@ async fn pi_native_retry_keeps_the_completed_tool_result_in_the_same_turn() {
         fs::read_to_string(c.0.join("child-tool-effects")).unwrap(),
         "once\n"
     );
+    h.stop().await;
+}
+
+// The exact report the plan reproduces: longer than the Host's streamed preview
+// bound, with a Unicode finding that must survive delivery and storage intact.
+fn long_report() -> String {
+    let finding = "\n\nFINAL-FINDING: 报告完整送达 · the child retries the provider request once.";
+    let prefix = "Explore report\n\n";
+    let filler = 9015 - prefix.chars().count() - finding.chars().count();
+    let report = format!("{prefix}{}{finding}", "e".repeat(filler));
+    assert_eq!(report.chars().count(), 9015);
+    report
+}
+
+#[tokio::test]
+async fn background_explore_accepts_followup_and_publishes_one_durable_completion() {
+    let c = Case::new();
+    prepare(&c, "explore", true);
+    fs::write(c.0.join("background"), "").unwrap();
+    let h = start(&c).await;
+    let plan = h
+        .poll("/v1/plan", |v| v["turns"][0]["status"] == "completed")
+        .await;
+    assert_eq!(plan["turns"][0]["assistant_text"], "child delivered");
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !c.0.join("offered").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Host should offer one background prompt");
+
+    let followup = id();
+    h.post("/v1/plan/turns",&json!({"request_id":followup,"text":"check the background worker","project_ids":[],
+        "agent_selection":{"profile_id":null,"configuration":{"agent_id":"pi","model":"local/a","options":{}}}}),202).await;
+    let plan = h
+        .poll("/v1/plan", |v| v["turns"][1]["status"] == "completed")
+        .await;
+    assert_eq!(plan["turns"][1]["assistant_text"], "child delivered");
+    assert_eq!(
+        fs::read_to_string(c.0.join("offered"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    fs::write(c.0.join("release-background"), "").unwrap();
+    let pool = db(&c).await;
+    let terminal = "SELECT count(*) FROM chat_stream_events WHERE scope='plan'
+       AND json_extract(envelope,'$.event.type')='subagent_updated'
+       AND json_extract(envelope,'$.event.run.status')='completed'";
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while sqlx::query_scalar::<_, i64>(terminal)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            == 0
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Host should publish background completion after Captain settles");
+    pool.close().await;
+    h.stop().await;
+
+    let h = Host::start(&c).await;
+    let pool = db(&c).await;
+    let (status, report): (String, String) = sqlx::query_as(
+        "SELECT r.status,x.final_report FROM subagent_runs r
+         JOIN subagent_attempts x ON x.child_id=r.id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "completed");
+    assert_eq!(report, "Background findings");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(terminal)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        fs::read_to_string(c.0.join("offered"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    pool.close().await;
+    assert_eq!(
+        h.post("/v1/agents/pi/probe", &Value::Null, 200).await["status"],
+        "ready"
+    );
+    h.post("/v1/plan/turns",&json!({"request_id":id(),"text":"read the background report","project_ids":[],
+        "agent_selection":{"profile_id":null,"configuration":{"agent_id":"pi","model":"local/a","options":{}}}}),202).await;
+    let plan = h
+        .poll("/v1/plan", |v| v["turns"][2]["status"] == "completed")
+        .await;
+    assert_eq!(plan["turns"][2]["assistant_text"], "child delivered");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn explore_final_report_reaches_the_parent_whole_and_is_stored_apart_from_the_preview() {
+    let c = Case::new();
+    prepare(&c, "explore", true);
+    fs::write(c.0.join("long-report"), "").unwrap();
+    let h = start(&c).await;
+    let plan = h
+        .poll("/v1/plan", |v| v["turns"][0]["status"] == "completed")
+        .await;
+    // The parent script's own assertions passed, so it read the exact 9,015
+    // characters, its stable worker identity, and no streamed progress.
+    assert_eq!(plan["turns"][0]["assistant_text"], "child delivered");
+    let report = long_report();
+    // The tool result the parent actually received carries the whole report.
+    let raw = fs::read_to_string(c.0.join("parent-receipts")).unwrap();
+    let content: Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+    let delivered = content[0]["text"].as_str().unwrap();
+    assert!(delivered.contains(&report), "incomplete report inline");
+    assert!(!delivered.contains("Checking the child evidence"));
+    let pool = db(&c).await;
+    let (child, preview, stored, summary, truncated, worker): (
+        String,
+        String,
+        Option<String>,
+        String,
+        i64,
+        String,
+    ) = sqlx::query_as(
+        "SELECT x.child_id,x.reply,x.final_report,json_extract(s.result_json,'$.summary'),
+         json_extract(s.result_json,'$.truncated'),json_extract(s.result_json,'$.worker_id')
+         FROM subagent_attempts x JOIN subagent_runs s ON s.id=x.child_id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    // Progress stays in the child transcript, bounded by its preview, and is
+    // never mistaken for the report.
+    assert!(
+        preview.starts_with("Checking the child evidence"),
+        "{preview}"
+    );
+    assert!(preview.chars().count() <= 8192);
+    assert_ne!(preview, report);
+    assert_eq!(stored.as_deref(), Some(report.as_str()));
+    assert_eq!(summary, report);
+    assert_eq!(truncated, 0);
+    assert_eq!(worker, child);
+    let progress: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM chat_stream_events WHERE scope='subagent'
+         AND json_extract(envelope,'$.event.type')='text_delta'
+         AND json_extract(envelope,'$.event.delta') LIKE 'Checking the child evidence%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(progress >= 1, "child progress was not kept in child chat");
+    pool.close().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn empty_terminal_response_after_tool_use_is_never_a_final_report() {
+    let c = Case::new();
+    prepare(&c, "explore", true);
+    fs::write(c.0.join("empty-final"), "").unwrap();
+    let h = start(&c).await;
+    let plan = h
+        .poll("/v1/plan", |v| v["turns"][0]["status"] == "completed")
+        .await;
+    assert_eq!(plan["turns"][0]["assistant_text"], "child did not deliver");
+    let pool = db(&c).await;
+    let (record, preview, stored, finalized): (String, String, Option<String>, bool) =
+        sqlx::query_as(
+            "SELECT x.state,x.reply,x.final_report,s.result_json IS NOT NULL
+             FROM subagent_attempts x JOIN subagent_runs s ON s.id=x.child_id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    assert_eq!(preview, "");
+    assert_eq!(stored, None);
+    assert!(!finalized);
+    assert_ne!(record, "completed");
     h.stop().await;
 }

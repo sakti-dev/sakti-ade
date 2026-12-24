@@ -435,6 +435,22 @@ mod unified_cases {
         }
     }
     #[tokio::test]
+    async fn leader_can_list_workers_in_specify_and_build() {
+        let h = Case::new(1).await;
+        let list = r#"const page = await worker.list({});
+if (!Array.isArray(page.workers) || page.workers.length !== 0) {
+    throw Error("expected an empty Worker page: " + JSON.stringify(page));
+}
+return text(page);"#;
+        let (specify, _) = h.turn("human", LeaderPhase::Specify).await;
+        h.js(&specify, list).await;
+        h.finish(&specify).await;
+
+        h.approve(false).await;
+        let (build, _) = h.turn("human", LeaderPhase::Build).await;
+        h.js(&build, list).await;
+    }
+    #[tokio::test]
     async fn rev_zero_changes_and_reviewed_reuse_one_and_two_projects() {
         for n in [1, 2] {
             let h = Case::new(n).await;

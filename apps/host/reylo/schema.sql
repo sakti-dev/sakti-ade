@@ -1094,6 +1094,7 @@ CREATE TABLE subagent_attempts (
     prior TEXT UNIQUE REFERENCES subagent_attempts(attempt_id),
     state TEXT NOT NULL CHECK(state IN ('admitted','executing','pre_offer','ambiguous','cancelled','completed')),
     reply TEXT NOT NULL DEFAULT '',
+    final_report TEXT,
     blocker TEXT,
     witness TEXT CHECK(witness IS NULL OR json_valid(witness)),
     checkpoint TEXT CHECK(checkpoint IS NULL OR json_valid(checkpoint)),

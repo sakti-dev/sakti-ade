@@ -420,6 +420,10 @@ impl Rpc {
         }
         let mut answer = String::new();
         let mut streamed = String::new();
+        // Pi identifies the visible assistant message. Only a message that ends the
+        // turn carries the final report; an assistant message that yields to a tool
+        // is progress narration and never replaces it.
+        let mut final_message: Option<String> = None;
         let stream_text = !matches!(input.role, Some(roles::Route::Verify));
         let mut output_bytes = 0;
         let mut tool_executed = false;
@@ -580,6 +584,9 @@ impl Rpc {
                         }
                         answer.push_str(text);
                     }
+                    if message["stopReason"] == "stop" && !answer.trim().is_empty() {
+                        final_message = Some(answer.clone());
+                    }
                 }
                 Some("tool_execution_start") => {
                     let name = event["toolName"].as_str().ok_or(E::Protocol)?;
@@ -692,6 +699,13 @@ impl Rpc {
             crate::harnesses::turn::emit_text(input.tx, remaining.into())
                 .await
                 .map_err(|_| E::Cancelled)?;
+        }
+        // Publish the boundary evidence only after the whole turn settled and its
+        // final message was delivered, so a later failure cannot claim it.
+        if let Some(answer) = final_message
+            && let Some((_, plan)) = tools.and_then(|grant| grant.native_plan())
+        {
+            let _ = plan.final_message.set(answer);
         }
         Ok(())
     }

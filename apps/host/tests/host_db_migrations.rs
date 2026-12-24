@@ -76,6 +76,46 @@ async fn fresh_host_records_the_reylo_baseline_once() {
 }
 
 #[tokio::test]
+async fn final_report_migration_preserves_existing_subagent_history() {
+    let case = Case::empty();
+    let mut host = case.launch();
+    host.ready().await;
+    host.stop().await;
+
+    let mut db = case.db().await;
+    sqlx::raw_sql(
+        "ALTER TABLE subagent_attempts DROP COLUMN final_report;
+         DELETE FROM __reylo_migrations WHERE name LIKE '%_subagent_final_report.sql';
+         INSERT INTO subagent_runs(id,parent_scope,parent_id,preset,arguments,title,task,reply,status,started_ms,ended_ms)
+         VALUES('legacy-worker','plan','legacy-turn','explore','{}','Trace API','Trace API',
+                'Saved findings','completed',1,2);",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+
+    let mut host = case.launch();
+    host.ready().await;
+    host.stop().await;
+
+    let mut db = case.db().await;
+    let reply: String =
+        sqlx::query_scalar("SELECT reply FROM subagent_runs WHERE id='legacy-worker'")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+    assert_eq!(reply, "Saved findings");
+    let migrated: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('subagent_attempts') WHERE name='final_report')",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert!(migrated);
+}
+
+#[tokio::test]
 async fn managed_host_refuses_drift_before_provider_preflight() {
     let case = Case::empty();
     let mut host = case.launch();

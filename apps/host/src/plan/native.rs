@@ -41,6 +41,11 @@ pub(crate) struct NativePlan {
     pub previous: Option<Arc<Checkpoint>>,
     pub completed: Arc<OnceLock<Checkpoint>>,
     pub provider_error_detail: Arc<OnceLock<String>>,
+    // The provider's complete visible final assistant message for this turn,
+    // set only where the adapter can prove the message boundary and the turn
+    // settled successfully. Progress narration, reasoning, an interrupted
+    // partial, or a failed turn's prose never reaches this slot.
+    pub final_message: Arc<OnceLock<String>>,
     pub delivery: Option<InstructionDelivery>,
     pub turn_context: Option<String>,
     pub refresh_reason: Option<String>,

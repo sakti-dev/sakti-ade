@@ -24,6 +24,10 @@ pub(super) struct Rpc {
     pub usage: Option<Value>,
     pub session_id: Option<String>,
     pub tools: Option<super::toolkits::Session>,
+    // Counts tool-call updates in this prompt. ACP names no message boundary, so
+    // the adapter treats visible text after the last tool call as the candidate
+    // final message and earlier text as narration.
+    pub tool_updates: usize,
 }
 impl Rpc {
     pub fn new(i: ChildStdin, o: ChildStdout) -> Self {
@@ -41,6 +45,7 @@ impl Rpc {
             usage: None,
             session_id: None,
             tools: None,
+            tool_updates: 0,
         }
     }
     pub async fn send(&mut self, msg: &Value) -> Result<(), Code> {
@@ -63,6 +68,7 @@ impl Rpc {
         self.prompt_request = (method == "session/prompt").then_some(id);
         self.retries = 0;
         self.bridge_mirrors.clear();
+        self.tool_updates = 0;
         if method == "session/prompt"
             && let Some(t) = &self.trace
         {
@@ -203,6 +209,9 @@ impl Rpc {
                                 .ok_or(Code::Protocol)?
                                 .to_owned(),
                         ));
+                    }
+                    Some("tool_call" | "tool_call_update") => {
+                        self.tool_updates = self.tool_updates.saturating_add(1)
                     }
                     _ => {}
                 }

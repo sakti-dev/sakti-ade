@@ -57,6 +57,9 @@ struct Active<'a> {
     complete: bool,
     saw_codemode_tool: bool,
     text: String,
+    // The last completed agent message, which Codex reports whole. Narration that
+    // precedes a tool call is a separate item and never the final report.
+    final_message: Option<String>,
     summary_bytes: usize,
     continuity: bool,
     compaction: Option<String>,
@@ -74,6 +77,22 @@ impl Active<'_> {
     }
 
     fn check(&mut self, item: &Value, policy: Policy, completed: bool) -> Result<bool, E> {
+        // A completed tool call after an agent message supersedes that message as
+        // narration, so it can never stand as the turn's final report.
+        if completed
+            && matches!(
+                item["type"].as_str(),
+                Some(
+                    "commandExecution"
+                        | "fileChange"
+                        | "webSearch"
+                        | "mcpToolCall"
+                        | "dynamicToolCall"
+                )
+            )
+        {
+            self.final_message = None;
+        }
         if policy.is_codemode() && item["type"] == "dynamicToolCall" {
             token(&item["id"])?;
             // No dynamic tools are registered. This item describes the request
@@ -111,6 +130,15 @@ impl Active<'_> {
                 ));
             }
             return Ok(false);
+        }
+        // A completed agent message is whole in the provider's own framing, so the
+        // last one is the visible final message and earlier ones are narration.
+        if completed
+            && item["type"] == "agentMessage"
+            && let Some(text) = item["text"].as_str()
+            && !text.trim().is_empty()
+        {
+            self.final_message = Some(text.to_owned());
         }
         check_item(item, policy)
     }
@@ -433,6 +461,7 @@ impl Client {
             complete: false,
             saw_codemode_tool: false,
             text: String::new(),
+            final_message: None,
             summary_bytes: 0,
             continuity: self.continuity,
             compaction: None,
@@ -509,6 +538,14 @@ impl Client {
                 if self.continuity {
                     self.compaction_id = active.compaction;
                     self.completed_turn = active.id;
+                }
+                // Publish the boundary evidence only for the turn that actually
+                // completed, so a later failure cannot claim a final report.
+                if let Some(grant) = accepted_grant
+                    && let Some(text) = active.final_message.take()
+                    && let Some((_, plan)) = grant.native_plan()
+                {
+                    let _ = plan.final_message.set(text);
                 }
                 return Ok(active.text);
             }

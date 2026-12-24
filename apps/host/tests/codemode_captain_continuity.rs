@@ -162,6 +162,34 @@ fn log(case: &Case) -> Vec<Value> {
         .collect()
 }
 #[tokio::test]
+async fn captain_can_list_workers_before_any_are_launched() {
+    let case = Case::new();
+    install(&case);
+    fs::write(
+        case.0.join("scope-check"),
+        r#"const page = await worker.list({});
+if (!Array.isArray(page.workers) || page.workers.length !== 0) {
+    throw Error("expected an empty Worker page: " + JSON.stringify(page));
+}
+return text(page);"#,
+    )
+    .unwrap();
+    let host = Host::start(&case).await;
+    assert_eq!(
+        host.post("/v1/agents/pi/probe", &Value::Null, 200).await["status"],
+        "ready"
+    );
+    assert_eq!(
+        send(&host, MODEL_A, "Any workers running?").await["status"],
+        "completed"
+    );
+    assert_eq!(
+        fs::read_to_string(case.0.join("tool-runs")).unwrap(),
+        "run\n"
+    );
+    host.stop().await;
+}
+#[tokio::test]
 async fn stop_targets_only_the_running_captain_turn_and_releases_admission() {
     let case = Case::new();
     install(&case);

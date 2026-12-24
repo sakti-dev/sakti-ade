@@ -8,7 +8,10 @@ use crate::{
             self,
             codemode::{
                 CodemodeRegistry,
-                catalog::{doc, documented, object, provider_list_doc},
+                catalog::{
+                    WORKER_OBSERVATION_TOOLS, doc, documented, object, provider_list_doc,
+                    worker_observation_doc,
+                },
                 declarations::ToolDoc,
                 port::*,
                 roles::CodemodeRole,
@@ -268,6 +271,19 @@ impl CaptainDispatcher {
             .map_err(|_| "Store unavailable")?
         {
             return Err("Captain grant revoked".into());
+        }
+        if WORKER_OBSERVATION_TOOLS.contains(&name) {
+            drop(db);
+            return toolkits::worker_observation::observe(
+                &self.host.root(),
+                Scope::Plan,
+                &turn,
+                None,
+                &scoped,
+                name,
+                a,
+            )
+            .await;
         }
         match name {
             "project.list" if fields(&a, &[], &[]) => Ok(json!({
@@ -540,6 +556,7 @@ impl DomainDispatcher for CaptainDispatcher {
             NAMES
                 .iter()
                 .copied()
+                .chain(WORKER_OBSERVATION_TOOLS)
                 .filter(|name| {
                     self.scope.is_empty()
                         || !matches!(*name, "project.register" | "project.init" | "project.clone")
@@ -556,6 +573,9 @@ impl DomainDispatcher for CaptainDispatcher {
             .map(|n| {
                 if n == "provider.list" {
                     return provider_list_doc();
+                }
+                if let Some(doc) = worker_observation_doc(&n) {
+                    return doc;
                 }
                 let (copy, schema) = match n.as_str() {
                     "project.list" => (tool_prompts::captain::PROJECT_LIST, object("")),
@@ -581,7 +601,7 @@ impl DomainDispatcher for CaptainDispatcher {
                     "skill.list" => (tool_prompts::captain::SKILL_LIST, object("offset?:n")),
                     "subagent.run" => (
                         tool_prompts::captain::SUBAGENT_RUN,
-                        object("preset:s task:s projects?:s[] paths?:s[] title?:s handoff?:s provider?:s model?:s"),
+                        object("preset:s task:s projects?:s[] paths?:s[] title?:s handoff?:s provider?:s model?:s background?:b"),
                     ),
                     _ => {
                         return doc(

@@ -171,6 +171,7 @@ async fn plan_grant_current_sqlx(
     db: &mut SqliteConnection,
     operation: &str,
     selection: &str,
+    background: bool,
 ) -> sqlx::Result<bool> {
     let installed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='captain_attempts')",
@@ -178,6 +179,9 @@ async fn plan_grant_current_sqlx(
     .fetch_one(&mut *db)
     .await?;
     if !installed {
+        if background {
+            return Ok(false);
+        }
         return sqlx::query_scalar(PLAN_LEGACY_GRANT)
             .bind(operation)
             .bind(selection)
@@ -187,15 +191,18 @@ async fn plan_grant_current_sqlx(
     let row: Option<(String, Option<String>)> = sqlx::query_as(
         "SELECT a.logical_id,a.registry_revision FROM captain_attempts a
          JOIN plan_turns t ON t.request_id=a.logical_id JOIN plan_answer_selections s USING(request_id)
-         WHERE a.attempt_id=? AND t.status='running' AND s.selection_json=?",
+         WHERE a.attempt_id=?1 AND s.selection_json=?2
+           AND (t.status='running' OR (?3 AND t.status='completed'))",
     )
     .bind(operation)
     .bind(selection)
+    .bind(background)
     .fetch_optional(&mut *db)
     .await?;
     match row {
         Some((id, Some(revision))) => Ok(plan_registry_revision_sqlx(db, &id).await? == revision),
         Some((_id, None)) => Ok(false),
+        None if background => Ok(false),
         None => {
             // Only legacy fixture/legacy rows, never a superseded physical attempt.
             let owns: bool = sqlx::query_scalar(
@@ -217,7 +224,8 @@ async fn plan_grant_current_sqlx(
 }
 const PARENT_STAMP_PLAN: &str =
     "SELECT json_array(a.logical_id,a.attempt_id,a.registry_revision,a.inputs_revision,
-                a.project_ids,a.position) FROM captain_attempts a WHERE a.attempt_id=?";
+                a.project_ids,CASE WHEN ?2 THEN NULL ELSE a.position END)
+     FROM captain_attempts a WHERE a.attempt_id=?1";
 const PARENT_STAMP_ONBOARDING: &str = "SELECT json_array(m.mission_id,p.project_id,
             json_extract(p.document,'$.attempt'),json_extract(p.document,'$.branch'),json_extract(p.document,'$.base_commit'),
             json_extract(p.document,'$.worktree_identity'),json_extract(p.document,'$.permission_mode'),
@@ -235,27 +243,35 @@ const PARENT_STAMP_SPECIFY: &str = "SELECT json_array(t.turn_id,t.mission_id,a.c
             coalesce(s.resume_required,0),s.blocker,p.mode) FROM specify_turns t JOIN mission_approvals a USING(mission_id)
             LEFT JOIN mission_delivery_gate g USING(mission_id) LEFT JOIN lifecycle_state s ON s.build_id=g.build_id
             LEFT JOIN mission_permission_modes p USING(mission_id)
-            WHERE t.turn_id=? AND t.selection=? AND t.state='running' AND t.cancel_requested=0";
+            WHERE t.turn_id=?1 AND t.selection=?2 AND t.cancel_requested=0
+              AND (t.state='running' OR (?3 AND t.state='completed'))";
 // Only this role's durable parent operation can supply authority; no attempt IDs
 // or paths from the recovery request are used to compose a provider grant.
-pub(super) async fn parent_stamp_sqlx(
+pub(super) async fn assignment_parent_stamp_sqlx(
     db: &mut SqliteConnection,
     scope: &str,
     parent: &str,
     selection: &str,
+    background: bool,
+    admitting: bool,
 ) -> sqlx::Result<Option<String>> {
+    let completed_allowed = background && !admitting;
     let raw: Option<String> = match scope {
         "plan" => {
-            if !plan_grant_current_sqlx(&mut *db, parent, selection).await? {
+            if !plan_grant_current_sqlx(&mut *db, parent, selection, completed_allowed).await? {
                 return Ok(None);
             }
+            // The final checkpoint advances the Captain's position at normal
+            // settlement. Background authority is bound to the originating
+            // attempt and registry instead of that mutable provider position.
             sqlx::query_scalar(PARENT_STAMP_PLAN)
                 .bind(parent)
+                .bind(background)
                 .fetch_optional(db)
                 .await?
-                .or_else(|| Some(json!(["legacy", parent, selection]).to_string()))
+                .or_else(|| (!background).then(|| json!(["legacy", parent, selection]).to_string()))
         }
-        "onboarding" => {
+        "onboarding" if !background => {
             sqlx::query_scalar(PARENT_STAMP_ONBOARDING)
                 .bind(parent)
                 .bind(selection)
@@ -266,6 +282,7 @@ pub(super) async fn parent_stamp_sqlx(
             sqlx::query_scalar(PARENT_STAMP_SPECIFY)
                 .bind(parent)
                 .bind(selection)
+                .bind(completed_allowed)
                 .fetch_optional(db)
                 .await?
         }
@@ -273,24 +290,47 @@ pub(super) async fn parent_stamp_sqlx(
     };
     Ok(raw.map(digest))
 }
-enum Admission {
+pub(super) enum Admission {
     Start,
     Replay(Value),
     ProviderDisabled,
 }
 
 impl Live {
+    fn background(&self) -> bool {
+        self.args["background"] == true
+    }
+
     pub(super) fn stopped(&self) -> bool {
         *self.cancel.borrow()
             || self.cancel.has_changed().is_err()
             || self.dropped.has_changed().is_err()
     }
     pub(super) async fn live(&self) -> bool {
-        !self.stopped()
-            && match &self.owner {
-                Some(fence) => fence.current().await,
-                None => false,
-            }
+        if self.stopped() {
+            return false;
+        }
+        if self.background() {
+            let Ok(mut db) = db::connect_sqlite(&self.db_path(), db::Policy::Observation).await
+            else {
+                return false;
+            };
+            return self.durable_sqlx(&mut db).await.unwrap_or(false)
+                && crate::agents::plan_runtime_enabled(
+                    &mut db,
+                    &self.selection.configuration.agent_id,
+                )
+                .await
+                .unwrap_or(false);
+        }
+        self.parent_live().await
+    }
+
+    async fn parent_live(&self) -> bool {
+        match &self.owner {
+            Some(fence) => fence.current().await,
+            None => false,
+        }
     }
     async fn stopped_event(&self) {
         let mut cancel = self.cancel.clone();
@@ -298,6 +338,17 @@ impl Live {
         tokio::select! {
             _ = cancel.wait_for(|v| *v) => {},
             _ = drop.changed() => {},
+            _ = async {
+                if !self.background() {
+                    std::future::pending::<()>().await;
+                }
+                loop {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if !self.live().await {
+                        break;
+                    }
+                }
+            } => {},
         }
     }
     pub(super) fn preset(&self) -> &str {
@@ -511,8 +562,15 @@ impl Live {
         // under its live fence; it never acquires a recovery witness.
         let parent_selection =
             serde_json::to_string(&self.parent_selection).map_err(|_| invalid_sqlx())?;
-        let current =
-            parent_stamp_sqlx(db, self.parent_scope.key(), &self.parent, &parent_selection).await?;
+        let current = assignment_parent_stamp_sqlx(
+            db,
+            self.parent_scope.key(),
+            &self.parent,
+            &parent_selection,
+            self.background(),
+            false,
+        )
+        .await?;
         Ok(current.as_deref() == Some(parent.as_str())
             && assignment == self.assignment()
             && self.current_scope().is_some_and(|v| v == scope))
@@ -545,11 +603,12 @@ impl Live {
             .fetch_optional(&mut *tx)
             .await?;
             if let Some((status, result, id, saved_ordinal)) = saved {
-                if saved_ordinal != ordinal {
+                if saved_ordinal != ordinal && !self.background() {
                     return Err(invalid_sqlx());
                 }
-                let Some(parent) =
-                    parent_stamp_sqlx(&mut *tx, scope, &self.parent, &parent_selection).await?
+                let Some(parent) = assignment_parent_stamp_sqlx(
+                    &mut *tx, scope, &self.parent, &parent_selection, self.background(), true,
+                ).await?
                 else {
                     return Err(invalid_sqlx());
                 };
@@ -565,16 +624,27 @@ impl Live {
                 .bind(&self.conversation)
                 .fetch_one(&mut *tx)
                 .await?;
-                if status != "completed" || !owns {
+                if !owns {
                     return Err(invalid_sqlx());
                 }
-                let value: Value = serde_json::from_str(&result.ok_or_else(invalid_sqlx)?)
+                if self.background() {
+                    return Ok(Admission::Replay(background_receipt(&id, &status)));
+                }
+                if status != "completed" {
+                    return Err(invalid_sqlx());
+                }
+                let mut value: Value = serde_json::from_str(&result.ok_or_else(invalid_sqlx)?)
                     .map_err(|_| invalid_sqlx())?;
                 if value["child_run_id"] != id
                     || !value["summary"].is_string()
                     || !value["truncated"].is_boolean()
                 {
                     return Err(invalid_sqlx());
+                }
+                // A receipt stored before the logical worker identity was carried
+                // still names the same run; replay keeps one stable shape.
+                if value.get("worker_id").is_none() {
+                    value["worker_id"] = json!(id);
                 }
                 return Ok(Admission::Replay(value));
             }
@@ -591,7 +661,23 @@ impl Live {
             if n >= MAX_CHILDREN as i64 {
                 return Err(invalid_sqlx());
             }
-            let stamp = parent_stamp_sqlx(&mut *tx, scope, &self.parent, &parent_selection)
+            if self.background() {
+                let open: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM subagent_runs s JOIN subagent_assignments a ON a.child_id=s.id
+                     WHERE s.parent_scope=?1 AND a.parent_conversation=?2 AND s.status='running'
+                       AND a.cancelled=0 AND json_extract(s.arguments,'$.background')=1",
+                )
+                .bind(scope)
+                .bind(&self.conversation)
+                .fetch_one(&mut *tx)
+                .await?;
+                if open >= MAX_CHILDREN as i64 {
+                    return Err(invalid_sqlx());
+                }
+            }
+            let stamp = assignment_parent_stamp_sqlx(
+                &mut *tx, scope, &self.parent, &parent_selection, self.background(), true,
+            )
                 .await?
                 .ok_or_else(invalid_sqlx)?;
             let policy_stamp = self.scope_stamp().ok_or_else(invalid_sqlx)?;
@@ -641,7 +727,8 @@ const GRANT_INSTALLED: &str =
 const GRANT_ASSIGNMENT: &str =
     "SELECT s.parent_scope,s.parent_id,a.parent_stamp,a.selection_json,a.current_attempt,
      coalesce(json_extract(s.arguments,'$.parent_selection_snapshot'),a.selection_json),
-     a.cancelled=0 AND s.status='running' AND x.state='executing' FROM subagent_assignments a
+     a.cancelled=0 AND s.status='running' AND x.state='executing',
+     coalesce(json_extract(s.arguments,'$.background'),0)=1 FROM subagent_assignments a
      JOIN subagent_runs s ON s.id=a.child_id JOIN subagent_attempts x ON x.attempt_id=a.current_attempt
      WHERE a.child_id=?";
 const GRANT_LEGACY: &str =
@@ -658,18 +745,25 @@ pub(crate) async fn grant_current_sqlx(
         .fetch_one(&mut *db)
         .await?;
     if installed {
-        let row: Option<(String, String, String, String, String, String, bool)> =
+        let row: Option<(String, String, String, String, String, String, bool, bool)> =
             sqlx::query_as(GRANT_ASSIGNMENT)
                 .bind(id)
                 .fetch_optional(&mut *db)
                 .await?;
-        if let Some((scope, parent, stamp, raw, current, parent_selection, ok)) = row {
+        if let Some((scope, parent, stamp, raw, current, parent_selection, ok, background)) = row {
             return Ok(ok
                 && current == op
                 && serde_json::to_string(selection).ok().as_ref() == Some(&raw)
-                && parent_stamp_sqlx(db, &scope, &parent, &parent_selection)
-                    .await?
-                    .as_deref()
+                && assignment_parent_stamp_sqlx(
+                    db,
+                    &scope,
+                    &parent,
+                    &parent_selection,
+                    background,
+                    false,
+                )
+                .await?
+                .as_deref()
                     == Some(stamp.as_str()));
         }
     }
@@ -745,28 +839,116 @@ async fn cancel_sqlx(l: &Live) -> Result<(), String> {
     .await
     .map_err(|_| "Child storage unavailable".into())
 }
+// The adapters bound visible output at 32 KiB. The final report is stored
+// separately from the streamed preview, whole, at that same bound.
+const MAX_FINAL_REPORT: usize = 32 * 1024;
+// One serialized Code Mode tool result, JSON escaping included. The durable
+// report is not bounded by this; only the foreground preview is.
+const MAX_RECEIPT: usize = 32 * 1024;
+fn bounded_report(text: &str) -> (String, bool) {
+    if text.len() <= MAX_FINAL_REPORT {
+        return (text.to_owned(), false);
+    }
+    let end = text.floor_char_boundary(MAX_FINAL_REPORT);
+    (text[..end].to_owned(), true)
+}
+
+/// Build the foreground `subagent.run` receipt. A trusted final report is
+/// delivered whole when it fits one tool result; otherwise the summary is a
+/// labelled head-and-tail preview that names the pinned `worker.read` call. The
+/// parent never receives a silently clipped report.
+fn receipt(
+    worker: &str,
+    attempt: &str,
+    provider: &str,
+    model: &Option<String>,
+    report: &str,
+    clipped: bool,
+    parent_scope: Scope,
+) -> Value {
+    let total = report.chars().count();
+    let can_read = matches!(parent_scope, Scope::Plan | Scope::Specify);
+    let label = if can_read {
+        format!(
+            "[output preview · {total} chars · read with worker.read({{worker_id:\"{worker}\", attempt_id:\"{attempt}\"}})]"
+        )
+    } else {
+        format!("[output preview · {total} chars · full output in the child conversation]")
+    };
+    let build = |summary: String, truncated: bool, read: bool| {
+        let mut value = json!({"summary": summary, "truncated": truncated,
+            "worker_id": worker, "child_run_id": worker, "attempt_id": attempt,
+            "provider": provider, "model": model});
+        if read && can_read {
+            value["report"] = json!({"tool": "worker.read", "worker_id": worker,
+                "attempt_id": attempt, "chars": total, "bytes": report.len()});
+        }
+        value
+    };
+    let serialized = |value: &Value| serde_json::to_string(value).map_or(usize::MAX, |s| s.len());
+    let full = build(report.to_owned(), clipped, false);
+    if serialized(&full) <= MAX_RECEIPT {
+        return full;
+    }
+    // The report outgrew one result, so bound only this preview. The durable
+    // report keeps every character the adapter delivered under its own limit.
+    let preview = |take: usize| {
+        if take == 0 {
+            return format!("{label}\n\n[…]");
+        }
+        let head = take * 3 / 5;
+        let tail = take - head;
+        let first: String = report.chars().take(head).collect();
+        let last: String = report.chars().skip(total - tail).collect();
+        format!("{label}\n\n{first}\n\n[… {total} chars · middle omitted …]\n\n{last}")
+    };
+    let mut fitting = 0usize;
+    let mut over = total;
+    while fitting + 1 < over {
+        let mid = (fitting + over) / 2;
+        if serialized(&build(preview(mid), true, true)) <= MAX_RECEIPT {
+            fitting = mid;
+        } else {
+            over = mid;
+        }
+    }
+    build(preview(fitting), true, true)
+}
 enum Finish {
     Complete(Value),
     Park,
     Failed(String),
 }
-pub(super) async fn run(
-    l: Arc<Live>,
-    mut incoming: mpsc::Receiver<(String, PiPreOffer)>,
-) -> Result<Value, String> {
-    if !l.live().await {
+pub(super) fn background_receipt(id: &str, status: &str) -> Value {
+    json!({"worker_id":id,"child_run_id":id,"status":status,"background":true})
+}
+
+pub(super) async fn admit(l: &Live, op: &str) -> Result<Admission, String> {
+    if l.stopped() || !l.parent_live().await {
         return Err("Parent stopped".into());
     }
-    let mut op = Uuid::new_v4().to_string();
-    match l
-        .reserve_sqlx(&op)
+    l.reserve_sqlx(op)
         .await
-        .map_err(|_| "Child storage unavailable")?
-    {
-        Admission::Replay(done) => return Ok(done),
-        Admission::ProviderDisabled => return Err("provider_disabled".into()),
-        Admission::Start => {}
+        .map_err(|_| "Child storage unavailable".into())
+}
+
+pub(super) async fn run(
+    l: Arc<Live>,
+    incoming: mpsc::Receiver<(String, PiPreOffer)>,
+) -> Result<Value, String> {
+    let op = Uuid::new_v4().to_string();
+    match admit(&l, &op).await? {
+        Admission::Replay(done) => Ok(done),
+        Admission::Start => run_admitted(l, incoming, op).await,
+        Admission::ProviderDisabled => Err("provider_disabled".into()),
     }
+}
+
+pub(super) async fn run_admitted(
+    l: Arc<Live>,
+    mut incoming: mpsc::Receiver<(String, PiPreOffer)>,
+    mut op: String,
+) -> Result<Value, String> {
     let key = (l.host.root(), l.id.clone());
     LIVE.lock()
         .map_err(|_| "Child owner unavailable")?
@@ -778,7 +960,20 @@ pub(super) async fn run(
         if !l.live().await {
             break;
         }
-        let result = execute(&l, &op, proof.take()).await?;
+        let result = match execute(&l, &op, proof.take()).await {
+            Ok(result) => result,
+            Err(error) if l.background() => {
+                if cancel_sqlx(&l).await.is_ok() {
+                    l.publish(
+                        ToolStatus::Interrupted,
+                        String::new(),
+                        Some(db::activity::now()),
+                    );
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         match result {
             Finish::Complete(v) => return Ok(v),
             Finish::Failed(reason) => return Err(reason),
@@ -948,6 +1143,21 @@ async fn execute(l: &Arc<Live>, op: &str, witness: Option<PiPreOffer>) -> Result
     _=l.stopped_event()=>{stop.send_replace(true);(true,both.await)},v=&mut both=>(false,v)};
     let live = !stopped && l.live().await;
     let ok = result.is_ok() && !reply.trim().is_empty();
+    // Only the provider's own final-message evidence is authoritative. An
+    // interrupted turn, a provider failure after partial prose, or an adapter
+    // with no provable boundary leaves this empty and the preview stands alone.
+    let final_report = native
+        .final_message
+        .get()
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| bounded_report(text));
+    // The parent reads the complete final report when the provider named one;
+    // otherwise the streamed preview is all the Host observed. The preview is
+    // never recorded as a final report.
+    let (report, clipped) = match &final_report {
+        Some((text, clipped)) => (text.as_str(), *clipped),
+        None => (reply.as_str(), truncated),
+    };
     let proof = if !replacement
         && l.selection.configuration.model.is_some()
         && l.pinned()
@@ -1012,8 +1222,23 @@ async fn execute(l: &Arc<Live>, op: &str, witness: Option<PiPreOffer>) -> Result
         } else {
             ("ambiguous", "failed")
         };
-        let value = json!({"summary":reply,"child_run_id":l.id,"truncated":truncated,
-            "provider":l.selection.configuration.agent_id,"model":l.selection.configuration.model});
+        // The foreground receipt stays inside one serialized Code Mode result. A
+        // report that outgrows it becomes a labelled preview plus the pinned read.
+        let value = receipt(
+            &l.id,
+            &op,
+            &l.selection.configuration.agent_id,
+            &l.selection.configuration.model,
+            report,
+            clipped,
+            l.parent_scope,
+        );
+        // Only trusted evidence is durable; a preview fallback never is.
+        let durable = if state == "completed" {
+            final_report.as_ref().map(|(text, _)| text.as_str())
+        } else {
+            None
+        };
         let (cp, position, progress) = if state == "completed"
             && let Some(cp) = native.completed.get()
         {
@@ -1031,7 +1256,7 @@ async fn execute(l: &Arc<Live>, op: &str, witness: Option<PiPreOffer>) -> Result
             (None, None, None)
         };
         let changed = sqlx::query(
-            "UPDATE subagent_attempts SET state=?2,reply=?3,witness=?4,checkpoint=?5,position=?6,continuity=?7,blocker=?9
+            "UPDATE subagent_attempts SET state=?2,reply=?3,witness=?4,checkpoint=?5,position=?6,continuity=?7,blocker=?9,final_report=?10
              WHERE attempt_id=?1 AND state='executing' AND EXISTS(SELECT 1 FROM subagent_assignments
              WHERE child_id=?8 AND current_attempt=?1 AND cancelled=0)",
         )
@@ -1044,6 +1269,9 @@ async fn execute(l: &Arc<Live>, op: &str, witness: Option<PiPreOffer>) -> Result
         .bind(progress)
         .bind(&l.id)
         .bind((state == "ambiguous").then_some(blocked))
+        // The report is recorded under this exact attempt, independently of the
+        // preview above, and only for a turn that settled as a success.
+        .bind(durable)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -1063,7 +1291,7 @@ async fn execute(l: &Arc<Live>, op: &str, witness: Option<PiPreOffer>) -> Result
         )
         .bind(&l.id)
         .bind(status)
-        .bind(&reply)
+        .bind(durable.unwrap_or(&reply))
         .bind((state == "completed").then(|| value.to_string()))
         .bind(ended_ms)
         .execute(tx)
@@ -1086,7 +1314,13 @@ async fn execute(l: &Arc<Live>, op: &str, witness: Option<PiPreOffer>) -> Result
         Finish::Failed(_) if !live => ToolStatus::Interrupted,
         _ => ToolStatus::Failed,
     };
-    l.publish(st, reply, Some(ended));
+    // The child card carries the trusted final report when the provider named one;
+    // an unfinished child keeps its streamed preview instead.
+    let shown = match (matches!(outcome, Finish::Complete(_)), &final_report) {
+        (true, Some((text, _))) => text.clone(),
+        _ => reply.clone(),
+    };
+    l.publish(st, shown, Some(ended));
     if !matches!(outcome, Finish::Park) {
         let _ = fs::remove_dir(cwd);
     }

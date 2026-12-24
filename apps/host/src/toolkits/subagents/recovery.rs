@@ -1,11 +1,12 @@
 use super::{
-    continuity::{Live, existing, invalid_sqlx, parent_stamp_sqlx, uuid},
+    continuity::{Live, assignment_parent_stamp_sqlx, existing, invalid_sqlx, uuid},
     *,
 };
 use crate::db::plan::RecoveryTarget;
 use reylo::sqlx::{self, SqliteConnection};
 
-const OBSERVE:&str="SELECT s.id,s.parent_scope,s.parent_id,a.current_attempt,a.selection_json,a.parent_stamp,x.state,x.witness,x.blocker,coalesce(json_extract(s.arguments,'$.parent_selection_snapshot'),a.selection_json)
+const OBSERVE:&str="SELECT s.id,s.parent_scope,s.parent_id,a.current_attempt,a.selection_json,a.parent_stamp,x.state,x.witness,x.blocker,coalesce(json_extract(s.arguments,'$.parent_selection_snapshot'),a.selection_json),
+    coalesce(json_extract(s.arguments,'$.background'),0)=1
     FROM subagent_assignments a JOIN subagent_runs s ON s.id=a.child_id JOIN subagent_attempts x ON x.attempt_id=a.current_attempt
     WHERE a.cancelled=0 AND s.status IN ('failed','interrupted') AND s.result_json IS NULL AND x.state NOT IN ('completed','cancelled')";
 struct Row {
@@ -19,6 +20,7 @@ struct Row {
     witness: Option<String>,
     reason: Option<String>,
     parent_selection: String,
+    background: bool,
 }
 type RowTuple = (
     String,
@@ -31,6 +33,7 @@ type RowTuple = (
     Option<String>,
     Option<String>,
     String,
+    bool,
 );
 fn row_from_tuple(t: RowTuple) -> Row {
     Row {
@@ -44,6 +47,7 @@ fn row_from_tuple(t: RowTuple) -> Row {
         witness: t.7,
         reason: t.8,
         parent_selection: t.9,
+        background: t.10,
     }
 }
 pub(super) async fn no_effects_sqlx(db: &mut SqliteConnection, op: &str) -> sqlx::Result<bool> {
@@ -62,9 +66,16 @@ impl Row {
         Ok(uuid(&self.id)
             && uuid(&self.op)
             && !self.stamp.is_empty()
-            && parent_stamp_sqlx(db, &self.scope, &self.parent, &self.parent_selection)
-                .await?
-                .as_deref()
+            && assignment_parent_stamp_sqlx(
+                db,
+                &self.scope,
+                &self.parent,
+                &self.parent_selection,
+                self.background,
+                false,
+            )
+            .await?
+            .as_deref()
                 == Some(self.stamp.as_str()))
     }
     fn proof(&self, root: &Path) -> Option<PiPreOffer> {

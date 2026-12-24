@@ -503,6 +503,8 @@ struct ChildSpec {
     handoff: Option<String>,
     provider: Option<String>,
     model: Option<String>,
+    #[serde(default)]
+    background: bool,
 }
 use super::codemode::{
     CodemodeRegistry,
@@ -703,6 +705,18 @@ async fn run_bound(
     }
     let spec: ChildSpec =
         serde_json::from_value(args.clone()).map_err(|_| "Invalid child arguments")?;
+    let background = spec.background;
+    if background
+        && (spec.preset != "explore" || !matches!(parent_scope, Scope::Plan | Scope::Specify))
+    {
+        return Err("Background execution is available for Explore from Captain and Leader".into());
+    }
+    if background && spec.paths.as_ref().is_some_and(|paths| !paths.is_empty()) {
+        return Err(
+            "Background Explore requires Project scope. Use foreground Explore for external paths."
+                .into(),
+        );
+    }
     let policy = Arc::new(child_policy(parent_policy, &spec)?);
     if !matches!(
         (parent_scope, parent_policy.role),
@@ -749,7 +763,7 @@ async fn run_bound(
     let id = Uuid::new_v4().to_string();
     let (wake, incoming) = mpsc::channel(1);
     let (life, dropped) = watch::channel(false);
-    let lease = Arc::new(continuity::Live {
+    let mut lease = continuity::Live {
         host: host.clone(),
         supervisor: supervisor.clone(),
         id,
@@ -768,9 +782,32 @@ async fn run_bound(
         wake,
         bind,
         started: db::activity::now(),
-    });
-    // Dropping the original tool call revokes its child. An HTTP receipt, alone, is not a parent.
-    let result = tokio::spawn(continuity::run(lease, incoming)).await;
+    };
+    if background {
+        // Keep the originating turn fence through admission. A normal Code Mode
+        // script exit drops its per-call lease, so admitted background work
+        // instead owns a lifetime checked against the durable parent record.
+        let op = Uuid::new_v4().to_string();
+        match continuity::admit(&lease, &op).await? {
+            continuity::Admission::Replay(receipt) => return Ok(receipt),
+            continuity::Admission::ProviderDisabled => return Err("provider_disabled".into()),
+            continuity::Admission::Start => {}
+        }
+        let receipt = continuity::background_receipt(&lease.id, "running");
+        let (owner_lifetime, detached) = watch::channel(false);
+        lease.cancel = detached;
+        tokio::spawn(async move {
+            let child_id = lease.id.clone();
+            let result = continuity::run_admitted(Arc::new(lease), incoming, op).await;
+            drop((owner_lifetime, life));
+            if let Err(error) = result {
+                tracing::warn!(event = "background_subagent_stopped", %child_id, %error);
+            }
+        });
+        return Ok(receipt);
+    }
+    // Dropping the original foreground call revokes its child.
+    let result = tokio::spawn(continuity::run(Arc::new(lease), incoming)).await;
     drop(life);
     result.map_err(|_| "Child supervisor interrupted".to_owned())?
 }

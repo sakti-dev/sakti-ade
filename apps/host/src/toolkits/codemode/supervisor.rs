@@ -965,7 +965,7 @@ impl Calls {
                             permit.send(HostToHelper::ToolResult{call_id,outcome});
                             continue;
                         };
-                        if name == "subagent.run" {
+                        if name == "subagent.run" && args["background"] != true {
                             r.clock.set_waiting(input, true).await?;
                             self.child_waits.insert(call_id);
                         }

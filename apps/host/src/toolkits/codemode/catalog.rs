@@ -119,6 +119,28 @@ pub(crate) fn provider_list_doc() -> ToolDoc {
     )
 }
 
+pub(crate) const WORKER_OBSERVATION_TOOLS: [&str; 3] =
+    ["worker.list", "worker.status", "worker.read"];
+
+pub(crate) fn worker_observation_doc(name: &str) -> Option<ToolDoc> {
+    let (copy, args) = match name {
+        "worker.list" => (tool_prompts::worker::OBSERVE_LIST, "cursor?:s"),
+        "worker.status" => (tool_prompts::worker::OBSERVE_STATUS, "worker_id:s"),
+        "worker.read" => (
+            tool_prompts::worker::OBSERVE_READ,
+            "worker_id:s attempt_id?:s cursor?:s",
+        ),
+        _ => return None,
+    };
+    Some(documented(
+        name,
+        Some("worker"),
+        copy,
+        object(args),
+        json!({}),
+    ))
+}
+
 pub(super) fn builtins() -> Vec<ToolDoc> {
     let rows = [
         (

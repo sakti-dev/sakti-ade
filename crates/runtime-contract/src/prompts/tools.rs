@@ -243,6 +243,12 @@ pub mod verify {
 }
 
 pub mod worker {
+    pub const OBSERVE_LIST: ToolCopy =
+        ToolCopy::from_markdown(include_str!("../../prompts/tools/worker/worker-list.md"));
+    pub const OBSERVE_STATUS: ToolCopy =
+        ToolCopy::from_markdown(include_str!("../../prompts/tools/worker/worker-status.md"));
+    pub const OBSERVE_READ: ToolCopy =
+        ToolCopy::from_markdown(include_str!("../../prompts/tools/worker/worker-read.md"));
     use super::ToolCopy;
 
     pub const CODEMODE_POLICY: &str = include_str!("../../prompts/tools/worker/codemode-policy.md");

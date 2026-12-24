@@ -12,6 +12,7 @@ mod skill_reader;
 mod snapshot;
 mod strict;
 pub(crate) mod subagents;
+pub(crate) mod worker_observation;
 pub(crate) mod workspace;
 
 #[cfg(test)]

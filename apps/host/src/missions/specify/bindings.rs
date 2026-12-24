@@ -17,7 +17,10 @@ use crate::{
             codemode::{
                 CodemodeRegistry,
                 approvals::{ApprovalBroker, ApprovalContext, parse_mode},
-                catalog::{manage_script_doc, provider_list_doc},
+                catalog::{
+                    WORKER_OBSERVATION_TOOLS, manage_script_doc, provider_list_doc,
+                    worker_observation_doc,
+                },
                 declarations::ToolDoc,
                 port::{self, CodemodePortConfig},
                 roles::CodemodeRole,
@@ -152,18 +155,16 @@ impl Run {
         if self.stamp.merge_fenced {
             return names;
         }
+        names.extend(WORKER_OBSERVATION_TOOLS);
         if self.rework.is_some() {
-            return vec![
-                "skill.read",
-                "skill.list",
-                "work_slice.propose_rework",
-                "work_slice.report_scope_hold",
-            ];
+            names.extend(["work_slice.propose_rework", "work_slice.report_scope_hold"]);
+            return names;
         }
         if matches!(self.stamp.delivery_phase.as_str(), "verify" | "in_review")
             && self.source == "human"
         {
-            return vec!["skill.read", "skill.list", "work_slice.propose_adjustment"];
+            names.push("work_slice.propose_adjustment");
+            return names;
         }
         match self.stamp.phase {
             LeaderPhase::Specify => {
@@ -571,7 +572,7 @@ fn description(name: &str) -> (&'static str, Value) {
         ),
         "subagent.run" => (
             tool_prompts::leader::SUBAGENT_RUN,
-            json!({"preset":{"enum":["explore","general"]},"task":{"type":"string"},"projects":{"type":"array"},"paths":{"type":"array"},"title":{"type":"string"},"handoff":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"}}),
+            json!({"preset":{"enum":["explore","general"]},"task":{"type":"string"},"projects":{"type":"array"},"paths":{"type":"array"},"title":{"type":"string"},"handoff":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"background":{"type":"boolean"}}),
         ),
         "specify.propose_references" => (
             tool_prompts::leader::SPECIFY_PROPOSE_REFERENCES,
@@ -726,6 +727,9 @@ impl DomainDispatcher for Run {
                 if name == "provider.list" {
                     return provider_list_doc();
                 }
+                if let Some(doc) = worker_observation_doc(&name) {
+                    return doc;
+                }
                 if name == "script.manage" {
                     return manage_script_doc();
                 }
@@ -804,6 +808,18 @@ impl DomainDispatcher for Run {
                 return Err("stale_leader_turn".into());
             }
             drop(db);
+            if WORKER_OBSERVATION_TOOLS.contains(&n) {
+                return crate::harnesses::toolkits::worker_observation::observe(
+                    &self.root,
+                    db::activity::Scope::Specify,
+                    &self.turn.turn.turn_id,
+                    Some(&self.turn.mission.mission_id),
+                    &[],
+                    n,
+                    a,
+                )
+                .await;
+            }
             if n == "script.manage" {
                 return crate::harnesses::toolkits::scripts::invoke_codemode(
                     self.root.clone(),

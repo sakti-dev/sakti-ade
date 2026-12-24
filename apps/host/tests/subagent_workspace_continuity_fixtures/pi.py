@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import socket
 import sys
+import time
 import uuid
 
 base = Path(__file__).resolve().parent
@@ -32,9 +33,21 @@ if "--system-prompt" in sys.argv:
     assert child or Path.cwd().name=="plan-cwd"
     assert "--no-builtin-tools" in sys.argv and "--no-context-files" in sys.argv
     session=Path(sys.argv[sys.argv.index("--session")+1])
-    assert not session.exists() or not session.read_text().strip()
-    sid=str(uuid.uuid4())
-    history=[{"type":"session", "version":3, "id":sid, "cwd":str(Path.cwd())}]
+    saved = session.read_text().strip() if session.exists() else ""
+    assert not saved or ((base/"background").exists() and not child)
+    history = [json.loads(line) for line in saved.splitlines()]
+    sid = history[0]["id"] if history else str(uuid.uuid4())
+    if not history:
+        history = [{"type":"session", "version":3, "id":sid, "cwd":str(Path.cwd())}]
+def long_report():
+    # Exactly the 9,015-character report the plan reproduces: longer than the
+    # Host's streamed preview bound, with a Unicode finding at the end.
+    finding = "\n\nFINAL-FINDING: 报告完整送达 · the child retries the provider request once."
+    prefix = "Explore report\n\n"
+    text = prefix + "e" * (9015 - len(prefix) - len(finding)) + finding
+    assert len(text) == 9015
+    return text
+
 for line in sys.stdin:
     r=json.loads(line)
     method=r["type"]
@@ -97,10 +110,84 @@ for line in sys.stdin:
             send({"type":"agent_end"})
             send({"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":100,
                   "errorMessage":"524 status code (no body)"})
-        reply="checked once"
+        if (base/"background").exists():
+            until = time.monotonic() + 60
+            while not (base/"release-background").exists() and time.monotonic() < until:
+                time.sleep(0.02)
+            assert (base/"release-background").exists()
+            send({"type":"tool_execution_start","toolName":"sakti_codemode"})
+            result = bridge("tools/call", {"name":"sakti_codemode",
+                "arguments":{"label":"Check evidence after parent settled","code":"return 7;"}})
+            assert result["structuredContent"]["status"] == "completed", result
+            send({"type":"tool_execution_end","toolName":"sakti_codemode"})
+            reply = "Background findings"
+        elif (base/"empty-final").exists():
+            # A tool ran, but the terminal assistant message is empty: there is no
+            # final report, only an attempt that must not claim one.
+            send({"type":"message_start","message":{"role":"assistant"}})
+            send({"type":"tool_execution_start","toolName":"sakti_codemode"})
+            result = bridge("tools/call",{"name":"sakti_codemode",
+                "arguments":{"label":"Check evidence","code":"return 2;"}})
+            assert result["structuredContent"]["status"] == "completed"
+            send({"type":"tool_execution_end","toolName":"sakti_codemode"})
+            reply = ""
+        elif (base/"long-report").exists():
+            # Progress narration, then a tool call, then a streamed final message.
+            # Only the text after the tool call is the final report.
+            text = long_report()
+            send({"type":"message_start","message":{"role":"assistant"}})
+            send({"type":"message_update","assistantMessageEvent":{"type":"text_delta",
+                  "delta":"Checking the child evidence before reporting."}})
+            send({"type":"tool_execution_start","toolName":"sakti_codemode"})
+            result = bridge("tools/call",{"name":"sakti_codemode",
+                "arguments":{"label":"Check evidence","code":"return 1;"}})
+            assert result["structuredContent"]["status"] == "completed"
+            send({"type":"tool_execution_end","toolName":"sakti_codemode"})
+            send({"type":"message_start","message":{"role":"assistant"}})
+            for i in range(0, len(text), 512):
+                send({"type":"message_update","assistantMessageEvent":{"type":"text_delta",
+                      "delta":text[i:i+512]}})
+            reply = text
+        else:
+            reply="checked once"
     else:
         preset=(base/"preset").read_text()
-        script='const c=await subagent.run({preset:'+json.dumps(preset)+',task:"compare the evidence",title:"My helper"}); if(c.summary!=="checked once") throw Error("unexpected"); return c.child_run_id;'
+        if (base/"background").exists():
+            if "read the background report" in r["message"]:
+                script = (
+                    'const page=await worker.list({});'
+                    'if(page.workers.length!==1) throw Error(JSON.stringify(page));'
+                    'const selected=page.workers[0];'
+                    'const report=await worker.read({worker_id:selected.worker_id,attempt_id:selected.attempt_id});'
+                    'if(report.source!=="report"||report.text!=="Background findings")'
+                    'throw Error(JSON.stringify(report)); return report.text;')
+            elif "check the background worker" in r["message"]:
+                script = (
+                    'const page=await worker.list({});'
+                    'if(page.workers.length!==1) throw Error(JSON.stringify(page));'
+                    'const status=await worker.status({worker_id:page.workers[0].worker_id});'
+                    'if(status.state!=="running") throw Error(JSON.stringify(status));'
+                    'return status.worker_id;')
+            else:
+                script = (
+                    'const args={preset:"explore",task:"compare the evidence",background:true};'
+                    'const first=await subagent.run(args);'
+                    'const again=await subagent.run(args);'
+                    'if(!first.background||first.status!=="running"||!first.worker_id||'
+                    'first.worker_id!==again.worker_id) throw Error(JSON.stringify([first,again]));'
+                    'return first.worker_id;')
+        elif (base/"long-report").exists():
+            # The parent must receive the whole final report inline, its identity
+            # stable across attempts, and no streamed progress.
+            script=('const c=await subagent.run({preset:'+json.dumps(preset)+',task:"compare the evidence",title:"My helper"});'
+                'if(c.summary.length!==9015) throw Error("length:"+c.summary.length);'
+                'if(!c.summary.endsWith("FINAL-FINDING: 报告完整送达 · the child retries the provider request once.")) throw Error("tail:"+c.summary.slice(-80));'
+                'if(c.summary.includes("Checking the child evidence")) throw Error("progress");'
+                'if(c.truncated) throw Error("truncated");'
+                'if(!c.worker_id||c.worker_id!==c.child_run_id) throw Error("worker_id");'
+                'return c.summary;')
+        else:
+            script='const c=await subagent.run({preset:'+json.dumps(preset)+',task:"compare the evidence",title:"My helper"}); if(c.summary!=="checked once") throw Error("unexpected"); return c.child_run_id;'
         send({"type":"tool_execution_start","toolName":"sakti_codemode"})
         result=bridge("tools/call",{"name":"sakti_codemode","arguments":{"label":"Check child evidence","code":script}})
         send({"type":"tool_execution_end","toolName":"sakti_codemode"})
@@ -111,6 +198,8 @@ for line in sys.stdin:
             with (base/"parent-receipts").open("a") as f:
                 print(json.dumps(result["content"]),file=f)
         if (base/"subscription-inactive").exists():
+            reply=result["content"][0]["text"]
+        elif (base/"background").exists() and not success:
             reply=result["content"][0]["text"]
         else:
             reply="child delivered" if success else "child did not deliver"
