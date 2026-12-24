@@ -8,6 +8,9 @@ mod builds;
 #[allow(dead_code, reason = "Standalone tests mount selected Host modules")]
 #[path = "../src/db/shared.rs"]
 mod db;
+#[allow(dead_code, reason = "Standalone tests mount selected Host modules")]
+#[path = "../src/missions/contract/mod.rs"]
+mod lifecycle_contract;
 
 use builds::{Builds, Ports};
 use reylo::sqlx::{self, SqliteConnection};

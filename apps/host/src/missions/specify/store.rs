@@ -1,4 +1,4 @@
-use super::{Fault, ResultOf, STORE, context, references};
+use super::{Fault, INVALID, LARGE, ResultOf, STORE, context, references};
 use crate::db;
 use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use sakti_protocol::*;
@@ -11,6 +11,8 @@ pub(super) async fn recover(db: &mut SqliteConnection) -> sqlx::Result<()> {
         "specify_revision_references",
         "specify_approvals",
         "specify_operations",
+        "orchestration_submissions",
+        "orchestration_approvals",
     ] {
         sqlx::query_scalar::<_, i64>("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?")
             .bind(table)
@@ -203,8 +205,8 @@ pub(super) async fn delivery_context_sqlx(
         }));
     }
     let graph = (ports.graph)(&mut *c, &m.mission_id, &d.build_id).await?;
-    let review_row: Option<(String, i64, String)> = sqlx::query_as(
-        "SELECT review_id,round,verdict_json FROM lifecycle_reviews
+    let review_row: Option<(String, i64, String, String)> = sqlx::query_as(
+        "SELECT review_id,round,verdict_json,input_json FROM lifecycle_reviews
          WHERE build_id=? AND round<=? AND verdict_json IS NOT NULL
          ORDER BY round DESC,rowid DESC LIMIT 1",
     )
@@ -212,15 +214,43 @@ pub(super) async fn delivery_context_sqlx(
     .bind(d.round)
     .fetch_optional(&mut *c)
     .await?;
-    let review = review_row
-        .map(|(review_id, round, verdict_json)| {
+    let mut review = review_row
+        .map(|(review_id, round, verdict_json, input_json)| {
             let verdict: serde_json::Value = serde_json::from_str(&verdict_json)?;
+            let input: Option<serde_json::Value> = serde_json::from_str(&input_json).ok();
             let round = u32::try_from(round).map_err(|_| STORE)?;
             Ok::<_, Fault>(serde_json::json!({
                 "review_id": review_id, "round": round, "verdict": verdict,
+                "candidate_projects": input.as_ref().and_then(|input| input.get("projects")),
             }))
         })
         .transpose()?;
+    if let Some(review_id) = d.review_id.as_deref() {
+        let has_runs = !cfg!(test)
+            || sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='verify_runs')",
+            )
+            .fetch_one(&mut *c)
+            .await?;
+        if has_runs {
+            let attempt: Option<(String, String, Option<String>)> = sqlx::query_as(
+                "SELECT run_id,state,error_code FROM verify_runs
+                 WHERE review_id=? AND kind='review' ORDER BY seq DESC LIMIT 1",
+            )
+            .bind(review_id)
+            .fetch_optional(&mut *c)
+            .await?;
+            if let Some((run_id, state, error)) = attempt {
+                let latest = serde_json::json!({
+                    "review_id": review_id, "run_id": run_id, "state": state, "error": error,
+                });
+                review = Some(serde_json::json!({
+                    "current_attempt": latest,
+                    "last_verdict": review.take(),
+                }));
+            }
+        }
+    }
     let merged = if d.phase == MissionPhase::Done {
         let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
             "SELECT project_id,target_branch,reviewed_mission_commit,merged_commit,review_id
@@ -245,7 +275,7 @@ pub(super) async fn delivery_context_sqlx(
     } else {
         Vec::new()
     };
-    context::delivery(
+    let mut instructions = context::delivery(
         d,
         &frozen,
         &projects,
@@ -253,7 +283,21 @@ pub(super) async fn delivery_context_sqlx(
         review.as_ref(),
         &merged,
         adjustment,
-    )
+    )?;
+    if let Some((submission, mode)) = approved_submission_sqlx(c, &m.mission_id).await? {
+        let builder = (mode == sakti_protocol::OrchestrationMode::Seq)
+            .then_some(&submission.modes.seq.builder);
+        let approved = serde_json::json!({
+            "submission_id": submission.submission_id,
+            "revision": submission.revision,
+            "mode": mode,
+            "builder": builder,
+            "steps": submission.modes.steps(mode),
+        });
+        instructions.push_str("\n\nApproved orchestration (Host data): ");
+        instructions.push_str(&approved.to_string());
+    }
+    Ok(instructions)
 }
 
 #[derive(Clone)]
@@ -718,7 +762,7 @@ pub(super) async fn check_leader(
 
 // Called only inside the turn's IMMEDIATE completion transaction. A rejected
 // or stale proposal must neither erase the reply nor leave a partial revision.
-pub(super) async fn publish_references(
+pub(super) async fn publish_proposal(
     db: &mut SqliteConnection,
     mission: &str,
     turn: &str,
@@ -741,16 +785,29 @@ pub(super) async fn publish_references(
         }
         Err(e) => {
             savepoint.rollback().await?;
-            tracing::info!(reason = e.code(), "Specify references not saved");
-            (
-                None,
-                "\n\nHost: Reference proposal not saved. Check the current revision and selections."
-                    .into(),
-            )
+            tracing::info!(reason = e.code(), "Specify proposal not saved");
+            (None, not_saved_notice(e.code()))
         }
     };
-    // Never truncate a reply or a path. If the transcript is already full,
-    // the exact revision and sources remain available via the preview API.
+    append_notice(db, mission, turn, &notice).await?;
+    Ok(revision)
+}
+
+// Report the authoritative outcome to the model without losing an already
+// committed reply. Never truncate a reply or a path.
+pub(super) fn not_saved_notice(reason: &str) -> String {
+    format!(
+        "\n\nHost: Specification proposal not saved ({reason}). \
+         The saved revision, attached documents, and orchestration submission are unchanged."
+    )
+}
+
+pub(super) async fn append_notice(
+    db: &mut SqliteConnection,
+    mission: &str,
+    turn: &str,
+    notice: &str,
+) -> ResultOf<()> {
     sqlx::query(
         "UPDATE specify_turns SET reply=reply || ?1 WHERE mission_id=?2 AND turn_id=?3
          AND state='running' AND length(CAST(reply || ?1 AS BLOB)) <= 32768",
@@ -760,7 +817,7 @@ pub(super) async fn publish_references(
     .bind(turn)
     .execute(db)
     .await?;
-    Ok(revision)
+    Ok(())
 }
 
 type RevisionRow = (String, Option<String>, String);
@@ -957,3 +1014,282 @@ pub(super) async fn approve(
     op.record_sqlx(db, &n.to_string()).await?;
     Ok(r)
 }
+
+// The latest accepted plan set for one exact revision. Older submissions stay
+// readable for audit, but only the newest one can be approved.
+const LATEST_SUBMISSION: &str = "SELECT payload FROM orchestration_submissions
+     WHERE mission_id=?1 AND revision=?2 ORDER BY rowid DESC LIMIT 1";
+
+fn parse_submission(raw: &str, revision: u32) -> ResultOf<OrchestrationSubmission> {
+    let submission: OrchestrationSubmission = serde_json::from_str(raw)?;
+    let id = &submission.submission_id;
+    if submission.revision != revision
+        || context::uuid(id).ok().as_ref() != Some(id)
+        || context::uuid(&submission.source_turn_id).ok().as_ref()
+            != Some(&submission.source_turn_id)
+    {
+        return Err(STORE);
+    }
+    Ok(submission)
+}
+
+async fn latest_submission(
+    db: &mut SqliteConnection,
+    mission: &str,
+    revision: u32,
+) -> ResultOf<Option<OrchestrationSubmission>> {
+    let raw: Option<String> = sqlx::query_scalar(LATEST_SUBMISSION)
+        .bind(mission)
+        .bind(revision)
+        .fetch_optional(&mut *db)
+        .await?;
+    raw.map(|raw| parse_submission(&raw, revision)).transpose()
+}
+
+async fn load_submission(
+    db: &mut SqliteConnection,
+    mission: &str,
+    submission_id: &str,
+    revision: u32,
+) -> ResultOf<OrchestrationSubmission> {
+    let raw: Option<String> = sqlx::query_scalar(
+        "SELECT payload FROM orchestration_submissions
+         WHERE mission_id=? AND submission_id=? AND revision=?",
+    )
+    .bind(mission)
+    .bind(submission_id)
+    .bind(revision)
+    .fetch_optional(&mut *db)
+    .await?;
+    let raw = raw.ok_or(Fault::Code("orchestration_not_found"))?;
+    let submission = parse_submission(&raw, revision)?;
+    if submission.submission_id != submission_id {
+        return Err(STORE);
+    }
+    Ok(submission)
+}
+
+async fn mission_members(
+    db: &mut SqliteConnection,
+    mission: &str,
+) -> ResultOf<std::collections::BTreeSet<String>> {
+    let ids =
+        sqlx::query_scalar("SELECT project_id FROM mission_members WHERE mission_id=? LIMIT 9")
+            .bind(mission)
+            .fetch_all(&mut *db)
+            .await?;
+    references::validate_members(ids.into_iter().collect())
+}
+
+// One immutable plan set per accepted submit. An identical resubmission replays
+// the stored id; a changed plan set supersedes it and gets a new id.
+pub(super) async fn save_submission_sqlx(
+    db: &mut SqliteConnection,
+    mission: &str,
+    turn: &str,
+    expected: u32,
+    submit: &SubmitOrchestration,
+) -> ResultOf<OrchestrationSubmission> {
+    if submit.revision == 0 || submit.revision != expected {
+        return Err(INVALID);
+    }
+    check_expected_sqlx(db, mission, expected).await?;
+    let projects = mission_members(db, mission).await?;
+    submit
+        .modes
+        .validate(&projects.iter().cloned().collect::<Vec<_>>())
+        .map_err(Fault::Code)?;
+    if let Some(previous) = latest_submission(db, mission, expected).await?
+        && serde_json::to_value(&previous.modes)? == serde_json::to_value(&submit.modes)?
+    {
+        return Ok(previous);
+    }
+    let submission = OrchestrationSubmission {
+        submission_id: uuid::Uuid::new_v4().to_string(),
+        revision: expected,
+        modes: submit.modes.clone(),
+        source_turn_id: turn.to_owned(),
+    };
+    let payload = serde_json::to_string(&submission)?;
+    if payload.len() > 128 * 1024 {
+        return Err(LARGE);
+    }
+    sqlx::query(
+        "INSERT INTO orchestration_submissions(mission_id,submission_id,revision,payload)
+         VALUES(?,?,?,?)",
+    )
+    .bind(mission)
+    .bind(&submission.submission_id)
+    .bind(expected)
+    .bind(&payload)
+    .execute(&mut *db)
+    .await?;
+    load_submission(db, mission, &submission.submission_id, expected).await
+}
+
+// A rejected plan set must not roll back the completed reply or the revision.
+pub(super) async fn publish_submission(
+    db: &mut SqliteConnection,
+    mission: &str,
+    turn: &str,
+    expected: u32,
+    submit: SubmitOrchestration,
+) -> ResultOf<Option<OrchestrationSubmission>> {
+    let mut savepoint = db.begin().await?;
+    let saved = save_submission_sqlx(&mut savepoint, mission, turn, expected, &submit).await;
+    let (submission, notice) = match saved {
+        Ok(submission) => {
+            savepoint.commit().await?;
+            let notice = format!(
+                "\n\nHost: Orchestration submission {} saved for revision {} with seq, dag, and max previews (not approved).",
+                submission.submission_id, submission.revision
+            );
+            (Some(submission), notice)
+        }
+        Err(e) => {
+            savepoint.rollback().await?;
+            tracing::info!(reason = e.code(), "Orchestration submission not saved");
+            (
+                None,
+                format!(
+                    "\n\nHost: Orchestration submission not saved ({}). The specification revision and any earlier submission are unchanged.",
+                    e.code()
+                ),
+            )
+        }
+    };
+    append_notice(db, mission, turn, &notice).await?;
+    Ok(submission)
+}
+
+pub(super) async fn submission_sqlx(
+    db: &mut SqliteConnection,
+    mission: &str,
+) -> ResultOf<Option<OrchestrationSubmission>> {
+    let current: Option<u32> =
+        sqlx::query_scalar("SELECT spec_revision FROM mission_delivery_gate WHERE mission_id=?")
+            .bind(mission)
+            .fetch_optional(&mut *db)
+            .await?;
+    match current {
+        Some(revision) => latest_submission(db, mission, revision).await,
+        None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+impl Op {
+    // Replay an accepted approval by its request id, including after Build began.
+    pub(super) async fn replay_orchestration_sqlx(
+        &self,
+        db: &mut SqliteConnection,
+    ) -> ResultOf<Option<OrchestrationSubmission>> {
+        let previous: Option<(String, String, u32, String)> = sqlx::query_as(
+            "SELECT mission_id,submission_id,revision,mode FROM orchestration_approvals
+             WHERE request_id=?",
+        )
+        .bind(&self.id)
+        .fetch_optional(&mut *db)
+        .await?;
+        let Some((mission, submission_id, revision, mode)) = previous else {
+            return Ok(None);
+        };
+        if mission != self.mission {
+            return Err(Fault::Code("request_id_conflict"));
+        }
+        let expected: ApproveOrchestration = serde_json::from_str(&self.payload)?;
+        if submission_id != expected.submission_id
+            || revision != expected.revision
+            || mode != expected.mode.as_str()
+        {
+            return Err(Fault::Code("request_id_conflict"));
+        }
+        load_submission(db, &mission, &submission_id, revision)
+            .await
+            .map(Some)
+    }
+}
+
+// Compare-and-set against the current revision and the newest submission for it,
+// then persist the authorization independently of later drafts or settings.
+#[cfg(test)]
+pub(super) async fn approve_orchestration_sqlx(
+    db: &mut SqliteConnection,
+    op: &Op,
+) -> ResultOf<OrchestrationSubmission> {
+    if let Some(previous) = op.replay_orchestration_sqlx(db).await? {
+        return Ok(previous);
+    }
+    let approve: ApproveOrchestration = serde_json::from_str(&op.payload)?;
+    if approve.revision == 0 {
+        return Err(INVALID);
+    }
+    let gate: Option<(u32, Option<String>)> = sqlx::query_as(GATE_ROW_REVISION)
+        .bind(&op.mission)
+        .fetch_optional(&mut *db)
+        .await?;
+    let Some((current, build)) = gate else {
+        return Err(Fault::Code("mission_not_in_specify"));
+    };
+    if build.is_some() {
+        return Err(Fault::Code("mission_not_in_specify"));
+    }
+    if current != approve.revision {
+        return Err(Fault::Stale(Box::new(
+            specification_sqlx(db, &op.mission).await?,
+        )));
+    }
+    if latest_submission(db, &op.mission, current)
+        .await?
+        .map(|submission| submission.submission_id)
+        .as_deref()
+        != Some(approve.submission_id.as_str())
+    {
+        return Err(Fault::Code("orchestration_conflict"));
+    }
+    sqlx::query(
+        "INSERT INTO orchestration_approvals(mission_id,submission_id,revision,mode,request_id)
+         VALUES(?,?,?,?,?)
+         ON CONFLICT(mission_id) DO UPDATE SET submission_id=excluded.submission_id,
+         revision=excluded.revision,mode=excluded.mode,request_id=excluded.request_id",
+    )
+    .bind(&op.mission)
+    .bind(&approve.submission_id)
+    .bind(approve.revision)
+    .bind(approve.mode.as_str())
+    .bind(&op.id)
+    .execute(&mut *db)
+    .await?;
+    load_submission(db, &op.mission, &approve.submission_id, approve.revision).await
+}
+
+pub(crate) async fn approved_submission_sqlx(
+    db: &mut SqliteConnection,
+    mission: &str,
+) -> ResultOf<Option<(OrchestrationSubmission, OrchestrationMode)>> {
+    if cfg!(test)
+        && !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='orchestration_approvals')",
+        )
+        .fetch_one(&mut *db)
+        .await?
+    {
+        return Ok(None);
+    }
+    let row: Option<(String, u32, String)> = sqlx::query_as(
+        "SELECT submission_id,revision,mode FROM orchestration_approvals WHERE mission_id=?",
+    )
+    .bind(mission)
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some((submission_id, revision, mode)) = row else {
+        return Ok(None);
+    };
+    let mode: OrchestrationMode = serde_json::from_value(serde_json::Value::String(mode))?;
+    let submission = load_submission(db, mission, &submission_id, revision).await?;
+    Ok(Some((submission, mode)))
+}
+
+#[cfg(test)]
+const GATE_ROW_REVISION: &str =
+    "SELECT spec_revision,build_id FROM mission_delivery_gate WHERE mission_id=?";

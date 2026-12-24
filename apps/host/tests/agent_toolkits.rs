@@ -940,11 +940,11 @@ async fn save(host: &Host, spec: &str, expected: u32) -> Value {
 
 async fn completed(host: &Host, path: &str, turn: &Value) {
     host.poll(&format!("{path}/conversation"), |v| {
-        v["turns"].as_array().unwrap().iter().any(|t| {
-            t["turn_id"] == turn["turn_id"]
-                && t["status"] == "completed"
-                && t["assistant_text"] == "Review requested."
-        })
+        v["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["turn_id"] == turn["turn_id"] && t["status"] == "completed")
     })
     .await;
 }
@@ -1124,6 +1124,7 @@ async fn role_plan_uses_real_preferences_without_projects_and_retains_history() 
 #[tokio::test]
 async fn codemode_decisions_survive_restart_and_require_exact_human_approval() {
     let case = Case::new();
+    std::fs::write(case.0.join("orchestration-provider"), "").unwrap();
     case.repositories();
     let host = Host::start(&case).await;
     let project = host
@@ -1263,20 +1264,29 @@ async fn codemode_decisions_survive_restart_and_require_exact_human_approval() {
     let spec = format!("{path}/specification");
     let revision = save(&host, &spec, 0).await;
     let turns = format!("{path}/turns");
-    let message = turn("review");
+    let project_id = project["project_id"].as_str().unwrap();
+    let message = turn(&format!("review:{project_id}"));
     let reply = host.post(&turns, &message, 202).await;
     completed(&host, &path, &reply).await;
     let specify_turn = host.post(&turns, &message, 200).await;
     assert_eq!(specify_turn["turn_id"], reply["turn_id"]);
+    assert!(
+        specify_turn["assistant_text"]
+            .as_str()
+            .unwrap()
+            .contains("saved for revision 1")
+    );
     let calls = specify_turn["activity"]["calls"].as_array().unwrap();
     assert!(
         calls
             .iter()
-            .any(|call| call["name"] == "build.request_approval" && call["status"] == "completed")
+            .any(|call| call["name"] == "specify.submit" && call["status"] == "completed")
     );
-    let again = host.post(&turns, &turn("repeat"), 202).await;
+    let again = host
+        .post(&turns, &turn(&format!("repeat:{project_id}")), 202)
+        .await;
     completed(&host, &path, &again).await;
-    assert_eq!(count(&case, "toolkit_build_requests").await, 1);
+    assert_eq!(count(&case, "orchestration_submissions").await, 1);
     assert!(!case.0.join("draft-pass").exists());
     host.stop().await;
 
@@ -1292,19 +1302,13 @@ async fn codemode_decisions_survive_restart_and_require_exact_human_approval() {
     assert_eq!(count(&case, "mission_proposals").await, 1);
     let state = host.get(&spec).await;
     assert_eq!(state["current"], revision);
-    assert_eq!(state["requested_build_revision"], 1);
+    assert_eq!(state["orchestration_submission"]["revision"], 1);
     assert!(state["approved_revision"].is_null());
-    let preview = format!("{path}/build-preview");
-    host.request(Method::GET, &preview, &Value::Null, 422).await;
-    let approval = json!({"request_id":id(),"revision":state["requested_build_revision"]});
-    assert_eq!(
-        host.post(&format!("{spec}/approval"), &approval, 200).await,
-        revision
-    );
-    let preview = host.get(&preview).await;
+    let preview = host.get(&format!("{path}/build-preview")).await;
     assert_eq!(preview["specification"], revision);
     let mut build = json!({
-        "request_id":id(),"specification_revision":2,"projects":preview["projects"]
+        "request_id":id(),"specification_revision":2,"projects":preview["projects"],
+        "submission_id":state["orchestration_submission"]["submission_id"],"mode":"dag"
     });
     let endpoint = format!("{path}/build");
     host.post(&endpoint, &build, 409).await;
@@ -1340,6 +1344,7 @@ async fn codemode_decisions_survive_restart_and_require_exact_human_approval() {
 #[tokio::test]
 async fn cancellation_and_concurrent_edit_win_after_tool_acknowledgment() {
     let case = Case::new();
+    std::fs::write(case.0.join("orchestration-provider"), "").unwrap();
     case.seed_with_checkouts(false);
     let host = Host::start(&case).await;
     let turns = format!("{MISSION}/turns");
@@ -1351,7 +1356,7 @@ async fn cancellation_and_concurrent_edit_win_after_tool_acknowledgment() {
     let cancel = json!({"request_id":id(),"expected_turn_id":running["turn_id"]});
     let cancelled = host.post(&format!("{turns}/cancel"), &cancel, 200).await;
     assert_eq!(cancelled["status"], "cancelled");
-    assert_eq!(count(&case, "toolkit_build_requests").await, 0);
+    assert_eq!(count(&case, "orchestration_submissions").await, 0);
 
     case.hold("stale");
     let stale = host.post(&turns, &turn("stale"), 202).await;
@@ -1359,14 +1364,17 @@ async fn cancellation_and_concurrent_edit_win_after_tool_acknowledgment() {
     let replacement = save(&host, &spec, 1).await;
     case.release("stale");
     completed(&host, MISSION, &stale).await;
-    assert_eq!(count(&case, "toolkit_build_requests").await, 0);
+    assert_eq!(count(&case, "orchestration_submissions").await, 0);
     assert_eq!(host.get(&spec).await["current"], replacement);
     let fresh = host.post(&turns, &turn("current"), 202).await;
     completed(&host, MISSION, &fresh).await;
-    assert_eq!(host.get(&spec).await["requested_build_revision"], 2);
+    assert_eq!(
+        host.get(&spec).await["orchestration_submission"]["revision"],
+        2
+    );
     save(&host, &spec, 2).await;
     let state = host.get(&spec).await;
-    assert!(state.get("requested_build_revision").is_none());
+    assert!(state["orchestration_submission"].is_null());
     let old = json!({"request_id":id(),"revision":2});
     host.post(&format!("{spec}/approval"), &old, 409).await;
     assert_eq!(count(&case, "build_authorizations").await, 0);
@@ -1411,7 +1419,10 @@ async fn first_specify_proposal_is_frozen_once_and_never_approves() {
     case.release("refs-first");
     let result = reference_turn(&host, &first, "completed").await;
     let reply = result["assistant_text"].as_str().unwrap();
-    assert!(reply.contains("Draft revision 1") && reply.contains("source.txt"));
+    assert!(
+        reply.contains("Specification revision 1") && reply.contains("source.txt"),
+        "{reply}"
+    );
     assert!(!reply.contains("Frozen exactly.") && !reply.contains(case.0.to_str().unwrap()));
     let state = host.get(&spec).await;
     assert!(state["approved_revision"].is_null());
@@ -1435,7 +1446,10 @@ async fn first_specify_proposal_is_frozen_once_and_never_approves() {
     let next = host.post(&turns, &turn("refs-replace"), 202).await;
     let reply = reference_turn(&host, &next, "completed").await;
     let reply = reply["assistant_text"].as_str().unwrap();
-    assert!(reply.contains("Draft revision 2") && reply.contains("plan.md"));
+    assert!(
+        reply.contains("Specification revision 2") && reply.contains("plan.md"),
+        "{reply}"
+    );
     assert!(!reply.contains("Only in preview."));
     let after = host.get(&spec).await;
     assert_eq!(after["approved_revision"], 1);
@@ -1614,7 +1628,7 @@ async fn stock_pi_proposes_one_specify_reference() {
         "request_id":id(),"selection":{"profile_id":null,"configuration":{
             "agent_id":"pi","model":model,"options":{"thought_level":"off"}
         }},
-        "text":format!("Use Code Mode to call specify.propose_references once with these exact arguments: {args}. Reply only after its result. Do not request Build approval.")
+        "text":format!("Use Code Mode to call specify.propose once with these exact arguments: {args}. Reply only after its result. Do not request Build approval.")
     }), 202).await;
     let observed = tokio::time::timeout(std::time::Duration::from_secs(195), async {
         loop {

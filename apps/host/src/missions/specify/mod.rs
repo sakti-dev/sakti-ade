@@ -3,7 +3,7 @@ mod artifacts;
 mod context;
 mod dispatch;
 mod http;
-mod references;
+pub(crate) mod references;
 mod store;
 pub(crate) mod unified;
 
@@ -20,6 +20,7 @@ use std::{
 use tokio::sync::{Mutex, Notify};
 
 pub(crate) use http::router;
+pub(crate) use references::parse_proposal;
 pub(crate) type PortFuture<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
 type Port<I, O> = Arc<dyn Fn(I) -> PortFuture<O> + Send + Sync>;
 type SqliteWrite<'a, T> = Pin<Box<dyn Future<Output = ResultOf<T>> + Send + 'a>>;
@@ -51,20 +52,14 @@ impl WeakSpecify {
         self.0.upgrade().map(Specify)
     }
 }
-pub(crate) type PendingDraft = Arc<OnceLock<sakti_protocol::SpecificationContent>>;
 pub(crate) type PendingReview = Arc<OnceLock<u32>>;
-// Unset = no proposal, Some(None) = rejected/stale. Never turn a denied
-// proposal into an unrelated automatic save via the structured fallback.
-pub(crate) type PendingReferences = Arc<OnceLock<Option<serde_json::Value>>>;
-pub(crate) type CheckReferences = Arc<dyn Fn(&serde_json::Value) -> bool + Send + Sync>;
+// One typed draft slot: the exact Specification body and document selection are
+// staged together, never as competing proposal kinds.
+pub(crate) type PendingProposal = Arc<OnceLock<references::Proposal>>;
+// A submitted plan set is staged for the turn and persisted only after success.
+pub(crate) type PendingSubmit = Arc<OnceLock<sakti_protocol::SubmitOrchestration>>;
 type LeaderTools = Arc<
-    dyn Fn(
-            &Mission,
-            &RunRequest,
-            u32,
-            PendingReferences,
-            CheckReferences,
-        ) -> (RunPort, PendingReview, PendingDraft)
+    dyn Fn(&Mission, &RunRequest, u32, PendingProposal) -> (RunPort, PendingSubmit, PendingReview)
         + Send
         + Sync,
 >;
@@ -87,10 +82,8 @@ pub(crate) struct UnifiedTurn {
     pub turn: sakti_protocol::MissionTurn,
     pub request: RunRequest,
     pub revision: u32,
-    pub references: PendingReferences,
-    pub validate: CheckReferences,
-    pub draft: PendingDraft,
-    pub review: PendingReview,
+    pub proposal: PendingProposal,
+    pub submit: PendingSubmit,
     pub launch: Arc<OnceLock<serde_json::Value>>,
 }
 type UnifiedTools = Arc<dyn Fn(UnifiedTurn) -> PortFuture<RunPort> + Send + Sync>;
@@ -200,16 +193,27 @@ pub(crate) async fn open(data_dir: &Path, ports: Ports) -> Result<Specify, Strin
     dead_code,
     reason = "Standalone Specify tests don't mount toolkit grants"
 )]
-pub(crate) fn valid_tool_draft(
-    content: &sakti_protocol::SpecificationContent,
-    projects: &[String],
-) -> bool {
-    context::validate_content(&mut content.clone()).is_ok()
-        && content
-            .projects
-            .iter()
-            .all(|item| projects.contains(&item.project_id))
-        && (content.verification_check.is_none() || projects.len() == 1)
+// Every executable step must carry a selection the Host can actually run.
+// Provider defaults deliberately fail here: the plan previews the exact agent.
+pub(crate) fn submission_agents(
+    modes: &sakti_protocol::OrchestrationModes,
+) -> Vec<sakti_protocol::AgentConfiguration> {
+    use sakti_protocol::OrchestrationMode;
+
+    let mut agents = vec![modes.seq.builder.clone()];
+    for mode in [
+        OrchestrationMode::Seq,
+        OrchestrationMode::Dag,
+        OrchestrationMode::Max,
+    ] {
+        agents.extend(
+            modes
+                .steps(mode)
+                .iter()
+                .filter_map(|step| step.agent().cloned()),
+        );
+    }
+    agents
 }
 
 impl Specify {
@@ -317,7 +321,7 @@ impl Specify {
         }
         Ok(())
     }
-    pub(crate) async fn approved_revision(
+    pub(crate) async fn build_preview_revision(
         &self,
         mission_id: String,
         revision: u32,
@@ -331,11 +335,161 @@ impl Specify {
             .fetch_optional(&mut *db)
             .await?
             .flatten();
-            if approved != Some(revision) {
+            if approved != Some(revision)
+                && !store::submission_sqlx(db, &id)
+                    .await?
+                    .is_some_and(|submission| submission.revision == revision)
+            {
                 return Ok(None);
             }
             references::load_sqlx(db, &id, revision).await?;
             Ok(Some(store::revision_sqlx(db, &id, revision).await?))
+        })
+        .await
+        .map_err(|e| e.code().to_owned())
+    }
+
+    // Durable authorization an orchestration launch reads after approval.
+    pub(crate) async fn approved_orchestration(
+        &self,
+        mission_id: String,
+    ) -> Result<
+        Option<(
+            sakti_protocol::OrchestrationSubmission,
+            sakti_protocol::OrchestrationMode,
+        )>,
+        String,
+    > {
+        let id = context::uuid(&mission_id).map_err(|e| e.code())?;
+        self.read_sqlx(async move |db| store::approved_submission_sqlx(db, &id).await)
+            .await
+            .map_err(|e| e.code().to_owned())
+    }
+
+    pub(crate) async fn read_approved_orchestration(
+        db: &mut reylo::sqlx::SqliteConnection,
+        id: &str,
+    ) -> Result<
+        Option<(
+            sakti_protocol::OrchestrationSubmission,
+            sakti_protocol::OrchestrationMode,
+        )>,
+        String,
+    > {
+        store::approved_submission_sqlx(db, id)
+            .await
+            .map_err(|e| e.code().to_owned())
+    }
+
+    // The one atomic authorization the Build approval endpoint performs: accept
+    // the displayed submission for the current revision with one mode, or replay
+    // an already accepted request. Never retarget a stale card.
+    #[cfg(test)]
+    pub(crate) async fn approve_orchestration(
+        &self,
+        mission_id: String,
+        mut approve: sakti_protocol::ApproveOrchestration,
+    ) -> Result<sakti_protocol::OrchestrationSubmission, String> {
+        let mission = context::uuid(&mission_id).map_err(|e| e.code())?;
+        approve.request_id = context::uuid(&approve.request_id).map_err(|e| e.code())?;
+        approve.submission_id = context::uuid(&approve.submission_id).map_err(|e| e.code())?;
+        if approve.revision == 0 {
+            return Err(INVALID.code().into());
+        }
+        let op = store::Op {
+            id: approve.request_id.clone(),
+            mission,
+            kind: "orchestration_approval",
+            payload: serde_json::to_string(&approve).map_err(|_| STORE.code())?,
+        };
+        self.write_sqlx(move |db| {
+            Box::pin(async move { store::approve_orchestration_sqlx(db, &op).await })
+        })
+        .await
+        .map_err(|e| e.code().to_owned())
+    }
+
+    // Mirrors the joined Leader turn boundary for focused regression tests: the
+    // same capture, compare-and-set write, and authoritative Host notice.
+    #[cfg(test)]
+    pub(crate) async fn save_leader_proposal(
+        &self,
+        mission: Mission,
+        turn: &sakti_protocol::MissionTurn,
+        expected: u32,
+        proposal: references::Proposal,
+    ) -> Result<Option<SpecificationRevision>, String> {
+        let captured =
+            match references::capture_proposal(self, mission.clone(), turn, expected, proposal)
+                .await
+            {
+                Ok(captured) => captured,
+                Err(error) => {
+                    let reason = error.code().to_owned();
+                    let (mission_id, turn_id) = (mission.mission_id.clone(), turn.turn_id.clone());
+                    self.write_sqlx(move |db| {
+                        Box::pin(async move {
+                            store::append_notice(
+                                db,
+                                &mission_id,
+                                &turn_id,
+                                &store::not_saved_notice(&reason),
+                            )
+                            .await
+                        })
+                    })
+                    .await
+                    .map_err(|e| e.code().to_owned())?;
+                    return Ok(None);
+                }
+            };
+        let (mission_id, turn_id, selection) = (
+            mission.mission_id.clone(),
+            turn.turn_id.clone(),
+            turn.selection.clone(),
+        );
+        let revision = self
+            .write_sqlx(move |db| {
+                Box::pin(async move {
+                    store::publish_proposal(db, &mission_id, &turn_id, &selection, Ok(captured))
+                        .await
+                })
+            })
+            .await
+            .map_err(|e| e.code().to_owned())?;
+        if let Some(saved) = revision.clone() {
+            self.materialize(saved).await;
+        }
+        Ok(revision)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn save_leader_submission(
+        &self,
+        mission: Mission,
+        turn: &sakti_protocol::MissionTurn,
+        expected: u32,
+        submit: sakti_protocol::SubmitOrchestration,
+    ) -> Result<Option<sakti_protocol::OrchestrationSubmission>, String> {
+        // Reject a plan set whose exact provider or model the Host cannot run.
+        for configuration in submission_agents(&submit.modes) {
+            let selection = AgentSelection {
+                configuration,
+                profile_id: None,
+            };
+            let resolved = (self.0.ports.validate_agent)(selection.clone())
+                .await
+                .map_err(Fault::port)
+                .map_err(|e| e.code().to_owned())?;
+            if resolved != selection {
+                return Err("unsupported_configuration".into());
+            }
+        }
+        let (mission_id, turn_id) = (mission.mission_id.clone(), turn.turn_id.clone());
+        self.write_sqlx(move |db| {
+            Box::pin(async move {
+                store::publish_submission(db, &mission_id, &turn_id, expected, submit).await
+            })
         })
         .await
         .map_err(|e| e.code().to_owned())

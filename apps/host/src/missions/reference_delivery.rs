@@ -47,6 +47,16 @@ pub(crate) struct ResolvedReference {
     text: String,
 }
 
+impl ResolvedReference {
+    pub(crate) fn id(&self) -> &str {
+        &self.metadata.id
+    }
+
+    pub(crate) fn is_acceptance_criteria(&self) -> bool {
+        matches!(self.metadata.purpose, Purpose::AcceptanceCriteria)
+    }
+}
+
 // Match the writer's component and credential exclusions without consulting
 // a mutable checkout. A Mission document is one component, not a path.
 fn component(value: &str) -> bool {

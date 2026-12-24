@@ -18,6 +18,8 @@ pub(crate) mod native_resume;
 pub(crate) mod restricted;
 mod runtime;
 mod slots;
+#[path = "../todos.rs"]
+pub(crate) mod todos;
 pub(crate) use slots::{Operation as WorkerSlot, SlotController};
 mod store;
 pub(crate) mod workspace;
@@ -63,6 +65,28 @@ pub(crate) struct WorkerRun {
     pub checkpoint: Option<String>,
     pub answer: Option<Answer>,
     pub(crate) follow_up: Option<FollowUp>,
+}
+
+impl WorkerRun {
+    pub(crate) fn mission_workspace(&self) -> bool {
+        self.attempt.slice_id == "builder"
+            && self.cwd
+                == crate::work_slices::trees::mission_path(
+                    &self.data_root,
+                    &self.build.mission_id,
+                    &self.attempt.project_id,
+                )
+    }
+
+    pub(crate) fn workspace_address_matches(&self) -> bool {
+        self.mission_workspace()
+            || self.cwd
+                == crate::work_slices::trees::path(
+                    &self.data_root,
+                    &self.build.mission_id,
+                    &self.attempt.attempt_id,
+                )
+    }
 }
 
 #[derive(Clone)]

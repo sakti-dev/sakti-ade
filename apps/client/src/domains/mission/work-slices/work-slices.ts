@@ -3,6 +3,22 @@ import { sliceId } from "~/domains/workers/chat/wire";
 import { request } from "../api";
 import { list, nonblank, record, uuid } from "../wire";
 
+export interface SliceTodo {
+  id: string;
+  text: string;
+  required: boolean;
+  status: "pending" | "in_progress" | "done" | "skipped";
+  reason?: string;
+}
+
+function isTodo(value: unknown): value is SliceTodo {
+  return record(value) &&
+    nonblank(value.id, 64) && nonblank(value.text, 256) &&
+    typeof value.required === "boolean" &&
+    ["pending", "in_progress", "done", "skipped"].includes(String(value.status)) &&
+    (value.reason === undefined || nonblank(value.reason, 1024));
+}
+
 export interface WorkSlice {
   id: string;
   title: string;
@@ -11,6 +27,7 @@ export interface WorkSlice {
   state: string;
   attempt: { attempt_id: string; error_code: string | null } | null;
   worker_blocker?: string | null;
+  todos?: SliceTodo[];
 }
 type Graph = { build_id: string; graph_state: string; slices: WorkSlice[] };
 
@@ -24,6 +41,7 @@ function isSlice(x: unknown): x is WorkSlice {
     new Set(x.depends_on).size === x.depends_on.length &&
     typeof x.state === "string" &&
     /^[a-z_]{1,40}$/.test(x.state) &&
+    (x.todos === undefined || list(x.todos, 32, isTodo)) &&
     (x.worker_blocker === undefined ||
       x.worker_blocker === null ||
       typeof x.worker_blocker === "string") &&
@@ -34,11 +52,13 @@ function isSlice(x: unknown): x is WorkSlice {
   );
 }
 
-export function graphLayers(slices: readonly WorkSlice[]): WorkSlice[][] {
+export function graphLayers<T extends { id: string; depends_on: string[] }>(
+  slices: readonly T[],
+): T[][] {
   const levels = new Map<string, number>();
-  const children = new Map<string, WorkSlice[]>();
+  const children = new Map<string, T[]>();
   const remaining = new Map<string, number>();
-  const ready: WorkSlice[] = [];
+  const ready: T[] = [];
   for (const slice of slices) {
     if (remaining.has(slice.id)) throw new Error("Duplicate Work Slice");
     remaining.set(slice.id, slice.depends_on.length);
@@ -49,7 +69,7 @@ export function graphLayers(slices: readonly WorkSlice[]): WorkSlice[][] {
       children.set(dependency, group);
     }
   }
-  const layers: WorkSlice[][] = [];
+  const layers: T[][] = [];
   for (let i = 0; i < ready.length; i++) {
     const slice = ready[i];
     const level = levels.get(slice.id) ?? 0;

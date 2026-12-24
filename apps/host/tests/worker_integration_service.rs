@@ -18,6 +18,7 @@ mod worker_integration_fixtures;
 #[path = "../src/db/shared.rs"]
 mod db;
 use lifecycle_contract::RequestId;
+use reylo::sqlx;
 use sakti_runtime_contract::{DispatchState, RunErrorCode, RunFailure};
 use serde_json::json;
 use std::{env, fs, path::PathBuf, sync::Arc, time::Duration};
@@ -71,6 +72,85 @@ async fn exact_receipt_replay_and_zero_change() {
         p.stop().await.unwrap();
         assert_eq!(f.count("lifecycle_integrations").await, 1);
     }
+}
+
+#[tokio::test]
+async fn sequential_builder_records_the_mission_tip_without_a_worker_checkout() {
+    let f = Fixture::new("already");
+    let prepared = git(&f.tree, &["rev-parse", "HEAD"]);
+    fs::write(f.tree.join("builder-result"), "result\n").unwrap();
+    git(&f.tree, &["add", "builder-result"]);
+    git(&f.tree, &["commit", "-m", "Builder result"]);
+    let tip = git(&f.tree, &["rev-parse", "HEAD"]);
+    let branch = git(&f.tree, &["symbolic-ref", "--short", "HEAD"]);
+    let mut db = f.db().await;
+    sqlx::raw_sql(
+        "PRAGMA foreign_keys=OFF;
+         CREATE TABLE IF NOT EXISTS orchestration_approvals(mission_id TEXT, revision INTEGER, mode TEXT);
+         CREATE TABLE IF NOT EXISTS orchestration_handoffs(build_id TEXT, step_id TEXT);
+         INSERT INTO orchestration_approvals(mission_id,revision,mode)
+             SELECT mission_id,revision,'seq' FROM build_authorizations;
+         INSERT INTO orchestration_handoffs(build_id,step_id)
+             SELECT build_id,'builder' FROM build_authorizations;
+         UPDATE lifecycle_current_workers SET slice_id='builder' WHERE slice_id='api';",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE lifecycle_worker_attempts SET slice_id='builder',branch=?,path=?,base_commit=?,
+         directory_id=(SELECT directory_id FROM build_members m
+             WHERE m.build_id=lifecycle_worker_attempts.build_id AND m.project_id=lifecycle_worker_attempts.project_id)
+         WHERE attempt_id=?",
+    )
+    .bind(&branch)
+    .bind(f.tree.to_str())
+    .bind(&prepared)
+    .bind(&f.completed.key.attempt_id)
+    .execute(&mut db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE lifecycle_completed_attempts SET result_commit=?")
+        .bind(&tip)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO build_operations VALUES(?,?,'approve',?)")
+        .bind(Uuid::new_v4().to_string())
+        .bind(&f.build.build_id)
+        .bind(json!({"specify_commits":{(&f.completed.key.project_id):prepared}}).to_string())
+        .execute(&mut db)
+        .await
+        .unwrap();
+    drop(db);
+    let git_root = git(
+        &f.tree,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
+    let repo = std::path::Path::new(&git_root).parent().unwrap();
+    git(
+        repo,
+        &["worktree", "remove", "--", f.worker.to_str().unwrap()],
+    );
+    let s = f.open().await;
+    let p = Pump::start(s);
+    wait(async || {
+        f.count("lifecycle_integrations WHERE slice_id='builder'")
+            .await
+            == 1
+    })
+    .await;
+    p.stop().await.unwrap();
+    let (before, after): (String, String) = sqlx::query_as(
+        "SELECT previous_mission_commit,mission_commit FROM lifecycle_integrations WHERE slice_id='builder'",
+    )
+    .fetch_one(&mut f.db().await)
+    .await
+    .unwrap();
+    assert_eq!(before, prepared);
+    assert_eq!(after, tip);
+    assert_eq!(git(&f.tree, &["rev-parse", "HEAD"]), tip);
+    assert!(!f.worker.exists());
 }
 
 #[tokio::test]

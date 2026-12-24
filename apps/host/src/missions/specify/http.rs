@@ -37,6 +37,10 @@ pub(crate) fn router(s: Specify) -> Router {
             get(preview),
         )
         .route("/v1/missions/{id}/specification/approval", post(approve))
+        .route(
+            "/v1/missions/{id}/orchestration/submission",
+            get(orchestration_submission),
+        )
         .layer(axum::middleware::map_response(no_store))
         .with_state(s)
 }
@@ -288,6 +292,8 @@ struct ReviewState {
     specification: MissionSpecification,
     #[serde(skip_serializing_if = "Option::is_none")]
     requested_build_revision: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    orchestration_submission: Option<OrchestrationSubmission>,
 }
 
 async fn specification(
@@ -307,12 +313,14 @@ async fn specification(
                      WHERE r.mission_id=? AND r.revision=g.spec_revision AND g.build_id IS NULL",
                 )
                 .bind(&id)
-                .fetch_optional(db)
+                .fetch_optional(&mut *db)
                 .await?
             } else {
                 None
             };
+            let orchestration_submission = store::submission_sqlx(&mut *db, &id).await?;
             Ok(ReviewState {
+                orchestration_submission,
                 specification,
                 requested_build_revision,
             })
@@ -417,10 +425,13 @@ async fn save_referenced(
     let m = s.mission(&id).await?;
     context::scope(&q.content, &m)?;
     s.writable_hint(&m).await?;
-    let captured = tokio::time::timeout(Duration::from_secs(30), references::capture(&s, m, q))
-        .await
-        .map_err(|_| STORE.reference_error("reference_capture_timeout", None))?
-        .map_err(|fault| capture_failure(fault, reference_id.as_deref()))?;
+    let captured = tokio::time::timeout(
+        Duration::from_secs(30),
+        references::capture(&s, m, q.expected_revision, q.content, Some(q.references)),
+    )
+    .await
+    .map_err(|_| STORE.reference_error("reference_capture_timeout", None))?
+    .map_err(|fault| capture_failure(fault, reference_id.as_deref()))?;
     let (created, preview) = s
         .write_sqlx(move |db| Box::pin(async move { captured.save(db, &identity).await }))
         .await
@@ -488,6 +499,27 @@ async fn approve(
     Ok(Json(
         s.write_sqlx(move |db| {
             Box::pin(async move { store::approve(db, &identity, q.revision).await })
+        })
+        .await?,
+    ))
+}
+
+async fn orchestration_submission(
+    State(s): State<Specify>,
+    Path(id): Path<String>,
+) -> ResultOf<Json<Value>> {
+    let id = context::uuid(&id)?;
+    s.mission(&id).await?;
+    Ok(Json(
+        s.read_sqlx(async move |db| {
+            if let Some((submission, mode)) = store::approved_submission_sqlx(db, &id).await? {
+                let mut value = serde_json::to_value(submission)?;
+                value["approved_mode"] = serde_json::to_value(mode)?;
+                return Ok(value);
+            }
+            Ok(serde_json::to_value(
+                store::submission_sqlx(db, &id).await?,
+            )?)
         })
         .await?,
     ))

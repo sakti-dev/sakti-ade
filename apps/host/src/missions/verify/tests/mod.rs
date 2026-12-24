@@ -15,9 +15,10 @@ use sakti_runtime_contract::{DispatchState, RunErrorCode, RunEvent, RunFailure};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+use super::review::RepairDecision;
 use super::{Ports, Service, router};
 use crate::builds::reference_delivery::fixtures as references;
-use crate::lifecycle_contract::{ReviewInput, ReviewVerdict};
+use crate::lifecycle_contract::{ReviewInput, ReviewVerdict, SliceDeclaration};
 use fixtures::*;
 
 async fn http(s: &Service, suffix: &str, payload: Value, expected: u16) -> Value {
@@ -202,6 +203,246 @@ async fn findings_graph_loop_repeat_block_and_exact_human_direction() {
     tick(&s).await;
     assert_eq!(f.phase(), "in_review");
     assert_eq!(http(&s, "", Value::Null, 200).await["state"], "passed");
+}
+
+#[tokio::test]
+async fn leader_evidence_request_keeps_the_candidate_round_and_repair_budget() {
+    let f = Fixture::new();
+    let s = f
+        .open(decided(
+            cases()["fail"].clone(),
+            RepairDecision::Evidence {
+                summary: "The pinned api diff omits the changed handler, so the finding \
+                          cannot be confirmed or rejected."
+                    .into(),
+            },
+        ))
+        .await;
+    tick(&s).await;
+    tick(&s).await;
+    // Missing evidence is not a repair. The candidate, round, repair budget,
+    // Worker set and Worktrees are untouched.
+    assert_eq!(f.phase(), "build");
+    assert_eq!(
+        f.get("SELECT blocker FROM lifecycle_state"),
+        "verify_evidence_required"
+    );
+    assert_eq!(
+        f.get("SELECT CAST(round AS TEXT) FROM lifecycle_state"),
+        "1"
+    );
+    assert_eq!(
+        f.get("SELECT CAST(count(*) AS TEXT) FROM lifecycle_rework"),
+        "0"
+    );
+    assert_eq!(
+        f.get("SELECT CAST(count(*) AS TEXT) FROM verify_windows"),
+        "0"
+    );
+    assert_eq!(
+        f.get("SELECT CAST(count(*) AS TEXT) FROM lifecycle_worker_attempts"),
+        "2"
+    );
+    assert_eq!(
+        f.get(
+            "SELECT state||'/'||error_code||'/'||dispatch FROM verify_runs \
+             ORDER BY seq DESC LIMIT 1"
+        ),
+        "failed/evidence_required/dispatched"
+    );
+
+    // A person answers with the missing evidence and thereby resumes the same
+    // rework request instead of starting a repair round.
+    let review = f.get("SELECT review_id FROM lifecycle_state");
+    let request = id();
+    let body = json!({"request_id":request,"review_id":review,
+        "direction":"the handler is in the omitted hunk"});
+    let s = f.open(pass()).await;
+    assert_eq!(
+        http(&s, "/rework", body, 202).await,
+        json!({"request_id":request})
+    );
+    assert_eq!(
+        f.get("SELECT blocker FROM lifecycle_state"),
+        "verify_rework"
+    );
+    assert_eq!(
+        f.get("SELECT CAST(count(*) AS TEXT) FROM verify_windows"),
+        "0"
+    );
+
+    // The in-scope repair appends one Worker under the existing authorization.
+    tick(&s).await;
+    assert_eq!(
+        f.get("SELECT CAST(round AS TEXT) FROM lifecycle_state"),
+        "2",
+        "{}",
+        http(&s, "", Value::Null, 200).await
+    );
+    assert_eq!(
+        f.get("SELECT CAST(count(*) AS TEXT) FROM lifecycle_rework"),
+        "1"
+    );
+    assert_eq!(
+        f.get("SELECT state||'/'||revision FROM build_authorizations"),
+        "ready/1"
+    );
+    assert_eq!(
+        f.get("SELECT CAST(count(*) AS TEXT) FROM mission_approvals"),
+        "1"
+    );
+    f.integrate(P, "api-empty-response-fix");
+    tick(&s).await;
+    assert_eq!(f.phase(), "in_review");
+}
+
+#[tokio::test]
+async fn retrying_an_evidence_request_keeps_the_approved_repair_budget() {
+    let f = Fixture::new();
+    let s = f
+        .open(decided(
+            cases()["fail"].clone(),
+            RepairDecision::Evidence {
+                summary: "The pinned api diff omits the changed handler.".into(),
+            },
+        ))
+        .await;
+    tick(&s).await;
+    tick(&s).await;
+    let review = f.get("SELECT review_id FROM lifecycle_state");
+    let request = id();
+    let body = json!({"request_id":request,"review_id":review});
+    assert_eq!(
+        http(&s, "/retry", body, 202).await,
+        json!({"request_id":request})
+    );
+    // Retry reopens the same rework window: it never starts a repair budget.
+    assert_eq!(
+        f.get("SELECT blocker FROM lifecycle_state"),
+        "verify_rework"
+    );
+    assert_eq!(
+        f.get("SELECT CAST(count(*) AS TEXT) FROM verify_windows"),
+        "0"
+    );
+    assert_eq!(
+        f.get(
+            "SELECT state||'/'||kind FROM verify_runs \
+             ORDER BY seq DESC LIMIT 1"
+        ),
+        "queued/leader"
+    );
+}
+
+#[tokio::test]
+async fn reusing_an_integrated_worker_is_refused_instead_of_rewritten() {
+    // The failing Worker's node is already integrated. Re-declaring it would
+    // silently reuse an integrated Worker, so the Host refuses and keeps the
+    // accepted graph and repair budget unchanged.
+    let reused: Vec<SliceDeclaration> = serde_json::from_value(json!([{
+        "id":"api","project_id":P,"title":"API","objective":"List","depends_on":[]
+    }]))
+    .unwrap();
+    let f = Fixture::new();
+    let s = f
+        .open(decided(
+            cases()["fail"].clone(),
+            RepairDecision::Graph(reused),
+        ))
+        .await;
+    tick(&s).await;
+    tick(&s).await;
+    assert_eq!(
+        f.get("SELECT blocker FROM lifecycle_state"),
+        "verify_worker_integrated"
+    );
+    assert_eq!(
+        f.get("SELECT CAST(round AS TEXT) FROM lifecycle_state"),
+        "1"
+    );
+    assert_eq!(
+        f.get("SELECT CAST(count(*) AS TEXT) FROM lifecycle_rework"),
+        "0"
+    );
+    assert_eq!(
+        f.get("SELECT CAST(count(*) AS TEXT) FROM verify_windows"),
+        "0"
+    );
+    // The refusal stays actionable: an exact human direction may append a new
+    // in-scope node instead.
+    let review = f.get("SELECT review_id FROM lifecycle_state");
+    let request = id();
+    let body = json!({"request_id":request,"review_id":review,
+        "direction":"append a new node instead of reusing api"});
+    assert_eq!(
+        http(&s, "/rework", body, 202).await,
+        json!({"request_id":request})
+    );
+    assert_eq!(
+        f.get("SELECT blocker FROM lifecycle_state"),
+        "verify_rework"
+    );
+}
+
+#[tokio::test]
+async fn scope_hold_and_path_like_evidence_never_rewrite_the_graph() {
+    let f = Fixture::new();
+    let s = f
+        .open(decided(cases()["fail"].clone(), RepairDecision::ScopeHold))
+        .await;
+    tick(&s).await;
+    tick(&s).await;
+    assert_eq!(
+        f.get("SELECT blocker FROM lifecycle_state"),
+        "verify_rework"
+    );
+    assert_eq!(
+        f.get("SELECT CAST(round AS TEXT) FROM lifecycle_state"),
+        "1"
+    );
+    assert_eq!(
+        f.get("SELECT CAST(count(*) AS TEXT) FROM lifecycle_rework"),
+        "0"
+    );
+    assert_eq!(
+        f.get("SELECT CAST(count(*) AS TEXT) FROM verify_windows"),
+        "0"
+    );
+    assert_eq!(
+        f.get(
+            "SELECT state||'/'||error_code||'/'||dispatch FROM verify_runs \
+             ORDER BY seq DESC LIMIT 1"
+        ),
+        "failed/scope_change_required/dispatched"
+    );
+
+    // A path-like evidence summary is neither a repair nor an evidence request.
+    let f = Fixture::new();
+    let s = f
+        .open(decided(
+            cases()["fail"].clone(),
+            RepairDecision::Evidence {
+                summary: "/etc/passwd holds the missing handler".into(),
+            },
+        ))
+        .await;
+    tick(&s).await;
+    tick(&s).await;
+    assert_eq!(
+        f.get("SELECT blocker FROM lifecycle_state"),
+        "verify_rework"
+    );
+    assert_eq!(
+        f.get("SELECT CAST(count(*) AS TEXT) FROM lifecycle_rework"),
+        "0"
+    );
+    assert_eq!(
+        f.get(
+            "SELECT state||'/'||error_code||'/'||dispatch FROM verify_runs \
+             ORDER BY seq DESC LIMIT 1"
+        ),
+        "failed/invalid_response/dispatched"
+    );
 }
 
 #[tokio::test]
@@ -857,7 +1098,7 @@ async fn live_pi_leader_proposes_an_eligible_repair_through_sakti_tools() {
                 run.instructions = format!("{instructions}\nHost context (JSON): {context}");
                 port(run, tx, stop)
             });
-            (through_tools, result)
+            (through_tools, super::review::Capture::from_legacy(result))
         })),
     );
     let s = f.open(ports).await;

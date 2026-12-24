@@ -82,6 +82,8 @@ for line in sys.stdin:
                     return await verify.submit_verdict(""" + answer + ");"
             elif "assessment.submit_worker_recovery_advice" in prompt:
                 script = "return await assessment.submit_worker_recovery_advice(" + answer + ");"
+            elif "orchestration.launch" in prompt and (case / "orchestration-launch.js").exists():
+                script = (case / "orchestration-launch.js").read_text()
             elif "orchestration.launch" in prompt:
                 try:
                     graph = json.loads(answer)

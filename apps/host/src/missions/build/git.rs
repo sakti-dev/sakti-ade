@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
     sync::watch,
 };
@@ -54,7 +54,7 @@ async fn process_timed(
     program: &OsStr,
     deadline: Duration,
 ) -> G<(i32, Vec<u8>)> {
-    configured_process(root, args, stop, program, deadline, None).await
+    configured_process(root, args, stop, program, deadline, None, None).await
 }
 async fn configured_process(
     root: &Path,
@@ -63,6 +63,7 @@ async fn configured_process(
     program: &OsStr,
     deadline: Duration,
     index: Option<&Path>,
+    input: Option<&[u8]>,
 ) -> G<(i32, Vec<u8>)> {
     if *stop.borrow() {
         return Err(E::HostInterrupted);
@@ -101,7 +102,11 @@ async fn configured_process(
             "core.splitIndex=false",
         ])
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
@@ -122,7 +127,15 @@ async fn configured_process(
         biased;
         () = stopped(stop.clone()) => Err(E::HostInterrupted),
         _ = tokio::time::sleep(deadline) => Err(E::GitFailed),
-        out = async { tokio::try_join!(capped(pipe), async { child.wait().await.map_err(|_|E::GitFailed) }) } => out.map(|(out, status)|(status.code().unwrap_or(-1), out)),
+        out = async {
+            // A bounded, fully written object payload. Nothing is read until stdin closes.
+            if let Some(bytes) = input {
+                let mut feed = child.stdin.take().ok_or(E::GitFailed)?;
+                feed.write_all(bytes).await.map_err(|_| E::GitFailed)?;
+                feed.shutdown().await.map_err(|_| E::GitFailed)?;
+            }
+            tokio::try_join!(capped(pipe), async { child.wait().await.map_err(|_|E::GitFailed) })
+        } => out.map(|(out, status)|(status.code().unwrap_or(-1), out)),
     };
     let pgid = group.0;
     drop(group);
@@ -152,6 +165,17 @@ pub(crate) async fn run(root: &Path, args: &[&str], stop: &Stop) -> G<Vec<u8>> {
     Ok(out)
 }
 pub(crate) async fn indexed(root: &Path, args: &[&str], stop: &Stop, index: &Path) -> G<Vec<u8>> {
+    indexed_stdin(root, args, stop, index, None).await
+}
+
+/// Alternate-index invocation with an optional bounded object payload on stdin.
+pub(crate) async fn indexed_stdin(
+    root: &Path,
+    args: &[&str],
+    stop: &Stop,
+    index: &Path,
+    input: Option<&[u8]>,
+) -> G<Vec<u8>> {
     let argv = args.iter().map(OsStr::new).collect::<Vec<_>>();
     let (code, bytes) = configured_process(
         root,
@@ -160,6 +184,7 @@ pub(crate) async fn indexed(root: &Path, args: &[&str], stop: &Stop, index: &Pat
         OsStr::new("git"),
         Duration::from_secs(25),
         Some(index),
+        input,
     )
     .await?;
     if code == 0 {

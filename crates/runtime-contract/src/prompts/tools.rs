@@ -177,8 +177,6 @@ pub mod codemode {
 }
 
 pub mod leader {
-    pub const BUILD_REQUEST_APPROVAL: &str =
-        include_str!("../../prompts/tools/leader/build-request_approval.md");
     pub const BUILD_RETRY_PREPARATION: &str =
         include_str!("../../prompts/tools/leader/build-retry_preparation.md");
     pub const ORCHESTRATION_LAUNCH: &str =
@@ -189,8 +187,7 @@ pub mod leader {
     pub const SKILL_LIST: &str = include_str!("../../prompts/tools/leader/skill-list.md");
     pub const SKILL_READ: &str = include_str!("../../prompts/tools/leader/skill-read.md");
     pub const SPECIFY_PROPOSE: &str = include_str!("../../prompts/tools/leader/specify-propose.md");
-    pub const SPECIFY_PROPOSE_REFERENCES: &str =
-        include_str!("../../prompts/tools/leader/specify-propose_references.md");
+    pub const SPECIFY_SUBMIT: &str = include_str!("../../prompts/tools/leader/specify-submit.md");
     pub const SUBAGENT_RUN: &str = include_str!("../../prompts/tools/leader/subagent-run.md");
     pub const WORK_SLICE_MANAGE: &str =
         include_str!("../../prompts/tools/leader/work_slice-manage.md");

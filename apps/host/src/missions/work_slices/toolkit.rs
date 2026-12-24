@@ -670,6 +670,14 @@ pub(crate) async fn manage_sqlx(
     else {
         return Ok(json!({"error":"stale"}));
     };
+    if matches!(request.action.as_str(), "split" | "take_over")
+        && id == "builder"
+        && slice.attempt.as_ref().is_some_and(|attempt| {
+            attempt.branch == format!("sakti/m/{mission}/{}", slice.declaration.project_id)
+        })
+    {
+        return Ok(json!({"error":"blocked","reason":"resume_or_retry_sequential_builder"}));
+    }
     let merged: bool = sqlx::query_scalar(MERGED_PROJECT_QUERY)
         .bind(build)
         .bind(&slice.declaration.project_id)

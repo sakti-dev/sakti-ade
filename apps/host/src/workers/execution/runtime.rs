@@ -151,7 +151,9 @@ async fn check_tree(
         .join(&member.id);
     let cwd = &run.cwd;
     if mission != Path::new(&member.path)
-        || *cwd != trees::path(root, &run.build.mission_id, &run.attempt.attempt_id)
+        || !run.workspace_address_matches()
+        || (run.mission_workspace()
+            && (job.branch != member.branch || job.directory != member.directory_id))
         || cwd.starts_with(&loc.root)
         || cwd.starts_with(&loc.common)
         || loc.root.starts_with(cwd)
@@ -185,7 +187,9 @@ async fn check_tree(
         .map_err(|_| CHANGED)?;
     let recovery_commit = job.binding.as_ref().and_then(|b| b.recovery.as_ref());
     if let Some(boundary) = job.boundary.as_ref().or(recovery_commit) {
-        if !git::oid(boundary) || (!mid_turn && !completed && tip != *boundary) {
+        if !git::oid(boundary)
+            || (!run.mission_workspace() && !mid_turn && !completed && tip != *boundary)
+        {
             return Err(CHANGED);
         }
         // A later turn cannot discard the accumulated, already acknowledged result.
@@ -196,7 +200,12 @@ async fn check_tree(
         )
         .await
         .map_err(|_| CHANGED)?;
-    } else if !mid_turn && !completed && run.checkpoint.is_none() && tip != job.pin {
+    } else if !run.mission_workspace()
+        && !mid_turn
+        && !completed
+        && run.checkpoint.is_none()
+        && tip != job.pin
+    {
         return Err(CHANGED);
     }
     git::run(
@@ -207,7 +216,7 @@ async fn check_tree(
     .await
     .map_err(|_| CHANGED)?;
     tree.base_commit.clone_from(&tip);
-    if completed || (!mid_turn && run.checkpoint.is_none()) {
+    if completed || (!run.mission_workspace() && !mid_turn && run.checkpoint.is_none()) {
         git::no_filters(cwd, stop).await.map_err(|_| CHANGED)?;
         if !git::run(
             cwd,
@@ -623,9 +632,25 @@ impl Service {
         } else {
             (self.port.clone(), job.run.clone())
         };
+        let projects = if run.attempt.slice_id == "builder" {
+            match async {
+                let mut conn = self.db.connect(db::Policy::Worker).await?;
+                run.workflow_projects(&mut conn).await
+            }
+            .await
+            {
+                Ok(projects) => projects,
+                Err(_) => {
+                    exit.error = Some("store_unavailable");
+                    return;
+                }
+            }
+        } else {
+            vec![run.slice.project_id.clone()]
+        };
         run.required_skills = match crate::projects::workflow_skills::load(
             &run.data_root,
-            vec![run.slice.project_id.clone()],
+            projects,
             crate::projects::workflow_skills::Role::Build,
         )
         .await

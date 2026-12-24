@@ -70,9 +70,33 @@ pub(super) async fn run_pending(
             build_id: bid,
         }) = graph
         {
+            let approved = specify.approved_orchestration(mid.clone()).await?;
             let mission = missions.lookup(mid).await?;
-            let selection = mission.leader_selection.clone();
-            let prompt = sakti_runtime_contract::prompts::leader_build_graph_request(&bid);
+            let selection = approved
+                .as_ref()
+                .filter(|(_, mode)| *mode == sakti_protocol::OrchestrationMode::Max)
+                .and_then(|(submission, _)| {
+                    submission
+                        .modes
+                        .max
+                        .steps
+                        .iter()
+                        .find_map(|step| match step {
+                            sakti_protocol::OrchestrationStep::ContractFreeze { agent, .. } => {
+                                Some(AgentSelection {
+                                    configuration: agent.clone(),
+                                    profile_id: None,
+                                })
+                            }
+                            _ => None,
+                        })
+                })
+                .unwrap_or_else(|| mission.leader_selection.clone());
+            let prompt = if approved.is_some() {
+                sakti_runtime_contract::prompts::leader_approved_orchestration_request(&bid)
+            } else {
+                sakti_runtime_contract::prompts::leader_build_graph_request(&bid)
+            };
             match specify
                 .run_unified_leader_turn(mission, "graph", op, selection, prompt, stop.clone())
                 .await

@@ -283,6 +283,53 @@ async fn claim_in_tx_sqlx(
         promote_sqlx(tx, target).await?;
         return Ok(None);
     }
+    if let Some(id) = &target.prior
+        && target.slice == "builder"
+        && let Some(member) = target.member()
+    {
+        let prior: Option<(String, String)> =
+            sqlx::query_as("SELECT branch,path FROM slice_attempts WHERE attempt_id=?")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if prior
+            .as_ref()
+            .is_some_and(|(branch, path)| *branch == member.branch && *path == member.path)
+        {
+            if sqlx::query(
+                "UPDATE worker_control SET intent=NULL,safe=1,checkpoint=NULL,permission_id=NULL
+                 WHERE attempt_id=? AND intent='retry'
+                 AND NOT EXISTS(SELECT 1 FROM worker_runs WHERE attempt_id=?1 AND reaped=0)",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                != 1
+            {
+                return Err(store::invalid_query());
+            }
+            if sqlx::query(
+                "UPDATE lifecycle_worker_attempts SET state='prepared',error_code=NULL,version=version+1
+                 WHERE attempt_id=? AND state IN ('failed','cancelled','needs_attention')
+                 AND NOT EXISTS(SELECT 1 FROM lifecycle_completed_attempts WHERE attempt_id=?1)",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected() != 1 {
+                return Err(store::invalid_query());
+            }
+            sqlx::query(
+                "UPDATE slice_attempts SET state='preparing',error_code=NULL
+                 WHERE attempt_id=? AND state='needs_attention'",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            return Ok(None);
+        }
+    }
     if let Some(id) = &target.prior {
         // Only replace the v8 active reservation; historical lifecycle rows and Git are immutable.
         if sqlx::query(
@@ -319,18 +366,48 @@ async fn claim_in_tx_sqlx(
     }
     let mission = &target.ledger.mission;
     let attempt_id = Uuid::new_v4().to_string();
-    let path = trees::path(root, mission, &attempt_id);
+    let direct = if target.slice == "builder" {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_approvals a
+            JOIN build_authorizations b USING(mission_id,revision)
+            JOIN orchestration_handoffs h USING(build_id)
+            WHERE b.build_id=? AND a.mode='seq' AND h.step_id='builder')",
+        )
+        .bind(&target.ledger.build)
+        .fetch_one(&mut *tx)
+        .await?
+    } else {
+        false
+    };
+    let (path, branch, directory_id) = if direct {
+        let member = target.member().ok_or_else(store::invalid_query)?;
+        let path = trees::mission_path(root, mission, &member.id);
+        if path != std::path::Path::new(&member.path) {
+            return Err(store::invalid_query());
+        }
+        (
+            path,
+            member.branch.clone(),
+            Some(member.directory_id.clone()),
+        )
+    } else {
+        (
+            trees::path(root, mission, &attempt_id),
+            format!("sakti/w/{mission}/{attempt_id}"),
+            None,
+        )
+    };
     let attempt = Attempt {
-        branch: format!("sakti/w/{mission}/{attempt_id}"),
+        branch,
         path: path.to_str().ok_or_else(store::invalid_query)?.to_owned(),
         attempt_id,
         base_commit: pin.to_owned(),
         error_code: None,
-        directory_id: None,
+        directory_id,
     };
     sqlx::query(
-        "INSERT INTO slice_attempts(build_id,slice_id,project_id,attempt_id,base_commit,branch,path,state)
-         VALUES(?,?,?,?,?,?,?,'preparing')",
+        "INSERT INTO slice_attempts(build_id,slice_id,project_id,attempt_id,base_commit,branch,path,directory_id,state)
+         VALUES(?,?,?,?,?,?,?,?,'preparing')",
     )
     .bind(&target.ledger.build)
     .bind(&target.slice)
@@ -339,6 +416,7 @@ async fn claim_in_tx_sqlx(
     .bind(&attempt.base_commit)
     .bind(&attempt.branch)
     .bind(&attempt.path)
+    .bind(&attempt.directory_id)
     .execute(&mut *tx)
     .await?;
     if sqlx::query("UPDATE slice_cursor SET last_mission=? WHERE singleton=1")
@@ -413,7 +491,12 @@ async fn outstanding_sqlx(tx: &mut SqliteConnection, audit: bool) -> sqlx::Resul
                 continue;
             }
             // Once imported the Worker owns the tree. A real Worker HEAD can move off its pin.
-            if store::installed_sqlx(tx).await?
+            if !(s.state == "preparing"
+                && s.declaration.id == "builder"
+                && s.attempt.as_ref().is_some_and(|a| {
+                    a.branch == format!("sakti/m/{id}/{}", s.declaration.project_id)
+                }))
+                && store::installed_sqlx(tx).await?
                 && let Some(attempt) = &s.attempt
                 && sqlx::query_scalar::<_, bool>(
                     "SELECT EXISTS(SELECT 1 FROM lifecycle_worker_attempts WHERE attempt_id=?)",

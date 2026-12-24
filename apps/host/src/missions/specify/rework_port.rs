@@ -3,7 +3,7 @@
 use crate::{
     db,
     lifecycle_contract::{ReviewFinding, ReviewInput, ReviewVerdict, SliceDeclaration},
-    mission_verify::ReworkRequest,
+    mission_verify::{Capture, ReworkRequest},
     missions::{approval::Missions, specify::Specify},
 };
 use reylo::sqlx::{self, SqliteConnection};
@@ -13,10 +13,9 @@ use sakti_runtime_contract::{
 };
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
 };
 pub(crate) type ReworkMap = Arc<Mutex<HashMap<String, Arc<Rework>>>>;
-type Capture = Arc<OnceLock<Option<Vec<SliceDeclaration>>>>;
 type Validate = Arc<dyn Fn(&[SliceDeclaration]) -> bool + Send + Sync>;
 pub(crate) struct Rework {
     pub result: Capture,
@@ -135,10 +134,23 @@ pub(super) fn bind(
             map.lock()
                 .map_err(|_| failed(DispatchState::Dispatched))?
                 .remove(&id);
-            let turn = result.map_err(|_| failed(DispatchState::Dispatched))?;
+            let turn = result.map_err(|_| RunFailure {
+                code: RunErrorCode::ProviderFailed,
+                dispatch: DispatchState::Dispatched,
+            })?;
             let _ = out.send(RunEvent::TextDelta(turn.assistant_text)).await;
             if turn.status != MissionTurnStatus::Completed {
-                return Err(failed(DispatchState::Dispatched));
+                // A turn that never finished cannot publish a staged decision:
+                // report the runtime failure instead of a scope hold or an
+                // evidence request the model may have staged before it died.
+                return Err(RunFailure {
+                    code: if turn.status == MissionTurnStatus::Cancelled {
+                        RunErrorCode::Cancelled
+                    } else {
+                        RunErrorCode::ProviderFailed
+                    },
+                    dispatch: DispatchState::Dispatched,
+                });
             }
             Ok(RunCompletion {
                 provider_session_id: None,

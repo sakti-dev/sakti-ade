@@ -73,7 +73,7 @@ pub(super) struct Member {
     pub path: String,
     pub head: String,
     pub merged: Option<String>,
-    proof: Option<(ReviewInput, ReviewVerdict, String)>,
+    pub(super) proof: Option<(ReviewInput, ReviewVerdict, String)>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
@@ -465,6 +465,39 @@ async fn ledger_sqlx(db: &mut SqliteConnection, m: &str, g: &Gate) -> Res<Option
     {
         return Ok(None);
     }
+    if let Some(builder) = receipts.iter().find(|r| r.slice == "builder") {
+        let sequential: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_approvals a
+             JOIN build_authorizations b USING(mission_id,revision)
+             WHERE b.build_id=? AND a.mode='seq')",
+        )
+        .bind(b)
+        .fetch_one(&mut *db)
+        .await?;
+        if sequential {
+            let primary = members
+                .iter_mut()
+                .find(|m| m.id == builder.project)
+                .ok_or(DB)?;
+            let direct: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM lifecycle_worker_attempts WHERE attempt_id=? AND branch=? AND path=?)",
+            )
+            .bind(&builder.attempt).bind(&primary.branch).bind(&primary.path)
+            .fetch_one(&mut *db).await?;
+            if direct {
+                primary.head = crate::builds::freeze::prepared_project_commit(
+                    &mut *db,
+                    b,
+                    &primary.id,
+                    &primary.base,
+                )
+                .await?;
+            }
+            if members.len() > 1 && !apply_builder_heads(&mut *db, &mut members, builder).await? {
+                return Ok(None);
+            }
+        }
+    }
     for r in &receipts {
         let Some(member) = members.iter_mut().find(|t| t.id == r.project) else {
             return Ok(None);
@@ -504,6 +537,124 @@ async fn ledger_sqlx(db: &mut SqliteConnection, m: &str, g: &Gate) -> Res<Option
         graph: accepted,
         receipts,
     }))
+}
+
+// The seed heads for companion Projects come only from the successful Builder
+// operation. Later repair integrations chain from those exact commits.
+async fn apply_builder_heads(
+    db: &mut SqliteConnection,
+    members: &mut [Member],
+    builder: &Receipt,
+) -> Res<bool> {
+    let receipt: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT json_extract(f.report,'$.sequential_project_commits')
+         FROM worker_runs r JOIN toolkit_worker_reports f USING(operation_id,attempt_id)
+         WHERE r.attempt_id=? AND r.reaped=1 AND r.dispatch='dispatched' AND r.error_code IS NULL
+         ORDER BY r.generation DESC LIMIT 1",
+    )
+    .bind(&builder.attempt)
+    .fetch_optional(db)
+    .await?;
+    let Some(Some(raw)) = receipt else {
+        return Ok(false);
+    };
+    let mut heads: std::collections::BTreeMap<String, String> = serde_json::from_str(&raw)?;
+    if heads.len() + 1 != members.len() {
+        return Ok(false);
+    }
+    for member in members.iter_mut().filter(|m| m.id != builder.project) {
+        let Some(commit) = heads.remove(&member.id) else {
+            return Ok(false);
+        };
+        if !oid(&commit) || commit.len() != member.base.len() {
+            return Ok(false);
+        }
+        member.head = commit;
+    }
+    Ok(heads.is_empty())
+}
+
+#[cfg(test)]
+mod sequential_receipt_tests {
+    use super::*;
+    use reylo::sqlx::Connection as _;
+
+    fn member(id: &str) -> Member {
+        Member {
+            id: id.into(),
+            target: String::new(),
+            base: "a".repeat(40),
+            branch: String::new(),
+            location: String::new(),
+            directory: String::new(),
+            path: String::new(),
+            head: "a".repeat(40),
+            merged: None,
+            proof: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn sequential_receipt_requires_every_companion_from_a_successful_completion() {
+        let mut db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE worker_runs(operation_id TEXT,attempt_id TEXT,generation INTEGER,
+                 reaped INTEGER,dispatch TEXT,error_code TEXT);
+             CREATE TABLE toolkit_worker_reports(operation_id TEXT,attempt_id TEXT,report TEXT);
+             INSERT INTO worker_runs VALUES
+                 ('prior','builder-attempt',1,1,'dispatched','runtime_error'),
+                 ('completion','builder-attempt',2,1,'dispatched',NULL),
+                 ('follow-up','builder-attempt',3,1,'dispatched',NULL);",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        let builder = Receipt {
+            slice: "builder".into(),
+            project: "api".into(),
+            attempt: "builder-attempt".into(),
+            base: String::new(),
+            result: String::new(),
+            before: String::new(),
+            after: String::new(),
+        };
+        let mut members = [member("api"), member("desktop"), member("docs")];
+        let commit = "b".repeat(40);
+        let complete = json!({"sequential_project_commits":{"desktop":commit,"docs":commit}});
+        sqlx::query("INSERT INTO toolkit_worker_reports VALUES('prior','builder-attempt',?)")
+            .bind(complete.to_string())
+            .execute(&mut db)
+            .await
+            .unwrap();
+        assert!(
+            !apply_builder_heads(&mut db, &mut members, &builder)
+                .await
+                .unwrap()
+        );
+        sqlx::query("INSERT INTO toolkit_worker_reports VALUES('completion','builder-attempt',?)")
+            .bind(json!({"sequential_project_commits":{"desktop":commit}}).to_string())
+            .execute(&mut db)
+            .await
+            .unwrap();
+        assert!(
+            !apply_builder_heads(&mut db, &mut members, &builder)
+                .await
+                .unwrap()
+        );
+        sqlx::query("UPDATE toolkit_worker_reports SET report=? WHERE operation_id='completion'")
+            .bind(complete.to_string())
+            .execute(&mut db)
+            .await
+            .unwrap();
+        assert!(
+            apply_builder_heads(&mut db, &mut members, &builder)
+                .await
+                .unwrap()
+        );
+        assert_eq!(members[0].head, "a".repeat(40));
+        assert_eq!(members[1].head, commit);
+        assert_eq!(members[2].head, commit);
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -703,6 +854,54 @@ async fn reviewer_schema_sqlx(db: &mut SqliteConnection) -> Res<bool> {
     .await?)
 }
 
+async fn approved_reviewer_sqlx(
+    db: &mut SqliteConnection,
+    build: &str,
+) -> Res<Option<AgentSelection>> {
+    use sakti_protocol::{OrchestrationMode, OrchestrationStep, OrchestrationSubmission};
+    if cfg!(test)
+        && !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='orchestration_approvals')",
+        )
+        .fetch_one(&mut *db)
+        .await?
+    {
+        return Ok(None);
+    }
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT a.mode,s.payload FROM build_authorizations b
+         JOIN orchestration_approvals a ON a.mission_id=b.mission_id AND a.revision=b.revision
+         JOIN orchestration_submissions s USING(mission_id,submission_id,revision)
+         WHERE b.build_id=?",
+    )
+    .bind(build)
+    .fetch_optional(db)
+    .await?;
+    let Some((mode, payload)) = row else {
+        return Ok(None);
+    };
+    let mode = match mode.as_str() {
+        "seq" => OrchestrationMode::Seq,
+        "dag" => OrchestrationMode::Dag,
+        "max" => OrchestrationMode::Max,
+        _ => return Err(DB),
+    };
+    let submission: OrchestrationSubmission = serde_json::from_str(&payload)?;
+    let configuration = submission
+        .modes
+        .steps(mode)
+        .iter()
+        .find_map(|step| match step {
+            OrchestrationStep::Verify { agent, .. } => Some(agent.clone()),
+            _ => None,
+        })
+        .ok_or(DB)?;
+    Ok(Some(AgentSelection {
+        profile_id: None,
+        configuration,
+    }))
+}
+
 pub(super) async fn enqueue_sqlx(
     db: &mut SqliteConnection,
     rid: &str,
@@ -809,7 +1008,10 @@ pub(super) async fn queue_sqlx(
         return Ok(());
     }
     let ledger = s.ledger.as_ref().ok_or(STALE)?;
-    let selected = role_selection_sqlx(&mut *db, "verify").await?;
+    let selected = match approved_reviewer_sqlx(&mut *db, &g.build).await? {
+        Some(selection) => Some(selection),
+        None => role_selection_sqlx(&mut *db, "verify").await?,
+    };
     enqueue_sqlx(
         &mut *db,
         &p.input.review_id,
@@ -1046,6 +1248,12 @@ async fn accept_graph_sqlx(
         return reject_graph_sqlx(&mut *db, g, run, "verify_budget").await;
     }
     let retired = retired_ids_sqlx(&mut *db, &g.build).await?;
+    // An accepted node is already integrated. Reusing its Worker would need a
+    // new candidate, so refuse the reuse instead of silently rewriting or
+    // duplicating a node: the Leader appends a new in-scope node instead.
+    if graph.iter().any(|d| l.graph.iter().any(|s| s.id == d.id)) {
+        return reject_graph_sqlx(&mut *db, g, run, "verify_worker_integrated").await;
+    }
     let mut all = l.graph.clone();
     if graph.iter().any(|d| retired.contains(&d.id))
         || !review::extend(&mut all, graph.clone(), &l.members, true)
@@ -1081,6 +1289,30 @@ async fn accept_graph_sqlx(
     g.change_sqlx(&mut *db, "build", next, None, None).await
 }
 
+/// The Leader reports that the exact recorded evidence cannot resolve the
+/// finding. Record a distinct blocker so a person can supply what is missing:
+/// no graph, round, repair budget, candidate or Worktree changes.
+async fn accept_evidence_sqlx(
+    db: &mut SqliteConnection,
+    s: &Snapshot,
+    run: &Run,
+    summary: &str,
+) -> Res<()> {
+    if !review::valid_evidence(summary) {
+        return terminal_sqlx(&mut *db, run, "failed", Some("invalid_response"), true).await;
+    }
+    let g = &s.gate;
+    terminal_sqlx(&mut *db, run, "failed", Some("evidence_required"), true).await?;
+    g.change_sqlx(
+        &mut *db,
+        "build",
+        g.round,
+        g.review.as_deref(),
+        Some("verify_evidence_required"),
+    )
+    .await
+}
+
 pub(super) async fn finish_sqlx(
     db: &mut SqliteConnection,
     s: &Snapshot,
@@ -1112,6 +1344,9 @@ pub(super) async fn finish_sqlx(
         }
         review::Outcome::Graph(graph) if run.leader => {
             accept_graph_sqlx(&mut *db, s, run, graph).await
+        }
+        review::Outcome::Evidence(summary) if run.leader => {
+            accept_evidence_sqlx(&mut *db, s, run, &summary).await
         }
         review::Outcome::Verdict(v, receipt) if !run.leader => {
             if !super::native::owns_publication_sqlx(&mut *db, s, &run.id).await? {
@@ -1269,12 +1504,17 @@ impl Intent {
                                     "verify_budget"
                                         | "verify_no_progress"
                                         | "verify_invalid_graph"
+                                        | "verify_evidence_required"
+                                        | "verify_worker_integrated"
                                         | "verify_stale"
                                 )
                             ) || (s.owns(run) && run.state == "failed"))))
             }
             Action::Retry { .. } => {
-                s.owns(run) && matches!(run.state.as_str(), "failed" | "interrupted")
+                (s.owns(run) && matches!(run.state.as_str(), "failed" | "interrupted"))
+                    || (run.leader
+                        && run.state == "failed"
+                        && g.blocker.as_deref() == Some("verify_evidence_required"))
             }
             Action::Resume => false,
         };
@@ -1311,22 +1551,30 @@ impl Intent {
                     return Ok(Err(STALE));
                 }
             } else if let Action::Rework { direction, .. } = &self.action {
-                sqlx::query(
-                    "INSERT INTO verify_windows VALUES(?,?,3,?,?) ON CONFLICT(build_id) DO UPDATE SET
-                     start_round=excluded.start_round,direction=excluded.direction,request_id=excluded.request_id",
-                )
-                .bind(&g.build)
-                .bind(g.round)
-                .bind(direction)
-                .bind(&self.request.request_id)
-                .execute(&mut *db)
-                .await?;
+                if g.blocker.as_deref() != Some("verify_evidence_required") {
+                    sqlx::query(
+                        "INSERT INTO verify_windows VALUES(?,?,3,?,?) ON CONFLICT(build_id) DO UPDATE SET
+                         start_round=excluded.start_round,direction=excluded.direction,request_id=excluded.request_id",
+                    )
+                    .bind(&g.build)
+                    .bind(g.round)
+                    .bind(direction)
+                    .bind(&self.request.request_id)
+                    .execute(&mut *db)
+                    .await?;
+                }
                 g.change_sqlx(&mut *db, "build", g.round, Some(rid), Some("verify_rework"))
                     .await?;
                 enqueue_sqlx(&mut *db, rid, true, Some(direction), None).await?;
             } else {
                 // Retry and Resume All continue this review, never a new
                 // preference. Pre-upgrade runs used the frozen Leader.
+                // Retrying an evidence request returns to the same rework
+                // window, so it never resets the repair budget.
+                if run.leader && g.blocker.as_deref() == Some("verify_evidence_required") {
+                    g.change_sqlx(&mut *db, "build", g.round, Some(rid), Some("verify_rework"))
+                        .await?;
+                }
                 let reviewer = if run.leader {
                     None
                 } else {

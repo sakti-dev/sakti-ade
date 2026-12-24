@@ -127,12 +127,20 @@ async fn inspect(root: &Path, e: &Evidence, stop: &Stop) -> G<Observed> {
     let id = &a.key.attempt_id;
     let mission = root.join("missions").join(mid);
     let tree = mission.join("worktrees").join(&m.id);
-    let worker = mission.join("workers").join(id);
+    let worker = if e.direct {
+        tree.clone()
+    } else {
+        mission.join("workers").join(id)
+    };
     let loc: Location = serde_json::from_str(&m.location).map_err(|_| E::ProjectUnavailable)?;
     ensure(
         Path::new(&m.path) == tree
             && Path::new(&e.path) == worker
-            && e.branch == format!("sakti/w/{mid}/{id}")
+            && (if e.direct {
+                e.branch == m.branch && e.directory == m.directory
+            } else {
+                e.branch == format!("sakti/w/{mid}/{id}")
+            })
             && git::oid(&a.result_commit)
             && git::oid(&a.base_commit)
             && git::location(loc.root.clone(), stop).await? == loc,
@@ -154,6 +162,7 @@ async fn inspect(root: &Path, e: &Evidence, stop: &Stop) -> G<Observed> {
     safe_config(&loc.root, stop).await?;
     let reference = format!("refs/heads/{}", m.branch);
     let tip = git::tip(&loc.root, &reference, stop).await?;
+    ensure(!e.direct || tip == a.result_commit)?;
     let target = member_tree(m, &tip);
     let mut source = member_tree(m, &a.result_commit);
     source.branch.clone_from(&e.branch);
@@ -307,6 +316,12 @@ pub(super) async fn prepare(root: &Path, job: &Job, stop: &Stop) -> Result<Plan,
     let e = &job.evidence;
     let Observed { loc, tip: before } = inspect(root, e, stop).await?;
     ensure(job.expected.as_ref().is_none_or(|s| *s == before))?;
+    if e.direct {
+        return Ok(Plan {
+            candidate: before.clone(),
+            before,
+        });
+    }
     let mid = &e.build.key.mission_id;
     let parent = root.join("missions").join(mid).join("integrations");
     let temp = parent.join(&job.id);

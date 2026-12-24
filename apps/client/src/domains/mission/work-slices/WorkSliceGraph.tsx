@@ -1,5 +1,5 @@
-import { Canvas, colorScheme, computed, Scroll, signal, Text, View } from "nsh";
-import { Button } from "nsh/base";
+import { Canvas, colorScheme, computed, Scroll, signal, Text, View, windowSize } from "nsh";
+import { Button, HoverCard } from "nsh/base";
 import theme from "~/theme.json";
 import { DisclosureChevron } from "~/shared/ui/DisclosureChevron";
 import { graphLayers, sliceStatus, type WorkSlice } from "./work-slices";
@@ -9,7 +9,14 @@ const rowGap = 8;
 const columnGap = 24;
 const minWidth = 145;
 const cellButton =
-  "absolute flex-row items-center gap-2 rounded-[7px] border px-2 hover:border-primary focus-visible:ring-2 focus-visible:ring-ring";
+  "h-full w-full flex-row items-center gap-2 rounded-[7px] border px-2 hover:border-primary focus-visible:ring-2 focus-visible:ring-ring";
+
+const todoStatus = {
+  pending: "Pending",
+  in_progress: "In progress",
+  done: "Done",
+  skipped: "Skipped",
+};
 
 export function WorkSliceGraph(props: {
   slices: readonly WorkSlice[];
@@ -105,8 +112,8 @@ export function WorkSliceGraph(props: {
                 }}
               />
               <Each of={layout().nodes} key={(node) => node.slice.id}>
-                {(node) => (
-                  <Button
+                {(node) => {
+                  const trigger = () => <Button
                     accessibilityLabel={"Open Worker: " + node().slice.title}
                     accessibilityDescription={
                       node().slice.depends_on.length
@@ -122,12 +129,6 @@ export function WorkSliceGraph(props: {
                         ? " border-input bg-card"
                         : " border-workspace-outline bg-background")
                     }
-                    style={{
-                      left: node().x,
-                      top: node().y,
-                      width: layout().cellWidth,
-                      height: rowHeight,
-                    }}
                     onPress={() => props.openSlice(node().slice)}
                   >
                     <Text accessible={false} class="text-xs text-primary">
@@ -143,8 +144,39 @@ export function WorkSliceGraph(props: {
                           sliceStatus(node().slice)}
                       </Text>
                     </View>
-                  </Button>
-                )}
+                  </Button>;
+                  return <View
+                    class="absolute"
+                    style={{ left: node().x, top: node().y, width: layout().cellWidth, height: rowHeight }}
+                  >
+                    <If when={node().slice.todos?.length} else={trigger}>
+                      <HoverCard
+                        placement="bottom"
+                        offset={6}
+                        margin={8}
+                        openDelay={150}
+                        closeDelay={200}
+                        popupClass="rounded-(--radius) border border-border bg-popover"
+                        popupStyle={{ width: Math.max(0, Math.min(280, windowSize().width - 16)) }}
+                        trigger={trigger()}
+                      >
+                        <Scroll class="max-h-[300px]">
+                          <View class="gap-2 px-3 py-2.5">
+                            <Text class="text-sm font-semibold">{node().slice.title}</Text>
+                            <Each of={node().slice.todos ?? []} key={(todo) => todo.id}>
+                              {(todo) => <View class="gap-0.5">
+                                <Text class="text-xs text-foreground">{todo().text}</Text>
+                                <Text class="text-xs text-muted-foreground">
+                                  {todoStatus[todo().status] + (todo().reason ? " · " + todo().reason : "")}
+                                </Text>
+                              </View>}
+                            </Each>
+                          </View>
+                        </Scroll>
+                      </HoverCard>
+                    </If>
+                  </View>;
+                }}
               </Each>
             </View>
           </Scroll>

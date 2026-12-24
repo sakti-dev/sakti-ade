@@ -1,6 +1,6 @@
 # On a conflict, keep main's and run reylo migrate dev
 version: 1
-schema: e9521279
+schema: 5ff0050c
 migrations:
   - name: init.sql
     checksum: 2514482f
@@ -14,3 +14,5 @@ migrations:
     checksum: 6cd1e2fd
   - name: 20261224160820_mission_explore_reports.sql
     checksum: 1392d911
+  - name: 20261225090000_orchestration_submissions.sql
+    checksum: a52ec09d

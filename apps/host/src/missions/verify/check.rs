@@ -24,6 +24,62 @@ use crate::{
 const UNAVAILABLE: &str = "verification_check_unavailable";
 const OUTPUT_LIMIT: u64 = 1024;
 
+pub(crate) async fn run_contract_freeze(
+    root: &Path,
+    mission: &str,
+    project: &str,
+    approved: crate::builds::freeze::ApprovedCheck,
+    stop: &watch::Receiver<bool>,
+) -> Result<crate::builds::freeze::CheckReceipt, String> {
+    let mut conn =
+        crate::db::connect_sqlite(&root.join("host.sqlite3"), crate::db::Policy::Observation)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+    let (target, branch, location, directory, path): (String, String, String, String, String) =
+        reylo::sqlx::query_as(
+            "SELECT m.base_branch,m.branch,m.location,m.directory_id,m.path
+         FROM build_authorizations b JOIN build_members m USING(build_id)
+         WHERE b.mission_id=? AND m.project_id=? AND b.state='ready' AND m.state='ready'",
+        )
+        .bind(mission)
+        .bind(project)
+        .fetch_one(&mut conn)
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    drop(conn);
+    let member = Member {
+        id: project.to_owned(),
+        target: target.clone(),
+        base: approved.base_commit.clone(),
+        branch,
+        location,
+        directory,
+        path,
+        head: approved.commit.clone(),
+        merged: None,
+        proof: None,
+    };
+    let pin = ReviewedProject {
+        project_id: project.to_owned(),
+        mission_commit: approved.commit,
+        target_branch: target,
+        target_commit: approved.base_commit,
+        merged_commit: None,
+    };
+    let receipt = run(root, &approved.script, &member, &pin, stop).await?;
+    use sha2::{Digest, Sha256};
+    let output_sha256 = format!(
+        "{:x}",
+        Sha256::digest(receipt.excerpt.as_deref().unwrap_or_default())
+    );
+    Ok(crate::builds::freeze::CheckReceipt {
+        script: receipt.script,
+        checked_commit: receipt.checked_commit,
+        exit_code: receipt.exit_code,
+        output_sha256,
+    })
+}
+
 #[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 pub(super) struct Receipt {
     project_id: String,

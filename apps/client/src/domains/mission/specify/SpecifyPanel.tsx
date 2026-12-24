@@ -23,6 +23,15 @@ import { draftKey, readDraft, saveDraft } from "./leaderDraft";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { ChangesCard } from "~/domains/repository/changes/ChangesCard";
 import { textChanges } from "~/domains/repository/changes/text-changes";
+import { OrchestrationPlan } from "../orchestration/OrchestrationPlan";
+import {
+  modeLabel,
+  sameSubmission,
+  type Mode,
+  type OrchestrationSubmission,
+} from "../orchestration/wire";
+import * as orchestration from "../orchestration/api";
+import { approveBuild, BuildIssue, getPreview } from "../build/api";
 import * as api from "./api";
 import {
   active,
@@ -64,6 +73,20 @@ type Job = {
   perform: () => Promise<() => void>;
 };
 const blank = (): SpecificationContent => ({ markdown: "", projects: [] });
+const buildFailure: Record<string, string> = {
+  base_changed: "Repository bases changed while approving. Approve again to pin the new tips.",
+  specification_not_approved: "Approve the current specification revision before starting Build.",
+  build_in_progress: "Build is already preparing worktrees.",
+  build_approval_conflict: "Build authorization changed. Refresh before approving again.",
+  worktree_conflict: "Build authorization changed. Refresh before approving again.",
+  orchestration_selection_required: "This plan was replaced. Refresh to review the current plan.",
+  orchestration_selection_stale: "This plan was replaced. Refresh to review the current plan.",
+  contract_freeze_check_required: "Max Parallel needs an approved verification script for Contract Freeze.",
+  sequential_requires_single_project: "Sequential needs one Project. Choose a parallel mode for this Mission.",
+  orchestration_not_installed: "This plan was replaced. Refresh to review the current plan.",
+  project_unavailable: "A Project checkout or base branch is unavailable. Restore it before starting Build.",
+  base_unavailable: "A Project checkout or base branch is unavailable. Restore it before starting Build.",
+};
 
 function MarkdownField(p: {
   label: string;
@@ -115,6 +138,9 @@ function Panel(p: Props) {
   const scope = signal<Scope | null>(null),
     chat = signal<ConversationSnapshot | null>(null),
     spec = signal<MissionSpecification | null>(null);
+  const plan = signal<OrchestrationSubmission | null>(null),
+    planChoice = signal<{ id: string; mode: Mode } | null>(null),
+    planApproval = signal<{ id: string; mode: Mode } | null>(null);
   const standaloneSpecification = signal(false);
   const showingSpecification = () => p.showSpecification ?? standaloneSpecification();
   const openSpecification = p.onOpenSpecification ?? (() => standaloneSpecification.set(true));
@@ -288,9 +314,10 @@ function Panel(p: Props) {
       const m = await api.scopeFor(id, life.signal);
       if (!alive()) return;
       if (scope() && scope()!.conversation_id !== m.conversation_id) throw new Error();
-      const [c, v] = await Promise.all([
+      const [c, v, o] = await Promise.all([
         api.conversation(m, life.signal),
         api.specification(m, life.signal),
+        orchestration.submission(id, life.signal).catch(() => plan()),
       ]);
       if (!alive()) return;
       await restore(m, c, alive);
@@ -298,6 +325,7 @@ function Panel(p: Props) {
       scope.set(m);
       adopt(v);
       chat.set(c);
+      if (!sameSubmission(plan(), o)) plan.set(o);
       loadError.set("");
       backoff = 1000;
     } catch (e) {
@@ -332,6 +360,12 @@ function Panel(p: Props) {
       job = null;
     } catch (e) {
       if (life.signal.aborted) return;
+      if (e instanceof BuildIssue && e.code !== "store_unavailable") {
+        job = null;
+        if (e.specification) adopt(e.specification);
+        issue.set(buildFailure[e.code] ?? "Build approval failed: " + e.code + ".");
+        return;
+      }
       if (e instanceof api.SpecifyError && e.code !== "store_unavailable") {
         job = null;
         if (op.kind === "message") submitting.set(null);
@@ -349,6 +383,11 @@ function Panel(p: Props) {
           adopt(e.current);
           conflict.set(true);
           older.set(null);
+        }
+        if (op.kind === "spec" && e.code === "mission_not_in_specify") {
+          issue.set("The Mission left Specify. Refresh to see its current phase.");
+          p.onPhaseConflict?.();
+          return;
         }
         issue.set(
           e.current
@@ -555,6 +594,65 @@ function Panel(p: Props) {
       history.findLast((turn) => turn.status === "completed")?.turn_id ?? history.at(-1)?.turn_id
     );
   };
+  const planTurnId = () => {
+    const submission = plan();
+    if (!submission) return undefined;
+    return turns().some((turn) => turn.turn_id === submission.source_turn_id)
+      ? submission.source_turn_id
+      : undefined;
+  };
+  const planApproved = () => {
+    const submission = plan();
+    if (!submission) return false;
+    if (submission.approved_mode) return true;
+    if (planApproval()?.id === submission.submission_id) return true;
+    // A recorded Build authorization for this revision implies the approval it read.
+    return locked() && spec()?.approved_revision === submission.revision;
+  };
+  const planApprovedMode = (): Mode | null => {
+    const submission = plan();
+    if (!submission || !planApproved()) return null;
+    if (submission.approved_mode) return submission.approved_mode;
+    const known = planApproval();
+    return known?.id === submission.submission_id ? known.mode : null;
+  };
+  const planStale = () => {
+    const submission = plan();
+    return !!submission && submission.revision !== head();
+  };
+  const planFrozen = () => locked() && !planApproved();
+  const planMode = (): Mode => {
+    const submission = plan();
+    if (!submission) return "seq";
+    const approved = planApprovedMode();
+    if (approved) return approved;
+    const choice = planChoice();
+    return choice?.id === submission.submission_id ? choice.mode : "seq";
+  };
+  function choosePlanMode(mode: Mode) {
+    const submission = plan();
+    if (submission) planChoice.set({ id: submission.submission_id, mode });
+  }
+  function approvePlan() {
+    const submission = plan(),
+      m = scope();
+    if (!submission || !cur() || !m || blocked() || planApproved() || planStale()) return;
+    const mode = planMode(),
+      buildRequest = crypto.randomUUID();
+    // One human approval: the Host seals the reviewed revision and authorizes the
+    // Build in the same transaction as this exact submission and mode.
+    start("Starting Build…", async () => {
+      const preview = await getPreview(id, life.signal);
+      await approveBuild(preview, buildRequest, life.signal, {
+        submission_id: submission.submission_id,
+        mode,
+      });
+      return () => {
+        planApproval.set({ id: submission.submission_id, mode });
+        issue.set("Build preparation started for the " + modeLabel[mode] + " plan.");
+      };
+    });
+  }
   const canRetryLeader = () => {
     const status = p.mission?.leader_attempt.status;
     const current = chat()?.turns.find((turn) => turn.origin === "approval");
@@ -702,6 +800,29 @@ function Panel(p: Props) {
                   ) : undefined
                 }
               />
+            </If>
+          }
+          orchestrationTurnId={planTurnId()}
+          orchestrationCard={
+            <If when={plan()}>
+              {(submission) => (
+                <OrchestrationPlan
+                  submission={submission()}
+                  mode={planMode()}
+                  approved={planApproved()}
+                  approvedMode={planApprovedMode()}
+                  frozen={planFrozen()}
+                  stale={planStale()}
+                  busy={!!pending()}
+                  disabled={blocked()}
+                  projectName={(projectId) =>
+                    scope()?.projects.find((project) => project.project_id === projectId)?.name ??
+                    "Project"
+                  }
+                  onMode={choosePlanMode}
+                  onApprove={approvePlan}
+                />
+              )}
             </If>
           }
           checkpoint={

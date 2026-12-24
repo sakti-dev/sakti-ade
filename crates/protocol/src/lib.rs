@@ -100,3 +100,10 @@ pub use skills::{
     InstallSkill, LOCAL_SKILLS_PATH, LocalSkill, LocalSkills, MANAGED_SKILLS_PATH, ManagedSkill,
     ManagedSkills, SetSkillEnabled,
 };
+
+mod orchestration;
+pub use orchestration::{
+    ApproveOrchestration, LaunchOrchestration, OrchestrationMode, OrchestrationModes,
+    OrchestrationStep, OrchestrationSubmission, OrchestrationTodo, ParallelPlan, SequentialPlan,
+    SliceHandoff, SubmitOrchestration,
+};

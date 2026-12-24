@@ -1,1 +1,3 @@
-Submit validated slices to the existing scheduler after this turn completes; max requires frozen contracts.
+Start execution for the approved orchestration after this turn completes. Send {handoffs} when the Host supplies an Approved orchestration. Each handoff has step_id, objective, reference_ids, todos, acceptance_checks, and optional owned_paths. Todos have id, text, and required. Use the approved step IDs and assign one handoff to each Work Slice. For Sequential use the single builder handoff. The Host owns mode, agent selections, dependencies, and the exact revisions. Max Parallel waits for committed Contract Freeze evidence.
+
+An existing Build with no approved orchestration uses its original {mode, slices, frozen_contracts?} shape.

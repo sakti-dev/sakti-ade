@@ -422,6 +422,13 @@ fn playbook_and_single_project_type_projection() {
             !capabilities(role).single_project
         );
     }
+    let mut multi = r.clone();
+    multi.multiple_projects = true;
+    let read = multi
+        .handle_api_call(BuildWorker, &[json!("read")])
+        .unwrap();
+    assert!(read.contains("project?: string"));
+    assert!(multi.model_catalog_view(BuildWorker, &[])["read"].contains("project?: string"));
     let p = r.render_granted_prompt_instructions(LeaderBuild, "transport_execute", &[], Some("p1"));
     for text in [
         "transport_execute",

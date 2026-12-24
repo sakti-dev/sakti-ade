@@ -37,6 +37,8 @@ export function SpecifyConversation(props: {
   retryBusy?: boolean;
   specificationTurnId?: string;
   specificationCard?: JSX.Element;
+  orchestrationTurnId?: string;
+  orchestrationCard?: JSX.Element;
   checkpoint?: JSX.Element;
   proposalDocuments?: JSX.Element;
   composer?: (contextUsage: JSX.Element | undefined, approvalPending: () => boolean) => JSX.Element;
@@ -99,6 +101,7 @@ export function SpecifyConversation(props: {
           afterReply={
             <>
               <If when={turn().turn_id === props.specificationTurnId}>{props.specificationCard}</If>
+              <If when={turn().turn_id === props.orchestrationTurnId}>{props.orchestrationCard}</If>
               <If when={turn().origin === "approval" && props.retry}>
                 <View class="items-start">
                   <ActionButton

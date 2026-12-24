@@ -1,7 +1,7 @@
 //! Mission Build -> Verify -> In Review. Host owns migration, boot parking and the
 //! Build audit barrier; this pump never clears resume_required or approves a merge.
 mod chat;
-mod check;
+pub(crate) mod check;
 pub(crate) mod codemode;
 use crate::harnesses::codedb::evidence;
 mod git;
@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::lifecycle_contract::RequestId;
 pub(crate) use http::router;
-pub(crate) use review::{Ports, ReviewPort, ReviewRequest, ReworkPort, ReworkRequest};
+pub(crate) use review::{Capture, Ports, ReviewPort, ReviewRequest, ReworkPort, ReworkRequest};
 pub(crate) use snapshot_read::{SnapshotGrant, SnapshotRead};
 
 #[cfg(test)]

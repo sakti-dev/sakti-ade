@@ -2,14 +2,23 @@
 
 mod approval;
 pub(crate) mod directory;
+mod documents;
 mod early;
+pub(crate) mod freeze;
 pub(crate) mod git;
+#[path = "../work_slices/graph.rs"]
+pub(crate) mod graph;
 mod http;
 #[cfg_attr(
     test,
     allow(dead_code, reason = "Mounted separately by standalone Build tests")
 )]
 pub(crate) mod leader_graph;
+#[allow(
+    unused_imports,
+    reason = "The Leader launch binding calls this once it stages handoffs"
+)]
+pub(crate) use leader_graph::authorize as authorize_launch;
 pub(crate) mod prepare;
 #[cfg_attr(
     test,
@@ -22,6 +31,14 @@ pub(crate) mod recovery;
 )]
 #[path = "../reference_delivery.rs"]
 pub(crate) mod reference_delivery;
+mod selection;
+/// Single Builder projection for approved Sequential launches. Callers reach it
+/// from `leader_graph::plan`; no other Build path may start a Sequential Build.
+#[allow(
+    dead_code,
+    reason = "leader_graph projects Sequential launches through this module"
+)]
+pub(crate) mod sequential;
 mod store;
 
 use std::{

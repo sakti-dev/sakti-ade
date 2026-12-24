@@ -134,6 +134,12 @@ impl Host {
             "Host startup",
         )
         .await;
+        if root.join("orchestration-provider").is_file() {
+            let observation = host
+                .post("/v1/agents/mistral-vibe/probe", &Value::Null, 200)
+                .await;
+            assert_eq!(observation["status"], "ready", "{observation}");
+        }
         host
     }
 

@@ -96,6 +96,10 @@ mod unified_cases {
     }
     impl Case {
         async fn new(n: usize) -> Self {
+            Self::with_approved_check(n, None).await
+        }
+
+        async fn with_approved_check(n: usize, check: Option<&str>) -> Self {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path().join("private");
             fs::create_dir(&root).unwrap();
@@ -147,6 +151,10 @@ mod unified_cases {
                 git(&tree, &["init", "-q", "-b", "main"]);
                 fs::write(tree.join("README"), "pristine\n").unwrap();
                 git(&tree, &["add", "README"]);
+                if let Some(check) = check {
+                    fs::write(tree.join("verify.sh"), check).unwrap();
+                    git(&tree, &["add", "verify.sh"]);
+                }
                 git(&tree, &["commit", "-qm", "base"]);
                 p.base_commit = git(&tree, &["rev-parse", "HEAD"]);
                 sqlx::query(
@@ -296,10 +304,8 @@ mod unified_cases {
                 turn,
                 request,
                 revision: st.revision,
-                validate: Arc::new(|_| false),
-                references: Default::default(),
-                review: Default::default(),
-                draft: Default::default(),
+                proposal: Default::default(),
+                submit: Default::default(),
                 launch: launch.clone(),
             };
             let (config, _) = services::leader_bindings::config(
@@ -434,6 +440,149 @@ mod unified_cases {
             bid
         }
     }
+    #[tokio::test]
+    #[ignore = "requires the Linux Bubblewrap and Nix verification sandbox"]
+    async fn max_parallel_launch_requires_a_checked_freeze_commit_and_can_replay_it() {
+        let h = Case::with_approved_check(
+            1,
+            Some(
+                "IFS= read -r contract < contract.txt && test \"$contract\" = 'Shared response'\n",
+            ),
+        )
+        .await;
+        let bid = h.approve(false).await;
+        let p = &h.m.projects[0];
+        let agent = json!({"agent_id":"pi","model":"large","options":{}});
+        let id = uid();
+        let verify = |depends_on: &[&str]| json!({"kind":"verify","id":"v","title":"Verify","depends_on":depends_on,"agent":agent});
+        let slice = |depends_on: &[&str]| {
+            json!({"kind":"work_slice","id":"api","title":"API","project_id":p.project_id,
+                "depends_on":depends_on,"agent":agent})
+        };
+        let payload = json!({"submission_id":id,"revision":1,"source_turn_id":uid(),
+            "modes":{
+                "seq":{"builder":agent,"steps":[{"kind":"todo","id":"api","title":"Build API"},verify(&["api"])]},
+                "dag":{"steps":[slice(&[]),verify(&["api"])]},
+                "max":{"steps":[
+                    {"kind":"contract_freeze","id":"freeze","title":"Freeze","project_id":p.project_id,
+                        "depends_on":[],"agent":agent,"summary":"Publish the shared contract"},
+                    slice(&["freeze"]),verify(&["api"])
+                ]}
+            }
+        });
+        let mut conn = h.db().await;
+        sqlx::query("INSERT INTO orchestration_submissions VALUES(?,?,1,?)")
+            .bind(&h.m.mission_id)
+            .bind(&id)
+            .bind(payload.to_string())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO orchestration_approvals VALUES(?,?,1,'max',?)")
+            .bind(&h.m.mission_id)
+            .bind(&id)
+            .bind(uid())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE build_authorizations SET specification=json_set(specification,
+                    '$.content.verification_check', json('{\"script\":\"verify.sh\"}'))
+                    WHERE build_id=?",
+        )
+        .bind(&bid)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        drop(conn);
+
+        let (config, launch) = h.turn("graph", LeaderPhase::Build).await;
+        let payload = r#"{handoffs:[{step_id:"api",objective:"Implement the shared contract.",
+            reference_ids:[],todos:[],acceptance_checks:["Check the response"]}]}"#;
+        let probe = h.js(&config, &format!(
+            "try {{ await orchestration.launch({payload}); }} catch (err) {{ return String(err); }}"
+        )).await;
+        assert!(
+            probe.model_text.contains("contract_freeze_pending"),
+            "{}",
+            probe.model_text
+        );
+        assert!(launch.get().is_none());
+
+        let tree = h.tree(0);
+        let base = git(&tree, &["rev-parse", "HEAD"]);
+        fs::write(tree.join("contract.txt"), "Wrong response\n").unwrap();
+        let failure = h
+            .js(
+                &config,
+                r#"
+                try { await orchestration.freeze({step_id:"freeze",paths:["contract.txt"]}); }
+                catch (err) { return String(err); }
+            "#,
+            )
+            .await;
+        assert!(
+            failure.model_text.contains("contract_freeze_check_failed"),
+            "{}",
+            failure.model_text
+        );
+        assert_eq!(git(&tree, &["rev-parse", "HEAD"]), base);
+
+        fs::write(tree.join("contract.txt"), "Shared response\n").unwrap();
+        let out = h
+            .js(
+                &config,
+                &format!(
+                    r#"
+            const args = {{step_id:"freeze",paths:["contract.txt"]}};
+            const frozen = await orchestration.freeze(args);
+            const replay = await orchestration.freeze(args);
+            if (frozen.commit !== replay.commit) throw Error("freeze changed on replay");
+            return await orchestration.launch({payload});
+        "#
+                ),
+            )
+            .await;
+        assert!(out.model_text.contains("staged"), "{}", out.model_text);
+        let commit = git(&tree, &["rev-parse", "HEAD"]);
+        assert_ne!(commit, base);
+        assert_eq!(git(&tree, &["rev-parse", "HEAD^"]), base);
+        assert_eq!(
+            git(&tree, &["show", "HEAD:contract.txt"]),
+            "Shared response"
+        );
+        assert!(git(&tree, &["status", "--short"]).is_empty());
+        builds::leader_graph::settle(&mut h.db().await, &config.turn_id, true, launch.get())
+            .await
+            .unwrap();
+        let graph: String = sqlx::query_scalar(
+            "SELECT graph FROM slice_generations WHERE build_id=? AND state='ready'",
+        )
+        .bind(&bid)
+        .fetch_one(&mut h.db().await)
+        .await
+        .unwrap();
+        let graph: Value = serde_json::from_str(&graph).unwrap();
+        assert_eq!(graph["slices"][0]["id"], "api");
+        assert_eq!(graph["slices"][0]["depends_on"], json!([]));
+        let (_keep, stop) = watch::channel(false);
+        let mut conn = h.db().await;
+        for (head, expected) in [(base, Err("contract_freeze_invalid")), (commit, Ok(()))] {
+            assert_eq!(
+                builds::freeze::dispatch_gate(
+                    &mut conn,
+                    &h.m.mission_id,
+                    &bid,
+                    &p.project_id,
+                    &head,
+                    &stop,
+                )
+                .await,
+                expected
+            );
+        }
+    }
+
     #[tokio::test]
     async fn leader_can_list_workers_in_specify_and_build() {
         let h = Case::new(1).await;

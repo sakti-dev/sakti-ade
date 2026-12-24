@@ -3,6 +3,7 @@
 use super::{
     Builds,
     directory::Dir,
+    documents,
     git::{self, G, Stop},
     prepare,
 };
@@ -233,15 +234,66 @@ impl Builds {
         }
         Ok(paths)
     }
+
+    /// Reviewed Project documents for one approved revision, keyed by Project.
+    pub(super) async fn documents(&self, mission: &str, revision: u32) -> G<documents::Projects> {
+        let mut db = super::store::connect_sqlx(&self.data)
+            .await
+            .map_err(|_| E::GitFailed)?;
+        documents::approved(&mut db, mission, revision)
+            .await
+            .map_err(|_| E::GitFailed)
+    }
+
+    /// The approved revision whose documents Build may commit, when one exists.
+    pub(super) async fn approved_revision(&self, mission: &str) -> G<Option<u32>> {
+        let mut db = super::store::connect_sqlx(&self.data)
+            .await
+            .map_err(|_| E::GitFailed)?;
+        let revision: Option<Option<u32>> = reylo::sqlx::query_scalar::<_, Option<u32>>(
+            "SELECT approved_revision FROM mission_delivery_gate WHERE mission_id=?",
+        )
+        .bind(mission)
+        .fetch_optional(&mut db)
+        .await
+        .map_err(|_| E::GitFailed)?;
+        Ok(revision.flatten())
+    }
+
     pub(super) async fn reviewed_changes(
         &self,
         m: &Mission,
+        reviewed_revision: Option<u32>,
         stop: &Stop,
     ) -> G<(BTreeMap<String, String>, Vec<Value>)> {
         let mut pins = BTreeMap::new();
         let mut changes = Vec::new();
         if super::id(&m.mission_id).ok().as_ref() != Some(&m.mission_id) {
             return Err(E::WorktreeChanged);
+        }
+        let revision = match reviewed_revision {
+            Some(revision) => Some(revision),
+            None => self.approved_revision(&m.mission_id).await?,
+        };
+        let approved = match revision {
+            Some(revision) => self.documents(&m.mission_id, revision).await?,
+            None => documents::Projects::new(),
+        };
+        // A reviewed document that changed after the Leader proposed it is a
+        // different specification. Check it before any pin exists, so approval
+        // can never pin content the user did not review.
+        for p in &m.projects {
+            if super::id(&p.project_id).ok().as_ref() != Some(&p.project_id) {
+                return Err(E::WorktreeChanged);
+            }
+            if let Some(mine) = approved.get(&p.project_id) {
+                documents::current(
+                    &(self.ports.project_location)(p.project_id.clone())
+                        .await
+                        .map_err(|_| E::ProjectUnavailable)?,
+                    mine,
+                )?;
+            }
         }
         let dir = self.receipt_dir(&m.mission_id);
         if dir
@@ -252,9 +304,6 @@ impl Builds {
         }
         Dir::walk(&dir, false)?;
         for p in &m.projects {
-            if super::id(&p.project_id).ok().as_ref() != Some(&p.project_id) {
-                return Err(E::WorktreeChanged);
-            }
             let Some(r) = read(&dir, &p.project_id)? else {
                 continue;
             };
@@ -285,7 +334,18 @@ impl Builds {
             if !prepare::registration(&loc, &tree, &t, stop).await? {
                 return Err(E::WorktreeChanged);
             }
-            let commit = snapshot(&self.data, &tree, &t.base_commit, stop).await?;
+            let mine = approved
+                .get(&p.project_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            // Only the reviewed snapshot may advance a Mission branch when the
+            // approval pinned Project documents; the legacy whole-worktree
+            // snapshot stays for a revision that has no Project source.
+            let commit = if mine.is_empty() {
+                snapshot(&self.data, &tree, &t.base_commit, stop).await?
+            } else {
+                documents::commit(&self.data, &tree, &t.base_commit, mine, stop).await?
+            };
             if commit != t.base_commit {
                 let diff = git::run(
                     &tree,

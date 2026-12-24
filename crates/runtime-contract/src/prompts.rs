@@ -200,6 +200,12 @@ pub fn leader_build_graph_request(build_id: &str) -> String {
     )
 }
 
+pub fn leader_approved_orchestration_request(build_id: &str) -> String {
+    format!(
+        "Prepare handoffs for approved Build {build_id}. Use the exact selected mode and steps in Approved orchestration. In Max Parallel, write the shared contract files in the assigned Mission worktree first. Call orchestration.freeze with its step_id and changed paths. The Host runs the approved script and commits the checked files. Once Freeze succeeds, call orchestration.launch. For Sequential send the builder handoff. In parallel modes send one handoff per work slice. Include objectives, reference IDs, named todos, and acceptance checks. Keep approved agents, Projects, and dependencies. Use api() inside sakti_codemode for tool schemas."
+    )
+}
+
 pub fn leader_build_turn(input: &LeaderDeliveryContext<'_>) -> String {
     format!(
         "{DELIVERY}\n\n{COMMON}\n\n{DELIVERY_DISCUSSION} {}",
@@ -349,6 +355,8 @@ mod tests {
             "propose_specification",
             "propose_mission_references",
             "request_build_approval",
+            "build.request_approval",
+            "specify.propose_references",
             "submit_work_slice_graph",
             "launch_workers",
             "orchestration_status",

@@ -251,6 +251,290 @@ impl Host {
     }
 }
 
+fn mission_id() -> &'static str {
+    MISSION.rsplit('/').next().unwrap()
+}
+
+async fn database(c: &Case) -> reylo::sqlx::SqlitePool {
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(c.database())
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap()
+}
+
+/// A three-mode plan for the API Project used to exercise the approval gate.
+fn orchestration_plan(submission: &str) -> Value {
+    let agent = json!({"agent_id":"pi","model":"large","options":{}});
+    json!({
+        "submission_id": submission,
+        "revision": 1,
+        "source_turn_id": id(),
+        "modes": {
+            "seq": {"builder": agent, "steps": [
+                {"kind":"todo","id":"read","title":"Read the contract"},
+                {"kind":"verify","id":"v","title":"Verify","depends_on":["read"],"agent":agent}
+            ]},
+            "dag": {"steps": [
+                {"kind":"work_slice","id":"api","title":"API","project_id":API,
+                 "depends_on":[],"agent":agent},
+                {"kind":"verify","id":"v","title":"Verify","depends_on":["api"],"agent":agent}
+            ]},
+            "max": {"steps": [
+                {"kind":"contract_freeze","id":"freeze","title":"Freeze","project_id":API,
+                 "depends_on":[],"agent":agent,"summary":"Publish the shared response schema"},
+                {"kind":"work_slice","id":"api","title":"API","project_id":API,
+                 "depends_on":["freeze"],"agent":agent},
+                {"kind":"verify","id":"v","title":"Verify","depends_on":["freeze","api"],"agent":agent}
+            ]}
+        }
+    })
+}
+
+async fn submit_orchestration(c: &Case, submission: &str) {
+    insert_orchestration(c, submission, orchestration_plan(submission)).await;
+}
+
+async fn insert_orchestration(c: &Case, submission: &str, plan: Value) {
+    let db = database(c).await;
+    sqlx::query(
+        "INSERT INTO orchestration_submissions(mission_id,submission_id,revision,payload)
+         VALUES(?,?,1,?)",
+    )
+    .bind(mission_id())
+    .bind(submission)
+    .bind(plan.to_string())
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+}
+
+async fn seed_references(c: &Case, snapshot: &str) {
+    let db = database(c).await;
+    let metadata = json!({
+        "id":"spec","source":{"kind":"project","project_id":API,"path":"docs/spec.md"},
+        "purpose":"acceptance_criteria","audience_project_ids":[],
+        "version":{"kind":"snapshot","sha256":snapshot}
+    });
+    sqlx::query(
+        "INSERT INTO specify_revision_references
+         (mission_id,revision,ordinal,reference_id,metadata_json,content,sha256)
+         VALUES(?,1,0,'spec',?,'# Contract\n',?)",
+    )
+    .bind(mission_id())
+    .bind(metadata.to_string())
+    .bind(snapshot)
+    .execute(&db)
+    .await
+    .unwrap();
+    // A Git-pinned historical source is evidence only. It must never become a
+    // newly committed Build file, and its absence from the worktree is fine.
+    let historical = format!("{:x}", Sha256::digest(b"# Historical contract\n"));
+    let metadata = json!({
+        "id":"history","source":{"kind":"project","project_id":API,"path":"docs/history.md"},
+        "purpose":"context","audience_project_ids":[],
+        "version":{"kind":"git","commit":"a".repeat(40)}
+    });
+    sqlx::query(
+        "INSERT INTO specify_revision_references
+         (mission_id,revision,ordinal,reference_id,metadata_json,content,sha256)
+         VALUES(?,1,1,'history',?,'# Historical contract\n',?)",
+    )
+    .bind(mission_id())
+    .bind(metadata.to_string())
+    .bind(historical)
+    .execute(&db)
+    .await
+    .unwrap();
+    db.close().await;
+}
+
+async fn save_specification(host: &Host) {
+    let mut save = fixture("specify/save-spec");
+    save["request_id"] = json!(id());
+    host.request(Method::PUT, &format!("{MISSION}/specification"), save, 201)
+        .await;
+}
+
+fn approval(projects: Value, submission: Option<&str>, mode: Option<&str>) -> Value {
+    let mut op = fixture("build/approve");
+    op["request_id"] = json!(id());
+    op["projects"] = projects;
+    if let Some(submission) = submission {
+        op["submission_id"] = json!(submission);
+    }
+    if let Some(mode) = mode {
+        op["mode"] = json!(mode);
+    }
+    op
+}
+#[tokio::test]
+async fn build_approval_consumes_the_reviewed_orchestration_selection() {
+    let c = case("null").await;
+    let host = Host::start(&c).await;
+    save_specification(&host).await;
+    let superseded = id();
+    submit_orchestration(&c, &superseded).await;
+    let submission = id();
+    submit_orchestration(&c, &submission).await;
+
+    // A reviewed submission authorizes the current unapproved revision, so the
+    // single Build path replaces the selection-only specification approval.
+    let preview = host.get("build-preview").await;
+    assert_eq!(preview["specification"]["revision"], 1);
+    let projects = preview["projects"].clone();
+
+    let route = format!("{MISSION}/build");
+    let unknown = id();
+    let rejected = [
+        (
+            approval(projects.clone(), None, None),
+            409,
+            "orchestration_selection_required",
+        ),
+        (
+            approval(projects.clone(), Some(unknown.as_str()), Some("dag")),
+            409,
+            "orchestration_selection_stale",
+        ),
+        (
+            approval(projects.clone(), Some(superseded.as_str()), Some("dag")),
+            409,
+            "orchestration_selection_stale",
+        ),
+        (
+            approval(
+                projects.clone(),
+                Some(submission.as_str()),
+                Some("parallel"),
+            ),
+            400,
+            "invalid_request",
+        ),
+    ];
+    for (body, code, expected) in rejected {
+        assert_eq!(
+            host.request(Method::POST, &route, body, code).await,
+            json!({"code": expected})
+        );
+    }
+    // A rejected attempt authorizes nothing.
+    let db = database(&c).await;
+    let builds: i64 = sqlx::query_scalar("SELECT count(*) FROM build_authorizations")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(builds, 0);
+    db.close().await;
+
+    let accepted = approval(projects.clone(), Some(&submission), Some("dag"));
+    let build = host
+        .request(Method::POST, &route, accepted.clone(), 202)
+        .await;
+    // Replaying the same request returns its authorization instead of starting again.
+    assert_eq!(
+        host.request(Method::POST, &route, accepted, 200).await["build_id"],
+        build["build_id"]
+    );
+    let approved_plan = host.get("orchestration/submission").await;
+    assert_eq!(approved_plan["submission_id"], submission);
+    assert_eq!(approved_plan["approved_mode"], "dag");
+
+    let db = database(&c).await;
+    let approvals: Vec<(String, i64, String)> =
+        sqlx::query_as("SELECT submission_id,revision,mode FROM orchestration_approvals")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(approvals, vec![(submission.clone(), 1, "dag".to_owned())]);
+    let approved: Option<i64> = sqlx::query_scalar(
+        "SELECT approved_revision FROM mission_delivery_gate WHERE mission_id=?",
+    )
+    .bind(mission_id())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(approved, Some(1));
+    let spec_approved: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM specify_approvals WHERE mission_id=? AND revision=1)",
+    )
+    .bind(mission_id())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(
+        spec_approved,
+        "the single approval path approves the revision"
+    );
+    db.close().await;
+
+    // A second Client window holding a different submission cannot start work.
+    let other = id();
+    submit_orchestration(&c, &other).await;
+    assert_eq!(
+        host.request(
+            Method::POST,
+            &route,
+            approval(projects, Some(&other), Some("dag")),
+            409
+        )
+        .await,
+        json!({"code": "build_in_progress"})
+    );
+    let db = database(&c).await;
+    let builds: i64 = sqlx::query_scalar("SELECT count(*) FROM build_authorizations")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(builds, 1);
+    db.close().await;
+    host.exit(false).await;
+}
+
+#[tokio::test]
+async fn approval_rejects_a_document_that_changed_after_review() {
+    let c = case("null").await;
+    let repo = c.0.join("API");
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    fs::write(repo.join("docs/spec.md"), "# Contract\n").unwrap();
+    let digest = format!("{:x}", Sha256::digest(b"# Contract\n"));
+    let host = Host::start(&c).await;
+    save_specification(&host).await;
+    let submission = id();
+    submit_orchestration(&c, &submission).await;
+    seed_references(&c, &digest).await;
+    let preview = host.get("build-preview").await;
+    let projects = preview["projects"].clone();
+
+    // The reviewed snapshot is the only committable content, so an edit made
+    // after review blocks approval instead of silently building it.
+    fs::write(repo.join("docs/spec.md"), "# Contract changed\n").unwrap();
+    let route = format!("{MISSION}/build-preview");
+    assert_eq!(
+        host.request(Method::GET, &route, Value::Null, 409).await,
+        json!({"code": "worktree_conflict"})
+    );
+    let body = approval(projects, Some(&submission), Some("dag"));
+    assert_eq!(
+        host.request(Method::POST, &format!("{MISSION}/build"), body, 409)
+            .await,
+        json!({"code": "worktree_conflict"})
+    );
+    let db = database(&c).await;
+    let builds: i64 = sqlx::query_scalar("SELECT count(*) FROM build_authorizations")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(builds, 0);
+    db.close().await;
+    host.exit(false).await;
+}
+
 #[tokio::test]
 async fn leader_graph_requires_ready_build_and_rejects_invalid_submissions_atomically() {
     let mut bad_worker = graph();
@@ -780,6 +1064,114 @@ async fn one_project_case() -> Case {
         .unwrap();
     db.close().await;
     c
+}
+
+#[tokio::test]
+async fn approved_sequential_plan_starts_one_builder_with_the_reviewed_checklist() {
+    let c = one_project_case().await;
+    let bin = provision_worker(&c);
+    fs::write(bin.join("hold-initial"), "").unwrap();
+    let host = Host::start(&c).await;
+    save_specification(&host).await;
+    let submission = id();
+    let mut plan = orchestration_plan(&submission);
+    plan["modes"]["seq"]["builder"]["agent_id"] = json!("mistral-vibe");
+    insert_orchestration(&c, &submission, plan).await;
+    fs::write(
+        c.0.join("orchestration-launch.js"),
+        r#"return await orchestration.launch({handoffs:[{
+            step_id:"builder",objective:"Follow the reviewed checklist.",
+            reference_ids:[],todos:[],acceptance_checks:["Check the contract"]
+        }]});"#,
+    )
+    .unwrap();
+    let preview = host.get("build-preview").await;
+    host.request(
+        Method::POST,
+        &format!("{MISSION}/build"),
+        approval(preview["projects"].clone(), Some(&submission), Some("seq")),
+        202,
+    )
+    .await;
+    let graph = host
+        .poll(|row| {
+            assert_ne!(row["graph_state"], "failed", "{}", host.diagnostics());
+            row["graph_state"] == "ready" && bin.join("sent").is_file()
+        })
+        .await;
+    let [builder] = graph["slices"].as_array().unwrap().as_slice() else {
+        panic!("Expected one Builder: {graph}");
+    };
+    assert_eq!(builder["id"], "builder");
+    assert_eq!(builder["todos"][0]["id"], "read");
+    assert_eq!(builder["todos"][0]["text"], "Read the contract");
+    assert_eq!(builder["todos"][0]["required"], true);
+    assert_eq!(builder["todos"][0]["status"], "pending");
+    assert_eq!(
+        builder["worker_selection"],
+        json!({"agent_id":"mistral-vibe","model":"large","source":"slice","frozen":true})
+    );
+    assert_eq!(
+        fs::read_to_string(bin.join("tasks"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    fs::remove_file(bin.join("hold-initial")).unwrap();
+    host.exit(false).await;
+}
+
+#[tokio::test]
+async fn approved_dag_withholds_the_dependent_while_the_first_worker_is_running() {
+    let c = one_project_case().await;
+    let bin = provision_worker(&c);
+    fs::write(bin.join("hold-initial"), "").unwrap();
+    let host = Host::start(&c).await;
+    save_specification(&host).await;
+    let submission = id();
+    let mut plan = orchestration_plan(&submission);
+    let steps = plan["modes"]["dag"]["steps"].as_array_mut().unwrap();
+    steps[0]["agent"]["agent_id"] = json!("mistral-vibe");
+    let mut dependent = steps[0].clone();
+    dependent["id"] = json!("consumer");
+    dependent["title"] = json!("Consumer");
+    dependent["depends_on"] = json!(["api"]);
+    steps[1]["depends_on"] = json!(["consumer"]);
+    steps.insert(1, dependent);
+    insert_orchestration(&c, &submission, plan).await;
+    fs::write(
+        c.0.join("orchestration-launch.js"),
+        r#"return await orchestration.launch({handoffs:["api", "consumer"].map(step_id => ({
+            step_id, objective:"Implement the reviewed slice.", reference_ids:[], todos:[],
+            acceptance_checks:["Check the contract"]
+        }))});"#,
+    )
+    .unwrap();
+    let preview = host.get("build-preview").await;
+    host.request(
+        Method::POST,
+        &format!("{MISSION}/build"),
+        approval(preview["projects"].clone(), Some(&submission), Some("dag")),
+        202,
+    )
+    .await;
+    let graph = host
+        .poll(|row| {
+            assert_ne!(row["graph_state"], "failed", "{}", host.diagnostics());
+            row["graph_state"] == "ready" && bin.join("sent").is_file()
+        })
+        .await;
+    let [api, consumer] = graph["slices"].as_array().unwrap().as_slice() else {
+        panic!("Expected two Work Slices: {graph}");
+    };
+    assert_eq!(api["id"], "api");
+    assert!(api["attempt"].is_object());
+    assert_eq!(consumer["id"], "consumer");
+    assert_eq!(consumer["depends_on"], json!(["api"]));
+    assert!(consumer["attempt"].is_null());
+    fs::remove_file(bin.join("hold-initial")).unwrap();
+    host.exit(false).await;
 }
 
 #[tokio::test]

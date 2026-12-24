@@ -23,6 +23,39 @@ fn to_u64(value: i64) -> sqlx::Result<u64> {
 }
 
 impl WorkerRun {
+    pub(super) async fn workflow_projects(
+        &self,
+        db: &mut SqliteConnection,
+    ) -> sqlx::Result<Vec<String>> {
+        if !self.is_sequential_builder(db).await? {
+            return Ok(vec![self.attempt.project_id.clone()]);
+        }
+        sqlx::query_scalar(
+            "SELECT project_id FROM mission_members WHERE mission_id=? ORDER BY ordinal",
+        )
+        .bind(&self.build.mission_id)
+        .fetch_all(db)
+        .await
+    }
+
+    pub(crate) async fn is_sequential_builder(
+        &self,
+        db: &mut SqliteConnection,
+    ) -> sqlx::Result<bool> {
+        if self.attempt.slice_id != "builder" {
+            return Ok(false);
+        }
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_approvals a
+             JOIN build_authorizations b USING(mission_id,revision)
+             JOIN orchestration_handoffs h USING(build_id)
+             WHERE b.build_id=? AND a.mode='seq' AND h.step_id='builder')",
+        )
+        .bind(&self.build.build_id)
+        .fetch_one(db)
+        .await
+    }
+
     pub(crate) async fn interacting_with_user(&self) -> Result<bool, RunErrorCode> {
         let file = self.data_root.join("host.sqlite3");
         let attempt = self.attempt.attempt_id.clone();
@@ -58,6 +91,7 @@ impl WorkerRun {
         (
             Vec<reference_delivery::ResolvedReference>,
             Option<handoff::Requirements>,
+            Option<(sakti_protocol::SliceHandoff, Vec<super::todos::Item>)>,
         ),
         RunErrorCode,
     > {
@@ -70,19 +104,28 @@ impl WorkerRun {
         // The isolated native adapter fixtures have no Host database at all.
         #[cfg(test)]
         if matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
-            return Ok((Vec::new(), None));
+            return Ok((Vec::new(), None, None));
         }
         let unavailable = |_| self.reject_context("reference_store_unavailable");
         let mut db = crate::db::connect_sqlite(&path, crate::db::Policy::Observation)
             .await
             .map_err(unavailable)?;
         let mut tx = db.begin().await.map_err(unavailable)?;
+        let audience = if self
+            .is_sequential_builder(&mut tx)
+            .await
+            .map_err(unavailable)?
+        {
+            None
+        } else {
+            Some(self.slice.project_id.as_str())
+        };
         // The shared reader emits its own row/batch diagnostic exactly once.
-        let references = reference_delivery::approved_sqlx(
+        let mut references = reference_delivery::approved_sqlx(
             &mut tx,
             &self.build.build_id,
             &self.specification,
-            Some(&self.slice.project_id),
+            audience,
         )
         .await
         .map_err(|_| RunErrorCode::UnsupportedConfiguration)?;
@@ -90,8 +133,26 @@ impl WorkerRun {
             .await
             .map_err(unavailable)?
             .map(|assignment| assignment.requirements);
+        let build = &self.build.build_id;
+        let slice = &self.attempt.slice_id;
+        let launch = if let Some(plan) = super::todos::launch_handoff(&mut tx, build, slice)
+            .await
+            .map_err(unavailable)?
+        {
+            references.retain(|reference| {
+                reference.is_acceptance_criteria()
+                    || plan.reference_ids.iter().any(|id| id == reference.id())
+            });
+            let items = super::todos::read(&mut tx, build, slice)
+                .await
+                .map_err(unavailable)?
+                .ok_or_else(|| self.reject_context("handoff_checklist_missing"))?;
+            Some((plan, items))
+        } else {
+            None
+        };
         tx.commit().await.map_err(unavailable)?;
-        Ok((references, requirements))
+        Ok((references, requirements, launch))
     }
 
     fn bounded_prompt(&self, prompt: String) -> Result<String, RunErrorCode> {
@@ -131,7 +192,7 @@ impl WorkerRun {
 
     pub(crate) async fn task_prompt_sqlx(
         &self,
-        base: String,
+        mut base: String,
         native: bool,
     ) -> Result<String, RunErrorCode> {
         if self.attempt.build_id != self.build.build_id
@@ -140,7 +201,15 @@ impl WorkerRun {
         {
             return Err(self.reject_context("reference_scope_mismatch"));
         }
-        let (references, requirements) = self.task_context_sqlx().await?;
+        let (references, requirements, launch) = self.task_context_sqlx().await?;
+        if let Some((plan, todos)) = launch {
+            let details = serde_json::json!({
+                "acceptance_checks": plan.acceptance_checks,
+                "owned_paths": plan.owned_paths,
+                "todos": todos,
+            });
+            self.append_task_field(&mut base, "orchestration_handoff", &details.to_string())?;
+        }
         self.assemble_task_prompt(base, native, references, requirements)
     }
 

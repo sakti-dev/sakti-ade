@@ -5,6 +5,7 @@ use super::{
 };
 use crate::builds::{
     directory::Dir,
+    freeze,
     git::{self, G, Location, Stop},
     prepare::{registration, verify, verify_identity},
 };
@@ -20,6 +21,13 @@ pub(crate) fn path(root: &Path, mission: &str, attempt: &str) -> PathBuf {
         .join(mission)
         .join("workers")
         .join(attempt)
+}
+
+pub(crate) fn mission_path(root: &Path, mission: &str, project: &str) -> PathBuf {
+    root.join("missions")
+        .join(mission)
+        .join("worktrees")
+        .join(project)
 }
 
 fn worktree(target: &Candidate) -> G<BuildWorktree> {
@@ -66,7 +74,26 @@ impl Scheduler {
         verify_identity(&loc, &tree, &worktree(target)?, &member.directory_id, stop).await?;
         // Exactly one tip capture. Nothing below this line (including crash recovery)
         // resolves the Mission ref again for this attempt.
-        git::tip(&loc.root, &format!("refs/heads/{}", member.branch), stop).await
+        let tip = git::tip(&loc.root, &format!("refs/heads/{}", member.branch), stop).await?;
+        // Max Parallel may not cut a Worker worktree until the checked Contract
+        // Freeze receipt proves the Mission branch still starts from that commit.
+        let mut db = self
+            .store
+            .connect(crate::db::Policy::Worker)
+            .await
+            .map_err(|_| E::GitFailed)?;
+        freeze::dispatch_gate(
+            &mut db,
+            &target.ledger.mission,
+            &target.ledger.build,
+            &member.id,
+            &tip,
+            stop,
+        )
+        .await
+        .map_err(|_| E::WorktreeChanged)?;
+        drop(db);
+        Ok(tip)
     }
 
     async fn stamp(&self, job: &Job, stamp: String) -> sqlx::Result<()> {
@@ -163,6 +190,24 @@ impl Scheduler {
     async fn reconcile(&self, job: &Job, stop: &Stop) -> G<()> {
         let a = &job.attempt;
         let loc = self.location(&job.target, stop).await?;
+        let member = job.target.member().ok_or(E::ProjectUnavailable)?;
+        if job.target.slice == "builder" && a.branch == member.branch {
+            let tree = mission_path(&self.store.0, &job.target.ledger.mission, &member.id);
+            if tree != Path::new(&a.path)
+                || a.path != member.path
+                || a.directory_id.as_deref() != Some(member.directory_id.as_str())
+            {
+                return Err(E::WorktreeChanged);
+            }
+            return verify_identity(
+                &loc,
+                &tree,
+                &worktree(&job.target)?,
+                &member.directory_id,
+                stop,
+            )
+            .await;
+        }
         let tree = path(&self.store.0, &job.target.ledger.mission, &a.attempt_id);
         if tree != Path::new(&a.path)
             || tree.starts_with(&loc.root)

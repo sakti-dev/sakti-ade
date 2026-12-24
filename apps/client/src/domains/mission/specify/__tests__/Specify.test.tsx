@@ -6,6 +6,8 @@ import empty from "~/fixtures/protocol/specify/spec-empty.json";
 import interrupted from "~/fixtures/protocol/specify/turn-interrupted.json";
 import stopped from "~/fixtures/protocol/specify/turn-cancelled.json";
 import { isContent, isConversation, isRevision, isScope, isSpecification, isTurn } from "../wire";
+import { isSubmission } from "../../orchestration/wire";
+import { orchestrationFixture } from "../../orchestration/testing/fixture";
 
 const entry = "../testing/FixtureApp.tsx";
 const desktop = {
@@ -38,6 +40,14 @@ async function editor(app: App) {
   await app.waitFor("No specification yet.");
   await app.press("Write specification");
   await app.waitFor("Editing from revision 0");
+}
+// The plan arrives on the next conversation read, so reopen the Mission the way a
+// returning reader does.
+async function plan(app: App, button = "Fixture: orchestration plan") {
+  await app.press(button);
+  await app.press("Back to Missions");
+  await app.press("Open Mission");
+  await app.waitFor("Orchestration plan");
 }
 test("shows permission requested by the kickoff attempt when the chat opens", async () => {
   const app = await open(entry, desktop);
@@ -130,6 +140,120 @@ test("validates frozen identities, one initial turn, state, explicit nulls, scop
       m,
     ),
   ).toBe(false);
+});
+
+test("accepts the three preview modes and rejects a plan the Client cannot draw", () => {
+  const plan = orchestrationFixture(3, running.turns[1].turn_id);
+  expect(isSubmission(plan)).toBe(true);
+  expect(isSubmission({ ...plan, approved_mode: null })).toBe(true);
+  expect(isSubmission({ ...plan, approved_mode: "dag" })).toBe(true);
+  expect(isSubmission({ ...plan, approved_mode: "parallel" })).toBe(false);
+  expect(isSubmission({ ...plan, submission_id: "3" })).toBe(false);
+  expect(isSubmission({ ...plan, revision: 0 })).toBe(false);
+  expect(isSubmission({ ...plan, source_turn_id: null })).toBe(false);
+  expect(
+    isSubmission({ ...plan, modes: { ...plan.modes, seq: { builder: plan.modes.seq.builder, steps: [] } } }),
+  ).toBe(false);
+  expect(
+    isSubmission({
+      ...plan,
+      modes: {
+        ...plan.modes,
+        dag: {
+          steps: plan.modes.dag.steps.map((step) =>
+            step.id === "api" ? { ...step, depends_on: ["tests"] } : step,
+          ),
+        },
+      },
+    }),
+  ).toBe(false);
+  expect(
+    isSubmission({
+      ...plan,
+      modes: {
+        ...plan.modes,
+        dag: {
+          steps: plan.modes.dag.steps.map((step) =>
+            step.id === "ui" ? { ...step, depends_on: ["ghost"] } : step,
+          ),
+        },
+      },
+    }),
+  ).toBe(false);
+  expect(
+    isSubmission({
+      ...plan,
+      modes: {
+        ...plan.modes,
+        max: {
+          steps: plan.modes.max.steps.map((step) =>
+            step.id === "verify" ? { ...step, depends_on: ["api"] } : step,
+          ),
+        },
+      },
+    }),
+  ).toBe(false);
+});
+
+test("the orchestration plan follows its turn and approves exactly the shown mode", async () => {
+  const app = await open(entry, desktop);
+  await start(app);
+  await plan(app);
+  expect(app.texts()).toContain("Revision 1");
+  expect(app.shows("label:Builder")).toBe(true);
+  expect(app.shows("label:Verify CSV export")).toBe(true);
+  expect(app.texts()).toContain("3 steps · 1 session");
+  expect(app.texts()).toContain("Pi · deepseek-v4.1");
+  await app.hover("label:Builder");
+  await app.waitFor("1. Build the CSV export endpoint");
+  expect(app.texts()).toContain("Runs the checklist in one fresh Build session.");
+  await app.hover("label:Verify CSV export");
+  await app.waitFor("Waits for Builder.");
+  await app.press("label:Orchestration mode");
+  await app.press("role:option[Max Parallel · Contract-First]");
+  await app.waitFor("Contract Freeze");
+  expect(app.shows("label:CSV endpoint")).toBe(true);
+  expect(app.shows("label:End-to-end tests")).toBe(true);
+  expect(writes(app)).toEqual([]);
+  await app.press("Approve & Start Build");
+  await app.waitFor("Orchestration approved");
+  expect(app.texts()).toContain("Orchestration mode · Max Parallel · Contract-First");
+  expect(app.shows("Approve & Start Build")).toBe(false);
+  const ops = writes(app);
+  // One click: the reviewed revision and the Build are authorized together.
+  expect(ops.length).toBe(1);
+  expect(ops[0].startsWith("POST /v1/missions/" + running.mission_id + "/build")).toBe(true);
+  expect(payload(ops[0])).toMatchObject({
+    specification_revision: 1,
+    submission_id: "77777777-7777-4777-8777-777777777777",
+    mode: "max",
+  });
+  expect(payload(ops[0]).projects.length).toBe(2);
+});
+
+test("a plan for a replaced revision keeps its preview but withholds approval", async () => {
+  const app = await open(entry, desktop);
+  await start(app);
+  await plan(app, "Fixture: stale plan");
+  await app.waitFor("The specification changed after this plan. Ask the Leader for a new plan.");
+  expect(app.shows("Approve & Start Build")).toBe(false);
+  expect(app.shows("label:Builder")).toBe(true);
+  expect(app.texts()).toContain("Revision 2");
+});
+
+test("an authorized Build shows the recorded mode after a remount", async () => {
+  const app = await open(entry, desktop);
+  await app.press("Fixture: read-only");
+  await app.press("Fixture: orchestration plan");
+  await start(app);
+  await app.waitFor("Orchestration approved");
+  expect(app.texts()).toContain("Orchestration mode · Parallel · DAG");
+  expect(app.shows("label:Orchestration mode")).toBe(false);
+  expect(app.shows("Approve & Start Build")).toBe(false);
+  expect(app.shows("label:CSV endpoint")).toBe(true);
+  expect(app.shows("label:Download button")).toBe(true);
+  expect(app.texts()).toContain("This plan is approved for Build.");
+  expect(writes(app)).toEqual([]);
 });
 
 for (const colorScheme of ["light", "dark"] as const) {

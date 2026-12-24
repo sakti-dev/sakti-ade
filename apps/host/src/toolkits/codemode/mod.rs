@@ -34,6 +34,7 @@ pub(crate) struct CodemodeRegistry {
     locks: std::sync::Arc<fs_tools::FileLockMap>,
     edits: std::sync::Arc<sakti_hashline_edit::EditStore>,
     index_scope: Option<bool>,
+    multiple_projects: bool,
 }
 
 impl Default for CodemodeRegistry {
@@ -55,6 +56,7 @@ impl Default for CodemodeRegistry {
             locks: Default::default(),
             edits: Default::default(),
             index_scope: None,
+            multiple_projects: false,
         }
     }
 }

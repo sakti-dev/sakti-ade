@@ -1,6 +1,7 @@
 import type { ApproveBuild, BuildPreparation, BuildPreview } from "~/contracts/build";
 import type { MissionSpecification } from "~/contracts/specify";
 import { hostOrigin } from "~/shared/host/host-connection";
+import type { Mode } from "../orchestration/wire";
 import { bytes, record, uuid } from "../wire";
 import { matchesReview, preparation, preview, consistentReview, specification } from "./wire";
 
@@ -13,9 +14,13 @@ const codes: Record<number, string[]> = {
     "build_approval_conflict",
     "worktree_conflict",
     "revision_exhausted",
+    "orchestration_selection_required",
+    "orchestration_selection_stale",
+    "orchestration_not_installed",
   ],
   413: ["request_too_large"],
-  422: ["specification_not_approved", "project_unavailable", "base_unavailable"],
+  422: ["specification_not_approved", "project_unavailable", "base_unavailable",
+    "contract_freeze_check_required", "sequential_requires_single_project"],
   503: ["store_unavailable"],
 };
 export class BuildIssue extends Error {
@@ -89,8 +94,10 @@ export async function approveBuild(
   p: BuildPreview,
   requestId: string,
   signal: AbortSignal,
+  plan?: { submission_id: string; mode: Mode },
 ): Promise<BuildPreparation> {
-  if (!preview(p, p.mission_id)) throw new BuildIssue("invalid_request");
+  if (!preview(p, p.mission_id) || (plan && !uuid(plan.submission_id)))
+    throw new BuildIssue("invalid_request");
   const projects = [...p.projects]
     .sort((a, b) => (a.project_id < b.project_id ? -1 : a.project_id > b.project_id ? 1 : 0))
     .map(({ project_id, name, base_branch, base_commit }) => ({
@@ -103,7 +110,12 @@ export async function approveBuild(
     p.mission_id,
     "build",
     signal,
-    { request_id: requestId, specification_revision: p.specification.revision, projects },
+    {
+      request_id: requestId,
+      specification_revision: p.specification.revision,
+      projects,
+      ...plan,
+    },
     p,
   );
   if (!preparation(x, p.mission_id) || !matchesReview(p, x)) throw invalid();

@@ -53,10 +53,15 @@ impl IntoResponse for Error {
             | "build_in_progress"
             | "build_approval_conflict"
             | "worktree_conflict"
+            | "orchestration_selection_required"
+            | "orchestration_selection_stale"
+            | "orchestration_not_installed"
             | "revision_exhausted" => Status::CONFLICT,
-            "specification_not_approved" | "base_unavailable" | "project_unavailable" => {
-                Status::UNPROCESSABLE_ENTITY
-            }
+            "specification_not_approved"
+            | "base_unavailable"
+            | "project_unavailable"
+            | "contract_freeze_check_required"
+            | "sequential_requires_single_project" => Status::UNPROCESSABLE_ENTITY,
             _ => Status::SERVICE_UNAVAILABLE,
         };
         json(status, serde_json::json!({ "code": code }))
@@ -104,11 +109,13 @@ async fn body<T: DeserializeOwned + Serialize>(req: Request) -> Res<T> {
 async fn preview(State(s): State<Builds>, k: Key) -> Res<Response> {
     let mid = mid(k)?;
     let _guard = s.merge_lock(&mid).lock_owned().await;
-    let mut value = serde_json::to_value(s.preview(&mid).await?.0).map_err(|_| DB)?;
+    let preview = s.preview(&mid).await?.0;
+    let revision = preview.specification.revision;
+    let mut value = serde_json::to_value(preview).map_err(|_| DB)?;
     let mission = (s.ports.mission)(mid).await.map_err(Error::callback)?;
     let (_keep, stop) = tokio::sync::watch::channel(false);
     let (pins, _) = s
-        .reviewed_changes(&mission, &stop)
+        .reviewed_changes(&mission, Some(revision), &stop)
         .await
         .map_err(|_| Error::Code("worktree_conflict"))?;
     if !pins.is_empty() {
@@ -125,7 +132,7 @@ async fn changes(State(s): State<Builds>, k: Key) -> Res<Response> {
     let mission = (s.ports.mission)(mid).await.map_err(Error::callback)?;
     let (_keep, stop) = tokio::sync::watch::channel(false);
     let (pins, changes) = s
-        .reviewed_changes(&mission, &stop)
+        .reviewed_changes(&mission, None, &stop)
         .await
         .map_err(|_| Error::Code("worktree_conflict"))?;
     Ok(json(

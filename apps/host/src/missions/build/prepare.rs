@@ -340,11 +340,26 @@ impl Builds {
             {
                 // Idempotent across death on either side of ref CAS. Never move the user's
                 // base branch or change the working files. A foreign/staged edit fails closed.
+                let approved = self
+                    .documents(&b.mission_id, b.specification_revision)
+                    .await?;
+                let mine = approved.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
+                if !mine.is_empty() {
+                    // Establish the reviewed snapshot before the branch moves so the
+                    // checkout, index and commit agree for exactly these paths. The
+                    // live digest is re-checked here, not only at approval.
+                    super::documents::current(&loc.root, mine)?;
+                    super::documents::materialize(&tree, mine, stop).await?;
+                }
+                let expected = if mine.is_empty() {
+                    super::early::snapshot(&self.data, &tree, &p.base_commit, stop).await?
+                } else {
+                    super::documents::commit(&self.data, &tree, &p.base_commit, mine, stop).await?
+                };
                 let current = git::tip(&loc.root, &branch, stop).await?;
                 if (current != p.base_commit && current != *commit)
                     || !git::oid(commit)
-                    || super::early::snapshot(&self.data, &tree, &p.base_commit, stop).await?
-                        != *commit
+                    || expected != *commit
                 {
                     return Err(E::WorktreeChanged);
                 }

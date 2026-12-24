@@ -20,7 +20,7 @@ async fn connect(path: &Path) -> SqliteConnection {
     SqliteConnection::connect_with(&options).await.unwrap()
 }
 
-async fn seed(db: &mut SqliteConnection, path: &Path) -> String {
+async fn seed(db: &mut SqliteConnection, path: &Path, ids: &[&str]) -> String {
     let mid = Uuid::new_v4().to_string();
     let bid = Uuid::new_v4().to_string();
     let pid = Uuid::new_v4().to_string();
@@ -59,11 +59,14 @@ async fn seed(db: &mut SqliteConnection, path: &Path) -> String {
     .unwrap();
     let intent = Arc::new(store::begin_sqlx(db).await.unwrap().unwrap());
     assert!(store::begin_sqlx(db).await.unwrap().is_none());
-    let slices = ["a", "b", "c"].map(|id| {
-        serde_json::json!({
-            "id":id, "project_id":pid,"title":"Title","objective":"Work","depends_on":[]
+    let slices: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            serde_json::json!({
+                "id":id, "project_id":pid,"title":"Title","objective":"Work","depends_on":[]
+            })
         })
-    });
+        .collect();
     let accepted = Arc::new(Ok(serde_json::json!({"slices":slices}).to_string()));
     let barrier = Arc::new(Barrier::new(2));
     let mut writers = JoinSet::new();
@@ -90,6 +93,59 @@ async fn seed(db: &mut SqliteConnection, path: &Path) -> String {
     mid
 }
 
+#[tokio::test]
+async fn sequential_builder_reserves_the_existing_mission_worktree() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("claims.db");
+    let mut db = connect(&path).await;
+    sqlx::raw_sql(concat!(
+        "CREATE TABLE mission_approvals(sequence INTEGER PRIMARY KEY,mission_id TEXT UNIQUE);
+         CREATE TABLE mission_members(mission_id TEXT,project_id TEXT);
+         CREATE TABLE orchestration_approvals(mission_id TEXT,revision INTEGER,mode TEXT);
+         CREATE TABLE orchestration_handoffs(build_id TEXT,step_id TEXT);",
+        include_str!("../../../tests/fixtures/schema/delivery-gate.sql"),
+        include_str!("../../../tests/fixtures/schema/build.sql"),
+        include_str!("../../../tests/fixtures/schema/work-slices.sql")
+    ))
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let mission = seed(&mut db, &path, &["builder"]).await;
+    let project: String = sqlx::query_scalar("SELECT project_id FROM mission_members")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    let worktree = root
+        .path()
+        .join("missions")
+        .join(&mission)
+        .join("worktrees")
+        .join(&project);
+    sqlx::query("UPDATE build_members SET path=?")
+        .bind(worktree.to_str())
+        .execute(&mut db)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO orchestration_approvals SELECT mission_id,revision,'seq' FROM build_authorizations;
+         INSERT INTO orchestration_handoffs SELECT build_id,'builder' FROM build_authorizations;",
+    )
+    .execute(&mut db).await.unwrap();
+
+    let skip = BTreeSet::new();
+    let candidate = candidate_sqlx(&mut db, &skip).await.unwrap().unwrap();
+    let reservation = claim_sqlx(&mut db, root.path(), &candidate, &skip, &"a".repeat(40))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(Path::new(&reservation.attempt.path), worktree);
+    assert_eq!(
+        reservation.attempt.branch,
+        format!("sakti/m/{mission}/{project}")
+    );
+    assert_eq!(reservation.attempt.directory_id.as_deref(), Some("dir"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn contention_reserves_once_and_rotates_only_on_committed_claims() {
     let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
@@ -106,7 +162,7 @@ async fn contention_reserves_once_and_rotates_only_on_committed_claims() {
     .execute(&mut db)
     .await
     .unwrap();
-    let first = seed(&mut db, &path).await;
+    let first = seed(&mut db, &path, &["a", "b", "c"]).await;
     let skip = BTreeSet::new();
     for expected in ["a", "b"] {
         let barrier = Arc::new(Barrier::new(4));
@@ -134,7 +190,7 @@ async fn contention_reserves_once_and_rotates_only_on_committed_claims() {
         }
         assert_eq!(winners, 1);
     }
-    let second = seed(&mut db, &path).await;
+    let second = seed(&mut db, &path, &["a", "b", "c"]).await;
     assert!(candidate_sqlx(&mut db, &skip).await.unwrap().is_none());
     let cursor = async |c: &mut SqliteConnection| -> String {
         sqlx::query_scalar("SELECT last_mission FROM slice_cursor")

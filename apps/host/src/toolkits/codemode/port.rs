@@ -87,6 +87,7 @@ impl CodemodePortConfig {
     ) -> (CodemodeRegistry, Option<super::paths::BashWorkdirs>) {
         let mut registry = self.source_catalog();
         registry.index_scope = Some(!effective.projects.is_empty());
+        registry.multiple_projects = effective.projects.len() > 1;
         let dirs = registry
             .visible(effective.role)
             .any(|d| d.name == "bash")

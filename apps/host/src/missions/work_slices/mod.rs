@@ -1,7 +1,7 @@
 //! Public Work Slice projection and durable Worker reservation scheduler.
 pub(crate) mod adjustment;
 pub(crate) mod claims;
-mod graph;
+use crate::builds::graph;
 #[cfg(test)]
 mod race;
 pub(crate) mod store;
@@ -38,6 +38,10 @@ pub(crate) struct Scheduler {
     pub(crate) warm_indexes: Arc<std::sync::OnceLock<builds::WarmIndexes>>,
 }
 
+/// Accept a stored graph exactly as the scheduler will read it back.
+///
+/// The launch boundary validates before persisting so an unauthorized or
+/// unschedulable graph never becomes visible through the public projection.
 fn stopping(stop: &git::Stop) -> bool {
     *stop.borrow() || stop.has_changed().is_err()
 }

@@ -1,4 +1,4 @@
-//! One live Worker operation, one assigned checkout, one explicit provider tool.
+//! One live Worker operation and an explicit set of assigned checkouts.
 use sakti_runtime_contract::prompts::tools as tool_prompts;
 #[path = "codemode/checkpoint.rs"]
 pub(crate) mod checkpoint;
@@ -34,7 +34,7 @@ use std::{
     fs,
     future::Future,
     os::unix::fs::DirBuilderExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, OnceLock},
 };
@@ -133,6 +133,19 @@ struct Binding {
     common_stamp: String,
 }
 impl Binding {
+    fn worker_branch(run: &WorkerRun) -> String {
+        if run.mission_workspace() {
+            return format!(
+                "sakti/m/{}/{}",
+                run.build.mission_id, run.attempt.project_id
+            );
+        }
+        format!(
+            "sakti/w/{}/{}",
+            run.build.mission_id, run.attempt.attempt_id
+        )
+    }
+
     fn line(path: &std::path::Path) -> Option<String> {
         use std::{io::Read, os::unix::fs::OpenOptionsExt};
         let handle = fs::OpenOptions::new()
@@ -157,10 +170,10 @@ impl Binding {
         }
         parent.join(raw).canonicalize().ok()
     }
-    fn capture(r: &WorkerRun, common: PathBuf) -> Option<Self> {
+    fn capture(cwd: &Path, branch: &str, common: PathBuf) -> Option<Self> {
         git::exact(&common).ok()?;
-        let pointer = Self::line(&r.cwd.join(".git"))?;
-        let admin = Self::path(&r.cwd, pointer.strip_prefix("gitdir: ")?)?;
+        let pointer = Self::line(&cwd.join(".git"))?;
+        let admin = Self::path(cwd, pointer.strip_prefix("gitdir: ")?)?;
         if admin.parent() != Some(common.join("worktrees").as_path()) {
             return None;
         }
@@ -170,20 +183,17 @@ impl Binding {
             admin,
             common,
         };
-        this.current(r).then_some(this)
+        this.current(cwd, branch).then_some(this)
     }
-    fn current(&self, r: &WorkerRun) -> bool {
-        let branch = format!(
-            "ref: refs/heads/sakti/w/{}/{}",
-            r.build.mission_id, r.attempt.attempt_id
-        );
-        let forward = Self::line(&r.cwd.join(".git"))
-            .and_then(|p| Self::path(&r.cwd, p.strip_prefix("gitdir: ")?));
+    fn current(&self, cwd: &Path, branch: &str) -> bool {
+        let branch = format!("ref: refs/heads/{branch}");
+        let forward = Self::line(&cwd.join(".git"))
+            .and_then(|p| Self::path(cwd, p.strip_prefix("gitdir: ")?));
         let back = Self::line(&self.admin.join("gitdir")).and_then(|p| Self::path(&self.admin, &p));
         let common =
             Self::line(&self.admin.join("commondir")).and_then(|p| Self::path(&self.admin, &p));
         forward.as_ref() == Some(&self.admin)
-            && back == Some(r.cwd.join(".git"))
+            && back == Some(cwd.join(".git"))
             && common.as_ref() == Some(&self.common)
             && git::stamp(&self.admin).ok().as_ref() == Some(&self.admin_stamp)
             && git::stamp(&self.common).ok().as_ref() == Some(&self.common_stamp)
@@ -195,9 +205,84 @@ struct WorkerDispatcher {
     run: WorkerRun,
     stamp: String,
     binding: Binding,
+    companion_mounts: Vec<BuilderMount>,
     approved: Arc<ApprovalContext>,
     completed: OnceLock<String>,
     write_lock: Arc<Mutex<()>>,
+}
+
+struct BuilderMount {
+    mount: ProjectMount,
+    stamp: String,
+    branch: String,
+    binding: Binding,
+}
+
+impl BuilderMount {
+    fn current(&self) -> bool {
+        let path = &self.mount.worktree_root;
+        git::exact(path).is_ok()
+            && git::stamp(path).ok().as_ref() == Some(&self.stamp)
+            && self.binding.current(path, &self.branch)
+    }
+}
+
+async fn builder_mounts(
+    db: &mut SqliteConnection,
+    run: &WorkerRun,
+) -> Result<Vec<BuilderMount>, E> {
+    if !run
+        .is_sequential_builder(db)
+        .await
+        .map_err(|_| E::Unavailable)?
+    {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
+        "SELECT a.project_id,p.name,m.path,m.directory_id,m.branch,p.common_dir
+         FROM mission_members a JOIN projects p USING(project_id)
+         LEFT JOIN build_members m ON m.build_id=? AND m.project_id=a.project_id AND m.state='ready'
+         WHERE a.mission_id=? AND a.project_id<>? ORDER BY a.ordinal",
+    )
+    .bind(&run.build.build_id)
+    .bind(&run.build.mission_id)
+    .bind(&run.attempt.project_id)
+    .fetch_all(db)
+    .await
+    .map_err(|_| E::PolicyUnsupported)?;
+    rows.into_iter()
+        .map(|(project_id, name, path, stamp, branch, common)| {
+            let path = PathBuf::from(path);
+            let expected = run
+                .data_root
+                .join("missions")
+                .join(&run.build.mission_id)
+                .join("worktrees")
+                .join(&project_id);
+            if path != expected
+                || branch != format!("sakti/m/{}/{}", run.build.mission_id, project_id)
+            {
+                return Err(E::PolicyUnsupported);
+            }
+            let binding =
+                Binding::capture(&path, &branch, common.into()).ok_or(E::PolicyUnsupported)?;
+            let companion = BuilderMount {
+                mount: ProjectMount {
+                    project_id,
+                    name,
+                    worktree_root: path,
+                    pinned_commit: None,
+                },
+                stamp,
+                branch,
+                binding,
+            };
+            companion
+                .current()
+                .then_some(companion)
+                .ok_or(E::PolicyUnsupported)
+        })
+        .collect()
 }
 struct TxError(String);
 impl From<sqlx::Error> for TxError {
@@ -245,7 +330,10 @@ impl WorkerDispatcher {
         let _ = tx.commit().await;
         ok && git::exact(&self.run.cwd).is_ok()
             && git::stamp(&self.run.cwd).ok().as_ref() == Some(&self.stamp)
-            && self.binding.current(&self.run)
+            && self
+                .binding
+                .current(&self.run.cwd, &Binding::worker_branch(&self.run))
+            && self.companion_mounts.iter().all(BuilderMount::current)
     }
 }
 
@@ -340,7 +428,7 @@ impl DomainDispatcher for WorkerDispatcher {
                 "worker.update_todos",
                 Some("worker"),
                 tool_prompts::worker::WORKER_UPDATE_TODOS,
-                json!({"type":"object","properties":{"todos":{"type":"array","items":object("text:s done:b"),"maxItems":32}},"required":["todos"],"additionalProperties":false}),
+                json!({"type":"object","properties":{"todos":{"type":"array","items":{"oneOf":[object("text:s done:b"),object("id:s text:s required:b status:s reason?:s")]},"maxItems":32}},"required":["todos"],"additionalProperties":false}),
                 json!({}),
             ),
             documented(
@@ -355,7 +443,13 @@ impl DomainDispatcher for WorkerDispatcher {
                 "worker.complete",
                 Some("worker"),
                 tool_prompts::worker::WORKER_COMPLETE,
-                object("report:s"),
+                json!({
+                    "type":"object","additionalProperties":false,"required":["report"],
+                    "properties":{
+                        "report":{"type":"string"},
+                        "checks":{"type":"array","items":object("check:s passed:b evidence:s"),"maxItems":16}
+                    }
+                }),
                 json!({}),
             ),
         ]
@@ -395,7 +489,7 @@ impl DomainDispatcher for WorkerDispatcher {
             }
             let file = self.run.data_root.join("host.sqlite3");
             if name == "worker.complete" {
-                if !exact(&args, &["report"]) {
+                if !exact(&args, &["report"]) && !exact(&args, &["report", "checks"]) {
                     return Err("Expected report".into());
                 }
                 let Ok(report) = field(&args, "report", 32768) else {
@@ -403,14 +497,90 @@ impl DomainDispatcher for WorkerDispatcher {
                         json!({"code":"precondition_failed","reason":"A nonempty report of at most 32 KiB is required"}),
                     );
                 };
-                if let Err(reason) = checkpoint::seal(&self.run, &self.stamp, &cancel).await {
+                {
+                    let run = &self.run;
+                    let mut conn = db::connect_sqlite(&file, db::Policy::Worker)
+                        .await
+                        .map_err(|_| "Cannot read checklist")?;
+                    let items = crate::worker_execution::todos::read(
+                        &mut conn,
+                        &run.build.build_id,
+                        &run.attempt.slice_id,
+                    )
+                    .await
+                    .map_err(|_| "Cannot read checklist")?;
+                    if items
+                        .as_deref()
+                        .is_some_and(|items| !crate::worker_execution::todos::can_complete(items))
+                    {
+                        return Ok(
+                            json!({"code":"precondition_failed","reason":"Resolve required todo items before completing"}),
+                        );
+                    }
+                    if let Some(handoff) = crate::worker_execution::todos::launch_handoff(
+                        &mut conn,
+                        &run.build.build_id,
+                        &run.attempt.slice_id,
+                    )
+                    .await
+                    .map_err(|_| "Cannot read acceptance checks")?
+                        && !crate::worker_execution::todos::checks_passed(
+                            &handoff.acceptance_checks,
+                            &args["checks"],
+                        )
+                    {
+                        return Ok(
+                            json!({"code":"precondition_failed","reason":"Report passing evidence for each assigned acceptance check"}),
+                        );
+                    }
+                }
+                let sealed = if self.run.mission_workspace() {
+                    checkpoint::seal_mission_worktree(
+                        &self.run,
+                        &self.run.attempt.project_id,
+                        &self.run.cwd,
+                        &self.stamp,
+                        &cancel,
+                    )
+                    .await
+                    .map(|_| ())
+                } else {
+                    checkpoint::seal(&self.run, &self.stamp, &cancel).await
+                };
+                if let Err(reason) = sealed {
                     return Ok(json!({"code":"precondition_failed","reason":reason}));
+                }
+                let run = &self.run;
+                let mut results = serde_json::Map::new();
+                for companion in &self.companion_mounts {
+                    let mount = &companion.mount;
+                    match checkpoint::seal_mission_worktree(
+                        run,
+                        &mount.project_id,
+                        &mount.worktree_root,
+                        &companion.stamp,
+                        &cancel,
+                    )
+                    .await
+                    {
+                        Ok(commit) => {
+                            results.insert(mount.project_id.clone(), json!(commit));
+                        }
+                        Err(reason) => {
+                            return Ok(
+                                json!({"code":"precondition_failed","project_id":mount.project_id,"reason":reason}),
+                            );
+                        }
+                    }
                 }
                 if *cancel.borrow() || !self.valid().await {
                     return Err("Worker grant closed".into());
                 }
-                let encoded = args.to_string();
-                let run = &self.run;
+                let mut receipt = args.clone();
+                if !results.is_empty() {
+                    receipt["sequential_project_commits"] = Value::Object(results);
+                }
+                let encoded = receipt.to_string();
                 db::write_sqlite_with(&file, db::Policy::Worker, async |tx| {
                     if !live_sqlx(&mut *tx, run).await.unwrap_or(false) {
                         return Err(TxError("Worker grant closed".into()));
@@ -437,6 +607,24 @@ impl DomainDispatcher for WorkerDispatcher {
             db::write_sqlite_with(&file, db::Policy::Worker, async |tx| {
                 if !live_sqlx(&mut *tx, run).await.unwrap_or(false) {
                     return Err(TxError("Worker grant closed".into()));
+                }
+                if name == "worker.update_todos"
+                    && let Some(current) =
+                        crate::worker_execution::todos::read(tx, &run.build.build_id, &run.attempt.slice_id)
+                            .await
+                            .map_err(|_| TxError("Cannot read checklist".into()))?
+                {
+                    if !exact(&args, &["todos"]) {
+                        return Err(TxError("Expected todos".into()));
+                    }
+                    let items: Vec<crate::worker_execution::todos::Item> = serde_json::from_value(args["todos"].clone())
+                        .map_err(|_| TxError("Invalid orchestration checklist".into()))?;
+                    crate::worker_execution::todos::validate_update(&current, &items)
+                        .map_err(|reason| TxError(reason.into()))?;
+                    crate::worker_execution::todos::save(tx, &run.build.build_id, &run.attempt.slice_id, &items)
+                        .await
+                        .map_err(|_| TxError("Cannot save checklist".into()))?;
+                    return Ok(json!({"updated":true,"todos":items}));
                 }
                 let result = match name {
                     "worker.update_todos"
@@ -551,19 +739,14 @@ fn assembled(
                 || run.answer.is_some()
                 || crate::work_slices::store::uuid(&run.operation_id).as_ref()
                     != Some(&run.operation_id)
-                || run.cwd
-                    != crate::work_slices::trees::path(
-                        &run.data_root,
-                        &run.build.mission_id,
-                        &run.attempt.attempt_id,
-                    )
+                || !run.workspace_address_matches()
             {
                 return Err(pre(E::PolicyUnsupported));
             }
             let slot = slots
                 .operation(&run.operation_id)
                 .ok_or_else(|| pre(E::PolicyUnsupported))?;
-            let (stamp, common, roots) = {
+            let (stamp, common, project_name, roots, companion_mounts) = {
                 let cwd_check = run.cwd.clone();
                 tokio::task::spawn_blocking(move || git::exact(&cwd_check).map(|_| ()))
                     .await
@@ -573,6 +756,14 @@ fn assembled(
                     db::connect_sqlite(&run.data_root.join("host.sqlite3"), db::Policy::Worker)
                         .await
                         .map_err(|_| pre(E::Unavailable))?;
+                if run.mission_workspace()
+                    && !run
+                        .is_sequential_builder(&mut db)
+                        .await
+                        .map_err(|_| pre(E::Unavailable))?
+                {
+                    return Err(pre(E::PolicyUnsupported));
+                }
                 let stamp: String = sqlx::query_scalar(
                     "SELECT directory_id FROM lifecycle_worker_attempts WHERE attempt_id=?1 AND build_id=?2 AND path=?3",
                 )
@@ -582,8 +773,8 @@ fn assembled(
                 .fetch_one(&mut db)
                 .await
                 .map_err(|_| pre(E::PolicyUnsupported))?;
-                let common: String =
-                    sqlx::query_scalar("SELECT common_dir FROM projects WHERE project_id=?")
+                let (common, project_name): (String, String) =
+                    sqlx::query_as("SELECT common_dir,name FROM projects WHERE project_id=?")
                         .bind(&run.attempt.project_id)
                         .fetch_one(&mut db)
                         .await
@@ -597,7 +788,8 @@ fn assembled(
                 .into_iter()
                 .map(PathBuf::from)
                 .collect();
-                (stamp, common, roots)
+                let companion_mounts = builder_mounts(&mut db, &run).await.map_err(pre)?;
+                (stamp, common, project_name, roots, companion_mounts)
             };
             let r = run.clone();
             let native_store = store.clone();
@@ -606,8 +798,9 @@ fn assembled(
                     if git::stamp(&r.cwd).ok().as_ref() != Some(&stamp) {
                         return Err(E::PolicyUnsupported);
                     }
-                    let binding =
-                        Binding::capture(&r, common.into()).ok_or(E::PolicyUnsupported)?;
+                    let expected = Binding::worker_branch(&r);
+                    let binding = Binding::capture(&r.cwd, &expected, common.into())
+                        .ok_or(E::PolicyUnsupported)?;
                     let supervisor = match helper {
                         None => Supervisor::new(&r.data_root),
                         Some(bin) => Supervisor::with_helper_bin(&r.data_root, &bin),
@@ -639,7 +832,7 @@ fn assembled(
                 .await
                 .map_err(|_| pre(E::Unavailable))?
                 .map_err(pre)?;
-            let prompt = run
+            let mut prompt = run
                 .task_prompt_sqlx(
                     sakti_runtime_contract::prompts::worker_task(&json!({
                         "operation": run.operation_id,
@@ -652,6 +845,11 @@ fn assembled(
                 )
                 .await
                 .map_err(pre)?;
+            if !companion_mounts.is_empty() {
+                prompt.push_str(
+                    "\nWork through the approved Sequential checklist in this session. Multiple Project worktrees are assigned. Use the offered cwd alias with bash, and the Project selector with a relative path for file tools. worker.complete records all assigned Project results together for Verify.",
+                );
+            }
             let ch = Arc::new(Events {
                 id: run.attempt.attempt_id.clone(),
                 op: run.operation_id.clone(),
@@ -682,10 +880,26 @@ fn assembled(
                     stop: stop.clone(),
                 })),
             });
+            let mut projects = vec![ProjectMount {
+                project_id: run.attempt.project_id.clone(),
+                name: if companion_mounts.is_empty() {
+                    run.slice.title.clone()
+                } else {
+                    project_name
+                },
+                worktree_root: run.cwd.clone(),
+                pinned_commit: None,
+            }];
+            projects.extend(
+                companion_mounts
+                    .iter()
+                    .map(|companion| companion.mount.clone()),
+            );
             let domain = Arc::new(WorkerDispatcher {
                 run: run.clone(),
                 stamp,
                 binding,
+                companion_mounts,
                 approved,
                 completed: OnceLock::new(),
                 write_lock: Arc::default(),
@@ -694,12 +908,7 @@ fn assembled(
                 role: CodemodeRole::BuildWorker,
                 host_data_dir: run.data_root.clone(),
                 home_dir: std::env::var_os("HOME").map(PathBuf::from),
-                projects: vec![ProjectMount {
-                    project_id: run.attempt.project_id.clone(),
-                    name: run.slice.title.clone(),
-                    worktree_root: run.cwd.clone(),
-                    pinned_commit: None,
-                }],
+                projects,
                 other_registered_project_roots: roots,
                 allowed_external_roots: None,
             });

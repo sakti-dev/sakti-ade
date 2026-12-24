@@ -3,11 +3,11 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Graph {
+pub(crate) struct Graph {
     pub slices: Vec<Declaration>,
 }
 
-pub(super) use crate::lifecycle_contract::SliceDeclaration as Declaration;
+pub(crate) use crate::lifecycle_contract::SliceDeclaration as Declaration;
 
 impl Declaration {
     pub fn scheduled(&self, state: SliceState) -> Slice {
@@ -19,7 +19,7 @@ impl Declaration {
     }
 }
 
-pub(super) fn parse(text: &str, approved: impl Fn(&str) -> bool) -> Option<Graph> {
+pub(crate) fn parse(text: &str, approved: impl Fn(&str) -> bool) -> Option<Graph> {
     if text.len() > 32 * 1024 {
         return None;
     }

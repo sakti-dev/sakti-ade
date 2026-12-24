@@ -71,6 +71,7 @@ struct Run {
     dynamic_mounts: Arc<std::sync::Mutex<Vec<(ProjectMount, String)>>>,
     stamp: Stamp,
     source: String,
+    freeze_projects: BTreeMap<String, String>,
     scope: bool,
     initial_mode: crate::lifecycle_contract::PermissionMode,
     gate: Arc<tokio::sync::Mutex<bool>>,
@@ -157,7 +158,11 @@ impl Run {
         }
         names.extend(WORKER_OBSERVATION_TOOLS);
         if self.rework.is_some() {
-            names.extend(["work_slice.propose_rework", "work_slice.report_scope_hold"]);
+            names.extend([
+                "work_slice.propose_rework",
+                "work_slice.report_scope_hold",
+                "verify.request_evidence",
+            ]);
             return names;
         }
         if matches!(self.stamp.delivery_phase.as_str(), "verify" | "in_review")
@@ -168,14 +173,9 @@ impl Run {
         }
         match self.stamp.phase {
             LeaderPhase::Specify => {
-                names.extend([
-                    "specify.propose_references",
-                    "specify.propose",
-                    "provider.list",
-                    "subagent.run",
-                ]);
+                names.extend(["specify.propose", "provider.list", "subagent.run"]);
                 if self.stamp.revision > 0 {
-                    names.push("build.request_approval")
+                    names.push("specify.submit")
                 }
             }
             LeaderPhase::Build | LeaderPhase::ConflictRecovery => {
@@ -189,7 +189,10 @@ impl Run {
                         "work_slice.manage",
                     ]);
                     if self.source == "graph" {
-                        names.push("orchestration.launch")
+                        names.push("orchestration.launch");
+                        if !self.freeze_projects.is_empty() {
+                            names.push("orchestration.freeze");
+                        }
                     }
                 }
                 if self.source == "human" {
@@ -412,6 +415,18 @@ async fn prepare_config(
             AskForApproval
         }
     };
+    let mut freeze_projects = BTreeMap::new();
+    if source == "graph"
+        && let Some((submission, sakti_protocol::OrchestrationMode::Max)) =
+            specify::Specify::read_approved_orchestration(&mut conn, &turn.mission.mission_id)
+                .await?
+    {
+        for step in submission.modes.max.steps {
+            if let sakti_protocol::OrchestrationStep::ContractFreeze { id, project_id, .. } = step {
+                freeze_projects.insert(id, project_id);
+            }
+        }
+    }
     drop(conn);
     let policy = Arc::new(PathPolicy {
         role,
@@ -435,6 +450,7 @@ async fn prepare_config(
         dynamic_mounts: Arc::new(std::sync::Mutex::new(initial_dynamic)),
         stamp,
         source,
+        freeze_projects,
         scope,
         initial_mode,
         gate: Arc::default(),
@@ -561,6 +577,88 @@ pub(super) fn validate_launch(a: &Value, projects: &[String]) -> Result<Value> {
     accepted["slices"] = json!(slices);
     Ok(accepted)
 }
+
+// The approved submission is the only executable launch input. A Mission with an
+// accepted orchestration selection sends `{handoffs}` and the Host re-derives the
+// graph from the pinned plan; a pre-orchestration Build keeps the historical
+// `{mode,slices}` payload its stored receipts were written under.
+async fn launch_input(run: &Run, a: &Value, projects: &[String]) -> Result<Value> {
+    let mut conn = run.db_sqlx().await.map_err(db_err_sqlx)?;
+    let approved: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM orchestration_approvals WHERE mission_id=?)",
+    )
+    .bind(&run.turn.mission.mission_id)
+    .fetch_one(&mut conn)
+    .await
+    .map_err(db_err_sqlx)?;
+    if approved {
+        args(a, &["handoffs"])?;
+        // Reject a malformed payload before the mode's own readiness check, so
+        // the Leader always gets the actionable field error for its turn.
+        let _: sakti_protocol::LaunchOrchestration =
+            serde_json::from_value(a.clone()).map_err(|_| "invalid_launch")?;
+        builds::leader_graph::authorize(&mut conn, &run.turn.mission.mission_id, a)
+            .await
+            .map_err(str::to_owned)?;
+        return Ok(a.clone());
+    }
+    let input = validate_launch(a, projects)?;
+    let slices: Vec<SliceDeclaration> = typed(&input["slices"])?;
+    for slice in slices {
+        let selection = slice.worker.map_or_else(
+            || run.turn.turn.selection.clone(),
+            |configuration| AgentSelection {
+                configuration,
+                profile_id: None,
+            },
+        );
+        if (run.validate_agent)(selection.clone()).await? != selection {
+            return Err("invalid_agent_selection".into());
+        }
+    }
+    Ok(input)
+}
+fn submit_properties() -> Value {
+    let agent = json!({
+        "type":"object","required":["agent_id","model","options"],"additionalProperties":false,
+        "properties":{"agent_id":{"type":"string"},"model":{"type":["string","null"]},
+                      "options":{"type":"object","additionalProperties":{"type":"string"}}}
+    });
+    let step = |kind: &str, required: &[&str]| {
+        let mut properties = json!({
+            "kind":{"const":kind},"id":{"type":"string"},"title":{"type":"string"}
+        });
+        let mut keys = vec!["kind", "id", "title"];
+        for key in required {
+            properties[*key] = match *key {
+                "agent" => agent.clone(),
+                "depends_on" => json!({"type":"array","items":{"type":"string"}}),
+                _ => json!({"type":"string"}),
+            };
+            keys.push(key);
+        }
+        json!({"type":"object","additionalProperties":false,"required":keys,"properties":properties})
+    };
+    let verify = step("verify", &["agent", "depends_on"]);
+    let worker = step("work_slice", &["agent", "depends_on", "project_id"]);
+    let freeze = step(
+        "contract_freeze",
+        &["agent", "depends_on", "project_id", "summary"],
+    );
+    json!({
+        "revision":{"type":"integer","minimum":1},
+        "modes":{"type":"object","required":["seq","dag","max"],"additionalProperties":false,
+            "properties":{
+                "seq":{"type":"object","required":["builder","steps"],
+                       "properties":{"builder":agent,"steps":{"type":"array","items":{"oneOf":[step("todo",&[]),verify]}}}},
+                "dag":{"type":"object","required":["steps"],
+                       "properties":{"steps":{"type":"array","items":{"oneOf":[worker,verify]}}}},
+                "max":{"type":"object","required":["steps"],
+                       "properties":{"steps":{"type":"array","items":{"oneOf":[freeze,worker,verify]}}}}
+            }}
+    })
+}
+
 fn description(name: &str) -> (&'static str, Value) {
     match name {
         "skill.read" => (
@@ -575,18 +673,11 @@ fn description(name: &str) -> (&'static str, Value) {
             tool_prompts::leader::SUBAGENT_RUN,
             json!({"preset":{"enum":["explore","general"]},"task":{"type":"string"},"projects":{"type":"array"},"paths":{"type":"array"},"title":{"type":"string"},"handoff":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"background":{"type":"boolean"}}),
         ),
-        "specify.propose_references" => (
-            tool_prompts::leader::SPECIFY_PROPOSE_REFERENCES,
-            json!({"references":{"type":"array"}}),
-        ),
         "specify.propose" => (
             tool_prompts::leader::SPECIFY_PROPOSE,
-            json!({"markdown":{"type":"string"},"projects":{"type":"array"},"verification_check":{"type":"object"}}),
+            json!({"markdown":{"type":"string"},"projects":{"type":"array"},"verification_check":{"type":"object"},"references":{"type":"array"}}),
         ),
-        "build.request_approval" => (
-            tool_prompts::leader::BUILD_REQUEST_APPROVAL,
-            json!({"revision":{"type":"integer"}}),
-        ),
+        "specify.submit" => (tool_prompts::leader::SPECIFY_SUBMIT, submit_properties()),
         "work_slice.propose_rework" => (
             tool_prompts::leader::WORK_SLICE_PROPOSE_REWORK,
             json!({"slices":{"type":"array"}}),
@@ -595,9 +686,39 @@ fn description(name: &str) -> (&'static str, Value) {
             tool_prompts::leader::WORK_SLICE_REPORT_SCOPE_HOLD,
             json!({}),
         ),
+        "verify.request_evidence" => (
+            "Record missing verification evidence and hold the current candidate without scheduling code changes.",
+            json!({"summary":{"type":"string"}}),
+        ),
         "orchestration.launch" => (
             tool_prompts::leader::ORCHESTRATION_LAUNCH,
-            json!({"mode":{"enum":["seq","dag","max"]},"slices":{"type":"array"},"frozen_contracts":{"type":"array"}}),
+            // An approved orchestration accepts `handoffs` only; a
+            // pre-orchestration Build keeps its historical slice payload.
+            json!({
+                "handoffs":{"type":"array","items":{
+                    "type":"object","additionalProperties":false,
+                    "required":["step_id","objective","reference_ids","todos","acceptance_checks"],
+                    "properties":{
+                        "step_id":{"type":"string"},
+                        "objective":{"type":"string"},
+                        "reference_ids":{"type":"array","items":{"type":"string"}},
+                        "todos":{"type":"array","items":{
+                            "type":"object","additionalProperties":false,
+                            "required":["id","text","required"],
+                            "properties":{"id":{"type":"string"},"text":{"type":"string"},"required":{"type":"boolean"}}
+                        }},
+                        "acceptance_checks":{"type":"array","items":{"type":"string"}},
+                        "owned_paths":{"type":"array","items":{"type":"string"}}
+                    }
+                }},
+                "mode":{"enum":["seq","dag","max"]},
+                "slices":{"type":"array"},
+                "frozen_contracts":{"type":"array"}
+            }),
+        ),
+        "orchestration.freeze" => (
+            "Check and commit the files for an approved Contract Freeze step. Use the approved step ID and exact changed paths.",
+            json!({"step_id":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}}}),
         ),
         "orchestration.status" => (tool_prompts::leader::ORCHESTRATION_STATUS, json!({})),
         "worker.message" => (
@@ -809,6 +930,46 @@ impl DomainDispatcher for Run {
                 return Err("stale_leader_turn".into());
             }
             drop(db);
+            if n == "orchestration.freeze" {
+                args(&a, &["step_id", "paths"])?;
+                let step = arg(&a, "step_id")?;
+                let project = self
+                    .freeze_projects
+                    .get(step)
+                    .ok_or("invalid_freeze_step")?;
+                let paths: Vec<String> = typed(&a["paths"])?;
+                let mission = &self.turn.mission.mission_id;
+                let lock = self
+                    .builds
+                    .upgrade()
+                    .ok_or("host_stopped")?
+                    .merge_lock(mission);
+                let _guard = lock.lock_owned().await;
+                let mut connection = self.db_sqlx().await.map_err(db_err_sqlx)?;
+                if *stop.borrow()
+                    || !self
+                        .current_sqlx(&mut connection)
+                        .await
+                        .map_err(db_err_sqlx)?
+                {
+                    return Err("stale_leader_turn".into());
+                }
+                let check_stop = &stop;
+                let receipt = builds::freeze::publish(
+                    &mut connection,
+                    mission,
+                    step,
+                    &paths,
+                    |candidate| {
+                        Box::pin(crate::mission_verify::check::run_contract_freeze(
+                            &self.root, mission, project, candidate, check_stop,
+                        ))
+                    },
+                    &stop,
+                )
+                .await?;
+                return serde_json::to_value(receipt).map_err(|_| "invalid_freeze_receipt".into());
+            }
             if WORKER_OBSERVATION_TOOLS.contains(&n) {
                 return crate::harnesses::toolkits::worker_observation::observe(
                     &self.root,
@@ -945,14 +1106,14 @@ impl DomainDispatcher for Run {
             let mut gate = self.gate.lock().await;
             let terminal = matches!(
                 n,
-                "specify.propose_references"
-                    | "specify.propose"
-                    | "build.request_approval"
+                "specify.propose"
+                    | "specify.submit"
                     | "work_slice.propose_adjustment"
                     | "build.retry_preparation"
                     | "orchestration.launch"
                     | "work_slice.propose_rework"
                     | "work_slice.report_scope_hold"
+                    | "verify.request_evidence"
             );
             if terminal && *gate {
                 return Err("gate_already_used".into());
@@ -965,16 +1126,24 @@ impl DomainDispatcher for Run {
                 .map(|p| p.project_id.clone())
                 .collect::<Vec<_>>();
             let launch = if n == "orchestration.launch" {
-                let input = validate_launch(&a, &projects)?;
-                let slices: Vec<SliceDeclaration> = typed(&input["slices"])?;
-                for slice in slices {
-                    let selection = slice.worker.map_or_else(
-                        || self.turn.turn.selection.clone(),
-                        |configuration| AgentSelection {
-                            configuration,
-                            profile_id: None,
-                        },
-                    );
+                Some(launch_input(self, &a, &projects).await?)
+            } else {
+                None
+            };
+            // A plan set is only reviewable against the exact revision this turn
+            // began from, and every previewed agent must be runnable now.
+            let staged = if n == "specify.submit" {
+                args(&a, &["revision", "modes"])?;
+                let input: sakti_protocol::SubmitOrchestration = typed(&a)?;
+                if self.turn.revision == 0 || input.revision != self.turn.revision {
+                    return Err("stale_revision".into());
+                }
+                input.modes.validate(&projects).map_err(str::to_owned)?;
+                for configuration in specify::submission_agents(&input.modes) {
+                    let selection = AgentSelection {
+                        configuration,
+                        profile_id: None,
+                    };
                     if (self.validate_agent)(selection.clone()).await? != selection {
                         return Err("invalid_agent_selection".into());
                     }
@@ -1037,6 +1206,12 @@ impl DomainDispatcher for Run {
                         }
                         grant.retry_sqlx(&mut tx).await.map_err(db_err_sqlx)?
                     }
+                    "verify.request_evidence" => {
+                        let grant = self.rework.as_ref().ok_or("no_rework_grant")?;
+                        args(&a, &["summary"])?;
+                        grant.result.set_evidence(arg(&a, "summary")?.to_owned())?;
+                        json!({"status":"staged"})
+                    }
                     "work_slice.propose_rework" | "work_slice.report_scope_hold" => {
                         let grant = self.rework.as_ref().ok_or("no_rework_grant")?;
                         let value = if n == "work_slice.report_scope_hold" {
@@ -1054,27 +1229,22 @@ impl DomainDispatcher for Run {
                         json!({"status":"staged"})
                     }
                     "specify.propose" => {
-                        let content = typed(&a)?;
-                        if !specify::valid_tool_draft(&content, &projects) {
-                            return Err("invalid_draft".into());
-                        }
-                        t.draft.set(content).map_err(|_| "gate_already_used")?;
-                        json!({"status":"staged"})
+                        let proposal = specify::parse_proposal(&a).map_err(|code| {
+                            if code == "request_too_large" {
+                                "proposal_too_large".to_owned()
+                            } else {
+                                "invalid_proposal".to_owned()
+                            }
+                        })?;
+                        t.proposal.set(proposal).map_err(|_| "gate_already_used")?;
+                        json!({"status":"staged","revision":t.revision})
                     }
-                    "specify.propose_references" => {
-                        if !(t.validate)(&a) {
-                            return Err("invalid_references".into());
+                    "specify.submit" => {
+                        let input = staged.ok_or("invalid_request")?;
+                        if t.submit.set(input).is_err() {
+                            return Err("gate_already_used".into());
                         }
-                        t.references.set(Some(a)).map_err(|_| "gate_already_used")?;
-                        json!({"status":"staged"})
-                    }
-                    "build.request_approval" => {
-                        args(&a, &["revision"])?;
-                        if t.revision == 0 || a["revision"] != t.revision {
-                            return Err("stale_revision".into());
-                        }
-                        t.review.set(t.revision).map_err(|_| "gate_already_used")?;
-                        json!({"status":"review_requested","approved":false})
+                        json!({"status":"staged","revision":t.revision})
                     }
                     "orchestration.launch" => {
                         if !sqlx::query_scalar::<_, bool>(

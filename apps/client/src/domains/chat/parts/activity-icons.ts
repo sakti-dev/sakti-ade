@@ -273,6 +273,7 @@ const aliases = new Map([
   ["onboarding.ready", "onboarding_ready"],
   ["specify.propose_references", "propose_references"],
   ["specify.propose", "propose_specification"],
+  ["specify.submit", "request_build_approval"],
   ["build.request_approval", "request_build_approval"],
   ["build.retry_preparation", "retry_build_preparation"],
   ["orchestration.launch", "launch_workers"],

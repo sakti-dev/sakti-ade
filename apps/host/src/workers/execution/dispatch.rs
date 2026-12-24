@@ -6,7 +6,7 @@ use crate::{
     builds::git,
     harnesses::Harnesses,
     lifecycle_contract::PermissionMode,
-    work_slices::{store::uuid, trees},
+    work_slices::store::uuid,
     worker_execution::{WorkerPort, WorkerRun, managed_port},
     worker_runtime_contract::{Mode, Resume},
 };
@@ -222,8 +222,7 @@ fn valid(run: &WorkerRun) -> bool {
             .as_ref()
             .is_none_or(|a| canonical(&a.permission_id) && run.checkpoint.is_some())
         && git::exact(&run.data_root).is_ok()
-        && run.cwd.as_os_str()
-            == trees::path(&run.data_root, &build.mission_id, &attempt.attempt_id).as_os_str()
+        && run.workspace_address_matches()
         && git::exact(&run.cwd).is_ok()
         && run.cwd.is_dir()
 }

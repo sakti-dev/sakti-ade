@@ -1,6 +1,5 @@
 use super::{
-    Fault, INVALID, PendingReferences, PendingReview, ResultOf, STORE, Specify, artifacts, context,
-    references, store,
+    Fault, INVALID, PendingReview, ResultOf, STORE, Specify, artifacts, context, references, store,
 };
 use crate::projects::workflow_skills::{self, Role};
 use reylo::sqlx::{self, SqliteConnection};
@@ -224,8 +223,8 @@ impl Specify {
         };
         let mut draft = None;
         let mut review = None;
-        let mut structured_draft = None;
         let mut proposed = None;
+        let mut staged_submission = None;
         let launch = std::sync::Arc::new(std::sync::OnceLock::new());
         let stopped = *stop.borrow();
         let result = if stopped {
@@ -256,20 +255,18 @@ impl Specify {
         {
             // Revision zero has no delivery gate yet. It can propose files,
             // but never request Build approval.
-            let selections = PendingReferences::default();
-            let (run, pending, specification) = if let Some(unified) = self.0.unified.get() {
+            let mut submission = super::PendingSubmit::default();
+            let proposal = super::PendingProposal::default();
+            let (run, pending) = if let Some(unified) = self.0.unified.get() {
                 let review = PendingReview::default();
-                let draft = super::PendingDraft::default();
                 let bound = unified(super::UnifiedTurn {
                     mission: mission.clone(),
                     turn: job.turn.clone(),
                     request: req.clone(),
                     revision: job.revision,
                     launch: launch.clone(),
-                    references: selections.clone(),
-                    validate: references::validator(&mission),
-                    draft: draft.clone(),
-                    review: review.clone(),
+                    proposal: proposal.clone(),
+                    submit: submission.clone(),
                 })
                 .await;
                 let run = bound.unwrap_or_else(|reason| {
@@ -283,65 +280,58 @@ impl Specify {
                         })
                     })
                 });
-                (run, review, draft)
+                (run, review)
             } else {
                 match self.0.tools.get() {
                     Some(tools) if mission.phase == MissionPhase::Specify => {
                         req.instructions.push_str(
-                        "\nA Host-offered review request can include propose_mission_references: \
-                         stage one complete replacement list for human review. This never approves. \
-                         Without the tool, discuss the draft normally.",
-                    );
-                        tools(
-                            &mission,
-                            &req,
-                            job.revision,
-                            selections.clone(),
-                            references::validator(&mission),
-                        )
+                            "\nA Host-offered proposal tool can stage one complete specification \
+                             draft, its separate documents, or both. The Host saves it after the \
+                             turn succeeds and never approves it. Without the tool, discuss the \
+                             draft normally.",
+                        );
+                        let (run, submit, review) =
+                            tools(&mission, &req, job.revision, proposal.clone());
+                        submission = submit;
+                        (run, review)
                     }
                     _ => (
                         intervention.unwrap_or_else(|| self.0.ports.run.clone()),
                         PendingReview::default(),
-                        super::PendingDraft::default(),
                     ),
                 }
             };
             let (outcome, reply) = self
                 .invoke(&job.id, req.clone(), stop.clone(), Some(run))
                 .await?;
-            // Only the typed, Host-bound intervention tool can affect delivery.
-            // A structured-looking chat reply is still transcript text, never a draft.
+            // Only the typed, Host-bound proposal tool can affect the draft.
+            // A structured-looking chat reply is still transcript text.
             if matches!(outcome, End::Success) && mission.phase == MissionPhase::Specify {
                 review = pending.get().copied();
-                if let Some(proposal) = selections.get() {
+                if let Some(staged) = proposal.get().cloned() {
                     // The peer has exited successfully. No checkout read was
                     // authorized by the acknowledgement alone.
                     let stopped = *stop.borrow();
-                    proposed = Some(match proposal {
-                        Some(args) if !stopped => tokio::time::timeout(
+                    proposed = Some(if stopped {
+                        Err(INVALID)
+                    } else {
+                        tokio::time::timeout(
                             Duration::from_secs(30),
-                            references::capture_leader(
+                            references::capture_proposal(
                                 self,
-                                mission,
+                                mission.clone(),
                                 &job.turn,
                                 job.revision,
-                                args,
+                                staged,
                             ),
                         )
                         .await
-                        .unwrap_or(Err(STORE)),
-                        _ => Err(INVALID),
+                        .unwrap_or(Err(STORE))
                     });
-                } else if review.is_none() {
-                    if let Some(mut content) = specification.get().cloned() {
-                        context::validate_content(&mut content)?;
-                        context::scope(&content, &mission)?;
-                        structured_draft = Some(content);
-                    } else if cfg!(test) && self.0.tools.get().is_none() {
-                        draft = Some((mission, req, reply));
-                    }
+                } else if review.is_none() && cfg!(test) && self.0.tools.get().is_none() {
+                    draft = Some((mission, req, reply.clone()));
                 }
+                staged_submission = submission.get().cloned();
             }
             outcome
         } else {
@@ -368,24 +358,17 @@ impl Specify {
                 .fields();
                 let saved = match proposed {
                     Some(candidate) if state == "completed" && review.is_none() => {
-                        store::publish_references(db, &mission, &id, &selection, candidate).await?
+                        store::publish_proposal(db, &mission, &id, &selection, candidate).await?
                     }
-                    _ => match structured_draft {
-                        Some(mut content)
-                            if state == "completed"
-                                && store::editable_sqlx(db, &mission).await.is_ok_and(|n| n == expected) =>
-                        {
-                            if expected != 0 && content.verification_check.is_none() {
-                                content.verification_check =
-                                    store::revision_sqlx(db, &mission, expected).await?
-                                        .content
-                                        .verification_check;
-                            }
-                            Some(save_leader_markdown(db, &mission, expected, &content, &id).await?)
-                        }
-                        _ => None,
-                    },
+                    _ => None,
                 };
+                // A plan set is only reviewable after the turn that submitted it
+                // succeeds, and only against the revision it was staged for.
+                if state == "completed"
+                    && let Some(submit) = staged_submission.clone()
+                {
+                    store::publish_submission(db, &mission, &id, expected, submit).await?;
+                }
                 if sqlx::query(
                     "UPDATE specify_turns SET state=?,error=?,dispatch_evidence=?
                      WHERE turn_id=? AND state='running'",

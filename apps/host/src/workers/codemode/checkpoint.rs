@@ -1,6 +1,7 @@
 //! Only this Host operation can write Git metadata. Shell/file bindings may not.
 //! The explicit completion gate snapshots a linked Worker checkout, never a Project
-//! checkout, using a private index and a CAS on its exact Worker ref.
+//! checkout, using a private index and a CAS on its exact Worker ref. The Mission
+//! checkpoint reuses the same fences for a checked-out Mission worktree branch.
 use super::{WorkerRun, live_sqlx};
 use crate::{
     builds::{git, prepare},
@@ -219,10 +220,10 @@ pub(super) async fn seal(
         let _ = tx.commit().await;
         ok
     };
+    let expected_branch = format!("sakti/w/{}/{}", r.build.mission_id, r.attempt.attempt_id);
     let _ = seal_worktree_git(
-        &r.build.mission_id,
         &r.attempt.project_id,
-        &r.attempt.attempt_id,
+        &expected_branch,
         &r.cwd,
         stamp,
         "Checkpoint assigned Worker slice",
@@ -267,10 +268,10 @@ pub(crate) async fn seal_worktree(
         };
         still_valid(&mut conn).await
     };
+    let expected_branch = format!("sakti/w/{mission_id}/{attempt_id}");
     seal_worktree_git(
-        mission_id,
         project_id,
-        attempt_id,
+        &expected_branch,
         cwd,
         stamp,
         commit_message,
@@ -281,11 +282,94 @@ pub(crate) async fn seal_worktree(
     .await
 }
 
+/// Commits the checked-out Mission worktree branch, or returns its existing clean
+/// head. The authority row is the authorized ready `build_members` slot, so the
+/// path, branch, base, common dir and directory stamp must all be the Host's own.
+pub(super) async fn seal_mission_worktree(
+    run: &WorkerRun,
+    project_id: &str,
+    cwd: &Path,
+    stamp: &str,
+    stop: &watch::Receiver<bool>,
+) -> Result<String, String> {
+    let data_root = &run.data_root;
+    let mission_id = &run.build.mission_id;
+    let build_id = &run.build.build_id;
+    if *stop.borrow() || stop.has_changed().is_err() {
+        return Err(BLOCK.into());
+    }
+    let component = |value: &str| {
+        let mut parts = Path::new(value).components();
+        !value.is_empty()
+            && value.len() <= 128
+            && !value.chars().any(char::is_control)
+            && matches!(parts.next(), Some(std::path::Component::Normal(_)))
+            && parts.next().is_none()
+    };
+    if !component(mission_id) || !component(project_id) {
+        return Err(BLOCK.into());
+    }
+    const MISSION_ROW_SQL: &str =
+        "SELECT m.path,m.location,m.base_commit,m.branch,m.directory_id FROM build_members m
+         JOIN build_authorizations a USING(build_id)
+         WHERE m.build_id=?1 AND a.mission_id=?2 AND m.project_id=?3 AND m.path=?4
+           AND a.state='ready' AND m.state='ready'";
+    let tree = data_root
+        .join("missions")
+        .join(mission_id)
+        .join("worktrees")
+        .join(project_id);
+    if cwd != tree {
+        return Err(BLOCK.into());
+    }
+    let row = {
+        let mut conn = db::connect_sqlite(&data_root.join("host.sqlite3"), db::Policy::Delivery)
+            .await
+            .map_err(|_| BLOCK)?;
+        if !live_sqlx(&mut conn, run).await.unwrap_or(false) {
+            return Err(BLOCK.into());
+        }
+        let (path, location, base, branch, directory): (String, String, String, String, String) =
+            sqlx::query_as(MISSION_ROW_SQL)
+                .bind(build_id)
+                .bind(mission_id)
+                .bind(project_id)
+                .bind(cwd.to_str())
+                .fetch_one(&mut conn)
+                .await
+                .map_err(|_| BLOCK)?;
+        if Path::new(&path) != tree {
+            return Err(BLOCK.into());
+        }
+        let location: git::Location = serde_json::from_str(&location).map_err(|_| BLOCK)?;
+        (location.root, location.common, base, branch, directory)
+    };
+    let revalidate = || async {
+        let Ok(mut conn) =
+            db::connect_sqlite(&data_root.join("host.sqlite3"), db::Policy::Delivery).await
+        else {
+            return false;
+        };
+        live_sqlx(&mut conn, run).await.unwrap_or(false)
+    };
+    let expected_branch = format!("sakti/m/{mission_id}/{project_id}");
+    seal_worktree_git(
+        project_id,
+        &expected_branch,
+        cwd,
+        stamp,
+        "Checkpoint Mission worktree",
+        row,
+        revalidate,
+        stop,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn seal_worktree_git<Fut: Future<Output = bool>>(
-    mission_id: &str,
     project_id: &str,
-    attempt_id: &str,
+    expected_branch: &str,
     cwd: &Path,
     stamp: &str,
     commit_message: &str,
@@ -293,10 +377,7 @@ async fn seal_worktree_git<Fut: Future<Output = bool>>(
     revalidate: impl FnOnce() -> Fut,
     stop: &watch::Receiver<bool>,
 ) -> Result<String, String> {
-    if !git::oid(&pin)
-        || directory != stamp
-        || branch != format!("sakti/w/{mission_id}/{attempt_id}")
-    {
+    if !git::oid(&pin) || directory != stamp || branch != expected_branch {
         return Err(BLOCK.into());
     }
     let reference = format!("refs/heads/{branch}");

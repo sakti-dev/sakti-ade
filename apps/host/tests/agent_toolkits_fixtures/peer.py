@@ -253,13 +253,28 @@ def specify(current):
         result = script('return await specify.propose({markdown:"Structured draft.",projects:[]});')
         assert "staged" in result, result
         return "Let's discuss the spec."
-    if current in ("cancel", "stale", "review", "repeat", "current"):
+    action, _, project = current.partition(":")
+    if action in ("cancel", "stale", "review", "repeat", "current"):
+        project = project or "33333333-3333-4333-8333-333333333333"
         revision = 2 if current == "current" else 1
-        result = script(f'return await build.request_approval({{revision:{revision}}});')
-        if current != "repeat":
-            assert "review_requested" in result, result
-        wait_at(current)
-        return "Review requested."
+        code = """const {providers} = await provider.list({});
+          const p = providers.find(p => p.id === "mistral-vibe");
+          if (!p) throw Error("Vibe provider not available in fixture: " + JSON.stringify(providers));
+          const agent = {agent_id:p.id, model:p.models[0]?.id ?? null, options:{}};
+          const project_id = PROJECT;
+          const slice = {id:"api",kind:"work_slice",title:"Build API",project_id,agent,depends_on:[]};
+          const freeze = {id:"freeze",kind:"contract_freeze",title:"Freeze API",project_id,
+                          summary:"Freeze the API schema",agent,depends_on:[]};
+          const verify = id => ({id:"verify",kind:"verify",title:"Verify API",agent,depends_on:[id]});
+          return await specify.submit({revision:REVISION,modes:{
+            seq:{builder:agent,steps:[{id:"api",kind:"todo",title:"Build API"},verify("api")]},
+            dag:{steps:[slice,verify("api")]},
+            max:{steps:[freeze,{...slice,depends_on:["freeze"]},verify("api")]}
+          }});"""
+        result = script(code.replace("PROJECT", json.dumps(project)).replace("REVISION", str(revision)))
+        assert "staged" in result, result
+        wait_at(action)
+        return "Orchestration submitted."
     if current == "recover-build":
         result = script("return await build.retry_preparation({});")
         assert "queued" in result, result
@@ -276,11 +291,11 @@ def specify(current):
             item["input"] = {"kind": "text", "text": "Only in preview."}
         if current == "refs-invalid":
             item["source"]["project_id"] = other
-            code = """try { await specify.propose_references(ARGS); }
+            code = """try { await specify.propose(ARGS); }
                       catch (_) { return 'rejected'; }
                       throw Error('Invalid reference accepted');"""
         else:
-            code = "return await specify.propose_references(ARGS);"
+            code = "return await specify.propose(ARGS);"
         result = script(code.replace("ARGS", json.dumps({"references": [item]})))
         if current == "refs-invalid":
             assert "rejected" in result, result
@@ -369,8 +384,9 @@ for line in sys.stdin:
             assert onboarding_tools[0] == "inspect_project"
             assert len(onboarding_tools) in [1, 2]
             workflow_rpc("_sakti/ready", {"names": onboarding_tools})
-        if role_case:
-            assert not any(Path.cwd().iterdir())
+        if role_case or (root / "orchestration-provider").is_file():
+            if role_case:
+                assert not any(Path.cwd().iterdir())
             result["configOptions"] = options()
     elif method == "session/set_config_option" and role_case:
         assert p["sessionId"] == session and p["configId"] in settings

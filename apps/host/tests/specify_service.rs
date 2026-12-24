@@ -540,7 +540,7 @@ async fn revision_cas_replay_gate_and_mirror_repair() {
     let m = f.mission.lock().unwrap().mission_id.clone();
     assert_eq!(
         f.service
-            .approved_revision(m.clone(), 1)
+            .build_preview_revision(m.clone(), 1)
             .await
             .unwrap()
             .unwrap()
@@ -786,7 +786,7 @@ async fn leader_feedback_crosses_authorization_and_verify_without_editing_the_bu
     assert_eq!(f.post(APPROVE, &approval(1)).await.0, 409);
     f.restart().await;
     f.service
-        .install_tools(Arc::new(|_, _, _, _, _| panic!("draft tools after Build")))
+        .install_tools(Arc::new(|_, _, _, _| panic!("draft tools after Build")))
         .unwrap();
     let (stop, driver) = f.pump();
     let first_id = queued["turn_id"].as_str().unwrap();
@@ -1755,4 +1755,484 @@ async fn reference_failure_rolls_back_gate_rows_and_replay_and_corruption_fails_
     assert_eq!(state["current"]["revision"], 1);
     assert_eq!(state["approved_revision"], Value::Null);
     assert_eq!(f.post(APPROVE, &approval(1)).await.0, 200);
+}
+
+// --- Atomic proposal and orchestration previews ---------------------------------
+
+fn agent(id: &str) -> Value {
+    json!({"agent_id":id,"model":"test/model","options":{}})
+}
+
+fn todo_step(id: &str) -> Value {
+    json!({"kind":"todo","id":id,"title":format!("Checklist {id}")})
+}
+
+fn verify_step(id: &str, depends_on: Vec<&str>) -> Value {
+    json!({"kind":"verify","id":id,"title":"Verify",
+           "depends_on":depends_on,"agent":agent("codex")})
+}
+
+fn slice(id: &str, project: &str, depends_on: Vec<&str>) -> Value {
+    json!({"kind":"work_slice","id":id,"title":format!("Slice {id}"),"project_id":project,
+           "depends_on":depends_on,"agent":agent("pi")})
+}
+
+fn freeze(id: &str, summary: &str) -> Value {
+    json!({"kind":"contract_freeze","id":id,"title":"Freeze contract","project_id":API,
+           "depends_on":[],"agent":agent("pi"),"summary":summary})
+}
+
+fn modes() -> Value {
+    json!({
+        "seq":{"builder":agent("codex"),
+               "steps":[todo_step("t1"),todo_step("t2"),verify_step("v",vec!["t2"])]},
+        "dag":{"steps":[slice("s1",API,vec![]),slice("s2",API,vec!["s1"]),
+                        verify_step("v",vec!["s2"])]},
+        "max":{"steps":[freeze("f","Shared API contract"),slice("s1",API,vec!["f"]),
+                        slice("s2",API,vec!["f"]),verify_step("v",vec!["s1","s2"])]}
+    })
+}
+
+fn submit_plan(revision: u32, modes: Value) -> sakti_protocol::SubmitOrchestration {
+    serde_json::from_value(json!({"revision":revision,"modes":modes})).unwrap()
+}
+
+impl Fixture {
+    // A running Leader turn is the only writer the Host accepts a save from.
+    async fn open_turn(&self, revision: u32) -> sakti_protocol::MissionTurn {
+        let mission = self.mission.lock().unwrap().clone();
+        let id = uid();
+        sqlx::query(
+            "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,
+             revision_at_submit,state) VALUES(?1,?2,?3,'propose',?4,?5,'running')",
+        )
+        .bind(&id)
+        .bind(&mission.mission_id)
+        .bind(uid())
+        .bind(serde_json::to_string(&mission.leader_selection).unwrap())
+        .bind(revision)
+        .execute(&self.db().await)
+        .await
+        .unwrap();
+        sakti_protocol::MissionTurn {
+            turn_id: id,
+            request_id: Some(uid()),
+            origin: sakti_protocol::MissionTurnOrigin::Message,
+            user_text: "propose".into(),
+            assistant_text: String::new(),
+            activity: None,
+            status: sakti_protocol::MissionTurnStatus::Running,
+            error_code: None,
+            selection: mission.leader_selection,
+        }
+    }
+
+    async fn close_turn(&self, turn: &str) {
+        sqlx::query("UPDATE specify_turns SET state='completed' WHERE turn_id=?")
+            .bind(turn)
+            .execute(&self.db().await)
+            .await
+            .unwrap();
+    }
+
+    async fn turn_reply(&self, turn: &str) -> String {
+        sqlx::query_scalar("SELECT reply FROM specify_turns WHERE turn_id=?")
+            .bind(turn)
+            .fetch_one(&self.db().await)
+            .await
+            .unwrap()
+    }
+
+    async fn propose(
+        &self,
+        turn: &sakti_protocol::MissionTurn,
+        expected: u32,
+        body: &Value,
+    ) -> Option<u32> {
+        let proposal = specify::parse_proposal(body).unwrap();
+        self.service
+            .save_leader_proposal(
+                self.mission.lock().unwrap().clone(),
+                turn,
+                expected,
+                proposal,
+            )
+            .await
+            .unwrap()
+            .map(|revision| revision.revision)
+    }
+
+    async fn submit(
+        &self,
+        turn: &sakti_protocol::MissionTurn,
+        expected: u32,
+        modes: Value,
+    ) -> Result<Option<Value>, String> {
+        self.service
+            .save_leader_submission(
+                self.mission.lock().unwrap().clone(),
+                turn,
+                expected,
+                submit_plan(expected, modes),
+            )
+            .await
+            .map(|saved| saved.map(|submission| serde_json::to_value(submission).unwrap()))
+    }
+}
+
+#[tokio::test]
+async fn one_proposal_saves_markdown_and_two_documents_atomically() {
+    let f = Fixture::start().await;
+    let (api, commit) = f.repo(API, "Exact criteria.\n").await;
+    let _desktop = f.repo(DESKTOP, "Not selected.\n").await;
+    let turn = f.open_turn(0).await;
+    let body = json!({
+        "markdown":"Specification body.",
+        "projects":[],
+        "references":[
+            file(API, DOC, json!({"kind":"git","commit":commit})),
+            note("shared_1", "Inline shared context")
+        ]
+    });
+    assert_eq!(f.propose(&turn, 0, &body).await, Some(1));
+    assert_eq!(f.get("/specification").await["current"]["revision"], 1);
+    assert_eq!(
+        f.get("/specification").await["current"]["content"]["markdown"],
+        "Specification body."
+    );
+    assert_eq!(
+        f.get("/specification").await["approved_revision"],
+        Value::Null
+    );
+    let preview = f.preview(1).await;
+    let saved = preview["references"].as_array().unwrap();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0]["source"]["kind"], "project");
+    assert_eq!(saved[0]["purpose"], "acceptance_criteria");
+    assert_eq!(saved[0]["version"], json!({"kind":"git","commit":commit}));
+    assert_eq!(
+        saved[1]["source"],
+        json!({"kind":"mission","name":"shared.md"})
+    );
+    assert_eq!(saved[1]["version"]["kind"], "snapshot");
+    assert_ne!(saved[0]["version"], saved[1]["version"]);
+    let reply = f.turn_reply(&turn.turn_id).await;
+    assert!(
+        reply.contains("Host: Specification revision 1 saved for human review")
+            && reply.contains("2 attached document(s)"),
+        "{reply}"
+    );
+    // The saved set is the authoritative snapshot, not the staged draft.
+    assert_eq!(f.preview(1).await, preview);
+    assert_eq!(
+        fs::read_to_string(api.join(DOC)).unwrap(),
+        "Exact criteria.\n"
+    );
+    f.close_turn(&turn.turn_id).await;
+    let plan = f
+        .submit(&turn, 1, modes())
+        .await
+        .unwrap()
+        .expect("submission saved");
+    // A rejected second attachment can never disturb the previous revision,
+    // its documents, or the submission recorded against it.
+    let next = f.open_turn(1).await;
+    let bad = json!({
+        "markdown":"Replacement body.",
+        "references":[
+            file(API, DOC, json!({"kind":"git","commit":commit})),
+            note("shared_2", "invalid\u{0}context")
+        ]
+    });
+    assert_eq!(f.propose(&next, 1, &bad).await, None);
+    let error = f.turn_reply(&next.turn_id).await;
+    assert!(
+        error.contains("Host: Specification proposal not saved (invalid_request)"),
+        "{error}"
+    );
+    assert_eq!(f.get("/specification").await["current"]["revision"], 1);
+    assert_eq!(f.preview(1).await, preview);
+    assert_eq!(f.get("/orchestration/submission").await, plan);
+}
+
+#[tokio::test]
+async fn content_only_reference_only_clear_stale_and_stopped_proposals() {
+    let f = Fixture::start().await;
+    let turn = f.open_turn(0).await;
+    let body = json!({"markdown":"one","references":[note("a","A")]});
+    assert_eq!(f.propose(&turn, 0, &body).await, Some(1));
+    f.close_turn(&turn.turn_id).await;
+    // Content-only keeps the saved document set.
+    let turn = f.open_turn(1).await;
+    assert_eq!(
+        f.propose(&turn, 1, &json!({"markdown":"two"})).await,
+        Some(2)
+    );
+    assert_eq!(f.preview(2).await, f.preview(1).await);
+    f.close_turn(&turn.turn_id).await;
+    // Reference-only keeps the saved body.
+    let turn = f.open_turn(2).await;
+    let references = json!({"references":[note("b","B"),note("c","C")]});
+    assert_eq!(f.propose(&turn, 2, &references).await, Some(3));
+    assert_eq!(
+        f.get("/specification/revisions/3").await["content"]["markdown"],
+        "two"
+    );
+    let ids = f.preview(3).await["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["b", "c"]);
+    f.close_turn(&turn.turn_id).await;
+    // An explicit empty list clears the set; it is not inherited.
+    let turn = f.open_turn(3).await;
+    let clear = json!({"markdown":"three","references":[]});
+    assert_eq!(f.propose(&turn, 3, &clear).await, Some(4));
+    assert_eq!(f.preview(4).await, json!({"references":[]}));
+    f.close_turn(&turn.turn_id).await;
+    // A stale base is a compare-and-set failure, never a silent overwrite.
+    let turn = f.open_turn(1).await;
+    assert_eq!(
+        f.propose(&turn, 1, &json!({"markdown":"stale"})).await,
+        None
+    );
+    assert!(f.turn_reply(&turn.turn_id).await.contains("not saved"));
+    assert_eq!(f.get("/specification").await["current"]["revision"], 4);
+    assert_eq!(f.preview(4).await, json!({"references":[]}));
+    f.close_turn(&turn.turn_id).await;
+    // A stopped turn saves nothing and reports nothing into its transcript.
+    let turn = f.open_turn(4).await;
+    f.close_turn(&turn.turn_id).await;
+    assert_eq!(
+        f.propose(&turn, 4, &json!({"markdown":"after stop"})).await,
+        None
+    );
+    assert_eq!(f.turn_reply(&turn.turn_id).await, "");
+    assert_eq!(f.get("/specification").await["current"]["revision"], 4);
+    // An update that changes nothing, or content without a body, is rejected
+    // before any checkout or database work.
+    assert_eq!(
+        specify::parse_proposal(&json!({})).err().unwrap(),
+        "invalid_request"
+    );
+    assert_eq!(
+        specify::parse_proposal(&json!({"projects":[]}))
+            .err()
+            .unwrap(),
+        "invalid_request"
+    );
+}
+
+#[tokio::test]
+async fn submission_holds_three_previews_and_supersedes_by_revision() {
+    let f = Fixture::start().await;
+    f.repo(API, "Criteria.\n").await;
+    for (n, text) in [(0, "one"), (1, "two"), (2, "three")] {
+        assert_eq!(f.save(&draft(n, text)).await.0, 201);
+    }
+    let turn = f.open_turn(3).await;
+    let first = f
+        .submit(&turn, 3, modes())
+        .await
+        .unwrap()
+        .expect("submission saved");
+    assert_eq!(first["revision"], 3);
+    assert_eq!(
+        first["modes"],
+        serde_json::from_value::<Value>(modes()).unwrap()
+    );
+    assert_eq!(f.get("/orchestration/submission").await, first);
+    assert_eq!(
+        f.get("/specification").await["orchestration_submission"],
+        first
+    );
+    assert!(f.turn_reply(&turn.turn_id).await.contains("not approved"));
+    f.close_turn(&turn.turn_id).await;
+    // An identical resubmission replays the stored id.
+    let turn = f.open_turn(3).await;
+    let again = f.submit(&turn, 3, modes()).await.unwrap().expect("replay");
+    assert_eq!(again["submission_id"], first["submission_id"]);
+    f.close_turn(&turn.turn_id).await;
+    // A changed plan set supersedes it and becomes the only reviewable one.
+    let mut changed = modes();
+    changed["dag"]["steps"] = json!([slice("s9", API, vec![]), verify_step("v", vec!["s9"])]);
+    let turn = f.open_turn(3).await;
+    let second = f
+        .submit(&turn, 3, changed)
+        .await
+        .unwrap()
+        .expect("superseding submission");
+    assert_ne!(second["submission_id"], first["submission_id"]);
+    assert_eq!(f.get("/orchestration/submission").await, second);
+    f.close_turn(&turn.turn_id).await;
+    let count = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM orchestration_submissions")
+            .fetch_one(&f.db().await)
+            .await
+            .unwrap()
+    };
+    assert_eq!(count().await, 2);
+    // An agent the Host cannot run is rejected instead of previewed.
+    let turn = f.open_turn(3).await;
+    let mut unrunnable = modes();
+    unrunnable["seq"]["builder"]["agent_id"] = json!("unavailable");
+    assert_eq!(
+        f.submit(&turn, 3, unrunnable).await,
+        Err("agent_unavailable".into())
+    );
+    assert_eq!(count().await, 2);
+    f.close_turn(&turn.turn_id).await;
+    // An invalid graph returns an actionable reason and stores nothing.
+    let turn = f.open_turn(3).await;
+    let mut regressive = modes();
+    regressive["dag"]["steps"] = json!([
+        slice("s1", API, vec![]),
+        slice("s2", API, vec![]),
+        verify_step("v", vec!["s1"])
+    ]);
+    assert_eq!(f.submit(&turn, 3, regressive).await.unwrap(), None);
+    assert!(
+        f.turn_reply(&turn.turn_id)
+            .await
+            .contains("not saved (verify_must_follow_every_step)"),
+        "{}",
+        f.turn_reply(&turn.turn_id).await
+    );
+    assert_eq!(count().await, 2);
+    // A turn staged for an outdated revision cannot publish a newer plan set.
+    assert_eq!(f.submit(&turn, 2, modes()).await.unwrap(), None);
+    assert_eq!(f.get("/orchestration/submission").await, second);
+    f.close_turn(&turn.turn_id).await;
+    // A new revision invalidates the unapproved submission without deleting it.
+    assert_eq!(f.save(&draft(3, "four")).await.0, 201);
+    assert_eq!(f.get("/orchestration/submission").await, Value::Null);
+    assert_eq!(count().await, 2);
+}
+
+#[tokio::test]
+async fn orchestration_approval_is_compare_and_set_and_replays() {
+    let f = Fixture::start().await;
+    f.repo(API, "Criteria.\n").await;
+    for (n, text) in [(0, "one"), (1, "two"), (2, "three")] {
+        assert_eq!(f.save(&draft(n, text)).await.0, 201);
+    }
+    let mission = f.mission.lock().unwrap().mission_id.clone();
+    let turn = f.open_turn(3).await;
+    let superseded = f
+        .submit(&turn, 3, modes())
+        .await
+        .unwrap()
+        .expect("first submission");
+    f.close_turn(&turn.turn_id).await;
+    let turn = f.open_turn(3).await;
+    let mut changed = modes();
+    changed["seq"]["steps"] = json!([todo_step("t1"), verify_step("v", vec!["t1"])]);
+    let current = f
+        .submit(&turn, 3, changed)
+        .await
+        .unwrap()
+        .expect("superseding submission");
+    f.close_turn(&turn.turn_id).await;
+    let approval = |submission: &Value, revision: u32, mode: &str| {
+        serde_json::from_value::<sakti_protocol::ApproveOrchestration>(json!({
+            "request_id":uid(),"revision":revision,
+            "submission_id":submission["submission_id"],"mode":mode
+        }))
+        .unwrap()
+    };
+    let recorded = |result: Result<sakti_protocol::OrchestrationSubmission, String>| {
+        result.map(|submission| serde_json::to_value(submission).unwrap())
+    };
+    // The Client may still display an old card. Only the newest plan set is
+    // authorizable, and the error identifies the conflict.
+    assert_eq!(
+        f.service
+            .approve_orchestration(mission.clone(), approval(&superseded, 3, "dag"))
+            .await
+            .err()
+            .unwrap(),
+        "orchestration_conflict"
+    );
+    let request = approval(&current, 3, "dag");
+    assert_eq!(
+        recorded(
+            f.service
+                .approve_orchestration(mission.clone(), request.clone())
+                .await
+        ),
+        Ok(current.clone())
+    );
+    // Repeating the same request replays the stored authorization.
+    assert_eq!(
+        recorded(
+            f.service
+                .approve_orchestration(mission.clone(), request.clone())
+                .await
+        ),
+        Ok(current.clone())
+    );
+    let mut altered = request.clone();
+    altered.mode = sakti_protocol::OrchestrationMode::Max;
+    assert_eq!(
+        f.service
+            .approve_orchestration(mission.clone(), altered)
+            .await
+            .err()
+            .unwrap(),
+        "request_id_conflict"
+    );
+    let (approved, mode) = f
+        .service
+        .approved_orchestration(mission.clone())
+        .await
+        .unwrap()
+        .expect("authorized selection");
+    assert_eq!(mode, sakti_protocol::OrchestrationMode::Dag);
+    assert_eq!(
+        serde_json::to_value(approved).unwrap(),
+        current,
+        "the authorization pins the exact submission"
+    );
+    // A later draft removes the preview from the approval path but keeps the
+    // accepted authorization readable for launch.
+    assert_eq!(f.save(&draft(3, "four")).await.0, 201);
+    assert_eq!(f.get("/orchestration/submission").await, Value::Null);
+    assert_eq!(
+        f.service
+            .approve_orchestration(mission.clone(), approval(&current, 4, "dag"))
+            .await
+            .err()
+            .unwrap(),
+        "specification_conflict"
+    );
+    assert_eq!(
+        recorded(
+            f.service
+                .approve_orchestration(mission.clone(), request.clone())
+                .await
+        ),
+        Ok(current.clone())
+    );
+    // Once Build owns the gate, a new authorization is refused while the
+    // already accepted request still replays.
+    sqlx::query("UPDATE mission_delivery_gate SET build_id=? WHERE mission_id=?")
+        .bind(uid())
+        .bind(&mission)
+        .execute(&f.db().await)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.service
+            .approve_orchestration(mission.clone(), approval(&current, 4, "dag"))
+            .await
+            .err()
+            .unwrap(),
+        "mission_not_in_specify"
+    );
+    assert_eq!(
+        recorded(f.service.approve_orchestration(mission, request).await),
+        Ok(current)
+    );
 }

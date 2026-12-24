@@ -552,6 +552,7 @@ impl Supervisor {
             locks: Default::default(),
             edits: Default::default(),
             index_scope: ctx.registry.index_scope,
+            multiple_projects: ctx.policy.projects.len() > 1,
         };
         if let Some(d) = &ctx.domain {
             let mut documented = BTreeSet::new();

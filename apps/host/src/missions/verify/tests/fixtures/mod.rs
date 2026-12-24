@@ -453,6 +453,43 @@ pub fn pass() -> Ports {
     scripted(cases()["pass"].clone(), cases()["rework"].clone())
 }
 
+/// A rework turn that returns one typed decision, streaming the same outcome as
+/// text so the structured-only validation path is exercised too.
+pub fn decided(review: Value, decision: super::super::review::RepairDecision) -> Ports {
+    use super::super::review::RepairDecision;
+    Ports {
+        codemode: None,
+        snapshot: None,
+        verdict: None,
+        repair_tools: false,
+        review: Arc::new(move |_, tx, _| {
+            let v = review.clone();
+            Box::pin(async move {
+                tx.send(RunEvent::TextDelta(v.to_string())).await.unwrap();
+                Ok(serde_json::from_value(v).unwrap())
+            })
+        }),
+        rework: Arc::new(move |req, tx, _| {
+            let decision = decision.clone();
+            assert_eq!(req.leader.configuration.agent_id, "vibe");
+            assert!(!req.accepted.is_empty());
+            Box::pin(async move {
+                let text = match &decision {
+                    RepairDecision::Graph(slices) => {
+                        serde_json::to_value(slices).unwrap().to_string()
+                    }
+                    RepairDecision::Evidence { summary } => summary.clone(),
+                    RepairDecision::ScopeHold => {
+                        serde_json::json!({"hold":"scope_change_required"}).to_string()
+                    }
+                };
+                tx.send(RunEvent::TextDelta(text)).await.unwrap();
+                Ok(decision)
+            })
+        }),
+    }
+}
+
 pub async fn tick(service: &Service) {
     let (_tx, stop) = watch::channel(false);
     service.tick(M, &stop).await.unwrap();

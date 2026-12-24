@@ -1,4 +1,4 @@
-use super::{Builds, DB, Error, INVALID, Res, git, id, store};
+use super::{Builds, DB, Error, INVALID, Res, git, id, selection, store};
 use reylo::sqlx::{self, Connection as _};
 use sakti_protocol::{
     ApproveBuild, BuildConflict, BuildConflictCode, BuildPreparation, BuildPreparationStatus as B,
@@ -11,8 +11,25 @@ const UNAPPROVED: Error = Error::Code("specification_not_approved");
 pub(super) struct ReviewedBuild {
     #[serde(flatten)]
     pub op: ApproveBuild,
+    /// Exact orchestration submission the user reviewed, absent before orchestration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_id: Option<String>,
+    /// Exact selected mode for that submission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub specify_commits: std::collections::BTreeMap<String, String>,
+}
+fn selected(submission: Option<&str>, mode: Option<&str>) -> Res<Option<(String, String)>> {
+    match (submission, mode) {
+        (None, None) => Ok(None),
+        (Some(submission), Some(mode))
+            if !submission.is_empty() && submission.len() <= 64 && !mode.is_empty() =>
+        {
+            Ok(Some((submission.to_owned(), mode.to_owned())))
+        }
+        _ => Err(INVALID),
+    }
 }
 fn members(projects: &mut [ProposalProject]) -> Res<()> {
     if !(1..=8).contains(&projects.len()) {
@@ -58,8 +75,13 @@ impl Builds {
         }
         let mut db = store::connect_sqlx(&self.data).await?;
         let (revision, approved, bid) = store::gate(&mut db, mid).await?.ok_or(UNAPPROVED)?;
+        // A reviewed orchestration submission authorizes the exact current
+        // revision, so Build can preview a specification it is about to approve
+        // in the same human click. Without one, the specification must already
+        // be approved.
+        let pending = selection::pending(&mut db, mid, revision).await?;
         drop(db);
-        if approved != Some(revision) {
+        if approved != Some(revision) && !pending {
             return Err(UNAPPROVED);
         }
         if bid.is_some() || mission.phase != MissionPhase::Specify {
@@ -140,8 +162,12 @@ impl Builds {
         let _lock = self.merge_lock(&mid).lock_owned().await;
         let ReviewedBuild {
             mut op,
+            submission_id,
+            mode,
             specify_commits,
         } = reviewed;
+        // A half-specified selection is not the pre-orchestration approval contract.
+        let requested = selected(submission_id.as_deref(), mode.as_deref())?;
         if specify_commits.len() > 8
             || specify_commits
                 .iter()
@@ -162,11 +188,13 @@ impl Builds {
             return Err(INVALID);
         }
         members(&mut op.projects)?;
-        let payload = if specify_commits.is_empty() {
+        let payload = if specify_commits.is_empty() && submission_id.is_none() && mode.is_none() {
             store::encode(&op)?
         } else {
             store::encode(&ReviewedBuild {
                 op: op.clone(),
+                submission_id: submission_id.clone(),
+                mode: mode.clone(),
                 specify_commits: specify_commits.clone(),
             })?
         };
@@ -209,7 +237,7 @@ impl Builds {
             .map_err(Error::callback)?;
         let (_keep, stop) = tokio::sync::watch::channel(false);
         let (pins, _) = self
-            .reviewed_changes(&mission, &stop)
+            .reviewed_changes(&mission, Some(op.specification_revision), &stop)
             .await
             .map_err(|_| Error::Code("worktree_conflict"))?;
         if pins != specify_commits {
@@ -231,10 +259,47 @@ impl Builds {
             if let Some(b) = store::replay(tx, &m, &op.request_id, "approve", &payload).await? {
                 return Ok((false, b));
             }
+            // Compare-and-set against the reviewed submission inside the same
+            // transaction that consumes the gate. An approval may only ever
+            // authorize the plan this Mission currently has for this revision.
+            let known: Vec<String> =
+                sqlx::query_scalar("SELECT project_id FROM mission_members WHERE mission_id=? ORDER BY ordinal")
+                    .bind(&m)
+                    .fetch_all(&mut *tx)
+                    .await?;
+            let authorized = selection::require(
+                &mut *tx,
+                &m,
+                op.specification_revision,
+                requested
+                    .as_ref()
+                    .map(|(submission, mode)| (submission.as_str(), mode.as_str())),
+                &known,
+            )
+            .await?;
+            if authorized.as_ref().is_some_and(|plan| plan.mode == sakti_protocol::OrchestrationMode::Max)
+                && preview.specification.content.verification_check.is_none()
+            {
+                return Err(Error::Code("contract_freeze_check_required"));
+            }
+            // One human approval, one transaction: an approved plan authorizes the
+            // exact specification revision and the Build together, so no separate
+            // selection-only endpoint is on the production path.
+            let approved_revision: Option<u32> = sqlx::query_scalar::<_, Option<u32>>(
+                "SELECT approved_revision FROM mission_delivery_gate WHERE mission_id=?",
+            )
+            .bind(&m)
+            .fetch_one(&mut *tx)
+            .await?;
+            if authorized.is_none() && approved_revision != Some(op.specification_revision) {
+                return Err(UNAPPROVED);
+            }
             let build_id = uuid::Uuid::new_v4().to_string();
             let changed = sqlx::query(
-                "UPDATE mission_delivery_gate SET build_id=?1
-                 WHERE mission_id=?2 AND spec_revision=?3 AND approved_revision=?3 AND build_id IS NULL",
+                "UPDATE mission_delivery_gate SET build_id=?1,approved_revision=?3
+                 WHERE mission_id=?2 AND spec_revision=?3
+                   AND (approved_revision IS NULL OR approved_revision=?3)
+                   AND build_id IS NULL",
             )
             .bind(&build_id)
             .bind(&m)
@@ -246,6 +311,13 @@ impl Builds {
                 } else {
                     Error::Code("review_again")
                 });
+            }
+            if authorized.is_some() {
+                sqlx::query("INSERT OR IGNORE INTO specify_approvals(mission_id,revision) VALUES(?,?)")
+                    .bind(&m)
+                    .bind(op.specification_revision)
+                    .execute(&mut *tx)
+                    .await?;
             }
             sqlx::query("INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state) VALUES(?,?,?,?,'preparing')")
                 .bind(&build_id)
@@ -267,11 +339,26 @@ impl Builds {
                     .await?;
             }
             sqlx::query("INSERT INTO build_operations VALUES(?,?,'approve',?)")
-                .bind(op.request_id)
+                .bind(&op.request_id)
                 .bind(&build_id)
                 .bind(payload)
                 .execute(&mut *tx)
                 .await?;
+            if let Some(authorized) = &authorized {
+                // Persisted independently of later specifications and provider
+                // settings: launch reads this row, never the Leader's payload.
+                sqlx::query(
+                    "INSERT INTO orchestration_approvals(mission_id,submission_id,revision,mode,request_id)
+                     VALUES(?,?,?,?,?)",
+                )
+                .bind(&m)
+                .bind(&authorized.submission_id)
+                .bind(authorized.revision)
+                .bind(authorized.mode.as_str())
+                .bind(&op.request_id)
+                .execute(&mut *tx)
+                .await?;
+            }
             Ok((true, store::current(tx, &m).await?.ok_or(DB)?))
         })).await;
         if matches!(&result, Err(Error::Code("review_again"))) {

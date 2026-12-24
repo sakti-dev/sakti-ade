@@ -19,6 +19,8 @@ import failed from "~/fixtures/protocol/specify/turn-failed.json";
 import original from "~/fixtures/protocol/specify/specification.json";
 import catalog from "~/fixtures/protocol/agent/catalog.json";
 import prefs from "~/fixtures/protocol/agent/preferences.json";
+import { orchestrationFixture } from "../../orchestration/testing/fixture";
+import type { OrchestrationSubmission } from "../../orchestration/wire";
 
 function FixtureApp() {
   const id = running.mission_id,
@@ -50,6 +52,7 @@ function FixtureApp() {
   let permissionTurn: string | undefined;
   let permissionResolved = false;
   let spec: MissionSpecification = { mission_id: id, current: null, approved_revision: null },
+    plan: OrchestrationSubmission | null = null,
     stale = false,
     lose = false,
     bad = false,
@@ -67,6 +70,36 @@ function FixtureApp() {
   function update(v: SpecificationRevision) {
     revisions.set(v.revision, v);
     spec = { ...spec, current: v };
+  }
+  function seedPlan(offset = 0) {
+    if (!spec.current) update(fixture);
+    const turn = chat.turns[chat.turns.length - 1]?.turn_id;
+    if (!turn || !spec.current) return;
+    const seeded = orchestrationFixture(spec.current.revision + offset, turn);
+    const authorized = deny() && !offset;
+    plan = authorized ? { ...seeded, approved_mode: "dag" } : seeded;
+    if (authorized) spec = { ...spec, approved_revision: seeded.revision };
+  }
+  // The reviewed revision with the current base tips, as Build previews it.
+  function previewValue(reviewed: SpecificationRevision) {
+    return {
+      mission_id: id,
+      specification: reviewed,
+      projects: approval.mission.projects.map(({ project_id, name, base_branch, base_commit }) => ({
+        project_id,
+        name,
+        base_branch,
+        base_commit,
+      })),
+    };
+  }
+  // A reviewed plan authorizes the current revision even before the specification
+  // itself is approved, as the Host's preview callback now allows.
+  function previewable(reviewed: SpecificationRevision) {
+    return (
+      spec.approved_revision === reviewed.revision ||
+      (plan !== null && plan.revision === reviewed.revision)
+    );
   }
   const res = (value: unknown, status = 200) =>
     new Response(JSON.stringify(value), {
@@ -88,6 +121,13 @@ function FixtureApp() {
       if (path === root + "/conversation")
         return res(bad ? { ...chat, conversation_id: id } : chat);
       if (path === root + "/specification") return res(spec);
+      if (path === root + "/orchestration/submission") return res(plan);
+      if (path === root + "/build-preview") {
+        const reviewed = spec.current;
+        if (!reviewed || !previewable(reviewed))
+          return res({ code: "specification_not_approved" }, 422);
+        return res(previewValue(reviewed));
+      }
       if (path === "/v1/chat-stream/specify/" + seed.conversation_id) {
         const turnId = permissionTurn;
         const event = {
@@ -175,6 +215,41 @@ function FixtureApp() {
         return res({ code: "specification_conflict", specification: spec }, 409);
       spec = { ...spec, approved_revision: body.revision };
       output = spec.current;
+    } else if (method === "POST" && path === root + "/build") {
+      const reviewed = spec.current;
+      if (!reviewed || !previewable(reviewed))
+        return res({ code: "specification_not_approved" }, 422);
+      if (body.specification_revision !== reviewed.revision)
+        return res({ code: "base_changed", preview: previewValue(reviewed) }, 409);
+      if (
+        plan &&
+        (body.submission_id !== plan.submission_id ||
+          !["seq", "dag", "max"].includes(body.mode) ||
+          !Object.hasOwn(plan.modes, body.mode))
+      )
+        return res({ code: "orchestration_selection_stale" }, 409);
+      if (!Array.isArray(body.projects) || !body.projects.length)
+        return res({ code: "invalid_request" }, 400);
+      // The Host seals the reviewed revision and the Build in one transaction.
+      spec = { ...spec, approved_revision: reviewed.revision };
+      if (plan) plan = { ...plan, approved_mode: body.mode };
+      output = {
+        build_id: "66666666-6666-4666-8666-666666666666",
+        mission_id: id,
+        specification_revision: reviewed.revision,
+        status: "preparing",
+        error_code: null,
+        projects: body.projects.map((project: Record<string, string>) => ({
+          project_id: project.project_id,
+          base_branch: project.base_branch,
+          base_commit: project.base_commit,
+          branch: "sakti/m/" + id + "/" + project.project_id,
+          path: null,
+          status: "pending",
+          error_code: null,
+        })),
+      };
+      status = 202;
     } else if (method === "POST" && path === "/v1/agent-preferences/selections") {
       output = {
         ...prefs,
@@ -277,6 +352,8 @@ function FixtureApp() {
           }}
         />
         <ActionButton label="Fixture: read-only" onPress={() => deny.set(true)} />
+        <ActionButton label="Fixture: orchestration plan" onPress={() => seedPlan()} />
+        <ActionButton label="Fixture: stale plan" onPress={() => seedPlan(1)} />
         <ActionButton
           label="Fixture: pause reads"
           onPress={() => {

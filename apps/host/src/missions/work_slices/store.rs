@@ -220,6 +220,8 @@ pub(crate) struct Published {
     worker: Option<WorkerView>,
     pub state: String,
     pub attempt: Option<Attempt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) todos: Option<Vec<crate::worker_execution::todos::Item>>,
     #[serde(skip)]
     pub(crate) retired: bool,
 }
@@ -356,7 +358,8 @@ fn assemble(
         rows
     {
         if uuid(&attempt_id).as_ref() != Some(&attempt_id)
-            || branch != format!("sakti/w/{mission}/{attempt_id}")
+            || (branch != format!("sakti/w/{mission}/{attempt_id}")
+                && !(slice == "builder" && branch == format!("sakti/m/{mission}/{project}")))
             || !git::oid(&base_commit)
         {
             return None;
@@ -390,6 +393,7 @@ fn assemble(
             worker: None,
             state,
             attempt,
+            todos: None,
         });
     }
     (attempts.is_empty() && uuid(&build).as_ref() == Some(&build)).then_some(Lookup::Found(
@@ -451,8 +455,10 @@ pub(super) async fn project(
     )
     .fetch_one(&mut *db)
     .await?;
+    let mut todos = crate::worker_execution::todos::project(db, &graph.build_id).await?;
     for item in &mut graph.slices {
         let d = &item.declaration;
+        item.todos = todos.remove(&d.id);
         let bound: Option<(String, Option<String>)> = match &item.attempt {
             Some(a) if installed => {
                 sqlx::query_as(

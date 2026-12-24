@@ -575,7 +575,7 @@ fn build_ports(root: PathBuf, specify: specify::Specify, missions: Missions) -> 
         }),
         approved_spec: Arc::new(move |id, revision| {
             let service = specify.clone();
-            Box::pin(async move { service.approved_revision(id, revision).await })
+            Box::pin(async move { service.build_preview_revision(id, revision).await })
         }),
         project_location: Arc::new(move |id| Box::pin(project_location(root.clone(), id))),
     }

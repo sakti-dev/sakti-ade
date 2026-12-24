@@ -1055,6 +1055,26 @@ async fn publish(c: &mut SqliteConnection, id: &str, oid: &str) -> sqlx::Result<
     Ok(())
 }
 
+async fn has_builder_completion(
+    c: &mut SqliteConnection,
+    run: &WorkerRun,
+    active: bool,
+) -> sqlx::Result<bool> {
+    if !run.mission_workspace() {
+        return Ok(true);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM toolkit_worker_reports f JOIN worker_runs r USING(operation_id,attempt_id)
+         WHERE r.attempt_id=? AND r.dispatch='dispatched' AND r.error_code IS NULL
+           AND (r.reaped=1 OR (? AND r.operation_id=?)))",
+    )
+    .bind(&run.attempt.attempt_id)
+    .bind(active)
+    .bind(&run.operation_id)
+    .fetch_one(c)
+    .await
+}
+
 pub(super) async fn finalize(
     c: &mut SqliteConnection,
     job: &Job,
@@ -1068,8 +1088,12 @@ pub(super) async fn finalize(
     }
     let error = match observed {
         Ok(oid) if job.boundary.as_ref() == Some(&oid) => {
-            publish(&mut *c, id, &oid).await?;
-            None
+            if has_builder_completion(&mut *c, &job.run, false).await? {
+                publish(&mut *c, id, &oid).await?;
+                None
+            } else {
+                Some("protocol_error")
+            }
         }
         Ok(_) => Some("worktree_changed"),
         Err(code) => Some(code),
@@ -1276,9 +1300,11 @@ pub(super) async fn finish(
             } else {
                 ("needs_attention", Some("protocol_error"))
             }
-        } else {
+        } else if has_builder_completion(&mut *c, &job.run, true).await? {
             publish(&mut *c, id, oid).await?;
             ("completed", None)
+        } else {
+            ("failed", Some("protocol_error"))
         }
     } else {
         ("needs_attention", Some("worktree_changed"))

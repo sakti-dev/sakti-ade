@@ -57,14 +57,33 @@ async fn authority(c: &mut SqliteConnection, j: &Job) -> sqlx::Result<String> {
     let assignment = handoff::read_sqlx(&mut *c, &r.attempt.attempt_id)
         .await?
         .ok_or_else(invalid_query)?;
+    let audience = if r.is_sequential_builder(c).await? {
+        None
+    } else {
+        Some(r.attempt.project_id.as_str())
+    };
     let refs = crate::builds::reference_delivery::approved_sqlx(
         &mut *c,
         &r.build.build_id,
         &r.specification,
-        Some(&r.attempt.project_id),
+        audience,
     )
     .await?;
-    let workflow: Option<String> = if table(&mut *c, "project_onboarding").await? {
+    let workflow: Option<String> = if table(&mut *c, "project_onboarding").await?
+        && audience.is_none()
+        && members.len() > 1
+    {
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT m.project_id,json_extract(p.document,'$.workflow')
+             FROM build_members m LEFT JOIN project_onboarding p
+             ON m.project_id=p.project_id AND json_extract(p.document,'$.state')='done'
+             WHERE m.build_id=? ORDER BY m.project_id",
+        )
+        .bind(&r.build.build_id)
+        .fetch_all(c)
+        .await?;
+        Some(serde_json::to_string(&rows).map_err(|_| invalid_query())?)
+    } else if table(&mut *c, "project_onboarding").await? {
         sqlx::query_scalar::<_, Option<String>>(
             "SELECT json_extract(document,'$.workflow') FROM project_onboarding WHERE project_id=? AND json_extract(document,'$.state')='done'",
         )
@@ -715,9 +734,13 @@ impl Service {
                 ));
             }
         }
+        let projects = {
+            let mut conn = self.db.connect(db::Policy::Worker).await?;
+            job.run.workflow_projects(&mut conn).await?
+        };
         let required = match crate::projects::workflow_skills::load(
             &job.run.data_root,
-            vec![job.run.attempt.project_id.clone()],
+            projects,
             crate::projects::workflow_skills::Role::Build,
         )
         .await

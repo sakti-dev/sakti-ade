@@ -188,6 +188,8 @@ pub(super) struct Evidence {
     round: u32,
     lifecycle_version: i64,
     pub last_receipt: Option<String>,
+    #[serde(default)]
+    pub direct: bool,
 }
 
 impl Evidence {
@@ -255,6 +257,22 @@ async fn observe(
     {
         return Ok(None);
     }
+    let branch: String = row.try_get("branch")?;
+    let direct = key.slice_id == "builder"
+        && branch == format!("sakti/m/{}/{}", build.key.mission_id, key.project_id);
+    if direct
+        && !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_approvals a
+             JOIN build_authorizations b USING(mission_id,revision)
+             JOIN orchestration_handoffs h USING(build_id)
+             WHERE b.build_id=? AND a.mode='seq' AND h.step_id='builder')",
+        )
+        .bind(&key.build_id)
+        .fetch_one(&mut *db)
+        .await?
+    {
+        return Ok(None);
+    }
     Ok(Some(Evidence {
         build,
         completed: CompletedAttempt {
@@ -262,13 +280,14 @@ async fn observe(
             base_commit: row.try_get("base_commit")?,
             result_commit: row.try_get("result_commit")?,
         },
-        branch: row.try_get("branch")?,
+        branch,
         path: row.try_get("path")?,
         directory: row.try_get("directory_id")?,
         version: row.try_get("version")?,
         round: row.try_get("round")?,
         lifecycle_version: row.try_get("lifecycle_version")?,
         last_receipt: row.try_get("last_receipt")?,
+        direct,
     }))
 }
 
@@ -454,6 +473,13 @@ pub(super) async fn finish(db: &mut SqliteConnection, job: &Job, proven: bool) -
     if change.rows_affected() != 1 {
         return Err(Error::Stale);
     }
+    let previous = if job.evidence.direct {
+        let member = job.evidence.member().ok_or(Error::Stale)?;
+        crate::builds::freeze::prepared_project_commit(db, &key.build_id, &member.id, &member.base)
+            .await?
+    } else {
+        plan.before.clone()
+    };
     let receipt = sqlx::query(
         "INSERT INTO lifecycle_integrations
          (build_id,slice_id,project_id,attempt_id,previous_mission_commit,mission_commit)
@@ -463,7 +489,7 @@ pub(super) async fn finish(db: &mut SqliteConnection, job: &Job, proven: bool) -
     .bind(&key.slice_id)
     .bind(&key.project_id)
     .bind(&key.attempt_id)
-    .bind(&plan.before)
+    .bind(previous)
     .bind(&plan.candidate)
     .execute(db)
     .await?;

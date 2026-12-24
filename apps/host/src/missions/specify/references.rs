@@ -1,9 +1,11 @@
 //! Explicit, revision-scoped evidence. Only capture touches a checkout. Replays,
 //! previews, approvals and subsequent drafts read the same immutable SQLite rows.
-use super::{CheckReferences, INVALID, LARGE, ResultOf, STORE, Specify, context, store};
+use super::{INVALID, LARGE, ResultOf, STORE, Specify, context, store};
 use crate::{builds::git, projects};
 use reylo::sqlx::{self, Row as _, SqliteConnection};
-use sakti_protocol::{Mission, SpecificationContent, SpecificationRevision};
+use sakti_protocol::{
+    Mission, ProjectSpecification, SpecificationContent, SpecificationRevision, VerificationCheck,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -27,15 +29,58 @@ const ARRAY_BYTES: usize = 32 * 1024;
 #[serde(deny_unknown_fields)]
 pub(super) struct Draft {
     pub request_id: String,
-    expected_revision: u32,
+    pub expected_revision: u32,
     pub content: SpecificationContent,
-    references: Vec<Selection>,
+    pub references: Vec<Selection>,
 }
 
-#[derive(Deserialize, Serialize)]
+// One typed staging slot for the whole proposal. A content-only change keeps the
+// last saved document set, an explicit empty list clears it, and a reference-only
+// change keeps the last saved Specification body. Both parts are saved together.
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
-struct Proposal {
-    references: Vec<Selection>,
+pub(crate) struct Proposal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    markdown: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    projects: Option<Vec<ProjectSpecification>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verification_check: Option<VerificationCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    references: Option<Vec<Selection>>,
+}
+
+impl Proposal {
+    // Absent means inherit; only a present body may replace the document sections.
+    // Reject an update that would change nothing and bound every field before I/O.
+    fn check(&self) -> ResultOf<()> {
+        if self.markdown.is_none()
+            && self.projects.is_none()
+            && self.verification_check.is_none()
+            && self.references.is_none()
+        {
+            return Err(INVALID);
+        }
+        if self.markdown.is_none() && (self.projects.is_some() || self.verification_check.is_some())
+        {
+            return Err(INVALID);
+        }
+        if self.markdown.as_ref().is_some_and(|m| m.len() > 48 * 1024)
+            || self.projects.as_ref().is_some_and(|projects| {
+                projects.len() > 8 || projects.iter().any(|p| p.markdown.len() > 16 * 1024)
+            })
+            || self
+                .verification_check
+                .as_ref()
+                .is_some_and(|check| !check.is_valid())
+        {
+            return Err(LARGE);
+        }
+        for project in self.projects.iter().flatten() {
+            context::uuid(&project.project_id)?;
+        }
+        Ok(())
+    }
 }
 
 fn proposal(args: &serde_json::Value) -> ResultOf<Proposal> {
@@ -43,23 +88,19 @@ fn proposal(args: &serde_json::Value) -> ResultOf<Proposal> {
     if serde_json::to_value(&parsed)? != *args {
         return Err(INVALID);
     }
+    parsed.check()?;
     Ok(parsed)
 }
 
-// The transport never needs a checkout or a second copy of the reference
-// policy. Validate the wire input here and re-check SQLite at capture time.
-pub(super) fn validator(m: &Mission) -> CheckReferences {
-    let approved = m.projects.iter().map(|p| p.project_id.clone()).collect();
-    std::sync::Arc::new(move |args| {
-        proposal(args)
-            .and_then(|p| validate_items(&p.references, &approved))
-            .is_ok()
-    })
+// The binding never needs a checkout or a second copy of the reference policy:
+// parse the exact tool arguments here and re-check SQLite at capture time.
+pub(crate) fn parse_proposal(args: &serde_json::Value) -> Result<Proposal, String> {
+    proposal(args).map_err(|error| error.code().to_owned())
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Selection {
+pub(crate) struct Selection {
     id: String,
     source: Source,
     purpose: Purpose,
@@ -67,7 +108,7 @@ struct Selection {
     input: Input,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Input {
     Git { commit: String },
@@ -75,7 +116,7 @@ enum Input {
     Text { text: String },
 }
 
-#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Source {
     Project { project_id: String, path: String },
@@ -245,7 +286,7 @@ fn budget(items: &[Resolved]) -> ResultOf<()> {
     Ok(())
 }
 
-fn validate_members(ids: BTreeSet<String>) -> ResultOf<BTreeSet<String>> {
+pub(super) fn validate_members(ids: BTreeSet<String>) -> ResultOf<BTreeSet<String>> {
     if !(1..=8).contains(&ids.len())
         || ids
             .iter()
@@ -278,12 +319,10 @@ async fn registration_sqlx(db: &mut SqliteConnection, id: &str) -> ResultOf<Regi
 async fn preflight(
     db: &mut SqliteConnection,
     m: &Mission,
-    q: &Draft,
+    expected: u32,
+    references: Option<&[Selection]>,
 ) -> ResultOf<BTreeMap<String, Registration>> {
-    store::check_expected_sqlx(db, &m.mission_id, q.expected_revision).await?;
-    if q.references.len() > COUNT {
-        return Err(LARGE);
-    }
+    store::check_expected_sqlx(db, &m.mission_id, expected).await?;
     let ids =
         sqlx::query_scalar("SELECT project_id FROM mission_members WHERE mission_id=? LIMIT 9")
             .bind(&m.mission_id)
@@ -298,9 +337,15 @@ async fn preflight(
     {
         return Err(STORE);
     }
-    validate_items(&q.references, &approved)?;
+    let Some(items) = references else {
+        return Ok(BTreeMap::new());
+    };
+    if items.len() > COUNT {
+        return Err(LARGE);
+    }
+    validate_items(items, &approved)?;
     let mut locations = BTreeMap::new();
-    for item in &q.references {
+    for item in items {
         if let Source::Project { project_id, .. } = &item.source {
             locations.insert(project_id.clone(), registration_sqlx(db, project_id).await?);
         }
@@ -334,18 +379,20 @@ fn validate_items(items: &[Selection], approved: &BTreeSet<String>) -> ResultOf<
     Ok(())
 }
 
-// A proposal replaces references, not the human's Markdown. On the first
-// eligible turn the approved objective is the short summary; the model
-// cannot supply a new Mission, revision, request id or specification body.
-pub(super) async fn capture_leader(
+// One proposal carries the Specification body, its Project appendices, and the
+// complete document selection. Missing parts inherit the last saved revision;
+// the approved objective is the only body available for the first revision.
+// The model never supplies a Mission, revision, or request id.
+pub(super) async fn capture_proposal(
     service: &Specify,
     mission: Mission,
     turn: &sakti_protocol::MissionTurn,
     expected: u32,
-    args: &serde_json::Value,
+    staged: Proposal,
 ) -> ResultOf<Captured> {
+    // Re-validate the typed draft so a stale clone cannot bypass the wire check.
+    let proposal = proposal(&serde_json::to_value(&staged)?)?;
     service.writable_hint(&mission).await?;
-    let references = proposal(args)?.references;
     let id = mission.mission_id.clone();
     let turn_id = turn.turn_id.clone();
     let selection = turn.selection.clone();
@@ -359,34 +406,53 @@ pub(super) async fn capture_leader(
             Ok(Some(store::revision_sqlx(db, &id, expected).await?.content))
         })
         .await?;
-    let mut content = prior.unwrap_or_else(|| SpecificationContent {
-        markdown: mission.brief.objective.clone(),
-        projects: Vec::new(),
-        verification_check: None,
-    });
+    let mut content = match proposal.markdown {
+        Some(markdown) => {
+            let projects = proposal
+                .projects
+                .or_else(|| prior.as_ref().map(|prior| prior.projects.clone()))
+                .unwrap_or_default();
+            let verification_check = proposal.verification_check.or_else(|| {
+                prior
+                    .as_ref()
+                    .and_then(|prior| prior.verification_check.clone())
+            });
+            SpecificationContent {
+                markdown,
+                projects,
+                verification_check,
+            }
+        }
+        None => prior.unwrap_or_else(|| SpecificationContent {
+            markdown: mission.brief.objective.clone(),
+            projects: Vec::new(),
+            verification_check: None,
+        }),
+    };
     context::validate_content(&mut content)?;
     context::scope(&content, &mission)?;
-    let draft = Draft {
-        request_id: turn.turn_id.clone(),
-        expected_revision: expected,
-        content,
-        references,
-    };
-    capture(service, mission, draft).await
+    capture(service, mission, expected, content, proposal.references).await
 }
 
 pub(super) struct Captured {
     expected: u32,
     content: SpecificationContent,
-    references: Vec<Resolved>,
+    // None inherits the previous revision's documents inside the same write.
+    references: Option<Vec<Resolved>>,
     locations: BTreeMap<String, Registration>,
 }
 
-pub(super) async fn capture(s: &Specify, m: Mission, q: Draft) -> ResultOf<Captured> {
-    let (q, locations) = s
+pub(super) async fn capture(
+    s: &Specify,
+    m: Mission,
+    expected: u32,
+    content: SpecificationContent,
+    references: Option<Vec<Selection>>,
+) -> ResultOf<Captured> {
+    let (content, references, locations) = s
         .read_sqlx(async move |db| {
-            let locations = preflight(db, &m, &q).await?;
-            Ok((q, locations))
+            let locations = preflight(db, &m, expected, references.as_deref()).await?;
+            Ok((content, references, locations))
         })
         .await?;
     // Both database snapshots end before checkout I/O. Pin directory handles
@@ -399,43 +465,49 @@ pub(super) async fn capture(s: &Specify, m: Mission, q: Draft) -> ResultOf<Captu
     })
     .await
     .map_err(|_| STORE)??;
-    let mut references = Vec::new();
-    for item in q.references {
-        let (text, commit) = match (&item.source, item.input) {
-            (Source::Mission { .. }, Input::Text { text }) => (text, None),
-            (Source::Project { project_id, path }, Input::Worktree) => {
-                let root = pins.get(project_id).ok_or(STORE)?.root.try_clone()?;
-                let path = path.clone();
-                let text = spawn_blocking(move || worktree(&root, &path))
-                    .await
-                    .map_err(|_| STORE)??;
-                (text, None)
+    let resolved = match references {
+        Some(items) => {
+            let mut references = Vec::new();
+            for item in items {
+                let (text, commit) = match (&item.source, item.input) {
+                    (Source::Mission { .. }, Input::Text { text }) => (text, None),
+                    (Source::Project { project_id, path }, Input::Worktree) => {
+                        let root = pins.get(project_id).ok_or(STORE)?.root.try_clone()?;
+                        let path = path.clone();
+                        let text = spawn_blocking(move || worktree(&root, &path))
+                            .await
+                            .map_err(|_| STORE)??;
+                        (text, None)
+                    }
+                    (Source::Project { project_id, path }, Input::Git { commit }) => {
+                        let checkout = pins.get(project_id).ok_or(STORE)?;
+                        (checkout.blob(&commit, path).await?, Some(commit))
+                    }
+                    _ => return Err(INVALID),
+                };
+                check_text(&text)?;
+                let version = match commit {
+                    Some(commit) => Version::Git { commit },
+                    None => Version::Snapshot {
+                        sha256: digest(&text),
+                    },
+                };
+                references.push(Resolved {
+                    metadata: Metadata {
+                        id: item.id,
+                        source: item.source,
+                        purpose: item.purpose,
+                        audience_project_ids: item.audience_project_ids,
+                        version,
+                    },
+                    text,
+                });
             }
-            (Source::Project { project_id, path }, Input::Git { commit }) => {
-                let checkout = pins.get(project_id).ok_or(STORE)?;
-                (checkout.blob(&commit, path).await?, Some(commit))
-            }
-            _ => return Err(INVALID),
-        };
-        check_text(&text)?;
-        let version = match commit {
-            Some(commit) => Version::Git { commit },
-            None => Version::Snapshot {
-                sha256: digest(&text),
-            },
-        };
-        references.push(Resolved {
-            metadata: Metadata {
-                id: item.id,
-                source: item.source,
-                purpose: item.purpose,
-                audience_project_ids: item.audience_project_ids,
-                version,
-            },
-            text,
-        });
-    }
-    budget(&references)?;
+            budget(&references)?;
+            Some(references)
+        }
+        None => None,
+    };
     let locations = spawn_blocking(move || {
         pins.into_iter()
             .map(|(id, checkout)| {
@@ -447,9 +519,9 @@ pub(super) async fn capture(s: &Specify, m: Mission, q: Draft) -> ResultOf<Captu
     .await
     .map_err(|_| STORE)??;
     Ok(Captured {
-        expected: q.expected_revision,
-        content: q.content,
-        references,
+        expected,
+        content,
+        references: resolved,
         locations,
     })
 }
@@ -462,7 +534,9 @@ impl Captured {
     ) -> ResultOf<(bool, Preview)> {
         let (created, specification) =
             store::insert_revision_sqlx(db, op, self.expected, &self.content).await?;
-        let preview = self.persist(db, specification, created).await?;
+        let preview = self
+            .persist(db, &op.mission, created, specification)
+            .await?;
         Ok((created, preview))
     }
 
@@ -476,15 +550,17 @@ impl Captured {
         store::check_leader(db, mission, turn, selection, self.expected).await?;
         let specification =
             store::append_revision(db, mission, self.expected, &self.content, Some(turn)).await?;
-        let preview = self.persist(db, specification, true).await?;
+        let preview = self.persist(db, mission, true, specification).await?;
         let sources: Vec<_> = preview
             .references
             .iter()
             .map(|item| &item.metadata.source)
             .collect();
+        // Report the authoritative outcome: the exact revision and what it attached.
         let notice = format!(
-            "\n\nHost: Draft revision {} saved for human review (not approved). Sources (JSON): {}",
+            "\n\nHost: Specification revision {} saved for human review (not approved) with {} attached document(s). Sources (JSON): {}",
             preview.specification.revision,
+            preview.references.len(),
             serde_json::to_string(&sources)?
         );
         Ok((preview.specification, notice))
@@ -493,8 +569,9 @@ impl Captured {
     async fn persist(
         self,
         db: &mut SqliteConnection,
-        specification: SpecificationRevision,
+        mission: &str,
         created: bool,
+        specification: SpecificationRevision,
     ) -> ResultOf<Preview> {
         if created {
             for (id, location) in self.locations {
@@ -502,25 +579,38 @@ impl Captured {
                     return Err(STORE);
                 }
             }
-            for (ordinal, item) in self.references.iter().enumerate() {
-                let ordinal = i64::try_from(ordinal).map_err(|_| STORE)?;
-                let change = sqlx::query(INSERT_REFERENCE)
-                    .bind(&specification.mission_id)
-                    .bind(specification.revision)
-                    .bind(ordinal)
-                    .bind(&item.metadata.id)
-                    .bind(serde_json::to_string(&item.metadata)?)
-                    .bind(&item.text)
-                    .bind(digest(&item.text))
-                    .execute(&mut *db)
-                    .await?;
-                if change.rows_affected() != 1 {
-                    return Err(STORE);
+            match &self.references {
+                Some(items) => {
+                    for (ordinal, item) in items.iter().enumerate() {
+                        let ordinal = i64::try_from(ordinal).map_err(|_| STORE)?;
+                        let change = sqlx::query(INSERT_REFERENCE)
+                            .bind(&specification.mission_id)
+                            .bind(specification.revision)
+                            .bind(ordinal)
+                            .bind(&item.metadata.id)
+                            .bind(serde_json::to_string(&item.metadata)?)
+                            .bind(&item.text)
+                            .bind(digest(&item.text))
+                            .execute(&mut *db)
+                            .await?;
+                        if change.rows_affected() != 1 {
+                            return Err(STORE);
+                        }
+                    }
                 }
+                // Same transaction as the new body: the next revision cannot
+                // reference a different document set.
+                None if self.expected != 0 => {
+                    inherit_sqlx(db, mission, self.expected, specification.revision).await?;
+                }
+                None => {}
             }
         }
         let references = load_sqlx(db, &specification.mission_id, specification.revision).await?;
-        if created && self.references != references {
+        if created
+            && let Some(items) = &self.references
+            && items != &references
+        {
             return Err(STORE);
         }
         Ok(Preview {

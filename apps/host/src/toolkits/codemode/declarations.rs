@@ -234,9 +234,9 @@ impl TypeWriter {
 }
 
 impl ToolDoc {
-    fn signature(&self, role: CodemodeRole, writer: &mut TypeWriter) -> String {
+    fn signature(&self, single_project: bool, writer: &mut TypeWriter) -> String {
         let mut input = self.input_schema.clone();
-        if self.omit_project_for_single_project && capabilities(role).single_project {
+        if self.omit_project_for_single_project && single_project {
             if let Some(props) = input["properties"].as_object_mut() {
                 props.remove("project");
             }
@@ -288,12 +288,16 @@ fn examples(tool: &ToolDoc) -> Vec<String> {
         .collect()
 }
 
-fn render(tools: &[&ToolDoc], role: CodemodeRole, full: bool) -> String {
+fn render(tools: &[&ToolDoc], single_project: bool, full: bool) -> String {
     let mut w = TypeWriter::default();
     let mut lines = Vec::new();
     let mcp = tools.iter().any(|t| t.is_mcp);
     for t in tools {
-        lines.push(format!("{} // {}", t.signature(role, &mut w), t.summary));
+        lines.push(format!(
+            "{} // {}",
+            t.signature(single_project, &mut w),
+            t.summary
+        ));
         if full {
             lines.extend(t.guidelines.iter().cloned());
             lines.extend(examples(t));
@@ -314,10 +318,10 @@ fn render(tools: &[&ToolDoc], role: CodemodeRole, full: bool) -> String {
     types.join("\n")
 }
 
-fn namespace(n: &NamespaceDoc, tools: &[&ToolDoc], role: CodemodeRole) -> String {
+fn namespace(n: &NamespaceDoc, tools: &[&ToolDoc], single_project: bool) -> String {
     let guide = n.guide.as_deref().unwrap_or(&n.summary);
     for full in [true, false] {
-        let result = format!("{}\n{}", guide, render(tools, role, full));
+        let result = format!("{}\n{}", guide, render(tools, single_project, full));
         if result.chars().count() <= NS_BUDGET {
             return result;
         }
@@ -356,6 +360,10 @@ fn distance(a: &str, b: &str) -> usize {
 }
 
 impl CodemodeRegistry {
+    fn omit_project(&self, role: CodemodeRole) -> bool {
+        capabilities(role).single_project && !self.multiple_projects
+    }
+
     /// A per-delivery view, never a dispatch grant. Call on the source registry
     /// already filtered for the session, and pass only this grant's domain docs.
     /// No filesystem data, serialized grant, or process environment is consulted.
@@ -366,7 +374,7 @@ impl CodemodeRegistry {
     ) -> BTreeMap<String, String> {
         use sha2::{Digest, Sha256};
         self.visible(role).filter(|t| !t.is_mcp).chain(domain_docs.iter()).map(|t| {
-            let mut line = render(&[t], role, true);
+            let mut line = render(&[t], self.omit_project(role), true);
             if let Some(ns) = t.namespace.as_ref().and_then(|n| self.namespaces.get(n)) {
                 line.push_str(&format!("\n{}: {}", ns.name, ns.summary));
                 if let Some(guide) = &ns.guide {
@@ -377,11 +385,11 @@ impl CodemodeRegistry {
             // Bound rows without overlooking a late rule/example/definition change.
             if line.chars().count() > 950 {
                 let revision = format!("{:x}", Sha256::digest(line.as_bytes()));
-                let sig = render(&[t], role, false);
+                let sig = render(&[t], self.omit_project(role), false);
                 let heading = if sig.chars().count() <= 620 {
                     sig
                 } else {
-                    let call = t.signature(role, &mut TypeWriter::default());
+                    let call = t.signature(self.omit_project(role), &mut TypeWriter::default());
                     if call.chars().count() <= 620 {
                         call
                     } else {
@@ -402,6 +410,7 @@ impl CodemodeRegistry {
     /// this lookup, not on the persistent catalog. A virtual cwd is never an
     /// in-shell path. Presentation is not used to choose the dispatch mount.
     pub(super) fn project_examples(&mut self, policy: &super::paths::PathPolicy) {
+        self.multiple_projects = policy.projects.len() > 1;
         if self.tools.contains_key("bash") {
             let dirs = policy.bash_workdirs();
             if dirs.choices.is_empty() {
@@ -435,7 +444,7 @@ impl CodemodeRegistry {
                 }
             }
         }
-        if policy.projects.len() > 1 && !capabilities(policy.role).single_project {
+        if self.multiple_projects {
             let Some(id) = policy
                 .projects
                 .iter()
@@ -557,7 +566,7 @@ impl CodemodeRegistry {
                     .take(limit)
                     .map(|(_, _, t)| *t)
                     .collect::<Vec<_>>(),
-                role,
+                self.omit_project(role),
                 false,
             ));
         }
@@ -566,7 +575,7 @@ impl CodemodeRegistry {
         for arg in args {
             let s = arg.as_str().ok_or("expected tool or namespace names")?;
             if let Some(t) = groups.get(s) {
-                sections.push(namespace(&self.namespaces[s], t, role));
+                sections.push(namespace(&self.namespaces[s], t, self.omit_project(role)));
             } else if let Some(t) = tools.iter().find(|t| t.name == s) {
                 named.push(*t);
             } else {
@@ -587,7 +596,7 @@ impl CodemodeRegistry {
             }
         }
         if !named.is_empty() {
-            sections.push(render(&named, role, true));
+            sections.push(render(&named, self.omit_project(role), true));
         }
         Ok(sections.join("\n\n"))
     }
@@ -651,9 +660,9 @@ impl CodemodeRegistry {
         let selector = example_project
             .filter(|id| safe_selector(id))
             .map(|id| json!(id).to_string());
-        let discovery = if has_codedb && (caps.single_project || selector.is_some()) {
+        let discovery = if has_codedb && (self.omit_project(role) || selector.is_some()) {
             DiscoveryExample::CodeDb {
-                project: if caps.single_project {
+                project: if self.omit_project(role) {
                     None
                 } else {
                     selector.as_deref()
@@ -674,7 +683,7 @@ impl CodemodeRegistry {
             discovery,
             file_pair: visible.iter().any(|t| t.name == "read")
                 && visible.iter().any(|t| t.name == "ls"),
-            declarations: &render(&hot, role, false),
+            declarations: &render(&hot, self.omit_project(role), false),
             rules: &rules,
             namespaces: &namespaces.into_iter().collect::<Vec<_>>().join(", "),
             deferred_namespaces: &deferred.join(", "),

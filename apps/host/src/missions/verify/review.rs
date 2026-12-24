@@ -40,8 +40,18 @@ type Invocation<T> = Pin<Box<dyn Future<Output = Result<T, RunFailure>> + Send>>
 type Port<R, T> = Arc<dyn Fn(R, Events, Stop) -> Invocation<T> + Send + Sync>;
 pub(crate) type ReviewPort = Port<ReviewRequest, ReviewVerdict>;
 pub(crate) type ReworkPort = Port<ReworkRequest, RepairDecision>;
+
+/// One typed outcome for a rework turn. The Leader must choose exactly one, and
+/// each choice has a different Host consequence.
+#[derive(Clone)]
 pub(crate) enum RepairDecision {
+    /// Append new in-scope repair Work Slices. Their results are integrated and
+    /// re-verified before any later verdict; no Build approval is required.
     Graph(Vec<SliceDeclaration>),
+    /// The exact recorded evidence cannot confirm or reject the finding. Record
+    /// the request and change nothing else: no graph, round, budget or Worktree.
+    Evidence { summary: String },
+    /// The finding needs a change to approved scope or acceptance criteria.
     ScopeHold,
 }
 
@@ -94,7 +104,45 @@ pub(crate) struct Ports {
     pub(super) codemode: Option<crate::harnesses::Harnesses>,
 }
 
-type Capture = Arc<OnceLock<Option<Vec<SliceDeclaration>>>>;
+/// Staging slots for one rework turn. A turn may append repair slices, report a
+/// scope hold, or ask for missing evidence. Two staged outcomes are ambiguous.
+#[derive(Clone, Default)]
+pub(crate) struct Capture {
+    slices: Arc<OnceLock<Option<Vec<SliceDeclaration>>>>,
+    evidence: Arc<OnceLock<String>>,
+}
+
+impl Capture {
+    #[cfg(test)]
+    pub(crate) fn from_legacy(slices: Arc<OnceLock<Option<Vec<SliceDeclaration>>>>) -> Self {
+        Self {
+            slices,
+            evidence: Arc::default(),
+        }
+    }
+
+    /// Stage the typed repair graph. `None` records an explicit scope hold.
+    pub(crate) fn set(&self, value: Option<Vec<SliceDeclaration>>) -> Result<(), &'static str> {
+        self.slices.set(value).map_err(|_| "gate_already_used")
+    }
+
+    /// Stage a request for missing evidence instead of a repair.
+    pub(crate) fn set_evidence(&self, summary: String) -> Result<(), &'static str> {
+        if !valid_evidence(&summary) {
+            return Err("invalid_evidence_request");
+        }
+        self.evidence.set(summary).map_err(|_| "gate_already_used")
+    }
+
+    fn get(&self) -> Option<&Option<Vec<SliceDeclaration>>> {
+        self.slices.get()
+    }
+
+    fn evidence(&self) -> Option<&String> {
+        self.evidence.get()
+    }
+}
+
 type Validate = Arc<dyn Fn(&[SliceDeclaration]) -> bool + Send + Sync>;
 type Enable = Arc<dyn Fn(&ReworkRequest, Validate) -> (RunPort, Capture) + Send + Sync>;
 
@@ -258,15 +306,26 @@ impl Ports {
                             stop,
                         )
                         .await;
-                    match pending.as_ref().and_then(|receipt| receipt.get()) {
-                        Some(None)
-                            if result.as_ref().is_err_and(|error: &RunFailure| {
-                                error.code == RunErrorCode::Protocol
-                            }) =>
-                        {
-                            Ok(RepairDecision::ScopeHold)
-                        }
-                        _ => result.map(RepairDecision::Graph),
+                    // A graph and an evidence request staged in the same turn
+                    // are ambiguous, so neither is accepted.
+                    let evidence = pending
+                        .as_ref()
+                        .and_then(|receipt| receipt.evidence())
+                        .cloned();
+                    let staged = pending.as_ref().and_then(|receipt| receipt.get());
+                    if evidence.is_some() && result.is_ok() {
+                        return Err(failure(RunErrorCode::Protocol, DispatchState::Dispatched));
+                    }
+                    match result {
+                        Ok(slices) => Ok(RepairDecision::Graph(slices)),
+                        Err(error) if error.code != RunErrorCode::Protocol => Err(error),
+                        Err(error) => match (staged, evidence) {
+                            (Some(None), None) => Ok(RepairDecision::ScopeHold),
+                            (None, Some(summary)) => Ok(RepairDecision::Evidence { summary }),
+                            // An invalid graph, a hold with evidence, or no
+                            // staged outcome at all.
+                            _ => Err(error),
+                        },
                     }
                 })
             }),
@@ -452,6 +511,11 @@ pub(super) fn safe(text: &str) -> bool {
             })
 }
 
+/// An evidence request is Host-visible prose, never a path or a credential.
+pub(super) fn valid_evidence(summary: &str) -> bool {
+    !summary.trim().is_empty() && summary.len() <= 2048 && safe(summary)
+}
+
 pub(super) fn extend(
     previous: &mut Vec<SliceDeclaration>,
     extra: Vec<SliceDeclaration>,
@@ -550,6 +614,7 @@ pub(super) fn verdict_shape(selection: &AgentSelection, text: &str) -> &'static 
 pub(super) enum Outcome {
     Verdict(ReviewVerdict, Option<check::Receipt>),
     Graph(Vec<SliceDeclaration>),
+    Evidence(String),
     Failure(&'static str, bool),
 }
 
@@ -771,6 +836,7 @@ pub(super) async fn execute(service: &Service, s: &Snapshot, pins: Pins, stop: &
                 .await
                 .map(|decision| match decision {
                     RepairDecision::Graph(graph) => Outcome::Graph(graph),
+                    RepairDecision::Evidence { summary } => Outcome::Evidence(summary),
                     RepairDecision::ScopeHold => Outcome::Failure("scope_change_required", true),
                 })
         }
@@ -820,6 +886,10 @@ pub(super) async fn execute(service: &Service, s: &Snapshot, pins: Pins, stop: &
                     && valid(&v, &pins.input) => Outcome::Verdict(v, receipt),
                 Ok(Outcome::Graph(g)) if service.ports.repair_tools || (cfg!(test) && safe(&text) && parse::<Vec<SliceDeclaration>>(payload).as_ref() == Some(&g))
                     => Outcome::Graph(g),
+                Ok(Outcome::Evidence(summary)) if run.leader
+                    && (service.ports.repair_tools
+                        || (cfg!(test) && safe(payload) && valid_evidence(&summary)))
+                    => Outcome::Evidence(summary),
                 _ => Outcome::Failure("invalid_response", true),
             };
         }
@@ -829,4 +899,47 @@ pub(super) async fn execute(service: &Service, s: &Snapshot, pins: Pins, stop: &
     cancel.send_replace(true);
     let _ = both.await;
     Outcome::Failure(interrupted, true)
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::{Capture, valid_evidence};
+
+    #[test]
+    fn a_rework_turn_stages_one_outcome_at_a_time() {
+        let capture = Capture::default();
+        assert!(capture.get().is_none());
+        assert!(capture.evidence().is_none());
+        assert_eq!(capture.set(None), Ok(()));
+        assert_eq!(capture.set(None), Err("gate_already_used"));
+        assert!(capture.evidence().is_none());
+    }
+
+    #[test]
+    fn an_evidence_request_shares_no_slice_slot() {
+        let capture = Capture::default();
+        assert_eq!(
+            capture.set_evidence("need the pinned handler".into()),
+            Ok(())
+        );
+        assert_eq!(
+            capture.set_evidence("again".into()),
+            Err("gate_already_used")
+        );
+        assert_eq!(
+            capture.evidence().map(String::as_str),
+            Some("need the pinned handler")
+        );
+        assert!(capture.get().is_none());
+    }
+
+    #[test]
+    fn only_bounded_prose_is_an_evidence_request() {
+        assert!(!valid_evidence(""));
+        assert!(!valid_evidence("   "));
+        assert!(!valid_evidence("/etc/passwd"));
+        assert!(!valid_evidence(&"a".repeat(2049)));
+        assert!(valid_evidence(&"a".repeat(2048)));
+        assert!(valid_evidence("The api diff omits the changed handler."));
+    }
 }
