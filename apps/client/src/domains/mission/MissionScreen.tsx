@@ -19,6 +19,7 @@ import { phaseLabel, useMissionLifecycle } from "./useMissionLifecycle";
 import { useMissionBrief } from "./useMissionBrief";
 import { OnboardingConversation } from "./onboarding/OnboardingConversation";
 import { MissionReview } from "./review/MissionReview";
+import { useMissionPermission } from "./useMissionPermission";
 
 type Props = {
   missionId: string;
@@ -37,6 +38,16 @@ function MissionContent(props: Props & { brief: ReturnType<typeof useMissionBrie
   const selected = signal(missionTab);
 
   const workers = useWorkerTabs(selected);
+  const permission = useMissionPermission(
+    props.missionId,
+    () => value()?.permission_mode,
+    () =>
+      workers.tabs().some((tab) => tab.id === selected())
+        ? "full_access"
+        : value()?.phase === "specify"
+          ? "accept_edits"
+          : "ask_for_approval",
+  );
   const specificationOpen = signal(false);
   const documents = signal<ChatDocument[]>([]);
   const explorations = signal<{ id: string; run: () => ExploreRun }[]>([]);
@@ -252,6 +263,12 @@ function MissionContent(props: Props & { brief: ReturnType<typeof useMissionBrie
               lifecycle.state() === null && !lifecycle.unavailable() ? reviewBuild : undefined
             }
             mission={value()}
+            permission={{
+              mode: permission.mode(),
+              pendingMode: permission.pendingMode(),
+              issue: permission.issue(),
+              onChange: permission.change,
+            }}
             canLoadConversation={lifecycle.state() !== undefined}
             retryLeader={lifecycle.state() ? undefined : () => void retry()}
             retryBusy={busy()}
@@ -339,6 +356,12 @@ function MissionContent(props: Props & { brief: ReturnType<typeof useMissionBrie
                             visible={active()}
                             current={currentAttempt() === id()}
                             projects={value()?.projects ?? []}
+                            permission={{
+                              mode: permission.mode(),
+                              pendingMode: permission.pendingMode(),
+                              issue: permission.issue(),
+                              onChange: permission.change,
+                            }}
                             onOpenDocument={openDocument}
                           />
                         )}

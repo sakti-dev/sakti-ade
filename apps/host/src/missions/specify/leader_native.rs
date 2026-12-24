@@ -219,7 +219,7 @@ async fn mode(db: &mut SqliteConnection, mission: &str, build: Option<&str>) -> 
     {
         return Ok(Some(mode));
     }
-    db::mission_permissions::initial_mode_sqlx(db, mission).await
+    db::mission_permissions::effective_mode_sqlx(db, mission).await
 }
 
 fn private_cwd(root: &Path, conversation: &str) -> Option<PathBuf> {

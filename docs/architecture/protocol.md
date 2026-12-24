@@ -87,6 +87,10 @@ The routes return JSON with `Cache-Control: no-store`. Errors use `{"code":"<err
 
 ## Chat activity stream
 
+The composer saves the desired permission mode on the Host. `GET` and `PUT /v1/plan/permission-mode` read and update Captain's preference for new Missions. `PUT /v1/missions/{id}/permission-mode` updates a delivery Mission and its active Build. Both routes return `{"permission_mode":"accept_edits"}`. A PUT accepts the same object with `ask_for_approval`, `accept_edits`, or `full_access`. Onboarding updates its own mode using the `set_permission_mode` action with the current attempt.
+
+A composer change takes effect for subsequent Host tool calls. A pending approval still requires an explicit decision on the offered command. A stricter selection revokes older session grants and can interrupt executing tools that were admitted under the previous mode. Captain's planning tools retain their existing read-only scope.
+
 The role transcript remains the source for user messages, committed turn outcomes, and Mission actions. The ordered activity feed carries assistant text and observed Code Mode work for the same turn IDs.
 
 - `GET /v1/chat-stream/{scope}/{id}` returns `{cursor, before, events}` from a single SQLite read. Scopes are `plan`, `onboarding`, `specify`, `worker`, `verify`, and `subagent`. Pages are newest first by turn, with events inside each page in ascending sequence. Pass the returned `before` to read an older page. Keep the latest page's cursor for live replay.

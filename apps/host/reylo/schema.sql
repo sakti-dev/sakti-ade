@@ -72,7 +72,9 @@ CREATE TABLE plan_native_checkpoints (
 ) STRICT;
 
 CREATE TABLE captain_identity (
-    singleton INTEGER PRIMARY KEY CHECK(singleton=1), mission_id TEXT NOT NULL UNIQUE
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1), mission_id TEXT NOT NULL UNIQUE,
+    permission_mode TEXT NOT NULL DEFAULT 'accept_edits'
+        CHECK(permission_mode IN ('ask_for_approval','accept_edits','full_access'))
 ) STRICT;
 
 CREATE TABLE captain_attempts (
@@ -751,6 +753,11 @@ CREATE TABLE specify_revision_references (
 );
 
 CREATE TABLE mission_permission_modes (
+    mission_id TEXT PRIMARY KEY REFERENCES mission_approvals(mission_id),
+    mode TEXT NOT NULL CHECK(mode IN ('ask_for_approval','accept_edits','full_access'))
+);
+
+CREATE TABLE mission_permission_overrides (
     mission_id TEXT PRIMARY KEY REFERENCES mission_approvals(mission_id),
     mode TEXT NOT NULL CHECK(mode IN ('ask_for_approval','accept_edits','full_access'))
 );

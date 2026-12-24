@@ -431,6 +431,118 @@ test("Steering resumed Onboarding ends the permission wait and sends the follow-
   expect(app.shows("Follow-up queued")).toBe(false);
 });
 
+test("Worker permission change stays pending until the Host confirms and keeps its approval", async () => {
+  const app = await open("./ReleasePreview.tsx", {
+    width: 1120,
+    height: 1050,
+    platform: "linux",
+    reducedMotion: true,
+  });
+  await app.press("label:Scenario");
+  await app.press("Worker · waiting for permission");
+  await app.press("label:Open Worker: API implementation");
+  await app.waitFor("Permission requested");
+  await app.press("label:Permissions");
+  await app.waitFor("label:Full access");
+  expect(app.accessibility("label:Full access")?.selected).toBe(true);
+  await app.press("label:Ask for approval");
+  await app.waitFor("Applying Ask for approval…");
+  await app.press("label:Permissions");
+  await app.waitFor("Pending · Ask for approval");
+  expect(app.accessibility("label:Ask for approval")?.selected).toBe(false);
+  expect(app.shows("Permission requested")).toBe(true);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("Applying Ask for approval…"));
+  await app.press("label:Permissions");
+  await app.waitFor("label:Ask for approval");
+  await app.waitUntil(() => app.accessibility("label:Ask for approval")?.selected === true);
+  await app.keyboard.press("escape");
+  await app.waitFor("Permission requested");
+  expect(
+    app
+      .requests()
+      .filter(
+        ({ method, url }) =>
+          method === "POST" && url.includes("/v1/codemode/approvals/"),
+      ),
+  ).toEqual([]);
+});
+
+test("Onboarding permission changes after Stop wait for the Host before they apply", async () => {
+  const app = await open("./ReleasePreview.tsx", {
+    width: 1120,
+    height: 1050,
+    platform: "linux",
+    reducedMotion: true,
+  });
+  await app.press("label:Scenario");
+  await app.press("Onboarding · waiting for permission");
+  await app.waitFor("Permission requested");
+  await app.press("label:Stop Onboarding agent");
+  await app.waitFor("label:Send");
+  await app.press("label:Permissions");
+  await app.waitFor("label:Full access");
+  await app.press("label:Full access");
+  await app.waitFor("Applying Full access…");
+  await app.waitUntil(() => !app.shows("Applying Full access…"));
+  await app.press("label:Permissions");
+  await app.waitFor("label:Full access");
+  await app.waitUntil(() => app.accessibility("label:Full access")?.selected === true);
+  await app.keyboard.press("escape");
+});
+
+test("Leader permission picker shows the Host-confirmed Mission mode", async () => {
+  const app = await open("./ReleasePreview.tsx", {
+    width: 1120,
+    height: 1000,
+    platform: "linux",
+    reducedMotion: true,
+  });
+  await app.press("label:Ship the CLI update");
+  await app.waitFor("Mission · In Review");
+  await app.waitUntil(() => app.enabled("label:Message Leader"));
+  await app.press("id:mission-composer-dock >> label:Permissions");
+  await app.waitFor("label:Ask for approval");
+  expect(app.enabled("label:Full access")).toBe(true);
+  expect(app.accessibility("label:Ask for approval")?.selected).toBe(true);
+  await app.press("label:Full access");
+  await app.waitUntil(() => !app.shows("Applying Full access…"));
+  await app.press("id:mission-composer-dock >> label:Permissions");
+  await app.waitFor("label:Full access");
+  await app.waitUntil(() => app.accessibility("label:Full access")?.selected === true);
+  await app.keyboard.press("escape");
+  await app.press("label:Inbox");
+  await app.press("label:Ship the CLI update");
+  await app.waitFor("Mission · In Review");
+  await app.waitUntil(() => app.enabled("label:Message Leader"));
+  await app.press("id:mission-composer-dock >> label:Permissions");
+  await app.waitFor("label:Full access");
+  await app.waitUntil(() => app.accessibility("label:Full access")?.selected === true);
+  await app.keyboard.press("escape");
+});
+
+test("Captain keeps Send disabled until the Host confirms a permission change", async () => {
+  const app = await open("./ReleasePreview.tsx", {
+    width: 1120,
+    height: 900,
+    platform: "linux",
+    reducedMotion: true,
+  });
+  await app.press("label:Scenario");
+  await app.press("Captain · release planning");
+  await app.waitFor("label:Message Captain");
+  await app.type("id:plan-message", "Plan the release.");
+  await app.press("label:Permissions");
+  await app.waitFor("label:Full access");
+  await app.press("label:Full access");
+  await app.waitFor("Applying Full access…");
+  expect(app.enabled("id:composer-send")).toBe(false);
+  await app.waitUntil(() => !app.shows("Applying Full access…"));
+  expect(app.enabled("id:composer-send")).toBe(true);
+  await app.press("id:composer-send");
+  await app.waitFor("Waiting for Plan…");
+});
+
 test("release fixture shows activity details and the hover timestamp", async () => {
   const app = await open("./ReleasePreview.tsx", {
     width: 1120,
@@ -502,6 +614,7 @@ test("release fixture approves a Captain proposal through the native chat card",
   await app.press("label:Permissions");
   await app.waitFor("label:Full access");
   await app.press("label:Full access");
+  await app.waitUntil(() => !app.shows("Applying Full access…"));
   await app.press("Create Mission");
   await app.waitFor("Mission · Specify");
   await app.waitFor("id:mission-transcript");

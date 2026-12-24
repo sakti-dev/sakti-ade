@@ -516,6 +516,15 @@ mod cases {
     #[tokio::test]
     async fn onboard_approval_resumes_without_a_build_permission_record() {
         let mut h = Host::new(Mode::AcceptEdits).await;
+        sqlx::raw_sql(
+            "CREATE TABLE project_onboarding(project_id TEXT PRIMARY KEY,document TEXT NOT NULL);
+             CREATE TABLE onboarding_missions(mission_id TEXT PRIMARY KEY,project_id TEXT NOT NULL);
+             INSERT INTO onboarding_missions VALUES('onboarding-mission','p');
+             INSERT INTO project_onboarding VALUES('p','{\"permission_mode\":\"accept_edits\"}');",
+        )
+        .execute(&mut h.c().await)
+        .await
+        .unwrap();
         h.ctx.scope = db::activity::Scope::Onboarding;
         Arc::make_mut(&mut h.ctx.policy).role = CodemodeRole::ProjectOnboarding;
         h.ctx.domain = Some(Arc::new(Domain(

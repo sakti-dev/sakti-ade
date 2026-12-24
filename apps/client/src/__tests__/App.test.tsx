@@ -47,6 +47,10 @@ test("opening a prepared onboarding Mission starts it and streams its reply", as
     network: {
       [healthUrl]: healthy,
       [planUrl]: empty,
+      [planUrl + "/permission-mode"]: { body: { permission_mode: "accept_edits" } },
+      ["PUT " + planUrl + "/permission-mode"]: (request) => ({
+        body: { permission_mode: JSON.parse(request.body!).permission_mode },
+      }),
       [projectsUrl]: { body: { projects: [project] } },
       [projectUrl]: () => ({ body: status() }),
       [missionUrl]: {
@@ -70,6 +74,7 @@ test("opening a prepared onboarding Mission starts it and streams its reply", as
   await app.press("label:Permissions");
   await app.waitFor("label:Full access");
   await app.press("label:Full access");
+  await app.waitUntil(() => !app.shows("Applying Full access…"));
   await app.press(action);
   await app.waitFor("Mission · Onboarding");
   expect(app.shows("Run onboarding")).toBe(false);
@@ -304,6 +309,7 @@ test("checks Host on open and retries after a connection failure", async () => {
   ]);
   expect(startup.slice(2).sort((a, b) => a[1].localeCompare(b[1]))).toEqual([
     ["GET", planUrl],
+    ["GET", planUrl + "/permission-mode"],
     ["GET", projectsUrl],
     ["GET", recoveryUrl],
   ]);

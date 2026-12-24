@@ -79,12 +79,24 @@ pub(super) fn mode_name(mode: PermissionMode) -> &'static str {
 }
 
 pub(super) async fn mode(c: &mut SqliteConnection, build: &str) -> sqlx::Result<String> {
-    sqlx::query_scalar(
-        "SELECT coalesce((SELECT mode FROM worker_modes WHERE build_id=?),'full_access')",
+    let selected = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT b.mission_id,w.mode FROM build_authorizations b
+         LEFT JOIN worker_modes w USING(build_id) WHERE b.build_id=?",
     )
     .bind(build)
-    .fetch_one(c)
-    .await
+    .fetch_optional(&mut *c)
+    .await?;
+    let Some((mission, mode)) = selected else {
+        return Ok("full_access".into());
+    };
+    match mode {
+        Some(mode) => Ok(mode),
+        None => Ok(
+            crate::db::mission_permissions::effective_mode_sqlx(c, &mission)
+                .await?
+                .unwrap_or_else(|| "full_access".into()),
+        ),
+    }
 }
 
 pub(super) async fn mission(c: &mut SqliteConnection, mid: &str) -> sqlx::Result<bool> {

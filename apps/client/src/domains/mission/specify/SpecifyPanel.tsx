@@ -13,6 +13,7 @@ import type {
 } from "~/contracts/specify";
 import { TransitionCard } from "~/domains/chat/components/TransitionCard";
 import { ChatComposer } from "~/domains/chat/components/ChatComposer";
+import type { PermissionControl } from "~/domains/chat/permission-control";
 import { SpecifyConversation, type ConversationTurn } from "./SpecifyConversation";
 import type { Mission } from "../wire";
 import { useModelPicker } from "~/domains/agents/useModelPicker";
@@ -41,6 +42,7 @@ type Props = {
   onPhaseConflict?: () => void;
   showLeaderComposer?: boolean;
   mission?: Mission | null;
+  permission?: PermissionControl;
   retryLeader?: () => void;
   retryUncertain?: boolean;
   retryBusy?: boolean;
@@ -753,7 +755,8 @@ function Panel(p: Props) {
                 disabled={messageBlocked()}
                 value={text()}
                 permission={
-                  p.mission?.permission_mode ? { mode: p.mission.permission_mode } : undefined
+                  p.permission ??
+                  (p.mission?.permission_mode ? { mode: p.mission.permission_mode } : undefined)
                 }
                 canSend={canSend()}
                 onChange={text.set}
@@ -953,6 +956,7 @@ export function SpecifyPanel(p: Props): JSX.Element {
           onOpenExplore={p.onOpenExplore}
           onOpenDocument={p.onOpenDocument}
           mission={p.mission}
+          permission={p.permission}
           canLoadConversation={p.canLoadConversation}
           retryLeader={p.retryLeader}
           retryUncertain={p.retryUncertain}

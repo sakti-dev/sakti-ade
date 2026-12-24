@@ -2,6 +2,7 @@ import type { PermissionMode } from "~/contracts/permission-mode";
 import type { AgentSelection } from "~/contracts/agent-selection";
 import { cleanup, signal } from "nsh";
 import { hostOrigin } from "~/shared/host/host-connection";
+import { PermissionChangeError } from "~/domains/chat/permission-control";
 import { isProjectId } from "../projects-api";
 
 type Session = {
@@ -116,6 +117,54 @@ export function useProjectOnboarding(target: { projectId: string } | { missionId
     }
   }
 
+  async function setPermission(mode: PermissionMode) {
+    const run = session();
+    if (!run)
+      throw new PermissionChangeError(
+        "stale_attempt",
+        "This Onboarding attempt is no longer available.",
+      );
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "set_permission_mode",
+          attempt: run.attempt,
+          permission_mode: mode,
+        }),
+        signal: AbortSignal.any([life.signal, AbortSignal.timeout(8000)]),
+      });
+    } catch (error) {
+      if (life.signal.aborted) throw error;
+      throw new PermissionChangeError("permission_mode_unavailable");
+    }
+    const value: unknown = await response.json().catch(() => null);
+    if (!response.ok) {
+      const code =
+        typeof value === "object" &&
+        value !== null &&
+        "code" in value &&
+        typeof value.code === "string"
+          ? value.code
+          : "permission_mode_unavailable";
+      const message =
+        typeof value === "object" &&
+        value !== null &&
+        "message" in value &&
+        typeof value.message === "string" &&
+        value.message.length <= 160
+          ? value.message
+          : undefined;
+      throw new PermissionChangeError(code, message);
+    }
+    await refresh();
+    // The accepted action saved this mode. A delayed or failed refresh must not
+    // report an older session mode as the result.
+    return mode;
+  }
+
   function start(commitExisting: boolean, permissionMode?: PermissionMode) {
     const status = preflight();
     if (status)
@@ -131,5 +180,17 @@ export function useProjectOnboarding(target: { projectId: string } | { missionId
   }
   void refresh();
 
-  return { current, busy, issue, text, session, preflight, refresh, submit, start, send };
+  return {
+    current,
+    busy,
+    issue,
+    text,
+    session,
+    preflight,
+    refresh,
+    submit,
+    start,
+    send,
+    setPermission,
+  };
 }

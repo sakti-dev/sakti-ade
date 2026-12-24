@@ -34,11 +34,13 @@ async fn sqlx_captain_identity(path: &Path) {
     let mut conn = db::connect_sqlite(path, db::Policy::PlanOrAgents)
         .await
         .unwrap();
-    reylo::sqlx::query("INSERT OR IGNORE INTO captain_identity VALUES (1,?)")
-        .bind(Uuid::new_v4().to_string())
-        .execute(&mut conn)
-        .await
-        .unwrap();
+    reylo::sqlx::query(
+        "INSERT OR IGNORE INTO captain_identity (singleton,mission_id) VALUES (1,?)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .execute(&mut conn)
+    .await
+    .unwrap();
 }
 
 #[allow(

@@ -75,6 +75,10 @@ test("Captain sends the selected model and options and keeps a rejected draft", 
       [origin + "/v1/plan"]: {
         body: { turns: [], models: { scoped: initial, unscoped: initial } },
       },
+      [origin + "/v1/plan/permission-mode"]: { body: { permission_mode: "accept_edits" } },
+      ["PUT " + origin + "/v1/plan/permission-mode"]: (request) => ({
+        body: { permission_mode: JSON.parse(request.body!).permission_mode },
+      }),
       [origin + "/v1/projects"]: { body: { projects: [] } },
       [origin + "/v1/missions?view=board&limit=100"]: { body: { cards: [], next_cursor: null } },
       [origin + "/v1/agents"]: { body: { agents } },
@@ -122,6 +126,7 @@ test("Captain sends the selected model and options and keeps a rejected draft", 
   expect(app.enabled("label:Full access")).toBe(true);
   await app.press("label:Full access");
   await app.waitFor("Ask for approval", { state: "gone" });
+  await app.waitUntil(() => !app.shows("Applying Full access…"));
   await app.press("label:Permissions");
   await app.waitFor("label:Full access");
   expect(app.accessibility("label:Full access")?.selected).toBe(true);

@@ -1,6 +1,7 @@
 import { signal, Text, View } from "nsh";
 import { ComposerModelPicker } from "~/domains/agents/ComposerModelPicker";
 import { ChatComposer } from "~/domains/chat/components/ChatComposer";
+import type { PermissionControl } from "~/domains/chat/permission-control";
 import { ChatTurn } from "~/domains/chat/components/ChatTurn";
 import { ChatWindow } from "~/domains/chat/components/ChatWindow";
 import { useChatStream } from "~/domains/chat/useChatStream";
@@ -24,6 +25,7 @@ export function WorkerChatPanel(props: {
   visible: boolean;
   current: boolean;
   projects: ReferenceScope["projects"];
+  permission?: PermissionControl;
   onOpenDocument: (document: ChatDocument) => void;
 }) {
   const stream = useChatStream(() =>
@@ -350,6 +352,7 @@ export function WorkerChatPanel(props: {
               onStop={() => void chat.control("stop")}
               picker={model.picker}
               defaultSelection={model.current()}
+              permission={props.permission}
               onChange={chat.draft.set}
               onSend={send}
             />

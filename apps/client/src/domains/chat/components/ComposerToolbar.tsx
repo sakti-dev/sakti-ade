@@ -1,6 +1,7 @@
 import { colorScheme, Image, signal, Text, View, windowSize, type JSX } from "nsh";
 import { Button } from "nsh/base";
-import type { PermissionControl } from "~/contracts/permission-mode";
+import type { PermissionControl } from "~/domains/chat/permission-control";
+import { permissionLabel } from "~/domains/chat/permission-control";
 import theme from "~/theme.json";
 import { Tooltip } from "~/shared/ui/Tooltip";
 import { InWindowPopover } from "~/shared/ui/InWindowPopover";
@@ -15,6 +16,7 @@ const glyphs = {
   send: "M12 19V5M5 12l7-7 7 7",
   steer: "M19 19v-6a5 5 0 0 0-5-5H5m5-5L5 8l5 5",
   stop: "M7 7h10v10H7z",
+  pending: "M12 7v5l2 1M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z",
 };
 
 type IconName = keyof typeof glyphs;
@@ -65,6 +67,7 @@ function PermissionsMenu(props: { permission?: PermissionControl }) {
         <Each of={permissions} key={(mode) => mode.label}>
           {(mode) => {
             const selected = () => props.permission?.mode === mode().mode;
+            const active = () => selected() && !props.permission?.pendingMode;
             return (
               <Button
                 disabled={!props.permission?.onChange}
@@ -76,7 +79,7 @@ function PermissionsMenu(props: { permission?: PermissionControl }) {
                 }
                 onPress={() => {
                   if (!props.permission?.onChange) return;
-                  if (!selected()) props.permission.onChange(mode().mode);
+                  if (!active()) props.permission.onChange(mode().mode);
                   open.set(false);
                 }}
               >
@@ -97,6 +100,19 @@ function PermissionsMenu(props: { permission?: PermissionControl }) {
             );
           }}
         </Each>
+        <If when={props.permission?.pendingMode}>
+          {(mode) => (
+            <View
+              testID="permission-pending"
+              class="min-h-7 flex-row items-center gap-[7px] rounded-md px-[7px] py-1"
+            >
+              <ComposerIcon name="pending" size={14} />
+              <Text class="grow text-xs text-muted-foreground" accessibilityLiveRegion="polite">
+                {"Pending · " + permissionLabel[mode()]}
+              </Text>
+            </View>
+          )}
+        </If>
       </View>
     </InWindowPopover>
   );

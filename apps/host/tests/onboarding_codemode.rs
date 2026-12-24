@@ -76,7 +76,10 @@ mod cases {
             let (stop, rx) = watch::channel(false);
             let router = fixture::router(root.into(), driver, rx)
                 .await
-                .merge(crate::missions::diffs::router(root.into()));
+                .merge(crate::missions::diffs::router(root.into()))
+                .merge(crate::harnesses::toolkits::codemode::approvals::router(
+                    root.into(),
+                ));
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!(
                 "http://{}/v1/projects/{id}/onboarding",
@@ -269,17 +272,100 @@ mod cases {
         })
         .await
         .expect("the running turn must request approval");
+        app.post(
+            json!({"action":"set_permission_mode","attempt":attempt,"permission_mode":"full_access"}),
+            StatusCode::OK,
+        )
+        .await;
+        assert!(
+            pending().await.is_some(),
+            "a picker change must not approve the command"
+        );
+        assert_eq!(
+            app.status().await["session"]["permission_mode"],
+            "full_access"
+        );
         app.post(json!({"action":"stop","attempt":attempt}), StatusCode::OK)
             .await;
         assert!(pending().await.is_none());
         assert!(app.draft(&running).is_dir());
-        app.queue("return 'Continuing the discussion.';");
+        app.queue("await write({path:'AGENTS.md',content:'Saved after Stop'}); return 'Continuing the discussion.';");
         app.post(
             json!({"action":"message","text":"Continue."}),
             StatusCode::ACCEPTED,
         )
         .await;
         app.wait("discussing").await;
+        assert_eq!(
+            fs::read_to_string(app.draft(&running).join("AGENTS.md")).unwrap(),
+            "Saved after Stop",
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn onboarding_mode_change_preserves_the_existing_decision_and_applies_to_the_next_tool() {
+        let app = App::new().await;
+        app.queue("await read({path:'AGENTS.md'}); return 'Research complete.'");
+        app.post(
+            json!({"action":"prepare","permission_mode":"ask_for_approval"}),
+            StatusCode::ACCEPTED,
+        )
+        .await;
+        app.wait("discussing").await;
+        app.queue(
+            "try { await write({path:'denied.txt',content:'no'}); } catch {}
+             await write({path:'allowed.txt',content:'yes'}); return 'Done.'",
+        );
+        app.post(
+            json!({"action":"message","text":"Write both files."}),
+            StatusCode::ACCEPTED,
+        )
+        .await;
+        let running = app.status().await;
+        let attempt = running["session"]["attempt"].as_str().unwrap();
+        let card = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Some(card) = db::codemode::active_pending_approval_for_turn_sqlx(
+                    &mut app.conn().await,
+                    db::activity::Scope::Onboarding,
+                    attempt,
+                )
+                .await
+                .unwrap()
+                {
+                    break card;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the first write must request approval");
+        app.post(
+            json!({"action":"set_permission_mode","attempt":attempt,"permission_mode":"accept_edits"}),
+            StatusCode::OK,
+        )
+        .await;
+        let host = app.url.split("/v1/").next().unwrap();
+        let response = app
+            .client
+            .post(format!(
+                "{host}{}/{}",
+                sakti_protocol::CODEMODE_APPROVALS_PATH,
+                card.approval_id
+            ))
+            .header("content-type", "application/json")
+            .body(r#"{"decision":"deny"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        app.wait("discussing").await;
+        let draft = app.draft(&running);
+        assert!(!draft.join("denied.txt").exists());
+        assert_eq!(
+            fs::read_to_string(draft.join("allowed.txt")).unwrap(),
+            "yes"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

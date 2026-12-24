@@ -1,4 +1,3 @@
-import type { PermissionMode } from "~/contracts/permission-mode";
 import { signal, View, type JSX, type ViewRef } from "nsh";
 import { ResizablePanel, ResizablePanelGroup, type TreeRef } from "nsh/base";
 import { CaptainScreen } from "../domains/captain/CaptainScreen";
@@ -31,6 +30,7 @@ import { useAddProject } from "~/domains/project/hooks/useAddProject";
 import { useRecentProjects } from "~/domains/project/hooks/useRecentProjects";
 import type { Project } from "~/domains/project/projects-api";
 import { useCaptainProjects } from "../domains/project/hooks/useCaptainProjects";
+import { usePlanPermission } from "../domains/captain/usePlanPermission";
 import { FilesSidebar } from "../domains/repository/FilesSidebar";
 import { FileWorkspace } from "../domains/repository/FileWorkspace";
 import { GitSidebar } from "../domains/repository/GitSidebar";
@@ -54,7 +54,7 @@ export function WorkspacePage(props: { previewMission?: string }) {
   const terminalFont = useTerminalFont();
   const projects = useCaptainProjects();
   const captainPicker = useModelPicker();
-  const onboardingPermission = signal<PermissionMode>("accept_edits");
+  const captainPermission = usePlanPermission();
   const captain = useCaptainConversation(
     {
       selectedIds: projects.selectedIds,
@@ -303,8 +303,10 @@ export function WorkspacePage(props: { previewMission?: string }) {
                     conversation={captain}
                     picker={captainPicker}
                     permission={{
-                      mode: onboardingPermission(),
-                      onChange: onboardingPermission.set,
+                      mode: captainPermission.mode(),
+                      pendingMode: captainPermission.pendingMode(),
+                      issue: captainPermission.issue(),
+                      onChange: captainPermission.change,
                     }}
                     projectScope={<ProjectsPopover registry={projects} />}
                     onboardingCard={
@@ -312,7 +314,7 @@ export function WorkspacePage(props: { previewMission?: string }) {
                         {(project) => (
                           <ProjectOnboardingCard
                             project={project()}
-                            permissionMode={onboardingPermission()}
+                            permissionMode={captainPermission.mode()}
                             onOpen={(id) => {
                               navigation.openMission(id);
                               boardRevision.update((revision) => revision + 1);

@@ -1,4 +1,4 @@
-import type { PermissionControl } from "~/contracts/permission-mode";
+import type { PermissionControl } from "~/domains/chat/permission-control";
 import { cleanup, computed, createMotion, effect, Text, View, type JSX } from "nsh";
 import type { PlanTurn } from "./plan-api";
 import { MissionProposalCard } from "~/domains/mission/proposals/MissionProposalCard";

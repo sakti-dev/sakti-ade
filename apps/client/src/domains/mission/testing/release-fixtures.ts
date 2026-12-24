@@ -317,6 +317,8 @@ export function createReleasePreview(scenario: Scenario) {
   let onboardingFollowUp = "";
   let onboardingDone = false;
   let onboardingPermission: PermissionMode = "accept_edits";
+  let planPermission: PermissionMode = "accept_edits";
+  const planPermissionDelay = scenario.value === "captain";
   const onboardingMission = () => ({
     mission_id: onboardingId,
     workflow: "onboarding",
@@ -576,6 +578,8 @@ export function createReleasePreview(scenario: Scenario) {
   }
   const respond = (body: unknown, status = 200) =>
     new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+  const settle = (body: unknown, ms: number) =>
+    new Promise<Response>((resolve) => setTimeout(() => resolve(respond(body)), ms));
   const missing = (code: string) => respond({ code }, 404);
 
   const receipts = new Map<string, { payload: string; turn: MissionTurn }>();
@@ -942,6 +946,16 @@ export function createReleasePreview(scenario: Scenario) {
 
     if (path === "/v1/plan" && method === "GET")
       return respond({ turns: plan, models: { scoped: leader, unscoped: leader } });
+    if (path === "/v1/plan/permission-mode") {
+      if (method === "GET") return respond({ permission_mode: planPermission });
+      if (method === "PUT" && isPermissionMode(body.permission_mode)) {
+        planPermission = body.permission_mode;
+        return planPermissionDelay
+          ? settle({ permission_mode: planPermission }, 300)
+          : respond({ permission_mode: planPermission });
+      }
+      return respond({ code: "invalid_request" }, 400);
+    }
     if (path === "/v1/plan/turns" && method === "POST") {
       const running = planTurn(body.request_id, body.text, "", { status: "running" });
       plan.push(running);
@@ -1110,6 +1124,8 @@ export function createReleasePreview(scenario: Scenario) {
           )
             return respond({ message: "Could not update permissions." }, 409);
           onboardingPermission = body.permission_mode;
+          if (onboardingPermissionScenario)
+            return settle({ mission_id: onboardingId, status: "permission_mode_saved" }, 300);
           return respond({ mission_id: onboardingId, status: "permission_mode_saved" });
         }
         if (method === "POST" && body.action === "complete") {
@@ -1157,6 +1173,15 @@ export function createReleasePreview(scenario: Scenario) {
     const { mission, specification } = seed;
     const suffix = match?.[2] ?? "";
     if (!suffix) return respond(mission);
+    if (suffix === "permission-mode") {
+      if (method !== "PUT" || !isPermissionMode(body.permission_mode))
+        return respond({ code: "invalid_request" }, 400);
+      mission.permission_mode = body.permission_mode;
+      seed.version++;
+      return scenario.value === "permission"
+        ? settle({ permission_mode: mission.permission_mode }, 300)
+        : respond({ permission_mode: mission.permission_mode });
+    }
     if (suffix === "merge") {
       if (method === "POST" && mission.phase === "in_review" && body.review_id === reviewId) {
         mission.phase = "done";

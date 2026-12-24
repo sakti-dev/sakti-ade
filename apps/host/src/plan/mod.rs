@@ -141,6 +141,32 @@ impl PlanHost {
 }
 
 impl Plan {
+    pub(crate) async fn permission_preference(
+        &self,
+        mode: Option<crate::lifecycle_contract::PermissionMode>,
+    ) -> Result<crate::lifecycle_contract::PermissionMode, HttpError> {
+        use crate::harnesses::toolkits::codemode::approvals::{mode_key, parse_mode};
+        use reylo::sqlx;
+        let mut db = self
+            .store
+            .connect()
+            .await
+            .map_err(|_| HttpError::StoreUnavailable)?;
+        let stored: String = if let Some(mode) = mode {
+            sqlx::query_scalar(
+                "UPDATE captain_identity SET permission_mode=? WHERE singleton=1 RETURNING permission_mode",
+            )
+            .bind(mode_key(mode))
+            .fetch_one(&mut db)
+            .await
+        } else {
+            sqlx::query_scalar("SELECT permission_mode FROM captain_identity WHERE singleton=1")
+                .fetch_one(&mut db)
+                .await
+        }.map_err(|_| HttpError::StoreUnavailable)?;
+        parse_mode(&stored).ok_or(HttpError::StoreUnavailable)
+    }
+
     pub(crate) async fn projects(&self) -> Result<ProjectSnapshot, ProjectError> {
         self.store
             .projects()

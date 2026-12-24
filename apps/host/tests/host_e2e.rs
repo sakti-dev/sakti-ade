@@ -442,6 +442,23 @@ async fn default_and_adapter_readiness_plan_proposal_and_exact_leader_options() 
         .await;
     assert_eq!(mission["leader_selection"], exact_selection());
     assert_eq!(mission["permission_mode"], "full_access");
+    let pick = json!({"permission_mode":"accept_edits"});
+    assert_eq!(
+        host.request(
+            Method::PUT,
+            &format!("{path}/permission-mode"),
+            pick.to_string(),
+            200
+        )
+        .await,
+        pick,
+    );
+    assert_eq!(host.get(&path).await["permission_mode"], "accept_edits");
+    assert_eq!(
+        host.post(&url, &review, 200).await["mission"]["mission_id"],
+        *mid
+    );
+    assert_eq!(host.get(&path).await["permission_mode"], "accept_edits");
     review["permission_mode"] = json!("ask_for_approval");
     host.post(&url, &review, 409).await;
     let calls = case.prompts();
@@ -452,6 +469,24 @@ async fn default_and_adapter_readiness_plan_proposal_and_exact_leader_options() 
         json!({"model":"large","reasoning_effort":"high"})
     );
     host.stop().await;
+}
+
+#[tokio::test]
+async fn captain_permission_preference_survives_restart() {
+    let case = Case::new();
+    let host = case.start().await;
+    let route = "/v1/plan/permission-mode";
+    assert_eq!(host.get(route).await["permission_mode"], "accept_edits");
+    let pick = json!({"permission_mode":"ask_for_approval"});
+    assert_eq!(
+        host.request(Method::PUT, route, pick.to_string(), 200)
+            .await,
+        pick
+    );
+    host.stop().await;
+    let restarted = case.start().await;
+    assert_eq!(restarted.get(route).await, pick);
+    restarted.stop().await;
 }
 
 #[tokio::test]
@@ -617,6 +652,17 @@ async fn two_project_build_recovery_conflict_single_authorization_and_pinned_ret
     assert_eq!(fs::read_dir(case.worktrees()).unwrap().count(), 1);
     assert_eq!(host.get(MISSION).await["phase"], "build");
     assert_eq!(host.get(&path).await["projects"][0]["status"], "creating");
+    let pick = json!({"permission_mode":"ask_for_approval"});
+    assert_eq!(
+        host.request(
+            Method::PUT,
+            &format!("{MISSION}/permission-mode"),
+            pick.to_string(),
+            200
+        )
+        .await,
+        pick,
+    );
     host.crash().await;
     case.release("worktree");
 
@@ -633,6 +679,10 @@ async fn two_project_build_recovery_conflict_single_authorization_and_pinned_ret
     assert_eq!(interrupted["error_code"], "host_interrupted");
     assert_eq!(host.post(&path, &authorize, 200).await, interrupted);
     assert_eq!(host.get(MISSION).await["phase"], "build");
+    assert_eq!(
+        host.get(MISSION).await["permission_mode"],
+        "ask_for_approval"
+    );
     assert_eq!(save(&host, &saved, 200).await, revision);
     assert_eq!(
         save(&host, &save_request(1), 409).await["code"],
@@ -649,6 +699,18 @@ async fn two_project_build_recovery_conflict_single_authorization_and_pinned_ret
     let ready = host.poll(&path, |b| b["status"] != "preparing").await;
     assert_eq!(ready["status"], "ready", "{ready}");
     assert_eq!(ready["specification_revision"], 1);
+    let pick = json!({"permission_mode":"accept_edits"});
+    assert_eq!(
+        host.request(
+            Method::PUT,
+            &format!("{MISSION}/permission-mode"),
+            pick.to_string(),
+            200
+        )
+        .await,
+        pick,
+    );
+    assert_eq!(host.get(MISSION).await["permission_mode"], "accept_edits");
     assert_eq!(ready["projects"].as_array().unwrap().len(), 2);
     assert_eq!(fs::metadata(&tree).unwrap().ino(), inode);
     let created = fs::read_to_string(case.0.join("created")).unwrap();

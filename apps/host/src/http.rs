@@ -40,6 +40,12 @@ pub(crate) fn router(plan: Plan) -> Router {
             }),
         )
         .route(PLAN_PATH, get(snapshot).fallback(method_not_allowed))
+        .route(
+            "/v1/plan/permission-mode",
+            get(plan_permission_mode)
+                .put(set_plan_permission_mode)
+                .fallback(method_not_allowed),
+        )
         .route(PLAN_TURNS_PATH, post(submit).fallback(method_not_allowed))
         .route("/v1/plan/turns/{id}/stop", post(stop_plan_turn))
         .route(
@@ -69,6 +75,33 @@ async fn method_not_allowed() -> Response {
 async fn snapshot(State(plan): State<Plan>) -> Response {
     match plan.snapshot().await {
         Ok(snapshot) => json(StatusCode::OK, snapshot),
+        Err(code) => error(code),
+    }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct PermissionPick {
+    permission_mode: crate::lifecycle_contract::PermissionMode,
+}
+
+async fn plan_permission_mode(State(plan): State<Plan>) -> Response {
+    match plan.permission_preference(None).await {
+        Ok(permission_mode) => json(StatusCode::OK, PermissionPick { permission_mode }),
+        Err(code) => error(code),
+    }
+}
+
+async fn set_plan_permission_mode(State(plan): State<Plan>, request: Request) -> Response {
+    let bytes = match read_json_body(request).await {
+        Ok(bytes) => bytes,
+        Err(code) => return error(code),
+    };
+    let Ok(pick) = serde_json::from_slice::<PermissionPick>(&bytes) else {
+        return error(Error::InvalidRequest);
+    };
+    match plan.permission_preference(Some(pick.permission_mode)).await {
+        Ok(permission_mode) => json(StatusCode::OK, PermissionPick { permission_mode }),
         Err(code) => error(code),
     }
 }

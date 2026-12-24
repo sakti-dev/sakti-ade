@@ -371,7 +371,7 @@ async fn prepare_config(
             && role == CodemodeRole::LeaderSpecify
             && stamp.phase == LeaderPhase::Specify
         {
-            match db::mission_permissions::initial_mode_sqlx(&mut conn, &turn.mission.mission_id)
+            match db::mission_permissions::effective_mode_sqlx(&mut conn, &turn.mission.mission_id)
                 .await
             {
                 Ok(Some(mode)) => parse_mode(&mode).unwrap_or(AskForApproval),
@@ -397,12 +397,13 @@ async fn prepare_config(
                     .flatten();
             let mode = match stored {
                 Some(mode) => Some(mode),
-                None => {
-                    db::mission_permissions::initial_mode_sqlx(&mut conn, &turn.mission.mission_id)
-                        .await
-                        .ok()
-                        .flatten()
-                }
+                None => db::mission_permissions::effective_mode_sqlx(
+                    &mut conn,
+                    &turn.mission.mission_id,
+                )
+                .await
+                .ok()
+                .flatten(),
             };
             mode.as_deref()
                 .and_then(parse_mode)

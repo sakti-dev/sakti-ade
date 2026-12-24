@@ -1,12 +1,15 @@
 use super::{Code, Error, INVALID, LARGE, Missions, Res, board, checks, store};
-use crate::lifecycle_contract::PermissionMode;
+use crate::{
+    harnesses::toolkits::codemode::approvals::{ApprovalBroker, mode_key},
+    lifecycle_contract::PermissionMode,
+};
 use axum::{
     Json, Router,
     body::to_bytes,
     extract::{Path, Query, Request, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use reylo::sqlx::{self, SqliteConnection};
 use sakti_protocol::{
@@ -31,6 +34,10 @@ pub(crate) fn router(service: Missions) -> Router {
         )
         .route("/v1/missions", get(missions).fallback(method))
         .route("/v1/missions/{id}", get(mission).fallback(method))
+        .route(
+            "/v1/missions/{id}/permission-mode",
+            put(set_permission_mode).fallback(method),
+        )
         .route(
             "/v1/missions/{id}/leader-retries",
             post(retry).fallback(method),
@@ -187,7 +194,7 @@ async fn mission(State(s): State<Missions>, path: Key) -> Res<Response> {
                 ).bind(&id).fetch_optional(&mut *c).await?;
                 let mode = match build_mode {
                     Some(mode) => Some(mode),
-                    None => crate::db::mission_permissions::initial_mode_sqlx(c, &id).await?,
+                    None => crate::db::mission_permissions::effective_mode_sqlx(c, &id).await?,
                 };
                 if let Some(mode) = mode {
                     value["permission_mode"] = mode.into();
@@ -196,6 +203,57 @@ async fn mission(State(s): State<Missions>, path: Key) -> Res<Response> {
             Ok(value)
         }).await?,
     ))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PermissionPick {
+    permission_mode: PermissionMode,
+}
+
+async fn set_permission_mode(
+    State(s): State<Missions>,
+    path: Key,
+    request: Request,
+) -> Res<Response> {
+    let id = key(path)?;
+    let pick: PermissionPick = body(request).await?;
+    let mode = mode_key(pick.permission_mode);
+    let mission = id.clone();
+    let root = s.path.parent().ok_or(super::STORE)?.to_path_buf();
+    let broker = ApprovalBroker::open(root);
+    tokio::spawn(async move {
+        let update = s.write(move |db| {
+            Box::pin(async move {
+                store::mission(db, &mission).await?;
+                sqlx::query(
+                    "INSERT INTO mission_permission_overrides (mission_id,mode) VALUES (?,?)
+                 ON CONFLICT(mission_id) DO UPDATE SET mode=excluded.mode",
+                )
+                .bind(&mission)
+                .bind(mode)
+                .execute(&mut *db)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO worker_modes (build_id,mode)
+                 SELECT build_id,?2 FROM mission_delivery_gate JOIN lifecycle_state USING(build_id)
+                 WHERE mission_id=?1
+                 ON CONFLICT(build_id) DO UPDATE SET mode=excluded.mode",
+                )
+                .bind(&mission)
+                .bind(mode)
+                .execute(db)
+                .await?;
+                Ok(())
+            })
+        });
+        broker
+            .change_composer_mode(&id, pick.permission_mode, update)
+            .await?;
+        Ok(json(StatusCode::OK, pick))
+    })
+    .await
+    .map_err(|_| super::STORE)?
 }
 
 async fn mission_detail(c: &mut SqliteConnection, id: &str) -> Res<MissionDetail> {

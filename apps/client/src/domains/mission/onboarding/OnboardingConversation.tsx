@@ -1,7 +1,7 @@
-import type { PermissionMode } from "~/contracts/permission-mode";
 import { useModelPicker } from "~/domains/agents/useModelPicker";
 import { ComposerModelPicker } from "~/domains/agents/ComposerModelPicker";
 import { signal, Text, View } from "nsh";
+import { usePermissionControl } from "~/domains/chat/permission-control";
 import { ChatComposer } from "~/domains/chat/components/ChatComposer";
 import { ChatTurn } from "~/domains/chat/components/ChatTurn";
 import { ChatWindow } from "~/domains/chat/components/ChatWindow";
@@ -27,8 +27,19 @@ export function OnboardingConversation(props: {
   onChanged?: () => void;
 }) {
   const stream = useChatStream(() => ({ scope: "onboarding", id: props.missionId }));
-  const { current, busy, issue, text, session, preflight, refresh, submit, start, send } =
-    useProjectOnboarding({ missionId: props.missionId });
+  const {
+    current,
+    busy,
+    issue,
+    text,
+    session,
+    preflight,
+    refresh,
+    submit,
+    start,
+    send,
+    setPermission,
+  } = useProjectOnboarding({ missionId: props.missionId });
   const tabs = signal<ChatDocument[]>([]);
   const selected = signal("chat");
   const files = props.files;
@@ -47,22 +58,15 @@ export function OnboardingConversation(props: {
     const run = session();
     return run && (run.state === "discussing" || run.state === "failed") ? run.proposal : null;
   };
-  const permission = () => {
-    const run = session();
-    if (!run) return undefined;
-    const editable = !busy() && ["ready", "discussing", "failed"].includes(run.state);
-    return {
-      mode: run.permission_mode ?? "accept_edits",
-      onChange: editable
-        ? (mode: PermissionMode) =>
-            void submit({
-              action: "set_permission_mode",
-              attempt: run.attempt,
-              permission_mode: mode,
-            })
-        : undefined,
-    } as const;
-  };
+  const permission = usePermissionControl({
+    mode: () => session()?.permission_mode,
+    write: (mode) => setPermission(mode),
+    fallback: "accept_edits",
+    enabled: () => {
+      const run = session();
+      return !!run && run.state !== "done";
+    },
+  });
   const turns = () =>
     (session()?.history ?? []).map((entry, index, history) => ({
       ...entry,
@@ -315,7 +319,7 @@ export function OnboardingConversation(props: {
                 defaultSelection={turns().at(-1)?.selection}
                 contextUsage={contextUsage}
                 value={text()}
-                permission={permission()}
+                permission={permission.control()}
                 agentName="Onboarding agent"
                 streaming={session()?.state === "running"}
                 approvalPending={

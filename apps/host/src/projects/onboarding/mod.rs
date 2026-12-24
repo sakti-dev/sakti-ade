@@ -598,8 +598,11 @@ async fn mutate(
     RoutePath(project): RoutePath<String>,
     Json(action): Json<Action>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    if matches!(action, Action::Cancel { .. } | Action::Stop { .. }) {
-        // A lost HTTP connection doesn't cancel the stop or reaping work.
+    if matches!(
+        action,
+        Action::Cancel { .. } | Action::Stop { .. } | Action::SetPermissionMode { .. }
+    ) {
+        // Complete the Host change even if the HTTP client disconnects.
         return tokio::spawn(mutate_owned(service, project, action))
             .await
             .map_err(|_| Error::Store)?;
@@ -786,15 +789,36 @@ async fn mutate_owned(
                 attempt,
                 permission_mode,
             } => {
-                let mut s = saved.ok_or(Error::Conflict)?;
+                let s = saved.ok_or(Error::Conflict)?;
                 if s.attempt != attempt
                     || s.integration_oid.is_some()
-                    || !matches!(s.state, Phase::Ready | Phase::Discussing | Phase::Failed)
+                    || matches!(s.state, Phase::Done | Phase::Cancelled)
                 {
                     return Err(Error::Conflict);
                 }
-                s.permission_mode = permission_mode;
-                save(&mut conn, &key, &s).await?;
+                if s.permission_mode != permission_mode {
+                    use crate::harnesses::toolkits::codemode::approvals::{ApprovalBroker, mode_key};
+                    ApprovalBroker::open(root.to_path_buf())
+                        .change_composer_mode(&id, permission_mode, async {
+                            let changed = sqlx::query(
+                                "UPDATE project_onboarding SET document=json_set(document,'$.permission_mode',?)
+                                 WHERE project_id=? AND json_extract(document,'$.attempt')=?
+                                 AND json_extract(document,'$.state') NOT IN ('done','cancelled')
+                                 AND json_extract(document,'$.integration_oid') IS NULL",
+                            )
+                            .bind(mode_key(permission_mode))
+                            .bind(&key)
+                            .bind(&attempt)
+                            .execute(&mut conn)
+                            .await?
+                            .rows_affected();
+                            if changed != 1 {
+                                return Err(Error::Conflict);
+                            }
+                            Ok(())
+                        })
+                        .await?;
+                }
                 return Ok((id, Next::Idle("permission_mode_saved")));
             }
             Action::Confirm { proposal_id } => {

@@ -227,6 +227,7 @@ struct Pending {
     ordinal: u32,
     id: String,
     issued_mode: PermissionMode,
+    composer_mode: Mutex<Option<PermissionMode>>,
     session_target: Option<bash::ApprovalTarget>,
     answer: Mutex<Option<oneshot::Sender<DecisionResult>>>,
     claimed: AtomicBool,
@@ -272,23 +273,47 @@ async fn persisted(
 ) -> sqlx::Result<PermissionMode> {
     match sqlx::query_scalar::<_, Option<String>>(PERSISTED_MODE)
         .bind(mid)
-        .fetch_optional(db)
+        .fetch_optional(&mut *db)
         .await?
     {
         Some(Some(mode)) => {
             parse_mode(&mode).ok_or_else(|| sqlx::Error::Protocol("Invalid permission mode".into()))
         }
-        Some(None) => Ok(default),
+        Some(None) => match crate::db::mission_permissions::effective_mode_sqlx(db, mid).await? {
+            Some(mode) => parse_mode(&mode)
+                .ok_or_else(|| sqlx::Error::Protocol("Invalid permission mode".into())),
+            None => Ok(default),
+        },
         None => Err(sqlx::Error::RowNotFound),
     }
 }
 impl ApprovalContext {
-    async fn persisted_mode(&self, db: &mut SqliteConnection) -> sqlx::Result<PermissionMode> {
-        if self.can_switch_mode || self.mode_switcher.is_some() {
-            persisted(db, &self.mission_id, self.initial_mode).await
-        } else {
-            Ok(self.initial_mode)
-        }
+    async fn persisted_mode(
+        &self,
+        db: &mut SqliteConnection,
+        scope: Scope,
+    ) -> sqlx::Result<PermissionMode> {
+        let mode: Option<String> = match scope {
+            Scope::Onboarding => {
+                sqlx::query_scalar(
+                    "SELECT json_extract(o.document, '$.permission_mode') FROM project_onboarding o
+                 JOIN onboarding_missions m USING(project_id) WHERE m.mission_id=?",
+                )
+                .bind(&self.mission_id)
+                .fetch_one(db)
+                .await?
+            }
+            _ if self.can_switch_mode || self.mode_switcher.is_some() => {
+                return persisted(db, &self.mission_id, self.initial_mode).await;
+            }
+            Scope::Specify => {
+                crate::db::mission_permissions::effective_mode_sqlx(db, &self.mission_id).await?
+            }
+            _ => None,
+        };
+        mode.map_or(Ok(self.initial_mode), |mode| {
+            parse_mode(&mode).ok_or_else(|| sqlx::Error::Protocol("Invalid permission mode".into()))
+        })
     }
 }
 impl ApprovalBroker {
@@ -333,10 +358,7 @@ impl ApprovalBroker {
         // Reconcile a mode PUT that committed after dispatch but before this
         // script registered. A missing row retains the adapter's initial default.
         let mut conn = broker.connect().await.map_err(db_err)?;
-        let mode = ctx.persisted_mode(&mut conn).await.map_err(db_err)?;
-        if narrower(ctx.initial_mode, mode) {
-            return Err("permission mode narrowed before dispatch".into());
-        }
+        let mode = ctx.persisted_mode(&mut conn, scope).await.map_err(db_err)?;
         let run = Arc::new(Lease {
             scope,
             cid: cid.into(),
@@ -390,6 +412,46 @@ impl ApprovalBroker {
         for id in ids {
             self.retire(&id, !narrow).await;
         }
+    }
+
+    /// A composer pick changes policy for future calls. An offered approval
+    /// stays bound to its exact command and still needs a human decision.
+    pub(crate) async fn change_composer_mode<E>(
+        &self,
+        mission: &str,
+        mode: PermissionMode,
+        update: impl Future<Output = Result<(), E>>,
+    ) -> Result<(), E> {
+        let mut state = self.state.lock().await;
+        update.await?;
+        state
+            .session_grants
+            .retain(|grant| grant.mission != mission);
+        for pending in state
+            .pending
+            .values()
+            .filter(|p| p.lease.ctx.mission_id == mission)
+        {
+            *pending
+                .composer_mode
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(mode);
+        }
+        for lease in state.runs.values().filter_map(Weak::upgrade) {
+            if lease.ctx.mission_id != mission {
+                continue;
+            }
+            let paused = state
+                .pending
+                .values()
+                .any(|p| Arc::ptr_eq(&p.lease, &lease));
+            let mut previous = lease.mode.lock().unwrap_or_else(|e| e.into_inner());
+            if !paused && narrower(*previous, mode) {
+                lease.stop.send_replace(true);
+            }
+            *previous = mode;
+        }
+        Ok(())
     }
     pub(crate) async fn interrupt_conversation(
         &self,
@@ -580,7 +642,7 @@ impl Lease {
             return false;
         };
         self.ctx
-            .persisted_mode(&mut db)
+            .persisted_mode(&mut db, self.scope)
             .await
             .is_ok_and(|now| !narrower(old, now))
             && !*self.stop.borrow()
@@ -620,7 +682,11 @@ impl Lease {
         let mut db = broker.connect().await.map_err(db_err)?;
         let mut tx = db.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
         let prior = *self.mode.lock().map_err(db_err)?;
-        let mode = self.ctx.persisted_mode(&mut tx).await.map_err(db_err)?;
+        let mode = self
+            .ctx
+            .persisted_mode(&mut tx, self.scope)
+            .await
+            .map_err(db_err)?;
         if narrower(prior, mode) {
             self.stop.send_replace(true);
             return Err("mission permission mode narrowed".into());
@@ -719,6 +785,7 @@ impl Lease {
             ordinal,
             id: id.clone(),
             issued_mode: mode,
+            composer_mode: Mutex::new(None),
             session_target,
             answer: Mutex::new(Some(answer)),
             claimed: AtomicBool::new(false),
@@ -882,14 +949,23 @@ async fn decide_inner(
         let current = p
             .lease
             .ctx
-            .persisted_mode(&mut tx)
+            .persisted_mode(&mut tx, p.lease.scope)
             .await
             .map_err(|_| conflict)?;
-        if p.stopped() || current != p.issued_mode {
-            if narrower(p.issued_mode, current) {
-                p.lease.stop.send_replace(true);
-            }
+        let composer_mode = *p.composer_mode.lock().unwrap_or_else(|e| e.into_inner());
+        if p.stopped() {
             return Err(conflict);
+        }
+        if current != p.issued_mode {
+            if composer_mode != Some(current) {
+                if narrower(p.issued_mode, current) {
+                    p.lease.stop.send_replace(true);
+                }
+                return Err(conflict);
+            }
+            if req.decision == Decision::SwitchMode {
+                return Err(conflict);
+            }
         }
         if req.decision == Decision::SwitchMode && !card.can_switch_mode {
             return Err(StatusCode::BAD_REQUEST);
@@ -920,6 +996,7 @@ async fn decide_inner(
                 .ok_or(conflict)?;
             p.clear_sqlx(&mut tx).await.map_err(|_| bad)?;
             tx.commit().await.map_err(|_| bad)?;
+            *p.lease.mode.lock().unwrap_or_else(|e| e.into_inner()) = current;
             state.pending.remove(id);
             let receipt = if let Some(grant) = grant {
                 const MAX_SESSION_GRANTS: usize = 256;

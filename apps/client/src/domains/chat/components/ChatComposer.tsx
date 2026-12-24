@@ -1,4 +1,5 @@
-import type { PermissionControl } from "~/contracts/permission-mode";
+import type { PermissionControl } from "~/domains/chat/permission-control";
+import { permissionLabel } from "~/domains/chat/permission-control";
 import { cleanup, colorScheme, effect, signal, Text, untracked, View, type JSX } from "nsh";
 import { Input } from "nsh/base";
 import theme from "~/theme.json";
@@ -40,7 +41,8 @@ export function ChatComposer(props: {
         : "stop"
       : "send");
   const canSubmit = () =>
-    props.action === undefined && props.streaming ? !!props.canQueue : props.canSend;
+    (props.action === undefined && props.streaming ? !!props.canQueue : props.canSend) &&
+    !props.permission?.pendingMode;
   function submit() {
     if (action() === "stop" || !canSubmit()) return;
     if (props.action === undefined && props.streaming) {
@@ -169,6 +171,25 @@ export function ChatComposer(props: {
         projectScope={props.projectScope}
         contextUsage={props.contextUsage}
       />
+      <If when={props.permission?.issue}>
+        <Text
+          testID="permission-issue"
+          class="px-[6px] pt-1 text-xs text-destructive"
+          accessibilityLiveRegion="polite"
+        >
+          {props.permission?.issue}
+        </Text>
+      </If>
+      <If when={props.permission?.issue ? undefined : props.permission?.pendingMode}>
+        {(mode) => (
+          <Text
+            class="px-[6px] pt-1 text-xs text-muted-foreground"
+            accessibilityLiveRegion="polite"
+          >
+            {"Applying " + permissionLabel[mode()] + "…"}
+          </Text>
+        )}
+      </If>
     </View>
   );
 }
