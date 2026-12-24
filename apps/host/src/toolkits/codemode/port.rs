@@ -483,7 +483,9 @@ pub(crate) fn codemode_port_with_session(
                         error: Some(
                             match failure.code {
                                 RunErrorCode::IndexUnavailable => "index_unavailable",
-                                RunErrorCode::Unavailable => "unavailable",
+                                RunErrorCode::Unavailable | RunErrorCode::StartupBusy => {
+                                    "unavailable"
+                                }
                                 RunErrorCode::AuthRequired => "auth_required",
                                 RunErrorCode::SubscriptionInactive => "subscription_inactive",
                                 RunErrorCode::UnsupportedConfiguration => {

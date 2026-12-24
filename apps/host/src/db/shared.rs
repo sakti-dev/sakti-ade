@@ -27,6 +27,12 @@ pub(crate) mod codemode;
     )
 )]
 pub(crate) mod conversation_context;
+#[path = "dispatch_retry.rs"]
+#[allow(
+    dead_code,
+    reason = "Standalone test binaries mount only the services they exercise"
+)]
+pub(crate) mod dispatch_retry;
 #[path = "migrate.rs"]
 #[cfg_attr(
     test,

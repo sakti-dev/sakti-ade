@@ -80,6 +80,8 @@ pub enum RunErrorCode {
     IndexUnavailable,
     /// No supported executable/bridge is available.
     Unavailable,
+    /// A temporary Host limit prevented any provider process from starting.
+    StartupBusy,
     /// Provider requires user authentication.
     AuthRequired,
     /// The provider rejected the request because the subscription is inactive.

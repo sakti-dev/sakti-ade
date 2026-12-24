@@ -32,6 +32,14 @@ export type Approval = {
 type Event =
   | { type: "turn_started" }
   | { type: "index_preparing" | "index_ready" }
+  | {
+      type: "retry_waiting";
+      owner: "host" | "provider";
+      attempt: number;
+      limit: number | null;
+      delay_ms: number | null;
+    }
+  | { type: "retry_finished" }
   | { type: "text_delta" | "thinking_delta"; delta: string }
   | { type: "tool_started" | "tool_updated" | "tool_finished"; tool: ChatToolActivity }
   | { type: "tool_dispatched" | "tool_session_approved"; ordinal: number }
@@ -78,7 +86,15 @@ function eventMatches(event: Record<string, unknown>, target: StreamTarget, turn
     case "turn_started":
     case "index_preparing":
     case "index_ready":
+    case "retry_finished":
       return true;
+    case "retry_waiting":
+      return (
+        (event.owner === "host" || event.owner === "provider") &&
+        ordinal(event.attempt) &&
+        (event.limit === null || ordinal(event.limit)) &&
+        (event.delay_ms === null || counter(event.delay_ms))
+      );
     case "text_delta":
     case "thinking_delta":
       return text(event.delta);

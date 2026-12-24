@@ -232,12 +232,26 @@ pub struct CodemodeWsEnvelope {
     pub event: CodemodeWsEvent,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryOwner {
+    Host,
+    Provider,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CodemodeWsEvent {
     TurnStarted,
     IndexPreparing,
     IndexReady,
+    RetryWaiting {
+        owner: RetryOwner,
+        attempt: u32,
+        limit: Option<u32>,
+        delay_ms: Option<u64>,
+    },
+    RetryFinished,
     TextDelta {
         delta: String,
     },

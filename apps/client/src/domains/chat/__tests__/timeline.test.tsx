@@ -54,6 +54,24 @@ test("index preparation stays visible across replay and clears on ready or failu
   ).toBe(false);
 });
 
+test("retry progress survives replay and clears when the turn settles", () => {
+  const retry = {
+    type: "retry_waiting",
+    owner: "provider",
+    attempt: 1,
+    limit: 3,
+    delay_ms: 3000,
+  } as const;
+  const events: Event[] = [{ type: "turn_started" }, retry];
+  expect(projectTimeline(frames(events), true).retry).toEqual(retry);
+  expect(
+    projectTimeline(frames([...events, { type: "retry_finished" }]), true).retry,
+  ).toBeUndefined();
+  expect(
+    projectTimeline(frames([...events, { type: "turn_finished", status: "failed" }]), true).retry,
+  ).toBeUndefined();
+});
+
 test("timeline keeps progress, tool batches and parallel child launches in order", () => {
   const read = tool(2, "read", "src/chat.ts");
   const child = {

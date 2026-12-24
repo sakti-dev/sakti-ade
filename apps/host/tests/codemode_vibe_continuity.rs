@@ -259,7 +259,7 @@ mod vibe_cases {
             assert_eq!(
                 transition,
                 match case {
-                    "initial" => "started",
+                    "initial" | "retry" => "started",
                     "replacement" => "replacement",
                     _ => "continued",
                 }
@@ -268,6 +268,17 @@ mod vibe_cases {
             assert!(
                 !raw.contains("private-account-sentinel") && !raw.contains("native-only-sentinel")
             );
+            if case == "retry" {
+                let observed: Vec<String> = sqlx::query_scalar(
+                    "SELECT event FROM context_raw_events WHERE operation_id = ?1 AND json_extract(event, '$.label') = '_session/retrying'",
+                )
+                .bind(&op)
+                .fetch_all(&mut c)
+                .await
+                .unwrap();
+                assert_eq!(observed.len(), 1);
+                assert!(observed[0].contains("Temporary provider failure"));
+            }
             let trace = self.rows();
             let offered: Vec<_> = trace
                 .iter()
@@ -292,6 +303,14 @@ mod vibe_cases {
                 .map(|l| serde_json::from_str(l).unwrap())
                 .collect()
         }
+    }
+
+    #[tokio::test]
+    async fn vibe_retry_stays_in_the_same_acp_prompt() {
+        let app = App::new().await;
+        app.run("retry", None, D::FallbackInitial, None)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

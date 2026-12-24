@@ -27,7 +27,7 @@ model=models[0]
 for line in sys.stdin:
     r=json.loads(line); method=r['type']; data={}
     if method=='get_available_models':data={'models':models}
-    elif method=='set_auto_retry':assert r['enabled'] is False
+    elif method=='set_auto_retry':assert r['enabled'] is True
     elif method=='set_auto_compaction':assert r['enabled'] is True
     elif method=='set_model':model=next(m for m in models if m['id']==r['modelId'])
     elif method=='get_state':

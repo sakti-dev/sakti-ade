@@ -42,7 +42,7 @@ for line in sys.stdin:
     if method=="get_available_models":
         data={"models":[model]}
     elif method=="set_auto_retry":
-        assert r["enabled"] is False
+        assert r["enabled"] is True
     elif method=="set_auto_compaction":
         assert r["enabled"] is True
     elif method=="set_model":
@@ -84,6 +84,19 @@ for line in sys.stdin:
             send({"type":"tool_execution_end",**typo,
                   "isError":not (base/"unexpected-tool-success").exists(),
                   "result":{"content":[{"type":"text","text":"Tool sakaki not found"}]}})
+        if (base/"transient-524").exists():
+            send({"type":"tool_execution_start","toolName":"sakti_codemode"})
+            result=bridge("tools/call",{"name":"sakti_codemode","arguments":{"label":"Save evidence","code":"return 7;"}})
+            assert result["structuredContent"]["status"]=="completed"
+            with (base/"child-tool-effects").open("a") as f:
+                print("once",file=f)
+            send({"type":"tool_execution_end","toolName":"sakti_codemode"})
+            send({"type":"message_end","message":{"role":"assistant","provider":"local","model":"a",
+                  "stopReason":"error","content":[],"errorMessage":"524 status code (no body)"}})
+            send({"type":"turn_end"})
+            send({"type":"agent_end"})
+            send({"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":100,
+                  "errorMessage":"524 status code (no body)"})
         reply="checked once"
     else:
         preset=(base/"preset").read_text()
@@ -106,5 +119,7 @@ for line in sys.stdin:
         history.append({"type":"message","id":f"{len(history):08x}","parentId":history[-1].get("id"),"message":msg})
     session.write_text("".join(json.dumps(m)+"\n" for m in history))
     send({"type":"message_end","message":ans})
+    if child and (base/"transient-524").exists():
+        send({"type":"auto_retry_end","attempt":1,"success":True})
     send({"type":"agent_end"})
     send({"type":"agent_settled"})

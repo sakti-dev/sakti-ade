@@ -556,7 +556,7 @@ pub(super) enum Outcome {
 fn failed(error: RunFailure) -> Outcome {
     use RunErrorCode as E;
     let code = match error.code {
-        E::Unavailable => "harness_unavailable",
+        E::Unavailable | E::StartupBusy => "harness_unavailable",
         E::IndexUnavailable => "index_unavailable",
         E::AuthRequired => "harness_auth_required",
         E::UnsupportedConfiguration => "unsupported_configuration",

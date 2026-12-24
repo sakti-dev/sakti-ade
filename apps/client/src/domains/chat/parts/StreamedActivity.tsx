@@ -414,6 +414,19 @@ export function StreamedActivity(props: {
     </Each>
   );
   const reply = () => timeline().final ?? (timeline().hasText ? "" : props.reply);
+  const status = () => {
+    const { retry, indexing, pausedAt } = timeline();
+    if (retry) {
+      const owner = retry.owner === "host" ? "Retrying launch" : "Provider retry";
+      const count = retry.limit === null ? retry.attempt : retry.attempt + "/" + retry.limit;
+      const delay = retry.delay_ms === null ? "" : " in " + Math.ceil(retry.delay_ms / 1000) + "s";
+      return owner + " " + count + delay;
+    }
+    if (indexing) return "Indexing project…";
+    const workingTime = duration();
+    if (pausedAt) return "Paused for approval" + (workingTime ? " · " + workingTime : "");
+    return workingTime ? "Working for " + workingTime + "…" : "Working…";
+  };
 
   return (
     <View class="gap-2">
@@ -439,15 +452,7 @@ export function StreamedActivity(props: {
         }
       >
         <View class="gap-2">
-          <Text class="border-b border-border pb-2 text-xs text-muted-foreground">
-            {timeline().indexing
-              ? "Indexing project…"
-              : timeline().pausedAt
-                ? "Paused for approval" + (duration() ? " · " + duration() : "")
-                : duration()
-                  ? "Working for " + duration() + "…"
-                  : "Working…"}
-          </Text>
+          <Text class="border-b border-border pb-2 text-xs text-muted-foreground">{status()}</Text>
           {body()}
         </View>
       </If>

@@ -16,6 +16,7 @@ mod preflight;
 pub(crate) mod process;
 pub(crate) mod providers;
 mod registry;
+mod retry;
 pub(crate) mod roles;
 mod turn;
 use acp::session;
@@ -154,7 +155,7 @@ impl Harnesses {
             return Err(E::Cancelled);
         }
         if *n >= 64 {
-            return Err(E::Unavailable);
+            return Err(E::StartupBusy);
         }
         *n += 1;
         self.0.changed.send_replace(*n);
@@ -185,202 +186,252 @@ impl Harnesses {
                 if let Some(grant) = &tools {
                     grant.bind_stop(stop.clone());
                 }
-                let lease = h.lease().map_err(pre)?;
                 let stream = tools
                     .as_ref()
                     .and_then(|grant| grant.chat_stream())
                     .map(|(scope, id, turn)| (h.clone(), scope, id, turn));
                 let job = tokio::spawn(turn::CHAT_STREAM.scope(stream, async move {
-                    let _lease = lease;
-                    let rec = registry::get(&req.selection.configuration.agent_id)
-                        .ok_or_else(|| pre(E::Unavailable))?;
-                    let database = h.0.root.join("host.sqlite3");
-                    let enabled = match tokio::fs::metadata(&database).await {
-                        // Standalone harnesses have no Host database.
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-                        Err(_) => return Err(pre(E::Unavailable)),
-                        Ok(_) => {
-                            let mut db = crate::db::connect_sqlite(
-                                &database,
-                                crate::db::Policy::Observation,
-                            )
-                            .await
-                            .map_err(|_| pre(E::Unavailable))?;
-                            crate::agents::plan_runtime_enabled(&mut db, rec.key())
+                    let mut retry = retry::LaunchRetry::new(
+                        h.0.root.join("host.sqlite3"),
+                        tools.as_ref().and_then(|grant| grant.chat_stream()),
+                        &req.attempt_id,
+                    );
+                    let result = async {
+                        let _lease = loop {
+                            match h.lease() {
+                                Err(E::StartupBusy)
+                                    if tools.as_ref().is_some_and(|grant| grant.is_codemode()) =>
+                                {
+                                    retry
+                                        .wait(stop.clone(), h.0.stop.subscribe())
+                                        .await
+                                        .map_err(pre)?;
+                                }
+                                result => break result.map_err(pre)?,
+                            }
+                        };
+                        let rec = registry::get(&req.selection.configuration.agent_id)
+                            .ok_or_else(|| pre(E::Unavailable))?;
+                        let database = h.0.root.join("host.sqlite3");
+                        let enabled = match tokio::fs::metadata(&database).await {
+                            // Standalone harnesses have no Host database.
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                            Err(_) => return Err(pre(E::Unavailable)),
+                            Ok(_) => {
+                                let mut db = crate::db::connect_sqlite(
+                                    &database,
+                                    crate::db::Policy::Observation,
+                                )
                                 .await
-                                .map_err(|_| pre(E::Unavailable))?
+                                .map_err(|_| pre(E::Unavailable))?;
+                                crate::agents::plan_runtime_enabled(&mut db, rec.key())
+                                    .await
+                                    .map_err(|_| pre(E::Unavailable))?
+                            }
+                        };
+                        if !enabled {
+                            return Err(pre(E::Unavailable));
                         }
-                    };
-                    if !enabled {
-                        return Err(pre(E::Unavailable));
-                    }
-                    if tools.as_ref().is_some_and(|g| g.is_codemode()) {
-                        roles::codemode_ready(rec.key()).map_err(pre)?;
-                    }
-                    if let Some(grant) = &tools {
-                        if grant.review_session().is_some() && !grant.active().await {
-                            return Err(pre(E::PolicyUnsupported));
+                        if tools.as_ref().is_some_and(|g| g.is_codemode()) {
+                            roles::codemode_ready(rec.key()).map_err(pre)?;
                         }
-                        grant
-                            .prepare_index(&h.0.indexes, stop.clone(), h.0.stop.subscribe())
-                            .await
+                        if let Some(grant) = &tools {
+                            if grant.review_session().is_some() && !grant.active().await {
+                                return Err(pre(E::PolicyUnsupported));
+                            }
+                            grant
+                                .prepare_index(&h.0.indexes, stop.clone(), h.0.stop.subscribe())
+                                .await
+                                .map_err(pre)?;
+                        }
+                        let req = if let Some(grant) = &tools {
+                            grant
+                                .prepare_notifications(req)
+                                .await
+                                .map_err(|_| pre(E::Protocol))?
+                        } else {
+                            req
+                        };
+                        let prompt =
+                            if let Some(g) = tools.as_ref().filter(|g| g.is_pi_onboarding()) {
+                                let resumed = g
+                                    .native_plan()
+                                    .is_some_and(|(_, plan)| plan.previous.is_some());
+                                turn::pi_onboarding_input(&req, &h.0.root, resumed)
+                            } else {
+                                turn::text_input(&req, &h.0.root)
+                            }
                             .map_err(pre)?;
-                    }
-                    let req = if let Some(grant) = &tools {
-                        grant
-                            .prepare_notifications(req)
-                            .await
-                            .map_err(|_| pre(E::Protocol))?
-                    } else {
-                        req
-                    };
-                    let prompt = if let Some(g) = tools.as_ref().filter(|g| g.is_pi_onboarding()) {
-                        let resumed = g
-                            .native_plan()
-                            .is_some_and(|(_, plan)| plan.previous.is_some());
-                        turn::pi_onboarding_input(&req, &h.0.root, resumed)
-                    } else {
-                        turn::text_input(&req, &h.0.root)
-                    }
-                    .map_err(pre)?;
-                    let role = roles::Route::admit(&req, rec, tools.as_deref()).map_err(pre)?;
-                    let purpose = match req.purpose {
-                        RunPurpose::Proposal | RunPurpose::Specify
-                            if tools
-                                .as_ref()
-                                .is_some_and(|g| g.review_session() == Some("assessment")) =>
+                        let role = roles::Route::admit(&req, rec, tools.as_deref()).map_err(pre)?;
+                        let purpose = match req.purpose {
+                            RunPurpose::Proposal | RunPurpose::Specify
+                                if tools
+                                    .as_ref()
+                                    .is_some_and(|g| g.review_session() == Some("assessment")) =>
+                            {
+                                Some("assessment")
+                            }
+                            RunPurpose::Plan if tools.is_none() => None,
+                            RunPurpose::Plan => Some("captain"),
+                            RunPurpose::Specify => Some("leader"),
+                            RunPurpose::Worker => Some("worker"),
+                            RunPurpose::Verify => Some("verify"),
+                            RunPurpose::Onboarding => Some("onboarding"),
+                            RunPurpose::Subagent => Some("subagent"),
+                            RunPurpose::Proposal | RunPurpose::SpecificationDraft => None,
+                        };
+                        let input = turn::Input {
+                            capture: purpose.map(|purpose| (req.attempt_id.as_str(), purpose)),
+                            config: &req.selection.configuration,
+                            role,
+                            prompt,
+                            tx: &tx,
+                        };
+                        let mut last = pre(E::Unavailable);
+                        for path in roles::candidates(&h.0.root, rec, role)
+                            .map_err(pre)?
+                            .into_iter()
+                            .take(5)
                         {
-                            Some("assessment")
-                        }
-                        RunPurpose::Plan if tools.is_none() => None,
-                        RunPurpose::Plan => Some("captain"),
-                        RunPurpose::Specify => Some("leader"),
-                        RunPurpose::Worker => Some("worker"),
-                        RunPurpose::Verify => Some("verify"),
-                        RunPurpose::Onboarding => Some("onboarding"),
-                        RunPurpose::Subagent => Some("subagent"),
-                        RunPurpose::Proposal | RunPurpose::SpecificationDraft => None,
-                    };
-                    let input = turn::Input {
-                        capture: purpose.map(|purpose| (req.attempt_id.as_str(), purpose)),
-                        config: &req.selection.configuration,
-                        role,
-                        prompt,
-                        tx: &tx,
-                    };
-                    let mut last = pre(E::Unavailable);
-                    for path in roles::candidates(&h.0.root, rec, role)
-                        .map_err(pre)?
-                        .into_iter()
-                        .take(5)
-                    {
-                        let outcome = if let Some(g) = tools.as_ref().filter(|g| g.is_codemode()) {
-                            // Never downgrade to a native or legacy tool catalog, including on retry.
-                            let ready = match rec.key() {
-                                "pi" => {
-                                    providers::pi::session::exchange_codemode(
+                            let outcome =
+                                if let Some(g) = tools.as_ref().filter(|g| g.is_codemode()) {
+                                    // Never downgrade to a native or legacy tool catalog, including on retry.
+                                    let ready = loop {
+                                        retry.check_claim().map_err(pre)?;
+                                        let outcome = retry::DISPATCH_DEADLINE_MS
+                                            .scope(retry.deadline(), async {
+                                                match rec.key() {
+                                                    "pi" => {
+                                                        providers::pi::session::exchange_codemode(
+                                                            &h.0.root,
+                                                            &req.cwd,
+                                                            rec,
+                                                            &path,
+                                                            &input,
+                                                            (stop.clone(), h.0.stop.subscribe()),
+                                                            g,
+                                                        )
+                                                        .await
+                                                    }
+                                                    "codex" => {
+                                                        providers::codex::exchange_codemode(
+                                                            &h.0.root,
+                                                            &req.cwd,
+                                                            rec,
+                                                            &path,
+                                                            &input,
+                                                            (stop.clone(), h.0.stop.subscribe()),
+                                                            g,
+                                                        )
+                                                        .await
+                                                    }
+                                                    "mistral-vibe" => {
+                                                        session::exchange_codemode(
+                                                            &h.0.root,
+                                                            &req.cwd,
+                                                            rec,
+                                                            &path,
+                                                            &input,
+                                                            stop.clone(),
+                                                            h.0.stop.subscribe(),
+                                                            g,
+                                                        )
+                                                        .await
+                                                    }
+                                                    _ => return Err(pre(E::PolicyUnsupported)),
+                                                }
+                                            })
+                                            .await;
+                                        match outcome {
+                                            Err(failure)
+                                                if failure.code == E::StartupBusy
+                                                    && failure.dispatch
+                                                        == DispatchState::NotDispatched =>
+                                            {
+                                                retry
+                                                    .wait(stop.clone(), h.0.stop.subscribe())
+                                                    .await
+                                                    .map_err(pre)?;
+                                                g.confirm_index().await.map_err(pre)?;
+                                                if !g.active().await {
+                                                    return Err(pre(E::Cancelled));
+                                                }
+                                            }
+                                            result => break result?,
+                                        }
+                                    };
+                                    return ready
+                                        .completion
+                                        .ok_or_else(|| turn::fail(E::Protocol, true));
+                                } else if rec.key() == "codex" {
+                                    providers::codex::exchange(
                                         &h.0.root,
                                         &req.cwd,
                                         rec,
                                         &path,
-                                        &input,
+                                        Some(&input),
                                         (stop.clone(), h.0.stop.subscribe()),
-                                        g,
+                                        tools.as_ref(),
                                     )
-                                    .await?
-                                }
-                                "codex" => {
-                                    providers::codex::exchange_codemode(
+                                    .await
+                                } else if rec.key() == "pi" {
+                                    providers::pi::session::exchange(
                                         &h.0.root,
                                         &req.cwd,
                                         rec,
                                         &path,
-                                        &input,
+                                        Some(&input),
                                         (stop.clone(), h.0.stop.subscribe()),
-                                        g,
+                                        tools.as_ref(),
                                     )
-                                    .await?
-                                }
-                                "mistral-vibe" => {
-                                    session::exchange_codemode(
+                                    .await
+                                } else {
+                                    session::exchange_inner(
                                         &h.0.root,
                                         &req.cwd,
                                         rec,
                                         &path,
-                                        &input,
+                                        Some(&input),
                                         stop.clone(),
                                         h.0.stop.subscribe(),
-                                        g,
+                                        None,
+                                        tools.as_ref(),
+                                        None,
                                     )
-                                    .await?
+                                    .await
+                                };
+                            match outcome {
+                                Ok(v) => {
+                                    return v
+                                        .completion
+                                        .ok_or_else(|| turn::fail(E::Protocol, true));
                                 }
-                                _ => return Err(pre(E::PolicyUnsupported)),
-                            };
-                            return ready
-                                .completion
-                                .ok_or_else(|| turn::fail(E::Protocol, true));
-                        } else if rec.key() == "codex" {
-                            providers::codex::exchange(
-                                &h.0.root,
-                                &req.cwd,
-                                rec,
-                                &path,
-                                Some(&input),
-                                (stop.clone(), h.0.stop.subscribe()),
-                                tools.as_ref(),
-                            )
-                            .await
-                        } else if rec.key() == "pi" {
-                            providers::pi::session::exchange(
-                                &h.0.root,
-                                &req.cwd,
-                                rec,
-                                &path,
-                                Some(&input),
-                                (stop.clone(), h.0.stop.subscribe()),
-                                tools.as_ref(),
-                            )
-                            .await
-                        } else {
-                            session::exchange_inner(
-                                &h.0.root,
-                                &req.cwd,
-                                rec,
-                                &path,
-                                Some(&input),
-                                stop.clone(),
-                                h.0.stop.subscribe(),
-                                None,
-                                tools.as_ref(),
-                                None,
-                            )
-                            .await
-                        };
-                        match outcome {
-                            Ok(v) => {
-                                return v.completion.ok_or_else(|| turn::fail(E::Protocol, true));
-                            }
-                            Err(e)
-                                if e.dispatch == DispatchState::NotDispatched
-                                    && role.is_none()
-                                    && matches!(
-                                        e.code,
-                                        E::Protocol
-                                            | E::Timeout
-                                            | E::Unavailable
-                                            | E::PolicyUnsupported
-                                    ) =>
-                            {
-                                if last.code != E::PolicyUnsupported
-                                    || e.code == E::PolicyUnsupported
+                                Err(e)
+                                    if e.dispatch == DispatchState::NotDispatched
+                                        && role.is_none()
+                                        && matches!(
+                                            e.code,
+                                            E::Protocol
+                                                | E::Timeout
+                                                | E::Unavailable
+                                                | E::PolicyUnsupported
+                                        ) =>
                                 {
-                                    last = e;
+                                    if last.code != E::PolicyUnsupported
+                                        || e.code == E::PolicyUnsupported
+                                    {
+                                        last = e;
+                                    }
                                 }
+                                Err(e) => return Err(e),
                             }
-                            Err(e) => return Err(e),
                         }
+                        Err(last)
                     }
-                    Err(last)
+                    .await;
+                    let shutting_down = *h.0.stop.borrow();
+                    retry.finish(result.is_ok(), shutting_down).await;
+                    result
                 }));
                 // If the job panicked, dispatch cannot be disproved.
                 job.await

@@ -9,7 +9,9 @@ use super::{self as pi, config, wire as pi_wire};
 use crate::plan::native::{
     InstructionDelivery, NativePlan, PiPreOffer, TurnObservation, UsageSample,
 };
-use sakti_protocol::{AgentAvailability, AgentDescriptor, AgentModel, AgentOption};
+use sakti_protocol::{
+    AgentAvailability, AgentDescriptor, AgentModel, AgentOption, CodemodeWsEvent, RetryOwner,
+};
 use sakti_runtime_contract::{
     RunCompletion, RunErrorCode as E, RunFailure, prompts::tools::NO_SAKTI_TOOLS,
 };
@@ -291,6 +293,10 @@ pub(crate) fn admit_codemode_event(event: &Value) -> bool {
 
 const THINKING: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
+// Pi announces an automatic retry synchronously after the failed attempt settles, so a
+// provisionally failed attempt waits this long for `auto_retry_start` before it settles.
+const RETRY_SETTLE_PROBE: Duration = Duration::from_secs(2);
+
 struct Rpc {
     trace: Option<crate::db::conversation_context::raw::AdapterTrace>,
     code_only: bool,
@@ -299,12 +305,38 @@ struct Rpc {
     budget: pi_wire::Budget,
     persistent: bool,
     compaction: bool,
+    // The runtime accepted `set_auto_retry`. A runtime that rejects it keeps the old
+    // immediate terminal outcome instead of waiting for events it never emits.
+    retry: bool,
+    // True between an announced retry and its terminal outcome, so progress is published
+    // once and cleared exactly once, including when Stop interrupts the wait.
+    retrying: bool,
 }
 
 impl Rpc {
     async fn read(&mut self) -> Result<Value, E> {
         let line = self.budget.read(&mut self.output).await?;
         serde_json::from_slice(&line).map_err(|_| E::Protocol)
+    }
+
+    fn finish_retry(&mut self) {
+        if std::mem::take(&mut self.retrying) {
+            crate::harnesses::turn::emit_retry(CodemodeWsEvent::RetryFinished);
+        }
+    }
+
+    /// Send one command and report whether the runtime accepted it. A rejected command is
+    /// a capability answer, not a fault: older Pi builds have no automatic retry.
+    async fn flag(&mut self, command: &str, mut value: Value) -> Result<bool, E> {
+        let id = uuid::Uuid::new_v4().to_string();
+        value["id"] = json!(id);
+        value["type"] = json!(command);
+        pi_wire::send(&mut self.input, &value).await?;
+        let reply = self.read().await?;
+        if reply["type"] != "response" || reply["id"] != id || reply["command"] != command {
+            return Err(E::Protocol);
+        }
+        Ok(reply["success"] == true)
     }
 
     async fn call(&mut self, command: &str, mut value: Value) -> Result<Value, E> {
@@ -392,10 +424,33 @@ impl Rpc {
         let mut output_bytes = 0;
         let mut tool_executed = false;
         let mut rejected_calls = BTreeMap::new();
+        // A failed model request is provisional: Pi may still retry it in this same session.
+        // The turn only settles once the harness declines, exhausts, or stops retrying.
+        let mut failure: Option<(E, Option<String>)> = None;
+        let mut buffered: Option<Value> = None;
+        let surface = |code: E, detail: Option<String>| {
+            if let Some(detail) = detail
+                && (matches!(input.role, Some(roles::Route::Subagent)) || code == E::ProviderFailed)
+                && let Some((_, plan)) = tools.and_then(|grant| grant.native_plan())
+            {
+                let _ = plan.provider_error_detail.set(detail);
+            }
+            code
+        };
         loop {
-            let event = self.read().await?;
+            let event = match buffered.take() {
+                Some(event) => event,
+                None => self.read().await?,
+            };
             if let Some(t) = &self.trace {
-                pi_wire::observe(t, &event, explicit_settle, state);
+                pi_wire::observe(
+                    t,
+                    &event,
+                    explicit_settle,
+                    self.retry,
+                    failure.is_some(),
+                    state,
+                );
             }
             let kind = event["type"].as_str();
             let tool_id = event["toolCallId"].as_str();
@@ -475,6 +530,8 @@ impl Rpc {
                     }
                     streamed.push_str(text);
                     if !text.is_empty() {
+                        // The recovered attempt is streaming: retry progress no longer applies.
+                        self.finish_retry();
                         crate::harnesses::turn::emit_text(input.tx, text.into())
                             .await
                             .map_err(|_| E::Cancelled)?;
@@ -498,13 +555,18 @@ impl Rpc {
                         Some("stop") => {}
                         Some("error") => {
                             let error = &message["errorMessage"];
-                            if matches!(input.role, Some(roles::Route::Subagent))
-                                && let Some((_, plan)) = tools.and_then(|grant| grant.native_plan())
-                                && let Some(detail) = pi_wire::error_detail(error)
+                            let code = pi_wire::error(error);
+                            let detail = pi_wire::error_detail(error);
+                            if !self.retry
+                                || matches!(code, E::AuthRequired | E::SubscriptionInactive)
                             {
-                                let _ = plan.provider_error_detail.set(detail);
+                                // Nothing will retry this request upstream: keep the immediate
+                                // terminal outcome and its actionable code.
+                                self.finish_retry();
+                                return Err(surface(code, detail));
                             }
-                            return Err(pi_wire::error(error));
+                            failure = Some((code, detail));
+                            continue;
                         }
                         Some("aborted") => return Err(E::Cancelled),
                         _ => return Err(E::Protocol),
@@ -528,8 +590,84 @@ impl Rpc {
                     }
                     tool_executed = true;
                 }
-                Some("agent_end") if !explicit_settle => break,
-                Some("agent_settled") => break,
+                Some("agent_end") if !explicit_settle => {
+                    // Keep the provisional failure: a following `agent_settled` must settle
+                    // with its native cause instead of reporting an empty success.
+                    let Some((code, detail)) = failure.clone() else {
+                        break;
+                    };
+                    // Pi emits `auto_retry_start` right after the failed attempt's `agent_end`.
+                    // Wait for it instead of settling a turn the harness is about to continue.
+                    match timeout(RETRY_SETTLE_PROBE, self.read()).await {
+                        Ok(Ok(next)) => buffered = Some(next),
+                        Ok(Err(_)) | Err(_) => {
+                            self.finish_retry();
+                            if let Some(t) = &self.trace {
+                                pi_wire::settled(t);
+                            }
+                            return Err(surface(code, detail));
+                        }
+                    }
+                }
+                Some("agent_settled") => {
+                    if let Some((code, detail)) = failure.take() {
+                        self.finish_retry();
+                        return Err(surface(code, detail));
+                    }
+                    break;
+                }
+                Some("auto_retry_start") => {
+                    let retry = pi_wire::retry_started(&event);
+                    let cause = pi_wire::error_detail(&event["errorMessage"]).unwrap_or_default();
+                    tracing::info!(
+                        event = "provider_retry_waiting",
+                        provider = "pi",
+                        attempt = retry.attempt,
+                        limit = retry.limit,
+                        delay_ms = retry.delay_ms,
+                        cause = %cause,
+                        attempt_id = input.capture.map(|(id, _)| id),
+                        "Pi retries the model request in this session; the turn stays open"
+                    );
+                    self.retrying = true;
+                    crate::harnesses::turn::emit_retry(CodemodeWsEvent::RetryWaiting {
+                        owner: RetryOwner::Provider,
+                        attempt: retry.attempt,
+                        limit: retry.limit,
+                        delay_ms: retry.delay_ms,
+                    });
+                }
+                Some("auto_retry_end") => {
+                    self.finish_retry();
+                    if pi_wire::retry_recovered(&event) {
+                        // A successful retry supersedes the failure this attempt reported.
+                        failure = None;
+                        tracing::info!(
+                            event = "provider_retry_recovered",
+                            provider = "pi",
+                            attempt = event["attempt"].as_u64(),
+                            attempt_id = input.capture.map(|(id, _)| id),
+                            "Pi recovered the model request inside the same turn"
+                        );
+                    } else {
+                        // Exhausted: this is the native terminal outcome of the model request.
+                        let error = &event["finalError"];
+                        let code = pi_wire::error(error);
+                        let detail = pi_wire::error_detail(error);
+                        tracing::warn!(
+                            event = "provider_retry_exhausted",
+                            provider = "pi",
+                            attempt = event["attempt"].as_u64(),
+                            cause = %detail.as_deref().unwrap_or_default(),
+                            attempt_id = input.capture.map(|(id, _)| id),
+                            "Pi exhausted its native retries; settling with the native cause"
+                        );
+                        if let Some(t) = &self.trace {
+                            pi_wire::settled(t);
+                        }
+                        return Err(surface(code, detail));
+                    }
+                }
                 Some("response" | "extension_ui_request") | None => return Err(E::Protocol),
                 _ => {}
             }
@@ -638,7 +776,16 @@ async fn describe(rpc: &mut Rpc, record: &Record) -> Result<AgentDescriptor, E> 
 }
 
 async fn configure(rpc: &mut Rpc, input: &Input<'_>) -> Result<Value, E> {
-    rpc.call("set_auto_retry", json!({"enabled":false})).await?;
+    // Temporary upstream failures stay inside this session instead of ending the turn.
+    // A rejected command is an older runtime without native retry: keep the terminal path.
+    rpc.retry = rpc.flag("set_auto_retry", json!({"enabled":true})).await?;
+    tracing::info!(
+        event = "provider_retry_capability",
+        provider = "pi",
+        native_retry = rpc.retry,
+        attempt_id = input.capture.map(|(id, _)| id),
+        "Pi automatic retry capability probed"
+    );
     rpc.call("set_auto_compaction", json!({"enabled":rpc.persistent}))
         .await?;
     if let Some(model) = input.config.model.as_deref() {
@@ -990,6 +1137,8 @@ async fn exchange_inner(
         budget: pi_wire::Budget::default(),
         persistent: opted_in,
         compaction: false,
+        retry: false,
+        retrying: false,
     };
     if let Some(bridge) = &bridge {
         bridge.bind(tree.child.id().ok_or_else(|| pre(E::Protocol))?);
@@ -1166,7 +1315,15 @@ async fn exchange_inner(
         grant.revoke();
     }
     drop(bridge);
+    // A cancelled turn may have been interrupted inside a native retry wait: clear the
+    // progress it published and tell Pi to abandon the pending retry before the abort.
+    rpc.finish_retry();
     if matches!(result, Err(E::Cancelled | E::Timeout)) {
+        let _ = timeout(
+            Duration::from_millis(200),
+            pi_wire::send(&mut rpc.input, &json!({"type":"abort_retry"})),
+        )
+        .await;
         let _ = timeout(
             Duration::from_millis(200),
             pi_wire::send(&mut rpc.input, &json!({"type":"abort"})),

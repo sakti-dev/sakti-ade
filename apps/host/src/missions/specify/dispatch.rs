@@ -52,7 +52,7 @@ impl End {
             Self::Fail(code, d) => (
                 "failed",
                 Some(match code {
-                    E::Unavailable => "harness_unavailable",
+                    E::Unavailable | E::StartupBusy => "harness_unavailable",
                     E::IndexUnavailable => "index_unavailable",
                     E::AuthRequired => "harness_auth_required",
                     E::UnsupportedConfiguration => "unsupported_configuration",

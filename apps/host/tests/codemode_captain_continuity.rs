@@ -47,7 +47,7 @@ model=models[0]
 for line in sys.stdin:
     r=json.loads(line); method=r['type']; data={}
     if method=='get_available_models':data={'models':models}
-    elif method=='set_auto_retry':assert r['enabled'] is False
+    elif method=='set_auto_retry':assert r['enabled'] is True
     elif method=='set_auto_compaction':assert r['enabled'] is True
     elif method=='set_model':model=next(m for m in models if m['id']==r['modelId'])
     elif method=='get_state':
@@ -72,6 +72,7 @@ for line in sys.stdin:
             send({'type':'tool_execution_start','toolName':'sakti_codemode'})
             result=bridge('tools/call',{'name':'sakti_codemode','arguments':{'label':'Check current project scope','code':script}})
             assert result['structuredContent']['status']=='completed',result
+            with (base/'tool-runs').open('a') as f:f.write('run\n')
             send({'type':'tool_execution_end','toolName':'sakti_codemode'})
         if (base/'stage-proposal').exists():
             script="const list=await project.list({});const p=list.projects[0];const result=await mission.propose({brief:{title:'One proposal',objective:'Review one change',constraints:[],acceptance_criteria:['One'],exploration_ids:[]},projects:[{project_id:p.project_id,base_branch:'refs/heads/main'}]});if(!result.staged)throw Error('not staged');return 'proposal staged';"
@@ -79,6 +80,31 @@ for line in sys.stdin:
             result=bridge('tools/call',{'name':'sakti_codemode','arguments':{'label':'Stage one proposal','code':script}})
             assert result['structuredContent']['status']=='completed',result
             send({'type':'tool_execution_end','toolName':'sakti_codemode'})
+        # Recorded Pi 1.11.0 wire order: the failed attempt settles before the retry is announced.
+        if (base/'retry-exhaust').exists():
+            fail={'role':'assistant','provider':'local','model':model['id'],'stopReason':'error',
+                  'content':[],'errorMessage':'524 status code (no body)'}
+            for attempt in (1,2):
+                send({'type':'message_end','message':fail})
+                send({'type':'turn_end'})
+                send({'type':'agent_end'})
+                send({'type':'auto_retry_start','attempt':attempt,'maxAttempts':3,'delayMs':100,
+                      'errorMessage':'524 status code (no body)'})
+            send({'type':'message_end','message':fail})
+            send({'type':'turn_end'})
+            send({'type':'agent_end'})
+            send({'type':'auto_retry_end','success':False,'attempt':3,
+                  'finalError':'524 status code (no body)'})
+            send({'type':'agent_settled'})
+            continue
+        failed=(base/'retry-524').exists()
+        if failed:
+            send({'type':'message_end','message':{'role':'assistant','provider':'local','model':model['id'],
+                  'stopReason':'error','content':[],'errorMessage':'524 status code (no body)'}})
+            send({'type':'turn_end'})
+            send({'type':'agent_end'})
+            send({'type':'auto_retry_start','attempt':1,'maxAttempts':3,'delayMs':150,
+                  'errorMessage':'524 status code (no body)'})
         response='ack '+model['id']
         ans={'role':'assistant','provider':'local','model':model['id'],'stopReason':'stop','content':[{'type':'text','text':response}]}
         for entry in ({'role':'user','content':[{'type':'text','text':msg}]},ans):
@@ -86,6 +112,8 @@ for line in sys.stdin:
         session.write_text(''.join(json.dumps(item)+'\n' for item in history))
         send({'type':'message_end','message':ans})
         send({'type':'agent_end'})
+        if failed:
+            send({'type':'auto_retry_end','success':True,'attempt':1})
         send({'type':'agent_settled'})
 "#;
 fn install(case: &Case) {
@@ -159,6 +187,105 @@ async fn stop_targets_only_the_running_captain_turn_and_releases_admission() {
     assert_eq!(
         send(&host, MODEL_A, "follow-up").await["status"],
         "completed"
+    );
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn pi_524_after_a_tool_result_retries_inside_one_logical_turn() {
+    let case = Case::new();
+    install(&case);
+    let host = Host::start(&case).await;
+    assert_eq!(
+        host.post("/v1/agents/pi/probe", &Value::Null, 200).await["status"],
+        "ready"
+    );
+    fs::write(case.0.join("scope-check"), "return 'read once';").unwrap();
+    fs::write(case.0.join("retry-524"), "").unwrap();
+    let turn = send(&host, MODEL_A, "read once then answer").await;
+    assert_eq!(turn["status"], "completed", "{turn}");
+    assert_eq!(turn["assistant_text"], "ack a");
+    // One prompt and one tool execution: the retry belongs to the same logical turn.
+    assert_eq!(log(&case).len(), 1, "{:?}", log(&case));
+    assert_eq!(
+        fs::read_to_string(case.0.join("tool-runs")).unwrap(),
+        "run\n"
+    );
+    let frames = host.get("/v1/chat-stream/plan/captain").await["events"].clone();
+    let frames = frames.as_array().unwrap();
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame["turn_id"] == turn["request_id"])
+    );
+    let waiting = frames
+        .iter()
+        .position(|frame| frame["event"]["type"] == "retry_waiting")
+        .expect("retry progress");
+    assert_eq!(
+        frames[waiting]["event"],
+        json!({"type": "retry_waiting", "owner": "provider", "attempt": 1, "limit": 3, "delay_ms": 150})
+    );
+    let finished = frames
+        .iter()
+        .position(|frame| frame["event"]["type"] == "retry_finished")
+        .expect("retry progress cleared");
+    let answer = frames
+        .iter()
+        .position(|frame| {
+            frame["event"]["type"] == "text_delta" && frame["event"]["delta"] == "ack a"
+        })
+        .expect("recovered answer");
+    assert!(waiting < finished && finished < answer);
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| frame["event"]["type"] == "retry_waiting")
+            .count(),
+        1
+    );
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn pi_exhausted_retries_settle_once_with_the_native_provider_cause() {
+    let case = Case::new();
+    install(&case);
+    let host = Host::start(&case).await;
+    assert_eq!(
+        host.post("/v1/agents/pi/probe", &Value::Null, 200).await["status"],
+        "ready"
+    );
+    fs::write(case.0.join("retry-exhaust"), "").unwrap();
+    let turn = send(&host, MODEL_A, "fail after retrying").await;
+    assert_eq!(turn["status"], "failed", "{turn}");
+    assert_eq!(turn["error_code"], "harness_failed", "{turn}");
+    assert_eq!(log(&case).len(), 1, "{:?}", log(&case));
+    let frames = host.get("/v1/chat-stream/plan/captain").await["events"].clone();
+    let frames = frames.as_array().unwrap();
+    let attempts: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["event"]["type"] == "retry_waiting")
+        .map(|frame| frame["event"]["attempt"].clone())
+        .collect();
+    assert_eq!(attempts, [json!(1), json!(2)]);
+    let finished = frames
+        .iter()
+        .rposition(|frame| frame["event"]["type"] == "retry_finished")
+        .expect("progress cleared");
+    let terminal = frames
+        .iter()
+        .position(|frame| frame["event"]["type"] == "turn_finished")
+        .expect("terminal outcome");
+    assert!(finished < terminal);
+    assert_eq!(frames[terminal]["event"]["status"], "failed");
+    assert_eq!(frames[terminal]["event"]["error"], "provider_failed");
+    assert!(
+        frames[terminal]["event"]["error_detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("524")),
+        "{}",
+        frames[terminal]["event"]
     );
     host.stop().await;
 }

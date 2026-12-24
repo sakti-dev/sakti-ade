@@ -248,7 +248,7 @@ async fn check_tree(
 
 pub(super) fn code(e: Code) -> &'static str {
     match e {
-        Code::Unavailable => "runtime_unavailable",
+        Code::Unavailable | Code::StartupBusy => "runtime_unavailable",
         Code::AuthRequired => "auth_required",
         Code::PolicyUnsupported => "policy_unsupported",
         Code::UnsupportedConfiguration => "unsupported_configuration",

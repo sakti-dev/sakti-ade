@@ -137,7 +137,7 @@ impl Harnesses {
                         status = match f.code {
                             E::AuthRequired => S::AuthRequired,
                             E::PolicyUnsupported => S::PolicyUnsupported,
-                            E::Unavailable => S::Unavailable,
+                            E::Unavailable | E::StartupBusy => S::Unavailable,
                             E::Cancelled => return Err("store_unavailable".into()),
                             _ => S::Incompatible,
                         };

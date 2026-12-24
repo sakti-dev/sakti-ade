@@ -1,5 +1,7 @@
 use super::super::super::super::toolkits::Grant;
 use super::{Client, E, Frame, Policy, Wire, token};
+use crate::harnesses::turn::emit_retry;
+use sakti_protocol::{CodemodeWsEvent, RetryOwner};
 use sakti_runtime_contract::RunEvent;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -28,6 +30,25 @@ pub(crate) fn allowed_item_type(item: &Value) -> bool {
     )
 }
 
+pub(super) fn retry_counts(message: &str, previous: u32) -> (u32, Option<u32>) {
+    let fraction = message.split_once('/').and_then(|(left, right)| {
+        let attempt: u32 = left
+            .trim_end()
+            .rsplit(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()?;
+        let limit: u32 = right
+            .trim_start()
+            .split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()?;
+        (attempt > 0 && attempt <= limit).then_some((attempt, Some(limit)))
+    });
+    fraction.unwrap_or((previous.saturating_add(1), None))
+}
+
 struct Active<'a> {
     thread: &'a str,
     id: Option<String>,
@@ -39,6 +60,7 @@ struct Active<'a> {
     summary_bytes: usize,
     continuity: bool,
     compaction: Option<String>,
+    retry: u32,
 }
 
 impl Active<'_> {
@@ -195,6 +217,22 @@ impl Active<'_> {
                 if p["willRetry"] != true || code != E::ProviderFailed {
                     return Err(code);
                 }
+                let (attempt, limit) =
+                    retry_counts(error["message"].as_str().unwrap_or_default(), self.retry);
+                self.retry = attempt;
+                tracing::info!(
+                    event = "provider_retry_waiting",
+                    provider = "codex",
+                    attempt,
+                    limit,
+                    turn_id = self.id.as_deref()
+                );
+                emit_retry(CodemodeWsEvent::RetryWaiting {
+                    owner: RetryOwner::Provider,
+                    attempt,
+                    limit,
+                    delay_ms: None,
+                });
             }
             "item/started" | "item/completed" => {
                 let item = &p["item"];
@@ -262,6 +300,10 @@ impl Active<'_> {
                     );
                 }
                 self.text.push_str(fragment);
+                if !fragment.is_empty() && self.retry != 0 {
+                    self.retry = 0;
+                    emit_retry(CodemodeWsEvent::RetryFinished);
+                }
                 // Before the start reply, buffer without publishing text.
                 if self.accepted
                     && !fragment.is_empty()
@@ -394,6 +436,7 @@ impl Client {
             summary_bytes: 0,
             continuity: self.continuity,
             compaction: None,
+            retry: 0,
         };
         loop {
             match self.next_in_turn(io).await? {

@@ -196,7 +196,7 @@ impl Tree {
         });
         let child = match spawned {
             Ok(child) => child,
-            Err(_) => {
+            Err(error) => {
                 if let Some(active) = scope {
                     active.block();
                     // A failed exec handshake can have a bound or unbound
@@ -205,6 +205,12 @@ impl Tree {
                         let _ = active.close();
                     }
                     return Err(Code::Cancelled);
+                }
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) {
+                    return Err(Code::StartupBusy);
                 }
                 return Err(Code::Unavailable);
             }

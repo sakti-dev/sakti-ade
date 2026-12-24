@@ -2,6 +2,22 @@
 //! same Wire/Client used by every production adapter. No process or login.
 use super::*;
 
+#[test]
+fn retry_notice_uses_reported_counts_when_available() {
+    assert_eq!(
+        super::turn::retry_counts("Reconnecting... 2 / 5", 1),
+        (2, Some(5))
+    );
+    assert_eq!(
+        super::turn::retry_counts("Waiting for connection", 2),
+        (3, None)
+    );
+    assert_eq!(
+        super::turn::retry_counts("Reconnecting... 8/2", 0),
+        (1, None)
+    );
+}
+
 fn owner() -> Owner {
     Owner::Login {
         user: "u".into(),

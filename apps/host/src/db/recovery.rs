@@ -3,7 +3,7 @@ use std::path::Path;
 
 use reylo::sqlx::{self, Connection as _};
 
-use super::{Policy, activity, codemode, connect_sqlite};
+use super::{Policy, activity, codemode, connect_sqlite, dispatch_retry};
 
 pub(crate) async fn recover_services(root: &Path) -> Result<(), String> {
     recover(root)
@@ -37,6 +37,10 @@ async fn recover(root: &Path) -> sqlx::Result<()> {
         .await?;
 
     codemode::bash_output::recover(&mut tx, root).await?;
+
+    // An unfinished pre-dispatch wait keeps its row and its budget, but a restart
+    // grants it no dispatch authority; only its own exact resume re-admits it.
+    dispatch_retry::park(&mut tx, activity::now()).await?;
 
     let ended_ms =
         i64::try_from(activity::now()).map_err(|error| sqlx::Error::Encode(Box::new(error)))?;

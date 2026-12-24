@@ -281,3 +281,27 @@ async fn mistyped_tool_is_recoverable_but_unauthorized_success_is_not() {
         h.stop().await;
     }
 }
+
+#[tokio::test]
+async fn pi_native_retry_keeps_the_completed_tool_result_in_the_same_turn() {
+    let c = Case::new();
+    prepare(&c, "general", true);
+    fs::write(c.0.join("transient-524"), "").unwrap();
+    let h = start(&c).await;
+    let plan = h
+        .poll("/v1/plan", |v| v["turns"][0]["status"] == "completed")
+        .await;
+    assert_eq!(plan["turns"][0]["assistant_text"], "child delivered");
+    assert_eq!(
+        fs::read_to_string(c.0.join("offered"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(
+        fs::read_to_string(c.0.join("child-tool-effects")).unwrap(),
+        "once\n"
+    );
+    h.stop().await;
+}

@@ -23,7 +23,10 @@ if len(sys.argv) == 2 and sys.argv[1] == "pi":
         req = json.loads(line)
         command = req["type"]
         model = {"provider": "openai", "id": "selected"}
-        if command in ("set_auto_retry", "set_auto_compaction"):
+        if command == "set_auto_retry":
+            assert req["enabled"] is True
+            data = {}
+        elif command == "set_auto_compaction":
             assert req["enabled"] is False
             data = {}
         elif command == "get_available_models":

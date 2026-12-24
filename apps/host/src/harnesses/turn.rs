@@ -72,6 +72,46 @@ pub(super) fn emit_thought_summary(delta: &str) {
     });
 }
 
+pub(super) fn emit_retry(event: sakti_protocol::CodemodeWsEvent) {
+    let _ = CHAT_STREAM.try_with(|stream| {
+        if let Some((host, scope, id, turn_id)) = stream {
+            host.ws_publish(*scope, id, turn_id, event);
+        }
+    });
+}
+
+pub(super) async fn wait_for_launch_retry(
+    operation: &str,
+    attempt: u32,
+    not_before_ms: u64,
+    stop: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), E> {
+    use sakti_protocol::{CodemodeWsEvent, RetryOwner};
+    let delay_ms = 3000 * u64::from(attempt);
+    tracing::info!(
+        event = "host_dispatch_retry_waiting",
+        operation,
+        attempt,
+        delay_ms
+    );
+    emit_retry(CodemodeWsEvent::RetryWaiting {
+        owner: RetryOwner::Host,
+        attempt,
+        limit: Some(3),
+        delay_ms: Some(delay_ms),
+    });
+    tokio::select! {
+        biased;
+        _ = stopped(stop) => Err(E::Cancelled),
+        _ = stopped(shutdown) => Err(E::Cancelled),
+        _ = tokio::time::sleep(super::retry::remaining(not_before_ms)) => {
+            emit_retry(CodemodeWsEvent::RetryFinished);
+            Ok(())
+        }
+    }
+}
+
 pub(super) async fn stopped(mut rx: watch::Receiver<bool>) {
     loop {
         if *rx.borrow_and_update() {

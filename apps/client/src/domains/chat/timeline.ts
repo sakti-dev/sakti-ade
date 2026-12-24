@@ -40,6 +40,7 @@ export function projectTimeline(
   let lastText: TextRow | undefined;
   let ended: number | undefined;
   let indexing = false;
+  let retry: Extract<StreamFrame["event"], { type: "retry_waiting" }> | undefined;
 
   for (const frame of frames) {
     const { event } = frame;
@@ -50,6 +51,12 @@ export function projectTimeline(
         break;
       case "index_ready":
         indexing = false;
+        break;
+      case "retry_waiting":
+        retry = event;
+        break;
+      case "retry_finished":
+        retry = undefined;
         break;
       case "text_delta":
       case "thinking_delta": {
@@ -139,6 +146,7 @@ export function projectTimeline(
       }
       case "turn_finished":
         ended = frame.ts_ms;
+        retry = undefined;
         break;
     }
   }
@@ -190,6 +198,7 @@ export function projectTimeline(
     started: frames[0]?.ts_ms,
     ended,
     indexing: running && indexing,
+    retry: running && ended === undefined ? retry : undefined,
     pausedAt: rows.flatMap((row) =>
       row.kind === "approval" && row.approval.status === "pending" ? [row.created] : [],
     )[0],

@@ -3,6 +3,7 @@ src/agents/queries	src/agents/agent_queries.rs
 src/conversations/activity/queries	src/conversations/activity/queries.rs
 src/toolkits/codemode/store/queries	src/toolkits/codemode/store/queries.rs
 src/conversations/context/context_queries	src/conversations/context/context_queries.rs
+src/db/dispatch_retry_queries	src/db/dispatch_retry_queries.rs
 src/db/recovery_queries	src/db/recovery_queries.rs
 src/missions/diffs/queries	src/missions/diffs/queries.rs
 src/missions/lifecycle/queries	src/missions/lifecycle/queries.rs

@@ -1,6 +1,7 @@
 //! One bounded JSON-RPC conversation with no delegated fs, terminal or MCP capabilities.
 
 pub(super) mod session;
+use sakti_protocol::{CodemodeWsEvent, RetryOwner};
 use sakti_runtime_contract::RunErrorCode as Code;
 use serde_json::{Value, json};
 use tokio::{
@@ -12,6 +13,8 @@ use tokio::{
 pub(super) struct Rpc {
     pub(super) trace: Option<crate::db::conversation_context::raw::AdapterTrace>,
     trace_request: Option<u64>,
+    prompt_request: Option<u64>,
+    retries: u32,
     bridge_mirrors: std::collections::BTreeSet<String>,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
@@ -27,6 +30,8 @@ impl Rpc {
         Self {
             trace: None,
             trace_request: None,
+            prompt_request: None,
+            retries: 0,
             bridge_mirrors: Default::default(),
             input: i,
             output: BufReader::new(o),
@@ -55,6 +60,8 @@ impl Rpc {
         let frame = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         self.send(&frame).await?;
         self.trace_request = None;
+        self.prompt_request = (method == "session/prompt").then_some(id);
+        self.retries = 0;
         self.bridge_mirrors.clear();
         if method == "session/prompt"
             && let Some(t) = &self.trace
@@ -134,6 +141,40 @@ impl Rpc {
                         &resp,
                     );
                 }
+            } else if m == "_session/retrying"
+                && self.prompt_request == Some(id)
+                && self.session_id.is_some()
+                && msg["params"]["sessionId"].as_str() == self.session_id.as_deref()
+                && msg["params"]["category"].is_string()
+            {
+                // Vibe 3.2.1 reports category and detail, without a limit or delay.
+                self.retries = self.retries.saturating_add(1).min(512);
+                let detail = msg["params"]["detail"]
+                    .as_str()
+                    .map(crate::db::conversation_context::raw::diagnostic_text);
+                tracing::info!(
+                    event = "provider_retry_waiting",
+                    provider = "mistral-vibe",
+                    attempt = self.retries,
+                    cause = detail.as_deref(),
+                );
+                if let Some(t) = &self.trace {
+                    t.record(
+                        "adapter",
+                        "runtime_to_host",
+                        "runtime_event",
+                        m,
+                        None,
+                        None,
+                        &json!({"attempt": self.retries, "detail": detail}),
+                    );
+                }
+                super::turn::emit_retry(CodemodeWsEvent::RetryWaiting {
+                    owner: RetryOwner::Provider,
+                    attempt: self.retries,
+                    limit: None,
+                    delay_ms: None,
+                });
             } else if m == "session/update"
                 && self.session_id.is_some()
                 && msg["params"]["sessionId"].as_str() == self.session_id.as_deref()
@@ -155,6 +196,7 @@ impl Rpc {
                         }
                     }
                     Some("agent_message_chunk") if u["content"]["type"] == "text" => {
+                        self.finish_retry();
                         return Ok(Frame::Text(
                             u["content"]["text"]
                                 .as_str()
@@ -169,6 +211,9 @@ impl Rpc {
         }
         if msg["id"].as_u64() != Some(id) {
             return Err(Code::Protocol);
+        }
+        if self.prompt_request.take() == Some(id) {
+            self.finish_retry();
         }
         if self.trace_request == Some(id) {
             self.trace_request = None;
@@ -202,6 +247,11 @@ impl Rpc {
             (Some(v), None) if v.is_object() => Ok(Frame::Result(v.clone())),
             (None, Some(e)) if e["code"].as_i64() == Some(-32000) => Err(Code::AuthRequired),
             _ => Err(Code::Protocol),
+        }
+    }
+    fn finish_retry(&mut self) {
+        if std::mem::take(&mut self.retries) != 0 {
+            super::turn::emit_retry(CodemodeWsEvent::RetryFinished);
         }
     }
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, Code> {

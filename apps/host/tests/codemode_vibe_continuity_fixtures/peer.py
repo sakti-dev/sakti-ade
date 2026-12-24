@@ -140,6 +140,9 @@ for line in sys.stdin:
             continue
         result = mcp("tools/call", {"name":"sakti_codemode","arguments":{"code":"return 21+21"}})
         assert not result["isError"] and "42" in result["content"][0]["text"]
+        if case == "retry":
+            wire(method="_session/retrying",params={"sessionId":"another-session","category":"connection","detail":"Must not attach"})
+            wire(method="_session/retrying",params={"sessionId":sid,"category":"connection","detail":"Temporary provider failure"})
         update("agent_message_chunk", content={"type":"text","text":"fresh response"})
         update("usage_update", used=4200,size=64000,_meta={"totalTokens":1234567})
         r = {"stopReason":"end_turn"}

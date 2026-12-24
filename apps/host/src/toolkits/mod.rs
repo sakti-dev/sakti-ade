@@ -484,6 +484,7 @@ impl Grant {
     }
 
     pub(super) async fn confirm_index(self: &Arc<Self>) -> Result<(), RunErrorCode> {
+        super::retry::check_dispatch_deadline()?;
         if let Some(index) = self.index.get() {
             index.prepare().await.map_err(|(project_id, reason)| {
                 tracing::warn!(
@@ -507,7 +508,7 @@ impl Grant {
         {
             return Err(RunErrorCode::Cancelled);
         }
-        Ok(())
+        super::retry::check_dispatch_deadline()
     }
 
     pub(super) fn worker_operation(&self) -> Option<&str> {
