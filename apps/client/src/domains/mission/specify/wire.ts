@@ -27,6 +27,7 @@ export const active = (t: MissionTurn) => t.status === "running" || t.status ===
 export type Scope = {
   mission_id: string;
   conversation_id: string;
+  leader_attempt?: { attempt_id: string };
   phase: Mission["phase"];
   projects: { project_id: string; name: string }[];
 };
@@ -36,6 +37,8 @@ export function isScope(x: unknown, id: string): x is Scope {
     uuid(x.mission_id) &&
     x.mission_id === id &&
     uuid(x.conversation_id) &&
+    (x.leader_attempt === undefined ||
+      (record(x.leader_attempt) && uuid(x.leader_attempt.attempt_id))) &&
     isMissionPhase(x.phase) &&
     list(
       x.projects,

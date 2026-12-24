@@ -76,6 +76,15 @@ export function OnboardingConversation(props: {
             ? ("running" as const)
             : ("completed" as const),
     }));
+  function framesFor(turn: ReturnType<typeof turns>[number]) {
+    // A resumed operation stores new events under its continuation ID while
+    // the transcript keeps the original exchange ID.
+    const operationId = turn.continuation_ids?.at(-1) ?? turn.id;
+    const activeFrames = stream().get(operationId);
+    return turn.status === "failed" && !turn.assistant
+      ? activeFrames?.filter(({ event }) => event.type !== "text_delta")
+      : activeFrames;
+  }
 
   return (
     <View class="min-h-0 flex-1">
@@ -146,12 +155,7 @@ export function OnboardingConversation(props: {
                 userText: turn().kickoff ? null : turn().user,
                 author: "Onboarding agent",
                 reply: turn().assistant,
-                stream:
-                  turn().status === "failed" && !turn().assistant
-                    ? stream()
-                        .get(turn().id)
-                        ?.filter(({ event }) => event.type !== "text_delta")
-                    : stream().get(turn().id),
+                stream: framesFor(turn()),
                 status: turn().status,
               }}
               opening={

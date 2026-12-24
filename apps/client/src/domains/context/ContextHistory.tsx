@@ -195,9 +195,17 @@ export function ContextHistoryTurn(props: {
     const result = operation();
     return result?.id === props.operation ? result?.value : undefined;
   };
-  const id = () => props.operation ?? props.turn.id;
-  const rawOperations = () => !props.enabled() || !open() ? [] :
-    [...new Set([props.operation, ...(props.turn.continuationIds ?? [])].filter(isOperationId))];
+  const firstOperation = () => props.turn.operationId ?? props.turn.id;
+  const id = () => props.turn.continuationIds?.length
+    ? firstOperation()
+    : props.operation ?? props.turn.id;
+  const rawOperations = () => {
+    if (!props.enabled() || !open()) return [];
+    const ids = props.turn.continuationIds?.length
+      ? [firstOperation(), ...props.turn.continuationIds]
+      : [props.operation];
+    return [...new Set(ids.filter(isOperationId))];
+  };
   return (
     <>
       <If when={props.turn.userText}>

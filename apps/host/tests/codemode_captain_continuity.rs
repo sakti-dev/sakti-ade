@@ -75,7 +75,21 @@ for line in sys.stdin:
             with (base/'tool-runs').open('a') as f:f.write('run\n')
             send({'type':'tool_execution_end','toolName':'sakti_codemode'})
         if (base/'stage-proposal').exists():
-            script="const list=await project.list({});const p=list.projects[0];const result=await mission.propose({brief:{title:'One proposal',objective:'Review one change',constraints:[],acceptance_criteria:['One'],exploration_ids:[]},projects:[{project_id:p.project_id,base_branch:'refs/heads/main'}]});if(!result.staged)throw Error('not staged');return 'proposal staged';"
+            script="""const list = await project.list({});
+const proposal = {
+    brief: {title:'One proposal',objective:'Review one change',constraints:[],
+            acceptance_criteria:['One'],exploration_ids:['baab0bc6-7445-40d0-bf1a-b37fc8ca6b15']},
+    projects: [{project_id:list.projects[0].project_id,base_branch:'refs/heads/main'}],
+};
+const rejected = await mission.propose(proposal);
+if (rejected.code !== 'precondition_failed' ||
+    rejected.reason !== "brief.exploration_ids accepts only the Exploration ID recorded for this Captain turn. If you have a worker_id, child_run_id, or attempt_id, summarize that Worker's findings in the brief and retry with exploration_ids: [].") {
+    throw Error(JSON.stringify(rejected));
+}
+proposal.brief.exploration_ids = [];
+const result = await mission.propose(proposal);
+if (!result.staged) throw Error(JSON.stringify(result));
+return 'proposal staged';"""
             send({'type':'tool_execution_start','toolName':'sakti_codemode'})
             result=bridge('tools/call',{'name':'sakti_codemode','arguments':{'label':'Stage one proposal','code':script}})
             assert result['structuredContent']['status']=='completed',result

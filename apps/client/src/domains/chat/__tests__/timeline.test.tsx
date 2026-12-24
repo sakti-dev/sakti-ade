@@ -1,6 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import type { ChatToolActivity, ExploreRun } from "~/contracts/chat";
-import type { StreamFrame } from "../stream-wire";
+import { decodeFrame, pendingApprovalIds, type StreamFrame } from "../stream-wire";
 import { resolveActivityIcon } from "../parts/activity-icons";
 import { isChatActivity } from "../activity-wire";
 import { subagentTurns } from "../subagent-transcript";
@@ -179,6 +179,52 @@ test("the permission card is actionable while pending and the command keeps its 
   const reused = remembered.rows[0]?.kind === "work" && remembered.rows[0].parts[0];
   expect(reused && reused.kind === "tool" && reused.sessionApproved).toBe(true);
 });
+
+for (const scope of ["onboarding", "specify", "worker"] as const) {
+  test(scope + " replays pending permissions for the exact conversation and turn", () => {
+    const target = { scope, id: "conversation" };
+    const base = { ...target, turn_id: "operation", seq: 2, ts_ms: 1000 };
+    const command = decodeFrame(
+      { ...base, seq: 1, event: { type: "tool_started", tool: tool(1, "command") } },
+      target,
+    );
+    if (!command) throw new Error("The command must survive snapshot decoding");
+    const approval = {
+      approval_id: "request",
+      scope,
+      conversation_id: target.id,
+      turn_id: base.turn_id,
+      title: "Allow bash?",
+      summary: "Inspect the checkout.",
+      status: "pending",
+      can_switch_mode: false,
+    };
+    const event = { type: "approval_pending", ordinal: 1, approval };
+    const pending = decodeFrame({ ...base, event }, target);
+    if (!pending) throw new Error("The pending request must survive snapshot decoding");
+    expect(pendingApprovalIds([command, pending])).toEqual(["request"]);
+    expect(projectTimeline([command, pending], true).rows.map((row) => row.kind)).toEqual([
+      "work",
+      "approval",
+    ]);
+    expect(decodeFrame({ ...base, turn_id: "other-operation", event }, target)).toBe(undefined);
+    expect(decodeFrame({ ...base, id: "other-conversation", event }, target)).toBe(undefined);
+
+    const resolved = decodeFrame(
+      {
+        ...base,
+        seq: 3,
+        event: { type: "approval_resolved", approval_id: "request", status: "denied" },
+      },
+      target,
+    );
+    if (!resolved) throw new Error("The decision must survive snapshot decoding");
+    expect(pendingApprovalIds([command, pending, resolved])).toEqual([]);
+    expect(projectTimeline([command, pending, resolved], true).rows.map((row) => row.kind)).toEqual(
+      ["work"],
+    );
+  });
+}
 
 test("working time advances while onboarding polls the turn status", async () => {
   const app = await open("../testing/LiveTimerFixture.tsx", {

@@ -47,6 +47,8 @@ function FixtureApp() {
     deny = signal(false),
     writes = signal<string[]>([]);
   let chat: MissionConversation = { ...seed, turns: seed.turns.slice(0, 1) };
+  let permissionTurn: string | undefined;
+  let permissionResolved = false;
   let spec: MissionSpecification = { mission_id: id, current: null, approved_revision: null },
     stale = false,
     lose = false,
@@ -86,6 +88,32 @@ function FixtureApp() {
       if (path === root + "/conversation")
         return res(bad ? { ...chat, conversation_id: id } : chat);
       if (path === root + "/specification") return res(spec);
+      if (path === "/v1/chat-stream/specify/" + seed.conversation_id) {
+        const turnId = permissionTurn;
+        const event = {
+          seq: 1,
+          scope: "specify",
+          id: seed.conversation_id,
+          turn_id: turnId,
+          ts_ms: 1,
+          event: {
+            type: "approval_pending",
+            approval: {
+              approval_id: "kickoff-bash",
+              scope: "specify",
+              conversation_id: seed.conversation_id,
+              turn_id: turnId,
+              title: "Allow bash?",
+              summary: "Allow the Leader to inspect the checkout.",
+              command: "git status --short",
+              status: "pending",
+              can_switch_mode: false,
+            },
+          },
+        };
+        const events = turnId && !permissionResolved ? [event] : [];
+        return res({ cursor: events.length, events });
+      }
       if (path.startsWith(root + "/specification/revisions/")) {
         const v = revisions.get(Number(path.split("/").pop()));
         return v ? res(v) : res({ code: "specification_not_found" }, 404);
@@ -105,6 +133,11 @@ function FixtureApp() {
     if (deny()) return res({ code: "mission_not_in_specify" }, 409);
     let output: unknown,
       status = 200;
+    if (method === "POST" && path === "/v1/codemode/approvals/kickoff-bash") {
+      if (body.decision !== "approve_once") throw new Error("Unexpected permission decision");
+      permissionResolved = true;
+      return res({ approval_id: "kickoff-bash", status: "approved" });
+    }
     if (method === "POST" && path === root + "/turns") {
       if (chat.turns.some(active)) return res({ code: "conversation_busy" }, 409);
       const t: MissionTurn = {
@@ -174,6 +207,24 @@ function FixtureApp() {
         </If>
       </View>
       <View class="shrink-0 flex-row flex-wrap gap-1 p-2">
+        <ActionButton
+          label="Fixture: kickoff approval"
+          onPress={() => {
+            permissionTurn = approval.mission.leader_attempt.attempt_id;
+            chat = {
+              ...chat,
+              turns: [{ ...seed.turns[0], status: "running", assistant_text: "" }],
+              default_selection: seed.turns[0].selection,
+            };
+          }}
+        />
+        <ActionButton
+          label="Fixture: follow-up approval"
+          onPress={() => {
+            permissionTurn = stream.turn_id;
+            place(stream);
+          }}
+        />
         <ActionButton label="Fixture: running" onPress={() => place(stream)} />
         <ActionButton label="Fixture: interrupt" onPress={() => place(crash)} />
         <ActionButton label="Fixture: fail" onPress={() => place(fail)} />

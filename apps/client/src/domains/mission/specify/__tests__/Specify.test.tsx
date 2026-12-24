@@ -39,6 +39,28 @@ async function editor(app: App) {
   await app.press("Write specification");
   await app.waitFor("Editing from revision 0");
 }
+test("shows permission requested by the kickoff attempt when the chat opens", async () => {
+  const app = await open(entry, desktop);
+  await app.press("Fixture: kickoff approval");
+  await start(app);
+  await app.waitFor("Permission requested");
+  expect(app.shows("git status --short")).toBe(true);
+  await app.press("Approve once");
+  await app.waitUntil(() => !app.shows("Permission requested"));
+  expect(writes(app)).toEqual([
+    'POST /v1/codemode/approvals/kickoff-bash {"decision":"approve_once"}',
+  ]);
+});
+for (const phase of ["Specify", "Build"]) {
+  test("shows permission requested by a Leader follow-up in " + phase, async () => {
+    const app = await open(entry, desktop);
+    if (phase === "Build") await app.press("Fixture: read-only");
+    await app.press("Fixture: follow-up approval");
+    await start(app);
+    await app.waitFor("Permission requested");
+    expect(app.shows("Approve once")).toBe(true);
+  });
+}
 test("validates frozen identities, one initial turn, state, explicit nulls, scope and serialized byte bounds", () => {
   const m = accepted.mission;
   if (!isScope(m, running.mission_id)) throw new Error("bad scope");

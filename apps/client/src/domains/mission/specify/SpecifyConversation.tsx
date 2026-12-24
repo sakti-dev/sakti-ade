@@ -31,6 +31,7 @@ const recovery: Record<string, string> = {
 export function SpecifyConversation(props: {
   turns: readonly ConversationTurn[];
   conversationId?: string;
+  kickoffAttemptId?: string;
   retry?: () => void;
   retryLabel?: string;
   retryBusy?: boolean;
@@ -45,10 +46,19 @@ export function SpecifyConversation(props: {
   const stream = useChatStream(() =>
     props.conversationId ? { scope: "specify", id: props.conversationId } : undefined,
   );
-  const approvalPending = () =>
-    pendingApprovalIds(
-      stream().get(props.turns.find((turn) => turn.status === "running")?.turn_id ?? ""),
-    ).length > 0;
+  function framesFor(turn: ConversationTurn) {
+    // The approval row uses the conversation ID for cancellation and replay.
+    // The Host journals the Leader's kickoff under its actual attempt ID.
+    const frames = stream();
+    if (turn.origin === "approval" && props.kickoffAttemptId) {
+      return frames.get(props.kickoffAttemptId) ?? frames.get(turn.turn_id);
+    }
+    return frames.get(turn.turn_id);
+  }
+  const approvalPending = () => {
+    const active = props.turns.find((turn) => turn.status === "running");
+    return !!active && pendingApprovalIds(framesFor(active)).length > 0;
+  };
   const renderChat = (openRun: (run: ExploreRun) => void) => (
     <ChatWindow
       turns={props.turns}
@@ -71,7 +81,7 @@ export function SpecifyConversation(props: {
             userText: turn().origin === "approval" ? null : turn().user_text,
             reply: turn().assistant_text,
             activity: turn().activity,
-            stream: stream().get(turn().turn_id),
+            stream: framesFor(turn()),
             status: turn().status,
             error: turn().error_code
               ? (recovery[turn().error_code ?? ""] ?? "Leader could not finish this turn.")

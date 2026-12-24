@@ -267,11 +267,11 @@ pub mod read_head {
 pub mod read_turn_events {
     const _: () = assert!(
         reylo::__private::same_text(include_str!("queries/read_turn_events.sql"),
-        "SELECT envelope\nFROM chat_stream_events\nWHERE scope = :scope AND conversation = :conversation AND turn = :turn\nORDER BY seq\n"),
+        "SELECT envelope\nFROM chat_stream_events\nWHERE scope = :scope AND conversation = :conversation AND turn = :turn\nORDER BY seq DESC\n"),
         "read_turn_events.sql changed after its module was written: run `reylo generate:rust-sqlx` again"
     );
     /// The statement as it is sent, its parameters written as the database's own placeholders.
-    pub const SQL: &str = "SELECT envelope\nFROM chat_stream_events\nWHERE scope = ? AND conversation = ? AND turn = ?\nORDER BY seq\n";
+    pub const SQL: &str = "SELECT envelope\nFROM chat_stream_events\nWHERE scope = ? AND conversation = ? AND turn = ?\nORDER BY seq DESC\n";
     #[derive(Debug, Clone)]
     pub struct Params<'a> {
         pub scope: &'a str,

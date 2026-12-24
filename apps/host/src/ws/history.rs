@@ -223,27 +223,30 @@ pub(super) async fn snapshot(
         let mut rows = query.stream(&mut *tx);
         let mut turn_events = Vec::new();
         let mut turn_size = 0;
+        let mut truncated = false;
         while let Some(row) = rows.try_next().await? {
-            turn_size += row.envelope.len();
-            if turn_size + size > PAGE_BYTES {
+            let bytes = row.envelope.len() + 1;
+            if bytes + turn_size + size > PAGE_BYTES {
+                truncated = true;
                 break;
             }
+            turn_size += bytes;
             turn_events.push(
                 serde_json::from_str::<Envelope>(&row.envelope)
                     .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
             );
         }
-        if turn_size + size > PAGE_BYTES {
-            if accepted == 0 {
-                // This turn exceeds one page on its own. Its ordinary role
-                // transcript is still available to the Client.
-                accepted += 1;
-            }
+        if truncated && accepted != 0 {
             break;
         }
         size += turn_size;
         accepted += 1;
+        // If the newest turn exceeds a page, keep its latest frames. They
+        // include pending permissions and terminal decisions needed on reopen.
         events.extend(turn_events);
+        if truncated {
+            break;
+        }
     }
     events.sort_unstable_by_key(|event| event.seq);
     let before = if accepted < candidates.len() {
@@ -266,6 +269,78 @@ pub(super) async fn snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn oversized_turn_snapshot_preserves_the_latest_approval() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("chat.sqlite3");
+        let mut db = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!("../../tests/fixtures/schema/chat-stream.sql"))
+            .execute(&mut db)
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+        let writer = Writer::open(&path).unwrap();
+        let scope = ConversationScope::Plan;
+        let record = |seq, event| {
+            writer
+                .record(&Envelope {
+                    scope,
+                    id: "conv-1".into(),
+                    turn_id: "t".into(),
+                    seq,
+                    ts_ms: 1000 + seq,
+                    event,
+                })
+                .unwrap();
+        };
+        for seq in 1..=24 {
+            record(
+                seq,
+                Event::ThinkingDelta {
+                    delta: "x".repeat(48 * 1024),
+                },
+            );
+        }
+        let approval = super::super::tests::examples()
+            .into_iter()
+            .find(|event| matches!(event, Event::ApprovalPending { .. }))
+            .unwrap();
+        record(25, approval.clone());
+
+        let current = snapshot(&path, scope, "conv-1", None).await.unwrap();
+        assert_eq!(current.cursor, 25);
+        assert_eq!(
+            current.events.last().map(|frame| &frame.event),
+            Some(&approval)
+        );
+        assert!(current.events[0].seq > 1);
+        assert!(serde_json::to_vec(&current.events).unwrap().len() < 1024 * 1024);
+
+        let resolved = Event::ApprovalResolved {
+            approval_id: "a".into(),
+            status: sakti_protocol::ApprovalStatus::Denied,
+        };
+        record(26, resolved.clone());
+        let reconnected = snapshot(&path, scope, "conv-1", None).await.unwrap();
+        assert_eq!(reconnected.cursor, 26);
+        assert_eq!(
+            reconnected.events.last().map(|frame| &frame.event),
+            Some(&resolved)
+        );
+        assert!(
+            reconnected
+                .events
+                .iter()
+                .any(|frame| frame.event == approval)
+        );
+    }
 
     #[tokio::test]
     async fn pages_whole_turns_and_keeps_the_stream_cursor_after_reopen() {

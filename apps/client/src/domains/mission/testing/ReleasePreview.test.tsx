@@ -413,7 +413,7 @@ test("Steering a Worker queues the message and dismisses its pending permission"
   expect(app.shows("Permission requested")).toBe(false);
 });
 
-test("Steering Onboarding ends the permission wait and sends the follow-up once", async () => {
+test("Steering resumed Onboarding ends the permission wait and sends the follow-up once", async () => {
   const app = await open("./ReleasePreview.tsx", {
     width: 1120,
     height: 1050,

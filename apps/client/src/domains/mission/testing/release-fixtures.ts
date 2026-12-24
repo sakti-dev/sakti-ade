@@ -312,6 +312,7 @@ export function createReleasePreview(scenario: Scenario) {
   const onboarding = scenario.value.startsWith("onboarding-");
   const noOnboardingChanges = scenario.value === "onboarding-no-changes";
   const onboardingPermissionScenario = scenario.value === "onboarding-permission";
+  const onboardingAttempt = onboardingPermissionScenario ? id(196) : onboardingId;
   let onboardingWaiting = onboardingPermissionScenario;
   let onboardingFollowUp = "";
   let onboardingDone = false;
@@ -709,7 +710,8 @@ export function createReleasePreview(scenario: Scenario) {
     } else if (target.scope === "specify") {
       const seed = seeds.find(({ mission }) => mission.conversation_id === target.id);
       if (seed) {
-        turn(target.id, seed.mission.leader_attempt.assistant_text, "completed");
+        const kickoff = seed.mission.leader_attempt;
+        turn(kickoff.attempt_id, kickoff.assistant_text, kickoff.status);
         for (const entry of seed.turns)
           turn(
             entry.turn_id,
@@ -743,7 +745,7 @@ export function createReleasePreview(scenario: Scenario) {
       }
     } else if (target.scope === "onboarding" && target.id === onboardingId) {
       turn(
-        onboardingId,
+        onboardingAttempt,
         onboardingReply,
         onboardingWaiting ? "running" : "completed",
         {
@@ -1089,7 +1091,7 @@ export function createReleasePreview(scenario: Scenario) {
       }
       if (match[2] === "onboarding") {
         if (onboardingPermissionScenario && method === "POST" && body.action === "stop") {
-          if (!onboardingWaiting || body.attempt !== onboardingId)
+          if (!onboardingWaiting || body.attempt !== onboardingAttempt)
             return respond({ message: "Request already ended." }, 409);
           onboardingWaiting = false;
           return respond({ mission_id: onboardingId, status: "stopped" });
@@ -1104,7 +1106,7 @@ export function createReleasePreview(scenario: Scenario) {
           if (
             !isPermissionMode(body.permission_mode) ||
             onboardingDone ||
-            body.attempt !== onboardingId
+            body.attempt !== onboardingAttempt
           )
             return respond({ message: "Could not update permissions." }, 409);
           onboardingPermission = body.permission_mode;
@@ -1117,7 +1119,7 @@ export function createReleasePreview(scenario: Scenario) {
         return respond({
           mission_id: onboardingId,
           session: {
-            attempt: onboardingId,
+            attempt: onboardingAttempt,
             state: onboardingDone
               ? "done"
               : onboardingWaiting
@@ -1131,6 +1133,7 @@ export function createReleasePreview(scenario: Scenario) {
             history: [
               {
                 turn_id: onboardingId,
+                ...(onboardingPermissionScenario ? { continuation_ids: [onboardingAttempt] } : {}),
                 user: "Investigate this project.",
                 assistant: onboardingReply,
               },

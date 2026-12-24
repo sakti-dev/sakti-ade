@@ -39,6 +39,10 @@ export function workerOperationFor(turn: ContextTurn, mapped: string | undefined
     (turn.operationId === undefined || turn.operationId === mapped) ? mapped : undefined;
 }
 
+export function conversationOperationFor(turn: ContextTurn) {
+  return turn.continuationIds?.at(-1) ?? turn.operationId ?? turn.id;
+}
+
 function useConversationContext(
   turns: () => readonly ContextTurn[],
   workerAttempt: () => string | undefined,
@@ -57,7 +61,7 @@ function useConversationContext(
   });
   function operationFor(turn: ContextTurn) {
     const attempt = workerAttempt();
-    if (!attempt) return turn.operationId ?? turn.id;
+    if (!attempt) return conversationOperationFor(turn);
     if (!turn.workerGeneration) return undefined;
     const data = operations();
     const mapped = data?.attempt === attempt ? data.byGeneration.get(turn.workerGeneration) : undefined;

@@ -2,7 +2,7 @@ import { expect, open, test } from "nsh/test";
 import { decodeRawPage, type RawEvent, type RawRuntime, type RawTimelinePage } from "../context-api";
 import { rawReader, type RawState } from "../raw-reader";
 
-import { workerOperationFor, type ContextTurn } from "../useConversationContext";
+import { conversationOperationFor, workerOperationFor, type ContextTurn } from "../useConversationContext";
 
 const a = "02651328-f921-4705-ad69-067e99e76243";
 const b = "e5b5e4bc-a7b9-4dcc-8373-1a4a376eaab4";
@@ -60,6 +60,13 @@ test("a Worker sequence or stale reply never substitutes for its physical genera
   expect(workerOperationFor({ ...turn, operationId: a }, undefined)).toBeUndefined();
   expect(workerOperationFor({ ...turn, operationId: b }, a)).toBeUndefined();
   expect(workerOperationFor({ ...turn, workerGeneration: null }, a)).toBeUndefined();
+});
+
+test("Context follows the latest recorded operation while keeping the transcript turn ID", () => {
+  const turn: ContextTurn = { id: a, userText: null, reply: "", status: "running" };
+  expect(conversationOperationFor(turn)).toBe(a);
+  expect(conversationOperationFor({ ...turn, continuationIds: [a, b] })).toBe(b);
+  expect(conversationOperationFor({ ...turn, operationId: b })).toBe(b);
 });
 
 test("changing operations aborts a pending page; late resolution cannot cross tabs", async () => {

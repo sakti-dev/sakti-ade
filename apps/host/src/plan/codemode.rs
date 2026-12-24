@@ -490,14 +490,19 @@ impl CaptainDispatcher {
                 let Ok(input) = serde_json::from_value::<ProposalInput>(a.clone()) else {
                     return Ok(rejected("Invalid brief or Projects"));
                 };
-                if json!(input) != a
-                    || !validate(&input)
-                    || input
-                        .brief
-                        .exploration_ids
-                        .iter()
-                        .any(|e| Some(e) != exploration.as_ref())
+                if input
+                    .brief
+                    .exploration_ids
+                    .iter()
+                    .any(|e| Some(e) != exploration.as_ref())
                 {
+                    return Ok(rejected(concat!(
+                        "brief.exploration_ids accepts only the Exploration ID recorded for this Captain turn. ",
+                        "If you have a worker_id, child_run_id, or attempt_id, summarize that Worker's findings ",
+                        "in the brief and retry with exploration_ids: []."
+                    )));
+                }
+                if json!(input) != a || !validate(&input) {
                     return Ok(rejected("Invalid brief, selection, or Project branch"));
                 }
                 for p in &input.projects {

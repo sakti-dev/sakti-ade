@@ -528,6 +528,8 @@ function Panel(p: Props) {
       if (!life.signal.aborted && seq === historyGeneration) historyBusy.set(false);
     }
   }
+  const kickoffAttemptId = () =>
+    scope()?.leader_attempt?.attempt_id ?? p.mission?.leader_attempt.attempt_id;
   const turns = (): ConversationTurn[] => {
     const conversation = chat();
     if (conversation) return conversation.turns;
@@ -536,7 +538,7 @@ function Panel(p: Props) {
     return [
       {
         ...mission.leader_attempt,
-        turn_id: mission.leader_attempt.attempt_id,
+        turn_id: mission.conversation_id,
         origin: "approval",
         user_text: mission.brief.objective,
         selection: mission.leader_selection,
@@ -600,12 +602,14 @@ function Panel(p: Props) {
         <SpecifyConversation
           turns={turns()}
           conversationId={chat()?.conversation_id ?? p.mission?.conversation_id}
+          kickoffAttemptId={kickoffAttemptId()}
 
           context={{
             title: "Leader",
             scope: p.mission?.projects.map(({ name }) => name).join(" · "),
             turns: turns().map((turn) => ({
               id: turn.turn_id,
+              operationId: turn.origin === "approval" ? kickoffAttemptId() : undefined,
               userText: turn.user_text,
               reply: turn.assistant_text,
               activity: turn.activity,
