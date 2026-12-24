@@ -51,6 +51,15 @@ test("shows permission requested by the kickoff attempt when the chat opens", as
     'POST /v1/codemode/approvals/kickoff-bash {"decision":"approve_once"}',
   ]);
 });
+test("reopening a Mission shows the completed turn after an interrupted kickoff", async () => {
+  const app = await open(entry, desktop);
+  await start(app);
+  await app.press("Back to Missions");
+  await app.press("Fixture: completed turn with Bash");
+  await start(app);
+  await app.waitFor("The latest turn staged the specification.");
+  expect(app.shows("Interrupted")).toBe(true);
+});
 for (const phase of ["Specify", "Build"]) {
   test("shows permission requested by a Leader follow-up in " + phase, async () => {
     const app = await open(entry, desktop);

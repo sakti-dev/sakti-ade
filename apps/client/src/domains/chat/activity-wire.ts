@@ -55,6 +55,10 @@ function toolActivity(value: unknown): value is ChatToolActivity {
       value.kind === "command" ||
       value.kind === "other") &&
     (value.path === null ||
+      (value.name === "bash" &&
+        value.kind === "command" &&
+        typeof value.path === "string" &&
+        /^\/workspace\/wt-[0-9a-f]{24}$/.test(value.path)) ||
       (value.path === "." &&
         (value.name === "ls" || value.name === "find" || value.name === "grep")) ||
       (typeof value.path === "string" &&

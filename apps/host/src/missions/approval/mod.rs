@@ -22,6 +22,9 @@ use std::{
 use tokio::sync::{Notify, watch};
 pub(crate) type PortFuture<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
 type Port<I, O> = Arc<dyn Fn(I) -> PortFuture<O> + Send + Sync>;
+type PermissionUpdate = Pin<Box<dyn Future<Output = Res<()>> + Send>>;
+type PermissionChange =
+    Arc<dyn Fn(String, PermissionMode, PermissionUpdate) -> PermissionUpdate + Send + Sync>;
 
 #[derive(Clone)]
 pub(crate) struct Ports {
@@ -33,6 +36,7 @@ pub(crate) struct Ports {
     pub run_leader:
         Arc<dyn Fn(Mission, watch::Receiver<bool>) -> PortFuture<LeaderAttempt> + Send + Sync>,
     pub prepare_proposal: Port<PlanTurn, Option<ProposalInput>>,
+    pub change_permission: PermissionChange,
 }
 
 #[derive(Clone)]
@@ -43,7 +47,7 @@ pub(crate) struct Missions {
 }
 
 #[derive(Debug)]
-enum Error {
+pub(crate) enum Error {
     Code(&'static str),
     Conflict(Box<ProposalConflict>),
 }

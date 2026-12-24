@@ -33,6 +33,12 @@ pub(crate) mod conversation_context;
     reason = "Standalone test binaries mount only the services they exercise"
 )]
 pub(crate) mod dispatch_retry;
+#[path = "../missions/explore_reports.rs"]
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "Standalone fixtures mount individual services")
+)]
+pub(crate) mod explore_reports;
 #[path = "migrate.rs"]
 #[cfg_attr(
     test,

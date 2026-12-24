@@ -1,8 +1,5 @@
 use super::{Code, Error, INVALID, LARGE, Missions, Res, board, checks, store};
-use crate::{
-    harnesses::toolkits::codemode::approvals::{ApprovalBroker, mode_key},
-    lifecycle_contract::PermissionMode,
-};
+use crate::lifecycle_contract::PermissionMode;
 use axum::{
     Json, Router,
     body::to_bytes,
@@ -34,6 +31,10 @@ pub(crate) fn router(service: Missions) -> Router {
         )
         .route("/v1/missions", get(missions).fallback(method))
         .route("/v1/missions/{id}", get(mission).fallback(method))
+        .route(
+            "/v1/missions/{id}/explore-reports",
+            post(attach_explore_report).fallback(method),
+        )
         .route(
             "/v1/missions/{id}/permission-mode",
             put(set_permission_mode).fallback(method),
@@ -218,38 +219,38 @@ async fn set_permission_mode(
 ) -> Res<Response> {
     let id = key(path)?;
     let pick: PermissionPick = body(request).await?;
-    let mode = mode_key(pick.permission_mode);
+    let mode = store::label(&pick.permission_mode)?;
     let mission = id.clone();
-    let root = s.path.parent().ok_or(super::STORE)?.to_path_buf();
-    let broker = ApprovalBroker::open(root);
+    let change_permission = s.ports.change_permission.clone();
     tokio::spawn(async move {
-        let update = s.write(move |db| {
-            Box::pin(async move {
-                store::mission(db, &mission).await?;
-                sqlx::query(
-                    "INSERT INTO mission_permission_overrides (mission_id,mode) VALUES (?,?)
+        let update = async move {
+            s.write(move |db| {
+                Box::pin(async move {
+                    store::mission(db, &mission).await?;
+                    sqlx::query(
+                        "INSERT INTO mission_permission_overrides (mission_id,mode) VALUES (?,?)
                  ON CONFLICT(mission_id) DO UPDATE SET mode=excluded.mode",
-                )
-                .bind(&mission)
-                .bind(mode)
-                .execute(&mut *db)
-                .await?;
-                sqlx::query(
-                    "INSERT INTO worker_modes (build_id,mode)
+                    )
+                    .bind(&mission)
+                    .bind(&mode)
+                    .execute(&mut *db)
+                    .await?;
+                    sqlx::query(
+                        "INSERT INTO worker_modes (build_id,mode)
                  SELECT build_id,?2 FROM mission_delivery_gate JOIN lifecycle_state USING(build_id)
                  WHERE mission_id=?1
                  ON CONFLICT(build_id) DO UPDATE SET mode=excluded.mode",
-                )
-                .bind(&mission)
-                .bind(mode)
-                .execute(db)
-                .await?;
-                Ok(())
+                    )
+                    .bind(&mission)
+                    .bind(mode)
+                    .execute(db)
+                    .await?;
+                    Ok(())
+                })
             })
-        });
-        broker
-            .change_composer_mode(&id, pick.permission_mode, update)
-            .await?;
+            .await
+        };
+        change_permission(id, pick.permission_mode, Box::pin(update)).await?;
         Ok(json(StatusCode::OK, pick))
     })
     .await
@@ -263,6 +264,66 @@ async fn mission_detail(c: &mut SqliteConnection, id: &str) -> Res<MissionDetail
     Ok(MissionDetail::Delivery(Box::new(
         store::mission(c, id).await?,
     )))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ExploreReportPick {
+    worker_id: String,
+}
+
+async fn attach_explore_report(
+    State(s): State<Missions>,
+    path: Key,
+    request: Request,
+) -> Res<Response> {
+    let id = key(path)?;
+    let pick: ExploreReportPick = body(request).await?;
+    checks::id(&pick.worker_id)?;
+    let attachment = s
+        .write(move |db| {
+            Box::pin(async move {
+                let mission = store::mission(db, &id).await?;
+                let pinned: Option<String> = sqlx::query_scalar(
+            "SELECT attempt_id FROM mission_explore_reports WHERE mission_id=? AND worker_id=?",
+        ).bind(&id).bind(&pick.worker_id).fetch_optional(&mut *db).await?;
+                let attempt = if let Some(pinned) = pinned {
+                    pinned
+                } else {
+                    let count: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM mission_explore_reports WHERE mission_id=?",
+                    )
+                    .bind(&id)
+                    .fetch_one(&mut *db)
+                    .await?;
+                    if count >= 8 {
+                        return Err(Code("explore_report_limit"));
+                    }
+                    let projects = mission
+                        .projects
+                        .iter()
+                        .map(|p| p.project_id.as_str())
+                        .collect::<Vec<_>>();
+                    let attempt = crate::db::explore_reports::completed_attempt(
+                        db,
+                        &pick.worker_id,
+                        &projects,
+                    )
+                    .await?
+                    .ok_or(Code("explore_report_unavailable"))?;
+                    sqlx::query("INSERT INTO mission_explore_reports VALUES (?,?,?)")
+                        .bind(&id)
+                        .bind(&pick.worker_id)
+                        .bind(&attempt)
+                        .execute(db)
+                        .await?;
+                    attempt
+                };
+                Ok(serde_json::json!({"worker_id":pick.worker_id,"attempt_id":attempt}))
+            })
+        })
+        .await?;
+    Ok(json(StatusCode::OK, attachment))
 }
 
 async fn retry(State(s): State<Missions>, path: Key, request: Request) -> Res<Response> {

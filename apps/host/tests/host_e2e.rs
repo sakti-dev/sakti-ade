@@ -472,6 +472,118 @@ async fn default_and_adapter_readiness_plan_proposal_and_exact_leader_options() 
 }
 
 #[tokio::test]
+async fn approving_explore_evidence_keeps_the_reviewed_attempt_after_restart() {
+    use reylo::sqlx::{self, Connection as _, sqlite::SqliteConnectOptions};
+
+    let case = Case::new();
+    case.repositories();
+    let host = case.start().await;
+    for repo in ["API", "Desktop"] {
+        host.post("/v1/projects", &json!({"path":case.0.join(repo)}), 201)
+            .await;
+    }
+    let turn = host
+        .plan("Implement the shared change in API and Desktop")
+        .await;
+    let origin = turn["request_id"].as_str().unwrap();
+    let proposals = format!("/v1/mission-proposals?origin_request_id={origin}");
+    let result = host
+        .poll(&proposals, |v| {
+            v["proposals"].as_array().unwrap().len() == 1
+        })
+        .await;
+    let draft = &result["proposals"][0];
+    let project = draft["projects"][0]["project_id"].as_str().unwrap();
+    let worker = id();
+    let first = id();
+    let newer = id();
+    let mut db = sqlx::SqliteConnection::connect_with(
+        &SqliteConnectOptions::new().filename(case.database()),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO subagent_runs(id,parent_scope,parent_id,preset,arguments,title,task,status,started_ms)
+         VALUES (?,'plan',?,'explore','{}','Trace entry points','Inspect the API','completed',1)",
+    ).bind(&worker).bind(origin).execute(&mut db).await.unwrap();
+    sqlx::query(
+        "INSERT INTO subagent_assignments(child_id,current_attempt,parent_conversation,parent_stamp,assignment_stamp,policy_stamp,selection_json,mounts)
+         VALUES (?,?,'captain','','','','{}',?)",
+    ).bind(&worker).bind(&first).bind(json!([{"project_id":project}]).to_string())
+        .execute(&mut db).await.unwrap();
+    for attempt in [&first, &newer] {
+        sqlx::query(
+            "INSERT INTO subagent_attempts(attempt_id,child_id,state,final_report)
+             VALUES (?,?,'completed','Evidence for the report')",
+        )
+        .bind(attempt)
+        .bind(&worker)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    }
+    let proposal_url = format!(
+        "/v1/mission-proposals/{}",
+        draft["proposal_id"].as_str().unwrap()
+    );
+    let mut brief = draft["brief"].clone();
+    brief["explore_worker_ids"] = json!([worker]);
+    let projects = draft["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            json!({
+                "project_id":p["project_id"], "base_branch":p["base_branch"],
+            })
+        })
+        .collect::<Vec<_>>();
+    let rev = json!({"request_id":id(),"expected_revision":1,"input":{
+        "brief":brief, "projects":projects,"leader_selection":null,
+    }});
+    let mut out_of_scope = rev.clone();
+    out_of_scope["request_id"] = json!(id());
+    out_of_scope["input"]["projects"] = json!([projects
+        .iter()
+        .find(|p| p["project_id"] != project)
+        .unwrap()]);
+    assert_eq!(
+        host.request(Method::PUT, &proposal_url, out_of_scope.to_string(), 422)
+            .await["code"],
+        "explore_report_unavailable",
+    );
+    let updated = host
+        .request(Method::PUT, &proposal_url, rev.to_string(), 200)
+        .await;
+    assert_eq!(updated["brief"]["explore_worker_ids"], json!([worker]));
+    sqlx::query("UPDATE subagent_assignments SET current_attempt=? WHERE child_id=?")
+        .bind(&newer)
+        .bind(&worker)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+    let mut review = fixture("mission/approve");
+    review["revision"] = updated["revision"].clone();
+    review["leader_selection"] = exact_selection();
+    let response = host
+        .post(&format!("{proposal_url}/approval"), &review, 201)
+        .await;
+    let mission = response["mission"]["mission_id"].as_str().unwrap();
+    host.stop().await;
+    let host = case.start().await;
+    let attached = host
+        .post(
+            &format!("/v1/missions/{mission}/explore-reports"),
+            &json!({"worker_id":worker}),
+            200,
+        )
+        .await;
+    assert_eq!(attached["attempt_id"], first);
+    host.stop().await;
+}
+
+#[tokio::test]
 async fn captain_permission_preference_survives_restart() {
     let case = Case::new();
     let host = case.start().await;

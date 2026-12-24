@@ -27,7 +27,7 @@ fn parse<T: DeserializeOwned>(v: String) -> Res<T> {
     serde_json::from_str(&v).map_err(|_| STORE)
 }
 
-fn label<T: Serialize>(value: &T) -> Res<String> {
+pub(super) fn label<T: Serialize>(value: &T) -> Res<String> {
     serde_json::to_value(value)
         .map_err(|_| STORE)?
         .as_str()
@@ -140,8 +140,30 @@ async fn snapshot(
         .bind(p.revision)
         .bind(json(p)?)
         .bind(json(evidence)?)
-        .execute(c)
+        .execute(&mut *c)
         .await?;
+    if !p.brief.explore_worker_ids.is_empty() {
+        let projects = p
+            .projects
+            .iter()
+            .map(|project| project.project_id.as_str())
+            .collect::<Vec<_>>();
+        for worker in &p.brief.explore_worker_ids {
+            let attempt = crate::db::explore_reports::completed_attempt(c, worker, &projects)
+                .await?
+                .ok_or(Code("explore_report_unavailable"))?;
+            sqlx::query(
+                "INSERT INTO proposal_explore_reports(proposal_id,revision,worker_id,attempt_id)
+                 VALUES(?,?,?,?)",
+            )
+            .bind(&p.proposal_id)
+            .bind(p.revision)
+            .bind(worker)
+            .bind(attempt)
+            .execute(&mut *c)
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -240,6 +262,22 @@ pub(super) async fn approve(
             .bind(label(&mode)?)
             .execute(&mut *c)
             .await?;
+    }
+    if !p.brief.explore_worker_ids.is_empty() {
+        let linked = sqlx::query(
+            "INSERT INTO mission_explore_reports(mission_id,worker_id,attempt_id)
+             SELECT ?1,worker_id,attempt_id FROM proposal_explore_reports
+             WHERE proposal_id=?2 AND revision=?3",
+        )
+        .bind(&id)
+        .bind(&p.proposal_id)
+        .bind(p.revision)
+        .execute(&mut *c)
+        .await?
+        .rows_affected();
+        if linked != p.brief.explore_worker_ids.len() as u64 {
+            return Err(Code("explore_report_unavailable"));
+        }
     }
     enqueue(c, &id).await?;
     let m = mission(c, &id).await?;

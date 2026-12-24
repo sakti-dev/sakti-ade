@@ -230,6 +230,35 @@ function FixtureApp() {
         <ActionButton label="Fixture: fail" onPress={() => place(fail)} />
         <ActionButton label="Fixture: finish" onPress={() => place(done)} />
         <ActionButton
+          label="Fixture: completed turn with Bash"
+          onPress={() => {
+            chat = {
+              ...chat,
+              turns: [{
+                ...seed.turns[0],
+                status: "interrupted",
+                error_code: "host_interrupted",
+              }],
+            };
+            place({
+              ...done,
+              assistant_text: "The latest turn staged the specification.",
+              activity: {
+                started_ms: 10,
+                ended_ms: 20,
+                truncated: false,
+                calls: [{
+                  ordinal: 1,
+                  name: "bash",
+                  kind: "command",
+                  path: "/workspace/wt-d69e240546235f0ef05c3865",
+                  status: "completed",
+                }],
+              },
+            });
+          }}
+        />
+        <ActionButton
           label="Fixture: lose response"
           onPress={() => {
             lose = true;

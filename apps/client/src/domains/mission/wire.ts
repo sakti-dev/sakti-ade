@@ -8,6 +8,7 @@ export interface Brief {
   constraints: string[];
   acceptance_criteria: string[];
   exploration_ids: string[];
+  explore_worker_ids?: string[];
 }
 export interface ProjectRef {
   project_id: string;
@@ -114,6 +115,8 @@ export function isBrief(x: unknown): x is Brief {
     list(x.acceptance_criteria, 32, line, 1) &&
     list(x.exploration_ids, 32, uuid) &&
     distinct(x.exploration_ids) &&
+    (x.explore_worker_ids === undefined ||
+      (list(x.explore_worker_ids, 8, uuid) && distinct(x.explore_worker_ids))) &&
     bytes(JSON.stringify(x)) <= 32768
   );
 }
@@ -231,7 +234,8 @@ export function sameBrief(a: Brief, b: Brief) {
     a.objective === b.objective &&
     sameStrings(a.constraints, b.constraints) &&
     sameStrings(a.acceptance_criteria, b.acceptance_criteria) &&
-    sameStrings(a.exploration_ids, b.exploration_ids)
+    sameStrings(a.exploration_ids, b.exploration_ids) &&
+    sameStrings(a.explore_worker_ids ?? [], b.explore_worker_ids ?? [])
   );
 }
 function sameStrings(a: string[], b: string[]) {

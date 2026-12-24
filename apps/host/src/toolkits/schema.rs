@@ -25,6 +25,9 @@ pub(super) fn create_mission() -> Value {
                         "objective":{"type":"string","minLength":1,"maxLength":8192},
                         "constraints":lines,
                         "acceptance_criteria":criteria,
+                        "explore_worker_ids":{
+                            "type":"array","maxItems":8,"uniqueItems":true,"items":{"type":"string","format":"uuid"}
+                        },
                         "exploration_ids":{
                             "type":"array","maxItems":1,"items":{"type":"string","format":"uuid"}
                         }

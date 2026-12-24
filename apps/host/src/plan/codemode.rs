@@ -487,6 +487,13 @@ impl CaptainDispatcher {
                 if a.get("leader_selection").is_none() {
                     a["leader_selection"] = Value::Null;
                 }
+                if a["brief"]["explore_worker_ids"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+                    && let Some(brief) = a["brief"].as_object_mut()
+                {
+                    brief.remove("explore_worker_ids");
+                }
                 let Ok(input) = serde_json::from_value::<ProposalInput>(a.clone()) else {
                     return Ok(rejected("Invalid brief or Projects"));
                 };
@@ -498,12 +505,30 @@ impl CaptainDispatcher {
                 {
                     return Ok(rejected(concat!(
                         "brief.exploration_ids accepts only the Exploration ID recorded for this Captain turn. ",
-                        "If you have a worker_id, child_run_id, or attempt_id, summarize that Worker's findings ",
-                        "in the brief and retry with exploration_ids: []."
+                        "Put completed Explore worker IDs in brief.explore_worker_ids and use exploration_ids: [] ",
+                        "when no Exploration ID was recorded."
                     )));
                 }
                 if json!(input) != a || !validate(&input) {
                     return Ok(rejected("Invalid brief, selection, or Project branch"));
+                }
+                if !input.brief.explore_worker_ids.is_empty() {
+                    let projects = input
+                        .projects
+                        .iter()
+                        .map(|p| p.project_id.as_str())
+                        .collect::<Vec<_>>();
+                    for worker in &input.brief.explore_worker_ids {
+                        if crate::db::explore_reports::completed_attempt(&mut db, worker, &projects)
+                            .await
+                            .map_err(|_| "Store unavailable")?
+                            .is_none()
+                        {
+                            return Ok(rejected(
+                                "Each brief.explore_worker_ids entry must be a completed Captain Explore Worker with readable output scoped to the proposal Projects. Use worker.list and worker.status to check it.",
+                            ));
+                        }
+                    }
                 }
                 for p in &input.projects {
                     if !scoped.is_empty() && !scoped.contains(&p.project_id)

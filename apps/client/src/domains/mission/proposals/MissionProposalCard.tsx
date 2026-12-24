@@ -44,6 +44,9 @@ function proposalMarkdown(proposal: Proposal) {
     brief.exploration_ids.length
       ? "## Exploration references\n\n" + bullets(brief.exploration_ids)
       : "",
+    brief.explore_worker_ids?.length
+      ? "## Attached Explore reports\n\n" + bullets(brief.explore_worker_ids)
+      : "",
   ]
     .filter(Boolean)
     .join("\n\n");

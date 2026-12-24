@@ -21,6 +21,9 @@ pub(super) struct Run {
     pub(super) started_ms: i64,
     pub(super) ended_ms: Option<i64>,
     pub(super) selection: Option<String>,
+    /// True when a Mission explicitly linked this Worker and pinned `attempt`.
+    /// The link, never the caller, names the one execution that is observed.
+    pub(super) pinned: bool,
 }
 
 /// The runs this caller owns: its own turn, or an earlier turn of the same
@@ -113,7 +116,73 @@ fn to_run(
         started_ms,
         ended_ms,
         selection: Some(selection),
+        pinned: false,
     }
+}
+
+/// Mission-linked Explore evidence, read across the Captain boundary.
+///
+/// `mission_explore_reports` is the explicit grant: a Mission names the exact
+/// Explore Worker and the one attempt it pinned. Only a completed pinned
+/// attempt answers, so a link can never borrow a newer run's progress, and an
+/// older store without the table simply has no linked evidence.
+pub(super) async fn linked_runs(
+    db: &mut SqliteConnection,
+    mission: &str,
+) -> sqlx::Result<Vec<Run>> {
+    linked(db, mission, None).await
+}
+
+pub(super) async fn linked_run(
+    db: &mut SqliteConnection,
+    mission: &str,
+    worker: &str,
+) -> sqlx::Result<Option<Run>> {
+    Ok(linked(db, mission, Some(worker)).await?.into_iter().next())
+}
+
+async fn linked(
+    db: &mut SqliteConnection,
+    mission: &str,
+    worker: Option<&str>,
+) -> sqlx::Result<Vec<Run>> {
+    if !links_installed(db).await? {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT r.id,r.preset,r.title,r.status,e.attempt_id,x.state,x.blocker,
+                r.started_ms,r.ended_ms,a.selection_json
+         FROM mission_explore_reports e
+         JOIN subagent_runs r ON r.id=e.worker_id
+         JOIN subagent_assignments a ON a.child_id=r.id
+         JOIN subagent_attempts x ON x.attempt_id=e.attempt_id AND x.child_id=r.id
+              AND x.state='completed'
+         WHERE e.mission_id=?1 AND r.preset='explore' AND (?2 IS NULL OR e.worker_id=?2)
+         ORDER BY r.started_ms DESC,r.id LIMIT ?3",
+    )
+    .bind(mission)
+    .bind(worker)
+    .bind(MAX_RUNS)
+    .fetch_all(&mut *db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(to_run)
+        .map(|run| Run {
+            pinned: true,
+            ..run
+        })
+        .collect())
+}
+
+/// The link boundary is additive: the table may not exist on an older store.
+async fn links_installed(db: &mut SqliteConnection) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+             WHERE name='mission_explore_reports' AND type='table')",
+    )
+    .fetch_one(db)
+    .await
 }
 
 pub(super) fn state(run: &Run) -> &'static str {
@@ -301,6 +370,7 @@ mod tests {
             started_ms: 10,
             ended_ms: None,
             selection: None,
+            pinned: false,
         }
     }
 

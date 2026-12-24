@@ -87,6 +87,10 @@ The routes return JSON with `Cache-Control: no-store`. Errors use `{"code":"<err
 
 ## Chat activity stream
 
+Captain can attach completed Explore reports with the optional `brief.explore_worker_ids` field on a Mission proposal. The Host checks that each report's Project scope fits the proposal and pins its current completed attempt to that proposal revision. Approval copies those exact links to the Mission. The Leader can find them with `worker.list` and page through them with `worker.read`. Reports with only a saved preview return `partial`.
+
+For an existing Mission, `POST /v1/missions/{id}/explore-reports` accepts `{"worker_id":"<uuid>"}` and returns the linked Worker and attempt IDs. The same Project scope checks apply. Repeating the request returns the existing link.
+
 The composer saves the desired permission mode on the Host. `GET` and `PUT /v1/plan/permission-mode` read and update Captain's preference for new Missions. `PUT /v1/missions/{id}/permission-mode` updates a delivery Mission and its active Build. Both routes return `{"permission_mode":"accept_edits"}`. A PUT accepts the same object with `ask_for_approval`, `accept_edits`, or `full_access`. Onboarding updates its own mode using the `set_permission_mode` action with the current attempt.
 
 A composer change takes effect for subsequent Host tool calls. A pending approval still requires an explicit decision on the offered command. A stricter selection revokes older session grants and can interrupt executing tools that were admitted under the previous mode. Captain's planning tools retain their existing read-only scope.

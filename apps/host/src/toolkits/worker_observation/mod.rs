@@ -14,7 +14,10 @@
 //!   An empty or unparsable Project scope authorizes no Mission, so only the
 //!   Captain's own children remain visible.
 //! * `Scope::Specify` (Build Leader) — its own subagents, plus Workers of the one
-//!   Mission the live specify turn belongs to.
+//!   Mission the live specify turn belongs to, plus the Explore records that
+//!   Mission explicitly linked. A link crosses the Captain boundary: it names
+//!   the exact Worker and pins one attempt, so the Leader reads the same
+//!   evidence its Captain did rather than a newer execution.
 //! * Every other scope, an unproven parent turn, an unknown Worker and a Worker
 //!   of another Mission all return the same `denied` page, so a leaked
 //!   identifier reveals nothing.
@@ -30,6 +33,7 @@ use crate::db::{self, activity::Scope};
 use cursor::Binding;
 use reylo::sqlx::{self, Connection as _, SqliteConnection};
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::path::Path;
 
 mod build;
@@ -332,15 +336,35 @@ async fn explore_entries(
     conversation: &str,
     out: &mut Vec<Entry>,
 ) -> sqlx::Result<()> {
-    let runs = explore::runs(db, viewer.kind.parent_scope(), &viewer.parent, conversation).await?;
+    // A Mission's explicit link crosses the Captain boundary and pins one
+    // attempt, so it is the authority for that Worker even when the caller also
+    // owns the child journal.
+    let linked = match viewer.mission() {
+        Some(mission) => explore::linked_runs(db, mission).await?,
+        None => Vec::new(),
+    };
+    let linked_ids: HashSet<String> = linked.iter().map(|run| run.id.clone()).collect();
+    let own = explore::runs(db, viewer.kind.parent_scope(), &viewer.parent, conversation).await?;
+    let mut runs = linked;
+    runs.extend(own.into_iter().filter(|run| !linked_ids.contains(&run.id)));
     let ids: Vec<String> = runs.iter().map(|r| r.id.clone()).collect();
     let retries = explore::retries(db, &ids).await?;
     for run in runs {
         let observed = explore::state(&run);
-        let state = if explore::active(observed) && retries.contains_key(&run.id) {
+        // A pending retry targets the child's current attempt, never a pinned
+        // older one.
+        let retry = retries.get(&run.id).filter(|_| !run.pinned);
+        let state = if explore::active(observed) && retry.is_some() {
             "retrying"
         } else {
             observed
+        };
+        let mission = if run.pinned {
+            viewer
+                .mission()
+                .map_or(Value::Null, |mission| json!(mission))
+        } else {
+            Value::Null
         };
         out.push(Entry::new(
             run.id.clone(),
@@ -349,7 +373,7 @@ async fn explore_entries(
                 "kind": run.preset,
                 "title": run.title,
                 "state": state,
-                "mission_id": Value::Null,
+                "mission_id": mission,
                 "slice_id": Value::Null,
                 "attempt_id": run.attempt,
             }),
@@ -420,12 +444,21 @@ async fn status(
         }
         Some(Source::Explore(run)) => {
             let retries = explore::retries(db, &[run.id.clone()]).await?;
-            let retry = retries.get(&run.id);
+            // A pending retry targets the child's current attempt, never a
+            // pinned older one.
+            let retry = retries.get(&run.id).filter(|_| !run.pinned);
             let observed = explore::state(&run);
             let state = if explore::active(observed) && retry.is_some() {
                 "retrying"
             } else {
                 observed
+            };
+            let mission = if run.pinned {
+                viewer
+                    .mission()
+                    .map_or(Value::Null, |mission| json!(mission))
+            } else {
+                Value::Null
             };
             let progress = explore::progress(db, &run).await?;
             let text = explore::report(db, &run).await?.map(|(text, _)| text);
@@ -435,7 +468,7 @@ async fn status(
                 "title": run.title,
                 "state": state,
                 "active": explore::active(state),
-                "mission_id": Value::Null,
+                "mission_id": mission,
                 "slice_id": Value::Null,
                 "project_id": Value::Null,
                 "attempt_id": run.attempt,
@@ -511,7 +544,20 @@ async fn read(
             (slice.worker.clone(), attempt, report, diagnostic)
         }
         Source::Explore(run) => {
-            let attempt = requested_attempt.unwrap_or(&run.attempt).to_owned();
+            // A linked record pins exactly one execution: a caller-supplied
+            // attempt never redirects it, and a cursor issued for another
+            // attempt stays stale rather than splicing two sources.
+            let attempt = if run.pinned {
+                if resume
+                    .as_ref()
+                    .is_some_and(|page| page.attempt != run.attempt)
+                {
+                    return Ok(json!({"error":"stale_cursor"}));
+                }
+                run.attempt.clone()
+            } else {
+                requested_attempt.unwrap_or(&run.attempt).to_owned()
+            };
             if !owns_child(db, &run.id, &attempt).await? {
                 return Ok(json!({"error":"stale_cursor"}));
             }
@@ -597,19 +643,29 @@ async fn resolve(
     } else {
         None
     };
-    let explore = match (&build, &viewer.conversation) {
-        (Some(_), _) => None,
-        (None, Some(conversation)) => {
-            explore::run(
-                db,
-                viewer.kind.parent_scope(),
-                &viewer.parent,
-                conversation,
-                selector,
-            )
-            .await?
+    let explore = if build.is_some() {
+        None
+    } else {
+        // An explicit Mission link is the authority for its Worker, so it is
+        // proven first and its pinned attempt wins over a newer one.
+        let linked = match viewer.mission() {
+            Some(mission) => explore::linked_run(db, mission, selector).await?,
+            None => None,
+        };
+        match (linked, viewer.conversation.as_deref()) {
+            (Some(run), _) => Some(run),
+            (None, Some(conversation)) => {
+                explore::run(
+                    db,
+                    viewer.kind.parent_scope(),
+                    &viewer.parent,
+                    conversation,
+                    selector,
+                )
+                .await?
+            }
+            (None, None) => None,
         }
-        (None, None) => None,
     };
     Ok(match (build, explore) {
         (Some(slice), _) => Some(Source::Build(slice)),

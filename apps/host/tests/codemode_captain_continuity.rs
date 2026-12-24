@@ -83,7 +83,7 @@ const proposal = {
 };
 const rejected = await mission.propose(proposal);
 if (rejected.code !== 'precondition_failed' ||
-    rejected.reason !== "brief.exploration_ids accepts only the Exploration ID recorded for this Captain turn. If you have a worker_id, child_run_id, or attempt_id, summarize that Worker's findings in the brief and retry with exploration_ids: [].") {
+    rejected.reason !== "brief.exploration_ids accepts only the Exploration ID recorded for this Captain turn. Put completed Explore worker IDs in brief.explore_worker_ids and use exploration_ids: [] when no Exploration ID was recorded.") {
     throw Error(JSON.stringify(rejected));
 }
 proposal.brief.exploration_ids = [];

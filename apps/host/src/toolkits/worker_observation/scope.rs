@@ -61,6 +61,18 @@ impl Viewer {
     pub(super) fn all(&self) -> bool {
         !self.missions.is_empty()
     }
+
+    /// The one Mission a live Build Leader turn owns, whose explicitly linked
+    /// Explore records it may observe across the Captain boundary.
+    ///
+    /// A Captain gets `None` here on purpose: its own child journal already
+    /// covers what it launched, so a Mission link never widens its view.
+    pub(super) fn mission(&self) -> Option<&str> {
+        match self.kind {
+            Kind::Leader => self.missions.first().map(String::as_str),
+            Kind::Captain => None,
+        }
+    }
 }
 
 /// `Ok(None)` is a closed door: unsupported scope, a revoked parent turn, or a

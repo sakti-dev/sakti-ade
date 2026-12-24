@@ -135,6 +135,7 @@ impl Fixture {
         let prepare_calls = Arc::new(AtomicUsize::new(0));
         let available = Arc::new(AtomicBool::new(false));
         let ports = Ports {
+            change_permission: Arc::new(|_, _, update| update),
             plan_snapshot: {
                 let turns = turns.clone();
                 Arc::new(move || {

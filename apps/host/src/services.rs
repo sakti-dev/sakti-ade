@@ -595,7 +595,12 @@ fn ports(
     let defaults = agents.clone();
     let location = root.clone();
     let leader_agents = agents.clone();
+    let permission_broker = toolkits::codemode::approvals::ApprovalBroker::open(root.clone());
     Ports {
+        change_permission: Arc::new(move |mission, mode, update| {
+            let broker = permission_broker.clone();
+            Box::pin(async move { broker.change_composer_mode(&mission, mode, update).await })
+        }),
         plan_snapshot: Arc::new(move || {
             let p = snapshot.clone();
             Box::pin(async move { p.snapshot().await.map_err(|_| "store_unavailable".into()) })

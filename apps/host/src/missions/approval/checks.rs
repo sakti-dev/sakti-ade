@@ -80,6 +80,7 @@ pub(super) fn input(input: &ProposalInput) -> Res<()> {
     if b.constraints.len() > 32
         || b.acceptance_criteria.len() > 32
         || b.exploration_ids.len() > 32
+        || b.explore_worker_ids.len() > 8
         || input.projects.len() > 8
     {
         return Err(INVALID);
@@ -94,6 +95,13 @@ pub(super) fn input(input: &ProposalInput) -> Res<()> {
     for e in &b.exploration_ids {
         id(e)?;
         if !seen.insert(e) {
+            return Err(INVALID);
+        }
+    }
+    seen.clear();
+    for worker in &b.explore_worker_ids {
+        id(worker)?;
+        if !seen.insert(worker) {
             return Err(INVALID);
         }
     }

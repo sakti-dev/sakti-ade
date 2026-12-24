@@ -88,6 +88,9 @@ pub struct MissionBrief {
     pub acceptance_criteria: Vec<String>,
     /// Completed evidence references; empty is valid.
     pub exploration_ids: Vec<String>,
+    /// Completed Captain Explore Workers attached to this proposal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub explore_worker_ids: Vec<String>,
 }
 
 /// Wire representation of ProposalInput.

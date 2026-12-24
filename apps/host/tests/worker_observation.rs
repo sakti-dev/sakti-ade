@@ -461,6 +461,21 @@ impl Fixture {
             .unwrap();
     }
 
+    /// A Mission explicitly links one Explore Worker and pins one attempt, as
+    /// proposal approval records it.
+    async fn link(&self, mission: &str, worker: &str, attempt: &str) {
+        sqlx::query(
+            "INSERT INTO mission_explore_reports(mission_id,worker_id,attempt_id)
+             VALUES(?1,?2,?3)",
+        )
+        .bind(mission)
+        .bind(worker)
+        .bind(attempt)
+        .execute(&self.db)
+        .await
+        .unwrap();
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn observe(
         &self,
@@ -1177,6 +1192,285 @@ async fn observation_is_read_only_closed_by_default_and_never_mutates() {
     );
     assert!(!missing.join("host.sqlite3").exists());
     let _ = std::fs::remove_dir_all(missing);
+}
+
+#[tokio::test]
+async fn leader_reads_linked_explore_reports_across_the_captain_boundary() {
+    let f = Fixture::new().await;
+    f.mission(M1, B1, P1).await;
+    f.captain_turn().await;
+    f.leader_turn().await;
+    let child = id();
+    let attempt = id();
+    let report = format!(
+        "{}FINAL-FINDING: linked across the boundary",
+        "linked report line\n".repeat(900)
+    );
+    assert!(report.len() > 12 * 1024, "the report spans pages");
+    f.child(
+        &child,
+        "plan",
+        TURN,
+        "captain",
+        "explore",
+        "Trace the API",
+        "completed",
+        &attempt,
+        "completed",
+        10,
+        Some(20),
+        "progress only",
+        Some(&report),
+    )
+    .await;
+
+    // Without an explicit link the Captain's child is not the Leader's.
+    assert_eq!(
+        f.leader_list(None).await["workers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(f.status(&child).await, json!({"error":"denied"}));
+    assert_eq!(
+        f.read(json!({"worker_id":child})).await,
+        json!({"error":"denied"})
+    );
+
+    f.link(M1, &child, &attempt).await;
+    let page = f.leader_list(None).await;
+    let workers = page["workers"].as_array().unwrap();
+    assert_eq!(workers.len(), 1);
+    assert_eq!(workers[0]["worker_id"], child);
+    assert_eq!(workers[0]["kind"], "explore");
+    assert_eq!(workers[0]["title"], "Trace the API");
+    assert_eq!(workers[0]["state"], "completed");
+    assert_eq!(workers[0]["mission_id"], M1);
+    assert_eq!(workers[0]["attempt_id"], attempt);
+    assert_eq!(
+        f.leader_list(Some("v1.l.AAAA.BBBB")).await,
+        json!({"error":"stale_cursor"})
+    );
+
+    let status = f.status(&child).await;
+    assert_eq!(status["attempt_id"], attempt);
+    assert_eq!(status["state"], "completed");
+    assert_eq!(status["mission_id"], M1);
+    assert_eq!(
+        status["report"],
+        json!({"available":true,"bytes":report.len()})
+    );
+    assert_eq!(status["progress"]["preview"], "progress only");
+
+    let (last, pages) = f.read_all(&child).await;
+    assert!(pages.len() >= 2);
+    assert_eq!(pages.concat(), report);
+    assert_eq!(last["attempt_id"], attempt);
+    assert_eq!(last["source"], "report");
+
+    // The link does not widen the Captain's own view of the same child.
+    let captain = f.list(TURN, &[P1.to_owned()]).await;
+    let own: Vec<&Value> = captain["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|worker| worker["worker_id"] == child)
+        .collect();
+    assert_eq!(own.len(), 1, "a linked child is listed once: {captain}");
+    assert_eq!(own[0]["mission_id"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_linked_record_pins_one_attempt_against_a_newer_one() {
+    let f = Fixture::new().await;
+    f.mission(M1, B1, P1).await;
+    f.leader_turn().await;
+    let child = id();
+    let pinned = id();
+    let newer = id();
+    let report = format!(
+        "{}FINAL-FINDING: pinned to the completed attempt",
+        "pinned report line\n".repeat(700)
+    );
+    f.child(
+        &child,
+        "plan",
+        TURN,
+        "captain",
+        "explore",
+        "Trace the API",
+        "completed",
+        &pinned,
+        "completed",
+        10,
+        Some(20),
+        "progress only",
+        Some(&report),
+    )
+    .await;
+    f.next_child_attempt(&child, &newer, "executing", "newer progress", None)
+        .await;
+
+    f.link(M1, &child, &pinned).await;
+    let status = f.status(&child).await;
+    assert_eq!(status["attempt_id"], pinned, "status reads the pin");
+    assert_eq!(status["state"], "completed");
+    assert_eq!(
+        status["progress"]["preview"], "progress only",
+        "progress belongs to the pinned attempt"
+    );
+
+    let first = f.read(json!({"worker_id":child})).await;
+    assert_eq!(first["attempt_id"], pinned);
+    assert_eq!(first["source"], "report");
+    assert_eq!(first["truncated"], true);
+    let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+
+    // A caller-supplied attempt never redirects the pinned record.
+    let redirected = f.read(json!({"worker_id":child,"attempt_id":newer})).await;
+    assert_eq!(redirected["attempt_id"], pinned);
+    assert_eq!(redirected["text"], first["text"]);
+    // A cursor and an attempt that disagree are stale, never spliced.
+    assert_eq!(
+        f.read(json!({"worker_id":child,"attempt_id":newer,"cursor":cursor}))
+            .await,
+        json!({"error":"stale_cursor"})
+    );
+
+    let (last, pages) = f.read_all(&child).await;
+    assert_eq!(pages.concat(), report);
+    assert_eq!(last["attempt_id"], pinned);
+    assert_eq!(last["source"], "report");
+
+    // A link never exposes an attempt that has not completed: it fails closed
+    // instead of borrowing the newer run's progress.
+    let unfinished = id();
+    let live = id();
+    f.child(
+        &unfinished,
+        "plan",
+        TURN,
+        "captain",
+        "explore",
+        "Unfinished trace",
+        "running",
+        &live,
+        "executing",
+        30,
+        None,
+        "still running",
+        None,
+    )
+    .await;
+    f.link(M1, &unfinished, &live).await;
+    assert_eq!(f.status(&unfinished).await, json!({"error":"denied"}));
+    assert_eq!(
+        f.read(json!({"worker_id":unfinished})).await,
+        json!({"error":"denied"})
+    );
+    let page = f.leader_list(None).await;
+    assert_eq!(find(&page, &unfinished), &Value::Null);
+    assert_eq!(find(&page, &child)["attempt_id"], pinned);
+}
+
+#[tokio::test]
+async fn a_link_to_another_mission_stays_denied() {
+    let f = Fixture::new().await;
+    f.mission(M1, B1, P1).await;
+    f.mission(M2, B2, P2).await;
+    f.leader_turn().await;
+    let child = id();
+    let attempt = id();
+    f.child(
+        &child,
+        "plan",
+        TURN,
+        "captain",
+        "explore",
+        "Foreign trace",
+        "completed",
+        &attempt,
+        "completed",
+        10,
+        Some(20),
+        "foreign progress",
+        Some("FOREIGN REPORT"),
+    )
+    .await;
+    f.link(M2, &child, &attempt).await;
+
+    assert_eq!(
+        f.leader_list(None).await["workers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(f.status(&child).await, json!({"error":"denied"}));
+    assert_eq!(
+        f.read(json!({"worker_id":child})).await,
+        json!({"error":"denied"})
+    );
+    // Nor does a cursor issued for the Leader's own scope reach it.
+    assert_eq!(
+        f.read(json!({"worker_id":child,"cursor":"v1.r.AAAA.BBBB"}))
+            .await,
+        json!({"error":"stale_cursor"})
+    );
+
+    // The same Worker linked to the live Mission is visible.
+    f.link(M1, &child, &attempt).await;
+    assert_eq!(f.status(&child).await["attempt_id"], attempt);
+    assert_eq!(f.status(&child).await["mission_id"], M1);
+    assert_eq!(
+        f.leader_list(None).await["workers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_linked_legacy_partial_report_keeps_its_truthful_label() {
+    let f = Fixture::new().await;
+    f.mission(M1, B1, P1).await;
+    f.leader_turn().await;
+    let child = id();
+    let attempt = id();
+    f.child(
+        &child,
+        "plan",
+        TURN,
+        "captain",
+        "explore",
+        "Legacy trace",
+        "completed",
+        &attempt,
+        "completed",
+        10,
+        Some(20),
+        "the only durable text",
+        None,
+    )
+    .await;
+    f.link(M1, &child, &attempt).await;
+
+    let status = f.status(&child).await;
+    assert_eq!(status["attempt_id"], attempt);
+    assert_eq!(status["state"], "completed");
+    assert_eq!(status["report"]["available"], true);
+
+    let page = f.read(json!({"worker_id":child})).await;
+    assert_eq!(
+        page["source"], "partial",
+        "a stored preview is never relabelled a report"
+    );
+    assert_eq!(page["text"], "the only durable text");
+    assert_eq!(page["attempt_id"], attempt);
+    assert_eq!(page["truncated"], false);
+    assert_eq!(page["next_cursor"], Value::Null);
 }
 
 impl Drop for Fixture {

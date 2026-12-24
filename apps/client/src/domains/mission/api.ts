@@ -34,6 +34,7 @@ const statusCodes: Record<number, string[]> = {
     "project_unavailable",
     "base_unavailable",
     "exploration_unavailable",
+    "explore_report_unavailable",
     "origin_turn_not_completed",
     "unknown_agent",
     "agent_unavailable",
