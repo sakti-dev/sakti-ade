@@ -7,6 +7,7 @@ export function TransitionCard(props: {
   icon?: JSX.Element;
   meta?: string;
   description?: string;
+  headerAction?: JSX.Element;
   children?: JSX.Element;
   actions?: JSX.Element;
 }) {
@@ -29,6 +30,7 @@ export function TransitionCard(props: {
         <If when={props.meta}>
           <Text class="text-xs text-muted-foreground">{props.meta}</Text>
         </If>
+        {props.headerAction}
       </View>
       <If when={props.description || props.children}>
         <View class="gap-2 px-3 py-2">

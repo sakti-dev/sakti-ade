@@ -1,7 +1,10 @@
-import { Scroll, Text, View } from "nsh";
+import { Scroll, Text, View, type JSX } from "nsh";
 import { Button } from "nsh/base";
 import { ChatMarkdown } from "~/domains/chat/components/ChatMarkdown";
 import type { ChatDocument } from "~/domains/chat/components/ExploreRunTabs";
+import { TransitionCard } from "~/domains/chat/components/TransitionCard";
+import { ActivityIcon } from "~/domains/chat/parts/ActivityIcon";
+import { DisclosureChevron } from "~/shared/ui/DisclosureChevron";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import type { Reference, ReferenceScope } from "./references";
 
@@ -52,7 +55,7 @@ function ReferenceDocument(props: {
   );
 }
 
-export function SpecificationDocuments(props: {
+type DocumentsProps = {
   revision: number;
   scope: ReferenceScope | null;
   references?: readonly Reference[];
@@ -61,7 +64,62 @@ export function SpecificationDocuments(props: {
   onOpenDocument?: (document: ChatDocument) => void;
   onRetry?: () => void;
   referenceNamespace?: string;
-}) {
+  cardRows?: boolean;
+  testID?: string;
+};
+
+function DocumentRow(props: { name: string; project?: string; onPress: () => void }) {
+  return (
+    <Button
+      accessibilityLabel={props.project ? props.project + " / " + props.name : props.name}
+      class="min-h-8 min-w-0 flex-row items-center gap-2 rounded-md px-2 py-1 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+      onPress={props.onPress}
+    >
+      <ActivityIcon name="read" />
+      <Text class="min-w-0 flex-1 truncate text-sm text-foreground">{props.name}</Text>
+      <If when={props.project}>
+        <Text class="text-xs text-muted-foreground">{props.project}</Text>
+      </If>
+      <DisclosureChevron />
+    </Button>
+  );
+}
+
+export function SpecificationCard(
+  props: DocumentsProps & { title: string; headerAction?: JSX.Element },
+) {
+  return (
+    <TransitionCard
+      title={props.title}
+      icon={<ActivityIcon name="read" />}
+      meta={"Revision " + props.revision}
+      headerAction={props.headerAction}
+    >
+      <SpecificationDocuments
+        revision={props.revision}
+        scope={props.scope}
+        references={props.references}
+        failed={props.failed}
+        onOpenSpecification={props.onOpenSpecification}
+        onOpenDocument={props.onOpenDocument}
+        onRetry={props.onRetry}
+        referenceNamespace={props.referenceNamespace}
+        testID={props.testID}
+        cardRows
+      />
+    </TransitionCard>
+  );
+}
+
+export function SpecificationDocuments(props: DocumentsProps) {
+  const projectName = (reference: Reference) => {
+    const source = reference.source;
+    if (source.kind === "project")
+      return (
+        props.scope?.projects.find(({ project_id }) => project_id === source.project_id)?.name ??
+        "Project"
+      );
+  };
   function open(reference: Reference) {
     const scope = props.scope;
     if (!scope) return;
@@ -80,30 +138,42 @@ export function SpecificationDocuments(props: {
     });
   }
   return (
-    <View class="gap-1">
+    <View class={props.cardRows ? "min-w-0" : "gap-1"} testID={props.testID}>
       <If when={props.onOpenSpecification}>
-        {(open) => (
-          <View class="items-start">
-            <ActionButton
-              size="compact"
-              variant="secondary"
-              label="Open specification"
-              onPress={open()}
-            />
-          </View>
-        )}
+        {(open) =>
+          props.cardRows ? (
+            <DocumentRow name="Specification" onPress={open()} />
+          ) : (
+            <View class="items-start">
+              <ActionButton
+                size="compact"
+                variant="secondary"
+                label="Open specification"
+                onPress={open()}
+              />
+            </View>
+          )
+        }
       </If>
       <If when={props.onOpenDocument && props.scope && props.revision}>
         <Each of={props.references ?? []} key={(item) => item.id}>
-          {(item) => (
-            <Button
-              class="min-h-8 items-start justify-center rounded-md px-2 py-1 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-              onPress={() => open(item())}
-            >
-              <Text class="text-sm text-foreground">{referenceTitle(item(), props.scope!)}</Text>
-              <Text class="text-xs text-muted-foreground">{purposeLabel[item().purpose]}</Text>
-            </Button>
-          )}
+          {(item) =>
+            props.cardRows ? (
+              <DocumentRow
+                name={referencePath(item())}
+                project={projectName(item())}
+                onPress={() => open(item())}
+              />
+            ) : (
+              <Button
+                class="min-h-8 items-start justify-center rounded-md px-2 py-1 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+                onPress={() => open(item())}
+              >
+                <Text class="text-sm text-foreground">{referenceTitle(item(), props.scope!)}</Text>
+                <Text class="text-xs text-muted-foreground">{purposeLabel[item().purpose]}</Text>
+              </Button>
+            )
+          }
         </Each>
         <If when={!props.references}>
           <Text class="text-xs text-muted-foreground">

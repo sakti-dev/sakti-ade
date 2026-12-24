@@ -84,16 +84,16 @@ test("Mission pins Chat in a single strip while documents are open", async () =>
   expect(app.shows(specification)).toBe(false);
   expect(app.shows("id:mission-header >> text:Open specification")).toBe(false);
   const plan = mission.projects[0].name + " / docs/plan.md";
-  await app.press("text:" + plan + " >> nth=0");
+  await app.press("id:specification-checkpoint-files >> label:" + plan);
   await app.waitFor("Plan captured with the specification.");
   await app.press(chat);
-  await app.press("text:criteria.txt >> nth=0");
+  await app.press("id:specification-checkpoint-files >> label:criteria.txt");
   await app.waitFor("Acceptance criteria captured separately.");
   expect(app.shows("role:tab[" + plan + " · revision 1]")).toBe(true);
   await app.press("label:Close " + plan + " · revision 1");
   await app.press("label:Close criteria.txt · revision 1");
 
-  await app.press("Open specification");
+  await app.press("id:specification-checkpoint-files >> label:Specification");
   await app.waitFor("Mission specification");
   expect(app.shows(chat)).toBe(true);
   expect(app.shows("label:Close Chat")).toBe(false);
@@ -109,6 +109,36 @@ test("Mission pins Chat in a single strip while documents are open", async () =>
   await app.press("label:Close Specification");
   await app.waitFor("id:mission-transcript");
   expect(app.shows(chat)).toBe(false);
+});
+
+test("Specification stays with its Leader reply when the conversation advances", async () => {
+  const [kickoff, followUp] = conversation.turns;
+  const latest = {
+    ...followUp,
+    assistant_text: "The revision is ready for a closer look.",
+    status: "completed",
+  };
+  const app = await open("../App.tsx", {
+    ...desktop,
+    storage: saved,
+    network: {
+      ...network,
+      [url + "/lifecycle"]: noBuild,
+      [url + "/specification"]: {
+        body: {
+          ...approvedSpec,
+          current: { ...approvedSpec.current, origin: "leader", source_turn_id: kickoff.turn_id },
+          approved_revision: null,
+        },
+      },
+      [url + "/conversation"]: { body: { ...conversation, turns: [kickoff, latest] } },
+    },
+  });
+  const card = "id:specification-checkpoint-files";
+  await app.waitFor(card);
+  await app.waitFor(latest.assistant_text);
+  expect(app.layout(card)!.y).toBeGreaterThan(app.layout(kickoff.assistant_text)!.y);
+  expect(app.layout(card)!.y).toBeLessThan(app.layout(latest.assistant_text)!.y);
 });
 
 test("Captain and Specify render their own saved tool activity", async () => {
@@ -204,15 +234,18 @@ test("Inbox opens Specify and requires separate approvals for specification and 
   await app.press("label:" + mission.brief.title);
   await app.waitFor("Mission · Specify");
   const plan = mission.projects[0].name + " / docs/plan.md";
-  await app.waitFor("id:specification-checkpoint-files >> text:" + plan);
+  await app.waitFor("id:specification-checkpoint-files >> label:" + plan);
   expect(app.shows("id:specification-checkpoint-files >> text:criteria.txt")).toBe(true);
-  await app.press("Open specification");
+  await app.press("id:specification-checkpoint-files >> label:Specification");
   await app.waitFor("Approve specification revision 1");
   expect(app.shows("Review Build")).toBe(false);
   await app.press("Approve specification revision 1");
   await app.press("Review Build");
-  await app.waitFor("id:build-review-specification-files >> text:" + plan);
-  await app.press("id:build-review-specification-files >> text:" + plan);
+  await app.waitFor("id:build-review-specification-files >> label:" + plan);
+  await app.press("id:build-review-specification-files >> label:Specification");
+  await app.waitFor("role:tab[Specification · revision 1]");
+  await app.press("role:tab[Chat]");
+  await app.press("id:build-review-specification-files >> label:" + plan);
   await app.waitFor("Plan captured with the specification.");
   await app.press("role:tab[Chat]");
   await app.press("id:build-review-specification-files >> text:criteria.txt");

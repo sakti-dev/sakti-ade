@@ -461,10 +461,7 @@ test("Worker permission change stays pending until the Host confirms and keeps i
   expect(
     app
       .requests()
-      .filter(
-        ({ method, url }) =>
-          method === "POST" && url.includes("/v1/codemode/approvals/"),
-      ),
+      .filter(({ method, url }) => method === "POST" && url.includes("/v1/codemode/approvals/")),
   ).toEqual([]);
 });
 
@@ -625,17 +622,18 @@ test("release fixture approves a Captain proposal through the native chat card",
   await app.waitFor(
     "I drafted the audit event schema. Please review the retention rules before we start Build.",
   );
-  const files = "id:specification-checkpoint-files >> text:";
+  const files = "id:specification-checkpoint-files >> label:";
   await app.waitFor(files + "API / openspec/changes/audit-events/proposal.md");
   expect(app.shows(files + "API / openspec/changes/audit-events/specs/audit/spec.md")).toBe(true);
   await app.press(files + "Desktop / docs/audit-events-plan.md");
   await app.waitFor("Add an integration test for role changes.");
   await app.press("role:tab[Chat]");
-  await app.press("Open spec");
+  expect(app.shows("Open spec")).toBe(false);
+  await app.press(files + "Specification");
   await app.press("Approve specification revision 1");
   await app.press("Review Build");
   await app.waitFor(
-    "id:build-review-specification-files >> text:Desktop / docs/audit-events-plan.md",
+    "id:build-review-specification-files >> label:Desktop / docs/audit-events-plan.md",
   );
   expect(app.shows("Approve Build for revision 1")).toBe(true);
   await app.press("label:Captain");

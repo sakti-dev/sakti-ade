@@ -1,4 +1,4 @@
-import { cleanup, effect, signal, Text, untracked, View, type JSX } from "nsh";
+import { cleanup, effect, Scroll, signal, Text, untracked, View, type JSX } from "nsh";
 import { Button } from "nsh/base";
 import type {
   BuildPreparation,
@@ -9,10 +9,11 @@ import type {
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { DisclosureChevron } from "~/shared/ui/DisclosureChevron";
 import { TransitionCard } from "~/domains/chat/components/TransitionCard";
+import { ChatMarkdown } from "~/domains/chat/components/ChatMarkdown";
 import type { ChatDocument } from "~/domains/chat/components/ExploreRunTabs";
 import { references } from "../specify/api";
 import { useSpecificationReferences } from "../specify/references";
-import { SpecificationDocuments } from "../specify/SpecificationDocuments";
+import { SpecificationCard } from "../specify/SpecificationDocuments";
 import { approveBuild, BuildIssue, getBuild, getPreview } from "./api";
 import { consistentReview, sameBuild } from "./wire";
 
@@ -59,13 +60,15 @@ const titles: Record<BuildPreparation["status"], string> = {
 };
 type ApprovalRequest = { id: string; reviewed: BuildPreview };
 const retryable = (b: BuildPreparation) => b.status === "failed" || b.status === "interrupted";
-function Review(props: { p: BuildPreview }) {
+function Review(props: { p: BuildPreview; documentTab?: boolean }) {
   return (
     <View class="gap-3">
-      <Text class="text-base font-semibold text-foreground">
-        {"Approved specification · revision " + props.p.specification.revision}
-      </Text>
-      <Text class="text-sm text-foreground">{props.p.specification.content.markdown}</Text>
+      <If when={!props.documentTab}>
+        <Text class="text-base font-semibold text-foreground">
+          {"Approved specification · revision " + props.p.specification.revision}
+        </Text>
+        <Text class="text-sm text-foreground">{props.p.specification.content.markdown}</Text>
+      </If>
       <Text class="text-sm font-medium text-foreground">Repository bases and appendices</Text>
       <Each of={props.p.projects} key={(p) => p.project_id}>
         {(p) => (
@@ -364,6 +367,32 @@ function BuildSession(props: Props) {
       void submit({ id: crypto.randomUUID(), reviewed: p });
   }
   void load();
+  function openSpecification(preview: BuildPreview) {
+    const { revision, content } = preview.specification;
+    props.onOpenDocument?.({
+      id: "build-review-specification:" + preview.mission_id + ":" + revision,
+      title: "Specification · revision " + revision,
+      description: "Specification · revision " + revision,
+      render: () => (
+        <Scroll class="min-h-0 flex-1">
+          <View class="w-full max-w-[890px] self-center gap-3 p-4">
+            <Text class="text-sm font-semibold text-foreground">
+              {"Specification · revision " + revision}
+            </Text>
+            <ChatMarkdown markdown={content.markdown} streaming={false} />
+          </View>
+        </Scroll>
+      ),
+    });
+  }
+  const approveAction = (revision: number) => (
+    <ActionButton
+      label={"Approve Build for revision " + revision}
+      size="compact"
+      disabled={busy() || !allowed() || !!uncertain() || !!changed()}
+      onPress={approve}
+    />
+  );
   const recoveryAction = () => (
     <If when={!props.readOnly && retryableStatus()}>
       <If when={props.onAskLeader}>
@@ -410,31 +439,29 @@ function BuildSession(props: Props) {
             <If when={props.readOnly || props.buildId ? null : reviewed()}>
               {(p) => (
                 <View class="gap-2">
-                  <Review p={p()} />
                   <If when={props.onOpenDocument}>
-                    <View testID="build-review-specification-files">
-                      <SpecificationDocuments
-                        revision={p().specification.revision}
-                        scope={p()}
-                        references={
-                          files.state()?.revision === p().specification.revision
-                            ? files.state()?.items
-                            : undefined
-                        }
-                        failed={
-                          files.state()?.revision === p().specification.revision &&
-                          !!files.state()?.failed
-                        }
-                        onOpenDocument={props.onOpenDocument}
-                        onRetry={() => void files.load(p(), p().specification.revision)}
-                      />
-                    </View>
+                    <SpecificationCard
+                      title="Approve specification for Build"
+                      headerAction={approveAction(p().specification.revision)}
+                      testID="build-review-specification-files"
+                      revision={p().specification.revision}
+                      scope={p()}
+                      references={
+                        files.state()?.revision === p().specification.revision
+                          ? files.state()?.items
+                          : undefined
+                      }
+                      failed={
+                        files.state()?.revision === p().specification.revision &&
+                        !!files.state()?.failed
+                      }
+                      onOpenDocument={props.onOpenDocument}
+                      onOpenSpecification={() => openSpecification(p())}
+                      onRetry={() => void files.load(p(), p().specification.revision)}
+                    />
                   </If>
-                  <ActionButton
-                    label={"Approve Build for revision " + p().specification.revision}
-                    disabled={busy() || !allowed() || !!uncertain() || !!changed()}
-                    onPress={approve}
-                  />
+                  <Review p={p()} documentTab={!!props.onOpenDocument} />
+                  <If when={!props.onOpenDocument}>{approveAction(p().specification.revision)}</If>
                 </View>
               )}
             </If>

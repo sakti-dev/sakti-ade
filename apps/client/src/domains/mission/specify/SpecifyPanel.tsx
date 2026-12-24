@@ -2,7 +2,7 @@ import { cleanup, effect, Scroll, signal, Text, untracked, View, type JSX } from
 import { Input } from "nsh/base";
 import type { ExploreRun } from "~/contracts/chat";
 import type { ChatDocument } from "~/domains/chat/components/ExploreRunTabs";
-import { SpecificationDocuments } from "./SpecificationDocuments";
+import { SpecificationCard, SpecificationDocuments } from "./SpecificationDocuments";
 import { useSpecificationReferences } from "./references";
 import type {
   MissionSpecification,
@@ -11,7 +11,6 @@ import type {
   SpecificationRevision,
   SubmitMissionTurn,
 } from "~/contracts/specify";
-import { TransitionCard } from "~/domains/chat/components/TransitionCard";
 import { ChatComposer } from "~/domains/chat/components/ChatComposer";
 import type { PermissionControl } from "~/domains/chat/permission-control";
 import { SpecifyConversation, type ConversationTurn } from "./SpecifyConversation";
@@ -547,6 +546,15 @@ function Panel(p: Props) {
       },
     ];
   };
+  const specificationTurnId = () => {
+    const source = cur()?.source_turn_id;
+    const history = turns();
+    if (source && history.some((turn) => turn.turn_id === source)) return source;
+    if (source && source === kickoffAttemptId()) return history[0]?.turn_id;
+    return (
+      history.findLast((turn) => turn.status === "completed")?.turn_id ?? history.at(-1)?.turn_id
+    );
+  };
   const canRetryLeader = () => {
     const status = p.mission?.leader_attempt.status;
     const current = chat()?.turns.find((turn) => turn.origin === "approval");
@@ -659,51 +667,45 @@ function Panel(p: Props) {
           retry={canRetryLeader() ? p.retryLeader : undefined}
           retryBusy={p.retryBusy}
           retryLabel={p.retryUncertain ? "Resend same retry" : "Retry Leader turn"}
+          specificationTurnId={specificationTurnId()}
+          specificationCard={
+            <If when={cur() && !locked()}>
+              <If when={p.onOpenDocument}>
+                {(open) => (
+                  <ChangesCard
+                    id={"specification-changes:" + head()}
+                    projects={documentChanges()}
+                    onOpenDocument={open()}
+                  />
+                )}
+              </If>
+              <SpecificationCard
+                title={
+                  spec()?.approved_revision === head()
+                    ? "Specification approved"
+                    : "Specification ready"
+                }
+                revision={head()}
+                scope={scope()}
+                references={currentReferences()?.items}
+                failed={!!currentReferences()?.failed}
+                onOpenSpecification={openSpecification}
+                onOpenDocument={p.onOpenDocument}
+                testID="specification-checkpoint-files"
+                headerAction={
+                  spec()?.approved_revision === head() && p.onReviewBuild ? (
+                    <ActionButton
+                      size="compact"
+                      label="Review Build"
+                      onPress={() => p.onReviewBuild?.()}
+                    />
+                  ) : undefined
+                }
+              />
+            </If>
+          }
           checkpoint={
             <>
-              <If when={cur() && !locked()}>
-                <If when={p.onOpenDocument}>
-                  {(open) => (
-                    <ChangesCard
-                      id={"specification-changes:" + head()}
-                      projects={documentChanges()}
-                      onOpenDocument={open()}
-                    />
-                  )}
-                </If>
-                <TransitionCard
-                  title={
-                    spec()?.approved_revision === head()
-                      ? "Specification approved"
-                      : "Specification ready"
-                  }
-                  meta={"Revision " + head()}
-                  actions={
-                    <>
-                      <ActionButton
-                        variant="secondary"
-                        label="Open spec"
-                        onPress={openSpecification}
-                      />
-                      <If when={spec()?.approved_revision === head() && p.onReviewBuild}>
-                        <ActionButton label="Review Build" onPress={() => p.onReviewBuild?.()} />
-                      </If>
-                    </>
-                  }
-                >
-                  <If when={p.onOpenDocument}>
-                    <View testID="specification-checkpoint-files">
-                      <SpecificationDocuments
-                        revision={head()}
-                        scope={scope()}
-                        references={currentReferences()?.items}
-                        failed={!!currentReferences()?.failed}
-                        onOpenDocument={p.onOpenDocument}
-                      />
-                    </View>
-                  </If>
-                </TransitionCard>
-              </If>
               <If when={p.buildActivity}>
                 {(render) => render()(askBuildRecovery, canAskBuildRecovery)}
               </If>
