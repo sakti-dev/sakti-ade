@@ -720,7 +720,7 @@ async fn two_project_build_recovery_conflict_single_authorization_and_pinned_ret
     case.repositories();
     case.seed(true);
     let host = case.start().await;
-    let (saved, revision, mut authorize) = approved(&host).await;
+    let (saved, revision, authorize) = approved(&host).await;
     let path = format!("{MISSION}/build");
     let api = case.0.join("API");
     let desktop = case.0.join("Desktop");
@@ -734,16 +734,22 @@ async fn two_project_build_recovery_conflict_single_authorization_and_pinned_ret
             "base moved before approval",
         ],
     );
-    let conflict = host.post(&path, &authorize, 409).await;
+    let mut changed = authorize.clone();
+    let member = changed["projects"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p["project_id"] == "33333333-3333-4333-8333-333333333333")
+        .unwrap();
+    member["base_commit"] = json!(git(&api, &["rev-parse", "HEAD"]));
+    let conflict = host.post(&path, &changed, 409).await;
     assert_eq!(conflict["code"], fixture("build/base-changed")["code"]);
-    assert_ne!(conflict["preview"]["projects"], authorize["projects"]);
+    assert_eq!(conflict["preview"]["projects"], authorize["projects"]);
     assert!(!case.worktrees().exists());
     assert!(!case.0.join("created").exists());
     for root in [&api, &desktop] {
         assert!(git(root, &["branch", "--list", "sakti/*"]).is_empty());
     }
-    authorize["request_id"] = json!(id());
-    authorize["projects"] = conflict["preview"]["projects"].clone();
     case.hold("worktree");
     let ((a, first), (b, second)) = tokio::join!(
         host.response(Method::POST, &path, authorize.to_string()),
@@ -804,6 +810,7 @@ async fn two_project_build_recovery_conflict_single_authorization_and_pinned_ret
     assert_eq!(conversation["can_message_leader"], true);
     assert_retry_blocked(&host).await;
     let mut retry = fixture("build/retry");
+    retry["request_id"] = json!(id());
     retry["expected_build_id"] = bid.clone();
     let retry_path = format!("{path}/retry");
     assert_eq!(host.post(&retry_path, &retry, 202).await["build_id"], *bid);

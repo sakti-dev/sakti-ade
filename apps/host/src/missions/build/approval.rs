@@ -119,7 +119,7 @@ impl Builds {
         let (_keep, stop) = tokio::sync::watch::channel(false);
         let mut locations = Vec::with_capacity(projects.len());
         let mut common_dirs = BTreeSet::new();
-        for p in &mut projects {
+        for p in &projects {
             let root = (self.ports.project_location)(p.project_id.clone())
                 .await
                 .map_err(Error::callback)?;
@@ -129,9 +129,17 @@ impl Builds {
             if !common_dirs.insert(loc.common.clone()) {
                 return Err(Error::Code("project_unavailable"));
             }
-            p.base_commit = git::tip(&loc.root, &p.base_branch, &stop)
+            git::tip(&loc.root, &p.base_branch, &stop)
                 .await
                 .map_err(|_| Error::Code("base_unavailable"))?;
+            // Specify and Build share the Mission pin. Verify reads the live
+            // target branch separately when it prepares the eventual merge.
+            let kind = git::text(&loc.root, &["cat-file", "-t", &p.base_commit], &stop)
+                .await
+                .map_err(|_| Error::Code("base_unavailable"))?;
+            if kind != "commit" {
+                return Err(Error::Code("base_unavailable"));
+            }
             locations.push(loc);
         }
         Ok((

@@ -283,52 +283,7 @@ impl Case {
 
     pub fn seed_with_checkouts(&self, failed: bool) -> Value {
         self.repositories();
-        let mut mission = self.seed(failed);
-        let database = self.database();
-        let mut updates = Vec::new();
-        for member in mission["projects"].as_array_mut().unwrap() {
-            let path = self.0.join(member["name"].as_str().unwrap());
-            let commit = git(&path, &["rev-parse", "refs/heads/main"]);
-            member["base_commit"] = json!(commit);
-            updates.push((
-                member.to_string(),
-                member["project_id"].as_str().unwrap().to_owned(),
-            ));
-        }
-        // Keep fixture seeding synchronous, including inside Tokio tests.
-        std::thread::spawn(move || {
-            use reylo::sqlx::{
-                self,
-                sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-            };
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    let db = SqlitePoolOptions::new()
-                        .max_connections(1)
-                        .connect_with(
-                            SqliteConnectOptions::new()
-                                .filename(database)
-                                .create_if_missing(true),
-                        )
-                        .await
-                        .unwrap();
-                    for (project_json, project_id) in updates {
-                        sqlx::query("UPDATE mission_members SET project_json=? WHERE project_id=?")
-                            .bind(project_json)
-                            .bind(project_id)
-                            .execute(&db)
-                            .await
-                            .unwrap();
-                    }
-                    db.close().await;
-                });
-        })
-        .join()
-        .unwrap();
-        mission
+        self.seed(failed)
     }
 
     pub fn seed(&self, failed: bool) -> Value {
@@ -349,14 +304,18 @@ impl Case {
             .unwrap()
             .to_owned();
         let projects: Vec<_> = m["projects"]
-            .as_array()
+            .as_array_mut()
             .unwrap()
-            .iter()
+            .iter_mut()
             .enumerate()
             .map(|(n, project)| {
                 let key = project["project_id"].as_str().unwrap().to_owned();
                 let name = project["name"].as_str().unwrap().to_owned();
                 let root = self.0.join(&name);
+                if root.join(".git").is_dir() {
+                    let branch = project["base_branch"].as_str().unwrap();
+                    project["base_commit"] = json!(git(&root, &["rev-parse", branch]));
+                }
                 let root_str = root.to_str().map(str::to_owned);
                 let common_dir = root.join(".git").to_str().map(str::to_owned);
                 let base_commit = project["base_commit"].as_str().map(str::to_owned);

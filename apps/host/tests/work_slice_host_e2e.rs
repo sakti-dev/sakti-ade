@@ -1069,6 +1069,8 @@ async fn one_project_case() -> Case {
 #[tokio::test]
 async fn approved_sequential_plan_starts_one_builder_with_the_reviewed_checklist() {
     let c = one_project_case().await;
+    let repo = c.0.join("API");
+    let mission_base = git(&repo, &["rev-parse", "HEAD"]);
     let bin = provision_worker(&c);
     fs::write(bin.join("hold-initial"), "").unwrap();
     let host = Host::start(&c).await;
@@ -1085,7 +1087,9 @@ async fn approved_sequential_plan_starts_one_builder_with_the_reviewed_checklist
         }]});"#,
     )
     .unwrap();
+    git(&repo, &["commit", "--allow-empty", "-qm", "main advanced"]);
     let preview = host.get("build-preview").await;
+    assert_eq!(preview["projects"][0]["base_commit"], mission_base);
     host.request(
         Method::POST,
         &format!("{MISSION}/build"),
@@ -1107,6 +1111,10 @@ async fn approved_sequential_plan_starts_one_builder_with_the_reviewed_checklist
     assert_eq!(builder["todos"][0]["text"], "Read the contract");
     assert_eq!(builder["todos"][0]["required"], true);
     assert_eq!(builder["todos"][0]["status"], "pending");
+    assert_eq!(
+        git(&c.worktrees().join(API), &["rev-parse", "HEAD"]),
+        mission_base
+    );
     assert_eq!(
         builder["worker_selection"],
         json!({"agent_id":"mistral-vibe","model":"large","source":"slice","frozen":true})

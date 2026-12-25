@@ -66,10 +66,14 @@ struct Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
+        Self::with_first_repo(|_, _| {}).await
+    }
+
+    async fn with_first_repo(setup: impl FnOnce(&Path, &str)) -> Self {
         let base = std::env::temp_dir().join(format!("sakti-build-test-{}", Uuid::new_v4()));
         let data = base.join("data");
         fs::create_dir_all(&data).unwrap();
-        let mission: Mission = serde_json::from_str(include_str!(
+        let mut mission: Mission = serde_json::from_str(include_str!(
             "../../../tests/fixtures/protocol/mission/mission.json"
         ))
         .unwrap();
@@ -107,13 +111,18 @@ impl Fixture {
             .await
             .unwrap();
         let mut roots = BTreeMap::new();
-        for p in &mission.projects {
+        let mut setup = Some(setup);
+        for p in &mut mission.projects {
             let root = base.join(&p.project_id);
             fs::create_dir(&root).unwrap();
             git(&root, &["init", "-q", "-b", "main"]);
             fs::write(root.join("README"), "committed\n").unwrap();
-            git(&root, &["add", "README"]);
+            if let Some(setup) = setup.take() {
+                setup(&root, &mid);
+            }
+            git(&root, &["add", "--all"]);
             git(&root, &["commit", "-qm", "base"]);
+            p.base_commit = git(&root, &["rev-parse", "HEAD"]);
             roots.insert(p.project_id.clone(), root);
         }
         let ports = Ports {
@@ -258,6 +267,64 @@ async fn state(s: &Builds, mid: &str, want: B) -> BuildPreparation {
 }
 
 #[tokio::test]
+async fn reserved_specify_worktrees_start_build_from_pinned_bases_after_main_advances() {
+    let f = Fixture::new().await;
+    let s = f.service().await;
+    let h = Http::new(s.clone()).await;
+    let mission = (f.ports.mission)(f.mid.clone()).await.unwrap();
+    let (_keep, stop) = watch::channel(false);
+    s.ensure_mission_worktrees(&mission, &stop).await.unwrap();
+    for root in f.roots.values() {
+        git(
+            root,
+            &[
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "advance main before review",
+            ],
+        );
+    }
+
+    let op = f.review(&h).await;
+    for project in &mission.projects {
+        let reviewed = op["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["project_id"] == project.project_id)
+            .unwrap();
+        assert_eq!(reviewed["base_commit"], project.base_commit);
+    }
+    for root in f.roots.values() {
+        git(
+            root,
+            &[
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "advance main after review",
+            ],
+        );
+    }
+
+    let route = f.route("build");
+    let accepted = h.req("POST", &route, op.clone(), 202).await;
+    let worker = Worker::start(s.clone());
+    let ready = state(&s, &f.mid, B::Ready).await;
+    worker.stop().await;
+    for project in &mission.projects {
+        let worktree = f.tree(&project.project_id);
+        assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), project.base_commit);
+    }
+    assert_eq!(
+        h.req("POST", &route, op, 200).await["build_id"],
+        accepted["build_id"]
+    );
+    assert_eq!(ready.build_id, accepted["build_id"]);
+}
+
+#[tokio::test]
 async fn review_rejects_stale_scope_deleted_ref_and_rolls_back() {
     let f = Fixture::new().await;
     let service = f.service().await;
@@ -266,12 +333,11 @@ async fn review_rejects_stale_scope_deleted_ref_and_rolls_back() {
     let op = f.review(&h).await;
     let root = f.roots.values().next().unwrap();
     git(root, &["commit", "--allow-empty", "-qm", "moved"]);
-    let v = h.req("POST", &path, op.clone(), 409).await;
+    let mut changed = op.clone();
+    changed["projects"][0]["base_commit"] = json!(git(root, &["rev-parse", "HEAD"]));
+    let v = h.req("POST", &path, changed, 409).await;
     assert_eq!(v["code"], "base_changed");
-    assert_ne!(
-        v["preview"]["projects"][0]["base_commit"],
-        op["projects"][0]["base_commit"]
-    );
+    assert_eq!(v["preview"]["projects"], op["projects"]);
     let mut bad = f.review(&h).await;
     bad["projects"].as_array_mut().unwrap().pop();
     h.req("POST", &path, bad, 400).await;
@@ -421,18 +487,18 @@ async fn retain_foreign_path_and_edited_ready_sibling() {
 #[tokio::test]
 async fn symlink_parent_never_receives_worktree_and_tracked_agent_files_are_preserved() {
     for alias in [true, false] {
-        let f = Fixture::new().await;
+        let f = Fixture::with_first_repo(|root, mission| {
+            if !alias {
+                let out = root.join(".agents/missions").join(mission);
+                fs::create_dir_all(&out).unwrap();
+                fs::write(out.join("SPEC.md"), "tracked body").unwrap();
+            }
+        })
+        .await;
         let s = f.service().await;
         let h = Http::new(s.clone()).await;
-        let root = f.roots.values().next().unwrap();
         if alias {
             symlink(&f.base, f.data.join("missions")).unwrap()
-        } else {
-            let out = root.join(".agents/missions").join(&f.mid);
-            fs::create_dir_all(&out).unwrap();
-            fs::write(out.join("SPEC.md"), "tracked body").unwrap();
-            git(root, &["add", ".agents"]);
-            git(root, &["commit", "-qm", "tracked collision"]);
         }
         let op = f.review(&h).await;
         h.req("POST", &f.route("build"), op, 202).await;
@@ -647,13 +713,13 @@ async fn malformed_and_oversized_requests_do_not_touch_gate() {
 
 #[tokio::test]
 async fn configured_checkout_driver_is_refused_not_executed() {
-    let f = Fixture::new().await;
+    let f = Fixture::with_first_repo(|root, _| {
+        fs::write(root.join(".gitattributes"), "README filter=managed-test\n").unwrap();
+    })
+    .await;
     let s = f.service().await;
     let h = Http::new(s.clone()).await;
     let root = f.roots.values().next().unwrap();
-    fs::write(root.join(".gitattributes"), "README filter=managed-test\n").unwrap();
-    git(root, &["add", ".gitattributes"]);
-    git(root, &["commit", "-qm", "attribute fixture"]);
     let marker = f.base.join("unexpected-driver");
     git(
         root,
