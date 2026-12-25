@@ -1,13 +1,25 @@
-use std::{ffi::OsStr, io::Read, net::SocketAddr, path::Path, time::Duration};
+use std::{
+    ffi::OsStr,
+    io::{Read, Write},
+    net::SocketAddr,
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{
-    Endpoint, EndpointAddr, RelayMode,
+    Endpoint, EndpointAddr, EndpointId, RelayMode,
     endpoint::{Connection, ConnectionError, VarInt, presets},
 };
 use libloading::{Library, Symbol};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    task::JoinSet,
+};
 
 const ALPN: &[u8] = b"sakti/health/1";
+const SUBSCRIPTION_ALPN: &[u8] = b"sakti/conversation-fixture/1";
 // One line of the Blood probe envelope. The transport stays opaque: the Rust
 // side only bounds the stream, never interprets the payload.
 const MAX_REQUEST: usize = 64 * 1024;
@@ -15,18 +27,17 @@ const MAX_RESPONSE: usize = 1024 * 1024;
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(10);
 // Registration resolves a checkout, runs Git plumbing and commits to SQLite.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_CONNECTIONS: usize = 16;
 
 type HandleRequest = unsafe extern "C" fn(*const u8, usize, *mut u8, usize) -> u32;
+type PollSubscription =
+    unsafe extern "C" fn(*const u8, usize, *mut u64, usize, *mut u8, usize) -> i32;
 type ThreadEnter = unsafe extern "C" fn() -> i32;
 type ThreadLeave = unsafe extern "C" fn();
 type TrapCode = unsafe extern "C" fn() -> i32;
 
-fn dispatch(library: &Library, request: &[u8]) -> Result<Vec<u8>> {
-    let mut output = vec![0; MAX_RESPONSE];
-    // The locally built library must implement the signatures in iroh_abi.h.
-    // The slices are disjoint and remain valid for the synchronous call.
-    let (length, trap) = unsafe {
-        let handle: Symbol<HandleRequest> = library.get(b"sakti_iroh_request")?;
+fn with_blood_thread<T>(library: &Library, call: impl FnOnce() -> T) -> Result<T> {
+    let (value, trap) = unsafe {
         let enter: Symbol<ThreadEnter> = library.get(b"blood_thread_enter")?;
         let leave: Symbol<ThreadLeave> = library.get(b"blood_thread_leave")?;
         let trap_code: Symbol<TrapCode> = library.get(b"blood_last_trap_code")?;
@@ -35,17 +46,28 @@ fn dispatch(library: &Library, request: &[u8]) -> Result<Vec<u8>> {
             status == 0,
             "Blood thread registration failed with code {status}"
         );
-        let length = handle(
+        let value = call();
+        let trap = trap_code();
+        leave();
+        (value, trap)
+    };
+    ensure!(trap == 0, "Blood handler trapped with code {trap}");
+    Ok(value)
+}
+
+fn dispatch(library: &Library, request: &[u8]) -> Result<Vec<u8>> {
+    let mut output = vec![0; MAX_RESPONSE];
+    // The locally built library implements iroh_abi.h. Buffers are disjoint
+    // and remain valid for the synchronous call.
+    let handle: Symbol<HandleRequest> = unsafe { library.get(b"sakti_iroh_request")? };
+    let length = with_blood_thread(library, || unsafe {
+        handle(
             request.as_ptr(),
             request.len(),
             output.as_mut_ptr(),
             output.len(),
-        );
-        let trap = trap_code();
-        leave();
-        (length as usize, trap)
-    };
-    ensure!(trap == 0, "Blood handler trapped with code {trap}");
+        ) as usize
+    })?;
     ensure!(
         (1..=output.len()).contains(&length),
         "invalid Blood response length {length}"
@@ -59,7 +81,7 @@ async fn bind() -> Result<Endpoint> {
         .relay_mode(RelayMode::Disabled)
         .clear_ip_transports()
         .bind_addr("127.0.0.1:0".parse::<SocketAddr>()?)?
-        .alpns(vec![ALPN.to_vec()])
+        .alpns(vec![ALPN.to_vec(), SUBSCRIPTION_ALPN.to_vec()])
         .bind()
         .await?)
 }
@@ -107,12 +129,153 @@ async fn serve(connection: Connection, library: &Library) -> Result<()> {
     }
 }
 
+async fn serve_subscription(connection: &Connection, library: &Library) -> Result<()> {
+    let (mut send, mut recv) = connection.accept_bi().await?;
+    let request = recv.read_to_end(MAX_REQUEST).await?;
+    let poll: Symbol<PollSubscription> = unsafe { library.get(b"sakti_iroh_poll")? };
+    let mut state = [0u64; 2];
+    let mut output = vec![0; 64 * 1024];
+    loop {
+        // The C ABI keeps the cursor in the opaque per-stream state buffer.
+        let result = with_blood_thread(library, || unsafe {
+            poll(
+                request.as_ptr(),
+                request.len(),
+                state.as_mut_ptr(),
+                state.len(),
+                output.as_mut_ptr(),
+                output.len(),
+            )
+        })?;
+        if result == 0 {
+            tokio::select! {
+                reason = connection.closed() => return closed(reason),
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+            continue;
+        }
+        let length = result.unsigned_abs() as usize;
+        let frame = output
+            .get(..length)
+            .context("invalid Blood stream frame length")?;
+        send.write_all(frame).await?;
+        send.write_all(b"\n").await?;
+        if result < 0 {
+            send.finish()?;
+            // Keep the connection alive until the finished bytes are received.
+            return closed(connection.closed().await);
+        }
+    }
+}
+
 async fn request(connection: &Connection, bytes: &[u8]) -> Result<serde_json::Value> {
+    let response = exchange(connection, bytes).await?;
+    Ok(serde_json::from_slice(&response)?)
+}
+
+async fn exchange(connection: &Connection, bytes: &[u8]) -> Result<Vec<u8>> {
     let (mut send, mut recv) = connection.open_bi().await?;
     send.write_all(bytes).await?;
     send.finish()?;
-    let response = recv.read_to_end(MAX_RESPONSE).await?;
-    Ok(serde_json::from_slice(&response)?)
+    Ok(recv.read_to_end(MAX_RESPONSE).await?)
+}
+
+async fn standalone(library: Library) -> Result<()> {
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let library = Arc::new(library);
+    let endpoint = bind().await?;
+    let address = loopback_address(&endpoint)?;
+    let socket = address.ip_addrs().next().context("missing bound address")?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "event": "host_started",
+            "endpoint_id": endpoint.id().to_string(),
+            "address": socket.to_string(),
+        })
+    );
+    std::io::stdout().flush()?;
+
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = interrupt.recv() => break,
+            _ = terminate.recv() => break,
+            Some(completed) = connections.join_next() => {
+                if let Err(error) = completed.context("Iroh task failed").and_then(|result| result) {
+                    eprintln!("Iroh connection failed: {error:#}");
+                }
+            }
+            incoming = endpoint.accept(), if connections.len() < MAX_CONNECTIONS => {
+                let incoming = incoming.context("Iroh listener closed")?;
+                let library = Arc::clone(&library);
+                connections.spawn(async move {
+                    let connection = tokio::time::timeout(REQUEST_TIMEOUT, incoming)
+                        .await.context("Iroh handshake timed out")??;
+                    let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
+                        if connection.alpn() == SUBSCRIPTION_ALPN {
+                            serve_subscription(&connection, &library).await
+                        } else {
+                            serve(connection.clone(), &library).await
+                        }
+                    }).await;
+                    connection.close(VarInt::from(0u32), b"connection complete");
+                    result.context("Iroh connection timed out")?
+                });
+            }
+        }
+    }
+    endpoint.close().await;
+    connections.shutdown().await;
+    Ok(())
+}
+
+async fn connect(address: EndpointAddr, bytes: &[u8]) -> Result<Vec<u8>> {
+    let endpoint = bind().await?;
+    let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
+        let connection = endpoint.connect(address, ALPN).await?;
+        let result = exchange(&connection, bytes).await;
+        connection.close(VarInt::from(0u32), b"request complete");
+        result
+    })
+    .await;
+    endpoint.close().await;
+    result.context("Iroh request timed out")?
+}
+
+async fn subscribe(address: EndpointAddr, bytes: &[u8]) -> Result<()> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let endpoint = bind().await?;
+    let result = async {
+        let connection = tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            endpoint.connect(address, SUBSCRIPTION_ALPN),
+        )
+        .await
+        .context("Iroh subscription handshake timed out")??;
+        let (mut send, mut recv) = connection.open_bi().await?;
+        send.write_all(bytes).await?;
+        send.finish()?;
+        loop {
+            let next = tokio::select! {
+                _ = terminate.recv() => break,
+                _ = interrupt.recv() => break,
+                next = recv.read_chunk(MAX_RESPONSE) => next?,
+            };
+            let Some(chunk) = next else { break };
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(&chunk)?;
+            stdout.flush()?;
+        }
+        connection.close(VarInt::from(0u32), b"subscription complete");
+        Ok(())
+    }
+    .await;
+    endpoint.close().await;
+    result
 }
 
 /// One connection, one JSON request, one JSON response. The transport only
@@ -127,10 +290,7 @@ async fn forward(library: &Library, request_bytes: &[u8]) -> Result<Vec<u8>> {
     };
     let probe = async {
         let connection = client.connect(address, ALPN).await?;
-        let (mut send, mut recv) = connection.open_bi().await?;
-        send.write_all(request_bytes).await?;
-        send.finish()?;
-        let response = recv.read_to_end(MAX_RESPONSE).await?;
+        let response = exchange(&connection, request_bytes).await?;
         connection.close(VarInt::from(0u32), b"request complete");
         Ok::<Vec<u8>, anyhow::Error>(response)
     };
@@ -193,28 +353,49 @@ fn read_request() -> Result<Vec<u8>> {
 async fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let path = args.next().context("expected path to libhost_blood.so")?;
+    if path == "--connect" || path == "--subscribe" {
+        let peer: EndpointId = args
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .context("expected endpoint ID")?
+            .parse()?;
+        let socket: SocketAddr = args
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .context("expected loopback socket address")?
+            .parse()?;
+        ensure!(socket.ip().is_loopback(), "expected a loopback address");
+        ensure!(args.next().is_none(), "unexpected extra argument");
+        let bytes = read_request()?;
+        let address = EndpointAddr::new(peer).with_ip_addr(socket);
+        if path == "--subscribe" {
+            return subscribe(address, &bytes).await;
+        }
+        return print_response(&connect(address, &bytes).await?);
+    }
     let mode = match args.next() {
-        None => false,
-        Some(flag) if flag == OsStr::new("--request") => true,
-        Some(flag) => bail!("unknown argument {:?}; expected --request", flag),
+        None => None,
+        Some(flag) if flag == OsStr::new("--request") || flag == OsStr::new("--serve") => {
+            Some(flag)
+        }
+        Some(flag) => bail!("unknown argument {:?}; expected --request or --serve", flag),
     };
     ensure!(args.next().is_none(), "unexpected extra argument");
     let path = Path::new(&path).canonicalize()?;
     // The caller supplies the locally built Blood library.
     let library = unsafe { Library::new(path)? };
-    if mode {
-        let bytes = read_request()?;
-        let response = forward(&library, &bytes).await?;
-        // A reply that is not JSON means the library broke its own envelope.
-        serde_json::from_slice::<serde_json::Value>(&response)
-            .context("Blood response is not JSON")?;
-        use std::io::Write;
-        let mut stdout = std::io::stdout().lock();
-        stdout.write_all(&response)?;
-        stdout.write_all(b"\n")?;
-        stdout.flush()?;
-        Ok(())
-    } else {
-        smoke(&library).await
+    match mode.as_deref().and_then(OsStr::to_str) {
+        Some("--serve") => standalone(library).await,
+        Some("--request") => print_response(&forward(&library, &read_request()?).await?),
+        _ => smoke(&library).await,
     }
+}
+
+fn print_response(response: &[u8]) -> Result<()> {
+    serde_json::from_slice::<serde_json::Value>(response).context("Blood response is not JSON")?;
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(response)?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()?;
+    Ok(())
 }

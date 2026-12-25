@@ -1,7 +1,7 @@
 Package {
     name: "host_blood"
     version: "0.1.0"
-    ffi: Ffi { symbols: ["sakti_iroh_request"] }
+    ffi: Ffi { symbols: ["sakti_iroh_request", "sakti_iroh_poll"] }
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]

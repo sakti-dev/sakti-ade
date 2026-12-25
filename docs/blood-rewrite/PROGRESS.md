@@ -11,12 +11,21 @@ See [MAP.md](MAP.md) for the inventory of Host capabilities to port.
 
 ## Open constraints
 
-- The Iroh executable is a local probe with relays disabled. A long-running endpoint, remote connectivity, application authorization, and rewritten UI integration still need verification.
-- Blood can list Projects from a full Rust Host database snapshot. The Blood 0.0.23 SQLite writer rejects that snapshot at open, so registration parity uses separate fixtures with the original Project table definition and rows. Production data migration remains open.
+- The Iroh Host binds to loopback with relays disabled and announces a fresh endpoint identity at startup. Remote connectivity, application authorization, and rewritten UI integration still need verification.
+- Blood can list Projects from a full Rust Host database snapshot. The Blood 0.0.23 SQLite writer rejects the snapshot because of an UPSERT in the Worker permission trigger. A trigger guard let Project registration pass on disposable copies in both WAL and DELETE modes. The production schema is unchanged. See the [reproduction and migration checks](SQLITE.md).
 - The Rust Host remains runnable as the reference and fallback.
+
+## Standalone Iroh Host
+
+- The [Iroh executable](../../apps/host-blood/iroh/src/main.rs) can run as a persistent Host process. It reports the endpoint address and shuts down on SIGINT or SIGTERM. A separate CLI process sends requests over Iroh while Blood handles the response.
+- The [parity harness](../../apps/host-blood/tests/projects_parity.py) now checks health, Project registration, SIGTERM, and reopening the same database after restarting the Host.
+
+## Conversation subscription fixture
+
+- A separate Iroh client subscribes to `plan/captain` using the existing `after_seq` cursor shape. Blood turns an atomically replaced fixture into activity envelopes. Rust carries newline-delimited frames over a dedicated Iroh protocol.
+- The end-to-end harness passed live delivery, health during an open subscription, reconnect and ordered replay without duplicates, and resync for a future cursor. The feed is fixture-backed and currently supports text deltas for one conversation.
 
 ## Next slices
 
-1. Add a long-running Iroh Host entry point. Verify startup, shutdown, and Project requests from a separate client process.
-2. Port one conversation subscription and verify event replay after reconnect against the [original stream contract](../architecture/protocol.md#chat-activity-stream).
-3. Investigate full-schema SQLite writes on disposable database copies in parallel with the transport work.
+1. Back the Iroh conversation subscription with a durable activity journal and validate receipt order, replay gaps, and Host restart against the [original stream contract](../architecture/protocol.md#chat-activity-stream).
+2. Verify the SQLite trigger replacement against both engines before choosing a production migration.

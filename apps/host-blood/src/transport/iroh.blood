@@ -79,10 +79,49 @@ pub fn iroh_request(request: [u8], mut output: [u8]) -> u32 {
         std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess,
         std.sys.SystemEnv, std.sys.Random.Live
     } { iroh_dispatch(request) }
+    write_response(response, mut output)
+}
+
+priv fn write_response(response: str, mut output: [u8]) -> u32 {
     let bytes = std.bytes.of_str(response)
     if bytes.len() > output.len() { return 0 }
     for i in 0..bytes.len() {
         output[i] = bytes[i]
     }
     bytes.len().to_u32()
+}
+
+priv fn poll_subscription(request: [u8], mut state: [u64], mut output: [u8]) -> i32 needs { std.sys.Env, std.sys.Fs } {
+    let text = std.text.from_utf8_slice(request) ?? return subscription_error("invalid_subscription", mut output)
+    let subscription = std.json.decode<host_blood.conversations.Subscription>(text) ?? return subscription_error("invalid_subscription", mut output)
+    let cursor = if state[0] == 0 { subscription.after_seq } else { state[1] }
+    match host_blood.conversations.poll(subscription, cursor) {
+        .Idle => 0,
+        .Event(event) => {
+            let length = write_response(std.json.encode(event), mut output)
+            state[0] = 1
+            state[1] = event.seq
+            length.to_i32()
+        },
+        .InvalidSubscription => subscription_error("invalid_subscription", mut output),
+        .Unavailable => subscription_error("stream_unavailable", mut output),
+        .Resync(head) => {
+            let msg = "{\"seq\":$head,\"scope\":\"plan\",\"id\":\"captain\",\"turn_id\":\"\",\"ts_ms\":0,\"event\":{\"type\":\"resync_required\",\"reason\":\"cursor ahead of fixture\"}}"
+            0 - write_response(msg, mut output).to_i32()
+        },
+    }
+}
+
+priv fn subscription_error(code: str, mut output: [u8]) -> i32 {
+    0 - write_response("{\"error\":\"$code\"}", mut output).to_i32()
+}
+
+// The caller keeps two opaque state words per subscription. Positive lengths
+// emit a frame, zero waits for more activity, and negative lengths emit a final frame.
+@export("sakti_iroh_poll")
+pub fn iroh_poll(request: [u8], mut state: [u64], mut output: [u8]) -> i32 {
+    if state.len() != 2 || output.len() < 65536 { return 0 }
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        poll_subscription(request, mut state, mut output)
+    }
 }

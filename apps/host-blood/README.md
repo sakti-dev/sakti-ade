@@ -32,6 +32,46 @@ and responses at 1 MiB, and calls the Blood export with caller-owned buffers. Bl
 the request and writes the response. The probe checks the health response
 and the unknown-request response over the same connection.
 
+## Running the Host as a separate process
+
+Start the Host from the repository root using a prepared Project database:
+
+```sh
+nix develop -c env SAKTI_BLOOD_PROJECT_DB=/absolute/path/to/projects.sqlite3 \
+  ./target/debug/sakti-iroh-spike apps/host-blood/target/libhost_blood.so --serve
+```
+
+Copy the `endpoint_id` and `address` from its `host_started` JSON line. Run
+the client in a separate terminal:
+
+```sh
+printf '%s' health | nix develop -c ./target/debug/sakti-iroh-spike \
+  --connect "$endpoint_id" "$address"
+```
+
+The Host binds to an ephemeral loopback port with a fresh endpoint identity
+at each start. It shuts down on SIGINT or SIGTERM. Reuse the same database
+path across restarts to retain registered Projects.
+
+## Conversation subscription fixture
+
+Set `SAKTI_BLOOD_CHAT_FIXTURE` on the Host to a private JSON file containing
+an array of `plan/captain` activity envelopes with consecutive sequence
+numbers starting at 1. Start with `[]` and atomically replace the file to
+publish more fixture events. Keep at most 256 events and 64 KiB in the file.
+
+```sh
+printf '%s' '{"type":"subscribe","scope":"plan","id":"captain","after_seq":0}' |
+  nix develop -c ./target/debug/sakti-iroh-spike \
+    --subscribe "$endpoint_id" "$address"
+```
+
+The client prints one JSON envelope per line. Reconnect with the last
+applied `seq` as `after_seq`. The fixture supports text deltas and resync
+for a cursor ahead of the feed. Rust polls the Blood export over a separate
+Iroh protocol, preserves per-stream state, and forwards the frames. The Host
+currently caps each connection at 60 seconds.
+
 ## Project registry over Iroh
 
 The registry accepts a JSON request per stream. List with

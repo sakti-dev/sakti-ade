@@ -1,0 +1,53 @@
+namespace host_blood.conversations
+
+@derive(std.Json)
+pub struct Subscription {
+    pub type: str,
+    pub scope: str,
+    pub id: str,
+    pub after_seq: u64,
+}
+
+@derive(std.Json)
+pub struct TextDelta {
+    pub type: str,
+    pub delta: str,
+}
+
+@derive(std.Json)
+pub struct Activity {
+    pub seq: u64,
+    pub scope: str,
+    pub id: str,
+    pub turn_id: str,
+    pub ts_ms: u64,
+    pub event: TextDelta,
+}
+
+pub enum PollResult {
+    Idle,
+    Event(Activity),
+    InvalidSubscription,
+    Unavailable,
+    Resync(u64),
+}
+
+// This adapter reads a private, atomically replaced fixture for plan/captain.
+pub fn poll(subscription: Subscription, cursor: u64) -> PollResult needs { std.sys.Env, std.sys.Fs } {
+    if subscription.type != "subscribe" || subscription.scope != "plan" || subscription.id != "captain" {
+        return .InvalidSubscription
+    }
+    let path = std.sys.Env.var("SAKTI_BLOOD_CHAT_FIXTURE") ?? return .Unavailable
+    let text = std.sys.Fs.read_text(path) ?? return .Unavailable
+    if text.len() > 65536 { return .Unavailable }
+    let events = std.json.decode<Vec<Activity>>(text) ?? return .Unavailable
+    if events.len() > 256 { return .Unavailable }
+    let head = events.len()
+    if cursor > head { return .Resync(head) }
+    if cursor == head { return .Idle }
+    let event = events[cursor]
+    if event.seq != cursor + 1 || event.scope != subscription.scope || event.id != subscription.id || event.event.type != "text_delta" {
+        return .Unavailable
+    }
+    .Event(event.clone())
+}

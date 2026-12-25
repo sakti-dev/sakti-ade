@@ -18,6 +18,7 @@ import json
 import os
 import queue
 import re
+import selectors
 import shutil
 import signal
 import sqlite3
@@ -26,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -279,6 +281,131 @@ def project_rows(database):
         ).fetchall()
 
 
+@contextmanager
+def iroh_host(probe, library, database, *, fixture=None):
+    env = {**os.environ, "SAKTI_BLOOD_PROJECT_DB": str(database)}
+    if fixture is not None:
+        env["SAKTI_BLOOD_CHAT_FIXTURE"] = str(fixture)
+    with subprocess.Popen(
+        [probe, library, "--serve"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+    ) as host:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(host.stdout, selectors.EVENT_READ)
+                assert selector.select(timeout=START_TIMEOUT), "Iroh Host did not start"
+            startup = json.loads(host.stdout.readline())
+            assert startup["event"] == "host_started", startup
+
+            def call(payload):
+                reply = subprocess.run(
+                    [probe, "--connect", startup["endpoint_id"], startup["address"]],
+                    input=payload,
+                    stdout=subprocess.PIPE,
+                    check=True,
+                    timeout=PROBE_TIMEOUT,
+                )
+                return json.loads(reply.stdout)
+
+            yield call, startup
+            host.terminate()
+            assert host.wait(timeout=STOP_TIMEOUT) == 0
+        finally:
+            if host.poll() is None:
+                host.kill()
+
+
+def check_standalone(probe, library, database, checkout):
+    list_projects = json.dumps(envelope("GET", PROJECTS)).encode()
+    register = json.dumps(
+        envelope("POST", PROJECTS, {"path": str(checkout)})
+    ).encode()
+    with iroh_host(probe, library, database) as (call, _):
+        assert call(b"health") == {"protocol_version": 1, "status": "ok"}
+        assert call(list_projects) == {"status": 200, "body": {"projects": []}}
+        registered = call(register)
+        project = registered["body"]
+        check("standalone registration", registered["status"], project, 201, None)
+        assert project["root_path"] == str(checkout), project
+    with iroh_host(probe, library, database) as (call, _):
+        assert call(list_projects) == {"status": 200, "body": {"projects": [project]}}
+        assert call(register) == {"status": 200, "body": project}
+
+
+@contextmanager
+def iroh_subscription(probe, startup, cursor):
+    with subprocess.Popen(
+        [probe, "--subscribe", startup["endpoint_id"], startup["address"]],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as client:
+        lines = queue.Queue()
+
+        def drain_frames():
+            for line in client.stdout:
+                lines.put(line)
+            lines.put(b"")
+
+        thread = threading.Thread(target=drain_frames, daemon=True)
+        thread.start()
+        try:
+            client.stdin.write(json.dumps({
+                "type": "subscribe", "scope": "plan", "id": "captain",
+                "after_seq": cursor,
+            }).encode())
+            client.stdin.close()
+
+            def receive():
+                line = lines.get(timeout=10)
+                assert line, "Iroh subscription ended before the expected event"
+                return json.loads(line)
+
+            yield receive
+        finally:
+            if client.poll() is None:
+                client.terminate()
+            try:
+                client.wait(timeout=STOP_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                client.kill()
+                raise
+            thread.join(timeout=STOP_TIMEOUT)
+
+
+def check_subscription(probe, library, database, fixture):
+    def activity(seq):
+        return {
+            "seq": seq, "scope": "plan", "id": "captain", "turn_id": "fixture-turn",
+            "ts_ms": seq, "event": {"type": "text_delta", "delta": f"chunk {seq}"},
+        }
+
+    def publish(head):
+        replacement = fixture.with_suffix(".tmp")
+        replacement.write_text(json.dumps([activity(i) for i in range(1, head + 1)]))
+        replacement.replace(fixture)
+
+    publish(1)
+    with iroh_host(probe, library, database, fixture=fixture) as (call, startup):
+        with iroh_subscription(probe, startup, 0) as receive:
+            assert receive() == activity(1)
+            assert call(b"health") == {"protocol_version": 1, "status": "ok"}
+            publish(2)
+            last = receive()
+            assert last == activity(2)
+
+        publish(4)
+        with iroh_subscription(probe, startup, last["seq"]) as receive:
+            assert receive() == activity(3)
+            assert receive() == activity(4)
+            publish(5)
+            assert receive() == activity(5)
+        with iroh_subscription(probe, startup, 999) as receive:
+            resync = receive()
+            assert resync["seq"] == 5 and resync["event"]["type"] == "resync_required"
+
+
 def project_store(source, destination):
     """Copy the original table definition and Project rows in insertion order."""
     with sqlite3.connect(source) as original, sqlite3.connect(destination) as fixture:
@@ -399,6 +526,11 @@ def run(host_binary, probe_binary, library, root):
         status, body = host.call(envelope("GET", PROJECTS))
         assert (status, body) == (200, {"projects": []}), f"fresh Host {status} {body}"
     store = project_store(empty_dir / DB_FILE, root / "blood-empty.sqlite3")
+    standalone_store = project_store(
+        empty_dir / DB_FILE, root / "blood-standalone.sqlite3"
+    )
+    check_standalone(probe_binary, library, standalone_store, paths["alpha"])
+    check_subscription(probe_binary, library, standalone_store, root / "chat.json")
 
     # The baseline: the same scenarios against a second, fresh Host.
     baseline_dir = root / "host-baseline"
