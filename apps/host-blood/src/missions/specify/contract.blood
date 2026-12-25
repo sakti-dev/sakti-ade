@@ -1,0 +1,92 @@
+namespace host_blood.missions.specify
+
+@derive(Copy)
+pub enum Error {
+    InvalidRequest,
+    UnknownMission,
+    WrongPhase,
+    Busy,
+    RequestIdConflict,
+    StaleAttempt,
+    StaleRevision,
+    StoreUnavailable,
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TurnStatus {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Interrupted,
+}
+
+@derive(std.Json)
+pub struct TurnRequest {
+    pub request_id: str,
+    pub text: str,
+    pub selection: Option<host_blood.agents.Selection> = .None,
+}
+
+@derive(std.Json)
+pub struct Turn {
+    pub request_id: str,
+    pub text: str,
+    pub assistant_text: str,
+    pub status: TurnStatus,
+    pub error_code: Option<str> = .None,
+}
+
+pub struct AcceptedTurn {
+    pub turn: Turn,
+    pub replayed: bool,
+}
+
+@derive(std.Json)
+pub struct Deliverable {
+    pub id: str,
+    pub title: str,
+    pub project_id: str,
+    pub r#requires: Vec<str>,
+    pub reference_ids: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct Proposal {
+    pub markdown: str,
+    pub projects: Vec<str>,
+    pub deliverables: Vec<Deliverable>,
+}
+
+@derive(std.Json)
+pub struct Review {
+    pub revision: u64,
+    pub proposal: Proposal,
+    pub confirmed: bool,
+}
+
+@derive(std.Json)
+pub struct Conversation {
+    pub mission_id: str,
+    pub can_message_leader: bool,
+    pub turns: Vec<Turn>,
+    pub cursor: u64,
+}
+
+pub struct ActivityPage {
+    pub cursor: u64,
+    pub before: Option<u64>,
+    pub events: Vec<host_blood.conversations.Activity>,
+}
+
+/// The coordinator owns phase gates, recovery and atomic writes. Public
+/// confirmation acts on one saved revision and does not launch Build.
+pub service Specify {
+    fn conversation(mission_id: str) -> Conversation fails { Error }
+    fn accept(mission_id: str, request: TurnRequest) -> AcceptedTurn fails { Error }
+    fn review(mission_id: str) -> Option<Review> fails { Error }
+    fn propose(scope: host_blood.codemode.RunScope, proposal: Proposal) -> Review fails { Error }
+    fn confirm(mission_id: str, revision: u64) -> Review fails { Error }
+    fn activity(mission_id: str, before: Option<u64>, limit: u64) -> ActivityPage fails { Error }
+}

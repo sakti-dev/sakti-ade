@@ -1,0 +1,308 @@
+namespace host_blood.workspace
+
+// The scoped workspace tools: `workspace.read_text`, `workspace.search_text`, and
+// `workspace.write_text` as the Code Mode dispatcher binds them.
+//
+// Every entry point takes a [`host_blood.codemode.RunScope`] and a Project ID from the script,
+// then asks [`Access`] for the grant. The Host — never the script — decides whether the scope is
+// the active attempt and whether the Project is the Mission's Project, so a script cannot widen
+// its own reach by naming another Project or replaying an old turn.
+//
+// The Rust reference is `apps/host/src/toolkits/workspace/{paths,fs,scan}.rs`. This port keeps
+// the same shape with a smaller surface: whole-file bounded reads, a bounded content search that
+// answers relative paths, and a compare-and-swap text write. There is no command-execution tool
+// here and no tool that names an absolute path.
+
+/// The largest file `workspace.read_text` returns, in bytes.
+pub const MAX_READ_BYTES: u64 = 1_048_576u64
+
+/// The largest text `workspace.write_text` accepts, in bytes.
+pub const MAX_WRITE_BYTES: u64 = 1_048_576u64
+
+/// The largest file `workspace.search_text` inspects, in bytes. Larger files are skipped, not
+/// failed: a repository may legitimately hold a big binary next to the sources.
+pub const MAX_SEARCH_FILE_BYTES: u64 = 1_048_576u64
+
+/// The most matching paths `workspace.search_text` returns before answering
+/// [`Error.LimitExceeded`]. A truncated list is never returned, because a caller cannot tell a
+/// short answer from a complete one.
+pub const MAX_SEARCH_MATCHES: u64 = 1_024u64
+
+/// The most files one search opens.
+pub const MAX_SEARCH_FILES: u64 = 4_096u64
+
+/// The most directory entries one search visits, files and directories together.
+pub const MAX_SEARCH_ENTRIES: u64 = 30_000u64
+
+/// The most file bytes one search reads, in total.
+pub const MAX_SEARCH_BYTES: u64 = 33_554_432u64
+
+/// The deepest directory nesting one search follows.
+pub const MAX_SEARCH_DEPTH: u64 = 64u64
+
+/// The longest search query accepted, in bytes.
+pub const MAX_QUERY_BYTES: u64 = 4_096u64
+
+/// The stable code a dispatcher puts in a failed tool result. The dispatcher pairs it with
+/// [`Error.message`] in `{"code":…,"message":…}`, and the JavaScript binding sees `ok: false`.
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .StaleAttempt => "stale_attempt",
+        .UnknownProject => "unknown_project",
+        .InvalidPath => "invalid_path",
+        .NotFound => "not_found",
+        .Forbidden => "forbidden",
+        .LimitExceeded => "limit_exceeded",
+        .Conflict => "conflict",
+        .Unavailable => "unavailable",
+    }
+}
+
+/// One actionable sentence for a refusal. It names the rule, not the Host's internals: a script
+/// may see this text, so it never carries a Host path.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .StaleAttempt => "This turn is not the active Mission attempt. Request the workspace tools again from the current turn.",
+        .UnknownProject => "The Mission does not grant this Project. Use the Project the turn was started for.",
+        .InvalidPath => "Use a relative path of plain names inside the granted worktree, with no `..`, absolute path, or `.git` component.",
+        .NotFound => "No entry exists at that relative path.",
+        .Forbidden => "The grant does not allow this: the worktree is read-only, the entry is not a regular text file, or the query is empty.",
+        .LimitExceeded => "The request exceeds the tool's bound. Narrow the path, query, or content and try again.",
+        .Conflict => "The file no longer has the contents the call expected. Read it again and retry with the current contents.",
+        .Unavailable => "The worktree could not be read or written right now.",
+    }
+}
+
+/// A worktree grant as the scoped tools use it.
+///
+/// The Host writes `Mount` after it has checked the attempt, so this layer never re-derives
+/// `project_id` from script arguments. `can_write` is the grant, not a hint: a read-only mount
+/// refuses [`Files.write_text`] before it looks at the path.
+pub layer Files.Host: Files needs { Access, std.sys.Fs } {
+
+    fn read_text(scope: host_blood.codemode.RunScope, project_id: str, path: str) -> str fails { Error } {
+        let target: Target = resolve_target(Access.mount(scope, project_id)?, path)?
+        read_file(target.path)?
+    }
+
+    fn search_text(scope: host_blood.codemode.RunScope, project_id: str, query: str) -> Vec<str> fails { Error } {
+        if query.is_empty() || query.len() > MAX_QUERY_BYTES || query.contains("\0") {
+            fail .Forbidden
+        }
+        let root: str = mount_root(Access.mount(scope, project_id)?)?
+        let scan: Search = Search {
+            root: root.clone(),
+            query: query.clone(),
+            paths: [],
+            entries: 0u64,
+            files: 0u64,
+            bytes: 0u64,
+        }
+        walk(mut scan, root, 0u64)?
+        let paths: Vec<str> = scan.paths
+        if paths.len() > MAX_SEARCH_MATCHES {
+            fail .LimitExceeded
+        }
+        // `Fs.list` answers names in order and the walk enters directories in that order, but a
+        // full sort keeps the answer repeatable whatever a virtual filesystem does.
+        paths.sort()
+        paths
+    }
+
+    fn write_text(scope: host_blood.codemode.RunScope, project_id: str, path: str, previous: Option<str>, text: str) -> () fails { Error } {
+        let mount: Mount = Access.mount(scope, project_id)?
+        if !mount.can_write {
+            fail .Forbidden
+        }
+        if text.contains("\0") {
+            fail .Forbidden
+        }
+        if text.len() > MAX_WRITE_BYTES {
+            fail .LimitExceeded
+        }
+        let target: Target = resolve_target(mount, path)?
+        let parent: str = match try std.path.parent(target.path) {
+            .Ok(parent) => parent,
+            .Err(_) => fail .InvalidPath,
+        }
+        match stat_of(parent)? {
+            .Some(stat) => {
+                if stat.kind != .Dir {
+                    fail .NotFound
+                }
+            }
+            .None => fail .NotFound,
+        }
+        check_previous(target.path, previous)?
+        // Recheck the attempt and the containment immediately before the effect: the dispatcher's
+        // turn may have ended while this call parsed its arguments, and the path may have been
+        // re-pointed by a symbolic link in the meantime.
+        let fresh: Target = resolve_target(Access.mount(scope, project_id)?, path)?
+        if fresh.root != target.root || fresh.path != target.path {
+            fail .Conflict
+        }
+        std.sys.Fs.write_atomic(target.path, std.bytes.of_str(text)) catch {
+            std.sys.IoError { kind: .NotFound, .. } => fail .NotFound,
+            std.sys.IoError { .. } => fail .Unavailable,
+        }
+    }
+}
+
+/// The metadata of `path` itself, or `.None` when nothing stands there.
+///
+/// `lstat` is the whole point: a symbolic link answers [`std.sys.FileKind.Symlink`] instead of
+/// its target, so a replaced entry is refused rather than silently followed.
+priv fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Error } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(stat) => .Some(stat),
+        .Err(error) => match error.kind {
+            .NotFound => .None,
+            .Denied => fail .Forbidden,
+            _ => fail .Unavailable,
+        },
+    }
+}
+
+/// Read one already-resolved path as UTF-8 text within `limit` bytes.
+priv fn read_bounded(path: str, limit: u64) -> str needs { std.sys.Fs } fails { Error } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail .NotFound,
+        std.sys.IoError { kind: .Denied, .. } => fail .Forbidden,
+        std.sys.IoError { kind: .Invalid, .. } => fail .LimitExceeded,
+        std.sys.IoError { kind: .IsDir, .. } => fail .Forbidden,
+        std.sys.IoError { .. } => fail .Unavailable,
+    }
+    match text_of(bytes.view_of()) {
+        .Some(text) => text,
+        .None => fail .Forbidden,
+    }
+}
+
+/// Read one resolved path as a regular text file of at most [`MAX_READ_BYTES`].
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let stat: std.sys.Stat = match stat_of(path)? {
+        .Some(stat) => stat,
+        .None => fail .NotFound,
+    }
+    if stat.kind != .File {
+        fail .Forbidden
+    }
+    // A second name for this inode may sit outside the mount, so a multiply-linked file is never
+    // served: containment is about the bytes, not the name they were reached by.
+    if stat.nlink > 1u64 {
+        fail .Forbidden
+    }
+    if stat.len > MAX_READ_BYTES {
+        fail .LimitExceeded
+    }
+    read_bounded(path, MAX_READ_BYTES)?
+}
+
+/// Refuse a write unless the entry stands in the state `previous` describes.
+///
+/// `previous` is the whole expected contents: `.None` requests creation only, `.Some(expected)`
+/// requires the file to hold exactly those bytes. Anything else leaves the target untouched.
+priv fn check_previous(path: str, previous: Option<str>) -> () needs { std.sys.Fs } fails { Error } {
+    let stat: std.sys.Stat = match stat_of(path)? {
+        .Some(stat) => stat,
+        .None => {
+            if previous.is_some() {
+                fail .Conflict
+            }
+            return ()
+        }
+    }
+    if stat.kind != .File || stat.nlink > 1u64 {
+        fail .Forbidden
+    }
+    let expected: str = match previous {
+        .Some(expected) => expected,
+        .None => fail .Conflict,
+    }
+    if stat.len > MAX_WRITE_BYTES {
+        fail .LimitExceeded
+    }
+    let current: str = read_bounded(path, MAX_WRITE_BYTES)?
+    if current != expected {
+        fail .Conflict
+    }
+    ()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bounded content search
+// ---------------------------------------------------------------------------------------------
+
+/// One search in progress. The counters are the traversal budget; they only grow.
+struct Search {
+    root: str,
+    query: str,
+    paths: Vec<str>,
+    entries: u64,
+    files: u64,
+    bytes: u64,
+}
+
+/// Walk `dir`, honouring the search budget, and collect the matches under `s.root`.
+///
+/// Symbolic links are never followed and never reported, so a link pointing outside the mount
+/// cannot be read and cannot even confirm what it points at. `.git` is skipped whole: the
+/// repository's own metadata is not part of the worktree text a script may search.
+priv fn walk(mut s: Search, dir: str, depth: u64) -> () needs { std.sys.Fs } fails { Error } {
+    if depth > MAX_SEARCH_DEPTH {
+        fail .LimitExceeded
+    }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return (),
+        std.sys.IoError { kind: .Denied, .. } => return (),
+        std.sys.IoError { .. } => fail .Unavailable,
+    }
+    for entry in entries {
+        s.entries += 1u64
+        if s.entries > MAX_SEARCH_ENTRIES {
+            fail .LimitExceeded
+        }
+        if entry.name == ".git" {
+            continue
+        }
+        let path: str = std.path.join(dir, entry.name)
+        let stat: std.sys.Stat = match stat_of(path)? {
+            .Some(stat) => stat,
+            .None => continue,
+        }
+        match stat.kind {
+            .Dir => walk(mut s, path, depth + 1u64)?,
+            .File => s.file(path, stat)?,
+            .Symlink => continue,
+            .Other => continue,
+        }
+    }
+    ()
+}
+
+/// Inspect one file for the query, skipping anything that is not a bounded text file.
+priv fn Search.file(mut s: Search, path: str, stat: std.sys.Stat) -> () needs { std.sys.Fs } fails { Error } {
+    s.files += 1u64
+    if s.files > MAX_SEARCH_FILES {
+        fail .LimitExceeded
+    }
+    if stat.len > MAX_SEARCH_FILE_BYTES || stat.nlink > 1u64 {
+        return ()
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_SEARCH_FILE_BYTES) catch {
+        std.sys.IoError { .. } => return (),
+    }
+    s.bytes += bytes.len()
+    if s.bytes > MAX_SEARCH_BYTES {
+        fail .LimitExceeded
+    }
+    let text: str = match text_of(bytes.view_of()) {
+        .Some(text) => text,
+        .None => return (),
+    }
+    if !text.contains(s.query) {
+        return ()
+    }
+    s.paths.push(std.path.relative(s.root, path))
+    ()
+}

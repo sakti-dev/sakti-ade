@@ -2,6 +2,7 @@ namespace host_blood.projects.onboarding
 
 pub layer DraftRoot.Configured(path: str): DraftRoot {
     fn root() -> Option<str> { .Some(path.clone()) }
+    fn directory_name() -> str { "onboarding-worktrees" }
 }
 
 pub fn ensure_draft(session: Session) -> ManagedDraft needs { MissionStore, Worktree, Review, host_blood.projects.Store } fails { Error } {

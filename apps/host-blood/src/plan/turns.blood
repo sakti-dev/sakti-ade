@@ -321,6 +321,7 @@ pub fn pump(mut run: Run, wait_ms: u64) -> Step needs { Store, host_blood.agents
     match update {
         .Pending => .Pending,
         .CodeMode(_) => .Pending,
+        .ProviderCall { .. } => finish_step(run, Terminal.Failed { code: .HarnessFailed, project_id: .None }),
         .TextDelta(delta) => save_delta(mut run, delta),
         .Completed => finish_step(run, Terminal.Completed),
     }

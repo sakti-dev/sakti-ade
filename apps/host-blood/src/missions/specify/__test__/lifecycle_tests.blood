@@ -1,0 +1,325 @@
+namespace host_blood.missions.specify
+
+// These fixtures repeat the Host schema's Mission and Specify rows the
+// lifecycle adapter writes. The adapter never migrates; the Host prepares the
+// file exactly this way before serving a Mission.
+
+priv const SP_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const SP_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const SP_REQUEST_1: str = "22222222-2222-4222-8222-222222222222"
+priv const SP_TURN_1: str = "33333333-3333-4333-8333-333333333333"
+priv const SP_REQUEST_2: str = "44444444-4444-4444-8444-444444444444"
+priv const SP_TURN_2: str = "55555555-5555-4555-8555-555555555555"
+priv const SP_REQUEST_3: str = "66666666-6666-4666-8666-666666666666"
+priv const SP_TURN_3: str = "77777777-7777-4777-8777-777777777777"
+priv const SP_CONFIRM: str = "88888888-8888-4888-8888-888888888888"
+
+priv const SP_SCHEMA: str = """
+CREATE TABLE mission_proposals (
+    sequence INTEGER PRIMARY KEY,
+    proposal_id TEXT UNIQUE NOT NULL,
+    origin_id TEXT UNIQUE NOT NULL,
+    current_revision INTEGER NOT NULL
+);
+CREATE TABLE mission_revisions (
+    proposal_id TEXT NOT NULL REFERENCES mission_proposals(proposal_id),
+    revision INTEGER NOT NULL,
+    draft_json TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    PRIMARY KEY(proposal_id, revision)
+);
+CREATE TABLE mission_approvals (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT UNIQUE NOT NULL,
+    proposal_id TEXT UNIQUE NOT NULL,
+    revision INTEGER NOT NULL,
+    conversation_id TEXT UNIQUE NOT NULL,
+    brief_json TEXT NOT NULL,
+    selection_json TEXT NOT NULL,
+    FOREIGN KEY(proposal_id, revision) REFERENCES mission_revisions(proposal_id, revision)
+);
+CREATE TABLE mission_members (
+    mission_id TEXT NOT NULL REFERENCES mission_approvals(mission_id),
+    ordinal INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    project_json TEXT NOT NULL,
+    PRIMARY KEY(mission_id, ordinal),
+    UNIQUE(mission_id, project_id)
+);
+CREATE TABLE mission_delivery_gate (
+ mission_id TEXT PRIMARY KEY NOT NULL REFERENCES mission_approvals(mission_id),
+ spec_revision INTEGER NOT NULL CHECK(spec_revision BETWEEN 1 AND 4294967295),
+ approved_revision INTEGER CHECK(approved_revision BETWEEN 1 AND spec_revision),
+ build_id TEXT UNIQUE
+);
+CREATE TABLE specify_turns(
+ seq INTEGER PRIMARY KEY,
+ turn_id TEXT UNIQUE NOT NULL,
+ mission_id TEXT NOT NULL REFERENCES mission_approvals(mission_id),
+ request_id TEXT UNIQUE NOT NULL,
+ prompt TEXT NOT NULL CHECK(length(CAST(prompt AS BLOB)) BETWEEN 1 AND 8192),
+ selection TEXT NOT NULL,
+ revision_at_submit INTEGER NOT NULL,
+ state TEXT NOT NULL CHECK(state IN ('queued','running','completed','failed','cancelled','interrupted')),
+ reply TEXT NOT NULL DEFAULT '' CHECK(length(CAST(reply AS BLOB)) <= 32768),
+ error TEXT,
+ cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0,1)),
+ dispatch_evidence TEXT CHECK(dispatch_evidence IN ('not_dispatched','dispatched')),
+ CHECK((state IN ('queued','running','completed')) = (error IS NULL)),
+ CHECK(state != 'cancelled' OR error = 'user_cancelled'),
+ CHECK(state != 'interrupted' OR error = 'host_interrupted')
+);
+CREATE TABLE specify_revisions(
+ mission_id TEXT NOT NULL REFERENCES mission_approvals(mission_id),
+ revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 4294967295),
+ origin TEXT NOT NULL CHECK(origin IN ('leader','user')),
+ source_turn_id TEXT UNIQUE REFERENCES specify_turns(turn_id),
+ content TEXT NOT NULL CHECK(length(CAST(content AS BLOB)) <= 65536),
+ PRIMARY KEY(mission_id, revision),
+ CHECK((origin='leader')=(source_turn_id IS NOT NULL))
+);
+CREATE TABLE specify_approvals(
+ mission_id TEXT NOT NULL,
+ revision INTEGER NOT NULL,
+ PRIMARY KEY(mission_id,revision),
+ FOREIGN KEY(mission_id,revision) REFERENCES specify_revisions(mission_id,revision)
+);
+CREATE TABLE specify_operations(
+ request_id TEXT PRIMARY KEY NOT NULL,
+ mission_id TEXT NOT NULL REFERENCES mission_approvals(mission_id),
+ kind TEXT NOT NULL CHECK(kind IN ('turn','cancel','save','approve')),
+ payload TEXT NOT NULL,
+ result_key TEXT NOT NULL
+);
+CREATE TABLE chat_stream_events(
+    scope TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    turn TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    envelope TEXT NOT NULL,
+    PRIMARY KEY(scope,conversation,seq)
+);
+"""
+
+priv fn sp_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SP_SCHEMA)?
+}
+
+priv fn sp_seed_mission(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params("INSERT INTO mission_proposals (proposal_id, origin_id, current_revision) VALUES (?, ?, 1)", [
+        bsqlite.OwnedVal.text("p-1"),
+        bsqlite.OwnedVal.text("o-1"),
+    ])?
+    let _ = db.exec_params("INSERT INTO mission_revisions (proposal_id, revision, draft_json, evidence_json) VALUES (?, 1, '{}', '{}')", [
+        bsqlite.OwnedVal.text("p-1"),
+    ])?
+    let _ = db.exec_params("INSERT INTO mission_approvals (mission_id, proposal_id, revision, conversation_id, brief_json, selection_json) VALUES (?, ?, 1, ?, '{}', '{}')", [
+        bsqlite.OwnedVal.text(SP_MISSION),
+        bsqlite.OwnedVal.text("p-1"),
+        bsqlite.OwnedVal.text("specify-conversation"),
+    ])?
+    let _ = db.exec_params("INSERT INTO mission_members (mission_id, ordinal, project_id, project_json) VALUES (?, 0, ?, '{}')", [
+        bsqlite.OwnedVal.text(SP_MISSION),
+        bsqlite.OwnedVal.text(SP_PROJECT),
+    ])?
+}
+
+priv fn sp_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn sp_query_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() { return .None }
+    let .Some(cell) = rows.cell(0, 0) else { return .None }
+    match cell.as_str() {
+        .Some(text) => .Some(text.clone()),
+        .None => .None,
+    }
+}
+
+priv fn sp_start(path: str, request_id: str, turn_id: str, text: str, revision: u64) -> AcceptOutcome needs { std.sys.Fs } fails { StoreError } {
+    provide { Store.Sqlite(path) } {
+        Store.start(SP_MISSION, request_id, turn_id, text, "{}", revision, 1_700_000_000_000)?
+    }
+}
+
+priv fn sp_proposal(markdown: str) -> Proposal {
+    Proposal {
+        markdown: markdown.clone(),
+        projects: [SP_PROJECT],
+        deliverables: [Deliverable {
+            id: "result-a",
+            title: "Result",
+            project_id: SP_PROJECT,
+            r#requires: [],
+            reference_ids: [],
+        }],
+    }
+}
+
+test "Store.start keeps exact text, replays an identical request, and refuses overlap or conflict" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("specify-lifecycle-start")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        sp_create_fixture(path)?
+        sp_seed_mission(path)?
+        let exact = "  keep   this\n"
+        let first = sp_start(path, SP_REQUEST_1, SP_TURN_1, exact, 0)?
+        assert !first.replayed
+        assert first.turn.turn_id == SP_TURN_1
+        assert first.turn.text == exact
+        assert first.turn.state == TurnState.Queued
+        assert sp_query_text(path, "SELECT prompt FROM specify_turns")? == .Some(exact.clone())
+        assert sp_query_int(path, "SELECT count(*) FROM chat_stream_events")? == 1
+        let replay = sp_start(path, SP_REQUEST_1, SP_TURN_1, exact, 0)?
+        assert replay.replayed
+        assert replay.turn.turn_id == SP_TURN_1
+        let conflict = try {
+            sp_start(path, SP_REQUEST_1, SP_TURN_1, "changed", 0)?
+            false
+        } catch { StoreError.RequestIdConflict => true, _ => ? }
+        assert conflict
+        let overlap = try {
+            sp_start(path, SP_REQUEST_2, SP_TURN_2, "second", 0)?
+            false
+        } catch { StoreError.Busy => true, _ => ? }
+        assert overlap
+        let stale = try {
+            sp_start(path, SP_REQUEST_2, SP_TURN_2, "second", 1)?
+            false
+        } catch { StoreError.Busy => true, _ => ? }
+        assert stale
+        assert sp_query_int(path, "SELECT count(*) FROM specify_turns")? == 1
+        let conversation = provide { Store.Sqlite(path) } { Store.conversation(SP_MISSION)? }
+        assert conversation.turns.len() == 1
+        assert conversation.turns[0].request_id == SP_REQUEST_1
+        assert conversation.cursor == 1
+        assert !conversation.can_message_leader
+        let _ = provide { Store.Sqlite(path) } { Store.claim(SP_MISSION, SP_TURN_1)? }
+        let _ = provide { Store.Sqlite(path) } { Store.finish(SP_MISSION, SP_TURN_1, Terminal.Completed, 20)? }
+        let stale_revision = try {
+            sp_start(path, SP_REQUEST_2, SP_TURN_2, "second", 1)?
+            false
+        } catch { StoreError.StaleRevision => true, _ => ? }
+        assert stale_revision
+    }
+}
+
+test "Store writes transcript and activity together and recovery retains partial text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("specify-lifecycle-recovery")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        sp_create_fixture(path)?
+        sp_seed_mission(path)?
+        let _ = sp_start(path, SP_REQUEST_1, SP_TURN_1, "first", 0)?
+        let running = provide { Store.Sqlite(path) } { Store.claim(SP_MISSION, SP_TURN_1)? }
+        assert running.state == TurnState.Running
+        provide { Store.Sqlite(path) } {
+            Store.append(SP_MISSION, SP_TURN_1, "partial ", 10)?
+            Store.append(SP_MISSION, SP_TURN_1, "answer", 20)?
+        }
+        let ended = provide { Store.Sqlite(path) } { Store.finish(SP_MISSION, SP_TURN_1, Terminal.Interrupted, 30)? }
+        assert ended.state == TurnState.Interrupted
+        assert ended.assistant_text == "partial answer"
+        assert ended.error_code == .Some("host_interrupted")
+        assert sp_query_int(path, "SELECT count(*) FROM chat_stream_events")? == 4
+        let stale = try {
+            provide { Store.Sqlite(path) } { Store.append(SP_MISSION, SP_TURN_1, "late", 40)? }
+            false
+        } catch { StoreError.StaleAttempt => true, _ => ? }
+        assert stale
+
+        let _ = sp_start(path, SP_REQUEST_2, SP_TURN_2, "second", 0)?
+        let _ = provide { Store.Sqlite(path) } { Store.claim(SP_MISSION, SP_TURN_2)? }
+        provide { Store.Sqlite(path) } { Store.append(SP_MISSION, SP_TURN_2, "kept", 50)? }
+        let recovered = provide { Store.Sqlite(path) } { Store.recover(60)? }
+        assert recovered == 1
+        let resumed = provide { Store.Sqlite(path) } { Store.turn(SP_MISSION, SP_TURN_2)? }
+        assert resumed.state == TurnState.Interrupted
+        assert resumed.assistant_text == "kept"
+        let page = provide { Store.Sqlite(path) } { Store.activity(SP_MISSION, .None, 8)? }
+        assert page.events.len() == 7
+        assert page.cursor == 7
+    }
+}
+
+test "Store stages a proposal, publishes only after completion, and confirms the exact revision" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("specify-lifecycle-review")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        sp_create_fixture(path)?
+        sp_seed_mission(path)?
+        let _ = sp_start(path, SP_REQUEST_1, SP_TURN_1, "draft", 0)?
+        let _ = provide { Store.Sqlite(path) } { Store.claim(SP_MISSION, SP_TURN_1)? }
+        let invalid = Proposal {
+            markdown: "body",
+            projects: [SP_PROJECT],
+            deliverables: [],
+        }
+        let refused = try {
+            provide { Store.Sqlite(path) } { Store.propose(SP_MISSION, SP_TURN_1, invalid, 10)? }
+            false
+        } catch { StoreError.InvalidRequest => true, _ => ? }
+        assert refused
+        let staged = provide { Store.Sqlite(path) } { Store.propose(SP_MISSION, SP_TURN_1, sp_proposal("Spec body"), 20)? }
+        assert staged.revision == 1
+        assert !staged.confirmed
+        match provide { Store.Sqlite(path) } { Store.review(SP_MISSION)? } {
+            .None => {},
+            .Some(_) => assert false,
+        }
+        let conflict = try {
+            provide { Store.Sqlite(path) } { Store.propose(SP_MISSION, SP_TURN_1, sp_proposal("Different"), 30)? }
+            false
+        } catch { StoreError.RequestIdConflict => true, _ => ? }
+        assert conflict
+        provide { Store.Sqlite(path) } { Store.append(SP_MISSION, SP_TURN_1, "partial", 40)? }
+        let failed = provide { Store.Sqlite(path) } { Store.finish(SP_MISSION, SP_TURN_1, Terminal.Failed { code: "harness_failed" }, 50)? }
+        assert failed.assistant_text == "partial"
+        assert failed.state == TurnState.Failed
+        assert sp_query_int(path, "SELECT count(*) FROM specify_revisions")? == 0
+        match provide { Store.Sqlite(path) } { Store.review(SP_MISSION)? } {
+            .None => {},
+            .Some(_) => assert false,
+        }
+
+        let _ = sp_start(path, SP_REQUEST_2, SP_TURN_2, "second", 0)?
+        let _ = provide { Store.Sqlite(path) } { Store.claim(SP_MISSION, SP_TURN_2)? }
+        let _ = provide { Store.Sqlite(path) } { Store.propose(SP_MISSION, SP_TURN_2, sp_proposal("Spec body"), 60)? }
+        let completed = provide { Store.Sqlite(path) } { Store.finish(SP_MISSION, SP_TURN_2, Terminal.Completed, 70)? }
+        assert completed.state == TurnState.Completed
+        let review = provide { Store.Sqlite(path) } { Store.review(SP_MISSION)? }
+        let .Some(review) = review else { assert false; return }
+        assert review.revision == 1
+        assert review.proposal.markdown == "Spec body"
+        assert review.proposal.projects[0] == SP_PROJECT
+        assert review.proposal.deliverables[0].id == "result-a"
+        assert !review.confirmed
+        let stale = try {
+            provide { Store.Sqlite(path) } { Store.confirm(SP_MISSION, SP_CONFIRM, 2, 80)? }
+            false
+        } catch { StoreError.StaleRevision => true, _ => ? }
+        assert stale
+        let confirmed = provide { Store.Sqlite(path) } { Store.confirm(SP_MISSION, SP_CONFIRM, 1, 90)? }
+        assert confirmed.confirmed
+        assert sp_query_int(path, "SELECT approved_revision FROM mission_delivery_gate")? == 1
+        let replay = provide { Store.Sqlite(path) } { Store.confirm(SP_MISSION, SP_CONFIRM, 1, 100)? }
+        assert replay.confirmed
+        assert sp_query_int(path, "SELECT count(*) FROM specify_approvals")? == 1
+    }
+}

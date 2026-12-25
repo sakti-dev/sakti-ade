@@ -259,6 +259,7 @@ pub fn pump(mut run: Run, wait_ms: u64) -> Step needs { Store, host_blood.agents
         .Ok(.Pending) => .Pending,
         .Ok(.TextDelta(delta)) => save_delta(mut run, delta),
         .Ok(.CodeMode(code)) => .CodeMode(code),
+        .Ok(.ProviderCall { .. }) => finish_step(run, .Failed, .Some("harness_failed")),
         .Ok(.Completed) => finish_step(run, .Completed, .None),
         .Err(error) => finish_step(run, .Failed, .Some(adapter_code(error))),
     }

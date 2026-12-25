@@ -1,0 +1,310 @@
+namespace host_blood
+
+// The Specify wire slice: request decode and reply encoding for the routes the
+// integration owner registers against `host_blood.missions.specify.Specify`.
+//
+// Every projection reads the contract and nothing else, so the fake service in
+// `__test__/specify_wire_tests.blood` exercises the same code the SQLite
+// coordinator will serve. The reference shape is the Rust Specify router
+// (`apps/host/src/missions/specify/http.rs`) and its `sakti_protocol` bodies;
+// the narrower behavior this slice keeps is listed at the bottom of this file.
+
+/// The largest user turn text the reference `POST /v1/missions/{id}/turns` accepts.
+pub const SPECIFY_TEXT_LIMIT: u64 = 8192
+
+/// One committed Specify turn.
+///
+/// The reference `MissionTurn` also carries `turn_id`, `origin`, `selection`, and
+/// `activity`; this slice identifies a turn by its stable `request_id` and the
+/// contract carries none of the others (see the narrowing notes below).
+@derive(std.Json)
+priv struct SpecifyWireTurn {
+    pub request_id: str,
+    pub user_text: str,
+    pub assistant_text: str,
+    pub status: host_blood.missions.specify.TurnStatus,
+    /// Null while queued, running, or completed, exactly as the reference encodes it.
+    pub error_code: Option<str>,
+}
+
+/// `GET /v1/missions/{id}/conversation`: the durable transcript plus the activity cursor.
+///
+/// `cursor` is the Mission head a subscription replays from, matching the other activity
+/// projections. The reference `MissionConversation` also carries `conversation_id` and
+/// `default_selection`; neither exists in the contract for this slice.
+@derive(std.Json)
+priv struct SpecifyWireConversation {
+    pub mission_id: str,
+    pub can_message_leader: bool,
+    pub turns: Vec<SpecifyWireTurn>,
+    pub cursor: u64,
+}
+
+/// `GET /v1/missions/{id}/specification`: the saved revision, or null before the first one.
+///
+/// The reference answers null `current` and null `approved_revision` before a draft exists, so
+/// both stay present as `null` rather than omitted. `approved_revision` repeats the confirmed
+/// revision number; `current.confirmed` states the same fact from the review side.
+@derive(std.Json)
+priv struct SpecifyWireSpecification {
+    pub mission_id: str,
+    pub current: Option<host_blood.missions.specify.Review>,
+    pub approved_revision: Option<u64>,
+}
+
+/// The `POST /v1/missions/{id}/turns` body.
+///
+/// `recovery_build_id` is decoded so the reference body cannot be silently half-read; this
+/// slice has no Build preparation to retry and refuses it instead of dropping it.
+@derive(std.Json)
+priv struct SpecifyWireTurnRequest {
+    pub request_id: str,
+    pub text: str,
+    @std.Json(omit_empty)
+    pub selection: Option<host_blood.agents.Selection> = .None,
+    @std.Json(omit_empty)
+    pub recovery_build_id: Option<str> = .None,
+}
+
+/// The `POST /v1/missions/{id}/specification/approval` body.
+///
+/// The reference `ApproveSpecification` also carries an idempotent `request_id`; the contract's
+/// `confirm` acts on the revision alone, so a repeated revision is the replay and no operation
+/// receipt is written here.
+@derive(Copy, std.Json)
+priv struct SpecifyWireApprovalRequest {
+    pub revision: u64,
+}
+
+/// Map a contract refusal onto the reference route status.
+priv fn specify_error(error: host_blood.missions.specify.Error) -> str {
+    match error {
+        .InvalidRequest => iroh_error(400, "invalid_request"),
+        .UnknownMission => iroh_error(404, "unknown_mission"),
+        .WrongPhase => iroh_error(409, "wrong_phase"),
+        .Busy => iroh_error(409, "turn_in_progress"),
+        .RequestIdConflict => iroh_error(409, "request_id_conflict"),
+        .StaleAttempt => iroh_error(409, "stale_attempt"),
+        .StaleRevision => iroh_error(409, "stale_revision"),
+        .StoreUnavailable => iroh_error(503, "store_unavailable"),
+    }
+}
+
+/// The Mission id when `path` is exactly `/v1/missions/{id}/{tail}`.
+priv fn specify_mission_id(path: str, tail: str) -> Option<str> {
+    let parts = path.split("/")
+    if parts.len() != 5 { return .None }
+    if parts[1] != "v1" || parts[2] != "missions" || parts[4] != tail { return .None }
+    .Some(parts[3].clone())
+}
+
+/// The Mission id when `path` is exactly `/v1/missions/{id}/specification/approval`.
+priv fn specify_approval_mission_id(path: str) -> Option<str> {
+    let parts = path.split("/")
+    if parts.len() != 6 { return .None }
+    if parts[1] != "v1" || parts[2] != "missions" { return .None }
+    if parts[4] != "specification" || parts[5] != "approval" { return .None }
+    .Some(parts[3].clone())
+}
+
+/// The Mission id when `path` is exactly `/v1/chat-stream/specify/{id}` (with an optional query).
+priv fn specify_activity_mission_id(path: str) -> Option<str> {
+    let path_parts = path.split("?")
+    let segments = path_parts[0].split("/")
+    if segments.len() != 5 { return .None }
+    if segments[1] != "v1" || segments[2] != "chat-stream" || segments[3] != "specify" { return .None }
+    .Some(segments[4].clone())
+}
+
+/// The `before` cursor from a query string.
+///
+/// The first element says whether `before` was present at all, so a malformed value can be a
+/// refusal rather than a silent first page. Only `before` is honored: this slice fixes the page
+/// size at [[ACTIVITY_PAGE_LIMIT]], the same bound the other activity reads use.
+priv fn specify_before(path: str) -> (bool, Option<u64>) {
+    let parts = path.split("?")
+    if parts.len() < 2 { return (false, .None) }
+    for pair in parts[1].split("&") {
+        let key_value = pair.split("=")
+        if key_value.len() != 2 || key_value[0] != "before" { continue }
+        let parsed = std.num.parse_u64(key_value[1].clone()) catch {
+            std.Malformed { .. } => return (true, .None),
+            std.Overflow { .. } => return (true, .None),
+        }
+        return (true, .Some(parsed))
+    }
+    (false, .None)
+}
+
+priv fn specify_wire_turn(turn: host_blood.missions.specify.Turn) -> SpecifyWireTurn {
+    SpecifyWireTurn {
+        request_id: turn.request_id.clone(),
+        user_text: turn.text.clone(),
+        assistant_text: turn.assistant_text.clone(),
+        status: turn.status,
+        error_code: turn.error_code.clone(),
+    }
+}
+
+priv fn specify_wire_conversation(conversation: host_blood.missions.specify.Conversation) -> SpecifyWireConversation {
+    let turns: Vec<SpecifyWireTurn> = []
+    for turn in conversation.turns {
+        turns.push(specify_wire_turn(turn))
+    }
+    SpecifyWireConversation {
+        mission_id: conversation.mission_id.clone(),
+        can_message_leader: conversation.can_message_leader,
+        turns: turns,
+        cursor: conversation.cursor,
+    }
+}
+
+/// Project one saved revision into the reference specification body.
+///
+/// The proposal is copied verbatim: Markdown, participating Project ids, and deliverables are
+/// the saved revision, and no field here holds a checkout, worktree, or draft path. Silence on
+/// paths is structural, not a redaction step, so the test pins it by scanning the encoded body.
+priv fn specify_wire_specification(mission_id: str, review: Option<host_blood.missions.specify.Review>) -> SpecifyWireSpecification {
+    match review {
+        .None => SpecifyWireSpecification { mission_id: mission_id.clone(), current: .None, approved_revision: .None },
+        .Some(saved) => {
+            let approved: Option<u64> = if saved.confirmed { .Some(saved.revision) } else { .None }
+            SpecifyWireSpecification {
+                mission_id: mission_id.clone(),
+                current: .Some(saved.clone()),
+                approved_revision: approved,
+            }
+        },
+    }
+}
+
+/// `POST /v1/missions/{id}/turns`: decode one turn, then answer `202` for a new acceptance,
+/// `200` for the exact replay, and a conflict for a changed request under the same id.
+priv fn specify_turn(route: IrohRoute, body: str) -> str needs { host_blood.missions.specify.Specify } {
+    let .Some(mission_id) = specify_mission_id(route.path, "turns") else {
+        return iroh_error(404, "unknown_request")
+    }
+    if route.method != "POST" { return iroh_error(405, "method_not_allowed") }
+    let input = std.json.decode<SpecifyWireTurnRequest>(body) ?? return iroh_error(400, "invalid_request")
+    if input.recovery_build_id.is_some() { return iroh_error(422, "recovery_unsupported") }
+    if input.text.len() > SPECIFY_TEXT_LIMIT { return iroh_error(413, "request_too_large") }
+    if input.text.trim().is_empty() { return iroh_error(400, "invalid_request") }
+    if input.request_id.is_empty() { return iroh_error(400, "invalid_request") }
+    let accepted = host_blood.missions.specify.Specify.accept(mission_id, host_blood.missions.specify.TurnRequest {
+        request_id: input.request_id.clone(),
+        text: input.text.clone(),
+        selection: input.selection.clone(),
+    }) catch {
+        error => return specify_error(error),
+    }
+    let turn = specify_wire_turn(accepted.turn)
+    if accepted.replayed { return iroh_reply(200, turn) }
+    iroh_reply(202, turn)
+}
+
+/// `GET /v1/missions/{id}/conversation`: the committed transcript and its head cursor.
+priv fn specify_conversation(route: IrohRoute) -> str needs { host_blood.missions.specify.Specify } {
+    let .Some(mission_id) = specify_mission_id(route.path, "conversation") else {
+        return iroh_error(404, "unknown_request")
+    }
+    if route.method != "GET" { return iroh_error(405, "method_not_allowed") }
+    let conversation = host_blood.missions.specify.Specify.conversation(mission_id) catch {
+        error => return specify_error(error),
+    }
+    iroh_reply(200, specify_wire_conversation(conversation))
+}
+
+/// `GET /v1/missions/{id}/specification`: the saved revision, confirmed or not.
+priv fn specify_specification(route: IrohRoute) -> str needs { host_blood.missions.specify.Specify } {
+    let .Some(mission_id) = specify_mission_id(route.path, "specification") else {
+        return iroh_error(404, "unknown_request")
+    }
+    if route.method != "GET" { return iroh_error(405, "method_not_allowed") }
+    let review = host_blood.missions.specify.Specify.review(mission_id) catch {
+        error => return specify_error(error),
+    }
+    iroh_reply(200, specify_wire_specification(mission_id, review))
+}
+
+/// `POST /v1/missions/{id}/specification/approval`: confirm exactly the revision shown.
+///
+/// A stale revision is refused rather than applied, and repeating the current revision returns
+/// the same confirmed review. The reference answers `409 specification_conflict` with the
+/// authoritative specification alongside the code; this slice answers `{code:"stale_revision"}`
+/// only, so the client re-reads `GET /v1/missions/{id}/specification` before retrying.
+priv fn specify_approval(route: IrohRoute, body: str) -> str needs { host_blood.missions.specify.Specify } {
+    let .Some(mission_id) = specify_approval_mission_id(route.path) else {
+        return iroh_error(404, "unknown_request")
+    }
+    if route.method != "POST" { return iroh_error(405, "method_not_allowed") }
+    let input = std.json.decode<SpecifyWireApprovalRequest>(body) ?? return iroh_error(400, "invalid_request")
+    if input.revision == 0 { return iroh_error(400, "invalid_request") }
+    let review = host_blood.missions.specify.Specify.confirm(mission_id, input.revision) catch {
+        error => return specify_error(error),
+    }
+    iroh_reply(200, review)
+}
+
+/// `GET /v1/chat-stream/specify/{id}`: one page of committed activity plus the head cursor.
+///
+/// The envelope is the shared [[WireActivityPage]] the other scopes serve, so a cursor applied
+/// to one activity read means the same thing here: `cursor` is the Mission head to replay from,
+/// and `before` is the exclusive upper bound this page was read behind.
+priv fn specify_activity(route: IrohRoute) -> str needs { host_blood.missions.specify.Specify } {
+    let .Some(mission_id) = specify_activity_mission_id(route.path) else {
+        return iroh_error(404, "unknown_request")
+    }
+    if route.method != "GET" { return iroh_error(405, "method_not_allowed") }
+    let (present, before) = specify_before(route.path)
+    if present && before.is_none() { return iroh_error(400, "invalid_request") }
+    let page = host_blood.missions.specify.Specify.activity(mission_id, before, ACTIVITY_PAGE_LIMIT) catch {
+        error => return specify_error(error),
+    }
+    iroh_reply(200, WireActivityPage {
+        cursor: page.cursor,
+        before: page.before,
+        events: page.events.clone(),
+    })
+}
+
+/// Test and dispatch seam: `POST /v1/missions/{id}/turns` by method, path, and body.
+pub fn specify_turn_wire(method: str, path: str, body: str) -> str needs { host_blood.missions.specify.Specify } {
+    specify_turn(IrohRoute { method: method.clone(), path: path.clone() }, body)
+}
+
+/// Test and dispatch seam: `GET /v1/missions/{id}/conversation` by method and path.
+pub fn specify_conversation_read(method: str, path: str) -> str needs { host_blood.missions.specify.Specify } {
+    specify_conversation(IrohRoute { method: method.clone(), path: path.clone() })
+}
+
+/// Test and dispatch seam: `GET /v1/missions/{id}/specification` by method and path.
+pub fn specify_specification_read(method: str, path: str) -> str needs { host_blood.missions.specify.Specify } {
+    specify_specification(IrohRoute { method: method.clone(), path: path.clone() })
+}
+
+/// Test and dispatch seam: `POST /v1/missions/{id}/specification/approval` by method, path, body.
+pub fn specify_approval_wire(method: str, path: str, body: str) -> str needs { host_blood.missions.specify.Specify } {
+    specify_approval(IrohRoute { method: method.clone(), path: path.clone() }, body)
+}
+
+/// Test and dispatch seam: `GET /v1/chat-stream/specify/{id}` by method and path.
+pub fn specify_activity_read(method: str, path: str) -> str needs { host_blood.missions.specify.Specify } {
+    specify_activity(IrohRoute { method: method.clone(), path: path.clone() })
+}
+
+// Narrower behavior in this slice, for the integration owner and the parity harness:
+//
+// - Turn identity is `request_id`. The contract `Turn` has no Host `turn_id`, `origin`,
+//   `selection`, or `activity`, so those reference fields are absent rather than invented.
+// - `POST .../turns` refuses `recovery_build_id` with `422 recovery_unsupported`; there is no
+//   Build preparation to retry until a later slice. `POST .../turns/cancel` is not served:
+//   the contract has no cancel operation.
+// - `GET .../conversation` has no `conversation_id` or `default_selection`; `cursor` is added.
+// - Approval carries `revision` only. Replay is by revision, not by an operation `request_id`,
+//   and a stale approval answers `409 stale_revision` without the current specification body.
+// - Revision save (`PUT .../specification`), reference preview, referenced revisions, and
+//   orchestration submission are not served here; a proposal is saved by the turn runner
+//   through `Specify.propose`, not by a client route.
+// - The specification body repeats the confirmed revision as `approved_revision` and keeps
+//   `current.confirmed`; the review itself is the exact saved revision.
+// - The activity page size is [[ACTIVITY_PAGE_LIMIT]] and only `?before=` is honored.

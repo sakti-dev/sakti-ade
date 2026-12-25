@@ -703,6 +703,139 @@ return first;
     print("Onboarding Iroh passed: managed draft, real Psychoscript, recovery, approval, and completion")
 
 
+def check_specify(probe, library, database, checkout):
+    mission = "b1111111-1111-4111-8111-111111111111"
+    request = "b2222222-2222-4222-8222-222222222222"
+    provider = database.parent / "specify-acp"
+    provider.write_text(f"#!{sys.executable}\n" + r'''
+import json, sys
+from pathlib import Path
+
+def send(frame):
+    print(json.dumps({"jsonrpc": "2.0", **frame}), flush=True)
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["method"] == "session/prompt":
+        params = msg["params"]
+        transport = params["_meta"]["saktiTools"]
+        scope = {"sessionId": "specify-fixture", "binding": transport["binding"]}
+        send({"method": transport["list"], "id": "discover", "params": scope})
+        discovery = json.loads(sys.stdin.readline())
+        assert discovery["id"] == "discover", discovery
+        assert discovery["result"]["tools"][0]["name"] == "sakti_codemode"
+        send({"method": transport["call"], "id": 42, "params": {
+            **scope, "name": "sakti_codemode", "arguments": {
+                "code": Path(__file__).with_name("specify.js").read_text(),
+            },
+        }})
+        reply = json.loads(sys.stdin.readline())
+        assert reply["id"] == 42 and not reply["result"]["isError"], reply
+        assert json.loads(reply["result"]["content"][0]["text"])["revision"] == 1, reply
+        send({"method": "session/update", "params": {
+            "sessionId": "specify-fixture", "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "Spec proposed"},
+            },
+        }})
+    result = {
+        "initialize": {"protocolVersion": 1},
+        "_auth/status": {"authenticated": True, "configError": None},
+        "session/new": {"sessionId": "specify-fixture"},
+        "session/prompt": {"stopReason": "end_turn"},
+    }[msg["method"]]
+    send({"id": msg["id"], "result": result})
+''')
+    provider.chmod(0o700)
+    env = {
+        "SAKTI_BLOOD_PLAN_DB": str(database),
+        "SAKTI_BLOOD_SPECIFY": "1",
+        "SAKTI_BLOOD_DATA_DIR": str(database.parent),
+        "SAKTI_BLOOD_VIBE_BIN": str(provider),
+        "SAKTI_BLOOD_VIBE_CWD": str(database.parent),
+        "SAKTI_BLOOD_CODEMODE_HELPER": str(library.with_name("sakti-psychoscript-helper")),
+    }
+
+    def payload(method, path, body=None):
+        return json.dumps(envelope(method, path, body)).encode()
+
+    def expect(reply, status):
+        assert reply["status"] == status, reply
+        return reply["body"]
+
+    prefix = f"/v1/missions/{mission}"
+    turn = payload("POST", f"{prefix}/turns", {"request_id": request, "text": "Write the spec"})
+    spec = payload("GET", f"{prefix}/specification")
+    activity = payload("GET", f"/v1/chat-stream/specify/{mission}")
+    document = "# Specify\n\nImplement the reviewed change.\n"
+    with iroh_host(probe, library, database, plan_env=env) as (call, startup):
+        project = expect(call(payload("POST", PROJECTS, {"path": str(checkout)})), 201)
+        project_id = project["project_id"]
+        with sqlite3.connect(database) as db:
+            db.execute("INSERT INTO mission_proposals(proposal_id,origin_id,current_revision) VALUES(?,?,1)", (mission, mission))
+            db.execute("INSERT INTO mission_revisions VALUES(?,1,'{}','{}')", (mission,))
+            db.execute(
+                "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?,?,1,?,'{}','{}')",
+                (mission, mission, "b3333333-3333-4333-8333-333333333333"),
+            )
+            db.execute("INSERT INTO mission_members VALUES(?,0,?,?)", (mission, project_id, json.dumps(project)))
+        provider.with_name("specify.js").write_text(f"""
+const project = {json.dumps(project_id)};
+const markdown = {json.dumps(document)};
+const found = await workspace_search_text({{project, query: "repository evidence"}});
+if (!found.paths.includes("README.md")) throw Error("missing evidence");
+const source = await workspace_read_text({{project, path: "README.md"}});
+if (!source.text.includes("repository evidence")) throw Error("wrong evidence");
+let refused = false;
+try {{ await workspace_read_text({{project, path: "../README.md"}}); }}
+catch (error) {{ refused = String(error).includes("invalid_path"); }}
+if (!refused) throw Error("path was not refused");
+let outside = false;
+try {{
+    await workspace_write_text({{project: "b4444444-4444-4444-8444-444444444444",
+        path: "SPEC.md", text: markdown}});
+}} catch (error) {{ outside = String(error).includes("unknown_project"); }}
+if (!outside) throw Error("out-of-scope Project was not refused");
+await workspace_write_text({{project, path: "SPEC.md", text: markdown}});
+return await specify_propose({{markdown, projects: [project], deliverables: [{{
+  id: "spec", title: "Specify the change", project_id: project, requires: [], reference_ids: []
+}}]}});
+""")
+        with iroh_subscription(probe, startup, 0, scope="specify", conversation=mission) as receive:
+            expect(call(turn), 202)
+            assert receive()["event"]["type"] == "turn_started"
+            assert receive()["event"] == {"type": "text_delta", "delta": "Spec proposed"}
+            terminal = receive()
+            assert terminal["event"]["status"] == "completed", terminal
+        expect(call(turn), 200)
+        conflict = payload("POST", f"{prefix}/turns", {"request_id": request, "text": "Different prompt"})
+        assert expect(call(conflict), 409) == {"code": "request_id_conflict"}
+        review = expect(call(spec), 200)["current"]
+        assert review["revision"] == 1 and review["proposal"]["markdown"] == document, review
+        assert not review["confirmed"]
+        assert expect(call(activity), 200)["cursor"] == terminal["seq"]
+        draft = database.parent / "specify-worktrees" / mission
+        assert (draft / "SPEC.md").read_text() == document
+        assert not (checkout / "SPEC.md").exists()
+
+    with iroh_host(probe, library, database, plan_env=env) as (call, startup):
+        assert expect(call(spec), 200)["current"] == review
+        expect(call(turn), 200)
+        with iroh_subscription(probe, startup, terminal["seq"] - 1, scope="specify", conversation=mission) as receive:
+            assert receive() == terminal
+        approval = f"{prefix}/specification/approval"
+        expect(call(payload("POST", approval, {"revision": 2})), 409)
+        confirm = payload("POST", approval, {"revision": 1})
+        approved = expect(call(confirm), 200)
+        assert approved["confirmed"] and expect(call(confirm), 200) == approved
+        assert expect(call(spec), 200)["approved_revision"] == 1
+        with sqlite3.connect(database) as db:
+            assert db.execute(
+                "SELECT count(*) FROM specify_operations WHERE mission_id=? AND kind='approve'", (mission,),
+            ).fetchone() == (1,)
+    print("Specify Iroh passed: ACP discovery, Psychoscript workspace edit, review and restart")
+
+
 def project_store(source, destination):
     """Copy the original table definition and Project rows in insertion order."""
     with sqlite3.connect(source) as original, sqlite3.connect(destination) as fixture:
@@ -833,6 +966,9 @@ def run(host_binary, probe_binary, library, root):
     onboarding_db = copy_store(empty_dir, root / "blood-onboarding") / DB_FILE
     onboarding_checkout = make_checkout(home, root / "onboarding-project", "original setup")
     check_onboarding(probe_binary, library, onboarding_db, onboarding_checkout, home)
+    specify_db = copy_store(empty_dir, root / "blood-specify") / DB_FILE
+    specify_checkout = make_checkout(home, root / "specify-project", "repository evidence")
+    check_specify(probe_binary, library, specify_db, specify_checkout)
 
     # The baseline: the same scenarios against a second, fresh Host.
     baseline_dir = root / "host-baseline"

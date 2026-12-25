@@ -7,6 +7,7 @@ namespace host_blood.projects.onboarding
 /// creates `<root>/onboarding-worktrees` inside it and keeps every draft path in there.
 pub service DraftRoot {
     fn root() -> Option<str>
+    fn directory_name() -> str
 }
 
 /// The Host's [[Worktree]] adapter: the only place an Onboarding draft worktree is created,
@@ -219,7 +220,7 @@ priv fn draft_directory() -> Option<str> needs { DraftRoot, std.sys.Fs } {
         .Dir => (),
         _ => return .None,
     }
-    let directory = std.path.join(base, "onboarding-worktrees")
+    let directory = std.path.join(base, DraftRoot.directory_name())
     let present = fs_present(directory) ?? return .None
     if !present {
         let made = try {

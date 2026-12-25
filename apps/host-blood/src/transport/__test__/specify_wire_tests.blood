@@ -1,0 +1,526 @@
+namespace host_blood
+
+// The Specify wire slice is verified at its route seam. A fake `Specify` service holds the
+// committed turns, the saved review, and one activity page, so request decoding and reply
+// encoding are exercised without SQLite, a provider, or a worktree. Every route the integration
+// owner will register has a seam here: `specify_turn_wire`, `specify_conversation_read`,
+// `specify_specification_read`, `specify_approval_wire`, and `specify_activity_read`.
+//
+// The fake keeps the contract's idempotency rules: the same `request_id` with the same text
+// replays the saved turn, a changed text under the same id is a request-id conflict, and a
+// confirmation only applies to the revision the review currently holds.
+
+priv const SW_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const SW_UNKNOWN_MISSION: str = "deadbeef-dead-4ead-8ead-deadbeefdead"
+priv const SW_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const SW_REQUEST_1: str = "22222222-2222-4222-8222-222222222222"
+priv const SW_REQUEST_2: str = "33333333-3333-4333-8333-333333333333"
+
+// ---------------------------------------------------------------------------------------------
+// Reply shapes, decoded back from the wire text
+// ---------------------------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct SwErrorBody {
+    pub code: str,
+}
+
+@derive(std.Json)
+priv struct SwErrorReply {
+    pub status: u16,
+    pub body: SwErrorBody,
+}
+
+@derive(std.Json)
+priv struct SwTurnBody {
+    pub request_id: str,
+    pub user_text: str,
+    pub assistant_text: str,
+    pub status: str,
+    pub error_code: Option<str>,
+}
+
+@derive(std.Json)
+priv struct SwTurnReply {
+    pub status: u16,
+    pub body: SwTurnBody,
+}
+
+@derive(std.Json)
+priv struct SwConversationBody {
+    pub mission_id: str,
+    pub can_message_leader: bool,
+    pub turns: Vec<SwTurnBody>,
+    pub cursor: u64,
+}
+
+@derive(std.Json)
+priv struct SwConversationReply {
+    pub status: u16,
+    pub body: SwConversationBody,
+}
+
+@derive(std.Json)
+priv struct SwSpecificationBody {
+    pub mission_id: str,
+    pub current: Option<host_blood.missions.specify.Review>,
+    pub approved_revision: Option<u64>,
+}
+
+@derive(std.Json)
+priv struct SwSpecificationReply {
+    pub status: u16,
+    pub body: SwSpecificationBody,
+}
+
+@derive(std.Json)
+priv struct SwApprovalReply {
+    pub status: u16,
+    pub body: host_blood.missions.specify.Review,
+}
+
+@derive(std.Json)
+priv struct SwActivityBody {
+    pub cursor: u64,
+    pub before: Option<u64>,
+    pub events: Vec<host_blood.conversations.Activity>,
+}
+
+@derive(std.Json)
+priv struct SwActivityReply {
+    pub status: u16,
+    pub body: SwActivityBody,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fake Specify service
+// ---------------------------------------------------------------------------------------------
+
+/// Everything the fake serves, plus the calls a test can count afterwards.
+priv struct SwFakeState {
+    pub turns: Vec<host_blood.missions.specify.Turn>,
+    pub review: Option<host_blood.missions.specify.Review>,
+    pub page: host_blood.missions.specify.ActivityPage,
+    pub accepts: u64,
+    pub confirms: u64,
+}
+
+priv fn sw_state(turns: Vec<host_blood.missions.specify.Turn>, review: Option<host_blood.missions.specify.Review>) -> std.sync.Shared<std.sync.Mutex<SwFakeState>> {
+    let events: Vec<host_blood.conversations.Activity> = []
+    events.push(sw_activity(1, SW_REQUEST_1))
+    events.push(sw_activity(2, SW_REQUEST_1))
+    events.push(sw_activity(3, SW_REQUEST_2))
+    std.sync.Shared.new_mutex(SwFakeState {
+        turns: turns.clone(),
+        review: review.clone(),
+        page: host_blood.missions.specify.ActivityPage { cursor: 3, before: .None, events: events },
+        accepts: 0,
+        confirms: 0,
+    })
+}
+
+priv fn sw_accepts(cell: std.sync.Shared<std.sync.Mutex<SwFakeState>>) -> u64 {
+    std.sync.Shared.with_mutex(cell) { mut state => state.accepts }
+}
+
+/// The contract's accept rule: replay an exact retry, refuse a changed one.
+priv fn sw_accept(mut state: SwFakeState, mission_id: str, request: host_blood.missions.specify.TurnRequest) -> host_blood.missions.specify.AcceptedTurn fails { host_blood.missions.specify.Error } {
+    if mission_id != SW_MISSION { fail .UnknownMission }
+    let len = state.turns.len()
+    loop (i: u64 = 0) {
+        if i >= len { break }
+        let .Some(saved) = state.turns.get_cloned(i) else { break }
+        if saved.request_id == request.request_id {
+            if saved.text != request.text { fail .RequestIdConflict }
+            return host_blood.missions.specify.AcceptedTurn { turn: saved.clone(), replayed: true }
+        }
+        continue(i + 1)
+    }
+    let turn = host_blood.missions.specify.Turn {
+        request_id: request.request_id.clone(),
+        text: request.text.clone(),
+        assistant_text: "",
+        status: .Queued,
+        error_code: .None,
+    }
+    state.turns.push(turn.clone())
+    host_blood.missions.specify.AcceptedTurn { turn: turn, replayed: false }
+}
+
+/// The contract's confirm rule: only the current revision, and repeated confirmation replays.
+priv fn sw_confirm(mut state: SwFakeState, mission_id: str, revision: u64) -> host_blood.missions.specify.Review fails { host_blood.missions.specify.Error } {
+    if mission_id != SW_MISSION { fail .UnknownMission }
+    let .Some(current) = state.review.clone() else { fail .StaleRevision }
+    if current.revision != revision { fail .StaleRevision }
+    let confirmed = host_blood.missions.specify.Review {
+        revision: current.revision,
+        proposal: current.proposal.clone(),
+        confirmed: true,
+    }
+    state.review = .Some(confirmed.clone())
+    confirmed
+}
+
+priv layer host_blood.missions.specify.Specify.SwFake(cell: view std.sync.Shared<std.sync.Mutex<SwFakeState>>): host_blood.missions.specify.Specify {
+    fn conversation(mission_id: str) -> host_blood.missions.specify.Conversation fails { host_blood.missions.specify.Error } {
+        if mission_id != SW_MISSION { fail .UnknownMission }
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            host_blood.missions.specify.Conversation {
+                mission_id: mission_id.clone(),
+                can_message_leader: true,
+                turns: state.turns.clone(),
+                cursor: 7,
+            }
+        }
+    }
+
+    fn accept(mission_id: str, request: host_blood.missions.specify.TurnRequest) -> host_blood.missions.specify.AcceptedTurn fails { host_blood.missions.specify.Error } {
+        if mission_id != SW_MISSION { fail .UnknownMission }
+        let outcome = std.sync.Shared.with_mutex(cell) { mut state =>
+            state.accepts += 1
+            try sw_accept(mut state, mission_id.clone(), request)
+        }
+        match outcome {
+            .Ok(accepted) => accepted,
+            .Err(error) => fail error,
+        }
+    }
+
+    fn review(mission_id: str) -> Option<host_blood.missions.specify.Review> fails { host_blood.missions.specify.Error } {
+        if mission_id != SW_MISSION { fail .UnknownMission }
+        std.sync.Shared.with_mutex(cell) { mut state => state.review.clone() }
+    }
+
+    fn propose(_scope: host_blood.codemode.RunScope, _proposal: host_blood.missions.specify.Proposal) -> host_blood.missions.specify.Review fails { host_blood.missions.specify.Error } {
+        fail .InvalidRequest
+    }
+
+    fn confirm(mission_id: str, revision: u64) -> host_blood.missions.specify.Review fails { host_blood.missions.specify.Error } {
+        if mission_id != SW_MISSION { fail .UnknownMission }
+        let outcome = std.sync.Shared.with_mutex(cell) { mut state =>
+            state.confirms += 1
+            try sw_confirm(mut state, mission_id.clone(), revision)
+        }
+        match outcome {
+            .Ok(review) => review,
+            .Err(error) => fail error,
+        }
+    }
+
+    fn activity(mission_id: str, before: Option<u64>, limit: u64) -> host_blood.missions.specify.ActivityPage fails { host_blood.missions.specify.Error } {
+        if mission_id != SW_MISSION { fail .UnknownMission }
+        if limit != ACTIVITY_PAGE_LIMIT { fail .InvalidRequest }
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            let page = state.page.clone()
+            page.before = before
+            page
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------------------------
+
+priv fn sw_turn(request_id: str, text: str, status: host_blood.missions.specify.TurnStatus) -> host_blood.missions.specify.Turn {
+    host_blood.missions.specify.Turn {
+        request_id: request_id.clone(),
+        text: text.clone(),
+        assistant_text: "I will propose one revision.",
+        status: status,
+        error_code: .None,
+    }
+}
+
+priv fn sw_proposal() -> host_blood.missions.specify.Proposal {
+    let deliverables: Vec<host_blood.missions.specify.Deliverable> = []
+    deliverables.push(host_blood.missions.specify.Deliverable {
+        id: "result-a",
+        title: "Session tokens",
+        project_id: SW_PROJECT,
+        r#requires: [],
+        reference_ids: [],
+    })
+    host_blood.missions.specify.Proposal {
+        markdown: "# Session tokens\n\nIssue one token per login.\n",
+        projects: [SW_PROJECT],
+        deliverables: deliverables,
+    }
+}
+
+priv fn sw_review(revision: u64, confirmed: bool) -> host_blood.missions.specify.Review {
+    host_blood.missions.specify.Review {
+        revision: revision,
+        proposal: sw_proposal(),
+        confirmed: confirmed,
+    }
+}
+
+priv fn sw_activity(seq: u64, turn_id: str) -> host_blood.conversations.Activity {
+    host_blood.conversations.Activity {
+        seq: seq,
+        scope: "specify",
+        id: SW_MISSION,
+        turn_id: turn_id.clone(),
+        ts_ms: 1000 + seq,
+        event: .TextDelta { delta: "one token" },
+    }
+}
+
+priv fn sw_turn_body(request_id: str, text: str) -> str {
+    "{\"request_id\":\"$request_id\",\"text\":\"$text\"}"
+}
+
+// ---------------------------------------------------------------------------------------------
+// POST /v1/missions/{id}/turns
+// ---------------------------------------------------------------------------------------------
+
+test "turn accept answers 202 for a new request and 200 for its replay" {
+    let state = sw_state([], .None)
+    defer std.sync.Shared.release_mutex(move state)
+    let body = sw_turn_body(SW_REQUEST_1, "Draft the session token spec.")
+    provide { host_blood.missions.specify.Specify.SwFake(state) } {
+        let first = std.json.decode<SwTurnReply>(specify_turn_wire("POST", "/v1/missions/$SW_MISSION/turns", body)) ?? assert false
+        assert first.status == 202
+        assert first.body.request_id == SW_REQUEST_1
+        assert first.body.user_text == "Draft the session token spec."
+        assert first.body.assistant_text == ""
+        assert first.body.status == "queued"
+        assert first.body.error_code.is_none()
+        let replay = std.json.decode<SwTurnReply>(specify_turn_wire("POST", "/v1/missions/$SW_MISSION/turns", body)) ?? assert false
+        assert replay.status == 200
+        assert replay.body.request_id == SW_REQUEST_1
+    }
+    assert sw_accepts(state) == 2
+}
+
+test "turn accept refuses a changed request under the same id" {
+    let state = sw_state([], .None)
+    defer std.sync.Shared.release_mutex(move state)
+    provide { host_blood.missions.specify.Specify.SwFake(state) } {
+        let _ = specify_turn_wire("POST", "/v1/missions/$SW_MISSION/turns", sw_turn_body(SW_REQUEST_1, "Draft the spec."))
+        let changed = std.json.decode<SwErrorReply>(specify_turn_wire("POST", "/v1/missions/$SW_MISSION/turns", sw_turn_body(SW_REQUEST_1, "Draft a different spec."))) ?? assert false
+        assert changed.status == 409
+        assert changed.body.code == "request_id_conflict"
+        let conversation = std.json.decode<SwConversationReply>(specify_conversation_read("GET", "/v1/missions/$SW_MISSION/conversation")) ?? assert false
+        assert conversation.body.turns.len() == 1
+        assert conversation.body.turns[0].user_text == "Draft the spec."
+    }
+}
+
+test "turn accept refuses a blank, oversized, or recovery body" {
+    let state = sw_state([], .None)
+    defer std.sync.Shared.release_mutex(move state)
+    provide { host_blood.missions.specify.Specify.SwFake(state) } {
+        let blank = std.json.decode<SwErrorReply>(specify_turn_wire("POST", "/v1/missions/$SW_MISSION/turns", sw_turn_body(SW_REQUEST_1, "  \n\t "))) ?? assert false
+        assert blank.status == 400
+        assert blank.body.code == "invalid_request"
+        let huge = ""
+        for _ in 0..(SPECIFY_TEXT_LIMIT + 1) {
+            huge.push("x")
+        }
+        let oversized = std.json.decode<SwErrorReply>(specify_turn_wire("POST", "/v1/missions/$SW_MISSION/turns", sw_turn_body(SW_REQUEST_1, huge))) ?? assert false
+        assert oversized.status == 413
+        assert oversized.body.code == "request_too_large"
+        let recovery = std.json.decode<SwErrorReply>(specify_turn_wire("POST", "/v1/missions/$SW_MISSION/turns", "{\"request_id\":\"$SW_REQUEST_1\",\"text\":\"Retry.\",\"recovery_build_id\":\"44444444-4444-4444-8444-444444444444\"}")) ?? assert false
+        assert recovery.status == 422
+        assert recovery.body.code == "recovery_unsupported"
+    }
+    assert sw_accepts(state) == 0
+}
+
+test "turn route declines another path, another method, and another Mission" {
+    let state = sw_state([], .None)
+    defer std.sync.Shared.release_mutex(move state)
+    provide { host_blood.missions.specify.Specify.SwFake(state) } {
+        let other = std.json.decode<SwErrorReply>(specify_turn_wire("POST", "/v1/missions/$SW_MISSION/cancel", sw_turn_body(SW_REQUEST_1, "Stop."))) ?? assert false
+        assert other.status == 404
+        assert other.body.code == "unknown_request"
+        let method = std.json.decode<SwErrorReply>(specify_turn_wire("GET", "/v1/missions/$SW_MISSION/turns", "")) ?? assert false
+        assert method.status == 405
+        assert method.body.code == "method_not_allowed"
+        let unknown = std.json.decode<SwErrorReply>(specify_turn_wire("POST", "/v1/missions/$SW_UNKNOWN_MISSION/turns", sw_turn_body(SW_REQUEST_1, "Draft the spec."))) ?? assert false
+        assert unknown.status == 404
+        assert unknown.body.code == "unknown_mission"
+        let malformed = std.json.decode<SwErrorReply>(specify_turn_wire("POST", "/v1/missions/$SW_MISSION/turns", "{\"text\":\"missing id\"}")) ?? assert false
+        assert malformed.status == 400
+        assert malformed.body.code == "invalid_request"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// GET /v1/missions/{id}/conversation
+// ---------------------------------------------------------------------------------------------
+
+test "conversation projects committed turns with the activity cursor" {
+    let turns: Vec<host_blood.missions.specify.Turn> = []
+    turns.push(sw_turn(SW_REQUEST_1, "Draft the spec.", .Completed))
+    turns.push(sw_turn(SW_REQUEST_2, "Add a check.", .Failed))
+    let state = sw_state(turns, .None)
+    defer std.sync.Shared.release_mutex(move state)
+    provide { host_blood.missions.specify.Specify.SwFake(state) } {
+        let reply = std.json.decode<SwConversationReply>(specify_conversation_read("GET", "/v1/missions/$SW_MISSION/conversation")) ?? assert false
+        assert reply.status == 200
+        assert reply.body.mission_id == SW_MISSION
+        assert reply.body.can_message_leader
+        assert reply.body.cursor == 7
+        assert reply.body.turns.len() == 2
+        assert reply.body.turns[0].status == "completed"
+        assert reply.body.turns[0].error_code.is_none()
+        assert reply.body.turns[1].status == "failed"
+    }
+}
+
+test "conversation reports an unknown Mission" {
+    let state = sw_state([], .None)
+    defer std.sync.Shared.release_mutex(move state)
+    provide { host_blood.missions.specify.Specify.SwFake(state) } {
+        let unknown = std.json.decode<SwErrorReply>(specify_conversation_read("GET", "/v1/missions/$SW_UNKNOWN_MISSION/conversation")) ?? assert false
+        assert unknown.status == 404
+        assert unknown.body.code == "unknown_mission"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// GET /v1/missions/{id}/specification
+// ---------------------------------------------------------------------------------------------
+
+test "specification is null before a review and current once one is saved" {
+    let empty = sw_state([], .None)
+    defer std.sync.Shared.release_mutex(move empty)
+    provide { host_blood.missions.specify.Specify.SwFake(empty) } {
+        let reply = std.json.decode<SwSpecificationReply>(specify_specification_read("GET", "/v1/missions/$SW_MISSION/specification")) ?? assert false
+        assert reply.status == 200
+        assert reply.body.mission_id == SW_MISSION
+        assert reply.body.current.is_none()
+        assert reply.body.approved_revision.is_none()
+    }
+    let saved = sw_state([], .Some(sw_review(3, false)))
+    defer std.sync.Shared.release_mutex(move saved)
+    provide { host_blood.missions.specify.Specify.SwFake(saved) } {
+        let raw = specify_specification_read("GET", "/v1/missions/$SW_MISSION/specification")
+        // The reference key for `Deliverable.r#requires` is the bare field name.
+        assert raw.contains("\"requires\":[]")
+        assert raw.contains("\"approved_revision\":null")
+        let reply = std.json.decode<SwSpecificationReply>(raw) ?? assert false
+        assert reply.status == 200
+        let .Some(current) = reply.body.current else { assert false }
+        assert current.revision == 3
+        assert !current.confirmed
+        assert reply.body.approved_revision.is_none()
+        assert current.proposal.markdown == "# Session tokens\n\nIssue one token per login.\n"
+        assert current.proposal.projects.len() == 1
+        assert current.proposal.projects[0] == SW_PROJECT
+        assert current.proposal.deliverables.len() == 1
+        assert current.proposal.deliverables[0].project_id == SW_PROJECT
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// POST /v1/missions/{id}/specification/approval
+// ---------------------------------------------------------------------------------------------
+
+test "approval confirms the exact revision and replays the same result" {
+    let state = sw_state([], .Some(sw_review(3, false)))
+    defer std.sync.Shared.release_mutex(move state)
+    let body = "{\"revision\":3}"
+    provide { host_blood.missions.specify.Specify.SwFake(state) } {
+        let first = std.json.decode<SwApprovalReply>(specify_approval_wire("POST", "/v1/missions/$SW_MISSION/specification/approval", body)) ?? assert false
+        assert first.status == 200
+        assert first.body.revision == 3
+        assert first.body.confirmed
+        let replay = std.json.decode<SwApprovalReply>(specify_approval_wire("POST", "/v1/missions/$SW_MISSION/specification/approval", body)) ?? assert false
+        assert replay.status == 200
+        assert replay.body.revision == 3
+        assert replay.body.confirmed
+        assert replay.body.proposal.markdown == first.body.proposal.markdown
+        let specification = std.json.decode<SwSpecificationReply>(specify_specification_read("GET", "/v1/missions/$SW_MISSION/specification")) ?? assert false
+        let .Some(approved) = specification.body.approved_revision else { assert false }
+        assert approved == 3
+        let .Some(current) = specification.body.current else { assert false }
+        assert current.confirmed
+    }
+}
+
+test "approval refuses a stale revision and a zero revision" {
+    let state = sw_state([], .Some(sw_review(4, false)))
+    defer std.sync.Shared.release_mutex(move state)
+    provide { host_blood.missions.specify.Specify.SwFake(state) } {
+        let stale = std.json.decode<SwErrorReply>(specify_approval_wire("POST", "/v1/missions/$SW_MISSION/specification/approval", "{\"revision\":3}")) ?? assert false
+        assert stale.status == 409
+        assert stale.body.code == "stale_revision"
+        let zero = std.json.decode<SwErrorReply>(specify_approval_wire("POST", "/v1/missions/$SW_MISSION/specification/approval", "{\"revision\":0}")) ?? assert false
+        assert zero.status == 400
+        assert zero.body.code == "invalid_request"
+        let current = std.json.decode<SwApprovalReply>(specify_approval_wire("POST", "/v1/missions/$SW_MISSION/specification/approval", "{\"revision\":4}")) ?? assert false
+        assert current.body.revision == 4
+    }
+    assert sw_confirms(state) == 2
+}
+
+priv fn sw_confirms(cell: std.sync.Shared<std.sync.Mutex<SwFakeState>>) -> u64 {
+    std.sync.Shared.with_mutex(cell) { mut state => state.confirms }
+}
+
+// ---------------------------------------------------------------------------------------------
+// GET /v1/chat-stream/specify/{id}
+// ---------------------------------------------------------------------------------------------
+
+test "activity serves one page and honors a before cursor" {
+    let state = sw_state([], .None)
+    defer std.sync.Shared.release_mutex(move state)
+    provide { host_blood.missions.specify.Specify.SwFake(state) } {
+        let head = std.json.decode<SwActivityReply>(specify_activity_read("GET", "/v1/chat-stream/specify/$SW_MISSION")) ?? assert false
+        assert head.status == 200
+        assert head.body.cursor == 3
+        assert head.body.before.is_none()
+        assert head.body.events.len() == 3
+        assert head.body.events[0].seq == 1
+        assert head.body.events[2].seq == 3
+        assert head.body.events[2].turn_id == SW_REQUEST_2
+        let older = std.json.decode<SwActivityReply>(specify_activity_read("GET", "/v1/chat-stream/specify/$SW_MISSION?before=2")) ?? assert false
+        assert older.status == 200
+        let .Some(before) = older.body.before else { assert false }
+        assert before == 2
+    }
+}
+
+test "activity refuses a malformed cursor and another method" {
+    let state = sw_state([], .None)
+    defer std.sync.Shared.release_mutex(move state)
+    provide { host_blood.missions.specify.Specify.SwFake(state) } {
+        let malformed = std.json.decode<SwErrorReply>(specify_activity_read("GET", "/v1/chat-stream/specify/$SW_MISSION?before=soon")) ?? assert false
+        assert malformed.status == 400
+        assert malformed.body.code == "invalid_request"
+        let method = std.json.decode<SwErrorReply>(specify_activity_read("POST", "/v1/chat-stream/specify/$SW_MISSION")) ?? assert false
+        assert method.status == 405
+        let other = std.json.decode<SwErrorReply>(specify_activity_read("GET", "/v1/chat-stream/onboarding/$SW_MISSION")) ?? assert false
+        assert other.status == 404
+        assert other.body.code == "unknown_request"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// No private Host path reaches a reply
+// ---------------------------------------------------------------------------------------------
+
+test "specify replies carry no private worktree path" {
+    let turns: Vec<host_blood.missions.specify.Turn> = []
+    turns.push(sw_turn(SW_REQUEST_1, "Draft the spec.", .Completed))
+    let state = sw_state(turns, .Some(sw_review(1, false)))
+    defer std.sync.Shared.release_mutex(move state)
+    provide { host_blood.missions.specify.Specify.SwFake(state) } {
+        let conversation = specify_conversation_read("GET", "/v1/missions/$SW_MISSION/conversation")
+        let specification = specify_specification_read("GET", "/v1/missions/$SW_MISSION/specification")
+        let activity = specify_activity_read("GET", "/v1/chat-stream/specify/$SW_MISSION")
+        for body in [conversation.clone(), specification.clone(), activity] {
+            assert !body.contains("/home/")
+            assert !body.contains("/tmp/")
+            assert !body.contains("worktree")
+            assert !body.contains("root_path")
+            assert !body.contains("draft_root")
+            assert !body.contains("checkout")
+        }
+        assert conversation.contains("\"mission_id\":\"$SW_MISSION\"")
+    }
+}

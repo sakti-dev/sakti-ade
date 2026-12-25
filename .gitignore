@@ -3,7 +3,8 @@
 .env.*
 .direnv/
 .agent-sources/
-/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/blood-rewrite-e2e/
 /.hermes/
 .gemini/settings.json
 .scratch/

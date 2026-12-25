@@ -16,6 +16,7 @@ priv const WT_PROPOSAL: str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
 
 /// A test's Host data directory, fixed once the test knows its temporary path.
 priv layer DraftRoot.Fixed(root: str): DraftRoot {
+    fn directory_name() -> str { "onboarding-worktrees" }
     fn root() -> Option<str> {
         .Some(root.clone())
     }

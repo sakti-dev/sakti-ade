@@ -1,0 +1,80 @@
+namespace host_blood.workspace
+
+// The pure half of the path policy: what a spelling may look like, whether one canonical path is
+// still inside the grant, and what counts as text. These helpers touch no filesystem, so the rules
+// a read, a search, and a write all share are pinned here without a fixture.
+
+test "path: a plain relative spelling is accepted" {
+    assert relative_path("AGENTS.md") is .Some("AGENTS.md")
+    assert relative_path("src/workspace/files.blood") is .Some("src/workspace/files.blood")
+    assert relative_path("a.b/c-d_e") is .Some("a.b/c-d_e")
+    assert relative_path("..hidden/file") is .Some("..hidden/file")
+}
+
+test "path: a parent, absolute, or non-canonical spelling is refused" {
+    let refused: Vec<str> = [
+        "",
+        "..",
+        "../AGENTS.md",
+        "src/../../AGENTS.md",
+        "src/..",
+        ".",
+        "./AGENTS.md",
+        "/AGENTS.md",
+        "/etc/passwd",
+        "src//files.blood",
+        "src/",
+        ".git/config",
+        "src/.git/HEAD",
+        ".git",
+        "nul\u{0}byte",
+    ]
+    for path in refused {
+        assert relative_path(path) is .None
+    }
+    let long: str = ""
+    let i: u64 = 0u64
+    while (i <= MAX_PATH_BYTES) {
+        long.push("x")
+        i += 1u64
+    }
+    assert relative_path(long) is .None
+}
+
+test "path: containment is a whole-component comparison" {
+    // `under` compares two canonical spellings, which is what `resolve_target` hands it; folding
+    // `..` is the filesystem's job and happens before this check. The request-side rule that keeps
+    // `..` out of a spelling is `relative_path`, tested above.
+    assert under("/repo", "/repo/src/a.blood")
+    assert under("/repo", "/repo/a")
+    assert !under("/repo", "/repo")
+    assert !under("/repo", "/repository/a")
+    assert !under("/repo", "/elsewhere/a")
+    assert !under("/repo", "/rep")
+    assert under("/", "/etc/passwd")
+}
+
+test "path: text is UTF-8 without a NUL, and everything else is binary" {
+    assert text_of([]) is .Some(_)
+    assert text_of(std.bytes.of_str("plain text\n")) is .Some("plain text\n")
+    assert text_of(std.bytes.of_str("unicode: ✓\n")) is .Some("unicode: ✓\n")
+    let binary: std.bytes.Bytes = std.bytes.Bytes.new()
+    binary.push_str("prefix")
+    binary.push_byte(0)
+    binary.push_str("suffix")
+    assert text_of(binary.view_of()) is .None
+    // A NUL late in the buffer is still binary: the rule does not depend on a prefix window.
+    let late: std.bytes.Bytes = std.bytes.Bytes.with_capacity(9_000u64)
+    let i: u64 = 0u64
+    while (i < 8_990u64) {
+        late.push_byte('a')
+        i += 1u64
+    }
+    late.push_byte(0)
+    assert text_of(late.view_of()) is .None
+    // Invalid UTF-8 is refused for the same reason: a script cannot round-trip it as text.
+    let malformed: Vec<u8> = []
+    malformed.push(0xC3u8)
+    malformed.push(0x28u8)
+    assert text_of(malformed.view_of()) is .None
+}

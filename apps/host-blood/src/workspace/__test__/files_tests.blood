@@ -1,0 +1,432 @@
+namespace host_blood.workspace
+
+// The scoped workspace tools are verified at the seam a Code Mode script sees: a real
+// [[Files.Host]] layer over a real disposable worktree, with a fake [[Access]] that states the
+// grant. Nothing here stands in for the filesystem, so a passing test also proves the path
+// checks hold against the same syscalls the Host makes.
+//
+// Every fixture lives in a `std.test.TempDir` tree: the mount root, an "outside" directory a
+// symbolic link may try to reach, and the files each test names.
+
+priv const WS_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const WS_OTHER_PROJECT: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const WS_MISSION: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const WS_ATTEMPT: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+priv const WS_STALE: str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+
+priv fn ws_scope(attempt: str) -> host_blood.codemode.RunScope {
+    host_blood.codemode.RunScope {
+        mission_id: WS_MISSION,
+        attempt_id: attempt.clone(),
+    }
+}
+
+/// The grant a test states: the active attempt, one Project, one root, and whether the write
+/// binding is granted. Everything the tools decide after this is the layer's own work.
+priv layer Access.Fixed(active: host_blood.codemode.RunScope, project_id: str, root: str, can_write: bool): Access {
+    fn mount(scope: host_blood.codemode.RunScope, project: str) -> Mount fails { Error } {
+        if scope.mission_id != active.mission_id || scope.attempt_id != active.attempt_id {
+            fail .StaleAttempt
+        }
+        if project != project_id {
+            fail .UnknownProject
+        }
+        Mount {
+            project_id: project.clone(),
+            worktree_root: root.clone(),
+            can_write: can_write,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------------------------
+
+/// One disposable mount root plus the directory a link must not escape to.
+struct Fixture {
+    mount: str,
+    outside: str,
+}
+
+priv fn ws_fixture(root: str) -> Fixture needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mount: str = std.path.join(root, "worktree")
+    let outside: str = std.path.join(root, "outside")
+    std.sys.Fs.make_dir_all(mount)?
+    std.sys.Fs.make_dir_all(outside)?
+    Fixture { mount: mount, outside: outside }
+}
+
+priv fn ws_write_file(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, name), text)?
+}
+
+priv fn ws_read_file(dir: str, name: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(std.path.join(dir, name)) catch {
+        std.sys.IoError { .. } => "missing",
+        std.Malformed { .. } => "malformed",
+    }
+}
+
+/// A file whose bytes are not text: the query is present, but a NUL follows it.
+priv fn ws_write_binary(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    bytes.push_byte(0)
+    bytes.push_str("trailing")
+    std.sys.Fs.write(std.path.join(dir, name), std.bytes.Bytes.into_vec(move bytes))?
+}
+
+/// One write over the fixture's own directory tree. `expect` is the previous-contents argument.
+priv fn ws_write(root: str, can_write: bool, attempt: str, path: str, previous: Option<str>, text: str) -> Result<(), Error> needs { std.sys.Fs } {
+    provide { Access.Fixed(ws_scope(attempt), WS_PROJECT, root, can_write), Files.Host } {
+        try Files.write_text(ws_scope(attempt), WS_PROJECT, path, previous, text)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reads
+// ---------------------------------------------------------------------------------------------
+
+test "workspace: an allowed worktree read returns the file text" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-ws-read")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let fixture: Fixture = ws_fixture(dir.path())?
+        ws_write_file(fixture.mount, "AGENTS.md", "keep this\n")?
+        std.sys.Fs.make_dir_all(std.path.join(fixture.mount, "src/deep"))?
+        ws_write_file(std.path.join(fixture.mount, "src/deep"), "note.txt", "nested\n")?
+        let top: Result<str, Error> = provide {
+            Access.Fixed(ws_scope(WS_ATTEMPT), WS_PROJECT, fixture.mount, true),
+            Files.Host,
+        } {
+            try Files.read_text(ws_scope(WS_ATTEMPT), WS_PROJECT, "AGENTS.md")
+        }
+        match top {
+            .Ok(text) => assert text == "keep this\n",
+            .Err(_) => assert false,
+        }
+        let nested: Result<str, Error> = provide {
+            Access.Fixed(ws_scope(WS_ATTEMPT), WS_PROJECT, fixture.mount, true),
+            Files.Host,
+        } {
+            try Files.read_text(ws_scope(WS_ATTEMPT), WS_PROJECT, "src/deep/note.txt")
+        }
+        match nested {
+            .Ok(text) => assert text == "nested\n",
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "workspace: a parent or absolute path is refused" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-ws-paths")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let fixture: Fixture = ws_fixture(dir.path())?
+        ws_write_file(fixture.mount, "AGENTS.md", "keep\n")?
+        ws_write_file(fixture.outside, "secret.txt", "secret\n")?
+        let refused: Vec<str> = [
+            "..",
+            "../outside/secret.txt",
+            "src/../../outside/secret.txt",
+            "/etc/passwd",
+            "${fixture.mount}/AGENTS.md",
+            ".git/config",
+            "",
+            "src/",
+            "src//note.txt",
+            "./AGENTS.md",
+        ]
+        for path in refused {
+            let reply: Result<str, Error> = provide {
+                Access.Fixed(ws_scope(WS_ATTEMPT), WS_PROJECT, fixture.mount, true),
+                Files.Host,
+            } {
+                try Files.read_text(ws_scope(WS_ATTEMPT), WS_PROJECT, path)
+            }
+            assert reply is .Err(.InvalidPath)
+        }
+        // The one allowed spelling still reads, so the refusals above are the rule and not a
+        // broken fixture.
+        let allowed: Result<str, Error> = provide {
+            Access.Fixed(ws_scope(WS_ATTEMPT), WS_PROJECT, fixture.mount, true),
+            Files.Host,
+        } {
+            try Files.read_text(ws_scope(WS_ATTEMPT), WS_PROJECT, "AGENTS.md")
+        }
+        assert allowed is .Ok(_)
+    }
+}
+
+test "workspace: a symlink pointing outside the mount is refused and never searched" {
+    provide { std.os.Libc, std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-ws-link")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let fixture: Fixture = ws_fixture(dir.path())?
+        let secret: str = std.path.join(fixture.outside, "secret.txt")
+        ws_write_file(fixture.outside, "secret.txt", "escape needle\n")?
+        let link: str = std.path.join(fixture.mount, "escape.txt")
+        std.os.symlink(secret, link)?
+        // An in-tree link to a directory outside is the same escape one level up.
+        let dir_link: str = std.path.join(fixture.mount, "escape-dir")
+        std.os.symlink(fixture.outside, dir_link)?
+        let direct: Result<str, Error> = provide {
+            Access.Fixed(ws_scope(WS_ATTEMPT), WS_PROJECT, fixture.mount, true),
+            Files.Host,
+        } {
+            try Files.read_text(ws_scope(WS_ATTEMPT), WS_PROJECT, "escape.txt")
+        }
+        assert direct is .Err(.InvalidPath)
+        let through: Result<str, Error> = provide {
+            Access.Fixed(ws_scope(WS_ATTEMPT), WS_PROJECT, fixture.mount, true),
+            Files.Host,
+        } {
+            try Files.read_text(ws_scope(WS_ATTEMPT), WS_PROJECT, "escape-dir/secret.txt")
+        }
+        assert through is .Err(.InvalidPath)
+        let found: Result<Vec<str>, Error> = provide {
+            Access.Fixed(ws_scope(WS_ATTEMPT), WS_PROJECT, fixture.mount, true),
+            Files.Host,
+        } {
+            try Files.search_text(ws_scope(WS_ATTEMPT), WS_PROJECT, "needle")
+        }
+        match found {
+            .Ok(paths) => assert paths.len() == 0u64,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "workspace: a stale attempt or unknown Project is refused before any read" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-ws-scope")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let fixture: Fixture = ws_fixture(dir.path())?
+        ws_write_file(fixture.mount, "AGENTS.md", "keep\n")?
+        let stale: Result<str, Error> = provide {
+            Access.Fixed(ws_scope(WS_ATTEMPT), WS_PROJECT, fixture.mount, true),
+            Files.Host,
+        } {
+            try Files.read_text(ws_scope(WS_STALE), WS_PROJECT, "AGENTS.md")
+        }
+        assert stale is .Err(.StaleAttempt)
+        let unknown: Result<str, Error> = provide {
+            Access.Fixed(ws_scope(WS_ATTEMPT), WS_PROJECT, fixture.mount, true),
+            Files.Host,
+        } {
+            try Files.read_text(ws_scope(WS_ATTEMPT), WS_OTHER_PROJECT, "AGENTS.md")
+        }
+        assert unknown is .Err(.UnknownProject)
+        // A write from the stale turn is refused too, and the target is untouched. The grant here
+        // names the *active* attempt, so only the request is stale.
+        let refused: Result<(), Error> = ws_write(fixture.mount, true, WS_ATTEMPT, "AGENTS.md", .Some("keep\n"), "rewritten\n")
+        assert refused is .Ok(_)
+        let stale_write: Result<(), Error> = provide {
+            Access.Fixed(ws_scope(WS_ATTEMPT), WS_PROJECT, fixture.mount, true),
+            Files.Host,
+        } {
+            try Files.write_text(ws_scope(WS_STALE), WS_PROJECT, "AGENTS.md", .Some("keep\n"), "stale rewrite\n")
+        }
+        assert stale_write is .Err(.StaleAttempt)
+        assert ws_read_file(fixture.mount, "AGENTS.md") == "rewritten\n"
+    }
+}
+
+test "workspace: binary and oversized files are refused, and a directory is not text" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-ws-binary")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let fixture: Fixture = ws_fixture(dir.path())?
+        ws_write_binary(fixture.mount, "image.bin", "needle")?
+        let big: str = ""
+        let written: u64 = 0u64
+        while (written <= MAX_READ_BYTES) {
+            big.push("0123456789abcdef")
+            written += 16u64
+        }
+        ws_write_file(fixture.mount, "big.txt", big)?
+        std.sys.Fs.make_dir_all(std.path.join(fixture.mount, "folder"))?
+        let binary: Result<str, Error> = provide {
+            Access.Fixed(ws_scope(WS_ATTEMPT), WS_PROJECT, fixture.mount, true),
+            Files.Host,
+        } {
+            try Files.read_text(ws_scope(WS_ATTEMPT), WS_PROJECT, "image.bin")
+        }
+        assert binary is .Err(.Forbidden)
+        let oversized: Result<str, Error> = provide {
+            Access.Fixed(ws_scope(WS_ATTEMPT), WS_PROJECT, fixture.mount, true),
+            Files.Host,
+        } {
+            try Files.read_text(ws_scope(WS_ATTEMPT), WS_PROJECT, "big.txt")
+        }
+        assert oversized is .Err(.LimitExceeded)
+        let folder: Result<str, Error> = provide {
+            Access.Fixed(ws_scope(WS_ATTEMPT), WS_PROJECT, fixture.mount, true),
+            Files.Host,
+        } {
+            try Files.read_text(ws_scope(WS_ATTEMPT), WS_PROJECT, "folder")
+        }
+        assert folder is .Err(.Forbidden)
+        let absent: Result<str, Error> = provide {
+            Access.Fixed(ws_scope(WS_ATTEMPT), WS_PROJECT, fixture.mount, true),
+            Files.Host,
+        } {
+            try Files.read_text(ws_scope(WS_ATTEMPT), WS_PROJECT, "missing.txt")
+        }
+        assert absent is .Err(.NotFound)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Search
+// ---------------------------------------------------------------------------------------------
+
+test "workspace: search returns bounded relative paths in a repeatable order" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-ws-search")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let fixture: Fixture = ws_fixture(dir.path())?
+        ws_write_file(fixture.mount, "b.md", "one needle\n")?
+        ws_write_file(fixture.mount, "c.txt", "no match here\n")?
+        std.sys.Fs.make_dir_all(std.path.join(fixture.mount, "a/deep"))?
+        ws_write_file(std.path.join(fixture.mount, "a/deep"), "z.txt", "another needle\n")?
+        // Neither the repository metadata nor a binary file is part of the searchable text.
+        std.sys.Fs.make_dir_all(std.path.join(fixture.mount, ".git"))?
+        ws_write_file(std.path.join(fixture.mount, ".git"), "HEAD", "needle\n")?
+        ws_write_binary(fixture.mount, "image.bin", "needle")?
+        // Duplicate hits inside one file answer one path.
+        ws_write_file(fixture.mount, "a/dup.txt", "needle needle needle\n")?
+        let first: Result<Vec<str>, Error> = provide {
+            Access.Fixed(ws_scope(WS_ATTEMPT), WS_PROJECT, fixture.mount, true),
+            Files.Host,
+        } {
+            try Files.search_text(ws_scope(WS_ATTEMPT), WS_PROJECT, "needle")
+        }
+        let paths: Vec<str> = match first {
+            .Ok(paths) => paths,
+            .Err(_) => [],
+        }
+        assert paths.len() == 3u64
+        assert paths[0u64] == "a/deep/z.txt"
+        assert paths[1u64] == "a/dup.txt"
+        assert paths[2u64] == "b.md"
+        let second: Result<Vec<str>, Error> = provide {
+            Access.Fixed(ws_scope(WS_ATTEMPT), WS_PROJECT, fixture.mount, true),
+            Files.Host,
+        } {
+            try Files.search_text(ws_scope(WS_ATTEMPT), WS_PROJECT, "needle")
+        }
+        match second {
+            .Ok(again) => {
+                assert again.len() == paths.len()
+                assert again[0u64] == paths[0u64]
+                assert again[1u64] == paths[1u64]
+                assert again[2u64] == paths[2u64]
+            }
+            .Err(_) => assert false,
+        }
+        let empty: Result<Vec<str>, Error> = provide {
+            Access.Fixed(ws_scope(WS_ATTEMPT), WS_PROJECT, fixture.mount, true),
+            Files.Host,
+        } {
+            try Files.search_text(ws_scope(WS_ATTEMPT), WS_PROJECT, "")
+        }
+        assert empty is .Err(.Forbidden)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writes
+// ---------------------------------------------------------------------------------------------
+
+test "workspace: a write applies only against the expected previous contents" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-ws-write")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let fixture: Fixture = ws_fixture(dir.path())?
+        ws_write_file(fixture.mount, "notes.txt", "before\n")?
+        // Creation only: the file must not exist.
+        assert ws_write(fixture.mount, true, WS_ATTEMPT, "notes.txt", .None, "first\n") is .Err(.Conflict)
+        assert ws_read_file(fixture.mount, "notes.txt") == "before\n"
+        // A stale expected value changes nothing.
+        assert ws_write(fixture.mount, true, WS_ATTEMPT, "notes.txt", .Some("stale\n"), "after\n") is .Err(.Conflict)
+        assert ws_read_file(fixture.mount, "notes.txt") == "before\n"
+        // Expected previous contents are present: the edit lands whole.
+        assert ws_write(fixture.mount, true, WS_ATTEMPT, "notes.txt", .Some("before\n"), "after\n") is .Ok(_)
+        assert ws_read_file(fixture.mount, "notes.txt") == "after\n"
+        // An expected value for a missing file is a conflict, and creates nothing.
+        assert ws_write(fixture.mount, true, WS_ATTEMPT, "new.md", .Some("gone\n"), "text\n") is .Err(.Conflict)
+        assert ws_read_file(fixture.mount, "new.md") == "missing"
+        // A creation request creates.
+        assert ws_write(fixture.mount, true, WS_ATTEMPT, "new.md", .None, "text\n") is .Ok(_)
+        assert ws_read_file(fixture.mount, "new.md") == "text\n"
+    }
+}
+
+test "workspace: a read-only grant refuses every write and leaves the target unchanged" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-ws-readonly")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let fixture: Fixture = ws_fixture(dir.path())?
+        ws_write_file(fixture.mount, "notes.txt", "before\n")?
+        assert ws_write(fixture.mount, false, WS_ATTEMPT, "notes.txt", .Some("before\n"), "after\n") is .Err(.Forbidden)
+        assert ws_write(fixture.mount, false, WS_ATTEMPT, "created.md", .None, "text\n") is .Err(.Forbidden)
+        assert ws_read_file(fixture.mount, "notes.txt") == "before\n"
+        assert ws_read_file(fixture.mount, "created.md") == "missing"
+        // Reading is still granted through a read-only mount.
+        let read: Result<str, Error> = provide {
+            Access.Fixed(ws_scope(WS_ATTEMPT), WS_PROJECT, fixture.mount, false),
+            Files.Host,
+        } {
+            try Files.read_text(ws_scope(WS_ATTEMPT), WS_PROJECT, "notes.txt")
+        }
+        assert read is .Ok(_)
+    }
+}
+
+test "workspace: a refused write leaves no partial file and no temporary sibling" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-ws-partial")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let fixture: Fixture = ws_fixture(dir.path())?
+        ws_write_file(fixture.mount, "notes.txt", "before\n")?
+        // A stale previous value is refused before any byte is written.
+        assert ws_write(fixture.mount, true, WS_ATTEMPT, "notes.txt", .Some("older\n"), "replacement\n") is .Err(.Conflict)
+        // A parent that is a regular file, and a parent that does not exist, are both refusals.
+        assert ws_write(fixture.mount, true, WS_ATTEMPT, "notes.txt/child.md", .None, "x\n") is .Err(.NotFound)
+        assert ws_write(fixture.mount, true, WS_ATTEMPT, "missing/child.md", .None, "x\n") is .Err(.NotFound)
+        // Content over the write bound is refused whole.
+        let big: str = ""
+        let written: u64 = 0u64
+        while (written <= MAX_WRITE_BYTES) {
+            big.push("0123456789abcdef")
+            written += 16u64
+        }
+        assert ws_write(fixture.mount, true, WS_ATTEMPT, "notes.txt", .Some("before\n"), big) is .Err(.LimitExceeded)
+        // The directory still holds exactly what the fixture created: no temporary file survived.
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(fixture.mount)?
+        assert entries.len() == 1u64
+        assert entries[0u64].name == "notes.txt"
+        assert ws_read_file(fixture.mount, "notes.txt") == "before\n"
+    }
+}
+
+test "workspace: a path replaced by a link pointing outside is refused at write time" {
+    provide { std.os.Libc, std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-ws-replaced")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let fixture: Fixture = ws_fixture(dir.path())?
+        ws_write_file(fixture.outside, "secret.txt", "secret\n")?
+        // The caller holds the previous contents of a file that has since been replaced by a link
+        // out of the mount. The write must fail closed and leave the outside file alone.
+        let secret: str = std.path.join(fixture.outside, "secret.txt")
+        std.os.symlink(secret, std.path.join(fixture.mount, "notes.txt"))?
+        std.os.symlink(fixture.outside, std.path.join(fixture.mount, "escape-dir"))?
+        assert ws_write(fixture.mount, true, WS_ATTEMPT, "notes.txt", .Some("secret\n"), "overwritten\n") is .Err(.InvalidPath)
+        assert ws_read_file(fixture.outside, "secret.txt") == "secret\n"
+        // A grant that reaches outside through a link also cannot be written through a link.
+        assert ws_write(fixture.mount, true, WS_ATTEMPT, "escape-dir/secret.txt", .Some("secret\n"), "x\n") is .Err(.InvalidPath)
+        assert ws_read_file(fixture.outside, "secret.txt") == "secret\n"
+    }
+}

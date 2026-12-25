@@ -1,0 +1,32 @@
+namespace host_blood.workspace
+
+/// Resolved by the Host after checking the current attempt. Paths stay private.
+pub struct Mount {
+    pub project_id: str,
+    pub worktree_root: str,
+    pub can_write: bool,
+}
+
+@derive(Copy)
+pub enum Error {
+    StaleAttempt,
+    UnknownProject,
+    InvalidPath,
+    NotFound,
+    Forbidden,
+    LimitExceeded,
+    Conflict,
+    Unavailable,
+}
+
+pub service Access {
+    fn mount(scope: host_blood.codemode.RunScope, project_id: str) -> Mount fails { Error }
+}
+
+/// Search returns bounded, worktree-relative paths. Writes compare the
+/// previous contents before applying an edit. None requests creation only.
+pub service Files {
+    fn read_text(scope: host_blood.codemode.RunScope, project_id: str, path: str) -> str fails { Error }
+    fn search_text(scope: host_blood.codemode.RunScope, project_id: str, query: str) -> Vec<str> fails { Error }
+    fn write_text(scope: host_blood.codemode.RunScope, project_id: str, path: str, previous: Option<str>, text: str) fails { Error }
+}

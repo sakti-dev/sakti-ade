@@ -1,0 +1,289 @@
+namespace host_blood.agents
+
+// The ACP Code Mode bridge over fake providers. Shapes follow the negotiated
+// `_meta.saktiTools` transport in `docs/plans/workflow-agent-prompt-examples.md`
+// and the derived `_sakti/codemode` notification the Onboarding slice already
+// sends. No provider process, credential or real runtime is involved.
+
+priv fn bridge_scope() -> host_blood.codemode.RunScope {
+    host_blood.codemode.RunScope { mission_id: "mission-1", attempt_id: "attempt-1" }
+}
+
+priv fn bridge_grant() -> host_blood.codemode.TurnGrant {
+    host_blood.codemode.TurnGrant {
+        scope: bridge_scope(),
+        tools: ["workspace.read_text", "workspace.search_text", "workspace.write_text"],
+        timeout_ms: 2000u64,
+    }
+}
+
+priv fn bridge_transport() -> TurnTransport {
+    TurnTransport {
+        session_id: "session-1",
+        binding: "bind-1",
+        version: TRANSPORT_VERSION,
+        list_method: LIST_METHOD,
+        call_method: CALL_METHOD,
+    }
+}
+
+/// Echoes the grant and the correlated call it was given, so a test can prove
+/// exactly what crossed the contract without a mutable recorder.
+pub layer EchoGrant(ok: bool, marker: str): host_blood.codemode.ProviderCodeMode {
+    fn catalog(grant: host_blood.codemode.TurnGrant) -> host_blood.codemode.Catalog {
+        host_blood.codemode.catalog_of(grant.tools) ?? host_blood.codemode.Catalog.empty()
+    }
+
+    fn run(grant: host_blood.codemode.TurnGrant, call: host_blood.codemode.ProviderScriptCall) -> host_blood.codemode.ToolReply {
+        let seen: str = "{\"marker\":${std.json.encode(marker.clone())},\"call_id\":${std.json.encode(call.call_id.clone())},\"mission_id\":${std.json.encode(grant.scope.mission_id.clone())},\"attempt_id\":${std.json.encode(grant.scope.attempt_id.clone())},\"code\":${std.json.encode(call.code.clone())},\"tools\":${std.json.encode(grant.tools.clone())}}"
+        host_blood.codemode.ToolReply { ok: ok, result_json: seen }
+    }
+}
+
+/// A runtime fake that reports the script the granted contract layer built.
+pub layer EchoRuntime(marker: str): host_blood.codemode.Runtime {
+    fn execute(script: host_blood.codemode.Script) -> host_blood.codemode.Outcome fails { host_blood.codemode.RuntimeError } {
+        let seen: str = "{\"marker\":${std.json.encode(marker.clone())},\"mission_id\":${std.json.encode(script.scope.mission_id.clone())},\"attempt_id\":${std.json.encode(script.scope.attempt_id.clone())},\"timeout_ms\":${script.timeout_ms},\"tools\":${std.json.encode(script.tools.clone())},\"code\":${std.json.encode(script.code.clone())}}"
+        host_blood.codemode.Outcome { ok: true, result_json: seen }
+    }
+}
+
+
+// Minimal reply readers. Each reader owns its bytes so the cursor borrow stays
+// local, and each wraps `std.json.Bad` the way `frame.blood` does.
+
+priv fn opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn opt_i64(c: std.json.Cursor, key: str) -> Option<i64> {
+    try { c.opt_i64(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    try { c.opt_bool(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn nested_code(text: str, key: str, inner: str) -> i64 {
+    let src: Vec<u8> = std.bytes.of_str(text)
+    let top: std.json.Cursor = std.json.Cursor.new(src)
+    let outer: std.json.Cursor = match opt_field(top, key) {
+        .Some(value) => value,
+        .None => return 0,
+    }
+    opt_i64(outer, inner) ?? 0
+}
+
+priv fn error_code(text: str) -> i64 {
+    nested_code(text, "error", "code")
+}
+
+/// `result.content[0].text`, the tool result body the provider reads back.
+priv fn result_text(text: str) -> str {
+    let src: Vec<u8> = std.bytes.of_str(text)
+    let top: std.json.Cursor = std.json.Cursor.new(src)
+    let result: std.json.Cursor = match opt_field(top, "result") {
+        .Some(value) => value,
+        .None => return "",
+    }
+    let content: std.json.Cursor = match opt_field(result, "content") {
+        .Some(value) => value,
+        .None => return "",
+    }
+    let it: std.json.Cursor = content
+    let first: std.json.Cursor = try { it.next_elem()? } catch { std.json.Bad { .. } => return "" } ?? return ""
+    opt_str(first, "text") ?? ""
+}
+
+priv fn is_error(text: str) -> bool {
+    let src: Vec<u8> = std.bytes.of_str(text)
+    let top: std.json.Cursor = std.json.Cursor.new(src)
+    let result: std.json.Cursor = match opt_field(top, "result") {
+        .Some(value) => value,
+        .None => return false,
+    }
+    opt_bool(result, "isError") ?? false
+}
+
+priv fn list_frame(call_id: str, session_id: str, binding: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${call_id},\"method\":\"_sakti/tools/list\",\"params\":{\"sessionId\":${std.json.encode(session_id)},\"binding\":${std.json.encode(binding)}}}"
+}
+
+priv fn call_frame(call_id: str, session_id: str, binding: str, arguments: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${call_id},\"method\":\"_sakti/tools/call\",\"params\":{\"sessionId\":${std.json.encode(session_id)},\"binding\":${std.json.encode(binding)},\"name\":\"sakti_codemode\",\"arguments\":${arguments}}}"
+}
+
+priv fn oversized_frame() -> str {
+    let huge: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"_sakti/tools/call\",\"params\":"
+    let i: u64 = 0u64
+    while i < host_blood.codemode.MAX_FRAME_BYTES {
+        huge.push(" ")
+        i += 1u64
+    }
+    huge
+}
+
+priv fn answer_with(ok: bool, marker: str, move ledger: Ledger, frame: str, now_ms: u64) -> Answered {
+    provide { EchoGrant(ok, marker) } {
+        answer(bridge_transport(), bridge_grant(), move ledger, frame, now_ms)
+    }
+}
+
+test "bridge: a fake provider discovers the live grant under its own call id" {
+    let frame: str = list_frame("18", "session-1", "bind-1")
+    let answered: Answered = answer_with(true, "discovery", empty_ledger(), frame, 1_000u64)
+    assert answered.frame != ""
+    assert answered.frame.contains("\"id\":18")
+    assert answered.frame.contains("sakti_codemode")
+    assert answered.frame.contains("workspace.read_text")
+    assert answered.frame.contains("workspace.write_text")
+    assert !answered.frame.contains("error")
+}
+
+test "bridge: discovery refuses an unknown binding or another session" {
+    let stale: Answered = answer_with(true, "discovery", empty_ledger(), list_frame("1", "session-1", "bind-old"), 1_000u64)
+    assert error_code(stale.frame) == ERR_STALE_BINDING
+    let wrong: Answered = answer_with(true, "discovery", empty_ledger(), list_frame("2", "session-other", "bind-1"), 1_000u64)
+    assert error_code(wrong.frame) == ERR_STALE_BINDING
+    assert wrong.frame.contains("\"id\":2")
+}
+
+test "bridge: a correlated script call is answered under the same provider call id" {
+    let frame: str = call_frame("19", "session-1", "bind-1", "{\"code\":\"return 1\"}")
+    let answered: Answered = answer_with(true, "call", empty_ledger(), frame, 1_000u64)
+    assert answered.frame.contains("\"id\":19")
+    assert !is_error(answered.frame)
+    let body: str = result_text(answered.frame)
+    assert body.contains("\"call_id\":\"19\"")
+    assert body.contains("\"mission_id\":\"mission-1\"")
+    assert body.contains("\"attempt_id\":\"attempt-1\"")
+    assert body.contains("workspace.search_text")
+    assert body.contains("\"code\":\"return 1\"")
+    // The reply settled the only open call.
+    assert answered.ledger.open.len() == 0u64
+    assert answered.ledger.spent.len() == 1u64
+}
+
+test "bridge: a forged scope in provider arguments never runs and never replaces the grant" {
+    let forged: str = "{\"code\":\"return 1\",\"mission_id\":\"mission-evil\",\"attempt_id\":\"attempt-evil\",\"tools\":[\"workspace.write_text\"],\"scope\":{}}"
+    let answered: Answered = answer_with(true, "forged", empty_ledger(), call_frame("20", "session-1", "bind-1", forged), 1_000u64)
+    assert answered.frame.contains("\"id\":20")
+    assert error_code(answered.frame) == ERR_INVALID_PARAMS
+    assert !answered.frame.contains("mission-evil")
+    assert !answered.frame.contains("marker")
+    assert answered.ledger.spent.len() == 0u64
+}
+
+test "bridge: an unknown tool name is refused before any run" {
+    let frame: str = "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"_sakti/tools/call\",\"params\":{\"sessionId\":\"session-1\",\"binding\":\"bind-1\",\"name\":\"bash\",\"arguments\":{\"code\":\"return 1\"}}}"
+    let answered: Answered = answer_with(true, "wrong-tool", empty_ledger(), frame, 1_000u64)
+    assert error_code(answered.frame) == ERR_INVALID_PARAMS
+    assert answered.ledger.spent.len() == 0u64
+}
+
+test "bridge: a malformed or oversized frame is a framed refusal, not a crash" {
+    let malformed: Answered = answer_with(true, "bad", empty_ledger(), "not json", 1_000u64)
+    assert error_code(malformed.frame) == ERR_PARSE
+    assert malformed.frame.contains("\"id\":null")
+    assert malformed.frame.contains("\"id\":null")
+    let no_method: Answered = answer_with(true, "bad", empty_ledger(), "{\"jsonrpc\":\"2.0\",\"id\":1}", 1_000u64)
+    assert error_code(no_method.frame) == ERR_INVALID_PARAMS
+    let oversized: str = oversized_frame()
+    let too_large: Answered = answer_with(true, "bad", empty_ledger(), oversized, 1_000u64)
+    assert error_code(too_large.frame) == ERR_INVALID_REQUEST
+}
+
+test "bridge: a closed turn refuses late calls and keeps their id unspent" {
+    let ledger: Ledger = empty_ledger()
+    ledger.close()
+    let answered: Answered = answer_with(true, "late", move ledger, call_frame("22", "session-1", "bind-1", "{\"code\":\"return 1\"}"), 1_000u64)
+    assert error_code(answered.frame) == ERR_INTERNAL
+    assert answered.ledger.closed
+    assert answered.ledger.spent.len() == 0u64
+}
+
+test "bridge: the ledger refuses a duplicate, a replay and a spent budget" {
+    let ledger: Ledger = empty_ledger()
+    let first: Result<(), BridgeError> = try ledger.open("7", 1_000u64, 5_000u64)
+    assert first.is_ok()
+    let duplicate: Result<(), BridgeError> = try ledger.open("7", 1_100u64, 5_000u64)
+    assert duplicate == .Err(.DuplicateCall)
+    ledger.settle("7")
+    assert ledger.open.len() == 0u64
+    let replay: Result<(), BridgeError> = try ledger.open("7", 1_200u64, 5_000u64)
+    assert replay == .Err(.ReplayedCall)
+    let tiny: Ledger = empty_ledger()
+    tiny.limit = 1u64
+    let _ = try tiny.open("a", 0u64, 5_000u64)
+    let exhausted: Result<(), BridgeError> = try tiny.open("b", 0u64, 5_000u64)
+    assert exhausted == .Err(.Exhausted)
+}
+
+test "bridge: a lease expiry cleans the open call but keeps the id spent" {
+    let ledger: Ledger = empty_ledger()
+    let _ = try ledger.open("8", 1_000u64, 500u64)
+    assert ledger.open.len() == 1u64
+    ledger.expire(1_400u64)
+    assert ledger.open.len() == 1u64
+    ledger.expire(1_500u64)
+    assert ledger.open.len() == 0u64
+    assert ledger.spent.contains("8")
+    let replay: Result<(), BridgeError> = try ledger.open("8", 1_600u64, 500u64)
+    assert replay == .Err(.ReplayedCall)
+}
+
+test "bridge: the pre-binding Onboarding notification still runs without a reply" {
+    let frame: str = "{\"jsonrpc\":\"2.0\",\"method\":\"_sakti/codemode\",\"params\":{\"sessionId\":\"session-1\",\"code\":\"return onboarding_ready({})\"}}"
+    let answered: Answered = answer_with(true, "legacy", empty_ledger(), frame, 1_000u64)
+    assert answered.frame == ""
+    assert answered.ledger.spent.len() == 0u64
+    let other: str = "{\"jsonrpc\":\"2.0\",\"method\":\"_sakti/codemode\",\"params\":{\"sessionId\":\"session-other\",\"code\":\"return 1\"}}"
+    let ignored: Answered = answer_with(true, "legacy", empty_ledger(), other, 1_000u64)
+    assert ignored.frame == ""
+}
+
+test "bridge: a frame for another adapter is ignored without a reply" {
+    let frame: str = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{}}"
+    let answered: Answered = answer_with(true, "other", empty_ledger(), frame, 1_000u64)
+    assert answered.frame == ""
+}
+
+test "bridge: the meta round trip recreates the advertised transport" {
+    let meta: str = meta_json(bridge_transport())
+    assert meta.contains("\"version\":1")
+    assert meta.contains("_sakti/tools/list")
+    assert meta.contains("_sakti/tools/call")
+    let tools: str = "{\"version\":1,\"list\":\"_sakti/tools/list\",\"call\":\"_sakti/tools/call\",\"binding\":\"bind-1\"}"
+    let parsed: Option<TurnTransport> = transport_from_meta("session-1", tools)
+    match parsed {
+        .Some(t) => {
+            assert t.binding == "bind-1"
+            assert t.session_id == "session-1"
+            assert t.list_method == LIST_METHOD
+        }
+        .None => assert false,
+    }
+    assert transport_from_meta("session-1", "{\"version\":2,\"binding\":\"bind-1\"}").is_none()
+    assert transport_from_meta("session-1", "{\"version\":1}").is_none()
+}
+
+test "bridge: the default contract layer builds the script from the grant, not the call" {
+    let ledger: Ledger = empty_ledger()
+    let answered: Answered = provide {
+        Granted, EchoRuntime("granted"), host_blood.codemode.NoCancellation, std.sys.Clock.Live
+    } {
+        answer(bridge_transport(), bridge_grant(), move ledger, call_frame("23", "session-1", "bind-1", "{\"code\":\"return 1\"}"), 1_000u64)
+    }
+    let body: str = result_text(answered.frame)
+    assert body.contains("\"marker\":\"granted\"")
+    assert body.contains("\"mission_id\":\"mission-1\"")
+    assert body.contains("\"attempt_id\":\"attempt-1\"")
+    assert body.contains("workspace.read_text")
+    assert body.contains("\"timeout_ms\":2000")
+    assert body.contains("\"code\":\"return 1\"")
+    assert !is_error(answered.frame)
+}

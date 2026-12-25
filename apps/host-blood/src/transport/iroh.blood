@@ -77,6 +77,11 @@ priv fn iroh_dispatch(request: [u8]) -> str needs { std.sys.Env, std.sys.Fs, std
     let route = std.json.decode<IrohRoute>(text) ?? return iroh_error(400, "invalid_request")
     if route.path == "/v1/plan" || route.path == "/v1/plan/turns" { return plan_request(route, text) }
     if route.path.starts_with("/v1/chat-stream/onboarding/") { return activity_request(route) }
+    if route.path.starts_with("/v1/chat-stream/specify/") { return specify_request(route, text) }
+    if route.path.starts_with("/v1/missions/") && (
+        route.path.ends_with("/turns") || route.path.ends_with("/conversation")
+        || route.path.ends_with("/specification") || route.path.ends_with("/specification/approval")
+    ) { return specify_request(route, text) }
     if route.path.ends_with("/onboarding") { return onboarding_request(route, text) }
     if route.path.starts_with("/v1/missions/") {
         if route.path.ends_with("/git") { return mission_git_request(route) }
@@ -109,7 +114,11 @@ priv fn poll_subscription(request: [u8], mut state: [u64], mut output: [u8]) -> 
     let text = std.text.from_utf8_slice(request) ?? return subscription_error("invalid_subscription", mut output)
     let subscription = std.json.decode<host_blood.conversations.Subscription>(text) ?? return subscription_error("invalid_subscription", mut output)
     let cursor = if state[0] == 0 { subscription.after_seq } else { state[1] }
-    let event = if subscription.scope == "onboarding" {
+    let event = if subscription.scope == "specify" {
+        let path = specify_db() ?? return subscription_error("invalid_subscription", mut output)
+        if subscription.type != "subscribe" { return subscription_error("invalid_subscription", mut output) }
+        host_blood.missions.specify.poll_activity(path, subscription.id, cursor)
+    } else if subscription.scope == "onboarding" {
         let path = onboarding_db() ?? return subscription_error("invalid_subscription", mut output)
         if subscription.type != "subscribe" { return subscription_error("invalid_subscription", mut output) }
         host_blood.projects.onboarding.read_event(path, subscription.id, cursor)

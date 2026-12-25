@@ -1,0 +1,21 @@
+namespace host_blood.codemode
+
+/// Issued by the Host for the one active provider turn.
+pub struct TurnGrant {
+    pub scope: RunScope,
+    pub tools: Vec<str>,
+    pub timeout_ms: u64,
+}
+
+@derive(std.Json)
+pub struct ProviderScriptCall {
+    pub call_id: str,
+    pub code: str,
+}
+
+/// The bridge takes scope and catalog from the grant. Provider arguments
+/// supply script text and a correlation ID only.
+pub service ProviderCodeMode {
+    fn catalog(grant: TurnGrant) -> Catalog
+    fn run(grant: TurnGrant, call: ProviderScriptCall) -> ToolReply
+}

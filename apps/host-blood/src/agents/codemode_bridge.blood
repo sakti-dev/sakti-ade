@@ -1,0 +1,514 @@
+namespace host_blood.agents
+
+/// The ACP Code Mode bridge: one provider turn discovers the Host-issued
+/// catalog, then runs JavaScript under a correlated provider call ID.
+///
+/// Authority lives in [[host_blood.codemode.TurnGrant]] and nowhere else. The
+/// provider supplies a correlation ID and script text; the binding, session,
+/// scope, catalog and timeout all come from the Host. A forged `mission_id`,
+/// `attempt_id`, `scope` or `tools` member in provider arguments is refused
+/// instead of ignored, so a crafted frame cannot widen what the turn reaches.
+///
+/// The transport is the negotiated `_meta.saktiTools` pair from
+/// `apps/host/src/harnesses/acp/session.rs`: an ACP `_sakti/tools/list` request
+/// answers the live catalog, and `_sakti/tools/call` answers under the same
+/// JSON-RPC ID. The pre-binding `_sakti/codemode` notification that the
+/// Onboarding slice already sends stays accepted and runs without a reply.
+///
+/// The tool transport advertised in the outbound `session/prompt` `_meta`.
+pub struct TurnTransport {
+    pub session_id: str,
+    pub binding: str,
+    pub version: u64,
+    pub list_method: str,
+    pub call_method: str,
+}
+
+pub const TRANSPORT_VERSION: u64 = 1u64
+pub const CODEMODE_NAME: str = "sakti_codemode"
+pub const LEGACY_METHOD: str = "_sakti/codemode"
+pub const LIST_METHOD: str = "_sakti/tools/list"
+pub const CALL_METHOD: str = "_sakti/tools/call"
+
+/// Largest accepted provider call ID token, in bytes.
+pub const MAX_ID_BYTES: u64 = 128u64
+
+/// Most calls one turn may correlate. A script run is bounded too, so this is
+/// the bridge's own backstop against a provider that never waits for replies.
+pub const MAX_CALLS_PER_TURN: u64 = 64u64
+
+/// Largest script one provider call may carry, matching the helper frame bound.
+pub const MAX_CODE_BYTES: u64 = 65_536u64
+
+/// How long an unanswered call stays open before the ledger drops it.
+pub const CALL_LEASE_MS: u64 = 60_000u64
+
+pub const ERR_PARSE: i64 = -32700
+pub const ERR_INVALID_REQUEST: i64 = -32600
+pub const ERR_UNKNOWN_METHOD: i64 = -32601
+pub const ERR_INVALID_PARAMS: i64 = -32602
+pub const ERR_INTERNAL: i64 = -32603
+pub const ERR_STALE_BINDING: i64 = -32010
+
+/// Every refusal this bridge makes before or instead of a run.
+@derive(Copy, Eq)
+pub enum BridgeError {
+    /// The frame is not one JSON-RPC 2.0 request object.
+    NotRequest
+    /// The frame is not JSON at all.
+    Parse
+    /// A required member is missing or mistyped.
+    Malformed
+    /// The frame is larger than the helper's own frame bound.
+    TooLarge
+    /// The provider sent a message on a method this turn does not advertise.
+    UnknownMethod
+    /// The script text is larger than the helper accepts.
+    TooLargeCode
+    /// The params name another session.
+    WrongSession
+    /// The binding is unknown or belongs to a finished turn.
+    StaleBinding
+    /// The call names a tool this turn does not grant.
+    UnknownTool
+    /// Provider arguments tried to supply Host scope or a catalog.
+    ForgedScope
+    /// A call under this ID is still open.
+    DuplicateCall
+    /// This ID already produced a reply this turn.
+    ReplayedCall
+    /// The turn spent its whole correlation budget.
+    Exhausted
+    /// The bridge was closed and accepts nothing more.
+    Closed
+}
+
+/// One inbound frame the bridge understands.
+pub enum Inbound {
+    Discover { call_id: str, session_id: str, binding: str }
+    Call { call_id: str, session_id: str, binding: str, code: str }
+    /// The pre-binding Onboarding notification: run it, send no reply.
+    Notify { session_id: str, code: str }
+    /// A frame that is not for this bridge: the adapter ignores it as before.
+    Ignore
+}
+
+/// The ledger plus the frame to write back. An empty `frame` means the provider
+/// sent a notification and no reply is owed.
+pub struct Answered {
+    pub ledger: Ledger
+    pub frame: str
+}
+
+/// One accepted call that has not been answered yet.
+pub struct OpenCall {
+    pub call_id: str
+    pub expires_at_ms: u64
+}
+
+/// Correlated calls for one provider turn.
+///
+/// `spent` is the replay fence: once an ID is accepted it can never run twice
+/// in the same turn, even after its lease expired and it left `open`. The Host
+/// owns the ledger's lifetime, so `close` is the turn teardown.
+pub struct Ledger {
+    pub open: Vec<OpenCall>
+    pub spent: Vec<str>
+    pub limit: u64
+    pub closed: bool
+}
+
+pub fn empty_ledger() -> Ledger {
+    Ledger { open: [], spent: [], limit: MAX_CALLS_PER_TURN, closed: false }
+}
+
+/// Drop calls whose lease elapsed. Timeout cleanup never runs a script; it only
+/// releases the correlation slot and keeps the ID spent.
+pub fn Ledger.expire(mut l: Ledger, now_ms: u64) {
+    let kept: Vec<OpenCall> = []
+    for entry in l.open {
+        if entry.expires_at_ms > now_ms {
+            kept.push(entry.clone())
+        }
+    }
+    l.open = move kept
+}
+
+/// Register one call under a provider ID, refusing a duplicate, a replay, or a
+/// turn that already used its budget.
+pub fn Ledger.open(mut l: Ledger, call_id: str, now_ms: u64, lease_ms: u64) -> () fails { BridgeError } {
+    if l.closed {
+        fail .Closed
+    }
+    for entry in l.open {
+        if entry.call_id == call_id {
+            fail .DuplicateCall
+        }
+    }
+    if l.spent.contains(call_id) {
+        fail .ReplayedCall
+    }
+    if l.spent.len() >= l.limit {
+        fail .Exhausted
+    }
+    l.spent.push(call_id.clone())
+    l.open.push(OpenCall { call_id: call_id.clone(), expires_at_ms: now_ms + lease_ms })
+}
+
+/// Mark one call answered so a second reply under the same ID cannot be built.
+pub fn Ledger.settle(mut l: Ledger, call_id: str) {
+    let kept: Vec<OpenCall> = []
+    for entry in l.open {
+        if entry.call_id != call_id {
+            kept.push(entry.clone())
+        }
+    }
+    l.open = move kept
+}
+
+/// Close the turn's ledger. Any later frame is refused, and outstanding calls
+/// are dropped without a reply, because the provider turn is over.
+pub fn Ledger.close(mut l: Ledger) {
+    l.closed = true
+    l.open = []
+}
+
+// JSON walking. `std.json.Cursor` reports `std.json.Bad` for a mistyped or
+// missing member, and every one of those is the same frame fault here.
+
+priv fn kind_of(c: std.json.Cursor) -> Option<std.json.Kind> {
+    let kind: std.json.Kind = c.kind() catch { std.json.Bad { .. } => return .None }
+    .Some(kind)
+}
+
+priv fn str_of(c: std.json.Cursor, key: str) -> Option<str> {
+    try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn u64_of(c: std.json.Cursor, key: str) -> Option<u64> {
+    try { c.opt_u64(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn field_of(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn next_field(mut c: std.json.Cursor) -> Option<std.json.Field> {
+    try { c.next_field()? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn is_object(c: std.json.Cursor) -> bool {
+    match kind_of(c) {
+        .Some(.Object) => true,
+        _ => false,
+    }
+}
+
+/// Echo one JSON-RPC ID token exactly: a number stays a number, a string stays
+/// quoted. The provider, not the Host, chooses the ID space.
+priv fn id_token(c: std.json.Cursor) -> Option<str> {
+    match u64_of(c, "id") {
+        .Some(number) => return .Some("${number}"),
+        .None => (),
+    }
+    match str_of(c, "id") {
+        .Some(text) => {
+            if text.len() > MAX_ID_BYTES {
+                return .None
+            }
+            .Some(std.json.encode(text))
+        }
+        .None => .None,
+    }
+}
+
+/// Recover the call ID from a frame this bridge otherwise refuses, so even a
+/// forged call is answered under the provider's own ID.
+pub fn frame_call_id(frame: str) -> Option<str> {
+    if frame.len() > host_blood.codemode.MAX_FRAME_BYTES {
+        return .None
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(frame))
+    match kind_of(c) {
+        .Some(.Object) => id_token(c),
+        _ => .None,
+    }
+}
+
+/// Decode one frame. An unknown method is `Ignore` so another adapter consumer
+/// can handle it, but a malformed object is a refusal: this bridge cannot tell
+/// which request it was and will not guess.
+pub fn parse_inbound(list_method: str, call_method: str, frame: str) -> Inbound fails { BridgeError } {
+    if frame.len() > host_blood.codemode.MAX_FRAME_BYTES {
+        fail .TooLarge
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(frame))
+    match kind_of(c) {
+        .Some(.Object) => (),
+        .Some(_) => fail .NotRequest,
+        .None => fail .Parse,
+    }
+    match str_of(c, "jsonrpc") {
+        .Some(version) => {
+            if version != "2.0" {
+                fail .NotRequest
+            }
+        }
+        .None => fail .NotRequest,
+    }
+    let method: str = str_of(c, "method") ?? fail .Malformed
+    let params: std.json.Cursor = field_of(c, "params") ?? fail .Malformed
+    if !is_object(params) {
+        fail .Malformed
+    }
+    if method == call_method {
+        return parse_call(c, params)?
+    }
+    if method == list_method {
+        let call_id: str = id_token(c) ?? fail .Malformed
+        let session_id: str = str_of(params, "sessionId") ?? fail .Malformed
+        let binding: str = str_of(params, "binding") ?? fail .Malformed
+        return .Discover { call_id: call_id, session_id: session_id, binding: binding }
+    }
+    if method == LEGACY_METHOD {
+        let session_id: str = str_of(params, "sessionId") ?? fail .Malformed
+        let code: str = str_of(params, "code") ?? fail .Malformed
+        return .Notify { session_id: session_id, code: code }
+    }
+    .Ignore
+}
+
+priv fn parse_call(c: std.json.Cursor, params: std.json.Cursor) -> Inbound fails { BridgeError } {
+    let call_id: str = id_token(c) ?? fail .Malformed
+    let session_id: str = str_of(params, "sessionId") ?? fail .Malformed
+    let binding: str = str_of(params, "binding") ?? fail .Malformed
+    match str_of(params, "name") {
+        .Some(name) => {
+            if name != CODEMODE_NAME {
+                fail .UnknownTool
+            }
+        }
+        .None => fail .Malformed,
+    }
+    let args: std.json.Cursor = field_of(params, "arguments") ?? fail .Malformed
+    if !is_object(args) {
+        fail .Malformed
+    }
+    let code: str = str_of(args, "code") ?? fail .Malformed
+    let it: std.json.Cursor = args
+    loop {
+        match next_field(mut it) {
+            .Some(field) => {
+                if !field.key_eq("code") && !field.key_eq("label") {
+                    fail .ForgedScope
+                }
+            }
+            .None => break,
+        }
+    }
+    .Call { call_id: call_id, session_id: session_id, binding: binding, code: code }
+}
+
+/// Read the transport one turn advertises. A missing or mismatched version is
+/// no bridge, matching the ACP peer's own "unknown transport" behavior.
+pub fn transport_from_meta(session_id: str, meta_json: str) -> Option<TurnTransport> {
+    let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(meta_json))
+    if !is_object(c) {
+        return .None
+    }
+    match u64_of(c, "version") {
+        .Some(version) => {
+            if version != TRANSPORT_VERSION {
+                return .None
+            }
+        }
+        .None => return .None,
+    }
+    let list_method: str = str_of(c, "list") ?? LIST_METHOD
+    let call_method: str = str_of(c, "call") ?? CALL_METHOD
+    let binding: str = str_of(c, "binding") ?? return .None
+    if binding.len() > MAX_ID_BYTES || session_id.is_empty() {
+        return .None
+    }
+    .Some(TurnTransport {
+        session_id: session_id.clone(), binding: binding, version: TRANSPORT_VERSION,
+        list_method: list_method, call_method: call_method,
+    })
+}
+
+/// The `_meta.saktiTools` object the adapter places on the outbound prompt.
+pub fn meta_json(t: TurnTransport) -> str {
+    "{\"saktiTools\":{\"version\":${t.version},\"list\":${std.json.encode(t.list_method)},\"call\":${std.json.encode(t.call_method)},\"binding\":${std.json.encode(t.binding)}}}"
+}
+
+// Reply builders. The provider call ID is echoed verbatim, never rewritten.
+
+pub fn error_frame(call_id: Option<str>, code: i64, message: str) -> str {
+    let id: str = match call_id {
+        .Some(token) => token,
+        .None => "null",
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":${std.json.encode(message)}}}"
+}
+
+/// The discovery answer: exactly one outer tool, described from the live
+/// grant. The catalog itself is never listed here, because only `api()` inside
+/// the script may read it, and every name it shows came from the grant.
+pub fn discovery_frame(call_id: str, tools: Vec<str>) -> str {
+    let listed: str = std.text.join(tools, ", ")
+    let description: str = if tools.is_empty() {
+        "Run JavaScript. This turn grants no Code Mode bindings."
+    } else {
+        "Run JavaScript. This turn grants: ${listed}. Call api(\"group\") or api(\"name\") for signatures."
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":${call_id},\"result\":{\"tools\":[{\"name\":${std.json.encode(CODEMODE_NAME)},\"description\":${std.json.encode(description)},\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"code\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"}},\"required\":[\"code\"]}}]}}"
+}
+
+/// The call answer in the same `content`/`isError` shape the Host MCP bridge
+/// returns, so a provider that reads either transport sees one result body.
+pub fn result_frame(call_id: str, reply: host_blood.codemode.ToolReply) -> str {
+    let is_error: str = if reply.ok { "false" } else { "true" }
+    "{\"jsonrpc\":\"2.0\",\"id\":${call_id},\"result\":{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(reply.result_json)}}],\"isError\":${is_error}}}"
+}
+
+priv fn code_size_ok(code: str) -> bool {
+    !code.is_empty() && code.len() <= MAX_CODE_BYTES
+}
+
+/// Turn a refusal into the JSON-RPC error the provider reads.
+pub fn refusal(e: BridgeError) -> (i64, str) {
+    match e {
+        .NotRequest => (ERR_INVALID_REQUEST, "Not a JSON-RPC 2.0 request."),
+        .Parse => (ERR_PARSE, "The frame is not JSON."),
+        .Malformed => (ERR_INVALID_PARAMS, "The frame is missing a required member."),
+        .TooLarge => (ERR_INVALID_REQUEST, "The frame exceeds the Code Mode frame limit."),
+        .UnknownMethod => (ERR_UNKNOWN_METHOD, "The turn does not advertise this method."),
+        .TooLargeCode => (ERR_INVALID_PARAMS, "The script text is empty or too large."),
+        .WrongSession => (ERR_STALE_BINDING, "The frame names another session."),
+        .StaleBinding => (ERR_STALE_BINDING, "The turn binding is unknown or stale."),
+        .UnknownTool => (ERR_INVALID_PARAMS, "This turn does not grant sakti_codemode."),
+        .ForgedScope => (ERR_INVALID_PARAMS, "Provider arguments cannot supply Host scope or a catalog."),
+        .DuplicateCall => (ERR_INVALID_REQUEST, "A call under this id is still open."),
+        .ReplayedCall => (ERR_INVALID_REQUEST, "This call id already answered this turn."),
+        .Exhausted => (ERR_INTERNAL, "This turn used its whole Code Mode call budget."),
+        .Closed => (ERR_INTERNAL, "The Code Mode bridge for this turn is closed."),
+    }
+}
+
+priv fn fence(t: TurnTransport, session_id: str, binding: str) -> () fails { BridgeError } {
+    if session_id != t.session_id {
+        fail .WrongSession
+    }
+    if binding != t.binding {
+        fail .StaleBinding
+    }
+}
+
+/// Answer one frame with the Host's current grant.
+///
+/// `now_ms` is supplied by the caller so a test can drive lease expiry without
+/// sleeping. A refusal is always a JSON-RPC error under the same ID, so the
+/// provider turn keeps going and the script never runs.
+pub fn answer(t: TurnTransport, grant: host_blood.codemode.TurnGrant, move ledger: Ledger, frame: str, now_ms: u64) -> Answered needs { host_blood.codemode.ProviderCodeMode } {
+    ledger.expire(now_ms)
+    let parsed: Result<Inbound, BridgeError> = try parse_inbound(t.list_method, t.call_method, frame)
+    let inbound: Inbound = match parsed {
+        .Ok(value) => value,
+        .Err(error) => {
+            let (code, message) = refusal(error)
+            let token: Option<str> = frame_call_id(frame)
+            return Answered { ledger: ledger, frame: error_frame(token, code, message) }
+        }
+    }
+    match inbound {
+        .Ignore => Answered { ledger: ledger, frame: "" },
+        .Discover { call_id, session_id, binding } => {
+            let refused: Result<(), BridgeError> = try fence(t, session_id, binding)
+            match refused {
+                .Err(error) => refuse(move ledger, call_id, error),
+                .Ok(_) => {
+                    let catalog: host_blood.codemode.Catalog = host_blood.codemode.ProviderCodeMode.catalog(grant)
+                    let reply: str = discovery_frame(call_id, catalog.tools)
+                    Answered { ledger: ledger, frame: reply }
+                }
+            }
+        }
+        .Notify { session_id, code } => {
+            if session_id != t.session_id || !code_size_ok(code) {
+                return Answered { ledger: ledger, frame: "" }
+            }
+            let call: host_blood.codemode.ProviderScriptCall = host_blood.codemode.ProviderScriptCall {
+                call_id: "legacy", code: code,
+            }
+            let _ = host_blood.codemode.ProviderCodeMode.run(grant, call)
+            Answered { ledger: ledger, frame: "" }
+        }
+        .Call { call_id, session_id, binding, code } => {
+            let fenced: Result<(), BridgeError> = try fence(t, session_id, binding)
+            if fenced.is_err() {
+                let error: BridgeError = match fenced {
+                    .Err(e) => e,
+                    .Ok(_) => .Malformed,
+                }
+                return refuse(move ledger, call_id, error)
+            }
+            if !code_size_ok(code) {
+                return refuse(move ledger, call_id, .TooLargeCode)
+            }
+            let opened: Result<(), BridgeError> = try ledger.open(call_id, now_ms, CALL_LEASE_MS)
+            match opened {
+                .Err(error) => refuse(move ledger, call_id, error),
+                .Ok(_) => {
+                    let call: host_blood.codemode.ProviderScriptCall = host_blood.codemode.ProviderScriptCall {
+                        call_id: call_id.clone(), code: code,
+                    }
+                    let reply: host_blood.codemode.ToolReply = host_blood.codemode.ProviderCodeMode.run(grant, call)
+                    ledger.settle(call_id)
+                    let answer: str = result_frame(call_id, reply)
+                    Answered { ledger: ledger, frame: answer }
+                }
+            }
+        }
+    }
+}
+
+priv fn refuse(move ledger: Ledger, call_id: str, error: BridgeError) -> Answered {
+    let (code, message) = refusal(error)
+    Answered { ledger: ledger, frame: error_frame(.Some(call_id.clone()), code, message) }
+}
+
+/// The default contract implementation: the grant's catalog and a script built
+/// from the grant's own scope, tools and timeout. The provider contributes only
+/// `code` and its correlation ID, so there is no argument that could change what
+/// the runtime is allowed to reach.
+pub layer Granted: host_blood.codemode.ProviderCodeMode needs {
+    host_blood.codemode.Runtime, host_blood.codemode.Cancellation, std.sys.Clock
+} {
+    fn catalog(grant: host_blood.codemode.TurnGrant) -> host_blood.codemode.Catalog {
+        match try host_blood.codemode.catalog_of(grant.tools) {
+            .Ok(catalog) => catalog,
+            .Err(_) => host_blood.codemode.Catalog.empty(),
+        }
+    }
+
+    fn run(grant: host_blood.codemode.TurnGrant, call: host_blood.codemode.ProviderScriptCall) -> host_blood.codemode.ToolReply {
+        let catalog: host_blood.codemode.Catalog = match try host_blood.codemode.catalog_of(grant.tools) {
+            .Ok(value) => value,
+            .Err(_) => return host_blood.codemode.ToolReply { ok: false, result_json: "{\"code\":\"unknown_tool\"}" },
+        }
+        let script: host_blood.codemode.Script = host_blood.codemode.Script {
+            scope: grant.scope.clone(),
+            code: call.code.clone(),
+            tools: catalog.tools,
+            timeout_ms: grant.timeout_ms,
+        }
+        let report: host_blood.codemode.RunReport = host_blood.codemode.run_one(script)
+        match report.status {
+            .Completed => host_blood.codemode.ToolReply { ok: true, result_json: report.result_json },
+            .Failed => host_blood.codemode.ToolReply { ok: false, result_json: report.result_json },
+            .TimedOut => host_blood.codemode.ToolReply { ok: false, result_json: "{\"code\":\"timed_out\"}" },
+            .Cancelled => host_blood.codemode.ToolReply { ok: false, result_json: "{\"code\":\"cancelled\"}" },
+            .InvalidReply => host_blood.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_reply\"}" },
+        }
+    }
+}

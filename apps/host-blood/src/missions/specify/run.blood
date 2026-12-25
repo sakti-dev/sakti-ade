@@ -1,0 +1,178 @@
+namespace host_blood.missions.specify
+
+pub struct RunConfig {
+    pub db: str,
+    pub data_dir: str,
+    pub program: str,
+    pub cwd: str,
+    pub helper: str,
+}
+
+priv struct MountConfig {
+    pub path: str,
+    pub project_id: str,
+}
+
+priv layer SpecifyRoot(path: str): host_blood.projects.onboarding.DraftRoot {
+    fn root() -> Option<str> { .Some(path.clone()) }
+    fn directory_name() -> str { "specify-worktrees" }
+}
+
+priv layer TurnAccess(mount: MountConfig): host_blood.workspace.Access needs { Store } {
+    fn mount(scope: host_blood.codemode.RunScope, project_id: str) -> host_blood.workspace.Mount fails { host_blood.workspace.Error } {
+        if project_id != mount.project_id { fail .UnknownProject }
+        let turn = Store.turn(scope.mission_id, scope.attempt_id) ?? fail host_blood.workspace.Error.StaleAttempt
+        if turn.state != .Running { fail .StaleAttempt }
+        host_blood.workspace.Mount { project_id: project_id.clone(), worktree_root: mount.path.clone(), can_write: true }
+    }
+}
+
+@derive(std.Json)
+priv struct FileArgs {
+    pub project: str,
+    pub path: str,
+}
+
+@derive(std.Json)
+priv struct SearchArgs {
+    pub project: str,
+    pub query: str,
+}
+
+@derive(std.Json)
+priv struct WriteArgs {
+    pub project: str,
+    pub path: str,
+    pub previous: Option<str> = .None,
+    pub text: str,
+}
+
+priv fn ok(value: str) -> host_blood.codemode.ToolReply {
+    host_blood.codemode.ToolReply { ok: true, result_json: value.clone() }
+}
+
+priv fn refused(code: str) -> host_blood.codemode.ToolReply {
+    host_blood.codemode.ToolReply { ok: false, result_json: "{\"code\":${std.json.encode(code)}}" }
+}
+
+priv layer SpecifyTools: host_blood.codemode.ToolDispatcher needs { Specify, host_blood.workspace.Files } {
+    fn invoke(scope: host_blood.codemode.RunScope, call: host_blood.codemode.ToolCall) -> host_blood.codemode.ToolReply {
+        match call.name {
+            "workspace.read_text" => {
+                let input = std.json.decode<FileArgs>(call.args_json) ?? return refused("invalid_request")
+                let value = host_blood.workspace.Files.read_text(scope, input.project, input.path) catch {
+                    error => return refused(host_blood.workspace.Error.code(error)),
+                }
+                ok("{\"path\":${std.json.encode(input.path)},\"bytes\":${value.len()},\"text\":${std.json.encode(value)}}")
+            },
+            "workspace.search_text" => {
+                let input = std.json.decode<SearchArgs>(call.args_json) ?? return refused("invalid_request")
+                let value = host_blood.workspace.Files.search_text(scope, input.project, input.query) catch {
+                    error => return refused(host_blood.workspace.Error.code(error)),
+                }
+                ok("{\"paths\":${std.json.encode(value)}}")
+            },
+            "workspace.write_text" => {
+                let input = std.json.decode<WriteArgs>(call.args_json) ?? return refused("invalid_request")
+                host_blood.workspace.Files.write_text(scope, input.project, input.path, input.previous, input.text) catch {
+                    error => return refused(host_blood.workspace.Error.code(error)),
+                }
+                ok("{\"path\":${std.json.encode(input.path)},\"bytes\":${input.text.len()}}")
+            },
+            "specify.propose" => {
+                let proposal = std.json.decode<Proposal>(call.args_json) ?? return refused("invalid_request")
+                let review = Specify.propose(scope, proposal) ?? return refused("proposal_rejected")
+                ok(std.json.encode(review))
+            },
+            _ => refused("unknown_tool"),
+        }
+    }
+}
+
+priv fn prepare_mount(db: str, mission_id: str) -> MountConfig needs {
+    host_blood.projects.Store, host_blood.projects.onboarding.Worktree, host_blood.projects.onboarding.Review, std.sys.Fs
+} fails { StoreError } {
+    let project_id = single_project(db, mission_id)?
+    let projects = host_blood.projects.Store.list() ?? fail StoreError.Unavailable
+    for project in projects.projects {
+        if project.project_id == project_id {
+            let checkout = host_blood.projects.onboarding.Review.preflight(project.root_path) ?? fail StoreError.Unavailable
+            let draft = host_blood.projects.onboarding.Worktree.provision(mission_id, checkout.checkout) ?? fail StoreError.Unavailable
+            let path = host_blood.projects.onboarding.Worktree.reopen(draft) ?? fail StoreError.Unavailable
+            return MountConfig { path, project_id: project_id.clone() }
+        }
+    }
+    fail .Unavailable
+}
+
+priv fn run_agent(job: QueuedJob, turn: TurnRecord, binding: str) -> Terminal needs {
+    Store, host_blood.agents.Adapter, host_blood.agents.AcpReply, host_blood.codemode.ProviderCodeMode, std.sys.Clock
+} {
+    let scope = host_blood.codemode.RunScope { mission_id: job.mission_id.clone(), attempt_id: job.turn_id.clone() }
+    let grant = host_blood.codemode.TurnGrant {
+        scope, tools: ["workspace.read_text", "workspace.search_text", "workspace.write_text", "specify.propose"], timeout_ms: 3000,
+    }
+    let run_id = host_blood.agents.Adapter.start(host_blood.agents.RunRequest {
+        request_id: turn.turn_id.clone(), effective_selection: job.selection.clone(),
+        text: turn.text.clone(), history: [], tool_binding: .Some(binding.clone()),
+    }) ?? return .Failed { code: "harness_failed" }
+    defer { host_blood.agents.Adapter.close(run_id) ?? () }
+    let ledger = host_blood.agents.empty_ledger()
+    let start = std.sys.Clock.now()
+    loop {
+        if std.sys.Clock.now() - start >= 30000000000u64 { return .Failed { code: "harness_timeout" } }
+        let update = host_blood.agents.Adapter.next(run_id, 100) ?? return .Failed { code: "harness_failed" }
+        let now_ms = host_blood.projects.onboarding.now_ms()
+        match update {
+            .Pending => (),
+            .Completed => return .Completed,
+            .TextDelta(delta) => Store.append(job.mission_id, job.turn_id, delta, now_ms) ?? return .Failed { code: "harness_failed" },
+            .CodeMode(_) => return .Failed { code: "harness_failed" },
+            .ProviderCall { session_id, frame } => {
+                let transport = host_blood.agents.TurnTransport {
+                    session_id, binding: binding.clone(), version: host_blood.agents.TRANSPORT_VERSION,
+                    list_method: host_blood.agents.LIST_METHOD, call_method: host_blood.agents.CALL_METHOD,
+                }
+                let result = host_blood.agents.answer(transport, grant, move ledger, frame, now_ms)
+                ledger = result.ledger
+                if !result.frame.is_empty() {
+                    host_blood.agents.AcpReply.reply(run_id, result.frame) ?? return .Failed { code: "harness_failed" }
+                }
+            },
+        }
+    }
+}
+
+pub fn tick(config: RunConfig, recover: bool) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    provide {
+        Store.Sqlite(config.db), Specify.Live,
+        host_blood.projects.SqliteStore(config.db), host_blood.projects.GitCheckoutResolver,
+        SpecifyRoot(config.data_dir), host_blood.projects.onboarding.Worktree.Host, host_blood.projects.onboarding.Review.Git
+    } {
+        if recover {
+            let _ = Store.recover(host_blood.projects.onboarding.now_ms()) ?? return -1
+            return 0
+        }
+        let next = next_job(config.db) ?? return -1
+        let .Some(job) = next else { return 0 }
+        let turn = Store.claim(job.mission_id, job.turn_id) ?? return -1
+        let terminal = run_job(config, job, turn)
+        let _ = Store.finish(job.mission_id, job.turn_id, terminal, host_blood.projects.onboarding.now_ms()) ?? return -1
+        1
+    }
+}
+
+priv fn run_job(config: RunConfig, job: QueuedJob, turn: TurnRecord) -> Terminal needs {
+    Store, Specify, host_blood.projects.Store, host_blood.projects.onboarding.Worktree, host_blood.projects.onboarding.Review,
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
+} {
+    let mount = prepare_mount(config.db, job.mission_id) ?? return .Failed { code: "harness_failed" }
+    let id = std.Uuid.v4() ?? return .Failed { code: "harness_failed" }
+    provide {
+        host_blood.agents.Vibe(config.program, ["acp"], config.cwd),
+        TurnAccess(mount), host_blood.workspace.Files.Host, SpecifyTools,
+        host_blood.codemode.NoCancellation, host_blood.codemode.ProcessRuntime(config.helper), host_blood.agents.Granted
+    } {
+        run_agent(job, turn, std.Uuid.text(id))
+    }
+}

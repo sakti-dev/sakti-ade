@@ -7,6 +7,7 @@ The [worker briefs](briefs/README.md) assign files, reference behavior, and veri
 The [Onboarding wave briefs](briefs/onboarding/README.md) record the first Onboarding assignments.
 The [Onboarding interfaces](ONBOARDING-INTERFACES.md) define the shared state and review contracts for those assignments.
 The [Mission foundation briefs](briefs/mission-foundation/README.md) scope managed Onboarding and Psychoscript for the next wave.
+The [Specify briefs](briefs/specify/README.md) scope Code Mode workspace tools and the first Specify review.
 
 The target is a Blood Host with Rust handling Iroh connections and stream I/O through a C ABI. The rewritten UI will use Iroh. Compare request outcomes, events, and persisted state with the Rust Host over its existing transport.
 

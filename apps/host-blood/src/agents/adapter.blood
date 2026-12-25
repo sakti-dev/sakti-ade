@@ -23,6 +23,7 @@ pub struct RunRequest {
     pub effective_selection: Selection,
     pub text: str,
     pub history: Vec<Exchange>,
+    pub tool_binding: Option<str> = .None,
 }
 
 @derive(Copy, Eq)
@@ -38,6 +39,7 @@ pub enum RunUpdate {
     Pending,
     TextDelta(str),
     CodeMode(str),
+    ProviderCall { session_id: str, frame: str },
     Completed,
 }
 
@@ -54,4 +56,8 @@ pub service Adapter {
 
     /// Stop and reap an active or finished run. Repeated cleanup is safe.
     fn close(run_id: str) fails { AdapterError }
+}
+
+pub service AcpReply {
+    fn reply(run_id: str, frame: str) fails { AdapterError }
 }

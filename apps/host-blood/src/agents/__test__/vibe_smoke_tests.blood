@@ -59,6 +59,7 @@ test "vibe smoke (opt-in): fresh session streams text and completes" {
                     .Completed => finished = true,
                     .Pending => (),
                     .CodeMode(_) => (),
+                    .ProviderCall { .. } => (),
                 }
                 reads += 1
             }

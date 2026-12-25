@@ -1,0 +1,111 @@
+namespace host_blood.missions.specify
+
+/// Durable turn state, including the cancel state the wire projection hides.
+@derive(Copy, Eq)
+pub enum TurnState {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Interrupted,
+    Cancelled,
+}
+
+/// One committed Specify turn.
+///
+/// Unlike `contract.Turn`, this record carries the Host turn id and the
+/// revision the turn started from, which the turn runner needs for dispatch
+/// and stale-attempt checks.
+pub struct TurnRecord {
+    pub turn_id: str,
+    pub request_id: str,
+    pub text: str,
+    pub assistant_text: str,
+    pub state: TurnState,
+    pub error_code: Option<str> = .None,
+    pub revision: u64,
+}
+
+pub struct AcceptOutcome {
+    pub turn: TurnRecord,
+    pub replayed: bool,
+}
+
+pub struct ConversationView {
+    pub mission_id: str,
+    pub can_message_leader: bool,
+    pub turns: Vec<TurnRecord>,
+    pub cursor: u64,
+}
+
+/// How one dispatched turn ended.
+///
+/// `Failed` carries the Host error code stored on the row. The terminal state
+/// is immutable: a second finish with the same outcome replays, anything else
+/// is refused.
+pub enum Terminal {
+    Completed,
+    Failed { code: str },
+    Interrupted,
+    Cancelled,
+}
+
+/// Typed lifecycle refusal.
+///
+/// A stale revision is one the gate no longer serves. A stale attempt is a turn
+/// that is no longer running, or one scoped to another Mission.
+@derive(Copy, Eq)
+pub enum StoreError {
+    Unavailable,
+    UnknownMission,
+    WrongPhase,
+    Busy,
+    RequestIdConflict,
+    StaleAttempt,
+    StaleRevision,
+    InvalidRequest,
+}
+
+/// Storage seam owned by the lifecycle worker.
+///
+/// The public `Specify` service maps these operations onto the wire contract.
+/// The coordinator owns phase gates, recovery and atomic writes; this layer
+/// never launches a Build or calls a provider.
+pub service Store {
+    /// Commit one accepted turn with its start activity. An exact retry returns
+    /// the saved queued turn; a conflicting retry is refused.
+    fn start(mission_id: str, request_id: str, turn_id: str, text: str, selection_json: str, revision_at_submit: u64, ts_ms: u64) -> AcceptOutcome fails { StoreError }
+
+    /// Move one queued turn to running. Idempotent for an already-running turn.
+    fn claim(mission_id: str, turn_id: str) -> TurnRecord fails { StoreError }
+
+    /// Append visible assistant text and its `text_delta` activity atomically.
+    fn append(mission_id: str, turn_id: str, delta: str, ts_ms: u64) fails { StoreError }
+
+    /// Commit the terminal outcome. A successful turn promotes its staged
+    /// proposal in the same transaction; a failed or interrupted turn drops it
+    /// while retaining the committed partial text.
+    fn finish(mission_id: str, turn_id: str, terminal: Terminal, ts_ms: u64) -> TurnRecord fails { StoreError }
+
+    /// End active turns as interrupted. Queued turns stay queued for the runner,
+    /// and every committed partial reply is retained. Returns the count ended.
+    fn recover(ts_ms: u64) -> u64 fails { StoreError }
+
+    fn turn(mission_id: str, turn_id: str) -> TurnRecord fails { StoreError }
+
+    fn conversation(mission_id: str) -> ConversationView fails { StoreError }
+
+    /// Validate a proposal for the active turn and stage it. No revision or
+    /// review is visible until that turn completes successfully.
+    fn propose(mission_id: str, turn_id: str, proposal: Proposal, ts_ms: u64) -> Review fails { StoreError }
+
+    /// The current saved revision, or None before the first successful turn.
+    fn review(mission_id: str) -> Option<Review> fails { StoreError }
+
+    /// Confirm exactly the current revision. Replaying the same request returns
+    /// the same confirmed review; a stale revision is refused.
+    fn confirm(mission_id: str, request_id: str, revision: u64, ts_ms: u64) -> Review fails { StoreError }
+
+    /// Read a page of Specify activity for the Mission conversation.
+    fn activity(mission_id: str, before: Option<u64>, limit: u64) -> ActivityPage fails { StoreError }
+}

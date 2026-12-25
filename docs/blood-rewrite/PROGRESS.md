@@ -203,3 +203,117 @@ the parity suite.
 1. Connect the managed ACP provider to Code Mode tool discovery and scoped workspace operations.
 2. Fill out the Onboarding reads, activity history, and remaining actions against the [original stream contract](../architecture/protocol.md#chat-activity-stream).
 3. Run the full Rust Mission lifecycle against a database carrying [the adopted trigger guard and Plan tables](SQLITE.md).
+
+## Specify end-to-end
+
+The standalone parity harness seeds an approved, single-Project delivery
+Mission on the migrated Host database. Blood creates its worktree, advertises
+the turn grant to fake ACP, runs the correlated call in Psychoscript, and
+persists the proposal and activity in the existing Specify tables. A separate
+Iroh client reads the revision, replays activity after restart, and confirms
+the exact revision. The harness checks that script writes land only in the
+Mission worktree and that a parent-directory read is refused.
+
+Verified with `blood check --all-errors`, `blood lint` (zero findings),
+`blood test` (242 passed), the Blood shared-library build, and the Iroh
+parity harness. The final run also checks a write outside the Mission's
+Project and duplicate approval without an extra operation receipt.
+
+The standalone path is enabled with `SAKTI_BLOOD_SPECIFY=1`. It currently
+uses the configured Vibe defaults and a single Project per Mission. Build
+dispatch, provider-account verification, and race-safe descriptor-relative
+filesystem access remain open. Keep the workspace write path in the
+controlled test environment until the filesystem boundary can enforce
+containment across concurrent path changes.
+
+## Specify lifecycle and proposal validation
+
+The [Specify lifecycle](../../apps/host-blood/src/missions/specify/lifecycle.blood)
+now owns turn start, claim, append, finish, and restart recovery over the
+existing Host schema. Every write commits the `specify_turns` row, its
+`specify_operations` receipt, and the `chat_stream_events` envelope in one
+`BEGIN IMMEDIATE` transaction. An exact repeated start replays the saved
+queued turn; overlap is refused as busy, and a conflicting
+retry with a request-id conflict. Recovery ends running turns as interrupted
+while retaining their committed partial reply and leaves queued work for the
+runner.
+
+The [validator](../../apps/host-blood/src/missions/specify/validation.blood)
+mirrors the Rust checks for the 48 KiB body, the 64 KiB serialized revision,
+Project membership, and the deliverable identity, ownership, prerequisite,
+reference, and cycle rules. A successful turn promotes its staged proposal
+in the completion transaction; a failed or interrupted turn drops the staged
+proposal, so `review` never exposes an uncommitted revision. Confirmation acts
+on exactly the current revision, records an operation receipt, and replays the
+same confirmed result across restart. The Rust-shaped optional
+`verification_check` field decodes when reading adopted revision rows.
+
+Focused checks: `blood test src/missions/specify/__test__/validation_tests.blood`
+(8) and `blood test src/missions/specify/__test__/lifecycle_tests.blood` (3).
+The lifecycle layer needs no schema change; proposal staging reuses
+`specify_operations` with `kind='save'` and `result_key='pending'`. Gaps for
+integration: `contract.Proposal` cannot express `verification_check` or
+reference selections, and the public `Specify` service still needs the
+scope-derived turn/revision mapping.
+
+## Scoped workspace tools
+
+The [workspace tools](../../apps/host-blood/src/workspace/files.blood) now serve
+`workspace.read_text`, `workspace.search_text`, and `workspace.write_text` behind
+the shared [`Files`/`Access` contract](../../apps/host-blood/src/workspace/contract.blood).
+Every call takes its `RunScope` and Project from the turn, asks `Access` for the
+grant, and never derives either from script arguments. A stale attempt and an
+ungranted Project are refused before the filesystem is touched.
+
+Path policy lives in [paths.blood](../../apps/host-blood/src/workspace/paths.blood):
+a request is a plain relative spelling (no `..`, absolute path, `.`, empty or
+doubled component, NUL, or `.git`), and the resolved path must still sit under the
+canonical mount root. A symbolic link out of the mount is refused on read, on
+search, and on write, and search never follows or reports links at all. Reads and
+writes are bounded at 1 MiB, reads refuse binary and multiply-linked files, search
+skips `.git`, binary, oversized, and multiply-linked files and answers sorted,
+deduplicated relative paths, and a search bound trips `limit_exceeded` instead of
+silently truncating.
+
+Writes are compare-and-swap against the whole previous contents (absent means
+creation only) and publish through `std.sys.Fs.write_atomic`, so a stale value, a
+read-only grant, a replaced path, or a non-directory parent leaves the target
+unchanged and no temporary sibling behind. `write_text` rechecks the attempt and
+re-resolves the path immediately before the effect.
+
+Focused checks: `blood test src/workspace/__test__/paths_tests.blood` (4) and
+`blood test src/workspace/__test__/files_tests.blood` (10), both against real
+disposable worktrees. The binding shapes, bounds, failure codes, and the
+filesystem limits for race-safe containment are in the
+[binding handoff](briefs/specify/workspace-bindings.md). Gaps for integration:
+`std.sys.Fs` has no descriptor-relative mutation, so containment keeps a
+resolve-to-rename window the Rust Host closes with `openat2`; the contract's
+`Error` has no not-text variant; and `search_text` cannot report truncation.
+
+## Specify Iroh wire
+
+The [Specify wire slice](../../apps/host-blood/src/transport/specify_wire.blood)
+serves `POST /v1/missions/{id}/turns`, `GET /v1/missions/{id}/conversation`,
+`GET /v1/missions/{id}/specification`,
+`POST /v1/missions/{id}/specification/approval`, and
+`GET /v1/chat-stream/specify/{id}` against the
+[`Specify` contract](../../apps/host-blood/src/missions/specify/contract.blood). A
+new turn answers `202`, its exact replay `200`, and a changed text under the
+same `request_id` `409 request_id_conflict`. Confirmation acts on exactly the
+saved revision: repeating it returns the same confirmed review, a stale
+revision is `409 stale_revision`, and revision `0` is `400 invalid_request`.
+The activity page reuses the shared envelope and `before` cursor, with the page
+size fixed at `ACTIVITY_PAGE_LIMIT`.
+
+Every projection reads only the contract, so no checkout, worktree, draft, or
+absolute path can reach a reply; the test scans every body to pin that. Narrower
+than the Rust router: turns are identified by `request_id`, there is no cancel
+or revision-save route, `recovery_build_id` is refused with `422
+recovery_unsupported`, approval has no operation `request_id` (the revision is
+the replay key), and a stale approval omits the authoritative specification.
+The integration owner still registers these routes in `iroh_dispatch` and wires
+the real service; the route seams are listed, with parity examples, in the
+[Iroh wire handoff](briefs/specify/iroh-parity.md).
+
+Focused check: `blood test src/transport/__test__/specify_wire_tests.blood`
+(12 passed), with `blood check` and `blood lint` clean.

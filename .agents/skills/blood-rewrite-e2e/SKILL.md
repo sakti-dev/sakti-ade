@@ -1,0 +1,73 @@
+---
+name: blood-rewrite-e2e
+description: Run and diagnose end-to-end tests for Sakti's Blood Host rewrite over Iroh. Use for parity, cross-module Host integration, fake ACP and Psychoscript flows, or restart and cursor replay checks in apps/host-blood.
+---
+
+# Blood Host end-to-end verification
+
+Run from the repository root in the pinned Nix shell. Follow
+[AGENTS.md](../../../AGENTS.md) for Forge, build limits, and test layout.
+Use the [Host README](../../../apps/host-blood/README.md) for the executable
+commands and the [parity harness](../../../apps/host-blood/tests/projects_parity.py)
+for the current scenarios.
+
+## Rebuild the artifact that changed
+
+Check for active test or build processes in the checkout first. Reuse
+artifacts already built from the relevant inputs.
+
+| Change being verified | What to run or rebuild |
+| --- | --- |
+| Python harness only | Rerun the harness with the same binaries. |
+| Blood Host source or package inputs | Run a focused Blood test, then build `apps/host-blood/target/libhost_blood.so` and its generated header. |
+| Iroh probe or Rust-side ABI | Build `sakti-iroh-spike` with Forge and run Iroh smoke before parity. Rebuild the library too if the ABI changed. |
+| Reylo schema or Rust Host behavior used by the harness | Run the relevant Forge test and `nix develop -c build-host`. The harness needs the Rust Host binary carrying the intended migrations. |
+| Psychoscript helper source, copied Code Mode inputs, or upstream pin | Run `nix develop -c bash apps/host-blood/psychoscript-helper/build.sh`. The harness resolves the helper next to the Blood shared library. |
+
+For a local iteration on Blood transport or domain behavior, the build
+command in the README can take `--opt 0 --lto off`. Use the requested
+release configuration for release verification. Time the build and the
+harness separately when investigating a slow run.
+
+## Drive the public flow
+
+```sh
+nix develop -c python3 apps/host-blood/tests/projects_parity.py \
+  target/debug/sakti-host target/debug/sakti-iroh-spike \
+  apps/host-blood/target/libhost_blood.so
+```
+
+The harness launches a Rust HTTP reference Host and a standalone Blood
+Host with separate Iroh clients over loopback. It creates disposable
+databases and Git checkouts. Reuse its fixtures and fake ACP peers.
+Exercise real Psychoscript when checking JavaScript execution or tool
+dispatch. Use the managed-worktree scenarios when asserting that Host or
+agent code makes the edits. Keep credentials and personal Host data out
+of the run.
+
+For restart coverage, reopen the same disposable database with a fresh
+Host process and use the new endpoint from `host_started`. Resume from the
+last applied `seq` using `after_seq`. Assert durable state and an observable
+effect when testing retries, such as a stable commit OID, one approval
+receipt, or one accepted turn. For failure paths that publish a review,
+assert the failed or interrupted turn leaves no review available.
+
+## Isolate a failure before rebuilding
+
+- **Startup or missing tables** — check the startup output and the
+  Rust baseline's migration version. Confirm the test copied the
+  migrated database and passed its absolute path.
+- **Iroh or FFI** — run the probe's health and unknown-request smoke.
+  For manual requests, use the current endpoint ID and address from a
+  standalone Host. See the README's separate-process example.
+- **ACP or helper** — check the provider reply ID, session, turn grant,
+  and helper path. Distinguish provider exit, script refusal, and Host
+  timeout. A timeout test should assert the child was reaped.
+- **Replay or approval** — compare the persisted turn or revision with
+  the response and subscription cursor. Check that retries preserve the
+  original identity and do not repeat side effects.
+
+Report the exact commands and results, which artifacts were rebuilt or
+reused, and which scenarios ran through separate processes. Consult
+[PROGRESS.md](../../../docs/blood-rewrite/PROGRESS.md) for outstanding
+production gaps and update it when a slice or verification status changes.

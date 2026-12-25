@@ -11,6 +11,7 @@ interface change. Edit only the paths assigned in your brief.
 
 - [Project Onboarding](onboarding/README.md)
 - [Mission foundation and managed Onboarding](mission-foundation/README.md)
+- [Code Mode workspace and Specify](specify/README.md)
 
 ### Project → Plan → agent
 [Project → Plan interfaces](../INTERFACES.md)
@@ -100,8 +101,17 @@ source, and avoid broad `/nix/store` scans. Keep fixtures separate from real
 Host data and provider credentials.
 
 Return the paths changed, behavior implemented, exact checks run and their
-results, remaining gaps, and any integration decisions needed. Do not
-launch additional workers. The whole slice has at most four workers.
+results, remaining gaps, and any integration decisions needed.
+
+Include a short `ba.py` retrospective in the handoff. If used, name the
+input and command, give the generated and TODO counts when available,
+and distinguish code reused from output used only as a reference. Record
+manual adjustments, checks that passed, and any errors or tooling friction.
+Say where it saved work or added effort. If skipped, give the concrete
+reason in one sentence.
+
+The integration owner runs worker dispatch. The whole slice has at most
+four workers.
 
 ## Short dispatch prompt
 

@@ -1,0 +1,76 @@
+namespace host_blood.missions.specify
+
+pub layer Specify.Live: Specify needs { Store, std.sys.Random, std.sys.Clock } {
+    fn conversation(mission_id: str) -> Conversation fails { Error } {
+        let saved = Store.conversation(mission_id) catch { error => fail public_error(error) }
+        let turns: Vec<Turn> = []
+        for turn in saved.turns { turns.push(public_turn(turn)) }
+        Conversation {
+            mission_id: saved.mission_id.clone(), can_message_leader: saved.can_message_leader,
+            turns: turns, cursor: saved.cursor,
+        }
+    }
+
+    fn accept(mission_id: str, request: TurnRequest) -> AcceptedTurn fails { Error } {
+        let saved = Store.review(mission_id) catch { error => fail public_error(error) }
+        let revision = match saved { .Some(value) => value.revision, .None => 0u64 }
+        let id = std.Uuid.v4() ?? fail Error.StoreUnavailable
+        let selection = request.selection ?? host_blood.agents.managed_default()
+        let accepted = Store.start(mission_id, request.request_id, std.Uuid.text(id), request.text,
+            std.json.encode(selection), revision, host_blood.projects.onboarding.now_ms()) catch {
+            error => fail public_error(error),
+        }
+        AcceptedTurn { turn: public_turn(accepted.turn), replayed: accepted.replayed }
+    }
+
+    fn review(mission_id: str) -> Option<Review> fails { Error } {
+        Store.review(mission_id) catch { error => fail public_error(error) }
+    }
+
+    fn propose(scope: host_blood.codemode.RunScope, proposal: Proposal) -> Review fails { Error } {
+        Store.propose(scope.mission_id, scope.attempt_id, proposal, host_blood.projects.onboarding.now_ms()) catch {
+            error => fail public_error(error),
+        }
+    }
+
+    fn confirm(mission_id: str, revision: u64) -> Review fails { Error } {
+        let id = std.Uuid.v4() ?? fail Error.StoreUnavailable
+        Store.confirm(mission_id, std.Uuid.text(id), revision, host_blood.projects.onboarding.now_ms()) catch {
+            error => fail public_error(error),
+        }
+    }
+
+    fn activity(mission_id: str, before: Option<u64>, limit: u64) -> ActivityPage fails { Error } {
+        let page = Store.activity(mission_id, before, limit) catch { error => fail public_error(error) }
+        for event in mut page.events { event.id = mission_id.clone() }
+        page
+    }
+}
+
+pub fn public_error(error: StoreError) -> Error {
+    match error {
+        .Unavailable => .StoreUnavailable,
+        .UnknownMission => .UnknownMission,
+        .WrongPhase => .WrongPhase,
+        .Busy => .Busy,
+        .RequestIdConflict => .RequestIdConflict,
+        .StaleAttempt => .StaleAttempt,
+        .StaleRevision => .StaleRevision,
+        .InvalidRequest => .InvalidRequest,
+    }
+}
+
+priv fn public_turn(turn: TurnRecord) -> Turn {
+    let status = match turn.state {
+        .Queued => TurnStatus.Queued,
+        .Running => TurnStatus.Running,
+        .Completed => TurnStatus.Completed,
+        .Failed => TurnStatus.Failed,
+        .Interrupted => TurnStatus.Interrupted,
+        .Cancelled => TurnStatus.Interrupted,
+    }
+    Turn {
+        request_id: turn.request_id.clone(), text: turn.text.clone(), assistant_text: turn.assistant_text.clone(),
+        status, error_code: turn.error_code.clone(),
+    }
+}

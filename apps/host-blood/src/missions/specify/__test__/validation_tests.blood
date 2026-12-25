@@ -1,0 +1,185 @@
+namespace host_blood.missions.specify
+
+// The validator is pure: these fixtures never touch a database. Every case
+// names the Rust rule it mirrors so a future port keeps the same bounds.
+
+priv const V_MISSION_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const V_OTHER_PROJECT: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const V_OUTSIDER: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+
+priv fn v_deliverable(id: str, project_id: str) -> Deliverable {
+    Deliverable {
+        id: id.clone(),
+        title: "Result",
+        project_id: project_id.clone(),
+        r#requires: [],
+        reference_ids: [],
+    }
+}
+
+priv fn v_proposal(markdown: str, projects: Vec<str>, deliverables: Vec<Deliverable>) -> Proposal {
+    Proposal {
+        markdown: markdown.clone(),
+        projects: projects.clone(),
+        deliverables: deliverables.clone(),
+    }
+}
+
+priv fn v_members() -> Vec<str> {
+    [V_MISSION_PROJECT, V_OTHER_PROJECT]
+}
+
+test "validator keeps exact Markdown and canonicalizes participating Projects" {
+    let deliverables: Vec<Deliverable> = [v_deliverable("result-a", V_MISSION_PROJECT)]
+    let proposal = v_proposal("  Keep   this text\n", [V_OTHER_PROJECT, V_MISSION_PROJECT], deliverables)
+    let content = validate(proposal, v_members())?
+    assert content.markdown == "  Keep   this text\n"
+    assert content.projects.len() == 2
+    assert content.projects[0].project_id == V_MISSION_PROJECT
+    assert content.projects[1].project_id == V_OTHER_PROJECT
+    assert content.projects[0].markdown == ""
+    assert content.deliverables.len() == 1
+    let encoded = std.json.encode(content)
+    assert encoded.contains("\"markdown\":\"  Keep   this text\\n\"")
+}
+
+test "validator refuses blank and oversized Markdown" {
+    let deliverables: Vec<Deliverable> = [v_deliverable("result-a", V_MISSION_PROJECT)]
+    let blank = try validate(v_proposal(" \n\t", [V_MISSION_PROJECT], deliverables), v_members())
+    match blank {
+        .Err(error) => assert error.code() == "invalid_request",
+        .Ok(_) => assert false,
+    }
+    let huge: str = ""
+    for _ in 0..(48u64 * 1024u64 + 1u64) {
+        huge.push("x")
+    }
+    let oversized = try validate(v_proposal(huge, [V_MISSION_PROJECT], deliverables), v_members())
+    match oversized {
+        .Err(error) => assert error.code() == "content_too_large",
+        .Ok(_) => assert false,
+    }
+}
+
+test "validator refuses a malformed, duplicated, or non-member Project" {
+    let deliverables: Vec<Deliverable> = [v_deliverable("result-a", V_MISSION_PROJECT)]
+    let malformed = try validate(v_proposal("body", ["not-a-uuid"], deliverables), v_members())
+    match malformed {
+        .Err(error) => assert error.code() == "invalid_request",
+        .Ok(_) => assert false,
+    }
+    let duplicate = try validate(v_proposal("body", [V_MISSION_PROJECT, V_MISSION_PROJECT], deliverables), v_members())
+    match duplicate {
+        .Err(error) => assert error.code() == "invalid_request",
+        .Ok(_) => assert false,
+    }
+    let outsider = try validate(v_proposal("body", [V_OUTSIDER], deliverables), v_members())
+    match outsider {
+        .Err(error) => assert error.code() == "invalid_request",
+        .Ok(_) => assert false,
+    }
+}
+
+test "validator applies the Rust deliverable bounds and identities" {
+    let empty = try validate(v_proposal("body", [V_MISSION_PROJECT], []), v_members())
+    match empty {
+        .Err(error) => assert error.code() == "deliverables_required",
+        .Ok(_) => assert false,
+    }
+    let many: Vec<Deliverable> = []
+    for ordinal in 0..65 {
+        many.push(v_deliverable("result-$ordinal", V_MISSION_PROJECT))
+    }
+    let limit = try validate(v_proposal("body", [V_MISSION_PROJECT], many), v_members())
+    match limit {
+        .Err(error) => assert error.code() == "deliverables_limit",
+        .Ok(_) => assert false,
+    }
+    let bad_id = try validate(v_proposal("body", [V_MISSION_PROJECT], [v_deliverable("bad id", V_MISSION_PROJECT)]), v_members())
+    match bad_id {
+        .Err(error) => assert error.code() == "deliverable_invalid_id",
+        .Ok(_) => assert false,
+    }
+    let duplicate = try validate(v_proposal("body", [V_MISSION_PROJECT], [
+        v_deliverable("result-a", V_MISSION_PROJECT),
+        v_deliverable("result-a", V_OTHER_PROJECT),
+    ]), v_members())
+    match duplicate {
+        .Err(error) => assert error.code() == "deliverable_duplicate_id",
+        .Ok(_) => assert false,
+    }
+}
+
+test "validator checks deliverable ownership against the Mission and participating Projects" {
+    let outsider = try validate(v_proposal("body", [V_MISSION_PROJECT], [v_deliverable("result-a", V_OUTSIDER)]), v_members())
+    match outsider {
+        .Err(error) => assert error.code() == "deliverable_wrong_project",
+        .Ok(_) => assert false,
+    }
+    let omitted = try validate(v_proposal("body", [V_MISSION_PROJECT], [v_deliverable("result-a", V_OTHER_PROJECT)]), v_members())
+    match omitted {
+        .Err(error) => assert error.code() == "deliverable_wrong_project",
+        .Ok(_) => assert false,
+    }
+}
+
+test "validator refuses unknown, self, duplicate, and cyclic dependencies" {
+    let unknown = v_deliverable("result-a", V_MISSION_PROJECT)
+    unknown.r#requires = ["result-missing"]
+    let missing = try validate(v_proposal("body", [V_MISSION_PROJECT], [unknown]), v_members())
+    match missing {
+        .Err(error) => assert error.code() == "deliverable_unknown_requires",
+        .Ok(_) => assert false,
+    }
+    let itself = v_deliverable("result-a", V_MISSION_PROJECT)
+    itself.r#requires = ["result-a"]
+    let self_cycle = try validate(v_proposal("body", [V_MISSION_PROJECT], [itself]), v_members())
+    match self_cycle {
+        .Err(error) => assert error.code() == "deliverable_invalid_requires",
+        .Ok(_) => assert false,
+    }
+    let repeated = v_deliverable("result-a", V_MISSION_PROJECT)
+    repeated.r#requires = ["result-b", "result-b"]
+    let duplicate = v_deliverable("result-b", V_MISSION_PROJECT)
+    let repeated_result = try validate(v_proposal("body", [V_MISSION_PROJECT], [repeated, duplicate.clone()]), v_members())
+    match repeated_result {
+        .Err(error) => assert error.code() == "deliverable_invalid_requires",
+        .Ok(_) => assert false,
+    }
+    let first = v_deliverable("result-a", V_MISSION_PROJECT)
+    first.r#requires = ["result-b"]
+    let second = v_deliverable("result-b", V_MISSION_PROJECT)
+    second.r#requires = ["result-a"]
+    let cycle = try validate(v_proposal("body", [V_MISSION_PROJECT], [first, second]), v_members())
+    match cycle {
+        .Err(error) => assert error.code() == "deliverable_cycle",
+        .Ok(_) => assert false,
+    }
+}
+
+test "validator accepts a forward prerequisite chain and bounds references" {
+    let first = v_deliverable("result-a", V_MISSION_PROJECT)
+    let second = v_deliverable("result-b", V_OTHER_PROJECT)
+    second.r#requires = ["result-a"]
+    let content = validate(v_proposal("body", [V_MISSION_PROJECT, V_OTHER_PROJECT], [second, first]), v_members())?
+    assert content.deliverables.len() == 2
+    let repeated = v_deliverable("result-c", V_MISSION_PROJECT)
+    repeated.reference_ids = ["doc", "doc"]
+    let refused = try validate(v_proposal("body", [V_MISSION_PROJECT], [repeated]), v_members())
+    match refused {
+        .Err(error) => assert error.code() == "deliverable_invalid_reference",
+        .Ok(_) => assert false,
+    }
+}
+
+test "decoder reads a Rust revision that carries an optional verification_check" {
+    let raw = "{\"markdown\":\"body\",\"projects\":[{\"project_id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"markdown\":\"appendix\"}],\"verification_check\":{\"script\":\"scripts/check.sh\"},\"deliverables\":[{\"id\":\"result-a\",\"title\":\"Result\",\"project_id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"requires\":[],\"reference_ids\":[]}]}"
+    match try std.json.decode<RevisionContent>(raw) {
+        .Ok(content) => {
+            assert content.markdown == "body"
+            assert content.projects[0].markdown == "appendix"
+            assert content.deliverables[0].id == "result-a"
+        },
+        .Err(_) => assert false,
+    }
+}

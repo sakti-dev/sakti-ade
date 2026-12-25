@@ -1,0 +1,124 @@
+namespace host_blood.workspace
+
+// Path policy for the scoped workspace tools. A tool argument is a *spelling*, never an
+// identity: it is accepted only as a plain relative name, and the file it finally names must
+// still sit under the mount the Host granted for this attempt.
+//
+// The Rust reference is `apps/host/src/toolkits/workspace/paths.rs`: `relative` rejects parent
+// components and `.git`, and `canonical_leaf` resolves the path before `strip_prefix(&root)`
+// decides containment. Blood's `std.path.resolve` already folds `.`/`..` and missing trailing
+// components, so one resolve plus one byte comparison replaces that pair.
+
+/// The longest path argument a scoped tool accepts, in bytes. Longer requests are refused before
+/// they reach the filesystem.
+pub const MAX_PATH_BYTES: u64 = 1_024u64
+
+/// One contained path inside one [`Mount`], with the mount's canonical root.
+///
+/// `root` and `path` are both canonical absolute paths, so [`under`] is a byte comparison rather
+/// than a second filesystem lookup that could disagree with the first. `relative` is the
+/// canonical worktree-relative spelling, which is what a search result reports even when the
+/// caller reached the file through an in-tree symbolic link.
+pub struct Target {
+    pub root: str,
+    pub path: str,
+    pub relative: str,
+}
+
+/// One request path as a safe relative path inside a mount, or `.None`.
+///
+/// Only plain forward-slash components are accepted. An empty request, a path longer than
+/// [`MAX_PATH_BYTES`], an absolute path, a NUL byte, an empty component (`a//b`, `a/`), `.`, `..`,
+/// and any component named `.git` are all refused. Nothing is silently folded: a spelling that
+/// is not already canonical is a refusal, so a rejected request never names a different file than
+/// the caller wrote.
+pub fn relative_path(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.len() > MAX_PATH_BYTES || std.path.is_abs(raw) || raw.contains("\0") {
+        return .None
+    }
+    let parts: Vec<str> = []
+    for part in raw.split("/") {
+        if part.is_empty() || part == "." || part == ".." || part == ".git" {
+            return .None
+        }
+        parts.push(part.clone())
+    }
+    if parts.is_empty() {
+        return .None
+    }
+    .Some(std.text.join(parts, "/"))
+}
+
+/// Whether canonical `path` names an entry strictly under canonical `root`.
+pub fn under(root: str, path: str) -> bool {
+    if path.len() <= root.len() || !path.starts_with(root) {
+        return false
+    }
+    if root.ends_with("/") {
+        return true
+    }
+    path.byte(root.len()) == '/'
+}
+
+/// The canonical root of one grant, checked to be a directory.
+///
+/// The mount itself is Host configuration, so a root that does not resolve to a directory means
+/// the grant is broken, not that the request is wrong: the answer is [`Error.Unavailable`].
+pub fn mount_root(mount: Mount) -> str needs { std.sys.Fs } fails { Error } {
+    let root = std.path.resolve(mount.worktree_root) catch {
+        std.sys.IoError { .. } => fail .Unavailable,
+    }
+    let stat = std.sys.Fs.lstat(root) catch {
+        std.sys.IoError { .. } => fail .Unavailable,
+    }
+    if stat.kind != .Dir {
+        fail .Unavailable
+    }
+    root
+}
+
+/// Resolve one request path against one grant.
+///
+/// The answer is canonical and contained. A symbolic link anywhere in the spelling is resolved by
+/// `std.path.resolve`, and a link that leaves the mount is refused here: `..` cannot reach out of
+/// the grant lexically and a link cannot reach out of it canonically.
+pub fn resolve_target(mount: Mount, raw: str) -> Target needs { std.sys.Fs } fails { Error } {
+    let root: str = mount_root(mount)?
+    let relative: str = match relative_path(raw) {
+        .Some(r) => r,
+        .None => fail .InvalidPath,
+    }
+    let path: str = std.path.resolve(std.path.join(root, relative)) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail .NotFound,
+        std.sys.IoError { kind: .NotDir, .. } => fail .NotFound,
+        std.sys.IoError { kind: .Invalid, .. } => fail .InvalidPath,
+        std.sys.IoError { .. } => fail .Unavailable,
+    }
+    if !under(root, path) {
+        fail .InvalidPath
+    }
+    Target {
+        root: root,
+        path: path,
+        relative: std.path.relative(root, path),
+    }
+}
+
+/// The text of one bounded byte buffer, or `.None` when the bytes are not text.
+///
+/// A NUL anywhere marks binary input, and anything that is not valid UTF-8 is refused for the
+/// same reason. Scanning the whole buffer keeps the read and write rules identical: a document a
+/// script can read as text is one it could also write back.
+pub fn text_of(bytes: [u8]) -> Option<str> {
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 0 {
+            return .None
+        }
+        i += 1u64
+    }
+    match try std.text.from_utf8_slice(bytes) {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}

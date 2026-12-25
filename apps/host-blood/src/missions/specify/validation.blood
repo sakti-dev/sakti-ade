@@ -1,0 +1,330 @@
+namespace host_blood.missions.specify
+
+/// Bounds copied from the Rust Specify validator.
+///
+/// `context::validate_content` caps the body at 48 KiB and a serialized revision
+/// at 64 KiB. `validate_deliverables` caps the result list at 64 entries and
+/// each result's prerequisites and attached references at 32 and 16.
+pub const MARKDOWN_LIMIT: u64 = 48 * 1024
+pub const REVISION_LIMIT: u64 = 64 * 1024
+pub const PROJECT_LIMIT: u64 = 8
+pub const DELIVERABLE_LIMIT: u64 = 64
+pub const REQUIRES_LIMIT: u64 = 32
+pub const REFERENCE_LIMIT: u64 = 16
+pub const TITLE_LIMIT: u64 = 128
+pub const DELIVERABLE_ID_LIMIT: u64 = 64
+
+/// Why a proposal was refused.
+///
+/// Variant names are the stable wire codes reported by the Host, so the
+/// integration seam can map them without a second translation table. The
+/// deliverable variants intentionally mirror `DeliverableValidationCode` in
+/// `crates/protocol/src/specify.rs`.
+@derive(Copy, Eq)
+pub enum ProposalError {
+    /// Blank Markdown, a malformed id, or another shape violation.
+    InvalidRequest,
+    /// Markdown or a serialized revision exceeded its byte cap.
+    ContentTooLarge,
+    /// A proposal must carry at least one deliverable.
+    DeliverablesRequired,
+    /// More results than one revision may carry.
+    DeliverablesLimit,
+    /// A deliverable id is empty, too long, or has a disallowed byte.
+    DeliverableInvalidId,
+    /// Two results share one id.
+    DeliverableDuplicateId,
+    /// A title is blank or too long.
+    DeliverableInvalidTitle,
+    /// The owning Project is not a Mission member.
+    DeliverableWrongProject,
+    /// Prerequisites repeat, exceed their cap, or name themselves.
+    DeliverableInvalidRequires,
+    /// A prerequisite names no result in this revision.
+    DeliverableUnknownRequires,
+    /// Attached references repeat or exceed their cap.
+    DeliverableInvalidReference,
+    /// Results depend on one another in a cycle.
+    DeliverableCycle,
+}
+
+pub fn ProposalError.code(error: ProposalError) -> str {
+    match error {
+            .InvalidRequest => "invalid_request",
+            .ContentTooLarge => "content_too_large",
+            .DeliverablesRequired => "deliverables_required",
+            .DeliverablesLimit => "deliverables_limit",
+            .DeliverableInvalidId => "deliverable_invalid_id",
+            .DeliverableDuplicateId => "deliverable_duplicate_id",
+            .DeliverableInvalidTitle => "deliverable_invalid_title",
+            .DeliverableWrongProject => "deliverable_wrong_project",
+            .DeliverableInvalidRequires => "deliverable_invalid_requires",
+            .DeliverableUnknownRequires => "deliverable_unknown_requires",
+            .DeliverableInvalidReference => "deliverable_invalid_reference",
+            .DeliverableCycle => "deliverable_cycle",
+        }
+}
+
+/// One repository appendix in a saved revision.
+@derive(std.Json, Eq)
+pub struct ProjectSpecification {
+    pub project_id: str,
+    pub markdown: str,
+}
+
+/// The exact JSON body stored in `specify_revisions.content`.
+///
+/// This matches the Rust `SpecificationContent` fields the Blood validator
+/// understands. `verification_check` is deliberately absent: the current
+/// `contract.Proposal` cannot express it. A row written by the Rust Host may
+/// carry it; decoding ignores the extra field.
+@derive(std.Json)
+pub struct RevisionContent {
+    pub markdown: str,
+    pub projects: Vec<ProjectSpecification>,
+    pub deliverables: Vec<Deliverable>,
+}
+
+/// Validate one proposal against the Mission membership and return the exact
+/// canonical body to persist.
+///
+/// Project ids are UUID-checked, deduplicated, and sorted, matching the Rust
+/// validator. Deliverables keep their submitted order because the Build graph
+/// projection presents them as the Leader wrote them.
+pub fn validate(proposal: Proposal, member_ids: Vec<str>) -> RevisionContent fails { ProposalError } {
+    if proposal.markdown.trim().is_empty() {
+        fail .InvalidRequest
+    }
+    if proposal.markdown.len() > MARKDOWN_LIMIT {
+        fail .ContentTooLarge
+    }
+    if proposal.projects.len() > PROJECT_LIMIT {
+        fail .InvalidRequest
+    }
+    let project_ids: Vec<str> = []
+    for id in proposal.projects.view_of() {
+        if !valid_uuid(id) {
+            fail .InvalidRequest
+        }
+        project_ids.push(id.clone())
+    }
+    project_ids.sort()
+    let unique: Vec<str> = []
+    let previous: Option<str> = .None
+    for id in project_ids.view_of() {
+        let keep = match previous {
+            .Some(prev) => prev != id.clone(),
+            .None => true,
+        }
+        if keep {
+            unique.push(id.clone())
+        }
+        previous = .Some(id.clone())
+    }
+    if unique.len() != proposal.projects.len() {
+        fail .InvalidRequest
+    }
+    for id in unique.view_of() {
+        if !contains(member_ids, id) {
+            fail .InvalidRequest
+        }
+    }
+    validate_deliverables(proposal.deliverables, unique, member_ids)?
+    let projects: Vec<ProjectSpecification> = []
+    for id in unique.view_of() {
+        projects.push(ProjectSpecification {
+            project_id: id.clone(),
+            markdown: "",
+        })
+    }
+    let content = RevisionContent {
+        markdown: proposal.markdown.clone(),
+        projects: projects,
+        deliverables: proposal.deliverables.clone(),
+    }
+    if std.json.encode(content).len() > REVISION_LIMIT {
+        fail .ContentTooLarge
+    }
+    content
+}
+
+/// Validate the structured result list exactly as `validate_deliverables` does.
+pub fn validate_deliverables(deliverables: Vec<Deliverable>, project_ids: Vec<str>, member_ids: Vec<str>) fails { ProposalError } {
+    if deliverables.is_empty() {
+        fail .DeliverablesRequired
+    }
+    if deliverables.len() > DELIVERABLE_LIMIT {
+        fail .DeliverablesLimit
+    }
+    let ids = Set.new<str>()
+    for deliverable in deliverables.view_of() {
+        if !valid_deliverable_id(deliverable.id) {
+            fail .DeliverableInvalidId
+        }
+        if !ids.insert(deliverable.id.clone()) {
+            fail .DeliverableDuplicateId
+        }
+    }
+    for deliverable in deliverables.view_of() {
+        if deliverable.title.trim().is_empty() || deliverable.title.len() > TITLE_LIMIT {
+            fail .DeliverableInvalidTitle
+        }
+        if !valid_uuid(deliverable.project_id)
+            || !contains(member_ids, deliverable.project_id)
+            || !contains(project_ids, deliverable.project_id)
+        {
+            fail .DeliverableWrongProject
+        }
+        let prerequisites = Set.new<str>()
+        if deliverable.r#requires.len() > REQUIRES_LIMIT {
+            fail .DeliverableInvalidRequires
+        }
+        for required in deliverable.r#requires.view_of() {
+            if required.clone() == deliverable.id || !prerequisites.insert(required.clone()) {
+                fail .DeliverableInvalidRequires
+            }
+        }
+        for required in deliverable.r#requires.view_of() {
+            if !ids.contains(required.clone()) {
+                fail .DeliverableUnknownRequires
+            }
+        }
+        let references = Set.new<str>()
+        if deliverable.reference_ids.len() > REFERENCE_LIMIT {
+            fail .DeliverableInvalidReference
+        }
+        for reference in deliverable.reference_ids.view_of() {
+            if reference.trim().is_empty() || !references.insert(reference.clone()) {
+                fail .DeliverableInvalidReference
+            }
+        }
+    }
+    if has_cycle(deliverables) {
+        fail .DeliverableCycle
+    }
+}
+
+/// Kahn's algorithm over `requires`; the Rust validator refuses a remaining
+/// cycle even when every named prerequisite exists.
+priv fn has_cycle(deliverables: Vec<Deliverable>) -> bool {
+    let degree = Map.new<str, u64>()
+    let dependents = Map.new<str, Vec<str>>()
+    for deliverable in deliverables.view_of() {
+        degree.insert(deliverable.id.clone(), 0)
+        dependents.insert(deliverable.id.clone(), [])
+    }
+    for deliverable in deliverables.view_of() {
+        for required in deliverable.r#requires.view_of() {
+            if degree.contains(required.clone()) {
+                let current = match degree.lookup(deliverable.id) {
+                    .Some(value) => value,
+                    .None => 0,
+                }
+                degree.insert(deliverable.id.clone(), current + 1)
+                let next = match dependents.lookup(required.clone()) {
+                    .Some(value) => value,
+                    .None => [],
+                }
+                let grown = next
+                grown.push(deliverable.id.clone())
+                dependents.insert(required.clone(), grown)
+            }
+        }
+    }
+    let ready: Vec<str> = []
+    for deliverable in deliverables.view_of() {
+        let current = match degree.lookup(deliverable.id.clone()) {
+            .Some(value) => value,
+            .None => 0,
+        }
+        if current == 0 {
+            ready.push(deliverable.id.clone())
+        }
+    }
+    let visited: u64 = 0
+    let cursor: u64 = 0
+    while cursor < ready.len() {
+        let .Some(id) = ready.get_cloned(cursor) else { break }
+        cursor += 1
+        visited += 1
+        let next = match dependents.lookup(id.clone()) {
+            .Some(value) => value,
+            .None => [],
+        }
+        for dependent in next.view_of() {
+            let current = match degree.lookup(dependent.clone()) {
+                .Some(value) => value,
+                .None => 0,
+            }
+            if current > 0 {
+                degree.insert(dependent.clone(), current - 1)
+                if current == 1 {
+                    ready.push(dependent.clone())
+                }
+            }
+        }
+    }
+    visited != deliverables.len()
+}
+
+/// Whether a list contains one exact value.
+pub fn contains(values: Vec<str>, value: str) -> bool {
+    for candidate in values.view_of() {
+        if candidate.clone() == value {
+            return true
+        }
+    }
+    false
+}
+
+/// Canonical RFC 4122 version-4 UUID check, matching `context::uuid`.
+pub fn valid_uuid(value: str) -> bool {
+    if value.len() != 36 {
+        return false
+    }
+    for ordinal in 0..36 {
+        let byte = value.byte(ordinal)
+        if ordinal == 8 || ordinal == 13 || ordinal == 18 || ordinal == 23 {
+            if byte != 45 {
+                return false
+            }
+        } else if ordinal == 14 {
+            if byte != 52 {
+                return false
+            }
+        } else if ordinal == 19 {
+            if byte != 56 && byte != 57 && byte != 97 && byte != 98 && byte != 65 && byte != 66 {
+                return false
+            }
+        } else if !hex(byte) {
+            return false
+        }
+    }
+    true
+}
+
+/// Stable deliverable id: one to 64 ASCII alphanumerics, `_`, or `-`.
+pub fn valid_deliverable_id(value: str) -> bool {
+    if value.is_empty() || value.len() > DELIVERABLE_ID_LIMIT {
+        return false
+    }
+    let bytes = std.bytes.of_str(value)
+    for byte in bytes.view_of() {
+        if !is_id_byte(byte) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hex(byte: u8) -> bool {
+    (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102) || (byte >= 65 && byte <= 70)
+}
+
+priv fn is_id_byte(byte: u8) -> bool {
+    (byte >= 48 && byte <= 57)
+        || (byte >= 97 && byte <= 122)
+        || (byte >= 65 && byte <= 90)
+        || byte == 95
+        || byte == 45
+}

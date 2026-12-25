@@ -114,6 +114,7 @@ priv enum Frame {
     Text { session_id: str, text: str },
     CodeMode { session_id: str, code: str },
     Request { id: u64, method: str },
+    ToolRequest(str),
     Other,
 }
 
@@ -147,7 +148,7 @@ pub fn managed_default() -> Selection {
 /// `acp` for the managed runtime, or a deterministic fake in tests); `cwd` is
 /// the `session/new` working directory. Run state lives in this layer, so one
 /// `provide` block must span `start`, every `next`, and `close`.
-pub layer Vibe(program: str, args: std.Vec<str>, cwd: str): Adapter needs { std.sys.Process } {
+pub layer Vibe(program: str, args: std.Vec<str>, cwd: str): Adapter, AcpReply needs { std.sys.Process } {
     let state: std.sync.Mutex<VibeState> = std.sync.Mutex.new(VibeState { run: empty_meta() })
     defer release_state(move state)
 
@@ -176,6 +177,13 @@ pub layer Vibe(program: str, args: std.Vec<str>, cwd: str): Adapter needs { std.
             .AuthRequired => fail .AuthRequired,
             .Failed => fail .Failed,
         }
+    }
+
+    fn reply(run_id: str, frame: str) fails { AdapterError } {
+        let sent = state.with { mut st =>
+            st.run.id == run_id && send(mut st, frame)
+        }
+        if !sent { fail .Failed }
     }
 
     fn close(run_id: str) fails { AdapterError } {
@@ -418,7 +426,17 @@ priv fn open(mut st: VibeState, request: RunRequest, program: str, args: std.Vec
     let id = next_id(mut st)
     st.run.prompt_id = id
     let session = std.json.encode(st.run.session_id)
-    if !send(mut st, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"session/prompt\",\"params\":{\"sessionId\":$session,\"prompt\":$blocks}}") {
+    let meta = match request.tool_binding {
+        .None => "",
+        .Some(binding) => {
+            let value = meta_json(TurnTransport {
+                session_id: st.run.session_id.clone(), binding: binding.clone(),
+                version: TRANSPORT_VERSION, list_method: LIST_METHOD, call_method: CALL_METHOD,
+            })
+            ",\"_meta\":$value"
+        },
+    }
+    if !send(mut st, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"session/prompt\",\"params\":{\"sessionId\":$session,\"prompt\":${blocks}$meta}}") {
         return .Failed
     }
     .Ready
@@ -486,6 +504,7 @@ priv fn advance(mut st: VibeState, wait_ms: u64) -> Step needs { std.sys.Process
                     stop_completed(mut st)
                     return .Update(.Completed)
                 },
+                .ToolRequest(frame) => return .Update(.ProviderCall { session_id: st.run.session_id.clone(), frame }),
                 .Other => continue,
             }
         }
@@ -672,6 +691,7 @@ priv fn parse_line(line: str) -> Option<Frame> {
     let .Some(version) = peek_str(cursor, "jsonrpc") else { return .None }
     if version != "2.0" { return .None }
     let method = peek_str(cursor, "method") ?? ""
+    if method == LIST_METHOD || method == CALL_METHOD { return .Some(.ToolRequest(line.clone())) }
     if method == "_sakti/codemode" {
         let params = peek_field(cursor, "params") ?? return .None
         let session_id = peek_str(params, "sessionId") ?? return .None
@@ -760,6 +780,7 @@ priv fn await_reply(mut st: VibeState, id: u64, wait_ms: u64) -> Reply needs { s
                 },
                 .Text { .. } => continue,
                 .CodeMode { .. } => continue,
+                .ToolRequest(_) => continue,
                 .Other => continue,
             }
         }
