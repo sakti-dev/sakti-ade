@@ -21,6 +21,7 @@ const SCOPE: &str = "The Mission phase, checkout, permissions, or selected workf
 const RUNTIME: &str = "The original runtime, model, or provider profile cannot be verified.";
 const GRANT: &str =
     "This turn belongs to a separate approval or orchestration operation; it cannot be replayed.";
+const UNSETTLED: &str = "An earlier Leader operation was interrupted or is still unresolved. Its recorded result must be inspected before resuming.";
 pub(super) fn valid_id(s: &str) -> bool {
     uuid::Uuid::parse_str(s).is_ok_and(|u| {
         u.get_version_num() == 4 && u.get_variant() == uuid::Variant::RFC4122 && u.to_string() == s
@@ -31,25 +32,91 @@ fn recovery_err<E>(_: E) -> String {
     "Leader recovery unavailable".to_owned()
 }
 
+// The observation read and the claiming write must describe the same durable
+// attempt. Pi keeps its salted witness identity; Codex has none.
+fn same_evidence(a: &Evidence, b: &Evidence) -> bool {
+    a.seal == b.seal
+        && a.mode == b.mode
+        && a.dispatch == b.dispatch
+        && match (&a.witness, &b.witness) {
+            (None, None) => true,
+            (Some(x), Some(y)) => {
+                x.runtime == y.runtime && x.profile == y.profile && x.salt == y.salt
+            }
+            _ => false,
+        }
+}
+
+// One Host-authored instruction. The prior human input is history here, never
+// a fresh action, and no recorded effect is assumed safe to repeat.
+fn continuation(objective: &str) -> String {
+    let objective: String = objective.chars().take(1200).collect();
+    format!(
+        "Continue the interrupted Leader objective from the Mission's durable state.\n\n\
+         The earlier request below is the historical objective, not a new action:\n{objective}\n\n\
+         Inspect the current state with the tools already granted to this turn. Do not repeat \
+         any earlier tool call, edit, Build or approval merely because its reply was \
+         interrupted. Reconcile every recorded or uncertain effect first, then continue the \
+         work and report what you verified."
+    )
+}
+
+/// How one durable, terminal Leader attempt may be continued. A Pi attempt
+/// needs its adapter's positive pre-offer witness; a Codex attempt is
+/// classified from the Host's own durable dispatch record instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Recovery {
+    /// Positively proven unoffered and effect-free. The human's original input
+    /// may be offered exactly once in a fresh session.
+    Unoffered,
+    /// The prompt may have reached the model. It is never replayed; the Host
+    /// authors one continuation instruction instead.
+    Offered,
+}
+
 #[derive(Clone)]
 struct Evidence {
     seal: Seal,
-    witness: PiPreOffer,
+    mode: Recovery,
+    witness: Option<PiPreOffer>,
+    dispatch: Option<String>,
 }
+
+// One durable verdict per attempt: the adapter witness for Pi, the Host's own
+// dispatch record for Codex. Nothing here reads transcript text.
 async fn evidence(db: &mut SqliteConnection, id: &str) -> Db<Option<Evidence>> {
-    let row: Option<(String, String)> = sqlx::query_as(
-        "SELECT seal,witness FROM leader_session_turns WHERE turn_id=? AND witness IS NOT NULL",
+    let row: Option<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT n.seal,t.selection,n.witness,t.dispatch_evidence
+         FROM leader_session_turns n JOIN specify_turns t USING(turn_id) WHERE t.turn_id=?",
     )
     .bind(id)
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?;
-    row.map(|(s, w)| {
-        Ok(Evidence {
-            seal: decode(&s)?,
-            witness: decode(&w)?,
-        })
-    })
-    .transpose()
+    let Some((seal, selection, witness, dispatch)) = row else {
+        return Ok(None);
+    };
+    let seal: Seal = decode(&seal)?;
+    let selection: AgentSelection = decode(&selection)?;
+    let witness: Option<PiPreOffer> = witness.map(|w| decode(&w)).transpose()?;
+    let mode = match (
+        selection.configuration.agent_id.as_str(),
+        dispatch.as_deref(),
+    ) {
+        // Pi keeps its adapter's positive pre-offer proof.
+        ("pi", _) if witness.is_some() => Recovery::Unoffered,
+        // For Codex a recorded non-dispatch is the only proof that may replay.
+        ("codex", Some("not_dispatched")) => Recovery::Unoffered,
+        // A dispatched prompt, or a crash that left no dispatch record, may
+        // have reached the model.
+        ("codex", Some("dispatched") | None) if witness.is_none() => Recovery::Offered,
+        _ => return Ok(None),
+    };
+    Ok(Some(Evidence {
+        seal,
+        mode,
+        witness,
+        dispatch,
+    }))
 }
 
 async fn no_effects(db: &mut SqliteConnection, id: &str, conversation: &str) -> Db<bool> {
@@ -74,35 +141,39 @@ async fn bound_grant(db: &mut SqliteConnection, id: &str) -> Db<bool> {
     .fetch_one(db)
     .await
 }
-// Reused at offer time, after SQLite accepted a successor. All durable and
-// runtime proofs must still describe the old attempt (not its successor).
-async fn safe(
+// One terminal attempt identity plus the single-active-turn fence.
+async fn same_attempt(
     db: &mut SqliteConnection,
-    root: &Path,
     mid: &str,
     id: &str,
-    e: &Evidence,
-) -> Db<Option<&'static str>> {
-    let s = &e.seal;
-    let same: bool = sqlx::query_scalar(
+    s: &Seal,
+    empty_reply: bool,
+) -> Db<bool> {
+    sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM specify_turns t JOIN mission_approvals a USING(mission_id)
         WHERE t.turn_id=?1 AND t.mission_id=?2 AND a.conversation_id=?3 AND t.selection=?4
-        AND t.state IN ('failed','interrupted') AND t.cancel_requested=0 AND t.reply=''
+        AND t.state IN ('failed','interrupted') AND t.cancel_requested=0 AND (?5=0 OR t.reply='')
         AND NOT EXISTS (SELECT 1 FROM mission_attempts m WHERE m.mission_id=a.mission_id AND m.state IN ('queued','running')))",
     )
     .bind(id)
     .bind(mid)
     .bind(&s.position.conversation_id)
     .bind(encode(&s.selection)?)
+    .bind(if empty_reply { 1_i64 } else { 0_i64 })
     .fetch_one(&mut *db)
-    .await?;
-    if !same
-        || s.mission != mid
-        || s.position.role != "leader"
-        || !no_effects(db, id, &s.position.conversation_id).await?
-    {
-        return Ok(Some(AMBIGUOUS));
-    }
+    .await
+}
+
+// The authority, prompt and grant proofs shared by both recovery modes. All
+// durable and runtime proofs must still describe the old attempt.
+async fn spine(
+    db: &mut SqliteConnection,
+    root: &Path,
+    mid: &str,
+    id: &str,
+    s: &Seal,
+    e: &Evidence,
+) -> Db<Option<&'static str>> {
     let frozen: String =
         sqlx::query_scalar("SELECT prompt FROM specify_turns WHERE turn_id=? AND mission_id=?")
             .bind(id)
@@ -113,20 +184,99 @@ async fn safe(
         return Ok(Some(AMBIGUOUS));
     }
     let (source, accepted) = unified::accepted_sqlx(db, id).await?;
-    if !matches!(source.as_str(), "human") || source != s.source || bound_grant(db, id).await? {
+    // A recovery successor that never reached its provider may itself be
+    // reclaimed. It never borrowed a human grant for anything that ran.
+    let grant_ok = source == s.source
+        && match source.as_str() {
+            "human" => true,
+            "recovery" => e.dispatch.as_deref() == Some("not_dispatched"),
+            _ => false,
+        };
+    if !grant_ok || bound_grant(db, id).await? {
         return Ok(Some(GRANT));
     }
     if accepted.as_ref() != Some(&s.stamp) || !s.current_sqlx(db, root).await? {
         return Ok(Some(SCOPE));
     }
-    if s.selection.configuration.agent_id != "pi"
-        || e.witness
+    Ok(None)
+}
+
+// Reused at offer time, after SQLite accepted a successor. The prompt was
+// positively proven unoffered and effect-free, so it may be offered once.
+async fn safe(
+    db: &mut SqliteConnection,
+    root: &Path,
+    mid: &str,
+    id: &str,
+    e: &Evidence,
+) -> Db<Option<&'static str>> {
+    let s = &e.seal;
+    // Pi keeps the stricter empty-reply requirement. A Codex non-dispatch may
+    // legitimately carry a Host error message rather than model output.
+    let empty_reply = s.selection.configuration.agent_id == "pi";
+    if !same_attempt(db, mid, id, s, empty_reply).await?
+        || s.mission != mid
+        || s.position.role != "leader"
+        || !no_effects(db, id, &s.position.conversation_id).await?
+    {
+        return Ok(Some(AMBIGUOUS));
+    }
+    if let Some(reason) = spine(db, root, mid, id, s, e).await? {
+        return Ok(Some(reason));
+    }
+    if s.selection.configuration.agent_id == "pi" {
+        let Some(witness) = e.witness.as_ref() else {
+            return Ok(Some(RUNTIME));
+        };
+        if witness
             .validate_role(root, s.selection.configuration.model.as_deref(), "leader")
             .is_err()
-    {
-        return Ok(Some(RUNTIME));
+        {
+            return Ok(Some(RUNTIME));
+        }
     }
     Ok(None)
+}
+
+// A live script or an unresolved approval decision is not a settled fact.
+// Historical approved, denied or interrupted cards are decided history.
+async fn in_flight(db: &mut SqliteConnection, id: &str, conversation: &str) -> Db<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM codemode_runs
+         WHERE scope='specify' AND turn_id=?1 AND status='running')
+         OR EXISTS(SELECT 1 FROM codemode_pending_approvals
+         WHERE scope='specify' AND status='pending' AND (turn_id=?1 OR conversation_id=?2))",
+    )
+    .bind(id)
+    .bind(conversation)
+    .fetch_one(db)
+    .await
+}
+
+// Codex only. Historical interrupted, timed-out or aborted receipts are
+// settled facts to carry forward; only a live script or an unresolved decision
+// keeps the successor from being admitted.
+async fn continuable(
+    db: &mut SqliteConnection,
+    root: &Path,
+    mid: &str,
+    id: &str,
+    e: &Evidence,
+) -> Db<Option<&'static str>> {
+    let s = &e.seal;
+    if e.mode != Recovery::Offered
+        || e.witness.is_some()
+        || s.selection.configuration.agent_id != "codex"
+        || !same_attempt(db, mid, id, s, false).await?
+        || s.mission != mid
+        || s.position.role != "leader"
+    {
+        return Ok(Some(AMBIGUOUS));
+    }
+    if in_flight(db, id, &s.position.conversation_id).await? {
+        return Ok(Some(UNSETTLED));
+    }
+    spine(db, root, mid, id, s, e).await
 }
 
 enum Candidate {
@@ -148,13 +298,17 @@ async fn candidate(db: &mut SqliteConnection, root: &Path, mid: &str, id: &str) 
         return Ok(Candidate::Stale);
     }
     let sel: AgentSelection = decode(&sel)?;
-    if sel.configuration.agent_id != "pi" {
+    if !matches!(sel.configuration.agent_id.as_str(), "pi" | "codex") {
         return Ok(Candidate::Blocked(RUNTIME));
     }
     let Some(e) = evidence(db, id).await? else {
         return Ok(Candidate::Blocked(AMBIGUOUS));
     };
-    Ok(match safe(db, root, mid, id, &e).await? {
+    let reason = match e.mode {
+        Recovery::Unoffered => safe(db, root, mid, id, &e).await?,
+        Recovery::Offered => continuable(db, root, mid, id, &e).await?,
+    };
+    Ok(match reason {
         Some(reason) => Candidate::Blocked(reason),
         None => Candidate::Ready(Box::new(e)),
     })
@@ -174,10 +328,16 @@ pub(super) async fn prior_proof(
     let Some(e) = evidence(db, &prior).await? else {
         return invalid();
     };
+    // Codex recovery never reuses a Pi-shaped pre-offer identity and is
+    // revalidated by `codex_still_dispatchable` at its offer boundary. A forced
+    // fresh session also cannot reproduce the old checkpoint seal.
+    if e.seal.selection.configuration.agent_id == "codex" {
+        return Ok(None);
+    }
     if e.seal != *proposed || !no_effects(db, &prior, &proposed.position.conversation_id).await? {
         return invalid();
     }
-    Ok(Some(e.witness))
+    Ok(e.witness)
 }
 
 pub(super) async fn still_dispatchable(db: &mut SqliteConnection, run: &Run, s: &Seal) -> Db<bool> {
@@ -194,6 +354,64 @@ pub(super) async fn still_dispatchable(db: &mut SqliteConnection, run: &Run, s: 
         && safe(db, &run.root, &run.turn.mission.mission_id, &old, &e)
             .await?
             .is_none()
+        && no_effects(db, id, &s.position.conversation_id).await?
+        && run.current_sqlx(db).await?)
+}
+
+/// The Codex successor offer boundary. A forced fresh session cannot match the
+/// old checkpoint seal, so this revalidates the old attempt's durable proof and
+/// the successor's own identity instead of comparing seals.
+pub(super) async fn codex_still_dispatchable(
+    db: &mut SqliteConnection,
+    run: &Run,
+    s: &Seal,
+) -> Db<bool> {
+    let id = &run.turn.turn.turn_id;
+    let mid = &run.turn.mission.mission_id;
+    if s.mission != *mid
+        || s.position.role != "leader"
+        || s.checkpoint.is_some()
+        || s.selection.configuration.agent_id != "codex"
+        || s.selection != run.turn.turn.selection
+    {
+        return Ok(false);
+    }
+    let Some(old) = sqlx::query_scalar::<_, String>(
+        "SELECT prior FROM leader_recovery_successors WHERE successor=?",
+    )
+    .bind(id)
+    .fetch_optional(&mut *db)
+    .await?
+    else {
+        return Ok(false);
+    };
+    let Some(e) = evidence(db, &old).await? else {
+        return Ok(false);
+    };
+    let reason = match e.mode {
+        Recovery::Unoffered => safe(db, &run.root, mid, &old, &e).await?,
+        Recovery::Offered => continuable(db, &run.root, mid, &old, &e).await?,
+    };
+    if reason.is_some() {
+        return Ok(false);
+    }
+    // The successor is the one claimed turn, its prompt is the text it was
+    // admitted with, and it has not acted yet.
+    let Some(stored) = sqlx::query_scalar::<_, String>(
+        "SELECT prompt FROM specify_turns WHERE turn_id=?1 AND mission_id=?2 AND state IN ('queued','running')",
+    )
+    .bind(id)
+    .bind(mid)
+    .fetch_optional(&mut *db)
+    .await?
+    else {
+        return Ok(false);
+    };
+    if super::native::hash(&stored) != s.prompt {
+        return Ok(false);
+    }
+    let (source, _) = unified::accepted_sqlx(db, id).await?;
+    Ok(source == "recovery"
         && no_effects(db, id, &s.position.conversation_id).await?
         && run.current_sqlx(db).await?)
 }
@@ -279,7 +497,13 @@ impl Specify {
             let reason = match state {
                 Candidate::Stale => continue,
                 Candidate::Blocked(r) => Some(r),
-                Candidate::Ready(e) if !e.seal.clean_mounts(&root).await => Some(SCOPE),
+                // Exact replay needs an unchanged checkout. A continuation expects
+                // partial edits and proves identity through its current seal.
+                Candidate::Ready(e)
+                    if e.mode == Recovery::Unoffered && !e.seal.clean_mounts(&root).await =>
+                {
+                    Some(SCOPE)
+                }
                 Candidate::Ready(e)
                     if !self.original_leader_available(&e.seal.selection).await? =>
                 {
@@ -328,7 +552,7 @@ impl Specify {
         }
         let mut external_reason = SCOPE;
         let checked = if let Candidate::Ready(e) = state {
-            if e.seal.clean_mounts(&root).await {
+            if e.mode == Recovery::Offered || e.seal.clean_mounts(&root).await {
                 external_reason = RUNTIME;
                 self.original_leader_available(&e.seal.selection)
                     .await?
@@ -349,35 +573,61 @@ impl Specify {
             let decision = match candidate(tx, &root2, mid, id).await? {
                 Candidate::Stale => ("stale", Some(STALE)),
                 Candidate::Blocked(reason) => ("blocked", Some(reason)),
-                Candidate::Ready(e)
-                    if checked.as_ref().is_some_and(|v| {
-                        v.seal == e.seal
-                            && v.witness.runtime == e.witness.runtime
-                            && v.witness.profile == e.witness.profile
-                            && v.witness.salt == e.witness.salt
-                    }) =>
-                {
+                Candidate::Ready(e) if checked.as_ref().is_some_and(|v| same_evidence(v, &e)) => {
                     let next = uuid::Uuid::new_v4().to_string();
                     // Do not duplicate the human's operation ID. The old turn,
                     // reply, proposals and approval rows are never modified.
-                    let inserted = sqlx::query(
-                        "INSERT INTO specify_turns(turn_id,request_id,mission_id,prompt,selection,revision_at_submit,state)
-                        SELECT ?1,?1,mission_id,prompt,selection,revision_at_submit,'queued' FROM specify_turns
-                        WHERE turn_id=?2 AND mission_id=?3 AND state IN ('interrupted','failed') AND cancel_requested=0",
-                    )
-                    .bind(&next)
-                    .bind(id)
-                    .bind(mid)
-                    .execute(&mut *tx)
-                    .await?;
+                    let inserted = match e.mode {
+                        // Offer the human's original input exactly once.
+                        Recovery::Unoffered => sqlx::query(
+                            "INSERT INTO specify_turns(turn_id,request_id,mission_id,prompt,selection,revision_at_submit,state)
+                            SELECT ?1,?1,mission_id,prompt,selection,revision_at_submit,'queued' FROM specify_turns
+                            WHERE turn_id=?2 AND mission_id=?3 AND state IN ('interrupted','failed') AND cancel_requested=0",
+                        )
+                        .bind(&next)
+                        .bind(id)
+                        .bind(mid)
+                        .execute(&mut *tx)
+                        .await?,
+                        // Never replay a possibly offered prompt. The successor
+                        // gets one Host-authored instruction instead.
+                        Recovery::Offered => {
+                            let objective: String = sqlx::query_scalar(
+                                "SELECT prompt FROM specify_turns WHERE turn_id=? AND mission_id=?",
+                            )
+                            .bind(id)
+                            .bind(mid)
+                            .fetch_one(&mut *tx)
+                            .await?;
+                            sqlx::query(
+                                "INSERT INTO specify_turns(turn_id,request_id,mission_id,prompt,selection,revision_at_submit,state)
+                                SELECT ?,?,mission_id,?,selection,revision_at_submit,'queued' FROM specify_turns
+                                WHERE turn_id=? AND mission_id=? AND state IN ('interrupted','failed') AND cancel_requested=0",
+                            )
+                            .bind(&next)
+                            .bind(&next)
+                            .bind(continuation(&objective))
+                            .bind(id)
+                            .bind(mid)
+                            .execute(&mut *tx)
+                            .await?
+                        }
+                    };
                     if inserted.rows_affected() != 1 {
                         return invalid();
                     }
-                    let payload = unified::tagged(
-                        &json!({"workspace_request":request,"prior":id}).to_string(),
-                        "human",
-                        &e.seal.stamp,
-                    );
+                    // A Codex successor never borrows a human grant; only a
+                    // replayed Pi input keeps the human source.
+                    let source = if e.seal.selection.configuration.agent_id == "codex" {
+                        "recovery"
+                    } else {
+                        "human"
+                    };
+                    let mut payload = json!({"workspace_request":request,"prior":id});
+                    if e.mode == Recovery::Offered {
+                        payload["continuation"] = json!(true);
+                    }
+                    let payload = unified::tagged(&payload.to_string(), source, &e.seal.stamp);
                     sqlx::query(
                         "INSERT INTO specify_operations(request_id,mission_id,kind,payload,result_key) VALUES (?1,?2,'turn',?3,?1)",
                     )
@@ -393,6 +643,17 @@ impl Specify {
                     .bind(&next)
                     .execute(&mut *tx)
                     .await?;
+                    tracing::info!(
+                        event = "leader_recovery_claim",
+                        stage = "claimed",
+                        mission_id = %mid,
+                        attempt_id = %id,
+                        successor_id = %next,
+                        mode = match e.mode {
+                            Recovery::Unoffered => "unoffered",
+                            Recovery::Offered => "offered",
+                        },
+                    );
                     ("resumed", None)
                 }
                 Candidate::Ready(_) => ("blocked", Some(external_reason)),

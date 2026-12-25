@@ -291,8 +291,35 @@ async fn prepare_config(
         let (source, prior) = unified::accepted_sqlx(&mut conn, &turn.turn.turn_id)
             .await
             .map_err(db_err_sqlx)?;
-        let scope = prior.as_ref() == Some(&stamp)
-            && matches!(source.as_str(), "human" | "kickoff" | "graph" | "rework");
+        let previous: Option<String> = if turn.turn.selection.configuration.agent_id == "codex"
+            && matches!(source.as_str(), "human" | "recovery")
+        {
+            sqlx::query_scalar(
+                "SELECT prior.turn_id FROM specify_turns prior JOIN specify_turns current USING(mission_id)
+                 WHERE current.turn_id=? AND prior.seq=(SELECT max(seq) FROM specify_turns
+                    WHERE mission_id=current.mission_id AND seq<current.seq)
+                 AND prior.state IN ('failed','interrupted')",
+            )
+            .bind(&turn.turn.turn_id)
+            .fetch_optional(&mut conn)
+            .await
+            .map_err(db_err_sqlx)?
+        } else {
+            None
+        };
+        let read_only = if let Some(previous) = previous {
+            native::reconciliation_required(&mut conn, &previous)
+                .await
+                .map_err(db_err_sqlx)?
+        } else {
+            false
+        };
+        let scope = !read_only
+            && prior.as_ref() == Some(&stamp)
+            && matches!(
+                source.as_str(),
+                "human" | "kickoff" | "graph" | "rework" | "recovery"
+            );
         let others =
             sqlx::query_scalar::<_, String>("SELECT root_path FROM projects ORDER BY project_id")
                 .fetch_all(&mut conn)
@@ -645,10 +672,16 @@ fn submit_properties() -> Value {
         "contract_freeze",
         &["agent", "depends_on", "project_id", "summary"],
     );
+    let coverage = json!({
+        "type":"object",
+        "additionalProperties":{"type":"array","minItems":1,"items":{"type":"string"}}
+    });
     json!({
         "revision":{"type":"integer","minimum":1},
-        "modes":{"type":"object","required":["seq","dag","max"],"additionalProperties":false,
+        "modes":{"type":"object","required":["seq","dag","max","coverage"],"additionalProperties":false,
             "properties":{
+                "coverage":{"type":"object","required":["seq","dag","max"],"additionalProperties":false,
+                    "properties":{"seq":coverage,"dag":coverage,"max":coverage}},
                 "seq":{"type":"object","required":["builder","steps"],
                        "properties":{"builder":agent,"steps":{"type":"array","items":{"oneOf":[step("todo",&[]),verify]}}}},
                 "dag":{"type":"object","required":["steps"],
@@ -678,6 +711,15 @@ fn description(name: &str) -> (&'static str, Value) {
             json!({
                 "markdown":{"type":"string"},
                 "projects":{"type":"array"},
+                "deliverables":{"type":"array","minItems":1,"maxItems":64,"items":{
+                    "type":"object","additionalProperties":false,
+                    "required":["id","title","project_id","requires","reference_ids"],
+                    "properties":{
+                        "id":{"type":"string"},"title":{"type":"string"},"project_id":{"type":"string"},
+                        "requires":{"type":"array","items":{"type":"string"}},
+                        "reference_ids":{"type":"array","items":{"type":"string"}}
+                    }
+                }},
                 "verification_check":{
                     "type":"object",
                     "required":["script"],
@@ -869,6 +911,10 @@ impl DomainDispatcher for Run {
                     return manage_script_doc();
                 }
                 let (summary, props) = description(&name);
+                let required: &[&str] = match name.as_str() {
+                    "specify.submit" => &["revision", "modes"],
+                    _ => &[],
+                };
                 let namespace = name.split_once('.').map(|(ns, _)| ns.to_owned());
                 ToolDoc {
                     name,
@@ -876,7 +922,7 @@ impl DomainDispatcher for Run {
                     summary: summary.into(),
                     guidelines: vec![],
                     examples: vec![],
-                    input_schema: json!({"type":"object","properties":props}),
+                    input_schema: json!({"type":"object","properties":props,"required":required}),
                     output_schema: json!({}),
                     mcp_annotations: None,
                     is_mcp: false,
@@ -1152,6 +1198,36 @@ impl DomainDispatcher for Run {
                     return Err("stale_revision".into());
                 }
                 input.modes.validate(&projects).map_err(str::to_owned)?;
+                let mut db = self.db_sqlx().await.map_err(db_err_sqlx)?;
+                let Some(deliverables) = specify::saved_deliverables(
+                    &mut db,
+                    &self.turn.mission.mission_id,
+                    input.revision,
+                )
+                .await?
+                else {
+                    return Ok(json!({
+                        "error":"deliverables_required",
+                        "action":"Use specify.propose to save the deliverables for the existing specification and references. Wait for the Host-confirmed revision and submit that revision."
+                    }));
+                };
+                drop(db);
+                if let Err(error) = input.modes.validate_coverage(&deliverables) {
+                    return Ok(json!({
+                        "error":error.code,
+                        "mode":error.mode,
+                        "step_id":error.step_id,
+                        "deliverable_id":error.deliverable_id,
+                        "requires":error.requires,
+                        "action":match error.code.as_str() {
+                            "deliverable_prerequisite_unsatisfied" =>
+                                "Place the required result before this result in the same step or an earlier Sequential todo, or make its producer an ancestor in this parallel preview.",
+                            "deliverable_wrong_project" =>
+                                "Assign this result to a step in its saved Project.",
+                            _ => "Use api(\"specify.submit\") and map each saved deliverable exactly once per mode, using Build step IDs. Then submit the corrected previews."
+                        }
+                    }));
+                }
                 for configuration in specify::submission_agents(&input.modes) {
                     let selection = AgentSelection {
                         configuration,
@@ -1259,6 +1335,7 @@ impl DomainDispatcher for Run {
                                 "invalid_proposal".to_owned()
                             }
                         })?;
+                        proposal.validate_reference_scope(&projects)?;
                         t.proposal.set(proposal).map_err(|_| "gate_already_used")?;
                         json!({"status":"staged","revision":t.revision})
                     }

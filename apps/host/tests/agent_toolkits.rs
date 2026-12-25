@@ -938,6 +938,17 @@ async fn save(host: &Host, spec: &str, expected: u32) -> Value {
     host.request(Method::PUT, spec, &body, 201).await
 }
 
+async fn save_orchestration_spec(host: &Host, spec: &str, project_id: &str) -> Value {
+    let body = json!({
+        "request_id":id(),"expected_revision":0,
+        "content":{"markdown":"Build the API.","projects":[],"deliverables":[
+            {"id":"schema","title":"Callable API schema","project_id":project_id,"requires":[],"reference_ids":[]},
+            {"id":"api","title":"API implementation","project_id":project_id,"requires":["schema"],"reference_ids":[]}
+        ]}
+    });
+    host.request(Method::PUT, spec, &body, 201).await
+}
+
 async fn completed(host: &Host, path: &str, turn: &Value) {
     host.poll(&format!("{path}/conversation"), |v| {
         v["turns"]
@@ -1262,9 +1273,9 @@ async fn codemode_decisions_survive_restart_and_require_exact_human_approval() {
     host.poll(&path, |m| m["leader_attempt"]["status"] == "completed")
         .await;
     let spec = format!("{path}/specification");
-    let revision = save(&host, &spec, 0).await;
-    let turns = format!("{path}/turns");
     let project_id = project["project_id"].as_str().unwrap();
+    let revision = save_orchestration_spec(&host, &spec, project_id).await;
+    let turns = format!("{path}/turns");
     let message = turn(&format!("review:{project_id}"));
     let reply = host.post(&turns, &message, 202).await;
     completed(&host, &path, &reply).await;
@@ -1349,7 +1360,7 @@ async fn cancellation_and_concurrent_edit_win_after_tool_acknowledgment() {
     let host = Host::start(&case).await;
     let turns = format!("{MISSION}/turns");
     let spec = format!("{MISSION}/specification");
-    save(&host, &spec, 0).await;
+    save_orchestration_spec(&host, &spec, "33333333-3333-4333-8333-333333333333").await;
     case.hold("cancel");
     let running = host.post(&turns, &turn("cancel"), 202).await;
     case.reached("cancel").await;

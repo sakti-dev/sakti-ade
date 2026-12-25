@@ -21,6 +21,17 @@ use tokio::sync::{Mutex, Notify};
 
 pub(crate) use http::router;
 pub(crate) use references::parse_proposal;
+pub(crate) async fn saved_deliverables(
+    db: &mut reylo::sqlx::SqliteConnection,
+    mission: &str,
+    revision: u32,
+) -> Result<Option<Vec<sakti_protocol::Deliverable>>, &'static str> {
+    Ok(store::revision_sqlx(db, mission, revision)
+        .await
+        .map_err(|error| error.code())?
+        .content
+        .deliverables)
+}
 pub(crate) type PortFuture<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
 type Port<I, O> = Arc<dyn Fn(I) -> PortFuture<O> + Send + Sync>;
 type SqliteWrite<'a, T> = Pin<Box<dyn Future<Output = ResultOf<T>> + Send + 'a>>;

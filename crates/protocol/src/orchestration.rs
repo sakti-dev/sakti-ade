@@ -1,4 +1,5 @@
 use crate::AgentConfiguration;
+use crate::specify::{Deliverable, DeliverableValidationCode, DeliverableValidationError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -152,6 +153,31 @@ pub struct OrchestrationModes {
     pub seq: SequentialPlan,
     pub dag: ParallelPlan,
     pub max: ParallelPlan,
+    /// Deliverable coverage for each mode; omitted on legacy submissions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<OrchestrationCoverage>,
+}
+
+/// Build step IDs mapped to their ordered deliverable IDs in each mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrchestrationCoverage {
+    /// Sequential todo IDs to delivered result IDs.
+    pub seq: BTreeMap<String, Vec<String>>,
+    /// DAG Work Slice IDs to delivered result IDs.
+    pub dag: BTreeMap<String, Vec<String>>,
+    /// Max Parallel Work Slice and Contract Freeze IDs to delivered result IDs.
+    pub max: BTreeMap<String, Vec<String>>,
+}
+
+impl OrchestrationCoverage {
+    fn for_mode(&self, mode: OrchestrationMode) -> &BTreeMap<String, Vec<String>> {
+        match mode {
+            OrchestrationMode::Seq => &self.seq,
+            OrchestrationMode::Dag => &self.dag,
+            OrchestrationMode::Max => &self.max,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,6 +289,216 @@ impl OrchestrationModes {
         validate_parallel(&self.dag.steps, projects, false)?;
         validate_parallel(&self.max.steps, projects, true)
     }
+
+    /// Validate each mode's Build step mapping against the saved deliverables.
+    pub fn validate_coverage(
+        &self,
+        deliverables: &[Deliverable],
+    ) -> Result<(), DeliverableValidationError> {
+        let Some(coverage) = &self.coverage else {
+            return Err(DeliverableValidationError::new(
+                DeliverableValidationCode::CoverageRequired,
+            ));
+        };
+        if deliverables.is_empty() {
+            return Err(DeliverableValidationError::new(
+                DeliverableValidationCode::DeliverablesRequired,
+            ));
+        }
+        for mode in [
+            OrchestrationMode::Seq,
+            OrchestrationMode::Dag,
+            OrchestrationMode::Max,
+        ] {
+            validate_mode_coverage(
+                mode,
+                self.steps(mode),
+                coverage.for_mode(mode),
+                deliverables,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_mode_coverage(
+    mode: OrchestrationMode,
+    steps: &[OrchestrationStep],
+    coverage: &BTreeMap<String, Vec<String>>,
+    deliverables: &[Deliverable],
+) -> Result<(), DeliverableValidationError> {
+    let expected = build_steps(mode, steps);
+    let expected_ids: BTreeSet<&str> = expected.iter().map(|(id, _)| *id).collect();
+    for step_id in coverage.keys() {
+        if !expected_ids.contains(step_id.as_str()) {
+            return Err(DeliverableValidationError::new(
+                DeliverableValidationCode::CoverageUnknownStep,
+            )
+            .mode(mode)
+            .step(step_id));
+        }
+    }
+    for &(step_id, _) in &expected {
+        if coverage.get(step_id).is_none_or(Vec::is_empty) {
+            return Err(DeliverableValidationError::new(
+                DeliverableValidationCode::DeliverableUnassigned,
+            )
+            .mode(mode)
+            .step(step_id));
+        }
+    }
+
+    let by_id: BTreeMap<&str, &Deliverable> = deliverables
+        .iter()
+        .map(|deliverable| (deliverable.id.as_str(), deliverable))
+        .collect();
+    let mut assigned = BTreeSet::new();
+    for &(step_id, project_id) in &expected {
+        for deliverable_id in &coverage[step_id] {
+            let Some(deliverable) = by_id.get(deliverable_id.as_str()) else {
+                return Err(DeliverableValidationError::new(
+                    DeliverableValidationCode::CoverageUnknownDeliverable,
+                )
+                .mode(mode)
+                .step(step_id)
+                .deliverable(deliverable_id));
+            };
+            if !assigned.insert(deliverable.id.as_str()) {
+                return Err(DeliverableValidationError::new(
+                    DeliverableValidationCode::DeliverableDuplicateAssignment,
+                )
+                .mode(mode)
+                .step(step_id)
+                .deliverable(&deliverable.id));
+            }
+            if project_id.is_some_and(|project| project != deliverable.project_id.as_str()) {
+                return Err(DeliverableValidationError::new(
+                    DeliverableValidationCode::DeliverableWrongProject,
+                )
+                .mode(mode)
+                .step(step_id)
+                .deliverable(&deliverable.id));
+            }
+        }
+    }
+
+    let ancestors = step_ancestors(mode, steps);
+    for &(step_id, _) in &expected {
+        let mut available: BTreeSet<&str> = ancestors
+            .get(step_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|ancestor| coverage.get(*ancestor))
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        for deliverable_id in &coverage[step_id] {
+            let deliverable = by_id[deliverable_id.as_str()];
+            if let Some(requires) = deliverable
+                .requires
+                .iter()
+                .find(|requires| !available.contains(requires.as_str()))
+            {
+                return Err(DeliverableValidationError::new(
+                    DeliverableValidationCode::DeliverablePrerequisiteUnsatisfied,
+                )
+                .mode(mode)
+                .step(step_id)
+                .deliverable(&deliverable.id)
+                .requires(requires));
+            }
+            available.insert(deliverable.id.as_str());
+        }
+    }
+
+    for deliverable in deliverables {
+        if !assigned.contains(deliverable.id.as_str()) {
+            return Err(DeliverableValidationError::new(
+                DeliverableValidationCode::DeliverableUnassigned,
+            )
+            .mode(mode)
+            .deliverable(&deliverable.id));
+        }
+    }
+    Ok(())
+}
+
+fn build_steps(mode: OrchestrationMode, steps: &[OrchestrationStep]) -> Vec<(&str, Option<&str>)> {
+    steps
+        .iter()
+        .filter_map(|step| match (mode, step) {
+            (_, OrchestrationStep::Verify { .. }) => None,
+            (OrchestrationMode::Seq, _) => Some((step.id(), None)),
+            (
+                _,
+                OrchestrationStep::WorkSlice { project_id, .. }
+                | OrchestrationStep::ContractFreeze { project_id, .. },
+            ) => Some((step.id(), Some(project_id.as_str()))),
+            _ => None,
+        })
+        .collect()
+}
+
+fn step_ancestors<'a>(
+    mode: OrchestrationMode,
+    steps: &'a [OrchestrationStep],
+) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
+    let mut ancestors = BTreeMap::new();
+    if mode == OrchestrationMode::Seq {
+        for (index, step) in steps.iter().enumerate() {
+            ancestors.insert(
+                step.id(),
+                steps[..index].iter().map(|step| step.id()).collect(),
+            );
+        }
+        return ancestors;
+    }
+    let dependencies: BTreeMap<&str, BTreeSet<&str>> = steps
+        .iter()
+        .map(|step| {
+            (
+                step.id(),
+                step.depends_on().iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    let mut visiting = BTreeSet::new();
+    for step in steps {
+        collect_ancestors(step.id(), &dependencies, &mut ancestors, &mut visiting);
+    }
+    ancestors
+}
+
+fn collect_ancestors<'a>(
+    id: &'a str,
+    dependencies: &BTreeMap<&'a str, BTreeSet<&'a str>>,
+    memo: &mut BTreeMap<&'a str, BTreeSet<&'a str>>,
+    visiting: &mut BTreeSet<&'a str>,
+) -> BTreeSet<&'a str> {
+    if let Some(ancestors) = memo.get(id) {
+        return ancestors.clone();
+    }
+    if !visiting.insert(id) {
+        return BTreeSet::new();
+    }
+    let mut ancestors = BTreeSet::new();
+    if let Some(prerequisites) = dependencies.get(id) {
+        for &prerequisite in prerequisites {
+            if !dependencies.contains_key(prerequisite) {
+                continue;
+            }
+            ancestors.insert(prerequisite);
+            ancestors.extend(collect_ancestors(
+                prerequisite,
+                dependencies,
+                memo,
+                visiting,
+            ));
+        }
+    }
+    visiting.remove(id);
+    memo.insert(id, ancestors.clone());
+    ancestors
 }
 
 fn validate_labels(steps: &[OrchestrationStep]) -> Result<(), &'static str> {

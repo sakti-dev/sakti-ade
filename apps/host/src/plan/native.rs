@@ -48,6 +48,8 @@ pub(crate) struct NativePlan {
     pub final_message: Arc<OnceLock<String>>,
     pub delivery: Option<InstructionDelivery>,
     pub turn_context: Option<String>,
+    /// Full current turn context for a fresh session chosen after preparing a resume.
+    pub replacement_context: Option<String>,
     pub refresh_reason: Option<String>,
     pub observation: Arc<OnceLock<TurnObservation>>,
     pub owner_saves_view: bool,
@@ -249,7 +251,14 @@ impl NativePlan {
     }
 
     pub(crate) fn with_turn_update(&self, resumed: bool) -> Option<String> {
-        let mut blocks: Vec<&str> = self.turn_context.as_deref().into_iter().collect();
+        let context = if resumed {
+            self.turn_context.as_deref()
+        } else {
+            self.replacement_context
+                .as_deref()
+                .or(self.turn_context.as_deref())
+        };
+        let mut blocks: Vec<&str> = context.into_iter().collect();
         let first_native = self.delivery == Some(InstructionDelivery::Native)
             && (!resumed || self.prior_view.is_none() || self.prior_native_prefix.is_none());
         let update = (!first_native).then(|| self.view_update(resumed)).flatten();

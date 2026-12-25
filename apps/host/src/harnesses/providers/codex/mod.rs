@@ -622,6 +622,48 @@ async fn exchange_with_login(
     shutdown: watch::Receiver<bool>,
     tools: Tools<'_>,
 ) -> Result<Ready, RunFailure> {
+    let mut discarded = None;
+    let result = exchange_attempt(
+        root,
+        cwd,
+        rec,
+        exe,
+        login,
+        input,
+        stop.clone(),
+        shutdown.clone(),
+        tools,
+        false,
+        &mut discarded,
+    )
+    .await;
+    let Some(reason) = discarded else {
+        return result;
+    };
+    tracing::info!(event = "codex_checkpoint_replaced", reason);
+    exchange_attempt(
+        root, cwd, rec, exe, login, input, stop, shutdown, tools, true, &mut None,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Share the same role grant and cancellation across checkpoint replacement"
+)]
+async fn exchange_attempt(
+    root: &Path,
+    cwd: &Path,
+    rec: &Record,
+    exe: &Path,
+    login: &Login,
+    input: Option<&Input<'_>>,
+    stop: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
+    tools: Tools<'_>,
+    skip_checkpoint: bool,
+    discarded: &mut Option<&'static str>,
+) -> Result<Ready, RunFailure> {
     let pre = |e| fail(e, false);
     if *stop.borrow() || *shutdown.borrow() {
         return Err(pre(E::Cancelled));
@@ -683,15 +725,26 @@ async fn exchange_with_login(
         .map(|(selection, p)| plan::Binding::new(p, selection, rec, exe, login, role))
         .transpose()
         .map_err(pre)?;
+    use plan::Restore;
     let continuity = native_plan
         .filter(|(_, p)| p.delivery.is_some())
         .map(|(_, p)| p);
-    let restore = plan
+    let restore = match plan
         .as_ref()
+        .filter(|_| !skip_checkpoint)
         .map(|binding| binding.restore(&codex_home, cwd))
         .transpose()
         .map_err(pre)?
-        .flatten();
+    {
+        Some(Restore::Resumed(saved)) => Some(saved),
+        Some(Restore::Incompatible(reason)) => {
+            // Checkpoint-specific and pre-offer: no process started and no prompt was
+            // sent, so this is a fresh session with reseeded Host context, not a resend.
+            tracing::debug!(event = "codex_checkpoint_replaced", reason);
+            None
+        }
+        Some(Restore::Fresh) | None => None,
+    };
     let catalog_path = if input.is_some() && !native && !codemode {
         Some(
             prepare_stripped_catalog(exe, &codex_home)
@@ -824,6 +877,7 @@ async fn exchange_with_login(
     let sent = AtomicBool::new(false);
     let mut cancel = None;
     let mut checkpoint = None;
+    let mut rejected_checkpoint = None;
     let allow_web_search = native_tools.as_ref().is_some_and(|n| {
         !matches!(
             n.codex_web_search,
@@ -925,9 +979,13 @@ async fn exchange_with_login(
             resumed = restore.is_some(),
             codemode
         );
-        if let Some(prior) = continuity.and_then(|p| p.previous.as_deref())
+        if restore.is_some()
+            && let Some(prior) = continuity.and_then(|p| p.previous.as_deref())
             && prior.effective_model.as_deref() != opened["model"].as_str()
         {
+            // Post-resume, pre-offer. The resumed thread is not the authorized model, so it
+            // cannot be offered. This is outside the pre-launch checkpoint boundary.
+            rejected_checkpoint = Some("model");
             return Err(E::PolicyUnsupported);
         }
         let effective_effort = match continuity.and_then(|_| opened.get("reasoningEffort")) {
@@ -937,9 +995,14 @@ async fn exchange_with_login(
         if let Some(saved) = &restore {
             if let Some(latest) = &saved.latest_completed {
                 if saved.effective_effort != effective_effort {
+                    rejected_checkpoint = Some("effort");
                     return Err(E::PolicyUnsupported);
                 }
-                client.history_at(&mut io, saved.id, Some(latest)).await?;
+                let history = client.history_at(&mut io, saved.id, Some(latest)).await;
+                if matches!(history, Err(E::PolicyUnsupported)) {
+                    rejected_checkpoint = Some("history");
+                }
+                history?;
             } else {
                 client.history(&mut io, saved.id).await?;
             }
@@ -1195,6 +1258,15 @@ async fn exchange_with_login(
         }
     }
     drop(home);
+    // A replacement requires a checkpoint-specific rejection, a reaped
+    // process, and proof the prompt did not cross the provider boundary.
+    // The replacement re-runs all startup and role policy checks.
+    if !was_sent
+        && matches!(result, Err(E::PolicyUnsupported))
+        && matches!(role, Some("leader" | "onboarding"))
+    {
+        *discarded = rejected_checkpoint;
+    }
     result.map_err(|e| fail(e, was_sent))
 }
 

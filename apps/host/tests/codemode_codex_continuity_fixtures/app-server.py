@@ -64,6 +64,7 @@ for line in sys.stdin:
         reply({"config":projection,"origins":{f"tools.{k}.enabled":meta for k in ["update_plan","experimental_request_user_input"]},
                "layers":[dict(meta, config=cfg)]})
     elif meth in ("thread/start","thread/resume"):
+        restored = meth == "thread/resume"
         assert p["cwd"] == os.getcwd() and not list(Path.cwd().iterdir())
         selected_model = p["model"]
         assert selected_model in [model, model+"-b"]
@@ -96,7 +97,10 @@ for line in sys.stdin:
         reply({"data":[{"name":"sakti","tools":{"sakti_codemode":{}}}],"nextCursor":None})
     elif meth == "thread/turns/list":
         assert p["threadId"] == tid and p["sortDirection"] == "desc"
-        reply({"data":[{"id":r["id"],"status":"completed","error":None} for r in reversed(records)],"nextCursor":None})
+        rows = [{"id":r["id"],"status":"completed","error":None} for r in reversed(records)]
+        if (base/"stale-history").exists() and len(records) == 1 and restored:
+            rows[0]["id"] = str(uuid.uuid4())
+        reply({"data":rows,"nextCursor":None})
     elif meth == "thread/read":
         reply({"thread":{"id":tid,"path":str(path),"status":{"type":"idle"}}})
     elif meth == "turn/start":
@@ -138,7 +142,8 @@ for line in sys.stdin:
             note("item/completed",item=dict(unknown_mcp,status="failed"))
         item = {"id":"call","type":"mcpToolCall","server":"sakti","tool":"sakti_codemode"}
         note("item/started",item=item)
-        out = mcp("tools/call", {"name":"sakti_codemode","arguments":{"label":"Read guidance","code":"return await read({path:'AGENTS.md'});"}})
+        project = ",project:'33333333-3333-4333-8333-333333333333'" if (base/"mission-leader").exists() else ""
+        out = mcp("tools/call", {"name":"sakti_codemode","arguments":{"label":"Read guidance","code":"return await read({path:'AGENTS.md'" + project + "});"}})
         # Match the installed Codex default when both MCP fields are present.
         model_output = out.get("structuredContent", out["content"][0]["text"])
         assert "continuity marker" in model_output and "Script completed" in model_output, out

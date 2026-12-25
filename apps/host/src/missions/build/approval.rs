@@ -345,6 +345,12 @@ impl Builds {
                 &known,
             )
             .await?;
+            if let Some(deliverables) = &preview.specification.content.deliverables {
+                authorized.as_ref()
+                    .ok_or(Error::Code("orchestration_selection_required"))?
+                    .modes.validate_coverage(deliverables)
+                    .map_err(|error| Error::Code(error.code.as_str()))?;
+            }
             if authorized.as_ref().is_some_and(|plan| plan.mode == sakti_protocol::OrchestrationMode::Max) {
                 max_readiness.map_err(Error::Code)?;
             }

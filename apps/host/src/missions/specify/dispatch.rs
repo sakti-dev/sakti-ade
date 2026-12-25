@@ -15,6 +15,9 @@ struct Job {
     mission: String,
     turn: MissionTurn,
     revision: u32,
+    // A durable recovery successor is dispatched like any other turn; the
+    // binding and its offer boundary revalidate the intent.
+    recovery: bool,
 }
 async fn claim(db: &mut SqliteConnection) -> ResultOf<Option<Job>> {
     let row: Option<(String, String, u32)> = sqlx::query_as(
@@ -27,12 +30,19 @@ async fn claim(db: &mut SqliteConnection) -> ResultOf<Option<Job>> {
     let Some((mission, id, revision)) = row else {
         return Ok(None);
     };
+    let recovery = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM leader_recovery_successors WHERE successor=?)",
+    )
+    .bind(&id)
+    .fetch_one(&mut *db)
+    .await?;
     let turn = store::turn_sqlx(db, &mission, &id).await?;
     Ok(Some(Job {
         id,
         mission,
         turn,
         revision,
+        recovery,
     }))
 }
 #[derive(Clone, Copy)]
@@ -205,6 +215,14 @@ impl Specify {
     }
 
     async fn execute(&self, job: Job, stop: watch::Receiver<bool>) -> ResultOf<()> {
+        if job.recovery {
+            tracing::info!(
+                event = "leader_recovery_dispatch",
+                stage = "claimed",
+                turn_id = %job.id,
+                mission_id = %job.mission,
+            );
+        }
         let mission = self.mission(&job.mission).await;
         let skills = match &mission {
             Ok(mission) if mission.phase == MissionPhase::Specify => {

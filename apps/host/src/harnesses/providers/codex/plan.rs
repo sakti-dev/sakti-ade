@@ -31,6 +31,19 @@ pub(super) struct Restored<'a> {
     pub effective_effort: Option<String>,
 }
 
+/// Typed outcome of the saved-checkpoint boundary, decided before launch.
+pub(super) enum Restore<'a> {
+    /// Nothing saved to reuse.
+    Fresh,
+    /// The saved checkpoint is current; reuse the native session.
+    Resumed(Restored<'a>),
+    /// The saved checkpoint is not current for this runtime or selection. No process has
+    /// started and no prompt has been offered, so dropping it cannot resend or replay an
+    /// earlier turn. The caller starts one fresh session with Host-reseeded context under
+    /// the unchanged execution policy. `reason` is a typed stage for diagnostics only.
+    Incompatible(&'static str),
+}
+
 impl Rollout {
     fn valid(&self, cwd: &Path, id: &str) -> bool {
         let components = self.path.components().collect::<Vec<_>>();
@@ -121,6 +134,7 @@ pub(super) struct Binding<'a> {
     runtime: String,
     profile: String,
     domain: String,
+    allows_replacement: bool,
 }
 
 impl<'a> Binding<'a> {
@@ -151,39 +165,70 @@ impl<'a> Binding<'a> {
             runtime,
             profile,
             domain,
+            allows_replacement: matches!(role, Some("leader" | "onboarding")),
         })
     }
 
-    pub(super) fn restore(&self, home: &Path, cwd: &Path) -> Result<Option<Restored<'_>>, E> {
+    // A Host-owned conversation may replace an unusable saved checkpoint, because the
+    // Host still owns the next input and reseeds the same context. Reviewer sessions
+    // keep the hard failure so a rejected checkpoint can never swap in another review
+    // session, and Worker native resume is negotiated on a separate path.
+    // Saved-checkpoint currency failures that carry no authority change. Only these may
+    // fall back to a fresh session; account identity, role domain and containment keep
+    // failing closed.
+    fn incompatible(&self, reason: &'static str) -> Result<Restore<'_>, E> {
+        if self.allows_replacement {
+            Ok(Restore::Incompatible(reason))
+        } else {
+            Err(E::PolicyUnsupported)
+        }
+    }
+
+    /// Validates the saved checkpoint before anything starts. Never returns a partially
+    /// restored home: the rollout is materialized only after every predicate passes.
+    pub(super) fn restore(&self, home: &Path, cwd: &Path) -> Result<Restore<'_>, E> {
         let Some(saved) = &self.plan.previous else {
-            return Ok(None);
+            return Ok(Restore::Fresh);
         };
-        if saved.selection != *self.selection
-            || saved.runtime.as_ref() != Some(&self.runtime)
-            || saved.profile != self.profile
+        if saved.profile != self.profile
             || saved.binding_salt != self.domain
             || saved.vibe_session.is_some()
-            || self.plan.delivery.is_some()
-                && saved.effective_model.as_deref().is_none_or(str::is_empty)
         {
             return Err(E::PolicyUnsupported);
+        }
+        if saved.selection != *self.selection {
+            return self.incompatible("selection");
+        }
+        if saved.runtime.as_ref() != Some(&self.runtime) {
+            return self.incompatible("runtime");
+        }
+        if self.plan.delivery.is_some()
+            && saved.effective_model.as_deref().is_none_or(str::is_empty)
+        {
+            return self.incompatible("effective_model");
         }
         if saved.history.len() > LIMIT * 2 {
             return Err(E::ReplyTooLarge);
         }
-        let rollout: Rollout = serde_json::from_str(&saved.history).map_err(|_| E::Protocol)?;
-        if !rollout.valid(cwd, &saved.session_id)
-            || self.plan.delivery.is_some() && !rollout.valid_continuity(cwd, &saved.session_id)
-            || self.plan.delivery.is_some()
-                && rollout.latest_completed.as_deref().is_none_or(|id| {
-                    id.is_empty() || id.len() > 256 || id.chars().any(char::is_control)
-                })
+        let Ok(rollout) = serde_json::from_str::<Rollout>(&saved.history) else {
+            return self.incompatible("format");
+        };
+        if !rollout.valid(cwd, &saved.session_id) {
+            return self.incompatible("rollout");
+        }
+        if self.plan.delivery.is_some() && !rollout.valid_continuity(cwd, &saved.session_id) {
+            return self.incompatible("continuity");
+        }
+        if self.plan.delivery.is_some()
+            && rollout.latest_completed.as_deref().is_none_or(|id| {
+                id.is_empty() || id.len() > 256 || id.chars().any(char::is_control)
+            })
         {
-            return Err(E::PolicyUnsupported);
+            return self.incompatible("turn");
         }
         disk::write(&home.join(rollout.path), rollout.text.as_bytes())
             .map_err(|_| E::Unavailable)?;
-        Ok(Some(Restored {
+        Ok(Restore::Resumed(Restored {
             id: &saved.session_id,
             latest_completed: rollout.latest_completed,
             effective_effort: rollout.effective_effort,

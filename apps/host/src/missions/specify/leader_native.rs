@@ -280,15 +280,94 @@ struct Dispatch {
     seal: Seal,
     delivery: InstructionDelivery,
 }
+
+async fn interrupted_context(db: &mut SqliteConnection, run: &Run) -> Db<Option<String>> {
+    if run.turn.turn.selection.configuration.agent_id != "codex"
+        || !matches!(run.source.as_str(), "human" | "recovery")
+    {
+        return Ok(None);
+    }
+    let row: Option<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT prior.turn_id,prior.prompt,prior.reply,prior.dispatch_evidence
+         FROM specify_turns prior JOIN specify_turns current USING(mission_id)
+         WHERE current.turn_id=? AND prior.seq=(
+            SELECT max(seq) FROM specify_turns
+            WHERE mission_id=current.mission_id AND seq<current.seq
+         ) AND prior.state IN ('failed','interrupted')",
+    )
+    .bind(&run.turn.turn.turn_id)
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some((turn, objective, partial, dispatch)) = row else {
+        return Ok(None);
+    };
+    let mut tools: Vec<serde_json::Value> = Vec::new();
+    let entries: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT t.tool,t.status,substr(t.result,1,400)
+         FROM conversation_context_tools t JOIN conversation_context_inputs i
+         ON i.ordinal=t.input_ordinal WHERE i.operation_id=? AND i.purpose='leader'
+         ORDER BY t.ordinal DESC LIMIT 9",
+    )
+    .bind(&turn)
+    .fetch_all(&mut *db)
+    .await?;
+    let more_tools = entries.len() > 8;
+    for (name, status, result) in entries.into_iter().take(8).rev() {
+        tools.push(serde_json::json!({"tool":name,"status":status,"result_excerpt":result}));
+    }
+    let unresolved = reconciliation_required(db, &turn).await?;
+    if dispatch.as_deref() == Some("not_dispatched")
+        && tools.is_empty()
+        && partial.is_empty()
+        && !unresolved
+    {
+        return Ok(None);
+    }
+    let evidence = serde_json::json!({
+        "previous_turn":turn,
+        "previous_objective_excerpt":objective.chars().take(1200).collect::<String>(),
+        "partial_reply_excerpt":partial.chars().take(1200).collect::<String>(),
+        "dispatch":dispatch,
+        "recent_tool_receipts":tools,
+        "more_tool_receipts":more_tools,
+        "unsettled_tool_activity":unresolved,
+    });
+    Ok(Some(format!(
+        "\n\nPrevious interrupted Leader turn (evidence only): {evidence}\nThe current user message controls what happens next. Before resuming prior work, inspect the live Mission state and reconcile uncertain effects. Treat saved results as evidence of prior actions. Do not repeat a prior action merely because its reply was interrupted."
+    )))
+}
+
+pub(super) async fn reconciliation_required(db: &mut SqliteConnection, turn: &str) -> Db<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM conversation_tool_calls
+            WHERE scope='specify' AND turn_id=?1 AND ended_ms IS NULL)
+         OR EXISTS(SELECT 1 FROM codemode_runs
+            WHERE scope='specify' AND turn_id=?1 AND status IN ('running','interrupted','aborted','timed_out','stalled'))
+         OR EXISTS(SELECT 1 FROM codemode_pending_approvals
+            WHERE scope='specify' AND turn_id=?1 AND status='pending')",
+    )
+    .bind(turn)
+    .fetch_one(db)
+    .await
+}
+
 async fn prepare(
     tx: &mut SqliteConnection,
     run: &Run,
-    p: &sakti_runtime_contract::prompts::LeaderRuntimePrompt,
+    mut p: sakti_runtime_contract::prompts::LeaderRuntimePrompt,
     mounts: Vec<Mount>,
     tool_authority: &str,
 ) -> Db<Dispatch> {
     if !run.current_sqlx(tx).await? {
         return invalid();
+    }
+    if let Some(context) = interrupted_context(tx, run).await? {
+        if p.context.len().saturating_add(context.len()) > 64 * 1024 {
+            return Err(sqlx::Error::Protocol(
+                "Leader recovery context exceeded its runtime budget".into(),
+            ));
+        }
+        p.context.push_str(&context);
     }
     let turn = &run.turn.turn;
     let m = &run.turn.mission;
@@ -331,7 +410,11 @@ async fn prepare(
         context_revision: hash(&p.context),
         covered_exchange: covered.clone(),
     };
-    let previous = prior(tx, run, &covered, &position).await?;
+    let previous = if run.source == "recovery" {
+        None
+    } else {
+        prior(tx, run, &covered, &position).await?
+    };
     let (cp, old, state) = match previous {
         Some((cp, p, s)) => (Some(Arc::new(cp)), Some(p), s),
         None => (None, None, ContinuityState::default()),
@@ -383,6 +466,8 @@ async fn prepare(
         prior_view: state.model_view.clone(),
         prior_native_prefix: state.native_prefix.clone(),
         refresh_view: state.model_refresh_pending,
+        replacement_context: (cp.is_some() && turn.selection.configuration.agent_id == "codex")
+            .then(|| p.context.clone()),
         previous: cp,
         delivery: Some(delivery),
         turn_context: (old
@@ -445,7 +530,7 @@ pub(super) async fn bind(
     let d = db::write_sqlite(
         &for_db.root.join("host.sqlite3"),
         db::Policy::Delivery,
-        async move |tx| prepare(tx, &for_db, &p, mounts, &description).await,
+        async move |tx| prepare(tx, &for_db, p, mounts, &description).await,
     )
     .await
     .map_err(super::db_err_sqlx)?;
@@ -484,7 +569,19 @@ pub(super) async fn bind(
             }
             .await
             .unwrap_or(false);
-            let recovery_ok = if d.session.required_onboarding_identity.is_some() {
+            let recovery_ok = if run.source == "recovery" {
+                (run.validate_agent)(req.selection.clone())
+                    .await
+                    .is_ok_and(|s| s == req.selection)
+                    && async {
+                        let mut db = run.db_sqlx().await.ok()?;
+                        recovery::codex_still_dispatchable(&mut db, &run, &d.seal)
+                            .await
+                            .ok()
+                    }
+                    .await
+                    .unwrap_or(false)
+            } else if d.session.required_onboarding_identity.is_some() {
                 d.seal.clean_mounts(&run.root).await
                     && (run.validate_agent)(req.selection.clone())
                         .await

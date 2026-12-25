@@ -98,9 +98,25 @@ fn runtime_sections_keep_role_context_and_tool_guide_distinct() {
     let specify = prompts::leader_specify_turn(&SPECIFY, "");
     let specify = prompts::leader_specify_runtime(&specify, TOOLS).unwrap();
     assert!(specify.standing.ends_with(TOOLS));
+    assert!(
+        specify
+            .standing
+            .contains("Write one specification for all three execution modes")
+    );
+    assert!(
+        !specify
+            .standing
+            .contains("Plan all three previews from the same deliverables")
+    );
     assert!(!specify.standing.contains(SPECIFY.approved_brief));
     assert!(specify.context.contains(SPECIFY.approved_brief));
     assert!(specify.workflow.is_empty());
+
+    assert!(prompts::tools::leader::SPECIFY_SUBMIT.contains("modes.coverage.max"));
+    assert!(
+        prompts::tools::leader::ORCHESTRATION_LAUNCH
+            .contains("approved mode, steps and saved coverage")
+    );
 
     let delivery = prompts::leader_build_turn(&BUILD);
     let delivery = prompts::leader_delivery_runtime(&delivery, TOOLS).unwrap();

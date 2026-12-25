@@ -70,11 +70,12 @@ pub use agent::{ServiceError, ServiceErrorCode};
 
 mod specify;
 pub use specify::{
-    ApproveSpecification, CancelMissionTurn, MissionConversation, MissionSpecification,
-    MissionTurn, MissionTurnError, MissionTurnOrigin, MissionTurnStatus, ProjectSpecification,
+    ApproveSpecification, CancelMissionTurn, Deliverable, DeliverableValidationCode,
+    DeliverableValidationError, MissionConversation, MissionSpecification, MissionTurn,
+    MissionTurnError, MissionTurnOrigin, MissionTurnStatus, ProjectSpecification,
     SaveSpecification, SpecificationConflict, SpecificationContent, SpecificationOrigin,
     SpecificationRevision, SubmitMissionTurn, VerificationCheck, VerificationCheckSnapshot,
-    VerificationCheckSource,
+    VerificationCheckSource, validate_deliverables,
 };
 
 mod build;
@@ -104,7 +105,7 @@ pub use skills::{
 
 mod orchestration;
 pub use orchestration::{
-    ApproveOrchestration, LaunchOrchestration, OrchestrationMode, OrchestrationModes,
-    OrchestrationStep, OrchestrationSubmission, OrchestrationTodo, ParallelPlan, SequentialPlan,
-    SliceHandoff, SubmitOrchestration,
+    ApproveOrchestration, LaunchOrchestration, OrchestrationCoverage, OrchestrationMode,
+    OrchestrationModes, OrchestrationStep, OrchestrationSubmission, OrchestrationTodo,
+    ParallelPlan, SequentialPlan, SliceHandoff, SubmitOrchestration,
 };

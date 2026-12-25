@@ -1801,6 +1801,57 @@ fn submit_plan(revision: u32, modes: Value) -> sakti_protocol::SubmitOrchestrati
     serde_json::from_value(json!({"revision":revision,"modes":modes})).unwrap()
 }
 
+fn deliverable(
+    id: &str,
+    title: &str,
+    project: &str,
+    requires: Vec<&str>,
+    reference_ids: Vec<&str>,
+) -> Value {
+    json!({"id":id,"title":title,"project_id":project,
+           "requires":requires,"reference_ids":reference_ids})
+}
+
+// The shared builder Mission's inspectable results, in intrinsic dependency order.
+fn contract_deliverables() -> Value {
+    json!([
+        deliverable("callable-builder", "Callable builder", API, vec![], vec![]),
+        deliverable(
+            "captain-migration",
+            "Captain migration",
+            API,
+            vec!["callable-builder"],
+            vec![]
+        ),
+        deliverable(
+            "managed-build-migration",
+            "Managed Build migration",
+            API,
+            vec!["captain-migration"],
+            vec![]
+        )
+    ])
+}
+
+// Each Build step names its deliverables in execution order; Verify has no entry.
+fn contract_coverage() -> Value {
+    json!({
+        "seq":{"t1":["callable-builder"],
+               "t2":["captain-migration","managed-build-migration"]},
+        "dag":{"s1":["callable-builder"],
+               "s2":["captain-migration","managed-build-migration"]},
+        "max":{"f":["callable-builder"],"s1":["captain-migration"],
+               "s2":["managed-build-migration"]}
+    })
+}
+
+fn contract_modes() -> Value {
+    let mut plan = modes();
+    plan["max"]["steps"][2]["depends_on"] = json!(["s1"]);
+    plan["coverage"] = contract_coverage();
+    plan
+}
+
 impl Fixture {
     // A running Leader turn is the only writer the Host accepts a save from.
     async fn open_turn(&self, revision: u32) -> sakti_protocol::MissionTurn {
@@ -2256,5 +2307,157 @@ async fn orchestration_approval_is_compare_and_set_and_replays() {
     assert_eq!(
         recorded(f.service.approve_orchestration(mission, request).await),
         Ok(current)
+    );
+}
+
+#[tokio::test]
+async fn deliverables_and_ordered_coverage_persist_with_the_saved_revision() {
+    let f = Fixture::start().await;
+    let (_api, commit) = f.repo(API, "Exact criteria.\n").await;
+    let turn = f.open_turn(0).await;
+    let mut deliverables = contract_deliverables();
+    deliverables[0]["reference_ids"] = json!(["shared_1"]);
+    let body = json!({
+        "markdown":"Contract body.",
+        "references":[
+            file(API, DOC, json!({"kind":"git","commit":commit})),
+            note("shared_1", "Shared context")
+        ],
+        "deliverables":deliverables
+    });
+    assert_eq!(f.propose(&turn, 0, &body).await, Some(1));
+    assert_eq!(
+        f.get("/specification").await["current"]["content"]["deliverables"],
+        deliverables
+    );
+    f.close_turn(&turn.turn_id).await;
+    // A revision with a contract cannot be planned without its step mapping.
+    let turn = f.open_turn(1).await;
+    assert_eq!(f.submit(&turn, 1, modes()).await.unwrap(), None);
+    let reply = f.turn_reply(&turn.turn_id).await;
+    assert!(reply.contains("coverage_required"), "{reply}");
+    assert_eq!(f.get("/orchestration/submission").await, Value::Null);
+    f.close_turn(&turn.turn_id).await;
+
+    let turn = f.open_turn(1).await;
+    let saved = f
+        .submit(&turn, 1, contract_modes())
+        .await
+        .unwrap()
+        .expect("submission saved");
+    assert_eq!(saved["revision"], 1);
+    assert_eq!(saved["modes"]["coverage"], contract_coverage());
+    // The Max Parallel readiness check blocks only execution. The checked
+    // three-mode mapping still persists with the immutable submission.
+    let mut expected = saved.clone();
+    expected["max_blocker"] = json!("contract_freeze_single_project_required");
+    assert_eq!(f.get("/orchestration/submission").await, expected);
+    assert_eq!(
+        f.get("/specification").await["orchestration_submission"],
+        saved
+    );
+    f.close_turn(&turn.turn_id).await;
+    let turn = f.open_turn(1).await;
+    assert_eq!(f.propose(&turn, 1, &json!({"references":[]})).await, None);
+    assert!(
+        f.turn_reply(&turn.turn_id)
+            .await
+            .contains("deliverable_unknown_reference")
+    );
+    assert_eq!(f.get("/specification").await["current"]["revision"], 1);
+    assert_eq!(f.get("/orchestration/submission").await, expected);
+    f.close_turn(&turn.turn_id).await;
+}
+
+#[tokio::test]
+async fn missing_prerequisite_is_rejected_and_a_corrected_preview_succeeds() {
+    let f = Fixture::start().await;
+    f.repo(API, "Criteria.\n").await;
+    let turn = f.open_turn(0).await;
+    let body = json!({"markdown":"Contract body.","deliverables":contract_deliverables()});
+    assert_eq!(f.propose(&turn, 0, &body).await, Some(1));
+    f.close_turn(&turn.turn_id).await;
+    let count = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM orchestration_submissions")
+            .fetch_one(&f.db().await)
+            .await
+            .unwrap()
+    };
+    let turn = f.open_turn(1).await;
+    let baseline = f
+        .submit(&turn, 1, contract_modes())
+        .await
+        .unwrap()
+        .expect("baseline preview");
+    f.close_turn(&turn.turn_id).await;
+    assert_eq!(count().await, 1);
+
+    // captain-migration requires callable-builder, but this DAG maps it first.
+    let mut broken = contract_modes();
+    broken["coverage"]["dag"] = json!({
+        "s1":["captain-migration"],
+        "s2":["callable-builder","managed-build-migration"]
+    });
+    let turn = f.open_turn(1).await;
+    assert_eq!(f.submit(&turn, 1, broken).await.unwrap(), None);
+    let reply = f.turn_reply(&turn.turn_id).await;
+    assert!(
+        reply.contains("deliverable_prerequisite_unsatisfied"),
+        "{reply}"
+    );
+    let mut untouched = baseline.clone();
+    untouched["max_blocker"] = json!("contract_freeze_single_project_required");
+    assert_eq!(f.get("/orchestration/submission").await, untouched);
+    assert_eq!(count().await, 1);
+    f.close_turn(&turn.turn_id).await;
+
+    // The same saved revision accepts a corrected ordering as a new preview.
+    let mut corrected = contract_modes();
+    corrected["coverage"]["dag"] = json!({
+        "s1":["callable-builder","captain-migration"],
+        "s2":["managed-build-migration"]
+    });
+    let turn = f.open_turn(1).await;
+    let saved = f
+        .submit(&turn, 1, corrected.clone())
+        .await
+        .unwrap()
+        .expect("corrected preview");
+    assert_ne!(saved["submission_id"], baseline["submission_id"]);
+    assert_eq!(saved["modes"]["coverage"], corrected["coverage"]);
+    let mut expected = saved.clone();
+    expected["max_blocker"] = json!("contract_freeze_single_project_required");
+    assert_eq!(f.get("/orchestration/submission").await, expected);
+    assert_eq!(count().await, 2);
+    f.close_turn(&turn.turn_id).await;
+}
+
+#[tokio::test]
+async fn legacy_revision_without_a_contract_keeps_its_reviewable_path() {
+    let f = Fixture::start().await;
+    f.repo(API, "Criteria.\n").await;
+    for (n, text) in [(0, "one"), (1, "two")] {
+        assert_eq!(f.save(&draft(n, text)).await.0, 201);
+    }
+    // A pre-contract revision still decodes, previews, and reads exactly.
+    let specification = f.get("/specification").await;
+    assert_eq!(specification["current"]["revision"], 2);
+    assert_eq!(
+        specification["current"]["content"]["deliverables"],
+        Value::Null,
+        "legacy revisions keep the optional field absent"
+    );
+    assert_eq!(
+        f.get("/specification/revisions/2").await["content"]["markdown"],
+        "two"
+    );
+    assert_eq!(
+        f.get("/specification/revisions/1").await["content"]["markdown"],
+        "one"
+    );
+    let saved = f.get("/specification").await;
+    assert_eq!(
+        saved["current"]["content"]["markdown"],
+        specification["current"]["content"]["markdown"]
     );
 }

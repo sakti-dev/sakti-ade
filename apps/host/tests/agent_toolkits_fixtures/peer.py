@@ -266,11 +266,18 @@ def specify(current):
           const freeze = {id:"freeze",kind:"contract_freeze",title:"Freeze API",project_id,
                           summary:"Freeze the API schema",agent,depends_on:[]};
           const verify = id => ({id:"verify",kind:"verify",title:"Verify API",agent,depends_on:[id]});
-          return await specify.submit({revision:REVISION,modes:{
+          const input = {revision:REVISION,modes:{
             seq:{builder:agent,steps:[{id:"api",kind:"todo",title:"Build API"},verify("api")]},
             dag:{steps:[slice,verify("api")]},
-            max:{steps:[freeze,{...slice,depends_on:["freeze"]},verify("api")]}
-          }});"""
+            max:{steps:[freeze,{...slice,depends_on:["freeze"]},verify("api")]},
+            coverage:{seq:{api:["schema","api"]},dag:{api:["schema","api"]},max:{freeze:["schema"],api:["api"]}}
+          }};
+          input.modes.coverage.dag.api.reverse();
+          const invalid = await specify.submit(input);
+          if (invalid.error !== "deliverable_prerequisite_unsatisfied" || invalid.requires !== "schema")
+            throw Error("Expected an actionable coverage rejection: " + JSON.stringify(invalid));
+          input.modes.coverage.dag.api.reverse();
+          return await specify.submit(input);"""
         result = script(code.replace("PROJECT", json.dumps(project)).replace("REVISION", str(revision)))
         assert "staged" in result, result
         if action == "review":

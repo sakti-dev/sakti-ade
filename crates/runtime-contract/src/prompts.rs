@@ -13,6 +13,7 @@ const EXPLORE_ANSWER: &str = include_str!("../prompts/handoffs/explore-answer.md
 const ONBOARDING: &str = include_str!("../prompts/roles/onboarding.md");
 
 const SPECIFY: &str = include_str!("../prompts/roles/specify.md");
+const ORCHESTRATION_CORE: &str = include_str!("../prompts/skills/orchestration/core.md");
 
 #[cfg(test)]
 const SPECIFY_KICKOFF: &str = include_str!("../prompts/handoffs/specify-kickoff.md");
@@ -165,14 +166,14 @@ pub struct SpecifyContext<'a> {
 
 pub fn leader_specify_turn(input: &SpecifyContext<'_>, skills: &str) -> String {
     format!(
-        "{SPECIFY}\n\n{COMMON}\n\n{}{skills}",
+        "{SPECIFY}\n\n{ORCHESTRATION_CORE}\n\n{COMMON}\n\n{}{skills}",
         specify_evidence(input)
     )
 }
 
 pub fn leader_specification_draft(input: &SpecifyContext<'_>, skills: &str) -> String {
     format!(
-        "{SPECIFICATION_DRAFT}\n\n{COMMON}\n\n{}{skills}",
+        "{SPECIFICATION_DRAFT}\n\n{ORCHESTRATION_CORE}\n\n{COMMON}\n\n{}{skills}",
         specify_evidence(input)
     )
 }

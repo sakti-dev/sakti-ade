@@ -1,6 +1,8 @@
 import { expect, open, test } from "nsh/test";
 import type { RecoveryItem, RecoveryTarget, ResumeAll } from "~/contracts/workspace-recovery";
 import mission from "~/fixtures/protocol/mission/mission.json";
+import conversation from "~/fixtures/protocol/specify/conversation.json";
+import emptySpecification from "~/fixtures/protocol/specify/spec-empty.json";
 import { uuid } from "~/domains/mission/wire";
 
 const origin = "http://127.0.0.1:47735";
@@ -359,6 +361,80 @@ test("workspace recovery distinguishes same-Mission siblings across seven roles 
   expect(bodies[0]).toBe(bodies[1]);
   expect(again.shows("id:plan-message")).toBe(true);
   again.dispose();
+});
+
+// A dismissed recovery notice is local UI state. The next user message is an ordinary
+// Mission turn: one chat request, no recovery request, and the accepted turn stays
+// visible as the existing queue status while the Host establishes the session.
+test("dismissing recovery keeps the Mission chat usable without a recovery request", async () => {
+  const missionUrl = origin + "/v1/missions/" + mission.mission_id;
+  const conversationUrl = missionUrl + "/conversation";
+  const turnsPost = "POST " + missionUrl + "/turns";
+  let current = { ...conversation, turns: [conversation.turns[0]] };
+  const app = await open("../../../App.tsx", {
+    ...desktop,
+    storage: { "sakti.workspace.conversation": mission.mission_id },
+    network: {
+      ...network,
+      [missionUrl]: { body: mission },
+      [missionUrl + "/lifecycle"]: { status: 404, body: { code: "build_not_found" } },
+      [conversationUrl]: () => ({ body: current }),
+      [missionUrl + "/specification"]: { body: emptySpecification },
+      [list]: { body: { items: [third] } },
+      [turnsPost]: (req) => {
+        const body = JSON.parse(req.body!);
+        const accepted = {
+          ...conversation.turns[1],
+          turn_id: id(98),
+          request_id: body.request_id,
+          user_text: body.text,
+          status: "queued" as const,
+          assistant_text: "",
+          selection: conversation.default_selection,
+        };
+        current = { ...current, turns: [...current.turns, accepted] };
+        return { status: 202, body: accepted };
+      },
+    },
+  });
+  await app.waitFor("Proposal approved");
+  await app.waitFor("Workspace recovery · 1 eligible");
+  await app.press("id:workspace-recovery >> text:Dismiss");
+  await app.waitFor("Show workspace recovery");
+  expect(app.storage()[key] ?? "").toBe("");
+  await app.waitFor("id:specify-message");
+  await app.waitUntil(() => app.enabled("id:specify-message"));
+  await app.type("id:specify-message", "continue");
+  await app.submit("id:specify-message");
+  await app.waitFor("Queued");
+  expect(app.texts().filter((text) => text === "Queued").length).toBe(1);
+  const writes = app.requests().filter((req) => req.method !== "GET");
+  expect(writes.map((req) => req.method + " " + req.url)).toEqual([turnsPost]);
+  const sent = JSON.parse(writes[0].body!);
+  expect(sent.text).toBe("continue");
+  expect(uuid(sent.request_id)).toBe(true);
+  expect(app.requests().filter((req) => req.method === "POST").length).toBe(1);
+  app.dispose();
+
+  // Reload/reattach reads the accepted turn back from the Host without a new request.
+  const reopened = await open("../../../App.tsx", {
+    ...desktop,
+    storage: { "sakti.workspace.conversation": mission.mission_id },
+    network: {
+      ...network,
+      [missionUrl]: { body: mission },
+      [missionUrl + "/lifecycle"]: { status: 404, body: { code: "build_not_found" } },
+      [conversationUrl]: () => ({ body: current }),
+      [missionUrl + "/specification"]: { body: emptySpecification },
+      [list]: { body: { items: [third] } },
+    },
+  });
+  await reopened.waitFor("continue");
+  await reopened.waitFor("Queued");
+  expect(reopened.texts().some((text) => text.includes("Specify is ready."))).toBe(true);
+  expect(reopened.texts().filter((text) => text === "Queued").length).toBe(1);
+  expect(reopened.requests().every((req) => req.method === "GET")).toBe(true);
+  reopened.dispose();
 });
 
 const worker = { ...row(6, "Old"), scope: "worker" };

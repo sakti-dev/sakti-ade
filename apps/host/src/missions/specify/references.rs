@@ -46,16 +46,27 @@ pub(crate) struct Proposal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     verification_check: Option<VerificationCheck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    deliverables: Option<Vec<sakti_protocol::Deliverable>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     references: Option<Vec<Selection>>,
 }
 
 impl Proposal {
+    pub(crate) fn validate_reference_scope(&self, projects: &[String]) -> Result<(), &'static str> {
+        if let Some(items) = &self.references {
+            let members = projects.iter().cloned().collect();
+            validate_items(items, &members).map_err(|error| error.code())?;
+        }
+        Ok(())
+    }
+
     // Absent means inherit; only a present body may replace the document sections.
     // Reject an update that would change nothing and bound every field before I/O.
     fn check(&self) -> ResultOf<()> {
         if self.markdown.is_none()
             && self.projects.is_none()
             && self.verification_check.is_none()
+            && self.deliverables.is_none()
             && self.references.is_none()
         {
             return Err(INVALID);
@@ -486,14 +497,19 @@ pub(super) async fn capture_proposal(
                 markdown,
                 projects,
                 verification_check,
+                deliverables: prior.as_ref().and_then(|prior| prior.deliverables.clone()),
             }
         }
         None => prior.unwrap_or_else(|| SpecificationContent {
             markdown: mission.brief.objective.clone(),
             projects: Vec::new(),
             verification_check: None,
+            deliverables: None,
         }),
     };
+    if proposal.deliverables.is_some() {
+        content.deliverables = proposal.deliverables;
+    }
     context::validate_content(&mut content)?;
     context::scope(&content, &mission)?;
     let snapshot = if let Some(check) = content
@@ -589,6 +605,26 @@ pub(super) async fn capture(
     let (content, references, locations) = s
         .read_sqlx(async move |db| {
             let locations = preflight(db, &m, expected, references.as_deref()).await?;
+            let mut content = content;
+            if expected != 0 && content.deliverables.is_none() {
+                content.deliverables = store::revision_sqlx(db, &m.mission_id, expected)
+                    .await?
+                    .content
+                    .deliverables;
+            }
+            if let Some(deliverables) = &content.deliverables {
+                let ids = match &references {
+                    Some(items) => items.iter().map(|item| item.id.clone()).collect(),
+                    None => reference_ids(db, &m.mission_id, expected).await?,
+                };
+                let projects = m
+                    .projects
+                    .iter()
+                    .map(|project| project.project_id.clone())
+                    .collect::<Vec<_>>();
+                sakti_protocol::validate_deliverables(deliverables, &projects, &ids)
+                    .map_err(|error| super::Fault::Code(error.code.as_str()))?;
+            }
             Ok((content, references, locations))
         })
         .await?;
@@ -875,6 +911,18 @@ pub(super) async fn inherit_sqlx(
         }
     }
     Ok(())
+}
+
+pub(super) async fn reference_ids(
+    db: &mut SqliteConnection,
+    mission: &str,
+    revision: u32,
+) -> ResultOf<BTreeSet<String>> {
+    Ok(load_sqlx(db, mission, revision)
+        .await?
+        .into_iter()
+        .map(|item| item.metadata.id)
+        .collect())
 }
 
 pub(super) async fn load_sqlx(

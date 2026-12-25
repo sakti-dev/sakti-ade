@@ -287,12 +287,22 @@ pub(super) async fn delivery_context_sqlx(
     if let Some((submission, mode)) = approved_submission_sqlx(c, &m.mission_id).await? {
         let builder = (mode == sakti_protocol::OrchestrationMode::Seq)
             .then_some(&submission.modes.seq.builder);
+        let coverage = submission
+            .modes
+            .coverage
+            .as_ref()
+            .map(|coverage| match mode {
+                OrchestrationMode::Seq => &coverage.seq,
+                OrchestrationMode::Dag => &coverage.dag,
+                OrchestrationMode::Max => &coverage.max,
+            });
         let approved = serde_json::json!({
             "submission_id": submission.submission_id,
             "revision": submission.revision,
             "mode": mode,
             "builder": builder,
             "steps": submission.modes.steps(mode),
+            "coverage": coverage,
         });
         instructions.push_str("\n\nApproved orchestration (Host data): ");
         instructions.push_str(&approved.to_string());
@@ -879,7 +889,30 @@ pub(super) async fn save_sqlx(
     expected: u32,
     content: &SpecificationContent,
 ) -> ResultOf<(bool, SpecificationRevision)> {
-    let (created, revision) = insert_revision_sqlx(db, op, expected, content).await?;
+    if let Some(revision) = replay_revision_sqlx(db, op).await? {
+        return Ok((false, revision));
+    }
+    check_expected_sqlx(db, &op.mission, expected).await?;
+    if expected == u32::MAX {
+        return Err(Fault::Code("revision_exhausted"));
+    }
+    let mut content = content.clone();
+    if content.deliverables.is_none() && expected != 0 {
+        content.deliverables = revision_sqlx(db, &op.mission, expected)
+            .await?
+            .content
+            .deliverables;
+    }
+    if let Some(deliverables) = &content.deliverables {
+        let projects = mission_members(db, &op.mission)
+            .await?
+            .into_iter()
+            .collect::<Vec<_>>();
+        let references = references::reference_ids(db, &op.mission, expected).await?;
+        validate_deliverables(deliverables, &projects, &references)
+            .map_err(|error| Fault::Code(error.code.as_str()))?;
+    }
+    let (created, revision) = insert_revision_sqlx(db, op, expected, &content).await?;
     if created && expected != 0 {
         references::inherit_sqlx(db, &op.mission, expected, revision.revision).await?;
     }
@@ -1102,8 +1135,17 @@ pub(super) async fn save_submission_sqlx(
         .modes
         .validate(&projects.iter().cloned().collect::<Vec<_>>())
         .map_err(Fault::Code)?;
+    let specification = revision_sqlx(db, mission, expected).await?;
+    if let Some(deliverables) = &specification.content.deliverables {
+        submit
+            .modes
+            .validate_coverage(deliverables)
+            .map_err(|error| Fault::Code(error.code.as_str()))?;
+    } else if submit.modes.coverage.is_some() {
+        return Err(Fault::Code("deliverables_required"));
+    }
     if let Some(previous) = latest_submission(db, mission, expected).await?
-        && serde_json::to_value(&previous.modes)? == serde_json::to_value(&submit.modes)?
+        && previous.modes == submit.modes
     {
         return Ok(previous);
     }

@@ -179,15 +179,22 @@ pub mod codemode {
 pub mod leader {
     pub const BUILD_RETRY_PREPARATION: &str =
         include_str!("../../prompts/tools/leader/build-retry_preparation.md");
-    pub const ORCHESTRATION_LAUNCH: &str =
-        include_str!("../../prompts/tools/leader/orchestration-launch.md");
+    pub const ORCHESTRATION_LAUNCH: &str = concat!(
+        include_str!("../../prompts/tools/leader/orchestration-launch.md"),
+        "\n",
+        include_str!("../../prompts/skills/orchestration/handoff.md")
+    );
     pub const ORCHESTRATION_STATUS: &str =
         include_str!("../../prompts/tools/leader/orchestration-status.md");
     pub const PHASE_BINDINGS: &str = include_str!("../../prompts/tools/leader/phase-bindings.md");
     pub const SKILL_LIST: &str = include_str!("../../prompts/tools/leader/skill-list.md");
     pub const SKILL_READ: &str = include_str!("../../prompts/tools/leader/skill-read.md");
     pub const SPECIFY_PROPOSE: &str = include_str!("../../prompts/tools/leader/specify-propose.md");
-    pub const SPECIFY_SUBMIT: &str = include_str!("../../prompts/tools/leader/specify-submit.md");
+    pub const SPECIFY_SUBMIT: &str = concat!(
+        include_str!("../../prompts/tools/leader/specify-submit.md"),
+        "\n",
+        include_str!("../../prompts/skills/orchestration/planning.md")
+    );
     pub const SUBAGENT_RUN: &str = include_str!("../../prompts/tools/leader/subagent-run.md");
     pub const WORK_SLICE_MANAGE: &str =
         include_str!("../../prompts/tools/leader/work_slice-manage.md");
