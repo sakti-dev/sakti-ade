@@ -1,9 +1,9 @@
-namespace host_blood.workspace
+namespace host_blood.toolkits.workspace
 
 // The scoped workspace tools: `workspace.read_text`, `workspace.search_text`, and
 // `workspace.write_text` as the Code Mode dispatcher binds them.
 //
-// Every entry point takes a [`host_blood.codemode.RunScope`] and a Project ID from the script,
+// Every entry point takes a [`host_blood.toolkits.codemode.RunScope`] and a Project ID from the script,
 // then asks [`Access`] for the grant. The Host — never the script — decides whether the scope is
 // the active attempt and whether the Project is the Mission's Project, so a script cannot widen
 // its own reach by naming another Project or replaying an old turn.
@@ -80,12 +80,12 @@ pub fn Error.message(e: Error) -> str {
 /// refuses [`Files.write_text`] before it looks at the path.
 pub layer Files.Host: Files needs { Access, std.sys.Fs } {
 
-    fn read_text(scope: host_blood.codemode.RunScope, project_id: str, path: str) -> str fails { Error } {
+    fn read_text(scope: host_blood.toolkits.codemode.RunScope, project_id: str, path: str) -> str fails { Error } {
         let target: Target = resolve_target(Access.mount(scope, project_id)?, path)?
         read_file(target.path)?
     }
 
-    fn search_text(scope: host_blood.codemode.RunScope, project_id: str, query: str) -> Vec<str> fails { Error } {
+    fn search_text(scope: host_blood.toolkits.codemode.RunScope, project_id: str, query: str) -> Vec<str> fails { Error } {
         if query.is_empty() || query.len() > MAX_QUERY_BYTES || query.contains("\0") {
             fail .Forbidden
         }
@@ -109,7 +109,7 @@ pub layer Files.Host: Files needs { Access, std.sys.Fs } {
         paths
     }
 
-    fn write_text(scope: host_blood.codemode.RunScope, project_id: str, path: str, previous: Option<str>, text: str) -> () fails { Error } {
+    fn write_text(scope: host_blood.toolkits.codemode.RunScope, project_id: str, path: str, previous: Option<str>, text: str) -> () fails { Error } {
         let mount: Mount = Access.mount(scope, project_id)?
         if !mount.can_write {
             fail .Forbidden

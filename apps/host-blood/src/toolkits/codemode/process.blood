@@ -1,4 +1,4 @@
-namespace host_blood.codemode
+namespace host_blood.toolkits.codemode
 
 pub layer ProcessRuntime(program: str): Runtime needs { ToolDispatcher, Cancellation, std.sys.Process, std.sys.Clock } {
     fn execute(script: Script) -> Outcome fails { RuntimeError } {

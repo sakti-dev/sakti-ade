@@ -1,4 +1,4 @@
-namespace host_blood.codemode
+namespace host_blood.toolkits.codemode
 
 // The catalog is the whole authority a script has: whatever it asks for, only the tools the
 // Host issued for this turn resolve to a binding.

@@ -35,6 +35,10 @@ for example `apps/host-blood/src/projects/__test__/`. Use the `*_tests.blood`
 suffix for Blood test files. Put cross-module integration and end-to-end
 tests under `apps/host-blood/tests/`.
 
+Keep shared Code Mode and workspace tools under `apps/host-blood/src/toolkits/`,
+mirroring the Rust Host. Keep provider protocol adapters under `src/agents/`
+and domain-specific tool bindings with their domain.
+
 Use the [Blood Host port map](docs/blood-rewrite/MAP.md) to scope slices.
 Update the [progress log](docs/blood-rewrite/PROGRESS.md) when a slice lands
 or its verification status changes.

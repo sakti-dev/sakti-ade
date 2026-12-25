@@ -1,4 +1,4 @@
-namespace host_blood.codemode
+namespace host_blood.toolkits.codemode
 
 /// The catalog a turn is allowed to reach. The Host issues it per turn and the script
 /// receives nothing else, whatever it asks for in its own arguments.

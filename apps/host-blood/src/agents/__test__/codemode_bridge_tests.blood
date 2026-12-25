@@ -5,12 +5,12 @@ namespace host_blood.agents
 // and the derived `_sakti/codemode` notification the Onboarding slice already
 // sends. No provider process, credential or real runtime is involved.
 
-priv fn bridge_scope() -> host_blood.codemode.RunScope {
-    host_blood.codemode.RunScope { mission_id: "mission-1", attempt_id: "attempt-1" }
+priv fn bridge_scope() -> host_blood.toolkits.codemode.RunScope {
+    host_blood.toolkits.codemode.RunScope { mission_id: "mission-1", attempt_id: "attempt-1" }
 }
 
-priv fn bridge_grant() -> host_blood.codemode.TurnGrant {
-    host_blood.codemode.TurnGrant {
+priv fn bridge_grant() -> host_blood.toolkits.codemode.TurnGrant {
+    host_blood.toolkits.codemode.TurnGrant {
         scope: bridge_scope(),
         tools: ["workspace.read_text", "workspace.search_text", "workspace.write_text"],
         timeout_ms: 2000u64,
@@ -29,22 +29,22 @@ priv fn bridge_transport() -> TurnTransport {
 
 /// Echoes the grant and the correlated call it was given, so a test can prove
 /// exactly what crossed the contract without a mutable recorder.
-pub layer EchoGrant(ok: bool, marker: str): host_blood.codemode.ProviderCodeMode {
-    fn catalog(grant: host_blood.codemode.TurnGrant) -> host_blood.codemode.Catalog {
-        host_blood.codemode.catalog_of(grant.tools) ?? host_blood.codemode.Catalog.empty()
+pub layer EchoGrant(ok: bool, marker: str): host_blood.toolkits.codemode.ProviderCodeMode {
+    fn catalog(grant: host_blood.toolkits.codemode.TurnGrant) -> host_blood.toolkits.codemode.Catalog {
+        host_blood.toolkits.codemode.catalog_of(grant.tools) ?? host_blood.toolkits.codemode.Catalog.empty()
     }
 
-    fn run(grant: host_blood.codemode.TurnGrant, call: host_blood.codemode.ProviderScriptCall) -> host_blood.codemode.ToolReply {
+    fn run(grant: host_blood.toolkits.codemode.TurnGrant, call: host_blood.toolkits.codemode.ProviderScriptCall) -> host_blood.toolkits.codemode.ToolReply {
         let seen: str = "{\"marker\":${std.json.encode(marker.clone())},\"call_id\":${std.json.encode(call.call_id.clone())},\"mission_id\":${std.json.encode(grant.scope.mission_id.clone())},\"attempt_id\":${std.json.encode(grant.scope.attempt_id.clone())},\"code\":${std.json.encode(call.code.clone())},\"tools\":${std.json.encode(grant.tools.clone())}}"
-        host_blood.codemode.ToolReply { ok: ok, result_json: seen }
+        host_blood.toolkits.codemode.ToolReply { ok: ok, result_json: seen }
     }
 }
 
 /// A runtime fake that reports the script the granted contract layer built.
-pub layer EchoRuntime(marker: str): host_blood.codemode.Runtime {
-    fn execute(script: host_blood.codemode.Script) -> host_blood.codemode.Outcome fails { host_blood.codemode.RuntimeError } {
+pub layer EchoRuntime(marker: str): host_blood.toolkits.codemode.Runtime {
+    fn execute(script: host_blood.toolkits.codemode.Script) -> host_blood.toolkits.codemode.Outcome fails { host_blood.toolkits.codemode.RuntimeError } {
         let seen: str = "{\"marker\":${std.json.encode(marker.clone())},\"mission_id\":${std.json.encode(script.scope.mission_id.clone())},\"attempt_id\":${std.json.encode(script.scope.attempt_id.clone())},\"timeout_ms\":${script.timeout_ms},\"tools\":${std.json.encode(script.tools.clone())},\"code\":${std.json.encode(script.code.clone())}}"
-        host_blood.codemode.Outcome { ok: true, result_json: seen }
+        host_blood.toolkits.codemode.Outcome { ok: true, result_json: seen }
     }
 }
 
@@ -120,7 +120,7 @@ priv fn call_frame(call_id: str, session_id: str, binding: str, arguments: str) 
 priv fn oversized_frame() -> str {
     let huge: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"_sakti/tools/call\",\"params\":"
     let i: u64 = 0u64
-    while i < host_blood.codemode.MAX_FRAME_BYTES {
+    while i < host_blood.toolkits.codemode.MAX_FRAME_BYTES {
         huge.push(" ")
         i += 1u64
     }
@@ -274,7 +274,7 @@ test "bridge: the meta round trip recreates the advertised transport" {
 test "bridge: the default contract layer builds the script from the grant, not the call" {
     let ledger: Ledger = empty_ledger()
     let answered: Answered = provide {
-        Granted, EchoRuntime("granted"), host_blood.codemode.NoCancellation, std.sys.Clock.Live
+        Granted, EchoRuntime("granted"), host_blood.toolkits.codemode.NoCancellation, std.sys.Clock.Live
     } {
         answer(bridge_transport(), bridge_grant(), move ledger, call_frame("23", "session-1", "bind-1", "{\"code\":\"return 1\"}"), 1_000u64)
     }

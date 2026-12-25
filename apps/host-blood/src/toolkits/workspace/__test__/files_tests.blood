@@ -1,4 +1,4 @@
-namespace host_blood.workspace
+namespace host_blood.toolkits.workspace
 
 // The scoped workspace tools are verified at the seam a Code Mode script sees: a real
 // [[Files.Host]] layer over a real disposable worktree, with a fake [[Access]] that states the
@@ -14,8 +14,8 @@ priv const WS_MISSION: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 priv const WS_ATTEMPT: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 priv const WS_STALE: str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
 
-priv fn ws_scope(attempt: str) -> host_blood.codemode.RunScope {
-    host_blood.codemode.RunScope {
+priv fn ws_scope(attempt: str) -> host_blood.toolkits.codemode.RunScope {
+    host_blood.toolkits.codemode.RunScope {
         mission_id: WS_MISSION,
         attempt_id: attempt.clone(),
     }
@@ -23,8 +23,8 @@ priv fn ws_scope(attempt: str) -> host_blood.codemode.RunScope {
 
 /// The grant a test states: the active attempt, one Project, one root, and whether the write
 /// binding is granted. Everything the tools decide after this is the layer's own work.
-priv layer Access.Fixed(active: host_blood.codemode.RunScope, project_id: str, root: str, can_write: bool): Access {
-    fn mount(scope: host_blood.codemode.RunScope, project: str) -> Mount fails { Error } {
+priv layer Access.Fixed(active: host_blood.toolkits.codemode.RunScope, project_id: str, root: str, can_write: bool): Access {
+    fn mount(scope: host_blood.toolkits.codemode.RunScope, project: str) -> Mount fails { Error } {
         if scope.mission_id != active.mission_id || scope.attempt_id != active.attempt_id {
             fail .StaleAttempt
         }

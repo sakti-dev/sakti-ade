@@ -35,7 +35,7 @@ boundaries linked below.
 The integration owner owns shared types, package pins, the ACP adapter,
 the Iroh entry points, and the combined test. Coordinate changes to an
 existing contract before editing a shared file. Use the [managed Mission and worktree services](../../../../apps/host-blood/src/projects/onboarding/managed_contract.blood)
-and [Code Mode services](../../../../apps/host-blood/src/codemode/contract.blood).
+and [Code Mode services](../../../../apps/host-blood/src/toolkits/codemode/contract.blood).
 The existing Onboarding Store and Review services still cover turn writes
 and Git review. `MissionStore.stage_review` validates the active attempt
 atomically. The coordinator records approval against the saved proposal.

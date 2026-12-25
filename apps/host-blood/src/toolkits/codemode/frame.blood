@@ -1,4 +1,4 @@
-namespace host_blood.codemode
+namespace host_blood.toolkits.codemode
 
 /// One frame per line on a disposable helper's pipe, matching the framing rules of
 /// `crates/codemode-helper/src/ipc.rs`: UTF-8 JSON, LF separated, a bounded size, and a

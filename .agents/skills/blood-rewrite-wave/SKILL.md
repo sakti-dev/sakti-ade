@@ -76,3 +76,15 @@ At handoff, ask what code was reused and passed tests, which output
 served as reference, and what still took manual work. Follow the
 [blood-rewrite-e2e skill](../blood-rewrite-e2e/SKILL.md) for the combined
 verification after integration.
+
+## Refine after a wave
+
+When closing a wave, review worker handoffs and user feedback. Use
+observed evidence such as when the translation arrived, which bodies
+were reused and passed tests, artifact paths that workers could open,
+interface changes after dispatch, and rate-limit responses. If a lesson
+changes how to prepare future waves, revise the relevant step in this
+skill before handing back. Keep wave-specific results and open items in
+the brief or progress log. Record guesses as hypotheses in the brief.
+Keep the skill as-is when the guidance already fits, and check changed
+commands and links when you revise it.

@@ -1,8 +1,11 @@
 # Code Mode and Psychoscript
 
 Read the [wave boundaries](README.md#handoff-boundaries). Own
-`apps/host-blood/src/codemode/` and its module tests. Coordinate helper
-entry-point packaging and dependency pins with the integration owner.
+`apps/host-blood/src/toolkits/codemode/` and its module tests. For Onboarding
+intent parsing and its tests, see
+[`projects/onboarding/ready.blood`](../../../../apps/host-blood/src/projects/onboarding/ready.blood).
+Coordinate helper entry-point packaging and dependency pins with the
+integration owner.
 
 1. Fetch the pinned tag in a scratch directory with
    `giget gh:anomalyco/psychoscript#v0.21.0 <scratch-dir>`. The upstream

@@ -1,4 +1,4 @@
-namespace host_blood.workspace
+namespace host_blood.toolkits.workspace
 
 // The pure half of the path policy: what a spelling may look like, whether one canonical path is
 // still inside the grant, and what counts as text. These helpers touch no filesystem, so the rules
@@ -6,7 +6,7 @@ namespace host_blood.workspace
 
 test "path: a plain relative spelling is accepted" {
     assert relative_path("AGENTS.md") is .Some("AGENTS.md")
-    assert relative_path("src/workspace/files.blood") is .Some("src/workspace/files.blood")
+    assert relative_path("src/toolkits/workspace/files.blood") is .Some("src/toolkits/workspace/files.blood")
     assert relative_path("a.b/c-d_e") is .Some("a.b/c-d_e")
     assert relative_path("..hidden/file") is .Some("..hidden/file")
 }

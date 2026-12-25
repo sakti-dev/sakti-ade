@@ -1,4 +1,4 @@
-namespace host_blood.codemode
+namespace host_blood.toolkits.codemode
 
 /// Issued by the Host for the one active provider turn.
 pub struct TurnGrant {

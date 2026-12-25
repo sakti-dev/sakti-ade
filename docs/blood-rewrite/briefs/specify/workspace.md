@@ -1,8 +1,8 @@
 # Scoped workspace tools
 
 Read the [wave boundaries](README.md#integration-boundaries) and
-[workspace contract](../../../../apps/host-blood/src/workspace/contract.blood).
-Own `apps/host-blood/src/workspace/` except `contract.blood`. Tests belong
+[workspace contract](../../../../apps/host-blood/src/toolkits/workspace/contract.blood).
+Own `apps/host-blood/src/toolkits/workspace/` except `contract.blood`. Tests belong
 alongside the implementation. Use a fake `Access` and disposable worktrees.
 
 1. Read a bounded text file from an allowed mount. Reject parent or

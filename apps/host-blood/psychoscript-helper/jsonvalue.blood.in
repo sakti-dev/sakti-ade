@@ -1,4 +1,4 @@
-namespace host_blood.codemode
+namespace host_blood.toolkits.codemode
 
 /// The bridge between the wire (JSON text) and the VM (`ps.Value`). A tool's `result_json` is
 /// what the script sees, so the conversion is strict: anything that is not JSON is

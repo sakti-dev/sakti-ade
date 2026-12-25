@@ -1,4 +1,4 @@
-namespace host_blood.codemode
+namespace host_blood.toolkits.codemode
 
 /// The pure-Blood VM behind the `Runtime` contract. One run, one fresh interpreter: the VM
 /// keeps nothing between scripts, and OS access stays on the Host side of `ToolDispatcher`.

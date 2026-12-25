@@ -1,4 +1,4 @@
-namespace host_blood.codemode
+namespace host_blood.toolkits.codemode
 
 /// Scope is supplied by the Host for each run, independently of script arguments.
 @derive(std.Json)

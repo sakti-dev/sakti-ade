@@ -1,4 +1,4 @@
-namespace host_blood.codemode
+namespace host_blood.toolkits.codemode
 
 /// One helper process serves exactly one script. Its only durable state is the call ledger,
 /// so a fresh process cannot inherit correlation ids from an earlier run.

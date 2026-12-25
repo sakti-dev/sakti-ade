@@ -27,7 +27,7 @@ pub layer Specify.Live: Specify needs { Store, std.sys.Random, std.sys.Clock } {
         Store.review(mission_id) catch { error => fail public_error(error) }
     }
 
-    fn propose(scope: host_blood.codemode.RunScope, proposal: Proposal) -> Review fails { Error } {
+    fn propose(scope: host_blood.toolkits.codemode.RunScope, proposal: Proposal) -> Review fails { Error } {
         Store.propose(scope.mission_id, scope.attempt_id, proposal, host_blood.projects.onboarding.now_ms()) catch {
             error => fail public_error(error),
         }

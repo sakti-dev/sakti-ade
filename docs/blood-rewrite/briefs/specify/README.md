@@ -20,8 +20,8 @@ that in the handoff and use the Rust references in the brief.
 
 | Assignment | First check | Shared contract |
 | --- | --- | --- |
-| [ACP bridge](acp.md) | One fake provider discovers a tool and gets a correlated script reply. | [ProviderCodeMode](../../../../apps/host-blood/src/codemode/provider_contract.blood) |
-| [Workspace tools](workspace.md) | One allowed worktree read and one rejected path outside the mount. | [Files and Access](../../../../apps/host-blood/src/workspace/contract.blood) |
+| [ACP bridge](acp.md) | One fake provider discovers a tool and gets a correlated script reply. | [ProviderCodeMode](../../../../apps/host-blood/src/toolkits/codemode/provider_contract.blood) |
+| [Workspace tools](workspace.md) | One allowed worktree read and one rejected path outside the mount. | [Files and Access](../../../../apps/host-blood/src/toolkits/workspace/contract.blood) |
 | [Specify lifecycle](lifecycle.md) | A repeated turn request reopens its saved queued turn. | [Specify](../../../../apps/host-blood/src/missions/specify/contract.blood) |
 | [Iroh](iroh.md) | First turn returns 202 and its replay returns 200. | [Specify](../../../../apps/host-blood/src/missions/specify/contract.blood) |
 

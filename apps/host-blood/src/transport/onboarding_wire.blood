@@ -673,7 +673,7 @@ priv fn managed_prepare(id: str, configured: Option<host_blood.agents.Selection>
     project_session_reply(id)
 }
 
-priv fn execute_onboarding_script(path: str, scope: host_blood.codemode.RunScope, code: str) -> bool needs {
+priv fn execute_onboarding_script(path: str, scope: host_blood.toolkits.codemode.RunScope, code: str) -> bool needs {
     host_blood.projects.onboarding.Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
 } {
     let root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? return false
@@ -683,9 +683,9 @@ priv fn execute_onboarding_script(path: str, scope: host_blood.codemode.RunScope
         host_blood.projects.onboarding.DraftRoot.Configured(root), host_blood.projects.onboarding.Worktree.Host,
         host_blood.projects.onboarding.Review.Git, host_blood.projects.onboarding.CodeModeTools(path),
         host_blood.projects.GitCheckoutResolver,
-        host_blood.codemode.NoCancellation, host_blood.codemode.ProcessRuntime(helper)
+        host_blood.toolkits.codemode.NoCancellation, host_blood.toolkits.codemode.ProcessRuntime(helper)
     } {
-        let out = host_blood.codemode.Runtime.execute(host_blood.codemode.Script {
+        let out = host_blood.toolkits.codemode.Runtime.execute(host_blood.toolkits.codemode.Script {
             scope: scope.clone(),
             code: code.clone(), tools: ["onboarding.ready"], timeout_ms: 2000,
         }) ?? return false
@@ -724,7 +724,7 @@ priv fn onboarding_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, st
                     .Unavailable => return -1,
                     .Finished(_) => return 1,
                     .CodeMode(code) => {
-                        let scope = host_blood.codemode.RunScope { mission_id: mission.clone(), attempt_id: attempt.clone() }
+                        let scope = host_blood.toolkits.codemode.RunScope { mission_id: mission.clone(), attempt_id: attempt.clone() }
                         if !execute_onboarding_script(path, scope, code) {
                             let result = host_blood.projects.onboarding.finish_step(run, .Failed, .Some("codemode_failed"))
                             if result is .Unavailable { return -1 }

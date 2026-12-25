@@ -1,4 +1,4 @@
-namespace host_blood.workspace
+namespace host_blood.toolkits.workspace
 
 // Path policy for the scoped workspace tools. A tool argument is a *spelling*, never an
 // identity: it is accepted only as a plain relative name, and the file it finally names must

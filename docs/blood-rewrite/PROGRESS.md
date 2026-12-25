@@ -153,16 +153,22 @@ with the saved commit OID. This run used the existing draft fixture.
 
 ## Code Mode over PsychoScript
 
-The [Code Mode domain](../../apps/host-blood/src/codemode/) owns the frame protocol, the
-per-turn catalog, `onboarding.ready` validation, the Host-side deadline, and the run
-lifecycle. Frames are newline-delimited JSON with the same shape and 8 MiB cap as the
+The toolkit layout mirrors the Rust Host under `src/toolkits/`. After the
+move, `blood check`, lint, all 242 Host tests, all seven helper tests,
+the helper and shared-library builds, Iroh smoke, and parity passed.
+
+The [Code Mode toolkit](../../apps/host-blood/src/toolkits/codemode/) owns the frame
+protocol, per-turn catalog, Host-side deadline, and run lifecycle. The
+[Onboarding module](../../apps/host-blood/src/projects/onboarding/ready.blood)
+owns `onboarding.ready` validation. Frames are newline-delimited JSON with
+the same shape and 8 MiB cap as the
 [QuickJS helper IPC](../../crates/codemode-helper/src/ipc.rs); a truncated pipe, a mismatched
 `call_id`, a non-result frame, and an abort each map to a distinct `RuntimeError` instead of a
 guess. `Calls` keeps call correlation and a total-call budget per run; `Deadline` bounds a run
 on the monotonic clock and outranks whatever the runtime reports; cancellation is a service
 checked before the run, before a call, and after the run.
 
-The turn's [catalog](../../apps/host-blood/src/codemode/catalog.blood) is the only authority a
+The turn's [catalog](../../apps/host-blood/src/toolkits/codemode/catalog.blood) is the only authority a
 script has: a dotted tool name becomes a JS identifier (`onboarding.ready` is reached as
 `onboarding_ready`), an unissued name has no binding at all, and a name the turn did not issue
 is refused rather than dropped. `onboarding.ready` keeps the Rust handler's shape — strict
@@ -258,14 +264,14 @@ scope-derived turn/revision mapping.
 
 ## Scoped workspace tools
 
-The [workspace tools](../../apps/host-blood/src/workspace/files.blood) now serve
+The [workspace tools](../../apps/host-blood/src/toolkits/workspace/files.blood) now serve
 `workspace.read_text`, `workspace.search_text`, and `workspace.write_text` behind
-the shared [`Files`/`Access` contract](../../apps/host-blood/src/workspace/contract.blood).
+the shared [`Files`/`Access` contract](../../apps/host-blood/src/toolkits/workspace/contract.blood).
 Every call takes its `RunScope` and Project from the turn, asks `Access` for the
 grant, and never derives either from script arguments. A stale attempt and an
 ungranted Project are refused before the filesystem is touched.
 
-Path policy lives in [paths.blood](../../apps/host-blood/src/workspace/paths.blood):
+Path policy lives in [paths.blood](../../apps/host-blood/src/toolkits/workspace/paths.blood):
 a request is a plain relative spelling (no `..`, absolute path, `.`, empty or
 doubled component, NUL, or `.git`), and the resolved path must still sit under the
 canonical mount root. A symbolic link out of the mount is refused on read, on
@@ -281,8 +287,8 @@ read-only grant, a replaced path, or a non-directory parent leaves the target
 unchanged and no temporary sibling behind. `write_text` rechecks the attempt and
 re-resolves the path immediately before the effect.
 
-Focused checks: `blood test src/workspace/__test__/paths_tests.blood` (4) and
-`blood test src/workspace/__test__/files_tests.blood` (10), both against real
+Focused checks: `blood test src/toolkits/workspace/__test__/paths_tests.blood` (4) and
+`blood test src/toolkits/workspace/__test__/files_tests.blood` (10), both against real
 disposable worktrees. The binding shapes, bounds, failure codes, and the
 filesystem limits for race-safe containment are in the
 [binding handoff](briefs/specify/workspace-bindings.md). Gaps for integration:

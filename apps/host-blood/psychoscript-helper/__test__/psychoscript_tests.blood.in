@@ -1,4 +1,4 @@
-namespace host_blood.codemode
+namespace host_blood.toolkits.codemode
 
 // The embedded runtime is verified as a Host would see it: real JavaScript, one awaited binding,
 // a JSON result, and a catalog that is the only authority the script has. Every case runs in the

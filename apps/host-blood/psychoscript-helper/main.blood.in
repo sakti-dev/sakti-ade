@@ -1,4 +1,4 @@
-namespace host_blood.codemode
+namespace host_blood.toolkits.codemode
 
 priv fn read_frame() -> str needs { std.sys.Stdio } fails { RuntimeError } {
     let bytes = std.bytes.Bytes.with_capacity(4096)

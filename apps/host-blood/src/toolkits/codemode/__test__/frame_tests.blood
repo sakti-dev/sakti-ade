@@ -1,4 +1,4 @@
-namespace host_blood.codemode
+namespace host_blood.toolkits.codemode
 
 // The wire between the Host and one disposable helper process is verified at its boundary: the
 // frame codec, the ledger that keeps call correlation, and the deadline and cancellation that

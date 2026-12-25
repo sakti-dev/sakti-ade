@@ -1,12 +1,12 @@
 # Scoped workspace tools: binding handoff
 
-Implementation: [`apps/host-blood/src/workspace/`](../../../../apps/host-blood/src/workspace/).
-Shared contract: [contract.blood](../../../../apps/host-blood/src/workspace/contract.blood)
+Implementation: [`apps/host-blood/src/toolkits/workspace/`](../../../../apps/host-blood/src/toolkits/workspace/).
+Shared contract: [contract.blood](../../../../apps/host-blood/src/toolkits/workspace/contract.blood)
 (owned by integration; unchanged by this lane).
 
-This lane implements [`Files.Host`](../../../../apps/host-blood/src/workspace/files.blood), the
+This lane implements [`Files.Host`](../../../../apps/host-blood/src/toolkits/workspace/files.blood), the
 only place `workspace.read_text`, `workspace.search_text`, and `workspace.write_text` are served,
-plus the [`paths`](../../../../apps/host-blood/src/workspace/paths.blood) policy all three share.
+plus the [`paths`](../../../../apps/host-blood/src/toolkits/workspace/paths.blood) policy all three share.
 The JSON dispatch itself belongs to the integration owner's scoped dispatcher; the shapes below
 are what this lane verified and what a dispatcher should emit.
 
@@ -43,7 +43,7 @@ Every failure is one reply with `ok: false` and
 ```
 
 `code` is `Error.code` and `message` is `Error.message` in
-[files.blood](../../../../apps/host-blood/src/workspace/files.blood); both are exhaustive over the
+[files.blood](../../../../apps/host-blood/src/toolkits/workspace/files.blood); both are exhaustive over the
 contract's `Error`, so a new variant is a compile error until a code and a sentence exist.
 
 | `code` | When |
@@ -178,4 +178,4 @@ generated or reference-only output to reuse. Everything here was written by hand
 contract, the Rust toolkit reference under `apps/host/src/toolkits/workspace/`, and the Blood
 0.0.23 `std` signatures read through `blood map`/`blood show`. The only mechanical assistance was
 `sed`/`perl` in-place fixes for the compiler's own refusals (`needs`/`fails` order, `mut` call
-sites, needless clones), each followed by a full `blood test src/workspace` run.
+sites, needless clones), each followed by a full `blood test src/toolkits/workspace` run.

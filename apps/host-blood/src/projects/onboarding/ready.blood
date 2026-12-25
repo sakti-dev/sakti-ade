@@ -1,4 +1,4 @@
-namespace host_blood.codemode
+namespace host_blood.projects.onboarding
 
 /// `onboarding.ready` as the Code Mode binding sees it. The shape and the validation cues
 /// follow `apps/host/src/projects/onboarding/codemode.rs`; the Host still owns the draft, the
@@ -34,33 +34,33 @@ pub const MAX_SUMMARY_BYTES: u64 = 8192u64
 pub const MAX_HANDOFF_BYTES: u64 = 16_384u64
 pub const WORKFLOW_GROUPS: u64 = 4u64
 
-fn text_field(c: std.json.Cursor, key: str) -> str fails { ReadyError, RuntimeError } {
-    match c_opt_str(c, key)? {
+fn text_field(c: std.json.Cursor, key: str) -> str fails { ReadyError, std.json.Bad } {
+    match c.opt_str(key)? {
         .Some(v) => v,
         .None => fail .Shape,
     }
 }
 
-fn flag_field(c: std.json.Cursor, key: str) -> bool fails { RuntimeError } {
-    match c_opt_bool(c, key)? {
+fn flag_field(c: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    match c.opt_bool(key)? {
         .Some(v) => v,
         .None => false,
     }
 }
 /// One `[str, ...]` group of the four workflow_skills lists.
-fn skill_group(col: std.json.Cursor) -> Vec<str> fails { ReadyError, RuntimeError } {
-    if c_kind(col)? != .Array {
+fn skill_group(col: std.json.Cursor) -> Vec<str> fails { ReadyError, std.json.Bad } {
+    if col.kind()? != .Array {
         fail .WorkflowSkills
     }
     let out: Vec<str> = []
     let it: std.json.Cursor = col
     loop {
-        match c_next_elem(mut it)? {
+        match it.next_elem()? {
             .Some(elem) => {
-                if c_kind(elem)? != .Str {
+                if elem.kind()? != .Str {
                     fail .WorkflowSkills
                 }
-                out.push(c_as_str(elem)?)
+                out.push(elem.as_str()?)
             }
             .None => break,
         }
@@ -68,18 +68,18 @@ fn skill_group(col: std.json.Cursor) -> Vec<str> fails { ReadyError, RuntimeErro
     out
 }
 
-fn workflow_field(c: std.json.Cursor) -> Vec<Vec<str>> fails { ReadyError, RuntimeError } {
-    let col: std.json.Cursor = match c_opt_field(c, "workflow_skills")? {
+fn workflow_field(c: std.json.Cursor) -> Vec<Vec<str>> fails { ReadyError, std.json.Bad } {
+    let col: std.json.Cursor = match c.opt_field("workflow_skills")? {
         .Some(v) => v,
         .None => fail .WorkflowSkills,
     }
-    if c_kind(col)? != .Array {
+    if col.kind()? != .Array {
         fail .WorkflowSkills
     }
     let groups: Vec<Vec<str>> = []
     let it: std.json.Cursor = col
     loop {
-        match c_next_elem(mut it)? {
+        match it.next_elem()? {
             .Some(elem) => groups.push(skill_group(elem)?),
             .None => break,
         }
@@ -92,13 +92,13 @@ fn workflow_field(c: std.json.Cursor) -> Vec<Vec<str>> fails { ReadyError, Runti
 
 /// Strict argument parsing: unknown members are refused instead of ignored, matching
 /// `#[serde(deny_unknown_fields)]` on the Rust handler.
-fn parse_fields(args_json: str) -> ReadyIntent fails { ReadyError, RuntimeError } {
+fn parse_fields(args_json: str) -> ReadyIntent fails { ReadyError, std.json.Bad } {
     if args_json.len() > 1_048_576u64 {
         fail .Shape
     }
     let src: Vec<u8> = std.bytes.of_str(args_json)
     let c: std.json.Cursor = std.json.Cursor.new(src)
-    if c_kind(c)? != .Object {
+    if c.kind()? != .Object {
         fail .Shape
     }
     let summary: str = text_field(c, "summary")?
@@ -108,7 +108,7 @@ fn parse_fields(args_json: str) -> ReadyIntent fails { ReadyError, RuntimeError 
     let validate_only: bool = flag_field(c, "validate_only")?
     let it: std.json.Cursor = c
     loop {
-        match c_next_field(mut it)? {
+        match it.next_field()? {
             .Some(field) => {
                 let known: bool = field.key_eq("summary")
                     || field.key_eq("captain_handoff")
@@ -140,10 +140,7 @@ pub fn parse_ready_intent(args_json: str) -> ReadyIntent fails { ReadyError } {
         ReadyError.Summary { .. } => fail .Summary,
         ReadyError.Handoff { .. } => fail .Handoff,
         ReadyError.WorkflowSkills { .. } => fail .WorkflowSkills,
-        RuntimeError.Unavailable { .. } => fail .Shape,
-        RuntimeError.InvalidFrame { .. } => fail .Shape,
-        RuntimeError.TimedOut { .. } => fail .Shape,
-        RuntimeError.Cancelled { .. } => fail .Shape,
+        std.json.Bad { .. } => fail .Shape,
     }
 }
 
@@ -173,8 +170,8 @@ pub enum StageError {
 /// is the only way a stale turn can be refused. `inspect` freezes the draft's changed files
 /// without recording anything, so `validate_only` can report them and leave the review alone.
 pub service ReviewGate {
-    fn inspect(scope: RunScope) -> Vec<str> fails { StageError }
-    fn stage(scope: RunScope, intent: ReadyIntent) -> Vec<str> fails { StageError }
+    fn inspect(scope: host_blood.toolkits.codemode.RunScope) -> Vec<str> fails { StageError }
+    fn stage(scope: host_blood.toolkits.codemode.RunScope, intent: ReadyIntent) -> Vec<str> fails { StageError }
 }
 
 /// A turn records at most one decision; a second `onboarding.ready` cannot replace it.
@@ -204,13 +201,13 @@ pub fn staged(changed_files: Vec<str>) -> str {
 }
 
 /// What a scope mismatch means: the intent belongs to a turn the coordinator is not running.
-pub fn stale(scope: RunScope, active: RunScope) -> bool {
+pub fn stale(scope: host_blood.toolkits.codemode.RunScope, active: host_blood.toolkits.codemode.RunScope) -> bool {
     scope.mission_id != active.mission_id || scope.attempt_id != active.attempt_id
 }
 
 /// The only route from a validated intent to a staged review. `validate_only` inspects and
 /// returns without touching the review, so a validated call can never change what is staged.
-pub fn decide(decided: TurnDecision, scope: RunScope, active: RunScope, intent: ReadyIntent) -> str needs { ReviewGate } fails { StageError } {
+pub fn decide(decided: TurnDecision, scope: host_blood.toolkits.codemode.RunScope, active: host_blood.toolkits.codemode.RunScope, intent: ReadyIntent) -> str needs { ReviewGate } fails { StageError } {
     if decided.decided {
         return already_staged("A review was already staged this turn. This call did not replace it. To revise it, wait for the next user message.")
     }

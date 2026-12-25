@@ -1,4 +1,4 @@
-namespace host_blood.codemode
+namespace host_blood.projects.onboarding
 
 // `onboarding.ready` is verified at the seam the coordinator owns: the intent must be exactly
 // the Rust handler's shape, a stale turn can never stage, and `validate_only` inspects without
@@ -9,8 +9,8 @@ priv const READY_MISSION: str = "mission-1"
 priv const READY_ATTEMPT: str = "attempt-1"
 priv const READY_STALE: str = "attempt-0"
 
-priv fn ready_scope(attempt: str) -> RunScope {
-    RunScope { mission_id: READY_MISSION, attempt_id: attempt.clone() }
+priv fn ready_scope(attempt: str) -> host_blood.toolkits.codemode.RunScope {
+    host_blood.toolkits.codemode.RunScope { mission_id: READY_MISSION, attempt_id: attempt.clone() }
 }
 
 priv fn ready_args(extra: str) -> str {
@@ -24,11 +24,11 @@ priv fn ready_files() -> Vec<str> {
 }
 
 /// A gate that only stages when a test allows it, and only for the active attempt.
-pub layer Gate(files: Vec<str>, active: RunScope, stage_allowed: bool): ReviewGate {
-    fn inspect(_scope: RunScope) -> Vec<str> {
+pub layer Gate(files: Vec<str>, active: host_blood.toolkits.codemode.RunScope, stage_allowed: bool): ReviewGate {
+    fn inspect(_scope: host_blood.toolkits.codemode.RunScope) -> Vec<str> {
         files.clone()
     }
-    fn stage(scope: RunScope, intent: ReadyIntent) -> Vec<str> fails { StageError } {
+    fn stage(scope: host_blood.toolkits.codemode.RunScope, intent: ReadyIntent) -> Vec<str> fails { StageError } {
         if !stage_allowed {
             fail .Unavailable
         }
@@ -107,7 +107,7 @@ test "ready: the approved draft stages once and a second call cannot replace it"
 }
 
 test "ready: a scope difference in the Mission alone is stale too" {
-    assert stale(RunScope { mission_id: "m1", attempt_id: "a" }, RunScope { mission_id: "m2", attempt_id: "a" })
-    assert stale(RunScope { mission_id: "m1", attempt_id: "a" }, RunScope { mission_id: "m1", attempt_id: "b" })
-    assert !stale(RunScope { mission_id: "m1", attempt_id: "a" }, RunScope { mission_id: "m1", attempt_id: "a" })
+    assert stale(host_blood.toolkits.codemode.RunScope { mission_id: "m1", attempt_id: "a" }, host_blood.toolkits.codemode.RunScope { mission_id: "m2", attempt_id: "a" })
+    assert stale(host_blood.toolkits.codemode.RunScope { mission_id: "m1", attempt_id: "a" }, host_blood.toolkits.codemode.RunScope { mission_id: "m1", attempt_id: "b" })
+    assert !stale(host_blood.toolkits.codemode.RunScope { mission_id: "m1", attempt_id: "a" }, host_blood.toolkits.codemode.RunScope { mission_id: "m1", attempt_id: "a" })
 }

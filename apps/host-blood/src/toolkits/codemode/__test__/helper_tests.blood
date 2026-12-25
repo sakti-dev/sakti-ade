@@ -1,4 +1,4 @@
-namespace host_blood.codemode
+namespace host_blood.toolkits.codemode
 
 // One script per run, and a Host-side deadline that outranks whatever the runtime reports.
 // The fake runtimes here stand in for the embedded VM so the lifecycle is checked without

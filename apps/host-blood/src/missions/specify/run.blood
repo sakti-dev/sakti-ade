@@ -18,12 +18,12 @@ priv layer SpecifyRoot(path: str): host_blood.projects.onboarding.DraftRoot {
     fn directory_name() -> str { "specify-worktrees" }
 }
 
-priv layer TurnAccess(mount: MountConfig): host_blood.workspace.Access needs { Store } {
-    fn mount(scope: host_blood.codemode.RunScope, project_id: str) -> host_blood.workspace.Mount fails { host_blood.workspace.Error } {
+priv layer TurnAccess(mount: MountConfig): host_blood.toolkits.workspace.Access needs { Store } {
+    fn mount(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
         if project_id != mount.project_id { fail .UnknownProject }
-        let turn = Store.turn(scope.mission_id, scope.attempt_id) ?? fail host_blood.workspace.Error.StaleAttempt
+        let turn = Store.turn(scope.mission_id, scope.attempt_id) ?? fail host_blood.toolkits.workspace.Error.StaleAttempt
         if turn.state != .Running { fail .StaleAttempt }
-        host_blood.workspace.Mount { project_id: project_id.clone(), worktree_root: mount.path.clone(), can_write: true }
+        host_blood.toolkits.workspace.Mount { project_id: project_id.clone(), worktree_root: mount.path.clone(), can_write: true }
     }
 }
 
@@ -47,35 +47,35 @@ priv struct WriteArgs {
     pub text: str,
 }
 
-priv fn ok(value: str) -> host_blood.codemode.ToolReply {
-    host_blood.codemode.ToolReply { ok: true, result_json: value.clone() }
+priv fn ok(value: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply { ok: true, result_json: value.clone() }
 }
 
-priv fn refused(code: str) -> host_blood.codemode.ToolReply {
-    host_blood.codemode.ToolReply { ok: false, result_json: "{\"code\":${std.json.encode(code)}}" }
+priv fn refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":${std.json.encode(code)}}" }
 }
 
-priv layer SpecifyTools: host_blood.codemode.ToolDispatcher needs { Specify, host_blood.workspace.Files } {
-    fn invoke(scope: host_blood.codemode.RunScope, call: host_blood.codemode.ToolCall) -> host_blood.codemode.ToolReply {
+priv layer SpecifyTools: host_blood.toolkits.codemode.ToolDispatcher needs { Specify, host_blood.toolkits.workspace.Files } {
+    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
         match call.name {
             "workspace.read_text" => {
                 let input = std.json.decode<FileArgs>(call.args_json) ?? return refused("invalid_request")
-                let value = host_blood.workspace.Files.read_text(scope, input.project, input.path) catch {
-                    error => return refused(host_blood.workspace.Error.code(error)),
+                let value = host_blood.toolkits.workspace.Files.read_text(scope, input.project, input.path) catch {
+                    error => return refused(host_blood.toolkits.workspace.Error.code(error)),
                 }
                 ok("{\"path\":${std.json.encode(input.path)},\"bytes\":${value.len()},\"text\":${std.json.encode(value)}}")
             },
             "workspace.search_text" => {
                 let input = std.json.decode<SearchArgs>(call.args_json) ?? return refused("invalid_request")
-                let value = host_blood.workspace.Files.search_text(scope, input.project, input.query) catch {
-                    error => return refused(host_blood.workspace.Error.code(error)),
+                let value = host_blood.toolkits.workspace.Files.search_text(scope, input.project, input.query) catch {
+                    error => return refused(host_blood.toolkits.workspace.Error.code(error)),
                 }
                 ok("{\"paths\":${std.json.encode(value)}}")
             },
             "workspace.write_text" => {
                 let input = std.json.decode<WriteArgs>(call.args_json) ?? return refused("invalid_request")
-                host_blood.workspace.Files.write_text(scope, input.project, input.path, input.previous, input.text) catch {
-                    error => return refused(host_blood.workspace.Error.code(error)),
+                host_blood.toolkits.workspace.Files.write_text(scope, input.project, input.path, input.previous, input.text) catch {
+                    error => return refused(host_blood.toolkits.workspace.Error.code(error)),
                 }
                 ok("{\"path\":${std.json.encode(input.path)},\"bytes\":${input.text.len()}}")
             },
@@ -106,10 +106,10 @@ priv fn prepare_mount(db: str, mission_id: str) -> MountConfig needs {
 }
 
 priv fn run_agent(job: QueuedJob, turn: TurnRecord, binding: str) -> Terminal needs {
-    Store, host_blood.agents.Adapter, host_blood.agents.AcpReply, host_blood.codemode.ProviderCodeMode, std.sys.Clock
+    Store, host_blood.agents.Adapter, host_blood.agents.AcpReply, host_blood.toolkits.codemode.ProviderCodeMode, std.sys.Clock
 } {
-    let scope = host_blood.codemode.RunScope { mission_id: job.mission_id.clone(), attempt_id: job.turn_id.clone() }
-    let grant = host_blood.codemode.TurnGrant {
+    let scope = host_blood.toolkits.codemode.RunScope { mission_id: job.mission_id.clone(), attempt_id: job.turn_id.clone() }
+    let grant = host_blood.toolkits.codemode.TurnGrant {
         scope, tools: ["workspace.read_text", "workspace.search_text", "workspace.write_text", "specify.propose"], timeout_ms: 3000,
     }
     let run_id = host_blood.agents.Adapter.start(host_blood.agents.RunRequest {
@@ -170,8 +170,8 @@ priv fn run_job(config: RunConfig, job: QueuedJob, turn: TurnRecord) -> Terminal
     let id = std.Uuid.v4() ?? return .Failed { code: "harness_failed" }
     provide {
         host_blood.agents.Vibe(config.program, ["acp"], config.cwd),
-        TurnAccess(mount), host_blood.workspace.Files.Host, SpecifyTools,
-        host_blood.codemode.NoCancellation, host_blood.codemode.ProcessRuntime(config.helper), host_blood.agents.Granted
+        TurnAccess(mount), host_blood.toolkits.workspace.Files.Host, SpecifyTools,
+        host_blood.toolkits.codemode.NoCancellation, host_blood.toolkits.codemode.ProcessRuntime(config.helper), host_blood.agents.Granted
     } {
         run_agent(job, turn, std.Uuid.text(id))
     }

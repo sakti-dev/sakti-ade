@@ -1,4 +1,4 @@
-namespace host_blood.codemode
+namespace host_blood.toolkits.codemode
 
 /// The fake-ACP smoke driver for the combined test. It runs real JavaScript in the pinned
 /// PsychoScript runtime, binds only `onboarding.ready` for the active turn, and prints what the
@@ -60,12 +60,12 @@ pub fn onboarding_catalog() -> Vec<str> {
 
 /// The `ReviewGate` the coordinator stages through. It holds the changed files the Host
 /// computed and records nothing durable, so a test can assert on the reply alone.
-pub layer FakeReviewGate(files: Vec<str>, stage_scope: RunScope): ReviewGate {
+pub layer FakeReviewGate(files: Vec<str>, stage_scope: RunScope): host_blood.projects.onboarding.ReviewGate {
     fn inspect(_scope: RunScope) -> Vec<str> {
         files.clone()
     }
-    fn stage(scope: RunScope, intent: ReadyIntent) -> Vec<str> fails { StageError } {
-        if stale(scope, stage_scope) {
+    fn stage(scope: RunScope, intent: host_blood.projects.onboarding.ReadyIntent) -> Vec<str> fails { host_blood.projects.onboarding.StageError } {
+        if host_blood.projects.onboarding.stale(scope, stage_scope) {
             fail .StaleAttempt
         }
         if files.len() == 0u64 && !intent.allow_no_changes {
@@ -75,9 +75,9 @@ pub layer FakeReviewGate(files: Vec<str>, stage_scope: RunScope): ReviewGate {
     }
 }
 
-fn stage_attempt(decided: bool, scope: RunScope, active: RunScope, intent: ReadyIntent) -> Result<str, StageError> {
+fn stage_attempt(decided: bool, scope: RunScope, active: RunScope, intent: host_blood.projects.onboarding.ReadyIntent) -> Result<str, host_blood.projects.onboarding.StageError> {
     provide { FakeReviewGate(fake_changed_files(), active) } {
-        try decide(TurnDecision { decided: decided }, scope, active, intent)
+        try host_blood.projects.onboarding.decide(host_blood.projects.onboarding.TurnDecision { decided: decided }, scope, active, intent)
     }
 }
 
@@ -92,29 +92,29 @@ pub layer FakeCoordinator(active: RunScope, decided: bool): ToolDispatcher needs
                 result_json: "{\"code\":\"precondition_failed\",\"reason\":\"Unknown onboarding binding.\"}",
             }
         }
-        if stale(scope, active) {
+        if host_blood.projects.onboarding.stale(scope, active) {
             return ToolReply {
                 ok: true,
-                result_json: rejected("This onboarding turn is no longer the active turn, so no review was staged."),
+                result_json: host_blood.projects.onboarding.rejected("This onboarding turn is no longer the active turn, so no review was staged."),
             }
         }
-        let parsed: Result<ReadyIntent, ReadyError> = try parse_ready_intent(call.args_json)
-        let intent: ReadyIntent = match parsed {
+        let parsed: Result<host_blood.projects.onboarding.ReadyIntent, host_blood.projects.onboarding.ReadyError> = try host_blood.projects.onboarding.parse_ready_intent(call.args_json)
+        let intent: host_blood.projects.onboarding.ReadyIntent = match parsed {
             .Ok(v) => v,
-            .Err(e) => return ToolReply { ok: true, result_json: rejected(ReadyError.reason(e)) },
+            .Err(e) => return ToolReply { ok: true, result_json: host_blood.projects.onboarding.rejected(host_blood.projects.onboarding.ReadyError.reason(e)) },
         }
-        let checked: Result<(), ReadyError> = try intent.validate()
+        let checked: Result<(), host_blood.projects.onboarding.ReadyError> = try intent.validate()
         match checked {
             .Ok(_) => {}
-            .Err(e) => return ToolReply { ok: true, result_json: rejected(ReadyError.reason(e)) },
+            .Err(e) => return ToolReply { ok: true, result_json: host_blood.projects.onboarding.rejected(host_blood.projects.onboarding.ReadyError.reason(e)) },
         }
-        let decided_now: Result<str, StageError> = stage_attempt(decided, scope, active, intent)
+        let decided_now: Result<str, host_blood.projects.onboarding.StageError> = stage_attempt(decided, scope, active, intent)
         let reply: str = match decided_now {
             .Ok(text) => text,
-            .Err(.StaleAttempt) => rejected("This onboarding turn is no longer the active turn, so no review was staged."),
-            .Err(.NoChanges) => rejected("No Git changes. Only pass allow_no_changes for an explicit user choice to keep the existing setup."),
-            .Err(.AlreadyStaged) => already_staged("A review was already staged this turn. This call did not replace it."),
-            .Err(.Unavailable) => rejected("The onboarding draft is unavailable."),
+            .Err(.StaleAttempt) => host_blood.projects.onboarding.rejected("This onboarding turn is no longer the active turn, so no review was staged."),
+            .Err(.NoChanges) => host_blood.projects.onboarding.rejected("No Git changes. Only pass allow_no_changes for an explicit user choice to keep the existing setup."),
+            .Err(.AlreadyStaged) => host_blood.projects.onboarding.already_staged("A review was already staged this turn. This call did not replace it."),
+            .Err(.Unavailable) => host_blood.projects.onboarding.rejected("The onboarding draft is unavailable."),
         }
         ToolReply { ok: true, result_json: reply.clone() }
     }

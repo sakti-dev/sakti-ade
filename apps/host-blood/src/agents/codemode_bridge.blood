@@ -3,7 +3,7 @@ namespace host_blood.agents
 /// The ACP Code Mode bridge: one provider turn discovers the Host-issued
 /// catalog, then runs JavaScript under a correlated provider call ID.
 ///
-/// Authority lives in [[host_blood.codemode.TurnGrant]] and nowhere else. The
+/// Authority lives in [[host_blood.toolkits.codemode.TurnGrant]] and nowhere else. The
 /// provider supplies a correlation ID and script text; the binding, session,
 /// scope, catalog and timeout all come from the Host. A forged `mission_id`,
 /// `attempt_id`, `scope` or `tools` member in provider arguments is refused
@@ -225,7 +225,7 @@ priv fn id_token(c: std.json.Cursor) -> Option<str> {
 /// Recover the call ID from a frame this bridge otherwise refuses, so even a
 /// forged call is answered under the provider's own ID.
 pub fn frame_call_id(frame: str) -> Option<str> {
-    if frame.len() > host_blood.codemode.MAX_FRAME_BYTES {
+    if frame.len() > host_blood.toolkits.codemode.MAX_FRAME_BYTES {
         return .None
     }
     let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(frame))
@@ -239,7 +239,7 @@ pub fn frame_call_id(frame: str) -> Option<str> {
 /// can handle it, but a malformed object is a refusal: this bridge cannot tell
 /// which request it was and will not guess.
 pub fn parse_inbound(list_method: str, call_method: str, frame: str) -> Inbound fails { BridgeError } {
-    if frame.len() > host_blood.codemode.MAX_FRAME_BYTES {
+    if frame.len() > host_blood.toolkits.codemode.MAX_FRAME_BYTES {
         fail .TooLarge
     }
     let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(frame))
@@ -366,7 +366,7 @@ pub fn discovery_frame(call_id: str, tools: Vec<str>) -> str {
 
 /// The call answer in the same `content`/`isError` shape the Host MCP bridge
 /// returns, so a provider that reads either transport sees one result body.
-pub fn result_frame(call_id: str, reply: host_blood.codemode.ToolReply) -> str {
+pub fn result_frame(call_id: str, reply: host_blood.toolkits.codemode.ToolReply) -> str {
     let is_error: str = if reply.ok { "false" } else { "true" }
     "{\"jsonrpc\":\"2.0\",\"id\":${call_id},\"result\":{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(reply.result_json)}}],\"isError\":${is_error}}}"
 }
@@ -409,7 +409,7 @@ priv fn fence(t: TurnTransport, session_id: str, binding: str) -> () fails { Bri
 /// `now_ms` is supplied by the caller so a test can drive lease expiry without
 /// sleeping. A refusal is always a JSON-RPC error under the same ID, so the
 /// provider turn keeps going and the script never runs.
-pub fn answer(t: TurnTransport, grant: host_blood.codemode.TurnGrant, move ledger: Ledger, frame: str, now_ms: u64) -> Answered needs { host_blood.codemode.ProviderCodeMode } {
+pub fn answer(t: TurnTransport, grant: host_blood.toolkits.codemode.TurnGrant, move ledger: Ledger, frame: str, now_ms: u64) -> Answered needs { host_blood.toolkits.codemode.ProviderCodeMode } {
     ledger.expire(now_ms)
     let parsed: Result<Inbound, BridgeError> = try parse_inbound(t.list_method, t.call_method, frame)
     let inbound: Inbound = match parsed {
@@ -427,7 +427,7 @@ pub fn answer(t: TurnTransport, grant: host_blood.codemode.TurnGrant, move ledge
             match refused {
                 .Err(error) => refuse(move ledger, call_id, error),
                 .Ok(_) => {
-                    let catalog: host_blood.codemode.Catalog = host_blood.codemode.ProviderCodeMode.catalog(grant)
+                    let catalog: host_blood.toolkits.codemode.Catalog = host_blood.toolkits.codemode.ProviderCodeMode.catalog(grant)
                     let reply: str = discovery_frame(call_id, catalog.tools)
                     Answered { ledger: ledger, frame: reply }
                 }
@@ -437,10 +437,10 @@ pub fn answer(t: TurnTransport, grant: host_blood.codemode.TurnGrant, move ledge
             if session_id != t.session_id || !code_size_ok(code) {
                 return Answered { ledger: ledger, frame: "" }
             }
-            let call: host_blood.codemode.ProviderScriptCall = host_blood.codemode.ProviderScriptCall {
+            let call: host_blood.toolkits.codemode.ProviderScriptCall = host_blood.toolkits.codemode.ProviderScriptCall {
                 call_id: "legacy", code: code,
             }
-            let _ = host_blood.codemode.ProviderCodeMode.run(grant, call)
+            let _ = host_blood.toolkits.codemode.ProviderCodeMode.run(grant, call)
             Answered { ledger: ledger, frame: "" }
         }
         .Call { call_id, session_id, binding, code } => {
@@ -459,10 +459,10 @@ pub fn answer(t: TurnTransport, grant: host_blood.codemode.TurnGrant, move ledge
             match opened {
                 .Err(error) => refuse(move ledger, call_id, error),
                 .Ok(_) => {
-                    let call: host_blood.codemode.ProviderScriptCall = host_blood.codemode.ProviderScriptCall {
+                    let call: host_blood.toolkits.codemode.ProviderScriptCall = host_blood.toolkits.codemode.ProviderScriptCall {
                         call_id: call_id.clone(), code: code,
                     }
-                    let reply: host_blood.codemode.ToolReply = host_blood.codemode.ProviderCodeMode.run(grant, call)
+                    let reply: host_blood.toolkits.codemode.ToolReply = host_blood.toolkits.codemode.ProviderCodeMode.run(grant, call)
                     ledger.settle(call_id)
                     let answer: str = result_frame(call_id, reply)
                     Answered { ledger: ledger, frame: answer }
@@ -481,34 +481,34 @@ priv fn refuse(move ledger: Ledger, call_id: str, error: BridgeError) -> Answere
 /// from the grant's own scope, tools and timeout. The provider contributes only
 /// `code` and its correlation ID, so there is no argument that could change what
 /// the runtime is allowed to reach.
-pub layer Granted: host_blood.codemode.ProviderCodeMode needs {
-    host_blood.codemode.Runtime, host_blood.codemode.Cancellation, std.sys.Clock
+pub layer Granted: host_blood.toolkits.codemode.ProviderCodeMode needs {
+    host_blood.toolkits.codemode.Runtime, host_blood.toolkits.codemode.Cancellation, std.sys.Clock
 } {
-    fn catalog(grant: host_blood.codemode.TurnGrant) -> host_blood.codemode.Catalog {
-        match try host_blood.codemode.catalog_of(grant.tools) {
+    fn catalog(grant: host_blood.toolkits.codemode.TurnGrant) -> host_blood.toolkits.codemode.Catalog {
+        match try host_blood.toolkits.codemode.catalog_of(grant.tools) {
             .Ok(catalog) => catalog,
-            .Err(_) => host_blood.codemode.Catalog.empty(),
+            .Err(_) => host_blood.toolkits.codemode.Catalog.empty(),
         }
     }
 
-    fn run(grant: host_blood.codemode.TurnGrant, call: host_blood.codemode.ProviderScriptCall) -> host_blood.codemode.ToolReply {
-        let catalog: host_blood.codemode.Catalog = match try host_blood.codemode.catalog_of(grant.tools) {
+    fn run(grant: host_blood.toolkits.codemode.TurnGrant, call: host_blood.toolkits.codemode.ProviderScriptCall) -> host_blood.toolkits.codemode.ToolReply {
+        let catalog: host_blood.toolkits.codemode.Catalog = match try host_blood.toolkits.codemode.catalog_of(grant.tools) {
             .Ok(value) => value,
-            .Err(_) => return host_blood.codemode.ToolReply { ok: false, result_json: "{\"code\":\"unknown_tool\"}" },
+            .Err(_) => return host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"unknown_tool\"}" },
         }
-        let script: host_blood.codemode.Script = host_blood.codemode.Script {
+        let script: host_blood.toolkits.codemode.Script = host_blood.toolkits.codemode.Script {
             scope: grant.scope.clone(),
             code: call.code.clone(),
             tools: catalog.tools,
             timeout_ms: grant.timeout_ms,
         }
-        let report: host_blood.codemode.RunReport = host_blood.codemode.run_one(script)
+        let report: host_blood.toolkits.codemode.RunReport = host_blood.toolkits.codemode.run_one(script)
         match report.status {
-            .Completed => host_blood.codemode.ToolReply { ok: true, result_json: report.result_json },
-            .Failed => host_blood.codemode.ToolReply { ok: false, result_json: report.result_json },
-            .TimedOut => host_blood.codemode.ToolReply { ok: false, result_json: "{\"code\":\"timed_out\"}" },
-            .Cancelled => host_blood.codemode.ToolReply { ok: false, result_json: "{\"code\":\"cancelled\"}" },
-            .InvalidReply => host_blood.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_reply\"}" },
+            .Completed => host_blood.toolkits.codemode.ToolReply { ok: true, result_json: report.result_json },
+            .Failed => host_blood.toolkits.codemode.ToolReply { ok: false, result_json: report.result_json },
+            .TimedOut => host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"timed_out\"}" },
+            .Cancelled => host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"cancelled\"}" },
+            .InvalidReply => host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_reply\"}" },
         }
     }
 }

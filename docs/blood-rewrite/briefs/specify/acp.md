@@ -1,7 +1,7 @@
 # ACP Code Mode bridge
 
 Read the [wave boundaries](README.md#integration-boundaries) and
-[ProviderCodeMode contract](../../../../apps/host-blood/src/codemode/provider_contract.blood).
+[ProviderCodeMode contract](../../../../apps/host-blood/src/toolkits/codemode/provider_contract.blood).
 Own `apps/host-blood/src/agents/codemode_bridge.blood` and its colocated
 tests. Request shared Vibe adapter changes in the handoff.
 

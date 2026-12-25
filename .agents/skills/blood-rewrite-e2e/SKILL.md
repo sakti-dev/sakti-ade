@@ -71,3 +71,13 @@ Report the exact commands and results, which artifacts were rebuilt or
 reused, and which scenarios ran through separate processes. Consult
 [PROGRESS.md](../../../docs/blood-rewrite/PROGRESS.md) for outstanding
 production gaps and update it when a slice or verification status changes.
+
+## Refine after a run
+
+Before handing back an E2E run, review user feedback and the actual test
+output. If they reveal a correction useful for future runs, update the
+relevant step in this skill. Examples include an artifact that genuinely
+needed rebuilding, a misleading diagnostic, or a quicker check that
+isolated a failure. Record run-specific results in the progress log.
+Keep the skill as-is when the guidance already fits. Recheck changed
+commands and links before reporting the update.
