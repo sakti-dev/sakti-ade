@@ -1,0 +1,650 @@
+namespace host_blood.missions.work_slices
+
+/// Additive Host-schema tables this adapter owns.
+///
+/// The slice row is the single-slice state machine for this wave: one row per
+/// Build, one attempt fence, and the preserved Worker result. Attempt rows keep
+/// the identity of every claim so a restart can interrupt one exactly once
+/// without losing it. Graph traversal (`sakti_scheduler::schedule`) stays with
+/// the Rust reference until a later port; only `Pending`, `Starting`/`Running`,
+/// and `AwaitingIntegration`/`Integrated` matter here, mapped onto
+/// [[State.Queued]], [[State.Running]], and [[State.AwaitingIntegration]].
+///
+/// The store never creates or migrates schema. A fixture or the Host migration
+/// applies this DDL, exactly as the Project and Plan stores rely on a prepared
+/// database. Slice activity reuses the Host's `chat_stream_events` journal with
+/// the `worker` scope, the Build as its conversation, and the attempt as its
+/// turn.
+pub const SLICES_SQLITE_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS work_slices (
+    sequence INTEGER PRIMARY KEY,
+    build_id TEXT NOT NULL UNIQUE REFERENCES build_authorizations(build_id),
+    slice_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN
+        ('queued','running','awaiting_integration','failed','interrupted')),
+    attempt_id TEXT,
+    error_code TEXT,
+    diff_paths TEXT,
+    diff_patch TEXT,
+    created_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    CHECK((state='queued') = (attempt_id IS NULL)),
+    CHECK((state='awaiting_integration') = (diff_patch IS NOT NULL)),
+    CHECK(state NOT IN ('failed','interrupted') OR error_code IS NOT NULL)
+);
+CREATE TABLE IF NOT EXISTS work_slice_attempts (
+    attempt_id TEXT PRIMARY KEY,
+    build_id TEXT NOT NULL REFERENCES work_slices(build_id),
+    slice_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('active','finished','failed','interrupted')),
+    started_ms INTEGER NOT NULL,
+    ended_ms INTEGER,
+    CHECK((state='active') = (ended_ms IS NULL))
+);
+CREATE INDEX IF NOT EXISTS work_slice_attempts_by_build
+    ON work_slice_attempts(build_id);
+"""
+
+/// Worker activity identity: one journal per Build, one attempt per turn.
+priv const SLICE_SCOPE: str = "worker"
+priv const EVENT_LIMIT: u64 = 128
+priv const EVENT_LIMIT_MAX: u64 = 256
+priv const ATTEMPT_LIMIT: u64 = 128
+
+priv const SLICE_ROW_QUERY: str =
+    "SELECT build_id,slice_id,project_id,state,attempt_id,error_code,diff_paths,diff_patch
+     FROM work_slices WHERE build_id=?"
+
+/// One stored activity envelope, matching the Rust `CodemodeWsEnvelope`
+/// projection for the Worker events this adapter writes.
+@derive(std.Json)
+priv struct SliceEnvelope {
+    pub seq: u64,
+    pub scope: str,
+    pub id: str,
+    pub turn_id: str,
+    pub ts_ms: u64,
+    pub event: host_blood.conversations.Event,
+}
+
+/// One terminal outcome flattened into its row columns and its event.
+///
+/// Built once from the public [[Outcome]] so the applied and replayed paths
+/// compare the same fields rather than re-matching the caller's value.
+priv struct FinishPlan {
+    pub state: State,
+    pub state_text: str,
+    pub error_code: Option<str>,
+    pub attempt_state: str,
+    pub event_status: str,
+    pub event_error: Option<str>,
+    pub diff: Option<ResultDiff>,
+}
+
+/// Durable [[Slices]] over the Host database.
+///
+/// Every write is one `BEGIN IMMEDIATE` transaction holding the transition and
+/// its activity envelope. A claim is the sole authority to start a Worker: the
+/// `UPDATE … WHERE state='queued'` row check, the attempt row, and the start
+/// event commit together, so two concurrent attempts cannot both win.
+pub layer Slices.Sqlite(db_path: str): Slices needs { std.sys.Fs } {
+    fn materialize(build: host_blood.missions.build.Authorization, ts_ms: u64) -> Slice fails { Error } {
+        store_materialize(db_path, build, ts_ms) catch {
+            Error.InvalidRequest => fail .InvalidRequest,
+            Error.UnknownBuild => fail .UnknownBuild,
+            Error.StaleAttempt => fail .StaleAttempt,
+            _ => fail .StoreUnavailable,
+        }
+    }
+
+    fn claim(build: host_blood.missions.build.Authorization, attempt_id: str, ts_ms: u64) -> Option<Claim> fails { Error } {
+        store_claim(db_path, build, attempt_id, ts_ms) catch {
+            Error.InvalidRequest => fail .InvalidRequest,
+            Error.UnknownBuild => fail .UnknownBuild,
+            Error.StaleAttempt => fail .StaleAttempt,
+            _ => fail .StoreUnavailable,
+        }
+    }
+
+    fn finish(claim: Claim, outcome: Outcome, ts_ms: u64) -> Slice fails { Error } {
+        store_finish(db_path, claim, outcome, ts_ms) catch {
+            Error.InvalidRequest => fail .InvalidRequest,
+            Error.UnknownBuild => fail .UnknownBuild,
+            Error.StaleAttempt => fail .StaleAttempt,
+            _ => fail .StoreUnavailable,
+        }
+    }
+
+    fn recover(ts_ms: u64) -> u64 fails { Error } {
+        store_recover(db_path, ts_ms) catch {
+            Error.InvalidRequest => fail .InvalidRequest,
+            Error.UnknownBuild => fail .UnknownBuild,
+            Error.StaleAttempt => fail .StaleAttempt,
+            _ => fail .StoreUnavailable,
+        }
+    }
+
+    fn view(build_id: str, after_seq: u64, limit: u64) -> Option<View> fails { Error } {
+        store_view(db_path, build_id, after_seq, limit) catch {
+            Error.InvalidRequest => fail .InvalidRequest,
+            Error.UnknownBuild => fail .UnknownBuild,
+            Error.StaleAttempt => fail .StaleAttempt,
+            _ => fail .StoreUnavailable,
+        }
+    }
+}
+
+/// The integration runner's pending-work selector.
+///
+/// Returns the oldest still-queued slice in creation order. Claim it with a
+/// fresh attempt ID through [[Slices.claim]]; a queued row is never a claim.
+pub fn pending_slice(path: str) -> Option<Slice> needs { std.sys.Fs } fails { Error } {
+    let db = bsqlite.Database.open(path) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(
+        "SELECT build_id,slice_id,project_id,state,attempt_id,error_code,diff_paths,diff_patch
+         FROM work_slices WHERE state='queued' ORDER BY sequence LIMIT 1",
+    ) ?? fail Error.StoreUnavailable
+    if rows.is_empty() {
+        return .None
+    }
+    let saved = slice_row(rows, 0)?
+    .Some(saved)
+}
+
+// --- Materializing one slice ------------------------------------------------
+
+priv fn store_materialize(path: str, build: host_blood.missions.build.Authorization, ts_ms: u64) -> Slice needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    require_authorization(build)?
+    store_require_existing(path)?
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> Slice {
+        require_saved_build(mut tx, build.build_id.clone(), build.mission_id.clone(), build.revision)?
+        let existing = tx.query_params(SLICE_ROW_QUERY, [bsqlite.OwnedVal.text(build.build_id.clone())])?
+        if !existing.is_empty() {
+            let saved = slice_row(existing, 0)?
+            match_authorization(saved, build)?
+            return saved
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO work_slices(build_id,slice_id,project_id,state,created_ms,updated_ms)
+             VALUES(?,?,?,'queued',?,?)",
+            [
+                bsqlite.OwnedVal.text(build.build_id.clone()),
+                bsqlite.OwnedVal.text(build.deliverable.id.clone()),
+                bsqlite.OwnedVal.text(build.deliverable.project_id.clone()),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            ],
+        )?
+        let saved = tx.query_params(SLICE_ROW_QUERY, [bsqlite.OwnedVal.text(build.build_id.clone())])?
+        if saved.is_empty() {
+            fail Error.StoreUnavailable
+        }
+        slice_row(saved, 0)?
+    })?
+}
+
+/// Refuse an authorization that cannot name exactly one deliverable.
+priv fn require_authorization(build: host_blood.missions.build.Authorization) -> () fails { Error } {
+    if build.build_id.is_empty() || build.mission_id.is_empty() {
+        fail Error.InvalidRequest
+    }
+    if build.revision == 0 || build.deliverable.id.is_empty() {
+        fail Error.InvalidRequest
+    }
+    if build.deliverable.project_id.is_empty() {
+        fail Error.InvalidRequest
+    }
+}
+
+/// The Build must be durably authorized for the same Mission and revision.
+priv fn require_saved_build(mut db: bsqlite.Database, build_id: str, mission_id: str, revision: u64) -> () needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let rows = db.query_params(
+        "SELECT mission_id,revision FROM build_authorizations WHERE build_id=?",
+        [bsqlite.OwnedVal.text(build_id)],
+    )?
+    if rows.is_empty() {
+        fail Error.UnknownBuild
+    }
+    if text_cell(rows, 0, 0)? != mission_id {
+        fail Error.UnknownBuild
+    }
+    if u64_cell(rows, 0, 1)? != revision {
+        fail Error.UnknownBuild
+    }
+}
+
+/// A saved slice must belong to the same Build, deliverable, and Project.
+priv fn match_authorization(saved: Slice, build: host_blood.missions.build.Authorization) -> () fails { Error } {
+    if saved.build_id != build.build_id {
+        fail Error.InvalidRequest
+    }
+    if saved.slice_id != build.deliverable.id {
+        fail Error.InvalidRequest
+    }
+    if saved.project_id != build.deliverable.project_id {
+        fail Error.InvalidRequest
+    }
+}
+
+// --- Claiming an attempt ----------------------------------------------------
+
+priv fn store_claim(path: str, build: host_blood.missions.build.Authorization, attempt_id: str, ts_ms: u64) -> Option<Claim> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    require_authorization(build)?
+    if attempt_id.is_empty() || attempt_id.len() > ATTEMPT_LIMIT {
+        fail Error.InvalidRequest
+    }
+    store_require_existing(path)?
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<Claim> {
+        require_saved_build(mut tx, build.build_id.clone(), build.mission_id.clone(), build.revision)?
+        let rows = tx.query_params(SLICE_ROW_QUERY, [bsqlite.OwnedVal.text(build.build_id.clone())])?
+        if rows.is_empty() {
+            fail Error.UnknownBuild
+        }
+        let saved = slice_row(rows, 0)?
+        match_authorization(saved, build)?
+        if saved.state == .Running {
+            if saved.attempt_id == .Some(attempt_id.clone()) {
+                return .Some(Claim { build: build.clone(), slice: saved, attempt_id: attempt_id.clone() })
+            }
+            return .None
+        }
+        if saved.state != .Queued {
+            return .None
+        }
+        let claimed = tx.exec_params(
+            "UPDATE work_slices
+             SET state='running',attempt_id=?,error_code=NULL,diff_paths=NULL,diff_patch=NULL,updated_ms=?
+             WHERE build_id=? AND state='queued'",
+            [
+                bsqlite.OwnedVal.text(attempt_id.clone()),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                bsqlite.OwnedVal.text(build.build_id.clone()),
+            ],
+        )?
+        if claimed != 1 {
+            return .None
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO work_slice_attempts(attempt_id,build_id,slice_id,state,started_ms)
+             VALUES(?,?,?,'active',?)",
+            [
+                bsqlite.OwnedVal.text(attempt_id.clone()),
+                bsqlite.OwnedVal.text(build.build_id.clone()),
+                bsqlite.OwnedVal.text(build.deliverable.id.clone()),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            ],
+        )?
+        append_activity(mut tx, build.build_id.clone(), attempt_id.clone(), ts_ms, host_blood.conversations.Event.TurnStarted)?
+        let claimed_rows = tx.query_params(SLICE_ROW_QUERY, [bsqlite.OwnedVal.text(build.build_id.clone())])?
+        if claimed_rows.is_empty() {
+            fail Error.StoreUnavailable
+        }
+        let claimed_slice = slice_row(claimed_rows, 0)?
+        .Some(Claim { build: build.clone(), slice: claimed_slice, attempt_id: attempt_id.clone() })
+    })?
+}
+
+// --- Committing an outcome --------------------------------------------------
+
+priv fn store_finish(path: str, claim: Claim, outcome: Outcome, ts_ms: u64) -> Slice needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    if claim.attempt_id.is_empty() || claim.attempt_id.len() > ATTEMPT_LIMIT {
+        fail Error.InvalidRequest
+    }
+    if claim.build.build_id != claim.slice.build_id {
+        fail Error.InvalidRequest
+    }
+    if claim.build.deliverable.id != claim.slice.slice_id {
+        fail Error.InvalidRequest
+    }
+    let plan = finish_plan(outcome)
+    store_require_existing(path)?
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> Slice {
+        let rows = tx.query_params(SLICE_ROW_QUERY, [bsqlite.OwnedVal.text(claim.build.build_id.clone())])?
+        if rows.is_empty() {
+            fail Error.UnknownBuild
+        }
+        let saved = slice_row(rows, 0)?
+        if saved.slice_id != claim.slice.slice_id {
+            fail Error.InvalidRequest
+        }
+        if saved.attempt_id != .Some(claim.attempt_id.clone()) {
+            fail Error.StaleAttempt
+        }
+        if saved.state != .Running {
+            if outcome_matches(saved, rows, plan.clone())? {
+                return saved
+            }
+            fail Error.StaleAttempt
+        }
+        let (diff_paths, diff_patch) = diff_columns(plan.clone())
+        let updated = tx.exec_params(
+            "UPDATE work_slices
+             SET state=?,error_code=?,diff_paths=?,diff_patch=?,updated_ms=?
+             WHERE build_id=? AND state='running' AND attempt_id=?",
+            [
+                bsqlite.OwnedVal.text(plan.state_text.clone()),
+                optional_param(plan.error_code.clone()),
+                optional_param(diff_paths),
+                optional_param(diff_patch),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                bsqlite.OwnedVal.text(claim.build.build_id.clone()),
+                bsqlite.OwnedVal.text(claim.attempt_id.clone()),
+            ],
+        )?
+        if updated != 1 {
+            fail Error.StaleAttempt
+        }
+        let ended = tx.exec_params(
+            "UPDATE work_slice_attempts SET state=?,ended_ms=? WHERE attempt_id=? AND state='active'",
+            [
+                bsqlite.OwnedVal.text(plan.attempt_state.clone()),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                bsqlite.OwnedVal.text(claim.attempt_id.clone()),
+            ],
+        )?
+        if ended != 1 {
+            fail Error.StaleAttempt
+        }
+        append_activity(
+            mut tx,
+            claim.build.build_id.clone(),
+            claim.attempt_id.clone(),
+            ts_ms,
+            host_blood.conversations.Event.TurnFinished {
+                status: plan.event_status.clone(),
+                error: plan.event_error.clone(),
+            },
+        )?
+        let finished = tx.query_params(SLICE_ROW_QUERY, [bsqlite.OwnedVal.text(claim.build.build_id.clone())])?
+        if finished.is_empty() {
+            fail Error.StoreUnavailable
+        }
+        slice_row(finished, 0)?
+    })?
+}
+
+priv fn finish_plan(outcome: Outcome) -> FinishPlan {
+    match outcome {
+        .Finished(diff) => FinishPlan {
+            state: .AwaitingIntegration,
+            state_text: "awaiting_integration",
+            error_code: .None,
+            attempt_state: "finished",
+            event_status: "completed",
+            event_error: .None,
+            diff: .Some(diff.clone()),
+        },
+        .Failed { code } => FinishPlan {
+            state: .Failed,
+            state_text: "failed",
+            error_code: .Some(code.clone()),
+            attempt_state: "failed",
+            event_status: "failed",
+            event_error: .Some(code.clone()),
+            diff: .None,
+        },
+        .Interrupted => FinishPlan {
+            state: .Interrupted,
+            state_text: "interrupted",
+            error_code: .Some("host_interrupted"),
+            attempt_state: "interrupted",
+            event_status: "interrupted",
+            event_error: .Some("host_interrupted"),
+            diff: .None,
+        },
+    }
+}
+
+/// A repeated finish replays only the outcome already stored.
+priv fn outcome_matches(saved: Slice, rows: bsqlite.RowSet, plan: FinishPlan) -> bool fails { Error } {
+    if saved.state != plan.state {
+        return false
+    }
+    if saved.error_code != plan.error_code {
+        return false
+    }
+    let .Some(wanted) = plan.diff else {
+        return true
+    }
+    let stored = match diff_row(rows, 0)? {
+        .Some(stored) => stored,
+        .None => return false,
+    }
+    if stored.patch != wanted.patch {
+        return false
+    }
+    if stored.paths.len() != wanted.paths.len() {
+        return false
+    }
+    for ordinal in 0..wanted.paths.len() {
+        if stored.paths[ordinal] != wanted.paths[ordinal] {
+            return false
+        }
+    }
+    true
+}
+
+/// Encode the preserved result for its two row columns.
+priv fn diff_columns(plan: FinishPlan) -> (Option<str>, Option<str>) {
+    match plan.diff {
+        .Some(diff) => (.Some(std.json.encode(diff.paths)), .Some(diff.patch.clone())),
+        .None => (.None, .None),
+    }
+}
+
+// --- Restart recovery -------------------------------------------------------
+
+priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    store_require_existing(path)?
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
+        let rows = tx.query(
+            "SELECT build_id,attempt_id FROM work_slices WHERE state='running' ORDER BY sequence",
+        )?
+        let count: u64 = 0
+        for ordinal in 0..rows.len() {
+            let build_id = text_cell(rows, ordinal, 0)?
+            let .Some(attempt_id) = optional_text_cell(rows, ordinal, 1) else { continue }
+            let updated = tx.exec_params(
+                "UPDATE work_slices
+                 SET state='interrupted',error_code='host_interrupted',updated_ms=?
+                 WHERE build_id=? AND state='running' AND attempt_id=?",
+                [
+                    bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                    bsqlite.OwnedVal.text(build_id),
+                    bsqlite.OwnedVal.text(attempt_id),
+                ],
+            )?
+            if updated != 1 {
+                continue
+            }
+            let _ = tx.exec_params(
+                "UPDATE work_slice_attempts SET state='interrupted',ended_ms=?
+                 WHERE attempt_id=? AND state='active'",
+                [
+                    bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                    bsqlite.OwnedVal.text(attempt_id),
+                ],
+            )?
+            append_activity(
+                mut tx,
+                build_id,
+                attempt_id,
+                ts_ms,
+                host_blood.conversations.Event.TurnFinished {
+                    status: "interrupted",
+                    error: .Some("host_interrupted"),
+                },
+            )?
+            count += 1
+        }
+        count
+    })?
+}
+
+// --- Reading a Build --------------------------------------------------------
+
+priv fn store_view(path: str, build_id: str, after_seq: u64, limit: u64) -> Option<View> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    if build_id.is_empty() {
+        fail Error.InvalidRequest
+    }
+    store_require_existing(path)?
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    db.transaction(|mut tx: bsqlite.Database| -> Option<View> {
+        let rows = tx.query_params(SLICE_ROW_QUERY, [bsqlite.OwnedVal.text(build_id.clone())])?
+        if rows.is_empty() {
+            return .None
+        }
+        let saved = slice_row(rows, 0)?
+        let diff = diff_row(rows, 0)?
+        let head = journal_head(mut tx, build_id.clone())?
+        let page = if limit == 0 || limit > EVENT_LIMIT_MAX { EVENT_LIMIT } else { limit }
+        let events_rows = tx.query_params(
+            "SELECT envelope FROM chat_stream_events
+             WHERE scope=? AND conversation=? AND seq>? ORDER BY seq LIMIT ?",
+            [
+                bsqlite.OwnedVal.text(SLICE_SCOPE),
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.Int(after_seq.to_i64()),
+                bsqlite.OwnedVal.Int(page.to_i64()),
+            ],
+        )?
+        if events_rows.len() > EVENT_LIMIT_MAX {
+            fail Error.StoreUnavailable
+        }
+        let events: Vec<host_blood.conversations.Activity> = []
+        for ordinal in 0..events_rows.len() {
+            let envelope = text_cell(events_rows, ordinal, 0)?
+            match try std.json.decode<host_blood.conversations.Activity>(envelope) {
+                .Ok(activity) => events.push(activity),
+                .Err(_) => fail Error.StoreUnavailable,
+            }
+        }
+        .Some(View { slice: saved, diff: diff, cursor: head, events: events })
+    })?
+}
+
+// --- Activity ---------------------------------------------------------------
+
+/// Append one envelope at the next sequence number inside the caller's
+/// transaction, so a committed transition and its activity share one commit.
+priv fn append_activity(mut db: bsqlite.Database, build_id: str, attempt_id: str, ts_ms: u64, event: host_blood.conversations.Event) needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let seq = journal_head(mut db, build_id)? + 1
+    let envelope = SliceEnvelope {
+        seq: seq,
+        scope: SLICE_SCOPE,
+        id: build_id.clone(),
+        turn_id: attempt_id.clone(),
+        ts_ms: ts_ms,
+        event: event.clone(),
+    }
+    let _ = db.exec_params(
+        "INSERT INTO chat_stream_events(scope,conversation,turn,seq,last_seq,envelope)
+         VALUES(?,?,?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(SLICE_SCOPE),
+            bsqlite.OwnedVal.text(build_id),
+            bsqlite.OwnedVal.text(attempt_id),
+            bsqlite.OwnedVal.Int(seq.to_i64()),
+            bsqlite.OwnedVal.Int(seq.to_i64()),
+            bsqlite.OwnedVal.text(std.json.encode(envelope)),
+        ],
+    )?
+}
+
+priv fn journal_head(mut db: bsqlite.Database, build_id: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let rows = db.query_params(
+        "SELECT COALESCE(max(last_seq),0) FROM chat_stream_events WHERE scope=? AND conversation=?",
+        [bsqlite.OwnedVal.text(SLICE_SCOPE), bsqlite.OwnedVal.text(build_id)],
+    )?
+    if rows.is_empty() {
+        return 0
+    }
+    u64_cell(rows, 0, 0)?
+}
+
+// --- Rows -------------------------------------------------------------------
+
+priv fn store_require_existing(path: str) needs { std.sys.Fs } fails { Error } {
+    let exists = match try std.sys.Fs.exists(path) {
+        .Ok(value) => value,
+        .Err(_) => fail Error.StoreUnavailable,
+    }
+    if !exists {
+        fail Error.StoreUnavailable
+    }
+}
+
+priv fn state_read(text: str) -> State fails { Error } {
+    match text {
+        "queued" => .Queued,
+        "running" => .Running,
+        "awaiting_integration" => .AwaitingIntegration,
+        "failed" => .Failed,
+        "interrupted" => .Interrupted,
+        _ => fail Error.StoreUnavailable,
+    }
+}
+
+priv fn slice_row(rows: bsqlite.RowSet, ordinal: u64) -> Slice fails { Error } {
+    Slice {
+        build_id: text_cell(rows, ordinal, 0)?,
+        slice_id: text_cell(rows, ordinal, 1)?,
+        project_id: text_cell(rows, ordinal, 2)?,
+        state: state_read(text_cell(rows, ordinal, 3)?)?,
+        attempt_id: optional_text_cell(rows, ordinal, 4),
+        error_code: optional_text_cell(rows, ordinal, 5),
+    }
+}
+
+priv fn diff_row(rows: bsqlite.RowSet, ordinal: u64) -> Option<ResultDiff> fails { Error } {
+    let .Some(patch) = optional_text_cell(rows, ordinal, 7) else { return .None }
+    let paths: Vec<str> = match optional_text_cell(rows, ordinal, 6) {
+        .Some(encoded) => match try std.json.decode<Vec<str>>(encoded) {
+            .Ok(paths) => paths,
+            .Err(_) => fail Error.StoreUnavailable,
+        },
+        .None => [],
+    }
+    .Some(ResultDiff { paths: paths, patch: patch })
+}
+
+priv fn text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> str fails { Error } {
+    let .Some(cell) = rows.cell(ordinal, column) else { fail Error.StoreUnavailable }
+    let .Some(text) = cell.as_str() else { fail Error.StoreUnavailable }
+    text.clone()
+}
+
+priv fn optional_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    match cell.as_str() {
+        .Some(text) => .Some(text.clone()),
+        .None => .None,
+    }
+}
+
+priv fn u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> u64 fails { Error } {
+    let .Some(cell) = rows.cell(ordinal, column) else { fail Error.StoreUnavailable }
+    let .Some(value) = cell.as_i64() else { fail Error.StoreUnavailable }
+    if value < 0 {
+        fail Error.StoreUnavailable
+    }
+    value.to_u64()
+}
+
+priv fn optional_param(value: Option<str>) -> bsqlite.OwnedVal {
+    match value {
+        .Some(text) => bsqlite.OwnedVal.text(text),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}

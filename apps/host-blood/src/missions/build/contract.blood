@@ -1,0 +1,48 @@
+namespace host_blood.missions.build
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Error {
+    InvalidRequest,
+    UnknownMission,
+    UnknownBuild,
+    UnapprovedRevision,
+    StaleRevision,
+    RequestIdConflict,
+    BuildExists,
+    BaseUnavailable,
+    StoreUnavailable,
+}
+
+@derive(std.Json)
+pub struct Request {
+    pub request_id: str,
+    pub revision: u64,
+    pub deliverable_id: str,
+}
+
+/// A durable authorization for one approved revision and Project base.
+@derive(std.Json)
+pub struct Authorization {
+    pub mission_id: str,
+    pub build_id: str,
+    pub revision: u64,
+    pub deliverable: host_blood.missions.specify.Deliverable,
+    pub base_commit: str,
+}
+
+pub struct Accepted {
+    pub build: Authorization,
+    pub replayed: bool,
+}
+
+pub service Builds {
+    fn approve(mission_id: str, request: Request) -> Accepted fails { Error }
+    fn current(mission_id: str) -> Option<Authorization> fails { Error }
+}
+
+/// Resolve the registered Project's base before admission. Reuse the
+/// persisted base on a replay. The Worker rechecks it before provisioning.
+pub service Bases {
+    fn current_commit(project_id: str) -> str fails { Error }
+}

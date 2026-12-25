@@ -1,0 +1,328 @@
+namespace host_blood.missions.work_slices
+
+// These fixtures repeat the Host `build_authorizations` row the Build lane
+// writes and the additive Work Slice tables this adapter owns. The adapter
+// never migrates; the Host prepares the file exactly this way before serving a
+// Build.
+
+priv const WS_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const WS_OTHER_MISSION: str = "44444444-4444-4444-8444-444444444444"
+priv const WS_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const WS_BUILD: str = "22222222-2222-4222-8222-222222222222"
+priv const WS_OTHER_BUILD: str = "33333333-3333-4333-8333-333333333333"
+priv const WS_REVISION: u64 = 1
+priv const WS_BASE: str = "0123456789012345678901234567890123456789"
+priv const WS_SLICE: str = "slice-a"
+
+priv const WS_HOST_SCHEMA: str = """
+CREATE TABLE build_authorizations (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    mission_id TEXT NOT NULL UNIQUE,
+    revision INTEGER NOT NULL
+);
+CREATE TABLE chat_stream_events (
+    scope TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    turn TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    envelope TEXT NOT NULL,
+    PRIMARY KEY(scope,conversation,seq)
+);
+"""
+
+priv fn ws_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(WS_HOST_SCHEMA)?
+    let _ = db.exec(SLICES_SQLITE_SCHEMA)?
+}
+
+priv fn ws_seed_build(path: str, mission_id: str, build_id: str, revision: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO build_authorizations(build_id,mission_id,revision) VALUES(?,?,?)",
+        [
+            bsqlite.OwnedVal.text(build_id),
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.Int(revision.to_i64()),
+        ],
+    )?
+}
+
+/// The Build lane's durable authorization for the one selected deliverable.
+priv fn ws_auth(mission_id: str, build_id: str) -> host_blood.missions.build.Authorization {
+    host_blood.missions.build.Authorization {
+        mission_id: mission_id.clone(),
+        build_id: build_id.clone(),
+        revision: WS_REVISION,
+        deliverable: host_blood.missions.specify.Deliverable {
+            id: WS_SLICE,
+            title: "Result",
+            project_id: WS_PROJECT,
+            r#requires: [],
+            reference_ids: [],
+        },
+        base_commit: WS_BASE,
+    }
+}
+
+priv fn ws_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn ws_query_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() {
+        return .None
+    }
+    let .Some(cell) = rows.cell(0, 0) else { return .None }
+    match cell.as_str() {
+        .Some(text) => .Some(text.clone()),
+        .None => .None,
+    }
+}
+
+priv fn ws_view(path: str, build_id: str, after_seq: u64, limit: u64) -> Option<View> needs { std.sys.Fs } fails { Error } {
+    provide { Slices.Sqlite(path) } { Slices.view(build_id, after_seq, limit)? }
+}
+
+test "materialization is idempotent and only one of two attempts wins the claim" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("work-slice-claim")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ws_create_fixture(path)?
+        ws_seed_build(path, WS_MISSION, WS_BUILD, WS_REVISION)?
+        let auth = ws_auth(WS_MISSION, WS_BUILD)
+
+        let first = provide { Slices.Sqlite(path) } { Slices.materialize(auth, 1_000)? }
+        let second = provide { Slices.Sqlite(path) } { Slices.materialize(auth, 1_001)? }
+        assert first.build_id == WS_BUILD
+        assert first.slice_id == WS_SLICE
+        assert first.project_id == WS_PROJECT
+        assert first.state == State.Queued
+        assert first.attempt_id == .None
+        assert second.slice_id == WS_SLICE
+        assert second.state == State.Queued
+        assert ws_query_int(path, "SELECT count(*) FROM work_slices")? == 1
+        assert ws_query_int(path, "SELECT count(*) FROM work_slice_attempts")? == 0
+        assert ws_query_int(path, "SELECT count(*) FROM chat_stream_events")? == 0
+
+        let won = provide { Slices.Sqlite(path) } { Slices.claim(auth, "attempt-a", 2_000)? }
+        let .Some(won) = won else {
+            assert false
+            return
+        }
+        assert won.attempt_id == "attempt-a"
+        assert won.slice.state == State.Running
+        assert won.slice.attempt_id == .Some("attempt-a")
+
+        let lost = provide { Slices.Sqlite(path) } { Slices.claim(auth, "attempt-b", 2_001)? }
+        assert lost.is_none()
+        assert ws_query_text(path, "SELECT state FROM work_slices")? == .Some("running")
+        assert ws_query_text(path, "SELECT attempt_id FROM work_slices")? == .Some("attempt-a")
+        assert ws_query_int(path, "SELECT count(*) FROM work_slice_attempts")? == 1
+        assert ws_query_text(path, "SELECT state FROM work_slice_attempts")? == .Some("active")
+        assert ws_query_int(path, "SELECT count(*) FROM chat_stream_events")? == 1
+
+        // The winning attempt is durable: retrying it replays the same claim
+        // without a second attempt row or a second start event.
+        let replay = provide { Slices.Sqlite(path) } { Slices.claim(auth, "attempt-a", 2_002)? }
+        let .Some(replay) = replay else {
+            assert false
+            return
+        }
+        assert replay.attempt_id == "attempt-a"
+        assert replay.slice.state == State.Running
+        assert ws_query_int(path, "SELECT count(*) FROM work_slice_attempts")? == 1
+        assert ws_query_int(path, "SELECT count(*) FROM chat_stream_events")? == 1
+
+        let view = ws_view(path, WS_BUILD, 0, 8)?
+        let .Some(view) = view else {
+            assert false
+            return
+        }
+        assert view.slice.state == State.Running
+        assert view.cursor == 1
+        assert view.events.len() == 1
+        assert view.events[0].seq == 1
+        assert view.events[0].scope == "worker"
+        assert view.events[0].id == WS_BUILD
+        assert view.events[0].turn_id == "attempt-a"
+        match view.events[0].event {
+            .TurnStarted => {},
+            _ => assert false,
+        }
+    }
+}
+
+test "the result and its activity commit together and a stale attempt cannot replace them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("work-slice-result")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ws_create_fixture(path)?
+        ws_seed_build(path, WS_MISSION, WS_BUILD, WS_REVISION)?
+        let auth = ws_auth(WS_MISSION, WS_BUILD)
+        let _ = provide { Slices.Sqlite(path) } { Slices.materialize(auth, 1_000)? }
+        let claim = provide { Slices.Sqlite(path) } { Slices.claim(auth, "attempt-a", 2_000)? }
+        let .Some(claim) = claim else {
+            assert false
+            return
+        }
+        let patch = "diff --git a/src/a.blood b/src/a.blood\n"
+        let diff = ResultDiff { paths: ["src/a.blood"], patch: patch.clone() }
+        let done = provide { Slices.Sqlite(path) } {
+            Slices.finish(claim, Outcome.Finished(diff), 3_000)?
+        }
+        assert done.state == State.AwaitingIntegration
+        assert done.error_code == .None
+        assert done.attempt_id == .Some("attempt-a")
+        assert ws_query_text(path, "SELECT state FROM work_slices")? == .Some("awaiting_integration")
+        assert ws_query_int(path, "SELECT count(*) FROM chat_stream_events")? == 2
+        assert ws_query_text(path, "SELECT state FROM work_slice_attempts")? == .Some("finished")
+        assert ws_query_int(path, "SELECT count(*) FROM work_slice_attempts WHERE ended_ms IS NOT NULL")? == 1
+
+        let view = ws_view(path, WS_BUILD, 1, 8)?
+        let .Some(view) = view else {
+            assert false
+            return
+        }
+        assert view.slice.state == State.AwaitingIntegration
+        assert view.cursor == 2
+        assert view.events.len() == 1
+        assert view.events[0].seq == 2
+        match view.events[0].event {
+            .TurnFinished { status, error } => {
+                assert status == "completed"
+                assert error == .None
+            },
+            _ => assert false,
+        }
+        let .Some(saved) = view.diff else {
+            assert false
+            return
+        }
+        assert saved.patch == patch
+        assert saved.paths.len() == 1
+        assert saved.paths[0] == "src/a.blood"
+
+        // A stale attempt is refused, and the successful output stays awaiting
+        // integration with no extra activity.
+        let stale = Claim { build: auth, slice: done, attempt_id: "attempt-stale" }
+        let refused = try {
+            provide { Slices.Sqlite(path) } {
+                Slices.finish(stale, Outcome.Failed { code: "late_finish" }, 3_100)?
+            }
+            false
+        } catch {
+            Error.StaleAttempt => true,
+            _ => ?,
+        }
+        assert refused
+        let flipped = try {
+            provide { Slices.Sqlite(path) } {
+                Slices.finish(claim, Outcome.Interrupted, 3_150)?
+            }
+            false
+        } catch {
+            Error.StaleAttempt => true,
+            _ => ?,
+        }
+        assert flipped
+        assert ws_query_text(path, "SELECT state FROM work_slices")? == .Some("awaiting_integration")
+        assert ws_query_text(path, "SELECT diff_patch FROM work_slices")? == .Some(patch.clone())
+        assert ws_query_int(path, "SELECT count(*) FROM chat_stream_events")? == 2
+
+        // The exact outcome replays without a second terminal event.
+        let replay = provide { Slices.Sqlite(path) } {
+            Slices.finish(claim, Outcome.Finished(ResultDiff { paths: ["src/a.blood"], patch: patch }), 3_200)?
+        }
+        assert replay.state == State.AwaitingIntegration
+        assert ws_query_int(path, "SELECT count(*) FROM chat_stream_events")? == 2
+
+        // The head cursor is durable and a page past it is empty.
+        let head = ws_view(path, WS_BUILD, 2, 8)?
+        let .Some(head) = head else {
+            assert false
+            return
+        }
+        assert head.cursor == 2
+        assert head.events.is_empty()
+        assert head.diff.is_some()
+    }
+}
+
+test "recovery interrupts a running attempt once, keeps its identity, and leaves queued work for the selector" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("work-slice-recover")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ws_create_fixture(path)?
+        ws_seed_build(path, WS_MISSION, WS_BUILD, WS_REVISION)?
+        ws_seed_build(path, WS_OTHER_MISSION, WS_OTHER_BUILD, WS_REVISION)?
+        let auth = ws_auth(WS_MISSION, WS_BUILD)
+        let other = ws_auth(WS_OTHER_MISSION, WS_OTHER_BUILD)
+        let _ = provide { Slices.Sqlite(path) } { Slices.materialize(auth, 1_000)? }
+        let _ = provide { Slices.Sqlite(path) } { Slices.materialize(other, 1_001)? }
+        let claim = provide { Slices.Sqlite(path) } { Slices.claim(auth, "attempt-a", 2_000)? }
+        assert claim.is_some()
+
+        let interrupted = provide { Slices.Sqlite(path) } { Slices.recover(4_000)? }
+        assert interrupted == 1
+        let view = ws_view(path, WS_BUILD, 0, 8)?
+        let .Some(view) = view else {
+            assert false
+            return
+        }
+        assert view.slice.state == State.Interrupted
+        assert view.slice.attempt_id == .Some("attempt-a")
+        assert view.slice.error_code == .Some("host_interrupted")
+        assert view.cursor == 2
+        assert view.events.len() == 2
+        match view.events[1].event {
+            .TurnFinished { status, error } => {
+                assert status == "interrupted"
+                assert error == .Some("host_interrupted")
+            },
+            _ => assert false,
+        }
+        assert ws_query_text(path, "SELECT state FROM work_slice_attempts")? == .Some("interrupted")
+        assert ws_query_text(path, "SELECT attempt_id FROM work_slice_attempts")? == .Some("attempt-a")
+
+        // An interrupted attempt is not claimable again in this wave.
+        let refused = provide { Slices.Sqlite(path) } { Slices.claim(ws_auth(WS_MISSION, WS_BUILD), "attempt-c", 4_050)? }
+        assert refused.is_none()
+
+        // Recovery is exactly once: no second interruption and no new event.
+        let second = provide { Slices.Sqlite(path) } { Slices.recover(4_100)? }
+        assert second == 0
+        assert ws_query_int(path, "SELECT count(*) FROM chat_stream_events")? == 2
+        assert ws_query_int(path, "SELECT count(*) FROM work_slice_attempts")? == 1
+
+        // Queued work survives restart and the selector reports it.
+        let pending = pending_slice(path)?
+        let .Some(pending) = pending else {
+            assert false
+            return
+        }
+        assert pending.build_id == WS_OTHER_BUILD
+        assert pending.state == State.Queued
+        assert pending.attempt_id == .None
+        let resumed = provide { Slices.Sqlite(path) } { Slices.claim(ws_auth(WS_OTHER_MISSION, WS_OTHER_BUILD), "attempt-b", 4_200)? }
+        let .Some(resumed) = resumed else {
+            assert false
+            return
+        }
+        assert resumed.slice.state == State.Running
+        assert resumed.slice.build_id == WS_OTHER_BUILD
+    }
+}

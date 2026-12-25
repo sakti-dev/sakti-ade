@@ -1,0 +1,72 @@
+namespace host_blood.missions.build
+
+// Build admission owns the durable authorization: one approved Specify
+// revision and one selected deliverable, bound to a frozen Project base.
+//
+// Rust reference: apps/host/src/missions/build/approval.rs (request identity,
+// replay before effects, approved-revision gate) and
+// apps/host/src/missions/build/store.rs (replay, gate, current projection).
+// The adapter never creates or migrates schema; the Host prepares it first.
+
+/// The validated selection awaiting one Project base.
+///
+/// Produced inside the read transaction so the base lookup runs only for a
+/// request that can be admitted. Rust equivalent: the approved revision and
+/// the reviewed specification's single Project.
+pub struct Prepared {
+    pub revision: u64,
+    pub project_id: str,
+    pub deliverable: host_blood.missions.specify.Deliverable,
+}
+
+/// One read of the admission gate.
+///
+/// A replay returns the saved authorization with no second effect. A fresh
+/// request still has to be bound to a base and committed.
+pub enum Admission {
+    Replayed(Authorization),
+    Fresh(Prepared),
+}
+
+/// Durable [[Builds]] seam.
+///
+/// `admission` is read-only and decides replay versus a fresh request.
+/// `authorize` repeats every gate check inside one write transaction and is
+/// the only place a Build id, base, and operation receipt become durable.
+/// `current` reads the saved authorization so reopening never consults the
+/// live base.
+pub service Store {
+    /// Validate the request against the saved Specify revision, or return the
+    /// saved authorization for an exact retry.
+    fn admission(mission_id: str, request: Request) -> Admission fails { Error }
+
+    /// The durable authorization for the Mission, if one was admitted.
+    fn current(mission_id: str) -> Option<Authorization> fails { Error }
+
+    /// Bind one prepared selection to a base. Exact retries replay, and a
+    /// changed payload under the same request id is a conflict.
+    fn authorize(mission_id: str, request: Request, prepared: Prepared, base_commit: str, build_id: str) -> Authorization fails { Error }
+}
+
+/// Public admission flow.
+///
+/// The base comes from [[Bases]] only after the request is validated, and the
+/// write transaction rechecks the gate before committing, so a Project that
+/// moved since the read cannot produce a stale authorization.
+pub layer Builds.Live: Builds needs { Store, Bases, std.sys.Random } {
+    fn approve(mission_id: str, request: Request) -> Accepted fails { Error } {
+        match Store.admission(mission_id, request)? {
+            .Replayed(build) => Accepted { build: build, replayed: true },
+            .Fresh(prepared) => {
+                let base = Bases.current_commit(prepared.project_id)?
+                let build_id = std.Uuid.text(std.Uuid.v4() ?? fail Error.StoreUnavailable)
+                let build = Store.authorize(mission_id, request, prepared, base, build_id)?
+                Accepted { build: build, replayed: false }
+            }
+        }
+    }
+
+    fn current(mission_id: str) -> Option<Authorization> fails { Error } {
+        Store.current(mission_id)?
+    }
+}

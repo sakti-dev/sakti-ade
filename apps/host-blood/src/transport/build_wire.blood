@@ -1,0 +1,212 @@
+namespace host_blood
+
+// The Build and Work Slice wire slice: request decode and reply encoding for
+// `GET|POST /v1/missions/{id}/build` and `GET /v1/missions/{id}/work-slices`.
+//
+// Every projection reads the contract and nothing else, so the fakes in
+// `__test__/build_wire_tests.blood` exercise the same code the SQLite
+// coordinators will serve. The reference shape is the Rust Build router
+// (`apps/host/src/missions/build/http.rs`) and the Work Slice projection
+// (`apps/host/src/missions/work_slices/mod.rs`); the narrower behavior this
+// slice keeps is listed at the bottom of this file.
+//
+// The integration owner registers the routes in `iroh_dispatch` and the
+// `worker` activity subscription; the seams below are `pub` for that.
+
+priv fn build_mission_id(path: str, tail: str) -> Option<str> {
+    let parts = path.split("/")
+    if parts.len() != 5 { return .None }
+    if parts[1] != "v1" || parts[2] != "missions" || parts[4] != tail || parts[3].is_empty() {
+        return .None
+    }
+    .Some(parts[3].clone())
+}
+
+priv fn build_wire_error(error: host_blood.missions.build.Error) -> str {
+    match error {
+        .InvalidRequest => iroh_error(400, "invalid_request"),
+        .UnknownMission => iroh_error(404, "unknown_mission"),
+        .UnknownBuild => iroh_error(404, "unknown_build"),
+        .UnapprovedRevision => iroh_error(422, "specification_not_approved"),
+        .StaleRevision => iroh_error(409, "stale_revision"),
+        .RequestIdConflict => iroh_error(409, "request_id_conflict"),
+        .BuildExists => iroh_error(409, "build_in_progress"),
+        .BaseUnavailable => iroh_error(422, "base_unavailable"),
+        .StoreUnavailable => iroh_error(503, "store_unavailable"),
+    }
+}
+
+/// Map a Work Slice contract refusal onto the reference route status.
+///
+/// The reference serves one `build_not_found` code for an unknown Build. The
+/// Slice store answers the same code when it cannot find a slice row, so both
+/// missing-Build cases stay one client-visible code.
+priv fn slice_wire_error(error: host_blood.missions.work_slices.Error) -> str {
+    match error {
+        .InvalidRequest => iroh_error(400, "invalid_request"),
+        .UnknownBuild => iroh_error(404, "unknown_build"),
+        .StaleAttempt => iroh_error(409, "stale_attempt"),
+        .StoreUnavailable => iroh_error(503, "store_unavailable"),
+    }
+}
+
+/// The `POST /v1/missions/{id}/build` body.
+///
+/// The reference approval carries the same three fields the contract's
+/// [[host_blood.missions.build.Request]] names: the client-supplied request id
+/// that makes an exact retry idempotent, the approved revision, and the single
+/// selected deliverable.
+@derive(std.Json)
+priv struct BuildWireRequest {
+    pub request_id: str,
+    pub revision: u64,
+    pub deliverable_id: str,
+}
+
+/// `GET /v1/missions/{id}/build`: the durable authorization for the approved revision.
+pub fn build_read_wire(method: str, path: str) -> str needs { host_blood.missions.build.Builds } {
+    let mission_id = build_mission_id(path, "build") ?? return iroh_error(404, "unknown_request")
+    if method != "GET" { return iroh_error(405, "method_not_allowed") }
+    let saved = host_blood.missions.build.Builds.current(mission_id) catch {
+        error => return build_wire_error(error),
+    }
+    let .Some(build) = saved else { return iroh_error(404, "unknown_build") }
+    iroh_reply(200, build)
+}
+
+/// `POST /v1/missions/{id}/build`: answer `202` for a new authorization, `200`
+/// for the exact replay, and the contract's conflict when the revision moved.
+///
+/// A fresh Build is durable before the reply, so a lost reply is recovered by
+/// repeating the same body: the same request id returns the same Build with
+/// `200` and changes under that id stay a request-id conflict.
+pub fn build_approve_wire(method: str, path: str, body: str) -> str needs { host_blood.missions.build.Builds } {
+    let mission_id = build_mission_id(path, "build") ?? return iroh_error(404, "unknown_request")
+    if method != "POST" { return iroh_error(405, "method_not_allowed") }
+    let input = std.json.decode<BuildWireRequest>(body) ?? return iroh_error(400, "invalid_request")
+    if input.request_id.is_empty() || input.revision == 0 || input.deliverable_id.is_empty() {
+        return iroh_error(400, "invalid_request")
+    }
+    let accepted = host_blood.missions.build.Builds.approve(mission_id, host_blood.missions.build.Request {
+        request_id: input.request_id.clone(),
+        revision: input.revision,
+        deliverable_id: input.deliverable_id.clone(),
+    }) catch {
+        error => return build_wire_error(error),
+    }
+    if accepted.replayed { return iroh_reply(200, accepted.build) }
+    iroh_reply(202, accepted.build)
+}
+
+/// One saved Work Slice, without its private worktree.
+///
+/// `state` is the contract's snake_case string, `attempt_id` names the live or
+/// last attempt, and `error_code` carries the terminal failure code. No field
+/// holds a worktree, checkout, or journal path.
+@derive(std.Json)
+priv struct WorkSliceWireSlice {
+    pub build_id: str,
+    pub slice_id: str,
+    pub project_id: str,
+    pub state: host_blood.missions.work_slices.State,
+    pub attempt_id: Option<str>,
+    pub error_code: Option<str>,
+}
+
+/// The preserved Worker result: worktree-relative paths plus the patch.
+@derive(std.Json)
+priv struct WorkSliceWireDiff {
+    pub paths: Vec<str>,
+    pub patch: str,
+}
+
+/// `GET /v1/missions/{id}/work-slices`: the one saved slice for this Build.
+///
+/// `slice`, `diff`, `cursor`, and `events` repeat the contract [[View]].
+/// `cursor` is the Build's worker-journal head; a client subscribes to
+/// `worker/<build_id>` from it. A Build that exists before its slice is
+/// materialized answers `200` with `slice: null`, the same "nothing to show
+/// yet" state the reference snapshot uses, so a poll before scheduling is not
+/// an error.
+@derive(std.Json)
+priv struct WorkSliceWireReply {
+    pub build_id: str,
+    pub slice: Option<WorkSliceWireSlice>,
+    pub diff: Option<WorkSliceWireDiff>,
+    pub cursor: u64,
+    pub events: Vec<host_blood.conversations.Activity>,
+}
+
+priv fn work_slice_wire_slice(slice: host_blood.missions.work_slices.Slice) -> WorkSliceWireSlice {
+    WorkSliceWireSlice {
+        build_id: slice.build_id.clone(),
+        slice_id: slice.slice_id.clone(),
+        project_id: slice.project_id.clone(),
+        state: slice.state,
+        attempt_id: slice.attempt_id.clone(),
+        error_code: slice.error_code.clone(),
+    }
+}
+
+priv fn work_slice_wire_diff(diff: host_blood.missions.work_slices.ResultDiff) -> WorkSliceWireDiff {
+    WorkSliceWireDiff { paths: diff.paths.clone(), patch: diff.patch.clone() }
+}
+
+/// `GET /v1/missions/{id}/work-slices`: resolve the Mission's Build, then read
+/// its slice.
+///
+/// The Mission id never reaches the Slice store: a missing or unauthorized
+/// Build is refused before the Build id is used, and the Slice store only ever
+/// sees `build_id`, exactly as the reference resolves the Build first.
+/// The page is the store default; this route takes no cursor because the
+/// reply's `cursor` is the head a subscription replays from.
+pub fn work_slice_read_wire(method: str, path: str) -> str needs { host_blood.missions.build.Builds, host_blood.missions.work_slices.Slices } {
+    let mission_id = build_mission_id(path, "work-slices") ?? return iroh_error(404, "unknown_request")
+    if method != "GET" { return iroh_error(405, "method_not_allowed") }
+    let saved = host_blood.missions.build.Builds.current(mission_id) catch {
+        error => return build_wire_error(error),
+    }
+    let .Some(build) = saved else { return iroh_error(404, "unknown_build") }
+    let view = host_blood.missions.work_slices.Slices.view(build.build_id, 0, 0) catch {
+        error => return slice_wire_error(error),
+    }
+    match view {
+        .None => iroh_reply(200, WorkSliceWireReply {
+            build_id: build.build_id.clone(),
+            slice: .None,
+            diff: .None,
+            cursor: 0,
+            events: [],
+        }),
+        .Some(saved_view) => {
+            let diff: Option<WorkSliceWireDiff> = match saved_view.diff {
+                .Some(saved_diff) => .Some(work_slice_wire_diff(saved_diff)),
+                .None => .None,
+            }
+            iroh_reply(200, WorkSliceWireReply {
+                build_id: build.build_id.clone(),
+                slice: .Some(work_slice_wire_slice(saved_view.slice)),
+                diff: diff,
+                cursor: saved_view.cursor,
+                events: saved_view.events.clone(),
+            })
+        },
+    }
+}
+
+// Narrower behavior in this slice, for the integration owner and the parity
+// harness:
+//
+// - `GET|POST /v1/missions/{id}/build` are served. `build-preview`, `retry`,
+//   `specification/changes`, Verify and Merge stay with the Rust Host.
+// - The approval body decodes `request_id`, `revision`, and `deliverable_id`
+//   only; orchestration selection and frozen verification inputs are not in
+//   the contract for this wave.
+// - `GET /v1/missions/{id}/work-slices` returns the single slice this wave
+//   produces. The reference snapshot's `graph_state` and `error_code` are not
+//   served; the slice's own `state` and `error_code` are.
+// - A Build without a materialized slice answers `200` with `slice: null`
+//   rather than `build_not_found`, so "not scheduled yet" is not an error.
+// - The route takes no `after_seq` or `limit`; the store default page and head
+//   cursor are served. The activity subscription for `worker/<build_id>` is
+//   owned by the integration owner.

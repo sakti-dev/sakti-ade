@@ -12,6 +12,7 @@ interface change. Edit only the paths assigned in your brief.
 - [Project Onboarding](onboarding/README.md)
 - [Mission foundation and managed Onboarding](mission-foundation/README.md)
 - [Code Mode workspace and Specify](specify/README.md)
+- [First Build and Work Slice](build/README.md)
 
 ### Project → Plan → agent
 [Project → Plan interfaces](../INTERFACES.md)
@@ -74,8 +75,9 @@ draft as unverified in the handoff.
 ## Use the brief's translation artifacts
 
 The integration owner runs `ba.py translate … --rustc` on suitable Rust
-inputs before dispatch, reviews the output, and finalizes the shared Blood
-interfaces. See the [wave preparation skill](../../../.agents/skills/blood-rewrite-wave/SKILL.md).
+inputs before dispatch, reviews the output, finalizes the shared Blood
+interfaces, and puts starter code in each target module. See the
+[wave preparation skill](../../../.agents/skills/blood-rewrite-wave/SKILL.md).
 
 Start with the paths and functions listed in your brief. Reuse helpers
 marked for reuse, apply the listed adjustments, and verify them against
@@ -105,11 +107,12 @@ Host data and provider credentials.
 Return the paths changed, behavior implemented, exact checks run and their
 results, remaining gaps, and any integration decisions needed.
 
-Include a short translation retrospective. Name the artifact you used and
-which bodies you reused and tested. Record manual adjustments, output used
-as reference, and any observed time saved or tooling friction. If you ran
-the translator again, include the input, command, and generated and TODO
-counts. If you skipped it or had no usable artifact, state why.
+Include a short starter and translation retrospective. Name the artifact
+and any reused bodies that passed tests. Identify the step with the most
+iteration, the blocker and its fix, and what the starter or brief could have
+provided earlier. Report elapsed time only when measured. If you reran
+the translator, include the input, command, and generated and TODO counts.
+If the output served only as reference or was skipped, state why.
 
 The integration owner runs worker dispatch. The whole slice has at most
 four workers.

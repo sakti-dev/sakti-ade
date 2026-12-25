@@ -83,6 +83,9 @@ priv fn iroh_dispatch(request: [u8]) -> str needs { std.sys.Env, std.sys.Fs, std
         || route.path.ends_with("/specification") || route.path.ends_with("/specification/approval")
     ) { return specify_request(route, text) }
     if route.path.ends_with("/onboarding") { return onboarding_request(route, text) }
+    if route.path.starts_with("/v1/missions/") && (
+        route.path.ends_with("/build") || route.path.ends_with("/work-slices")
+    ) { return build_request(route, text) }
     if route.path.starts_with("/v1/missions/") {
         if route.path.ends_with("/git") { return mission_git_request(route) }
         return mission_request(route)
@@ -122,6 +125,10 @@ priv fn poll_subscription(request: [u8], mut state: [u64], mut output: [u8]) -> 
         let path = onboarding_db() ?? return subscription_error("invalid_subscription", mut output)
         if subscription.type != "subscribe" { return subscription_error("invalid_subscription", mut output) }
         host_blood.projects.onboarding.read_event(path, subscription.id, cursor)
+    } else if subscription.scope == "worker" {
+        let path = build_db() ?? return subscription_error("stream_unavailable", mut output)
+        if subscription.type != "subscribe" { return subscription_error("invalid_subscription", mut output) }
+        poll_worker(path, subscription, cursor)
     } else if std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") is .Some(path) {
         provide { host_blood.plan.PlanJournal.Sqlite(path) } { host_blood.conversations.poll_journal(subscription, cursor) }
     } else { host_blood.conversations.poll(subscription, cursor) }

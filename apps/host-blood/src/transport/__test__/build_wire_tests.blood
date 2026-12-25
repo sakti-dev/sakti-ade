@@ -1,0 +1,633 @@
+namespace host_blood
+
+priv layer BuildReadFixture: host_blood.missions.build.Builds {
+    fn approve(_mission_id: str, _request: host_blood.missions.build.Request) -> host_blood.missions.build.Accepted fails { host_blood.missions.build.Error } {
+        fail .InvalidRequest
+    }
+
+    fn current(mission_id: str) -> Option<host_blood.missions.build.Authorization> fails { host_blood.missions.build.Error } {
+        if mission_id != "mission" { fail .UnknownMission }
+        .Some(host_blood.missions.build.Authorization {
+            mission_id: "mission", build_id: "build", revision: 3,
+            deliverable: host_blood.missions.specify.Deliverable {
+                id: "change", title: "Make the change", project_id: "project",
+                r#requires: [], reference_ids: [],
+            },
+            base_commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        })
+    }
+}
+
+/// Approve only the saved revision. Repeating the saved request id with the
+/// same fields is the exact replay; a changed revision is stale, and a second
+/// request id for the same revision conflicts.
+priv layer BuildApproveFixture: host_blood.missions.build.Builds {
+    fn approve(mission_id: str, request: host_blood.missions.build.Request) -> host_blood.missions.build.Accepted fails { host_blood.missions.build.Error } {
+        if mission_id == "unavailable" { fail .StoreUnavailable }
+        if mission_id != "mission" { fail .UnknownMission }
+        if request.deliverable_id != "change" { fail .InvalidRequest }
+        if request.request_id == "request-saved" {
+            if request.revision != 3 { fail .StaleRevision }
+            return host_blood.missions.build.Accepted {
+                build: build_approve_authorization(),
+                replayed: true,
+            }
+        }
+        if request.revision != 3 { fail .StaleRevision }
+        if request.request_id == "request-other" { fail .RequestIdConflict }
+        host_blood.missions.build.Accepted {
+            build: build_approve_authorization(),
+            replayed: false,
+        }
+    }
+
+    fn current(_mission_id: str) -> Option<host_blood.missions.build.Authorization> fails { host_blood.missions.build.Error } {
+        .None
+    }
+}
+
+priv fn build_approve_authorization() -> host_blood.missions.build.Authorization {
+    host_blood.missions.build.Authorization {
+        mission_id: "mission", build_id: "build", revision: 3,
+        deliverable: host_blood.missions.specify.Deliverable {
+            id: "change", title: "Make the change", project_id: "project",
+            r#requires: [], reference_ids: [],
+        },
+        base_commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    }
+}
+
+@derive(std.Json)
+priv struct BuildReadReply {
+    pub status: u16,
+    pub body: host_blood.missions.build.Authorization,
+}
+
+test "build wire reads the saved authorization" {
+    provide { BuildReadFixture } {
+        let reply = std.json.decode<BuildReadReply>(build_read_wire("GET", "/v1/missions/mission/build"))?
+        assert reply.status == 200
+        assert reply.body.build_id == "build"
+        assert reply.body.revision == 3
+        assert reply.body.deliverable.project_id == "project"
+    }
+}
+
+test "build read distinguishes unknown missions and foreign routes" {
+    provide { BuildReadFixture } {
+        assert build_read_wire("GET", "/v1/missions/missing/build") == iroh_error(404, "unknown_mission")
+        assert build_read_wire("GET", "/v1/missions/mission/work-slices") == iroh_error(404, "unknown_request")
+        assert build_read_wire("DELETE", "/v1/missions/mission/build") == iroh_error(405, "method_not_allowed")
+    }
+}
+
+test "build approval answers accepted for a fresh request" {
+    provide { BuildApproveFixture } {
+        let reply = std.json.decode<BuildReadReply>(build_approve_wire(
+            "POST", "/v1/missions/mission/build",
+            "{\"request_id\":\"request-new\",\"revision\":3,\"deliverable_id\":\"change\"}",
+        ))?
+        assert reply.status == 202
+        assert reply.body.build_id == "build"
+        assert reply.body.revision == 3
+        assert reply.body.deliverable.id == "change"
+    }
+}
+
+test "build approval replays the same request with ok" {
+    provide { BuildApproveFixture } {
+        let body = "{\"request_id\":\"request-saved\",\"revision\":3,\"deliverable_id\":\"change\"}"
+        let first = std.json.decode<BuildReadReply>(build_approve_wire("POST", "/v1/missions/mission/build", body))?
+        let second = std.json.decode<BuildReadReply>(build_approve_wire("POST", "/v1/missions/mission/build", body))?
+        assert first.status == 200
+        assert second.status == 200
+        assert first.body.build_id == second.body.build_id
+    }
+}
+
+test "build approval refuses a stale revision and a changed request id" {
+    provide { BuildApproveFixture } {
+        assert build_approve_wire(
+            "POST", "/v1/missions/mission/build",
+            "{\"request_id\":\"request-saved\",\"revision\":2,\"deliverable_id\":\"change\"}",
+        ) == iroh_error(409, "stale_revision")
+        assert build_approve_wire(
+            "POST", "/v1/missions/mission/build",
+            "{\"request_id\":\"request-other\",\"revision\":3,\"deliverable_id\":\"change\"}",
+        ) == iroh_error(409, "request_id_conflict")
+    }
+}
+
+test "build approval validates the body and the route" {
+    provide { BuildApproveFixture } {
+        assert build_approve_wire(
+            "POST", "/v1/missions/mission/build",
+            "{\"request_id\":\"\",\"revision\":3,\"deliverable_id\":\"change\"}",
+        ) == iroh_error(400, "invalid_request")
+        assert build_approve_wire(
+            "POST", "/v1/missions/mission/build",
+            "{\"request_id\":\"request-new\",\"revision\":0,\"deliverable_id\":\"change\"}",
+        ) == iroh_error(400, "invalid_request")
+        assert build_approve_wire("POST", "/v1/missions/mission/build", "not json") == iroh_error(400, "invalid_request")
+        assert build_approve_wire("PUT", "/v1/missions/mission/build", "{}") == iroh_error(405, "method_not_allowed")
+        assert build_approve_wire("POST", "/v1/missions/mission/build-preview", "{}") == iroh_error(404, "unknown_request")
+        assert build_approve_wire(
+            "POST", "/v1/missions/unavailable/build",
+            "{\"request_id\":\"request-new\",\"revision\":3,\"deliverable_id\":\"change\"}",
+        ) == iroh_error(503, "store_unavailable")
+    }
+}
+
+/// Resolve a Mission to the Build whose slice the fake store serves.
+priv layer WorkSliceBuildFixture: host_blood.missions.build.Builds {
+    fn approve(_mission_id: str, _request: host_blood.missions.build.Request) -> host_blood.missions.build.Accepted fails { host_blood.missions.build.Error } {
+        fail .InvalidRequest
+    }
+
+    fn current(mission_id: str) -> Option<host_blood.missions.build.Authorization> fails { host_blood.missions.build.Error } {
+        if mission_id == "unavailable" { fail .StoreUnavailable }
+        if mission_id == "unknown-build" { return .None }
+        let build_id = match mission_id {
+            "mission" => "build",
+            "unsliced" => "build-unsliced",
+            "slice-unavailable" => "build-unavailable",
+            "orphan" => "build-orphan",
+            _ => return { fail .UnknownMission },
+        }
+        .Some(work_slice_authorization(build_id))
+    }
+}
+
+priv fn work_slice_authorization(build_id: str) -> host_blood.missions.build.Authorization {
+    host_blood.missions.build.Authorization {
+        mission_id: "mission", build_id: build_id.clone(), revision: 3,
+        deliverable: host_blood.missions.specify.Deliverable {
+            id: "slice", title: "Result", project_id: "project",
+            r#requires: [], reference_ids: [],
+        },
+        base_commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    }
+}
+
+/// Serve one materialized slice, one unmaterialized Build, and the two store
+/// refusals the route must separate.
+priv layer WorkSliceFixture: host_blood.missions.work_slices.Slices {
+    fn materialize(_build: host_blood.missions.build.Authorization, _ts_ms: u64) -> host_blood.missions.work_slices.Slice fails { host_blood.missions.work_slices.Error } {
+        fail .InvalidRequest
+    }
+
+    fn claim(_build: host_blood.missions.build.Authorization, _attempt_id: str, _ts_ms: u64) -> Option<host_blood.missions.work_slices.Claim> fails { host_blood.missions.work_slices.Error } {
+        fail .InvalidRequest
+    }
+
+    fn finish(_claim: host_blood.missions.work_slices.Claim, _outcome: host_blood.missions.work_slices.Outcome, _ts_ms: u64) -> host_blood.missions.work_slices.Slice fails { host_blood.missions.work_slices.Error } {
+        fail .InvalidRequest
+    }
+
+    fn recover(_ts_ms: u64) -> u64 fails { host_blood.missions.work_slices.Error } {
+        fail .InvalidRequest
+    }
+
+    fn view(build_id: str, _after_seq: u64, _limit: u64) -> Option<host_blood.missions.work_slices.View> fails { host_blood.missions.work_slices.Error } {
+        if build_id == "build-unavailable" { fail .StoreUnavailable }
+        if build_id == "build-orphan" { fail .UnknownBuild }
+        if build_id == "build-unsliced" { return .None }
+        if build_id != "build" { fail .UnknownBuild }
+        .Some(host_blood.missions.work_slices.View {
+            slice: host_blood.missions.work_slices.Slice {
+                build_id: "build", slice_id: "slice", project_id: "project",
+                state: host_blood.missions.work_slices.State.AwaitingIntegration,
+                attempt_id: .Some("attempt"), error_code: .None,
+            },
+            diff: .Some(host_blood.missions.work_slices.ResultDiff {
+                paths: ["src/main.ts"], patch: "--- a/src/main.ts\n+++ b/src/main.ts\n",
+            }),
+            cursor: 7,
+            events: [host_blood.conversations.Activity {
+                seq: 7, scope: "worker", id: "build", turn_id: "attempt", ts_ms: 1000,
+                event: host_blood.conversations.Event.TurnStarted,
+            }],
+        })
+    }
+}
+
+@derive(std.Json)
+priv struct WorkSliceReadSlice {
+    pub build_id: str,
+    pub slice_id: str,
+    pub project_id: str,
+    pub state: host_blood.missions.work_slices.State,
+    pub attempt_id: Option<str>,
+    pub error_code: Option<str>,
+}
+
+@derive(std.Json)
+priv struct WorkSliceReadDiff {
+    pub paths: Vec<str>,
+    pub patch: str,
+}
+
+@derive(std.Json)
+priv struct WorkSliceReadBody {
+    pub build_id: str,
+    pub slice: Option<WorkSliceReadSlice>,
+    pub diff: Option<WorkSliceReadDiff>,
+    pub cursor: u64,
+    pub events: Vec<host_blood.conversations.Activity>,
+}
+
+@derive(std.Json)
+priv struct WorkSliceReadReply {
+    pub status: u16,
+    pub body: WorkSliceReadBody,
+}
+
+test "work slice read serves the saved state, relative diff, and cursor" {
+    provide { WorkSliceBuildFixture, WorkSliceFixture } {
+        let reply = std.json.decode<WorkSliceReadReply>(work_slice_read_wire("GET", "/v1/missions/mission/work-slices"))?
+        assert reply.status == 200
+        assert reply.body.build_id == "build"
+        let slice = reply.body.slice ?? assert false
+        assert slice.build_id == "build"
+        assert slice.slice_id == "slice"
+        assert slice.project_id == "project"
+        assert slice.state == host_blood.missions.work_slices.State.AwaitingIntegration
+        assert slice.attempt_id is .Some("attempt")
+        assert slice.error_code is .None
+        let diff = reply.body.diff ?? assert false
+        assert diff.paths.len() == 1
+        assert diff.paths[0] == "src/main.ts"
+        assert diff.patch == "--- a/src/main.ts\n+++ b/src/main.ts\n"
+        assert reply.body.cursor == 7
+        assert reply.body.events.len() == 1
+        assert reply.body.events[0].seq == 7
+        assert reply.body.events[0].scope == "worker"
+    }
+}
+
+test "work slice read keeps filesystem paths out of the reply" {
+    provide { WorkSliceBuildFixture, WorkSliceFixture } {
+        let reply = work_slice_read_wire("GET", "/v1/missions/mission/work-slices")
+        assert !reply.contains("/home/")
+        assert !reply.contains("/tmp/")
+        assert !reply.contains("worktree")
+    }
+}
+
+test "work slice read answers null before the slice is materialized" {
+    provide { WorkSliceBuildFixture, WorkSliceFixture } {
+        let reply = std.json.decode<WorkSliceReadReply>(work_slice_read_wire("GET", "/v1/missions/unsliced/work-slices"))?
+        assert reply.status == 200
+        assert reply.body.build_id == "build-unsliced"
+        assert reply.body.slice is .None
+        assert reply.body.diff is .None
+        assert reply.body.cursor == 0
+        assert reply.body.events.is_empty()
+    }
+}
+
+test "work slice read separates unknown Builds, foreign routes, and store failures" {
+    provide { WorkSliceBuildFixture, WorkSliceFixture } {
+        assert work_slice_read_wire("GET", "/v1/missions/unknown-build/work-slices") == iroh_error(404, "unknown_build")
+        assert work_slice_read_wire("GET", "/v1/missions/missing/work-slices") == iroh_error(404, "unknown_mission")
+        assert work_slice_read_wire("GET", "/v1/missions/orphan/work-slices") == iroh_error(404, "unknown_build")
+        assert work_slice_read_wire("GET", "/v1/missions/unavailable/work-slices") == iroh_error(503, "store_unavailable")
+        assert work_slice_read_wire("GET", "/v1/missions/mission/build") == iroh_error(404, "unknown_request")
+        assert work_slice_read_wire("POST", "/v1/missions/mission/work-slices") == iroh_error(405, "method_not_allowed")
+    }
+}
+
+test "work slice read reports an unavailable slice store" {
+    provide { WorkSliceBuildFixture, WorkSliceFixture } {
+        assert work_slice_read_wire("GET", "/v1/missions/slice-unavailable/work-slices") == iroh_error(503, "store_unavailable")
+    }
+}
+
+// --- Build dispatch and worker subscription ---------------------------------
+//
+// These cases go through `iroh_dispatch`, the opt-in gate, and the concrete
+// SQLite layers, so route order and subscription identity are exercised
+// against a prepared database rather than a fake service.
+
+priv const BW_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const BW_BUILD: str = "22222222-2222-4222-8222-222222222222"
+priv const BW_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const BW_SLICE: str = "slice-a"
+priv const BW_BASE: str = "0123456789012345678901234567890123456789"
+priv const BW_REQUEST: str = "33333333-3333-4333-8333-333333333333"
+priv const BW_ATTEMPT: str = "attempt-a"
+
+priv const BW_FIXTURE_SCHEMA: str = """
+CREATE TABLE build_authorizations (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    mission_id TEXT NOT NULL UNIQUE,
+    revision INTEGER NOT NULL,
+    specification TEXT NOT NULL,
+    state TEXT NOT NULL
+);
+CREATE TABLE build_admissions (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    project_id TEXT NOT NULL,
+    deliverable TEXT NOT NULL,
+    base_commit TEXT NOT NULL
+);
+CREATE TABLE build_operations (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    build_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE TABLE chat_stream_events (
+    scope TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    turn TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    envelope TEXT NOT NULL,
+    PRIMARY KEY(scope,conversation,seq)
+);
+"""
+
+priv fn bw_authorization() -> host_blood.missions.build.Authorization {
+    host_blood.missions.build.Authorization {
+        mission_id: BW_MISSION, build_id: BW_BUILD, revision: 1,
+        deliverable: host_blood.missions.specify.Deliverable {
+            id: BW_SLICE, title: "Result", project_id: BW_PROJECT,
+            r#requires: [], reference_ids: [],
+        },
+        base_commit: BW_BASE,
+    }
+}
+
+/// A prepared database with one durable authorization and no slice yet.
+priv fn bw_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(BW_FIXTURE_SCHEMA)?
+    let _ = db.exec(host_blood.missions.work_slices.SLICES_SQLITE_SCHEMA)?
+    let _ = db.exec_params(
+        "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
+         VALUES(?,?,1,'{}','preparing')",
+        [
+            bsqlite.OwnedVal.text(BW_BUILD),
+            bsqlite.OwnedVal.text(BW_MISSION),
+        ],
+    )?
+    let deliverable = std.json.encode(bw_authorization().deliverable)
+    let _ = db.exec_params(
+        "INSERT INTO build_admissions(build_id,project_id,deliverable,base_commit) VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(BW_BUILD),
+            bsqlite.OwnedVal.text(BW_PROJECT),
+            bsqlite.OwnedVal.text(deliverable),
+            bsqlite.OwnedVal.text(BW_BASE),
+        ],
+    )?
+}
+
+/// Record the operation row an accepted approval would have committed.
+priv fn bw_seed_operation(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let payload = std.json.encode(host_blood.missions.build.Request {
+        request_id: BW_REQUEST, revision: 1, deliverable_id: BW_SLICE,
+    })
+    let _ = db.exec_params(
+        "INSERT INTO build_operations(request_id,build_id,kind,payload) VALUES(?,?,'approve',?)",
+        [
+            bsqlite.OwnedVal.text(BW_REQUEST),
+            bsqlite.OwnedVal.text(BW_BUILD),
+            bsqlite.OwnedVal.text(payload),
+        ],
+    )?
+}
+
+priv fn bw_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn bw_dispatch(text: str) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random
+} {
+    let bytes = std.bytes.of_str(text)
+    iroh_dispatch(bytes.view_of())
+}
+
+priv fn bw_build_route(method: str) -> str {
+    "{\"method\":\"$method\",\"path\":\"/v1/missions/11111111-1111-4111-8111-111111111111/build\"}"
+}
+
+priv fn bw_slices_route() -> str {
+    "{\"method\":\"GET\",\"path\":\"/v1/missions/11111111-1111-4111-8111-111111111111/work-slices\"}"
+}
+
+priv fn bw_approval_route(revision: u64) -> str {
+    "{\"method\":\"POST\",\"path\":\"/v1/missions/11111111-1111-4111-8111-111111111111/build\",\"body\":{\"request_id\":\"33333333-3333-4333-8333-333333333333\",\"revision\":$revision,\"deliverable_id\":\"slice-a\"}}"
+}
+
+/// Enable Build against `path` and return the prepared database path.
+priv fn bw_enable(path: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("SAKTI_BLOOD_BUILD", "1")
+    std.sys.Env.Test.set("SAKTI_BLOOD_PLAN_DB", path)
+}
+
+test "build routes are registered only behind the opt-in gate" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("build-wire-gate")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        std.sys.write_text(path, "")?
+        std.sys.Env.Test.unset("SAKTI_BLOOD_BUILD")
+        std.sys.Env.Test.set("SAKTI_BLOOD_PLAN_DB", path)
+        assert bw_dispatch(bw_build_route("GET")) == iroh_error(503, "store_unavailable")
+        assert bw_dispatch(bw_slices_route()) == iroh_error(503, "store_unavailable")
+
+        // Enabled but with no migrated database is still unavailable, not a
+        // fall-through to the generic Mission routes.
+        std.sys.Env.Test.set("SAKTI_BLOOD_BUILD", "1")
+        std.sys.Env.Test.set("SAKTI_BLOOD_PLAN_DB", dir.join("missing.sqlite3")?)
+        assert bw_dispatch(bw_build_route("GET")) == iroh_error(503, "store_unavailable")
+        assert bw_dispatch(bw_slices_route()) == iroh_error(503, "store_unavailable")
+
+        std.sys.Env.Test.unset("SAKTI_BLOOD_BUILD")
+        std.sys.Env.Test.unset("SAKTI_BLOOD_PLAN_DB")
+    }
+}
+
+test "build dispatch serves the authorization, the unscheduled slice, and the approval replay" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("build-wire-dispatch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        bw_seed(path)?
+        bw_seed_operation(path)?
+        bw_enable(path)
+
+        let read = std.json.decode<BuildReadReply>(bw_dispatch(bw_build_route("GET")))?
+        assert read.status == 200
+        assert read.body.build_id == BW_BUILD
+        assert read.body.base_commit == BW_BASE
+
+        let unscheduled = std.json.decode<WorkSliceReadReply>(bw_dispatch(bw_slices_route()))?
+        assert unscheduled.status == 200
+        assert unscheduled.body.build_id == BW_BUILD
+        assert unscheduled.body.slice is .None
+        assert unscheduled.body.cursor == 0
+
+        // The exact retry answers 200 with the saved Build and writes nothing.
+        let replay = std.json.decode<BuildReadReply>(bw_dispatch(bw_approval_route(1)))?
+        assert replay.status == 200
+        assert replay.body.build_id == BW_BUILD
+        assert bw_query_int(path, "SELECT count(*) FROM build_operations")? == 1
+        assert bw_query_int(path, "SELECT count(*) FROM build_authorizations")? == 1
+
+        // A changed payload under the saved request id stays a conflict.
+        assert bw_dispatch(bw_approval_route(2)) == iroh_error(409, "request_id_conflict")
+
+        std.sys.Env.Test.unset("SAKTI_BLOOD_BUILD")
+        std.sys.Env.Test.unset("SAKTI_BLOOD_PLAN_DB")
+    }
+}
+
+/// Materialize, claim, and finish one Start-to-done Worker attempt so the
+/// journal holds a start and a terminal frame.
+priv fn bw_run_attempt(path: str) needs { std.sys.Fs } fails { host_blood.missions.work_slices.Error } {
+    let auth = bw_authorization()
+    let _ = provide { host_blood.missions.work_slices.Slices.Sqlite(path) } {
+        host_blood.missions.work_slices.Slices.materialize(auth, 1_000)?
+    }
+    let claim = provide { host_blood.missions.work_slices.Slices.Sqlite(path) } {
+        host_blood.missions.work_slices.Slices.claim(auth, BW_ATTEMPT, 2_000)?
+    }
+    let .Some(claim) = claim else { fail host_blood.missions.work_slices.Error.UnknownBuild }
+    let _ = provide { host_blood.missions.work_slices.Slices.Sqlite(path) } {
+        host_blood.missions.work_slices.Slices.finish(claim, host_blood.missions.work_slices.Outcome.Finished(
+            host_blood.missions.work_slices.ResultDiff {
+                paths: ["src/main.ts"], patch: "--- a/src/main.ts\n+++ b/src/main.ts\n",
+            },
+        ), 3_000)?
+    }
+}
+
+priv fn bw_subscription(scope: str, id: str) -> host_blood.conversations.Subscription {
+    host_blood.conversations.Subscription {
+        type: "subscribe", scope: scope.clone(), id: id.clone(), after_seq: 0,
+    }
+}
+
+test "worker subscription streams the next attempt event and idles at the head" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("build-wire-worker")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        bw_seed(path)?
+        bw_run_attempt(path)?
+
+        let head = bw_query_int(path, "SELECT COALESCE(max(last_seq),0) FROM chat_stream_events")?.to_u64()
+        assert head == 2
+
+        // The Build is the stream identity and the attempt is the turn.
+        let first = poll_worker(path, bw_subscription("worker", BW_BUILD), 0)
+        match first {
+            .Event(event) => {
+                assert event.seq == 1
+                assert event.scope == "worker"
+                assert event.id == BW_BUILD
+                assert event.turn_id == BW_ATTEMPT
+                assert event.event is .TurnStarted
+            },
+            _ => assert false,
+        }
+
+        let second = poll_worker(path, bw_subscription("worker", BW_BUILD), 1)
+        match second {
+            .Event(event) => {
+                assert event.seq == 2
+                assert event.turn_id == BW_ATTEMPT
+                match event.event {
+                    .TurnFinished { status, .. } => assert status == "completed",
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+
+        assert poll_worker(path, bw_subscription("worker", BW_BUILD), head) is .Idle
+    }
+}
+
+test "worker subscription refuses an unknown Build, a foreign scope, and a non-subscribe request" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("build-wire-worker-refuse")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        bw_seed(path)?
+        bw_run_attempt(path)?
+
+        assert poll_worker(path, bw_subscription("worker", "99999999-9999-4999-8999-999999999999"), 0) is .InvalidSubscription
+        assert poll_worker(path, bw_subscription("plan", BW_BUILD), 0) is .InvalidSubscription
+        let not_subscribe = host_blood.conversations.Subscription {
+            type: "poll", scope: "worker", id: BW_BUILD.clone(), after_seq: 0,
+        }
+        assert poll_worker(path, not_subscribe, 0) is .InvalidSubscription
+    }
+}
+
+test "worker subscription resyncs a future cursor and a gap at the head" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("build-wire-worker-resync")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        bw_seed(path)?
+        bw_run_attempt(path)?
+
+        match poll_worker(path, bw_subscription("worker", BW_BUILD), 9) {
+            .Resync(head) => assert head == 2,
+            _ => assert false,
+        }
+
+        // A cursor above the signed range can never be at the head.
+        match poll_worker(path, bw_subscription("worker", BW_BUILD), std.u64.MAX) {
+            .Resync(head) => assert head == 2,
+            _ => assert false,
+        }
+
+        // Deleting the first frame leaves a cursor with no next event.
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("DELETE FROM chat_stream_events WHERE seq=1")?
+        match poll_worker(path, bw_subscription("worker", BW_BUILD), 0) {
+            .Resync(head) => assert head == 2,
+            _ => assert false,
+        }
+    }
+}
+
+test "work slice read after the attempt reports the journal head and terminal state" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("build-wire-slice-head")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        bw_seed(path)?
+        bw_run_attempt(path)?
+        bw_enable(path)
+
+        let reply = std.json.decode<WorkSliceReadReply>(bw_dispatch(bw_slices_route()))?
+        assert reply.status == 200
+        assert reply.body.cursor == 2
+        assert reply.body.events.len() == 2
+        assert reply.body.events[1].turn_id == BW_ATTEMPT
+        let slice = reply.body.slice ?? assert false
+        assert slice.state == host_blood.missions.work_slices.State.AwaitingIntegration
+        assert slice.attempt_id == .Some(BW_ATTEMPT.clone())
+        let diff = reply.body.diff ?? assert false
+        assert diff.paths[0] == "src/main.ts"
+
+        std.sys.Env.Test.unset("SAKTI_BLOOD_BUILD")
+        std.sys.Env.Test.unset("SAKTI_BLOOD_PLAN_DB")
+    }
+}

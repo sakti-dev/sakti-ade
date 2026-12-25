@@ -136,3 +136,18 @@ and stages a separate Blood workspace for its native runtime.
 
 The fake ACP extension exercises the Host pipeline. Managed Vibe tool
 discovery and the production provider bridge remain separate work.
+
+## Build Worker over Iroh
+
+On a disposable migrated Host database, set `SAKTI_BLOOD_BUILD=1` with the
+Plan database and ACP settings above. Set `SAKTI_BLOOD_DATA_DIR` to the Host's
+data directory and `SAKTI_BLOOD_CODEMODE_HELPER` to the built Psychoscript
+helper. Build approval takes a confirmed Specify revision and a deliverable
+ID. The background runner uses the saved Project base to create a Worker
+worktree, then stores the diff for integration. Read the result at
+`GET /v1/missions/{id}/work-slices` and subscribe to `worker` activity with
+the Build ID.
+
+The parity harness uses fake ACP and real Psychoscript for this flow. It
+also restarts the Host and checks the saved diff, activity cursor, and
+idempotent approval replay.

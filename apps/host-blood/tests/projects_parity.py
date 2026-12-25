@@ -717,6 +717,8 @@ def send(frame):
 for line in sys.stdin:
     msg = json.loads(line)
     if msg["method"] == "session/prompt":
+        with Path(__file__).with_suffix(".prompts").open("a") as prompts:
+            prompts.write("prompt\n")
         params = msg["params"]
         transport = params["_meta"]["saktiTools"]
         scope = {"sessionId": "specify-fixture", "binding": transport["binding"]}
@@ -726,12 +728,12 @@ for line in sys.stdin:
         assert discovery["result"]["tools"][0]["name"] == "sakti_codemode"
         send({"method": transport["call"], "id": 42, "params": {
             **scope, "name": "sakti_codemode", "arguments": {
-                "code": Path(__file__).with_name("specify.js").read_text(),
+                "code": Path(__file__).with_suffix(".js").read_text(),
             },
         }})
         reply = json.loads(sys.stdin.readline())
         assert reply["id"] == 42 and not reply["result"]["isError"], reply
-        assert json.loads(reply["result"]["content"][0]["text"])["revision"] == 1, reply
+        assert json.loads(reply["result"]["content"][0]["text"]) == {"verified": True}, reply
         send({"method": "session/update", "params": {
             "sessionId": "specify-fixture", "update": {
                 "sessionUpdate": "agent_message_chunk",
@@ -779,7 +781,7 @@ for line in sys.stdin:
                 (mission, mission, "b3333333-3333-4333-8333-333333333333"),
             )
             db.execute("INSERT INTO mission_members VALUES(?,0,?,?)", (mission, project_id, json.dumps(project)))
-        provider.with_name("specify.js").write_text(f"""
+        provider.with_suffix(".js").write_text(f"""
 const project = {json.dumps(project_id)};
 const markdown = {json.dumps(document)};
 const found = await workspace_search_text({{project, query: "repository evidence"}});
@@ -797,9 +799,11 @@ try {{
 }} catch (error) {{ outside = String(error).includes("unknown_project"); }}
 if (!outside) throw Error("out-of-scope Project was not refused");
 await workspace_write_text({{project, path: "SPEC.md", text: markdown}});
-return await specify_propose({{markdown, projects: [project], deliverables: [{{
+const proposal = await specify_propose({{markdown, projects: [project], deliverables: [{{
   id: "spec", title: "Specify the change", project_id: project, requires: [], reference_ids: []
 }}]}});
+if (proposal.revision !== 1) throw Error("unexpected revision");
+return {{verified: true}};
 """)
         with iroh_subscription(probe, startup, 0, scope="specify", conversation=mission) as receive:
             expect(call(turn), 202)
@@ -834,6 +838,55 @@ return await specify_propose({{markdown, projects: [project], deliverables: [{{
                 "SELECT count(*) FROM specify_operations WHERE mission_id=? AND kind='approve'", (mission,),
             ).fetchone() == (1,)
     print("Specify Iroh passed: ACP discovery, Psychoscript workspace edit, review and restart")
+    build_provider = provider.with_name("build-acp")
+    shutil.copy2(provider, build_provider)
+    build_provider.with_suffix(".js").write_text(f"""
+const project = {json.dumps(project_id)};
+const source = await workspace_read_text({{project, path: "README.md"}});
+if (!source.text.includes("repository evidence")) throw Error("wrong Build base");
+await workspace_write_text({{project, path: "IMPLEMENTED.md", text: "Worker implemented the change.\\n"}});
+return {{verified: true}};
+""")
+    build = f"{prefix}/build"
+    slices = payload("GET", f"{prefix}/work-slices")
+    build_input = {
+        "request_id": "b5555555-5555-4555-8555-555555555555",
+        "revision": 1, "deliverable_id": "spec",
+    }
+    authorize = payload("POST", build, build_input)
+    env.update(SAKTI_BLOOD_BUILD="1", SAKTI_BLOOD_VIBE_BIN=str(build_provider))
+    with iroh_host(probe, library, database, plan_env=env) as (call, startup):
+        expect(call(payload("POST", build, {**build_input, "revision": 2})), 409)
+        authorization = expect(call(authorize), 202)
+        build_id = authorization["build_id"]
+        assert expect(call(payload("GET", build)), 200) == authorization
+        # An early poll can precede durable materialization. Wait for the
+        # stream to exist before subscribing from the beginning.
+        deadline = time.monotonic() + 10
+        while expect(call(slices), 200)["slice"] is None:
+            assert time.monotonic() < deadline, "Build runner did not materialize a slice"
+            time.sleep(0.05)
+        with iroh_subscription(probe, startup, 0, scope="worker", conversation=build_id) as receive:
+            started = receive()
+            assert started["event"]["type"] == "turn_started", started
+            finished = receive()
+            assert finished["event"]["status"] == "completed", finished
+            assert finished["turn_id"] == started["turn_id"]
+        result = expect(call(slices), 200)
+        assert result["slice"]["state"] == "awaiting_integration", result
+        assert result["slice"]["attempt_id"] == finished["turn_id"]
+        assert result["cursor"] == finished["seq"]
+        assert result["diff"]["paths"] == ["IMPLEMENTED.md"], result
+        assert "+Worker implemented the change." in result["diff"]["patch"], result
+        assert not (checkout / "IMPLEMENTED.md").exists()
+
+    with iroh_host(probe, library, database, plan_env=env) as (call, startup):
+        assert expect(call(authorize), 200) == authorization
+        assert expect(call(slices), 200) == result
+        with iroh_subscription(probe, startup, started["seq"], scope="worker", conversation=build_id) as receive:
+            assert receive() == finished
+        assert build_provider.with_suffix(".prompts").read_text().splitlines() == ["prompt"]
+    print("Build Iroh passed: approved Specify revision, real Worker diff, and restart replay")
 
 
 def project_store(source, destination):

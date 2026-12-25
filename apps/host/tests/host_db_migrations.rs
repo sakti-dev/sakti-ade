@@ -78,15 +78,11 @@ async fn fresh_host_records_the_reylo_baseline_once() {
 #[tokio::test]
 async fn final_report_migration_preserves_existing_subagent_history() {
     let case = Case::empty();
-    let mut host = case.launch();
-    host.ready().await;
-    host.stop().await;
+    case.before_subagent_final_report().await;
 
     let mut db = case.db().await;
     sqlx::raw_sql(
-        "ALTER TABLE subagent_attempts DROP COLUMN final_report;
-         DELETE FROM __reylo_migrations WHERE name LIKE '%_subagent_final_report.sql';
-         INSERT INTO subagent_runs(id,parent_scope,parent_id,preset,arguments,title,task,reply,status,started_ms,ended_ms)
+        "INSERT INTO subagent_runs(id,parent_scope,parent_id,preset,arguments,title,task,reply,status,started_ms,ended_ms)
          VALUES('legacy-worker','plan','legacy-turn','explore','{}','Trace API','Trace API',
                 'Saved findings','completed',1,2);",
     )
@@ -244,6 +240,42 @@ async fn plan_table_ddl(db: &mut SqliteConnection, name: &str) -> String {
     ddl.unwrap_or_else(|| panic!("missing table {name}"))
 }
 
+/// Undo the newest Blood Build release in a disposable database.
+///
+/// An upgrade test rebuilds an older release's schema, which cannot carry a
+/// migration applied after it: reylo refuses a history that is not a prefix of
+/// the lock. A later wave extends this rollback with the tables its migration
+/// adds.
+async fn roll_back_the_build_slice_release(db: &mut SqliteConnection) {
+    sqlx::raw_sql(
+        "DROP TABLE work_slice_attempts;
+         DROP TABLE work_slices;
+         DROP TABLE build_admissions;",
+    )
+    .execute(&mut *db)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM __reylo_migrations WHERE name=?")
+        .bind(BUILD_SLICE_MIGRATION)
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+/// Undo the Blood Onboarding release in a disposable database, so an older
+/// upgrade test starts from a history that is a prefix of the lock.
+async fn roll_back_the_onboarding_storage_release(db: &mut SqliteConnection) {
+    sqlx::raw_sql("DROP TABLE blood_onboarding_managed; DROP TABLE blood_onboarding;")
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM __reylo_migrations WHERE name=?")
+        .bind(ONBOARDING_STORAGE_MIGRATION)
+        .execute(db)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn fresh_host_migrates_the_plan_writer_schema() {
     let case = Case::empty();
@@ -301,6 +333,8 @@ async fn plan_writer_migration_upgrades_a_pre_migration_database() {
         .execute(&mut db)
         .await
         .unwrap();
+    roll_back_the_build_slice_release(&mut db).await;
+    roll_back_the_onboarding_storage_release(&mut db).await;
     let before = schema(&mut db).await;
     let trigger = before["trigger:inherit_worker_permission_mode"]
         .as_deref()
@@ -418,15 +452,8 @@ async fn onboarding_storage_migration_preserves_rust_onboarding_data() {
 
     // Rebuild the schema the previous release tracked: no Blood Onboarding
     // tables and no record of the migration that adds them.
-    sqlx::raw_sql("DROP TABLE blood_onboarding_managed; DROP TABLE blood_onboarding;")
-        .execute(&mut db)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM __reylo_migrations WHERE name=?")
-        .bind(ONBOARDING_STORAGE_MIGRATION)
-        .execute(&mut db)
-        .await
-        .unwrap();
+    roll_back_the_build_slice_release(&mut db).await;
+    roll_back_the_onboarding_storage_release(&mut db).await;
     let before = schema(&mut db).await;
     assert!(!before.contains_key("table:blood_onboarding"));
     assert!(!before.contains_key("table:blood_onboarding_managed"));
@@ -467,6 +494,188 @@ async fn onboarding_storage_migration_preserves_rust_onboarding_data() {
     assert_integrity(&mut db).await;
     let upgraded = schema(&mut db).await;
     db.close().await.unwrap();
+
+    // Repeated startup leaves data and schema stable.
+    let mut host = case.launch();
+    host.ready().await;
+    host.stop().await;
+    assert_eq!(schema(&mut case.db().await).await, upgraded);
+}
+
+const BUILD_SLICE_MIGRATION: &str = "20261225193425_blood_build_slices.sql";
+
+async fn build_slice_migration_applied(db: &mut SqliteConnection) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM __reylo_migrations WHERE name=?")
+        .bind(BUILD_SLICE_MIGRATION)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn fresh_host_migrates_the_build_slice_schema() {
+    let case = Case::empty();
+    let mut host = case.launch();
+    host.ready().await;
+    host.stop().await;
+
+    let mut db = case.db().await;
+    for name in ["build_admissions", "work_slices", "work_slice_attempts"] {
+        table_ddl(&mut db, name).await;
+    }
+    let index: Option<String> = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_schema
+         WHERE type='index' AND name='work_slice_attempts_by_build'",
+    )
+    .fetch_optional(&mut db)
+    .await
+    .unwrap();
+    assert!(
+        index
+            .as_ref()
+            .is_some_and(|sql| sql.contains("work_slice_attempts(build_id)")),
+        "{index:?}"
+    );
+    assert_eq!(build_slice_migration_applied(&mut db).await, 1);
+    assert_integrity(&mut db).await;
+}
+
+#[tokio::test]
+async fn build_slice_migration_preserves_build_rows_and_keys() {
+    let case = Case::empty();
+    let mut host = case.launch();
+    host.ready().await;
+    host.stop().await;
+
+    // The released Host records a Build with its gate, its operation, and one
+    // journaled event. None of the Blood Build tables exist yet.
+    let mut db = case.db().await;
+    sqlx::raw_sql(
+        "PRAGMA foreign_keys=ON;
+         INSERT INTO mission_proposals(proposal_id,origin_id,current_revision)
+         VALUES('proposal-build','origin-build',1);
+         INSERT INTO mission_revisions(proposal_id,revision,draft_json,evidence_json)
+         VALUES('proposal-build',1,'{}','{}');
+         INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,
+             brief_json,selection_json)
+         VALUES('mission-build','proposal-build',1,'conversation-build','{}','{}');
+         INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision)
+         VALUES('mission-build',1,1);
+         INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,error)
+         VALUES('build-slice','mission-build',1,'spec','failed','harness_failed');
+         INSERT INTO build_operations(request_id,build_id,kind,payload)
+         VALUES('request-build','build-slice','approve','{}');
+         INSERT INTO chat_stream_events(scope,conversation,turn,seq,last_seq,envelope)
+         VALUES('worker','build-slice','attempt-old',1,1,'{}');",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    roll_back_the_build_slice_release(&mut db).await;
+    let before = schema(&mut db).await;
+    for name in ["build_admissions", "work_slices", "work_slice_attempts"] {
+        assert!(!before.contains_key(&format!("table:{name}")));
+    }
+    db.close().await.unwrap();
+
+    let mut host = case.launch();
+    host.ready().await;
+    host.stop().await;
+
+    let mut db = case.db().await;
+    sqlx::raw_sql("PRAGMA foreign_keys=ON;")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    for name in ["build_admissions", "work_slices", "work_slice_attempts"] {
+        table_ddl(&mut db, name).await;
+    }
+    assert_eq!(build_slice_migration_applied(&mut db).await, 1);
+
+    // The Build, its gate, its operation, and its journaled event survive.
+    let build: Option<String> =
+        sqlx::query_scalar("SELECT state FROM build_authorizations WHERE build_id='build-slice'")
+            .fetch_optional(&mut db)
+            .await
+            .unwrap();
+    assert_eq!(build.as_deref(), Some("failed"));
+    let gate: Option<i64> = sqlx::query_scalar(
+        "SELECT approved_revision FROM mission_delivery_gate WHERE mission_id='mission-build'",
+    )
+    .fetch_optional(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(gate, Some(1));
+    let operation: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM build_operations WHERE build_id='build-slice'")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+    assert_eq!(operation, 1);
+    let events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM chat_stream_events WHERE conversation='build-slice'",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(events, 1);
+
+    // A terminal Work Slice keeps its attempt, and every new reference is
+    // enforced: an orphan attempt cannot land and a referenced Build cannot go.
+    sqlx::raw_sql(
+        "INSERT INTO work_slices(build_id,slice_id,project_id,state,attempt_id,
+             diff_paths,diff_patch,created_ms,updated_ms)
+         VALUES('build-slice','slice-1','project-1','awaiting_integration','attempt-1',
+             'src/lib.rs','diff',1,2);
+         INSERT INTO work_slice_attempts(attempt_id,build_id,slice_id,state,started_ms,ended_ms)
+         VALUES('attempt-1','build-slice','slice-1','finished',1,2);",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    assert!(
+        sqlx::query(
+            "INSERT INTO work_slice_attempts(attempt_id,build_id,slice_id,state,started_ms)
+             VALUES('attempt-orphan','build-unknown','slice-1','active',1)"
+        )
+        .execute(&mut db)
+        .await
+        .is_err(),
+        "an attempt must reference a stored Work Slice"
+    );
+    assert!(
+        sqlx::query(
+            "INSERT INTO work_slices(build_id,slice_id,project_id,state,created_ms,updated_ms)
+             VALUES('build-unknown','slice-2','project-1','queued',1,2)"
+        )
+        .execute(&mut db)
+        .await
+        .is_err(),
+        "a Work Slice must reference a stored Build"
+    );
+    assert!(
+        sqlx::query("DELETE FROM build_authorizations WHERE build_id='build-slice'")
+            .execute(&mut db)
+            .await
+            .is_err(),
+        "a referenced Build cannot be deleted"
+    );
+    let terminal: Option<String> =
+        sqlx::query_scalar("SELECT attempt_id FROM work_slices WHERE build_id='build-slice'")
+            .fetch_optional(&mut db)
+            .await
+            .unwrap();
+    assert_eq!(terminal.as_deref(), Some("attempt-1"));
+    assert_integrity(&mut db).await;
+    let upgraded = schema(&mut db).await;
+    db.close().await.unwrap();
+
+    // A fresh deploy reaches exactly the schema the upgraded database has.
+    let fresh = Case::empty();
+    let mut fresh_host = fresh.launch();
+    fresh_host.ready().await;
+    fresh_host.stop().await;
+    assert_eq!(schema(&mut fresh.db().await).await, upgraded);
 
     // Repeated startup leaves data and schema stable.
     let mut host = case.launch();

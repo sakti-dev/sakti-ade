@@ -226,9 +226,9 @@ parity harness. The final run also checks a write outside the Mission's
 Project and duplicate approval without an extra operation receipt.
 
 The standalone path is enabled with `SAKTI_BLOOD_SPECIFY=1`. It currently
-uses the configured Vibe defaults and a single Project per Mission. Build
-dispatch, provider-account verification, and race-safe descriptor-relative
-filesystem access remain open. Keep the workspace write path in the
+uses the configured Vibe defaults and a single Project per Mission.
+Provider-account verification and race-safe descriptor-relative filesystem
+access remain open. Keep the workspace write path in the
 controlled test environment until the filesystem boundary can enforce
 containment across concurrent path changes.
 
@@ -323,3 +323,28 @@ the real service; the route seams are listed, with parity examples, in the
 
 Focused check: `blood test src/transport/__test__/specify_wire_tests.blood`
 (12 passed), with `blood check` and `blood lint` clean.
+
+## Build approval through Worker diff
+
+The [Iroh runner](../../apps/host-blood/src/transport/build_runtime.blood)
+selects a saved Blood Build authorization, materializes its single Work Slice,
+and claims a fresh attempt before starting ACP. The Worker pins the approved
+Project base in a managed worktree and saves its diff and terminal activity
+through the [Work Slice store](../../apps/host-blood/src/missions/work_slices/slices.blood).
+Recovery interrupts running attempts and leaves queued slices available.
+This slice ends at `awaiting_integration`.
+
+The [separate-process parity harness](../../apps/host-blood/tests/projects_parity.py)
+uses an approved Specify revision and fake ACP with real Psychoscript. It
+checks stale revision refusal, the resulting worktree diff, and saved
+activity replay over Iroh after restart. Repeating Build approval returns the
+same authorization with one provider prompt across both Host processes.
+The original checkout has no Worker edit.
+
+`nix develop -c test-host --test host_db_migrations --no-fail-fast` passed all
+14 cases. The final-report upgrade fixture now starts from the historical
+Reylo migration prefix. `fmt-check`, `build-host`,
+`blood check --all-errors`, `blood test` (278 passed), `blood lint` (zero
+findings), the shared-library build, Iroh smoke, and full parity passed. The
+run rebuilt the Blood shared library and reused the Iroh probe and the pinned
+Psychoscript helper.

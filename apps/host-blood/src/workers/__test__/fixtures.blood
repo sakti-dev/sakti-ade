@@ -1,0 +1,129 @@
+namespace host_blood.workers
+
+// Shared Worker test fixtures: one claim builder, and a disposable real Git
+// repository plus the Host data directory beside it. No provider process,
+// credential, or real Host data is involved, and every temp path comes from a
+// `std.test.TempDir`.
+
+priv const WORK_ATTEMPT: str = "33333333-3333-4333-8333-333333333333"
+
+/// The starter claim: one approved revision of the one-slice Build.
+pub fn starter_claim(attempt_id: str) -> host_blood.missions.work_slices.Claim {
+    host_blood.missions.work_slices.Claim {
+        build: host_blood.missions.build.Authorization {
+            mission_id: "11111111-1111-4111-8111-111111111111",
+            build_id: "22222222-2222-4222-8222-222222222222",
+            revision: 1,
+            deliverable: host_blood.missions.specify.Deliverable {
+                id: "change", title: "Make the change", project_id: "project",
+                r#requires: [], reference_ids: [],
+            },
+            base_commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        },
+        slice: host_blood.missions.work_slices.Slice {
+            build_id: "22222222-2222-4222-8222-222222222222",
+            slice_id: "change", project_id: "project",
+            state: .Running,
+            attempt_id: .Some("33333333-3333-4333-8333-333333333333"),
+        },
+        attempt_id: attempt_id.clone(),
+    }
+}
+
+/// The starter claim pinned at a real fixture commit.
+pub fn claim_at(base_commit: str, attempt_id: str) -> host_blood.missions.work_slices.Claim {
+    let claim = starter_claim(attempt_id)
+    claim.build.base_commit = base_commit.clone()
+    claim
+}
+
+/// The attempt ID the shared claim carries when a test does not override it.
+pub fn work_attempt() -> str {
+    WORK_ATTEMPT
+}
+
+/// Runs one fixture Git command in `where` and requires it to succeed.
+pub fn wk_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// The trimmed stdout of one fixture Git command, or `failed`.
+pub fn wk_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "failed",
+        std.sys.Nonzero { .. } => return "failed",
+    }
+    out.stdout.trim()
+}
+
+/// A working tree with one commit named `fixture`.
+pub fn wk_repo(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(dir)?
+    wk_git(dir, ["init", "--quiet", "--initial-branch=main"])?
+    std.sys.write_text(std.path.join(dir, "README.md"), "fixture\n")?
+    std.sys.write_text(std.path.join(dir, "keep.md"), "keep\n")?
+    wk_git(dir, ["add", "-A"])?
+    wk_git(dir, ["commit", "--quiet", "-m", "fixture"])?
+}
+
+/// The commit a checkout currently names.
+pub fn wk_head(dir: str) -> str needs { std.sys.Process } {
+    wk_git_text(dir, ["rev-parse", "HEAD"])
+}
+
+/// The `git status --porcelain=v1` answer for `dir`.
+pub fn wk_status(dir: str) -> str needs { std.sys.Process } {
+    wk_git_text(dir, ["status", "--porcelain=v1", "--untracked-files=all"])
+}
+
+/// The Host data directory one test uses, created and canonical.
+pub fn wk_data(tmp: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.path.join(tmp, "data")
+    std.sys.Fs.make_dir_all(data)?
+    std.path.resolve(data)?
+}
+
+/// The one attempt worktree path the Worker draft root may create.
+pub fn wk_worktree_path(data: str, attempt_id: str) -> str {
+    std.path.join(std.path.join(data, "worker-worktrees"), attempt_id)
+}
+
+/// The registered checkout the Host would resolve for `repo`.
+pub fn wk_checkout(repo: str) -> Result<host_blood.projects.onboarding.CheckoutIdentity, host_blood.projects.onboarding.ReviewError> needs { host_blood.projects.onboarding.Review } {
+    try {
+        let preflight = host_blood.projects.onboarding.Review.preflight(repo)?
+        preflight.checkout
+    }
+}
+
+/// Whether a path list contains `path`.
+pub fn wk_has(paths: Vec<str>, path: str) -> bool {
+    for i in 0..paths.len() {
+        if paths[i] == path {
+            return true
+        }
+    }
+    false
+}

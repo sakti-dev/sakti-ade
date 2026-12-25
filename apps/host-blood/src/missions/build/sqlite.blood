@@ -1,0 +1,411 @@
+namespace host_blood.missions.build
+
+// Durable [[Store]] for Build admission.
+//
+// Schema reference: apps/host/reylo/schema.sql (mission_delivery_gate,
+// build_authorizations, build_operations) plus the `build_admissions` patch
+// this lane needs. The adapter never creates or migrates schema: the Host
+// migration prepares the database first.
+//
+// Rust reference: apps/host/src/missions/build/store.rs. `replay` compares the
+// saved operation's Mission, kind, and payload before returning `current`, so an
+// exact retry is a read and a changed payload is a conflict.
+
+priv const APPROVE_KIND: str = "approve"
+priv const OID_SHA1: u64 = 40
+priv const OID_SHA256: u64 = 64
+
+/// The delivery gate row.
+///
+/// `current` is the saved Specify revision, `approved` the revision one human
+/// approval authorized, and `build` the Build that consumed that approval.
+priv struct Gate {
+    pub current: u64,
+    pub approved: Option<u64> = .None,
+    pub build: Option<str> = .None,
+}
+
+/// The exact row stored in `specify_revisions.content`.
+priv struct SavedRevision {
+    pub text: str,
+    pub content: host_blood.missions.specify.RevisionContent,
+}
+
+/// Durable [[Store]] over the Host database.
+pub layer Store.Sqlite(db_path: str): Store needs { std.sys.Fs } {
+    fn admission(mission_id: str, request: Request) -> Admission fails { Error } {
+        store_admission(db_path, mission_id, request) catch {
+            Error.InvalidRequest => fail .InvalidRequest,
+            Error.UnknownMission => fail .UnknownMission,
+            Error.UnapprovedRevision => fail .UnapprovedRevision,
+            Error.StaleRevision => fail .StaleRevision,
+            Error.RequestIdConflict => fail .RequestIdConflict,
+            Error.BuildExists => fail .BuildExists,
+            _ => fail .StoreUnavailable,
+        }
+    }
+
+    fn current(mission_id: str) -> Option<Authorization> fails { Error } {
+        store_current(db_path, mission_id) catch {
+            _ => fail .StoreUnavailable,
+        }
+    }
+
+    fn authorize(mission_id: str, request: Request, prepared: Prepared, base_commit: str, build_id: str) -> Authorization fails { Error } {
+        store_authorize(db_path, mission_id, request, prepared, base_commit, build_id) catch {
+            Error.InvalidRequest => fail .InvalidRequest,
+            Error.UnknownMission => fail .UnknownMission,
+            Error.UnapprovedRevision => fail .UnapprovedRevision,
+            Error.StaleRevision => fail .StaleRevision,
+            Error.RequestIdConflict => fail .RequestIdConflict,
+            Error.BuildExists => fail .BuildExists,
+            Error.BaseUnavailable => fail .BaseUnavailable,
+            _ => fail .StoreUnavailable,
+        }
+    }
+}
+
+// --- Admission --------------------------------------------------------------
+
+priv fn store_admission(path: str, mission_id: str, request: Request) -> Admission needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    if !valid_request(request) {
+        fail Error.InvalidRequest
+    }
+    store_require_existing(path)?
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    db.transaction(|mut tx: bsqlite.Database| -> Admission {
+        let payload = std.json.encode(request.clone())
+        let replay = replay_authorization(mut tx, mission_id.clone(), request.request_id.clone(), payload)?
+        if replay is .Some(saved) {
+            return .Replayed(saved)
+        }
+        let project_id = single_project(mut tx, mission_id.clone())?
+        let gate = read_gate(mut tx, mission_id.clone())?
+        let .Some(gate) = gate else { fail Error.UnknownMission }
+        check_gate(gate, request.revision)?
+        let revision = revision_content(mut tx, mission_id.clone(), request.revision)?
+        let .Some(deliverable) = select_deliverable(revision.content, request.deliverable_id.clone()) else {
+            fail Error.InvalidRequest
+        }
+        if deliverable.project_id != project_id {
+            fail Error.InvalidRequest
+        }
+        .Fresh(Prepared {
+            revision: request.revision,
+            project_id: project_id,
+            deliverable: deliverable,
+        })
+    })?
+}
+
+/// Bind the prepared selection to one base.
+///
+/// Everything the read step checked is checked again here, inside one
+/// `BEGIN IMMEDIATE` transaction: single-Project scope, the approved revision,
+/// and the absence of an earlier Build. The gate update is the compare-and-set
+/// that keeps one Build per Mission.
+priv fn store_authorize(path: str, mission_id: str, request: Request, prepared: Prepared, base_commit: str, build_id: str) -> Authorization needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    if !host_blood.missions.specify.valid_uuid(build_id) {
+        fail Error.StoreUnavailable
+    }
+    if !valid_oid(base_commit) {
+        fail Error.BaseUnavailable
+    }
+    store_require_existing(path)?
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> Authorization {
+        let payload = std.json.encode(request.clone())
+        let replay = replay_authorization(mut tx, mission_id.clone(), request.request_id.clone(), payload)?
+        if replay is .Some(saved) {
+            return saved
+        }
+        let project_id = single_project(mut tx, mission_id.clone())?
+        if project_id != prepared.project_id {
+            fail Error.InvalidRequest
+        }
+        let gate = read_gate(mut tx, mission_id.clone())?
+        let .Some(gate) = gate else { fail Error.UnknownMission }
+        check_gate(gate, request.revision)?
+        let revision = revision_content(mut tx, mission_id.clone(), request.revision)?
+        let deliverable = std.json.encode(prepared.deliverable.clone())
+        let _ = tx.exec_params(
+            "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
+             VALUES(?,?,?,?,'preparing')",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.Int(request.revision.to_i64()),
+                bsqlite.OwnedVal.text(revision.text),
+            ],
+        )?
+        let _ = tx.exec_params(
+            "INSERT INTO build_admissions(build_id,project_id,deliverable,base_commit) VALUES(?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(project_id),
+                bsqlite.OwnedVal.text(deliverable),
+                bsqlite.OwnedVal.text(base_commit.clone()),
+            ],
+        )?
+        let updated = tx.exec_params(
+            "UPDATE mission_delivery_gate SET build_id=?
+             WHERE mission_id=? AND spec_revision=? AND approved_revision=? AND build_id IS NULL",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.Int(request.revision.to_i64()),
+                bsqlite.OwnedVal.Int(request.revision.to_i64()),
+            ],
+        )?
+        if updated != 1 {
+            fail Error.BuildExists
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO build_operations(request_id,build_id,kind,payload) VALUES(?,?,'approve',?)",
+            [
+                bsqlite.OwnedVal.text(request.request_id.clone()),
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(payload),
+            ],
+        )?
+        let .Some(build) = read_authorization_by_build(mut tx, build_id.clone())? else {
+            fail Error.StoreUnavailable
+        }
+        build
+    })?
+}
+
+// --- Reads ------------------------------------------------------------------
+
+priv fn store_current(path: str, mission_id: str) -> Option<Authorization> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    store_require_existing(path)?
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    db.transaction(|mut tx: bsqlite.Database| -> Option<Authorization> {
+        read_authorization(mut tx, mission_id)?
+    })?
+}
+
+/// Pick the oldest Blood authorization whose slice can still be claimed.
+/// The admission row distinguishes it from authorizations owned by the Rust runner.
+pub fn next_pending(path: str) -> Option<Authorization> needs { std.sys.Fs } fails { Error } {
+    store_require_existing(path)?
+    let db = bsqlite.Database.open(path) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(
+        "SELECT a.build_id,a.mission_id,a.revision,d.deliverable,d.base_commit
+         FROM build_authorizations a JOIN build_admissions d ON d.build_id=a.build_id
+         LEFT JOIN work_slices s ON s.build_id=a.build_id
+         WHERE s.build_id IS NULL OR s.state='queued'
+         ORDER BY a.rowid LIMIT 1",
+    ) ?? fail Error.StoreUnavailable
+    authorization_row(rows, 0)?
+}
+
+/// The saved authorization for an exact retry, or a conflict.
+///
+/// Mirrors the Rust `replay` join: the request id resolves through
+/// `build_operations`, and the stored Mission, kind, and payload must all match.
+priv fn replay_authorization(mut db: bsqlite.Database, mission_id: str, request_id: str, payload: str) -> Option<Authorization> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let rows = db.query_params(
+        "SELECT b.mission_id,o.kind,o.payload,b.build_id FROM build_operations o
+         JOIN build_authorizations b ON b.build_id=o.build_id WHERE o.request_id=?",
+        [bsqlite.OwnedVal.text(request_id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let saved_mission = text_cell(rows, 0, 0)?
+    let kind = text_cell(rows, 0, 1)?
+    let saved_payload = text_cell(rows, 0, 2)?
+    let saved_build = text_cell(rows, 0, 3)?
+    if saved_mission != mission_id || kind != APPROVE_KIND || saved_payload != payload {
+        fail Error.RequestIdConflict
+    }
+    let .Some(build) = read_authorization_by_build(mut db, saved_build)? else {
+        fail Error.StoreUnavailable
+    }
+    .Some(build)
+}
+
+priv fn read_authorization(mut db: bsqlite.Database, mission_id: str) -> Option<Authorization> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let rows = db.query_params(
+        "SELECT a.build_id,a.mission_id,a.revision,d.deliverable,d.base_commit
+         FROM build_authorizations a JOIN build_admissions d ON d.build_id=a.build_id
+         WHERE a.mission_id=?",
+        [bsqlite.OwnedVal.text(mission_id)],
+    )?
+    authorization_row(rows, 0)?
+}
+
+priv fn read_authorization_by_build(mut db: bsqlite.Database, build_id: str) -> Option<Authorization> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let rows = db.query_params(
+        "SELECT a.build_id,a.mission_id,a.revision,d.deliverable,d.base_commit
+         FROM build_authorizations a JOIN build_admissions d ON d.build_id=a.build_id
+         WHERE a.build_id=?",
+        [bsqlite.OwnedVal.text(build_id)],
+    )?
+    authorization_row(rows, 0)?
+}
+
+priv fn authorization_row(rows: bsqlite.RowSet, ordinal: u64) -> Option<Authorization> fails { Error } {
+    if rows.is_empty() {
+        return .None
+    }
+    let deliverable = text_cell(rows, ordinal, 3)?
+    let decoded = match try std.json.decode<host_blood.missions.specify.Deliverable>(deliverable) {
+        .Ok(value) => value,
+        .Err(_) => fail Error.StoreUnavailable,
+    }
+    .Some(Authorization {
+        build_id: text_cell(rows, ordinal, 0)?,
+        mission_id: text_cell(rows, ordinal, 1)?,
+        revision: u64_cell(rows, ordinal, 2)?,
+        deliverable: decoded,
+        base_commit: text_cell(rows, ordinal, 4)?,
+    })
+}
+
+priv fn read_gate(mut db: bsqlite.Database, mission_id: str) -> Option<Gate> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let rows = db.query_params(
+        "SELECT spec_revision,approved_revision,build_id FROM mission_delivery_gate WHERE mission_id=?",
+        [bsqlite.OwnedVal.text(mission_id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(Gate {
+        current: u64_cell(rows, 0, 0)?,
+        approved: optional_u64_cell(rows, 0, 1),
+        build: optional_text_cell(rows, 0, 2),
+    })
+}
+
+/// The single Project the Mission was approved for.
+priv fn single_project(mut db: bsqlite.Database, mission_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let rows = db.query_params(
+        "SELECT project_id FROM mission_members WHERE mission_id=? ORDER BY ordinal",
+        [bsqlite.OwnedVal.text(mission_id)],
+    )?
+    if rows.is_empty() {
+        fail Error.UnknownMission
+    }
+    if rows.len() != 1 {
+        fail Error.InvalidRequest
+    }
+    text_cell(rows, 0, 0)?
+}
+
+/// The saved Specify revision, both raw and decoded.
+priv fn revision_content(mut db: bsqlite.Database, mission_id: str, revision: u64) -> SavedRevision needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let rows = db.query_params(
+        "SELECT content FROM specify_revisions WHERE mission_id=? AND revision=?",
+        [bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.Int(revision.to_i64())],
+    )?
+    if rows.is_empty() {
+        fail Error.StaleRevision
+    }
+    let text = text_cell(rows, 0, 0)?
+    let content = match try std.json.decode<host_blood.missions.specify.RevisionContent>(text.clone()) {
+        .Ok(value) => value,
+        .Err(_) => fail Error.StoreUnavailable,
+    }
+    SavedRevision { text: text, content: content }
+}
+
+priv fn select_deliverable(content: host_blood.missions.specify.RevisionContent, deliverable_id: str) -> Option<host_blood.missions.specify.Deliverable> {
+    for candidate in content.deliverables.view_of() {
+        if candidate.id.clone() == deliverable_id {
+            return .Some(candidate.clone())
+        }
+    }
+    .None
+}
+
+// --- Checks -----------------------------------------------------------------
+
+priv fn check_gate(gate: Gate, revision: u64) -> () fails { Error } {
+    if gate.current != revision {
+        fail Error.StaleRevision
+    }
+    if gate.approved != .Some(revision) {
+        fail Error.UnapprovedRevision
+    }
+    if gate.build is .Some(_) {
+        fail Error.BuildExists
+    }
+}
+
+priv fn valid_request(request: Request) -> bool {
+    if request.revision == 0 {
+        return false
+    }
+    if !host_blood.missions.specify.valid_uuid(request.request_id) {
+        return false
+    }
+    host_blood.missions.specify.valid_deliverable_id(request.deliverable_id)
+}
+
+/// A Git object id, matching the schema's 40/64 hex check on `base_commit`.
+priv fn valid_oid(value: str) -> bool {
+    let length = value.len()
+    if length != OID_SHA1 && length != OID_SHA256 {
+        return false
+    }
+    let bytes = std.bytes.of_str(value)
+    for byte in bytes.view_of() {
+        let digit = byte >= 48 && byte <= 57
+        let lower = byte >= 97 && byte <= 102
+        let upper = byte >= 65 && byte <= 70
+        if !digit && !lower && !upper {
+            return false
+        }
+    }
+    true
+}
+
+// --- Cells ------------------------------------------------------------------
+
+priv fn store_require_existing(path: str) needs { std.sys.Fs } fails { Error } {
+    let exists = match try std.sys.Fs.exists(path) {
+        .Ok(value) => value,
+        .Err(_) => fail Error.StoreUnavailable,
+    }
+    if !exists {
+        fail Error.StoreUnavailable
+    }
+}
+
+priv fn text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> str fails { Error } {
+    let .Some(cell) = rows.cell(ordinal, column) else { fail Error.StoreUnavailable }
+    let .Some(text) = cell.as_str() else { fail Error.StoreUnavailable }
+    text.clone()
+}
+
+priv fn optional_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    match cell.as_str() {
+        .Some(text) => .Some(text.clone()),
+        .None => .None,
+    }
+}
+
+priv fn u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> u64 fails { Error } {
+    let .Some(cell) = rows.cell(ordinal, column) else { fail Error.StoreUnavailable }
+    let .Some(value) = cell.as_i64() else { fail Error.StoreUnavailable }
+    if value < 0 {
+        fail Error.StoreUnavailable
+    }
+    value.to_u64()
+}
+
+priv fn optional_u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<u64> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_i64() else { return .None }
+    if value < 0 {
+        return .None
+    }
+    .Some(value.to_u64())
+}

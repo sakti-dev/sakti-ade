@@ -1,0 +1,383 @@
+namespace host_blood.missions.build
+
+// These fixtures repeat the Host schema's Mission, Specify, and Build rows the
+// admission adapter writes. The adapter never migrates; the Host prepares the
+// file exactly this way before serving a Mission. `build_admissions` is the
+// lane's schema patch: the contract needs the selected deliverable and the
+// frozen base stored next to the authorization.
+
+priv const BA_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const BA_OTHER_MISSION: str = "12121212-1212-4212-8212-121212121212"
+priv const BA_PROJECT_A: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const BA_PROJECT_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const BA_REQUEST_1: str = "22222222-2222-4222-8222-222222222222"
+priv const BA_REQUEST_2: str = "33333333-3333-4333-8333-333333333333"
+priv const BA_BASE_A: str = "1111111111111111111111111111111111111111"
+priv const BA_BASE_B: str = "2222222222222222222222222222222222222222"
+
+priv const BA_SCHEMA: str = """
+CREATE TABLE mission_proposals (
+    sequence INTEGER PRIMARY KEY,
+    proposal_id TEXT UNIQUE NOT NULL,
+    origin_id TEXT UNIQUE NOT NULL,
+    current_revision INTEGER NOT NULL
+);
+CREATE TABLE mission_revisions (
+    proposal_id TEXT NOT NULL REFERENCES mission_proposals(proposal_id),
+    revision INTEGER NOT NULL,
+    draft_json TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    PRIMARY KEY(proposal_id, revision)
+);
+CREATE TABLE mission_approvals (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT UNIQUE NOT NULL,
+    proposal_id TEXT UNIQUE NOT NULL,
+    revision INTEGER NOT NULL,
+    conversation_id TEXT UNIQUE NOT NULL,
+    brief_json TEXT NOT NULL,
+    selection_json TEXT NOT NULL,
+    FOREIGN KEY(proposal_id, revision) REFERENCES mission_revisions(proposal_id, revision)
+);
+CREATE TABLE mission_members (
+    mission_id TEXT NOT NULL REFERENCES mission_approvals(mission_id),
+    ordinal INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    project_json TEXT NOT NULL,
+    PRIMARY KEY(mission_id, ordinal),
+    UNIQUE(mission_id, project_id)
+);
+CREATE TABLE mission_delivery_gate (
+ mission_id TEXT PRIMARY KEY NOT NULL REFERENCES mission_approvals(mission_id),
+ spec_revision INTEGER NOT NULL CHECK (spec_revision BETWEEN 1 AND 4294967295),
+ approved_revision INTEGER CHECK (approved_revision BETWEEN 1 AND spec_revision),
+ build_id TEXT UNIQUE
+);
+CREATE TABLE specify_turns(
+ seq INTEGER PRIMARY KEY,
+ turn_id TEXT UNIQUE NOT NULL,
+ mission_id TEXT NOT NULL REFERENCES mission_approvals(mission_id),
+ request_id TEXT UNIQUE NOT NULL,
+ prompt TEXT NOT NULL,
+ selection TEXT NOT NULL,
+ revision_at_submit INTEGER NOT NULL,
+ state TEXT NOT NULL,
+ reply TEXT NOT NULL DEFAULT '',
+ error TEXT,
+ cancel_requested INTEGER NOT NULL DEFAULT 0,
+ dispatch_evidence TEXT
+);
+CREATE TABLE specify_revisions(
+ mission_id TEXT NOT NULL REFERENCES mission_approvals(mission_id),
+ revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 4294967295),
+ origin TEXT NOT NULL CHECK (origin IN ('leader','user')),
+ source_turn_id TEXT UNIQUE REFERENCES specify_turns(turn_id),
+ content TEXT NOT NULL,
+ PRIMARY KEY(mission_id, revision),
+ CHECK((origin='leader')=(source_turn_id IS NOT NULL))
+);
+CREATE TABLE specify_approvals(
+ mission_id TEXT NOT NULL,
+ revision INTEGER NOT NULL,
+ PRIMARY KEY(mission_id,revision),
+ FOREIGN KEY(mission_id,revision) REFERENCES specify_revisions(mission_id, revision)
+);
+CREATE TABLE build_authorizations (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    mission_id TEXT NOT NULL UNIQUE REFERENCES mission_delivery_gate(mission_id),
+    revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 4294967295),
+    specification TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('preparing','ready','failed','interrupted')),
+    error TEXT,
+    verification_check_sha256 TEXT CHECK(length(verification_check_sha256)=64),
+    CHECK ((state IN ('failed','interrupted')) = (error IS NOT NULL))
+);
+CREATE TABLE build_operations (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    build_id TEXT NOT NULL REFERENCES build_authorizations(build_id),
+    kind TEXT NOT NULL CHECK (kind IN ('approve','retry')),
+    payload TEXT NOT NULL
+);
+CREATE TABLE build_admissions (
+    build_id TEXT PRIMARY KEY NOT NULL REFERENCES build_authorizations(build_id),
+    project_id TEXT NOT NULL,
+    deliverable TEXT NOT NULL,
+    base_commit TEXT NOT NULL CHECK (length(base_commit) IN (40,64))
+);
+"""
+
+/// A [[Bases]] fixture backed by one file, so a test can move the live base
+/// between calls without rebuilding the Host.
+priv layer BaseAt(path: str): Bases needs { std.sys.Fs } {
+    fn current_commit(_project_id: str) -> str fails { Error } {
+        let text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => fail Error.BaseUnavailable,
+            std.Malformed { .. } => fail Error.BaseUnavailable,
+        }
+        text.trim()
+    }
+}
+
+priv fn ba_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(BA_SCHEMA)?
+}
+
+priv fn ba_seed_mission(path: str, mission_id: str, spec_revision: u64, approved: Option<u64>, projects: Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params("INSERT INTO mission_proposals (proposal_id, origin_id, current_revision) VALUES (?, ?, 1)", [
+        bsqlite.OwnedVal.text("p-1"),
+        bsqlite.OwnedVal.text("o-1"),
+    ])?
+    let _ = db.exec_params("INSERT INTO mission_revisions (proposal_id, revision, draft_json, evidence_json) VALUES (?, 1, '{}', '{}')", [
+        bsqlite.OwnedVal.text("p-1"),
+    ])?
+    let _ = db.exec_params("INSERT INTO mission_approvals (mission_id, proposal_id, revision, conversation_id, brief_json, selection_json) VALUES (?, ?, 1, ?, '{}', '{}')", [
+        bsqlite.OwnedVal.text(mission_id),
+        bsqlite.OwnedVal.text("p-1"),
+        bsqlite.OwnedVal.text("build-conversation"),
+    ])?
+    let ordinal: u64 = 0
+    for project in projects.view_of() {
+        let _ = db.exec_params("INSERT INTO mission_members (mission_id, ordinal, project_id, project_json) VALUES (?, ?, ?, '{}')", [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.Int(ordinal.to_i64()),
+            bsqlite.OwnedVal.text(project),
+        ])?
+        ordinal += 1
+    }
+    let _ = db.exec_params("INSERT INTO mission_delivery_gate (mission_id, spec_revision, approved_revision) VALUES (?, ?, ?)", [
+        bsqlite.OwnedVal.text(mission_id),
+        bsqlite.OwnedVal.Int(spec_revision.to_i64()),
+        ba_optional_int(approved),
+    ])?
+    let _ = db.exec_params("INSERT INTO specify_revisions (mission_id, revision, origin, content) VALUES (?, ?, 'user', ?)", [
+        bsqlite.OwnedVal.text(mission_id),
+        bsqlite.OwnedVal.Int(spec_revision.to_i64()),
+        bsqlite.OwnedVal.text(ba_content(projects[0].clone())),
+    ])?
+}
+
+priv fn ba_optional_int(value: Option<u64>) -> bsqlite.OwnedVal {
+    match value {
+        .Some(number) => bsqlite.OwnedVal.Int(number.to_i64()),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn ba_content(project_id: str) -> str {
+    let content = host_blood.missions.specify.RevisionContent {
+        markdown: "Spec body",
+        projects: [host_blood.missions.specify.ProjectSpecification { project_id: project_id.clone(), markdown: "Project body" }],
+        deliverables: [
+            host_blood.missions.specify.Deliverable {
+                id: "result-a",
+                title: "Result A",
+                project_id: project_id.clone(),
+                r#requires: [],
+                reference_ids: [],
+            },
+            host_blood.missions.specify.Deliverable {
+                id: "result-b",
+                title: "Result B",
+                project_id: project_id.clone(),
+                r#requires: [],
+                reference_ids: [],
+            },
+        ],
+    }
+    std.json.encode(content)
+}
+
+priv fn ba_set_base(path: str, value: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, value)?
+}
+
+priv fn ba_update_gate(path: str, spec_revision: u64, approved: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params("UPDATE mission_delivery_gate SET spec_revision=?, approved_revision=? WHERE mission_id=?", [
+        bsqlite.OwnedVal.Int(spec_revision.to_i64()),
+        bsqlite.OwnedVal.Int(approved.to_i64()),
+        bsqlite.OwnedVal.text(BA_MISSION),
+    ])?
+}
+
+priv fn ba_request(request_id: str, revision: u64, deliverable_id: str) -> Request {
+    Request { request_id: request_id.clone(), revision: revision, deliverable_id: deliverable_id.clone() }
+}
+
+priv fn ba_count(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+test "approve binds one Build and replays it, refusing a changed payload" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("build-admission-authorize")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = dir.join("host.sqlite3")?
+        let base_file = dir.join("base.txt")?
+        ba_create_fixture(db)?
+        ba_seed_mission(db, BA_MISSION, 3, .Some(3), [BA_PROJECT_A])?
+        ba_set_base(base_file, BA_BASE_A)?
+        let request = ba_request(BA_REQUEST_1, 3, "result-a")
+        provide { Builds.Live, Store.Sqlite(db), BaseAt(base_file), std.sys.Random.Fixed } {
+            let first = Builds.approve(BA_MISSION, request)?
+            assert !first.replayed
+            assert first.build.mission_id == BA_MISSION
+            assert first.build.revision == 3
+            assert first.build.deliverable.id == "result-a"
+            assert first.build.deliverable.project_id == BA_PROJECT_A
+            assert first.build.base_commit == BA_BASE_A
+            let replay = Builds.approve(BA_MISSION, request)?
+            assert replay.replayed
+            assert replay.build.build_id == first.build.build_id
+            assert ba_count(db, "SELECT count(*) FROM build_authorizations")? == 1
+            assert ba_count(db, "SELECT count(*) FROM build_operations")? == 1
+            assert ba_count(db, "SELECT count(*) FROM build_admissions")? == 1
+            assert ba_count(db, "SELECT count(*) FROM mission_delivery_gate WHERE build_id IS NOT NULL")? == 1
+            let changed = ba_request(BA_REQUEST_1, 3, "result-b")
+            let conflict = try {
+                let _ = Builds.approve(BA_MISSION, changed)?
+                false
+            } catch { Error.RequestIdConflict => true, _ => ? }
+            assert conflict
+            let second = try {
+                let _ = Builds.approve(BA_MISSION, ba_request(BA_REQUEST_2, 3, "result-b"))?
+                false
+            } catch { Error.BuildExists => true, _ => ? }
+            assert second
+            assert ba_count(db, "SELECT count(*) FROM build_authorizations")? == 1
+            assert ba_count(db, "SELECT count(*) FROM build_operations")? == 1
+        }
+    }
+}
+
+test "approve refuses an unapproved or stale revision without side effects" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("build-admission-gate")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = dir.join("host.sqlite3")?
+        let base_file = dir.join("base.txt")?
+        ba_create_fixture(db)?
+        ba_seed_mission(db, BA_MISSION, 3, .Some(2), [BA_PROJECT_A])?
+        ba_set_base(base_file, BA_BASE_A)?
+        let request = ba_request(BA_REQUEST_1, 3, "result-a")
+        provide { Builds.Live, Store.Sqlite(db), BaseAt(base_file), std.sys.Random.Fixed } {
+            let unapproved = try {
+                let _ = Builds.approve(BA_MISSION, request)?
+                false
+            } catch { Error.UnapprovedRevision => true, _ => ? }
+            assert unapproved
+        }
+        assert ba_count(db, "SELECT count(*) FROM build_authorizations")? == 0
+        assert ba_count(db, "SELECT count(*) FROM build_operations")? == 0
+        ba_update_gate(db, 4, 4)?
+        provide { Builds.Live, Store.Sqlite(db), BaseAt(base_file), std.sys.Random.Fixed } {
+            let stale = try {
+                let _ = Builds.approve(BA_MISSION, request)?
+                false
+            } catch { Error.StaleRevision => true, _ => ? }
+            assert stale
+        }
+        assert ba_count(db, "SELECT count(*) FROM build_authorizations")? == 0
+        assert ba_count(db, "SELECT count(*) FROM build_operations")? == 0
+        assert ba_count(db, "SELECT count(*) FROM mission_delivery_gate WHERE build_id IS NOT NULL")? == 0
+    }
+}
+
+test "approve keeps the frozen base on reopen after the live base moves" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("build-admission-reopen")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = dir.join("host.sqlite3")?
+        let base_file = dir.join("base.txt")?
+        ba_create_fixture(db)?
+        ba_seed_mission(db, BA_MISSION, 3, .Some(3), [BA_PROJECT_A])?
+        ba_set_base(base_file, BA_BASE_A)?
+        let request = ba_request(BA_REQUEST_1, 3, "result-a")
+        let first = provide { Builds.Live, Store.Sqlite(db), BaseAt(base_file), std.sys.Random.Fixed } {
+            Builds.approve(BA_MISSION, request)?
+        }
+        ba_set_base(base_file, BA_BASE_B)?
+        provide { Builds.Live, Store.Sqlite(db), BaseAt(base_file), std.sys.Random.Fixed } {
+            let saved = Builds.current(BA_MISSION)?
+            let .Some(saved) = saved else { assert false; return }
+            assert saved.build_id == first.build.build_id
+            assert saved.base_commit == BA_BASE_A
+            assert saved.deliverable.id == "result-a"
+            let replay = Builds.approve(BA_MISSION, request)?
+            assert replay.replayed
+            assert replay.build.build_id == first.build.build_id
+            assert replay.build.base_commit == BA_BASE_A
+        }
+        assert ba_count(db, "SELECT count(*) FROM build_operations")? == 1
+    }
+}
+
+test "approve refuses an unknown Mission, a two-Project Mission, and an unknown deliverable" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("build-admission-errors")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = dir.join("host.sqlite3")?
+        let base_file = dir.join("base.txt")?
+        ba_create_fixture(db)?
+        ba_set_base(base_file, BA_BASE_A)?
+        let request = ba_request(BA_REQUEST_1, 3, "result-a")
+        provide { Builds.Live, Store.Sqlite(db), BaseAt(base_file), std.sys.Random.Fixed } {
+            let unknown = try {
+                let _ = Builds.approve(BA_MISSION, request)?
+                false
+            } catch { Error.UnknownMission => true, _ => ? }
+            assert unknown
+        }
+        ba_seed_mission(db, BA_MISSION, 3, .Some(3), [BA_PROJECT_A, BA_PROJECT_B])?
+        provide { Builds.Live, Store.Sqlite(db), BaseAt(base_file), std.sys.Random.Fixed } {
+            let two_projects = try {
+                let _ = Builds.approve(BA_MISSION, request)?
+                false
+            } catch { Error.InvalidRequest => true, _ => ? }
+            assert two_projects
+            let missing = try {
+                let _ = Builds.approve(BA_MISSION, ba_request(BA_REQUEST_1, 3, "result-z"))?
+                false
+            } catch { Error.InvalidRequest => true, _ => ? }
+            assert missing
+            let bad_id = try {
+                let _ = Builds.approve(BA_MISSION, ba_request("not-a-uuid", 3, "result-a"))?
+                false
+            } catch { Error.InvalidRequest => true, _ => ? }
+            assert bad_id
+        }
+        assert ba_count(db, "SELECT count(*) FROM build_authorizations")? == 0
+        assert ba_count(db, "SELECT count(*) FROM build_operations")? == 0
+        assert ba_count(db, "SELECT count(*) FROM build_admissions")? == 0
+    }
+}
+
+test "approve refuses when the Project base is unavailable and writes nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("build-admission-base")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = dir.join("host.sqlite3")?
+        let missing = dir.join("missing-base.txt")?
+        ba_create_fixture(db)?
+        ba_seed_mission(db, BA_MISSION, 3, .Some(3), [BA_PROJECT_A])?
+        provide { Builds.Live, Store.Sqlite(db), BaseAt(missing), std.sys.Random.Fixed } {
+            let unavailable = try {
+                let _ = Builds.approve(BA_MISSION, ba_request(BA_REQUEST_1, 3, "result-a"))?
+                false
+            } catch { Error.BaseUnavailable => true, _ => ? }
+            assert unavailable
+        }
+        assert ba_count(db, "SELECT count(*) FROM build_authorizations")? == 0
+        assert ba_count(db, "SELECT count(*) FROM build_operations")? == 0
+        assert ba_count(db, "SELECT count(*) FROM mission_delivery_gate WHERE build_id IS NOT NULL")? == 0
+    }
+}

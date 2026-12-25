@@ -1,0 +1,64 @@
+namespace host_blood.missions.work_slices
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum State {
+    Queued,
+    Running,
+    AwaitingIntegration,
+    Failed,
+    Interrupted,
+}
+
+@derive(Copy)
+pub enum Error {
+    InvalidRequest,
+    UnknownBuild,
+    StaleAttempt,
+    StoreUnavailable,
+}
+
+@derive(std.Json)
+pub struct Slice {
+    pub build_id: str,
+    pub slice_id: str,
+    pub project_id: str,
+    pub state: State,
+    pub attempt_id: Option<str> = .None,
+    pub error_code: Option<str> = .None,
+}
+
+pub struct Claim {
+    pub build: host_blood.missions.build.Authorization,
+    pub slice: Slice,
+    pub attempt_id: str,
+}
+
+@derive(std.Json)
+pub struct ResultDiff {
+    pub paths: Vec<str>,
+    pub patch: str,
+}
+
+pub enum Outcome {
+    Finished(ResultDiff),
+    Failed { code: str },
+    Interrupted,
+}
+
+pub struct View {
+    pub slice: Slice,
+    pub diff: Option<ResultDiff>,
+    pub cursor: u64,
+    pub events: Vec<host_blood.conversations.Activity>,
+}
+
+/// Store transitions and their activity together. Claim is the sole
+/// authority to start a Worker. Pending integration keeps its own state.
+pub service Slices {
+    fn materialize(build: host_blood.missions.build.Authorization, ts_ms: u64) -> Slice fails { Error }
+    fn claim(build: host_blood.missions.build.Authorization, attempt_id: str, ts_ms: u64) -> Option<Claim> fails { Error }
+    fn finish(claim: Claim, outcome: Outcome, ts_ms: u64) -> Slice fails { Error }
+    fn recover(ts_ms: u64) -> u64 fails { Error }
+    fn view(build_id: str, after_seq: u64, limit: u64) -> Option<View> fails { Error }
+}

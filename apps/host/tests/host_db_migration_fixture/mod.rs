@@ -55,6 +55,37 @@ impl Case {
         SqliteConnection::connect_with(&options).await.unwrap()
     }
 
+    pub async fn before_subagent_final_report(&self) {
+        // Start from the actual release prefix so later migrations can be
+        // added without changing this upgrade fixture.
+        const MIGRATOR: reylo::migrate::Migrator = reylo::migrate::Migrator::__new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/reylo"),
+            &[
+                ("init.sql", include_str!("../../reylo/migrations/init.sql")),
+                (
+                    "20261222162100_seed_host_settings.sql",
+                    include_str!("../../reylo/migrations/20261222162100_seed_host_settings.sql"),
+                ),
+                (
+                    "20261224095445_dispatch_retries.sql",
+                    include_str!("../../reylo/migrations/20261224095445_dispatch_retries.sql"),
+                ),
+            ],
+            Some(
+                "version: 1\nmigrations:\n  - init.sql 2514482f\n  - 20261222162100_seed_host_settings.sql dc311d54\n  - 20261224095445_dispatch_retries.sql b53cd7bd\n",
+            ),
+            None,
+            "[]",
+        );
+        let pool = reylo::sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(self.data.join("host.sqlite3")))
+            .await
+            .unwrap();
+        MIGRATOR.run(&pool).await.unwrap();
+        pool.close().await;
+    }
+
     pub fn database_bytes(&self) -> Vec<u8> {
         fs::read(self.data.join("host.sqlite3")).unwrap()
     }
