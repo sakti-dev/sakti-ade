@@ -72,7 +72,7 @@ def seed(tmp, variant, existing=False):
     db.execute("INSERT INTO mission_approvals VALUES(1,?,'prop',1,'chat','{}',?)",
                (mid, json.dumps(leader)))
     db.execute("INSERT INTO mission_delivery_gate VALUES(?,1,1,?)", (mid, bid))
-    db.execute("INSERT INTO build_authorizations VALUES(?,?,1,'{}','ready',NULL)", (bid, mid))
+    db.execute("INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,error) VALUES(?,?,1,'{}','ready',NULL)", (bid, mid))
     for n, project in enumerate(review["projects"]):
         pid = project["project_id"]
         repo = tmp / str(n)

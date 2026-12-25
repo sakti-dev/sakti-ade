@@ -153,8 +153,23 @@ async fn candidate_sqlx(c: &mut SqliteConnection, t: &Target, allow_park: bool) 
             .as_deref()
             .map(serde_json::from_str::<super::check::Receipt>)
             .transpose()?;
-        if !matches!((ledger.members.as_slice(),pins.as_slice(),receipt),([member],[pin],Some(r)) if r.passed_for(script,member,pin))
+        let ([member], [pin], Some(receipt)) =
+            (ledger.members.as_slice(), pins.as_slice(), receipt)
+        else {
+            return Ok(Candidate::Blocked(DRIFT));
+        };
+        let snapshot = match crate::builds::git::approved_check_snapshot(
+            c,
+            &ledger.key.build_id,
+            &member.id,
+            &ledger.spec,
+        )
+        .await
         {
+            Ok(snapshot) => snapshot,
+            Err(_) => return Ok(Candidate::Blocked(DRIFT)),
+        };
+        if !receipt.passed_for(script, snapshot.as_ref(), member, pin) {
             return Ok(Candidate::Blocked(DRIFT));
         }
     } else if checked.is_some() {

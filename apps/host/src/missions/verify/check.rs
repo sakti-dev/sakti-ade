@@ -1,5 +1,6 @@
 //! Execute one approved baseline script against an isolated snapshot of the candidate.
 use std::{
+    borrow::Cow,
     fs,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
@@ -7,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use sakti_protocol::VerificationCheck;
+use sakti_protocol::{VerificationCheck, VerificationCheckSnapshot};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{self, AsyncRead, AsyncReadExt},
@@ -69,7 +70,15 @@ pub(crate) async fn run_contract_freeze(
         // is no separate combined merge target at this boundary.
         merge_candidate: None,
     };
-    let receipt = run(root, &approved.script, &member, &pin, stop).await?;
+    let receipt = run(
+        root,
+        &approved.script,
+        approved.snapshot.as_ref(),
+        &member,
+        &pin,
+        stop,
+    )
+    .await?;
     use sha2::{Digest, Sha256};
     let output_sha256 = format!(
         "{:x}",
@@ -77,6 +86,7 @@ pub(crate) async fn run_contract_freeze(
     );
     Ok(crate::builds::freeze::CheckReceipt {
         script: receipt.script,
+        script_sha256: receipt.script_sha256,
         checked_commit: receipt.checked_commit,
         exit_code: receipt.exit_code,
         output_sha256,
@@ -88,6 +98,8 @@ pub(super) struct Receipt {
     project_id: String,
     script: String,
     script_commit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    script_sha256: Option<String>,
     checked_commit: String,
     exit_code: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -102,6 +114,7 @@ impl Receipt {
     pub(super) fn passed_for(
         &self,
         check: &VerificationCheck,
+        snapshot: Option<&VerificationCheckSnapshot>,
         member: &Member,
         pin: &ReviewedProject,
     ) -> bool {
@@ -110,6 +123,7 @@ impl Receipt {
             && self.project_id == member.id
             && self.project_id == pin.project_id
             && self.script == check.script
+            && self.script_sha256.as_deref() == snapshot.map(|snapshot| snapshot.sha256.as_str())
             && self.script_commit == member.base
             && self.checked_commit == pin.read_commit()
             && pin.merged_commit.is_none()
@@ -166,6 +180,7 @@ impl Drop for Scratch {
 pub(super) async fn run(
     root: &Path,
     check: &VerificationCheck,
+    snapshot: Option<&VerificationCheckSnapshot>,
     member: &Member,
     pin: &ReviewedProject,
     stop: &watch::Receiver<bool>,
@@ -180,14 +195,27 @@ pub(super) async fn run(
     let source = git::ReviewObjects::open(member, pin, stop)
         .await
         .map_err(|_| UNAVAILABLE)?;
-    let script = git::literal_blob(&source.dir, &member.base, &check.script, stop)
-        .await
-        .map_err(|_| UNAVAILABLE)?;
+    let script = match (check.source.is_pinned_base(), snapshot) {
+        (true, None) => Cow::Owned(
+            git::literal_blob(&source.dir, &member.base, &check.script, stop)
+                .await
+                .map_err(|_| UNAVAILABLE)?,
+        ),
+        (false, Some(snapshot))
+            if snapshot.project_id == member.id
+                && snapshot.path == check.script
+                && repo::valid_check_text(&snapshot.text)
+                && repo::check_digest(snapshot.text.as_bytes()) == snapshot.sha256 =>
+        {
+            Cow::Borrowed(snapshot.text.as_str())
+        }
+        _ => return Err(UNAVAILABLE),
+    };
     let scratch = Scratch::new(root)?;
     let workspace = scratch.0.join("workspace");
     let script_file = scratch.0.join("check.sh");
     fs::create_dir(&workspace).map_err(|_| UNAVAILABLE)?;
-    fs::write(&script_file, script).map_err(|_| UNAVAILABLE)?;
+    fs::write(&script_file, script.as_bytes()).map_err(|_| UNAVAILABLE)?;
 
     // Checkout in a clean object store with no project config, hooks or filters.
     // The checked tree is the exact combined candidate Verify sealed, not the
@@ -224,6 +252,7 @@ pub(super) async fn run(
         project_id: member.id.clone(),
         script: check.script.clone(),
         script_commit: member.base.clone(),
+        script_sha256: snapshot.map(|snapshot| snapshot.sha256.clone()),
         // The exact combined candidate the script actually checked.
         checked_commit: checked,
         exit_code,

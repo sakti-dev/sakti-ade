@@ -98,7 +98,7 @@ pub async fn graph(db: &SqlitePool, mid: &str, bid: &str) {
         .execute(db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO build_authorizations VALUES(?,?,1,'{}','ready',NULL)")
+    sqlx::query("INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,error) VALUES(?,?,1,'{}','ready',NULL)")
         .bind(bid)
         .bind(mid)
         .execute(db)

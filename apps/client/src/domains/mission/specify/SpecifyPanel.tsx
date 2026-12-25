@@ -2,7 +2,11 @@ import { cleanup, effect, Scroll, signal, Text, untracked, View, type JSX } from
 import { Input } from "nsh/base";
 import type { ExploreRun } from "~/contracts/chat";
 import type { ChatDocument } from "~/domains/chat/components/ExploreRunTabs";
-import { SpecificationCard, SpecificationDocuments } from "./SpecificationDocuments";
+import {
+  SpecificationCard,
+  SpecificationDocuments,
+  VerificationCheckDocument,
+} from "./SpecificationDocuments";
 import { useSpecificationReferences } from "./references";
 import type {
   MissionSpecification,
@@ -81,13 +85,21 @@ const buildFailure: Record<string, string> = {
   worktree_conflict: "Build authorization changed. Refresh before approving again.",
   orchestration_selection_required: "This plan was replaced. Refresh to review the current plan.",
   orchestration_selection_stale: "This plan was replaced. Refresh to review the current plan.",
-  contract_freeze_check_required: "Max Parallel needs an approved verification script for Contract Freeze.",
-  contract_freeze_check_unavailable: "The Contract Freeze script is unavailable at the Mission base.",
+  contract_freeze_check_required:
+    "Max Parallel needs an approved verification script for Contract Freeze.",
+  contract_freeze_check_unavailable:
+    "The Contract Freeze script is unavailable at the Mission base.",
+  contract_freeze_check_snapshot_missing:
+    "The verification script needs to be captured for review.",
+  contract_freeze_check_snapshot_stale: "The verification script changed since it was captured.",
   contract_freeze_single_project_required: "Max Parallel verification requires a single Project.",
-  sequential_requires_single_project: "Sequential needs one Project. Choose a parallel mode for this Mission.",
+  sequential_requires_single_project:
+    "Sequential needs one Project. Choose a parallel mode for this Mission.",
   orchestration_not_installed: "This plan was replaced. Refresh to review the current plan.",
-  project_unavailable: "A Project checkout or base branch is unavailable. Restore it before starting Build.",
-  base_unavailable: "A Project checkout or base branch is unavailable. Restore it before starting Build.",
+  project_unavailable:
+    "A Project checkout or base branch is unavailable. Restore it before starting Build.",
+  base_unavailable:
+    "A Project checkout or base branch is unavailable. Restore it before starting Build.",
 };
 
 function MarkdownField(p: {
@@ -171,6 +183,13 @@ function Panel(p: Props) {
     const state = references.state();
     return state?.revision === head() ? state : null;
   };
+  const currentCheck = () => {
+    const check = cur()?.content.verification_check;
+    const snapshot = currentReferences()?.check;
+    return check?.source === "mission_worktree" && check.script === snapshot?.path
+      ? snapshot
+      : undefined;
+  };
   effect(() => {
     const projectScope = scope();
     const revision = head();
@@ -250,8 +269,7 @@ function Panel(p: Props) {
     if (edit() && base() !== (next.current?.revision ?? 0)) conflict.set(true);
     spec.set(next);
     const currentScope = scope();
-    if (p.onOpenDocument && currentScope && next.current)
-      void references.load(currentScope, next.current.revision);
+    if (currentScope && next.current) void references.load(currentScope, next.current.revision);
     p.onBuildReviewAvailable?.(!!next.current && next.approved_revision === next.current.revision);
   }
   async function restore(m: Scope, c: ConversationSnapshot, alive: () => boolean) {
@@ -636,20 +654,40 @@ function Panel(p: Props) {
     if (submission) planChoice.set({ id: submission.submission_id, mode });
   }
   function planApprovalBlocker(): string | undefined {
-    if (planMode() !== "max" || planStale()) return;
+    if (planStale() || planApproved()) return;
     const revision = cur();
     if (!revision) return;
-    const code = plan()?.max_blocker ??
+    const drafted = revision.content.verification_check?.source === "mission_worktree";
+    if (planMode() !== "max" && !drafted) return;
+    const code =
+      plan()?.max_blocker ??
       (!revision.content.verification_check?.script ? "contract_freeze_check_required" : null);
+    if (!code && drafted && !currentCheck()) {
+      const files = currentReferences();
+      return files?.failed || files?.items
+        ? "The captured verification script could not be loaded. Ask the Leader to capture it again."
+        : "Loading the reviewed verification script…";
+    }
     if (!code) return;
     if (code === "contract_freeze_single_project_required") return buildFailure[code];
-    return (buildFailure[code] ?? "Max Parallel prerequisites are incomplete.") +
-      " Ask the Leader to update the specification and submit the plan again.";
+    return (
+      (buildFailure[code] ?? "Max Parallel prerequisites are incomplete.") +
+      " Ask the Leader to update the specification and submit the plan again."
+    );
   }
   function approvePlan() {
     const submission = plan(),
       m = scope();
-    if (!submission || !cur() || !m || blocked() || planApproved() || planStale() || planApprovalBlocker()) return;
+    if (
+      !submission ||
+      !cur() ||
+      !m ||
+      blocked() ||
+      planApproved() ||
+      planStale() ||
+      planApprovalBlocker()
+    )
+      return;
     const mode = planMode(),
       buildRequest = crypto.randomUUID();
     // One human approval: the Host seals the reviewed revision and authorizes the
@@ -829,7 +867,19 @@ function Panel(p: Props) {
                   busy={!!pending()}
                   disabled={blocked()}
                   approvalBlocker={planApprovalBlocker()}
-                  verificationScript={planStale() ? undefined : cur()?.content.verification_check?.script}
+                  verificationScript={
+                    planStale() ? undefined : cur()?.content.verification_check?.script
+                  }
+                  verificationDocument={
+                    p.onOpenDocument && !planStale() && currentCheck() ? (
+                      <VerificationCheckDocument
+                        mission={p.missionId}
+                        revision={submission().revision}
+                        snapshot={currentCheck()!}
+                        onOpenDocument={p.onOpenDocument}
+                      />
+                    ) : undefined
+                  }
                   projectName={(projectId) =>
                     scope()?.projects.find((project) => project.project_id === projectId)?.name ??
                     "Project"

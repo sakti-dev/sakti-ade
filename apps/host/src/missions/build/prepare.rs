@@ -343,18 +343,27 @@ impl Builds {
                 let approved = self
                     .documents(&b.mission_id, b.specification_revision)
                     .await?;
-                let mine = approved.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
+                let mut mine = approved.get(&pid).cloned().unwrap_or_default();
                 if !mine.is_empty() {
                     // Establish the reviewed snapshot before the branch moves so the
                     // checkout, index and commit agree for exactly these paths. The
                     // live digest is re-checked here, not only at approval.
-                    super::documents::current(&loc.root, mine)?;
-                    super::documents::materialize(&tree, mine, stop).await?;
+                    super::documents::current(&loc.root, &mine)?;
+                    super::documents::materialize(&tree, &mine, stop).await?;
+                    self.include_verification_check(
+                        &b.mission_id,
+                        b.specification_revision,
+                        &pid,
+                        &tree,
+                        &early,
+                        &mut mine,
+                    )
+                    .await?;
                 }
                 let expected = if mine.is_empty() {
                     super::early::snapshot(&self.data, &tree, &p.base_commit, stop).await?
                 } else {
-                    super::documents::commit(&self.data, &tree, &p.base_commit, mine, stop).await?
+                    super::documents::commit(&self.data, &tree, &p.base_commit, &mine, stop).await?
                 };
                 let current = git::tip(&loc.root, &branch, stop).await?;
                 if (current != p.base_commit && current != *commit)

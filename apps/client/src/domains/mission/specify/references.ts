@@ -1,4 +1,5 @@
 import { signal } from "nsh";
+import type { VerificationCheckSnapshot } from "~/contracts/specify";
 import { bounded, bytes, nonblank, record } from "../wire";
 import type { Scope } from "./wire";
 
@@ -60,15 +61,54 @@ export function readReferences(value: unknown, scope: ReferenceScope): Reference
   return references as Reference[];
 }
 
+export type ReviewedDocuments = {
+  items: Reference[];
+  check?: VerificationCheckSnapshot;
+};
+
+export function readReviewedDocuments(
+  value: unknown,
+  scope: ReferenceScope,
+): ReviewedDocuments | null {
+  if (!record(value)) return null;
+  const items = readReferences(value, scope);
+  if (!items) return null;
+  const check = value.verification_check_snapshot;
+  if (check === undefined) return { items };
+  if (
+    !record(check) ||
+    typeof check.project_id !== "string" ||
+    !scope.projects.some((project) => project.project_id === check.project_id) ||
+    !nonblank(check.path, 256) ||
+    !check.path.split("/").every((part) => /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(part)) ||
+    typeof check.sha256 !== "string" ||
+    !/^[a-f0-9]{64}$/.test(check.sha256) ||
+    !nonblank(check.text, 16 * 1024) ||
+    check.text.includes("\0")
+  )
+    return null;
+  return {
+    items,
+    check: {
+      project_id: check.project_id,
+      path: check.path,
+      sha256: check.sha256,
+      text: check.text,
+    },
+  };
+}
+
 export function useSpecificationReferences(
   fetchReferences: (
     scope: ReferenceScope,
     revision: number,
     signal: AbortSignal,
-  ) => Promise<Reference[]>,
+  ) => Promise<ReviewedDocuments>,
   lifetime: AbortSignal,
 ) {
-  const state = signal<{ revision: number; items?: Reference[]; failed?: boolean } | null>(null);
+  const state = signal<
+    ({ revision: number; failed?: boolean } & Partial<ReviewedDocuments>) | null
+  >(null);
   async function load(scope: ReferenceScope, revision: number) {
     if (!revision || lifetime.aborted) return;
     const prior = state();
@@ -76,8 +116,8 @@ export function useSpecificationReferences(
     const request = { revision };
     state.set(request);
     try {
-      const items = await fetchReferences(scope, revision, lifetime);
-      if (!lifetime.aborted && state() === request) state.set({ revision, items });
+      const documents = await fetchReferences(scope, revision, lifetime);
+      if (!lifetime.aborted && state() === request) state.set({ revision, ...documents });
     } catch {
       if (!lifetime.aborted && state() === request) state.set({ revision, failed: true });
     }

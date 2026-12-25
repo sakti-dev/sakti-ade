@@ -2,9 +2,13 @@
 use sakti_protocol::BuildPreparationError as E;
 use serde::{Deserialize, Serialize};
 use std::{
-    ffi::OsStr,
-    fs,
-    os::unix::fs::MetadataExt,
+    ffi::{CString, OsStr},
+    fs::{self, File},
+    io::Read,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -512,7 +516,176 @@ pub(crate) async fn combined_commit(
 
 pub(crate) const CHECK_REQUIRED: &str = "contract_freeze_check_required";
 pub(crate) const CHECK_UNAVAILABLE: &str = "contract_freeze_check_unavailable";
+pub(crate) const CHECK_SNAPSHOT_MISSING: &str = "contract_freeze_check_snapshot_missing";
+pub(crate) const CHECK_SNAPSHOT_STALE: &str = "contract_freeze_check_snapshot_stale";
 pub(crate) const SINGLE_PROJECT_REQUIRED: &str = "contract_freeze_single_project_required";
+
+// As in the CodeDB projection, resolve beneath a pinned directory in a single
+// kernel walk. Pin with O_PATH first: even a device or FIFO is never read-opened.
+pub(crate) fn worktree_text(root: &File, path: &str) -> Result<String, &'static str> {
+    #[repr(C)]
+    struct How {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    let name = CString::new(path).map_err(|_| CHECK_UNAVAILABLE)?;
+    let how = How {
+        flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        // RESOLVE_BENEATH | NO_SYMLINKS | NO_MAGICLINKS | NO_XDEV
+        resolve: 0x08 | 0x04 | 0x02 | 0x01,
+    };
+    // SAFETY: live directory fd, NUL-terminated path, open_how v0 layout.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            root.as_raw_fd(),
+            name.as_ptr(),
+            &raw const how,
+            size_of::<How>(),
+        )
+    };
+    if fd < 0 {
+        return Err(CHECK_UNAVAILABLE);
+    }
+    // SAFETY: openat2 returned a new descriptor, transferred exactly once.
+    let pin = unsafe { File::from_raw_fd(fd as i32) };
+    let before = pin.metadata().map_err(|_| CHECK_UNAVAILABLE)?;
+    if !before.is_file() || before.nlink() != 1 || before.mode() & 0o444 == 0 {
+        return Err(CHECK_UNAVAILABLE);
+    }
+    if before.len() > 16 * 1024 {
+        return Err("request_too_large");
+    }
+    let mut bytes = Vec::new();
+    File::open(format!("/proc/self/fd/{}", pin.as_raw_fd()))
+        .map_err(|_| CHECK_UNAVAILABLE)?
+        .take(before.len() + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| CHECK_UNAVAILABLE)?;
+    let after = pin.metadata().map_err(|_| CHECK_UNAVAILABLE)?;
+    if bytes.len() as u64 != before.len()
+        || before.len() != after.len()
+        || before.ctime() != after.ctime()
+        || before.ctime_nsec() != after.ctime_nsec()
+    {
+        return Err(CHECK_UNAVAILABLE);
+    }
+    String::from_utf8(bytes).map_err(|_| CHECK_UNAVAILABLE)
+}
+
+pub(crate) fn check_digest(content: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(content))
+}
+
+pub(crate) fn valid_check_text(text: &str) -> bool {
+    text.len() <= 16 * 1024
+        && !text.trim().is_empty()
+        && !text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+}
+
+pub(crate) fn confirm_worktree_check(
+    root: &Path,
+    directory: &str,
+    check: &sakti_protocol::VerificationCheck,
+    digest: &str,
+) -> Result<(), &'static str> {
+    let pin = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(root)
+        .map_err(|_| CHECK_SNAPSHOT_STALE)?;
+    let metadata = pin.metadata().map_err(|_| CHECK_SNAPSHOT_STALE)?;
+    if format!("{}:{}", metadata.dev(), metadata.ino()) != directory || !check.is_valid() {
+        return Err(CHECK_SNAPSHOT_STALE);
+    }
+    let text = worktree_text(&pin, &check.script).map_err(|_| CHECK_SNAPSHOT_STALE)?;
+    if check_digest(text.as_bytes()) != digest || stamp(root).ok().as_deref() != Some(directory) {
+        return Err(CHECK_SNAPSHOT_STALE);
+    }
+    Ok(())
+}
+
+pub(crate) async fn reviewed_check_snapshot(
+    db: &mut reylo::sqlx::SqliteConnection,
+    mission: &str,
+    revision: u32,
+    project: &str,
+    check: &sakti_protocol::VerificationCheck,
+) -> Result<sakti_protocol::VerificationCheckSnapshot, &'static str> {
+    if !check.is_valid() {
+        return Err(CHECK_UNAVAILABLE);
+    }
+    let (sha256, content): (String, Vec<u8>) = reylo::sqlx::query_as(
+        "SELECT sha256,content FROM specify_verification_check_snapshots
+         WHERE mission_id=? AND revision=? AND project_id=? AND path=?",
+    )
+    .bind(mission)
+    .bind(revision)
+    .bind(project)
+    .bind(&check.script)
+    .fetch_optional(db)
+    .await
+    .map_err(|_| "store_unavailable")?
+    .ok_or(CHECK_SNAPSHOT_MISSING)?;
+    if content.is_empty() || content.len() > 16 * 1024 || check_digest(&content) != sha256 {
+        return Err(CHECK_UNAVAILABLE);
+    }
+    let text = String::from_utf8(content).map_err(|_| CHECK_UNAVAILABLE)?;
+    if !valid_check_text(&text) {
+        return Err(CHECK_UNAVAILABLE);
+    }
+    Ok(sakti_protocol::VerificationCheckSnapshot {
+        project_id: project.to_owned(),
+        path: check.script.clone(),
+        sha256,
+        text,
+    })
+}
+
+pub(crate) async fn approved_check_snapshot(
+    db: &mut reylo::sqlx::SqliteConnection,
+    build: &str,
+    project: &str,
+    specification: &sakti_protocol::SpecificationRevision,
+) -> Result<Option<sakti_protocol::VerificationCheckSnapshot>, &'static str> {
+    let Some(check) = specification
+        .content
+        .verification_check
+        .as_ref()
+        .filter(|check| !check.source.is_pinned_base())
+    else {
+        return Ok(None);
+    };
+    let digest: Option<String> = reylo::sqlx::query_scalar(
+        "SELECT b.verification_check_sha256 FROM build_authorizations b
+         JOIN build_members m USING(build_id)
+         WHERE build_id=? AND b.mission_id=? AND b.revision=? AND m.project_id=?",
+    )
+    .bind(build)
+    .bind(&specification.mission_id)
+    .bind(specification.revision)
+    .bind(project)
+    .fetch_one(&mut *db)
+    .await
+    .map_err(|_| CHECK_UNAVAILABLE)?;
+    let snapshot = reviewed_check_snapshot(
+        db,
+        &specification.mission_id,
+        specification.revision,
+        project,
+        check,
+    )
+    .await?;
+    if digest.as_deref() != Some(&snapshot.sha256) {
+        return Err(CHECK_UNAVAILABLE);
+    }
+    Ok(Some(snapshot))
+}
 
 pub(crate) async fn contract_freeze_readiness(
     content: &sakti_protocol::SpecificationContent,
@@ -524,6 +697,9 @@ pub(crate) async fn contract_freeze_readiness(
         return Err(SINGLE_PROJECT_REQUIRED);
     };
     let check = content.verification_check.as_ref().ok_or(CHECK_REQUIRED)?;
+    if !check.source.is_pinned_base() {
+        return Err(CHECK_SNAPSHOT_MISSING);
+    }
     let location = location.ok_or(CHECK_UNAVAILABLE)?;
     if !check.is_valid() || !oid(&project.base_commit) {
         return Err(CHECK_UNAVAILABLE);

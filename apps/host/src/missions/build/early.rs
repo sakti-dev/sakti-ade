@@ -20,6 +20,55 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Read-only identity of the Mission-owned Specify worktree of a
+/// single-Project Mission, for a caller that reads a reviewed file from it.
+/// Nothing supplied by a model selects a directory: the stored reservation
+/// must bind the Mission, Project, branch, pinned base, registered Project
+/// location and directory stamp, and the live worktree must still carry that
+/// branch and HEAD, before the caller opens anything. Returns the worktree path
+/// and the directory stamp to pin the opened handle against.
+pub(crate) async fn verification_worktree(
+    root: &Path,
+    mission: &Mission,
+    location: &git::Location,
+    stop: &Stop,
+) -> G<(PathBuf, String)> {
+    let [project] = mission.projects.as_slice() else {
+        return Err(E::WorktreeChanged);
+    };
+    let mid = &mission.mission_id;
+    if super::id(mid).ok().as_ref() != Some(mid)
+        || super::id(&project.project_id).ok().as_ref() != Some(&project.project_id)
+        || !git::branch(&project.base_branch)
+        || !git::oid(&project.base_commit)
+    {
+        return Err(E::WorktreeChanged);
+    }
+    let worktree = BuildWorktree {
+        project_id: project.project_id.clone(),
+        base_branch: project.base_branch.clone(),
+        base_commit: project.base_commit.clone(),
+        branch: format!("sakti/m/{mid}/{}", project.project_id),
+        path: None,
+        status: WorktreePreparationStatus::Pending,
+        error_code: None,
+    };
+    let receipts = root.join("missions").join(mid).join("specify-reservations");
+    Dir::walk(&receipts, false)?;
+    let reservation = read(&receipts, &project.project_id)?.ok_or(E::WorktreeChanged)?;
+    bind(&reservation, mid, &worktree, location)?;
+    let tree = root
+        .join("missions")
+        .join(mid)
+        .join("worktrees")
+        .join(&project.project_id);
+    prepare::verify_identity(location, &tree, &worktree, &reservation.directory, stop).await?;
+    if !prepare::registration(location, &tree, &worktree, stop).await? {
+        return Err(E::WorktreeChanged);
+    }
+    Ok((tree, reservation.directory))
+}
+
 #[derive(Serialize, Deserialize)]
 struct Reservation {
     mission: String,
@@ -245,6 +294,27 @@ impl Builds {
             .map_err(|_| E::GitFailed)
     }
 
+    pub(super) async fn include_verification_check(
+        &self,
+        mission: &str,
+        revision: u32,
+        project: &str,
+        tree: &Path,
+        stamp: &str,
+        documents: &mut Vec<documents::Document>,
+    ) -> G<()> {
+        if documents.is_empty() {
+            return Ok(());
+        }
+        let mut db = super::store::connect_sqlx(&self.data)
+            .await
+            .map_err(|_| E::GitFailed)?;
+        documents::include_verification_check(
+            &mut db, mission, revision, project, tree, stamp, documents,
+        )
+        .await
+    }
+
     /// The approved revision whose documents Build may commit, when one exists.
     pub(super) async fn approved_revision(&self, mission: &str) -> G<Option<u32>> {
         let mut db = super::store::connect_sqlx(&self.data)
@@ -334,17 +404,25 @@ impl Builds {
             if !prepare::registration(&loc, &tree, &t, stop).await? {
                 return Err(E::WorktreeChanged);
             }
-            let mine = approved
-                .get(&p.project_id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            let mut mine = approved.get(&p.project_id).cloned().unwrap_or_default();
+            if let Some(revision) = revision {
+                self.include_verification_check(
+                    &m.mission_id,
+                    revision,
+                    &p.project_id,
+                    &tree,
+                    &r.directory,
+                    &mut mine,
+                )
+                .await?;
+            }
             // Only the reviewed snapshot may advance a Mission branch when the
             // approval pinned Project documents; the legacy whole-worktree
             // snapshot stays for a revision that has no Project source.
             let commit = if mine.is_empty() {
                 snapshot(&self.data, &tree, &t.base_commit, stop).await?
             } else {
-                documents::commit(&self.data, &tree, &t.base_commit, mine, stop).await?
+                documents::commit(&self.data, &tree, &t.base_commit, &mine, stop).await?
             };
             if commit != t.base_commit {
                 let diff = git::run(
@@ -378,6 +456,27 @@ fn oid(raw: Vec<u8>) -> G<String> {
     } else {
         Err(E::GitFailed)
     }
+}
+
+pub(crate) async fn confirm_verification_worktree(
+    root: &Path,
+    mission: &Mission,
+    location: &git::Location,
+    check: &sakti_protocol::VerificationCheck,
+    digest: &str,
+    stop: &Stop,
+) -> Result<(), &'static str> {
+    let (path, stamp) = verification_worktree(root, mission, location, stop)
+        .await
+        .map_err(|_| git::CHECK_SNAPSHOT_STALE)?;
+    git::confirm_worktree_check(&path, &stamp, check, digest)?;
+    let confirmed = verification_worktree(root, mission, location, stop)
+        .await
+        .map_err(|_| git::CHECK_SNAPSHOT_STALE)?;
+    if confirmed != (path, stamp) {
+        return Err(git::CHECK_SNAPSHOT_STALE);
+    }
+    Ok(())
 }
 /// Materialize the reviewed content in an alternate index. The real worktree, index and
 /// refs stay untouched until a human explicitly echoes the exact candidate commit.

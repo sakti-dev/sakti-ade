@@ -76,6 +76,8 @@ pub(crate) struct Receipt {
 #[serde(deny_unknown_fields)]
 pub(crate) struct CheckReceipt {
     pub script: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_sha256: Option<String>,
     pub checked_commit: String,
     pub exit_code: i32,
     pub output_sha256: String,
@@ -261,7 +263,11 @@ pub(crate) async fn prepared_project_commit(
 async fn approved_check(
     db: &mut SqliteConnection,
     build: &str,
-) -> Res<sakti_protocol::VerificationCheck> {
+    project: &str,
+) -> Res<(
+    sakti_protocol::VerificationCheck,
+    Option<sakti_protocol::VerificationCheckSnapshot>,
+)> {
     let raw: Option<String> =
         sqlx::query_scalar("SELECT specification FROM build_authorizations WHERE build_id=?")
             .bind(build)
@@ -269,6 +275,9 @@ async fn approved_check(
             .await?;
     let specification: sakti_protocol::SpecificationRevision =
         serde_json::from_str(&raw.ok_or(DB)?).map_err(|_| DB)?;
+    let snapshot = git::approved_check_snapshot(db, build, project, &specification)
+        .await
+        .map_err(Error::Code)?;
     let check = specification
         .content
         .verification_check
@@ -276,7 +285,17 @@ async fn approved_check(
     if !check.is_valid() {
         return Err(Error::Code(INVALID));
     }
-    Ok(check)
+    Ok((check, snapshot))
+}
+
+fn matches_check(
+    receipt: &CheckReceipt,
+    check: &sakti_protocol::VerificationCheck,
+    snapshot: Option<&sakti_protocol::VerificationCheckSnapshot>,
+) -> bool {
+    receipt.passed()
+        && receipt.script == check.script
+        && receipt.script_sha256.as_deref() == snapshot.map(|snapshot| snapshot.sha256.as_str())
 }
 
 /// Freeze steps of one approved plan, in plan order.
@@ -331,7 +350,8 @@ pub(super) async fn checked(
         // A checked commit is only a receipt together with the Host check that
         // passed on exactly that tree. A bare commit stays pending.
         let check = checks.get(step_id).cloned().ok_or(Error::Code(PENDING))?;
-        if !check.passed() || check.checked_commit != commit {
+        let (approved, snapshot) = approved_check(db, &member.build_id, project).await?;
+        if !matches_check(&check, &approved, snapshot.as_ref()) || check.checked_commit != commit {
             return Err(Error::Code(INVALID));
         }
         receipts.push(Receipt {
@@ -607,6 +627,7 @@ pub(crate) type CheckFuture<'a> =
 )]
 pub(crate) struct ApprovedCheck {
     pub script: sakti_protocol::VerificationCheck,
+    pub snapshot: Option<sakti_protocol::VerificationCheckSnapshot>,
     /// Pinned Build base whose tree holds the approved script.
     pub base_commit: String,
     /// Unpublished candidate commit the check must prove.
@@ -654,6 +675,7 @@ async fn publish_inner<'a>(
         .map(|(_, project)| project.to_owned())
         .ok_or(Error::Code(INVALID))?;
     let member = member_mission(db, mission, selection.revision, &project).await?;
+    let (approved, snapshot) = approved_check(db, &member.build_id, &project).await?;
     let base = prepared(db, &member).await?;
     if base != member.base_commit
         && !ancestor(member.root(), &member.base_commit, &base, stop).await?
@@ -692,7 +714,7 @@ async fn publish_inner<'a>(
         if let (Ok((commit, paths)), Some(check)) = (dedicated(&member, &base, stop).await, checked)
             && commit == tip
             && check.checked_commit == commit
-            && check.passed()
+            && matches_check(&check, &approved, snapshot.as_ref())
         {
             return Ok(Receipt {
                 step_id: step_id.to_owned(),
@@ -755,9 +777,9 @@ async fn publish_inner<'a>(
     }
     // Publish only what the Host check proved: the runner reads this exact
     // commit object from the shared object store before the ref moves.
-    let approved = approved_check(db, &member.build_id).await?;
     let receipt = check(ApprovedCheck {
         script: approved.clone(),
+        snapshot: snapshot.clone(),
         base_commit: member.base_commit.clone(),
         commit: target.clone(),
     })
@@ -771,7 +793,7 @@ async fn publish_inner<'a>(
     if receipt.exit_code != 0 {
         return Err(Error::Code("contract_freeze_check_failed"));
     }
-    if !receipt.passed() || receipt.checked_commit != target || receipt.script != approved.script {
+    if !matches_check(&receipt, &approved, snapshot.as_ref()) || receipt.checked_commit != target {
         return Err(Error::Code(INVALID));
     }
     let mut lock = Locks {
@@ -1122,6 +1144,10 @@ async fn covered(
         if receipt.project_id != *project {
             return Err(Error::Code(INVALID));
         }
+        let (check, snapshot) = approved_check(db, &build, project).await?;
+        if !matches_check(&receipt.check, &check, snapshot.as_ref()) {
+            return Err(Error::Code(INVALID));
+        }
     }
     Ok(receipts)
 }
@@ -1319,6 +1345,7 @@ mod tests {
             paths: vec!["src/contract.ts".into(), "README.md".into()],
             check: CheckReceipt {
                 script: "scripts/typecheck.sh".into(),
+                script_sha256: None,
                 checked_commit: "b".repeat(40),
                 exit_code: 0,
                 output_sha256: "c".repeat(64),

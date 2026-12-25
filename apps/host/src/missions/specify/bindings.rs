@@ -675,7 +675,20 @@ fn description(name: &str) -> (&'static str, Value) {
         ),
         "specify.propose" => (
             tool_prompts::leader::SPECIFY_PROPOSE,
-            json!({"markdown":{"type":"string"},"projects":{"type":"array"},"verification_check":{"type":"object"},"references":{"type":"array"}}),
+            json!({
+                "markdown":{"type":"string"},
+                "projects":{"type":"array"},
+                "verification_check":{
+                    "type":"object",
+                    "required":["script"],
+                    "additionalProperties":false,
+                    "properties":{
+                        "script":{"type":"string","maxLength":256},
+                        "source":{"enum":["mission_worktree"]}
+                    }
+                },
+                "references":{"type":"array"}
+            }),
         ),
         "specify.submit" => (tool_prompts::leader::SPECIFY_SUBMIT, submit_properties()),
         "work_slice.propose_rework" => (
@@ -1155,9 +1168,11 @@ impl DomainDispatcher for Run {
             let t = &self.turn;
             let max_blocker = if staged.is_some() {
                 let mut conn = self.db_sqlx().await.map_err(db_err_sqlx)?;
-                specify::references::max_parallel_blocker(&mut conn, &t.mission, t.revision, &stop)
-                    .await
-                    .map_err(|e| e.code().to_owned())?
+                specify::references::max_parallel_blocker(
+                    &mut conn, &self.root, &t.mission, t.revision, &stop,
+                )
+                .await
+                .map_err(|e| e.code().to_owned())?
             } else {
                 None
             };
@@ -1259,9 +1274,12 @@ impl DomainDispatcher for Run {
                                 builds::git::SINGLE_PROJECT_REQUIRED =>
                                     "Contract Freeze verification requires a single-Project Mission.",
                                 builds::git::CHECK_REQUIRED =>
-                                    "Use specify.propose to save a verification_check from the pinned Build base, then submit the saved revision again.",
+                                    "Use specify.propose to stage a suitable script from the pinned base or the Mission worktree. Wait for the saved revision, then submit again.",
+                                builds::git::CHECK_SNAPSHOT_MISSING
+                                | builds::git::CHECK_SNAPSHOT_STALE =>
+                                    "Use specify.propose with verification_check.source set to mission_worktree to capture the current script for review. Wait for the saved revision, then submit again.",
                                 _ =>
-                                    "Select a valid verification script committed in the pinned Build base, save it with specify.propose, then submit the saved revision again.",
+                                    "Check the script path and source. Stage a valid replacement with specify.propose, then submit the saved revision again.",
                             });
                         }
                         receipt

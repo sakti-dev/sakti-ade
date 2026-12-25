@@ -308,10 +308,11 @@ async fn insert_orchestration(c: &Case, submission: &str, plan: Value) {
     let db = database(c).await;
     sqlx::query(
         "INSERT INTO orchestration_submissions(mission_id,submission_id,revision,payload)
-         VALUES(?,?,1,?)",
+         VALUES(?,?,?,?)",
     )
     .bind(mission_id())
     .bind(submission)
+    .bind(plan["revision"].as_i64().unwrap())
     .bind(plan.to_string())
     .execute(&db)
     .await
@@ -1130,6 +1131,145 @@ async fn orchestration_max_requires_a_check_committed_at_the_mission_pin() {
         }
         host.exit(false).await;
     }
+}
+
+#[tokio::test]
+async fn orchestration_max_approves_a_reviewed_mission_worktree_check() {
+    let c = one_project_case().await;
+    let repo = c.0.join("API");
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    let host = Host::start(&c).await;
+    let turn = |text| json!({"request_id":id(),"text":text,"selection":null});
+    let route = format!("{MISSION}/turns");
+    let initial = host
+        .request(Method::POST, &route, turn("Inspect the Mission."), 202)
+        .await;
+    host.poll_route("conversation", |doc| {
+        doc["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["turn_id"] == initial["turn_id"] && row["status"] == "completed")
+    })
+    .await;
+
+    let script = "#!/bin/sh\ntest -f source.txt\n";
+    let path = c.worktrees().join(API).join("check.sh");
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(repo.join("contract.md"), "# Shared contract\n").unwrap();
+    fs::write(
+        c.0.join("leader-script.js"),
+        r##"return await specify.propose({
+            markdown: "# Verify the shared contract", projects: [],
+            verification_check: {script: "check.sh", source: "mission_worktree"},
+            references: [{
+                id: "contract",
+                source: {kind: "project", project_id: "33333333-3333-4333-8333-333333333333", path: "contract.md"},
+                purpose: "context", audience_project_ids: [], input: {kind: "worktree"}
+            }]
+        });"##,
+    ).unwrap();
+    host.request(Method::POST, &route, turn("Stage the Mission check."), 202)
+        .await;
+    host.poll_route("specification", |doc| doc["current"]["revision"] == 1)
+        .await;
+    fs::remove_file(c.0.join("leader-script.js")).unwrap();
+    let saved = host.get("specification/revisions/1/references").await;
+    assert_eq!(saved["verification_check_snapshot"]["text"], script);
+    let digest = format!("{:x}", Sha256::digest(script));
+    assert_eq!(saved["verification_check_snapshot"]["sha256"], digest);
+
+    let content = host.get("specification").await["current"]["content"].clone();
+    let save_route = format!("{MISSION}/specification");
+    let mut edited = json!({
+        "request_id": id(), "expected_revision": 1, "content": content
+    });
+    edited["content"]["verification_check"]["script"] = json!("other.sh");
+    assert_eq!(
+        host.request(Method::PUT, &save_route, edited.clone(), 422)
+            .await,
+        json!({"code":"contract_freeze_check_snapshot_missing"})
+    );
+    // An unrelated edit inherits the saved review even if the source changed.
+    fs::write(&path, "#!/bin/sh\nexit 71\n").unwrap();
+    edited["request_id"] = json!(id());
+    edited["content"]["verification_check"]["script"] = json!("check.sh");
+    edited["content"]["markdown"] = json!("Check the reviewed contract");
+    assert_eq!(
+        host.request(Method::PUT, &save_route, edited, 201).await["revision"],
+        2
+    );
+    assert_eq!(
+        host.get("specification/revisions/2/references").await,
+        saved
+    );
+    fs::write(&path, script).unwrap();
+
+    git(&repo, &["commit", "--allow-empty", "-qm", "main advanced"]);
+    let submission = id();
+    let mut plan = orchestration_plan(&submission);
+    plan["revision"] = json!(2);
+    insert_orchestration(&c, &submission, plan).await;
+    assert!(host.get("orchestration/submission").await["max_blocker"].is_null());
+    let preview = host.get("build-preview").await;
+    assert_eq!(preview["projects"][0]["base_commit"], base);
+    let mut body = approval(preview["projects"].clone(), Some(&submission), Some("max"));
+    body["specification_revision"] = json!(2);
+    if let Some(pins) = preview.get("specify_commits") {
+        body["specify_commits"] = pins.clone();
+    }
+
+    fs::write(&path, "#!/bin/sh\nexit 71\n").unwrap();
+    assert_eq!(
+        host.get("orchestration/submission").await["max_blocker"],
+        "contract_freeze_check_snapshot_stale"
+    );
+    let build_route = format!("{MISSION}/build");
+    assert_eq!(
+        host.request(
+            Method::GET,
+            &format!("{MISSION}/build-preview"),
+            Value::Null,
+            422
+        )
+        .await,
+        json!({"code":"contract_freeze_check_snapshot_stale"})
+    );
+    assert_eq!(
+        host.request(Method::POST, &build_route, body.clone(), 422)
+            .await,
+        json!({"code":"contract_freeze_check_snapshot_stale"})
+    );
+    let db = database(&c).await;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM build_authorizations")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    fs::write(&path, script).unwrap();
+    host.request(Method::POST, &build_route, body, 202).await;
+    let approved_digest: String =
+        sqlx::query_scalar("SELECT verification_check_sha256 FROM build_authorizations")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(approved_digest, digest);
+    db.close().await;
+    host.poll_route("build", |doc| {
+        assert_ne!(doc["status"], "failed", "{doc}");
+        doc["status"] == "ready"
+    })
+    .await;
+    assert_eq!(
+        git(path.parent().unwrap(), &["show", "HEAD:check.sh"]),
+        script.trim_end()
+    );
+    assert_eq!(
+        git(path.parent().unwrap(), &["show", "HEAD:contract.md"]),
+        "# Shared contract"
+    );
+    host.exit(false).await;
 }
 
 #[tokio::test]

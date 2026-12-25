@@ -151,6 +151,52 @@ impl Builds {
             locations,
         ))
     }
+    pub(super) async fn reviewed_check_digest(
+        &self,
+        mission: &sakti_protocol::Mission,
+        preview: &BuildPreview,
+        locations: &[git::Location],
+        stop: &git::Stop,
+    ) -> Res<Option<String>> {
+        let draft_check = preview
+            .specification
+            .content
+            .verification_check
+            .as_ref()
+            .filter(|check| !check.source.is_pinned_base());
+        if let Some(check) = draft_check {
+            let [project] = preview.projects.as_slice() else {
+                return Err(Error::Code(git::SINGLE_PROJECT_REQUIRED));
+            };
+            let mut db = store::connect_sqlx(&self.data).await?;
+            let reviewed = git::reviewed_check_snapshot(
+                &mut db,
+                &mission.mission_id,
+                preview.specification.revision,
+                &project.project_id,
+                check,
+            )
+            .await
+            .map_err(Error::Code)?;
+            drop(db);
+            let location = locations
+                .first()
+                .ok_or(Error::Code(git::CHECK_UNAVAILABLE))?;
+            super::early::confirm_verification_worktree(
+                &self.data,
+                mission,
+                location,
+                check,
+                &reviewed.sha256,
+                stop,
+            )
+            .await
+            .map_err(Error::Code)?;
+            Ok(Some(reviewed.sha256))
+        } else {
+            Ok(None)
+        }
+    }
     async fn replay(
         &self,
         mid: &str,
@@ -244,6 +290,9 @@ impl Builds {
             .await
             .map_err(Error::callback)?;
         let (_keep, stop) = tokio::sync::watch::channel(false);
+        let digest = self
+            .reviewed_check_digest(&mission, &preview, &locations, &stop)
+            .await?;
         let (pins, _) = self
             .reviewed_changes(&mission, Some(op.specification_revision), &stop)
             .await
@@ -262,7 +311,7 @@ impl Builds {
                 return Err(Error::Code("worktree_conflict"));
             }
         }
-        let max_readiness = if mode.as_deref() == Some("max") {
+        let max_readiness = if mode.as_deref() == Some("max") && digest.is_none() {
             git::contract_freeze_readiness(
                 &preview.specification.content,
                 &preview.projects,
@@ -298,6 +347,14 @@ impl Builds {
             .await?;
             if authorized.as_ref().is_some_and(|plan| plan.mode == sakti_protocol::OrchestrationMode::Max) {
                 max_readiness.map_err(Error::Code)?;
+            }
+            if let (Some(digest), Some(check)) = (&digest, preview.specification.content.verification_check.as_ref()) {
+                let reviewed = git::reviewed_check_snapshot(
+                    tx, &m, op.specification_revision, &preview.projects[0].project_id, check,
+                ).await.map_err(Error::Code)?;
+                if &reviewed.sha256 != digest {
+                    return Err(Error::Code(git::CHECK_SNAPSHOT_STALE));
+                }
             }
             // One human approval, one transaction: an approved plan authorizes the
             // exact specification revision and the Build together, so no separate
@@ -336,11 +393,12 @@ impl Builds {
                     .execute(&mut *tx)
                     .await?;
             }
-            sqlx::query("INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state) VALUES(?,?,?,?,'preparing')")
+            sqlx::query("INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,verification_check_sha256) VALUES(?,?,?,?,'preparing',?)")
                 .bind(&build_id)
                 .bind(&m)
                 .bind(op.specification_revision)
                 .bind(store::encode(&preview.specification)?)
+                .bind(digest)
                 .execute(&mut *tx)
                 .await?;
             for (p, loc) in op.projects.iter().zip(locations) {

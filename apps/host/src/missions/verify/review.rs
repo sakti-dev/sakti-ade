@@ -703,13 +703,36 @@ pub(super) async fn execute(service: &Service, s: &Snapshot, pins: Pins, stop: &
             else {
                 return Outcome::Failure("verification_check_unavailable", false);
             };
+            let snapshot = if check.source.is_pinned_base() {
+                None
+            } else {
+                let build = request.input.build.build_id.clone();
+                let project = member.id.clone();
+                let specification = request.specification.clone();
+                match service
+                    .read(async move |db| {
+                        crate::builds::git::approved_check_snapshot(
+                            db,
+                            &build,
+                            &project,
+                            &specification,
+                        )
+                        .await
+                        .map_err(super::Fault)
+                    })
+                    .await
+                {
+                    Ok(Some(snapshot)) => Some(snapshot),
+                    _ => return Outcome::Failure("verification_check_unavailable", false),
+                }
+            };
             if let Some(question) = &run.follow_up {
                 // The original script has already run. Never resubmit it as
                 // a side effect of a message or invent a successful receipt.
                 let Some(receipt) = &question.receipt else {
                     return Outcome::Failure("verification_check_unavailable", false);
                 };
-                if !receipt.passed_for(check, member, pin) {
+                if !receipt.passed_for(check, snapshot.as_ref(), member, pin) {
                     return Outcome::Failure("verification_check_unavailable", false);
                 }
                 request.check_receipt = Some(receipt.clone());
@@ -721,13 +744,15 @@ pub(super) async fn execute(service: &Service, s: &Snapshot, pins: Pins, stop: &
                     .read(async move |db| super::native::prior_check_sqlx(db, &op).await)
                     .await
                 {
-                    Ok(Some(receipt)) if receipt.passed_for(check, member, pin) => {
+                    Ok(Some(receipt))
+                        if receipt.passed_for(check, snapshot.as_ref(), member, pin) =>
+                    {
                         request.check_receipt = Some(receipt);
                     }
                     _ => return Outcome::Failure("verification_check_unavailable", false),
                 }
             } else {
-                match check::run(&service.root, check, member, pin, stop).await {
+                match check::run(&service.root, check, snapshot.as_ref(), member, pin, stop).await {
                     Ok(receipt) => request.check_receipt = Some(receipt),
                     Err(code) => return Outcome::Failure(code, false),
                 }

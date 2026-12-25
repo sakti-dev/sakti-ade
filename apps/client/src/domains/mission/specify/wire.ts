@@ -126,6 +126,8 @@ export function isContent(x: unknown, scope: Scope): x is SpecificationContent {
     nonblank(x.markdown, 48 * KiB) &&
     (x.verification_check === undefined ||
       (record(x.verification_check) &&
+        (x.verification_check.source === undefined ||
+          x.verification_check.source === "mission_worktree") &&
         nonblank(x.verification_check.script, 256) &&
         x.verification_check.script
           .split("/")
@@ -176,6 +178,7 @@ export function sameContent(a: SpecificationContent, b: SpecificationContent) {
   return (
     a.markdown === b.markdown &&
     a.verification_check?.script === b.verification_check?.script &&
+    a.verification_check?.source === b.verification_check?.source &&
     a.projects.length === b.projects.length &&
     a.projects.every(
       (p, i) => p.project_id === b.projects[i].project_id && p.markdown === b.projects[i].markdown,

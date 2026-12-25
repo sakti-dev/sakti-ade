@@ -7,3 +7,5 @@ Design the regular DAG first. For each Contract Freeze, use summary to name the 
 Compare which slices can start earlier than in the regular DAG, including any work the freeze barrier delays. For example, if a shared builder is the only reason Verify migration waits for Captain migration, a freeze that delivers and checks the builder can make both migrations depend on the freeze. Keep a later slice's dependency on both migrations if it needs both to pass. If no slice can start earlier, still supply the required Max Parallel preview and explain the tradeoff. Recommend the regular DAG when the user has left the mode open. Preserve real prerequisites in both previews.
 
 Keep the preview compact. Write detailed handoffs only for the mode the user ultimately approves.
+
+If the check is missing or stale, follow specify.propose to capture the script from the Mission worktree. Wait for the new saved revision before submitting again. The user's Build approval binds the script that was reviewed.

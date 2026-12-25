@@ -152,7 +152,10 @@ test("accepts the three preview modes and rejects a plan the Client cannot draw"
   expect(isSubmission({ ...plan, revision: 0 })).toBe(false);
   expect(isSubmission({ ...plan, source_turn_id: null })).toBe(false);
   expect(
-    isSubmission({ ...plan, modes: { ...plan.modes, seq: { builder: plan.modes.seq.builder, steps: [] } } }),
+    isSubmission({
+      ...plan,
+      modes: { ...plan.modes, seq: { builder: plan.modes.seq.builder, steps: [] } },
+    }),
   ).toBe(false);
   expect(
     isSubmission({
@@ -210,6 +213,16 @@ test("an unavailable Max Parallel check is shown before approval", async () => {
   await app.press("Approve & Start Build");
   await app.waitFor("Orchestration approved");
   expect(writes(app).length).toBe(1);
+});
+
+test("the plan opens the exact captured verification script", async () => {
+  const app = await open(entry, desktop);
+  await start(app);
+  await plan(app, "Fixture: reviewed verification script");
+  await app.waitFor("label:Verification check / scripts/check.sh");
+  await app.press("label:Verification check / scripts/check.sh");
+  await app.waitFor("test -f src/contract.ts");
+  expect(writes(app)).toEqual([]);
 });
 
 test("the orchestration plan follows its turn and approves exactly the shown mode", async () => {

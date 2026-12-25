@@ -19,8 +19,17 @@ const codes: Record<number, string[]> = {
     "orchestration_not_installed",
   ],
   413: ["request_too_large"],
-  422: ["specification_not_approved", "project_unavailable", "base_unavailable",
-    "contract_freeze_check_required", "sequential_requires_single_project"],
+  422: [
+    "specification_not_approved",
+    "project_unavailable",
+    "base_unavailable",
+    "contract_freeze_check_required",
+    "contract_freeze_check_unavailable",
+    "contract_freeze_check_snapshot_missing",
+    "contract_freeze_check_snapshot_stale",
+    "contract_freeze_single_project_required",
+    "sequential_requires_single_project",
+  ],
   503: ["store_unavailable"],
 };
 export class BuildIssue extends Error {

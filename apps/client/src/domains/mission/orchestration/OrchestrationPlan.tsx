@@ -1,4 +1,4 @@
-import { computed, Text, View } from "nsh";
+import { computed, Text, View, type JSX } from "nsh";
 import { ChoiceField } from "~/domains/agents/controls";
 import { TransitionCard } from "~/domains/chat/components/TransitionCard";
 import { ActionButton } from "~/shared/ui/plan-controls";
@@ -25,6 +25,7 @@ export function OrchestrationPlan(props: {
   disabled: boolean;
   approvalBlocker?: string;
   verificationScript?: string;
+  verificationDocument?: JSX.Element;
   projectName(id: string): string;
   onMode(mode: Mode): void;
   onApprove(): void;
@@ -76,14 +77,24 @@ export function OrchestrationPlan(props: {
             )}
           </If>
           <OrchestrationGraph nodes={nodes()} projectName={props.projectName} />
-          <If when={props.mode === "max" && !props.approvalBlocker && props.verificationScript}>
+          {props.verificationDocument}
+          <If
+            when={
+              props.mode === "max" &&
+              !props.verificationDocument &&
+              !props.approvalBlocker &&
+              props.verificationScript
+            }
+          >
             {(script) => (
               <Text class="text-xs text-muted-foreground">
                 {"Contract Freeze check · " + script()}
               </Text>
             )}
           </If>
-          <If when={message()}>{(line) => <Text class="text-xs text-muted-foreground">{line()}</Text>}</If>
+          <If when={message()}>
+            {(line) => <Text class="text-xs text-muted-foreground">{line()}</Text>}
+          </If>
         </View>
       </TransitionCard>
     </View>

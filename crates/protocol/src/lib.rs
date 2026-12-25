@@ -73,7 +73,8 @@ pub use specify::{
     ApproveSpecification, CancelMissionTurn, MissionConversation, MissionSpecification,
     MissionTurn, MissionTurnError, MissionTurnOrigin, MissionTurnStatus, ProjectSpecification,
     SaveSpecification, SpecificationConflict, SpecificationContent, SpecificationOrigin,
-    SpecificationRevision, SubmitMissionTurn, VerificationCheck,
+    SpecificationRevision, SubmitMissionTurn, VerificationCheck, VerificationCheckSnapshot,
+    VerificationCheckSource,
 };
 
 mod build;

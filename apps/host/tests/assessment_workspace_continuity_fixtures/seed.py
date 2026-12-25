@@ -42,7 +42,7 @@ else:
     spec={"mission_id":mid,"revision":1,"origin":"user","source_turn_id":None,"content":content}
     db.execute("insert into specify_revisions values(?,1,'user',NULL,?)",(mid,json.dumps(content)))
     db.execute("insert into specify_approvals values(?,1)",[mid])
-    db.execute("insert into build_authorizations values(?,?,1,?,'ready',NULL)", (bid,mid,json.dumps(spec)))
+    db.execute("insert into build_authorizations(build_id,mission_id,revision,specification,state,error) values(?,?,1,?,'ready',NULL)", (bid,mid,json.dumps(spec)))
     loc={"root":str(rootpath),"common":str(common),"root_id":"1:2","common_id":"1:3"}
     db.execute("insert into build_members values(?,?,'refs/heads/main',?,?,?,'dir','/fixture/mission','ready',NULL)",
                (bid,pid,sha,"sakti/m/"+mid+"/"+pid,json.dumps(loc)))

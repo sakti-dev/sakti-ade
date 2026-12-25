@@ -5,16 +5,15 @@ use crate::{builds::git, projects};
 use reylo::sqlx::{self, Row as _, SqliteConnection};
 use sakti_protocol::{
     Mission, ProjectSpecification, SpecificationContent, SpecificationRevision, VerificationCheck,
+    VerificationCheckSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::CString,
     fs::{self, File, OpenOptions},
-    io::Read,
     os::{
-        fd::{AsRawFd, FromRawFd},
+        fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
@@ -159,6 +158,8 @@ pub(super) struct Resolved {
 pub(super) struct Preview {
     pub specification: SpecificationRevision,
     references: Vec<Resolved>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification_check_snapshot: Option<VerificationCheckSnapshot>,
 }
 
 // Match the sensitive-name checks in projects/git.rs and Verify, without
@@ -318,6 +319,7 @@ async fn registration_sqlx(db: &mut SqliteConnection, id: &str) -> ResultOf<Regi
 
 pub(crate) async fn max_parallel_blocker(
     db: &mut SqliteConnection,
+    root: &Path,
     mission: &Mission,
     revision: u32,
     stop: &git::Stop,
@@ -336,6 +338,41 @@ pub(crate) async fn max_parallel_blocker(
     } else {
         None
     };
+    if let Some(check) = content
+        .verification_check
+        .as_ref()
+        .filter(|check| !check.source.is_pinned_base())
+    {
+        let [project] = mission.projects.as_slice() else {
+            return Ok(Some(git::SINGLE_PROJECT_REQUIRED));
+        };
+        let reviewed = match git::reviewed_check_snapshot(
+            db,
+            &mission.mission_id,
+            revision,
+            &project.project_id,
+            check,
+        )
+        .await
+        {
+            Ok(snapshot) => snapshot,
+            Err("store_unavailable") => return Err(STORE),
+            Err(code) => return Ok(Some(code)),
+        };
+        let Some(location) = location.as_ref() else {
+            return Ok(Some(git::CHECK_SNAPSHOT_STALE));
+        };
+        return Ok(crate::builds::early::confirm_verification_worktree(
+            root,
+            mission,
+            location,
+            check,
+            &reviewed.sha256,
+            stop,
+        )
+        .await
+        .err());
+    }
     Ok(
         git::contract_freeze_readiness(&content, &mission.projects, location.as_ref(), stop)
             .await
@@ -433,6 +470,7 @@ pub(super) async fn capture_proposal(
             Ok(Some(store::revision_sqlx(db, &id, expected).await?.content))
         })
         .await?;
+    let explicit_check = proposal.verification_check.is_some();
     let mut content = match proposal.markdown {
         Some(markdown) => {
             let projects = proposal
@@ -458,7 +496,78 @@ pub(super) async fn capture_proposal(
     };
     context::validate_content(&mut content)?;
     context::scope(&content, &mission)?;
-    capture(service, mission, expected, content, proposal.references).await
+    let snapshot = if let Some(check) = content
+        .verification_check
+        .as_ref()
+        .filter(|check| explicit_check && !check.source.is_pinned_base())
+    {
+        Some(capture_check(service, &mission, check).await?)
+    } else {
+        None
+    };
+    let mut captured = capture(service, mission, expected, content, proposal.references).await?;
+    if let Some((snapshot, registration)) = snapshot {
+        if captured
+            .locations
+            .get(&snapshot.project_id)
+            .is_some_and(|location| location != &registration)
+        {
+            return Err(STORE);
+        }
+        captured
+            .locations
+            .insert(snapshot.project_id.clone(), registration);
+        captured.check_snapshot = Some(snapshot);
+    }
+    Ok(captured)
+}
+
+async fn capture_check(
+    service: &Specify,
+    mission: &Mission,
+    check: &VerificationCheck,
+) -> ResultOf<(VerificationCheckSnapshot, Registration)> {
+    let [project] = mission.projects.as_slice() else {
+        return Err(INVALID);
+    };
+    let id = project.project_id.clone();
+    let registration = service
+        .read_sqlx(async move |db| registration_sqlx(db, &id).await)
+        .await?;
+    let (_keep, stop) = tokio::sync::watch::channel(false);
+    let unavailable = || super::Fault::Code(git::CHECK_UNAVAILABLE);
+    let location = git::location(registration.root.clone(), &stop)
+        .await
+        .map_err(|_| unavailable())?;
+    if location.root != registration.root || location.common != registration.common {
+        return Err(unavailable());
+    }
+    let root = &service.0.root;
+    let (path, stamp) =
+        crate::builds::early::verification_worktree(root, mission, &location, &stop)
+            .await
+            .map_err(|_| unavailable())?;
+    let pin = directory(&path).map_err(|_| unavailable())?;
+    let metadata = pin.metadata().map_err(|_| unavailable())?;
+    if format!("{}:{}", metadata.dev(), metadata.ino()) != stamp {
+        return Err(unavailable());
+    }
+    let text = worktree(&pin, &check.script).map_err(|_| unavailable())?;
+    let confirmed = crate::builds::early::verification_worktree(root, mission, &location, &stop)
+        .await
+        .map_err(|_| unavailable())?;
+    if confirmed != (path, stamp) || !git::valid_check_text(&text) {
+        return Err(unavailable());
+    }
+    Ok((
+        VerificationCheckSnapshot {
+            project_id: project.project_id.clone(),
+            path: check.script.clone(),
+            sha256: git::check_digest(text.as_bytes()),
+            text,
+        },
+        registration,
+    ))
 }
 
 pub(super) struct Captured {
@@ -466,6 +575,7 @@ pub(super) struct Captured {
     content: SpecificationContent,
     // None inherits the previous revision's documents inside the same write.
     references: Option<Vec<Resolved>>,
+    check_snapshot: Option<VerificationCheckSnapshot>,
     locations: BTreeMap<String, Registration>,
 }
 
@@ -549,6 +659,7 @@ pub(super) async fn capture(
         expected,
         content,
         references: resolved,
+        check_snapshot: None,
         locations,
     })
 }
@@ -584,12 +695,20 @@ impl Captured {
             .map(|item| &item.metadata.source)
             .collect();
         // Report the authoritative outcome: the exact revision and what it attached.
-        let notice = format!(
+        let mut notice = format!(
             "\n\nHost: Specification revision {} saved for human review (not approved) with {} attached document(s). Sources (JSON): {}",
             preview.specification.revision,
             preview.references.len(),
             serde_json::to_string(&sources)?
         );
+        if let Some(check) = &preview.verification_check_snapshot {
+            use std::fmt::Write as _;
+            let _ = write!(
+                notice,
+                "\nHost: Reviewed verification script {} (SHA-256 {}).",
+                check.path, check.sha256
+            );
+        }
         Ok((preview.specification, notice))
     }
 
@@ -632,6 +751,7 @@ impl Captured {
                 }
                 None => {}
             }
+            persist_check(db, &specification, self.expected, self.check_snapshot).await?;
         }
         let references = load_sqlx(db, &specification.mission_id, specification.revision).await?;
         if created
@@ -641,6 +761,7 @@ impl Captured {
             return Err(STORE);
         }
         Ok(Preview {
+            verification_check_snapshot: load_check(db, &specification).await?,
             specification,
             references,
         })
@@ -656,9 +777,78 @@ pub(super) async fn replay(db: &mut SqliteConnection, op: &store::Op) -> ResultO
     };
     let references = load_sqlx(db, &op.mission, specification.revision).await?;
     Ok(Some(Preview {
+        verification_check_snapshot: load_check(db, &specification).await?,
         specification,
         references,
     }))
+}
+
+pub(super) async fn load_check(
+    db: &mut SqliteConnection,
+    specification: &SpecificationRevision,
+) -> ResultOf<Option<VerificationCheckSnapshot>> {
+    let Some(check) = specification
+        .content
+        .verification_check
+        .as_ref()
+        .filter(|check| !check.source.is_pinned_base())
+    else {
+        return Ok(None);
+    };
+    let project: String =
+        sqlx::query_scalar("SELECT project_id FROM mission_members WHERE mission_id=? LIMIT 1")
+            .bind(&specification.mission_id)
+            .fetch_one(&mut *db)
+            .await?;
+    git::reviewed_check_snapshot(
+        db,
+        &specification.mission_id,
+        specification.revision,
+        &project,
+        check,
+    )
+    .await
+    .map(Some)
+    .map_err(super::Fault::Code)
+}
+
+pub(super) async fn persist_check(
+    db: &mut SqliteConnection,
+    specification: &SpecificationRevision,
+    prior: u32,
+    snapshot: Option<VerificationCheckSnapshot>,
+) -> ResultOf<()> {
+    let Some(check) = specification
+        .content
+        .verification_check
+        .as_ref()
+        .filter(|check| !check.source.is_pinned_base())
+    else {
+        return Ok(());
+    };
+    let snapshot = match snapshot {
+        Some(snapshot) => snapshot,
+        None => {
+            let missing = super::Fault::Code(git::CHECK_SNAPSHOT_MISSING);
+            if prior == 0 {
+                return Err(missing);
+            }
+            let previous = store::revision_sqlx(db, &specification.mission_id, prior).await?;
+            if previous.content.verification_check.as_ref() != Some(check) {
+                return Err(missing);
+            }
+            load_check(db, &previous).await?.ok_or(missing)?
+        }
+    };
+    sqlx::query("INSERT INTO specify_verification_check_snapshots(mission_id,revision,project_id,path,sha256,content) VALUES(?,?,?,?,?,?)")
+        .bind(&specification.mission_id)
+        .bind(specification.revision)
+        .bind(snapshot.project_id)
+        .bind(snapshot.path)
+        .bind(snapshot.sha256)
+        .bind(snapshot.text.into_bytes())
+        .execute(db).await?;
+    Ok(())
 }
 
 const INHERIT: &str = "INSERT INTO specify_revision_references
@@ -913,57 +1103,12 @@ impl Checkout {
     }
 }
 
-// As in the CodeDB projection, resolve beneath a pinned directory in a single
-// kernel walk. Pin with O_PATH first: even a device or FIFO is never read-opened.
 fn worktree(root: &File, path: &str) -> ResultOf<String> {
-    #[repr(C)]
-    struct How {
-        flags: u64,
-        mode: u64,
-        resolve: u64,
-    }
-    let name = CString::new(path).map_err(|_| INVALID)?;
-    let how = How {
-        flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
-        mode: 0,
-        // RESOLVE_BENEATH | NO_SYMLINKS | NO_MAGICLINKS | NO_XDEV
-        resolve: 0x08 | 0x04 | 0x02 | 0x01,
-    };
-    // SAFETY: live directory fd, NUL-terminated path, open_how v0 layout.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            root.as_raw_fd(),
-            name.as_ptr(),
-            &raw const how,
-            size_of::<How>(),
-        )
-    };
-    if fd < 0 {
-        return Err(INVALID);
-    }
-    // SAFETY: openat2 returned a new descriptor, transferred exactly once.
-    let pin = unsafe { File::from_raw_fd(fd as i32) };
-    let before = pin.metadata()?;
-    if !before.is_file() || before.nlink() != 1 || before.mode() & 0o444 == 0 {
-        return Err(INVALID);
-    }
-    if before.len() > TEXT_BYTES as u64 {
-        return Err(LARGE);
-    }
-    let mut bytes = Vec::new();
-    File::open(descriptor(&pin))
-        .map_err(|_| INVALID)?
-        .take(before.len() + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| INVALID)?;
-    let after = pin.metadata()?;
-    if bytes.len() as u64 != before.len()
-        || before.len() != after.len()
-        || before.ctime() != after.ctime()
-        || before.ctime_nsec() != after.ctime_nsec()
-    {
-        return Err(INVALID);
-    }
-    String::from_utf8(bytes).map_err(|_| INVALID)
+    git::worktree_text(root, path).map_err(|code| {
+        if code == "request_too_large" {
+            LARGE
+        } else {
+            INVALID
+        }
+    })
 }

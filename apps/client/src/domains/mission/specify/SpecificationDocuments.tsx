@@ -1,5 +1,6 @@
 import { Scroll, Text, View, type JSX } from "nsh";
 import { Button } from "nsh/base";
+import type { VerificationCheckSnapshot } from "~/contracts/specify";
 import { ChatMarkdown } from "~/domains/chat/components/ChatMarkdown";
 import type { ChatDocument } from "~/domains/chat/components/ExploreRunTabs";
 import { TransitionCard } from "~/domains/chat/components/TransitionCard";
@@ -82,6 +83,41 @@ function DocumentRow(props: { name: string; project?: string; onPress: () => voi
       </If>
       <DisclosureChevron />
     </Button>
+  );
+}
+
+export function VerificationCheckDocument(props: {
+  mission: string;
+  revision: number;
+  snapshot: VerificationCheckSnapshot;
+  onOpenDocument: (document: ChatDocument) => void;
+}) {
+  return (
+    <DocumentRow
+      name={props.snapshot.path}
+      project="Verification check"
+      onPress={() => {
+        const { mission, revision, snapshot } = props;
+        props.onOpenDocument({
+          id: ["verification-check", mission, revision, snapshot.sha256].join(":"),
+          title: snapshot.path,
+          description: "Verification check · Revision " + revision,
+          render: () => (
+            <Scroll class="min-h-0 flex-1">
+              <View class="w-full max-w-[890px] self-center gap-3 p-4">
+                <Text class="text-sm font-semibold text-foreground">{snapshot.path}</Text>
+                <Text class="text-xs text-muted-foreground">
+                  {"Mission worktree · Revision " + revision}
+                </Text>
+                <View selectable>
+                  <Text class="font-mono text-sm text-foreground">{snapshot.text}</Text>
+                </View>
+              </View>
+            </Scroll>
+          ),
+        });
+      }}
+    />
   );
 }
 

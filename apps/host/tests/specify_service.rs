@@ -1,19 +1,23 @@
 //! Isolated router + SQLite + actual RunPort boundary, with local Git plumbing only.
 #[allow(
     dead_code,
-    reason = "Only the bounded read-only Git helpers are needed"
+    reason = "Standalone Specify fixture mounts only selected Build APIs"
 )]
-#[path = "../src/missions/build/git.rs"]
-pub(crate) mod build_git;
-mod builds {
-    pub(crate) use crate::build_git as git;
-}
+#[expect(
+    unused_imports,
+    reason = "Build exports its router, but this fixture serves only Specify routes"
+)]
+#[path = "../src/missions/build/mod.rs"]
+mod builds;
 #[allow(
     dead_code,
     reason = "Standalone service uses one Host connection policy"
 )]
 #[path = "../src/db/shared.rs"]
 mod db;
+#[allow(dead_code, reason = "Standalone tests mount selected Host modules")]
+#[path = "../src/missions/contract/mod.rs"]
+mod lifecycle_contract;
 #[allow(dead_code, reason = "Only registered checkout verification is needed")]
 #[path = "../src/projects/mod.rs"]
 mod projects;
@@ -658,7 +662,7 @@ impl Fixture {
             .execute(&mut *tx)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO build_authorizations VALUES(?,?,1,?,'ready',NULL)")
+        sqlx::query("INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,error) VALUES(?,?,1,?,'ready',NULL)")
             .bind(build)
             .bind(mid)
             .bind(revision.to_string())

@@ -3,7 +3,7 @@
 mod approval;
 pub(crate) mod directory;
 mod documents;
-mod early;
+pub(crate) mod early;
 pub(crate) mod freeze;
 pub(crate) mod git;
 #[path = "../work_slices/graph.rs"]

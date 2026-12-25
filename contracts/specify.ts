@@ -56,7 +56,13 @@ export interface ProjectSpecification {
 export interface SpecificationContent {
   markdown: string;
   projects: ProjectSpecification[];
-  verification_check?: { script: string };
+  verification_check?: { script: string; source?: "mission_worktree" };
+}
+export interface VerificationCheckSnapshot {
+  project_id: string;
+  path: string;
+  sha256: string;
+  text: string;
 }
 export interface SpecificationRevision {
   mission_id: string;

@@ -3,6 +3,7 @@ import { mount, signal, Text, View } from "nsh";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { hostOrigin } from "~/shared/host/host-connection";
 import { SpecifyPanel } from "../SpecifyPanel";
+import type { ChatDocument } from "~/domains/chat/components/ExploreRunTabs";
 import { active, isConversation, isRevision, isScope, isTurn } from "../wire";
 import type {
   MissionConversation,
@@ -47,6 +48,7 @@ function FixtureApp() {
     crash: MissionTurn = interrupted;
   const show = signal(false),
     deny = signal(false),
+    document = signal<ChatDocument | null>(null),
     writes = signal<string[]>([]);
   let chat: MissionConversation = { ...seed, turns: seed.turns.slice(0, 1) };
   let permissionTurn: string | undefined;
@@ -71,17 +73,25 @@ function FixtureApp() {
     revisions.set(v.revision, v);
     spec = { ...spec, current: v };
   }
-  function seedPlan(offset = 0, maxBlocker?: string) {
+  function seedPlan(offset = 0, maxBlocker?: string, drafted = false) {
     if (!spec.current)
       update({
         ...fixture,
-        content: { ...fixture.content, verification_check: { script: "scripts/check.sh" } },
+        content: {
+          ...fixture.content,
+          verification_check: {
+            script: "scripts/check.sh",
+            ...(drafted ? { source: "mission_worktree" as const } : {}),
+          },
+        },
       });
     const turn = chat.turns[chat.turns.length - 1]?.turn_id;
     if (!turn || !spec.current) return;
     const seeded = orchestrationFixture(spec.current.revision + offset, turn);
     const authorized = deny() && !offset;
-    plan = authorized ? { ...seeded, approved_mode: "dag" } : { ...seeded, max_blocker: maxBlocker };
+    plan = authorized
+      ? { ...seeded, approved_mode: "dag" }
+      : { ...seeded, max_blocker: maxBlocker };
     if (authorized) spec = { ...spec, approved_revision: seeded.revision };
   }
   // The reviewed revision with the current base tips, as Build previews it.
@@ -159,6 +169,24 @@ function FixtureApp() {
         return res({ cursor: events.length, events });
       }
       if (path.startsWith(root + "/specification/revisions/")) {
+        if (path.endsWith("/references")) {
+          const revision = revisions.get(Number(path.split("/").at(-2)));
+          if (!revision) return res({ code: "specification_not_found" }, 404);
+          const check = revision.content.verification_check;
+          return res({
+            references: [],
+            ...(check?.source === "mission_worktree"
+              ? {
+                  verification_check_snapshot: {
+                    project_id: approval.mission.projects[0].project_id,
+                    path: check.script,
+                    sha256: "a".repeat(64),
+                    text: "test -f src/contract.ts",
+                  },
+                }
+              : {}),
+          });
+        }
         const v = revisions.get(Number(path.split("/").pop()));
         return v ? res(v) : res({ code: "specification_not_found" }, 404);
       }
@@ -282,7 +310,12 @@ function FixtureApp() {
           else={<ActionButton label="Open Mission" onPress={() => show.set(true)} />}
         >
           <ActionButton label="Back to Missions" onPress={() => show.set(false)} />
-          <SpecifyPanel missionId={id} readOnly={deny()} />
+          <SpecifyPanel
+            missionId={id}
+            readOnly={deny()}
+            onOpenDocument={(next) => document.set(next)}
+          />
+          <If when={document()}>{(doc) => doc().render()}</If>
         </If>
       </View>
       <View class="shrink-0 flex-row flex-wrap gap-1 p-2">
@@ -313,11 +346,13 @@ function FixtureApp() {
           onPress={() => {
             chat = {
               ...chat,
-              turns: [{
-                ...seed.turns[0],
-                status: "interrupted",
-                error_code: "host_interrupted",
-              }],
+              turns: [
+                {
+                  ...seed.turns[0],
+                  status: "interrupted",
+                  error_code: "host_interrupted",
+                },
+              ],
             };
             place({
               ...done,
@@ -326,13 +361,15 @@ function FixtureApp() {
                 started_ms: 10,
                 ended_ms: 20,
                 truncated: false,
-                calls: [{
-                  ordinal: 1,
-                  name: "bash",
-                  kind: "command",
-                  path: "/workspace/wt-d69e240546235f0ef05c3865",
-                  status: "completed",
-                }],
+                calls: [
+                  {
+                    ordinal: 1,
+                    name: "bash",
+                    kind: "command",
+                    path: "/workspace/wt-d69e240546235f0ef05c3865",
+                    status: "completed",
+                  },
+                ],
               },
             });
           }}
@@ -357,6 +394,10 @@ function FixtureApp() {
         />
         <ActionButton label="Fixture: read-only" onPress={() => deny.set(true)} />
         <ActionButton label="Fixture: orchestration plan" onPress={() => seedPlan()} />
+        <ActionButton
+          label="Fixture: reviewed verification script"
+          onPress={() => seedPlan(0, undefined, true)}
+        />
         <ActionButton
           label="Fixture: blocked Max Parallel"
           onPress={() => seedPlan(0, "contract_freeze_check_unavailable")}

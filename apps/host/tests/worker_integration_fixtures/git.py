@@ -67,7 +67,7 @@ def seed(root, mode):
     db.execute("INSERT INTO specify_revisions VALUES(?,1,'user',NULL,?)",
                [MID, json.dumps(content)])
     db.execute("INSERT INTO specify_approvals VALUES(?,1)", [MID])
-    db.execute("INSERT INTO build_authorizations VALUES(?,?,1,?,'ready',NULL)",
+    db.execute("INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,error) VALUES(?,?,1,?,'ready',NULL)",
                [BID, MID, json.dumps(spec)])
     projects = [PID]
     if mode == "parallel":

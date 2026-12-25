@@ -117,7 +117,7 @@ async fn fixture(stop: &str) -> (Case, Host) {
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO build_authorizations VALUES(?,?,?,?,'ready',NULL)")
+    sqlx::query("INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,error) VALUES(?,?,?,?,'ready',NULL)")
         .bind(&bid)
         .bind(mid)
         .bind(rev)

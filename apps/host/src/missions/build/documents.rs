@@ -10,7 +10,7 @@ use super::{
 };
 use reylo::sqlx::{self, SqliteConnection};
 use sakti_protocol::BuildPreparationError as E;
-use std::{collections::BTreeMap, fs, io::Write as _, path::Path};
+use std::{collections::BTreeMap, fs, io::Write as _, os::unix::fs::PermissionsExt, path::Path};
 
 /// One reviewed document for one Project, pinned by content digest.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,6 +18,7 @@ pub(super) struct Document {
     pub path: String,
     pub sha256: String,
     pub content: String,
+    executable: bool,
 }
 
 /// Reviewed documents grouped by Project, ordered by reference ordinal.
@@ -67,6 +68,7 @@ pub(super) async fn approved(
             path,
             sha256,
             content,
+            executable: false,
         };
         if !document.valid() {
             return Err(DB);
@@ -80,6 +82,66 @@ pub(super) async fn approved(
         }
     }
     Ok(projects)
+}
+
+/// If review selected specific Project files, include the separately reviewed
+/// Mission check in that same commit so preparation leaves a clean worktree.
+pub(super) async fn include_verification_check(
+    db: &mut SqliteConnection,
+    mission: &str,
+    revision: u32,
+    project: &str,
+    tree: &Path,
+    stamp: &str,
+    documents: &mut Vec<Document>,
+) -> G<()> {
+    if documents.is_empty() {
+        return Ok(());
+    }
+    let content: String = sqlx::query_scalar(
+        "SELECT content FROM specify_revisions WHERE mission_id=? AND revision=?",
+    )
+    .bind(mission)
+    .bind(revision)
+    .fetch_one(&mut *db)
+    .await
+    .map_err(|_| E::WorktreeChanged)?;
+    let content: sakti_protocol::SpecificationContent =
+        serde_json::from_str(&content).map_err(|_| E::WorktreeChanged)?;
+    let Some(check) = content
+        .verification_check
+        .filter(|check| !check.source.is_pinned_base())
+    else {
+        return Ok(());
+    };
+    let snapshot = git::reviewed_check_snapshot(db, mission, revision, project, &check)
+        .await
+        .map_err(|_| E::WorktreeChanged)?;
+    git::confirm_worktree_check(tree, stamp, &check, &snapshot.sha256)
+        .map_err(|_| E::WorktreeChanged)?;
+    let executable = fs::symlink_metadata(tree.join(&check.script))
+        .map_err(|_| E::WorktreeChanged)?
+        .permissions()
+        .mode()
+        & 0o100
+        != 0;
+    if let Some(document) = documents
+        .iter_mut()
+        .find(|document| document.path == snapshot.path)
+    {
+        if document.sha256 != snapshot.sha256 {
+            return Err(E::WorktreeChanged);
+        }
+        document.executable = executable;
+    } else {
+        documents.push(Document {
+            path: snapshot.path,
+            sha256: snapshot.sha256,
+            content: snapshot.text,
+            executable,
+        });
+    }
+    Ok(())
 }
 
 impl Document {
@@ -187,13 +249,18 @@ pub(super) async fn commit(
         )
         .await?;
         let blob = oid(blob)?;
+        let mode = if document.executable {
+            "100755"
+        } else {
+            "100644"
+        };
         git::indexed(
             tree,
             &[
                 "update-index",
                 "--add",
                 "--cacheinfo",
-                &format!("100644,{blob},{}", document.path),
+                &format!("{mode},{blob},{}", document.path),
             ],
             stop,
             &index,
@@ -317,6 +384,7 @@ mod tests {
             path: path.into(),
             sha256: digest(content),
             content: content.into(),
+            executable: false,
         }
     }
 

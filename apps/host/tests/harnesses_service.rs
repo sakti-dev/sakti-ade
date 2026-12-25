@@ -340,7 +340,7 @@ async fn review_request(host: &Host, agent: &str) -> RunRequest {
          INSERT INTO mission_delivery_gate VALUES('m',1,1,'b');
          INSERT INTO specify_revisions VALUES('m',1,'user',NULL,'{}');
          INSERT INTO specify_approvals VALUES('m',1);
-         INSERT INTO build_authorizations VALUES('b','m',1,'{}','ready',NULL);
+         INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,error) VALUES('b','m',1,'{}','ready',NULL);
          INSERT INTO lifecycle_state VALUES('b','verify',1,1,'r',0,NULL);
          INSERT INTO lifecycle_reviews VALUES('r','b',1,'{}',NULL);
          INSERT INTO verify_inputs VALUES('r',lower(hex(zeroblob(32))));",

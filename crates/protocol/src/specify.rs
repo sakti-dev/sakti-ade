@@ -140,11 +140,39 @@ pub struct SpecificationContent {
     pub verification_check: Option<VerificationCheck>,
 }
 
-/// A repository-relative shell script from the Project's frozen Build base.
+/// A repository-relative shell script reviewed with the specification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerificationCheck {
     pub script: String,
+    #[serde(
+        default,
+        skip_serializing_if = "VerificationCheckSource::is_pinned_base"
+    )]
+    pub source: VerificationCheckSource,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationCheckSource {
+    #[default]
+    PinnedBase,
+    MissionWorktree,
+}
+
+impl VerificationCheckSource {
+    pub fn is_pinned_base(&self) -> bool {
+        *self == Self::PinnedBase
+    }
+}
+
+/// Exact source text captured for review with an immutable revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationCheckSnapshot {
+    pub project_id: String,
+    pub path: String,
+    pub sha256: String,
+    pub text: String,
 }
 
 impl VerificationCheck {

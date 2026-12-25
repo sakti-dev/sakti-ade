@@ -883,6 +883,9 @@ pub(super) async fn save_sqlx(
     if created && expected != 0 {
         references::inherit_sqlx(db, &op.mission, expected, revision.revision).await?;
     }
+    if created {
+        references::persist_check(db, &revision, expected, None).await?;
+    }
     Ok((created, revision))
 }
 

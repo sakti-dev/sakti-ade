@@ -16,7 +16,7 @@ Use the user's chosen skill's terminology and artifacts. Reference relevant exis
 
 When the document draft is ready, stage the complete Markdown and Project sections with specify.propose. Include the reference selections in the same call when they change. Attach one Markdown document per ticket when the workflow produces tickets for review, with scope, acceptance checks, and dependencies. Use a Project source for a verified repository file and a Mission source for inline Markdown. Include existing references that still apply when sending a replacement list. Tracker setup, publishing, and Build approval can wait while reviewable drafts are attached.
 
-When the user asks for Max Parallel, follow the specify.propose guide to prepare the verification check before requesting plan approval. If the Host reports a Max Parallel blocker, address it in Specify and resubmit against the saved revision.
+When the user asks for Max Parallel, prepare the verification check before requesting plan approval. If the pinned Build base has no suitable script, write the check in the Mission worktree and stage it with specify.propose using source "mission_worktree". The user can review the captured script alongside the plan. If the Host reports a blocker, address it in Specify and resubmit against the saved revision.
 
 A staged receipt does not establish a save. Confirm the revision and sources from the Host notice or saved turn context. Tell the user which documents are pending or missing and explain any Host rejection. Ask whether the saved specification needs revision before planning execution.
 

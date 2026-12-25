@@ -523,15 +523,51 @@ async fn restoring_the_same_seal_does_not_replay_a_failed_follow_up() {
 #[tokio::test]
 #[ignore = "requires the Linux Bubblewrap and Nix verification sandbox"]
 async fn follow_up_reuses_the_single_approved_check_receipt() {
+    approved_check_follow_up(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the Linux Bubblewrap and Nix verification sandbox"]
+async fn follow_up_reuses_the_reviewed_worktree_check_receipt() {
+    approved_check_follow_up(true).await;
+}
+
+async fn approved_check_follow_up(reviewed: bool) {
+    let script = "grep -qx 'integrated api' tracked\n";
     let f = Fixture::with_projects(false, |_, root| {
         std::fs::write(
             root.join("verify.sh"),
-            "grep -qx 'integrated api' tracked\n",
+            if reviewed { "exit 19\n" } else { script },
         )
         .unwrap();
         git(root, &["add", "verify.sh"]);
     });
     super::approve_check(&f, "verify.sh").await;
+    let digest = if reviewed {
+        let digest = crate::builds::git::check_digest(script.as_bytes());
+        let mut db = f.db().await;
+        sqlx::raw_sql(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/reylo/migrations/20261225090001_specify_verification_check_snapshots.sql"
+        )))
+        .execute(&mut db)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE specify_revisions SET content=json_set(content,'$.verification_check.source','mission_worktree') WHERE mission_id=?")
+            .bind(M).execute(&mut db).await.unwrap();
+        sqlx::query(
+            "UPDATE build_authorizations SET
+             specification=json_set(specification,'$.content.verification_check.source','mission_worktree'),
+             verification_check_sha256=? WHERE build_id=?",
+        ).bind(&digest).bind(B).execute(&mut db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO specify_verification_check_snapshots(mission_id,revision,project_id,path,sha256,content)
+             VALUES(?,1,?,'verify.sh',?,?)",
+        ).bind(M).bind(P).bind(&digest).bind(script.as_bytes()).execute(&mut db).await.unwrap();
+        Some(digest)
+    } else {
+        None
+    };
     let mut ports = pass();
     let good = ports.review;
     let tip = git(&f.tree(P), &["rev-parse", "HEAD"]);
@@ -548,6 +584,7 @@ async fn follow_up_reuses_the_single_approved_check_receipt() {
     pending(&f);
     let receipt = get(&s, "").await["check_receipt"].clone();
     assert_eq!(receipt["script"], "verify.sh");
+    assert_eq!(receipt["script_sha256"].as_str(), digest.as_deref());
     tick(&s).await;
     assert_eq!(f.phase(), "in_review");
     assert_eq!(get(&s, "").await["check_receipt"], receipt);

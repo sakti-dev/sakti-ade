@@ -2,6 +2,7 @@ use sakti_protocol::{
     ApproveBuild, ApproveSpecification, BuildConflict, BuildPreparation, BuildPreview,
     CancelMissionTurn, MissionConversation, MissionSpecification, MissionTurn,
     RetryBuildPreparation, SaveSpecification, SpecificationConflict, SubmitMissionTurn,
+    VerificationCheck, VerificationCheckSource,
 };
 use serde::{Serialize, de::DeserializeOwned};
 fn round_trip<T: DeserializeOwned + Serialize>(raw: &str) {
@@ -50,6 +51,22 @@ fn specify_save_spec() {
     round_trip::<SaveSpecification>(include_str!(
         "../../../tests/fixtures/protocol/specify/save-spec.json"
     ));
+}
+
+#[test]
+fn verification_check_source_preserves_legacy_wire_and_rejects_unknown_sources() {
+    let legacy = r#"{"script":"scripts/check.sh"}"#;
+    round_trip::<VerificationCheck>(legacy);
+    let parsed: VerificationCheck = serde_json::from_str(legacy).unwrap();
+    assert_eq!(parsed.source, VerificationCheckSource::PinnedBase);
+
+    round_trip::<VerificationCheck>(r#"{"script":"scripts/check.sh","source":"mission_worktree"}"#);
+    assert!(
+        serde_json::from_str::<VerificationCheck>(
+            r#"{"script":"scripts/check.sh","source":"registered_checkout"}"#
+        )
+        .is_err()
+    );
 }
 
 #[test]

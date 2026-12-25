@@ -443,13 +443,20 @@ mod unified_cases {
     #[tokio::test]
     #[ignore = "requires the Linux Bubblewrap and Nix verification sandbox"]
     async fn max_parallel_launch_requires_a_checked_freeze_commit_and_can_replay_it() {
-        let h = Case::with_approved_check(
-            1,
-            Some(
-                "IFS= read -r contract < contract.txt && test \"$contract\" = 'Shared response'\n",
-            ),
-        )
-        .await;
+        checked_freeze(false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the Linux Bubblewrap and Nix verification sandbox"]
+    async fn max_parallel_freeze_executes_reviewed_bytes_over_the_pinned_base_file() {
+        checked_freeze(true).await;
+    }
+
+    async fn checked_freeze(reviewed: bool) {
+        let script =
+            "IFS= read -r contract < contract.txt && test \"$contract\" = 'Shared response'\n";
+        let h =
+            Case::with_approved_check(1, Some(if reviewed { "exit 19\n" } else { script })).await;
         let bid = h.approve(false).await;
         let p = &h.m.projects[0];
         let agent = json!({"agent_id":"pi","model":"large","options":{}});
@@ -485,11 +492,32 @@ mod unified_cases {
             .execute(&mut conn)
             .await
             .unwrap();
+        let mut check = json!({"script": "verify.sh"});
+        let digest = if reviewed {
+            check["source"] = json!("mission_worktree");
+            let digest = builds::git::check_digest(script.as_bytes());
+            sqlx::query(
+                "INSERT INTO specify_verification_check_snapshots(mission_id,revision,project_id,path,sha256,content)
+                 VALUES(?,1,?,'verify.sh',?,?)",
+            )
+            .bind(&h.m.mission_id)
+            .bind(&p.project_id)
+            .bind(&digest)
+            .bind(script.as_bytes())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            Some(digest)
+        } else {
+            None
+        };
         sqlx::query(
             "UPDATE build_authorizations SET specification=json_set(specification,
-                    '$.content.verification_check', json('{\"script\":\"verify.sh\"}'))
+                    '$.content.verification_check', json(?)), verification_check_sha256=?
                     WHERE build_id=?",
         )
+        .bind(check.to_string())
+        .bind(&digest)
         .bind(&bid)
         .execute(&mut conn)
         .await
@@ -567,6 +595,19 @@ mod unified_cases {
         assert_eq!(graph["slices"][0]["depends_on"], json!([]));
         let (_keep, stop) = watch::channel(false);
         let mut conn = h.db().await;
+        if let Some(digest) = digest {
+            let recorded: String = sqlx::query_scalar(
+                "SELECT json_extract(o.payload,'$.contract_freeze_checks.freeze.script_sha256')
+                 FROM slice_generations g JOIN specify_operations o ON o.result_key=g.operation_id
+                 WHERE g.build_id=? AND o.mission_id=? AND o.kind='turn'",
+            )
+            .bind(&bid)
+            .bind(&h.m.mission_id)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+            assert_eq!(recorded, digest);
+        }
         for (head, expected) in [(base, Err("contract_freeze_invalid")), (commit, Ok(()))] {
             assert_eq!(
                 builds::freeze::dispatch_gate(

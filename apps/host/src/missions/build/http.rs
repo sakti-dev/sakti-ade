@@ -62,6 +62,8 @@ impl IntoResponse for Error {
             | "project_unavailable"
             | "contract_freeze_check_required"
             | "contract_freeze_check_unavailable"
+            | "contract_freeze_check_snapshot_missing"
+            | "contract_freeze_check_snapshot_stale"
             | "contract_freeze_single_project_required"
             | "sequential_requires_single_project" => Status::UNPROCESSABLE_ENTITY,
             _ => Status::SERVICE_UNAVAILABLE,
@@ -111,11 +113,13 @@ async fn body<T: DeserializeOwned + Serialize>(req: Request) -> Res<T> {
 async fn preview(State(s): State<Builds>, k: Key) -> Res<Response> {
     let mid = mid(k)?;
     let _guard = s.merge_lock(&mid).lock_owned().await;
-    let preview = s.preview(&mid).await?.0;
+    let (preview, locations) = s.preview(&mid).await?;
     let revision = preview.specification.revision;
-    let mut value = serde_json::to_value(preview).map_err(|_| DB)?;
     let mission = (s.ports.mission)(mid).await.map_err(Error::callback)?;
     let (_keep, stop) = tokio::sync::watch::channel(false);
+    s.reviewed_check_digest(&mission, &preview, &locations, &stop)
+        .await?;
+    let mut value = serde_json::to_value(preview).map_err(|_| DB)?;
     let (pins, _) = s
         .reviewed_changes(&mission, Some(revision), &stop)
         .await

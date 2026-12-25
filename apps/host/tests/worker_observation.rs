@@ -159,7 +159,7 @@ impl Fixture {
             .execute(&self.db)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO build_authorizations VALUES(?1,?2,1,'{}','ready',NULL)")
+        sqlx::query("INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,error) VALUES(?1,?2,1,'{}','ready',NULL)")
             .bind(build)
             .bind(mission)
             .execute(&self.db)

@@ -61,7 +61,9 @@ impl Fault {
             | "agent_unavailable"
             | "unsupported_configuration"
             | "profile_mismatch"
-            | "policy_unsupported" => StatusCode::UNPROCESSABLE_ENTITY,
+            | "policy_unsupported"
+            | "contract_freeze_check_unavailable"
+            | "contract_freeze_check_snapshot_missing" => StatusCode::UNPROCESSABLE_ENTITY,
             "store_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::CONFLICT,
         }
@@ -354,13 +356,18 @@ async fn preview(
     let id = context::uuid(&id)?;
     let n = revision_number(&n)?;
     s.mission(&id).await?;
-    let references = s
+    let body = s
         .read_sqlx(async move |db| {
-            store::revision_sqlx(db, &id, n).await?;
-            references::load_sqlx(db, &id, n).await
+            let revision = store::revision_sqlx(db, &id, n).await?;
+            let references = references::load_sqlx(db, &id, n).await?;
+            let mut body = json!({ "references": references });
+            if let Some(snapshot) = references::load_check(db, &revision).await? {
+                body["verification_check_snapshot"] = serde_json::to_value(snapshot)?;
+            }
+            Ok(body)
         })
         .await?;
-    Ok(Json(json!({ "references": references })))
+    Ok(Json(body))
 }
 
 // Capture returns one Fault for the entire batch, not an index. Retain
@@ -510,6 +517,7 @@ async fn orchestration_submission(
 ) -> ResultOf<Json<Value>> {
     let id = context::uuid(&id)?;
     let mission = s.mission(&id).await?;
+    let root = s.0.root.clone();
     Ok(Json(
         s.read_sqlx(async move |db| {
             if let Some((submission, mode)) = store::approved_submission_sqlx(db, &id).await? {
@@ -521,9 +529,14 @@ async fn orchestration_submission(
                 return Ok(Value::Null);
             };
             let (_keep, stop) = tokio::sync::watch::channel(false);
-            let blocker =
-                super::references::max_parallel_blocker(db, &mission, submission.revision, &stop)
-                    .await?;
+            let blocker = super::references::max_parallel_blocker(
+                db,
+                &root,
+                &mission,
+                submission.revision,
+                &stop,
+            )
+            .await?;
             let mut value = serde_json::to_value(submission)?;
             if let Some(code) = blocker {
                 value["max_blocker"] = serde_json::Value::String(code.to_owned());
