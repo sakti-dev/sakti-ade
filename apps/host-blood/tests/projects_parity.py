@@ -285,6 +285,7 @@ def project_rows(database):
 @contextmanager
 def iroh_host(probe, library, database, *, fixture=None, plan_env=None, crash=False):
     env = {**os.environ, "SAKTI_BLOOD_PROJECT_DB": str(database)}
+    env.pop("SAKTI_BLOOD_ONBOARDING_FIXTURE_DRAFT", None)
     env.update(plan_env or {})
     if fixture is not None:
         env["SAKTI_BLOOD_CHAT_FIXTURE"] = str(fixture)
@@ -467,6 +468,10 @@ for line in sys.stdin:
         if Path(__file__).with_name("hold-prompt").exists():
             sys.stdin.readline()
             break
+        script = Path(__file__).with_name("codemode.js")
+        if script.exists():
+            print(json.dumps({"jsonrpc": "2.0", "method": "_sakti/codemode", "params": {
+                "sessionId": "fixture", "code": script.read_text()}}), flush=True)
     print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
 """
     )
@@ -557,18 +562,16 @@ def check_plan(probe, library, database, checkout):
 def check_onboarding(probe, library, database, checkout, home):
     with sqlite3.connect(database) as db:
         db.execute("PRAGMA journal_mode=WAL")
-    draft = database.parent / "draft"
     git(home, "config", "user.name", "Sakti Fixture", cwd=checkout)
     git(home, "config", "user.email", "fixture@example.invalid", cwd=checkout)
-    git(home, "worktree", "add", "--detach", str(draft), "HEAD", cwd=checkout)
-    (draft / "README.md").write_text("reviewed setup\n")
     original = (checkout / "README.md").read_text()
     fake = make_fake_vibe(database.parent)
     env = {
         "SAKTI_BLOOD_PLAN_DB": str(database),
         "SAKTI_BLOOD_VIBE_BIN": str(fake),
         "SAKTI_BLOOD_VIBE_CWD": str(database.parent),
-        "SAKTI_BLOOD_ONBOARDING_FIXTURE_DRAFT": str(draft),
+        "SAKTI_BLOOD_DATA_DIR": str(database.parent),
+        "SAKTI_BLOOD_CODEMODE_HELPER": str(library.with_name("sakti-psychoscript-helper")),
     }
 
     def payload(method, path, body=None):
@@ -590,7 +593,14 @@ def check_onboarding(probe, library, database, checkout, home):
         session = expect(call(prepare), 200)
         assert expect(call(prepare), 200) == session
         mission = session["mission_id"]
+        draft = database.parent / "onboarding-worktrees" / mission
+        assert draft.is_dir(), draft
+        assert git(home, "rev-parse", "HEAD", cwd=draft) == git(home, "rev-parse", "HEAD", cwd=checkout)
         route = f"/v1/missions/{mission}/onboarding"
+        mission_path = f"/v1/missions/{mission}"
+        mission_view = expect(call(payload("GET", mission_path)), 200)
+        assert mission_view["workflow"] == "onboarding"
+        assert mission_view["phase"] == "onboarding"
 
         with iroh_subscription(probe, startup, 0, scope="onboarding", conversation=mission) as receive:
             expect(call(payload("POST", route, {"action": "start", "attempt_id": first_id})), 202)
@@ -599,6 +609,18 @@ def check_onboarding(probe, library, database, checkout, home):
             assert partial.get("event") == {"type": "text_delta", "delta": "fixture answer"}, partial
 
     hold.unlink()
+    (draft / "README.md").write_text("reviewed setup\n")
+    fake.with_name("codemode.js").write_text("""
+const intent = {summary: 'Setup README', captain_handoff: 'Use the reviewed setup',
+    workflow_skills: [[], [], [], []]};
+const validation = await onboarding_ready({...intent, validate_only: true});
+if (validation.status !== 'validated') throw Error(JSON.stringify(validation));
+const first = await onboarding_ready(intent);
+if (!first.ready || first.status !== 'staged') throw Error(JSON.stringify(first));
+const repeated = await onboarding_ready(intent);
+if (repeated.status !== 'already_staged') throw Error(JSON.stringify(repeated));
+return first;
+""")
     with iroh_host(probe, library, database, plan_env=env) as (call, startup):
         def post(action, **options):
             return call(payload("POST", route, {"action": action, **options}))
@@ -614,17 +636,24 @@ def check_onboarding(probe, library, database, checkout, home):
             assert receive()["event"]["delta"] == "fixture answer"
             last = receive()
             assert last["event"]["status"] == "completed" and last["seq"] == 6
-        review = expect(post("fixture_review"), 200)
-        assert review["changed_paths"] == ["README.md"] and "+reviewed setup" in review["diff"]
+        expect(post("fixture_review"), 404)
+        projected = expect(call(payload("GET", route)), 200)["session"]
+        review = projected["proposal"]
+        assert review["paths"] == ["README.md"] and not review["confirmed"], review
+        assert review["summary"] == "Setup README", review
+        git_view = expect(call(payload("GET", f"{mission_path}/git")), 200)
+        assert "+reviewed setup" in git_view["projects"][0]["changes"]["staged"]["diff"]
+        activity = expect(call(payload("GET", f"/v1/chat-stream/onboarding/{mission}")), 200)
+        assert activity["cursor"] == last["seq"]
         expect(post("complete", attempt=second_id), 409)
         expect(post("confirm", proposal_id="wrong"), 409)
-        expect(post("confirm", proposal_id=review["proposal_id"]), 200)
+        expect(post("confirm", proposal_id=review["id"]), 200)
         assert (checkout / "README.md").read_text() == original
         saved = expect(call(payload("GET", route)), 200)
 
     with iroh_host(probe, library, database, plan_env=env) as (call, startup):
         assert expect(call(payload("GET", route)), 200) == saved
-        assert [turn["assistant_text"] for turn in saved["turns"]] == ["fixture answer"] * 2
+        assert [turn["assistant"] for turn in saved["session"]["history"]] == ["fixture answer"] * 2
         with iroh_subscription(probe, startup, first_terminal["seq"], scope="onboarding", conversation=mission) as receive:
             assert [receive()["seq"] for _ in range(3)] == [4, 5, 6]
         with iroh_subscription(probe, startup, last["seq"] + 1, scope="onboarding", conversation=mission) as receive:
@@ -636,12 +665,42 @@ def check_onboarding(probe, library, database, checkout, home):
         complete = payload("POST", route, {"action": "complete", "attempt": second_id})
         applied = expect(call(complete), 200)
         assert applied["status"] == "applied"
-        assert expect(call(complete), 200) == {
-            "status": "already_applied", "commit_oid": applied["commit_oid"],
-        }
+        replayed = expect(call(complete), 200)
+        assert replayed["status"] == "already_applied"
+        assert replayed["commit_oid"] == applied["commit_oid"]
         assert (checkout / "README.md").read_text() == "reviewed setup\n"
         assert git(home, "rev-parse", "HEAD", cwd=checkout) == applied["commit_oid"]
-    print("Onboarding Iroh passed: interrupted turn recovery, replay, review, approval, and completion")
+    # A blocked child never sends Finished. The Host must time it out and reap it.
+    hung = database.parent / "hung-helper"
+    pid_file = hung.with_suffix(".pid")
+    hung.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys, time\n"
+        "from pathlib import Path\n"
+        "sys.stdin.readline()\n"
+        "Path(__file__).with_suffix('.pid').write_text(str(os.getpid()))\n"
+        "time.sleep(30)\n"
+    )
+    hung.chmod(0o700)
+    timeout_checkout = make_checkout(home, checkout.with_name("onboarding-timeout"), "timeout setup")
+    timeout_env = {**env, "SAKTI_BLOOD_CODEMODE_HELPER": str(hung)}
+    with iroh_host(probe, library, database, plan_env=timeout_env) as (call, startup):
+        project = expect(call(payload("POST", PROJECTS, {"path": str(timeout_checkout)})), 201)
+        setup = expect(call(payload("POST", f"/v1/projects/{project['project_id']}/onboarding", {
+            "action": "prepare", "permission_mode": "ask_for_approval",
+        })), 200)
+        timeout_mission = setup["mission_id"]
+        timeout_route = f"/v1/missions/{timeout_mission}/onboarding"
+        with iroh_subscription(probe, startup, 0, scope="onboarding", conversation=timeout_mission) as receive:
+            expect(call(payload("POST", timeout_route, {"action": "start", "attempt_id": first_id})), 202)
+            assert receive()["event"]["type"] == "turn_started"
+            assert receive()["event"]["type"] == "text_delta"
+            assert receive()["event"] == {
+                "type": "turn_finished", "status": "failed", "error": "codemode_failed",
+            }
+        assert not Path(f"/proc/{pid_file.read_text()}").exists(), "timed-out helper was not reaped"
+        assert expect(call(payload("GET", timeout_route)), 200)["session"].get("proposal") is None
+    print("Onboarding Iroh passed: managed draft, real Psychoscript, recovery, approval, and completion")
 
 
 def project_store(source, destination):
@@ -852,7 +911,7 @@ def main():
             "usage: projects_parity.py HOST_BINARY PROBE_BINARY LIBHOST_BLOOD_SO"
         )
     host_binary, probe_binary, library = (Path(arg).resolve() for arg in sys.argv[1:])
-    for path in (host_binary, probe_binary, library):
+    for path in (host_binary, probe_binary, library, library.with_name("sakti-psychoscript-helper")):
         assert path.is_file(), f"missing {path}"
     root = Path(tempfile.mkdtemp(prefix="sakti-projects-parity-")).resolve()
     try:

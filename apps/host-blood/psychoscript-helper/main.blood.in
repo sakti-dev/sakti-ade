@@ -1,0 +1,52 @@
+namespace host_blood.codemode
+
+priv fn read_frame() -> str needs { std.sys.Stdio } fails { RuntimeError } {
+    let bytes = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let count = std.sys.Stdio.read_in(mut bytes) ?? fail RuntimeError.Unavailable
+        if count == 0 || bytes.len() > MAX_FRAME_BYTES { fail .InvalidFrame }
+        if bytes.view_of()[bytes.len() - 1] == 10u8 {
+            let line = std.text.from_utf8_slice(bytes.view_of()) ?? fail RuntimeError.InvalidFrame
+            return line.trim()
+        }
+    }
+}
+
+priv fn write_frame(frame: str) needs { std.sys.Stdio } fails { RuntimeError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$frame\n")) ?? fail RuntimeError.Unavailable
+}
+
+priv layer Pipe: ToolDispatcher needs { std.sys.Stdio } {
+    fn invoke(_scope: RunScope, call: ToolCall) -> ToolReply {
+        let rejected = ToolReply { ok: false, result_json: "{\"code\":\"invalid_tool_exchange\"}" }
+        // The pipe carries one outstanding call at a time.
+        let call_id = 1u64
+        write_frame(tool_call_frame(call_id, call.name, call.args_json)) ?? return rejected
+        let frame = read_frame() ?? return rejected
+        let result = parse_host_frame(frame) ?? return rejected
+        match result {
+            .ToolResult { call_id: reply_id, ok, result_json } if reply_id == call_id => ToolReply { ok, result_json },
+            _ => rejected,
+        }
+    }
+}
+
+priv fn report(script: Script) -> u8 needs { Runtime, Cancellation, std.sys.Clock, std.sys.Stdio } {
+    let result = run_one(script)
+    write_frame(finished_frame(result.status, result.result_json)) ?? return 1u8
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let initial = parse_host_frame(read_frame() ?? return 1u8) ?? return 1u8
+    let .Eval { code, tools, timeout_ms } = initial else { return 1u8 }
+    if timeout_ms == 0 || timeout_ms > DEFAULT_TIMEOUT_MS || code.len() > 65536 { return 1u8 }
+    let script = Script {
+        scope: RunScope { mission_id: "", attempt_id: "" },
+        code: code.clone(), tools: tools.clone(), timeout_ms,
+    }
+    let limits = limits_default()
+    provide { Psychoscript(tools.clone(), limits), Pipe, NoCancellation, std.sys.Clock.Live } {
+        report(script)
+    }
+}

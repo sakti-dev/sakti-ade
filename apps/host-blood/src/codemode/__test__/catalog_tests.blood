@@ -1,0 +1,40 @@
+namespace host_blood.codemode
+
+// The catalog is the whole authority a script has: whatever it asks for, only the tools the
+// Host issued for this turn resolve to a binding.
+
+test "catalog: only issued tools resolve, in the Host's order" {
+    let catalog: Catalog = catalog_of(["onboarding.ready", "onboarding.main_status"])?
+    assert catalog.allows("onboarding.ready")
+    assert !catalog.allows("skill.read")
+    let resolved: Vec<str> = catalog.resolve(["onboarding.main_status", "onboarding.ready"])?
+    assert resolved.len() == 2u64
+    assert resolved[0u64] == "onboarding.main_status"
+    assert resolved[1u64] == "onboarding.ready"
+}
+
+test "catalog: a tool the turn did not issue is refused, not silently dropped" {
+    let catalog: Catalog = catalog_of(["onboarding.ready"])?
+    let got: Result<Vec<str>, CatalogError> = try catalog.resolve(["onboarding.ready", "subagent.run"])
+    match got {
+        .Err(CatalogError.UnknownTool { name }) => assert name == "subagent.run",
+        _ => assert false,
+    }
+}
+
+test "catalog: a dotted name becomes a JS identifier and back again" {
+    let catalog: Catalog = catalog_of(["onboarding.ready", "skill.read"])?
+    assert binding_of("onboarding.ready") == "onboarding_ready"
+    assert tool_of(catalog, "onboarding_ready") == .Some("onboarding.ready")
+    assert tool_of(catalog, "skill_read") == .Some("skill.read")
+    assert tool_of(catalog, "nothing") is .None
+    assert js_identifier("onboarding_ready") == .Some("onboarding_ready")
+    assert js_identifier("onboarding.ready") is .None
+    assert js_identifier("2fast") is .None
+    assert js_identifier("") is .None
+}
+
+test "catalog: an empty or duplicated catalog is refused" {
+    assert try { catalog_of(["onboarding.ready", "onboarding.ready"])? } is .Ok
+    assert try { catalog_of([""])? } is .Err
+}

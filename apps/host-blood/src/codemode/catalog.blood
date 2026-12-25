@@ -1,0 +1,92 @@
+namespace host_blood.codemode
+
+/// The catalog a turn is allowed to reach. The Host issues it per turn and the script
+/// receives nothing else, whatever it asks for in its own arguments.
+pub struct Catalog {
+    pub tools: Vec<str>
+}
+
+pub enum CatalogError {
+    UnknownTool { name: str }
+    DuplicateBinding { name: str }
+}
+
+pub fn Catalog.empty() -> Catalog {
+    Catalog { tools: [] }
+}
+
+/// A catalog in the order the Host issued it, without duplicates.
+pub fn catalog_of(tools: Vec<str>) -> Catalog fails { CatalogError } {
+    let out: Vec<str> = Vec.with_capacity<str>(tools.len())
+    for name in tools {
+        if name.is_empty() {
+            fail .UnknownTool { name: name.clone() }
+        }
+        if out.contains(name) {
+            continue
+        }
+        if js_identifier(binding_of(name)).is_none() {
+            fail .DuplicateBinding { name: name.clone() }
+        }
+        out.push(name.clone())
+    }
+    Catalog { tools: move out }
+}
+
+pub fn Catalog.allows(c: Catalog, name: str) -> bool {
+    c.tools.contains(name)
+}
+
+/// The names a script may call, refusing the first name the turn's catalog omits.
+pub fn Catalog.resolve(c: Catalog, requested: Vec<str>) -> Vec<str> fails { CatalogError } {
+    let out: Vec<str> = Vec.with_capacity<str>(requested.len())
+    for name in requested {
+        if !c.allows(name) {
+            fail .UnknownTool { name: name.clone() }
+        }
+        if !out.contains(name) {
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+/// The VM global a catalog name is installed as. A dotted tool name is not a JS identifier,
+/// so `onboarding.ready` is reached as `onboarding_ready`; the Host still sees the catalog name.
+pub fn binding_of(name: str) -> str {
+    name.replace(".", "_")
+}
+
+/// The catalog name a VM global maps back to, or `.None` when it is not a tool binding.
+pub fn tool_of(c: Catalog, binding: str) -> Option<str> {
+    for name in c.tools {
+        if binding_of(name) == binding {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+/// A JS identifier: a leading letter, `_` or `$`, then letters, digits, `_` or `$`.
+pub fn js_identifier(name: str) -> Option<str> {
+    if name.is_empty() {
+        return .None
+    }
+    let i: u64 = 0u64
+    for c in name.chars() {
+        let ok: bool = if i == 0u64 { is_ident_start(c) } else { is_ident_part(c) }
+        if !ok {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(name.clone())
+}
+
+priv fn is_ident_start(c: u32) -> bool {
+    (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || c == 95u32 || c == 36u32
+}
+
+priv fn is_ident_part(c: u32) -> bool {
+    is_ident_start(c) || (c >= 48u32 && c <= 57u32)
+}

@@ -112,6 +112,7 @@ priv enum Frame {
     Response(ResponseFrame),
     Failure { id: u64, code: i64 },
     Text { session_id: str, text: str },
+    CodeMode { session_id: str, code: str },
     Request { id: u64, method: str },
     Other,
 }
@@ -452,6 +453,10 @@ priv fn advance(mut st: VibeState, wait_ms: u64) -> Step needs { std.sys.Process
                 return .Failed
             }
             match frame {
+                .CodeMode { session_id, code } => {
+                    if session_id != st.run.session_id { continue }
+                    return .Update(.CodeMode(code))
+                },
                 .Text { session_id, text } => {
                     if session_id != st.run.session_id { continue }
                     if text.is_empty() { continue }
@@ -667,6 +672,12 @@ priv fn parse_line(line: str) -> Option<Frame> {
     let .Some(version) = peek_str(cursor, "jsonrpc") else { return .None }
     if version != "2.0" { return .None }
     let method = peek_str(cursor, "method") ?? ""
+    if method == "_sakti/codemode" {
+        let params = peek_field(cursor, "params") ?? return .None
+        let session_id = peek_str(params, "sessionId") ?? return .None
+        let code = peek_str(params, "code") ?? return .None
+        return .Some(.CodeMode { session_id, code })
+    }
     if method == "session/update" {
         let .Some(params) = peek_field(cursor, "params") else { return .Some(.Other) }
         let .Some(update) = peek_field(params, "update") else { return .Some(.Other) }
@@ -748,6 +759,7 @@ priv fn await_reply(mut st: VibeState, id: u64, wait_ms: u64) -> Reply needs { s
                     continue
                 },
                 .Text { .. } => continue,
+                .CodeMode { .. } => continue,
                 .Other => continue,
             }
         }

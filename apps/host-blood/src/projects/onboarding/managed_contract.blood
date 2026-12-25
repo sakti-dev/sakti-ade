@@ -1,0 +1,42 @@
+namespace host_blood.projects.onboarding
+
+/// Private identity of a Host-managed draft. Resolve its path through Worktree.
+@derive(std.Json)
+pub struct ManagedDraft {
+    pub mission_id: str,
+    pub checkout: CheckoutIdentity,
+    pub base_oid: str,
+}
+
+pub service Worktree {
+    fn provision(mission_id: str, checkout: CheckoutIdentity) -> ManagedDraft fails { ReviewError }
+    fn reopen(draft: ManagedDraft) -> str fails { ReviewError }
+}
+
+pub struct MissionView {
+    pub session: Session,
+    pub workflow: str,
+    pub phase: str,
+}
+
+pub struct ActivityPage {
+    pub cursor: u64,
+    pub before: Option<u64>,
+    pub events: Vec<host_blood.conversations.Activity>,
+}
+
+pub struct SavedReview {
+    pub review: DraftReview,
+    pub confirmed: bool,
+    pub commit_oid: Option<str>,
+}
+
+pub service MissionStore {
+    fn mission(mission_id: str) -> MissionView fails { Error }
+    fn draft(mission_id: str) -> Option<ManagedDraft> fails { Error }
+    fn attach_draft(draft: ManagedDraft) -> ManagedDraft fails { Error }
+    fn stage_review(review: DraftReview) -> SavedReview fails { Error }
+    fn review(mission_id: str) -> Option<SavedReview> fails { Error }
+    fn record_completion(key: ReviewKey, commit_oid: str) -> SavedReview fails { Error }
+    fn activity(mission_id: str, before: Option<u64>, limit: u64) -> ActivityPage fails { Error }
+}

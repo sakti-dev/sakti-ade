@@ -144,8 +144,62 @@ findings). The parity harness does not yet compare the onboarding tables
 against the migration the way it does the Plan writer; the integration owner
 should extend that check with the combined test.
 
+## Managed Onboarding Iroh reads
+
+Mission, reviewed Git diff, and paginated activity reads are registered in
+the Iroh dispatcher. The standalone parity run passed on the migrated
+database, including the new reads, cursor replay, and repeated completion
+with the saved commit OID. This run used the existing draft fixture.
+
+## Code Mode over PsychoScript
+
+The [Code Mode domain](../../apps/host-blood/src/codemode/) owns the frame protocol, the
+per-turn catalog, `onboarding.ready` validation, the Host-side deadline, and the run
+lifecycle. Frames are newline-delimited JSON with the same shape and 8 MiB cap as the
+[QuickJS helper IPC](../../crates/codemode-helper/src/ipc.rs); a truncated pipe, a mismatched
+`call_id`, a non-result frame, and an abort each map to a distinct `RuntimeError` instead of a
+guess. `Calls` keeps call correlation and a total-call budget per run; `Deadline` bounds a run
+on the monotonic clock and outranks whatever the runtime reports; cancellation is a service
+checked before the run, before a call, and after the run.
+
+The turn's [catalog](../../apps/host-blood/src/codemode/catalog.blood) is the only authority a
+script has: a dotted tool name becomes a JS identifier (`onboarding.ready` is reached as
+`onboarding_ready`), an unissued name has no binding at all, and a name the turn did not issue
+is refused rather than dropped. `onboarding.ready` keeps the Rust handler's shape — strict
+arguments, summary and handoff bounds, four workflow-skill groups — and returns its
+`staged`, `validated`, `already_staged`, or `rejected` JSON. Staging goes through the
+`ReviewGate` seam, so a stale Mission or attempt cannot stage, `validate_only` inspects the
+draft and leaves the review unchanged, and a second call in one turn cannot replace the first.
+
+The [helper build](../../apps/host-blood/psychoscript-helper/build.sh) pins
+Psychoscript v0.21.0 in its own Blood workspace. It uses the pure VM and
+bridges one outstanding tool call at a time over stdio. The Host owns
+the deadline, reaps the helper, and resolves the Mission and attempt for
+every tool call. The managed path records the reviewed tree against the
+running attempt and exposes it after successful completion. Failure or
+restart recovery discards a review staged by an unfinished turn.
+
+The test provider uses a session-scoped ACP extension. Production agent
+tool discovery, worktree editing tools, explicit cancellation, and
+resumption of a suspended VM are open.
+
+## Managed Onboarding end-to-end
+
+The standalone Iroh parity harness passed with an empty Host data
+directory for drafts. Prepare created the linked worktree. Fake ACP
+submitted JavaScript to the real Psychoscript helper, which validated and
+staged a review through a Host binding. The harness reopened the Host,
+replayed activity, applied the explicitly approved diff, and got the
+same persisted commit OID on retry. A separate test used a blocked helper
+process and verified that it was reaped after the deadline and that no
+review was exposed.
+
+Verification included 192 Blood Host tests, seven Psychoscript VM tests,
+the helper's stdio round trip, the shared library build, Iroh smoke, and
+the parity suite.
+
 ## Next slices
 
-1. Connect Onboarding to the production Mission lifecycle, including its migration, the managed draft worktree, and Code Mode's `onboarding.ready`.
+1. Connect the managed ACP provider to Code Mode tool discovery and scoped workspace operations.
 2. Fill out the Onboarding reads, activity history, and remaining actions against the [original stream contract](../architecture/protocol.md#chat-activity-stream).
 3. Run the full Rust Mission lifecycle against a database carrying [the adopted trigger guard and Plan tables](SQLITE.md).

@@ -1,0 +1,557 @@
+namespace host_blood.projects.onboarding
+
+// The durable Onboarding adapters are verified against the pinned Blood SQLite
+// engine on a throwaway database the Host migration prepares. Fixtures repeat
+// the `projects`, `onboarding_missions`, `project_onboarding`, and
+// `chat_stream_events` declarations from `apps/host/reylo/schema.sql`, then add
+// the Blood-owned tables through [ONBOARDING_SQLITE_SCHEMA]. Neither adapter
+// ever creates schema, so a passing test also proves the shape the Host
+// migration has to apply.
+//
+// The Rust Onboarding model keeps one JSON document per Project in
+// `project_onboarding` and the Mission identity in `onboarding_missions`. These
+// fixtures seed exactly that shape, so the adoption tests read the same rows a
+// cutover from the Rust Host leaves behind.
+
+priv const STORAGE_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const STORAGE_OTHER_PROJECT: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const STORAGE_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const STORAGE_CANDIDATE: str = "22222222-2222-4222-8222-222222222222"
+priv const STORAGE_RUST_MISSION: str = "33333333-3333-4333-8333-333333333333"
+priv const STORAGE_ATTEMPT_1: str = "44444444-4444-4444-8444-444444444444"
+priv const STORAGE_ATTEMPT_2: str = "55555555-5555-4555-8555-555555555555"
+priv const STORAGE_PROPOSAL: str = "proposal-1"
+priv const STORAGE_OTHER_PROPOSAL: str = "proposal-2"
+priv const STORAGE_BASE_OID: str = "1111111111111111111111111111111111111111"
+priv const STORAGE_TS: u64 = 1_700_000_000_000
+
+/// The Host tables this adapter reads or joins against, as `schema.sql` declares them.
+priv const STORAGE_HOST_SCHEMA: str = """
+CREATE TABLE projects (
+    project_id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    common_dir TEXT UNIQUE NOT NULL
+);
+CREATE TABLE onboarding_missions (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT NOT NULL UNIQUE,
+    project_id TEXT NOT NULL UNIQUE REFERENCES projects(project_id)
+);
+CREATE TABLE project_onboarding (
+    project_id TEXT PRIMARY KEY REFERENCES projects(project_id),
+    document TEXT NOT NULL
+);
+CREATE TABLE chat_stream_events(
+    scope TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    turn TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    envelope TEXT NOT NULL,
+    PRIMARY KEY(scope,conversation,seq)
+);
+"""
+
+/// The Rust Onboarding document a cutover leaves behind: an approved workflow,
+/// the phase, and the permission mode the user chose.
+priv const STORAGE_RUST_DOCUMENT: str = "{\"permission_mode\":\"full_access\",\"state\":\"ready\",\"attempt\":\"legacy-attempt\",\"history\":[],\"workflow\":[[{\"id\":\"grilling\",\"name\":\"grilling\"}],[{\"id\":\"openspec\",\"name\":\"openspec\"}],[],[{\"id\":\"code-review\",\"name\":\"code-review\"}]]}"
+
+/// The notes the Rust model renders for that document, in role order.
+priv const STORAGE_RUST_NOTES: str = "- Captain: grilling\n- Specify: openspec\n- Verify: code-review\n"
+
+/// Create an empty Host-schema database at `path`, exactly as the migration does.
+priv fn storage_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(STORAGE_HOST_SCHEMA)?
+    let _ = db.exec(ONBOARDING_SQLITE_SCHEMA)?
+}
+
+/// Seed one registered Project, the way the registry's own writes do.
+priv fn storage_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [
+        bsqlite.OwnedVal.text(project_id),
+        bsqlite.OwnedVal.text(name),
+        bsqlite.OwnedVal.text("$name-root"),
+        bsqlite.OwnedVal.text("$name-root/.git"),
+    ])?
+}
+
+/// Seed one Rust-created Onboarding Mission for `project_id`.
+priv fn storage_seed_rust_mission(path: str, project_id: str, mission_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params("INSERT INTO onboarding_missions (mission_id, project_id) VALUES (?, ?)", [
+        bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.text(project_id),
+    ])?
+    let _ = db.exec_params("INSERT INTO project_onboarding (project_id, document) VALUES (?, ?)", [
+        bsqlite.OwnedVal.text(project_id), bsqlite.OwnedVal.text(STORAGE_RUST_DOCUMENT),
+    ])?
+}
+
+priv fn storage_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn storage_query_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return "" }
+    match cell.as_str() {
+        .Some(text) => text.clone(),
+        .None => "",
+    }
+}
+
+/// The stored phase for the fixture Mission.
+priv fn storage_phase(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    storage_query_text(path, "SELECT phase FROM blood_onboarding_managed WHERE mission_id = '$STORAGE_MISSION'")?
+}
+
+/// The stored completion JSON, or an empty string when there is none.
+priv fn storage_completion(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    storage_query_text(path, "SELECT coalesce(completion_json, '') FROM blood_onboarding_managed WHERE mission_id = '$STORAGE_MISSION'")?
+}
+
+priv fn storage_selection() -> host_blood.agents.Selection {
+    host_blood.agents.Selection {
+        configuration: host_blood.agents.Configuration { agent_id: "vibe", model: .None },
+    }
+}
+
+priv fn storage_turn(attempt_id: str, kind: TurnKind) -> TurnInput {
+    TurnInput {
+        attempt_id: attempt_id.clone(),
+        kind: kind,
+        text: "Set up this Project",
+        selection: storage_selection(),
+        ts_ms: STORAGE_TS,
+    }
+}
+
+/// The exact reviewed draft the coordinator hands to `stage_review`.
+priv fn storage_review(attempt_id: str, proposal_id: str) -> DraftReview {
+    DraftReview {
+        key: ReviewKey {
+            project_id: STORAGE_PROJECT,
+            mission_id: STORAGE_MISSION,
+            attempt_id: attempt_id.clone(),
+            proposal_id: proposal_id.clone(),
+        },
+        checkout: CheckoutIdentity {
+            root_path: "/fixture/project",
+            common_dir: "/fixture/project/.git",
+            target_ref: "refs/heads/main",
+            head_oid: STORAGE_BASE_OID,
+        },
+        draft_root: "/fixture/draft",
+        reviewed_oid: "2222222222222222222222222222222222222222",
+        changed_paths: ["AGENTS.md"],
+        diff: "diff --git a/AGENTS.md b/AGENTS.md\n",
+    }
+}
+
+priv fn storage_draft(base_oid: str) -> ManagedDraft {
+    ManagedDraft {
+        mission_id: STORAGE_MISSION,
+        checkout: CheckoutIdentity {
+            root_path: "/fixture/project",
+            common_dir: "/fixture/project/.git",
+            target_ref: "refs/heads/main",
+            head_oid: base_oid.clone(),
+        },
+        base_oid: base_oid.clone(),
+    }
+}
+
+/// The wire name of one committed activity event.
+priv fn storage_event(event: host_blood.conversations.Event) -> str {
+    match event {
+        .TurnStarted => "turn_started",
+        .TextDelta { .. } => "text_delta",
+        .TurnFinished { .. } => "turn_finished",
+    }
+}
+
+/// An accepted and completed turn: the state a review may be staged from.
+priv fn storage_completed_turn(mission_id: str, attempt_id: str) needs { Store } fails { Error } {
+    let _ = Store.accept(mission_id, storage_turn(attempt_id, .Start))?
+    Store.append_text(mission_id, attempt_id, "reviewed", STORAGE_TS)?
+    Store.finish(mission_id, attempt_id, .Completed, .None, STORAGE_TS)?
+}
+
+/// Confirm one saved review the way the coordinator does.
+priv fn storage_confirm(path: str, review: DraftReview) needs { std.sys.Fs } fails { Error } {
+    save_confirmation(path, ApprovedReview {
+        review: review.clone(),
+        confirmed_proposal_id: review.key.proposal_id.clone(),
+    })?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mission identity
+// ---------------------------------------------------------------------------------------------
+
+test "prepare creates one durable Mission for a Project and reopens it on a new connection" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("sakti-onboarding-prepare")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        storage_create_fixture(path)?
+        storage_seed_project(path, STORAGE_PROJECT, "Setup")?
+
+        let first = provide { Store.Sqlite(path) } {
+            Store.prepare(STORAGE_PROJECT, STORAGE_MISSION, .AcceptEdits)?
+        }
+        // A second Prepare keeps the saved Mission and permission mode, even with a new candidate.
+        let second = provide { Store.Sqlite(path) } {
+            Store.prepare(STORAGE_PROJECT, STORAGE_CANDIDATE, .FullAccess)?
+        }
+        assert first.mission_id == STORAGE_MISSION
+        assert second.mission_id == STORAGE_MISSION
+        assert second.permission_mode == .AcceptEdits
+        assert storage_query_int(path, "SELECT count(*) FROM blood_onboarding")? == 1
+        assert storage_query_int(path, "SELECT count(*) FROM onboarding_missions")? == 1
+        assert storage_query_int(path, "SELECT count(*) FROM blood_onboarding_managed")? == 1
+        // The Mission identity lives in the Host's own table, not a Blood duplicate.
+        assert storage_query_text(path, "SELECT mission_id FROM onboarding_missions")? == STORAGE_MISSION
+
+        // Reopen with an unrelated connection, then read the durable Mission back.
+        let reopened = provide { Store.Sqlite(path) } { Store.for_mission(STORAGE_MISSION)? }
+        let saved = reopened ?? assert false
+        assert saved.project_id == STORAGE_PROJECT
+        assert saved.turns.is_empty()
+        let view = provide { MissionStore.Sqlite(path) } { MissionStore.mission(STORAGE_MISSION)? }
+        assert view.phase == "discussing"
+        assert view.workflow == ""
+        assert view.session.mission_id == STORAGE_MISSION
+    }
+}
+
+test "prepare adopts a Rust Mission and keeps its workflow, phase, and permission" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("sakti-onboarding-adopt")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        storage_create_fixture(path)?
+        storage_seed_project(path, STORAGE_PROJECT, "Setup")?
+        storage_seed_rust_mission(path, STORAGE_PROJECT, STORAGE_RUST_MISSION)?
+
+        // A Blood Prepare must adopt the Rust Mission, not allocate a second one.
+        let session = provide { Store.Sqlite(path) } {
+            Store.prepare(STORAGE_PROJECT, STORAGE_CANDIDATE, .AskForApproval)?
+        }
+        assert session.mission_id == STORAGE_RUST_MISSION
+        assert session.permission_mode == .FullAccess
+        assert storage_query_int(path, "SELECT count(*) FROM onboarding_missions")? == 1
+
+        let view = provide { MissionStore.Sqlite(path) } { MissionStore.mission(STORAGE_RUST_MISSION)? }
+        assert view.phase == "ready"
+        assert view.workflow == STORAGE_RUST_NOTES
+        // The Rust document is the authority for workflow; Blood never rewrites it.
+        assert storage_query_text(path, "SELECT document FROM project_onboarding WHERE project_id = '$STORAGE_PROJECT'")? == STORAGE_RUST_DOCUMENT
+    }
+}
+
+test "prepare refuses an unregistered Project without writing a Mission" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("sakti-onboarding-unknown")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        storage_create_fixture(path)?
+        let refused = try {
+            let _ = provide { Store.Sqlite(path) } {
+                Store.prepare(STORAGE_OTHER_PROJECT, STORAGE_MISSION, .AcceptEdits)?
+            }
+            false
+        } catch { Error.UnknownProject => true, _ => ? }
+        assert refused
+        assert storage_query_int(path, "SELECT count(*) FROM blood_onboarding")? == 0
+        assert storage_query_int(path, "SELECT count(*) FROM onboarding_missions")? == 0
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Draft and review
+// ---------------------------------------------------------------------------------------------
+
+test "the Host-owned draft is saved once and read back after reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("sakti-onboarding-draft")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        storage_create_fixture(path)?
+        storage_seed_project(path, STORAGE_PROJECT, "Setup")?
+        let _ = provide { Store.Sqlite(path) } { Store.prepare(STORAGE_PROJECT, STORAGE_MISSION, .AcceptEdits)? }
+
+        let none = provide { MissionStore.Sqlite(path) } { MissionStore.draft(STORAGE_MISSION)? }
+        assert none.is_none()
+        let attached = provide { MissionStore.Sqlite(path) } { MissionStore.attach_draft(storage_draft("abc123"))? }
+        assert attached.base_oid == "abc123"
+        assert storage_query_int(path, "SELECT count(*) FROM blood_onboarding_managed WHERE draft_json IS NOT NULL")? == 1
+
+        // Re-attaching the same identity is a no-op; a different draft is refused.
+        let again = provide { MissionStore.Sqlite(path) } { MissionStore.attach_draft(storage_draft("abc123"))? }
+        assert again.base_oid == "abc123"
+        let divergent = try {
+            let _ = provide { MissionStore.Sqlite(path) } {
+                MissionStore.attach_draft(storage_draft("def456"))?
+            }
+            false
+        } catch { Error.InvalidRequest => true, _ => ? }
+        assert divergent
+        let saved = provide { MissionStore.Sqlite(path) } { MissionStore.draft(STORAGE_MISSION)? }
+        let reopened = saved ?? assert false
+        assert reopened.base_oid == "abc123"
+        assert reopened.checkout.head_oid == "abc123"
+    }
+}
+
+test "stage_review rejects a stale attempt and saves the exact review" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("sakti-onboarding-stage")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        storage_create_fixture(path)?
+        storage_seed_project(path, STORAGE_PROJECT, "Setup")?
+        let _ = provide { Store.Sqlite(path) } { Store.prepare(STORAGE_PROJECT, STORAGE_MISSION, .AcceptEdits)? }
+        let _ = provide { Store.Sqlite(path) } { Store.accept(STORAGE_MISSION, storage_turn(STORAGE_ATTEMPT_1, .Start))? }
+
+        // A running turn cannot be reviewed.
+        let running = try {
+            let _ = provide { MissionStore.Sqlite(path) } {
+                MissionStore.stage_review(storage_review(STORAGE_ATTEMPT_1, STORAGE_PROPOSAL))?
+            }
+            false
+        } catch { Error.StaleAttempt => true, _ => ? }
+        assert running
+
+        let _ = provide { Store.Sqlite(path) } { Store.finish(STORAGE_MISSION, STORAGE_ATTEMPT_1, .Completed, .None, STORAGE_TS)? }
+
+        // Another turn's attempt cannot be staged, and nothing is written.
+        let stale = try {
+            let _ = provide { MissionStore.Sqlite(path) } {
+                MissionStore.stage_review(storage_review(STORAGE_ATTEMPT_2, STORAGE_PROPOSAL))?
+            }
+            false
+        } catch { Error.StaleAttempt => true, _ => ? }
+        assert stale
+        assert storage_query_int(path, "SELECT count(*) FROM blood_onboarding WHERE review_json IS NOT NULL")? == 0
+
+        let saved = provide { MissionStore.Sqlite(path) } {
+            MissionStore.stage_review(storage_review(STORAGE_ATTEMPT_1, STORAGE_PROPOSAL))?
+        }
+        assert !saved.confirmed
+        assert saved.commit_oid.is_none()
+        assert saved.review.key.proposal_id == STORAGE_PROPOSAL
+        assert saved.review.diff == "diff --git a/AGENTS.md b/AGENTS.md\n"
+        let view = provide { MissionStore.Sqlite(path) } { MissionStore.mission(STORAGE_MISSION)? }
+        assert view.phase == "ready"
+
+        // A second review needs a new turn; the saved review is not overwritten.
+        let duplicate = try {
+            let _ = provide { MissionStore.Sqlite(path) } {
+                MissionStore.stage_review(storage_review(STORAGE_ATTEMPT_1, STORAGE_OTHER_PROPOSAL))?
+            }
+            false
+        } catch { Error.StaleProposal => true, _ => ? }
+        assert duplicate
+        let read = provide { MissionStore.Sqlite(path) } { MissionStore.review(STORAGE_MISSION)? }
+        let current = read ?? assert false
+        assert current.review.key.proposal_id == STORAGE_PROPOSAL
+        assert !current.confirmed
+    }
+}
+
+test "record_completion refuses an unconfirmed review and replays the applied commit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("sakti-onboarding-complete")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        storage_create_fixture(path)?
+        storage_seed_project(path, STORAGE_PROJECT, "Setup")?
+        let _ = provide { Store.Sqlite(path) } { Store.prepare(STORAGE_PROJECT, STORAGE_MISSION, .AcceptEdits)? }
+        provide { Store.Sqlite(path) } { storage_completed_turn(STORAGE_MISSION, STORAGE_ATTEMPT_1)? }
+        let staged = provide { MissionStore.Sqlite(path) } {
+            MissionStore.stage_review(storage_review(STORAGE_ATTEMPT_1, STORAGE_PROPOSAL))?
+        }
+        let key = staged.review.key.clone()
+
+        // Completion without the explicit Host approval never advances state.
+        let unapproved = try {
+            let _ = provide { MissionStore.Sqlite(path) } {
+                MissionStore.record_completion(key, "commit-oid-1")?
+            }
+            false
+        } catch { Error.StaleProposal => true, _ => ? }
+        assert unapproved
+        assert storage_completion(path)? == ""
+
+        storage_confirm(path, staged.review)?
+
+        // A stale attempt is refused after approval too.
+        let misplaced = ReviewKey {
+            project_id: key.project_id.clone(), mission_id: key.mission_id.clone(),
+            attempt_id: STORAGE_ATTEMPT_2, proposal_id: key.proposal_id.clone(),
+        }
+        let stale_attempt = try {
+            let _ = provide { MissionStore.Sqlite(path) } {
+                MissionStore.record_completion(misplaced, "commit-oid-1")?
+            }
+            false
+        } catch { Error.StaleProposal => true, _ => ? }
+        assert stale_attempt
+        assert storage_completion(path)? == ""
+
+        let completed = provide { MissionStore.Sqlite(path) } {
+            MissionStore.record_completion(key, "commit-oid-1")?
+        }
+        assert completed.confirmed
+        assert completed.commit_oid.unwrap_or("") == "commit-oid-1"
+        assert storage_phase(path)? == "done"
+        // The normal replay answers the same commit, not a second one.
+        let replay = provide { MissionStore.Sqlite(path) } {
+            MissionStore.record_completion(key, "commit-oid-1")?
+        }
+        assert replay.commit_oid.unwrap_or("") == "commit-oid-1"
+        let saved = provide { MissionStore.Sqlite(path) } { MissionStore.review(STORAGE_MISSION)? }
+        let recorded = saved ?? assert false
+        assert recorded.commit_oid.unwrap_or("") == "commit-oid-1"
+
+        // A different commit for the same confirmed review is stale.
+        let divergent = try {
+            let _ = provide { MissionStore.Sqlite(path) } {
+                MissionStore.record_completion(key, "commit-oid-2")?
+            }
+            false
+        } catch { Error.StaleProposal => true, _ => ? }
+        assert divergent
+        assert storage_phase(path)? == "done"
+    }
+}
+
+test "a Git apply that outran SQLite recovers its commit and records it once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("sakti-onboarding-gap")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        storage_create_fixture(path)?
+        storage_seed_project(path, STORAGE_PROJECT, "Setup")?
+        let _ = provide { Store.Sqlite(path) } { Store.prepare(STORAGE_PROJECT, STORAGE_MISSION, .AcceptEdits)? }
+        provide { Store.Sqlite(path) } { storage_completed_turn(STORAGE_MISSION, STORAGE_ATTEMPT_1)? }
+        let staged = provide { MissionStore.Sqlite(path) } {
+            MissionStore.stage_review(storage_review(STORAGE_ATTEMPT_1, STORAGE_PROPOSAL))?
+        }
+        let key = staged.review.key.clone()
+        storage_confirm(path, staged.review)?
+
+        // Git applied the review and the acknowledgement was lost. The Store
+        // holds no completion, so the coordinator asks the Worktree adapter for
+        // the commit it already created (`ReviewResult.AlreadyApplied`) and
+        // persists exactly that commit. The adapter itself is the worktree
+        // slice's seam; here the recovered answer is the string it returns.
+        assert storage_completion(path)? == ""
+        let recovered = "recovered-oid"
+        let _ = provide { MissionStore.Sqlite(path) } {
+            MissionStore.record_completion(key, recovered)?
+        }
+        assert storage_completion(path)? != ""
+        assert storage_phase(path)? == "done"
+        // A retry returns the same applied result instead of committing again.
+        let retry = provide { MissionStore.Sqlite(path) } {
+            MissionStore.record_completion(key, recovered)?
+        }
+        assert retry.commit_oid.unwrap_or("") == "recovered-oid"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Transcript, journal, and recovery
+// ---------------------------------------------------------------------------------------------
+
+test "transcript changes and their journal events commit together" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("sakti-onboarding-journal")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        storage_create_fixture(path)?
+        storage_seed_project(path, STORAGE_PROJECT, "Setup")?
+        let _ = provide { Store.Sqlite(path) } { Store.prepare(STORAGE_PROJECT, STORAGE_MISSION, .AcceptEdits)? }
+        let _ = provide { Store.Sqlite(path) } { Store.accept(STORAGE_MISSION, storage_turn(STORAGE_ATTEMPT_1, .Start))? }
+        let _ = provide { Store.Sqlite(path) } { Store.append_text(STORAGE_MISSION, STORAGE_ATTEMPT_1, "first ", STORAGE_TS)? }
+        let _ = provide { Store.Sqlite(path) } { Store.append_text(STORAGE_MISSION, STORAGE_ATTEMPT_1, "second", STORAGE_TS)? }
+        let _ = provide { Store.Sqlite(path) } { Store.finish(STORAGE_MISSION, STORAGE_ATTEMPT_1, .Completed, .None, STORAGE_TS)? }
+
+        // Transcript text, cursor, and journal length agree after every write.
+        let saved = provide { Store.Sqlite(path) } { Store.for_mission(STORAGE_MISSION)? }
+        let session = saved ?? assert false
+        assert session.turns.len() == 1
+        assert session.turns[0].assistant_text == "first second"
+        assert session.turns[0].status == .Completed
+        assert session.cursor == 4
+        assert storage_query_int(path, "SELECT count(*) FROM chat_stream_events WHERE scope = 'onboarding'")? == 4
+        assert storage_query_int(path, "SELECT count(*) FROM chat_stream_events WHERE turn = '$STORAGE_ATTEMPT_1'")? == 4
+
+        // The newest page reads oldest event first, and older pages page backwards.
+        let newest = provide { MissionStore.Sqlite(path) } { MissionStore.activity(STORAGE_MISSION, .None, 10)? }
+        assert newest.cursor == 4
+        assert newest.events.len() == 4
+        assert newest.before.is_none()
+        assert newest.events[0].seq == 1
+        assert storage_event(newest.events[0].event) == "turn_started"
+        assert newest.events[1].seq == 2
+        assert storage_event(newest.events[1].event) == "text_delta"
+        assert newest.events[3].seq == 4
+        assert storage_event(newest.events[3].event) == "turn_finished"
+        let older = provide { MissionStore.Sqlite(path) } { MissionStore.activity(STORAGE_MISSION, .Some(3), 2)? }
+        assert older.events.len() == 2
+        assert older.events[0].seq == 1
+        assert older.events[1].seq == 2
+        assert older.before.unwrap_or(0) == 1
+        let empty = provide { MissionStore.Sqlite(path) } { MissionStore.activity(STORAGE_MISSION, .Some(1), 2)? }
+        assert empty.events.is_empty()
+        assert empty.before.is_none()
+    }
+}
+
+test "restart recovery interrupts the active attempt and keeps committed text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("sakti-onboarding-recover")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        storage_create_fixture(path)?
+        storage_seed_project(path, STORAGE_PROJECT, "Setup")?
+        let _ = provide { Store.Sqlite(path) } { Store.prepare(STORAGE_PROJECT, STORAGE_MISSION, .AcceptEdits)? }
+        let _ = provide { Store.Sqlite(path) } { Store.accept(STORAGE_MISSION, storage_turn(STORAGE_ATTEMPT_1, .Start))? }
+        let _ = provide { Store.Sqlite(path) } { Store.append_text(STORAGE_MISSION, STORAGE_ATTEMPT_1, "committed before restart", STORAGE_TS)? }
+        provide { Store.Sqlite(path) } { Store.recover(STORAGE_TS)? }
+
+        let saved = provide { Store.Sqlite(path) } { Store.for_mission(STORAGE_MISSION)? }
+        let session = saved ?? assert false
+        assert session.turns[0].status == .Interrupted
+        assert session.turns[0].error_code.clone().unwrap_or("") == "host_interrupted"
+        // The committed partial text survives, and the journal already recorded it.
+        assert session.turns[0].assistant_text.clone() == "committed before restart"
+        assert session.cursor == 3
+        assert storage_query_int(path, "SELECT count(*) FROM chat_stream_events WHERE json_extract(envelope, '$.event.type') = 'turn_finished'")? == 1
+        assert storage_query_int(path, "SELECT count(*) FROM chat_stream_events WHERE json_extract(envelope, '$.event.error') = 'host_interrupted'")? == 1
+
+        // A stale attempt cannot advance the interrupted turn or add journal rows.
+        let stale = try {
+            provide { Store.Sqlite(path) } {
+                Store.append_text(STORAGE_MISSION, STORAGE_ATTEMPT_1, "late", STORAGE_TS)?
+            }
+            false
+        } catch { Error.StaleAttempt => true, _ => ? }
+        assert stale
+        assert storage_query_int(path, "SELECT count(*) FROM chat_stream_events")? == 3
+    }
+}

@@ -1,0 +1,749 @@
+namespace host_blood
+
+// The Onboarding wire slice is verified at its two seams. The read projections run against a fake
+// `MissionStore` and a fake Project registry, so request decoding and reply encoding are exercised
+// without Git or a provider. The cursor handoff and the Confirm/Complete actions run against the
+// pinned Blood SQLite engine on a disposable database with a scripted Review, so the saved review,
+// saved approval, and completion result are real rows rather than test doubles.
+//
+// Every production helper is private, so the tests drive the public seams the dispatcher will use:
+// `onboarding_mission_read`, `onboarding_session_read`, `onboarding_activity_read`, and
+// `onboarding_action_wire`.
+
+priv const OW_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const OW_OTHER_PROJECT: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const OW_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const OW_OTHER_MISSION: str = "22222222-2222-4222-8222-222222222222"
+priv const OW_UNKNOWN_MISSION: str = "deadbeef-dead-4ead-8ead-deadbeefdead"
+priv const OW_ATTEMPT_1: str = "33333333-3333-4333-8333-333333333333"
+priv const OW_ATTEMPT_2: str = "44444444-4444-4444-8444-444444444444"
+priv const OW_OTHER_ATTEMPT: str = "55555555-5555-4555-8555-555555555555"
+priv const OW_PROPOSAL: str = "66666666-6666-4666-8666-666666666666"
+priv const OW_OTHER_PROPOSAL: str = "77777777-7777-4777-8777-777777777777"
+priv const OW_BASE_OID: str = "1111111111111111111111111111111111111111"
+priv const OW_COMMIT: str = "abcdefabcdefabcdefabcdefabcdefabcdefabcd"
+
+/// The Host tables the Onboarding adapters read, as `schema.sql` declares them.
+priv const OW_HOST_SCHEMA: str = """
+CREATE TABLE projects (
+    project_id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    common_dir TEXT UNIQUE NOT NULL
+);
+CREATE TABLE onboarding_missions (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT NOT NULL UNIQUE,
+    project_id TEXT NOT NULL UNIQUE REFERENCES projects(project_id)
+);
+CREATE TABLE project_onboarding (
+    project_id TEXT PRIMARY KEY REFERENCES projects(project_id),
+    document TEXT NOT NULL
+);
+CREATE TABLE chat_stream_events(
+    scope TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    turn TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    envelope TEXT NOT NULL,
+    PRIMARY KEY(scope,conversation,seq)
+);
+"""
+
+// ---------------------------------------------------------------------------------------------
+// Reply shapes used only to decode the wire text back into assertions.
+// ---------------------------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct OwErrorBody {
+    pub code: str,
+}
+
+@derive(std.Json)
+priv struct OwErrorReply {
+    pub status: u16,
+    pub body: OwErrorBody,
+}
+
+@derive(std.Json)
+priv struct OwMissionProject {
+    pub project_id: str,
+    pub name: str,
+}
+
+@derive(std.Json)
+priv struct OwMissionBody {
+    pub mission_id: str,
+    pub workflow: str,
+    pub phase: str,
+    pub title: str,
+    pub project: OwMissionProject,
+}
+
+@derive(std.Json)
+priv struct OwMissionReply {
+    pub status: u16,
+    pub body: OwMissionBody,
+}
+
+@derive(std.Json)
+priv struct OwHistory {
+    pub turn_id: str,
+    pub user: str,
+    pub assistant: str,
+}
+
+@derive(std.Json)
+priv struct OwEntry {
+    pub path: str,
+    pub status: str,
+}
+
+@derive(std.Json)
+priv struct OwChanges {
+    pub entries: Vec<OwEntry>,
+    pub diff: str,
+}
+
+@derive(std.Json)
+priv struct OwProposal {
+    pub id: str,
+    pub summary: str,
+    pub confirmed: bool,
+    pub paths: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct OwSession {
+    pub project_id: str,
+    pub mission_id: str,
+    pub attempt: str,
+    pub permission_mode: str,
+    pub state: str,
+    pub history: Vec<OwHistory>,
+    pub workflow_summary: str,
+    pub changes: Option<OwChanges> = .None,
+    pub proposal: Option<OwProposal> = .None,
+}
+
+@derive(std.Json)
+priv struct OwSessionEnvelope {
+    pub mission_id: str,
+    pub session: OwSession,
+}
+
+@derive(std.Json)
+priv struct OwSessionReply {
+    pub status: u16,
+    pub body: OwSessionEnvelope,
+}
+
+@derive(std.Json)
+priv struct OwActivityPage {
+    pub cursor: u64,
+    pub before: Option<u64>,
+    pub events: Vec<host_blood.conversations.Activity>,
+}
+
+@derive(std.Json)
+priv struct OwActivityReply {
+    pub status: u16,
+    pub body: OwActivityPage,
+}
+
+@derive(std.Json)
+priv struct OwConfirmBody {
+    pub mission_id: str,
+    pub attempt: str,
+    pub state: str,
+    pub proposal: OwProposal,
+}
+
+@derive(std.Json)
+priv struct OwConfirmReply {
+    pub status: u16,
+    pub body: OwConfirmBody,
+}
+
+@derive(std.Json)
+priv struct OwCompletionBody {
+    pub mission_id: str,
+    pub attempt: str,
+    pub state: str,
+    pub status: str,
+    pub commit_oid: str,
+    pub proposal: OwProposal,
+}
+
+@derive(std.Json)
+priv struct OwCompletionReply {
+    pub status: u16,
+    pub body: OwCompletionBody,
+}
+
+@derive(std.Json)
+priv struct OwConflictBody {
+    pub code: str,
+    pub paths: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct OwConflictReply {
+    pub status: u16,
+    pub body: OwConflictBody,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fake Mission read services
+// ---------------------------------------------------------------------------------------------
+
+priv struct OwMissionState {
+    pub view: Option<host_blood.projects.onboarding.MissionView>,
+    pub saved: Option<host_blood.projects.onboarding.SavedReview>,
+    pub page: host_blood.projects.onboarding.ActivityPage,
+}
+
+priv fn ow_fake_mission(view: Option<host_blood.projects.onboarding.MissionView>, saved: Option<host_blood.projects.onboarding.SavedReview>) -> std.sync.Shared<std.sync.Mutex<OwMissionState>> {
+    std.sync.Shared.new_mutex(OwMissionState {
+        view: view.clone(),
+        saved: saved.clone(),
+        page: host_blood.projects.onboarding.ActivityPage { cursor: 0, before: .None, events: [] },
+    })
+}
+
+priv layer host_blood.projects.onboarding.MissionStore.OwFake(cell: view std.sync.Shared<std.sync.Mutex<OwMissionState>>): host_blood.projects.onboarding.MissionStore {
+    fn mission(mission_id: str) -> host_blood.projects.onboarding.MissionView fails { host_blood.projects.onboarding.Error } {
+        let saved = std.sync.Shared.with_mutex(cell) { mut state => state.view.clone() }
+        let .Some(view) = saved else { fail .UnknownMission }
+        if view.session.mission_id != mission_id { fail .UnknownMission }
+        view
+    }
+
+    fn draft(_mission_id: str) -> Option<host_blood.projects.onboarding.ManagedDraft> fails { host_blood.projects.onboarding.Error } {
+        .None
+    }
+
+    fn attach_draft(_draft: host_blood.projects.onboarding.ManagedDraft) -> host_blood.projects.onboarding.ManagedDraft fails { host_blood.projects.onboarding.Error } {
+        fail .InvalidRequest
+    }
+
+    fn stage_review(_review: host_blood.projects.onboarding.DraftReview) -> host_blood.projects.onboarding.SavedReview fails { host_blood.projects.onboarding.Error } {
+        fail .StoreUnavailable
+    }
+
+    fn review(_mission_id: str) -> Option<host_blood.projects.onboarding.SavedReview> fails { host_blood.projects.onboarding.Error } {
+        std.sync.Shared.with_mutex(cell) { mut state => state.saved.clone() }
+    }
+
+    fn record_completion(_key: host_blood.projects.onboarding.ReviewKey, _commit_oid: str) -> host_blood.projects.onboarding.SavedReview fails { host_blood.projects.onboarding.Error } {
+        fail .StoreUnavailable
+    }
+
+    fn activity(_mission_id: str, _before: Option<u64>, _limit: u64) -> host_blood.projects.onboarding.ActivityPage fails { host_blood.projects.onboarding.Error } {
+        std.sync.Shared.with_mutex(cell) { mut state => state.page.clone() }
+    }
+}
+
+priv struct OwRegistryState {
+    pub snapshot: host_blood.projects.Snapshot,
+}
+
+priv fn ow_fake_registry(name: str) -> std.sync.Shared<std.sync.Mutex<OwRegistryState>> {
+    std.sync.Shared.new_mutex(OwRegistryState { snapshot: ow_snapshot(name) })
+}
+
+priv layer host_blood.projects.Store.OwRegistry(cell: view std.sync.Shared<std.sync.Mutex<OwRegistryState>>): host_blood.projects.Store {
+    fn list() -> host_blood.projects.Snapshot fails { host_blood.projects.ProjectError } {
+        std.sync.Shared.with_mutex(cell) { mut state => state.snapshot.clone() }
+    }
+
+    fn register(_checkout: host_blood.projects.Checkout, _project_id: str) -> host_blood.projects.Registration fails { host_blood.projects.ProjectError } {
+        fail .InvalidRequest
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scripted Review and unavailable Adapter
+// ---------------------------------------------------------------------------------------------
+
+priv struct OwReviewState {
+    pub outcome: host_blood.projects.onboarding.ReviewResult,
+    pub completes: u64,
+}
+
+priv layer host_blood.projects.onboarding.Review.OwFake(cell: view std.sync.Shared<std.sync.Mutex<OwReviewState>>): host_blood.projects.onboarding.Review {
+    fn preflight(_root_path: str) -> host_blood.projects.onboarding.Preflight fails { host_blood.projects.onboarding.ReviewError } {
+        fail .CheckoutUnavailable
+    }
+
+    fn capture(_key: host_blood.projects.onboarding.ReviewKey, _checkout: host_blood.projects.onboarding.CheckoutIdentity, _draft_root: str) -> host_blood.projects.onboarding.DraftReview fails { host_blood.projects.onboarding.ReviewError } {
+        fail .InvalidDraft
+    }
+
+    fn complete(_approved: host_blood.projects.onboarding.ApprovedReview) -> host_blood.projects.onboarding.ReviewResult fails { host_blood.projects.onboarding.ReviewError } {
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.completes += 1
+            state.outcome.clone()
+        }
+    }
+}
+
+priv layer host_blood.agents.Adapter.OwUnavailable: host_blood.agents.Adapter {
+    fn resolve(_selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+        fail .Unavailable
+    }
+
+    fn start(_request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+        fail .Unavailable
+    }
+
+    fn next(_run_id: str, _wait_ms: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+        fail .Unavailable
+    }
+
+    fn close(_run_id: str) fails { host_blood.agents.AdapterError } {
+        fail .Unavailable
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------------------------
+
+priv fn ow_snapshot(name: str) -> host_blood.projects.Snapshot {
+    let projects: Vec<host_blood.projects.Project> = []
+    projects.push(host_blood.projects.Project {
+        project_id: OW_PROJECT.clone(),
+        name: name.clone(),
+        root_path: "/home/captain/repo",
+    })
+    host_blood.projects.Snapshot { projects: projects }
+}
+
+priv fn ow_selection() -> host_blood.agents.Selection {
+    host_blood.agents.Selection {
+        configuration: host_blood.agents.Configuration { agent_id: "vibe" },
+    }
+}
+
+priv fn ow_turn(attempt_id: str, status: host_blood.projects.onboarding.TurnStatus) -> host_blood.projects.onboarding.Turn {
+    host_blood.projects.onboarding.Turn {
+        attempt_id: attempt_id.clone(),
+        user_text: "Set up this project.",
+        assistant_text: "I read the repository layout.",
+        selection: ow_selection(),
+        status: status,
+    }
+}
+
+priv fn ow_view(phase: str, turns: Vec<host_blood.projects.onboarding.Turn>) -> host_blood.projects.onboarding.MissionView {
+    host_blood.projects.onboarding.MissionView {
+        session: host_blood.projects.onboarding.Session {
+            project_id: OW_PROJECT.clone(),
+            mission_id: OW_MISSION.clone(),
+            permission_mode: .AskForApproval,
+            turns: turns.clone(),
+        },
+        workflow: "- Captain: grilling\n- Specify: openspec\n",
+        phase: phase.clone(),
+    }
+}
+
+priv fn ow_checkout() -> host_blood.projects.onboarding.CheckoutIdentity {
+    host_blood.projects.onboarding.CheckoutIdentity {
+        root_path: "/home/captain/repo",
+        common_dir: "/home/captain/repo/.git",
+        target_ref: "refs/heads/main",
+        head_oid: OW_BASE_OID.clone(),
+    }
+}
+
+priv fn ow_review(mission_id: str, project_id: str, attempt_id: str, proposal_id: str, paths: Vec<str>) -> host_blood.projects.onboarding.DraftReview {
+    host_blood.projects.onboarding.DraftReview {
+        key: host_blood.projects.onboarding.ReviewKey {
+            project_id: project_id.clone(),
+            mission_id: mission_id.clone(),
+            attempt_id: attempt_id.clone(),
+            proposal_id: proposal_id.clone(),
+        },
+        checkout: ow_checkout(),
+        draft_root: "/home/captain/draft",
+        reviewed_oid: OW_BASE_OID.clone(),
+        changed_paths: paths.clone(),
+        diff: "+reviewed setup",
+    }
+}
+
+priv fn ow_saved(review: host_blood.projects.onboarding.DraftReview, confirmed: bool, commit_oid: Option<str>) -> host_blood.projects.onboarding.SavedReview {
+    host_blood.projects.onboarding.SavedReview {
+        review: review.clone(),
+        confirmed: confirmed,
+        commit_oid: commit_oid.clone(),
+    }
+}
+
+priv fn ow_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(OW_HOST_SCHEMA)?
+    let _ = db.exec(host_blood.projects.onboarding.ONBOARDING_SQLITE_SCHEMA)?
+}
+
+priv fn ow_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [
+        bsqlite.OwnedVal.text(project_id),
+        bsqlite.OwnedVal.text(name),
+        bsqlite.OwnedVal.text("$name-root"),
+        bsqlite.OwnedVal.text("$name-root/.git"),
+    ])?
+}
+
+priv fn ow_seed_turn(path: str, mission_id: str, attempt_id: str, kind: host_blood.projects.onboarding.TurnKind, text: str, ts_ms: u64) needs { std.sys.Fs } fails { host_blood.projects.onboarding.Error } {
+    provide { host_blood.projects.onboarding.Store.Sqlite(path) } {
+        let _ = host_blood.projects.onboarding.Store.accept(mission_id, host_blood.projects.onboarding.TurnInput {
+            attempt_id: attempt_id.clone(),
+            kind: kind,
+            text: text.clone(),
+            selection: ow_selection(),
+            ts_ms: ts_ms,
+        })?
+        host_blood.projects.onboarding.Store.finish(mission_id, attempt_id, .Completed, .None, ts_ms + 1)?
+    }
+}
+
+priv fn ow_seqs(events: Vec<host_blood.conversations.Activity>) -> Vec<u64> {
+    let seqs: Vec<u64> = []
+    for event in events {
+        seqs.push(event.seq)
+    }
+    seqs
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mission read
+// ---------------------------------------------------------------------------------------------
+
+test "mission read projects Onboarding workflow and phase through a fake store" {
+    let turns: Vec<host_blood.projects.onboarding.Turn> = []
+    turns.push(ow_turn(OW_ATTEMPT_1, .Completed))
+    let state = ow_fake_mission(.Some(ow_view("discussing", turns)), .None)
+    defer std.sync.Shared.release_mutex(move state)
+    let registry = ow_fake_registry("Setup")
+    defer std.sync.Shared.release_mutex(move registry)
+    provide { host_blood.projects.onboarding.MissionStore.OwFake(state), host_blood.projects.Store.OwRegistry(registry) } {
+        let reply = std.json.decode<OwMissionReply>(onboarding_mission_read("GET", "/v1/missions/$OW_MISSION")) ?? assert false
+        assert reply.status == 200
+        assert reply.body.workflow == "onboarding"
+        assert reply.body.phase == "onboarding"
+        assert reply.body.title == "Project Onboarding"
+        assert reply.body.project.project_id == OW_PROJECT
+        assert reply.body.project.name == "Setup"
+    }
+}
+
+test "mission read reports done once completion is recorded" {
+    let state = ow_fake_mission(.Some(ow_view("done", [])), .None)
+    defer std.sync.Shared.release_mutex(move state)
+    let registry = ow_fake_registry("Setup")
+    defer std.sync.Shared.release_mutex(move registry)
+    provide { host_blood.projects.onboarding.MissionStore.OwFake(state), host_blood.projects.Store.OwRegistry(registry) } {
+        let reply = std.json.decode<OwMissionReply>(onboarding_mission_read("GET", "/v1/missions/$OW_MISSION")) ?? assert false
+        assert reply.status == 200
+        assert reply.body.phase == "done"
+    }
+}
+
+test "mission read answers 404 unknown_mission for an unknown Mission" {
+    let state = ow_fake_mission(.None, .None)
+    defer std.sync.Shared.release_mutex(move state)
+    let registry = ow_fake_registry("Setup")
+    defer std.sync.Shared.release_mutex(move registry)
+    provide { host_blood.projects.onboarding.MissionStore.OwFake(state), host_blood.projects.Store.OwRegistry(registry) } {
+        let reply = std.json.decode<OwErrorReply>(onboarding_mission_read("GET", "/v1/missions/$OW_UNKNOWN_MISSION")) ?? assert false
+        assert reply.status == 404
+        assert reply.body.code == "unknown_mission"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Session projection
+// ---------------------------------------------------------------------------------------------
+
+test "session projection exposes public state and relative review paths only" {
+    let turns: Vec<host_blood.projects.onboarding.Turn> = []
+    turns.push(ow_turn(OW_ATTEMPT_1, .Completed))
+    turns.push(ow_turn(OW_ATTEMPT_2, .Completed))
+    let paths: Vec<str> = []
+    paths.push("/home/captain/repo/.env")
+    paths.push("../../escape")
+    paths.push("src/main.ts")
+    let review = ow_review(OW_MISSION, OW_PROJECT, OW_ATTEMPT_2, OW_PROPOSAL, paths)
+    let state = ow_fake_mission(.Some(ow_view("ready", turns)), .Some(ow_saved(review, false, .None)))
+    defer std.sync.Shared.release_mutex(move state)
+    let registry = ow_fake_registry("Setup")
+    defer std.sync.Shared.release_mutex(move registry)
+    provide { host_blood.projects.onboarding.MissionStore.OwFake(state), host_blood.projects.Store.OwRegistry(registry) } {
+        let encoded = onboarding_session_read(OW_MISSION)
+        let session = std.json.decode<OwSessionReply>(encoded) ?? assert false
+        assert session.status == 200
+        assert session.body.session.state == "ready"
+        assert session.body.session.attempt == OW_ATTEMPT_2
+        assert session.body.session.permission_mode == "ask_for_approval"
+        assert session.body.session.workflow_summary == "- Captain: grilling\n- Specify: openspec\n"
+        assert session.body.session.history.len() == 2
+        assert session.body.session.history[1].turn_id == OW_ATTEMPT_2
+        assert session.body.session.history[1].assistant == "I read the repository layout."
+        let proposal = session.body.session.proposal ?? assert false
+        assert proposal.id == OW_PROPOSAL
+        assert !proposal.confirmed
+        // Only the relative path survives; absolute and traversing paths are dropped.
+        assert proposal.paths.len() == 1
+        assert proposal.paths[0] == "src/main.ts"
+        let changes = session.body.session.changes ?? assert false
+        assert changes.entries.len() == 1
+        assert changes.entries[0].path == "src/main.ts"
+        assert changes.diff == "+reviewed setup"
+        assert !encoded.contains("/home/captain/repo")
+        assert !encoded.contains("../../escape")
+    }
+}
+
+test "session projection keeps running, discussing, and done visible" {
+    let running: Vec<host_blood.projects.onboarding.Turn> = []
+    running.push(ow_turn(OW_ATTEMPT_2, .Running))
+    let running_state = ow_fake_mission(.Some(ow_view("running", running)), .None)
+    defer std.sync.Shared.release_mutex(move running_state)
+    let registry = ow_fake_registry("Setup")
+    defer std.sync.Shared.release_mutex(move registry)
+    provide { host_blood.projects.onboarding.MissionStore.OwFake(running_state), host_blood.projects.Store.OwRegistry(registry) } {
+        let session = std.json.decode<OwSessionReply>(onboarding_session_read(OW_MISSION)) ?? assert false
+        assert session.body.session.state == "running"
+        assert session.body.session.attempt == OW_ATTEMPT_2
+        assert session.body.session.proposal is .None
+    }
+
+    let empty: Vec<host_blood.projects.onboarding.Turn> = []
+    let discussing_state = ow_fake_mission(.Some(ow_view("discussing", empty)), .None)
+    defer std.sync.Shared.release_mutex(move discussing_state)
+    let registry_b = ow_fake_registry("Setup")
+    defer std.sync.Shared.release_mutex(move registry_b)
+    provide { host_blood.projects.onboarding.MissionStore.OwFake(discussing_state), host_blood.projects.Store.OwRegistry(registry_b) } {
+        let session = std.json.decode<OwSessionReply>(onboarding_session_read(OW_MISSION)) ?? assert false
+        assert session.body.session.state == "discussing"
+        assert session.body.session.attempt == ""
+        assert session.body.session.history.len() == 0
+    }
+
+    let review = ow_review(OW_MISSION, OW_PROJECT, OW_ATTEMPT_1, OW_PROPOSAL, ["README.md"])
+    let done_state = ow_fake_mission(.Some(ow_view("done", empty)), .Some(ow_saved(review, true, .Some(OW_COMMIT.clone()))))
+    defer std.sync.Shared.release_mutex(move done_state)
+    let registry_c = ow_fake_registry("Setup")
+    defer std.sync.Shared.release_mutex(move registry_c)
+    provide { host_blood.projects.onboarding.MissionStore.OwFake(done_state), host_blood.projects.Store.OwRegistry(registry_c) } {
+        let session = std.json.decode<OwSessionReply>(onboarding_session_read(OW_MISSION)) ?? assert false
+        assert session.body.session.state == "done"
+        let proposal = session.body.session.proposal ?? assert false
+        assert proposal.confirmed
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Activity page and cursor handoff
+// ---------------------------------------------------------------------------------------------
+
+test "activity page hands its cursor to onboarding replay without duplicates" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("sakti-wire-activity")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ow_create_fixture(path)?
+        ow_seed_project(path, OW_PROJECT, "Setup")?
+        provide { host_blood.projects.onboarding.Store.Sqlite(path) } {
+            let _ = host_blood.projects.onboarding.Store.prepare(OW_PROJECT, OW_MISSION, .AskForApproval)?
+        }
+        ow_seed_turn(path, OW_MISSION, OW_ATTEMPT_1, .Start, "Start by investigating.", 100)?
+
+        let reply = provide { host_blood.projects.onboarding.MissionStore.Sqlite(path) } {
+            onboarding_activity_read("GET", "/v1/chat-stream/onboarding/$OW_MISSION")
+        }
+        let page = std.json.decode<OwActivityReply>(reply) ?? assert false
+        assert page.status == 200
+        assert page.body.cursor == 2
+        assert page.body.before is .None
+        let cursor = page.body.cursor
+        let page_seqs = ow_seqs(page.body.events)
+        assert page_seqs.len() == 2
+        assert page_seqs[0] == 1
+        assert page_seqs[1] == 2
+
+        // A full page reports its oldest sequence so the client can read older activity.
+        let one = provide { host_blood.projects.onboarding.MissionStore.Sqlite(path) } {
+            host_blood.projects.onboarding.MissionStore.activity(OW_MISSION, .None, 1)?
+        }
+        assert one.before == .Some(2)
+        let one_seqs = ow_seqs(one.events)
+        assert one_seqs.len() == 1
+        assert one_seqs[0] == 2
+
+        // A newer turn commits after the page was captured.
+        ow_seed_turn(path, OW_MISSION, OW_ATTEMPT_2, .Message, "Use Vite.", 200)?
+
+        // Replay `onboarding/<mission_id>` from the captured page cursor: strictly newer frames,
+        // in order, and no duplicates.
+        let applied = cursor
+        let seen: Vec<u64> = []
+        loop {
+            match host_blood.projects.onboarding.read_event(path, OW_MISSION, applied) {
+                .Event(event) => {
+                    assert event.seq > cursor
+                    seen.push(event.seq)
+                    applied = event.seq
+                },
+                .Idle => break,
+                _ => { assert false },
+            }
+        }
+        assert seen.len() == 2
+        assert seen[0] == 3
+        assert seen[1] == 4
+        assert applied == 4
+
+        // A cursor ahead of the head ends the stream with the head it must resync to.
+        match host_blood.projects.onboarding.read_event(path, OW_MISSION, applied + 5) {
+            .Resync(head) => assert head == applied,
+            _ => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Confirm and Complete
+// ---------------------------------------------------------------------------------------------
+
+test "confirm and complete require saved approval and replay the same commit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("sakti-wire-approve")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ow_create_fixture(path)?
+        ow_seed_project(path, OW_PROJECT, "Setup")?
+        provide { host_blood.projects.onboarding.Store.Sqlite(path) } {
+            let _ = host_blood.projects.onboarding.Store.prepare(OW_PROJECT, OW_MISSION, .AskForApproval)?
+        }
+        ow_seed_turn(path, OW_MISSION, OW_ATTEMPT_2, .Start, "Start by investigating.", 100)?
+        let review = ow_review(OW_MISSION, OW_PROJECT, OW_ATTEMPT_2, OW_PROPOSAL, ["README.md"])
+        provide { host_blood.projects.onboarding.MissionStore.Sqlite(path) } {
+            let _ = host_blood.projects.onboarding.MissionStore.stage_review(review)?
+        }
+
+        let review_state = std.sync.Shared.new_mutex(OwReviewState {
+            outcome: .Applied { commit_oid: OW_COMMIT.clone() },
+            completes: 0,
+        })
+        defer std.sync.Shared.release_mutex(move review_state)
+        provide {
+            host_blood.projects.onboarding.Store.Sqlite(path),
+            host_blood.projects.onboarding.MissionStore.Sqlite(path),
+            host_blood.projects.SqliteStore(path),
+            host_blood.projects.onboarding.Review.OwFake(review_state),
+            host_blood.agents.Adapter.OwUnavailable,
+            std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live
+        } {
+            // Completion without saved approval is refused before Git runs.
+            let unapproved = std.json.decode<OwErrorReply>(onboarding_action_wire(path, OW_MISSION, false, .None, "{\"action\":\"complete\",\"attempt\":\"$OW_ATTEMPT_2\"}")) ?? assert false
+            assert unapproved.status == 409
+            assert unapproved.body.code == "stale_proposal"
+
+            // Confirming a proposal that is not the saved review is stale.
+            let wrong = std.json.decode<OwErrorReply>(onboarding_action_wire(path, OW_MISSION, false, .None, "{\"action\":\"confirm\",\"proposal_id\":\"not-the-review\"}")) ?? assert false
+            assert wrong.status == 409
+            assert wrong.body.code == "stale_proposal"
+
+            let confirmed = std.json.decode<OwConfirmReply>(onboarding_action_wire(path, OW_MISSION, false, .None, "{\"action\":\"confirm\",\"proposal_id\":\"$OW_PROPOSAL\"}")) ?? assert false
+            assert confirmed.status == 200
+            assert confirmed.body.state == "ready"
+            assert confirmed.body.proposal.confirmed
+            assert confirmed.body.proposal.paths.len() == 1
+            assert confirmed.body.proposal.paths[0] == "README.md"
+
+            // A stale attempt is refused from saved state.
+            let stale = std.json.decode<OwErrorReply>(onboarding_action_wire(path, OW_MISSION, false, .None, "{\"action\":\"complete\",\"attempt\":\"$OW_ATTEMPT_1\"}")) ?? assert false
+            assert stale.status == 409
+            assert stale.body.code == "stale_attempt"
+
+            let applied = std.json.decode<OwCompletionReply>(onboarding_action_wire(path, OW_MISSION, false, .None, "{\"action\":\"complete\",\"attempt\":\"$OW_ATTEMPT_2\"}")) ?? assert false
+            assert applied.status == 200
+            assert applied.body.status == "applied"
+            assert applied.body.commit_oid == OW_COMMIT
+            assert applied.body.state == "done"
+            assert applied.body.proposal.confirmed
+            let completes = std.sync.Shared.with_mutex(review_state) { mut state => state.completes }
+            assert completes == 1
+
+            // A repeat answers the recorded commit without calling Review again.
+            let replay = std.json.decode<OwCompletionReply>(onboarding_action_wire(path, OW_MISSION, false, .None, "{\"action\":\"complete\",\"attempt\":\"$OW_ATTEMPT_2\"}")) ?? assert false
+            assert replay.status == 200
+            assert replay.body.status == "already_applied"
+            assert replay.body.commit_oid == applied.body.commit_oid
+            let after = std.sync.Shared.with_mutex(review_state) { mut state => state.completes }
+            assert after == 1
+        }
+
+        let saved = provide { host_blood.projects.onboarding.MissionStore.Sqlite(path) } {
+            host_blood.projects.onboarding.MissionStore.review(OW_MISSION)?
+        }
+        let recorded = saved ?? assert false
+        assert recorded.confirmed
+        assert recorded.commit_oid == .Some(OW_COMMIT.clone())
+    }
+}
+
+test "a conflicting completion keeps the draft and records no commit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("sakti-wire-conflict")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ow_create_fixture(path)?
+        ow_seed_project(path, OW_OTHER_PROJECT, "Other")?
+        provide { host_blood.projects.onboarding.Store.Sqlite(path) } {
+            let _ = host_blood.projects.onboarding.Store.prepare(OW_OTHER_PROJECT, OW_OTHER_MISSION, .AskForApproval)?
+        }
+        ow_seed_turn(path, OW_OTHER_MISSION, OW_OTHER_ATTEMPT, .Start, "Start by investigating.", 100)?
+        let review = ow_review(OW_OTHER_MISSION, OW_OTHER_PROJECT, OW_OTHER_ATTEMPT, OW_OTHER_PROPOSAL, ["AGENTS.md"])
+        provide { host_blood.projects.onboarding.MissionStore.Sqlite(path) } {
+            let _ = host_blood.projects.onboarding.MissionStore.stage_review(review)?
+        }
+
+        let review_state = std.sync.Shared.new_mutex(OwReviewState {
+            outcome: .Conflict { paths: ["AGENTS.md"] },
+            completes: 0,
+        })
+        defer std.sync.Shared.release_mutex(move review_state)
+        provide {
+            host_blood.projects.onboarding.Store.Sqlite(path),
+            host_blood.projects.onboarding.MissionStore.Sqlite(path),
+            host_blood.projects.SqliteStore(path),
+            host_blood.projects.onboarding.Review.OwFake(review_state),
+            host_blood.agents.Adapter.OwUnavailable,
+            std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live
+        } {
+            let confirmed = std.json.decode<OwConfirmReply>(onboarding_action_wire(path, OW_OTHER_MISSION, false, .None, "{\"action\":\"confirm\",\"proposal_id\":\"$OW_OTHER_PROPOSAL\"}")) ?? assert false
+            assert confirmed.status == 200
+            let conflict = std.json.decode<OwConflictReply>(onboarding_action_wire(path, OW_OTHER_MISSION, false, .None, "{\"action\":\"complete\",\"attempt\":\"$OW_OTHER_ATTEMPT\"}")) ?? assert false
+            assert conflict.status == 409
+            assert conflict.body.code == "conflict"
+            assert conflict.body.paths.len() == 1
+            assert conflict.body.paths[0] == "AGENTS.md"
+        }
+
+        let saved = provide { host_blood.projects.onboarding.MissionStore.Sqlite(path) } {
+            host_blood.projects.onboarding.MissionStore.review(OW_OTHER_MISSION)?
+        }
+        let kept = saved ?? assert false
+        assert kept.confirmed
+        assert kept.commit_oid is .None
+    }
+}

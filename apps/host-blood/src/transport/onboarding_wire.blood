@@ -27,15 +27,424 @@ priv struct OnboardingReview {
 }
 
 @derive(std.Json)
-priv struct OnboardingCompletion {
-    pub status: str,
-    pub commit_oid: str,
-}
-
-@derive(std.Json)
 priv struct OnboardingConflict {
     pub code: str = "conflict",
     pub paths: Vec<str>,
+}
+
+/// The largest activity page the Onboarding read serves.
+pub const ACTIVITY_PAGE_LIMIT: u64 = 100
+
+/// The reference `GET /v1/missions/{id}` project identity.
+///
+/// Only the Project ID and display name are public; the checkout and draft paths stay in the Host.
+@derive(std.Json)
+priv struct WireMissionProject {
+    pub project_id: str,
+    pub name: str,
+}
+
+/// The reference `GET /v1/missions/{id}` body for an Onboarding Mission.
+///
+/// `workflow` is the Mission kind, not the approved workflow notes (those are
+/// `session.workflow_summary`), and `phase` is the workspace-routing phase: a Mission that has not
+/// completed is `onboarding`.
+@derive(std.Json)
+priv struct WireMission {
+    pub mission_id: str,
+    pub workflow: str,
+    pub phase: str,
+    pub title: str,
+    pub project: WireMissionProject,
+}
+
+/// One committed exchange, as the client sees it.
+@derive(std.Json)
+priv struct WireHistory {
+    pub turn_id: str,
+    pub user: str,
+    pub assistant: str,
+}
+
+/// One changed path in a review or session projection. The path is repository-relative.
+@derive(std.Json)
+priv struct WirePathEntry {
+    pub path: str,
+    pub status: str,
+}
+
+/// The reviewed diff in the shape `ONBOARDING-WIRE.md` documents for a session.
+@derive(std.Json)
+priv struct WireChangeSet {
+    pub entries: Vec<WirePathEntry>,
+    pub diff: str,
+}
+
+/// The public identity of the current review. Absolute paths and the Git common directory never
+/// leave the Host.
+@derive(std.Json)
+priv struct WireProposal {
+    pub id: str,
+    pub summary: str,
+    pub confirmed: bool,
+    pub paths: Vec<str>,
+}
+
+/// The reference setup-conversation projection.
+///
+/// `state` is `running`, `discussing`, `ready`, or `done`. `proposal` and `changes` are absent until
+/// the Host has saved a review. `branch` is absent because a managed draft is detached and
+/// reporting a branch name would misstate completion.
+@derive(std.Json)
+priv struct WireSession {
+    pub project_id: str,
+    pub mission_id: str,
+    pub attempt: str,
+    pub permission_mode: host_blood.projects.onboarding.PermissionMode,
+    pub state: str,
+    pub history: Vec<WireHistory>,
+    pub workflow_summary: str,
+    @std.Json(omit_empty)
+    pub branch: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub notice: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub changes: Option<WireChangeSet> = .None,
+    @std.Json(omit_empty)
+    pub proposal: Option<WireProposal> = .None,
+}
+
+@derive(std.Json)
+priv struct WireSessionReply {
+    pub mission_id: str,
+    pub session: WireSession,
+}
+
+/// One accepted turn. Start and Message answer `202` before the agent runs.
+@derive(std.Json)
+priv struct WireAcceptedTurn {
+    pub mission_id: str,
+    pub attempt: str,
+    pub state: str,
+}
+
+/// One section of a Mission Git change view.
+@derive(std.Json)
+priv struct WireGitSection {
+    pub entries: Vec<WirePathEntry>,
+    pub diff: str,
+}
+
+/// The reviewed draft as `GET /v1/missions/{id}/git` reports it.
+@derive(std.Json)
+priv struct WireGitChanges {
+    pub integrated: WireGitSection,
+    pub staged: WireGitSection,
+    pub unstaged: WireGitSection,
+    pub untracked: WireGitSection,
+}
+
+/// One Mission Git Project entry.
+///
+/// `workers` stays empty: Onboarding owns one draft and never reports Worker attempts.
+@derive(std.Json)
+priv struct WireGitProject {
+    pub project_id: str,
+    pub name: str,
+    pub status: str,
+    @std.Json(omit_empty)
+    pub changes: Option<WireGitChanges> = .None,
+    pub workers: Vec<WireHistory>,
+}
+
+@derive(std.Json)
+priv struct WireGitReply {
+    pub mission_id: str,
+    pub workflow: str,
+    pub projects: Vec<WireGitProject>,
+    pub incomplete: bool,
+}
+
+/// One page of committed activity. `cursor` is the Mission head to replay from.
+@derive(std.Json)
+priv struct WireActivityPage {
+    pub cursor: u64,
+    pub before: Option<u64>,
+    pub events: Vec<host_blood.conversations.Activity>,
+}
+
+@derive(std.Json)
+priv struct OnboardingConfirmation {
+    pub mission_id: str,
+    pub attempt: str,
+    pub state: str,
+    pub proposal: WireProposal,
+}
+
+/// Completion keeps the applied commit visible so a repeated `complete` returns the same OID.
+@derive(std.Json)
+priv struct OnboardingCompletion {
+    pub mission_id: str,
+    pub attempt: str,
+    pub state: str,
+    pub status: str,
+    pub commit_oid: str,
+    pub proposal: WireProposal,
+}
+
+/// Map a durable Onboarding read failure onto the route status.
+priv fn mission_store_error(error: host_blood.projects.onboarding.Error) -> str {
+    match error {
+        .UnknownMission => iroh_error(404, "unknown_mission"),
+        .UnknownProject => iroh_error(404, "unknown_project"),
+        _ => iroh_error(503, "store_unavailable"),
+    }
+}
+
+/// The workspace-routing phase. Anything short of a recorded completion is `onboarding`.
+priv fn wire_phase(phase: str) -> str {
+    if phase == "done" { return "done" }
+    "onboarding"
+}
+
+priv fn wire_state(session: host_blood.projects.onboarding.Session, saved: Option<host_blood.projects.onboarding.SavedReview>) -> str {
+    if !session.turns.is_empty() {
+        let last = session.turns[session.turns.len() - 1]
+        if last.status == host_blood.projects.onboarding.TurnStatus.Running { return "running" }
+    }
+    let .Some(review) = saved else { return "discussing" }
+    if review.commit_oid.is_some() { return "done" }
+    "ready"
+}
+
+priv fn wire_attempt(session: host_blood.projects.onboarding.Session) -> str {
+    if session.turns.is_empty() { return "" }
+    session.turns[session.turns.len() - 1].attempt_id.clone()
+}
+
+priv fn wire_history(session: host_blood.projects.onboarding.Session) -> Vec<WireHistory> {
+    let history: Vec<WireHistory> = []
+    for turn in session.turns {
+        history.push(WireHistory {
+            turn_id: turn.attempt_id.clone(),
+            user: turn.user_text.clone(),
+            assistant: turn.assistant_text.clone(),
+        })
+    }
+    history
+}
+
+/// Keep only repository-relative paths. A captured review should already be relative; this drops
+/// anything that names an absolute path or the checkout root so no Host path can leak.
+priv fn wire_paths(paths: Vec<str>, root: str) -> Vec<str> {
+    let relative: Vec<str> = []
+    for path in paths {
+        if path.is_empty() { continue }
+        if path.starts_with("/") { continue }
+        if path == ".." || path.starts_with("../") || path.contains("/../") { continue }
+        if !root.is_empty() && path.starts_with(root) { continue }
+        relative.push(path.clone())
+    }
+    relative
+}
+
+priv fn wire_change_set(review: host_blood.projects.onboarding.DraftReview) -> WireChangeSet {
+    let entries: Vec<WirePathEntry> = []
+    for path in wire_paths(review.changed_paths, review.checkout.root_path) {
+        entries.push(WirePathEntry { path: path.clone(), status: "modified" })
+    }
+    WireChangeSet { entries: entries, diff: review.diff.clone() }
+}
+
+priv fn wire_git_changes(review: host_blood.projects.onboarding.DraftReview) -> WireGitChanges {
+    let empty = WireGitSection { entries: [], diff: "" }
+    let reviewed = wire_change_set(review)
+    WireGitChanges {
+        integrated: empty.clone(),
+        staged: WireGitSection { entries: reviewed.entries, diff: reviewed.diff },
+        unstaged: empty.clone(),
+        untracked: empty,
+    }
+}
+
+priv fn wire_proposal(review: host_blood.projects.onboarding.SavedReview) -> WireProposal {
+    WireProposal {
+        id: review.review.key.proposal_id.clone(),
+        summary: review.review.summary.clone(),
+        confirmed: review.confirmed,
+        paths: wire_paths(review.review.changed_paths, review.review.checkout.root_path),
+    }
+}
+
+/// Project one committed Mission into the reference session shape.
+priv fn project_session(view: host_blood.projects.onboarding.MissionView, saved: Option<host_blood.projects.onboarding.SavedReview>) -> WireSession {
+    let state = wire_state(view.session, saved)
+    let attempt = wire_attempt(view.session)
+    let history = wire_history(view.session)
+    let changes: Option<WireChangeSet> = match saved.clone() {
+        .Some(review) => .Some(wire_change_set(review.review)),
+        .None => .None,
+    }
+    let proposal: Option<WireProposal> = match saved {
+        .Some(review) => .Some(wire_proposal(review)),
+        .None => .None,
+    }
+    WireSession {
+        project_id: view.session.project_id.clone(),
+        mission_id: view.session.mission_id.clone(),
+        attempt: attempt,
+        permission_mode: view.session.permission_mode,
+        state: state,
+        history: history,
+        workflow_summary: view.workflow.clone(),
+        branch: .None,
+        notice: .None,
+        changes: changes,
+        proposal: proposal,
+    }
+}
+
+/// Read one Mission and its saved review, then answer the reference session body.
+priv fn mission_session(mission_id: str) -> str needs { host_blood.projects.onboarding.MissionStore } {
+    let view = host_blood.projects.onboarding.MissionStore.mission(mission_id) catch {
+        error => return mission_store_error(error),
+    }
+    let saved = host_blood.projects.onboarding.MissionStore.review(mission_id) catch {
+        error => return mission_store_error(error),
+    }
+    iroh_reply(200, WireSessionReply {
+        mission_id: view.session.mission_id.clone(),
+        session: project_session(view, saved),
+    })
+}
+
+/// Answer the reference session body for a Project's Setup Mission, or `null` when it has none.
+priv fn project_session_reply(project_id: str) -> str needs { host_blood.projects.onboarding.Store, host_blood.projects.onboarding.MissionStore } {
+    let saved = host_blood.projects.onboarding.load_for_project(project_id) catch {
+        error => return onboarding_error(error),
+    }
+    let .Some(session) = saved else { return "{\"status\":200,\"body\":null}" }
+    mission_session(session.mission_id)
+}
+
+/// Resolve the display name for a Mission's Project through the registry.
+priv fn mission_project_name(project_id: str) -> str needs { host_blood.projects.Store } fails { host_blood.projects.SelectionError } {
+    let resolved = host_blood.projects.resolve([project_id.clone()])?
+    let .Some(project) = resolved.get_cloned(0) else { fail .UnknownProject }
+    project.name.clone()
+}
+
+priv fn mission_name(project_id: str) -> Result<str, str> needs { host_blood.projects.Store } {
+    let name = mission_project_name(project_id) catch {
+        host_blood.projects.SelectionError.InvalidRequest => return .Err(iroh_error(400, "invalid_request")),
+        host_blood.projects.SelectionError.UnknownProject => return .Err(iroh_error(404, "unknown_project")),
+        host_blood.projects.SelectionError.StoreUnavailable => return .Err(iroh_error(503, "store_unavailable")),
+    }
+    .Ok(name)
+}
+
+/// `GET /v1/missions/{id}`: the lightweight Mission read used for workspace routing.
+priv fn mission_read(route: IrohRoute) -> str needs { host_blood.projects.onboarding.MissionStore, host_blood.projects.Store } {
+    let parts = route.path.split("/")
+    if parts.len() != 4 || parts[1] != "v1" || parts[2] != "missions" { return iroh_error(404, "unknown_request") }
+    if route.method != "GET" { return iroh_error(405, "method_not_allowed") }
+    let view = host_blood.projects.onboarding.MissionStore.mission(parts[3].clone()) catch {
+        error => return mission_store_error(error),
+    }
+    let name = match mission_name(view.session.project_id) {
+        .Ok(name) => name,
+        .Err(error) => return error,
+    }
+    iroh_reply(200, WireMission {
+        mission_id: view.session.mission_id.clone(),
+        workflow: "onboarding",
+        phase: wire_phase(view.phase),
+        title: "Project Onboarding",
+        project: WireMissionProject { project_id: view.session.project_id.clone(), name: name },
+    })
+}
+
+/// `GET /v1/missions/{id}/git`: the current reviewed draft, projected from saved Host state.
+///
+/// Without a saved review the Project reports `not_ready` and null changes. `incomplete` stays
+/// false: an Onboarding Mission has one Project and one review.
+priv fn mission_git(route: IrohRoute) -> str needs { host_blood.projects.onboarding.MissionStore, host_blood.projects.Store } {
+    let parts = route.path.split("/")
+    if parts.len() != 5 || parts[1] != "v1" || parts[2] != "missions" || parts[4] != "git" { return iroh_error(404, "unknown_request") }
+    if route.method != "GET" { return iroh_error(405, "method_not_allowed") }
+    let mission_id = parts[3].clone()
+    let view = host_blood.projects.onboarding.MissionStore.mission(mission_id) catch {
+        error => return mission_store_error(error),
+    }
+    let saved = host_blood.projects.onboarding.MissionStore.review(mission_id) catch {
+        error => return mission_store_error(error),
+    }
+    let name = match mission_name(view.session.project_id) {
+        .Ok(name) => name,
+        .Err(error) => return error,
+    }
+    let project = match saved {
+        .Some(review) => WireGitProject {
+            project_id: view.session.project_id.clone(),
+            name: name,
+            status: "ready",
+            changes: .Some(wire_git_changes(review.review)),
+            workers: [],
+        },
+        .None => WireGitProject {
+            project_id: view.session.project_id.clone(),
+            name: name,
+            status: "not_ready",
+            changes: .None,
+            workers: [],
+        },
+    }
+    iroh_reply(200, WireGitReply {
+        mission_id: mission_id.clone(),
+        workflow: "onboarding",
+        projects: [project],
+        incomplete: false,
+    })
+}
+
+/// `GET /v1/chat-stream/onboarding/{id}`: one page of committed activity plus the head cursor.
+///
+/// The returned `cursor` is what the client replays `onboarding/<mission_id>` from; the page
+/// itself is newest-turn first with ascending sequences.
+priv fn onboarding_activity(route: IrohRoute) -> str needs { host_blood.projects.onboarding.MissionStore } {
+    let parts = route.path.split("/")
+    if parts.len() != 5 || parts[1] != "v1" || parts[2] != "chat-stream" || parts[3] != "onboarding" { return iroh_error(404, "unknown_request") }
+    if route.method != "GET" { return iroh_error(405, "method_not_allowed") }
+    let page = host_blood.projects.onboarding.MissionStore.activity(parts[4].clone(), .None, ACTIVITY_PAGE_LIMIT) catch {
+        error => return mission_store_error(error),
+    }
+    iroh_reply(200, WireActivityPage {
+        cursor: page.cursor,
+        before: page.before,
+        events: page.events.clone(),
+    })
+}
+
+/// The read routes share the standalone fixture database and nothing else.
+priv fn mission_request(route: IrohRoute) -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = onboarding_db() ?? return iroh_error(503, "store_unavailable")
+    provide { host_blood.projects.onboarding.MissionStore.Sqlite(path), host_blood.projects.SqliteStore(path) } {
+        mission_read(route)
+    }
+}
+
+priv fn mission_git_request(route: IrohRoute) -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = onboarding_db() ?? return iroh_error(503, "store_unavailable")
+    provide { host_blood.projects.onboarding.MissionStore.Sqlite(path), host_blood.projects.SqliteStore(path) } {
+        mission_git(route)
+    }
+}
+
+priv fn activity_request(route: IrohRoute) -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = onboarding_db() ?? return iroh_error(503, "store_unavailable")
+    provide { host_blood.projects.onboarding.MissionStore.Sqlite(path) } {
+        onboarding_activity(route)
+    }
 }
 
 priv fn onboarding_error(error: host_blood.projects.onboarding.Error) -> str {
@@ -63,20 +472,20 @@ priv fn onboarding_request(route: IrohRoute, text: str) -> str needs { std.sys.E
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
     let configured: Option<host_blood.agents.Selection> = if program.is_empty() || cwd.is_empty() { .None } else { .Some(host_blood.agents.managed_default()) }
     provide {
-        host_blood.projects.onboarding.Store.Sqlite(path), host_blood.projects.SqliteStore(path),
+        host_blood.projects.onboarding.Store.Sqlite(path), host_blood.projects.onboarding.MissionStore.Sqlite(path),
+        host_blood.projects.SqliteStore(path),
         host_blood.projects.GitCheckoutResolver, host_blood.projects.onboarding.Review.Git,
         host_blood.agents.Vibe(program, ["acp"], cwd)
     } {
         if route.method == "GET" {
-            if project_route {
-                let saved = host_blood.projects.onboarding.load_for_project(id) catch { error => return onboarding_error(error) }
-                return iroh_reply(200, saved)
-            }
-            let session = host_blood.projects.onboarding.load(id) catch { error => return onboarding_error(error) }
-            return iroh_reply(200, session)
+            if project_route { return project_session_reply(id) }
+            return mission_session(id)
         }
         if route.method != "POST" { return iroh_error(405, "method_not_allowed") }
         let input = std.json.decode<OnboardingEnvelope>(text) ?? return iroh_error(400, "invalid_request")
+        if project_route && input.body.action == "prepare" && (std.sys.Env.var("SAKTI_BLOOD_DATA_DIR").is_some()) {
+            return managed_prepare(id, configured, input.body.permission_mode)
+        }
         onboarding_action(path, id, project_route, configured, input.body) catch {
             error => onboarding_error(error),
         }
@@ -84,7 +493,8 @@ priv fn onboarding_request(route: IrohRoute, text: str) -> str needs { std.sys.E
 }
 
 priv fn onboarding_action(path: str, id: str, project_route: bool, configured: Option<host_blood.agents.Selection>, input: OnboardingAction) -> str needs {
-    host_blood.projects.onboarding.Store, host_blood.projects.Store,
+    host_blood.projects.onboarding.Store, host_blood.projects.onboarding.MissionStore,
+    host_blood.projects.Store,
     host_blood.agents.Adapter, host_blood.projects.onboarding.Review,
     std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Fs
 } fails { host_blood.projects.onboarding.Error } {
@@ -105,7 +515,9 @@ priv fn onboarding_action(path: str, id: str, project_route: bool, configured: O
                 project_id: session.project_id.clone(), mission_id: .Some(id.clone()), attempt_id: attempt.clone(),
                 permission_mode: input.permission_mode, token: input.token.clone(),
             })?
-            iroh_reply(202, turn)
+            iroh_reply(202, WireAcceptedTurn {
+                mission_id: id.clone(), attempt: turn.attempt_id.clone(), state: "running",
+            })
         },
         "message" => {
             let attempt = input.attempt_id ?? fail host_blood.projects.onboarding.Error.InvalidRequest
@@ -114,7 +526,9 @@ priv fn onboarding_action(path: str, id: str, project_route: bool, configured: O
                 mission_id: id.clone(), attempt_id: attempt.clone(), text: text.clone(),
                 selection: input.selection.clone(),
             })?
-            iroh_reply(202, turn)
+            iroh_reply(202, WireAcceptedTurn {
+                mission_id: id.clone(), attempt: turn.attempt_id.clone(), state: "running",
+            })
         },
         "fixture_review" => {
             let draft = std.sys.Env.var("SAKTI_BLOOD_ONBOARDING_FIXTURE_DRAFT") ?? return iroh_error(404, "unknown_request")
@@ -127,25 +541,61 @@ priv fn onboarding_action(path: str, id: str, project_route: bool, configured: O
         },
         "confirm" => {
             let proposal = input.proposal_id ?? fail host_blood.projects.onboarding.Error.InvalidRequest
-            let review = host_blood.projects.onboarding.saved_review(path, id, false)?
+            let saved = host_blood.projects.onboarding.MissionStore.review(id) catch { _ => fail .StoreUnavailable }
+            let .Some(current) = saved else { fail .StaleProposal }
+            if current.review.key.proposal_id != proposal { fail .StaleProposal }
             let approved = host_blood.projects.onboarding.confirm(host_blood.projects.onboarding.ReviewCandidate {
-                proposal_id: proposal.clone(), review,
+                proposal_id: proposal.clone(), review: current.review.clone(),
             })?
             host_blood.projects.onboarding.save_confirmation(path, approved)?
-            iroh_reply(200, IrohError { code: "confirmed" })
+            iroh_reply(200, OnboardingConfirmation {
+                mission_id: id.clone(),
+                attempt: current.review.key.attempt_id.clone(),
+                state: "ready",
+                proposal: WireProposal {
+                    id: proposal.clone(), summary: current.review.summary.clone(), confirmed: true,
+                    paths: wire_paths(current.review.changed_paths, current.review.checkout.root_path),
+                },
+            })
         },
         "complete" => {
             let attempt = input.attempt ?? fail host_blood.projects.onboarding.Error.InvalidRequest
-            let review = host_blood.projects.onboarding.saved_review(path, id, true)?
-            if review.key.attempt_id != attempt { fail host_blood.projects.onboarding.Error.StaleAttempt }
-            let proposal = review.key.proposal_id.clone()
-            let approved = host_blood.projects.onboarding.confirm(host_blood.projects.onboarding.ReviewCandidate {
-                proposal_id: proposal, review,
-            })?
-            match host_blood.projects.onboarding.complete(approved)? {
-                .Applied { commit_oid } => iroh_reply(200, OnboardingCompletion { status: "applied", commit_oid }),
-                .AlreadyApplied { commit_oid } => iroh_reply(200, OnboardingCompletion { status: "already_applied", commit_oid }),
-                .Conflict { paths } => iroh_reply(409, OnboardingConflict { paths }),
+            let saved = host_blood.projects.onboarding.MissionStore.review(id) catch { _ => fail .StoreUnavailable }
+            let .Some(current) = saved else { fail .StaleProposal }
+            if current.review.key.attempt_id != attempt { fail .StaleAttempt }
+            if !current.confirmed { fail .StaleProposal }
+            let proposal = WireProposal {
+                id: current.review.key.proposal_id.clone(), summary: current.review.summary.clone(), confirmed: true,
+                paths: wire_paths(current.review.changed_paths, current.review.checkout.root_path),
+            }
+            match current.commit_oid.clone() {
+                .Some(commit_oid) => iroh_reply(200, OnboardingCompletion {
+                    mission_id: id.clone(), attempt: attempt.clone(), state: "done",
+                    status: "already_applied", commit_oid: commit_oid, proposal: proposal.clone(),
+                }),
+                .None => {
+                    let approved = host_blood.projects.onboarding.confirm(host_blood.projects.onboarding.ReviewCandidate {
+                        proposal_id: proposal.id.clone(), review: current.review.clone(),
+                    })?
+                    let key = current.review.key.clone()
+                    match host_blood.projects.onboarding.complete(approved)? {
+                        .Applied { commit_oid } => {
+                            let _ = host_blood.projects.onboarding.MissionStore.record_completion(key, commit_oid)?
+                            iroh_reply(200, OnboardingCompletion {
+                                mission_id: id.clone(), attempt: attempt.clone(), state: "done",
+                                status: "applied", commit_oid: commit_oid, proposal: proposal.clone(),
+                            })
+                        },
+                        .AlreadyApplied { commit_oid } => {
+                            let _ = host_blood.projects.onboarding.MissionStore.record_completion(key, commit_oid)?
+                            iroh_reply(200, OnboardingCompletion {
+                                mission_id: id.clone(), attempt: attempt.clone(), state: "done",
+                                status: "already_applied", commit_oid: commit_oid, proposal: proposal.clone(),
+                            })
+                        },
+                        .Conflict { paths } => iroh_reply(409, OnboardingConflict { paths: paths }),
+                    }
+                },
             }
         },
         _ => iroh_error(400, "invalid_request"),
@@ -173,12 +623,82 @@ priv fn capture_fixture_review(session: host_blood.projects.onboarding.Session, 
     fail .UnknownProject
 }
 
+/// Test and dispatch seam: `GET /v1/missions/{id}` by method and path.
+pub fn onboarding_mission_read(method: str, path: str) -> str needs { host_blood.projects.onboarding.MissionStore, host_blood.projects.Store } {
+    mission_read(IrohRoute { method: method.clone(), path: path.clone() })
+}
+
+/// Test and dispatch seam: `GET /v1/missions/{id}/git` by method and path.
+pub fn onboarding_mission_git(method: str, path: str) -> str needs { host_blood.projects.onboarding.MissionStore, host_blood.projects.Store } {
+    mission_git(IrohRoute { method: method.clone(), path: path.clone() })
+}
+
+/// Test and dispatch seam: `GET /v1/chat-stream/onboarding/{id}` by method and path.
+pub fn onboarding_activity_read(method: str, path: str) -> str needs { host_blood.projects.onboarding.MissionStore } {
+    onboarding_activity(IrohRoute { method: method.clone(), path: path.clone() })
+}
+
+/// Test and dispatch seam: one Mission's reference session body.
+pub fn onboarding_session_read(mission_id: str) -> str needs { host_blood.projects.onboarding.MissionStore } {
+    mission_session(mission_id)
+}
+
+/// Test and dispatch seam: decode a Mission action body and run it through the coordinator.
+///
+/// The integration owner's dispatch supplies the services; a refusal is always a wire error
+/// object, never an unhandled failure.
+pub fn onboarding_action_wire(path: str, mission_id: str, project_route: bool, configured: Option<host_blood.agents.Selection>, body: str) -> str needs {
+    host_blood.projects.onboarding.Store, host_blood.projects.onboarding.MissionStore,
+    host_blood.projects.Store, host_blood.agents.Adapter, host_blood.projects.onboarding.Review,
+    std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Fs
+} {
+    let input = std.json.decode<OnboardingAction>(body) ?? return iroh_error(400, "invalid_request")
+    onboarding_action(path, mission_id, project_route, configured, input) catch {
+        error => onboarding_error(error),
+    }
+}
+
+priv fn managed_prepare(id: str, configured: Option<host_blood.agents.Selection>, mode: Option<host_blood.projects.onboarding.PermissionMode>) -> str needs {
+    host_blood.projects.onboarding.Store, host_blood.projects.onboarding.MissionStore,
+    host_blood.projects.Store, host_blood.projects.onboarding.Review, host_blood.agents.Adapter,
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, host_blood.projects.CheckoutResolver
+} {
+    let root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? return iroh_error(503, "store_unavailable")
+    let session = host_blood.projects.onboarding.prepare(configured, host_blood.projects.onboarding.PrepareRequest {
+        project_id: id.clone(), permission_mode: mode,
+    }) catch { error => return onboarding_error(error) }
+    provide { host_blood.projects.onboarding.DraftRoot.Configured(root), host_blood.projects.onboarding.Worktree.Host } {
+        let _ = host_blood.projects.onboarding.ensure_draft(session) catch { error => return onboarding_error(error) }
+    }
+    project_session_reply(id)
+}
+
+priv fn execute_onboarding_script(path: str, scope: host_blood.codemode.RunScope, code: str) -> bool needs {
+    host_blood.projects.onboarding.Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
+} {
+    let root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? return false
+    let helper = std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER") ?? return false
+    provide {
+        host_blood.projects.onboarding.MissionStore.Sqlite(path),
+        host_blood.projects.onboarding.DraftRoot.Configured(root), host_blood.projects.onboarding.Worktree.Host,
+        host_blood.projects.onboarding.Review.Git, host_blood.projects.onboarding.CodeModeTools(path),
+        host_blood.projects.GitCheckoutResolver,
+        host_blood.codemode.NoCancellation, host_blood.codemode.ProcessRuntime(helper)
+    } {
+        let out = host_blood.codemode.Runtime.execute(host_blood.codemode.Script {
+            scope: scope.clone(),
+            code: code.clone(), tools: ["onboarding.ready"], timeout_ms: 2000,
+        }) ?? return false
+        out.ok
+    }
+}
+
 priv fn onboarding_db() -> Option<str> needs { std.sys.Env } {
-    if std.sys.Env.var("SAKTI_BLOOD_ONBOARDING_FIXTURE_DRAFT").is_none() { return .None }
+    if std.sys.Env.var("SAKTI_BLOOD_DATA_DIR").is_none() && std.sys.Env.var("SAKTI_BLOOD_ONBOARDING_FIXTURE_DRAFT").is_none() { return .None }
     std.sys.Env.var("SAKTI_BLOOD_PLAN_DB")
 }
 
-priv fn onboarding_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn onboarding_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if onboarding_db().is_none() { return 0 }
     provide { host_blood.projects.onboarding.Store.Sqlite(path) } {
         if recover {
@@ -203,6 +723,14 @@ priv fn onboarding_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, st
                 match host_blood.projects.onboarding.pump(mut run, 100) {
                     .Unavailable => return -1,
                     .Finished(_) => return 1,
+                    .CodeMode(code) => {
+                        let scope = host_blood.codemode.RunScope { mission_id: mission.clone(), attempt_id: attempt.clone() }
+                        if !execute_onboarding_script(path, scope, code) {
+                            let result = host_blood.projects.onboarding.finish_step(run, .Failed, .Some("codemode_failed"))
+                            if result is .Unavailable { return -1 }
+                            return 1
+                        }
+                    },
                     _ => (),
                 }
             }

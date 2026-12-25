@@ -1,0 +1,150 @@
+namespace host_blood.codemode
+
+/// The fake-ACP smoke driver for the combined test. It runs real JavaScript in the pinned
+/// PsychoScript runtime, binds only `onboarding.ready` for the active turn, and prints what the
+/// coordinator would record. Every OS-facing step stays on the Host side of the dispatcher:
+/// the script itself can reach no filesystem, process or network service.
+pub const ACTIVE_MISSION: str = "11111111-1111-4111-8111-111111111111"
+pub const ACTIVE_ATTEMPT: str = "22222222-2222-4222-8222-222222222222"
+pub const STALE_ATTEMPT: str = "33333333-3333-4333-8333-333333333333"
+
+pub fn fake_changed_files() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("AGENTS.md")
+    out.push(".agents/sakti.json")
+    out
+}
+
+pub const DEMO_SCRIPT: str = """
+const review = await onboarding_ready({
+  summary: "Add the setup scripts the user approved.",
+  captain_handoff: "Ready for the Captain to review the draft.",
+  workflow_skills: [[], ["specify"], ["build"], ["verify"]],
+});
+return { ready: review.ready, status: review.status, files: review.changed_files };
+"""
+
+pub const VALIDATE_ONLY_SCRIPT: str = """
+const review = await onboarding_ready({
+  summary: "Validate the draft without staging it.",
+  captain_handoff: "Nothing staged yet.",
+  workflow_skills: [[], [], [], []],
+  validate_only: true,
+});
+return { ready: review.ready, status: review.status };
+"""
+
+pub const STALE_SCRIPT: str = """
+const review = await onboarding_ready({
+  summary: "Stage a review from a turn that already ended.",
+  captain_handoff: "This must never reach the review.",
+  workflow_skills: [[], [], [], []],
+});
+return { ready: review.ready, status: review.status };
+"""
+
+pub fn scope_for(mission: str, attempt: str) -> RunScope {
+    RunScope { mission_id: mission.clone(), attempt_id: attempt.clone() }
+}
+
+pub fn active_scope() -> RunScope {
+    scope_for(ACTIVE_MISSION, ACTIVE_ATTEMPT)
+}
+
+/// The catalog the Host issues for one Onboarding turn.
+pub fn onboarding_catalog() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("onboarding.ready")
+    out
+}
+
+/// The `ReviewGate` the coordinator stages through. It holds the changed files the Host
+/// computed and records nothing durable, so a test can assert on the reply alone.
+pub layer FakeReviewGate(files: Vec<str>, stage_scope: RunScope): ReviewGate {
+    fn inspect(_scope: RunScope) -> Vec<str> {
+        files.clone()
+    }
+    fn stage(scope: RunScope, intent: ReadyIntent) -> Vec<str> fails { StageError } {
+        if stale(scope, stage_scope) {
+            fail .StaleAttempt
+        }
+        if files.len() == 0u64 && !intent.allow_no_changes {
+            fail .NoChanges
+        }
+        files.clone()
+    }
+}
+
+fn stage_attempt(decided: bool, scope: RunScope, active: RunScope, intent: ReadyIntent) -> Result<str, StageError> {
+    provide { FakeReviewGate(fake_changed_files(), active) } {
+        try decide(TurnDecision { decided: decided }, scope, active, intent)
+    }
+}
+
+/// A dispatcher standing in for the coordinator: it validates the intent exactly as the Rust
+/// handler does, refuses a scope that is not the active attempt, and reports the decision
+/// instead of touching a database or Git. `decided` models a turn that already staged a review.
+pub layer FakeCoordinator(active: RunScope, decided: bool): ToolDispatcher needs { std.sys.Stdio } {
+    fn invoke(scope: RunScope, call: ToolCall) -> ToolReply {
+        if call.name != "onboarding.ready" {
+            return ToolReply {
+                ok: false,
+                result_json: "{\"code\":\"precondition_failed\",\"reason\":\"Unknown onboarding binding.\"}",
+            }
+        }
+        if stale(scope, active) {
+            return ToolReply {
+                ok: true,
+                result_json: rejected("This onboarding turn is no longer the active turn, so no review was staged."),
+            }
+        }
+        let parsed: Result<ReadyIntent, ReadyError> = try parse_ready_intent(call.args_json)
+        let intent: ReadyIntent = match parsed {
+            .Ok(v) => v,
+            .Err(e) => return ToolReply { ok: true, result_json: rejected(ReadyError.reason(e)) },
+        }
+        let checked: Result<(), ReadyError> = try intent.validate()
+        match checked {
+            .Ok(_) => {}
+            .Err(e) => return ToolReply { ok: true, result_json: rejected(ReadyError.reason(e)) },
+        }
+        let decided_now: Result<str, StageError> = stage_attempt(decided, scope, active, intent)
+        let reply: str = match decided_now {
+            .Ok(text) => text,
+            .Err(.StaleAttempt) => rejected("This onboarding turn is no longer the active turn, so no review was staged."),
+            .Err(.NoChanges) => rejected("No Git changes. Only pass allow_no_changes for an explicit user choice to keep the existing setup."),
+            .Err(.AlreadyStaged) => already_staged("A review was already staged this turn. This call did not replace it."),
+            .Err(.Unavailable) => rejected("The onboarding draft is unavailable."),
+        }
+        ToolReply { ok: true, result_json: reply.clone() }
+    }
+}
+
+/// Runs one script on a disposable runtime and prints the line the combined test asserts on.
+/// Runs one script on a disposable runtime and prints the line the combined test asserts on.
+pub fn report(label: str, script: str, scope: RunScope) needs { Runtime, Cancellation, std.sys.Clock, std.sys.Stdio } {
+    let tools: Vec<str> = onboarding_catalog()
+    let run: Script = Script {
+        scope: scope.clone(),
+        code: script.clone(),
+        tools: tools,
+        timeout_ms: 15_000u64,
+    }
+    let result: RunReport = run_one(run)
+    std.sys.Stdio.eprintln("${label}: ${FinishStatus.tag(result.status)} ${result.result_json}")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let active: RunScope = active_scope()
+    let tools: Vec<str> = onboarding_catalog()
+    let limits: RuntimeLimits = limits_default()
+    provide { Psychoscript(tools.clone(), limits), FakeCoordinator(active.clone(), false), NoCancellation, std.sys.Clock.Live } {
+        report("staged", DEMO_SCRIPT, active)
+        report("validate_only", VALIDATE_ONLY_SCRIPT, active)
+        report("stale", STALE_SCRIPT, scope_for(ACTIVE_MISSION, STALE_ATTEMPT))
+    }
+    provide { Psychoscript(tools.clone(), limits), FakeCoordinator(active.clone(), true), NoCancellation, std.sys.Clock.Live } {
+        report("already_staged", DEMO_SCRIPT, active)
+    }
+    0u8
+}

@@ -168,7 +168,7 @@ priv fn plan_run(request_id: str) -> i32 needs { host_blood.plan.Store, std.sys.
 
 @export("sakti_iroh_plan_tick")
 pub fn iroh_plan_tick(recover: u8) -> i32 {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
         let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return 0
         let status = plan_tick(path, recover != 0)
         if status != 0 { return status }

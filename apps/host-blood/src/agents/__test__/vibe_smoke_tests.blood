@@ -58,6 +58,7 @@ test "vibe smoke (opt-in): fresh session streams text and completes" {
                     .TextDelta(delta) => received.push(delta),
                     .Completed => finished = true,
                     .Pending => (),
+                    .CodeMode(_) => (),
                 }
                 reads += 1
             }

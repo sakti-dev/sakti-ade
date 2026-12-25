@@ -1,0 +1,197 @@
+namespace host_blood.codemode
+
+// The wire between the Host and one disposable helper process is verified at its boundary: the
+// frame codec, the ledger that keeps call correlation, and the deadline and cancellation that
+// bound a run. A scripted transport stands in for a real pipe, so a malformed or truncated
+// reply is exercised exactly as the Host would see it.
+
+priv fn frame_scope() -> RunScope {
+    RunScope { mission_id: "mission-1", attempt_id: "attempt-1" }
+}
+
+/// A pipe holding exactly the frames a test scripts, in order.
+layer Scripted(lines: Vec<str>): Transport {
+    fn next(at: u64) -> Option<str> fails { RuntimeError } {
+        lines.get_cloned(at)
+    }
+    fn send(_at: u64, text: str) fails { RuntimeError } {
+        let _ = text
+        ()
+    }
+}
+
+layer AlwaysCancelled: Cancellation {
+    fn requested(_scope: RunScope) -> bool { true }
+}
+
+priv fn scripted(lines: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lines { out.push(line.clone()) }
+    out
+}
+
+test "frame: an eval frame carries the code, the catalog and the deadline" {
+    let frame: HostFrame = parse_host_frame("{\"type\":\"eval\",\"code\":\"return 1\",\"tools\":[\"onboarding.ready\"],\"timeout_ms\":2500}")?
+    match frame {
+        .Eval { code, tools, timeout_ms } => {
+            assert code == "return 1"
+            assert tools.len() == 1u64
+            assert tools[0u64] == "onboarding.ready"
+            assert timeout_ms == 2500u64
+        }
+        _ => assert false,
+    }
+}
+
+test "frame: a tool result keeps its call id and structured error" {
+    let frame: HostFrame = parse_host_frame("{\"type\":\"tool_result\",\"call_id\":7,\"ok\":false,\"result_json\":\"{\\\"code\\\":\\\"precondition_failed\\\"}\"}")?
+    match frame {
+        .ToolResult { call_id, ok, result_json } => {
+            assert call_id == 7u64
+            assert !ok
+            assert result_json.contains("precondition_failed")
+        }
+        _ => assert false,
+    }
+}
+
+test "frame: malformed, truncated and unknown frames are refused, not guessed" {
+    assert try { parse_host_frame("{\"type\":\"eval\",\"code\":1,\"tools\":[],\"timeout_ms\":1}")? } is .Err
+    assert try { parse_host_frame("{\"type\":\"eval\",\"code\":\"x\",\"tools\":[],}")? } is .Err
+    assert try { parse_host_frame("not json")? } is .Err
+    assert try { parse_host_frame("[]")? } is .Err
+    assert try { parse_host_frame("{\"type\":\"surprise\"}")? } is .Err
+    assert try { parse_host_frame("{\"type\":\"tool_result\",\"call_id\":\"7\",\"ok\":true,\"result_json\":\"\"}")? } is .Err
+    assert try { parse_helper_frame("{\"type\":\"finished\",\"status\":\"almost\",\"result_json\":\"\"}")? } is .Err
+    assert try { parse_helper_frame("{\"type\":\"tool_call\",\"call_id\":1,\"name\":\"onboarding.ready\"}")? } is .Err
+}
+
+test "frame: helper frames round-trip through the Host's parser" {
+    let call: str = tool_call_frame(3u64, "onboarding.ready", "{\"summary\":\"s\"}")
+    match parse_helper_frame(call)? {
+        .ToolCall { call_id, name, args_json } => {
+            assert call_id == 3u64
+            assert name == "onboarding.ready"
+            assert args_json == "{\"summary\":\"s\"}"
+        }
+        _ => assert false,
+    }
+    let done: str = finished_frame(.TimedOut, "{}")
+    match parse_helper_frame(done)? {
+        .Finished { status, result_json } => {
+            assert FinishStatus.tag(status) == "timed_out"
+            assert result_json == "{}"
+        }
+        _ => assert false,
+    }
+    let reply: str = tool_result_frame(3u64, ToolReply { ok: true, result_json: "{\"ready\":true}" })
+    assert reply.contains("\"call_id\":3")
+    assert reply.contains("\"ok\":true")
+}
+
+test "frame: the frame cap is the one the QuickJS helper enforced" {
+    // A frame longer than the cap cannot be built cheaply here without a large buffer, so the
+    // cap itself is asserted and a small frame still parses.
+    assert MAX_FRAME_BYTES == 8u64 * 1024u64 * 1024u64
+    assert try { parse_host_frame("{\"type\":\"abort\",\"reason\":\"stop\"}")? } is .Ok
+}
+
+test "call: a reply with the same id is the call's answer" {
+    let lines: Vec<str> = scripted([tool_result_frame(1u64, ToolReply { ok: true, result_json: "{\"ready\":true}" })])
+    let reply: ToolReply = provide { Scripted(lines), NoCancellation } {
+        let calls: Calls = calls_with_limit(8u64)
+        serve_call(mut calls, frame_scope(), "onboarding.ready", "{}")?
+    }
+    assert reply.ok
+    assert reply.result_json == "{\"ready\":true}"
+}
+
+test "call: the wire frame the Host wrote carries the catalog name and args" {
+    let lines: Vec<str> = scripted([tool_result_frame(1u64, ToolReply { ok: true, result_json: "{}" })])
+    let sent: str = provide { Scripted(lines), NoCancellation } {
+        let calls: Calls = calls_with_limit(8u64)
+        let (trace, _reply) = serve_call_traced(mut calls, frame_scope(), "onboarding.ready", "{\"summary\":\"s\"}")?
+        trace.sent
+    }
+    match parse_helper_frame(sent)? {
+        .ToolCall { call_id, name, args_json } => {
+            assert call_id == 1u64
+            assert name == "onboarding.ready"
+            assert args_json == "{\"summary\":\"s\"}"
+        }
+        _ => assert false,
+    }
+}
+
+test "call: a reply for another id is a protocol fault, never a guess" {
+    let lines: Vec<str> = scripted([tool_result_frame(2u64, ToolReply { ok: true, result_json: "{}" })])
+    let reply: Result<ToolReply, RuntimeError> = provide { Scripted(lines), NoCancellation } {
+        let fresh_calls: Calls = calls_with_limit(8u64)
+        try serve_call(mut fresh_calls, frame_scope(), "onboarding.ready", "{}")
+    }
+    assert reply is .Err(.InvalidFrame)
+}
+
+test "call: a malformed or truncated reply keeps the structured error" {
+    let bad: Vec<str> = scripted(["{\"type\":\"tool_result\","])
+    let bad_reply: Result<ToolReply, RuntimeError> = provide { Scripted(bad), NoCancellation } {
+        let fresh_calls: Calls = calls_with_limit(8u64)
+        try serve_call(mut fresh_calls, frame_scope(), "onboarding.ready", "{}")
+    }
+    assert bad_reply is .Err(.InvalidFrame)
+    let eof: Vec<str> = []
+    let eof_reply: Result<ToolReply, RuntimeError> = provide { Scripted(eof), NoCancellation } {
+        let fresh_calls: Calls = calls_with_limit(8u64)
+        try serve_call(mut fresh_calls, frame_scope(), "onboarding.ready", "{}")
+    }
+    assert eof_reply is .Err(.Unavailable)
+}
+
+test "call: an abort frame ends the call as cancelled" {
+    let lines: Vec<str> = scripted(["{\"type\":\"abort\",\"reason\":\"turn stopped\"}"])
+    let reply: Result<ToolReply, RuntimeError> = provide { Scripted(lines), NoCancellation } {
+        let fresh_calls: Calls = calls_with_limit(8u64)
+        try serve_call(mut fresh_calls, frame_scope(), "onboarding.ready", "{}")
+    }
+    assert reply is .Err(.Cancelled)
+}
+
+test "call: a cancelled turn never sends a call" {
+    let lines: Vec<str> = scripted([tool_result_frame(1u64, ToolReply { ok: true, result_json: "{}" })])
+    let reply: Result<ToolReply, RuntimeError> = provide { Scripted(lines), AlwaysCancelled } {
+        let fresh_calls: Calls = calls_with_limit(8u64)
+        try serve_call(mut fresh_calls, frame_scope(), "onboarding.ready", "{}")
+    }
+    assert reply is .Err(.Cancelled)
+}
+
+test "call: the ledger bounds the run and refuses a call past its budget" {
+    let ledger: Calls = calls_with_limit(1u64)
+    let first: Option<u64> = ledger.spend()
+    assert first == .Some(1u64)
+    let second: Option<u64> = ledger.spend()
+    assert second is .None
+    let lines: Vec<str> = scripted([tool_result_frame(1u64, ToolReply { ok: true, result_json: "{}" })])
+    let reply: Result<ToolReply, RuntimeError> = provide { Scripted(lines), NoCancellation } {
+        let spent: Calls = calls_with_limit(0u64)
+        try serve_call(mut spent, frame_scope(), "onboarding.ready", "{}")
+    }
+    assert reply is .Err(.Unavailable)
+}
+
+test "deadline: a zero budget is expired and a live one has time left" {
+    provide { std.sys.Clock.Live } {
+        let expired: Deadline = deadline_in(0u64)
+        assert expired.expired()
+        assert expired.remaining_ms() == 0u64
+        let live: Deadline = deadline_in(60_000u64)
+        assert !live.expired()
+    }
+}
+
+test "deadline: a host-reported failure maps to the status the Host records" {
+    assert FinishStatus.tag(RuntimeError.status(.TimedOut)) == "timed_out"
+    assert FinishStatus.tag(RuntimeError.status(.Cancelled)) == "cancelled"
+    assert FinishStatus.tag(RuntimeError.status(.InvalidFrame)) == "invalid_reply"
+    assert FinishStatus.tag(RuntimeError.status(.Unavailable)) == "failed"
+}

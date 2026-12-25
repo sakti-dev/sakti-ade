@@ -1,0 +1,84 @@
+namespace host_blood.codemode
+
+/// Scope is supplied by the Host for each run, independently of script arguments.
+@derive(std.Json)
+pub struct RunScope {
+    pub mission_id: str,
+    pub attempt_id: str,
+}
+
+pub struct Script {
+    pub scope: RunScope,
+    pub code: str,
+    pub tools: Vec<str>,
+    pub timeout_ms: u64,
+}
+
+@derive(std.Json)
+pub struct ToolCall {
+    pub call_id: u64,
+    pub name: str,
+    pub args_json: str,
+}
+
+@derive(std.Json)
+pub struct ToolReply {
+    pub ok: bool,
+    pub result_json: str,
+}
+
+@derive(Copy)
+pub enum RuntimeError {
+    Unavailable,
+    InvalidFrame,
+    TimedOut,
+    Cancelled,
+}
+
+pub struct Outcome {
+    pub ok: bool,
+    pub result_json: str,
+}
+
+/// Why a helper run ended. Mirrors `FinishStatus` in `crates/codemode-helper/src/ipc.rs`.
+@derive(Copy)
+pub enum FinishStatus {
+    Completed,
+    Failed,
+    TimedOut,
+    Cancelled,
+    InvalidReply,
+}
+
+/// The budgets the Host issues for one script. A zero field means "no Host-side limit";
+/// the VM keeps its own default for anything left at zero.
+@derive(Copy)
+pub struct RuntimeLimits {
+    pub timeout_ms: u64,
+    pub memory_limit_bytes: u64,
+    pub stack_limit_bytes: u64,
+    pub max_total_calls: u64,
+    pub max_result_bytes: u64,
+}
+
+pub fn limits_default() -> RuntimeLimits {
+    RuntimeLimits {
+        timeout_ms: 60_000u64,
+        memory_limit_bytes: 128u64 * 1024u64 * 1024u64,
+        stack_limit_bytes: 512u64 * 1024u64,
+        max_total_calls: 128u64,
+        max_result_bytes: 4u64 * 1024u64 * 1024u64,
+    }
+}
+
+pub service ToolDispatcher {
+    fn invoke(scope: RunScope, call: ToolCall) -> ToolReply
+}
+
+pub service Cancellation {
+    fn requested(scope: RunScope) -> bool
+}
+
+pub service Runtime {
+    fn execute(script: Script) -> Outcome fails { RuntimeError }
+}

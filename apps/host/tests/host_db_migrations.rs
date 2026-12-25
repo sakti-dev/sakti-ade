@@ -339,6 +339,142 @@ async fn plan_writer_migration_upgrades_a_pre_migration_database() {
     assert_eq!(schema(&mut case.db().await).await, upgraded);
 }
 
+const ONBOARDING_STORAGE_MIGRATION: &str = "20261225163216_blood_onboarding_storage.sql";
+
+/// The Rust Onboarding document a released Host leaves for one Project.
+const RUST_ONBOARDING_DOCUMENT: &str = r#"{"permission_mode":"full_access","state":"ready","attempt":"legacy-attempt","history":[],"workflow":[[{"id":"grilling","name":"grilling"}],[],[],[]]}"#;
+
+async fn table_ddl(db: &mut SqliteConnection, name: &str) -> String {
+    let ddl: Option<String> =
+        sqlx::query_scalar("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?")
+            .bind(name)
+            .fetch_optional(db)
+            .await
+            .unwrap();
+    ddl.unwrap_or_else(|| panic!("missing table {name}"))
+}
+
+async fn onboarding_migration_applied(db: &mut SqliteConnection) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM __reylo_migrations WHERE name=?")
+        .bind(ONBOARDING_STORAGE_MIGRATION)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+async fn assert_integrity(db: &mut SqliteConnection) {
+    assert!(
+        sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
+            .fetch_one(db)
+            .await
+            .unwrap()
+            .eq_ignore_ascii_case("ok")
+    );
+}
+
+#[tokio::test]
+async fn fresh_host_migrates_the_onboarding_storage_schema() {
+    let case = Case::empty();
+    let mut host = case.launch();
+    host.ready().await;
+    host.stop().await;
+
+    let mut db = case.db().await;
+    for name in ["blood_onboarding", "blood_onboarding_managed"] {
+        assert!(
+            table_ddl(&mut db, name).await.ends_with(") STRICT"),
+            "{name} keeps the STRICT table it was declared with"
+        );
+    }
+    assert_eq!(onboarding_migration_applied(&mut db).await, 1);
+    assert_integrity(&mut db).await;
+}
+
+#[tokio::test]
+async fn onboarding_storage_migration_preserves_rust_onboarding_data() {
+    let case = Case::empty();
+    let mut host = case.launch();
+    host.ready().await;
+    host.stop().await;
+
+    // The released Host records the Mission identity, the Rust Onboarding
+    // document, and the permission mode a user chose.
+    let mut db = case.db().await;
+    sqlx::raw_sql(
+        "INSERT INTO projects(project_id,name,root_path,common_dir)
+         VALUES('project-onboarding','Setup','/tmp/setup','/tmp/setup/.git');
+         INSERT INTO onboarding_missions(mission_id,project_id)
+         VALUES('mission-onboarding','project-onboarding');",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO project_onboarding(project_id,document) VALUES(?,?)")
+        .bind("project-onboarding")
+        .bind(RUST_ONBOARDING_DOCUMENT)
+        .execute(&mut db)
+        .await
+        .unwrap();
+
+    // Rebuild the schema the previous release tracked: no Blood Onboarding
+    // tables and no record of the migration that adds them.
+    sqlx::raw_sql("DROP TABLE blood_onboarding_managed; DROP TABLE blood_onboarding;")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM __reylo_migrations WHERE name=?")
+        .bind(ONBOARDING_STORAGE_MIGRATION)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let before = schema(&mut db).await;
+    assert!(!before.contains_key("table:blood_onboarding"));
+    assert!(!before.contains_key("table:blood_onboarding_managed"));
+    db.close().await.unwrap();
+
+    let mut host = case.launch();
+    host.ready().await;
+    host.stop().await;
+
+    let mut db = case.db().await;
+    for name in ["blood_onboarding", "blood_onboarding_managed"] {
+        table_ddl(&mut db, name).await;
+        assert_eq!(onboarding_migration_applied(&mut db).await, 1);
+    }
+    // The Rust Mission, its document, and its permission mode survive untouched.
+    let document: String = sqlx::query_scalar(
+        "SELECT document FROM project_onboarding WHERE project_id='project-onboarding'",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(document, RUST_ONBOARDING_DOCUMENT);
+    let mode: String = sqlx::query_scalar(
+        "SELECT json_extract(document,'$.permission_mode')
+         FROM project_onboarding WHERE project_id='project-onboarding'",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(mode, "full_access");
+    let missions: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM onboarding_missions WHERE project_id='project-onboarding'",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(missions, 1);
+    assert_integrity(&mut db).await;
+    let upgraded = schema(&mut db).await;
+    db.close().await.unwrap();
+
+    // Repeated startup leaves data and schema stable.
+    let mut host = case.launch();
+    host.ready().await;
+    host.stop().await;
+    assert_eq!(schema(&mut case.db().await).await, upgraded);
+}
+
 #[tokio::test]
 async fn migrated_lifecycle_insert_inherits_the_mission_permission_mode() {
     let case = Case::empty();

@@ -1,0 +1,204 @@
+namespace host_blood.codemode
+
+/// One frame per line on a disposable helper's pipe, matching the framing rules of
+/// `crates/codemode-helper/src/ipc.rs`: UTF-8 JSON, LF separated, a bounded size, and a
+/// clean EOF that is distinct from a truncated or malformed frame.
+pub const MAX_FRAME_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 60_000u64
+
+pub enum HostFrame {
+    Eval { code: str, tools: Vec<str>, timeout_ms: u64 }
+    ToolResult { call_id: u64, ok: bool, result_json: str }
+    Abort { reason: str }
+}
+
+pub enum HelperFrame {
+    ToolCall { call_id: u64, name: str, args_json: str }
+    Finished { status: FinishStatus, result_json: str }
+}
+
+/// The pipe a helper process is started with. `next(at)` yields the `at`-th Host frame, so the
+/// same call path runs over a real pipe (which ignores `at`) and over a scripted fake; `.None`
+/// is a clean EOF. `send(at, text)` writes the `at`-th helper frame.
+pub service Transport {
+    fn next(at: u64) -> Option<str> fails { RuntimeError }
+    fn send(at: u64, text: str) fails { RuntimeError }
+}
+
+// JSON helpers: `std.json.Cursor` reports `std.json.Bad` for a mistyped or missing member, and
+// every one of those is the same wire fault here.
+
+priv fn c_kind(c: std.json.Cursor) -> std.json.Kind fails { RuntimeError } {
+    c.kind() catch { std.json.Bad { .. } => fail .InvalidFrame }
+}
+
+priv fn c_opt_str(c: std.json.Cursor, key: str) -> Option<str> fails { RuntimeError } {
+    c.opt_str(key) catch { std.json.Bad { .. } => fail .InvalidFrame }
+}
+
+priv fn c_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> fails { RuntimeError } {
+    c.opt_u64(key) catch { std.json.Bad { .. } => fail .InvalidFrame }
+}
+
+priv fn c_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> fails { RuntimeError } {
+    c.opt_bool(key) catch { std.json.Bad { .. } => fail .InvalidFrame }
+}
+
+priv fn c_opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { RuntimeError } {
+    c.opt_field(key) catch { std.json.Bad { .. } => fail .InvalidFrame }
+}
+
+priv fn c_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> fails { RuntimeError } {
+    c.next_elem() catch { std.json.Bad { .. } => fail .InvalidFrame }
+}
+
+priv fn c_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> fails { RuntimeError } {
+    c.next_field() catch { std.json.Bad { .. } => fail .InvalidFrame }
+}
+
+priv fn c_as_str(c: std.json.Cursor) -> str fails { RuntimeError } {
+    c.as_str() catch { std.json.Bad { .. } => fail .InvalidFrame }
+}
+
+pub fn FinishStatus.tag(s: FinishStatus) -> str {
+    match s {
+        .Completed => "completed",
+        .Failed => "failed",
+        .TimedOut => "timed_out",
+        .Cancelled => "cancelled",
+        .InvalidReply => "invalid_reply",
+    }
+}
+
+pub fn finish_status(tag: str) -> Option<FinishStatus> {
+    if tag == "completed" { .Some(.Completed) }
+    else if tag == "failed" { .Some(.Failed) }
+    else if tag == "timed_out" { .Some(.TimedOut) }
+    else if tag == "cancelled" { .Some(.Cancelled) }
+    else if tag == "invalid_reply" { .Some(.InvalidReply) }
+    else { .None }
+}
+
+priv fn need_str(c: std.json.Cursor, key: str) -> str fails { RuntimeError } {
+    match c_opt_str(c, key)? {
+        .Some(v) => v,
+        .None => fail .InvalidFrame,
+    }
+}
+
+priv fn need_u64(c: std.json.Cursor, key: str) -> u64 fails { RuntimeError } {
+    match c_opt_u64(c, key)? {
+        .Some(v) => v,
+        .None => fail .InvalidFrame,
+    }
+}
+
+priv fn need_bool(c: std.json.Cursor, key: str) -> bool fails { RuntimeError } {
+    match c_opt_bool(c, key)? {
+        .Some(v) => v,
+        .None => fail .InvalidFrame,
+    }
+}
+
+priv fn need_text_list(c: std.json.Cursor, key: str) -> Vec<str> fails { RuntimeError } {
+    let col: std.json.Cursor = match c_opt_field(c, key)? {
+        .Some(v) => v,
+        .None => fail .InvalidFrame,
+    }
+    if c_kind(col)? != .Array {
+        fail .InvalidFrame
+    }
+    let out: Vec<str> = []
+    let it: std.json.Cursor = col
+    loop {
+        match c_next_elem(mut it)? {
+            .Some(elem) => {
+                if c_kind(elem)? != .Str {
+                    fail .InvalidFrame
+                }
+                out.push(c_as_str(elem)?)
+            }
+            .None => break,
+        }
+    }
+    out
+}
+
+/// A Host-to-helper frame. A missing, mistyped or unknown member is `InvalidFrame`.
+pub fn parse_host_frame(text: str) -> HostFrame fails { RuntimeError } {
+    let src: Vec<u8> = std.bytes.of_str(text)
+    let c: std.json.Cursor = std.json.Cursor.new(src)
+    if c_kind(c)? != .Object {
+        fail .InvalidFrame
+    }
+    let tag: str = need_str(c, "type")?
+    if tag == "eval" {
+        HostFrame.Eval {
+            code: need_str(c, "code")?,
+            tools: need_text_list(c, "tools")?,
+            timeout_ms: need_u64(c, "timeout_ms")?,
+        }
+    } else if tag == "tool_result" {
+        HostFrame.ToolResult {
+            call_id: need_u64(c, "call_id")?,
+            ok: need_bool(c, "ok")?,
+            result_json: need_str(c, "result_json")?,
+        }
+    } else if tag == "abort" {
+        HostFrame.Abort { reason: need_str(c, "reason")? }
+    } else {
+        fail .InvalidFrame
+    }
+}
+
+/// A helper-to-Host frame. An unknown finish status is `InvalidFrame`, not a silent default.
+pub fn parse_helper_frame(text: str) -> HelperFrame fails { RuntimeError } {
+    let src: Vec<u8> = std.bytes.of_str(text)
+    let c: std.json.Cursor = std.json.Cursor.new(src)
+    if c_kind(c)? != .Object {
+        fail .InvalidFrame
+    }
+    let tag: str = need_str(c, "type")?
+    if tag == "tool_call" {
+        HelperFrame.ToolCall {
+            call_id: need_u64(c, "call_id")?,
+            name: need_str(c, "name")?,
+            args_json: need_str(c, "args_json")?,
+        }
+    } else if tag == "finished" {
+        let status: FinishStatus = match finish_status(need_str(c, "status")?) {
+            .Some(s) => s,
+            .None => fail .InvalidFrame,
+        }
+        HelperFrame.Finished { status: status, result_json: need_str(c, "result_json")? }
+    } else {
+        fail .InvalidFrame
+    }
+}
+
+pub fn tool_call_frame(call_id: u64, name: str, args_json: str) -> str {
+    let quoted_name: str = std.json.encode(name)
+    let quoted_args: str = std.json.encode(args_json)
+    "{\"type\":\"tool_call\",\"call_id\":${call_id},\"name\":${quoted_name},\"args_json\":${quoted_args}}"
+}
+
+pub fn finished_frame(status: FinishStatus, result_json: str) -> str {
+    let quoted: str = std.json.encode(result_json)
+    "{\"type\":\"finished\",\"status\":\"${FinishStatus.tag(status)}\",\"result_json\":${quoted}}"
+}
+
+/// The Host's reply to one helper call, encoded as the helper reads it back.
+pub fn tool_result_frame(call_id: u64, reply: ToolReply) -> str {
+    let ok: str = if reply.ok { "true" } else { "false" }
+    let quoted: str = std.json.encode(reply.result_json)
+    "{\"type\":\"tool_result\",\"call_id\":${call_id},\"ok\":${ok},\"result_json\":${quoted}}"
+}
+
+priv fn c_as_bool(c: std.json.Cursor) -> bool fails { RuntimeError } {
+    c.as_bool() catch { std.json.Bad { .. } => fail .InvalidFrame }
+}
+
+priv fn c_as_f64(c: std.json.Cursor) -> f64 fails { RuntimeError } {
+    c.as_f64() catch { std.json.Bad { .. } => fail .InvalidFrame }
+}

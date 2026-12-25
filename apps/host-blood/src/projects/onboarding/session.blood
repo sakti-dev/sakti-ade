@@ -88,6 +88,7 @@ pub enum Step {
     Pending,
     /// A text delta is committed with its journal event.
     Delta(str),
+    CodeMode(str),
     /// The turn reached and committed a terminal outcome, and the run is closed.
     Finished(Turn),
     /// Storage could not be read or written. The turn was left in its committed state and the
@@ -257,6 +258,7 @@ pub fn pump(mut run: Run, wait_ms: u64) -> Step needs { Store, host_blood.agents
     match update {
         .Ok(.Pending) => .Pending,
         .Ok(.TextDelta(delta)) => save_delta(mut run, delta),
+        .Ok(.CodeMode(code)) => .CodeMode(code),
         .Ok(.Completed) => finish_step(run, .Completed, .None),
         .Err(error) => finish_step(run, .Failed, .Some(adapter_code(error))),
     }
@@ -464,7 +466,7 @@ priv fn recover_delta(mut run: Run, delta: str, expected: u64) -> Step needs { S
 /// The commit is attempted once. A committed outcome is the answer even when the acknowledgement
 /// was lost; a turn that is still running afterwards is reported as unavailable and left for
 /// startup recovery to interrupt, which keeps the transcript honest.
-priv fn finish_step(run: Run, ending: Ending, error_code: Option<str>) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } {
+pub fn finish_step(run: Run, ending: Ending, error_code: Option<str>) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } {
     let status = match ending {
         .Completed => TurnStatus.Completed,
         .Failed => TurnStatus.Failed,
@@ -566,7 +568,7 @@ priv fn check_current(session: Session, attempt_id: str, proposal_id: str) -> ()
     if pending != proposal_id {
         fail .StaleProposal
     }
-    if current_attempt(session)? != attempt_id {
+    if current_attempt(session)? != attempt_id || session.turns[session.turns.len() - 1].status != .Completed {
         fail .StaleAttempt
     }
     ()

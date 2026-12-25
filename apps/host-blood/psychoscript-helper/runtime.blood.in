@@ -1,0 +1,109 @@
+namespace host_blood.codemode
+
+/// The pure-Blood VM behind the `Runtime` contract. One run, one fresh interpreter: the VM
+/// keeps nothing between scripts, and OS access stays on the Host side of `ToolDispatcher`.
+///
+/// `bindings` are the catalog names the turn exposes. Each is installed as a VM global
+/// (`onboarding.ready` as `onboarding_ready`) that forwards to the dispatcher, so a script can
+/// only reach what the Host issued, never a name of its own choosing.
+pub layer Psychoscript(tools: Vec<str>, limits: RuntimeLimits): Runtime needs { ToolDispatcher, Cancellation, std.sys.Clock } {
+    fn execute(script: Script) -> Outcome fails { RuntimeError } {
+        let resolved: Catalog = catalog_of(script.tools) catch {
+            CatalogError.UnknownTool { .. } => fail .Unavailable,
+            CatalogError.DuplicateBinding { .. } => fail .Unavailable,
+        }
+        let allowed: Vec<str> = resolved.resolve(tools) catch {
+            CatalogError.UnknownTool { .. } => fail .Unavailable,
+            CatalogError.DuplicateBinding { .. } => fail .Unavailable,
+        }
+        if Cancellation.requested(script.scope) {
+            fail .Cancelled
+        }
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.limits.timeout_ms = .Some(script.timeout_ms)
+        spec.limits.max_heap_bytes = .Some(limits.memory_limit_bytes)
+        spec.limits.max_result_bytes = .Some(limits.max_result_bytes)
+        let budget: Deadline = deadline_in(script.timeout_ms)
+        for i in 0..allowed.len() {
+            spec.globals.push(ps.Global.HostFn { name: binding_of(allowed[i].clone()) })
+        }
+        let code: str = script.code.clone()
+        let scope: RunScope = script.scope.clone()
+        let names: Vec<str> = allowed.clone()
+        let out: ps.Outcome = provide { ToolHost(scope, names, budget), ps.InternalSecrets } {
+            ps.run_pure(spec, ps.Script { name: "codemode.js", code: code })
+        }
+        match out.result {
+            ps.RunResult.Done { value } => Outcome { ok: true, result_json: value_to_json(value) },
+            ps.RunResult.Failed { error } => {
+                let quoted_code: str = std.json.encode(error.kind.clone())
+                let quoted_message: str = std.json.encode(error.message.clone())
+                Outcome {
+                    ok: false,
+                    result_json: "{\"code\":${quoted_code},\"message\":${quoted_message}}",
+                }
+            }
+        }
+    }
+}
+
+/// The `ps.Host` side of a run: a VM global call becomes one dispatcher call, and its JSON
+/// reply becomes the value the script awaited. Cancellation and the deadline are checked on
+/// every call, so a runaway script stops at its next tool rather than at process exit.
+pub layer ToolHost(scope: RunScope, tools: Vec<str>, budget: Deadline): ps.Host needs { ToolDispatcher, Cancellation, std.sys.Clock } {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        if Cancellation.requested(scope) {
+            return ps.Return.Fail { failure: ps.failure("HostFailure", "This turn was cancelled.") }
+        }
+        if budget.expired() {
+            return ps.Return.Fail { failure: ps.failure("HostFailure", "The script deadline expired.") }
+        }
+        let catalog: Catalog = catalog_of(tools) catch {
+            CatalogError.UnknownTool { .. } => Catalog.empty(),
+            CatalogError.DuplicateBinding { .. } => Catalog.empty(),
+        }
+        let tool: str = match tool_of(catalog, name) {
+            .Some(t) => t,
+            .None => return ps.Return.Fail { failure: ps.failure("NotFound", "No binding named '${name}'.") },
+        }
+        let args_json: str = values_to_json(args)
+        let reply: ToolReply = ToolDispatcher.invoke(scope, ToolCall {
+            call_id: 0u64,
+            name: tool,
+            args_json: args_json,
+        })
+        if !reply.ok {
+            return ps.Return.Fail {
+                failure: ps.failure("HostFailure", reply.result_json),
+            }
+        }
+        match try json_to_value(reply.result_json) {
+            .Ok(value) => ps.Return.Value { value: value },
+            .Err(_) => ps.Return.Fail { failure: ps.failure("HostFailure", "The tool returned malformed JSON.") },
+        }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn resolve(ns: str, _path: Vec<str>) -> ps.Resolved {
+        ps.Resolved.Missing { failure: ps.failure("NotFound", "No resolver for '${ns}'.") }
+    }
+    fn module(name: str) -> ps.ModuleSource {
+        ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "No module '${name}'.") }
+    }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+}
+
+/// The one-argument object a script passes to a binding, as the JSON the Host sees.
+pub fn values_to_json(args: Vec<ps.Value>) -> str {
+    if args.len() == 1u64 {
+        return value_to_json(args[0u64].clone())
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    b.push_str("[")
+    for i in 0..args.len() {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str(value_to_json(args[i].clone()))
+    }
+    b.push_str("]")
+    b.to_str() ?? "[]"
+}

@@ -106,6 +106,12 @@ Host snapshot once the [trigger guard migration](../../docs/blood-rewrite/SQLITE
 has run. The Iroh probe binds to loopback
 with relays disabled.
 
+Build the pinned Psychoscript helper before running the parity harness:
+
+```sh
+nix develop -c bash apps/host-blood/psychoscript-helper/build.sh
+```
+
 To compare the original Host against the Blood registry after building the
 probe and shared library, run this from the repository root with an absolute
 path to a Forge-built Rust Host:
@@ -118,9 +124,15 @@ nix develop -c python3 apps/host-blood/tests/projects_parity.py \
 
 ## Onboarding over Iroh
 
-The parity command above also exercises Onboarding with a fake Vibe ACP
-process, a copy of the migrated Host database, and a detached Git draft
-worktree. It sends Prepare, Start, and Message through a separate Iroh
-client, then exercises transcript replay, review, approval, and completion
-across a Host restart. See [fixture requests](../../docs/blood-rewrite/ONBOARDING-WIRE.md#fixture-requests)
-for the current wire shapes.
+The parity command uses fake Vibe ACP and a copy of the migrated Host
+database. The Host makes a detached Git draft under
+`SAKTI_BLOOD_DATA_DIR/onboarding-worktrees/<mission_id>` during Prepare.
+The harness edits that draft, then fake ACP submits a JavaScript script
+through the session-scoped `_sakti/codemode` extension. The disposable
+helper at `SAKTI_BLOOD_CODEMODE_HELPER` runs the script and calls back to
+the Host for `onboarding.ready`. Iroh carries review, approval, and
+completion across restart. The helper build pins Psychoscript v0.21.0
+and stages a separate Blood workspace for its native runtime.
+
+The fake ACP extension exercises the Host pipeline. Managed Vibe tool
+discovery and the production provider bridge remain separate work.

@@ -1,0 +1,75 @@
+namespace host_blood.codemode
+
+// One script per run, and a Host-side deadline that outranks whatever the runtime reports.
+// The fake runtimes here stand in for the embedded VM so the lifecycle is checked without
+// depending on its own timeouts.
+
+priv fn helper_scope() -> RunScope {
+    RunScope { mission_id: "mission-1", attempt_id: "attempt-1" }
+}
+
+priv fn helper_script(code: str, timeout_ms: u64) -> Script {
+    Script { scope: helper_scope(), code: code.clone(), tools: [], timeout_ms: timeout_ms }
+}
+
+pub layer OkRuntime(result: str): Runtime {
+    fn execute(script: Script) -> Outcome fails { RuntimeError } {
+        let _ = script
+        Outcome { ok: true, result_json: result.clone() }
+    }
+}
+
+pub layer FailedRuntime(result: str): Runtime {
+    fn execute(script: Script) -> Outcome fails { RuntimeError } {
+        let _ = script
+        Outcome { ok: false, result_json: result.clone() }
+    }
+}
+
+pub layer BrokenRuntime(kind: RuntimeError): Runtime {
+    fn execute(script: Script) -> Outcome fails { RuntimeError } {
+        let _ = script
+        fail kind
+    }
+}
+
+test "helper: a completed script keeps the JSON the VM returned" {
+    let report: RunReport = provide { OkRuntime("{\"ready\":true}"), NoCancellation, std.sys.Clock.Live } {
+        run_one(helper_script("return 1", 15_000u64))
+    }
+    assert FinishStatus.tag(report.status) == "completed"
+    assert report.result_json == "{\"ready\":true}"
+}
+
+test "helper: a script that chose to fail is Failed, not an error status" {
+    let report: RunReport = provide { FailedRuntime("{\"code\":\"TypeError\"}"), NoCancellation, std.sys.Clock.Live } {
+        run_one(helper_script("throw new TypeError()", 15_000u64))
+    }
+    assert FinishStatus.tag(report.status) == "failed"
+    assert report.result_json.contains("TypeError")
+}
+
+test "helper: a runtime fault is reported as the status the Host records" {
+    let report: RunReport = provide { BrokenRuntime(.InvalidFrame), NoCancellation, std.sys.Clock.Live } {
+        run_one(helper_script("return 1", 15_000u64))
+    }
+    assert FinishStatus.tag(report.status) == "invalid_reply"
+    let gone: RunReport = provide { BrokenRuntime(.Unavailable), NoCancellation, std.sys.Clock.Live } {
+        run_one(helper_script("return 1", 15_000u64))
+    }
+    assert FinishStatus.tag(gone.status) == "failed"
+}
+
+test "helper: the Host deadline outranks the runtime and never starts a stale run" {
+    let report: RunReport = provide { BrokenRuntime(.Unavailable), NoCancellation, std.sys.Clock.Live } {
+        run_one(helper_script("return 1", 0u64))
+    }
+    assert FinishStatus.tag(report.status) == "timed_out"
+}
+
+test "helper: a cancelled turn never reaches the runtime" {
+    let report: RunReport = provide { BrokenRuntime(.Unavailable), AlwaysCancelled, std.sys.Clock.Live } {
+        run_one(helper_script("return 1", 15_000u64))
+    }
+    assert FinishStatus.tag(report.status) == "cancelled"
+}

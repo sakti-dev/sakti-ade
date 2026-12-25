@@ -1,0 +1,113 @@
+namespace host_blood.codemode
+
+// `onboarding.ready` is verified at the seam the coordinator owns: the intent must be exactly
+// the Rust handler's shape, a stale turn can never stage, and `validate_only` inspects without
+// touching the review. The fake gate refuses to be staged when a test says the review must stay
+// unchanged, so "nothing was staged" is proven by the call not being reachable, not by a counter.
+
+priv const READY_MISSION: str = "mission-1"
+priv const READY_ATTEMPT: str = "attempt-1"
+priv const READY_STALE: str = "attempt-0"
+
+priv fn ready_scope(attempt: str) -> RunScope {
+    RunScope { mission_id: READY_MISSION, attempt_id: attempt.clone() }
+}
+
+priv fn ready_args(extra: str) -> str {
+    "{\"summary\":\"Add the scripts\",\"captain_handoff\":\"Ready\",\"workflow_skills\":[[],[\"specify\"],[],[]]${extra}}"
+}
+
+priv fn ready_files() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("AGENTS.md")
+    out
+}
+
+/// A gate that only stages when a test allows it, and only for the active attempt.
+pub layer Gate(files: Vec<str>, active: RunScope, stage_allowed: bool): ReviewGate {
+    fn inspect(_scope: RunScope) -> Vec<str> {
+        files.clone()
+    }
+    fn stage(scope: RunScope, intent: ReadyIntent) -> Vec<str> fails { StageError } {
+        if !stage_allowed {
+            fail .Unavailable
+        }
+        if stale(scope, active) {
+            fail .StaleAttempt
+        }
+        let _ = intent
+        files.clone()
+    }
+}
+
+test "ready: the agreed arguments parse into the intent the Host records" {
+    let intent: ReadyIntent = parse_ready_intent(ready_args(""))?
+    assert intent.summary == "Add the scripts"
+    assert intent.captain_handoff == "Ready"
+    assert intent.workflow_skills.len() == 4u64
+    assert intent.workflow_skills[1u64][0u64] == "specify"
+    assert !intent.allow_no_changes
+    assert !intent.validate_only
+    let full: ReadyIntent = parse_ready_intent(ready_args(",\"allow_no_changes\":true,\"validate_only\":true"))?
+    assert full.allow_no_changes
+    assert full.validate_only
+}
+
+test "ready: a missing, mistyped or unknown argument is refused" {
+    assert try { parse_ready_intent("{\"summary\":\"s\"}")? } is .Err
+    assert try { parse_ready_intent("[]")? } is .Err
+    assert try { parse_ready_intent("{\"summary\":\"s\",\"captain_handoff\":\"h\",\"workflow_skills\":[[],[],[],[]],\"extra\":1}")? } is .Err(.UnknownField)
+    assert try { parse_ready_intent("{\"summary\":\"s\",\"captain_handoff\":\"h\",\"workflow_skills\":[[],[],[]]}")? } is .Err(.WorkflowSkills)
+    assert try { parse_ready_intent("{\"summary\":\"s\",\"captain_handoff\":\"h\",\"workflow_skills\":[[],[],[],[]],\"validate_only\":\"yes\"}")? } is .Err(.Shape)
+}
+
+test "ready: the Host bounds the summary and the handoff" {
+    let empty: ReadyIntent = parse_ready_intent("{\"summary\":\"   \",\"captain_handoff\":\"h\",\"workflow_skills\":[[],[],[],[]]}")?
+    assert try { empty.validate()? } is .Err(.Summary)
+    let long: str = ""
+    for i in 0..8193u64 { long.push("x") }
+    let over: ReadyIntent = parse_ready_intent("{\"summary\":\"${long}\",\"captain_handoff\":\"h\",\"workflow_skills\":[[],[],[],[]]}")?
+    assert try { over.validate()? } is .Err(.Summary)
+    let no_handoff: ReadyIntent = parse_ready_intent("{\"summary\":\"s\",\"captain_handoff\":\" \",\"workflow_skills\":[[],[],[],[]]}")?
+    assert try { no_handoff.validate()? } is .Err(.Handoff)
+    let good: ReadyIntent = parse_ready_intent(ready_args(""))?
+    assert try { good.validate()? } is .Ok
+}
+
+test "ready: a stale turn cannot stage the review" {
+    let intent: ReadyIntent = parse_ready_intent(ready_args(""))?
+    let reply: Result<str, StageError> = provide { Gate(ready_files(), ready_scope(READY_ATTEMPT), true) } {
+        try decide(TurnDecision { decided: false }, ready_scope(READY_STALE), ready_scope(READY_ATTEMPT), intent)
+    }
+    assert reply == .Err(.StaleAttempt)
+}
+
+test "ready: validate_only inspects the draft and leaves the review unchanged" {
+    let intent: ReadyIntent = parse_ready_intent(ready_args(",\"validate_only\":true"))?
+    let reply: str = provide { Gate(ready_files(), ready_scope(READY_ATTEMPT), false) } {
+        decide(TurnDecision { decided: false }, ready_scope(READY_ATTEMPT), ready_scope(READY_ATTEMPT), intent)?
+    }
+    assert reply.contains("\"status\":\"validated\"")
+    assert reply.contains("\"ready\":false")
+    assert reply.contains("AGENTS.md")
+}
+
+test "ready: the approved draft stages once and a second call cannot replace it" {
+    let intent: ReadyIntent = parse_ready_intent(ready_args(""))?
+    let reply: str = provide { Gate(ready_files(), ready_scope(READY_ATTEMPT), true) } {
+        decide(TurnDecision { decided: false }, ready_scope(READY_ATTEMPT), ready_scope(READY_ATTEMPT), intent)?
+    }
+    assert reply.contains("\"status\":\"staged\"")
+    assert reply.contains("\"ready\":true")
+    let second: ReadyIntent = parse_ready_intent(ready_args(""))?
+    let again: str = provide { Gate(ready_files(), ready_scope(READY_ATTEMPT), false) } {
+        decide(TurnDecision { decided: true }, ready_scope(READY_ATTEMPT), ready_scope(READY_ATTEMPT), second)?
+    }
+    assert again.contains("\"status\":\"already_staged\"")
+}
+
+test "ready: a scope difference in the Mission alone is stale too" {
+    assert stale(RunScope { mission_id: "m1", attempt_id: "a" }, RunScope { mission_id: "m2", attempt_id: "a" })
+    assert stale(RunScope { mission_id: "m1", attempt_id: "a" }, RunScope { mission_id: "m1", attempt_id: "b" })
+    assert !stale(RunScope { mission_id: "m1", attempt_id: "a" }, RunScope { mission_id: "m1", attempt_id: "a" })
+}

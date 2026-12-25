@@ -1,0 +1,226 @@
+namespace host_blood.codemode
+
+/// `onboarding.ready` as the Code Mode binding sees it. The shape and the validation cues
+/// follow `apps/host/src/projects/onboarding/codemode.rs`; the Host still owns the draft, the
+/// diff, and the review, so an intent here can only ask the coordinator to stage one.
+pub struct ReadyIntent {
+    pub summary: str,
+    pub captain_handoff: str,
+    pub workflow_skills: Vec<Vec<str>>,
+    pub allow_no_changes: bool,
+    pub validate_only: bool,
+}
+
+@derive(Copy)
+pub enum ReadyError {
+    Shape
+    UnknownField
+    Summary
+    Handoff
+    WorkflowSkills
+}
+
+pub fn ReadyError.reason(e: ReadyError) -> str {
+    match e {
+        .Shape => "Supply summary, captain_handoff and four workflow_skills lists in Captain, Specify, Build, Verify order. allow_no_changes and validate_only are optional booleans.",
+        .UnknownField => "Unknown argument. Supply summary, captain_handoff, workflow_skills, allow_no_changes and validate_only only.",
+        .Summary => "Provide a nonempty summary of at most 8192 bytes.",
+        .Handoff => "captain_handoff must be nonempty and at most 16384 UTF-8 bytes.",
+        .WorkflowSkills => "Include the agreed workflow_skills in Captain, Specify, Build, Verify order. Use [[],[],[],[]] if the user chose no required skills.",
+    }
+}
+
+pub const MAX_SUMMARY_BYTES: u64 = 8192u64
+pub const MAX_HANDOFF_BYTES: u64 = 16_384u64
+pub const WORKFLOW_GROUPS: u64 = 4u64
+
+fn text_field(c: std.json.Cursor, key: str) -> str fails { ReadyError, RuntimeError } {
+    match c_opt_str(c, key)? {
+        .Some(v) => v,
+        .None => fail .Shape,
+    }
+}
+
+fn flag_field(c: std.json.Cursor, key: str) -> bool fails { RuntimeError } {
+    match c_opt_bool(c, key)? {
+        .Some(v) => v,
+        .None => false,
+    }
+}
+/// One `[str, ...]` group of the four workflow_skills lists.
+fn skill_group(col: std.json.Cursor) -> Vec<str> fails { ReadyError, RuntimeError } {
+    if c_kind(col)? != .Array {
+        fail .WorkflowSkills
+    }
+    let out: Vec<str> = []
+    let it: std.json.Cursor = col
+    loop {
+        match c_next_elem(mut it)? {
+            .Some(elem) => {
+                if c_kind(elem)? != .Str {
+                    fail .WorkflowSkills
+                }
+                out.push(c_as_str(elem)?)
+            }
+            .None => break,
+        }
+    }
+    out
+}
+
+fn workflow_field(c: std.json.Cursor) -> Vec<Vec<str>> fails { ReadyError, RuntimeError } {
+    let col: std.json.Cursor = match c_opt_field(c, "workflow_skills")? {
+        .Some(v) => v,
+        .None => fail .WorkflowSkills,
+    }
+    if c_kind(col)? != .Array {
+        fail .WorkflowSkills
+    }
+    let groups: Vec<Vec<str>> = []
+    let it: std.json.Cursor = col
+    loop {
+        match c_next_elem(mut it)? {
+            .Some(elem) => groups.push(skill_group(elem)?),
+            .None => break,
+        }
+    }
+    if groups.len() != WORKFLOW_GROUPS {
+        fail .WorkflowSkills
+    }
+    groups
+}
+
+/// Strict argument parsing: unknown members are refused instead of ignored, matching
+/// `#[serde(deny_unknown_fields)]` on the Rust handler.
+fn parse_fields(args_json: str) -> ReadyIntent fails { ReadyError, RuntimeError } {
+    if args_json.len() > 1_048_576u64 {
+        fail .Shape
+    }
+    let src: Vec<u8> = std.bytes.of_str(args_json)
+    let c: std.json.Cursor = std.json.Cursor.new(src)
+    if c_kind(c)? != .Object {
+        fail .Shape
+    }
+    let summary: str = text_field(c, "summary")?
+    let handoff: str = text_field(c, "captain_handoff")?
+    let skills: Vec<Vec<str>> = workflow_field(c)?
+    let allow_no_changes: bool = flag_field(c, "allow_no_changes")?
+    let validate_only: bool = flag_field(c, "validate_only")?
+    let it: std.json.Cursor = c
+    loop {
+        match c_next_field(mut it)? {
+            .Some(field) => {
+                let known: bool = field.key_eq("summary")
+                    || field.key_eq("captain_handoff")
+                    || field.key_eq("workflow_skills")
+                    || field.key_eq("allow_no_changes")
+                    || field.key_eq("validate_only")
+                if !known {
+                    fail .UnknownField
+                }
+            }
+            .None => break,
+        }
+    }
+    ReadyIntent {
+        summary: summary,
+        captain_handoff: handoff,
+        workflow_skills: skills,
+        allow_no_changes: allow_no_changes,
+        validate_only: validate_only,
+    }
+}
+
+/// The one entry point a caller uses: every wire fault becomes the same `Shape` refusal the
+/// Rust handler answers with, so a malformed call cannot be half-applied.
+pub fn parse_ready_intent(args_json: str) -> ReadyIntent fails { ReadyError } {
+    parse_fields(args_json) catch {
+        ReadyError.Shape { .. } => fail .Shape,
+        ReadyError.UnknownField { .. } => fail .UnknownField,
+        ReadyError.Summary { .. } => fail .Summary,
+        ReadyError.Handoff { .. } => fail .Handoff,
+        ReadyError.WorkflowSkills { .. } => fail .WorkflowSkills,
+        RuntimeError.Unavailable { .. } => fail .Shape,
+        RuntimeError.InvalidFrame { .. } => fail .Shape,
+        RuntimeError.TimedOut { .. } => fail .Shape,
+        RuntimeError.Cancelled { .. } => fail .Shape,
+    }
+}
+
+/// The Host's own bounds, checked after parsing so a rejection message names one field.
+pub fn ReadyIntent.validate(i: ReadyIntent) -> () fails { ReadyError } {
+    if i.summary.trim().is_empty() || i.summary.contains("\0") || i.summary.len() > MAX_SUMMARY_BYTES {
+        fail .Summary
+    }
+    if i.captain_handoff.trim().is_empty()
+        || i.captain_handoff.contains("\0")
+        || i.captain_handoff.len() > MAX_HANDOFF_BYTES
+    {
+        fail .Handoff
+    }
+    ()
+}
+
+@derive(Copy, std.Eq)
+pub enum StageError {
+    StaleAttempt
+    NoChanges
+    AlreadyStaged
+    Unavailable
+}
+
+/// The coordinator's staging seam. It binds the intent to the active Mission attempt, which
+/// is the only way a stale turn can be refused. `inspect` freezes the draft's changed files
+/// without recording anything, so `validate_only` can report them and leave the review alone.
+pub service ReviewGate {
+    fn inspect(scope: RunScope) -> Vec<str> fails { StageError }
+    fn stage(scope: RunScope, intent: ReadyIntent) -> Vec<str> fails { StageError }
+}
+
+/// A turn records at most one decision; a second `onboarding.ready` cannot replace it.
+@derive(Copy)
+pub struct TurnDecision {
+    pub decided: bool
+}
+
+fn quoted(s: str) -> str {
+    std.json.encode(s)
+}
+
+pub fn rejected(reason: str) -> str {
+    "{\"ready\":false,\"status\":\"rejected\",\"code\":\"precondition_failed\",\"reason\":${quoted(reason)}}"
+}
+
+pub fn already_staged(reason: str) -> str {
+    "{\"ready\":false,\"status\":\"already_staged\",\"code\":\"precondition_failed\",\"reason\":${quoted(reason)}}"
+}
+
+pub fn validated(changed_files: Vec<str>) -> str {
+    "{\"ready\":false,\"status\":\"validated\",\"changed_files\":${std.json.encode(changed_files)},\"reason\":${quoted("The draft passed validation. No review was staged. Submit the user-approved draft without validate_only to stage the review.")}}"
+}
+
+pub fn staged(changed_files: Vec<str>) -> str {
+    "{\"ready\":true,\"status\":\"staged\",\"changed_files\":${std.json.encode(changed_files)}}"
+}
+
+/// What a scope mismatch means: the intent belongs to a turn the coordinator is not running.
+pub fn stale(scope: RunScope, active: RunScope) -> bool {
+    scope.mission_id != active.mission_id || scope.attempt_id != active.attempt_id
+}
+
+/// The only route from a validated intent to a staged review. `validate_only` inspects and
+/// returns without touching the review, so a validated call can never change what is staged.
+pub fn decide(decided: TurnDecision, scope: RunScope, active: RunScope, intent: ReadyIntent) -> str needs { ReviewGate } fails { StageError } {
+    if decided.decided {
+        return already_staged("A review was already staged this turn. This call did not replace it. To revise it, wait for the next user message.")
+    }
+    if stale(scope, active) {
+        fail .StaleAttempt
+    }
+    if intent.validate_only {
+        let files: Vec<str> = ReviewGate.inspect(scope)?
+        return validated(files)
+    }
+    let files: Vec<str> = ReviewGate.stage(scope, intent)?
+    staged(files)
+}

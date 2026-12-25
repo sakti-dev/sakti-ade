@@ -10,6 +10,7 @@ interface change. Edit only the paths assigned in your brief.
 ## Batches
 
 - [Project Onboarding](onboarding/README.md)
+- [Mission foundation and managed Onboarding](mission-foundation/README.md)
 
 ### Project → Plan → agent
 [Project → Plan interfaces](../INTERFACES.md)

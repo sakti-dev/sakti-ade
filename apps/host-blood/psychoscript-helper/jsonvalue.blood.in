@@ -1,0 +1,116 @@
+namespace host_blood.codemode
+
+/// The bridge between the wire (JSON text) and the VM (`ps.Value`). A tool's `result_json` is
+/// what the script sees, so the conversion is strict: anything that is not JSON is
+/// `InvalidFrame` rather than an empty object.
+pub fn json_to_value(text: str) -> ps.Value fails { RuntimeError } {
+    from_cursor(std.json.Cursor.new(std.bytes.of_str(text)))?
+}
+
+priv fn from_cursor(c: std.json.Cursor) -> ps.Value fails { RuntimeError } {
+    match c_kind(c)? {
+        .Null => ps.Value.Null,
+        .Bool => ps.Value.Bool { value: c_as_bool(c)? },
+        .Number => ps.Value.Number { value: c_as_f64(c)? },
+        .Str => ps.str(c_as_str(c)?),
+        .Array => from_array(c)?,
+        .Object => from_object(c)?,
+    }
+}
+
+priv fn from_array(c: std.json.Cursor) -> ps.Value fails { RuntimeError } {
+    let items: Vec<ps.Value> = []
+    let it: std.json.Cursor = c
+    loop {
+        match c_next_elem(mut it)? {
+            .Some(elem) => items.push(from_cursor(elem)?),
+            .None => break,
+        }
+    }
+    ps.Value.Array { items: move items }
+}
+
+priv fn from_object(c: std.json.Cursor) -> ps.Value fails { RuntimeError } {
+    let keys: Vec<str> = []
+    let values: Vec<ps.Value> = []
+    let it: std.json.Cursor = c
+    loop {
+        match c_next_field(mut it)? {
+            .Some(field) => {
+                keys.push(std.text.from_utf8_lossy(field.key_raw.clone()))
+                values.push(from_cursor(field.value)?)
+            }
+            .None => break,
+        }
+    }
+    ps.Value.Object { keys: move keys, values: move values }
+}
+
+/// The JSON a script's return value is reported as. Numbers keep their IEEE-754 form and
+/// functions or holes cannot be represented, so they become `null`.
+pub fn value_to_json(v: ps.Value) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    write_value(mut b, v)
+    b.to_str() ?? "null"
+}
+
+priv fn write_value(mut b: std.bytes.Bytes, v: ps.Value) {
+    match v {
+        .Undefined => b.push_str("null"),
+        .Null => b.push_str("null"),
+        .Hole => b.push_str("null"),
+        .Function => b.push_str("null"),
+        .Bool { value } => b.push_str(if value { "true" } else { "false" }),
+        .Number { value } => write_number(mut b, value),
+        .Str { value, .. } => b.push_str(std.json.encode(value)),
+        .Bytes { data } => b.push_str(std.json.encode(std.text.from_utf8_lossy(data))),
+        .Labeled { value, .. } => write_value(mut b, value),
+        .Array { items } => write_items(mut b, items),
+        .Object { keys, values } => write_entries(mut b, keys, values),
+        .Map { keys, values } => {
+            let texts: Vec<str> = []
+            for k in keys { texts.push(ps.Value.text(k) ?? "") }
+            write_entries(mut b, texts, values)
+        }
+        .Set { items } => write_items(mut b, items),
+        .Error { name, message, .. } => {
+            b.push_str("{\"name\":")
+            b.push_str(std.json.encode(name))
+            b.push_str(",\"message\":")
+            b.push_str(std.json.encode(message))
+            b.push_str("}")
+        }
+    }
+}
+
+priv fn write_number(mut b: std.bytes.Bytes, value: f64) {
+    if value != value {
+        b.push_str("null")
+    } else if value == 0.0 {
+        b.push_str("0")
+    } else if value.to_i64().to_f64() == value && value > -1.0e15 && value < 1.0e15 {
+        b.push_str(std.text.show(value.to_i64()))
+    } else {
+        b.push_str(std.text.show(value))
+    }
+}
+
+priv fn write_items(mut b: std.bytes.Bytes, items: Vec<ps.Value>) {
+    b.push_str("[")
+    for i in 0..items.len() {
+        if i > 0u64 { b.push_str(",") }
+        write_value(mut b, items[i])
+    }
+    b.push_str("]")
+}
+
+priv fn write_entries(mut b: std.bytes.Bytes, keys: Vec<str>, values: Vec<ps.Value>) {
+    b.push_str("{")
+    for i in 0..keys.len() {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str(std.json.encode(keys[i].clone()))
+        b.push_str(":")
+        write_value(mut b, values[i].clone())
+    }
+    b.push_str("}")
+}

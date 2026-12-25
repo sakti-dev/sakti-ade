@@ -41,6 +41,12 @@ pub struct DraftReview {
     pub reviewed_oid: str,
     pub changed_paths: Vec<str>,
     pub diff: str,
+    @std.Json(omit_empty)
+    pub summary: str = "",
+    @std.Json(omit_empty)
+    pub captain_handoff: str = "",
+    @std.Json(omit_empty)
+    pub workflow_skills: Vec<Vec<str>> = [],
 }
 
 pub struct ApprovedReview {

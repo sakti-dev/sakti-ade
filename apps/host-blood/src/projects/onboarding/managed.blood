@@ -1,0 +1,74 @@
+namespace host_blood.projects.onboarding
+
+pub layer DraftRoot.Configured(path: str): DraftRoot {
+    fn root() -> Option<str> { .Some(path.clone()) }
+}
+
+pub fn ensure_draft(session: Session) -> ManagedDraft needs { MissionStore, Worktree, Review, host_blood.projects.Store } fails { Error } {
+    if MissionStore.draft(session.mission_id)? is .Some(draft) {
+        let _ = Worktree.reopen(draft) ?? fail Error.CheckoutUnavailable
+        return draft
+    }
+    let projects = host_blood.projects.Store.list() ?? fail Error.StoreUnavailable
+    for project in projects.projects {
+        if project.project_id == session.project_id {
+            let preflight = Review.preflight(project.root_path) ?? fail Error.CheckoutUnavailable
+            let draft = Worktree.provision(session.mission_id, preflight.checkout) ?? fail Error.CheckoutUnavailable
+            return MissionStore.attach_draft(draft)?
+        }
+    }
+    fail .UnknownProject
+}
+
+pub layer CodeModeTools(path: str): host_blood.codemode.ToolDispatcher needs {
+    Store, MissionStore, Worktree, Review, std.sys.Fs, std.sys.Random
+} {
+    fn invoke(scope: host_blood.codemode.RunScope, call: host_blood.codemode.ToolCall) -> host_blood.codemode.ToolReply {
+        if call.name != "onboarding.ready" {
+            return host_blood.codemode.ToolReply { ok: false, result_json: "{\"code\":\"unknown_tool\"}" }
+        }
+        let intent = host_blood.codemode.parse_ready_intent(call.args_json) catch {
+            error => return host_blood.codemode.ToolReply { ok: true, result_json: host_blood.codemode.rejected(host_blood.codemode.ReadyError.reason(error)) },
+        }
+        intent.validate() catch {
+            error => return host_blood.codemode.ToolReply { ok: true, result_json: host_blood.codemode.rejected(host_blood.codemode.ReadyError.reason(error)) },
+        }
+        let answer = ready_from_draft(path, scope, intent) catch {
+            Error.StaleAttempt => host_blood.codemode.rejected("The setup attempt is no longer running."),
+            Error.StaleProposal => host_blood.codemode.already_staged("This attempt already staged a review."),
+            error => return host_blood.codemode.ToolReply { ok: false, result_json: host_blood.codemode.rejected(review_failure_reason(error)) },
+        }
+        host_blood.codemode.ToolReply { ok: true, result_json: answer }
+    }
+}
+
+priv fn ready_from_draft(path: str, scope: host_blood.codemode.RunScope, intent: host_blood.codemode.ReadyIntent) -> str needs {
+    Store, MissionStore, Worktree, Review, std.sys.Fs, std.sys.Random
+} fails { Error } {
+    let session = load(scope.mission_id)?
+    if session.turns.is_empty() { fail .StaleAttempt }
+    let last = session.turns[session.turns.len() - 1]
+    if last.attempt_id != scope.attempt_id || last.status != .Running { fail .StaleAttempt }
+    if session.pending_proposal_id.is_some() { fail .StaleProposal }
+    let draft = MissionStore.draft(scope.mission_id)? ?? fail Error.CheckoutUnavailable
+    let root = Worktree.reopen(draft) ?? fail Error.CheckoutUnavailable
+    let proposal = std.Uuid.v4() ?? fail Error.StoreUnavailable
+    let review = Review.capture(ReviewKey {
+        project_id: session.project_id.clone(), mission_id: scope.mission_id.clone(),
+        attempt_id: scope.attempt_id.clone(), proposal_id: std.Uuid.text(proposal),
+    }, draft.checkout, root) ?? fail Error.CheckoutUnavailable
+    if intent.validate_only { return host_blood.codemode.validated(review.changed_paths) }
+    review.summary = intent.summary.clone()
+    review.captain_handoff = intent.captain_handoff.clone()
+    review.workflow_skills = intent.workflow_skills.clone()
+    let saved = stage_running_review(path, review)?
+    host_blood.codemode.staged(saved.review.changed_paths)
+}
+
+priv fn review_failure_reason(error: Error) -> str {
+    match error {
+        .CheckoutUnavailable => "The Host could not review the managed draft.",
+        .StoreUnavailable => "The Host could not save the review.",
+        _ => "The setup session is unavailable.",
+    }
+}

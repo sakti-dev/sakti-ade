@@ -8,25 +8,30 @@ stays authoritative for validation, idempotency, and public fields. This
 document records the sequence, the concrete envelopes, and what the Blood
 Host serves today.
 
-The standalone Blood Host has an opt-in Onboarding fixture. It uses the
-Host's migrated database, a fake Vibe ACP process, and a Git draft worktree
-provided by the test harness. The examples below describe the reference
-contract. Use the fixture requests in the next section to exercise the
-current implementation.
+The standalone Blood Host uses a migrated database and creates its draft
+under the Host data directory during Prepare. The parity harness uses a
+fake Vibe ACP process and a real Psychoscript helper. The examples below
+describe the reference contract.
 
-## Fixture requests
+## Standalone requests
 
 The [parity harness](../../apps/host-blood/tests/projects_parity.py) starts
-the Host with `SAKTI_BLOOD_ONBOARDING_FIXTURE_DRAFT` pointing at its detached
-draft worktree and `SAKTI_BLOOD_PLAN_DB` pointing at its disposable database.
+the Host with `SAKTI_BLOOD_DATA_DIR`, `SAKTI_BLOOD_PLAN_DB`, and
+`SAKTI_BLOOD_CODEMODE_HELPER`. The fake provider submits JavaScript as
+a session-scoped `_sakti/codemode` notification. It calls the
+`onboarding_ready` binding, which prepares a review for the active
+attempt. The client reads the review after the turn completes.
 
-| Exchange | Fixture behavior |
+| Exchange | Standalone behavior |
 | --- | --- |
 | `POST /v1/projects/{id}/onboarding` | `prepare` creates or returns the same session and Mission ID. |
 | `GET /v1/projects/{id}/onboarding` | Returns the stored session or `null`. |
-| `GET /v1/missions/{id}/onboarding` | Returns the stored session, including transcript and cursor. |
+| `GET /v1/missions/{id}` | Returns the Mission workflow, phase, and Project. |
+| `GET /v1/missions/{id}/onboarding` | Returns the session projection, including transcript and pending proposal. |
+| `GET /v1/missions/{id}/git` | Returns the current reviewed diff, if available. |
+| `GET /v1/chat-stream/onboarding/{id}` | Returns a page of activity with its head cursor. |
 | `POST /v1/missions/{id}/onboarding` | `start` and `message` take a client-supplied UUID in `attempt_id` and return the accepted turn. `start` rejects `commit_existing:true` with `409 confirmation_required`. |
-| Same Mission POST | `fixture_review` captures the configured draft and returns its proposal ID, attempt ID, relative changed paths, and diff. |
+| Provider notification | The helper runs JavaScript. The Host captures the managed draft and stores the reviewed diff for the active attempt. |
 | Same Mission POST | `confirm` takes `proposal_id` and persists approval of the saved review. |
 | Same Mission POST | `complete` takes `attempt` and returns `applied` or `already_applied` with the commit OID. |
 | Subscribe to `onboarding/{mission_id}` | Returns committed turn activity and replays from `after_seq`. |
@@ -61,13 +66,13 @@ Subscription frames are the activity envelope, not a request reply
 | --- | --- | --- |
 | Health | Served | [`protocol.md`](../architecture/protocol.md) |
 | Reuse health for the version check | Served | Same |
-| `GET /v1/projects/{id}/onboarding` | Fixture session read | [Project Onboarding](../architecture/protocol.md#project-onboarding) |
-| `POST /v1/projects/{id}/onboarding` (`prepare`) | Fixture session creation | Same |
-| `GET /v1/missions/{id}` (`workflow: "onboarding"`) | Pending | Same |
-| `GET` / `POST /v1/missions/{id}/onboarding` | Fixture requests above | Same |
-| `GET /v1/missions/{id}/git` (reviewed diff) | Pending | [Mission Git](../architecture/protocol.md#mission-git) |
-| `GET /v1/chat-stream/onboarding/{id}` | Pending | [Chat activity stream](../architecture/protocol.md#chat-activity-stream) |
-| Subscribe `onboarding/<mission_id>` | Fixture replay | Same |
+| `GET /v1/projects/{id}/onboarding` | Standalone session read | [Project Onboarding](../architecture/protocol.md#project-onboarding) |
+| `POST /v1/projects/{id}/onboarding` (`prepare`) | Standalone session creation | Same |
+| `GET /v1/missions/{id}` (`workflow: "onboarding"`) | Standalone Mission read | Same |
+| `GET` / `POST /v1/missions/{id}/onboarding` | Standalone requests above | Same |
+| `GET /v1/missions/{id}/git` (reviewed diff) | Standalone Git read | [Mission Git](../architecture/protocol.md#mission-git) |
+| `GET /v1/chat-stream/onboarding/{id}` | Standalone activity page | [Chat activity stream](../architecture/protocol.md#chat-activity-stream) |
+| Subscribe `onboarding/<mission_id>` | Standalone replay | Same |
 
 The Project registry row used by step 1 is already covered by the
 [parity harness](../../apps/host-blood/tests/projects_parity.py); Onboarding
@@ -76,7 +81,7 @@ does not change it.
 ## 1. Health, then Project lookup
 
 Open with the health probe exactly as Plan does. Version 1 identifies the
-transport protocol. Fixture Onboarding is enabled by the Host configuration.
+transport protocol. Standalone Onboarding is enabled by the Host configuration.
 
 ```json
 {"protocol_version":1,"status":"ok"}
@@ -395,14 +400,12 @@ behavior without credentials.
 
 ## Integration gaps
 
-- Production needs a migration and Mission projection for the Onboarding
-  store. The fixture creates its own table at startup and shares the
-  migrated chat activity journal.
-- Code Mode must provision the draft, grant scoped tool access, and create
-  the review from `onboarding.ready`. The fixture uses a pre-created draft.
-- The reference response shapes, preflight and Git reads, paginated
-  activity, and Stop and permission-mode actions remain open.
-- Completion applies the reviewed draft in Git. The production Mission
-  still needs its completion state and commit OID recorded.
+- The Onboarding store uses the Host migration and shares the migrated
+  activity journal. The managed path provisions its own draft and runs
+  Code Mode through the disposable helper. The current harness submits
+  scripts through fake ACP. Production provider tool discovery and scoped
+  workspace editing tools remain open.
+- The reference preflight fields, Git snapshot metadata, and remaining
+  actions such as Stop and permission-mode changes remain open.
 - Managed `VIBE_HOME`, model-catalog seeding, provider diagnostics, and a
   credentialed Vibe run remain open.

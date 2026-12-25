@@ -1,0 +1,157 @@
+namespace host_blood.codemode
+
+// The embedded runtime is verified as a Host would see it: real JavaScript, one awaited binding,
+// a JSON result, and a catalog that is the only authority the script has. Every case runs in the
+// pinned pure-Blood VM, so a pass also proves the run needs no OS service of its own.
+
+priv fn ps_scope() -> RunScope {
+    RunScope { mission_id: "mission-1", attempt_id: "attempt-1" }
+}
+
+priv fn ps_script(code: str, tools: Vec<str>) -> Script {
+    Script { scope: ps_scope(), code: code.clone(), tools: tools.clone(), timeout_ms: 15_000u64 }
+}
+
+priv fn one_tool(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(name.clone())
+    out
+}
+
+/// Answers every call with the object the script passed, so a pass proves the arguments crossed
+/// into the Host and the reply crossed back as a value the script could read.
+pub layer EchoTool: ToolDispatcher {
+    fn invoke(_scope: RunScope, call: ToolCall) -> ToolReply {
+        let _ = call.name
+        ToolReply { ok: true, result_json: call.args_json.clone() }
+    }
+}
+
+/// Refuses every call with the structured error object the protocol uses.
+pub layer RefusingTool: ToolDispatcher {
+    fn invoke(_scope: RunScope, call: ToolCall) -> ToolReply {
+        let _ = call
+        ToolReply {
+            ok: false,
+            result_json: "{\"code\":\"precondition_failed\",\"reason\":\"Inspect the repository first.\"}",
+        }
+    }
+}
+
+/// Answers with text that is not JSON, which the Host must refuse rather than hand to the script.
+pub layer GarbledTool: ToolDispatcher {
+    fn invoke(_scope: RunScope, call: ToolCall) -> ToolReply {
+        let _ = call
+        ToolReply { ok: true, result_json: "not json" }
+    }
+}
+
+test "psychoscript: an awaited host binding drives the real VM" {
+    let limits: RuntimeLimits = limits_default()
+    let script: Script = ps_script("""
+const reply = await onboarding_ready({ summary: "Add the scripts" });
+return { summary: reply.summary };
+""", one_tool("onboarding.ready"))
+    let outcome: Outcome = provide { Psychoscript(script.tools.clone(), limits), EchoTool, NoCancellation, std.sys.Clock.Live } {
+        let outcome: Outcome = Runtime.execute(script) catch {
+            RuntimeError.Unavailable { .. } => Outcome { ok: false, result_json: "" },
+            RuntimeError.InvalidFrame { .. } => Outcome { ok: false, result_json: "" },
+            RuntimeError.TimedOut { .. } => Outcome { ok: false, result_json: "" },
+            RuntimeError.Cancelled { .. } => Outcome { ok: false, result_json: "" },
+        }
+        outcome
+    }
+    assert outcome.ok
+    assert outcome.result_json == "{\"summary\":\"Add the scripts\"}"
+}
+
+test "psychoscript: a refused call surfaces as a structured error the script can catch" {
+    let limits: RuntimeLimits = limits_default()
+    let script: Script = ps_script("""
+try {
+  await onboarding_ready({ summary: "Add the scripts" });
+  return "unexpected";
+} catch (error) {
+  return String(error).includes("precondition_failed") ? "refused" : "other";
+}
+""", one_tool("onboarding.ready"))
+    let outcome: Outcome = provide { Psychoscript(script.tools.clone(), limits), RefusingTool, NoCancellation, std.sys.Clock.Live } {
+        let outcome: Outcome = Runtime.execute(script) catch {
+            RuntimeError.Unavailable { .. } => Outcome { ok: false, result_json: "" },
+            RuntimeError.InvalidFrame { .. } => Outcome { ok: false, result_json: "" },
+            RuntimeError.TimedOut { .. } => Outcome { ok: false, result_json: "" },
+            RuntimeError.Cancelled { .. } => Outcome { ok: false, result_json: "" },
+        }
+        outcome
+    }
+    assert outcome.ok
+    assert outcome.result_json == "\"refused\""
+}
+
+test "psychoscript: a tool the turn did not issue has no binding at all" {
+    let limits: RuntimeLimits = limits_default()
+    let script: Script = ps_script("""
+return skill_read({ name: "specify" });
+""", one_tool("onboarding.ready"))
+    let outcome: Outcome = provide { Psychoscript(script.tools.clone(), limits), EchoTool, NoCancellation, std.sys.Clock.Live } {
+        let outcome: Outcome = Runtime.execute(script) catch {
+            RuntimeError.Unavailable { .. } => Outcome { ok: false, result_json: "" },
+            RuntimeError.InvalidFrame { .. } => Outcome { ok: false, result_json: "" },
+            RuntimeError.TimedOut { .. } => Outcome { ok: false, result_json: "" },
+            RuntimeError.Cancelled { .. } => Outcome { ok: false, result_json: "" },
+        }
+        outcome
+    }
+    assert !outcome.ok
+    assert outcome.result_json.contains("skill_read")
+}
+
+test "psychoscript: a reply that is not JSON is refused, never given to the script" {
+    let limits: RuntimeLimits = limits_default()
+    let script: Script = ps_script("""
+try {
+  await onboarding_ready({ summary: "s" });
+  return "unexpected";
+} catch (error) {
+  return "refused";
+}
+""", one_tool("onboarding.ready"))
+    let outcome: Outcome = provide { Psychoscript(script.tools.clone(), limits), GarbledTool, NoCancellation, std.sys.Clock.Live } {
+        let outcome: Outcome = Runtime.execute(script) catch {
+            RuntimeError.Unavailable { .. } => Outcome { ok: false, result_json: "" },
+            RuntimeError.InvalidFrame { .. } => Outcome { ok: false, result_json: "" },
+            RuntimeError.TimedOut { .. } => Outcome { ok: false, result_json: "" },
+            RuntimeError.Cancelled { .. } => Outcome { ok: false, result_json: "" },
+        }
+        outcome
+    }
+    assert outcome.ok
+    assert outcome.result_json == "\"refused\""
+}
+
+test "psychoscript: a catalog name the turn never issued is refused before the VM starts" {
+    let limits: RuntimeLimits = limits_default()
+    let script: Script = ps_script("return 1;", one_tool("skill.read"))
+    let outcome: Result<Outcome, RuntimeError> = provide { Psychoscript(one_tool("onboarding.ready"), limits), EchoTool, NoCancellation, std.sys.Clock.Live } {
+        try Runtime.execute(script)
+    }
+    assert outcome is .Err(.Unavailable)
+}
+
+test "psychoscript: a cancelled turn refuses to start the VM" {
+    let limits: RuntimeLimits = limits_default()
+    let script: Script = ps_script("return 1;", one_tool("onboarding.ready"))
+    let outcome: Result<Outcome, RuntimeError> = provide { Psychoscript(script.tools.clone(), limits), EchoTool, AlwaysCancelled, std.sys.Clock.Live } {
+        try Runtime.execute(script)
+    }
+    assert outcome is .Err(.Cancelled)
+}
+
+test "jsonvalue: JSON text round-trips through the VM value" {
+    let value: ps.Value = json_to_value("{\"ready\":true,\"files\":[\"AGENTS.md\"],\"count\":2}")?
+    let text: str = value_to_json(value)
+    assert text == "{\"ready\":true,\"files\":[\"AGENTS.md\"],\"count\":2}"
+    assert value_to_json(json_to_value("null")?) == "null"
+    assert try { json_to_value("")? } is .Err
+    assert try { json_to_value("{\"a\":}")? } is .Err
+}
