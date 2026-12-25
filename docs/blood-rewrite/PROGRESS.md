@@ -379,3 +379,26 @@ Verification passed with `fmt-check`, `build-host`,
 `blood check --all-errors`, `blood test` (286 passed), `blood lint`
 (zero findings), the rebuilt shared library, Iroh smoke, and full parity.
 The run reused the Iroh probe and pinned Psychoscript helper.
+
+## Single-Project Merge and Done
+
+Verify now records a review ID, target branch, and exact target tip alongside
+the Mission commit. An explicit Merge approval over Iroh queues those pins
+in SQLite. The Git runner prepares an expected-old ref transaction, updates
+the clean registered checkout, and commits the target and operation witness
+together. The Merge receipt records Done. If the process stops after the
+Git commit, a later tick observes that witness and records the same outcome.
+An ambiguous checkout blocks the operation without an automatic reset.
+
+The [parity harness](../../apps/host-blood/tests/projects_parity.py) covers
+incorrect review IDs, replay and conflicting request IDs, fast-forward and
+checkout contents, receipt recovery, a dirty checkout, and a moved target
+that returns the Mission to blocked Verify. This slice accepts a reviewed
+fast-forward for one Project. Reviews created before target pinning cannot
+authorize Merge. Combined review for diverged targets and Merge across
+several Projects remain follow-on work.
+
+Verified with `fmt-check`, `test-host --test host_db_migrations --no-fail-fast`
+(14 passed), `build-host`, `blood check --all-errors`, `blood lint` (zero
+findings), `blood test` (290 passed), the rebuilt shared library, Iroh smoke,
+and the full separate-process parity run.

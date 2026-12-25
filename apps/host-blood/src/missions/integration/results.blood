@@ -10,6 +10,14 @@ pub struct ResultView {
     pub phase: str,
     pub mission_commit: Option<str>,
     pub verdict: Option<host_blood.missions.verify.Verdict>,
+    pub review_id: Option<str>,
+    pub target_branch: Option<str>,
+    pub target_commit: Option<str>,
+}
+
+pub struct ReviewTarget {
+    pub branch: str,
+    pub commit: str,
 }
 
 pub struct Candidate {
@@ -96,13 +104,29 @@ pub fn block_integration(path: str, job: Job, code: str) needs { std.sys.Fs, std
     write_result(path, job, "integrating", "integration_blocked", .None, .Some(.Blocked { code: code.clone() }))?
 }
 
-pub fn finish_review(path: str, job: Job, commit: str, verdict: host_blood.missions.verify.Verdict) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn finish_review(path: str, job: Job, commit: str, verdict: host_blood.missions.verify.Verdict, target: Option<ReviewTarget>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let phase = match verdict {
         .Passed => "in_review",
         .ChangesRequested { .. } => "changes_requested",
         .Blocked { .. } => "verify_blocked",
     }
-    write_result(path, job, "verifying", phase, .Some(commit.clone()), .Some(verdict.clone()))?
+    let (review_id, branch, tip): (bsqlite.OwnedVal, bsqlite.OwnedVal, bsqlite.OwnedVal) = if verdict is .Passed {
+        let .Some(pinned) = target else { fail .StoreUnavailable }
+        let uid = std.Uuid.v4() ?? fail Error.StoreUnavailable
+        (bsqlite.OwnedVal.text(std.Uuid.text(uid)), bsqlite.OwnedVal.text(pinned.branch), bsqlite.OwnedVal.text(pinned.commit))
+    } else {
+        (bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null)
+    }
+    let db = open_delivery(path, true)?
+    defer bsqlite.Database.close(move db)
+    let changed = db.exec_params(
+        "UPDATE blood_delivery_results SET phase=?,result=?,review_id=?,target_branch=?,target_commit=?
+         WHERE build_id=? AND attempt_id=? AND revision=? AND phase='verifying' AND mission_commit=?",
+        [bsqlite.OwnedVal.text(phase), bsqlite.OwnedVal.text(std.json.encode(verdict)), review_id, branch, tip,
+         bsqlite.OwnedVal.text(job.build.build_id), bsqlite.OwnedVal.text(job.attempt_id),
+         bsqlite.OwnedVal.Int(job.build.revision.to_i64()), bsqlite.OwnedVal.text(commit)],
+    ) ?? fail Error.StoreUnavailable
+    if changed != 1 { fail .StoreUnavailable }
 }
 
 pub fn recover_delivery(path: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
@@ -119,7 +143,8 @@ pub fn read_result(path: str, build_id: str) -> Option<ResultView> needs { std.s
     let db = open_delivery(path, false)?
     defer bsqlite.Database.close(move db)
     let rows = db.query_params(
-        "SELECT attempt_id,revision,phase,mission_commit,result FROM blood_delivery_results WHERE build_id=?",
+        "SELECT attempt_id,revision,phase,mission_commit,result,review_id,target_branch,target_commit
+         FROM blood_delivery_results WHERE build_id=?",
         [bsqlite.OwnedVal.text(build_id)],
     ) ?? fail Error.StoreUnavailable
     receipt_row(rows, build_id)?
@@ -129,26 +154,29 @@ pub fn read_snapshot(path: str, mission_id: str) -> Option<Snapshot> needs { std
     let db = open_delivery(path, false)?
     defer bsqlite.Database.close(move db)
     let rows = db.query_params(
-        "SELECT r.attempt_id,r.revision,r.phase,r.mission_commit,r.result,
+        "SELECT r.attempt_id,r.revision,
+                CASE WHEN m.phase='done' THEN 'done' ELSE r.phase END,
+                r.mission_commit,r.result,r.review_id,r.target_branch,r.target_commit,
                 a.build_id,d.project_id,d.base_commit,s.diff_paths,s.diff_patch
          FROM build_authorizations a JOIN build_admissions d USING(build_id)
          LEFT JOIN work_slices s USING(build_id)
          LEFT JOIN blood_delivery_results r ON r.build_id=a.build_id
+         LEFT JOIN blood_merge_operations m ON m.build_id=a.build_id AND m.phase='done'
          WHERE a.mission_id=?",
         [bsqlite.OwnedVal.text(mission_id)],
     ) ?? fail Error.StoreUnavailable
     if rows.is_empty() { return .None }
-    let result = receipt_row(rows, delivery_text(rows, 5)?)?
+    let result = receipt_row(rows, delivery_text(rows, 8)?)?
     let diff: Option<IntegratedDiff> = if delivery_optional_text(rows, 3) is .Some(commit) {
-        let paths = std.json.decode<Vec<str>>(delivery_text(rows, 8)?) ?? fail Error.StoreUnavailable
+        let paths = std.json.decode<Vec<str>>(delivery_text(rows, 11)?) ?? fail Error.StoreUnavailable
         .Some(IntegratedDiff {
-            base_commit: delivery_text(rows, 7)?,
+            base_commit: delivery_text(rows, 10)?,
             mission_commit: commit,
             paths,
-            patch: delivery_text(rows, 9)?,
+            patch: delivery_text(rows, 12)?,
         })
     } else { .None }
-    .Some(Snapshot { project_id: delivery_text(rows, 6)?, result, diff })
+    .Some(Snapshot { project_id: delivery_text(rows, 9)?, result, diff })
 }
 
 priv fn receipt_row(rows: bsqlite.RowSet, build_id: str) -> Option<ResultView> fails { Error } {
@@ -166,6 +194,9 @@ priv fn receipt_row(rows: bsqlite.RowSet, build_id: str) -> Option<ResultView> f
         phase: delivery_text(rows, 2)?,
         mission_commit: delivery_optional_text(rows, 3),
         verdict,
+        review_id: delivery_optional_text(rows, 5),
+        target_branch: delivery_optional_text(rows, 6),
+        target_commit: delivery_optional_text(rows, 7),
     })
 }
 
@@ -203,7 +234,7 @@ priv fn delivery_optional_text(rows: bsqlite.RowSet, column: u64) -> Option<str>
 
 /// Requests and the background tick can open the WAL at the same time. Wait
 /// only on contention, both during open and at later lock acquisition.
-priv fn open_delivery(path: str, writable: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn open_delivery(path: str, writable: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     loop (attempt: u64 = 0) {
         let opened = try {
             if writable { bsqlite.Database.open_rw(path)? } else { bsqlite.Database.open(path)? }

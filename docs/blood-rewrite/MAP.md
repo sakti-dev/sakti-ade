@@ -10,6 +10,7 @@ The [Mission foundation briefs](briefs/mission-foundation/README.md) scope manag
 The [Specify briefs](briefs/specify/README.md) scope Code Mode workspace tools and the first Specify review.
 The [Build briefs](briefs/build/README.md) scope approval through the first Worker result.
 The [Integration and Verify briefs](briefs/integrate-verify/README.md) scope the first published Mission commit and review.
+The [Merge briefs](briefs/merge/README.md) scope the first verified fast-forward and its recovery receipt.
 
 The target is a Blood Host with Rust handling Iroh connections and stream I/O through a C ABI. The rewritten UI will use Iroh. Compare request outcomes, events, and persisted state with the Rust Host over its existing transport.
 

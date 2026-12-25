@@ -4,7 +4,7 @@ pub fn run(path: str, candidate: Candidate) -> i32 needs {
     Git,
     host_blood.missions.verify.Reviewer,
     host_blood.projects.onboarding.Review,
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random,
 } {
     let job = candidate.job
     begin_delivery(path, job) ?? return -1
@@ -20,12 +20,27 @@ pub fn run(path: str, candidate: Candidate) -> i32 needs {
         build: job.build.clone(), published: published.clone(),
         specification: candidate.specification.clone(), diff: job.diff.clone(),
     }
-    let verdict = review_delivery(input, candidate.has_check)
-    finish_review(path, job, published.commit, verdict) ?? return -1
+    let target = review_target(input)
+    let verdict: host_blood.missions.verify.Verdict = match target {
+        .Some(pin) => review_delivery(input, candidate.has_check, pin),
+        .None => .Blocked { code: "review_pin_changed" },
+    }
+    finish_review(path, job, published.commit, verdict, target) ?? return -1
     1
 }
 
-priv fn review_delivery(input: host_blood.missions.verify.Input, has_check: bool) -> host_blood.missions.verify.Verdict needs {
+priv fn review_target(input: host_blood.missions.verify.Input) -> Option<ReviewTarget> needs {
+    host_blood.projects.onboarding.Review,
+} {
+    let checkout = host_blood.projects.onboarding.Review.preflight(input.published.checkout) ?? return .None
+    if checkout.checkout.head_oid != input.build.base_commit { return .None }
+    .Some(ReviewTarget {
+        branch: checkout.checkout.target_ref.clone(),
+        commit: checkout.checkout.head_oid.clone(),
+    })
+}
+
+priv fn review_delivery(input: host_blood.missions.verify.Input, has_check: bool, pin: ReviewTarget) -> host_blood.missions.verify.Verdict needs {
     host_blood.missions.verify.Reviewer, host_blood.projects.onboarding.Review,
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
 } {
@@ -35,6 +50,8 @@ priv fn review_delivery(input: host_blood.missions.verify.Input, has_check: bool
     if !published_tip_matches(input) { return .Blocked { code: "mission_commit_changed" } }
     let verdict = host_blood.missions.verify.Reviewer.review(input)
     if !published_tip_matches(input) { return .Blocked { code: "mission_commit_changed" } }
+    let .Some(current) = review_target(input) else { return .Blocked { code: "review_pin_changed" } }
+    if current.branch != pin.branch || current.commit != pin.commit { return .Blocked { code: "review_pin_changed" } }
     verdict
 }
 

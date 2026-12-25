@@ -1,0 +1,265 @@
+namespace host_blood.missions.merge
+
+// The merge effect is verified at its public boundary: every test drives the real [[Git.Host]]
+// layer over disposable repositories built by the real `git` binary, then calls `Git.apply`.
+// No fixture stands in for Git, so a passing test also proves the adapter finds and drives the
+// same executable the Host does.
+//
+// Fixtures live in `std.test.TempDir` directories and each repository carries its own Git
+// identity, so the tests depend on no developer or CI machine configuration and leave the
+// checkout untouched.
+
+priv const MG_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const MG_BUILD: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const MG_REQUEST: str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+
+/// The Project registry a merge effect reads: one registered Project, set once the repo exists.
+priv struct MergeFixture {
+    pub projects: Vec<host_blood.projects.Project>,
+}
+
+priv fn mt_state() -> std.sync.Shared<std.sync.Mutex<MergeFixture>> {
+    std.sync.Shared.new_mutex(MergeFixture { projects: [] })
+}
+
+/// Register `root` as the one Project the fixture Store answers.
+priv fn mt_register(cell: std.sync.Shared<std.sync.Mutex<MergeFixture>>, root: str) {
+    std.sync.Shared.with_mutex(cell) { mut state =>
+        state.projects = [host_blood.projects.Project {
+            project_id: MG_PROJECT.clone(),
+            name: "repo",
+            root_path: root.clone(),
+        }]
+    }
+}
+
+priv layer host_blood.projects.Store.MergeFixture(cell: view std.sync.Shared<std.sync.Mutex<MergeFixture>>): host_blood.projects.Store {
+    fn list() -> host_blood.projects.Snapshot fails { host_blood.projects.ProjectError } {
+        let projects = std.sync.Shared.with_mutex(cell) { mut state => state.projects.clone() }
+        host_blood.projects.Snapshot { projects: projects }
+    }
+
+    fn register(_checkout: host_blood.projects.Checkout, _project_id: str) -> host_blood.projects.Registration fails { host_blood.projects.ProjectError } {
+        fail .StoreUnavailable
+    }
+}
+
+/// Identity and signing flags every fixture Git invocation carries, so a commit cannot depend on
+/// the developer's or CI machine's global Git configuration.
+priv fn mt_identity(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+}
+
+/// Runs one fixture Git command in `where` and requires it to succeed.
+priv fn mt_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    mt_identity(mut cmd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// The complete stdout of one fixture Git command, or `failed` when it did not answer zero.
+priv fn mt_output(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    mt_identity(mut cmd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "failed",
+        std.sys.Nonzero { .. } => return "failed",
+    }
+    out.stdout.clone()
+}
+
+/// The stdout of one fixture Git command with at most one trailing line ending removed.
+priv fn mt_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let text = mt_output(where, args)
+    if text.ends_with("\n") {
+        let end = text.len() - 1
+        return text[0..end].clone()
+    }
+    text
+}
+
+/// Writes one fixture file.
+priv fn mt_write(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, name), text)?
+}
+
+/// A working tree with one commit on `main`.
+priv fn mt_init(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(dir)?
+    mt_git(dir, ["init", "--quiet", "--initial-branch=main"])?
+    mt_git(dir, ["config", "user.name", "Sakti Fixture"])?
+    mt_git(dir, ["config", "user.email", "sakti@example.invalid"])?
+    mt_git(dir, ["config", "commit.gpgsign", "false"])?
+    mt_write(dir, "README.md", "fixture\n")?
+    mt_git(dir, ["add", "-A"])?
+    mt_git(dir, ["commit", "--quiet", "-m", "fixture"])?
+}
+
+/// One commit on the current branch, answering its full commit ID.
+priv fn mt_commit(dir: str, name: str, body: str, message: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    mt_write(dir, name, body)?
+    mt_git(dir, ["add", "--", name.clone()])?
+    mt_git(dir, ["commit", "--quiet", "-m", message.clone()])?
+    mt_text(dir, ["rev-parse", "HEAD"])
+}
+
+/// A commit on a branch grown from `base`, plus the Mission ref pointing at it.
+priv fn mt_mission(repo: str, base: str, body: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    mt_git(repo, ["checkout", "--quiet", "-b", "mission", base.clone()])?
+    let written = mt_commit(repo, "mission.txt", body, "mission")?
+    mt_git(repo, ["checkout", "--quiet", "main"])?
+    mt_git(repo, ["update-ref", "refs/heads/sakti/blood-missions/${MG_BUILD}", written.clone()])?
+    written
+}
+
+/// The Merge intent one apply consumes.
+priv fn mt_intent(target_branch: str, target_commit: str, mission_commit: str) -> Intent {
+    Intent {
+        request_id: MG_REQUEST,
+        pin: Pin {
+            build_id: MG_BUILD,
+            project_id: MG_PROJECT,
+            target_branch: target_branch.clone(),
+            target_commit: target_commit.clone(),
+            mission_commit: mission_commit.clone(),
+        },
+    }
+}
+
+/// Names the wire code an apply attempt answers.
+priv fn mt_code(intent: Intent) -> str needs { Git } {
+    try {
+        let _ = Git.apply(intent)?
+        "applied"
+    } catch {
+        Error.InvalidRequest => "invalid_request"
+        Error.UnknownBuild => "unknown_build"
+        Error.StaleReview => "stale_state"
+        Error.RequestIdConflict => "idempotency_conflict"
+        Error.MergeInProgress => "merge_in_progress"
+        Error.ReviewPinChanged => "review_pin_changed"
+        Error.CheckoutUnavailable => "checkout_unavailable"
+        Error.DirtyTarget => "dirty_target"
+        Error.GitFailed => "git_failed"
+        Error.StoreUnavailable => "store_unavailable"
+    }
+}
+
+/// The witness ref one request creates.
+priv fn mt_witness(request: str) -> str {
+    "refs/sakti/mission-merge/${request}/${MG_PROJECT}"
+}
+
+test "apply: a reviewed fast-forward lands once and its replay observes the same commit" {
+    let state = mt_state()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, host_blood.projects.Store.MergeFixture(state), Git.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-merge-apply")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        mt_init(repo)?
+        let base = mt_text(repo, ["rev-parse", "HEAD"])
+        let mission = mt_mission(repo, base, "mission\n")?
+        let root = std.path.resolve(repo)?
+        mt_register(state, root)
+        let branch = "refs/heads/main"
+        let intent = mt_intent(branch, base, mission)
+
+        let applied = Git.apply(intent)?
+        assert applied == mission
+        assert mt_text(repo, ["rev-parse", branch.clone()]) == mission
+        assert mt_text(repo, ["rev-parse", mt_witness(MG_REQUEST)]) == mission
+        assert mt_text(repo, ["show", "main:mission.txt"]) == "mission"
+        assert mt_text(repo, ["status", "--porcelain=v1", "--untracked-files=all"]) == ""
+        // The replay must observe the exact witness and the clean applied checkout.
+        let again = Git.apply(mt_intent(branch, base, mission))?
+        assert again == mission
+        assert mt_text(repo, ["rev-parse", branch]) == mission
+        assert mt_text(repo, ["status", "--porcelain=v1", "--untracked-files=all"]) == ""
+    }
+}
+
+test "apply: a stale target pin or a non-fast-forward pair is refused and left untouched" {
+    let state = mt_state()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, host_blood.projects.Store.MergeFixture(state), Git.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-merge-stale")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        mt_init(repo)?
+        let base = mt_text(repo, ["rev-parse", "HEAD"])
+        let mission = mt_mission(repo, base, "mission\n")?
+        let moved = mt_commit(repo, "target.txt", "target\n", "target")?
+        let root = std.path.resolve(repo)?
+        mt_register(state, root)
+        let branch = "refs/heads/main"
+
+        // The review pinned the old target tip: the branch already moved.
+        assert mt_code(mt_intent(branch, base, mission)) == "review_pin_changed"
+        assert mt_text(repo, ["rev-parse", branch.clone()]) == moved
+        assert mt_text(repo, ["rev-parse", mt_witness(MG_REQUEST)]) == "failed"
+        // The pin is current but the pair diverged: no fast-forward exists.
+        assert mt_code(mt_intent(branch, moved, mission)) == "review_pin_changed"
+        assert mt_text(repo, ["rev-parse", branch]) == moved
+        assert mt_text(repo, ["rev-parse", mt_witness(MG_REQUEST)]) == "failed"
+    }
+}
+
+test "apply: a dirty registered checkout is refused and the index is not reset" {
+    let state = mt_state()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, host_blood.projects.Store.MergeFixture(state), Git.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-merge-dirty")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        mt_init(repo)?
+        let base = mt_text(repo, ["rev-parse", "HEAD"])
+        let mission = mt_mission(repo, base, "mission\n")?
+        let root = std.path.resolve(repo)?
+        mt_register(state, root)
+        mt_write(repo, "README.md", "local edit\n")?
+        let branch = "refs/heads/main"
+
+        assert mt_code(mt_intent(branch, base, mission)) == "dirty_target"
+        assert mt_text(repo, ["rev-parse", branch.clone()]) == base
+        assert mt_text(repo, ["show", "HEAD:README.md"]) == "fixture"
+        assert mt_text(repo, ["diff", "--name-only"]) == "README.md"
+        assert mt_text(repo, ["rev-parse", mt_witness(MG_REQUEST)]) == "failed"
+        assert mt_text(repo, ["rev-parse", "refs/heads/sakti/blood-missions/${MG_BUILD}"]) == mission
+    }
+}
+
+test "apply: a witness that names another commit is not evidence of this request" {
+    let state = mt_state()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, host_blood.projects.Store.MergeFixture(state), Git.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-merge-witness")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        mt_init(repo)?
+        let base = mt_text(repo, ["rev-parse", "HEAD"])
+        let mission = mt_mission(repo, base, "mission\n")?
+        let root = std.path.resolve(repo)?
+        mt_register(state, root)
+        let branch = "refs/heads/main"
+        // A plausible-looking witness for the same request that names the wrong commit.
+        mt_git(repo, ["update-ref", mt_witness(MG_REQUEST), base.clone()])?
+
+        assert mt_code(mt_intent(branch, base, mission)) == "checkout_unavailable"
+        assert mt_text(repo, ["rev-parse", branch.clone()]) == base
+        assert mt_text(repo, ["rev-parse", "refs/heads/sakti/blood-missions/${MG_BUILD}"]) == mission
+    }
+}

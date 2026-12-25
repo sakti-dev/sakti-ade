@@ -1,0 +1,41 @@
+namespace host_blood.missions.merge
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Request {
+    pub request_id: str,
+    pub review_id: str,
+}
+
+@derive(std.Json)
+pub struct Pin {
+    pub build_id: str,
+    pub project_id: str,
+    pub target_branch: str,
+    pub target_commit: str,
+    pub mission_commit: str,
+}
+
+pub struct Intent {
+    pub request_id: str,
+    pub pin: Pin,
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Error {
+    InvalidRequest,
+    UnknownBuild,
+    StaleReview,
+    RequestIdConflict,
+    MergeInProgress,
+    ReviewPinChanged,
+    CheckoutUnavailable,
+    DirtyTarget,
+    GitFailed,
+    StoreUnavailable,
+}
+
+pub service Git {
+    fn apply(intent: Intent) -> str fails { Error }
+}

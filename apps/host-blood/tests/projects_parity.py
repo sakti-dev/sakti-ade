@@ -275,6 +275,14 @@ def copy_store(source, destination):
     return destination
 
 
+def sqlite_snapshot(source, destination):
+    """Clone one committed SQLite state through the online backup API."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(source) as original, sqlite3.connect(destination) as clone:
+        original.backup(clone)
+    return destination
+
+
 def project_rows(database):
     with sqlite3.connect(database) as connection:
         return connection.execute(
@@ -935,12 +943,7 @@ for line in sys.stdin:
     diff_request = payload("GET", f"{prefix}/projects/{project_id}/diff")
 
     def verify_snapshot(name):
-        directory = database.parent.with_name(name)
-        directory.mkdir()
-        snapshot = directory / DB_FILE
-        with sqlite3.connect(database) as source, sqlite3.connect(snapshot) as destination:
-            source.backup(destination)
-        return snapshot
+        return sqlite_snapshot(database, database.parent.with_name(name) / DB_FILE)
 
     interrupted_db = verify_snapshot("blood-verify-interrupted")
     failed_db = verify_snapshot("blood-verify-failed")
@@ -1012,6 +1015,185 @@ for line in sys.stdin:
         assert "verification_check_failed" in json.dumps(blocked["verdict"]), blocked
     assert reviewer.with_suffix(".prompts").read_text().splitlines() == prompts
     print("Integrate and Verify Iroh passed: Mission commit, pinned check, read-only review, and restart")
+    # The Merge lane reads the reviewed pin from the passing Verify snapshot.
+    # Keep a backup of this state before the checkout or target tip moves.
+    return {
+        "database": database,
+        "database_before_merge": sqlite_snapshot(
+            database, database.parent.with_name("blood-merge-before") / DB_FILE
+        ),
+        "checkout": checkout,
+        "home": checkout.parent / "home",
+        "mission": mission,
+        "project_id": project_id,
+        "build_id": build_id,
+        "base_commit": authorization["base_commit"],
+        "mission_commit": commit,
+        "env": env,
+    }
+
+
+def check_merge(probe, library, context):
+    """First Merge: pinned fast-forward, replay, restart, and stale target."""
+    database = context["database"]
+    checkout = context["checkout"]
+    home = context["home"]
+    mission = context["mission"]
+    mission_commit = context["mission_commit"]
+    base_commit = context["base_commit"]
+    prefix = f"/v1/missions/{mission}"
+    merge_route = f"{prefix}/merge"
+    verify_route = f"{prefix}/verify"
+    request_id = "b6666666-6666-4666-8666-666666666666"
+    other_review = "b7777777-7777-4777-8777-777777777777"
+    moved_request = "b8888888-8888-4888-8888-888888888888"
+    dirty_request = "b9999999-9999-4999-8999-999999999999"
+    env = {**context["env"], "SAKTI_BLOOD_MERGE": "1"}
+
+    def payload(method, path, body=None):
+        return json.dumps(envelope(method, path, body)).encode()
+
+    def expect(reply, status):
+        assert reply["status"] == status, reply
+        return reply["body"]
+
+    def merge_state(call):
+        """The latest Merge operation, or null before the first approval."""
+        body = expect(call(payload("GET", merge_route)), 200)
+        if body is None:
+            return None
+        assert isinstance(body, dict), body
+        assert set(body) == {"request_id", "phase", "merged_commit", "error_code"}, body
+        assert body["phase"] in ("queued", "done", "stale", "blocked"), body
+        return body
+
+    def wait_for_merge(call, expected_request):
+        deadline = time.monotonic() + 20
+        while True:
+            state = merge_state(call)
+            assert state is not None and state["request_id"] == expected_request, state
+            if state["phase"] in ("done", "stale", "blocked"):
+                return state
+            assert state["phase"] == "queued", state
+            assert time.monotonic() < deadline, state
+            time.sleep(0.05)
+
+    dirty_db = sqlite_snapshot(
+        context["database_before_merge"], database.parent.with_name("blood-merge-dirty") / DB_FILE,
+    )
+    dirty_file = checkout / "local.txt"
+    dirty_file.write_text("local edit\n")
+    with iroh_host(probe, library, dirty_db, plan_env={**env, "SAKTI_BLOOD_PLAN_DB": str(dirty_db)}) as (call, _):
+        reviewed = expect(call(payload("GET", verify_route)), 200)
+        dirty_approve = payload("POST", merge_route, {
+            "request_id": dirty_request, "review_id": reviewed["review_id"],
+        })
+        expect(call(dirty_approve), 202)
+        dirty = wait_for_merge(call, dirty_request)
+        assert dirty["phase"] == "blocked" and dirty["error_code"] == "dirty_target", dirty
+        assert git(home, "rev-parse", "HEAD", cwd=checkout) == base_commit
+        assert dirty_file.read_text() == "local edit\n"
+    dirty_file.unlink()
+
+    with iroh_host(probe, library, database, plan_env=env) as (call, _):
+        verified = expect(call(payload("GET", verify_route)), 200)
+        assert verified["phase"] == "in_review", verified
+        assert verified["mission_commit"] == mission_commit, verified
+        review_id = verified["review_id"]
+        assert UUID_V4.match(review_id), review_id
+        assert verified["target_branch"].split("/")[-1] == "main", verified
+        assert verified["target_commit"] == base_commit, verified
+        assert git(home, "rev-parse", "--abbrev-ref", "HEAD", cwd=checkout).strip() == "main"
+        assert git(home, "rev-parse", "HEAD", cwd=checkout).strip() == base_commit
+        assert merge_state(call) is None
+        wrong_review = payload("POST", merge_route, {"request_id": request_id, "review_id": other_review})
+        assert expect(call(wrong_review), 409) == {"code": "stale_state"}
+        assert merge_state(call) is None
+        approve = payload("POST", merge_route, {"request_id": request_id, "review_id": review_id})
+        accepted = expect(call(approve), 202)
+        assert accepted == {"request_id": request_id}, accepted
+        # The persisted approval makes an exact replay idempotent. A changed
+        # payload under the same request identity conflicts instead.
+        assert expect(call(approve), 200) == accepted
+        conflict = payload("POST", merge_route, {"request_id": request_id, "review_id": other_review})
+        conflict_body = expect(call(conflict), 409)
+        assert conflict_body == {"code": "idempotency_conflict"}, conflict_body
+        done = wait_for_merge(call, request_id)
+        assert done["phase"] == "done", done
+        assert done["merged_commit"] == mission_commit, done
+        assert done["error_code"] is None, done
+        # The reviewed commit reached the real checkout as a fast-forward.
+        assert git(home, "rev-parse", "HEAD", cwd=checkout).strip() == mission_commit
+        assert git(home, "rev-parse", f"{mission_commit}^", cwd=checkout).strip() == base_commit
+        assert git(home, "status", "--porcelain", cwd=checkout).strip() == ""
+        assert (checkout / "IMPLEMENTED.md").read_text() == "Worker implemented the change.\n"
+        assert git(home, "show", "HEAD:IMPLEMENTED.md", cwd=checkout).strip() == (
+            "Worker implemented the change."
+        )
+
+    with iroh_host(probe, library, database, plan_env=env) as (call, _):
+        final_review = expect(call(payload("GET", verify_route)), 200)
+        assert final_review["review_id"] == review_id and final_review["phase"] == "done", final_review
+        assert merge_state(call) == done
+        assert expect(call(approve), 200) == accepted
+        assert expect(call(conflict), 409) == conflict_body
+
+    # Simulate stopping between Git's witness commit and the SQLite receipt.
+    # Restore the persisted approval against the Git checkout it already moved.
+    recovery_db = sqlite_snapshot(
+        context["database_before_merge"], database.parent.with_name("blood-merge-recover") / DB_FILE,
+    )
+    with sqlite3.connect(recovery_db) as db:
+        db.execute(
+            "INSERT INTO blood_merge_operations("
+            "request_id,build_id,review_id,project_id,target_branch,target_commit,mission_commit,phase"
+            ") VALUES(?,?,?,?,?,?,?,'queued')",
+            (request_id, context["build_id"], review_id, context["project_id"],
+             verified["target_branch"], base_commit, mission_commit),
+        )
+    recovery_env = {**env, "SAKTI_BLOOD_PLAN_DB": str(recovery_db)}
+    with iroh_host(probe, library, recovery_db, plan_env=recovery_env) as (call, _):
+        assert wait_for_merge(call, request_id) == done
+        assert expect(call(approve), 200) == accepted
+
+    # A target tip that moved after the passing review invalidates the pin.
+    # The backup keeps the before-move review while the disposable checkout
+    # is rewound to the pinned tip and advanced to a new commit.
+    moved_db = context["database_before_merge"]
+    git(home, "reset", "-q", "--hard", base_commit, cwd=checkout)
+    assert not (checkout / "IMPLEMENTED.md").exists()
+    (checkout / "MOVED.md").write_text("target moved after review\n", encoding="utf-8")
+    git(home, "add", "MOVED.md", cwd=checkout)
+    git(home, "commit", "-q", "-m", "advance target after review", cwd=checkout)
+    moved_tip = git(home, "rev-parse", "HEAD", cwd=checkout).strip()
+    assert moved_tip not in (base_commit, mission_commit), moved_tip
+    moved_env = {**env, "SAKTI_BLOOD_PLAN_DB": str(moved_db)}
+    with iroh_host(probe, library, moved_db, plan_env=moved_env) as (call, _):
+        moved_verify = expect(call(payload("GET", verify_route)), 200)
+        assert moved_verify["phase"] == "in_review", moved_verify
+        assert moved_verify["review_id"] == review_id, moved_verify
+        assert moved_verify["target_commit"] == base_commit, moved_verify
+        assert merge_state(call) is None
+        stale_approve = payload(
+            "POST", merge_route, {"request_id": moved_request, "review_id": review_id}
+        )
+        stale_ack = expect(call(stale_approve), 202)
+        assert stale_ack == {"request_id": moved_request}, stale_ack
+        stale = wait_for_merge(call, moved_request)
+        assert stale["phase"] == "stale", stale
+        assert stale["error_code"] == "review_pin_changed", stale
+        assert stale["merged_commit"] is None, stale
+        invalidated = expect(call(payload("GET", verify_route)), 200)
+        assert invalidated["phase"] == "verify_blocked", invalidated
+        # The moved target tip and its checkout contents are preserved.
+        assert git(home, "rev-parse", "HEAD", cwd=checkout).strip() == moved_tip
+        assert git(home, "status", "--porcelain", cwd=checkout).strip() == ""
+        assert (checkout / "MOVED.md").read_text() == "target moved after review\n"
+        assert not (checkout / "IMPLEMENTED.md").exists()
+    with iroh_host(probe, library, moved_db, plan_env=moved_env) as (call, _):
+        assert merge_state(call) == stale
+        assert expect(call(stale_approve), 200) == stale_ack
+    print("Merge Iroh passed: pinned fast-forward, idempotent replay, and stale target receipt")
 
 
 def project_store(source, destination):
@@ -1152,7 +1334,8 @@ def run(host_binary, probe_binary, library, root):
     (specify_checkout / "check-fail.sh").write_text("exit 7\n")
     git(home, "add", "check-build.sh", "check-fail.sh", cwd=specify_checkout)
     git(home, "commit", "-qm", "add pinned verification check", cwd=specify_checkout)
-    check_specify(probe_binary, library, specify_db, specify_checkout)
+    merge_context = check_specify(probe_binary, library, specify_db, specify_checkout)
+    check_merge(probe_binary, library, merge_context)
 
     # The baseline: the same scenarios against a second, fresh Host.
     baseline_dir = root / "host-baseline"

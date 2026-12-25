@@ -159,3 +159,14 @@ appears at `GET /v1/missions/{id}/projects/{project_id}/diff`. Verify runs an
 approved pinned-base script in Bubblewrap against the integrated commit
 before the tool-free ACP review. Worktree-sourced verification checks
 currently leave Verify blocked.
+
+## Single-Project Merge over Iroh
+
+Set `SAKTI_BLOOD_MERGE=1` with Build and Verify enabled. The Verify
+snapshot reports the `review_id`, target branch and reviewed target commit.
+Post `{"request_id":"<uuid>","review_id":"<uuid>"}` to
+`/v1/missions/{id}/merge` to authorize a fast-forward from that target tip.
+Read the queued or terminal receipt with GET on the same route. A successful
+fast-forward opens Done. A moved pin sends the Mission back to blocked
+Verify. This slice requires a clean registered target checkout and a review
+that captured the target pin.

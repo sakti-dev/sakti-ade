@@ -1,0 +1,642 @@
+namespace host_blood.missions.merge
+
+/// The Host's [[Git]] adapter for Merge: lands one reviewed fast-forward and its witness.
+///
+/// This is the Blood port of `apps/host/src/missions/merge/git.rs` for the ref-and-checkout
+/// effect. The Project path comes from the Host's Project registry and is resolved through the
+/// Host's checkout resolver, never from a request. Every Git operand is one argument: `-C`
+/// carries the directory, so no shell parses a path, and each call is bounded in time and output.
+///
+/// **Validation comes first.** The request, build, and Project IDs are UUIDs, both commits are
+/// full object IDs, and the target is a direct local `refs/heads/` ref. A malformed request is
+/// refused before any Git process starts.
+///
+/// **Both pins must still hold.** The target branch must still name the reviewed target commit,
+/// the Mission ref `refs/heads/sakti/blood-missions/<build id>` must still name the reviewed
+/// Mission commit, and the target commit must be an ancestor of the Mission commit. A moved pin,
+/// a rewritten branch, or a non-fast-forward pair answers [[Error.ReviewPinChanged]].
+///
+/// **The effect is one compare-and-set transaction.** `git update-ref --stdin` locks the target
+/// CAS and creates `refs/sakti/mission-merge/<request id>/<project id>` as the witness, both
+/// prepared before the checkout is touched. Only after `prepare` acknowledges both locks does
+/// the clean registered checkout receive a two-tree `read-tree -m -u old new`. The checkout,
+/// both refs, and the in-progress Git state are rechecked before `commit` is sent.
+///
+/// **A replay is evidence, not trust.** When the witness already exists it must name the exact
+/// Mission commit and the target must already name it too; the checkout must be clean at that
+/// commit. A plausible-looking ref without this request's witness is never treated as applied.
+/// A failed transaction never resets the user's index, so an intermediate state stays visible.
+pub layer Git.Host: Git needs {
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    fn apply(intent: Intent) -> str fails { Error } {
+        let request_id = intent.request_id.clone()
+        let pin = intent.pin
+        if !host_blood.missions.specify.valid_uuid(request_id)
+            || !host_blood.missions.specify.valid_uuid(pin.build_id)
+            || !host_blood.missions.specify.valid_uuid(pin.project_id) {
+            fail .InvalidRequest
+        }
+        if !mg_full_oid(pin.target_commit) || !mg_full_oid(pin.mission_commit) {
+            fail .InvalidRequest
+        }
+        if !mg_heads_ref(pin.target_branch) {
+            fail .InvalidRequest
+        }
+        let mission_ref = "refs/heads/sakti/blood-missions/${pin.build_id}"
+        if pin.target_branch == mission_ref {
+            fail .InvalidRequest
+        }
+        let witness = "refs/sakti/mission-merge/${request_id}/${pin.project_id}"
+        let .Some(project_path) = mg_project_root(pin.project_id)? else { fail .CheckoutUnavailable }
+        let .Some(git) = mg_git_tool() else { fail .GitFailed }
+        let checkout = try {
+            host_blood.projects.CheckoutResolver.resolve(project_path)?
+        } catch {
+            _ => fail .CheckoutUnavailable,
+        }
+        if !mg_ok(git, checkout.root_path, ["check-ref-format", pin.target_branch.clone()]) {
+            fail .InvalidRequest
+        }
+        if !mg_ok(git, checkout.root_path, ["check-ref-format", witness.clone()]) {
+            fail .InvalidRequest
+        }
+        let root = checkout.root_path.clone()
+        let common = checkout.common_dir.clone()
+        let saved = mg_ref_tip(git, root, witness) ?? fail .GitFailed
+        match saved {
+            .Some(existing) => {
+                if existing != pin.mission_commit {
+                    fail .CheckoutUnavailable
+                }
+                if !mg_direct(git, root, witness, pin.mission_commit) {
+                    fail .CheckoutUnavailable
+                }
+                if !mg_direct(git, root, mission_ref, pin.mission_commit)
+                    || !mg_direct(git, root, pin.target_branch, pin.mission_commit)
+                    || !mg_ancestor(git, root, pin.target_commit, pin.mission_commit) {
+                    fail .ReviewPinChanged
+                }
+                if !mg_live(project_path, root, common) {
+                    fail .CheckoutUnavailable
+                }
+                if !mg_ordinary(git, root) {
+                    fail .CheckoutUnavailable
+                }
+                let placement = mg_placement(git, root, pin.target_branch)?
+                if placement is .Here && !mg_clean(git, root, pin.mission_commit) {
+                    fail .DirtyTarget
+                }
+                return pin.mission_commit.clone()
+            },
+            .None => (),
+        }
+        if !mg_direct(git, root, pin.target_branch, pin.target_commit)
+            || !mg_direct(git, root, mission_ref, pin.mission_commit) {
+            fail .ReviewPinChanged
+        }
+        if !mg_ancestor(git, root, pin.target_commit, pin.mission_commit) {
+            fail .ReviewPinChanged
+        }
+        if !mg_ordinary(git, root) {
+            fail .CheckoutUnavailable
+        }
+        let placement = mg_placement(git, root, pin.target_branch)?
+        if placement is .Here && !mg_clean(git, root, pin.target_commit) {
+            fail .DirtyTarget
+        }
+        let cmd = std.sys.command(git.program)
+        mg_guards(mut cmd)
+        std.sys.arg(mut cmd, "-C")
+        std.sys.arg(mut cmd, root)
+        std.sys.arg(mut cmd, "update-ref")
+        std.sys.arg(mut cmd, "--no-deref")
+        std.sys.arg(mut cmd, "--stdin")
+        std.sys.arg(mut cmd, "-m")
+        std.sys.arg(mut cmd, request_id)
+        cmd.env = .Some(mg_guarded_env(git))
+        let elapsed = std.sys.Clock.now() - git.started
+        if elapsed >= MG_TIMEOUT_NS {
+            fail .GitFailed
+        }
+        std.sys.timeout(mut cmd, MG_TIMEOUT_NS - elapsed)
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        }) ?? fail .GitFailed
+        defer std.sys.IoChild.abort(move child)
+        let batch = "start\nverify ${mission_ref} ${pin.mission_commit}\nupdate ${pin.target_branch} ${pin.mission_commit} ${pin.target_commit}\ncreate ${witness} ${pin.mission_commit}\nprepare\n"
+        let pending = std.bytes.Bytes.new()
+        std.sys.IoChild.write_all(mut child, std.bytes.of_str(batch)) ?? fail .GitFailed
+        if !mg_reply(mut child, mut pending, "start: ok\n")
+            || !mg_reply(mut child, mut pending, "prepare: ok\n") {
+            if !mg_direct(git, root, pin.target_branch, pin.target_commit)
+                || !mg_direct(git, root, mission_ref, pin.mission_commit) {
+                fail .ReviewPinChanged
+            }
+            fail .GitFailed
+        }
+        // Prepare holds the target lock and the witness lock. Recheck everything the
+        // transaction depends on before touching the worktree or committing.
+        if !mg_live(project_path, root, common) {
+            fail .CheckoutUnavailable
+        }
+        if !mg_direct(git, root, mission_ref, pin.mission_commit) {
+            fail .ReviewPinChanged
+        }
+        if !mg_ordinary(git, root) {
+            fail .CheckoutUnavailable
+        }
+        let live = mg_placement(git, root, pin.target_branch)?
+        if live != placement {
+            fail .CheckoutUnavailable
+        }
+        if live is .Here && !mg_clean(git, root, pin.target_commit) {
+            fail .DirtyTarget
+        }
+        if live is .Here && pin.mission_commit != pin.target_commit {
+            if !mg_ok(git, root, ["read-tree", "-m", "-u", pin.target_commit.clone(), pin.mission_commit.clone()]) {
+                fail .GitFailed
+            }
+        }
+        if live is .Here && !mg_clean(git, root, pin.mission_commit) {
+            fail .CheckoutUnavailable
+        }
+        if !mg_direct(git, root, mission_ref, pin.mission_commit) {
+            fail .ReviewPinChanged
+        }
+        if !mg_ordinary(git, root) {
+            fail .CheckoutUnavailable
+        }
+        if mg_placement(git, root, pin.target_branch)? != live {
+            fail .CheckoutUnavailable
+        }
+        std.sys.IoChild.write_all(mut child, std.bytes.of_str("commit\n")) ?? fail .GitFailed
+        if !mg_reply(mut child, mut pending, "commit: ok\n") {
+            fail .GitFailed
+        }
+        std.sys.IoChild.close_stdin(mut child)
+        let drain = std.bytes.Bytes.new()
+        loop {
+            let count = std.sys.IoChild.read_stdout_within(mut child, mut drain, MG_REPLY_NS) catch {
+                std.sys.IoError { .. } => 0,
+            }
+            if count == 0 || drain.len() > MG_META_LIMIT {
+                break
+            }
+        }
+        let waited = std.sys.IoChild.wait_within(mut child, MG_REPLY_NS) catch {
+            std.sys.IoError { .. } => fail .GitFailed,
+        }
+        let committed = match waited {
+            .Some(exit) => match exit {
+                .Code { code } => code == 0,
+                _ => false,
+            },
+            .None => false,
+        }
+        if !committed {
+            fail .GitFailed
+        }
+        let saved = mg_ref_tip(git, root, witness) ?? fail .GitFailed
+        let .Some(existing) = saved else { fail .GitFailed }
+        if existing != pin.mission_commit || !mg_direct(git, root, witness, pin.mission_commit) {
+            fail .CheckoutUnavailable
+        }
+        if !mg_direct(git, root, pin.target_branch, pin.mission_commit) {
+            fail .GitFailed
+        }
+        if live is .Here && !mg_clean(git, root, pin.mission_commit) {
+            fail .GitFailed
+        }
+        pin.mission_commit.clone()
+    }
+}
+
+/// The Project root the Host registry saved for `project_id`.
+///
+/// A registry that cannot be read is [[Error.StoreUnavailable]]; a registry without this Project
+/// is [[Error.CheckoutUnavailable]]. The path is returned as saved and resolved by the caller.
+priv fn mg_project_root(project_id: str) -> Option<str> needs { host_blood.projects.Store } fails { Error } {
+    let snapshot = try {
+        host_blood.projects.Store.list()?
+    } catch {
+        _ => fail .StoreUnavailable,
+    }
+    for i in 0..snapshot.projects.len() {
+        if snapshot.projects[i].project_id == project_id {
+            return .Some(snapshot.projects[i].root_path.clone())
+        }
+    }
+    .None
+}
+
+/// Whether the checkout still resolves to the same root and common directory.
+priv fn mg_live(project_path: str, root: str, common: str) -> bool needs { host_blood.projects.CheckoutResolver } {
+    let live = try {
+        host_blood.projects.CheckoutResolver.resolve(project_path)?
+    } catch {
+        host_blood.projects.ProjectError.InvalidRequest => return false,
+        host_blood.projects.ProjectError.InvalidCheckout => return false,
+        host_blood.projects.ProjectError.StoreUnavailable => return false,
+    }
+    live.root_path == root && live.common_dir == common
+}
+
+/// Whether `reference` is a direct ref that exactly names `commit`.
+priv fn mg_direct(git: MgGit, where: str, reference: str, commit: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let .Some(text) = mg_text(git, where, ["for-each-ref", "--format=%(refname):%(objectname):%(symref)", reference.clone()]) else {
+        return false
+    }
+    text == "${reference}:${commit}:\n"
+}
+
+/// Whether `base` is an ancestor of `descendant`; a rewrite or a Git failure is not.
+priv fn mg_ancestor(git: MgGit, where: str, base: str, descendant: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    mg_ok(git, where, ["merge-base", "--is-ancestor", base.clone(), descendant.clone()])
+}
+
+/// Where the target branch is checked out: the registered root, nowhere, or refused.
+@derive(Copy, Eq)
+priv enum MgPlacement {
+    Here,
+    Absent,
+}
+
+/// The target branch is only usable when it is checked out at the registered root, is checked
+/// out nowhere, or is not checked out at all. A linked, locked, prunable, or duplicate checkout
+/// of the same branch cannot be inferred safe.
+priv fn mg_placement(git: MgGit, root: str, branch: str) -> MgPlacement needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let .Some(listing) = mg_text(git, root, ["worktree", "list", "--porcelain", "-z"]) else {
+        fail .CheckoutUnavailable
+    }
+    let fields = mg_fields(listing)
+    let heading = "worktree ${root}"
+    let wanted = "branch ${branch}"
+    let found_here = false
+    let registered = false
+    let index: u64 = 0
+    while index < fields.len() {
+        let field = fields[index]
+        if field.is_empty() {
+            index += 1
+            continue
+        }
+        let here = field == heading
+        if here {
+            registered = true
+        }
+        let matches = false
+        let blocked = false
+        index += 1
+        while index < fields.len() && !fields[index].is_empty() {
+            let entry = fields[index]
+            if entry == wanted {
+                matches = true
+            }
+            if entry.starts_with("locked") || entry.starts_with("prunable") {
+                blocked = true
+            }
+            index += 1
+        }
+        if matches {
+            if !here || blocked || found_here {
+                fail .CheckoutUnavailable
+            }
+            found_here = true
+        }
+    }
+    if !registered {
+        fail .CheckoutUnavailable
+    }
+    if found_here {
+        let .Some(head) = mg_text(git, root, ["symbolic-ref", "--no-recurse", "HEAD"]) else {
+            fail .CheckoutUnavailable
+        }
+        let .Some(name) = mg_without_newline(head) else { fail .CheckoutUnavailable }
+        if name != branch {
+            fail .CheckoutUnavailable
+        }
+    }
+    if found_here {
+        .Here
+    } else {
+        .Absent
+    }
+}
+
+/// Whether the checkout records exactly `expected`: its index is that tree, the worktree and
+/// index agree, no entry carries an unusual index flag, and nothing is untracked.
+priv fn mg_clean(git: MgGit, root: str, expected: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let .Some(files) = mg_text(git, root, ["ls-files", "-v", "-z"]) else { return false }
+    for file in files.split("\0") {
+        if !file.is_empty() && !file.starts_with("H ") {
+            return false
+        }
+    }
+    if !mg_ok(git, root, ["diff-index", "--cached", "--quiet", "--ignore-submodules=none", expected.clone(), "--"]) {
+        return false
+    }
+    let .Some(status) = mg_text(git, root, ["status", "--porcelain=v1", "-z", "--untracked-files=no", "--no-renames", "--ignore-submodules=none"]) else {
+        return false
+    }
+    for entry in mg_fields(status) {
+        if entry.len() > 1 && entry.byte(1) != 32u8 {
+            return false
+        }
+    }
+    let .Some(others) = mg_text(git, root, ["ls-files", "--others", "-z"]) else { return false }
+    others.is_empty()
+}
+
+/// Whether the repository has no Git operation already in progress and a regular index.
+priv fn mg_ordinary(git: MgGit, root: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some(admin_text) = mg_text(git, root, ["rev-parse", "--absolute-git-dir"]) else { return false }
+    let .Some(admin) = mg_without_newline(admin_text) else { return false }
+    let .Some(index) = mg_present(std.path.join(admin, "index")) else { return false }
+    if !index {
+        return false
+    }
+    let stat = std.sys.Fs.lstat(std.path.join(admin, "index")) ?? return false
+    if !(stat.kind is .File) {
+        return false
+    }
+    for name in [
+        "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
+        "rebase-apply", "sequencer", "BISECT_START", "index.lock",
+    ] {
+        let .Some(text) = mg_text(git, root, ["rev-parse", "--path-format=absolute", "--git-path", name.clone()]) else {
+            return false
+        }
+        let .Some(path) = mg_without_newline(text) else { return false }
+        let .Some(present) = mg_present(path) else { return false }
+        if present {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `path` exists, or nothing when the filesystem cannot answer.
+priv fn mg_present(path: str) -> Option<bool> needs { std.sys.Fs } {
+    match try std.sys.Fs.exists(path) {
+        .Ok(present) => .Some(present),
+        .Err(_) => .None,
+    }
+}
+
+/// The tip `reference` names, or nothing when the ref is absent, or nothing at all when Git
+/// could not answer. The outer `Option` distinguishes an absent ref from a failed query.
+priv fn mg_ref_tip(git: MgGit, where: str, reference: str) -> Option<Option<str>> needs { std.sys.Process, std.sys.Clock } {
+    let .Some(answer) = mg_run(git, where, ["rev-parse", "--verify", "--quiet", "--end-of-options", reference.clone()]) else {
+        return .None
+    }
+    if !answer.ok {
+        if answer.out.is_empty() {
+            return .Some(.None)
+        }
+        return .None
+    }
+    let .Some(text) = mg_text_of(answer.out) else { return .None }
+    let .Some(oid) = mg_without_newline(text) else { return .None }
+    if !mg_full_oid(oid) {
+        return .None
+    }
+    .Some(.Some(oid))
+}
+
+/// Read one `update-ref --stdin` reply, consuming exactly `expected` from what has arrived.
+priv fn mg_reply(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, expected: str) -> bool needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    loop {
+        if pending.len() >= expected.len() {
+            let bytes = pending.view_of()
+            let text = std.text.from_utf8_slice(bytes[0..expected.len()]) ?? return false
+            if text != expected {
+                return false
+            }
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(bytes[expected.len()..bytes.len()])
+            pending = rest
+            return true
+        }
+        let elapsed = std.sys.Clock.now() - started
+        if elapsed >= MG_REPLY_NS {
+            return false
+        }
+        let count = std.sys.IoChild.read_stdout_within(mut child, mut pending, MG_REPLY_NS - elapsed) catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if count == 0 {
+            return false
+        }
+        if pending.len() > MG_META_LIMIT {
+            return false
+        }
+    }
+}
+
+/// Whether `text` is a direct local heads ref: `refs/heads/` plus a non-empty name.
+priv fn mg_heads_ref(text: str) -> bool {
+    text.starts_with("refs/heads/") && text.len() > 11
+}
+
+// ---------------------------------------------------------------------------------------------
+// Git process plumbing
+// ---------------------------------------------------------------------------------------------
+
+/// The total time allowed for the Git calls of one merge effect.
+priv const MG_TIMEOUT_NS: u64 = 15000000000
+
+/// The most bytes status, config, and path listings may print.
+priv const MG_META_LIMIT: u64 = 1048576
+
+/// The most time one `update-ref --stdin` reply may take.
+priv const MG_REPLY_NS: u64 = 5000000000
+
+/// Git as this adapter resolved it, plus the start of one operation's time budget.
+priv struct MgGit {
+    program: str,
+    dir: str,
+    started: u64,
+}
+
+/// One finished Git call: whether it exited zero, and exactly the bytes it printed.
+priv struct MgAnswer {
+    ok: bool,
+    out: Vec<u8>,
+}
+
+/// Resolve Git the way the Rust Host does: the first regular `git` file on an absolute `PATH`
+/// directory. Relative entries are skipped, so the process's current directory cannot supply the
+/// program.
+priv fn mg_git_tool() -> Option<MgGit> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(path) = std.sys.Env.var("PATH") else { return .None }
+    let dirs = std.path.split_paths(path)
+    loop (index: u64 = 0) {
+        if index >= dirs.len() {
+            break .None
+        }
+        let dir = dirs[index]
+        if !std.path.is_abs(dir) {
+            continue(index + 1)
+        }
+        let candidate = std.path.join(dir, "git")
+        let program = std.path.resolve(candidate) ?? continue(index + 1)
+        let stat = std.sys.Fs.lstat(program) ?? continue(index + 1)
+        if stat.kind is .File {
+            let parent = std.path.resolve(dir) ?? continue(index + 1)
+            break .Some(MgGit {
+                program: program,
+                dir: parent,
+                started: std.sys.Clock.now(),
+            })
+        }
+        continue(index + 1)
+    }
+}
+
+/// Global options every merge call carries: no pager, no lazy fetch, no replace objects, no
+/// hooks, no filesystem monitor, no protocol transport, no automatic maintenance, no submodule
+/// recursion, and no gitattributes outside the repository.
+priv fn mg_guards(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "--no-lazy-fetch")
+    std.sys.arg(mut cmd, "--no-replace-objects")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.allow=never")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "maintenance.auto=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "gc.auto=0")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "submodule.recurse=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    std.sys.arg(mut cmd, "--literal-pathspecs")
+}
+
+/// The child's whole environment: locale, Git's executable search path, and no system, global, or
+/// repository-supplied configuration that could steer a merge.
+priv fn mg_guarded_env(git: MgGit) -> Vec<str> {
+    let env: Vec<str> = []
+    env.push("LC_ALL=C")
+    env.push("PATH=${git.dir}")
+    env.push("GIT_EXEC_PATH=/dev/null")
+    env.push("GIT_CONFIG_NOSYSTEM=1")
+    env.push("GIT_CONFIG_GLOBAL=/dev/null")
+    env.push("GIT_ATTR_NOSYSTEM=1")
+    env.push("GIT_OPTIONAL_LOCKS=0")
+    env.push("GIT_ALLOW_PROTOCOL=")
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("GIT_NO_LAZY_FETCH=1")
+    env.push("GIT_NO_REPLACE_OBJECTS=1")
+    env
+}
+
+/// Run one guarded Git call and answer its printed text, or nothing when it did not complete.
+priv fn mg_text(git: MgGit, where: str, args: [str]) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let .Some(answer) = mg_run(git, where, args) else { return .None }
+    if !answer.ok {
+        return .None
+    }
+    mg_text_of(answer.out)
+}
+
+/// Whether one guarded Git call exited zero.
+priv fn mg_ok(git: MgGit, where: str, args: [str]) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let .Some(answer) = mg_run(git, where, args) else { return false }
+    answer.ok
+}
+
+/// Run one guarded Git call: the global options, `-C <where>`, then `args`.
+priv fn mg_run(git: MgGit, where: str, args: [str]) -> Option<MgAnswer> needs { std.sys.Process, std.sys.Clock } {
+    let elapsed = std.sys.Clock.now() - git.started
+    if elapsed >= MG_TIMEOUT_NS {
+        return .None
+    }
+    let cmd = std.sys.command(git.program)
+    mg_guards(mut cmd)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, where)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    cmd.env = .Some(mg_guarded_env(git))
+    std.sys.timeout(mut cmd, MG_TIMEOUT_NS - elapsed)
+    let out = std.sys.run_bytes(cmd, MG_META_LIMIT) ?? return .None
+    if out.timed_out || out.truncated || out.spawn.is_some() {
+        return .None
+    }
+    let ok = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    .Some(MgAnswer { ok: ok, out: out.stdout.clone() })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------------------------
+
+/// The text a Git answer printed, or nothing when it is not valid UTF-8.
+priv fn mg_text_of(move out: Vec<u8>) -> Option<str> {
+    match try std.text.from_utf8(out) {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}
+
+/// `text` with the single line ending a Git answer writes, or nothing when it is not one line.
+priv fn mg_without_newline(text: str) -> Option<str> {
+    if !text.ends_with("\n") {
+        return .None
+    }
+    let end = text.len() - 1
+    .Some(text[0..end].clone())
+}
+
+/// The NUL-separated fields of one Git listing, keeping empty record separators.
+priv fn mg_fields(text: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    let start: u64 = 0
+    let index: u64 = 0
+    while index < text.len() {
+        if text.byte(index) == 0 {
+            fields.push(text[start..index].clone())
+            start = index + 1
+        }
+        index += 1
+    }
+    if start < text.len() {
+        fields.push(text[start..text.len()].clone())
+    }
+    fields
+}
+
+/// Whether `text` is a full object ID: forty or sixty-four lowercase hexadecimal characters.
+priv fn mg_full_oid(text: str) -> bool {
+    let n = text.len()
+    if n != 40 && n != 64 {
+        return false
+    }
+    for i in 0..n {
+        let byte = text.byte(i)
+        let digit = byte >= '0' && byte <= '9'
+        let lower = byte >= 'a' && byte <= 'f'
+        if !digit && !lower {
+            return false
+        }
+    }
+    true
+}
