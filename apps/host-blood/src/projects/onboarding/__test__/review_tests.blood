@@ -1,0 +1,650 @@
+namespace host_blood.projects.onboarding
+
+// The review seam is verified at its public boundary: every test drives the real [[Review.Git]]
+// layer over disposable repositories built by the real `git` binary, then asks `Review.preflight`,
+// `Review.capture`, and `Review.complete`. No fixture stands in for Git, so a passing test also
+// proves the adapter finds and drives the same executable the Host does.
+//
+// Fixtures live in `std.test.TempDir` directories and each repository carries its own Git
+// identity, so the tests depend on no developer or CI machine configuration and leave the checkout
+// untouched.
+
+priv const REVIEW_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const REVIEW_MISSION: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const REVIEW_ATTEMPT: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const REVIEW_PROPOSAL: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+priv const REVIEW_OTHER_PROPOSAL: str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+
+/// Identity and signing flags every fixture Git invocation carries, so a commit cannot depend on
+/// the developer's or CI machine's global Git configuration.
+priv fn review_identity(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+}
+
+/// Runs one fixture Git command in `where` and requires it to succeed.
+priv fn review_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    review_identity(mut cmd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// The trimmed stdout of one fixture Git command, or `failed` when it did not answer zero.
+priv fn review_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    review_identity(mut cmd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "failed",
+        std.sys.Nonzero { .. } => return "failed",
+    }
+    let text = out.stdout.clone()
+    if text.ends_with("\n") {
+        let end = text.len() - 1
+        return text[0..end].clone()
+    }
+    text
+}
+
+/// Writes one fixture file.
+priv fn review_write(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, name), text)?
+}
+
+/// Reads one fixture file, or a sentinel when it is absent.
+priv fn review_read(dir: str, name: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(std.path.join(dir, name)) catch {
+        std.sys.IoError { .. } => "missing",
+        std.Malformed { .. } => "malformed",
+    }
+}
+
+/// A working tree with one commit: the smallest checkout a Project can register, plus a second
+/// tracked file a review can delete.
+priv fn review_init(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(dir)?
+    review_git(dir, ["init", "--quiet", "--initial-branch=main"])?
+    review_git(dir, ["config", "user.name", "Sakti Fixture"])?
+    review_git(dir, ["config", "user.email", "sakti@example.invalid"])?
+    review_git(dir, ["config", "commit.gpgsign", "false"])?
+    review_write(dir, "README.md", "fixture\n")?
+    review_write(dir, "keep.md", "keep\n")?
+    review_git(dir, ["add", "-A"])?
+    review_git(dir, ["commit", "--quiet", "-m", "fixture"])?
+}
+
+/// A detached draft worktree of `repo` at `base`, the only draft shape the seam accepts.
+priv fn review_draft(repo: str, path: str, base: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    review_git(repo, ["worktree", "add", "--quiet", "--detach", path.clone(), base.clone()])?
+}
+
+/// The review identity one capture records.
+priv fn review_key() -> ReviewKey {
+    ReviewKey {
+        project_id: REVIEW_PROJECT,
+        mission_id: REVIEW_MISSION,
+        attempt_id: REVIEW_ATTEMPT,
+        proposal_id: REVIEW_PROPOSAL,
+    }
+}
+
+/// Capture `draft` against the registered checkout's current preflight identity.
+priv fn review_capture(repo: str, draft: str) -> DraftReview needs { Review } fails { ReviewError } {
+    let preflight = Review.preflight(repo)?
+    Review.capture(review_key(), preflight.checkout, draft)?
+}
+
+/// The explicit Host-side confirmation of one captured review.
+priv fn review_approved(review: DraftReview, proposal_id: str) -> ApprovedReview {
+    ApprovedReview {
+        review: review.clone(),
+        confirmed_proposal_id: proposal_id.clone(),
+    }
+}
+
+/// The outcome code a capture attempt answers.
+priv fn review_capture_code(repo: str, draft: str) -> str needs { Review } {
+    try {
+        let _ = review_capture(repo, draft)?
+        "captured"
+    } catch {
+        ReviewError.InvalidDraft => "invalid_draft"
+        ReviewError.CheckoutUnavailable => "checkout_unavailable"
+        ReviewError.GitFailed => "git_failed"
+        ReviewError.StaleProposal => "stale_proposal"
+        ReviewError.StaleAttempt => "stale_attempt"
+    }
+}
+
+/// The commit a completion answered, or `conflict` when it refused to mutate.
+priv fn review_commit_of(result: ReviewResult) -> str {
+    match result {
+        .Applied { commit_oid } => commit_oid.clone(),
+        .AlreadyApplied { commit_oid } => commit_oid.clone(),
+        .Conflict { paths } => "conflict",
+    }
+}
+
+/// The blocking paths a completion answered, empty for any other result.
+priv fn review_conflict_of(result: ReviewResult) -> Vec<str> {
+    match result {
+        .Conflict { paths } => paths.clone(),
+        _ => [],
+    }
+}
+
+/// Whether a preflight reported `path` with `kind`.
+priv fn review_has_kind(changes: Vec<ChangedPath>, path: str, kind: ChangeKind) -> bool {
+    for i in 0..changes.len() {
+        if changes[i].path == path && changes[i].kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a path list contains `path`.
+priv fn review_has(paths: Vec<str>, path: str) -> bool {
+    for i in 0..paths.len() {
+        if paths[i] == path {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Preflight
+// ---------------------------------------------------------------------------------------------
+
+test "preflight reports the checkout identity and every changed path kind" {
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, Review.Git } {
+        let tmp = std.test.TempDir.with_prefix("sakti-review-preflight")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        review_init(repo)?
+        let root = std.path.resolve(repo)?
+        let base = review_git_text(repo, ["rev-parse", "HEAD"])
+        // One unstaged edit, one path staged and then edited again, one staged addition, and one
+        // untracked file: every kind the preflight must report, including both halves of one path.
+        review_write(repo, "README.md", "edited\n")?
+        review_write(repo, "mixed.md", "staged\n")?
+        review_git(repo, ["add", "mixed.md"])?
+        review_write(repo, "mixed.md", "staged and edited\n")?
+        review_write(repo, "new.md", "new\n")?
+        review_git(repo, ["add", "new.md"])?
+        review_write(repo, "note.txt", "note\n")?
+        let status_before = review_git_text(repo, ["status", "--porcelain=v1", "--untracked-files=all"])
+        let index_before = review_git_text(repo, ["diff", "--cached", "--name-status"])
+
+        let preflight = Review.preflight(repo)?
+
+        assert preflight.checkout.root_path == root
+        assert preflight.checkout.common_dir == std.path.resolve(std.path.join(root, ".git"))?
+        assert preflight.checkout.target_ref == "refs/heads/main"
+        assert preflight.checkout.head_oid == base
+        assert preflight.changes.len() == 5
+        assert review_has_kind(preflight.changes, "README.md", .Unstaged)
+        assert review_has_kind(preflight.changes, "mixed.md", .Staged)
+        assert review_has_kind(preflight.changes, "mixed.md", .Unstaged)
+        assert review_has_kind(preflight.changes, "new.md", .Staged)
+        assert review_has_kind(preflight.changes, "note.txt", .Untracked)
+        // A read request leaves HEAD, the index, and the working tree exactly as it found them.
+        assert review_git_text(repo, ["rev-parse", "HEAD"]) == base
+        assert review_git_text(repo, ["status", "--porcelain=v1", "--untracked-files=all"]) == status_before
+        assert review_git_text(repo, ["diff", "--cached", "--name-status"]) == index_before
+    }
+}
+
+test "preflight reports an unavailable checkout without running a mutation" {
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, Review.Git } {
+        let tmp = std.test.TempDir.with_prefix("sakti-review-preflight-missing")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let absent = std.path.join(tmp.path(), "absent")
+        let code = try {
+            let _ = Review.preflight(absent)?
+            "resolved"
+        } catch {
+            ReviewError.CheckoutUnavailable => "checkout_unavailable"
+            ReviewError.InvalidDraft => "invalid_draft"
+            ReviewError.StaleProposal => "stale_proposal"
+            ReviewError.StaleAttempt => "stale_attempt"
+            ReviewError.GitFailed => "git_failed"
+        }
+        assert code == "checkout_unavailable"
+        assert review_git_text(tmp.path(), ["status"]) == "failed"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Capture
+// ---------------------------------------------------------------------------------------------
+
+test "capture binds the review to its keys and the exact draft diff" {
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, Review.Git } {
+        let tmp = std.test.TempDir.with_prefix("sakti-review-capture")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        review_init(repo)?
+        let base = review_git_text(repo, ["rev-parse", "HEAD"])
+        let draft = std.path.join(tmp.path(), "draft")
+        review_draft(repo, draft, base)?
+        review_write(draft, "AGENTS.md", "setup\n")?
+        review_write(draft, "README.md", "reviewed\n")?
+        std.sys.Fs.remove(std.path.join(draft, "keep.md"))?
+        let draft_status_before = review_git_text(draft, ["status", "--porcelain=v1", "--untracked-files=all"])
+
+        let review = review_capture(repo, draft)?
+
+        assert review.key.project_id == REVIEW_PROJECT
+        assert review.key.mission_id == REVIEW_MISSION
+        assert review.key.attempt_id == REVIEW_ATTEMPT
+        assert review.key.proposal_id == REVIEW_PROPOSAL
+        assert review.checkout.head_oid == base
+        assert review.checkout.target_ref == "refs/heads/main"
+        assert review.draft_root == std.path.resolve(draft)?
+        assert review.reviewed_oid.len() == 40 || review.reviewed_oid.len() == 64
+        assert review.reviewed_oid != base
+        assert review.changed_paths.len() == 3
+        assert review_has(review.changed_paths, "AGENTS.md")
+        assert review_has(review.changed_paths, "README.md")
+        assert review_has(review.changed_paths, "keep.md")
+        assert review.diff.contains("AGENTS.md")
+        assert review.diff.contains("+setup")
+        assert review.diff.contains("keep.md")
+        // Capture is read-only: the registered checkout keeps HEAD, index, and working tree, and the
+        // draft's own index still holds exactly the changes the reviewer just read.
+        assert review_git_text(repo, ["rev-parse", "HEAD"]) == base
+        assert review_git_text(repo, ["status", "--porcelain=v1", "--untracked-files=all"]) == ""
+        assert review_git_text(draft, ["status", "--porcelain=v1", "--untracked-files=all"]) == draft_status_before
+    }
+}
+
+test "capture refuses a draft that is not a detached worktree of the checkout" {
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, Review.Git } {
+        let tmp = std.test.TempDir.with_prefix("sakti-review-draft-shape")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        review_init(repo)?
+        let base = review_git_text(repo, ["rev-parse", "HEAD"])
+        let preflight = Review.preflight(repo)?
+        // The registered checkout itself is never a draft.
+        assert review_capture_code(repo, repo) == "invalid_draft"
+        // A worktree attached to a branch is not detached at the captured commit.
+        let attached = std.path.join(tmp.path(), "attached")
+        review_git(repo, ["worktree", "add", "--quiet", "-b", "side", attached.clone(), base.clone()])?
+        assert review_capture_code(repo, attached) == "invalid_draft"
+        // A draft whose own commit moved off the captured base is no longer that review's draft.
+        let moved = std.path.join(tmp.path(), "moved")
+        review_draft(repo, moved, base)?
+        review_write(moved, "AGENTS.md", "setup\n")?
+        review_git(moved, ["add", "-A"])?
+        review_git(moved, ["commit", "--quiet", "-m", "draft commit"])?
+        assert review_capture_code(repo, moved) == "invalid_draft"
+        // The checkout identity the caller captured still describes this checkout.
+        assert preflight.checkout.head_oid == base
+    }
+}
+
+test "capture refuses a draft from another repository" {
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, Review.Git } {
+        let tmp = std.test.TempDir.with_prefix("sakti-review-draft-clone")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        review_init(repo)?
+        let base = review_git_text(repo, ["rev-parse", "HEAD"])
+        let clone = std.path.join(tmp.path(), "clone")
+        review_git(tmp.path(), ["clone", "--quiet", repo.clone(), clone.clone()])?
+        let draft = std.path.join(tmp.path(), "foreign")
+        review_draft(clone, draft, base)?
+        review_write(draft, "AGENTS.md", "setup\n")?
+        assert review_capture_code(repo, draft) == "invalid_draft"
+    }
+}
+
+test "capture refuses a draft with nothing to review" {
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, Review.Git } {
+        let tmp = std.test.TempDir.with_prefix("sakti-review-empty")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        review_init(repo)?
+        let base = review_git_text(repo, ["rev-parse", "HEAD"])
+        let draft = std.path.join(tmp.path(), "draft")
+        review_draft(repo, draft, base)?
+        assert review_capture_code(repo, draft) == "invalid_draft"
+    }
+}
+
+test "capture refuses a draft that would change bytes outside the review" {
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, Review.Git } {
+        let tmp = std.test.TempDir.with_prefix("sakti-review-filters")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        // An external clean filter could rewrite what `git add` records, so the reviewed tree
+        // would no longer be what the reviewer saw.
+        let filtered = std.path.join(tmp.path(), "filtered")
+        review_init(filtered)?
+        let filtered_base = review_git_text(filtered, ["rev-parse", "HEAD"])
+        let filtered_draft = std.path.join(tmp.path(), "filtered-draft")
+        review_draft(filtered, filtered_draft, filtered_base)?
+        review_write(filtered_draft, "AGENTS.md", "setup\n")?
+        review_git(filtered, ["config", "filter.evil.clean", "cat"])?
+        assert review_capture_code(filtered, filtered_draft) == "invalid_draft"
+        // An ignored file left in the draft would be silently lost by a commit, so it is refused.
+        let ignoring = std.path.join(tmp.path(), "ignoring")
+        review_init(ignoring)?
+        let ignoring_base = review_git_text(ignoring, ["rev-parse", "HEAD"])
+        let ignoring_draft = std.path.join(tmp.path(), "ignoring-draft")
+        review_draft(ignoring, ignoring_draft, ignoring_base)?
+        review_write(ignoring_draft, ".gitignore", "*.log\n")?
+        review_write(ignoring_draft, "AGENTS.md", "setup\n")?
+        review_write(ignoring_draft, "debug.log", "ignored\n")?
+        assert review_capture_code(ignoring, ignoring_draft) == "invalid_draft"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Completion
+// ---------------------------------------------------------------------------------------------
+
+test "complete applies the reviewed draft and preserves unrelated local edits" {
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, Review.Git } {
+        let tmp = std.test.TempDir.with_prefix("sakti-review-complete")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        review_init(repo)?
+        let base = review_git_text(repo, ["rev-parse", "HEAD"])
+        let draft = std.path.join(tmp.path(), "draft")
+        review_draft(repo, draft, base)?
+        review_write(draft, "AGENTS.md", "setup\n")?
+        review_write(draft, "README.md", "reviewed\n")?
+        let review = review_capture(repo, draft)?
+        // Unrelated local state the completion must carry, not replace or commit.
+        review_write(repo, "staged.md", "staged\n")?
+        review_git(repo, ["add", "staged.md"])?
+        review_write(repo, "keep.md", "keep-changed\n")?
+        review_write(repo, "note.txt", "note\n")?
+
+        let result = Review.complete(review_approved(review, REVIEW_PROPOSAL))?
+        let commit = review_commit_of(result)
+
+        assert commit != "conflict"
+        assert commit != base
+        assert review_git_text(repo, ["rev-parse", "HEAD"]) == commit
+        assert review_git_text(repo, ["rev-parse", "HEAD^"]) == base
+        assert review_read(repo, "AGENTS.md") == "setup\n"
+        assert review_read(repo, "README.md") == "reviewed\n"
+        // Unrelated staged, unstaged, and untracked local state survives the fast-forward.
+        assert review_read(repo, "keep.md") == "keep-changed\n"
+        assert review_read(repo, "staged.md") == "staged\n"
+        assert review_read(repo, "note.txt") == "note\n"
+        let status = review_git_text(repo, ["status", "--porcelain=v1", "--untracked-files=all"])
+        let lines = status.split("\n")
+        assert lines.len() == 3
+        assert lines.contains("A  staged.md")
+        assert lines.contains(" M keep.md")
+        assert lines.contains("?? note.txt")
+    }
+}
+
+test "complete is idempotent for the same review" {
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, Review.Git } {
+        let tmp = std.test.TempDir.with_prefix("sakti-review-replay")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        review_init(repo)?
+        let base = review_git_text(repo, ["rev-parse", "HEAD"])
+        let draft = std.path.join(tmp.path(), "draft")
+        review_draft(repo, draft, base)?
+        review_write(draft, "AGENTS.md", "setup\n")?
+        let review = review_capture(repo, draft)?
+        let approved = review_approved(review, REVIEW_PROPOSAL)
+
+        let first = review_commit_of(Review.complete(approved)?)
+        let second = review_commit_of(Review.complete(approved)?)
+
+        assert first != "conflict"
+        assert second == first
+        // A replay adds no commit and leaves the checkout and the draft where they were.
+        assert review_git_text(repo, ["rev-parse", "HEAD"]) == first
+        assert review_git_text(repo, ["rev-list", "--count", "HEAD"]) == "2"
+        assert review_read(repo, "AGENTS.md") == "setup\n"
+        assert review_git_text(draft, ["status", "--porcelain=v1", "--untracked-files=all"]) != ""
+    }
+}
+
+test "complete refuses a changed draft and preserves it" {
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, Review.Git } {
+        let tmp = std.test.TempDir.with_prefix("sakti-review-stale-draft")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        review_init(repo)?
+        let base = review_git_text(repo, ["rev-parse", "HEAD"])
+        let draft = std.path.join(tmp.path(), "draft")
+        review_draft(repo, draft, base)?
+        review_write(draft, "AGENTS.md", "setup\n")?
+        let review = review_capture(repo, draft)?
+        // The agent (or the user) kept editing after the review was captured.
+        review_write(draft, "AGENTS.md", "setup later\n")?
+
+        let result = Review.complete(review_approved(review, REVIEW_PROPOSAL))?
+        let paths = review_conflict_of(result)
+
+        assert paths.is_empty()
+        assert review_commit_of(result) == "conflict"
+        // The conflict mutates nothing: HEAD stays, and the newer draft text is still there.
+        assert review_git_text(repo, ["rev-parse", "HEAD"]) == base
+        assert review_git_text(repo, ["status", "--porcelain=v1", "--untracked-files=all"]) == ""
+        assert review_read(draft, "AGENTS.md") == "setup later\n"
+        assert review_git_text(repo, ["rev-list", "--count", "HEAD"]) == "1"
+    }
+}
+
+test "complete refuses a rewritten target branch" {
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, Review.Git } {
+        let tmp = std.test.TempDir.with_prefix("sakti-review-rewritten")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        review_init(repo)?
+        let base = review_git_text(repo, ["rev-parse", "HEAD"])
+        let draft = std.path.join(tmp.path(), "draft")
+        review_draft(repo, draft, base)?
+        review_write(draft, "AGENTS.md", "setup\n")?
+        let review = review_capture(repo, draft)?
+        // Rewriting the target: amend the only commit, so the branch no longer descends from the
+        // commit the draft was pinned to.
+        review_write(repo, "amend.md", "amend\n")?
+        review_git(repo, ["add", "amend.md"])?
+        review_git(repo, ["commit", "--quiet", "--amend", "-m", "rewritten"])?
+        let rewritten = review_git_text(repo, ["rev-parse", "HEAD"])
+
+        let result = Review.complete(review_approved(review, REVIEW_PROPOSAL))?
+
+        assert review_commit_of(result) == "conflict"
+        assert review_conflict_of(result).is_empty()
+        assert rewritten != base
+        assert review_git_text(repo, ["rev-parse", "HEAD"]) == rewritten
+        assert review_read(draft, "AGENTS.md") == "setup\n"
+    }
+}
+
+test "complete refuses a switched target branch" {
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, Review.Git } {
+        let tmp = std.test.TempDir.with_prefix("sakti-review-switched")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        review_init(repo)?
+        let base = review_git_text(repo, ["rev-parse", "HEAD"])
+        let draft = std.path.join(tmp.path(), "draft")
+        review_draft(repo, draft, base)?
+        review_write(draft, "AGENTS.md", "setup\n")?
+        let review = review_capture(repo, draft)?
+        // The checkout moved to another branch: completion names one target and refuses another.
+        review_git(repo, ["checkout", "--quiet", "-b", "other"])?
+
+        let result = Review.complete(review_approved(review, REVIEW_PROPOSAL))?
+
+        assert review_commit_of(result) == "conflict"
+        assert review_git_text(repo, ["rev-parse", "HEAD"]) == base
+        assert review_git_text(repo, ["symbolic-ref", "HEAD"]) == "refs/heads/other"
+    }
+}
+
+test "complete applies reviewed changes on top of an advanced branch" {
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, Review.Git } {
+        let tmp = std.test.TempDir.with_prefix("sakti-review-advanced")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        review_init(repo)?
+        let base = review_git_text(repo, ["rev-parse", "HEAD"])
+        let draft = std.path.join(tmp.path(), "draft")
+        review_draft(repo, draft, base)?
+        review_write(draft, "AGENTS.md", "setup\n")?
+        review_write(draft, "README.md", "reviewed\n")?
+        let review = review_capture(repo, draft)?
+        // The branch advanced without touching a reviewed path.
+        review_write(repo, "extra.md", "extra\n")?
+        review_git(repo, ["add", "extra.md"])?
+        review_git(repo, ["commit", "--quiet", "-m", "advance"])?
+        let advanced = review_git_text(repo, ["rev-parse", "HEAD"])
+
+        let result = Review.complete(review_approved(review, REVIEW_PROPOSAL))?
+        let commit = review_commit_of(result)
+
+        assert commit != "conflict"
+        assert commit != advanced
+        assert review_git_text(repo, ["rev-parse", "HEAD"]) == commit
+        // The reviewed commit sits directly on the advanced tip and carries both changes.
+        assert review_git_text(repo, ["rev-parse", "HEAD^"]) == advanced
+        assert review_read(repo, "extra.md") == "extra\n"
+        assert review_read(repo, "AGENTS.md") == "setup\n"
+        assert review_read(repo, "README.md") == "reviewed\n"
+        assert review_git_text(repo, ["rev-list", "--count", "HEAD"]) == "3"
+    }
+}
+
+test "complete names the reviewed paths an advancing commit already changed" {
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, Review.Git } {
+        let tmp = std.test.TempDir.with_prefix("sakti-review-overlap")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        review_init(repo)?
+        let base = review_git_text(repo, ["rev-parse", "HEAD"])
+        let draft = std.path.join(tmp.path(), "draft")
+        review_draft(repo, draft, base)?
+        review_write(draft, "README.md", "reviewed\n")?
+        let review = review_capture(repo, draft)?
+        // The branch advanced and changed the same file the review changes.
+        review_write(repo, "README.md", "later decision\n")?
+        review_git(repo, ["add", "README.md"])?
+        review_git(repo, ["commit", "--quiet", "-m", "newer"])?
+        let advanced = review_git_text(repo, ["rev-parse", "HEAD"])
+
+        let result = Review.complete(review_approved(review, REVIEW_PROPOSAL))?
+        let paths = review_conflict_of(result)
+
+        assert review_commit_of(result) == "conflict"
+        assert paths.len() == 1
+        assert paths[0] == "README.md"
+        assert review_git_text(repo, ["rev-parse", "HEAD"]) == advanced
+        assert review_read(repo, "README.md") == "later decision\n"
+        assert review_read(draft, "README.md") == "reviewed\n"
+    }
+}
+
+test "complete names the local edits it would overwrite" {
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, Review.Git } {
+        let tmp = std.test.TempDir.with_prefix("sakti-review-local")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        review_init(repo)?
+        let base = review_git_text(repo, ["rev-parse", "HEAD"])
+        let draft = std.path.join(tmp.path(), "draft")
+        review_draft(repo, draft, base)?
+        review_write(draft, "AGENTS.md", "setup\n")?
+        review_write(draft, "README.md", "reviewed\n")?
+        let review = review_capture(repo, draft)?
+        // An untracked file at a reviewed path and a local edit to another: both block the write.
+        review_write(repo, "AGENTS.md", "mine\n")?
+        review_write(repo, "README.md", "local\n")?
+
+        let result = Review.complete(review_approved(review, REVIEW_PROPOSAL))?
+        let paths = review_conflict_of(result)
+
+        assert review_commit_of(result) == "conflict"
+        assert paths.len() == 2
+        assert review_has(paths, "AGENTS.md")
+        assert review_has(paths, "README.md")
+        // Nothing was overwritten: HEAD, the local files, and the draft all still hold their bytes.
+        assert review_git_text(repo, ["rev-parse", "HEAD"]) == base
+        assert review_read(repo, "AGENTS.md") == "mine\n"
+        assert review_read(repo, "README.md") == "local\n"
+        assert review_read(draft, "AGENTS.md") == "setup\n"
+    }
+}
+
+test "complete refuses a confirmation that names another proposal" {
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, Review.Git } {
+        let tmp = std.test.TempDir.with_prefix("sakti-review-stale-proposal")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        review_init(repo)?
+        let base = review_git_text(repo, ["rev-parse", "HEAD"])
+        let draft = std.path.join(tmp.path(), "draft")
+        review_draft(repo, draft, base)?
+        review_write(draft, "AGENTS.md", "setup\n")?
+        let review = review_capture(repo, draft)?
+
+        let code = try {
+            let _ = Review.complete(review_approved(review, REVIEW_OTHER_PROPOSAL))?
+            "applied"
+        } catch {
+            ReviewError.StaleProposal => "stale_proposal"
+            ReviewError.StaleAttempt => "stale_attempt"
+            ReviewError.InvalidDraft => "invalid_draft"
+            ReviewError.CheckoutUnavailable => "checkout_unavailable"
+            ReviewError.GitFailed => "git_failed"
+        }
+
+        assert code == "stale_proposal"
+        assert review_git_text(repo, ["rev-parse", "HEAD"]) == base
+    }
+}
+
+test "complete reports an unavailable checkout instead of committing" {
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, Review.Git } {
+        let tmp = std.test.TempDir.with_prefix("sakti-review-gone")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        review_init(repo)?
+        let base = review_git_text(repo, ["rev-parse", "HEAD"])
+        let draft = std.path.join(tmp.path(), "draft")
+        review_draft(repo, draft, base)?
+        review_write(draft, "AGENTS.md", "setup\n")?
+        let review = review_capture(repo, draft)?
+        std.sys.Fs.remove_tree(repo)?
+
+        let code = try {
+            let _ = Review.complete(review_approved(review, REVIEW_PROPOSAL))?
+            "resolved"
+        } catch {
+            ReviewError.CheckoutUnavailable => "checkout_unavailable"
+            ReviewError.InvalidDraft => "invalid_draft"
+            ReviewError.StaleProposal => "stale_proposal"
+            ReviewError.StaleAttempt => "stale_attempt"
+            ReviewError.GitFailed => "git_failed"
+        }
+
+        assert code == "checkout_unavailable"
+    }
+}

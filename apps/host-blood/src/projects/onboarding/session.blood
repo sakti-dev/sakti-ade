@@ -1,0 +1,677 @@
+namespace host_blood.projects.onboarding
+
+/// Largest accepted setup message, in UTF-8 bytes.
+///
+/// The Rust Host refuses a longer `message` with `Error::Invalid` before touching the
+/// transcript, and accepted text is stored verbatim: no trimming, no normalization.
+pub const SETUP_TEXT_LIMIT: u64 = 8192
+
+/// Model-history budget for one setup run, matching the Rust Host's `CONTEXT_BYTES`.
+///
+/// Only completed turns of the same Mission are eligible, and only whole exchanges are
+/// replayed. A partial reply stays visible in the transcript but never becomes a model answer.
+pub const SETUP_CONTEXT_LIMIT: u64 = 65536
+
+/// The kickoff the coordinator composes for `Start`.
+///
+/// A Start action carries no text: the conversation opens with this fixed request, which is the
+/// Rust Host's `prompts::onboarding_kickoff()`. It asks for Code Mode evidence before any setup
+/// advice and is saved verbatim as the first turn's user text.
+pub const SETUP_KICKOFF: str = "Start by investigating this checkout with sakti_codemode. Call a repository discovery function before replying. Read AGENTS.md if present, then inspect representative entry points, a test or CI workflow, and the scripts or manifests that describe how this project runs. Report what you learned with repository paths and ask me to confirm or correct your understanding. Save setup recommendations for the discussion that follows."
+
+/// The error code an interrupted setup turn carries, as `Global Plan` spells it.
+pub const INTERRUPTED_CODE: str = "host_interrupted"
+
+/// The error code a storage failure mid-run commits.
+///
+/// The Rust Onboarding transcript is `{user, assistant, completed}` and has no codes of its own,
+/// so the setup conversation borrows the Plan terminal vocabulary for the journal projection.
+pub const STORE_FAILED_CODE: str = "store_unavailable"
+
+/// One `prepare` request: create or reopen the Project's setup Mission.
+pub struct PrepareRequest {
+    pub project_id: str,
+    /// The Captain card's choice. A new Mission snapshots it; an existing one keeps its own.
+    pub permission_mode: Option<PermissionMode> = .None,
+}
+
+/// One `start` request: open the conversation with the kickoff turn.
+///
+/// `project_id` is the route's Project. `mission_id` is set when the action arrives on
+/// `/v1/missions/{id}/onboarding`; without it, Start on a Project with no Mission creates one
+/// exactly as `prepare` does, because the Rust Host mints the Mission for either action.
+pub struct StartRequest {
+    pub project_id: str,
+    pub mission_id: Option<str> = .None,
+    pub attempt_id: str,
+    pub permission_mode: Option<PermissionMode> = .None,
+    /// Legacy preflight metadata. It is kept out of authorization entirely, as the Rust Host
+    /// keeps it: a token alone cannot start a turn, approve a draft, or commit anything.
+    pub token: Option<str> = .None,
+    /// Always refused here. Committing changes already in the checkout needs the separate
+    /// explicit review confirmation; no request field grants it.
+    pub commit_existing: bool = false,
+}
+
+/// One follow-up turn in the same setup conversation.
+pub struct MessageRequest {
+    pub mission_id: str,
+    pub attempt_id: str,
+    pub text: str,
+    /// An optional switch of runtime, model, profile, or options for the *next* run. It never
+    /// changes the Mission, the saved permission mode, a pending review, or an earlier turn.
+    pub selection: Option<host_blood.agents.Selection> = .None,
+}
+
+/// One accepted, still running setup turn, as the transport's run thread holds it.
+pub struct Run {
+    pub mission_id: str,
+    pub attempt_id: str,
+    pub adapter_run_id: str,
+    /// Assistant text already committed for this run, so an uncertain `append_text` is told
+    /// apart from a lost one.
+    pub applied_bytes: u64,
+}
+
+/// The answer to [[begin]].
+///
+/// `Finished` means no adapter run was launched: the turn already reached a terminal outcome,
+/// or the adapter refused to start and the refusal was committed as that outcome.
+pub enum Started {
+    Running(Run),
+    Finished(Turn),
+}
+
+/// One bounded read of an active setup run.
+pub enum Step {
+    /// The adapter had nothing to report yet; the run is still open.
+    Pending,
+    /// A text delta is committed with its journal event.
+    Delta(str),
+    /// The turn reached and committed a terminal outcome, and the run is closed.
+    Finished(Turn),
+    /// Storage could not be read or written. The turn was left in its committed state and the
+    /// adapter run is closed; the caller should reload the conversation.
+    Unavailable,
+}
+
+/// The terminal outcomes the coordinator itself commits.
+///
+/// Finishing a turn with any other status is not expressible here, so `Running` can never reach
+/// [[Store.finish]] through this module.
+@derive(Copy, Eq)
+pub enum Ending {
+    Completed,
+    Failed,
+    Interrupted,
+}
+
+/// A captured review the trusted Host layer hands to [[confirm]].
+///
+/// `Review.capture` runs on trusted checkout identity from the Project registry, never on a
+/// client-supplied path, so this struct is built inside the Host. The wire never decodes an
+/// `ApprovedReview`.
+pub struct ReviewCandidate {
+    pub review: DraftReview,
+    pub proposal_id: str,
+}
+
+/// Create or reopen the Project's setup Mission.
+///
+/// An existing Mission is returned unchanged: its saved permission mode, attempts, and pending
+/// proposal survive even when the registry or the provider catalog has since degraded. Only a
+/// Project without a Mission needs a resolvable Project and a usable default agent, and both are
+/// checked before the Mission exists so a failure leaves no half-open conversation behind.
+pub fn prepare(configured: Option<host_blood.agents.Selection>, request: PrepareRequest) -> Session needs { Store, host_blood.projects.Store, host_blood.agents.Adapter, std.sys.Random } fails { Error } {
+    let project_id = project_uuid(request.project_id)?
+    let saved = Store.for_project(project_id) catch { _ => fail .StoreUnavailable }
+    let .Some(session) = saved else {
+        return create_mission(configured, project_id, request.permission_mode)?
+    }
+    session
+}
+
+/// Read the Project's setup conversation, or `.None` when the Project has no Mission yet.
+///
+/// This is the lookup behind `GET /v1/projects/{project_id}/onboarding`; it never creates,
+/// validates an agent, or touches the checkout.
+pub fn load_for_project(project_id: str) -> Option<Session> needs { Store } fails { Error } {
+    let project = project_uuid(project_id)?
+    Store.for_project(project)?
+}
+
+/// Read one Mission's setup conversation.
+pub fn load(mission_id: str) -> Session needs { Store } fails { Error } {
+    let mission = mission_uuid(mission_id)?
+    let saved = Store.for_mission(mission) catch { _ => fail .StoreUnavailable }
+    let .Some(session) = saved else {
+        fail .UnknownMission
+    }
+    session
+}
+
+/// Accept the kickoff turn of the setup conversation.
+///
+/// The order is contractual. Validation and selection resolution happen first, so a refused
+/// request commits nothing. `Store.accept` then commits the running turn with its start event and
+/// decides whether a turn may start at all, and only after that does the caller drive the run:
+/// nothing is ever executed before it is durable.
+pub fn start(configured: Option<host_blood.agents.Selection>, request: StartRequest) -> Turn needs { Store, host_blood.projects.Store, host_blood.agents.Adapter, std.sys.Random, std.sys.Clock } fails { Error } {
+    let attempt = attempt_uuid(request.attempt_id)?
+    if request.commit_existing {
+        fail .InvalidRequest
+    }
+    let project_id = project_uuid(request.project_id)?
+    let mission_id = match request.mission_id.clone() {
+        .Some(spelled) => mission_for_project(spelled, project_id)?,
+        .None => {
+            let session = prepare(configured, PrepareRequest {
+                project_id: project_id.clone(),
+                permission_mode: request.permission_mode,
+            })?
+            session.mission_id
+        },
+    }
+    let effective = resolve_selection(configured, .None)?
+    accept_turn(mission_id, attempt, .Start, SETUP_KICKOFF.clone(), effective)?
+}
+
+/// Accept a follow-up turn in the same setup conversation.
+///
+/// The text is validated the way the Rust route validates it, then saved verbatim. An attempt ID
+/// that is already in the transcript is refused, a turn that is still running is refused, and a
+/// Mission that never started is refused: `Store.accept` owns all three rules. A `selection`
+/// changes only the frozen configuration of this new turn; it cannot clear a pending review,
+/// grant permission, or alter a current attempt.
+pub fn message(configured: Option<host_blood.agents.Selection>, request: MessageRequest) -> Turn needs { Store, host_blood.agents.Adapter, std.sys.Clock } fails { Error } {
+    let attempt = attempt_uuid(request.attempt_id)?
+    let mission_id = mission_uuid(request.mission_id)?
+    let saved = Store.for_mission(mission_id) catch { _ => fail .StoreUnavailable }
+    let .Some(_session) = saved else {
+        fail .UnknownMission
+    }
+    if request.text.len() > SETUP_TEXT_LIMIT {
+        fail .InvalidRequest
+    }
+    if request.text.trim().is_empty() {
+        fail .InvalidRequest
+    }
+    let effective = resolve_selection(configured, request.selection)?
+    accept_turn(mission_id, attempt, .Message, request.text, effective)?
+}
+
+/// Read the committed conversation and start one adapter run for a still-running turn.
+///
+/// The prompt, the frozen effective selection, and the eligible completed history all come from
+/// one committed snapshot, so a run never sees a half-committed transcript. A turn that is not
+/// the one running is refused. The run does not depend on a client connection: the transport
+/// calls this from its detached run thread, not from the request that accepted the turn.
+pub fn begin(mission_id: str, attempt_id: str) -> Started needs { Store, host_blood.agents.Adapter, std.sys.Clock } fails { Error } {
+    let mission = mission_uuid(mission_id)?
+    let attempt = attempt_uuid(attempt_id)?
+    let session = load(mission)?
+    let found = find_turn(session, attempt)
+    let .Some(turn) = found else {
+        fail .StaleAttempt
+    }
+    if turn.status != TurnStatus.Running {
+        fail .StaleAttempt
+    }
+    let request = host_blood.agents.RunRequest {
+        request_id: attempt.clone(),
+        effective_selection: turn.selection.clone(),
+        text: turn.user_text.clone(),
+        history: eligible_history(session.turns, attempt),
+    }
+    let started = try host_blood.agents.Adapter.start(request)
+    match started {
+        .Ok(adapter_run_id) => .Running(Run {
+            mission_id: mission.clone(),
+            attempt_id: attempt.clone(),
+            adapter_run_id,
+            applied_bytes: turn.assistant_text.len(),
+        }),
+        .Err(error) => .Finished(commit_failure(mission, attempt, error)?),
+    }
+}
+
+/// Drive one accepted setup turn to its terminal outcome.
+///
+/// This is what the transport hands to a detached run thread: it returns only when the turn is
+/// committed as completed, failed, interrupted, or when storage became unavailable. Each delta is
+/// committed before it is reported, so a reader polling the conversation during the run sees a
+/// prefix of the answer and never a delta that was not already durable.
+pub fn drive(mission_id: str, attempt_id: str, wait_ms: u64) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } fails { Error } {
+    match begin(mission_id, attempt_id)? {
+        .Finished(turn) => .Finished(turn),
+        .Running(run) => run_to_end(mut run, wait_ms),
+    }
+}
+
+/// Read one bounded update and commit it.
+///
+/// Callers that must observe shutdown, cancellation, or a slow consumer keep their own loop over
+/// this call; [[drive]] is that loop for a thread with no other work to do.
+pub fn pump(mut run: Run, wait_ms: u64) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } {
+    let update = try host_blood.agents.Adapter.next(run.adapter_run_id, wait_ms)
+    match update {
+        .Ok(.Pending) => .Pending,
+        .Ok(.TextDelta(delta)) => save_delta(mut run, delta),
+        .Ok(.Completed) => finish_step(run, .Completed, .None),
+        .Err(error) => finish_step(run, .Failed, .Some(adapter_code(error))),
+    }
+}
+
+/// Stop an active run and commit its turn as interrupted.
+///
+/// This is the shutdown and cancellation exit. Committed partial text stays in the conversation,
+/// and the run is closed on every exit path.
+pub fn abort(run: Run) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } {
+    finish_step(run, .Interrupted, .Some(INTERRUPTED_CODE.clone()))
+}
+
+/// End unfinished turns before serving requests after a restart.
+///
+/// Anything still `Running` becomes `Interrupted` with its committed partial text intact, so the
+/// reopened conversation never shows a turn that is silently still in flight.
+pub fn recover() needs { Store, std.sys.Clock } fails { Error } {
+    Store.recover(now_ms())?
+}
+
+/// Confirm the exact pending review the conversation holds.
+///
+/// Confirmation is not completion, and it is not authorization from the wire. The saved Mission
+/// must still carry this proposal ID, the review must name this Mission and Project, and its
+/// attempt must be the current attempt, or the command is stale before any Git call. The answer
+/// is the value only the Host builds; a client can never supply it.
+pub fn confirm(candidate: ReviewCandidate) -> ApprovedReview needs { Store } fails { Error } {
+    let session = load(candidate.review.key.mission_id)?
+    if candidate.review.key.mission_id != session.mission_id {
+        fail .StaleProposal
+    }
+    if candidate.review.key.project_id != session.project_id {
+        fail .StaleProposal
+    }
+    if candidate.review.key.proposal_id != candidate.proposal_id {
+        fail .StaleProposal
+    }
+    check_current(session, candidate.review.key.attempt_id, candidate.proposal_id)?
+    ApprovedReview {
+        review: candidate.review.clone(),
+        confirmed_proposal_id: candidate.proposal_id.clone(),
+    }
+}
+
+/// Apply one explicitly confirmed review.
+///
+/// The coordinator is the only caller of `Review.complete`. It rechecks the saved attempt and
+/// proposal first, so a stale confirmation never reaches Git, and then lets the review adapter
+/// recheck the checkout and draft at mutation time. A conflicting change is a result, not an
+/// error: it keeps the draft and names the blocking paths.
+pub fn complete(approved: ApprovedReview) -> ReviewResult needs { Store, Review } fails { Error } {
+    let session = load(approved.review.key.mission_id)?
+    check_current(session, approved.review.key.attempt_id, approved.confirmed_proposal_id)?
+    Review.complete(approved) catch {
+        ReviewError.CheckoutUnavailable => fail .CheckoutUnavailable,
+        ReviewError.InvalidDraft => fail .InvalidRequest,
+        ReviewError.StaleProposal => fail .StaleProposal,
+        ReviewError.StaleAttempt => fail .StaleAttempt,
+        ReviewError.GitFailed => fail .CheckoutUnavailable,
+    }
+}
+
+/// Wall-clock milliseconds, the timestamp every Store and journal commit carries.
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        return 0
+    }
+    ns.to_u64() / 1000000
+}
+
+// ---------------------------------------------------------------------------------------------
+// Prepare and Start
+// ---------------------------------------------------------------------------------------------
+
+/// Mint the Project's Mission after the Project and default agent are known to be usable.
+priv fn create_mission(configured: Option<host_blood.agents.Selection>, project_id: str, mode: Option<PermissionMode>) -> Session needs { Store, host_blood.projects.Store, host_blood.agents.Adapter, std.sys.Random } fails { Error } {
+    let _ = resolve_project(project_id)?
+    ensure_agent(configured)?
+    let mission_id = candidate_mission_id()?
+    let permission_mode = mode ?? .AskForApproval
+    Store.prepare(project_id, mission_id, permission_mode)?
+}
+
+/// Resolve the Project's public identity, or report that the registry does not hold it.
+priv fn resolve_project(project_id: str) -> host_blood.projects.ScopeProject needs { host_blood.projects.Store } fails { Error } {
+    let resolved = host_blood.projects.resolve([project_id.clone()]) catch {
+        host_blood.projects.SelectionError.InvalidRequest => fail .InvalidRequest,
+        host_blood.projects.SelectionError.UnknownProject => fail .UnknownProject,
+        host_blood.projects.SelectionError.StoreUnavailable => fail .StoreUnavailable,
+    }
+    let .Some(project) = resolved.get_cloned(0) else {
+        fail .UnknownProject
+    }
+    project
+}
+
+/// Report whether a default agent can serve a setup turn, without starting one.
+///
+/// Setup needs the same availability rule as Plan: the Host's configured default selection must
+/// resolve. A missing default and an unusable one are the same answer to the card.
+priv fn ensure_agent(configured: Option<host_blood.agents.Selection>) needs { host_blood.agents.Adapter } fails { Error } {
+    let .Some(selection) = configured else {
+        fail .AgentUnavailable
+    }
+    let _ = host_blood.agents.Adapter.resolve(selection) catch { _ => fail .AgentUnavailable }
+}
+
+/// Resolve the requested selection, else the configured default, through the adapter.
+///
+/// Every turn starts from an effective configuration the adapter accepted, so a turn is never
+/// committed against a selection that cannot execute it.
+priv fn resolve_selection(configured: Option<host_blood.agents.Selection>, requested: Option<host_blood.agents.Selection>) -> host_blood.agents.Selection needs { host_blood.agents.Adapter } fails { Error } {
+    let selection = match requested {
+        .Some(selection) => selection,
+        .None => match configured {
+            .Some(selection) => selection,
+            .None => fail .AgentUnavailable,
+        },
+    }
+    host_blood.agents.Adapter.resolve(selection) catch { _ => fail .AgentUnavailable }
+}
+
+/// Resolve a mission-scoped action against the Project its route named.
+priv fn mission_for_project(spelled: str, project_id: str) -> str needs { Store } fails { Error } {
+    let mission = mission_uuid(spelled)?
+    let saved = Store.for_mission(mission) catch { _ => fail .StoreUnavailable }
+    let .Some(session) = saved else {
+        fail .UnknownMission
+    }
+    if session.project_id != project_id {
+        fail .UnknownMission
+    }
+    mission
+}
+
+/// Commit one running turn with its start event.
+priv fn accept_turn(mission_id: str, attempt: str, kind: TurnKind, text: str, selection: host_blood.agents.Selection) -> Turn needs { Store, std.sys.Clock } fails { Error } {
+    let input = TurnInput {
+        attempt_id: attempt.clone(),
+        kind: kind,
+        text: text.clone(),
+        selection: selection.clone(),
+        ts_ms: now_ms(),
+    }
+    Store.accept(mission_id, input)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Runs
+// ---------------------------------------------------------------------------------------------
+
+/// Read until the run is finished or storage is unavailable.
+priv fn run_to_end(mut run: Run, wait_ms: u64) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } {
+    loop {
+        let step = pump(mut run, wait_ms)
+        if step is .Finished(_) {
+            return step
+        }
+        if step is .Unavailable {
+            return step
+        }
+    }
+}
+
+/// Commit one delta, and decide what an uncertain write means.
+priv fn save_delta(mut run: Run, delta: str) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } {
+    let expected = run.applied_bytes + delta.len()
+    let saved = try Store.append_text(run.mission_id, run.attempt_id, delta, now_ms())
+    match saved {
+        .Ok(_) => {
+            run.applied_bytes = expected
+            .Delta(delta.clone())
+        },
+        .Err(_) => recover_delta(mut run, delta, expected),
+    }
+}
+
+/// Re-read the committed conversation after `append_text` failed.
+///
+/// The interface has no chunk idempotency key, so the only way to know whether the delta landed
+/// is the committed text. A committed length at or past the expected length means this run's
+/// delta is durable; otherwise the turn cannot be kept consistent and is failed with whatever
+/// text was already committed.
+priv fn recover_delta(mut run: Run, delta: str, expected: u64) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } {
+    let found = try turn_of(run.mission_id, run.attempt_id)
+    let .Ok(turn) = found else {
+        close_run(run)
+        return .Unavailable
+    }
+    if turn.assistant_text.len() >= expected {
+        run.applied_bytes = turn.assistant_text.len()
+        return .Delta(delta.clone())
+    }
+    if turn.status != TurnStatus.Running {
+        close_run(run)
+        return .Finished(turn.clone())
+    }
+    finish_step(run, .Failed, .Some(STORE_FAILED_CODE.clone()))
+}
+
+/// Commit a terminal outcome, close the run, and report the committed turn.
+///
+/// The commit is attempted once. A committed outcome is the answer even when the acknowledgement
+/// was lost; a turn that is still running afterwards is reported as unavailable and left for
+/// startup recovery to interrupt, which keeps the transcript honest.
+priv fn finish_step(run: Run, ending: Ending, error_code: Option<str>) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } {
+    let status = match ending {
+        .Completed => TurnStatus.Completed,
+        .Failed => TurnStatus.Failed,
+        .Interrupted => TurnStatus.Interrupted,
+    }
+    let mission = run.mission_id.clone()
+    let attempt = run.attempt_id.clone()
+    let committed = try Store.finish(mission, attempt, status, error_code, now_ms())
+    close_run(run)
+    match committed {
+        .Ok(_) => step_of(mission, attempt),
+        .Err(_) => {
+            // A committed outcome is the answer even without its acknowledgement. A turn that
+            // is still running means the commit was lost, so this run reports `Unavailable` and
+            // leaves recovery to interrupt it rather than claiming an outcome that is not saved.
+            let recovered = try turn_of(mission, attempt)
+            match recovered {
+                .Ok(turn) => match turn.status {
+                    .Running => .Unavailable,
+                    _ => .Finished(turn.clone()),
+                },
+                .Err(_) => .Unavailable,
+            }
+        },
+    }
+}
+
+/// Commit an adapter refusal as the turn's terminal outcome.
+priv fn commit_failure(mission_id: str, attempt: str, error: host_blood.agents.AdapterError) -> Turn needs { Store, std.sys.Clock } fails { Error } {
+    Store.finish(mission_id, attempt, .Failed, .Some(adapter_code(error)), now_ms())?
+    turn_of(mission_id, attempt)?
+}
+
+/// The turn behind a finished step.
+priv fn step_of(mission_id: str, attempt_id: str) -> Step needs { Store } {
+    let found = try turn_of(mission_id, attempt_id)
+    match found {
+        .Ok(turn) => .Finished(turn.clone()),
+        .Err(_) => .Unavailable,
+    }
+}
+
+/// Find one attempt in the committed conversation.
+priv fn turn_of(mission_id: str, attempt_id: str) -> Turn needs { Store } fails { Error } {
+    let session = load(mission_id)?
+    let found = find_turn(session, attempt_id)
+    let .Some(turn) = found else {
+        fail .StaleAttempt
+    }
+    turn
+}
+
+/// Find one attempt in a committed conversation, copied out so the session stays usable.
+priv fn find_turn(session: Session, attempt_id: str) -> Option<Turn> {
+    for turn in session.turns {
+        if turn.attempt_id == attempt_id {
+            return .Some(turn.clone())
+        }
+    }
+    .None
+}
+
+/// Release an adapter run, reporting a failed close on stderr.
+///
+/// Cleanup is repeated-safe and the turn's outcome is already committed, so a close failure
+/// cannot change the conversation. It is still reported: a provider process that will not reap is
+/// a leak the operator needs to see.
+priv fn close_run(run: Run) needs { host_blood.agents.Adapter } {
+    let closed = try host_blood.agents.Adapter.close(run.adapter_run_id)
+    match closed {
+        .Ok(_) => (),
+        .Err(error) => {
+            let code = adapter_code(error)
+            let _ = dbg("onboarding_run_close_failed run=${run.adapter_run_id} code=$code")
+        },
+    }
+}
+
+/// A stable text code for a typed adapter failure.
+priv fn adapter_code(error: host_blood.agents.AdapterError) -> str {
+    match error {
+        .Unavailable => "harness_unavailable",
+        .AuthRequired => "harness_auth_required",
+        .Failed => "harness_failed",
+        .TimedOut => "harness_timeout",
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review confirmation
+// ---------------------------------------------------------------------------------------------
+
+/// Reject a command that names anything but the saved current review.
+priv fn check_current(session: Session, attempt_id: str, proposal_id: str) -> () fails { Error } {
+    let pending = match session.pending_proposal_id.clone() {
+        .Some(id) => id,
+        .None => fail .StaleProposal,
+    }
+    if pending != proposal_id {
+        fail .StaleProposal
+    }
+    if current_attempt(session)? != attempt_id {
+        fail .StaleAttempt
+    }
+    ()
+}
+
+/// The attempt the conversation is currently on: its newest committed turn.
+priv fn current_attempt(session: Session) -> str fails { Error } {
+    let count = session.turns.len()
+    if count == 0 {
+        fail .StaleAttempt
+    }
+    let .Some(turn) = session.turns.get_cloned(count - 1) else {
+        fail .StaleAttempt
+    }
+    turn.attempt_id.clone()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Identity and history
+// ---------------------------------------------------------------------------------------------
+
+/// A fresh version 4 identifier for the Store to accept or ignore.
+///
+/// Entropy is infrastructure rather than a property of the request, so a failure to obtain it is
+/// reported as the unavailable Store the route already answers with `503 store_unavailable`.
+priv fn candidate_mission_id() -> str needs { std.sys.Random } fails { Error } {
+    let uuid = std.Uuid.v4() catch { std.os.Errno { .. } => fail .StoreUnavailable }
+    std.Uuid.text(uuid)
+}
+
+/// A route Project ID: 36-character version 4 spelled in lowercase.
+priv fn project_uuid(text: str) -> str fails { Error } {
+    let .Some(id) = uuid4(text) else {
+        fail .InvalidRequest
+    }
+    id
+}
+
+/// A route Mission ID: canonical version 4, as the Rust Host requires of a mission path.
+priv fn mission_uuid(text: str) -> str fails { Error } {
+    let .Some(id) = uuid4(text) else {
+        fail .InvalidRequest
+    }
+    id
+}
+
+/// A committed attempt ID: canonical version 4, the idempotency key of one turn.
+priv fn attempt_uuid(text: str) -> str fails { Error } {
+    let .Some(id) = uuid4(text) else {
+        fail .InvalidRequest
+    }
+    id
+}
+
+/// A UUIDv4 in lowercase, or `.None` when the spelling is not one.
+///
+/// A committed attempt ID is the idempotency key of one turn, so its shape is checked the way
+/// the Rust route checks it — including the RFC 9562 version and variant nibbles — rather than
+/// trusting any 36 characters.
+priv fn uuid4(text: str) -> Option<str> {
+    if text.len() != 36 {
+        return .None
+    }
+    let uuid = std.Uuid.parse(text) ?? return .None
+    if std.Uuid.version(uuid) != 4 {
+        return .None
+    }
+    let variant = text.byte(19)
+    if variant != 56 && variant != 57 && variant != 65 && variant != 66 && variant != 97 && variant != 98 {
+        return .None
+    }
+    .Some(std.Uuid.text(uuid))
+}
+
+/// The completed exchanges a new setup run may be seeded with, oldest first.
+///
+/// `turns` is in durable order. Only completed turns of this Mission qualify: a partial or failed
+/// reply stays visible but is never replayed as a model answer. The byte budget is spent newest
+/// first, and the survivors are returned in chronological order.
+priv fn eligible_history(turns: Vec<Turn>, current: str) -> Vec<host_blood.agents.Exchange> {
+    let newest_first: Vec<host_blood.agents.Exchange> = []
+    let budget = SETUP_CONTEXT_LIMIT
+    let index = turns.len()
+    while index > 0 {
+        index -= 1
+        let .Some(turn) = turns.get_view(index) else { break }
+        if turn.attempt_id == current {
+            continue
+        }
+        if turn.status == TurnStatus.Completed {
+            let bytes = turn.user_text.len() + turn.assistant_text.len()
+            if bytes > budget {
+                break
+            }
+            budget -= bytes
+            newest_first.push(host_blood.agents.Exchange {
+                user_text: turn.user_text.clone(),
+                assistant_text: turn.assistant_text.clone(),
+            })
+        }
+    }
+    let history: Vec<host_blood.agents.Exchange> = []
+    while !newest_first.is_empty() {
+        let previous = newest_first.pop() ?? break
+        history.push(previous)
+    }
+    history
+}

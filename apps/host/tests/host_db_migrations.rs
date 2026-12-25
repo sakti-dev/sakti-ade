@@ -196,3 +196,258 @@ async fn host_refuses_non_utf8_data_directory_without_changing_its_database() {
         .await;
     assert_eq!(case.database_bytes(), original);
 }
+
+const PLAN_WRITER_MIGRATION: &str = "20261225151421_blood_plan_writes.sql";
+
+/// The pre-migration `inherit_worker_permission_mode`. Blood 0.0.23's
+/// `bsqlite.Database.open_rw` reports `Error.Corrupt` for the UPSERT inside a
+/// trigger body even though SQLite's integrity check passes.
+const UPSERT_TRIGGER: &str = "
+CREATE TRIGGER inherit_worker_permission_mode
+AFTER INSERT ON lifecycle_state
+BEGIN
+    INSERT INTO worker_modes(build_id, mode)
+    SELECT NEW.build_id, p.mode
+    FROM build_authorizations AS b
+    JOIN mission_permission_modes AS p USING(mission_id)
+    WHERE b.build_id = NEW.build_id
+    ON CONFLICT(build_id) DO NOTHING;
+END;";
+
+fn guarded_trigger(sql: Option<String>) -> String {
+    let sql = sql.expect("inherit_worker_permission_mode trigger");
+    assert!(!sql.contains("ON CONFLICT"), "{sql}");
+    assert!(
+        sql.contains("WHEN NOT EXISTS (SELECT 1 FROM worker_modes WHERE build_id = NEW.build_id)"),
+        "{sql}"
+    );
+    sql
+}
+
+async fn trigger_sql(db: &mut SqliteConnection) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT sql FROM sqlite_schema
+         WHERE type='trigger' AND name='inherit_worker_permission_mode'",
+    )
+    .fetch_optional(db)
+    .await
+    .unwrap()
+}
+
+async fn plan_table_ddl(db: &mut SqliteConnection, name: &str) -> String {
+    let ddl: Option<String> =
+        sqlx::query_scalar("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?")
+            .bind(name)
+            .fetch_optional(db)
+            .await
+            .unwrap();
+    ddl.unwrap_or_else(|| panic!("missing table {name}"))
+}
+
+#[tokio::test]
+async fn fresh_host_migrates_the_plan_writer_schema() {
+    let case = Case::empty();
+    let mut host = case.launch();
+    host.ready().await;
+    host.stop().await;
+
+    let mut db = case.db().await;
+    guarded_trigger(trigger_sql(&mut db).await).to_string();
+    for name in ["plan_turn_selections", "plan_turn_projects"] {
+        assert!(
+            plan_table_ddl(&mut db, name).await.ends_with(") STRICT"),
+            "{name} keeps the STRICT table it was declared with"
+        );
+    }
+    let applied: i64 = sqlx::query_scalar("SELECT count(*) FROM __reylo_migrations WHERE name=?")
+        .bind(PLAN_WRITER_MIGRATION)
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(applied, 1);
+    assert!(
+        sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
+            .fetch_one(&mut db)
+            .await
+            .unwrap()
+            .eq_ignore_ascii_case("ok")
+    );
+}
+
+#[tokio::test]
+async fn plan_writer_migration_upgrades_a_pre_migration_database() {
+    let case = Case::empty();
+    let mut host = case.launch();
+    host.ready().await;
+    host.stop().await;
+
+    // Rebuild the released schema: the UPSERT trigger, no Blood Plan tables,
+    // and no record of the migration that replaces them.
+    let mut db = case.db().await;
+    sqlx::raw_sql(
+        "DROP TABLE plan_turn_selections;
+         DROP TABLE plan_turn_projects;
+         DROP TRIGGER inherit_worker_permission_mode;",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    sqlx::raw_sql(UPSERT_TRIGGER)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM __reylo_migrations WHERE name=?")
+        .bind(PLAN_WRITER_MIGRATION)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let before = schema(&mut db).await;
+    let trigger = before["trigger:inherit_worker_permission_mode"]
+        .as_deref()
+        .expect("pre-migration trigger");
+    assert!(
+        trigger.contains("ON CONFLICT(build_id) DO NOTHING"),
+        "{trigger}"
+    );
+    assert!(!before.contains_key("table:plan_turn_selections"));
+    db.close().await.unwrap();
+
+    let mut host = case.launch();
+    host.ready().await;
+    host.stop().await;
+
+    let mut db = case.db().await;
+    guarded_trigger(trigger_sql(&mut db).await).to_string();
+    for name in ["plan_turn_selections", "plan_turn_projects"] {
+        plan_table_ddl(&mut db, name).await;
+        assert!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM __reylo_migrations WHERE name=?",)
+                .bind(PLAN_WRITER_MIGRATION)
+                .fetch_one(&mut db)
+                .await
+                .unwrap()
+                == 1
+        );
+    }
+    let upgraded = schema(&mut db).await;
+    db.close().await.unwrap();
+
+    // Repeated startup leaves data and schema stable.
+    let mut host = case.launch();
+    host.ready().await;
+    host.stop().await;
+    assert_eq!(schema(&mut case.db().await).await, upgraded);
+}
+
+#[tokio::test]
+async fn migrated_lifecycle_insert_inherits_the_mission_permission_mode() {
+    let case = Case::empty();
+    let mut host = case.launch();
+    host.ready().await;
+    host.stop().await;
+
+    let mut db = case.db().await;
+    sqlx::raw_sql(
+        "INSERT INTO mission_proposals(proposal_id,origin_id,current_revision)
+         VALUES('proposal-inherit','origin-inherit',1);
+         INSERT INTO mission_revisions(proposal_id,revision,draft_json,evidence_json)
+         VALUES('proposal-inherit',1,'{}','{}');
+         INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,
+             brief_json,selection_json)
+         VALUES('mission-inherit','proposal-inherit',1,'conversation-inherit','{}','{}');
+         INSERT INTO mission_delivery_gate(mission_id,spec_revision)
+         VALUES('mission-inherit',1);
+         INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
+         VALUES('build-inherit','mission-inherit',1,'spec','ready');
+         INSERT INTO mission_permission_modes(mission_id,mode)
+         VALUES('mission-inherit','accept_edits');
+         INSERT INTO lifecycle_state(build_id,phase,round,version)
+         VALUES('build-inherit','build',1,1);",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+
+    let mode: Option<String> =
+        sqlx::query_scalar("SELECT mode FROM worker_modes WHERE build_id='build-inherit'")
+            .fetch_optional(&mut db)
+            .await
+            .unwrap();
+    assert_eq!(mode.as_deref(), Some("accept_edits"));
+}
+
+#[tokio::test]
+async fn migrated_worker_mode_trigger_preserves_and_rolls_back() {
+    let case = Case::empty();
+    let mut host = case.launch();
+    host.ready().await;
+    host.stop().await;
+
+    // The deployed trigger text, over a reduced schema whose destination mode
+    // CHECK can fail: the real `worker_modes` admits every mode the mission
+    // table admits, so only a tightened fixture reaches that branch.
+    let trigger = guarded_trigger(trigger_sql(&mut case.db().await).await);
+    let mut db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+    sqlx::raw_sql(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE mission_permission_modes(mission_id TEXT PRIMARY KEY, mode TEXT NOT NULL);
+         CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY,
+             mission_id TEXT NOT NULL REFERENCES mission_permission_modes(mission_id));
+         CREATE TABLE worker_modes(build_id TEXT PRIMARY KEY, mode TEXT NOT NULL
+             CHECK(mode IN ('ask_for_approval','accept_edits','full_access')));
+         CREATE TABLE lifecycle_state(build_id TEXT PRIMARY KEY);",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(trigger.as_str()))
+        .execute(&mut db)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO mission_permission_modes(mission_id,mode)
+         VALUES('mission-new','accept_edits'),('mission-kept','full_access'),
+               ('mission-bad','bogus_mode');
+         INSERT INTO build_authorizations(build_id,mission_id)
+         VALUES('build-new','mission-new'),('build-kept','mission-kept'),
+               ('build-bad','mission-bad');
+         INSERT INTO worker_modes(build_id,mode) VALUES('build-kept','ask_for_approval');",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+
+    sqlx::query("INSERT INTO lifecycle_state(build_id) VALUES('build-new')")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO lifecycle_state(build_id) VALUES('build-kept')")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query("INSERT INTO lifecycle_state(build_id) VALUES('build-bad')")
+            .execute(&mut db)
+            .await
+            .is_err(),
+        "a mode the destination rejects must roll the lifecycle insert back"
+    );
+
+    let modes: Vec<(String, String)> =
+        sqlx::query_as("SELECT build_id, mode FROM worker_modes ORDER BY build_id")
+            .fetch_all(&mut db)
+            .await
+            .unwrap();
+    assert_eq!(
+        modes,
+        [
+            ("build-kept".to_string(), "ask_for_approval".to_string()),
+            ("build-new".to_string(), "accept_edits".to_string()),
+        ]
+    );
+    let lifecycle: i64 = sqlx::query_scalar("SELECT count(*) FROM lifecycle_state")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(lifecycle, 2, "the failed lifecycle insert rolled back");
+}

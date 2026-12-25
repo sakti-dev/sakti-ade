@@ -1,11 +1,18 @@
-# Project → Plan → agent worker briefs
+# Blood Host worker briefs
 
-Read [AGENTS.md](../../../AGENTS.md), [INTERFACES.md](../INTERFACES.md), and your
+Read [AGENTS.md](../../../AGENTS.md), the interfaces linked from your batch, and your
 assigned brief. Source paths in these briefs are relative to the repository
 root. The integration owner owns shared interfaces, package manifests and
 lockfiles, transport entry points, and the combined end-to-end run. Report
 required changes to those files with the reason and exact dependency or
 interface change. Edit only the paths assigned in your brief.
+
+## Batches
+
+- [Project Onboarding](onboarding/README.md)
+
+### Project → Plan → agent
+[Project → Plan interfaces](../INTERFACES.md)
 
 - [Storage and recovery](project-plan/storage.md)
 - [Plan and conversation journal](project-plan/plan.md)

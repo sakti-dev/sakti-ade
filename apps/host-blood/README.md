@@ -84,9 +84,11 @@ Host Project contract.
 
 The parity script also starts a standalone Host with a fake ACP executable.
 It checks Project registration, Plan acceptance, text and terminal events,
-duplicate submission, and persistent transcript and cursor replay after restart.
-It prepares a disposable copy with the SQLite trigger guard and the additive
-Plan tables. See [SQLite compatibility](../../docs/blood-rewrite/SQLITE.md).
+duplicate submission, persistent transcript and cursor replay after restart,
+and recovery of an unfinished turn as interrupted with its partial text. It
+runs plan scenarios on a copy of the Host's own data directory, so the Host
+migration supplies the trigger guard and the additive Plan tables. See
+[SQLite compatibility](../../docs/blood-rewrite/SQLITE.md).
 
 Standalone Plan is enabled through `SAKTI_BLOOD_PLAN_DB`. Set this and
 `SAKTI_BLOOD_PROJECT_DB` to the same prepared fixture for a Project-scoped
@@ -99,8 +101,9 @@ provider configuration, and credentialed runs remain follow-on work.
 Set `SAKTI_BLOOD_PROJECT_DB` to an absolute path to an isolated SQLite
 fixture with the Host's `projects` table. The parity harness lists Projects
 from a full Rust Host snapshot and tests registration on separate fixtures
-with the original table definition and rows. Blood 0.0.23's SQLite writer
-rejects the full Host snapshot on open. The Iroh probe binds to loopback
+with the Host's own table definition and rows. The writer opens the full
+Host snapshot once the [trigger guard migration](../../docs/blood-rewrite/SQLITE.md)
+has run. The Iroh probe binds to loopback
 with relays disabled.
 
 To compare the original Host against the Blood registry after building the
@@ -112,3 +115,12 @@ nix develop -c python3 apps/host-blood/tests/projects_parity.py \
   /absolute/path/to/sakti-host target/debug/sakti-iroh-spike \
   apps/host-blood/target/libhost_blood.so
 ```
+
+## Onboarding over Iroh
+
+The parity command above also exercises Onboarding with a fake Vibe ACP
+process, a copy of the migrated Host database, and a detached Git draft
+worktree. It sends Prepare, Start, and Message through a separate Iroh
+client, then exercises transcript replay, review, approval, and completion
+across a Host restart. See [fixture requests](../../docs/blood-rewrite/ONBOARDING-WIRE.md#fixture-requests)
+for the current wire shapes.

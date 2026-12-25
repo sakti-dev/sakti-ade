@@ -1,0 +1,1551 @@
+namespace host_blood.projects.onboarding
+
+// The setup coordinator is exercised against deterministic layers only: an in-memory Store that
+// follows the same interface as the SQLite adapter, a scripted Agent Adapter, a fake registry,
+// and a fake Review. The layers borrow their state, so a test can still read the committed
+// conversation, the adapter's observations, and the Git seam after a `provide` block ends. Every
+// local name here is prefixed `setup` to stay distinct from the SQLite and review fixtures that
+// share this namespace.
+
+priv const SETUP_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const SETUP_OTHER_PROJECT: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const SETUP_UNKNOWN_MISSION: str = "deadbeef-dead-4ead-8ead-deadbeefdead"
+
+priv const SETUP_ATTEMPT_1: str = "11111111-1111-4111-8111-111111111111"
+priv const SETUP_ATTEMPT_2: str = "22222222-2222-4222-8222-222222222222"
+priv const SETUP_ATTEMPT_3: str = "33333333-3333-4333-8333-333333333333"
+priv const SETUP_ATTEMPT_UPPER: str = "ABCDEF01-2345-4678-9ABC-DEF012345678"
+priv const SETUP_ATTEMPT_MIXED: str = "abcdef01-2345-4678-9abc-def012345678"
+
+priv const SETUP_AGENT: str = "vibe"
+priv const SETUP_AGENT_B: str = "codex"
+priv const SETUP_PROPOSAL: str = "proposal-1"
+priv const SETUP_PROPOSAL_OTHER: str = "proposal-2"
+
+// ---------------------------------------------------------------------------------------------
+// In-memory Store
+// ---------------------------------------------------------------------------------------------
+
+/// One setup Mission as the Store holds it.
+///
+/// `TurnKind` is store-private: the durable transcript keeps only attempts and text, while
+/// "Start once" and "Message after Start" are enforced against the recorded kinds.
+priv struct SetupMission {
+    pub session: Session,
+    pub kinds: Vec<TurnKind>,
+}
+
+/// The Store's committed state, plus the storage faults a test can inject.
+///
+/// A fault is either *uncertain* (the write commits and the acknowledgement is lost) or *lost*
+/// (the write does not commit and the failure is reported). Both are real SQLite outcomes, and
+/// the coordinator has to tell them apart by reading the conversation again.
+priv struct SetupState {
+    pub missions: Vec<SetupMission>,
+    pub accepts: u64,
+    pub appends: u64,
+    pub finishes: u64,
+    /// The 1-based index of the append that commits and then reports failure.
+    pub uncertain_appends: u64,
+    /// The 1-based index of the append that fails without committing.
+    pub lost_appends: u64,
+    /// The 1-based index of the finish that commits and then reports failure.
+    pub uncertain_finishes: u64,
+    /// The 1-based index of the finish that fails without committing.
+    pub lost_finishes: u64,
+}
+
+priv fn setup_state() -> std.sync.Shared<std.sync.Mutex<SetupState>> {
+    std.sync.Shared.new_mutex(SetupState {
+        missions: [],
+        accepts: 0,
+        appends: 0,
+        finishes: 0,
+        uncertain_appends: 0,
+        lost_appends: 0,
+        uncertain_finishes: 0,
+        lost_finishes: 0,
+    })
+}
+
+/// Inject the four storage faults a test can observe, at the 1-based write that carries them.
+priv fn setup_faults(cell: std.sync.Shared<std.sync.Mutex<SetupState>>, uncertain_appends: u64, lost_appends: u64, uncertain_finishes: u64, lost_finishes: u64) {
+    std.sync.Shared.with_mutex(cell) { mut state =>
+        state.uncertain_appends = uncertain_appends
+        state.lost_appends = lost_appends
+        state.uncertain_finishes = uncertain_finishes
+        state.lost_finishes = lost_finishes
+    }
+}
+
+priv fn setup_data(cell: std.sync.Shared<std.sync.Mutex<SetupState>>) -> SetupState {
+    std.sync.Shared.with_mutex(cell) { mut state => state.clone() }
+}
+
+priv fn setup_mission_count(cell: std.sync.Shared<std.sync.Mutex<SetupState>>) -> u64 {
+    setup_data(cell).missions.len()
+}
+
+/// The one committed conversation of a test, or `.None` when no Mission exists.
+priv fn setup_session(cell: std.sync.Shared<std.sync.Mutex<SetupState>>) -> Option<Session> {
+    for mission in setup_data(cell).missions {
+        return .Some(mission.session.clone())
+    }
+    .None
+}
+
+/// The committed conversation, or an empty placeholder so an assertion reads as the failure.
+priv fn setup_saved(cell: std.sync.Shared<std.sync.Mutex<SetupState>>) -> Session {
+    match setup_session(cell) {
+        .Some(session) => session.clone(),
+        .None => Session {
+            project_id: "",
+            mission_id: "",
+            permission_mode: .AskForApproval,
+            turns: [],
+            pending_proposal_id: .None,
+            cursor: 0,
+        },
+    }
+}
+
+priv fn setup_find_project(data: SetupState, project_id: str) -> Option<Session> {
+    for mission in data.missions {
+        if mission.session.project_id == project_id {
+            return .Some(mission.session.clone())
+        }
+    }
+    .None
+}
+
+priv fn setup_find_mission(data: SetupState, mission_id: str) -> Option<Session> {
+    for mission in data.missions {
+        if mission.session.mission_id == mission_id {
+            return .Some(mission.session.clone())
+        }
+    }
+    .None
+}
+
+/// Get-or-create, exactly as the contract requires: the Project keeps its Mission and its mode.
+priv fn setup_prepare(mut data: SetupState, project_id: str, candidate_mission_id: str, mode: PermissionMode) -> Session {
+    for mission in data.missions {
+        if mission.session.project_id == project_id {
+            return mission.session.clone()
+        }
+    }
+    let session = Session {
+        project_id: project_id.clone(),
+        mission_id: candidate_mission_id.clone(),
+        permission_mode: mode,
+        turns: [],
+        pending_proposal_id: .None,
+        cursor: 0,
+    }
+    data.missions.push(SetupMission { session: session.clone(), kinds: [] })
+    session
+}
+
+/// Commit one running turn, applying the admission rules the interface names.
+priv fn setup_accept(mut data: SetupState, mission_id: str, input: TurnInput) -> Turn fails { Error } {
+    let rebuilt: Vec<SetupMission> = []
+    let found = false
+    let created: Option<Turn> = .None
+    for mission in data.missions {
+        if mission.session.mission_id == mission_id {
+            found = true
+            let turn = setup_admit(mission, input)?
+            let session = mission.session.clone()
+            session.turns.push(turn.clone())
+            session.cursor += 1
+            let kinds = mission.kinds.clone()
+            kinds.push(input.kind)
+            rebuilt.push(SetupMission { session: session, kinds: kinds })
+            created = .Some(turn.clone())
+        } else {
+            rebuilt.push(mission.clone())
+        }
+    }
+    if !found {
+        fail .UnknownMission
+    }
+    data.missions = rebuilt
+    data.accepts += 1
+    let .Some(turn) = created else {
+        fail .UnknownMission
+    }
+    turn
+}
+
+/// Apply the Store's admission rules to one turn input.
+priv fn setup_admit(mission: SetupMission, input: TurnInput) -> Turn fails { Error } {
+    for turn in mission.session.turns {
+        if turn.attempt_id == input.attempt_id {
+            fail .StaleAttempt
+        }
+    }
+    let running = false
+    for turn in mission.session.turns {
+        if turn.status == TurnStatus.Running {
+            running = true
+        }
+    }
+    if running {
+        fail .TurnInProgress
+    }
+    let starts: u64 = 0
+    for kind in mission.kinds {
+        if kind is .Start {
+            starts += 1
+        }
+    }
+    if input.kind is .Start {
+        if starts > 0 {
+            fail .StaleAttempt
+        }
+    } else if starts == 0 {
+        fail .StaleAttempt
+    }
+    Turn {
+        attempt_id: input.attempt_id.clone(),
+        user_text: input.text.clone(),
+        assistant_text: "",
+        selection: input.selection.clone(),
+        status: TurnStatus.Running,
+        error_code: .None,
+    }
+}
+
+priv fn setup_append(mut data: SetupState, mission_id: str, attempt_id: str, delta: str) -> () fails { Error } {
+    data.appends += 1
+    if data.lost_appends == data.appends {
+        fail .StoreUnavailable
+    }
+    let uncertain = data.uncertain_appends == data.appends
+    let rebuilt: Vec<SetupMission> = []
+    let found = false
+    for mission in data.missions {
+        if mission.session.mission_id == mission_id {
+            found = true
+            let turns = setup_extend(mission.session.turns, attempt_id, delta)?
+            let session = mission.session.clone()
+            session.turns = turns
+            session.cursor += 1
+            rebuilt.push(SetupMission { session: session, kinds: mission.kinds.clone() })
+        } else {
+            rebuilt.push(mission.clone())
+        }
+    }
+    if !found {
+        fail .UnknownMission
+    }
+    data.missions = rebuilt
+    if uncertain {
+        fail .StoreUnavailable
+    }
+}
+
+/// Rebuild a transcript with one running turn's assistant text extended.
+priv fn setup_extend(turns: Vec<Turn>, attempt_id: str, delta: str) -> Vec<Turn> fails { Error } {
+    let rebuilt: Vec<Turn> = []
+    let found = false
+    for turn in turns {
+        if turn.attempt_id == attempt_id {
+            if turn.status != TurnStatus.Running {
+                fail .StaleAttempt
+            }
+            found = true
+            let text = turn.assistant_text.clone()
+            text.push(delta)
+            rebuilt.push(setup_turn(turn, text, turn.status, turn.error_code))
+        } else {
+            rebuilt.push(turn.clone())
+        }
+    }
+    if !found {
+        fail .StaleAttempt
+    }
+    rebuilt
+}
+
+priv fn setup_finish(mut data: SetupState, mission_id: str, attempt_id: str, status: TurnStatus, error_code: Option<str>) -> () fails { Error } {
+    data.finishes += 1
+    if data.lost_finishes == data.finishes {
+        fail .StoreUnavailable
+    }
+    let uncertain = data.uncertain_finishes == data.finishes
+    if status is .Running {
+        fail .InvalidRequest
+    }
+    let rebuilt: Vec<SetupMission> = []
+    let found = false
+    for mission in data.missions {
+        if mission.session.mission_id == mission_id {
+            found = true
+            let turns = setup_terminate(mission.session.turns, attempt_id, status, error_code)?
+            let session = mission.session.clone()
+            session.turns = turns
+            session.cursor += 1
+            rebuilt.push(SetupMission { session: session, kinds: mission.kinds.clone() })
+        } else {
+            rebuilt.push(mission.clone())
+        }
+    }
+    if !found {
+        fail .UnknownMission
+    }
+    data.missions = rebuilt
+    if uncertain {
+        fail .StoreUnavailable
+    }
+}
+
+/// Rebuild a transcript with one running turn moved to a terminal status.
+priv fn setup_terminate(turns: Vec<Turn>, attempt_id: str, status: TurnStatus, error_code: Option<str>) -> Vec<Turn> fails { Error } {
+    let rebuilt: Vec<Turn> = []
+    let found = false
+    for turn in turns {
+        if turn.attempt_id == attempt_id {
+            if turn.status != TurnStatus.Running {
+                fail .StaleAttempt
+            }
+            found = true
+            rebuilt.push(setup_turn(turn, turn.assistant_text, status, error_code))
+        } else {
+            rebuilt.push(turn.clone())
+        }
+    }
+    if !found {
+        fail .StaleAttempt
+    }
+    rebuilt
+}
+
+/// End every unfinished turn as startup recovery does, keeping committed partial text.
+priv fn setup_recover(mut data: SetupState) {
+    let rebuilt: Vec<SetupMission> = []
+    for mission in data.missions {
+        let turns: Vec<Turn> = []
+        for turn in mission.session.turns {
+            if turn.status == TurnStatus.Running {
+                turns.push(setup_turn(turn, turn.assistant_text, TurnStatus.Interrupted, .Some(INTERRUPTED_CODE.clone())))
+            } else {
+                turns.push(turn.clone())
+            }
+        }
+        let session = mission.session.clone()
+        session.turns = turns
+        rebuilt.push(SetupMission { session: session, kinds: mission.kinds.clone() })
+    }
+    data.missions = rebuilt
+}
+
+/// Copy a turn with a new text, status, and error code.
+priv fn setup_turn(turn: Turn, assistant_text: str, status: TurnStatus, error_code: Option<str>) -> Turn {
+    Turn {
+        attempt_id: turn.attempt_id.clone(),
+        user_text: turn.user_text.clone(),
+        assistant_text: assistant_text.clone(),
+        selection: turn.selection.clone(),
+        status: status,
+        error_code: error_code.clone(),
+    }
+}
+
+/// Record a pending review the conversation holds, as the review seam would.
+priv fn setup_pending(cell: std.sync.Shared<std.sync.Mutex<SetupState>>, mission_id: str, proposal_id: str) {
+    std.sync.Shared.with_mutex(cell) { mut data =>
+        let rebuilt: Vec<SetupMission> = []
+        for mission in data.missions {
+            if mission.session.mission_id == mission_id {
+                let session = mission.session.clone()
+                session.pending_proposal_id = .Some(proposal_id.clone())
+                rebuilt.push(SetupMission { session: session, kinds: mission.kinds.clone() })
+            } else {
+                rebuilt.push(mission.clone())
+            }
+        }
+        data.missions = rebuilt
+    }
+}
+
+priv layer Store.SetupMemory(cell: view std.sync.Shared<std.sync.Mutex<SetupState>>): Store {
+    fn for_project(project_id: str) -> Option<Session> fails { Error } {
+        setup_find_project(setup_data(cell), project_id)
+    }
+
+    fn for_mission(mission_id: str) -> Option<Session> fails { Error } {
+        setup_find_mission(setup_data(cell), mission_id)
+    }
+
+    fn prepare(project_id: str, candidate_mission_id: str, mode: PermissionMode) -> Session fails { Error } {
+        std.sync.Shared.with_mutex(cell) { mut data =>
+            setup_prepare(mut data, project_id.clone(), candidate_mission_id.clone(), mode)
+        }
+    }
+
+    fn accept(mission_id: str, input: TurnInput) -> Turn fails { Error } {
+        std.sync.Shared.with_mutex(cell) { mut data =>
+            setup_accept(mut data, mission_id.clone(), input.clone())?
+        }
+    }
+
+    fn append_text(mission_id: str, attempt_id: str, delta: str, _ts_ms: u64) fails { Error } {
+        std.sync.Shared.with_mutex(cell) { mut data =>
+            setup_append(mut data, mission_id.clone(), attempt_id.clone(), delta.clone())?
+        }
+    }
+
+    fn finish(mission_id: str, attempt_id: str, status: TurnStatus, error_code: Option<str>, _ts_ms: u64) fails { Error } {
+        std.sync.Shared.with_mutex(cell) { mut data =>
+            setup_finish(mut data, mission_id.clone(), attempt_id.clone(), status, error_code.clone())?
+        }
+    }
+
+    fn recover(_ts_ms: u64) fails { Error } {
+        std.sync.Shared.with_mutex(cell) { mut data => setup_recover(mut data) }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Project registry
+// ---------------------------------------------------------------------------------------------
+
+priv struct SetupRegistryState {
+    pub projects: Vec<host_blood.projects.Project>,
+    pub unavailable: bool,
+}
+
+priv fn setup_registry() -> std.sync.Shared<std.sync.Mutex<SetupRegistryState>> {
+    std.sync.Shared.new_mutex(SetupRegistryState {
+        projects: [
+            host_blood.projects.Project {
+                project_id: SETUP_PROJECT.clone(),
+                name: "setup",
+                root_path: "/work/setup",
+            },
+        ],
+        unavailable: false,
+    })
+}
+
+priv fn setup_registry_empty() -> std.sync.Shared<std.sync.Mutex<SetupRegistryState>> {
+    std.sync.Shared.new_mutex(SetupRegistryState { projects: [], unavailable: false })
+}
+
+priv layer host_blood.projects.Store.SetupRegistry(cell: view std.sync.Shared<std.sync.Mutex<SetupRegistryState>>): host_blood.projects.Store {
+    fn list() -> host_blood.projects.Snapshot fails { host_blood.projects.ProjectError } {
+        let (unavailable, projects) = std.sync.Shared.with_mutex(cell) { mut state =>
+            (state.unavailable, state.projects.clone())
+        }
+        if unavailable {
+            fail .StoreUnavailable
+        }
+        host_blood.projects.Snapshot { projects: projects }
+    }
+
+    fn register(_checkout: host_blood.projects.Checkout, _project_id: str) -> host_blood.projects.Registration fails { host_blood.projects.ProjectError } {
+        fail .StoreUnavailable
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scripted Agent Adapter
+// ---------------------------------------------------------------------------------------------
+
+/// One bounded read the script answers.
+priv enum SetupAction {
+    Pending,
+    Delta(str),
+    Complete,
+    Fail(host_blood.agents.AdapterError),
+}
+
+/// What one scripted read reports.
+priv enum SetupPull {
+    UnknownRun,
+    Done,
+    Action(SetupAction),
+}
+
+priv struct SetupScript {
+    pub actions: Vec<SetupAction>,
+    pub at: u64,
+    pub effective: Option<host_blood.agents.Selection>,
+    pub resolve_fails: bool,
+    pub start_fails: bool,
+    pub resolve_calls: u64,
+    pub requests: Vec<host_blood.agents.RunRequest>,
+    pub waits: Vec<u64>,
+    pub closed: Vec<str>,
+}
+
+priv fn setup_script(actions: Vec<SetupAction>, effective: Option<host_blood.agents.Selection>) -> SetupScript {
+    SetupScript {
+        actions: actions.clone(),
+        at: 0,
+        effective: effective.clone(),
+        resolve_fails: false,
+        start_fails: false,
+        resolve_calls: 0,
+        requests: [],
+        waits: [],
+        closed: [],
+    }
+}
+
+/// An adapter that echoes the requested selection and has nothing to stream.
+priv fn setup_adapter() -> std.sync.Shared<std.sync.Mutex<SetupScript>> {
+    std.sync.Shared.new_mutex(setup_script([], .None))
+}
+
+/// An adapter with scripted reads and no selection override.
+priv fn setup_adapter_scripted(actions: Vec<SetupAction>) -> std.sync.Shared<std.sync.Mutex<SetupScript>> {
+    std.sync.Shared.new_mutex(setup_script(actions, .None))
+}
+
+/// An adapter whose `resolve` answers a pinned effective configuration.
+priv fn setup_adapter_effective(effective: host_blood.agents.Selection) -> std.sync.Shared<std.sync.Mutex<SetupScript>> {
+    std.sync.Shared.new_mutex(setup_script([], .Some(effective.clone())))
+}
+
+/// An adapter that refuses everything, to prove an unavailable default agent.
+priv fn setup_adapter_refusing() -> std.sync.Shared<std.sync.Mutex<SetupScript>> {
+    std.sync.Shared.new_mutex(SetupScript {
+        actions: [],
+        at: 0,
+        effective: .None,
+        resolve_fails: true,
+        start_fails: true,
+        resolve_calls: 0,
+        requests: [],
+        waits: [],
+        closed: [],
+    })
+}
+
+priv fn setup_script_requests(cell: std.sync.Shared<std.sync.Mutex<SetupScript>>) -> Vec<host_blood.agents.RunRequest> {
+    std.sync.Shared.with_mutex(cell) { mut state => state.requests.clone() }
+}
+
+/// The first run the adapter was asked to start for a prompt with exactly this text.
+priv fn setup_script_request(cell: std.sync.Shared<std.sync.Mutex<SetupScript>>, text: str) -> Option<host_blood.agents.RunRequest> {
+    for request in setup_script_requests(cell) {
+        if request.text == text {
+            return .Some(request.clone())
+        }
+    }
+    .None
+}
+
+priv fn setup_script_resolves(cell: std.sync.Shared<std.sync.Mutex<SetupScript>>) -> u64 {
+    std.sync.Shared.with_mutex(cell) { mut state => state.resolve_calls }
+}
+
+priv fn setup_script_closes(cell: std.sync.Shared<std.sync.Mutex<SetupScript>>) -> u64 {
+    std.sync.Shared.with_mutex(cell) { mut state => state.closed.len() }
+}
+
+priv fn setup_script_waits(cell: std.sync.Shared<std.sync.Mutex<SetupScript>>) -> Vec<u64> {
+    std.sync.Shared.with_mutex(cell) { mut state => state.waits.clone() }
+}
+
+priv fn setup_script_start_fails(cell: std.sync.Shared<std.sync.Mutex<SetupScript>>, fails: bool) {
+    std.sync.Shared.with_mutex(cell) { mut state => state.start_fails = fails }
+}
+
+priv fn setup_resolve(cell: std.sync.Shared<std.sync.Mutex<SetupScript>>, selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    let (fails, effective) = std.sync.Shared.with_mutex(cell) { mut state =>
+        state.resolve_calls += 1
+        (state.resolve_fails, state.effective.clone())
+    }
+    if fails {
+        fail .Unavailable
+    }
+    match effective {
+        .Some(effective) => effective.clone(),
+        .None => selection.clone(),
+    }
+}
+
+priv fn setup_launch(cell: std.sync.Shared<std.sync.Mutex<SetupScript>>, request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+    let rejects = std.sync.Shared.with_mutex(cell) { mut state => state.start_fails }
+    if rejects {
+        fail .Unavailable
+    }
+    std.sync.Shared.with_mutex(cell) { mut state =>
+        state.requests.push(request.clone())
+    }
+    "run-setup"
+}
+
+priv fn setup_pull(mut state: SetupScript, run_id: str, wait_ms: u64) -> SetupPull {
+    if run_id != "run-setup" {
+        return .UnknownRun
+    }
+    state.waits.push(wait_ms)
+    if state.at >= state.actions.len() {
+        return .Done
+    }
+    let .Some(action) = state.actions.get_cloned(state.at) else {
+        return .Done
+    }
+    state.at += 1
+    .Action(action.clone())
+}
+
+priv fn setup_next(cell: std.sync.Shared<std.sync.Mutex<SetupScript>>, run_id: str, wait_ms: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+    let pulled = std.sync.Shared.with_mutex(cell) { mut state =>
+        setup_pull(mut state, run_id.clone(), wait_ms)
+    }
+    match pulled {
+        .UnknownRun => fail .Failed,
+        .Done => .Completed,
+        .Action(action) => match action {
+            .Pending => .Pending,
+            .Delta(text) => .TextDelta(text.clone()),
+            .Complete => .Completed,
+            .Fail(error) => fail error,
+        },
+    }
+}
+
+priv layer host_blood.agents.Adapter.SetupScripted(cell: view std.sync.Shared<std.sync.Mutex<SetupScript>>): host_blood.agents.Adapter {
+    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+        setup_resolve(cell, selection)?
+    }
+
+    fn start(request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+        setup_launch(cell, request)?
+    }
+
+    fn next(run_id: str, wait_ms: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+        setup_next(cell, run_id, wait_ms)?
+    }
+
+    fn close(run_id: str) {
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.closed.push(run_id.clone())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fake Review
+// ---------------------------------------------------------------------------------------------
+
+priv struct SetupReviewState {
+    pub outcome: ReviewResult,
+    pub completes: Vec<ApprovedReview>,
+    pub fails: bool,
+}
+
+priv fn setup_review_fake(outcome: ReviewResult) -> std.sync.Shared<std.sync.Mutex<SetupReviewState>> {
+    std.sync.Shared.new_mutex(SetupReviewState { outcome: outcome.clone(), completes: [], fails: false })
+}
+
+priv fn setup_review_completes(cell: std.sync.Shared<std.sync.Mutex<SetupReviewState>>) -> u64 {
+    std.sync.Shared.with_mutex(cell) { mut state => state.completes.len() }
+}
+
+priv layer Review.SetupFake(cell: view std.sync.Shared<std.sync.Mutex<SetupReviewState>>): Review {
+    fn preflight(_root_path: str) -> Preflight fails { ReviewError } {
+        fail .CheckoutUnavailable
+    }
+
+    fn capture(_key: ReviewKey, _checkout: CheckoutIdentity, _draft_root: str) -> DraftReview fails { ReviewError } {
+        fail .InvalidDraft
+    }
+
+    fn complete(approved: ApprovedReview) -> ReviewResult fails { ReviewError } {
+        let fails = std.sync.Shared.with_mutex(cell) { mut state => state.fails }
+        if fails {
+            fail .GitFailed
+        }
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.completes.push(approved.clone())
+        }
+        std.sync.Shared.with_mutex(cell) { mut state => state.outcome.clone() }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------------------------
+
+priv fn setup_selection(agent_id: str) -> host_blood.agents.Selection {
+    host_blood.agents.Selection {
+        configuration: host_blood.agents.Configuration {
+            agent_id: agent_id.clone(),
+            model: .None,
+        },
+        profile_id: .None,
+    }
+}
+
+/// The effective configuration a pinned adapter answers with.
+priv fn setup_effective(agent_id: str, model: str) -> host_blood.agents.Selection {
+    host_blood.agents.Selection {
+        configuration: host_blood.agents.Configuration {
+            agent_id: agent_id.clone(),
+            model: .Some(model.clone()),
+        },
+        profile_id: .None,
+    }
+}
+
+/// The committed conversation of the fixture Project, or an empty placeholder.
+priv fn setup_mission_id(cell: std.sync.Shared<std.sync.Mutex<SetupState>>) -> str {
+    setup_saved(cell).mission_id
+}
+
+/// A message of `count` UTF-8 bytes.
+priv fn setup_grown(count: u64) -> str {
+    let text = "x"
+    for i in 1..count {
+        text.push("x")
+    }
+    text
+}
+
+/// The committed turn behind a finished step, or an empty placeholder.
+priv fn setup_step_turn(step: Step) -> Turn {
+    match step {
+        .Finished(turn) => turn.clone(),
+        _ => setup_placeholder_turn(),
+    }
+}
+
+priv fn setup_placeholder_turn() -> Turn {
+    Turn {
+        attempt_id: "",
+        user_text: "",
+        assistant_text: "",
+        selection: setup_selection(""),
+        status: TurnStatus.Running,
+        error_code: .None,
+    }
+}
+
+priv fn setup_step_pending(step: Step) -> bool {
+    step is .Pending
+}
+
+priv fn setup_step_delta(step: Step, expected: str) -> bool {
+    match step {
+        .Delta(delta) => delta == expected,
+        _ => false,
+    }
+}
+
+priv fn setup_step_status(step: Step, expected: TurnStatus) -> bool {
+    match step {
+        .Finished(turn) => turn.status == expected,
+        _ => false,
+    }
+}
+
+priv fn setup_error_session(outcome: Result<Session, Error>, expected: Error) -> bool {
+    match outcome {
+        .Err(error) => error == expected,
+        .Ok(_) => false,
+    }
+}
+
+priv fn setup_error_turn(outcome: Result<Turn, Error>, expected: Error) -> bool {
+    match outcome {
+        .Err(error) => error == expected,
+        .Ok(_) => false,
+    }
+}
+
+priv fn setup_error_started(outcome: Result<Started, Error>, expected: Error) -> bool {
+    match outcome {
+        .Err(error) => error == expected,
+        .Ok(_) => false,
+    }
+}
+
+priv fn setup_error_approval(outcome: Result<ApprovedReview, Error>, expected: Error) -> bool {
+    match outcome {
+        .Err(error) => error == expected,
+        .Ok(_) => false,
+    }
+}
+
+priv fn setup_error_result(outcome: Result<ReviewResult, Error>, expected: Error) -> bool {
+    match outcome {
+        .Err(error) => error == expected,
+        .Ok(_) => false,
+    }
+}
+
+/// The turn behind a successful `start`/`message`, or a placeholder that fails the assertion.
+priv fn setup_opened(outcome: Result<Turn, Error>) -> Turn {
+    match outcome {
+        .Ok(turn) => turn.clone(),
+        .Err(_) => setup_placeholder_turn(),
+    }
+}
+
+/// The session behind a successful `prepare`, or a placeholder that fails the assertion.
+priv fn setup_prepared(outcome: Result<Session, Error>) -> Session {
+    match outcome {
+        .Ok(session) => session.clone(),
+        .Err(_) => setup_saved_empty(),
+    }
+}
+
+priv fn setup_saved_empty() -> Session {
+    Session {
+        project_id: "",
+        mission_id: "",
+        permission_mode: .AskForApproval,
+        turns: [],
+        pending_proposal_id: .None,
+        cursor: 0,
+    }
+}
+
+/// The step behind a successful `drive`, or `.Unavailable` that fails the assertion.
+priv fn setup_driven(outcome: Result<Step, Error>) -> Step {
+    match outcome {
+        .Ok(step) => step.clone(),
+        .Err(_) => Step.Unavailable,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Coordinator entry points under the fakes
+// ---------------------------------------------------------------------------------------------
+
+priv fn setup_prepare_in(
+    state: std.sync.Shared<std.sync.Mutex<SetupState>>,
+    adapter: std.sync.Shared<std.sync.Mutex<SetupScript>>,
+    registry: std.sync.Shared<std.sync.Mutex<SetupRegistryState>>,
+    configured: Option<host_blood.agents.Selection>,
+    mode: Option<PermissionMode>,
+) -> Result<Session, Error> {
+    provide {
+        Store.SetupMemory(state),
+        host_blood.projects.Store.SetupRegistry(registry),
+        host_blood.agents.Adapter.SetupScripted(adapter),
+        std.sys.Random.Fixed,
+    } {
+        try prepare(configured, PrepareRequest {
+            project_id: SETUP_PROJECT.clone(),
+            permission_mode: mode,
+        })
+    }
+}
+
+/// Prepare on a Project no fixture registry holds.
+priv fn setup_prepare_other_in(
+    state: std.sync.Shared<std.sync.Mutex<SetupState>>,
+    adapter: std.sync.Shared<std.sync.Mutex<SetupScript>>,
+    registry: std.sync.Shared<std.sync.Mutex<SetupRegistryState>>,
+    configured: Option<host_blood.agents.Selection>,
+) -> Result<Session, Error> {
+    provide {
+        Store.SetupMemory(state),
+        host_blood.projects.Store.SetupRegistry(registry),
+        host_blood.agents.Adapter.SetupScripted(adapter),
+        std.sys.Random.Fixed,
+    } {
+        try prepare(configured, PrepareRequest {
+            project_id: SETUP_OTHER_PROJECT.clone(),
+            permission_mode: .None,
+        })
+    }
+}
+
+priv fn setup_start_in(
+    state: std.sync.Shared<std.sync.Mutex<SetupState>>,
+    adapter: std.sync.Shared<std.sync.Mutex<SetupScript>>,
+    registry: std.sync.Shared<std.sync.Mutex<SetupRegistryState>>,
+    configured: Option<host_blood.agents.Selection>,
+    request: StartRequest,
+) -> Result<Turn, Error> {
+    provide {
+        Store.SetupMemory(state),
+        host_blood.projects.Store.SetupRegistry(registry),
+        host_blood.agents.Adapter.SetupScripted(adapter),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Fixed,
+    } {
+        try start(configured, request)
+    }
+}
+
+/// Start the fixture Project's setup conversation, naming its Mission when one exists.
+priv fn setup_start(
+    state: std.sync.Shared<std.sync.Mutex<SetupState>>,
+    adapter: std.sync.Shared<std.sync.Mutex<SetupScript>>,
+    registry: std.sync.Shared<std.sync.Mutex<SetupRegistryState>>,
+    configured: Option<host_blood.agents.Selection>,
+    attempt_id: str,
+) -> Result<Turn, Error> {
+    let saved = setup_find_project(setup_data(state), SETUP_PROJECT.clone())
+    let spelled: Option<str> = match saved {
+        .Some(session) => .Some(session.mission_id.clone()),
+        .None => .None,
+    }
+    setup_start_in(state, adapter, registry, configured, StartRequest {
+        project_id: SETUP_PROJECT.clone(),
+        mission_id: spelled,
+        attempt_id: attempt_id.clone(),
+        permission_mode: .None,
+        token: .None,
+        commit_existing: false,
+    })
+}
+
+/// One Start request with the fields a refusal test needs.
+priv fn setup_start_raw(
+    state: std.sync.Shared<std.sync.Mutex<SetupState>>,
+    adapter: std.sync.Shared<std.sync.Mutex<SetupScript>>,
+    registry: std.sync.Shared<std.sync.Mutex<SetupRegistryState>>,
+    configured: Option<host_blood.agents.Selection>,
+    mission_id: Option<str>,
+    attempt_id: str,
+    token: Option<str>,
+    commit_existing: bool,
+) -> Result<Turn, Error> {
+    setup_start_in(state, adapter, registry, configured, StartRequest {
+        project_id: SETUP_PROJECT.clone(),
+        mission_id: mission_id.clone(),
+        attempt_id: attempt_id.clone(),
+        permission_mode: .None,
+        token: token.clone(),
+        commit_existing: commit_existing,
+    })
+}
+
+priv fn setup_message_in(
+    state: std.sync.Shared<std.sync.Mutex<SetupState>>,
+    adapter: std.sync.Shared<std.sync.Mutex<SetupScript>>,
+    selection: Option<host_blood.agents.Selection>,
+    text: str,
+    attempt_id: str,
+) -> Result<Turn, Error> {
+    provide {
+        Store.SetupMemory(state),
+        host_blood.agents.Adapter.SetupScripted(adapter),
+        std.sys.Clock.Fixed,
+    } {
+        try message(.Some(setup_selection(SETUP_AGENT)), MessageRequest {
+            mission_id: setup_mission_id(state),
+            attempt_id: attempt_id.clone(),
+            text: text.clone(),
+            selection: selection.clone(),
+        })
+    }
+}
+
+/// A message that names no Mission, to prove the lookup happens first.
+priv fn setup_message_unknown_mission(
+    state: std.sync.Shared<std.sync.Mutex<SetupState>>,
+    adapter: std.sync.Shared<std.sync.Mutex<SetupScript>>,
+) -> Result<Turn, Error> {
+    provide {
+        Store.SetupMemory(state),
+        host_blood.agents.Adapter.SetupScripted(adapter),
+        std.sys.Clock.Fixed,
+    } {
+        try message(.Some(setup_selection(SETUP_AGENT)), MessageRequest {
+            mission_id: SETUP_UNKNOWN_MISSION.clone(),
+            attempt_id: SETUP_ATTEMPT_1.clone(),
+            text: "hello",
+            selection: .None,
+        })
+    }
+}
+
+priv fn setup_begin_in(
+    state: std.sync.Shared<std.sync.Mutex<SetupState>>,
+    adapter: std.sync.Shared<std.sync.Mutex<SetupScript>>,
+    attempt_id: str,
+) -> Result<Started, Error> {
+    provide {
+        Store.SetupMemory(state),
+        host_blood.agents.Adapter.SetupScripted(adapter),
+        std.sys.Clock.Fixed,
+    } {
+        try begin(setup_mission_id(state), attempt_id)
+    }
+}
+
+priv fn setup_drive_in(
+    state: std.sync.Shared<std.sync.Mutex<SetupState>>,
+    adapter: std.sync.Shared<std.sync.Mutex<SetupScript>>,
+    attempt_id: str,
+) -> Result<Step, Error> {
+    let mission = setup_mission_id(state)
+    provide {
+        Store.SetupMemory(state),
+        host_blood.agents.Adapter.SetupScripted(adapter),
+        std.sys.Clock.Fixed,
+    } {
+        try drive(mission, attempt_id, 5)
+    }
+}
+
+/// Read `reads` bounded updates from one run and report each step.
+priv fn setup_pump_in(
+    state: std.sync.Shared<std.sync.Mutex<SetupState>>,
+    adapter: std.sync.Shared<std.sync.Mutex<SetupScript>>,
+    attempt_id: str,
+    reads: u64,
+) -> Vec<Step> {
+    let mission = setup_mission_id(state)
+    let steps: Vec<Step> = []
+    provide {
+        Store.SetupMemory(state),
+        host_blood.agents.Adapter.SetupScripted(adapter),
+        std.sys.Clock.Fixed,
+    } {
+        match try begin(mission, attempt_id) {
+            .Ok(started) => match started {
+                .Running(run) => {
+                    let read: u64 = 0
+                    while read < reads {
+                        read += 1
+                        steps.push(pump(mut run, 7))
+                    }
+                },
+                .Finished(turn) => steps.push(Step.Finished(turn.clone())),
+            },
+            .Err(_) => steps.push(Step.Unavailable),
+        }
+    }
+    steps
+}
+
+/// Read `reads` bounded updates from one run, then stop it as shutdown would.
+priv fn setup_pump_and_abort(
+    state: std.sync.Shared<std.sync.Mutex<SetupState>>,
+    adapter: std.sync.Shared<std.sync.Mutex<SetupScript>>,
+    attempt_id: str,
+    reads: u64,
+) -> Vec<Step> {
+    let mission = setup_mission_id(state)
+    let steps: Vec<Step> = []
+    provide {
+        Store.SetupMemory(state),
+        host_blood.agents.Adapter.SetupScripted(adapter),
+        std.sys.Clock.Fixed,
+    } {
+        match try begin(mission, attempt_id) {
+            .Ok(started) => match started {
+                .Running(run) => {
+                    let read: u64 = 0
+                    while read < reads {
+                        read += 1
+                        steps.push(pump(mut run, 7))
+                    }
+                    steps.push(abort(run))
+                },
+                .Finished(turn) => steps.push(Step.Finished(turn.clone())),
+            },
+            .Err(_) => steps.push(Step.Unavailable),
+        }
+    }
+    steps
+}
+
+priv fn setup_recover_in(state: std.sync.Shared<std.sync.Mutex<SetupState>>) -> Result<(), Error> {
+    provide { Store.SetupMemory(state), std.sys.Clock.Fixed } {
+        try recover()
+    }
+}
+
+priv fn setup_load_in(state: std.sync.Shared<std.sync.Mutex<SetupState>>) -> Result<Session, Error> {
+    let mission = setup_mission_id(state)
+    provide { Store.SetupMemory(state) } {
+        try load(mission)
+    }
+}
+
+priv fn setup_load_for_project_in(state: std.sync.Shared<std.sync.Mutex<SetupState>>) -> Result<Option<Session>, Error> {
+    provide { Store.SetupMemory(state) } {
+        try load_for_project(SETUP_PROJECT.clone())
+    }
+}
+
+priv fn setup_confirm_in(
+    state: std.sync.Shared<std.sync.Mutex<SetupState>>,
+    candidate: ReviewCandidate,
+) -> Result<ApprovedReview, Error> {
+    provide { Store.SetupMemory(state) } {
+        try confirm(candidate)
+    }
+}
+
+priv fn setup_complete_in(
+    state: std.sync.Shared<std.sync.Mutex<SetupState>>,
+    review: std.sync.Shared<std.sync.Mutex<SetupReviewState>>,
+    approved: ApprovedReview,
+) -> Result<ReviewResult, Error> {
+    provide { Store.SetupMemory(state), Review.SetupFake(review) } {
+        try complete(approved)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review fixtures
+// ---------------------------------------------------------------------------------------------
+
+priv fn setup_review(mission_id: str, attempt_id: str, proposal_id: str) -> DraftReview {
+    DraftReview {
+        key: ReviewKey {
+            project_id: SETUP_PROJECT.clone(),
+            mission_id: mission_id.clone(),
+            attempt_id: attempt_id.clone(),
+            proposal_id: proposal_id.clone(),
+        },
+        checkout: CheckoutIdentity {
+            root_path: "/work/setup",
+            common_dir: "/work/setup/.git",
+            target_ref: "refs/heads/main",
+            head_oid: "1111111111111111111111111111111111111111",
+        },
+        draft_root: "/data/onboarding-worktrees/draft",
+        reviewed_oid: "2222222222222222222222222222222222222222",
+        changed_paths: ["AGENTS.md"],
+        diff: "diff --git a/AGENTS.md b/AGENTS.md",
+    }
+}
+
+priv fn setup_candidate(mission_id: str, attempt_id: str, proposal_id: str) -> ReviewCandidate {
+    ReviewCandidate {
+        review: setup_review(mission_id, attempt_id, proposal_id),
+        proposal_id: proposal_id.clone(),
+    }
+}
+
+priv fn setup_approved(mission_id: str, attempt_id: str, proposal_id: str) -> ApprovedReview {
+    ApprovedReview {
+        review: setup_review(mission_id, attempt_id, proposal_id),
+        confirmed_proposal_id: proposal_id.clone(),
+    }
+}
+
+priv fn review_result_commit(result: ReviewResult) -> str {
+    match result {
+        .Applied { commit_oid } => commit_oid.clone(),
+        .AlreadyApplied { commit_oid } => commit_oid.clone(),
+        .Conflict { paths: _ } => "",
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Prepare
+// ---------------------------------------------------------------------------------------------
+
+test "prepare creates one Mission and reopening keeps its saved state" {
+    let state = setup_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let registry = setup_registry()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = setup_adapter()
+    defer std.sync.Shared.release_mutex(move adapter)
+    let first = setup_prepared(setup_prepare_in(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), .Some(.AcceptEdits)))
+    assert first.project_id == SETUP_PROJECT
+    assert first.permission_mode is .AcceptEdits
+    assert first.turns.len() == 0
+    assert first.cursor == 0
+    assert first.pending_proposal_id is .None
+    assert first.mission_id.len() == 36
+    assert setup_script_resolves(adapter) == 1
+    // A retry with another mode is the same Mission, with the mode it snapshotted first.
+    let again = setup_prepared(setup_prepare_in(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), .Some(.FullAccess)))
+    assert again.mission_id == first.mission_id
+    assert again.permission_mode is .AcceptEdits
+    assert setup_mission_count(state) == 1
+    // Reopening a saved Mission consults neither the registry nor the provider catalog.
+    assert setup_script_resolves(adapter) == 1
+    let loaded = setup_prepared(setup_load_in(state))
+    assert loaded.mission_id == first.mission_id
+    assert loaded.permission_mode is .AcceptEdits
+}
+
+test "prepare refuses before creating a Mission when the Project or default agent is missing" {
+    let state = setup_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let adapter = setup_adapter()
+    defer std.sync.Shared.release_mutex(move adapter)
+    let empty = setup_registry_empty()
+    defer std.sync.Shared.release_mutex(move empty)
+    assert setup_error_session(setup_prepare_in(state, adapter, empty, .Some(setup_selection(SETUP_AGENT)), .None), .UnknownProject)
+    assert setup_error_session(setup_prepare_other_in(state, adapter, empty, .Some(setup_selection(SETUP_AGENT))), .UnknownProject)
+    assert setup_mission_count(state) == 0
+    let registry = setup_registry()
+    defer std.sync.Shared.release_mutex(move registry)
+    // No configured default agent is the same answer as one that cannot resolve.
+    assert setup_error_session(setup_prepare_in(state, adapter, registry, .None, .None), .AgentUnavailable)
+    assert setup_mission_count(state) == 0
+    let refusing = setup_adapter_refusing()
+    defer std.sync.Shared.release_mutex(move refusing)
+    assert setup_error_session(setup_prepare_in(state, refusing, registry, .Some(setup_selection(SETUP_AGENT)), .None), .AgentUnavailable)
+    assert setup_mission_count(state) == 0
+    assert setup_script_resolves(refusing) == 1
+}
+
+// ---------------------------------------------------------------------------------------------
+// Start and Message
+// ---------------------------------------------------------------------------------------------
+
+test "start refuses commit_existing and a legacy token authorizes nothing" {
+    let state = setup_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let registry = setup_registry()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = setup_adapter()
+    defer std.sync.Shared.release_mutex(move adapter)
+    let _prepared = setup_prepared(setup_prepare_in(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), .None))
+    // The separate reviewed action owns Git mutation, so no request field grants it.
+    let refused = setup_start_raw(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), .None, SETUP_ATTEMPT_1.clone(), .Some("preflight-token"), true)
+    assert setup_error_turn(refused, .InvalidRequest)
+    assert setup_saved(state).turns.len() == 0
+    // A preflight token is metadata: it cannot name a Mission, start a turn, or skip resolution.
+    let stale = setup_start_raw(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), .Some(SETUP_UNKNOWN_MISSION.clone()), SETUP_ATTEMPT_1.clone(), .Some("preflight-token"), false)
+    assert setup_error_turn(stale, .UnknownMission)
+    assert setup_saved(state).turns.len() == 0
+    // A duplicate attempt ID cannot open a second turn.
+    let _started = setup_opened(setup_start(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), SETUP_ATTEMPT_1.clone()))
+    let repeated = setup_start(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), SETUP_ATTEMPT_1.clone())
+    assert setup_error_turn(repeated, .StaleAttempt)
+    let second_start = setup_start(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), SETUP_ATTEMPT_2.clone())
+    assert setup_error_turn(second_start, .TurnInProgress)
+}
+
+test "start commits the kickoff and a follow-up message shares the conversation" {
+    let state = setup_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let registry = setup_registry()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = setup_adapter_effective(setup_effective(SETUP_AGENT.clone(), "model-a"))
+    defer std.sync.Shared.release_mutex(move adapter)
+    let prepared = setup_prepared(setup_prepare_in(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), .Some(.AcceptEdits)))
+    let mission = prepared.mission_id.clone()
+    let started = setup_opened(setup_start(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), SETUP_ATTEMPT_UPPER.clone()))
+    // The attempt ID is an idempotency key, so it is canonicalized like a Plan request ID.
+    assert started.attempt_id == SETUP_ATTEMPT_MIXED
+    assert started.user_text == SETUP_KICKOFF
+    assert started.assistant_text == ""
+    assert started.status is .Running
+    assert started.error_code is .None
+    assert started.selection.configuration.model is .Some(first_model) && first_model == "model-a"
+    // One running turn is enough: a follow-up is refused until it settles.
+    let early = setup_message_in(state, adapter, .None, "hello", SETUP_ATTEMPT_2.clone())
+    assert setup_error_turn(early, .TurnInProgress)
+    // Only a Mission that has started accepts a follow-up.
+    let unstarted = setup_message_unknown_mission(state, adapter)
+    assert setup_error_turn(unstarted, .UnknownMission)
+    provide { Store.SetupMemory(state) } {
+        Store.finish(mission, SETUP_ATTEMPT_MIXED, .Completed, .None, 1)?
+    }
+    let follow = setup_opened(setup_message_in(state, adapter, .None, "  add scripts  ", SETUP_ATTEMPT_2.clone()))
+    assert follow.attempt_id == SETUP_ATTEMPT_2
+    // Accepted user text is stored verbatim.
+    assert follow.user_text == "  add scripts  "
+    assert follow.status is .Running
+    // A used attempt ID cannot open a second turn.
+    let reused = setup_message_in(state, adapter, .None, "again", SETUP_ATTEMPT_MIXED.clone())
+    assert setup_error_turn(reused, .StaleAttempt)
+    let blank = setup_message_in(state, adapter, .None, "   ", SETUP_ATTEMPT_3.clone())
+    assert setup_error_turn(blank, .InvalidRequest)
+    let large = setup_message_in(state, adapter, .None, setup_grown(SETUP_TEXT_LIMIT + 1), SETUP_ATTEMPT_3.clone())
+    assert setup_error_turn(large, .InvalidRequest)
+    let session = setup_saved(state)
+    assert session.turns.len() == 2
+    assert session.turns[0].user_text == SETUP_KICKOFF
+    assert session.turns[0].status is .Completed
+    assert session.turns[1].user_text == "  add scripts  "
+    // One write per start and one per finish: the transcript order is the durable order.
+    assert session.cursor == 3
+    assert session.permission_mode is .AcceptEdits
+}
+
+test "a selection change affects only the next run and keeps the pending review" {
+    let state = setup_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let registry = setup_registry()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = setup_adapter_effective(setup_effective(SETUP_AGENT.clone(), "model-a"))
+    defer std.sync.Shared.release_mutex(move adapter)
+    let prepared = setup_prepared(setup_prepare_in(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), .Some(.AcceptEdits)))
+    let mission = prepared.mission_id.clone()
+    let _started = setup_opened(setup_start(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), SETUP_ATTEMPT_1.clone()))
+    provide { Store.SetupMemory(state) } {
+        Store.finish(mission, SETUP_ATTEMPT_1, .Completed, .None, 1)?
+    }
+    setup_pending(state, mission, SETUP_PROPOSAL)
+    let switched = setup_adapter_effective(setup_effective(SETUP_AGENT_B.clone(), "model-b"))
+    defer std.sync.Shared.release_mutex(move switched)
+    let follow = setup_opened(setup_message_in(state, switched, .Some(setup_selection(SETUP_AGENT_B)), "use the other runtime", SETUP_ATTEMPT_2.clone()))
+    assert follow.selection.configuration.agent_id == SETUP_AGENT_B
+    assert follow.selection.configuration.model is .Some(second_model) && second_model == "model-b"
+    let session = setup_saved(state)
+    // The earlier turn keeps the selection it ran with, and the review still names its proposal.
+    assert session.turns[0].selection.configuration.model is .Some(first_model) && first_model == "model-a"
+    assert session.pending_proposal_id is .Some(pending) && pending == SETUP_PROPOSAL
+    assert session.permission_mode is .AcceptEdits
+    assert session.turns.len() == 2
+}
+
+// ---------------------------------------------------------------------------------------------
+// Runs and recovery
+// ---------------------------------------------------------------------------------------------
+
+test "drive commits each delta before reporting it and seeds the next run from history" {
+    let state = setup_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let registry = setup_registry()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = setup_adapter_scripted([SetupAction.Delta("a"), SetupAction.Pending, SetupAction.Delta("b"), SetupAction.Complete])
+    defer std.sync.Shared.release_mutex(move adapter)
+    let _prepared = setup_prepared(setup_prepare_in(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), .None))
+    let _started = setup_opened(setup_start(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), SETUP_ATTEMPT_1.clone()))
+    let first_read = setup_pump_in(state, adapter, SETUP_ATTEMPT_1.clone(), 1)
+    assert first_read.len() == 1
+    assert setup_step_delta(first_read[0], "a")
+    // The delta is durable before the caller can observe it.
+    assert setup_saved(state).turns[0].assistant_text == "a"
+    let rest = setup_pump_in(state, adapter, SETUP_ATTEMPT_1.clone(), 2)
+    assert rest.len() == 2
+    assert setup_step_pending(rest[0])
+    assert setup_step_delta(rest[1], "b")
+    assert setup_saved(state).turns[0].assistant_text == "ab"
+    assert setup_script_closes(adapter) == 0
+    let step = setup_driven(setup_drive_in(state, adapter, SETUP_ATTEMPT_1.clone()))
+    assert setup_step_status(step, TurnStatus.Completed)
+    assert setup_script_closes(adapter) == 1
+    let session = setup_saved(state)
+    assert session.turns[0].assistant_text == "ab"
+    assert session.turns[0].status is .Completed
+    // The first run had no completed predecessor to replay.
+    let kickoff_run = setup_script_request(adapter, SETUP_KICKOFF)
+    assert kickoff_run is .Some(run) && run.history.len() == 0
+    let _follow = setup_opened(setup_message_in(state, adapter, .None, "next", SETUP_ATTEMPT_2.clone()))
+    let second = setup_driven(setup_drive_in(state, adapter, SETUP_ATTEMPT_2.clone()))
+    assert setup_step_status(second, TurnStatus.Completed)
+    // Only the completed exchange is eligible, and it is replayed in chronological order.
+    let follow_run = setup_script_request(adapter, "next")
+    assert follow_run is .Some(run) && run.history.len() == 1
+    assert follow_run is .Some(run) && run.history[0].user_text == SETUP_KICKOFF
+    assert follow_run is .Some(run) && run.history[0].assistant_text == "ab"
+}
+
+test "an unacknowledged append that committed is still reported as a delta" {
+    let state = setup_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let registry = setup_registry()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = setup_adapter_scripted([SetupAction.Delta("a"), SetupAction.Complete])
+    defer std.sync.Shared.release_mutex(move adapter)
+    let _prepared = setup_prepared(setup_prepare_in(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), .None))
+    let _started = setup_opened(setup_start(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), SETUP_ATTEMPT_1.clone()))
+    setup_faults(state, 1, 0, 0, 0)
+    let steps = setup_pump_in(state, adapter, SETUP_ATTEMPT_1.clone(), 1)
+    // The delta landed, so the run keeps it instead of losing the answer to a failed reply.
+    assert setup_step_delta(steps[0], "a")
+    assert setup_saved(state).turns[0].assistant_text == "a"
+    let step = setup_driven(setup_drive_in(state, adapter, SETUP_ATTEMPT_1.clone()))
+    assert setup_step_status(step, TurnStatus.Completed)
+    assert setup_saved(state).turns[0].assistant_text == "a"
+    assert setup_script_closes(adapter) == 1
+}
+
+test "an append that did not commit fails the turn and closes the run" {
+    let state = setup_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let registry = setup_registry()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = setup_adapter_scripted([SetupAction.Delta("a"), SetupAction.Complete])
+    defer std.sync.Shared.release_mutex(move adapter)
+    let _prepared = setup_prepared(setup_prepare_in(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), .None))
+    let _started = setup_opened(setup_start(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), SETUP_ATTEMPT_1.clone()))
+    setup_faults(state, 0, 1, 0, 0)
+    let steps = setup_pump_in(state, adapter, SETUP_ATTEMPT_1.clone(), 1)
+    // The text never reached the Store, so the turn is failed rather than reported as answered.
+    assert setup_step_status(steps[0], TurnStatus.Failed)
+    assert setup_step_turn(steps[0]).error_code is .Some(code) && code == STORE_FAILED_CODE
+    assert setup_step_turn(steps[0]).assistant_text == ""
+    assert setup_script_closes(adapter) == 1
+    assert setup_saved(state).turns[0].status is .Failed
+}
+
+test "a lost finish leaves the turn running and reports unavailable" {
+    let state = setup_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let registry = setup_registry()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = setup_adapter_scripted([SetupAction.Complete])
+    defer std.sync.Shared.release_mutex(move adapter)
+    let _prepared = setup_prepared(setup_prepare_in(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), .None))
+    let _started = setup_opened(setup_start(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), SETUP_ATTEMPT_1.clone()))
+    setup_faults(state, 0, 0, 0, 1)
+    let step = setup_driven(setup_drive_in(state, adapter, SETUP_ATTEMPT_1.clone()))
+    // No outcome is claimed for a turn the Store still holds as running.
+    assert step is .Unavailable
+    assert setup_saved(state).turns[0].status is .Running
+    assert setup_script_closes(adapter) == 1
+    // Startup recovery is what ends it.
+    setup_recover_in(state)?
+    assert setup_saved(state).turns[0].status is .Interrupted
+}
+
+test "an unacknowledged finish that committed is reported as finished" {
+    let state = setup_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let registry = setup_registry()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = setup_adapter_scripted([SetupAction.Delta("done"), SetupAction.Complete])
+    defer std.sync.Shared.release_mutex(move adapter)
+    let _prepared = setup_prepared(setup_prepare_in(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), .None))
+    let _started = setup_opened(setup_start(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), SETUP_ATTEMPT_1.clone()))
+    setup_faults(state, 0, 0, 1, 0)
+    let step = setup_driven(setup_drive_in(state, adapter, SETUP_ATTEMPT_1.clone()))
+    assert setup_step_status(step, TurnStatus.Completed)
+    assert setup_step_turn(step).assistant_text == "done"
+    assert setup_saved(state).turns[0].status is .Completed
+    assert setup_script_closes(adapter) == 1
+}
+
+test "an adapter refusal commits a failed turn and cannot be launched twice" {
+    let state = setup_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let registry = setup_registry()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = setup_adapter()
+    defer std.sync.Shared.release_mutex(move adapter)
+    let _prepared = setup_prepared(setup_prepare_in(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), .None))
+    // No run is launched before the turn is durable, so an unaccepted attempt cannot reach the adapter.
+    assert setup_error_started(setup_begin_in(state, adapter, SETUP_ATTEMPT_1.clone()), .StaleAttempt)
+    assert setup_script_requests(adapter).len() == 0
+    let _started = setup_opened(setup_start(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), SETUP_ATTEMPT_1.clone()))
+    setup_script_start_fails(adapter, true)
+    let started = setup_begin_in(state, adapter, SETUP_ATTEMPT_1.clone())
+    let turn = match started {
+        .Ok(outcome) => match outcome {
+            .Finished(turn) => turn.clone(),
+            .Running(_) => setup_placeholder_turn(),
+        },
+        .Err(_) => setup_placeholder_turn(),
+    }
+    assert turn.status is .Failed
+    assert turn.error_code is .Some(code) && code == "harness_unavailable"
+    // A turn with a terminal outcome is never launched again.
+    assert setup_error_started(setup_begin_in(state, adapter, SETUP_ATTEMPT_1.clone()), .StaleAttempt)
+    assert setup_saved(state).turns[0].status is .Failed
+}
+
+test "recovery interrupts a partial run and keeps its text for the reopened conversation" {
+    let state = setup_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let registry = setup_registry()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = setup_adapter_scripted([SetupAction.Delta("par"), SetupAction.Pending])
+    defer std.sync.Shared.release_mutex(move adapter)
+    let _prepared = setup_prepared(setup_prepare_in(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), .None))
+    let _started = setup_opened(setup_start(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), SETUP_ATTEMPT_1.clone()))
+    let steps = setup_pump_in(state, adapter, SETUP_ATTEMPT_1.clone(), 1)
+    assert steps.len() == 1
+    assert setup_step_delta(steps[0], "par")
+    // The Host stops here: no abort ran, so the turn is still committed as running.
+    assert setup_saved(state).turns[0].status is .Running
+    setup_recover_in(state)?
+    let reopened = setup_prepared(setup_load_in(state))
+    assert reopened.turns[0].status is .Interrupted
+    assert reopened.turns[0].assistant_text == "par"
+    assert reopened.turns[0].error_code is .Some(code) && code == INTERRUPTED_CODE
+    // Reopening through the Project lookup returns the same durable conversation.
+    let by_project: Option<Session> = match setup_load_for_project_in(state) {
+        .Ok(found) => found.clone(),
+        .Err(_) => .None,
+    }
+    assert by_project is .Some(session) && session.mission_id == reopened.mission_id
+    // A fresh attempt is accepted, and the partial reply is not replayed as a completed answer.
+    let second = setup_adapter_scripted([SetupAction.Complete])
+    defer std.sync.Shared.release_mutex(move second)
+    let _follow = setup_opened(setup_message_in(state, second, .None, "continue", SETUP_ATTEMPT_2.clone()))
+    let step = setup_driven(setup_drive_in(state, second, SETUP_ATTEMPT_2.clone()))
+    assert setup_step_status(step, TurnStatus.Completed)
+    let requests = setup_script_requests(second)
+    assert requests.len() == 1
+    assert requests[0].history.len() == 0
+    assert setup_saved(state).turns.len() == 2
+    assert setup_saved(state).turns[0].assistant_text == "par"
+}
+
+test "abort closes the run with an interrupted turn that keeps its partial text" {
+    let state = setup_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let registry = setup_registry()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = setup_adapter_scripted([SetupAction.Delta("half"), SetupAction.Pending])
+    defer std.sync.Shared.release_mutex(move adapter)
+    let _prepared = setup_prepared(setup_prepare_in(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), .None))
+    let _started = setup_opened(setup_start(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), SETUP_ATTEMPT_1.clone()))
+    let steps = setup_pump_and_abort(state, adapter, SETUP_ATTEMPT_1.clone(), 1)
+    assert steps.len() == 2
+    assert setup_step_delta(steps[0], "half")
+    assert setup_step_status(steps[1], TurnStatus.Interrupted)
+    assert setup_step_turn(steps[1]).assistant_text == "half"
+    assert setup_step_turn(steps[1]).error_code is .Some(code) && code == INTERRUPTED_CODE
+    // The run is closed exactly once on the shutdown exit.
+    assert setup_script_closes(adapter) == 1
+    assert setup_script_waits(adapter)[0] == 7
+    assert setup_saved(state).turns[0].status is .Interrupted
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review confirmation
+// ---------------------------------------------------------------------------------------------
+
+test "confirm and complete accept only the saved current review" {
+    let state = setup_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let registry = setup_registry()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = setup_adapter()
+    defer std.sync.Shared.release_mutex(move adapter)
+    let prepared = setup_prepared(setup_prepare_in(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), .None))
+    let mission = prepared.mission_id.clone()
+    let _started = setup_opened(setup_start(state, adapter, registry, .Some(setup_selection(SETUP_AGENT)), SETUP_ATTEMPT_1.clone()))
+    provide { Store.SetupMemory(state) } {
+        Store.finish(mission, SETUP_ATTEMPT_1, .Completed, .None, 1)?
+    }
+    // Nothing is pending yet, so no confirmation can be recorded.
+    let none = setup_confirm_in(state, setup_candidate(mission, SETUP_ATTEMPT_1, SETUP_PROPOSAL))
+    assert setup_error_approval(none, .StaleProposal)
+    setup_pending(state, mission, SETUP_PROPOSAL)
+    // The saved proposal is what the conversation holds; the wire cannot name another.
+    let other = setup_confirm_in(state, setup_candidate(mission, SETUP_ATTEMPT_1, SETUP_PROPOSAL_OTHER))
+    assert setup_error_approval(other, .StaleProposal)
+    // A review captured for another attempt is stale before any Git call.
+    let older = setup_confirm_in(state, setup_candidate(mission, SETUP_ATTEMPT_2, SETUP_PROPOSAL))
+    assert setup_error_approval(older, .StaleAttempt)
+    let approved = match setup_confirm_in(state, setup_candidate(mission, SETUP_ATTEMPT_1, SETUP_PROPOSAL)) {
+        .Ok(approved) => approved.clone(),
+        .Err(_) => setup_approved(mission, SETUP_ATTEMPT_1, SETUP_PROPOSAL_OTHER),
+    }
+    assert approved.confirmed_proposal_id == SETUP_PROPOSAL
+    assert approved.review.reviewed_oid == "2222222222222222222222222222222222222222"
+    // Completion rechecks the saved state, then delegates the mutation to the review adapter.
+    let review = setup_review_fake(ReviewResult.Applied { commit_oid: "abcdef" })
+    defer std.sync.Shared.release_mutex(move review)
+    let result = match setup_complete_in(state, review, approved) {
+        .Ok(result) => result.clone(),
+        .Err(_) => ReviewResult.Conflict { paths: [] },
+    }
+    assert review_result_commit(result) == "abcdef"
+    assert setup_review_completes(review) == 1
+    // A confirmation for a proposal the conversation no longer holds never reaches Git.
+    let stale = setup_review_fake(ReviewResult.Applied { commit_oid: "dead" })
+    defer std.sync.Shared.release_mutex(move stale)
+    let rejected = setup_complete_in(state, stale, setup_approved(mission, SETUP_ATTEMPT_1, SETUP_PROPOSAL_OTHER))
+    assert setup_error_result(rejected, .StaleProposal)
+    assert setup_review_completes(stale) == 0
+}

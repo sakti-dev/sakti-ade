@@ -1,0 +1,290 @@
+namespace host_blood.projects.onboarding
+
+const SESSION_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS blood_onboarding (
+    mission_id TEXT PRIMARY KEY NOT NULL,
+    project_id TEXT UNIQUE NOT NULL REFERENCES projects(project_id),
+    session_json TEXT NOT NULL CHECK(json_valid(session_json)),
+    review_json TEXT CHECK(review_json IS NULL OR json_valid(review_json)),
+    confirmed INTEGER NOT NULL DEFAULT 0 CHECK(confirmed IN (0, 1))
+) STRICT
+"""
+
+pub fn initialize(path: str) needs { std.sys.Fs } fails { Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
+    let db = bsqlite.Database.open_rw(path) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SESSION_SCHEMA) ?? fail Error.StoreUnavailable
+}
+
+priv fn read_session(mut db: bsqlite.Database, sql: str, id: str) -> Option<Session> needs { std.sys.Fs } fails { Error, bsqlite.Error } {
+    let rows = db.query_params(sql, [bsqlite.OwnedVal.text(id)])?
+    if rows.is_empty() { return .None }
+    let .Some(cell) = rows.cell(0, 0) else { fail Error.StoreUnavailable }
+    let text = cell.as_str() ?? fail Error.StoreUnavailable
+    let session = std.json.decode<Session>(text) ?? fail Error.StoreUnavailable
+    .Some(session)
+}
+
+priv fn by_mission(mut db: bsqlite.Database, id: str) -> Session needs { std.sys.Fs } fails { Error, bsqlite.Error } {
+    read_session(mut db, "SELECT session_json FROM blood_onboarding WHERE mission_id = ?", id)? ?? fail Error.UnknownMission
+}
+
+priv fn save(mut db: bsqlite.Database, session: Session) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE blood_onboarding SET session_json = ? WHERE mission_id = ?", [
+        bsqlite.OwnedVal.text(std.json.encode(session)), bsqlite.OwnedVal.text(session.mission_id),
+    ])?
+}
+
+priv fn last_running(session: Session, attempt: str) -> u64 fails { Error } {
+    if session.turns.is_empty() { fail .StaleAttempt }
+    let index = session.turns.len() - 1
+    if session.turns[index].attempt_id != attempt || session.turns[index].status != .Running {
+        fail .StaleAttempt
+    }
+    index
+}
+
+priv fn append_event(mut db: bsqlite.Database, mut session: Session, attempt: str, ts_ms: u64, event: host_blood.conversations.Event) needs { std.sys.Fs } fails { bsqlite.Error } {
+    session.cursor += 1
+    let entry = host_blood.conversations.Activity {
+        seq: session.cursor, scope: "onboarding", id: session.mission_id.clone(),
+        turn_id: attempt.clone(), ts_ms, event: event.clone(),
+    }
+    let seq = bsqlite.OwnedVal.Int(session.cursor.to_i64())
+    let _ = db.exec_params("INSERT INTO chat_stream_events(scope,conversation,turn,seq,last_seq,envelope) VALUES ('onboarding',?,?,?,?,?)", [
+        bsqlite.OwnedVal.text(session.mission_id), bsqlite.OwnedVal.text(attempt), seq.clone(), seq,
+        bsqlite.OwnedVal.text(std.json.encode(entry)),
+    ])?
+    save(mut db, session)?
+}
+
+priv fn finish_turn(mut db: bsqlite.Database, mut session: Session, attempt: str, status: TurnStatus, code: Option<str>, ts_ms: u64) needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let index = last_running(session, attempt)?
+    let wire_status = match status {
+        .Running => fail Error.InvalidRequest,
+        .Completed => "completed",
+        .Failed => "failed",
+        .Interrupted => "interrupted",
+    }
+    session.turns[index].status = status
+    session.turns[index].error_code = code.clone()
+    append_event(mut db, mut session, attempt, ts_ms, .TurnFinished { status: wire_status, error: code.clone() })?
+}
+
+pub layer Store.Sqlite(path: str): Store needs { std.sys.Fs } {
+    fn for_project(project_id: str) -> Option<Session> fails { Error } {
+        let db = bsqlite.Database.open(path) ?? fail Error.StoreUnavailable
+        defer bsqlite.Database.close(move db)
+        read_session(mut db, "SELECT session_json FROM blood_onboarding WHERE project_id = ?", project_id) catch {
+            Error.UnknownMission => fail .UnknownMission,
+            Error.UnknownProject => fail .UnknownProject,
+            Error.StaleAttempt => fail .StaleAttempt,
+            Error.StaleProposal => fail .StaleProposal,
+            Error.TurnInProgress => fail .TurnInProgress,
+            Error.InvalidRequest => fail .InvalidRequest,
+            _ => fail .StoreUnavailable,
+        }
+    }
+
+    fn for_mission(mission_id: str) -> Option<Session> fails { Error } {
+        let db = bsqlite.Database.open(path) ?? fail Error.StoreUnavailable
+        defer bsqlite.Database.close(move db)
+        read_session(mut db, "SELECT session_json FROM blood_onboarding WHERE mission_id = ?", mission_id) catch {
+            Error.UnknownMission => fail .UnknownMission,
+            Error.UnknownProject => fail .UnknownProject,
+            Error.StaleAttempt => fail .StaleAttempt,
+            Error.StaleProposal => fail .StaleProposal,
+            Error.TurnInProgress => fail .TurnInProgress,
+            Error.InvalidRequest => fail .InvalidRequest,
+            _ => fail .StoreUnavailable,
+        }
+    }
+
+    fn prepare(project_id: str, candidate_mission_id: str, mode: PermissionMode) -> Session fails { Error } {
+        let db = bsqlite.Database.open_rw(path) ?? fail Error.StoreUnavailable
+        defer bsqlite.Database.close(move db)
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> Session {
+            if read_session(mut tx, "SELECT session_json FROM blood_onboarding WHERE project_id = ?", project_id)? is .Some(existing) {
+                return existing
+            }
+            if tx.query_params("SELECT 1 FROM projects WHERE project_id = ?", [bsqlite.OwnedVal.text(project_id)])?.is_empty() {
+                fail Error.UnknownProject
+            }
+            let session = Session {
+                project_id: project_id.clone(), mission_id: candidate_mission_id.clone(),
+                permission_mode: mode, turns: [],
+            }
+            let _ = tx.exec_params("INSERT INTO blood_onboarding(mission_id,project_id,session_json) VALUES (?,?,?)", [
+                bsqlite.OwnedVal.text(candidate_mission_id), bsqlite.OwnedVal.text(project_id),
+                bsqlite.OwnedVal.text(std.json.encode(session)),
+            ])?
+            session
+        }) catch {
+            Error.UnknownMission => fail .UnknownMission,
+            Error.UnknownProject => fail .UnknownProject,
+            Error.StaleAttempt => fail .StaleAttempt,
+            Error.StaleProposal => fail .StaleProposal,
+            Error.TurnInProgress => fail .TurnInProgress,
+            Error.InvalidRequest => fail .InvalidRequest,
+            _ => fail .StoreUnavailable,
+        }
+    }
+
+    fn accept(mission_id: str, input: TurnInput) -> Turn fails { Error } {
+        let db = bsqlite.Database.open_rw(path) ?? fail Error.StoreUnavailable
+        defer bsqlite.Database.close(move db)
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> Turn {
+            let session = by_mission(mut tx, mission_id)?
+            for previous in session.turns {
+                if previous.attempt_id == input.attempt_id { fail Error.StaleAttempt }
+                if previous.status == .Running { fail Error.TurnInProgress }
+            }
+            if session.pending_proposal_id.is_some() { fail Error.StaleProposal }
+            if (input.kind == .Start) != session.turns.is_empty() { fail Error.InvalidRequest }
+            if pending(mut tx)?.is_some() { fail Error.TurnInProgress }
+            let turn = Turn {
+                attempt_id: input.attempt_id.clone(), user_text: input.text.clone(),
+                assistant_text: "", selection: input.selection.clone(), status: .Running,
+            }
+            session.turns.push(turn.clone())
+            append_event(mut tx, mut session, input.attempt_id, input.ts_ms, .TurnStarted)?
+            turn
+        }) catch {
+            Error.UnknownMission => fail .UnknownMission,
+            Error.UnknownProject => fail .UnknownProject,
+            Error.StaleAttempt => fail .StaleAttempt,
+            Error.StaleProposal => fail .StaleProposal,
+            Error.TurnInProgress => fail .TurnInProgress,
+            Error.InvalidRequest => fail .InvalidRequest,
+            _ => fail .StoreUnavailable,
+        }
+    }
+
+    fn append_text(mission_id: str, attempt_id: str, delta: str, ts_ms: u64) fails { Error } {
+        let db = bsqlite.Database.open_rw(path) ?? fail Error.StoreUnavailable
+        defer bsqlite.Database.close(move db)
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+            let session = by_mission(mut tx, mission_id)?
+            let index = last_running(session, attempt_id)?
+            session.turns[index].assistant_text.push(delta)
+            append_event(mut tx, mut session, attempt_id, ts_ms, .TextDelta { delta: delta.clone() })?
+        }) catch {
+            Error.UnknownMission => fail .UnknownMission,
+            Error.UnknownProject => fail .UnknownProject,
+            Error.StaleAttempt => fail .StaleAttempt,
+            Error.StaleProposal => fail .StaleProposal,
+            Error.TurnInProgress => fail .TurnInProgress,
+            Error.InvalidRequest => fail .InvalidRequest,
+            _ => fail .StoreUnavailable,
+        }
+    }
+
+    fn finish(mission_id: str, attempt_id: str, status: TurnStatus, error_code: Option<str>, ts_ms: u64) fails { Error } {
+        let db = bsqlite.Database.open_rw(path) ?? fail Error.StoreUnavailable
+        defer bsqlite.Database.close(move db)
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+            let session = by_mission(mut tx, mission_id)?
+            finish_turn(mut tx, mut session, attempt_id, status, error_code, ts_ms)?
+        }) catch {
+            Error.UnknownMission => fail .UnknownMission,
+            Error.UnknownProject => fail .UnknownProject,
+            Error.StaleAttempt => fail .StaleAttempt,
+            Error.StaleProposal => fail .StaleProposal,
+            Error.TurnInProgress => fail .TurnInProgress,
+            Error.InvalidRequest => fail .InvalidRequest,
+            _ => fail .StoreUnavailable,
+        }
+    }
+
+    fn recover(ts_ms: u64) fails { Error } {
+        let db = bsqlite.Database.open_rw(path) ?? fail Error.StoreUnavailable
+        defer bsqlite.Database.close(move db)
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+            if pending(mut tx)? is .Some((mission, attempt)) {
+                let session = by_mission(mut tx, mission)?
+                finish_turn(mut tx, mut session, attempt, .Interrupted, .Some("host_interrupted"), ts_ms)?
+            }
+        }) catch {
+            Error.UnknownMission => fail .UnknownMission,
+            Error.UnknownProject => fail .UnknownProject,
+            Error.StaleAttempt => fail .StaleAttempt,
+            Error.StaleProposal => fail .StaleProposal,
+            Error.TurnInProgress => fail .TurnInProgress,
+            Error.InvalidRequest => fail .InvalidRequest,
+            _ => fail .StoreUnavailable,
+        }
+    }
+}
+
+priv fn pending(mut db: bsqlite.Database) -> Option<(str, str)> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let rows = db.query("SELECT mission_id, json_extract(session_json,'$.turns[#-1].attempt_id') FROM blood_onboarding WHERE json_extract(session_json,'$.turns[#-1].status') = 'running' LIMIT 1")?
+    if rows.is_empty() { return .None }
+    .Some((sqlite_text(rows, 0)?, sqlite_text(rows, 1)?))
+}
+
+priv fn sqlite_text(rows: bsqlite.RowSet, col: u64) -> str fails { Error } {
+    let .Some(cell) = rows.cell(0, col) else { fail .StoreUnavailable }
+    cell.as_str() ?? fail Error.StoreUnavailable
+}
+
+pub fn next_run(path: str) -> Option<(str, str)> needs { std.sys.Fs } fails { Error } {
+    let db = bsqlite.Database.open(path) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    pending(mut db) ?? fail Error.StoreUnavailable
+}
+
+pub fn read_event(path: str, mission_id: str, cursor: u64) -> host_blood.conversations.PollResult needs { std.sys.Fs } {
+    let db = bsqlite.Database.open(path) ?? return .Unavailable
+    defer bsqlite.Database.close(move db)
+    let session = by_mission(mut db, mission_id) ?? return .InvalidSubscription
+    if cursor > session.cursor { return .Resync(session.cursor) }
+    if cursor == session.cursor { return .Idle }
+    let rows = db.query_params("SELECT envelope FROM chat_stream_events WHERE scope = 'onboarding' AND conversation = ? AND seq = ?", [
+        bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.Int((cursor + 1).to_i64()),
+    ]) ?? return .Unavailable
+    let envelope = sqlite_text(rows, 0) ?? return .Resync(session.cursor)
+    let event = std.json.decode<host_blood.conversations.Activity>(envelope) ?? return .Unavailable
+    .Event(event)
+}
+
+pub fn save_review(path: str, review: DraftReview) needs { std.sys.Fs } fails { Error } {
+    let db = bsqlite.Database.open_rw(path) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        let session = by_mission(mut tx, review.key.mission_id)?
+        if session.project_id != review.key.project_id || session.turns.is_empty() { fail Error.StaleAttempt }
+        let last = session.turns[session.turns.len() - 1]
+        if last.attempt_id != review.key.attempt_id || last.status != .Completed { fail Error.StaleAttempt }
+        if session.pending_proposal_id.is_some() { fail Error.StaleProposal }
+        session.pending_proposal_id = .Some(review.key.proposal_id.clone())
+        save(mut tx, session)?
+        let _ = tx.exec_params("UPDATE blood_onboarding SET review_json = ?, confirmed = 0 WHERE mission_id = ?", [
+            bsqlite.OwnedVal.text(std.json.encode(review)), bsqlite.OwnedVal.text(review.key.mission_id),
+        ])?
+    }) catch {
+        Error.StaleAttempt => fail .StaleAttempt,
+        Error.StaleProposal => fail .StaleProposal,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+pub fn saved_review(path: str, mission_id: str, confirmed: bool) -> DraftReview needs { std.sys.Fs } fails { Error } {
+    let db = bsqlite.Database.open(path) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("SELECT review_json FROM blood_onboarding WHERE mission_id = ? AND review_json IS NOT NULL AND confirmed >= ?", [
+        bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.Int(if confirmed { 1 } else { 0 }),
+    ]) ?? fail Error.StoreUnavailable
+    if rows.is_empty() { fail .StaleProposal }
+    std.json.decode<DraftReview>(sqlite_text(rows, 0)?) ?? fail Error.StoreUnavailable
+}
+
+pub fn save_confirmation(path: str, approved: ApprovedReview) needs { std.sys.Fs } fails { Error } {
+    let db = bsqlite.Database.open_rw(path) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let changed = db.exec_params("UPDATE blood_onboarding SET confirmed = 1 WHERE mission_id = ? AND review_json = ?", [
+        bsqlite.OwnedVal.text(approved.review.key.mission_id),
+        bsqlite.OwnedVal.text(std.json.encode(approved.review)),
+    ]) ?? fail Error.StoreUnavailable
+    if changed != 1 { fail .StaleProposal }
+}

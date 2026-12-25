@@ -7,6 +7,7 @@ namespace host_blood.agents
 priv fn fake_script() -> str {
     r#"
 mode="$1"
+sessions=0
 id_of() {
   printf '%s' "$1" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'
 }
@@ -24,7 +25,17 @@ while IFS= read -r line; do
           printf '{"jsonrpc":"2.0","id":%s,"result":{"authenticated":true,"configError":null}}\n' "$(id_of "$line")" ;;
       esac ;;
     *'"method":"session/new"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fake-session"}}\n' "$(id_of "$line")" ;;
+      sessions=$((sessions + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fake-session"}}\n' "$(id_of "$line")"
+      case "$mode" in
+        cwd_probe)
+          case "$line" in
+            *'"cwd":"private/provider-cwd"'*)
+              printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"cwd-ok"}}}}\n' ;;
+            *)
+              printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"cwd-missing"}}}}\n' ;;
+          esac ;;
+      esac ;;
     *'"method":"session/set_model"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"currentModelId":"fake-model"}}\n' "$(id_of "$line")" ;;
     *'"method":"session/set_config_option"'*)
@@ -43,6 +54,11 @@ while IFS= read -r line; do
           printf '%s\n' 'this is not json' ;;
         refusal)
           printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"refusal"}}\n' "$prompt" ;;
+        session_probe)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"sessions=%s"}}}}\n' "$sessions"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt" ;;
+        cwd_probe)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt" ;;
         truncated)
           printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"cut"}}}}\n'
           exit 0 ;;
@@ -360,5 +376,55 @@ test "an oversized prompt is rejected before the provider sees it" {
         }
         let outcome = try { Adapter.start(request)? }
         assert start_failed(outcome)
+    }
+}
+
+test "the requested private provider cwd reaches session/new" {
+    // The fake answers only if the exact cwd the adapter was built with arrives
+    // as the session working directory; it substitutes no fallback.
+    provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("cwd_probe"), "private/provider-cwd") } {
+        let run_id = Adapter.start(fake_request("where"))?
+        let delta = Adapter.next(run_id, 5000)?
+        assert text_of(delta) == "cwd-ok"
+        assert is_completed(Adapter.next(run_id, 5000)?)
+    }
+}
+
+test "each start opens exactly one fresh provider session" {
+    provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("session_probe"), ".") } {
+        let first = Adapter.start(fake_request("one"))?
+        assert text_of(Adapter.next(first, 5000)?) == "sessions=1"
+        assert is_completed(Adapter.next(first, 5000)?)
+        Adapter.close(first)?
+
+        let second = Adapter.start(fake_request("two"))?
+        assert second != first
+        assert text_of(Adapter.next(second, 5000)?) == "sessions=1"
+        assert is_completed(Adapter.next(second, 5000)?)
+        Adapter.close(second)?
+    }
+}
+
+test "a refused turn fails once, stays terminal, and closes safely" {
+    provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("refusal"), ".") } {
+        let run_id = Adapter.start(fake_request("refuse"))?
+        assert failed(try { Adapter.next(run_id, 5000)? })
+        // Terminal, not Pending: the read loop and child are gone, so a repeat
+        // read answers from state instead of waiting on a closed stream.
+        assert failed(try { Adapter.next(run_id, 0)? })
+        Adapter.close(run_id)?
+        Adapter.close(run_id)?
+        assert failed(try { Adapter.next(run_id, 0)? })
+    }
+}
+
+test "malformed output fails once, stays terminal, and closes safely" {
+    provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("malformed"), ".") } {
+        let run_id = Adapter.start(fake_request("garbage"))?
+        assert failed(try { Adapter.next(run_id, 5000)? })
+        assert failed(try { Adapter.next(run_id, 0)? })
+        Adapter.close(run_id)?
+        Adapter.close(run_id)?
+        assert failed(try { Adapter.next(run_id, 0)? })
     }
 }

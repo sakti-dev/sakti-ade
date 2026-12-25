@@ -1,0 +1,70 @@
+namespace host_blood.projects.onboarding
+
+@derive(Eq, std.Json)
+pub struct CheckoutIdentity {
+    pub root_path: str,
+    pub common_dir: str,
+    pub target_ref: str,
+    pub head_oid: str,
+}
+
+@derive(Copy, Eq)
+pub enum ChangeKind {
+    Staged,
+    Unstaged,
+    Untracked,
+}
+
+pub struct ChangedPath {
+    pub path: str,
+    pub kind: ChangeKind,
+}
+
+pub struct Preflight {
+    pub checkout: CheckoutIdentity,
+    pub changes: Vec<ChangedPath>,
+}
+
+@derive(std.Json)
+pub struct ReviewKey {
+    pub project_id: str,
+    pub mission_id: str,
+    pub attempt_id: str,
+    pub proposal_id: str,
+}
+
+@derive(std.Json)
+pub struct DraftReview {
+    pub key: ReviewKey,
+    pub checkout: CheckoutIdentity,
+    pub draft_root: str,
+    pub reviewed_oid: str,
+    pub changed_paths: Vec<str>,
+    pub diff: str,
+}
+
+pub struct ApprovedReview {
+    pub review: DraftReview,
+    pub confirmed_proposal_id: str,
+}
+
+pub enum ReviewResult {
+    Applied { commit_oid: str },
+    AlreadyApplied { commit_oid: str },
+    Conflict { paths: Vec<str> },
+}
+
+@derive(Copy, Eq)
+pub enum ReviewError {
+    CheckoutUnavailable,
+    InvalidDraft,
+    StaleProposal,
+    StaleAttempt,
+    GitFailed,
+}
+
+pub service Review {
+    fn preflight(root_path: str) -> Preflight fails { ReviewError }
+    fn capture(key: ReviewKey, checkout: CheckoutIdentity, draft_root: str) -> DraftReview fails { ReviewError }
+    fn complete(approved: ApprovedReview) -> ReviewResult fails { ReviewError }
+}

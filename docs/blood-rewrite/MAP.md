@@ -4,6 +4,8 @@ Use this inventory to scope porting assignments. Each row identifies behaviors t
 
 See [INTERFACES.md](INTERFACES.md) for the shared contracts for the first Project → Plan → agent flow.
 The [worker briefs](briefs/README.md) assign files, reference behavior, and verification for that flow.
+The [Onboarding wave briefs](briefs/onboarding/README.md) define the next four parallel assignments.
+The [Onboarding interfaces](ONBOARDING-INTERFACES.md) define the shared state and review contracts for those assignments.
 
 The target is a Blood Host with Rust handling Iroh connections and stream I/O through a C ABI. The rewritten UI will use Iroh. Compare request outcomes, events, and persisted state with the Rust Host over its existing transport.
 

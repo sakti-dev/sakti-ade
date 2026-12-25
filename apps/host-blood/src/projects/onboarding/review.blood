@@ -1,0 +1,865 @@
+namespace host_blood.projects.onboarding
+
+/// The Host's [[Review]] adapter: the Git preflight, draft capture, and explicit completion seam
+/// for Project Onboarding.
+///
+/// This is the Blood port of `apps/host/src/projects/onboarding/git.rs` for the dedicated draft
+/// flow. Every path comes from the Host's Project registry and worktree owner, never from a
+/// request, and every Git operand is one argument: `-C <where>` carries the directory, so no
+/// shell parses a path. Git runs with the Rust Host's replaced environment and config guards, and
+/// each call is bounded in time and output.
+///
+/// **Preflight and capture are read-only.** Neither writes `HEAD`, the index, or the working tree
+/// of the registered checkout. `capture` reads the draft worktree through a private scratch index:
+/// it stages the draft's working tree into that index with `git add -A` and asks `write-tree` for
+/// the tree, which is exactly the tree a normal commit would record. The draft's own index is
+/// never opened.
+///
+/// **Completion is a separate, explicit step.** [[Review.complete]] rechecks the registered
+/// checkout and the draft at mutation time, so a changed draft, a rewritten or switched target
+/// branch, a commit that already touched a reviewed path, or a local edit that would be
+/// overwritten answers [[ReviewResult.Conflict]] and leaves the draft alone. A replay of an
+/// already applied review answers [[ReviewResult.AlreadyApplied]], so repeating completion for the
+/// same review is idempotent.
+///
+/// The reviewed commit is built from trees only, then landed with a fast-forward, so unrelated
+/// staged and unstaged edits in the registered checkout survive completion untouched.
+pub layer Review.Git: Review needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, host_blood.projects.CheckoutResolver } {
+
+    fn preflight(root_path: str) -> Preflight fails { ReviewError } {
+        let .Some(git) = git_tool() else { fail .CheckoutUnavailable }
+        let .Some(checkout) = registered(git, root_path) else { fail .CheckoutUnavailable }
+        let .Some(target_ref) = branch_ref(git, checkout.root_path) else { fail .CheckoutUnavailable }
+        let .Some(head_oid) = head_commit(git, checkout.root_path) else { fail .CheckoutUnavailable }
+        let .Some(status) = guarded_text(git, checkout.root_path, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], GIT_META_LIMIT, .None) else {
+            fail .CheckoutUnavailable
+        }
+        Preflight {
+            checkout: CheckoutIdentity {
+                root_path: checkout.root_path.clone(),
+                common_dir: checkout.common_dir.clone(),
+                target_ref: target_ref,
+                head_oid: head_oid,
+            },
+            changes: preflight_changes(status),
+        }
+    }
+
+    fn capture(key: ReviewKey, checkout: CheckoutIdentity, draft_root: str) -> DraftReview fails { ReviewError } {
+        let .Some(git) = git_tool() else { fail .GitFailed }
+        let .Some(live) = registered(git, checkout.root_path) else { fail .CheckoutUnavailable }
+        if live.common_dir != checkout.common_dir {
+            fail .CheckoutUnavailable
+        }
+        let .Some(branch) = branch_ref(git, live.root_path) else { fail .CheckoutUnavailable }
+        if branch != checkout.target_ref {
+            fail .CheckoutUnavailable
+        }
+        let .Some(draft) = draft_of(git, checkout, draft_root) else { fail .InvalidDraft }
+        if !external_filters_clear(git, draft) {
+            fail .InvalidDraft
+        }
+        let .Some(ignored) = guarded_text(git, draft, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"], GIT_META_LIMIT, .None) else {
+            fail .GitFailed
+        }
+        if !ignored.is_empty() {
+            fail .InvalidDraft
+        }
+        let .Some(reviewed_oid) = staged_tree(git, draft) else { fail .GitFailed }
+        let .Some(base_tree) = tree_of(git, checkout.root_path, checkout.head_oid) else { fail .GitFailed }
+        if reviewed_oid == base_tree {
+            fail .InvalidDraft
+        }
+        let .Some(changed) = changed_between(git, checkout.root_path, checkout.head_oid, reviewed_oid) else {
+            fail .GitFailed
+        }
+        if changed.is_empty() {
+            fail .InvalidDraft
+        }
+        let .Some(diff) = guarded_text(git, checkout.root_path, ["diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", checkout.head_oid.clone(), reviewed_oid.clone(), "--"], GIT_DIFF_LIMIT, .None) else {
+            fail .InvalidDraft
+        }
+        DraftReview {
+            key: key.clone(),
+            checkout: checkout.clone(),
+            draft_root: draft,
+            reviewed_oid: reviewed_oid,
+            changed_paths: changed,
+            diff: diff,
+        }
+    }
+
+    fn complete(approved: ApprovedReview) -> ReviewResult fails { ReviewError } {
+        let review = approved.review
+        if approved.confirmed_proposal_id != review.key.proposal_id {
+            fail .StaleProposal
+        }
+        let .Some(git) = git_tool() else { fail .GitFailed }
+        let live = match registered(git, review.checkout.root_path) {
+            .Some(checkout) => checkout,
+            .None => fail .CheckoutUnavailable,
+        }
+        if live.common_dir != review.checkout.common_dir {
+            fail .CheckoutUnavailable
+        }
+        let base = review.checkout.head_oid.clone()
+        match branch_ref(git, live.root_path) {
+            .Some(branch) => {
+                if branch != review.checkout.target_ref {
+                    return conflict([])
+                }
+            }
+            .None => return conflict([]),
+        }
+        let draft = match draft_of(git, review.checkout, review.draft_root) {
+            .Some(path) => path,
+            .None => return conflict([]),
+        }
+        let reviewed = match staged_tree(git, draft) {
+            .Some(tree) => tree,
+            .None => return conflict([]),
+        }
+        if reviewed != review.reviewed_oid {
+            return conflict([])
+        }
+        let parent = match head_commit(git, live.root_path) {
+            .Some(oid) => oid,
+            .None => return conflict([]),
+        }
+        if parent != base {
+            if !descends_from(git, live.root_path, parent, base) {
+                return conflict([])
+            }
+            if reviewed_present(git, live.root_path, parent, review.reviewed_oid, review.changed_paths) {
+                return .AlreadyApplied { commit_oid: parent }
+            }
+            let touched = committed_overlaps(git, live.root_path, base, parent, review.changed_paths)
+            if !touched.is_empty() {
+                return .Conflict { paths: touched }
+            }
+        }
+        let blocking = local_overlaps(git, live.root_path, review.changed_paths)
+        if !blocking.is_empty() {
+            return .Conflict { paths: blocking }
+        }
+        let target_tree = if parent == base {
+            review.reviewed_oid.clone()
+        } else {
+            match composed_tree(git, live.root_path, Splice {
+                base: base.clone(),
+                parent: parent.clone(),
+                reviewed: review.reviewed_oid.clone(),
+            }) {
+                .Some(tree) => tree,
+                .None => return conflict([]),
+            }
+        }
+        let .Some(parent_tree) = tree_of(git, live.root_path, parent) else { return conflict([]) }
+        if target_tree == parent_tree {
+            return .AlreadyApplied { commit_oid: parent }
+        }
+        let .Some(commit) = make_commit(git, live.root_path, target_tree, parent) else { fail .GitFailed }
+        let .Some(landed) = fast_forward(git, live.root_path, commit) else { return conflict([]) }
+        if landed != commit {
+            return conflict([])
+        }
+        .Applied { commit_oid: landed }
+    }
+}
+
+/// The commit message one completed review records, matching the Rust Host's draft flow.
+pub const REVIEW_MESSAGE: str = "chore: configure Sakti onboarding"
+
+/// The total time allowed for the Git calls of one review operation.
+priv const GIT_TIMEOUT_NS: u64 = 15000000000
+
+/// The most bytes status, config, and path listings may print.
+priv const GIT_META_LIMIT: u64 = 1048576
+
+/// The most bytes a reviewed patch may print: the Rust Host's total patch budget.
+priv const GIT_DIFF_LIMIT: u64 = 131072
+
+/// Git as this adapter resolved it, plus the start of one operation's time budget.
+priv struct GitTool {
+    program: str,
+    dir: str,
+    started: u64,
+}
+
+/// One finished Git call: whether it exited zero, and exactly the bytes it printed.
+priv struct GitAnswer {
+    ok: bool,
+    out: Vec<u8>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Preflight
+// ---------------------------------------------------------------------------------------------
+
+/// The changed-path list `git status --porcelain=v1 -z` prints.
+///
+/// Each entry starts with the two status characters and one space, then the path. `??` is an
+/// untracked file; otherwise a changed index half is [[ChangeKind.Staged]] and a changed working
+/// half is [[ChangeKind.Unstaged]]. A file with both halves changed appears once per kind, which is
+/// what a reviewer needs to see: the index and the working tree hold different bytes.
+priv fn preflight_changes(status: str) -> Vec<ChangedPath> {
+    let changes: Vec<ChangedPath> = []
+    for entry in split_nul(status) {
+        if entry.len() >= 4 {
+            let path = entry[3..entry.len()].clone()
+            let index_code = entry.byte(0)
+            let work_code = entry.byte(1)
+            if index_code == '?' {
+                changes.push(ChangedPath { path: path, kind: .Untracked })
+            } else {
+                if index_code != ' ' {
+                    changes.push(ChangedPath { path: path.clone(), kind: .Staged })
+                }
+                if work_code != ' ' {
+                    changes.push(ChangedPath { path: path, kind: .Unstaged })
+                }
+            }
+        }
+    }
+    changes
+}
+
+/// The registered checkout `path` names, resolved the way the Project registry resolves it.
+priv fn registered(git: GitTool, path: str) -> Option<host_blood.projects.Checkout> needs { host_blood.projects.CheckoutResolver } {
+    match try host_blood.projects.CheckoutResolver.resolve(path) {
+        .Ok(checkout) => .Some(checkout),
+        .Err(_) => .None,
+    }
+}
+
+/// The branch `HEAD` is attached to, as `refs/heads/...`. A detached `HEAD` is no target.
+priv fn branch_ref(git: GitTool, where: str) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let .Some(text) = guarded_text(git, where, ["symbolic-ref", "HEAD"], GIT_META_LIMIT, .None) else { return .None }
+    let .Some(name) = without_final_newline(text) else { return .None }
+    if !name.starts_with("refs/heads/") || name.len() <= "refs/heads/".len() {
+        return .None
+    }
+    .Some(name)
+}
+
+/// The commit `HEAD` names, or nothing when `HEAD` is unborn or is not a commit.
+priv fn head_commit(git: GitTool, where: str) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let .Some(text) = guarded_text(git, where, ["rev-parse", "--verify", "--end-of-options", r"HEAD^{commit}"], GIT_META_LIMIT, .None) else {
+        return .None
+    }
+    let .Some(oid) = without_final_newline(text) else { return .None }
+    if !full_oid(oid) {
+        return .None
+    }
+    .Some(oid)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Draft capture
+// ---------------------------------------------------------------------------------------------
+
+/// The canonical root of a draft worktree that belongs to `checkout`.
+///
+/// A draft is a linked worktree of the same repository detached at the captured commit: its root
+/// is the canonical `draft_root`, its common directory is the checkout's, its administrative
+/// directory sits under `<common_dir>/worktrees`, and `HEAD` is detached. Anything else — the
+/// registered checkout itself, another clone, a worktree on a branch, a commit that moved — is no
+/// draft for this review and is refused before the draft is read.
+priv fn draft_of(git: GitTool, checkout: CheckoutIdentity, draft_root: str) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, host_blood.projects.CheckoutResolver } {
+    let .Some(draft) = registered(git, draft_root) else { return .None }
+    if draft.common_dir != checkout.common_dir || draft.root_path == checkout.root_path {
+        return .None
+    }
+    let root = draft.root_path.clone()
+    let .Some(admin_text) = guarded_text(git, root, ["rev-parse", "--path-format=absolute", "--git-dir"], GIT_META_LIMIT, .None) else {
+        return .None
+    }
+    let .Some(admin) = absolute_line(admin_text) else { return .None }
+    let .Some(admin_root) = parent_of(admin) else { return .None }
+    let .Some(worktrees) = absolute_join(checkout.common_dir, "worktrees") else { return .None }
+    if admin_root != worktrees {
+        return .None
+    }
+    let .Some(detached) = guarded_text(git, root, ["rev-parse", "--abbrev-ref", "HEAD"], GIT_META_LIMIT, .None) else {
+        return .None
+    }
+    let .Some(name) = without_final_newline(detached) else { return .None }
+    if name != "HEAD" {
+        return .None
+    }
+    let .Some(pinned) = head_commit(git, root) else { return .None }
+    if pinned != checkout.head_oid {
+        return .None
+    }
+    .Some(root)
+}
+
+/// Whether the repository defines no external content filter or partial-clone indirection.
+///
+/// A `filter.*` driver or a promisor remote could change the bytes `git add` records, so the
+/// reviewed tree would no longer be the tree the reviewer saw. The Rust Host refuses the same
+/// configuration before computing a draft tree.
+priv fn external_filters_clear(git: GitTool, root: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let .Some(config) = guarded_text(git, root, ["config", "--name-only", "--list"], GIT_META_LIMIT, .None) else {
+        return false
+    }
+    for key in config.split("\n") {
+        if key.starts_with("filter.")
+            || key == "core.alternaterefscommand"
+            || key == "extensions.partialclone"
+            || key == "core.attributesfile"
+            || key.starts_with("remote.") && key.ends_with(".promisor") {
+            return false
+        }
+    }
+    true
+}
+
+/// The tree a normal `git add -A` would commit for the draft's working tree.
+///
+/// The staging happens in a private scratch index, so the draft's own index is untouched and the
+/// reviewed tree includes staged, unstaged, and untracked files exactly as a commit would.
+priv fn staged_tree(git: GitTool, root: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let .Some(scratch) = scratch_dir() else { return .None }
+    defer discard(scratch)
+    let .Some(index) = absolute_join(scratch, "index") else { return .None }
+    let .Some(_) = guarded_text(git, root, ["add", "-A", "--", "."], GIT_META_LIMIT, .Some(index.clone())) else { return .None }
+    let .Some(text) = guarded_text(git, root, ["write-tree"], GIT_META_LIMIT, .Some(index)) else { return .None }
+    let .Some(oid) = without_final_newline(text) else { return .None }
+    if !full_oid(oid) {
+        return .None
+    }
+    .Some(oid)
+}
+
+/// The commit's tree, as its full object ID.
+priv fn tree_of(git: GitTool, where: str, commit: str) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let .Some(text) = guarded_text(git, where, ["rev-parse", "--verify", "--end-of-options", "$commit^{tree}"], GIT_META_LIMIT, .None) else {
+        return .None
+    }
+    let .Some(oid) = without_final_newline(text) else { return .None }
+    if !full_oid(oid) {
+        return .None
+    }
+    .Some(oid)
+}
+
+/// The repository-relative paths that differ between `from` and `to`, without rename detection.
+priv fn changed_between(git: GitTool, where: str, from: str, to: str) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Clock } {
+    let .Some(text) = guarded_text(git, where, ["diff", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", from.clone(), to.clone(), "--"], GIT_META_LIMIT, .None) else {
+        return .None
+    }
+    let paths: Vec<str> = []
+    for path in split_nul(text) {
+        paths.push(path.clone())
+    }
+    .Some(paths)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Completion
+// ---------------------------------------------------------------------------------------------
+
+/// Whether `tip` has `base` in its history, so a fast-forward splice is possible.
+priv fn descends_from(git: GitTool, where: str, tip: str, base: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let .Some(answer) = run_guarded(git, where, ["merge-base", "--is-ancestor", base.clone(), tip.clone()], GIT_META_LIMIT, .None) else {
+        return false
+    }
+    // `--is-ancestor` answers 0 for an ancestor and 1 for a rewrite; anything else is no answer.
+    answer.ok
+}
+
+/// Whether the target already carries the exact reviewed bytes at every reviewed path.
+///
+/// Only the reviewed paths are compared, so unrelated commits that landed first do not hide a
+/// replay, and a branch that advanced further still answers the same applied review.
+priv fn reviewed_present(git: GitTool, where: str, parent: str, reviewed: str, paths: Vec<str>) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if paths.is_empty() {
+        return true
+    }
+    let args: Vec<str> = []
+    args.push("diff")
+    args.push("--raw")
+    args.push("--no-abbrev")
+    args.push("--no-renames")
+    args.push("--no-ext-diff")
+    args.push("--no-textconv")
+    args.push("-z")
+    args.push(reviewed.clone())
+    args.push(parent.clone())
+    args.push("--")
+    for i in 0..paths.len() {
+        args.push(paths[i].clone())
+    }
+    let .Some(text) = guarded_text(git, where, args.view_of(), GIT_META_LIMIT, .None) else {
+        return false
+    }
+    text.is_empty()
+}
+
+/// The committed paths between `base` and `parent` that overlap a reviewed path.
+///
+/// A branch that advanced without touching the review can be spliced. One that already changed a
+/// reviewed path is a conflict: applying the review would overwrite a newer decision.
+priv fn committed_overlaps(git: GitTool, where: str, base: str, parent: str, reviewed: Vec<str>) -> Vec<str> needs { std.sys.Process, std.sys.Clock } {
+    let touched: Vec<str> = []
+    let .Some(paths) = changed_between(git, where, base, parent) else { return touched }
+    for path in paths {
+        if overlaps_any(path, reviewed) {
+            push_unique(mut touched, path)
+        }
+    }
+    touched
+}
+
+/// The local changes in the registered checkout that completion would overwrite.
+///
+/// Staged, unstaged, untracked, and ignored entries all count: the fast-forward writes the
+/// reviewed files, so a local version of one of them must be reported instead of replaced. The
+/// status query is scoped to the reviewed paths' top-level directories, as the Rust Host scopes
+/// it, so an unrelated dirty tree does not decide the answer.
+priv fn local_overlaps(git: GitTool, where: str, reviewed: Vec<str>) -> Vec<str> needs { std.sys.Process, std.sys.Clock } {
+    let conflicts: Vec<str> = []
+    let roots = top_components(reviewed)
+    if roots.is_empty() {
+        return conflicts
+    }
+    let args: Vec<str> = []
+    args.push("status")
+    args.push("--porcelain=v1")
+    args.push("-z")
+    args.push("--no-renames")
+    args.push("--untracked-files=all")
+    args.push("--ignored=matching")
+    args.push("--")
+    for i in 0..roots.len() {
+        args.push(roots[i].clone())
+    }
+    let .Some(text) = guarded_text(git, where, args.view_of(), GIT_META_LIMIT, .None) else {
+        return conflicts
+    }
+    for entry in split_nul(text) {
+        if entry.len() >= 4 {
+            let path = entry[3..entry.len()].clone()
+            if overlaps_any(path, reviewed) {
+                push_unique(mut conflicts, path)
+            }
+        }
+    }
+    conflicts
+}
+
+/// The tree that applies the reviewed change on top of a branch that advanced.
+///
+/// A three-way `read-tree` into a private scratch index combines the reviewed tree with the moved
+/// branch without writing the registered checkout's index or working tree. The result is only
+/// accepted when its raw change set equals the reviewed one, so a silent merge cannot slip a
+/// different tree into the commit.
+priv fn composed_tree(git: GitTool, where: str, splice: Splice) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let .Some(scratch) = scratch_dir() else { return .None }
+    defer discard(scratch)
+    let .Some(index) = absolute_join(scratch, "index") else { return .None }
+    let .Some(_) = guarded_text(git, where, ["read-tree", "-i", "-m", "--aggressive", "--no-sparse-checkout", splice.base.clone(), splice.parent.clone(), splice.reviewed.clone()], GIT_META_LIMIT, .Some(index.clone())) else {
+        return .None
+    }
+    let .Some(text) = guarded_text(git, where, ["write-tree"], GIT_META_LIMIT, .Some(index)) else { return .None }
+    let .Some(composed) = without_final_newline(text) else { return .None }
+    if !full_oid(composed) {
+        return .None
+    }
+    let .Some(wanted) = raw_delta(git, where, splice.base, splice.reviewed) else { return .None }
+    let .Some(actual) = raw_delta(git, where, splice.parent, composed) else { return .None }
+    if wanted != actual {
+        return .None
+    }
+    .Some(composed)
+}
+
+/// The three tree identities one spliced completion combines: the review's base, the branch tip
+/// the review lands on, and the reviewed tree itself.
+priv struct Splice {
+    pub base: str,
+    pub parent: str,
+    pub reviewed: str,
+}
+
+/// The raw change set between two trees, as `git diff --raw` prints it in byte order.
+priv fn raw_delta(git: GitTool, where: str, from: str, to: str) -> Option<Vec<u8>> needs { std.sys.Process, std.sys.Clock } {
+    let .Some(answer) = run_guarded(git, where, ["diff", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", from.clone(), to.clone(), "--"], GIT_META_LIMIT, .None) else {
+        return .None
+    }
+    if !answer.ok {
+        return .None
+    }
+    .Some(answer.out)
+}
+
+/// The commit that records `tree` on top of `parent`, written as an object only.
+priv fn make_commit(git: GitTool, where: str, tree: str, parent: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(text) = identity_text(git, where, ["commit-tree", tree.clone(), "-p", parent.clone(), "-m", REVIEW_MESSAGE], GIT_META_LIMIT) else {
+        return .None
+    }
+    let .Some(oid) = without_final_newline(text) else { return .None }
+    if !full_oid(oid) {
+        return .None
+    }
+    .Some(oid)
+}
+
+/// Fast-forward the registered checkout to `commit` and answer its new `HEAD`.
+///
+/// The fast-forward updates the branch, the index, and the working tree in one Git operation, so
+/// it carries unrelated local edits along and refuses to overwrite any that collide with the
+/// incoming files.
+priv fn fast_forward(git: GitTool, where: str, commit: str) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let .Some(_) = guarded_text(git, where, ["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", "--no-edit", commit.clone()], GIT_META_LIMIT, .None) else {
+        return .None
+    }
+    head_commit(git, where)
+}
+
+/// One answer for the caller: the result is a conflict that names no path.
+priv fn conflict(move paths: Vec<str>) -> ReviewResult {
+    .Conflict { paths: paths }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Git process plumbing
+// ---------------------------------------------------------------------------------------------
+
+/// Resolve Git the way the Rust Host does: the first regular `git` file on an absolute `PATH`
+/// directory. Relative entries are skipped, so the process's current directory cannot supply the
+/// program.
+priv fn git_tool() -> Option<GitTool> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(path) = std.sys.Env.var("PATH") else { return .None }
+    let dirs = std.path.split_paths(path)
+    loop (index: u64 = 0) {
+        if index >= dirs.len() {
+            break .None
+        }
+        let dir = dirs[index]
+        if !std.path.is_abs(dir) {
+            continue(index + 1)
+        }
+        let candidate = std.path.join(dir, "git")
+        let program = std.path.resolve(candidate) ?? continue(index + 1)
+        let stat = std.sys.Fs.lstat(program) ?? continue(index + 1)
+        if stat.kind is .File {
+            let parent = std.path.resolve(dir) ?? continue(index + 1)
+            break .Some(GitTool {
+                program: program,
+                dir: parent,
+                started: std.sys.Clock.now(),
+            })
+        }
+        continue(index + 1)
+    }
+}
+
+/// Global options every review call carries: no pager, no lazy fetch, no replace objects, no
+/// hooks, no filesystem monitor, no protocol transport, no automatic maintenance, no submodule
+/// recursion, and no gitattributes outside the repository.
+priv fn guards(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "--no-lazy-fetch")
+    std.sys.arg(mut cmd, "--no-replace-objects")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.allow=never")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "maintenance.auto=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "gc.auto=0")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "submodule.recurse=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    std.sys.arg(mut cmd, "--literal-pathspecs")
+}
+
+/// The child's whole environment: locale, Git's executable search path, and no system, global, or
+/// repository-supplied configuration that could steer a review.
+priv fn guarded_env(git: GitTool) -> Vec<str> {
+    let env: Vec<str> = []
+    env.push("LC_ALL=C")
+    env.push("PATH=${git.dir}")
+    env.push("GIT_EXEC_PATH=/dev/null")
+    env.push("GIT_CONFIG_NOSYSTEM=1")
+    env.push("GIT_CONFIG_GLOBAL=/dev/null")
+    env.push("GIT_ATTR_NOSYSTEM=1")
+    env.push("GIT_OPTIONAL_LOCKS=0")
+    env.push("GIT_ALLOW_PROTOCOL=")
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("GIT_NO_LAZY_FETCH=1")
+    env.push("GIT_NO_REPLACE_OBJECTS=1")
+    env
+}
+
+/// The environment `commit-tree` runs with.
+///
+/// The commit carries the user's saved identity, exactly as the Rust Host's `commit_command` does:
+/// the user's configuration is readable (the home directory is preserved and the global-config
+/// override is dropped) while the system configuration, hooks, and protocol transport stay off.
+priv fn identity_env(git: GitTool) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    env.push("LC_ALL=C")
+    env.push("PATH=${git.dir}")
+    env.push("GIT_EXEC_PATH=/dev/null")
+    env.push("GIT_CONFIG_NOSYSTEM=1")
+    env.push("GIT_ATTR_NOSYSTEM=1")
+    env.push("GIT_OPTIONAL_LOCKS=0")
+    env.push("GIT_ALLOW_PROTOCOL=")
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("GIT_NO_LAZY_FETCH=1")
+    env.push("GIT_NO_REPLACE_OBJECTS=1")
+    match std.sys.Env.var("HOME") {
+        .Some(home) => env.push("HOME=${home}"),
+        .None => (),
+    }
+    match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(config) => env.push("XDG_CONFIG_HOME=${config}"),
+        .None => (),
+    }
+    env
+}
+
+/// Run one guarded Git call and answer its printed text, or nothing when it did not complete.
+priv fn guarded_text(git: GitTool, where: str, args: [str], limit: u64, index: Option<str>) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let .Some(answer) = run_guarded(git, where, args, limit, index) else { return .None }
+    if !answer.ok {
+        return .None
+    }
+    match try std.text.from_utf8(answer.out) {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}
+
+/// Run one Git call carrying the user's commit identity, and answer its printed text.
+priv fn identity_text(git: GitTool, where: str, args: [str], limit: u64) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Some(answer) = spawn(git, where, args, limit, identity_env(git), .None) else { return .None }
+    if !answer.ok {
+        return .None
+    }
+    match try std.text.from_utf8(answer.out) {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}
+
+/// Run one guarded Git call: the global options, `-C <where>`, then `args`.
+priv fn run_guarded(git: GitTool, where: str, args: [str], limit: u64, index: Option<str>) -> Option<GitAnswer> needs { std.sys.Process, std.sys.Clock } {
+    spawn(git, where, args, limit, guarded_env(git), index)
+}
+
+/// Start one Git child and wait for it inside what remains of the operation's time budget.
+///
+/// A child that cannot start, times out, is cut off, or is cut short is no answer at all: the
+/// caller reports a refusal rather than guessing what it printed.
+priv fn spawn(git: GitTool, where: str, args: [str], limit: u64, move env: Vec<str>, index: Option<str>) -> Option<GitAnswer> needs { std.sys.Process, std.sys.Clock } {
+    let elapsed = std.sys.Clock.now() - git.started
+    if elapsed >= GIT_TIMEOUT_NS {
+        return .None
+    }
+    match index {
+        .Some(path) => env.push("GIT_INDEX_FILE=${path}"),
+        .None => (),
+    }
+    let cmd = std.sys.command(git.program)
+    guards(mut cmd)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, where)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    cmd.env = .Some(env)
+    std.sys.timeout(mut cmd, GIT_TIMEOUT_NS - elapsed)
+    let out = std.sys.run_bytes(cmd, limit) ?? return .None
+    if out.timed_out || out.truncated || out.spawn.is_some() {
+        return .None
+    }
+    let ok = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    .Some(GitAnswer { ok: ok, out: out.stdout })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------------------------
+
+/// A private, uniquely named directory for one operation's scratch index.
+///
+/// The path holds the process ID and the clock reading so two operations in one Host cannot share
+/// an index, and it is created with `0700` so no other user reads the staged tree.
+priv fn scratch_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    loop (attempt: u64 = 0) {
+        if attempt == 8 {
+            return .None
+        }
+        let dir = std.path.join(base, "sakti-review-${pid}-${now}-${attempt}")
+        let made = try {
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if made {
+            return .Some(dir)
+        }
+        continue(attempt + 1)
+    }
+}
+
+/// Remove one private scratch directory, answering whether the tree is gone.
+///
+/// A cleanup failure is not a review failure: the directory is temporary and the next operation
+/// uses a fresh one.
+priv fn discard(dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// `base` and `name` as one canonical absolute path, or nothing when it does not resolve.
+priv fn absolute_join(base: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let joined = std.path.join(base, name)
+    let resolved = std.path.resolve(joined) ?? return .None
+    .Some(resolved)
+}
+
+/// The canonical parent directory of `path`, or nothing when it has none.
+priv fn parent_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    let parent = match try std.path.parent(path) {
+        .Ok(parent) => parent,
+        .Err(_) => return .None,
+    }
+    let resolved = std.path.resolve(parent) ?? return .None
+    .Some(resolved)
+}
+
+/// An absolute path Git printed on one terminated line, canonicalized.
+priv fn absolute_line(text: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(line) = without_final_newline(text) else { return .None }
+    if !std.path.is_abs(line) {
+        return .None
+    }
+    let resolved = std.path.resolve(line) ?? return .None
+    .Some(resolved)
+}
+
+/// `text` with the single line ending a Git answer writes, or nothing when it is not one line.
+priv fn without_final_newline(text: str) -> Option<str> {
+    if !text.ends_with("\n") {
+        return .None
+    }
+    let end = text.len() - 1
+    .Some(text[0..end].clone())
+}
+
+/// The non-empty NUL-separated fields of one Git listing, in the order Git printed them.
+priv fn split_nul(text: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    let start: u64 = 0
+    let index: u64 = 0
+    while index < text.len() {
+        if text.byte(index) == 0 {
+            if index > start {
+                fields.push(text[start..index].clone())
+            }
+            start = index + 1
+        }
+        index += 1
+    }
+    if start < text.len() {
+        fields.push(text[start..text.len()].clone())
+    }
+    fields
+}
+
+/// Whether the two repository-relative paths name the same file or one contains the other.
+///
+/// The comparison is by path component, so `docs/guide` does not overlap `docs/guided`.
+priv fn overlaps(path: str, other: str) -> bool {
+    if path == other {
+        return true
+    }
+    if path.len() > other.len() && path.starts_with(other) && path.byte(other.len()) == '/' {
+        return true
+    }
+    if other.len() > path.len() && other.starts_with(path) && other.byte(path.len()) == '/' {
+        return true
+    }
+    false
+}
+
+/// Whether `path` overlaps any of `paths`.
+priv fn overlaps_any(path: str, paths: Vec<str>) -> bool {
+    for i in 0..paths.len() {
+        if overlaps(path, paths[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// The first path component of a repository-relative path: the directory a status query scopes.
+priv fn top_component(path: str) -> str {
+    let index: u64 = 0
+    while index < path.len() {
+        if path.byte(index) == '/' {
+            return path[0..index].clone()
+        }
+        index += 1
+    }
+    path.clone()
+}
+
+/// The distinct first path components of `paths`, which scope one status query.
+priv fn top_components(paths: Vec<str>) -> Vec<str> {
+    let roots: Vec<str> = []
+    for i in 0..paths.len() {
+        let first = top_component(paths[i])
+        if !first.is_empty() {
+            push_unique(mut roots, first)
+        }
+    }
+    roots
+}
+
+/// Append `value` to `values` unless it is already there.
+priv fn push_unique(mut values: Vec<str>, value: str) {
+    for i in 0..values.len() {
+        if values[i] == value {
+            return
+        }
+    }
+    values.push(value.clone())
+}
+
+/// Whether `text` is a full object ID: forty or sixty-four lowercase hexadecimal characters.
+priv fn full_oid(text: str) -> bool {
+    let n = text.len()
+    if n != 40 && n != 64 {
+        return false
+    }
+    for i in 0..n {
+        let byte = text.byte(i)
+        let digit = byte >= '0' && byte <= '9'
+        let lower = byte >= 'a' && byte <= 'f'
+        if !digit && !lower {
+            return false
+        }
+    }
+    true
+}

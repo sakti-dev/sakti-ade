@@ -221,13 +221,14 @@ def git_environment(home):
 
 
 def git(home, *arguments, cwd=None):
-    subprocess.run(
+    result = subprocess.run(
         ["git", *arguments],
         cwd=cwd,
         env=git_environment(home),
         check=True,
         capture_output=True,
     )
+    return result.stdout.decode().strip()
 
 
 def make_checkout(home, path, message):
@@ -282,7 +283,7 @@ def project_rows(database):
 
 
 @contextmanager
-def iroh_host(probe, library, database, *, fixture=None, plan_env=None):
+def iroh_host(probe, library, database, *, fixture=None, plan_env=None, crash=False):
     env = {**os.environ, "SAKTI_BLOOD_PROJECT_DB": str(database)}
     env.update(plan_env or {})
     if fixture is not None:
@@ -311,9 +312,12 @@ def iroh_host(probe, library, database, *, fixture=None, plan_env=None):
                 return json.loads(reply.stdout)
 
             yield call, startup
-            host.terminate()
+            if crash:
+                host.kill()
+            else:
+                host.terminate()
             status = host.wait(timeout=STOP_TIMEOUT)
-            assert status == 0, f"Iroh Host exited with {status}"
+            assert status == (-signal.SIGKILL if crash else 0), f"Iroh Host exited with {status}"
         finally:
             if host.poll() is None:
                 host.kill()
@@ -337,7 +341,7 @@ def check_standalone(probe, library, database, checkout):
 
 
 @contextmanager
-def iroh_subscription(probe, startup, cursor):
+def iroh_subscription(probe, startup, cursor, *, scope="plan", conversation="captain"):
     with subprocess.Popen(
         [probe, "--subscribe", startup["endpoint_id"], startup["address"]],
         stdin=subprocess.PIPE,
@@ -354,7 +358,7 @@ def iroh_subscription(probe, startup, cursor):
         thread.start()
         try:
             client.stdin.write(json.dumps({
-                "type": "subscribe", "scope": "plan", "id": "captain",
+                "type": "subscribe", "scope": scope, "id": conversation,
                 "after_seq": cursor,
             }).encode())
             client.stdin.close()
@@ -408,26 +412,45 @@ def check_subscription(probe, library, database, fixture):
             assert resync["seq"] == 5 and resync["event"]["type"] == "resync_required"
 
 
-def check_plan(probe, library, database, checkout):
-    rewrite = Path(__file__).resolve().parents[1]
-    ddl = (rewrite / "src/plan/sqlite.blood").read_text().split('"""', 2)[1]
+def plan_schema_statements():
+    """The Blood-owned DDL the Host migration must apply, from its own source."""
+    source = (Path(__file__).resolve().parents[1] / "src/plan/sqlite.blood").read_text()
+    statements = {}
+    for statement in source.split('"""', 2)[1].split(";"):
+        statement = " ".join(statement.split())
+        if statement.startswith("CREATE TABLE IF NOT EXISTS "):
+            statements[statement.split()[5]] = statement.replace(
+                "IF NOT EXISTS ", ""
+            )
+    assert statements, "PLAN_SQLITE_SCHEMA declares no tables"
+    return statements
+
+
+def check_migrated_schema(database):
+    """The Host's migration, not this harness, prepares the Blood Plan writer."""
     with sqlite3.connect(database) as db:
         (trigger,) = db.execute(
             "SELECT sql FROM sqlite_schema WHERE name = 'inherit_worker_permission_mode'"
         ).fetchone()
-        db.execute("DROP TRIGGER inherit_worker_permission_mode")
-        db.execute(trigger.replace(
-            "AFTER INSERT ON lifecycle_state",
-            "AFTER INSERT ON lifecycle_state WHEN NOT EXISTS "
-            "(SELECT 1 FROM worker_modes WHERE build_id = NEW.build_id)",
-        ).replace("ON CONFLICT(build_id) DO NOTHING", ""))
-        db.executescript(ddl)
-        db.execute("PRAGMA journal_mode=WAL")
+        assert "ON CONFLICT" not in trigger, trigger
+        assert (
+            "WHEN NOT EXISTS (SELECT 1 FROM worker_modes WHERE build_id = NEW.build_id)"
+            in trigger
+        ), trigger
+        for name, expected in plan_schema_statements().items():
+            (actual,) = db.execute(
+                "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?",
+                (name,),
+            ).fetchone()
+            assert " ".join(actual.split()) == expected, (actual, expected)
 
-    fake = database.parent / "fake-vibe"
+
+def make_fake_vibe(directory):
+    fake = directory / "fake-vibe"
     fake.write_text(
         f"#!{sys.executable}\n" +
         """import json, sys
+from pathlib import Path
 for line in sys.stdin:
     request = json.loads(line)
     method = request["method"]
@@ -441,10 +464,21 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
             "sessionId": "fixture", "update": {"sessionUpdate": "agent_message_chunk",
             "content": {"type": "text", "text": "fixture answer"}}}}), flush=True)
+        if Path(__file__).with_name("hold-prompt").exists():
+            sys.stdin.readline()
+            break
     print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
 """
     )
     fake.chmod(0o700)
+    return fake
+
+
+def check_plan(probe, library, database, checkout):
+    check_migrated_schema(database)
+    with sqlite3.connect(database) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+    fake = make_fake_vibe(database.parent)
     env = {
         "SAKTI_BLOOD_PLAN_DB": str(database),
         "SAKTI_BLOOD_VIBE_BIN": str(fake),
@@ -474,6 +508,140 @@ for line in sys.stdin:
         assert call(get) == {"status": 200, "body": saved}
         with iroh_subscription(probe, startup, delta["seq"]) as receive:
             assert receive() == terminal
+
+    # A Host that stops mid-turn leaves a running row. The next start must
+    # interrupt it, keep its committed partial text, and append its terminal event.
+    recovered_id = "22222222-2222-4222-8222-222222222222"
+    with sqlite3.connect(database) as db:
+        (selection,) = db.execute(
+            "SELECT effective_selection_json FROM plan_turn_selections "
+            "WHERE request_id = (SELECT request_id FROM plan_turns ORDER BY sequence LIMIT 1)"
+        ).fetchone()
+        assert selection, "the accepted turn stored no effective selection"
+        db.execute(
+            "INSERT INTO plan_turns(request_id,status,user_text,assistant_text) "
+            "VALUES(?,?,?,?)",
+            (recovered_id, "running", "Recover this turn", "partial answer"),
+        )
+        db.execute(
+            "INSERT INTO plan_turn_selections(request_id,requested_selection_json,"
+            "effective_selection_json) VALUES(?,NULL,?)",
+            (recovered_id, selection),
+        )
+    with iroh_host(probe, library, database, plan_env=env) as (call, startup):
+        recovered = call(get)["body"]
+        turns = {turn["request_id"]: turn for turn in recovered["turns"]}
+        saved_id = saved["turns"][0]["request_id"]
+        assert turns[saved_id] == saved["turns"][0], turns
+        interrupted = turns[recovered_id]
+        assert interrupted["user_text"] == "Recover this turn", interrupted
+        assert interrupted["assistant_text"] == "partial answer", interrupted
+        assert interrupted["status"] == "interrupted", interrupted
+        assert interrupted["error_code"] == "host_interrupted", interrupted
+        assert recovered["cursor"] == saved["cursor"] + 1, recovered
+        with iroh_subscription(probe, startup, saved["cursor"]) as receive:
+            event = receive()
+        assert event["seq"] == saved["cursor"] + 1, event
+        assert event["turn_id"] == recovered_id, event
+        assert event["event"] == {
+            "type": "turn_finished",
+            "status": "interrupted",
+            "error": "host_interrupted",
+        }, event
+
+    with iroh_host(probe, library, database, plan_env=env) as (call, _):
+        assert call(get)["body"] == recovered, "repeated startup changed the recovered turn"
+
+
+# Onboarding coverage uses a separate Host and repository fixture.
+def check_onboarding(probe, library, database, checkout, home):
+    with sqlite3.connect(database) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+    draft = database.parent / "draft"
+    git(home, "config", "user.name", "Sakti Fixture", cwd=checkout)
+    git(home, "config", "user.email", "fixture@example.invalid", cwd=checkout)
+    git(home, "worktree", "add", "--detach", str(draft), "HEAD", cwd=checkout)
+    (draft / "README.md").write_text("reviewed setup\n")
+    original = (checkout / "README.md").read_text()
+    fake = make_fake_vibe(database.parent)
+    env = {
+        "SAKTI_BLOOD_PLAN_DB": str(database),
+        "SAKTI_BLOOD_VIBE_BIN": str(fake),
+        "SAKTI_BLOOD_VIBE_CWD": str(database.parent),
+        "SAKTI_BLOOD_ONBOARDING_FIXTURE_DRAFT": str(draft),
+    }
+
+    def payload(method, path, body=None):
+        return json.dumps(envelope(method, path, body)).encode()
+
+    def expect(reply, status):
+        assert reply["status"] == status, reply
+        return reply["body"]
+
+    first_id = "11111111-1111-4111-8111-111111111111"
+    second_id = "22222222-2222-4222-8222-222222222222"
+    hold = fake.with_name("hold-prompt")
+    hold.touch()
+    with iroh_host(probe, library, database, plan_env=env, crash=True) as (call, startup):
+        project = expect(call(payload("POST", PROJECTS, {"path": str(checkout)})), 201)
+        prepare = payload("POST", f"/v1/projects/{project['project_id']}/onboarding", {
+            "action": "prepare", "permission_mode": "ask_for_approval",
+        })
+        session = expect(call(prepare), 200)
+        assert expect(call(prepare), 200) == session
+        mission = session["mission_id"]
+        route = f"/v1/missions/{mission}/onboarding"
+
+        with iroh_subscription(probe, startup, 0, scope="onboarding", conversation=mission) as receive:
+            expect(call(payload("POST", route, {"action": "start", "attempt_id": first_id})), 202)
+            assert receive()["event"]["type"] == "turn_started"
+            partial = receive()
+            assert partial.get("event") == {"type": "text_delta", "delta": "fixture answer"}, partial
+
+    hold.unlink()
+    with iroh_host(probe, library, database, plan_env=env) as (call, startup):
+        def post(action, **options):
+            return call(payload("POST", route, {"action": action, **options}))
+
+        with iroh_subscription(probe, startup, partial["seq"], scope="onboarding", conversation=mission) as receive:
+            first_terminal = receive()
+            assert first_terminal["turn_id"] == first_id
+            assert first_terminal["event"] == {
+                "type": "turn_finished", "status": "interrupted", "error": "host_interrupted",
+            }
+            expect(post("message", attempt_id=second_id, text="Discuss the setup"), 202)
+            assert receive()["turn_id"] == second_id
+            assert receive()["event"]["delta"] == "fixture answer"
+            last = receive()
+            assert last["event"]["status"] == "completed" and last["seq"] == 6
+        review = expect(post("fixture_review"), 200)
+        assert review["changed_paths"] == ["README.md"] and "+reviewed setup" in review["diff"]
+        expect(post("complete", attempt=second_id), 409)
+        expect(post("confirm", proposal_id="wrong"), 409)
+        expect(post("confirm", proposal_id=review["proposal_id"]), 200)
+        assert (checkout / "README.md").read_text() == original
+        saved = expect(call(payload("GET", route)), 200)
+
+    with iroh_host(probe, library, database, plan_env=env) as (call, startup):
+        assert expect(call(payload("GET", route)), 200) == saved
+        assert [turn["assistant_text"] for turn in saved["turns"]] == ["fixture answer"] * 2
+        with iroh_subscription(probe, startup, first_terminal["seq"], scope="onboarding", conversation=mission) as receive:
+            assert [receive()["seq"] for _ in range(3)] == [4, 5, 6]
+        with iroh_subscription(probe, startup, last["seq"] + 1, scope="onboarding", conversation=mission) as receive:
+            resync = receive()
+            assert (resync["scope"], resync["id"], resync["seq"]) == ("onboarding", mission, last["seq"])
+            assert resync["event"]["type"] == "resync_required"
+        stale = payload("POST", route, {"action": "complete", "attempt": first_id})
+        assert expect(call(stale), 409) == {"code": "stale_attempt"}
+        complete = payload("POST", route, {"action": "complete", "attempt": second_id})
+        applied = expect(call(complete), 200)
+        assert applied["status"] == "applied"
+        assert expect(call(complete), 200) == {
+            "status": "already_applied", "commit_oid": applied["commit_oid"],
+        }
+        assert (checkout / "README.md").read_text() == "reviewed setup\n"
+        assert git(home, "rev-parse", "HEAD", cwd=checkout) == applied["commit_oid"]
+    print("Onboarding Iroh passed: interrupted turn recovery, replay, review, approval, and completion")
 
 
 def project_store(source, destination):
@@ -603,6 +771,9 @@ def run(host_binary, probe_binary, library, root):
     check_subscription(probe_binary, library, standalone_store, root / "chat.json")
     plan_database = copy_store(empty_dir, root / "blood-plan") / DB_FILE
     check_plan(probe_binary, library, plan_database, paths["alpha"])
+    onboarding_db = copy_store(empty_dir, root / "blood-onboarding") / DB_FILE
+    onboarding_checkout = make_checkout(home, root / "onboarding-project", "original setup")
+    check_onboarding(probe_binary, library, onboarding_db, onboarding_checkout, home)
 
     # The baseline: the same scenarios against a second, fresh Host.
     baseline_dir = root / "host-baseline"
