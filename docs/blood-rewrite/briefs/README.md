@@ -28,7 +28,7 @@ to do next.** A first draft may fail to compile or fail a test. That is
 expected in your assigned files or a temporary probe.
 
 1. **Read enough to choose the first check.** Batch the brief, shared
-   interface, and the most relevant reference into one read. Pick one
+   interface, and the relevant files from its artifact list. Pick one
    behavior you can observe through the module interface and identify its
    expected result. Once you know the input, expected result, and file you
    own, start writing. Read further when a concrete question comes up.
@@ -71,22 +71,24 @@ needs an integration change, with the failing command and the smallest
 reproduction. Label any branch of behavior you could only inspect or
 draft as unverified in the handoff.
 
-## How to use Blood Anything
+## Use the brief's translation artifacts
 
-Read the project-local `.agents/skills/blood/SKILL.md` and
-`.agents/skills/blood-anything/SKILL.md`. Use `blood guide` and the pinned
-compiler for syntax checks. Use the migration skill to identify the original
-behavior and compare it with Blood on isolated fixtures.
+The integration owner runs `ba.py translate … --rustc` on suitable Rust
+inputs before dispatch, reviews the output, and finalizes the shared Blood
+interfaces. See the [wave preparation skill](../../../.agents/skills/blood-rewrite-wave/SKILL.md).
 
-Use `ba.py translate --verify` for a suitable standalone deterministic Rust
-function if it saves work. Report generated versus manually implemented
-behavior and the cases verified. For a new deterministic adapter with a
-matching Rust reference, use the skill's `record`, `diff`, and `gate`
-workflow when it adds coverage. Reuse the repository's existing [Iroh
-parity harness](../../../apps/host-blood/tests/projects_parity.py) and Rust
-tests for behavior they already cover. Keep temporary plans, fixtures,
-and generated files outside tracked source. Review any command an adapter
-would execute before running it.
+Start with the paths and functions listed in your brief. Reuse helpers
+marked for reuse, apply the listed adjustments, and verify them against
+the shared interface. Use the Rust reference and first check in the brief
+for each assigned TODO. If an artifact is missing or unusable, report the
+path and continue from the Rust reference where possible. A fresh
+translation is optional when it answers a concrete question.
+
+Use `blood guide` and the pinned compiler for syntax checks. Use Blood
+Anything's `record`, `diff`, and `gate` for a deterministic adapter when
+they add coverage. Reuse the [Iroh parity harness](../../../apps/host-blood/tests/projects_parity.py)
+and Rust tests for behavior they already cover. Keep generated packages
+and temporary fixtures outside tracked source.
 
 ## Build and handoff
 
@@ -103,12 +105,11 @@ Host data and provider credentials.
 Return the paths changed, behavior implemented, exact checks run and their
 results, remaining gaps, and any integration decisions needed.
 
-Include a short `ba.py` retrospective in the handoff. If used, name the
-input and command, give the generated and TODO counts when available,
-and distinguish code reused from output used only as a reference. Record
-manual adjustments, checks that passed, and any errors or tooling friction.
-Say where it saved work or added effort. If skipped, give the concrete
-reason in one sentence.
+Include a short translation retrospective. Name the artifact you used and
+which bodies you reused and tested. Record manual adjustments, output used
+as reference, and any observed time saved or tooling friction. If you ran
+the translator again, include the input, command, and generated and TODO
+counts. If you skipped it or had no usable artifact, state why.
 
 The integration owner runs worker dispatch. The whole slice has at most
 four workers.
@@ -116,6 +117,6 @@ four workers.
 ## Short dispatch prompt
 
 > Read `docs/blood-rewrite/briefs/README.md` and
-> `docs/blood-rewrite/briefs/project-plan/<assignment>.md` in the checkout. Implement
+> `docs/blood-rewrite/briefs/<wave>/<assignment>.md` in the checkout. Implement
 > the smallest checkable slice first, validate it with Blood, then iterate.
 > Report the handoff.

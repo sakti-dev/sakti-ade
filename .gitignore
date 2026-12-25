@@ -5,6 +5,7 @@
 .agent-sources/
 /.agents/skills/*
 !/.agents/skills/blood-rewrite-e2e/
+!/.agents/skills/blood-rewrite-wave/
 /.hermes/
 .gemini/settings.json
 .scratch/

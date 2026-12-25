@@ -38,6 +38,8 @@ tests under `apps/host-blood/tests/`.
 Use the [Blood Host port map](docs/blood-rewrite/MAP.md) to scope slices.
 Update the [progress log](docs/blood-rewrite/PROGRESS.md) when a slice lands
 or its verification status changes.
+Use the [blood-rewrite-wave skill](.agents/skills/blood-rewrite-wave/SKILL.md)
+when preparing a rewrite wave, shared interfaces, or worker briefs.
 Use the [blood-rewrite-e2e skill](.agents/skills/blood-rewrite-e2e/SKILL.md)
 when integrating Blood Host flows, running parity, or diagnosing an Iroh
 end-to-end failure.
