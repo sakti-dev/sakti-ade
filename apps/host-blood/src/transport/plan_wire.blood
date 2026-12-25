@@ -176,6 +176,8 @@ pub fn iroh_plan_tick(recover: u8) -> i32 {
         if onboarding != 0 { return onboarding }
         let specify = specify_tick(path, recover != 0)
         if specify != 0 { return specify }
+        let delivery = delivery_tick(path, recover != 0)
+        if delivery != 0 { return delivery }
         build_tick(path, recover != 0)
     }
 }

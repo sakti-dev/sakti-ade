@@ -1,0 +1,261 @@
+namespace host_blood.missions.verify
+
+// The reviewer over a scripted ACP adapter at its public boundary: a fake
+// provider emits bounded text deltas or a tool request, and the test observes
+// the verdict, the request the Host built, and whether the run was closed. No
+// provider process, credential, or workspace is involved.
+
+priv const RV_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const RV_BUILD: str = "22222222-2222-4222-8222-222222222222"
+priv const RV_BASE: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const RV_COMMIT: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const RV_CHECKOUT: str = "/fixture/host-private-checkout"
+priv const RV_SPEC: str = "The greeting file must say Hello."
+priv const RV_PATCH: str = "--- a/greet.md\n+++ b/greet.md\n@@ -0,0 +1 @@\n+Hello\n"
+priv const RV_PASS: str = "{\"verdict\":\"passed\",\"summary\":\"The patch satisfies the approved specification.\"}"
+priv const RV_CHANGES: str = "{\"verdict\":\"changes_requested\",\"findings\":[{\"summary\":\"Add the Hello line to greet.md.\"}]}"
+
+// --- Scripted ACP adapter -----------------------------------------------------
+
+/// One scripted read, in order. The script ends as completed once exhausted.
+priv enum RvStep {
+    Pending,
+    Delta(str),
+    Complete,
+    Code,
+    Call,
+    Fail(host_blood.agents.AdapterError),
+}
+
+priv struct RvScript {
+    pub steps: Vec<RvStep>,
+    pub at: u64,
+    pub start_fails: bool,
+    pub requests: Vec<host_blood.agents.RunRequest>,
+    pub closed: Vec<str>,
+}
+
+priv fn rv_script(steps: Vec<RvStep>) -> std.sync.Shared<std.sync.Mutex<RvScript>> {
+    std.sync.Shared.new_mutex(RvScript {
+        steps: steps.clone(),
+        at: 0u64,
+        start_fails: false,
+        requests: [],
+        closed: [],
+    })
+}
+
+/// The scripted reads of one reply, split into two deltas unless the caller
+/// picks its own steps.
+priv fn rv_reply_steps(json: str) -> Vec<RvStep> {
+    let half = json.len() / 2u64
+    let head = json[0..half]
+    let tail = json[half..json.len()]
+    [.Delta(head.clone()), .Delta(tail.clone()), .Complete]
+}
+
+priv fn rv_request_list(cell: std.sync.Shared<std.sync.Mutex<RvScript>>) -> Vec<host_blood.agents.RunRequest> {
+    std.sync.Shared.with_mutex(cell) { mut state => state.requests.clone() }
+}
+
+priv fn rv_closes(cell: std.sync.Shared<std.sync.Mutex<RvScript>>) -> u64 {
+    std.sync.Shared.with_mutex(cell) { mut state => state.closed.len() }
+}
+
+priv fn rv_set_start_fails(cell: std.sync.Shared<std.sync.Mutex<RvScript>>) {
+    std.sync.Shared.with_mutex(cell) { mut state =>
+        state.start_fails = true
+    }
+}
+
+/// The scripted read a `next` call pulls, decided under the lock and
+/// interpreted outside it.
+priv enum RvPull {
+    UnknownRun,
+    Done,
+    Step(RvStep),
+}
+
+priv fn rv_pull(mut state: RvScript, run_id: str) -> RvPull {
+    if run_id != "run-review" { return .UnknownRun }
+    if state.at >= state.steps.len() { return .Done }
+    let .Some(step) = state.steps.get_cloned(state.at) else { return .Done }
+    state.at += 1u64
+    .Step(step)
+}
+
+priv layer host_blood.agents.Adapter.RvScripted(cell: view std.sync.Shared<std.sync.Mutex<RvScript>>): host_blood.agents.Adapter {
+    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+        selection.clone()
+    }
+
+    fn start(request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+        let rejects = std.sync.Shared.with_mutex(cell) { mut state => state.start_fails }
+        if rejects { fail .Unavailable }
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.requests.push(request.clone())
+        }
+        "run-review"
+    }
+
+    fn next(run_id: str, _wait_ms: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+        let pulled = std.sync.Shared.with_mutex(cell) { mut state => rv_pull(mut state, run_id) }
+        match pulled {
+            .UnknownRun => fail .Failed,
+            .Done => .Completed,
+            .Step(step) => match step {
+                .Pending => .Pending,
+                .Delta(text) => .TextDelta(text.clone()),
+                .Complete => .Completed,
+                .Code => .CodeMode("return 1"),
+                .Call => .ProviderCall { session_id: "session-review", frame: "{}" },
+                .Fail(error) => fail error,
+            },
+        }
+    }
+
+    fn close(run_id: str) {
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.closed.push(run_id.clone())
+        }
+    }
+}
+
+// --- Fixtures -----------------------------------------------------------------
+
+priv fn rv_input() -> Input {
+    Input {
+        build: host_blood.missions.build.Authorization {
+            mission_id: RV_MISSION.clone(),
+            build_id: RV_BUILD.clone(),
+            revision: 7u64,
+            deliverable: host_blood.missions.specify.Deliverable {
+                id: "change",
+                title: "Add greeting",
+                project_id: "project",
+                r#requires: [],
+                reference_ids: [],
+            },
+            base_commit: RV_BASE.clone(),
+        },
+        published: host_blood.missions.integration.Published {
+            commit: RV_COMMIT.clone(),
+            checkout: RV_CHECKOUT.clone(),
+        },
+        specification: RV_SPEC.clone(),
+        diff: host_blood.missions.work_slices.ResultDiff {
+            paths: ["greet.md"],
+            patch: RV_PATCH.clone(),
+        },
+    }
+}
+
+/// The blocker code of a verdict, or `""` when it is not a blocker.
+priv fn rv_blocked(verdict: Verdict) -> str {
+    match verdict.clone() {
+        .Blocked { code } => code,
+        _ => "",
+    }
+}
+
+/// A reply of `count` bytes, to exceed the accumulated text bound.
+priv fn rv_grown(count: u64) -> str {
+    let text = "x"
+    for _ in 1..count {
+        text.push("x")
+    }
+    text
+}
+
+// --- Tests --------------------------------------------------------------------
+
+test "reviewer passes on the documented passing verdict and binds the prompt to the integrated commit" {
+    let cell = rv_script(rv_reply_steps(RV_PASS.clone()))
+    defer std.sync.Shared.release_mutex(move cell)
+    let verdict = provide { host_blood.agents.Adapter.RvScripted(cell), std.sys.Clock.Fixed, Reviewer.Acp } { Reviewer.review(rv_input()) }
+    assert verdict is .Passed
+    assert rv_closes(cell) == 1
+    let requests = rv_request_list(cell)
+    assert requests.len() == 1
+    let request = requests[0].clone()
+    // The turn is tool-free and uses the managed default selection; the ACP
+    // session cwd stays the Host-configured adapter cwd this layer never names.
+    assert request.tool_binding is .None
+    assert request.history.len() == 0
+    assert request.effective_selection.configuration.agent_id == "vibe"
+    // The prompt carries the frozen inputs: the approved revision, the
+    // integrated commit, the specification, and the patch.
+    assert request.text.contains(RV_COMMIT)
+    assert request.text.contains(RV_SPEC)
+    assert request.text.contains("+Hello")
+    assert request.text.contains("\"patch\":")
+    assert request.text.contains("\"revision\":7")
+    assert request.text.contains("\"deliverable_id\":\"change\"")
+    // The host-private checkout path is never serialized into the prompt.
+    assert !request.text.contains(RV_CHECKOUT)
+}
+
+test "reviewer asks for changes with actionable findings" {
+    let cell = rv_script(rv_reply_steps(RV_CHANGES.clone()))
+    defer std.sync.Shared.release_mutex(move cell)
+    let verdict = provide { host_blood.agents.Adapter.RvScripted(cell), std.sys.Clock.Fixed, Reviewer.Acp } { Reviewer.review(rv_input()) }
+    match verdict {
+        .ChangesRequested { findings } => {
+            assert findings.len() == 1
+            assert findings[0].summary == "Add the Hello line to greet.md."
+        },
+        _ => assert false,
+    }
+    assert rv_closes(cell) == 1
+}
+
+test "reviewer blocks a reply that is not the documented JSON shape" {
+    // A Markdown fence, blank text, an empty finding list, an unknown verdict,
+    // and an unknown key are all blockers, never a pass.
+    let fenced: str = "```json\n{\"verdict\":\"passed\",\"summary\":\"ok\"}\n```"
+    let cell = rv_script(rv_reply_steps(fenced))
+    defer std.sync.Shared.release_mutex(move cell)
+    assert rv_blocked(provide { host_blood.agents.Adapter.RvScripted(cell), std.sys.Clock.Fixed, Reviewer.Acp } { Reviewer.review(rv_input()) }) == "invalid_response"
+    assert rv_closes(cell) == 1
+    let blank: str = "{\"verdict\":\"passed\",\"summary\":\"   \"}"
+    assert rv_blocked(judge(blank)) == "invalid_response"
+    let no_findings: str = "{\"verdict\":\"changes_requested\",\"findings\":[]}"
+    assert rv_blocked(judge(no_findings)) == "invalid_response"
+    let unknown: str = "{\"verdict\":\"approve\",\"summary\":\"ok\"}"
+    assert rv_blocked(judge(unknown)) == "invalid_response"
+    let extra: str = "{\"verdict\":\"passed\",\"summary\":\"ok\",\"extra\":1}"
+    assert rv_blocked(judge(extra)) == "invalid_response"
+    let prose: str = "Looks good to me. {\"verdict\":\"passed\",\"summary\":\"ok\"}"
+    assert rv_blocked(judge(prose)) == "invalid_response"
+}
+
+test "reviewer blocks a tool request instead of answering it" {
+    let cell = rv_script([.Code])
+    defer std.sync.Shared.release_mutex(move cell)
+    assert rv_blocked(provide { host_blood.agents.Adapter.RvScripted(cell), std.sys.Clock.Fixed, Reviewer.Acp } { Reviewer.review(rv_input()) }) == "tool_not_permitted"
+    assert rv_closes(cell) == 1
+    let calls = rv_script([.Call])
+    defer std.sync.Shared.release_mutex(move calls)
+    assert rv_blocked(provide { host_blood.agents.Adapter.RvScripted(calls), std.sys.Clock.Fixed, Reviewer.Acp } { Reviewer.review(rv_input()) }) == "tool_not_permitted"
+    assert rv_closes(calls) == 1
+}
+
+test "reviewer blocks accumulated text beyond the reply bound" {
+    let huge = rv_grown(33u64 * 1024u64)
+    let cell = rv_script(rv_reply_steps(huge))
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { host_blood.agents.Adapter.RvScripted(cell), std.sys.Clock.Fixed, Reviewer.Acp } {
+        assert rv_blocked(Reviewer.review(rv_input())) == "reply_too_large"
+    }
+}
+
+test "reviewer blocks when the adapter cannot start or fails mid-turn" {
+    let down = rv_script([])
+    defer std.sync.Shared.release_mutex(move down)
+    rv_set_start_fails(down)
+    assert rv_blocked(provide { host_blood.agents.Adapter.RvScripted(down), std.sys.Clock.Fixed, Reviewer.Acp } { Reviewer.review(rv_input()) }) == "harness_failed"
+    let broken = rv_script([.Fail(host_blood.agents.AdapterError.Failed)])
+    defer std.sync.Shared.release_mutex(move broken)
+    assert rv_blocked(provide { host_blood.agents.Adapter.RvScripted(broken), std.sys.Clock.Fixed, Reviewer.Acp } { Reviewer.review(rv_input()) }) == "harness_failed"
+    assert rv_closes(broken) == 1
+}

@@ -81,6 +81,9 @@ translation. Rebuild from the recorded input if scratch is gone.
 At handoff, ask what code was reused and passed tests, which step needed
 the most iteration, what unblocked it, and what would have helped at the
 start. Use observed examples and include elapsed time only if measured.
+In a shared checkout, send diagnostics back to the lane owner while they
+are editing. Re-run the focused checks after the final handoff so the
+result covers the exact files being integrated.
 Follow the
 [blood-rewrite-e2e skill](../blood-rewrite-e2e/SKILL.md) for the combined
 verification after integration.

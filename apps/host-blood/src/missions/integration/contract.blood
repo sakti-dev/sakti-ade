@@ -1,0 +1,29 @@
+namespace host_blood.missions.integration
+
+@derive(std.Json)
+pub struct Job {
+    pub build: host_blood.missions.build.Authorization,
+    pub attempt_id: str,
+    pub diff: host_blood.missions.work_slices.ResultDiff,
+}
+
+/// The managed Mission ref and the published commit. The checkout is
+/// host-private and is never serialized into the Iroh projection.
+pub struct Published {
+    pub commit: str,
+    pub checkout: str,
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Error {
+    ProjectUnavailable,
+    WorktreeChanged,
+    Conflict,
+    GitFailed,
+    StoreUnavailable,
+}
+
+pub service Git {
+    fn publish(job: Job) -> Published fails { Error }
+}

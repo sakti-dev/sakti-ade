@@ -1,0 +1,67 @@
+namespace host_blood
+
+priv fn delivery_enabled() -> bool needs { std.sys.Env } {
+    build_db().is_some() && (std.sys.Env.var("SAKTI_BLOOD_VERIFY") ?? "") == "1"
+}
+
+priv fn delivery_tick(path: str, recover: bool) -> i32 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process
+} {
+    if !delivery_enabled() { return 0 }
+    if recover {
+        host_blood.missions.integration.recover_delivery(path) ?? return -1
+        return 0
+    }
+    let pending = host_blood.missions.integration.next_candidate(path) ?? return -1
+    let .Some(candidate) = pending else { return 0 }
+    let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? return -1
+    let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? return -1
+    provide {
+        host_blood.projects.SqliteStore(path),
+        host_blood.projects.GitCheckoutResolver,
+        host_blood.projects.onboarding.Review.Git,
+        host_blood.missions.integration.Git.Host,
+        host_blood.agents.Vibe(program, ["acp"], cwd),
+        host_blood.missions.verify.Reviewer.Acp,
+    } {
+        host_blood.missions.integration.run(path, candidate)
+    }
+}
+
+priv fn delivery_work_slice_request(path: str, route: IrohRoute) -> str needs {
+    host_blood.missions.build.Builds, host_blood.missions.work_slices.Slices, std.sys.Fs, std.sys.Clock
+} {
+    let mission = build_mission_id(route.path, "work-slices") ?? return iroh_error(404, "unknown_request")
+    if route.method != "GET" { return iroh_error(405, "method_not_allowed") }
+    let saved = host_blood.missions.build.Builds.current(mission) catch {
+        error => return build_wire_error(error),
+    }
+    let .Some(build) = saved else { return iroh_error(404, "unknown_build") }
+    let receipt = host_blood.missions.integration.read_result(path, build.build_id) ?? return iroh_error(503, "store_unavailable")
+    let integrated = match receipt {
+        .None => false,
+        .Some(result) => result.mission_commit.is_some(),
+    }
+    work_slice_snapshot_wire(build.build_id, integrated)
+}
+
+priv fn delivery_request(route: IrohRoute) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if !delivery_enabled() { return iroh_error(503, "store_unavailable") }
+    let path = build_db() ?? return iroh_error(503, "store_unavailable")
+    if route.method != "GET" { return iroh_error(405, "method_not_allowed") }
+    let parts = route.path.split("/")
+    let mission = if route.path.ends_with("/verify") {
+        build_mission_id(route.path, "verify") ?? return iroh_error(404, "unknown_request")
+    } else {
+        if parts.len() != 7 || parts[4] != "projects" || parts[6] != "diff" {
+            return iroh_error(404, "unknown_request")
+        }
+        parts[3].clone()
+    }
+    let loaded = host_blood.missions.integration.read_snapshot(path, mission) ?? return iroh_error(503, "store_unavailable")
+    let .Some(snapshot) = loaded else { return iroh_error(404, "unknown_build") }
+    if route.path.ends_with("/verify") { return iroh_reply(200, snapshot.result) }
+    if parts[5] != snapshot.project_id { return iroh_error(404, "unknown_project") }
+    let .Some(diff) = snapshot.diff else { return iroh_error(409, "integration_pending") }
+    iroh_reply(200, diff)
+}

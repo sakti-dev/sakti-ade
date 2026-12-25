@@ -348,3 +348,34 @@ Reylo migration prefix. `fmt-check`, `build-host`,
 findings), the shared-library build, Iroh smoke, and full parity passed. The
 run rebuilt the Blood shared library and reused the Iroh probe and the pinned
 Psychoscript helper.
+
+## Integrate a Work Slice and Verify
+
+With `SAKTI_BLOOD_VERIFY=1`, the standalone runner applies one completed
+Worker patch to a private Git index at the frozen Build base and publishes a
+deterministic commit to the Host-owned Mission ref. Replaying the same result
+returns the same commit. A divergent ref or conflicting patch preserves the
+Worker result and records an integration blocker. The registered checkout,
+target ref, and Worker worktree retain their existing contents.
+
+The [delivery receipt](../../apps/host-blood/src/missions/integration/results.blood)
+links the approved revision, Worker attempt, published commit, and review
+verdict. The Work Slice reads as integrated once the commit is recorded.
+Verify checks an approved pinned-base script in Bubblewrap against the
+integrated commit, then gives the frozen specification and patch to a
+tool-free ACP reviewer. A pass opens `in_review`. A failed check blocks
+review, and recovery records an interrupted reviewer with the pinned
+commit intact. Worktree-sourced scripts remain blocked in this slice.
+
+The Iroh parity harness checks the published commit with Git, verifies that
+the original checkout still has its previous head, exercises passing and
+failing pinned checks, and verifies both completed and interrupted review
+recovery in separate Host processes. It uses fake ACP and real Psychoscript.
+The delivery projection reads the receipt and diff in one SQLite snapshot;
+the store waits briefly on WAL lock contention.
+
+Verification passed with `fmt-check`, `build-host`,
+`test-host --test host_db_migrations --no-fail-fast` (14 passed),
+`blood check --all-errors`, `blood test` (286 passed), `blood lint`
+(zero findings), the rebuilt shared library, Iroh smoke, and full parity.
+The run reused the Iroh probe and pinned Psychoscript helper.

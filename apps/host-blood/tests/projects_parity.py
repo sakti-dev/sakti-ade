@@ -837,6 +837,14 @@ return {{verified: true}};
             assert db.execute(
                 "SELECT count(*) FROM specify_operations WHERE mission_id=? AND kind='approve'", (mission,),
             ).fetchone() == (1,)
+    # Adopt the verification check field from the Rust revision shape.
+    # Blood Specify currently authors revisions without this optional field.
+    with sqlite3.connect(database) as db:
+        db.execute(
+            "UPDATE specify_revisions SET content=json_set(content,'$.verification_check',json(?)) "
+            "WHERE mission_id=? AND revision=1",
+            (json.dumps({"script": "check-build.sh"}), mission),
+        )
     print("Specify Iroh passed: ACP discovery, Psychoscript workspace edit, review and restart")
     build_provider = provider.with_name("build-acp")
     shutil.copy2(provider, build_provider)
@@ -887,6 +895,123 @@ return {{verified: true}};
             assert receive() == finished
         assert build_provider.with_suffix(".prompts").read_text().splitlines() == ["prompt"]
     print("Build Iroh passed: approved Specify revision, real Worker diff, and restart replay")
+
+    reviewer = database.parent / "verify-acp"
+    reviewer.write_text(f"#!{sys.executable}\n" + r'''
+import json, sys
+from pathlib import Path
+
+def send(frame):
+    print(json.dumps({"jsonrpc": "2.0", **frame}), flush=True)
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["method"] == "session/prompt":
+        params = msg["params"]
+        assert "saktiTools" not in (params.get("_meta") or {}), params
+        prompt = json.dumps(params)
+        assert "IMPLEMENTED.md" in prompt and "Implement the reviewed change." in prompt, params
+        with Path(__file__).with_suffix(".prompts").open("a") as prompts:
+            prompts.write(prompt + "\n")
+        if Path(__file__).with_suffix(".hold").exists():
+            continue
+        send({"method": "session/update", "params": {
+            "sessionId": "verify-fixture", "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": '{"verdict":"passed","summary":"The patch satisfies the approved spec."}'},
+            },
+        }})
+    result = {
+        "initialize": {"protocolVersion": 1},
+        "_auth/status": {"authenticated": True, "configError": None},
+        "session/new": {"sessionId": "verify-fixture"},
+        "session/prompt": {"stopReason": "end_turn"},
+    }[msg["method"]]
+    send({"id": msg["id"], "result": result})
+''')
+    reviewer.chmod(0o700)
+    env.update(SAKTI_BLOOD_VERIFY="1", SAKTI_BLOOD_VIBE_BIN=str(reviewer))
+    verify_request = payload("GET", f"{prefix}/verify")
+    diff_request = payload("GET", f"{prefix}/projects/{project_id}/diff")
+
+    def verify_snapshot(name):
+        directory = database.parent.with_name(name)
+        directory.mkdir()
+        snapshot = directory / DB_FILE
+        with sqlite3.connect(database) as source, sqlite3.connect(snapshot) as destination:
+            source.backup(destination)
+        return snapshot
+
+    interrupted_db = verify_snapshot("blood-verify-interrupted")
+    failed_db = verify_snapshot("blood-verify-failed")
+    with sqlite3.connect(failed_db) as db:
+        db.execute(
+            "UPDATE build_authorizations SET specification=json_set(specification,'$.verification_check.script',?) "
+            "WHERE build_id=?",
+            ("check-fail.sh", build_id),
+        )
+
+    def wait_for_verify(call):
+        deadline = time.monotonic() + 15
+        while True:
+            snapshot = expect(call(verify_request), 200)
+            if snapshot and snapshot["phase"] not in ("integrating", "verifying"):
+                return snapshot
+            assert time.monotonic() < deadline, snapshot
+            time.sleep(0.05)
+
+    with iroh_host(probe, library, database, plan_env=env) as (call, _):
+        verified = wait_for_verify(call)
+        assert verified["phase"] == "in_review", verified
+        assert verified["build_id"] == build_id and verified["revision"] == 1, verified
+        assert verified["attempt_id"] == result["slice"]["attempt_id"], verified
+        assert expect(call(slices), 200)["slice"]["state"] == "integrated"
+        integrated = expect(call(diff_request), 200)
+        commit = verified["mission_commit"]
+        assert integrated == {**result["diff"], "mission_commit": commit,
+                              "base_commit": authorization["base_commit"]}, integrated
+        home = checkout.parent / "home"
+        ref = f"refs/heads/sakti/blood-missions/{build_id}"
+        assert git(home, "rev-parse", ref, cwd=checkout).strip() == commit
+        assert git(home, "show", f"{commit}:IMPLEMENTED.md", cwd=checkout).strip() == "Worker implemented the change."
+        assert git(home, "rev-parse", "HEAD", cwd=checkout).strip() == authorization["base_commit"]
+        assert not (checkout / "IMPLEMENTED.md").exists()
+    with iroh_host(probe, library, database, plan_env=env) as (call, _):
+        assert expect(call(authorize), 200) == authorization
+        assert expect(call(verify_request), 200) == verified
+        assert expect(call(diff_request), 200) == integrated
+    assert build_provider.with_suffix(".prompts").read_text().splitlines() == ["prompt"]
+    prompts = reviewer.with_suffix(".prompts").read_text().splitlines()
+    assert len(prompts) == 1 and commit in prompts[0], prompts
+
+    holding_reviewer = reviewer.with_name("verify-hold-acp")
+    shutil.copy2(reviewer, holding_reviewer)
+    holding_reviewer.with_suffix(".hold").touch()
+    interrupted_env = {
+        **env, "SAKTI_BLOOD_PLAN_DB": str(interrupted_db),
+        "SAKTI_BLOOD_VIBE_BIN": str(holding_reviewer),
+    }
+    with iroh_host(probe, library, interrupted_db, plan_env=interrupted_env, crash=True) as (call, _):
+        deadline = time.monotonic() + 15
+        while not holding_reviewer.with_suffix(".prompts").exists():
+            assert time.monotonic() < deadline, expect(call(verify_request), 200)
+            time.sleep(0.05)
+        active = expect(call(verify_request), 200)
+        assert active["phase"] == "verifying" and active["mission_commit"] == commit, active
+    with iroh_host(probe, library, interrupted_db, plan_env=interrupted_env) as (call, _):
+        interrupted = expect(call(verify_request), 200)
+        assert interrupted["phase"] == "verify_blocked", interrupted
+        assert "host_interrupted" in json.dumps(interrupted["verdict"]), interrupted
+        assert interrupted["mission_commit"] == commit
+        assert expect(call(diff_request), 200) == integrated
+
+    failed_env = {**env, "SAKTI_BLOOD_PLAN_DB": str(failed_db)}
+    with iroh_host(probe, library, failed_db, plan_env=failed_env) as (call, _):
+        blocked = wait_for_verify(call)
+        assert blocked["phase"] == "verify_blocked" and blocked["mission_commit"] == commit, blocked
+        assert "verification_check_failed" in json.dumps(blocked["verdict"]), blocked
+    assert reviewer.with_suffix(".prompts").read_text().splitlines() == prompts
+    print("Integrate and Verify Iroh passed: Mission commit, pinned check, read-only review, and restart")
 
 
 def project_store(source, destination):
@@ -1021,6 +1146,12 @@ def run(host_binary, probe_binary, library, root):
     check_onboarding(probe_binary, library, onboarding_db, onboarding_checkout, home)
     specify_db = copy_store(empty_dir, root / "blood-specify") / DB_FILE
     specify_checkout = make_checkout(home, root / "specify-project", "repository evidence")
+    (specify_checkout / "check-build.sh").write_text(
+        'test "$(cat IMPLEMENTED.md)" = "Worker implemented the change."\n'
+    )
+    (specify_checkout / "check-fail.sh").write_text("exit 7\n")
+    git(home, "add", "check-build.sh", "check-fail.sh", cwd=specify_checkout)
+    git(home, "commit", "-qm", "add pinned verification check", cwd=specify_checkout)
     check_specify(probe_binary, library, specify_db, specify_checkout)
 
     # The baseline: the same scenarios against a second, fresh Host.

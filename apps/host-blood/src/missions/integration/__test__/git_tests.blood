@@ -1,0 +1,234 @@
+namespace host_blood.missions.integration
+
+// The publish seam is verified at its public boundary: every test drives the real [[Git.Host]]
+// layer over disposable repositories built by the real `git` binary, then calls `Git.publish`.
+// No fixture stands in for Git, so a passing test also proves the adapter finds and drives the
+// same executable the Host does.
+//
+// Fixtures live in `std.test.TempDir` directories and each repository carries its own Git
+// identity, so the tests depend on no developer or CI machine configuration and leave the
+// checkout untouched. The Worker result is produced in a detached worker worktree, which publish
+// must leave exactly as it found it.
+
+priv const IG_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const IG_MISSION: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const IG_BUILD: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const IG_ATTEMPT: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+
+/// The Project registry a publish reads: one registered Project, set once the fixture repo exists.
+priv struct IntegrateFixture {
+    pub projects: Vec<host_blood.projects.Project>,
+}
+
+priv fn ig_state() -> std.sync.Shared<std.sync.Mutex<IntegrateFixture>> {
+    std.sync.Shared.new_mutex(IntegrateFixture { projects: [] })
+}
+
+/// Register `root` as the one Project the fixture Store answers.
+priv fn ig_register(cell: std.sync.Shared<std.sync.Mutex<IntegrateFixture>>, root: str) {
+    std.sync.Shared.with_mutex(cell) { mut state =>
+        state.projects = [host_blood.projects.Project {
+            project_id: IG_PROJECT.clone(),
+            name: "repo",
+            root_path: root.clone(),
+        }]
+    }
+}
+
+priv layer host_blood.projects.Store.IntegrationFixture(cell: view std.sync.Shared<std.sync.Mutex<IntegrateFixture>>): host_blood.projects.Store {
+    fn list() -> host_blood.projects.Snapshot fails { host_blood.projects.ProjectError } {
+        let projects = std.sync.Shared.with_mutex(cell) { mut state => state.projects.clone() }
+        host_blood.projects.Snapshot { projects: projects }
+    }
+
+    fn register(_checkout: host_blood.projects.Checkout, _project_id: str) -> host_blood.projects.Registration fails { host_blood.projects.ProjectError } {
+        fail .StoreUnavailable
+    }
+}
+
+/// Identity and signing flags every fixture Git invocation carries, so a commit cannot depend on
+/// the developer's or CI machine's global Git configuration.
+priv fn ig_identity(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+}
+
+/// Runs one fixture Git command in `where` and requires it to succeed.
+priv fn ig_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    ig_identity(mut cmd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// The complete stdout of one fixture Git command, or `failed` when it did not answer zero.
+priv fn ig_output(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    ig_identity(mut cmd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "failed",
+        std.sys.Nonzero { .. } => return "failed",
+    }
+    out.stdout.clone()
+}
+
+/// The stdout of one fixture Git command with at most one trailing line ending removed.
+priv fn ig_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let text = ig_output(where, args)
+    if text.ends_with("\n") {
+        let end = text.len() - 1
+        return text[0..end].clone()
+    }
+    text
+}
+
+/// Writes one fixture file.
+priv fn ig_write(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, name), text)?
+}
+
+/// A working tree with one commit: the smallest checkout a Project can register.
+priv fn ig_init(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(dir)?
+    ig_git(dir, ["init", "--quiet", "--initial-branch=main"])?
+    ig_git(dir, ["config", "user.name", "Sakti Fixture"])?
+    ig_git(dir, ["config", "user.email", "sakti@example.invalid"])?
+    ig_git(dir, ["config", "commit.gpgsign", "false"])?
+    ig_write(dir, "README.md", "fixture\n")?
+    ig_git(dir, ["add", "-A"])?
+    ig_git(dir, ["commit", "--quiet", "-m", "fixture"])?
+}
+
+/// A detached Worker worktree of `repo` at `base`.
+priv fn ig_worker(repo: str, path: str, base: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    ig_git(repo, ["worktree", "add", "--quiet", "--detach", path.clone(), base.clone()])?
+}
+
+/// The Build, attempt, and Worker result one publish consumes.
+priv fn ig_job(base: str, patch: str, paths: Vec<str>) -> Job {
+    Job {
+        build: host_blood.missions.build.Authorization {
+            mission_id: IG_MISSION,
+            build_id: IG_BUILD,
+            revision: 1,
+            deliverable: host_blood.missions.specify.Deliverable {
+                id: "worker-result",
+                title: "Worker result",
+                project_id: IG_PROJECT,
+                r#requires: [],
+                reference_ids: [],
+            },
+            base_commit: base.clone(),
+        },
+        attempt_id: IG_ATTEMPT,
+        diff: host_blood.missions.work_slices.ResultDiff {
+            paths: paths.clone(),
+            patch: patch.clone(),
+        },
+    }
+}
+
+/// Names the wire code a publish attempt answers.
+priv fn ig_code(job: Job) -> str needs { Git } {
+    try {
+        let _ = Git.publish(job)?
+        "published"
+    } catch {
+        Error.ProjectUnavailable => "project_unavailable"
+        Error.WorktreeChanged => "worktree_changed"
+        Error.Conflict => "conflict"
+        Error.GitFailed => "git_failed"
+        Error.StoreUnavailable => "store_unavailable"
+    }
+}
+
+test "publish: a Worker patch lands on the mission ref once and replay is the same commit" {
+    let state = ig_state()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, host_blood.projects.Store.IntegrationFixture(state), Git.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-mission-publish")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        ig_init(repo)?
+        let base = ig_text(repo, ["rev-parse", "HEAD"])
+        let root = std.path.resolve(repo)?
+        ig_register(state, root)
+        let worker = std.path.join(tmp.path(), "worker")
+        ig_worker(repo, worker, base)?
+        ig_write(worker, "worker.md", "worker\n")?
+        ig_git(worker, ["add", "--", "worker.md"])?
+        let patch = ig_output(worker, ["diff", "--cached", "--no-color", "--no-ext-diff", "--no-renames"])
+        assert !patch.is_empty()
+        let paths: Vec<str> = []
+        paths.push("worker.md")
+        let job = ig_job(base, patch, paths)
+
+        let head_before = ig_text(repo, ["rev-parse", "HEAD"])
+        let main_before = ig_text(repo, ["rev-parse", "refs/heads/main"])
+        let status_before = ig_text(repo, ["status", "--porcelain=v1", "--untracked-files=all"])
+        let index_before = ig_text(repo, ["diff", "--cached", "--name-status"])
+        let worker_head_before = ig_text(worker, ["rev-parse", "HEAD"])
+        let worker_status_before = ig_text(worker, ["status", "--porcelain=v1", "--untracked-files=all"])
+
+        let published = Git.publish(job)?
+
+        assert published.checkout == root
+        assert published.commit.len() == 40 || published.commit.len() == 64
+        assert ig_text(repo, ["show", "${published.commit}:worker.md"]) == "worker"
+        let branch = "refs/heads/sakti/blood-missions/${IG_BUILD}"
+        assert ig_text(repo, ["rev-parse", branch.clone()]) == published.commit
+        // The replay recomputes the same deterministic commit instead of trusting the saved ref.
+        let again = Git.publish(job)?
+        assert again.commit == published.commit
+        assert again.checkout == published.checkout
+        assert ig_text(repo, ["rev-parse", branch]) == published.commit
+        // Neither the registered checkout nor the Worker worktree moved.
+        assert ig_text(repo, ["rev-parse", "HEAD"]) == head_before
+        assert ig_text(repo, ["rev-parse", "refs/heads/main"]) == main_before
+        assert ig_text(repo, ["status", "--porcelain=v1", "--untracked-files=all"]) == status_before
+        assert ig_text(repo, ["diff", "--cached", "--name-status"]) == index_before
+        assert ig_text(worker, ["rev-parse", "HEAD"]) == worker_head_before
+        assert ig_text(worker, ["status", "--porcelain=v1", "--untracked-files=all"]) == worker_status_before
+    }
+}
+
+test "publish: a divergent mission ref is refused and left untouched" {
+    let state = ig_state()
+    defer std.sync.Shared.release_mutex(move state)
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, host_blood.projects.Store.IntegrationFixture(state), Git.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-mission-publish-divergent")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        ig_init(repo)?
+        let base = ig_text(repo, ["rev-parse", "HEAD"])
+        let root = std.path.resolve(repo)?
+        ig_register(state, root)
+        let worker = std.path.join(tmp.path(), "worker")
+        ig_worker(repo, worker, base)?
+        ig_write(worker, "worker.md", "worker\n")?
+        ig_git(worker, ["add", "--", "worker.md"])?
+        let patch = ig_output(worker, ["diff", "--cached", "--no-color", "--no-ext-diff", "--no-renames"])
+        let paths: Vec<str> = []
+        paths.push("worker.md")
+        let job = ig_job(base, patch, paths)
+        // The ref already names a commit that is not this attempt's result.
+        let branch = "refs/heads/sakti/blood-missions/${IG_BUILD}"
+        ig_git(repo, ["update-ref", branch.clone(), base.clone()])?
+
+        assert ig_code(job) == "conflict"
+        assert ig_text(repo, ["rev-parse", branch]) == base
+        assert ig_text(repo, ["rev-parse", "refs/heads/main"]) == base
+        assert ig_text(repo, ["status", "--porcelain=v1", "--untracked-files=all"]) == ""
+    }
+}

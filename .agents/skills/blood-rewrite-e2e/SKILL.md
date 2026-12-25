@@ -66,6 +66,9 @@ assert the failed or interrupted turn leaves no review available.
 - **Replay or approval** — compare the persisted turn or revision with
   the response and subscription cursor. Check that retries preserve the
   original identity and do not repeat side effects.
+- **Cloning a WAL fixture** — after stopping the source Host, use SQLite's
+  backup API when forking a scenario into parallel recovery cases. Let
+  each process open its own WAL and shared-memory files.
 
 Report the exact commands and results, which artifacts were rebuilt or
 reused, and which scenarios ran through separate processes. Consult

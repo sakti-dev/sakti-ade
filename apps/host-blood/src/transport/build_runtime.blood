@@ -74,6 +74,9 @@ priv fn build_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, s
         host_blood.missions.work_slices.Slices.Sqlite(path),
     } {
         if route.path.ends_with("/work-slices") {
+            if delivery_enabled() {
+                return delivery_work_slice_request(path, route)
+            }
             return work_slice_read_wire(route.method, route.path)
         }
         if route.method != "POST" {

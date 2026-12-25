@@ -6,6 +6,7 @@ pub enum State {
     Queued,
     Running,
     AwaitingIntegration,
+    Integrated,
     Failed,
     Interrupted,
 }

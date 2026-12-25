@@ -151,3 +151,11 @@ the Build ID.
 The parity harness uses fake ACP and real Psychoscript for this flow. It
 also restarts the Host and checks the saved diff, activity cursor, and
 idempotent approval replay.
+
+Set `SAKTI_BLOOD_VERIFY=1` alongside Build to publish the completed Work
+Slice to the Host-owned Mission ref and start Verify. Read the pinned commit,
+revision, and verdict at `GET /v1/missions/{id}/verify`. The integrated diff
+appears at `GET /v1/missions/{id}/projects/{project_id}/diff`. Verify runs an
+approved pinned-base script in Bubblewrap against the integrated commit
+before the tool-free ACP review. Worktree-sourced verification checks
+currently leave Verify blocked.

@@ -137,12 +137,12 @@ priv struct WorkSliceWireReply {
     pub events: Vec<host_blood.conversations.Activity>,
 }
 
-priv fn work_slice_wire_slice(slice: host_blood.missions.work_slices.Slice) -> WorkSliceWireSlice {
+priv fn work_slice_wire_slice(slice: host_blood.missions.work_slices.Slice, integrated: bool) -> WorkSliceWireSlice {
     WorkSliceWireSlice {
         build_id: slice.build_id.clone(),
         slice_id: slice.slice_id.clone(),
         project_id: slice.project_id.clone(),
-        state: slice.state,
+        state: if integrated { .Integrated } else { slice.state },
         attempt_id: slice.attempt_id.clone(),
         error_code: slice.error_code.clone(),
     }
@@ -167,12 +167,16 @@ pub fn work_slice_read_wire(method: str, path: str) -> str needs { host_blood.mi
         error => return build_wire_error(error),
     }
     let .Some(build) = saved else { return iroh_error(404, "unknown_build") }
-    let view = host_blood.missions.work_slices.Slices.view(build.build_id, 0, 0) catch {
+    work_slice_snapshot_wire(build.build_id, false)
+}
+
+priv fn work_slice_snapshot_wire(build_id: str, integrated: bool) -> str needs { host_blood.missions.work_slices.Slices } {
+    let view = host_blood.missions.work_slices.Slices.view(build_id, 0, 0) catch {
         error => return slice_wire_error(error),
     }
     match view {
         .None => iroh_reply(200, WorkSliceWireReply {
-            build_id: build.build_id.clone(),
+            build_id: build_id.clone(),
             slice: .None,
             diff: .None,
             cursor: 0,
@@ -184,8 +188,8 @@ pub fn work_slice_read_wire(method: str, path: str) -> str needs { host_blood.mi
                 .None => .None,
             }
             iroh_reply(200, WorkSliceWireReply {
-                build_id: build.build_id.clone(),
-                slice: .Some(work_slice_wire_slice(saved_view.slice)),
+                build_id: build_id.clone(),
+                slice: .Some(work_slice_wire_slice(saved_view.slice, integrated)),
                 diff: diff,
                 cursor: saved_view.cursor,
                 events: saved_view.events.clone(),

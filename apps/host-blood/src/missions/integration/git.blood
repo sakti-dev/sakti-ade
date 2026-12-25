@@ -1,0 +1,532 @@
+namespace host_blood.missions.integration
+
+/// The Host's [[Git]] adapter: publishes one Worker result to a private Mission ref.
+///
+/// This is the Blood port of `apps/host/src/missions/integration/git.rs` for the Mission ref
+/// publish. The Project path comes from the Host's Project registry and is resolved through the
+/// Host's checkout resolver, never from a request. Every Git operand is one argument: `-C` carries
+/// the directory, so no shell parses a path, and each call is bounded in time and output.
+///
+/// **The registered checkout is only ever read.** The Worker patch is applied with
+/// `git read-tree` and `git apply --cached` into a private scratch index under the process's
+/// temporary directory, then turned into a tree and a commit object with `commit-tree`. The
+/// checkout's `HEAD`, its index, its working tree, and the Worker worktree are never opened for
+/// writing, so a publish cannot disturb an in-progress edit or another Build.
+///
+/// **The commit is deterministic.** The author and committer identity and timestamp are fixed,
+/// the parent is the Build's exact saved base, and the message names the Build and the attempt.
+/// Recomputing the same attempt after a crash therefore produces the same object ID, and a replay
+/// can be validated instead of being trusted.
+///
+/// **Publication is a compare-and-set.** The result lands on
+/// `refs/heads/sakti/blood-missions/<build id>` with the observed old tip (or a requirement that
+/// the ref is absent). A tip that already equals this attempt's commit is the replay case; any
+/// other tip is a conflict and is left untouched, as is the checkout.
+pub layer Git.Host: Git needs { host_blood.projects.Store, host_blood.projects.CheckoutResolver, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+
+    fn publish(job: Job) -> Published fails { Error } {
+        let mission_id = job.build.mission_id.clone()
+        let build_id = job.build.build_id.clone()
+        let attempt_id = job.attempt_id.clone()
+        let project_id = job.build.deliverable.project_id.clone()
+        if !host_blood.missions.specify.valid_uuid(mission_id) {
+            fail .ProjectUnavailable
+        }
+        if !host_blood.missions.specify.valid_uuid(build_id) {
+            fail .ProjectUnavailable
+        }
+        if !host_blood.missions.specify.valid_uuid(attempt_id) {
+            fail .ProjectUnavailable
+        }
+        if !host_blood.missions.specify.valid_uuid(project_id) {
+            fail .ProjectUnavailable
+        }
+        if !full_oid(job.build.base_commit) {
+            fail .WorktreeChanged
+        }
+        let .Some(project_path) = project_root(project_id)? else { fail .ProjectUnavailable }
+        let .Some(git) = git_tool() else { fail .GitFailed }
+        let checkout = try {
+            host_blood.projects.CheckoutResolver.resolve(project_path)?
+        } catch {
+            _ => fail .ProjectUnavailable,
+        }
+        let root = checkout.root_path.clone()
+        let .Some(base) = commit_base(git, root, job.build.base_commit) else {
+            fail .WorktreeChanged
+        }
+        let staged = apply_patch(git, root, base, job.diff.patch)
+        let tree = match staged {
+            .Tree(tree) => tree,
+            .Conflict => fail .Conflict,
+            .Failed => fail .GitFailed,
+        }
+        let .Some(changed) = changed_between(git, root, base, tree) else {
+            fail .GitFailed
+        }
+        if !same_paths(changed, job.diff.paths) {
+            fail .Conflict
+        }
+        let .Some(commit) = make_commit(git, root, tree, base, job) else {
+            fail .GitFailed
+        }
+        let branch = "refs/heads/sakti/blood-missions/${build_id}"
+        let .Some(current) = ref_tip(git, root, branch) else {
+            fail .GitFailed
+        }
+        let expected: Option<str> = match current {
+            .Some(tip) => {
+                if tip != commit {
+                    fail .Conflict
+                }
+                .Some(tip)
+            },
+            .None => .None,
+        }
+        let marker = "sakti-mission-integration:${attempt_id}"
+        if !update_ref(git, root, branch, commit, expected, marker) {
+            fail .Conflict
+        }
+        let .Some(confirmed) = ref_tip(git, root, branch) else {
+            fail .GitFailed
+        }
+        let .Some(tip) = confirmed else { fail .GitFailed }
+        if tip != commit {
+            fail .Conflict
+        }
+        Published {
+            commit: commit.clone(),
+            checkout: root.clone(),
+        }
+    }
+}
+
+/// The Project root the Host registry saved for `project_id`.
+///
+/// A registry that cannot be read is [[Error.StoreUnavailable]]; a registry without this Project
+/// is [[Error.ProjectUnavailable]]. The path is returned as saved and resolved by the caller.
+priv fn project_root(project_id: str) -> Option<str> needs { host_blood.projects.Store } fails { Error } {
+    let snapshot = try {
+        host_blood.projects.Store.list()?
+    } catch {
+        _ => fail .StoreUnavailable,
+    }
+    for i in 0..snapshot.projects.len() {
+        if snapshot.projects[i].project_id == project_id {
+            return .Some(snapshot.projects[i].root_path.clone())
+        }
+    }
+    .None
+}
+
+/// The Build's saved base, resolved to the same full commit object ID.
+///
+/// A base that is not a full object ID, is missing, or resolves to another object is not the
+/// exact base this Build was prepared against, so the publish reports the worktree changed
+/// instead of building a commit on a guess.
+priv fn commit_base(git: GitTool, where: str, base: str) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let .Some(text) = guarded_text(git, where, ["rev-parse", "--verify", "--end-of-options", "${base}^{commit}"], GIT_META_LIMIT, .None) else {
+        return .None
+    }
+    let .Some(oid) = without_final_newline(text) else { return .None }
+    if !full_oid(oid) || oid != base {
+        return .None
+    }
+    .Some(oid)
+}
+
+/// One private-index result: a staged tree, a patch the exact base refuses, or a Git failure.
+priv enum Staged {
+    Tree(str),
+    Conflict,
+    Failed,
+}
+
+/// The tree the saved Worker patch records on top of `base`, staged in a private index.
+///
+/// `read-tree` seeds the scratch index with the exact base, `apply --cached` applies the patch
+/// there, and `write-tree` answers the recorded tree. The checkout's own index is never opened.
+/// An empty patch is a result with no changes and records the base tree; a patch that is
+/// oversized or does not apply cleanly is a conflict, and a Git call that cannot complete is a
+/// failure.
+priv fn apply_patch(git: GitTool, where: str, base: str, patch: str) -> Staged needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if patch.len() > PATCH_LIMIT {
+        return .Conflict
+    }
+    let .Some(scratch) = scratch_dir() else { return .Failed }
+    defer discard(scratch)
+    let .Some(index) = absolute_join(scratch, "index") else { return .Failed }
+    let .Some(_) = guarded_text(git, where, ["read-tree", base.clone()], GIT_META_LIMIT, .Some(index.clone())) else {
+        return .Failed
+    }
+    if !patch.is_empty() {
+        let .Some(patch_path) = absolute_join(scratch, "result.patch") else { return .Failed }
+        let wrote = try {
+            std.sys.write_text(patch_path, patch)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !wrote {
+            return .Failed
+        }
+        let .Some(_) = guarded_text(git, where, ["apply", "--cached", "--whitespace=nowarn", patch_path], GIT_META_LIMIT, .Some(index.clone())) else {
+            return .Conflict
+        }
+    }
+    let .Some(text) = guarded_text(git, where, ["write-tree"], GIT_META_LIMIT, .Some(index)) else {
+        return .Failed
+    }
+    let .Some(tree) = without_final_newline(text) else { return .Failed }
+    if !full_oid(tree) {
+        return .Failed
+    }
+    .Tree(tree)
+}
+
+/// The repository-relative paths that differ between `from` and `to`, without rename detection.
+priv fn changed_between(git: GitTool, where: str, from: str, to: str) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Clock } {
+    let .Some(text) = guarded_text(git, where, ["diff", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", from.clone(), to.clone(), "--"], GIT_META_LIMIT, .None) else {
+        return .None
+    }
+    let paths: Vec<str> = []
+    for path in split_nul(text) {
+        paths.push(path.clone())
+    }
+    .Some(paths)
+}
+
+/// Whether two path listings name the same set of paths.
+priv fn same_paths(actual: Vec<str>, expected: Vec<str>) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    for i in 0..actual.len() {
+        if !listed(expected, actual[i].clone()) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `paths` contains `wanted`.
+priv fn listed(paths: Vec<str>, wanted: str) -> bool {
+    for i in 0..paths.len() {
+        if paths[i] == wanted {
+            return true
+        }
+    }
+    false
+}
+
+/// The commit object that records `tree` on top of `parent`, with a fixed identity and time.
+priv fn make_commit(git: GitTool, where: str, tree: str, parent: str, job: Job) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let message = "Sakti Worker integration\n\nbuild: ${job.build.build_id}\nattempt: ${job.attempt_id}\n"
+    let .Some(answer) = spawn(git, where, ["commit-tree", tree.clone(), "-p", parent.clone(), "-m", message.clone()], GIT_META_LIMIT, commit_env(git), .None) else {
+        return .None
+    }
+    if !answer.ok {
+        return .None
+    }
+    let .Some(text) = text_of(answer.out) else { return .None }
+    let .Some(oid) = without_final_newline(text) else { return .None }
+    if !full_oid(oid) {
+        return .None
+    }
+    .Some(oid)
+}
+
+/// The tip `reference` names, or nothing when the ref is absent, or nothing at all when Git
+/// could not answer. The outer `Option` distinguishes an absent ref from a failed query.
+priv fn ref_tip(git: GitTool, where: str, reference: str) -> Option<Option<str>> needs { std.sys.Process, std.sys.Clock } {
+    let .Some(answer) = run_guarded(git, where, ["rev-parse", "--verify", "--quiet", "--end-of-options", reference.clone()], GIT_META_LIMIT, .None) else {
+        return .None
+    }
+    if !answer.ok {
+        if answer.out.is_empty() {
+            return .Some(.None)
+        }
+        return .None
+    }
+    let .Some(text) = text_of(answer.out) else { return .None }
+    let .Some(oid) = without_final_newline(text) else { return .None }
+    if !full_oid(oid) {
+        return .None
+    }
+    .Some(.Some(oid))
+}
+
+/// Move `reference` to `commit` only when it still names `expected`, or is absent when `expected`
+/// is nothing. The empty old value is Git's "must not exist" compare-and-set.
+priv fn update_ref(git: GitTool, where: str, reference: str, commit: str, expected: Option<str>, marker: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let old = match expected {
+        .Some(oid) => oid.clone(),
+        .None => "",
+    }
+    let .Some(answer) = run_guarded(git, where, ["update-ref", "--no-deref", "-m", marker.clone(), reference.clone(), commit.clone(), old], GIT_META_LIMIT, .None) else {
+        return false
+    }
+    answer.ok
+}
+
+// ---------------------------------------------------------------------------------------------
+// Git process plumbing
+// ---------------------------------------------------------------------------------------------
+
+/// The total time allowed for the Git calls of one publish operation.
+priv const GIT_TIMEOUT_NS: u64 = 15000000000
+
+/// The most bytes status, config, and path listings may print.
+priv const GIT_META_LIMIT: u64 = 1048576
+
+/// The most bytes one saved Worker patch may carry: the Rust Host's total patch budget.
+priv const PATCH_LIMIT: u64 = 16777216
+
+/// The author and committer time every Mission commit records, so a replay is byte-identical.
+priv const COMMIT_TIME: str = "1600000000 +0000"
+
+/// Git as this adapter resolved it, plus the start of one operation's time budget.
+priv struct GitTool {
+    pub program: str,
+    pub dir: str,
+    pub started: u64,
+}
+
+/// One finished Git call: whether it exited zero, and exactly the bytes it printed.
+priv struct GitAnswer {
+    pub ok: bool,
+    pub out: Vec<u8>,
+}
+
+/// Resolve Git the way the Rust Host does: the first regular `git` file on an absolute `PATH`
+/// directory. Relative entries are skipped, so the process's current directory cannot supply the
+/// program.
+priv fn git_tool() -> Option<GitTool> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(path) = std.sys.Env.var("PATH") else { return .None }
+    let dirs = std.path.split_paths(path)
+    loop (index: u64 = 0) {
+        if index >= dirs.len() {
+            break .None
+        }
+        let dir = dirs[index]
+        if !std.path.is_abs(dir) {
+            continue(index + 1)
+        }
+        let candidate = std.path.join(dir, "git")
+        let program = std.path.resolve(candidate) ?? continue(index + 1)
+        let stat = std.sys.Fs.lstat(program) ?? continue(index + 1)
+        if stat.kind is .File {
+            let parent = std.path.resolve(dir) ?? continue(index + 1)
+            break .Some(GitTool {
+                program: program,
+                dir: parent,
+                started: std.sys.Clock.now(),
+            })
+        }
+        continue(index + 1)
+    }
+}
+
+/// Global options every publish call carries: no pager, no lazy fetch, no replace objects, no
+/// hooks, no filesystem monitor, no protocol transport, no automatic maintenance, no submodule
+/// recursion, and no gitattributes outside the repository.
+priv fn guards(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "--no-lazy-fetch")
+    std.sys.arg(mut cmd, "--no-replace-objects")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.allow=never")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "maintenance.auto=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "gc.auto=0")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "submodule.recurse=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    std.sys.arg(mut cmd, "--literal-pathspecs")
+}
+
+/// The child's whole environment: locale, Git's executable search path, and no system, global, or
+/// repository-supplied configuration that could steer a publish.
+priv fn guarded_env(git: GitTool) -> Vec<str> {
+    let env: Vec<str> = []
+    env.push("LC_ALL=C")
+    env.push("PATH=${git.dir}")
+    env.push("GIT_EXEC_PATH=/dev/null")
+    env.push("GIT_CONFIG_NOSYSTEM=1")
+    env.push("GIT_CONFIG_GLOBAL=/dev/null")
+    env.push("GIT_ATTR_NOSYSTEM=1")
+    env.push("GIT_OPTIONAL_LOCKS=0")
+    env.push("GIT_ALLOW_PROTOCOL=")
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("GIT_NO_LAZY_FETCH=1")
+    env.push("GIT_NO_REPLACE_OBJECTS=1")
+    env
+}
+
+/// The environment `commit-tree` runs with: no user configuration at all, so the recorded commit
+/// depends only on the tree, the parent, the message, and these fixed identity values.
+priv fn commit_env(git: GitTool) -> Vec<str> {
+    let env = guarded_env(git)
+    env.push("GIT_AUTHOR_NAME=Sakti Host")
+    env.push("GIT_AUTHOR_EMAIL=host@localhost")
+    env.push("GIT_AUTHOR_DATE=${COMMIT_TIME}")
+    env.push("GIT_COMMITTER_NAME=Sakti Host")
+    env.push("GIT_COMMITTER_EMAIL=host@localhost")
+    env.push("GIT_COMMITTER_DATE=${COMMIT_TIME}")
+    env
+}
+
+/// Run one guarded Git call and answer its printed text, or nothing when it did not complete.
+priv fn guarded_text(git: GitTool, where: str, args: [str], limit: u64, index: Option<str>) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let .Some(answer) = run_guarded(git, where, args, limit, index) else { return .None }
+    if !answer.ok {
+        return .None
+    }
+    text_of(answer.out)
+}
+
+/// Run one guarded Git call: the global options, `-C <where>`, then `args`.
+priv fn run_guarded(git: GitTool, where: str, args: [str], limit: u64, index: Option<str>) -> Option<GitAnswer> needs { std.sys.Process, std.sys.Clock } {
+    spawn(git, where, args, limit, guarded_env(git), index)
+}
+
+/// Start one Git child and wait for it inside what remains of the operation's time budget.
+///
+/// A child that cannot start, times out, is cut off, or is cut short is no answer at all: the
+/// caller reports a refusal rather than guessing what it printed.
+priv fn spawn(git: GitTool, where: str, args: [str], limit: u64, move env: Vec<str>, index: Option<str>) -> Option<GitAnswer> needs { std.sys.Process, std.sys.Clock } {
+    let elapsed = std.sys.Clock.now() - git.started
+    if elapsed >= GIT_TIMEOUT_NS {
+        return .None
+    }
+    match index {
+        .Some(path) => env.push("GIT_INDEX_FILE=${path}"),
+        .None => (),
+    }
+    let cmd = std.sys.command(git.program)
+    guards(mut cmd)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, where)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    cmd.env = .Some(env)
+    std.sys.timeout(mut cmd, GIT_TIMEOUT_NS - elapsed)
+    let out = std.sys.run_bytes(cmd, limit) ?? return .None
+    if out.timed_out || out.truncated || out.spawn.is_some() {
+        return .None
+    }
+    let ok = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    .Some(GitAnswer { ok: ok, out: out.stdout.clone() })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------------------------
+
+/// A private, uniquely named directory for one operation's scratch index and patch file.
+///
+/// The path holds the process ID and the clock reading so two Operations in one Host cannot share
+/// an index, and it is created with `0700` so no other user reads the staged tree.
+priv fn scratch_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    loop (attempt: u64 = 0) {
+        if attempt == 8 {
+            return .None
+        }
+        let dir = std.path.join(base, "sakti-mission-integration-${pid}-${now}-${attempt}")
+        let made = try {
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if made {
+            return .Some(dir)
+        }
+        continue(attempt + 1)
+    }
+}
+
+/// Remove one private scratch directory. A cleanup failure is not a publish failure: the
+/// directory is temporary and the next operation uses a fresh one.
+priv fn discard(dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// `base` and `name` as one canonical absolute path, or nothing when it does not resolve.
+priv fn absolute_join(base: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let joined = std.path.join(base, name)
+    let resolved = std.path.resolve(joined) ?? return .None
+    .Some(resolved)
+}
+
+/// The text a Git answer printed, or nothing when it is not valid UTF-8.
+priv fn text_of(move out: Vec<u8>) -> Option<str> {
+    match try std.text.from_utf8(out) {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}
+
+/// `text` with the single line ending a Git answer writes, or nothing when it is not one line.
+priv fn without_final_newline(text: str) -> Option<str> {
+    if !text.ends_with("\n") {
+        return .None
+    }
+    let end = text.len() - 1
+    .Some(text[0..end].clone())
+}
+
+/// The non-empty NUL-separated fields of one Git listing, in the order Git printed them.
+priv fn split_nul(text: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    let start: u64 = 0
+    let index: u64 = 0
+    while index < text.len() {
+        if text.byte(index) == 0 {
+            if index > start {
+                fields.push(text[start..index].clone())
+            }
+            start = index + 1
+        }
+        index += 1
+    }
+    if start < text.len() {
+        fields.push(text[start..text.len()].clone())
+    }
+    fields
+}
+
+/// Whether `text` is a full object ID: forty or sixty-four lowercase hexadecimal characters.
+priv fn full_oid(text: str) -> bool {
+    let n = text.len()
+    if n != 40 && n != 64 {
+        return false
+    }
+    for i in 0..n {
+        let byte = text.byte(i)
+        let digit = byte >= '0' && byte <= '9'
+        let lower = byte >= 'a' && byte <= 'f'
+        if !digit && !lower {
+            return false
+        }
+    }
+    true
+}

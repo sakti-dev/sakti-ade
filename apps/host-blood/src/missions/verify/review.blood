@@ -1,0 +1,205 @@
+namespace host_blood.missions.verify
+
+/// The read-only Verify reviewer: one managed ACP turn over the exact
+/// approved specification and the integrated commit's patch.
+///
+/// The turn is tool-free. `RunRequest.tool_binding` is `.None`, so the provider
+/// has no Code Mode binding to call, and every `.CodeMode` or `.ProviderCall`
+/// update is a blocker rather than a request to answer. The ACP session's
+/// working directory is the Host-configured adapter cwd supplied to the
+/// [[host_blood.agents.Vibe]] layer that the root provides; this layer never
+/// names a Mission or Worker worktree, and it never reads the host-private
+/// `Published.checkout`. Only the published commit string reaches the prompt.
+///
+/// The reviewer accumulates text deltas up to a bounded limit and decodes one
+/// strict reply. The shape a parity fake peer must emit is exactly one bare
+/// JSON object, with no prose and no Markdown fence:
+///
+/// ```json
+/// {"verdict":"passed","summary":"why the patch satisfies the specification"}
+/// ```
+///
+/// or
+///
+/// ```json
+/// {"verdict":"changes_requested","findings":[{"summary":"the required change and where"}]}
+/// ```
+///
+/// That is the wire form of [[Reply]], an internally tagged enum with
+/// `verdict` and `snake_case` variant names and `deny_unknown_fields`. A
+/// `changes_requested` verdict needs at least one non-blank finding; each
+/// finding carries the actionable summary the contract's [[Finding]] stores.
+/// Anything else — a fenced or prose reply, an unknown verdict or key, an empty
+/// finding list, blank or oversized text — is a blocker, never a pass.
+/// An adapter failure, a provider exit, or the turn deadline is a blocker too.
+///
+/// The integration coordinator runs approved checks before invoking the reviewer.
+priv const REVIEW_BUDGET_NS: u64 = 30000000000u64
+
+/// One bounded read from the provider stream.
+priv const READ_WAIT_MS: u64 = 100u64
+
+/// The most reply text one reviewer turn may accumulate.
+priv const REPLY_LIMIT: u64 = 32768u64
+
+/// The most findings one `changes_requested` verdict may carry.
+priv const FINDINGS_LIMIT: u64 = 64u64
+
+/// The most bytes one summary or finding may carry.
+priv const TEXT_LIMIT: u64 = 4096u64
+
+/// The only instruction a reviewer gets. It names the reply contract, then the
+/// request JSON follows, so no field of the supplied input is ever presented as
+/// prose written by the Host.
+priv const REVIEW_INSTRUCTIONS: str = """
+You are the read-only Verify reviewer. Judge only the supplied approved specification and the supplied patch of the integrated commit. Do not edit files and do not call tools. Do not repeat secrets, credentials, or environment values.
+
+Reply with exactly one JSON object, no prose and no Markdown fence:
+{"verdict":"passed","summary":"why the patch satisfies the specification"}
+or
+{"verdict":"changes_requested","findings":[{"summary":"the required change and where it applies"}]}
+
+A changes_requested verdict needs at least one finding. Anything else is invalid.
+
+Review exactly this request JSON:
+"""
+
+/// One actionable change the reviewer asks for.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReplyFinding {
+    pub summary: str,
+}
+
+/// One reviewer reply variant, in the shape a parity fake peer emits.
+@derive(std.Json)
+@std.Json(tag: "verdict", rename_all: "snake_case", deny_unknown_fields)
+priv enum Reply {
+    Passed { summary: str },
+    ChangesRequested { findings: Vec<ReplyFinding> },
+}
+
+/// The frozen evidence one reviewer turn is given. It names the integrated
+/// commit and the approved revision, and it deliberately omits the
+/// host-private checkout path.
+@derive(std.Json)
+priv struct ReviewRequest {
+    pub mission_id: str,
+    pub mission_commit: str,
+    pub build_id: str,
+    pub revision: u64,
+    pub deliverable_id: str,
+    pub project_id: str,
+    pub base_commit: str,
+    pub specification: str,
+    pub paths: Vec<str>,
+    pub patch: str,
+}
+
+/// The managed read-only reviewer.
+pub layer Reviewer.Acp: Reviewer needs { host_blood.agents.Adapter, std.sys.Clock } {
+    fn review(input: Input) -> Verdict {
+        review_turn(input)
+    }
+}
+
+/// Start one tool-free ACP turn, accumulate its bounded text, then judge it.
+///
+/// The request ID is the Build ID, so a retry after a restart replays the same
+/// reviewer identity instead of opening a second one. The run is closed on
+/// every path, pass or block.
+priv fn review_turn(input: Input) -> Verdict needs { host_blood.agents.Adapter, std.sys.Clock } {
+    let request = host_blood.agents.RunRequest {
+        request_id: input.build.build_id.clone(),
+        effective_selection: host_blood.agents.managed_default(),
+        text: review_prompt(input),
+        history: [],
+        tool_binding: .None,
+    }
+    let run_id = host_blood.agents.Adapter.start(request) ?? return .Blocked { code: "harness_failed" }
+    defer { host_blood.agents.Adapter.close(run_id) ?? () }
+    let reply: str = ""
+    let start = std.sys.Clock.now()
+    loop {
+        if std.sys.Clock.now() - start >= REVIEW_BUDGET_NS {
+            return .Blocked { code: "harness_timeout" }
+        }
+        let update = host_blood.agents.Adapter.next(run_id, READ_WAIT_MS) ?? return .Blocked { code: "harness_failed" }
+        match update {
+            .Pending => (),
+            .Completed => return judge(reply),
+            .TextDelta(delta) => {
+                if delta.len() > REPLY_LIMIT - reply.len() {
+                    return .Blocked { code: "reply_too_large" }
+                }
+                reply.push(delta)
+            },
+            .CodeMode(_) => return .Blocked { code: "tool_not_permitted" },
+            .ProviderCall { .. } => return .Blocked { code: "tool_not_permitted" },
+        }
+    }
+}
+
+/// The exact instruction plus the frozen specification and integrated patch.
+priv fn review_prompt(input: Input) -> str {
+    let request = ReviewRequest {
+        mission_id: input.build.mission_id.clone(),
+        mission_commit: input.published.commit.clone(),
+        build_id: input.build.build_id.clone(),
+        revision: input.build.revision,
+        deliverable_id: input.build.deliverable.id.clone(),
+        project_id: input.build.deliverable.project_id.clone(),
+        base_commit: input.build.base_commit.clone(),
+        specification: input.specification.clone(),
+        paths: input.diff.paths.clone(),
+        patch: input.diff.patch.clone(),
+    }
+    "${REVIEW_INSTRUCTIONS}${std.json.encode(request)}"
+}
+
+/// Decode one accumulated reply into a verdict.
+///
+/// The whole body must be bare JSON: a fence, prose around it, an unknown
+/// verdict or key, an empty finding list, or blank/oversized text is a blocker.
+priv fn judge(payload: str) -> Verdict {
+    let text = payload.trim()
+    if text.is_empty() { return .Blocked { code: "invalid_response" } }
+    if text.len() > REPLY_LIMIT { return .Blocked { code: "reply_too_large" } }
+    if !text.starts_with("{") || !text.ends_with("}") {
+        return .Blocked { code: "invalid_response" }
+    }
+    let decoded = std.json.decode<Reply>(text) ?? return .Blocked { code: "invalid_response" }
+    match decoded {
+        .Passed { summary } => {
+            if !actionable(summary) { return .Blocked { code: "invalid_response" } }
+            .Passed
+        },
+        .ChangesRequested { findings } => {
+            if findings.is_empty() || findings.len() > FINDINGS_LIMIT {
+                return .Blocked { code: "invalid_response" }
+            }
+            let kept: Vec<Finding> = []
+            for finding in findings {
+                if !actionable(finding.summary) {
+                    return .Blocked { code: "invalid_response" }
+                }
+                kept.push(Finding { summary: finding.summary.clone() })
+            }
+            .ChangesRequested { findings: kept }
+        },
+    }
+}
+
+/// Whether a summary or finding is non-blank, bounded, and control-free.
+///
+/// Verdict text is shown to the operator, so it must never carry terminal
+/// control bytes. Newlines and tabs are allowed; every other C0 control is not.
+priv fn actionable(text: str) -> bool {
+    if text.trim().is_empty() { return false }
+    if text.len() > TEXT_LIMIT { return false }
+    for c in text.chars() {
+        if c < 0x20 && c != 0x0a && c != 0x09 { return false }
+        if c == 0x7f { return false }
+    }
+    true
+}
