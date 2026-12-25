@@ -1,0 +1,686 @@
+namespace host_blood.plan
+
+// The Store and Journal adapters share one database with the Host schema. These
+// fixtures repeat the `projects`, `plan_turns`, `plan_index_failures`,
+// `chat_stream_events`, `plan_answer_selections`, and `exploration_projects`
+// declarations from `apps/host/reylo/schema.sql` verbatim, then add the
+// Blood-owned tables the Host migration must also apply. `explorations` keeps
+// only the columns a read needs: its production CHECK and composite foreign key
+// belong to the Host's own migration tests. The adapters never migrate; a
+// fixture prepares the file the same way the Host does.
+
+priv const PLAN_FIXTURE_HOST_SCHEMA: str = """
+CREATE TABLE projects (
+    project_id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    common_dir TEXT UNIQUE NOT NULL
+);
+CREATE TABLE plan_turns (
+    sequence INTEGER PRIMARY KEY,
+    request_id TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL,
+    user_text TEXT NOT NULL,
+    assistant_text TEXT NOT NULL DEFAULT '',
+    error_code TEXT,
+    error_project_id TEXT REFERENCES projects(project_id),
+    CHECK (
+      (status IN ('running','completed') AND error_code IS NULL AND error_project_id IS NULL)
+      OR (status = 'interrupted' AND error_code IS NOT NULL
+          AND error_code = 'host_interrupted' AND error_project_id IS NULL)
+      OR (status = 'failed' AND error_code IS NOT NULL AND (
+           (error_code = 'project_unavailable' AND error_project_id IS NOT NULL)
+           OR (error_project_id IS NULL AND error_code IN (
+               'harness_unavailable','harness_auth_required','harness_failed',
+               'harness_timeout','reply_too_large'))))
+    )
+);
+CREATE TABLE plan_index_failures(
+            request_id TEXT PRIMARY KEY NOT NULL REFERENCES plan_turns(request_id)
+        );
+CREATE TABLE explorations (
+    exploration_id TEXT PRIMARY KEY NOT NULL,
+    request_id TEXT NOT NULL UNIQUE REFERENCES plan_turns(request_id),
+    status TEXT NOT NULL,
+    findings_text TEXT NOT NULL DEFAULT '',
+    error_code TEXT,
+    error_project_id TEXT REFERENCES projects(project_id)
+);
+CREATE TABLE exploration_projects (
+    exploration_id TEXT NOT NULL REFERENCES explorations(exploration_id),
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    name TEXT NOT NULL,
+    commit_id TEXT,
+    PRIMARY KEY(exploration_id, project_id)
+);
+CREATE TABLE plan_answer_selections (
+    request_id TEXT PRIMARY KEY NOT NULL REFERENCES plan_turns(request_id),
+    selection_json TEXT NOT NULL CHECK(json_valid(selection_json) AND json_type(selection_json)='object'),
+    configured INTEGER NOT NULL CHECK(configured IN (0,1)),
+    explicit INTEGER NOT NULL DEFAULT 0 CHECK(explicit IN (0,1))
+);
+CREATE TABLE chat_stream_events(
+    scope TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    turn TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    envelope TEXT NOT NULL,
+    PRIMARY KEY(scope,conversation,seq)
+);
+"""
+
+priv const PLAN_FIXTURE_SCHEMA: str = "${PLAN_FIXTURE_HOST_SCHEMA}${PLAN_SQLITE_SCHEMA}"
+
+priv const ALPHA_ID: str = "11111111-1111-4111-8111-111111111111"
+priv const BETA_ID: str = "22222222-2222-4222-8222-222222222222"
+priv const FIRST_ID: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const SECOND_ID: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+/// Create an empty Host-schema database at `path`.
+priv fn plan_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(PLAN_FIXTURE_SCHEMA)?
+}
+
+/// Seed one registered Project, the way the registry's own writes do.
+priv fn plan_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [
+        bsqlite.OwnedVal.text(project_id),
+        bsqlite.OwnedVal.text(name),
+        bsqlite.OwnedVal.text("$name-root"),
+        bsqlite.OwnedVal.text("$name-root/.git"),
+    ])?
+}
+
+priv fn plan_selection(agent_id: str, model: Option<str>) -> host_blood.agents.Selection {
+    host_blood.agents.Selection {
+        configuration: host_blood.agents.Configuration { agent_id: agent_id.clone(), model: model.clone() },
+    }
+}
+
+priv fn plan_submission(request_id: str, text: str, project_ids: Vec<str>, selected: Option<host_blood.agents.Selection>) -> Submission {
+    Submission { request_id: request_id.clone(), text: text.clone(), project_ids: project_ids.clone(), agent_selection: selected.clone() }
+}
+
+/// The failure code as its wire string; the interface enum has no `Show`.
+priv fn plan_test_code(code: TurnFailure) -> str {
+    match code {
+        .IndexUnavailable => "index_unavailable",
+        .HarnessUnavailable => "harness_unavailable",
+        .HarnessAuthRequired => "harness_auth_required",
+        .HarnessFailed => "harness_failed",
+        .HarnessTimeout => "harness_timeout",
+        .ReplyTooLarge => "reply_too_large",
+        .ProjectUnavailable => "project_unavailable",
+    }
+}
+
+/// The terminal outcome as an exact comparable string.
+priv fn plan_test_terminal(turn: Turn) -> str {
+    match turn.terminal {
+        .None => "running",
+        .Some(.Completed) => "completed",
+        .Some(.Interrupted) => "interrupted",
+        .Some(.Failed { code, project_id }) => match project_id {
+            .Some(id) => "failed:${plan_test_code(code)}:$id",
+            .None => "failed:${plan_test_code(code)}",
+        },
+    }
+}
+
+/// One journal event as an exact comparable string.
+priv fn plan_test_event(entry: host_blood.conversations.JournalEntry) -> str {
+    match entry.event {
+        .TurnStarted => "started",
+        .TextDelta(delta) => "delta:$delta",
+        .TurnFinished { status, error } => match error {
+            .Some(code) => "finished:$status:$code",
+            .None => "finished:$status",
+        },
+    }
+}
+
+/// Run one read statement and return its first cell as `i64`, or `-1`.
+priv fn plan_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+/// Run one read statement and return its only TEXT cell, or `None`.
+priv fn plan_query_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() { return .None }
+    let .Some(cell) = rows.cell(0, 0) else { return .None }
+    match cell.as_str() {
+        .Some(text) => .Some(text.clone()),
+        .None => .None,
+    }
+}
+
+/// One read through the public journal seam; the caller provides the layer.
+priv fn plan_read_journal(cursor: u64) -> host_blood.conversations.JournalRead needs { host_blood.conversations.PlanJournal } fails { host_blood.conversations.JournalError } {
+    host_blood.conversations.PlanJournal.read_after(cursor)?
+}
+
+/// Every committed Plan journal entry, read through the public seam.
+priv fn plan_journal_entries() -> Vec<host_blood.conversations.JournalEntry> needs { host_blood.conversations.PlanJournal } fails { host_blood.conversations.JournalError } {
+    let entries: Vec<host_blood.conversations.JournalEntry> = []
+    let cursor: u64 = 0
+    for _ in 0..64 {
+        let read = plan_read_journal(cursor)?
+        if read is .Event(entry) {
+            cursor = entry.seq
+            entries.push(entry.clone())
+        } else {
+            break
+        }
+    }
+    entries
+}
+
+test "Store.Sqlite commits a new turn with its scope, selection, and start event" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("plan-sqlite-accept")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        plan_create_fixture(path)?
+        plan_seed_project(path, ALPHA_ID, "Alpha")?
+        plan_seed_project(path, BETA_ID, "Beta")?
+        let selected = plan_selection("pi", .Some("requested-model"))
+        let effective = plan_selection("pi", .Some("resolved-model"))
+        let submission = plan_submission(FIRST_ID, "plan this", [BETA_ID, ALPHA_ID], .Some(selected.clone()))
+        let scope: Vec<ProjectScope> = [
+            ProjectScope { project_id: ALPHA_ID, name: "Alpha", commit: .Some("c0ffee") },
+            ProjectScope { project_id: BETA_ID, name: "Beta" },
+        ]
+        let acceptance = provide { Store.Sqlite(path) } {
+            Store.accept(submission, scope, effective, 1_700_000_000_000)?
+        }
+        if acceptance is .Created(turn) {
+            assert turn.submission.request_id == FIRST_ID
+            assert turn.submission.text == "plan this"
+            assert turn.submission.project_ids.len() == 2
+            assert turn.submission.project_ids[0] == ALPHA_ID
+            assert turn.submission.project_ids[1] == BETA_ID
+            assert turn.assistant_text == ""
+            assert plan_test_terminal(turn) == "running"
+            assert turn.submission.agent_selection == .Some(plan_selection("pi", .Some("requested-model")))
+            assert turn.effective_selection == plan_selection("pi", .Some("resolved-model"))
+            assert turn.project_scope.len() == 2
+            assert turn.project_scope[0].name == "Alpha"
+            assert turn.project_scope[0].project_id == ALPHA_ID
+            assert turn.project_scope[0].commit == .Some("c0ffee")
+            assert turn.project_scope[1].commit is .None
+        } else {
+            assert false
+        }
+        assert plan_query_int(path, "SELECT count(*) FROM plan_turns")? == 1
+        assert plan_query_int(path, "SELECT count(*) FROM plan_turn_projects")? == 2
+        assert plan_query_int(path, "SELECT count(*) FROM plan_turn_selections")? == 1
+        let entries = provide { PlanJournal.Sqlite(path) } { plan_journal_entries()? }
+        assert entries.len() == 1
+        assert entries[0].seq == 1
+        assert entries[0].request_id == FIRST_ID
+        assert entries[0].ts_ms == 1_700_000_000_000
+        assert plan_test_event(entries[0]) == "started"
+        let snapshot = provide { Store.Sqlite(path) } { Store.snapshot()? }
+        assert snapshot.turns.len() == 1
+        assert snapshot.cursor == 1
+    }
+}
+
+test "Store.accept replays an exact duplicate and rejects a conflicting one" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("plan-sqlite-duplicate")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        plan_create_fixture(path)?
+        plan_seed_project(path, ALPHA_ID, "Alpha")?
+        plan_seed_project(path, BETA_ID, "Beta")?
+        let selected = plan_selection("pi", .None)
+        let submission = plan_submission(FIRST_ID, "plan this", [BETA_ID, ALPHA_ID], .Some(selected.clone()))
+        let scope: Vec<ProjectScope> = [
+            ProjectScope { project_id: ALPHA_ID, name: "Alpha" },
+            ProjectScope { project_id: BETA_ID, name: "Beta" },
+        ]
+        let effective = plan_selection("pi", .Some("resolved"))
+        let _ = provide { Store.Sqlite(path) } {
+            Store.accept(submission, scope, effective, 10)?
+        }
+        // Duplicate Project IDs and a different order are the same canonical scope.
+        let replay = plan_submission(FIRST_ID, "plan this", [ALPHA_ID, BETA_ID, ALPHA_ID], .Some(plan_selection("pi", .None)))
+        let acceptance = provide { Store.Sqlite(path) } {
+            Store.accept(replay, scope, effective, 20)?
+        }
+        if acceptance is .Existing(turn) {
+            assert plan_test_terminal(turn) == "running"
+            assert turn.effective_selection == plan_selection("pi", .Some("resolved"))
+        } else {
+            assert false
+        }
+        assert plan_query_int(path, "SELECT count(*) FROM plan_turns")? == 1
+        assert plan_query_int(path, "SELECT count(*) FROM chat_stream_events")? == 1
+
+        let conflicting_text = plan_submission(FIRST_ID, "different text", [BETA_ID, ALPHA_ID], .Some(selected.clone()))
+        let text_rejected = try {
+            let _ = provide { Store.Sqlite(path) } {
+                Store.accept(conflicting_text, scope, effective, 30)?
+            }
+            false
+        } catch { StoreError.RequestIdConflict => true, _ => ? }
+        assert text_rejected
+
+        let conflicting_scope = plan_submission(FIRST_ID, "plan this", [ALPHA_ID], .Some(selected.clone()))
+        let scope_rejected = try {
+            let _ = provide { Store.Sqlite(path) } {
+                Store.accept(conflicting_scope, scope, effective, 40)?
+            }
+            false
+        } catch { StoreError.RequestIdConflict => true, _ => ? }
+        assert scope_rejected
+
+        let conflicting_selection = plan_submission(FIRST_ID, "plan this", [BETA_ID, ALPHA_ID], .None)
+        let selection_rejected = try {
+            let _ = provide { Store.Sqlite(path) } {
+                Store.accept(conflicting_selection, scope, effective, 50)?
+            }
+            false
+        } catch { StoreError.RequestIdConflict => true, _ => ? }
+        assert selection_rejected
+        assert plan_query_int(path, "SELECT count(*) FROM plan_turns")? == 1
+    }
+}
+
+test "Store.accept refuses a second running turn after checking the request ID" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("plan-sqlite-busy")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        plan_create_fixture(path)?
+        let effective = plan_selection("pi", .None)
+        let _ = provide { Store.Sqlite(path) } {
+            Store.accept(plan_submission(FIRST_ID, "first", [], .None), [], effective, 10)?
+        }
+        let busy = try {
+            let _ = provide { Store.Sqlite(path) } {
+                Store.accept(plan_submission(SECOND_ID, "second", [], .None), [], effective, 20)?
+            }
+            false
+        } catch { StoreError.TurnInProgress => true, _ => ? }
+        assert busy
+        assert plan_query_int(path, "SELECT count(*) FROM plan_turns")? == 1
+        assert plan_query_int(path, "SELECT count(*) FROM chat_stream_events")? == 1
+    }
+}
+
+test "Store appends text with its journal entry and rejects a stale turn" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("plan-sqlite-append")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        plan_create_fixture(path)?
+        let effective = plan_selection("pi", .None)
+        let _ = provide { Store.Sqlite(path) } {
+            Store.accept(plan_submission(FIRST_ID, "hello", [], .None), [], effective, 10)?
+        }
+        provide { Store.Sqlite(path) } {
+            Store.append_text(FIRST_ID, "partial ", 20)?
+            Store.append_text(FIRST_ID, "answer", 30)?
+        }
+        let entries = provide { PlanJournal.Sqlite(path) } { plan_journal_entries()? }
+        assert entries.len() == 3
+        assert entries[1].seq == 2
+        assert plan_test_event(entries[1]) == "delta:partial "
+        assert entries[2].seq == 3
+        assert plan_test_event(entries[2]) == "delta:answer"
+        assert plan_query_text(path, "SELECT assistant_text FROM plan_turns WHERE request_id = '$FIRST_ID'")? == .Some("partial answer")
+
+        provide { Store.Sqlite(path) } {
+            Store.finish(FIRST_ID, .Completed, 40)?
+        }
+        let stale_append = try {
+            provide { Store.Sqlite(path) } { Store.append_text(FIRST_ID, "late", 50)? }
+            false
+        } catch { StoreError.StaleTurn => true, _ => ? }
+        assert stale_append
+        let stale_finish = try {
+            provide { Store.Sqlite(path) } { Store.finish(FIRST_ID, .Completed, 60)? }
+            false
+        } catch { StoreError.StaleTurn => true, _ => ? }
+        assert stale_finish
+        let unknown = try {
+            provide { Store.Sqlite(path) } { Store.append_text(SECOND_ID, "x", 70)? }
+            false
+        } catch { StoreError.StaleTurn => true, _ => ? }
+        assert unknown
+        assert plan_query_int(path, "SELECT count(*) FROM chat_stream_events")? == 4
+    }
+}
+
+test "Store.finish persists each terminal outcome with its journal event" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("plan-sqlite-finish")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        plan_create_fixture(path)?
+        plan_seed_project(path, ALPHA_ID, "Alpha")?
+        let effective = plan_selection("pi", .None)
+        let scope: Vec<ProjectScope> = [ProjectScope { project_id: ALPHA_ID, name: "Alpha" }]
+        let _ = provide { Store.Sqlite(path) } {
+            Store.accept(plan_submission(FIRST_ID, "one", [ALPHA_ID], .None), scope, effective, 10)?
+        }
+        provide { Store.Sqlite(path) } { Store.finish(FIRST_ID, .Completed, 20)? }
+        let _ = provide { Store.Sqlite(path) } {
+            Store.accept(plan_submission(SECOND_ID, "two", [ALPHA_ID], .None), scope, effective, 30)?
+        }
+        provide { Store.Sqlite(path) } {
+            Store.finish(SECOND_ID, .Failed { code: .ProjectUnavailable, project_id: .Some(ALPHA_ID) }, 40)?
+        }
+        let snapshot = provide { Store.Sqlite(path) } { Store.snapshot()? }
+        assert snapshot.turns.len() == 2
+        assert plan_test_terminal(snapshot.turns[0]) == "completed"
+        assert plan_test_terminal(snapshot.turns[1]) == "failed:project_unavailable:$ALPHA_ID"
+        assert plan_query_text(path, "SELECT error_code FROM plan_turns WHERE request_id = '$SECOND_ID'")? == .Some("project_unavailable")
+        let entries = provide { PlanJournal.Sqlite(path) } { plan_journal_entries()? }
+        assert entries.len() == 4
+        assert plan_test_event(entries[1]) == "finished:completed"
+        assert plan_test_event(entries[3]) == "finished:failed:project_unavailable"
+    }
+}
+
+test "Store keeps the legacy index-failure code apart from the journal code" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("plan-sqlite-index")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        plan_create_fixture(path)?
+        let effective = plan_selection("pi", .None)
+        let _ = provide { Store.Sqlite(path) } {
+            Store.accept(plan_submission(FIRST_ID, "one", [], .None), [], effective, 10)?
+        }
+        provide { Store.Sqlite(path) } {
+            Store.finish(FIRST_ID, .Failed { code: .IndexUnavailable }, 20)?
+        }
+        let found = provide { Store.Sqlite(path) } { Store.find(FIRST_ID)? }
+        if found is .Some(turn) {
+            assert plan_test_terminal(turn) == "failed:index_unavailable"
+        } else {
+            assert false
+        }
+        assert plan_query_text(path, "SELECT error_code FROM plan_turns WHERE request_id = '$FIRST_ID'")? == .Some("harness_unavailable")
+        assert plan_query_int(path, "SELECT count(*) FROM plan_index_failures WHERE request_id = '$FIRST_ID'")? == 1
+        let entries = provide { PlanJournal.Sqlite(path) } { plan_journal_entries()? }
+        assert entries.len() == 2
+        assert plan_test_event(entries[1]) == "finished:failed:index_unavailable"
+    }
+}
+
+test "Store.recover interrupts an unfinished turn and keeps its journal in order" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("plan-sqlite-recover")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        plan_create_fixture(path)?
+        let effective = plan_selection("pi", .None)
+        let _ = provide { Store.Sqlite(path) } {
+            Store.accept(plan_submission(FIRST_ID, "one", [], .None), [], effective, 10)?
+        }
+        provide { Store.Sqlite(path) } {
+            Store.append_text(FIRST_ID, "committed ", 20)?
+            Store.append_text(FIRST_ID, "text", 30)?
+        }
+        // A fresh process finds the unfinished turn and ends it as interrupted.
+        provide { Store.Sqlite(path) } { Store.recover(40)? }
+        let snapshot = provide { Store.Sqlite(path) } { Store.snapshot()? }
+        assert snapshot.turns.len() == 1
+        assert plan_test_terminal(snapshot.turns[0]) == "interrupted"
+        assert snapshot.turns[0].assistant_text == "committed text"
+        assert snapshot.cursor == 4
+        assert plan_query_text(path, "SELECT error_code FROM plan_turns WHERE request_id = '$FIRST_ID'")? == .Some("host_interrupted")
+        let entries = provide { PlanJournal.Sqlite(path) } { plan_journal_entries()? }
+        assert entries.len() == 4
+        assert plan_test_event(entries[0]) == "started"
+        assert plan_test_event(entries[1]) == "delta:committed "
+        assert plan_test_event(entries[2]) == "delta:text"
+        assert plan_test_event(entries[3]) == "finished:interrupted:host_interrupted"
+        // A repeated recovery has nothing left to end.
+        provide { Store.Sqlite(path) } { Store.recover(50)? }
+        assert plan_query_int(path, "SELECT count(*) FROM chat_stream_events")? == 4
+    }
+}
+
+test "PlanJournal resumes from the last applied cursor and resyncs a future one" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("plan-sqlite-journal")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        plan_create_fixture(path)?
+        let effective = plan_selection("pi", .None)
+        let _ = provide { Store.Sqlite(path) } {
+            Store.accept(plan_submission(FIRST_ID, "one", [], .None), [], effective, 10)?
+        }
+        provide { Store.Sqlite(path) } { Store.append_text(FIRST_ID, "abc", 20)? }
+        let first = provide { PlanJournal.Sqlite(path) } { plan_read_journal(0)? }
+        if first is .Event(entry) {
+            assert entry.seq == 1
+            assert entry.request_id == FIRST_ID
+            assert plan_test_event(entry) == "started"
+        } else {
+            assert false
+        }
+        let resumed = provide { PlanJournal.Sqlite(path) } { plan_read_journal(1)? }
+        if resumed is .Event(entry) {
+            assert entry.seq == 2
+            assert plan_test_event(entry) == "delta:abc"
+        } else {
+            assert false
+        }
+        assert provide { PlanJournal.Sqlite(path) } { plan_read_journal(2)? } is .Current
+        let ahead = provide { PlanJournal.Sqlite(path) } { plan_read_journal(9)? }
+        if ahead is .Resync { head } {
+            assert head == 2
+        } else {
+            assert false
+        }
+    }
+}
+
+test "Store.snapshot and Store.find report an unknown request and an empty journal" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("plan-sqlite-empty")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        plan_create_fixture(path)?
+        let snapshot = provide { Store.Sqlite(path) } { Store.snapshot()? }
+        assert snapshot.turns.len() == 0
+        assert snapshot.cursor == 0
+        let missing = provide { Store.Sqlite(path) } { Store.find(FIRST_ID)? }
+        assert missing is .None
+        assert provide { PlanJournal.Sqlite(path) } { plan_read_journal(0)? } is .Current
+    }
+}
+
+test "Store reports an unavailable database instead of creating one" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("plan-sqlite-missing")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("missing.sqlite3")?
+        let effective = plan_selection("pi", .None)
+        let unavailable = try {
+            let _ = provide { Store.Sqlite(path) } {
+                Store.accept(plan_submission(FIRST_ID, "one", [], .None), [], effective, 10)?
+            }
+            false
+        } catch { StoreError.Unavailable => true, _ => ? }
+        assert unavailable
+        assert !(std.sys.Fs.exists(path)?)
+    }
+}
+
+/// Run one write statement the Host's own code would have run.
+priv fn plan_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+test "Store reads a turn the Rust Host wrote before this adapter existed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("plan-sqlite-legacy")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        plan_create_fixture(path)?
+        plan_seed_project(path, ALPHA_ID, "Alpha")?
+        let answer = std.json.encode(plan_selection("pi", .Some("legacy-model")))
+        plan_exec(path, "INSERT INTO plan_turns (request_id, status, user_text, assistant_text) VALUES ('$FIRST_ID', 'completed', 'legacy question', 'legacy answer')")?
+        plan_exec(path, "INSERT INTO plan_answer_selections (request_id, selection_json, configured, explicit) VALUES ('$FIRST_ID', '$answer', 1, 0)")?
+        plan_exec(path, "INSERT INTO explorations (exploration_id, request_id, status, findings_text) VALUES ('exploration-one', '$FIRST_ID', 'completed', 'legacy answer')")?
+        plan_exec(path, "INSERT INTO exploration_projects (exploration_id, project_id, name, commit_id) VALUES ('exploration-one', '$ALPHA_ID', 'Alpha', 'abc123')")?
+        let found = provide { Store.Sqlite(path) } { Store.find(FIRST_ID)? }
+        if found is .Some(turn) {
+            assert turn.submission.text == "legacy question"
+            assert turn.assistant_text == "legacy answer"
+            assert plan_test_terminal(turn) == "completed"
+            // The Rust row keeps the effective answer only; no requested selection survives.
+            assert turn.submission.agent_selection is .None
+            assert turn.effective_selection == plan_selection("pi", .Some("legacy-model"))
+            assert turn.project_scope.len() == 1
+            assert turn.project_scope[0].project_id == ALPHA_ID
+            assert turn.project_scope[0].commit == .Some("abc123")
+        } else {
+            assert false
+        }
+        let snapshot = provide { Store.Sqlite(path) } { Store.snapshot()? }
+        assert snapshot.turns.len() == 1
+        // Legacy rows carry no Blood journal entry, so the head stays empty here.
+        assert snapshot.cursor == 0
+    }
+}
+
+// --- Worker permission trigger ---------------------------------------------
+
+// A reduced form of the Host tables around `inherit_worker_permission_mode`
+// (`apps/host/reylo/schema.sql`). `worker_modes` omits its `lifecycle_state`
+// foreign key so the "skip an existing mode" path is reachable, and
+// `mission_permission_modes` omits its mode CHECK so a violation can be seeded
+// and observed in the trigger body, matching the reduced case in SQLITE.md.
+priv const PLAN_TRIGGER_SCHEMA: str = """
+CREATE TABLE build_authorizations (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    mission_id TEXT NOT NULL
+);
+CREATE TABLE mission_permission_modes (
+    mission_id TEXT PRIMARY KEY NOT NULL,
+    mode TEXT NOT NULL
+);
+CREATE TABLE lifecycle_state (
+    build_id TEXT PRIMARY KEY REFERENCES build_authorizations(build_id),
+    phase TEXT NOT NULL CHECK(phase IN ('build','verify','in_review','done')),
+    round INTEGER NOT NULL DEFAULT 1,
+    version INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE worker_modes (
+    build_id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL CHECK(mode IN ('ask_for_approval','accept_edits','full_access'))
+);
+"""
+
+/// The production trigger, which Blood 0.0.23 refuses to open for writing.
+priv const PLAN_TRIGGER_UPSERT: str = """
+CREATE TRIGGER inherit_worker_permission_mode
+AFTER INSERT ON lifecycle_state
+BEGIN
+    INSERT INTO worker_modes(build_id, mode)
+    SELECT NEW.build_id, p.mode
+    FROM build_authorizations AS b
+    JOIN mission_permission_modes AS p USING(mission_id)
+    WHERE b.build_id = NEW.build_id
+    ON CONFLICT(build_id) DO NOTHING;
+END;
+"""
+
+/// The candidate guard: the same skip condition expressed as a trigger WHEN.
+priv const PLAN_TRIGGER_CANDIDATE: str = """
+CREATE TRIGGER inherit_worker_permission_mode
+AFTER INSERT ON lifecycle_state
+WHEN NOT EXISTS (
+    SELECT 1 FROM worker_modes WHERE build_id = NEW.build_id
+)
+BEGIN
+    INSERT INTO worker_modes(build_id, mode)
+    SELECT NEW.build_id, p.mode
+    FROM build_authorizations AS b
+    JOIN mission_permission_modes AS p USING(mission_id)
+    WHERE b.build_id = NEW.build_id;
+END;
+"""
+
+priv fn plan_trigger_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(PLAN_TRIGGER_SCHEMA)?
+}
+
+test "candidate Worker-mode trigger inserts a new mode, keeps an existing one, and propagates a check failure" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("plan-trigger-candidate")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        plan_trigger_fixture(path)?
+        plan_exec(path, PLAN_TRIGGER_CANDIDATE)?
+        plan_exec(path, "INSERT INTO build_authorizations (build_id, mission_id) VALUES ('build-new', 'mission-new')")?
+        plan_exec(path, "INSERT INTO mission_permission_modes (mission_id, mode) VALUES ('mission-new', 'accept_edits')")?
+        // A database carrying the candidate trigger opens for writing under Blood.
+        let reopened = bsqlite.Database.open_rw(path)?
+        bsqlite.Database.close(move reopened)
+        // 1. A new Worker mode is inserted from the Mission permission mode.
+        plan_exec(path, "INSERT INTO lifecycle_state (build_id, phase) VALUES ('build-new', 'build')")?
+        assert plan_query_text(path, "SELECT mode FROM worker_modes WHERE build_id = 'build-new'")? == .Some("accept_edits")
+        // 2. An existing Worker mode is preserved.
+        plan_exec(path, "INSERT INTO worker_modes (build_id, mode) VALUES ('build-kept', 'full_access')")?
+        plan_exec(path, "INSERT INTO build_authorizations (build_id, mission_id) VALUES ('build-kept', 'mission-kept')")?
+        plan_exec(path, "INSERT INTO mission_permission_modes (mission_id, mode) VALUES ('mission-kept', 'accept_edits')")?
+        plan_exec(path, "INSERT INTO lifecycle_state (build_id, phase) VALUES ('build-kept', 'build')")?
+        assert plan_query_text(path, "SELECT mode FROM worker_modes WHERE build_id = 'build-kept'")? == .Some("full_access")
+        // 3. Any other constraint failure still rolls the triggering insert back.
+        plan_exec(path, "INSERT INTO build_authorizations (build_id, mission_id) VALUES ('build-bad', 'mission-bad')")?
+        plan_exec(path, "INSERT INTO mission_permission_modes (mission_id, mode) VALUES ('mission-bad', 'bogus')")?
+        let rejected = try {
+            plan_exec(path, "INSERT INTO lifecycle_state (build_id, phase) VALUES ('build-bad', 'build')")?
+            false
+        } catch { bsqlite.Error.Constraint => true, _ => ? }
+        assert rejected
+        assert plan_query_int(path, "SELECT count(*) FROM lifecycle_state WHERE build_id = 'build-bad'")? == 0
+        assert plan_query_int(path, "SELECT count(*) FROM worker_modes WHERE build_id = 'build-bad'")? == 0
+    }
+}
+
+// SQLITE.md records that a file carrying this trigger is refused for writing.
+// Installing it is already refused by the engine's schema parse, so no Blood
+// database can reach the writer-admission failure in the first place.
+test "Blood refuses the production UPSERT trigger at creation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("plan-trigger-upsert")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        plan_trigger_fixture(path)?
+        let refused = try {
+            plan_exec(path, PLAN_TRIGGER_UPSERT)?
+            false
+        } catch {
+            bsqlite.Error.Sql { .. } => true,
+            _ => ?,
+        }
+        assert refused
+        assert plan_query_int(path, "SELECT count(*) FROM sqlite_master WHERE name = 'inherit_worker_permission_mode'")? == 0
+    }
+}

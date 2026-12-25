@@ -1,0 +1,224 @@
+namespace host_blood.projects
+
+// The selection boundary is observable without SQLite: `resolve` normalizes, then reads the
+// registry once. These layers are deliberately literal so a test can see exactly which call
+// crossed which boundary, and every fixture is prefixed `Selection` to stay distinct from the
+// registry, resolver, and route fixtures that share this namespace.
+
+/// Registered Projects spelled in one case only, so a test that submits another case proves the
+/// answer is normalized rather than echoed.
+priv const SELECTION_ALPHA: str = "aa0aaaaa-1111-4111-8111-111111111111"
+priv const SELECTION_BRAVO: str = "bb1bbbbb-2222-4222-8222-222222222222"
+priv const SELECTION_CHARLIE: str = "cc2ccccc-3333-4333-8333-333333333333"
+
+/// Alpha's id in upper case, the spelling a case-insensitive submission may use.
+priv const SELECTION_ALPHA_UPPER: str = "AA0AAAAA-1111-4111-8111-111111111111"
+
+/// A well-formed identifier no fixture registry holds.
+priv const SELECTION_UNKNOWN: str = "99999999-9999-4999-8999-999999999999"
+
+priv fn selection_project(project_id: str, name: str, root_path: str) -> Project {
+    Project {
+        project_id: project_id.clone(),
+        name: name.clone(),
+        root_path: root_path.clone(),
+    }
+}
+
+/// Three Projects seeded in the Store's own order, which is deliberately not canonical order
+/// (Charlie, Alpha, Bravo). Names and roots differ from every id, so a scope that copied the
+/// wrong row fails an exact field comparison.
+priv layer Store.SelectionSeeded: Store {
+    fn list() -> Snapshot fails { ProjectError } {
+        Snapshot {
+            projects: [
+                selection_project(SELECTION_CHARLIE, "charlie", "/work/charlie"),
+                selection_project(SELECTION_ALPHA, "alpha", "/work/alpha"),
+                selection_project(SELECTION_BRAVO, "bravo", "/work/bravo"),
+            ],
+        }
+    }
+
+    fn register(_checkout: Checkout, _project_id: str) -> Registration fails { ProjectError } {
+        fail .StoreUnavailable
+    }
+}
+
+/// A reachable registry that has never been registered to.
+priv layer Store.SelectionEmpty: Store {
+    fn list() -> Snapshot fails { ProjectError } {
+        Snapshot { projects: [] }
+    }
+
+    fn register(_checkout: Checkout, _project_id: str) -> Registration fails { ProjectError } {
+        fail .StoreUnavailable
+    }
+}
+
+/// The `503 store_unavailable` answer: the Store cannot be read at all.
+priv layer Store.SelectionUnavailable: Store {
+    fn list() -> Snapshot fails { ProjectError } {
+        fail .StoreUnavailable
+    }
+
+    fn register(_checkout: Checkout, _project_id: str) -> Registration fails { ProjectError } {
+        fail .StoreUnavailable
+    }
+}
+
+/// Names the answer Plan acceptance gives for one submission's selection, so a failing test reads
+/// as the request and the error the protocol promises for it.
+priv fn selection_code(project_ids: Vec<str>) -> str needs { Store } {
+    try {
+        let scope = resolve(project_ids)?
+        "scope:${scope.len()}"
+    } catch {
+        SelectionError.InvalidRequest => "invalid_request"
+        SelectionError.UnknownProject => "unknown_project"
+        SelectionError.StoreUnavailable => "store_unavailable"
+    }
+}
+
+/// `distinct` canonical identifiers, each submitted once, with `repeats` of them submitted a
+/// second time, to place a selection on either side of the eight-Project limit.
+priv fn selection_ids(distinct: u64, repeats: u64) -> Vec<str> {
+    let ids: Vec<str> = []
+    for index in 0..distinct {
+        ids.push(uuid_like(index))
+    }
+    for index in 0..repeats {
+        ids.push(uuid_like(index))
+    }
+    ids
+}
+
+/// One canonical UUID text per index 0..9.
+priv fn uuid_like(index: u64) -> str {
+    "00000000-0000-4000-8000-00000000000$index"
+}
+
+test "resolve answers an empty scope without reading the registry" {
+    provide { Store.SelectionUnavailable } {
+        assert resolve([])? == []
+        assert normalize([])? == []
+    }
+}
+
+test "resolve returns public identity in canonical scope order" {
+    provide { Store.SelectionSeeded } {
+        // Registry order is Charlie, Alpha, Bravo.
+        let scope = resolve([SELECTION_CHARLIE, SELECTION_ALPHA, SELECTION_BRAVO])?
+        assert scope.len() == 3
+        assert scope == [
+            ScopeProject { project_id: SELECTION_ALPHA, name: "alpha" },
+            ScopeProject { project_id: SELECTION_BRAVO, name: "bravo" },
+            ScopeProject { project_id: SELECTION_CHARLIE, name: "charlie" },
+        ]
+    }
+}
+
+test "resolve normalizes spelling and deduplicates before answering" {
+    provide { Store.SelectionSeeded } {
+        let scope = resolve([SELECTION_ALPHA_UPPER, SELECTION_BRAVO, SELECTION_ALPHA, SELECTION_ALPHA_UPPER])?
+        assert scope.len() == 2
+        assert scope == [
+            ScopeProject { project_id: SELECTION_ALPHA, name: "alpha" },
+            ScopeProject { project_id: SELECTION_BRAVO, name: "bravo" },
+        ]
+    }
+}
+
+test "resolve reports a well-formed ID the registry does not hold" {
+    provide { Store.SelectionSeeded } {
+        assert selection_code([SELECTION_ALPHA, SELECTION_UNKNOWN]) == "unknown_project"
+        assert selection_code([SELECTION_UNKNOWN]) == "unknown_project"
+    }
+}
+
+test "resolve reports an empty registry as an unknown Project" {
+    provide { Store.SelectionEmpty } {
+        assert selection_code([SELECTION_ALPHA]) == "unknown_project"
+        let scope = resolve([])?
+        assert scope == []
+    }
+}
+
+test "resolve reports an unavailable Store" {
+    provide { Store.SelectionUnavailable } {
+        assert selection_code([SELECTION_ALPHA]) == "store_unavailable"
+    }
+}
+
+test "normalize rejects a malformed identifier before the registry is read" {
+    provide { Store.SelectionUnavailable } {
+        // A reached Store would answer `store_unavailable`.
+        assert selection_code(["not-a-uuid"]) == "invalid_request"
+        assert selection_code([""]) == "invalid_request"
+        // The Rust Host also accepted hyphenless, braced, and URN spellings; the Plan contract
+        // specifies canonical text, and this is the one normalization difference to keep in mind.
+        assert selection_code(["11111111111141118111111111111111"]) == "invalid_request"
+        assert selection_code(["{aa0aaaaa-1111-4111-8111-111111111111}"]) == "invalid_request"
+    }
+}
+
+test "normalize enforces eight distinct Projects after deduplication" {
+    provide { Store.SelectionEmpty } {
+        // Nine distinct ids stop at the limit, before the registry is read.
+        assert selection_code(selection_ids(9, 0)) == "invalid_request"
+        // Eight distinct ids reach the registry with two spellings repeated.
+        assert selection_code(selection_ids(8, 2)) == "unknown_project"
+        assert selection_code(selection_ids(8, 0)) == "unknown_project"
+    }
+    provide { Store.SelectionUnavailable } {
+        // Nine distinct ids never reach the Store, and the same eight still do.
+        assert selection_code(selection_ids(9, 0)) == "invalid_request"
+        assert selection_code(selection_ids(8, 0)) == "store_unavailable"
+    }
+}
+
+test "resolve reads the Host projects table in canonical order regardless of rowid" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("host-projects-selection")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("projects.db")?
+        selection_create_fixture(path)?
+        selection_seed_fixture(path, SELECTION_CHARLIE, "charlie", "/work/charlie", "/work/charlie/.git")?
+        selection_seed_fixture(path, SELECTION_ALPHA, "alpha", "/work/alpha", "/work/alpha/.git")?
+        let scope = provide { SqliteStore(path) } {
+            resolve([SELECTION_CHARLIE, SELECTION_ALPHA])?
+        }
+        assert scope == [
+            ScopeProject { project_id: SELECTION_ALPHA, name: "alpha" },
+            ScopeProject { project_id: SELECTION_CHARLIE, name: "charlie" },
+        ]
+    }
+}
+
+test "resolve answers an empty scope when the Host has no Project database" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("host-projects-unscoped")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("missing.db")?
+        let scope = provide { SqliteStore(path) } { resolve([])? }
+        assert scope == []
+        assert !(std.sys.Fs.exists(path)?)
+    }
+}
+
+/// Create an empty Host-schema database at `path`, exactly as `apps/host/reylo/schema.sql`
+/// declares the table. Fixtures prepare the schema; [[SqliteStore]] never migrates.
+priv fn selection_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SELECTION_PROJECTS_SCHEMA)?
+}
+
+/// Seed one `projects` row the way the Host's own migrations do, including the private common
+/// directory a Plan scope must never carry.
+priv fn selection_seed_fixture(path: str, project_id: str, name: str, root_path: str, common_dir: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [bsqlite.OwnedVal.text(project_id), bsqlite.OwnedVal.text(name), bsqlite.OwnedVal.text(root_path), bsqlite.OwnedVal.text(common_dir)])?
+}
+
+priv const SELECTION_PROJECTS_SCHEMA: str = "CREATE TABLE projects (project_id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, root_path TEXT NOT NULL, common_dir TEXT UNIQUE NOT NULL)"

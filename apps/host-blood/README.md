@@ -80,6 +80,22 @@ The registry accepts a JSON request per stream. List with
 The reply has a numeric `status` and a JSON `body` matching the existing
 Host Project contract.
 
+## Project-to-Plan integration
+
+The parity script also starts a standalone Host with a fake ACP executable.
+It checks Project registration, Plan acceptance, text and terminal events,
+duplicate submission, and persistent transcript and cursor replay after restart.
+It prepares a disposable copy with the SQLite trigger guard and the additive
+Plan tables. See [SQLite compatibility](../../docs/blood-rewrite/SQLITE.md).
+
+Standalone Plan is enabled through `SAKTI_BLOOD_PLAN_DB`. Set this and
+`SAKTI_BLOOD_PROJECT_DB` to the same prepared fixture for a Project-scoped
+run. The provider executable and session directory come from local
+`SAKTI_BLOOD_VIBE_BIN` and `SAKTI_BLOOD_VIBE_CWD`. The Host serializes Plan
+execution and owns the run independently of the Iroh client connection.
+Use a fresh local session directory. Production schema migration, managed
+provider configuration, and credentialed runs remain follow-on work.
+
 Set `SAKTI_BLOOD_PROJECT_DB` to an absolute path to an isolated SQLite
 fixture with the Host's `projects` table. The parity harness lists Projects
 from a full Rust Host snapshot and tests registration on separate fixtures

@@ -1,0 +1,85 @@
+namespace host_blood.projects
+
+/// The most Projects one Plan submission may select, counted after normalization.
+pub const MAX_SCOPE: u64 = 8
+
+/// The public identity of one selected Project: every field a Plan turn may show.
+///
+/// A Plan turn's `project_scope` holds exactly these fields plus the commit, so this type is the
+/// boundary that keeps the registry's private keys out of it. The canonical checkout root and the
+/// Git common directory stay in [[Project]] and in the Store; neither reaches a turn.
+@derive(std.Json, Eq)
+pub struct ScopeProject {
+    pub project_id: str,
+    pub name: str,
+}
+
+/// Why a submission's Project selection cannot become a Plan scope.
+///
+/// These are the answers the Plan routes give, in the order acceptance checks them: a malformed
+/// ID or more than [[MAX_SCOPE]] distinct IDs is `400 invalid_request` before the registry is
+/// read, a well-formed ID the registry does not hold is `422 unknown_project`, and an unreachable
+/// Store is `503 store_unavailable`.
+@derive(Copy, Eq)
+pub enum SelectionError {
+    InvalidRequest,
+    UnknownProject,
+    StoreUnavailable,
+}
+
+/// Canonicalize `project_ids` the way Plan acceptance does, before any turn is accepted.
+///
+/// Each ID must be a canonical 8-4-4-4-12 UUID in either case; its lowercase text replaces it, so
+/// a submission is case-insensitive. The set is then sorted and deduplicated — the order a turn's
+/// `project_scope` reports — and the survivors must number at most [[MAX_SCOPE]].
+///
+/// Absent, blank, and empty selections are equivalent and canonicalize to an empty scope. The
+/// length limit counts distinct IDs, not submitted ones, matching the Rust Host: nine spellings of
+/// eight Projects are a valid scope.
+pub fn normalize(project_ids: Vec<str>) -> Vec<str> fails { SelectionError } {
+    let spelling: Vec<str> = []
+    for project_id in project_ids {
+        let parsed = std.Uuid.parse(project_id) catch { _ => fail .InvalidRequest }
+        spelling.push(std.Uuid.text(parsed))
+    }
+    spelling.sort()
+    let seen: Set<str> = Set.new()
+    let canonical: Vec<str> = []
+    for project_id in spelling {
+        if seen.insert(project_id.clone()) {
+            canonical.push(project_id.clone())
+        }
+    }
+    if canonical.len() > MAX_SCOPE {
+        fail .InvalidRequest
+    }
+    canonical
+}
+
+/// Resolve `project_ids` against the registry for one Plan acceptance.
+///
+/// Normalization runs first, so this gives the same `invalid_request` answer and the same
+/// canonical order as [[normalize]]. An empty scope returns without reading the registry: an
+/// unscoped Plan turn does not depend on the Project Store, so a missing or unavailable registry
+/// cannot fail it.
+///
+/// Otherwise every canonical ID must be registered. The answer copies public identity only, in
+/// canonical scope order, so the Store's own order never reaches a turn. Acceptance saves this
+/// ordered scope with the turn and records commits separately as exploration resolves them.
+pub fn resolve(project_ids: Vec<str>) -> Vec<ScopeProject> needs { Store } fails { SelectionError } {
+    let canonical = normalize(project_ids)?
+    if canonical.is_empty() {
+        return []
+    }
+    let snapshot = Store.list() catch { _ => fail .StoreUnavailable }
+    let names: Map<str, str> = Map.new()
+    for project in snapshot.projects {
+        names.insert(project.project_id.clone(), project.name.clone())
+    }
+    let scope: Vec<ScopeProject> = []
+    for project_id in canonical {
+        let .Some(name) = names.lookup(project_id.clone()) else { fail .UnknownProject }
+        scope.push(ScopeProject { project_id: project_id.clone(), name: name.clone() })
+    }
+    scope
+}

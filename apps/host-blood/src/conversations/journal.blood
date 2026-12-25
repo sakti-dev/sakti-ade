@@ -1,0 +1,34 @@
+namespace host_blood.conversations
+
+pub const PLAN_SCOPE: str = "plan"
+pub const CAPTAIN_ID: str = "captain"
+
+pub enum JournalEvent {
+    TurnStarted,
+    TextDelta(str),
+    TurnFinished { status: str, error: Option<str> },
+}
+
+pub struct JournalEntry {
+    pub seq: u64,
+    pub request_id: str,
+    pub ts_ms: u64,
+    pub event: JournalEvent,
+}
+
+pub enum JournalRead {
+    Current,
+    Event(JournalEntry),
+    Resync { head: u64 },
+}
+
+@derive(Copy, Eq)
+pub enum JournalError {
+    Unavailable,
+}
+
+/// Reads the durable Plan activity stream for plan/captain.
+pub service PlanJournal {
+    /// Return the next committed entry strictly after the cursor.
+    fn read_after(cursor: u64) -> JournalRead fails { JournalError }
+}

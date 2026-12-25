@@ -282,8 +282,9 @@ def project_rows(database):
 
 
 @contextmanager
-def iroh_host(probe, library, database, *, fixture=None):
+def iroh_host(probe, library, database, *, fixture=None, plan_env=None):
     env = {**os.environ, "SAKTI_BLOOD_PROJECT_DB": str(database)}
+    env.update(plan_env or {})
     if fixture is not None:
         env["SAKTI_BLOOD_CHAT_FIXTURE"] = str(fixture)
     with subprocess.Popen(
@@ -311,7 +312,8 @@ def iroh_host(probe, library, database, *, fixture=None):
 
             yield call, startup
             host.terminate()
-            assert host.wait(timeout=STOP_TIMEOUT) == 0
+            status = host.wait(timeout=STOP_TIMEOUT)
+            assert status == 0, f"Iroh Host exited with {status}"
         finally:
             if host.poll() is None:
                 host.kill()
@@ -404,6 +406,74 @@ def check_subscription(probe, library, database, fixture):
         with iroh_subscription(probe, startup, 999) as receive:
             resync = receive()
             assert resync["seq"] == 5 and resync["event"]["type"] == "resync_required"
+
+
+def check_plan(probe, library, database, checkout):
+    rewrite = Path(__file__).resolve().parents[1]
+    ddl = (rewrite / "src/plan/sqlite.blood").read_text().split('"""', 2)[1]
+    with sqlite3.connect(database) as db:
+        (trigger,) = db.execute(
+            "SELECT sql FROM sqlite_schema WHERE name = 'inherit_worker_permission_mode'"
+        ).fetchone()
+        db.execute("DROP TRIGGER inherit_worker_permission_mode")
+        db.execute(trigger.replace(
+            "AFTER INSERT ON lifecycle_state",
+            "AFTER INSERT ON lifecycle_state WHEN NOT EXISTS "
+            "(SELECT 1 FROM worker_modes WHERE build_id = NEW.build_id)",
+        ).replace("ON CONFLICT(build_id) DO NOTHING", ""))
+        db.executescript(ddl)
+        db.execute("PRAGMA journal_mode=WAL")
+
+    fake = database.parent / "fake-vibe"
+    fake.write_text(
+        f"#!{sys.executable}\n" +
+        """import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request["method"]
+    result = {
+        "initialize": {"protocolVersion": 1},
+        "_auth/status": {"authenticated": True, "configError": None},
+        "session/new": {"sessionId": "fixture"},
+        "session/prompt": {"stopReason": "end_turn"},
+    }[method]
+    if method == "session/prompt":
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "fixture", "update": {"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "fixture answer"}}}}), flush=True)
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+"""
+    )
+    fake.chmod(0o700)
+    env = {
+        "SAKTI_BLOOD_PLAN_DB": str(database),
+        "SAKTI_BLOOD_VIBE_BIN": str(fake),
+        "SAKTI_BLOOD_VIBE_CWD": str(database.parent),
+    }
+    get = json.dumps(envelope("GET", "/v1/plan")).encode()
+    register = json.dumps(envelope("POST", PROJECTS, {"path": str(checkout)})).encode()
+    with iroh_host(probe, library, database, plan_env=env) as (call, startup):
+        result = call(register)
+        assert result["status"] == 201, result
+        submit = json.dumps(envelope("POST", "/v1/plan/turns", {
+            "request_id": "11111111-1111-4111-8111-111111111111",
+            "text": "Plan this Project", "project_ids": [result["body"]["project_id"]],
+        })).encode()
+        with iroh_subscription(probe, startup, 0) as receive:
+            accepted = call(submit)
+            assert accepted["status"] == 202, accepted
+            assert receive()["event"]["type"] == "turn_started"
+            delta = receive()
+            assert delta["event"] == {"type": "text_delta", "delta": "fixture answer"}
+            terminal = receive()
+            assert terminal["event"]["status"] == "completed", terminal
+        saved = call(get)["body"]
+        assert saved["turns"][0]["assistant_text"] == "fixture answer", saved
+        assert call(submit) == {"status": 200, "body": saved["turns"][0]}
+    with iroh_host(probe, library, database, plan_env=env) as (call, startup):
+        assert call(get) == {"status": 200, "body": saved}
+        with iroh_subscription(probe, startup, delta["seq"]) as receive:
+            assert receive() == terminal
 
 
 def project_store(source, destination):
@@ -531,6 +601,8 @@ def run(host_binary, probe_binary, library, root):
     )
     check_standalone(probe_binary, library, standalone_store, paths["alpha"])
     check_subscription(probe_binary, library, standalone_store, root / "chat.json")
+    plan_database = copy_store(empty_dir, root / "blood-plan") / DB_FILE
+    check_plan(probe_binary, library, plan_database, paths["alpha"])
 
     # The baseline: the same scenarios against a second, fresh Host.
     baseline_dir = root / "host-baseline"

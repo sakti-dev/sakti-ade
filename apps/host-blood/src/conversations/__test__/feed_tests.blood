@@ -1,0 +1,196 @@
+namespace host_blood.conversations
+
+// The subscription seam is exercised with a scripted journal layer, so the projection, the
+// cursor rules, and the resync decision are observable without a database. The fixture layer
+// keeps the development feed working until the durable adapter is wired.
+
+priv fn turns_subscription(kind: str, scope: str, id: str, after_seq: u64) -> Subscription {
+    Subscription {
+        type: kind.clone(),
+        scope: scope.clone(),
+        id: id.clone(),
+        after_seq,
+    }
+}
+
+priv fn turns_captain(after_seq: u64) -> Subscription {
+    turns_subscription("subscribe", "plan", "captain", after_seq)
+}
+
+/// A journal that answers one scripted read.
+priv layer PlanJournal.TurnsScripted: PlanJournal {
+    fn read_after(cursor: u64) -> JournalRead fails { JournalError } {
+        match cursor {
+            0 => .Event(JournalEntry {
+                seq: 1,
+                request_id: "turn-one",
+                ts_ms: 100,
+                event: .TurnStarted,
+            }),
+            1 => .Event(JournalEntry {
+                seq: 2,
+                request_id: "turn-one",
+                ts_ms: 110,
+                event: .TextDelta("hi"),
+            }),
+            2 => .Event(JournalEntry {
+                seq: 3,
+                request_id: "turn-one",
+                ts_ms: 120,
+                event: .TurnFinished { status: "failed", error: .Some("harness_failed") },
+            }),
+            _ => .Current,
+        }
+    }
+}
+
+/// A journal whose cursor is ahead of everything it still covers.
+priv layer PlanJournal.TurnsBehind: PlanJournal {
+    fn read_after(_cursor: u64) -> JournalRead fails { JournalError } {
+        .Resync { head: 7 }
+    }
+}
+
+/// A journal that cannot be read.
+priv layer PlanJournal.TurnsBroken: PlanJournal {
+    fn read_after(_cursor: u64) -> JournalRead fails { JournalError } {
+        fail .Unavailable
+    }
+}
+
+test "poll_journal projects a committed delta into the activity envelope" {
+    provide { PlanJournal.TurnsScripted } {
+        let event = match poll_journal(turns_captain(1), 1) {
+            .Event(frame) => std.json.encode(frame),
+            .Idle => "idle",
+            .InvalidSubscription => "invalid",
+            .Unavailable => "unavailable",
+            .Resync(_) => "resync",
+        }
+        assert event == "{\"seq\":2,\"scope\":\"plan\",\"id\":\"captain\",\"turn_id\":\"turn-one\",\"ts_ms\":110,\"event\":{\"type\":\"text_delta\",\"delta\":\"hi\"}}"
+    }
+}
+
+test "poll_journal preserves turn start and terminal status and error strings" {
+    provide { PlanJournal.TurnsScripted } {
+        let started = match poll_journal(turns_captain(0), 0) {
+            .Event(frame) => std.json.encode(frame),
+            _ => "",
+        }
+        assert started == "{\"seq\":1,\"scope\":\"plan\",\"id\":\"captain\",\"turn_id\":\"turn-one\",\"ts_ms\":100,\"event\":{\"type\":\"turn_started\"}}"
+        let finished = match poll_journal(turns_captain(2), 2) {
+            .Event(frame) => std.json.encode(frame),
+            _ => "",
+        }
+        assert finished == "{\"seq\":3,\"scope\":\"plan\",\"id\":\"captain\",\"turn_id\":\"turn-one\",\"ts_ms\":120,\"event\":{\"type\":\"turn_finished\",\"status\":\"failed\",\"error\":\"harness_failed\"}}"
+    }
+}
+
+test "poll_journal reports idle at the head, resync ahead, and unavailable" {
+    provide { PlanJournal.TurnsScripted } {
+        assert poll_journal(turns_captain(3), 3) is .Idle
+    }
+    provide { PlanJournal.TurnsScripted } {
+        assert poll_journal(turns_captain(9), 9) is .Idle
+    }
+    provide { PlanJournal.TurnsBehind } {
+        let result = poll_journal(turns_captain(9), 9)
+        assert result is .Resync(head) && head == 7
+    }
+    provide { PlanJournal.TurnsBroken } {
+        assert poll_journal(turns_captain(0), 0) is .Unavailable
+    }
+}
+
+test "poll_journal refuses a subscription that is not plan/captain" {
+    provide { PlanJournal.BrokenToProveUnused } {
+        assert poll_journal(turns_subscription("subscribe", "onboarding", "captain", 0), 0) is .InvalidSubscription
+        assert poll_journal(turns_subscription("subscribe", "plan", "leader", 0), 0) is .InvalidSubscription
+        assert poll_journal(turns_subscription("poll", "plan", "captain", 0), 0) is .InvalidSubscription
+    }
+}
+
+/// A journal that always fails, to prove an invalid subscription never reaches the read.
+priv layer PlanJournal.BrokenToProveUnused: PlanJournal {
+    fn read_after(_cursor: u64) -> JournalRead fails { JournalError } {
+        fail .Unavailable
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fixture journal
+// ---------------------------------------------------------------------------------------------
+
+/// Whether the fixture journal refuses this text at this cursor.
+priv fn turns_fixture_refused(text: str, cursor: u64) -> bool {
+    try { let _ = fixture_read(text, cursor)?; false } catch { JournalError.Unavailable => true }
+}
+
+/// Two committed frames plus a terminal outcome, in sequence order.
+priv const TURNS_FIXTURE: str = """
+[{"seq":1,"scope":"plan","id":"captain","turn_id":"turn-one","ts_ms":100,"event":{"type":"turn_started"}},
+ {"seq":2,"scope":"plan","id":"captain","turn_id":"turn-one","ts_ms":110,"event":{"type":"text_delta","delta":"hi"}}]
+"""
+
+test "the fixture journal answers with the entry after the cursor" {
+    let first = fixture_read(TURNS_FIXTURE, 0) ?? assert false
+    match first {
+        .Event(entry) => {
+            assert entry.seq == 1
+            assert entry.request_id == "turn-one"
+            assert entry.ts_ms == 100
+            assert entry.event is .TurnStarted
+        },
+        .Current => assert false,
+        .Resync(_) => assert false,
+    }
+    let second = fixture_read(TURNS_FIXTURE, 1) ?? assert false
+    match second {
+        .Event(entry) => {
+            assert entry.seq == 2
+            assert entry.event is .TextDelta(delta) && delta == "hi"
+        },
+        .Current => assert false,
+        .Resync(_) => assert false,
+    }
+    assert fixture_read(TURNS_FIXTURE, 2)? is .Current
+    let ahead = fixture_read(TURNS_FIXTURE, 9)?
+    match ahead {
+        .Resync(head) => assert head == 2,
+        _ => assert false,
+    }
+}
+
+test "the fixture journal refuses malformed input and a sequence that does not line up" {
+    assert turns_fixture_refused("not json", 0)
+    assert turns_fixture_refused("{\"seq\":1}", 0)
+    assert turns_fixture_refused("""
+[{"seq":7,"scope":"plan","id":"captain","turn_id":"turn-one","ts_ms":100,"event":{"type":"turn_started"}}]
+""", 0)
+    assert turns_fixture_refused("""
+[{"seq":1,"scope":"worker","id":"captain","turn_id":"turn-one","ts_ms":100,"event":{"type":"turn_started"}}]
+""", 0)
+}
+
+test "poll reads the fixture journal named by the environment" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let dir = std.test.TempDir.with_prefix("host-feed")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("activity.json")?
+        std.sys.write_text(path, TURNS_FIXTURE)?
+        std.sys.Env.Test.set("SAKTI_BLOOD_CHAT_FIXTURE", path)
+        let resumed = match poll(turns_captain(1), 1) {
+            .Event(frame) => std.json.encode(frame),
+            _ => "",
+        }
+        assert resumed == "{\"seq\":2,\"scope\":\"plan\",\"id\":\"captain\",\"turn_id\":\"turn-one\",\"ts_ms\":110,\"event\":{\"type\":\"text_delta\",\"delta\":\"hi\"}}"
+        assert poll(turns_captain(2), 2) is .Idle
+        let ahead = poll(turns_captain(9), 9)
+        match ahead {
+            .Resync(head) => assert head == 2,
+            _ => assert false,
+        }
+        std.sys.Env.Test.unset("SAKTI_BLOOD_CHAT_FIXTURE")
+        assert poll(turns_captain(0), 0) is .Unavailable
+    }
+}

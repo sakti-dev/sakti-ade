@@ -8,12 +8,28 @@ pub struct Subscription {
     pub after_seq: u64,
 }
 
+/// One activity envelope's `event`, in the shape the Rust Host writes it.
+///
+/// The wire form is internally tagged: `{"type":"text_delta","delta":"…"}`,
+/// `{"type":"turn_started"}`, and `{"type":"turn_finished","status":"completed"}`. A terminal
+/// event keeps the original status and error strings, so `failed` carries its error code and a
+/// clean turn omits `error` entirely.
 @derive(std.Json)
-pub struct TextDelta {
-    pub type: str,
-    pub delta: str,
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum Event {
+    TurnStarted,
+    TextDelta { delta: str },
+    TurnFinished {
+        status: str,
+        @std.Json(omit_empty)
+        error: Option<str> = .None,
+    },
 }
 
+/// One frame of the `plan/captain` activity stream.
+///
+/// `seq` is the journal sequence the frame commits. A subscriber advances its cursor only after
+/// it has produced the frame, so a reconnect can resume from the last applied sequence.
 @derive(std.Json)
 pub struct Activity {
     pub seq: u64,
@@ -21,33 +37,132 @@ pub struct Activity {
     pub id: str,
     pub turn_id: str,
     pub ts_ms: u64,
-    pub event: TextDelta,
+    pub event: Event,
 }
 
+/// The answer to one bounded subscription read.
 pub enum PollResult {
+    /// The cursor is at the journal head.
     Idle,
+    /// The next committed frame, strictly after the cursor.
     Event(Activity),
+    /// The subscription does not name `subscribe` on `plan/captain`.
     InvalidSubscription,
+    /// The journal could not be read.
     Unavailable,
+    /// The cursor is ahead of the head, or the history after it is gone. Reload the HTTP
+    /// projection and resubscribe; `head` is the highest sequence the journal still covers.
     Resync(u64),
 }
 
-// This adapter reads a private, atomically replaced fixture for plan/captain.
-pub fn poll(subscription: Subscription, cursor: u64) -> PollResult needs { std.sys.Env, std.sys.Fs } {
-    if subscription.type != "subscribe" || subscription.scope != "plan" || subscription.id != "captain" {
+/// Read the next committed journal entry, projected into an activity envelope.
+///
+/// This is the subscription seam: the durable journal decides what is committed and when a
+/// cursor must resync, and this layer owns the wire projection and the subscription check.
+pub fn poll_journal(subscription: Subscription, cursor: u64) -> PollResult needs { PlanJournal } {
+    if subscription.type != "subscribe" || subscription.scope != PLAN_SCOPE || subscription.id != CAPTAIN_ID {
         return .InvalidSubscription
     }
-    let path = std.sys.Env.var("SAKTI_BLOOD_CHAT_FIXTURE") ?? return .Unavailable
-    let text = std.sys.Fs.read_text(path) ?? return .Unavailable
-    if text.len() > 65536 { return .Unavailable }
-    let events = std.json.decode<Vec<Activity>>(text) ?? return .Unavailable
-    if events.len() > 256 { return .Unavailable }
-    let head = events.len()
-    if cursor > head { return .Resync(head) }
-    if cursor == head { return .Idle }
-    let event = events[cursor]
-    if event.seq != cursor + 1 || event.scope != subscription.scope || event.id != subscription.id || event.event.type != "text_delta" {
-        return .Unavailable
+    let next = match try PlanJournal.read_after(cursor) {
+        .Ok(read) => read,
+        .Err(_) => return .Unavailable,
     }
-    .Event(event.clone())
+    match next {
+        .Current => .Idle,
+        .Event(entry) => .Event(activity(entry)),
+        .Resync { head } => .Resync(head),
+    }
+}
+
+/// Read the next frame from the private fixture journal.
+///
+/// This keeps the fixture-backed subscription usable until the durable adapter is wired: the
+/// transport can provide [[PlanJournal.Fixture]] instead of the SQLite journal, and everything
+/// above the seam — subscription validation, cursor rules, and the wire projection — is shared.
+pub fn poll(subscription: Subscription, cursor: u64) -> PollResult needs { std.sys.Env, std.sys.Fs } {
+    provide { PlanJournal.Fixture } { poll_journal(subscription, cursor) }
+}
+
+/// A [[PlanJournal]] over an atomically replaced fixture file.
+///
+/// The file holds one JSON array of activity envelopes, in sequence order. It is test and
+/// development input only: it never holds real Host data, and the durable adapter replaces it.
+/// A missing file, a malformed one, or a sequence that does not line up is unavailable.
+pub layer PlanJournal.Fixture: PlanJournal needs { std.sys.Env, std.sys.Fs } {
+    fn read_after(cursor: u64) -> JournalRead fails { JournalError } {
+        let .Some(path) = std.sys.Env.var("SAKTI_BLOOD_CHAT_FIXTURE") else { fail .Unavailable }
+        let text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => fail .Unavailable,
+            std.Malformed { .. } => fail .Unavailable,
+        }
+        fixture_read(text, cursor)?
+    }
+}
+
+/// Decode fixture text and answer with the entry strictly after `cursor`.
+priv fn fixture_read(text: str, cursor: u64) -> JournalRead fails { JournalError } {
+    if text.len() > 65536 {
+        fail .Unavailable
+    }
+    let .Ok(events) = try std.json.decode<Vec<Activity>>(text) else {
+        fail .Unavailable
+    }
+    if events.len() > 256 {
+        fail .Unavailable
+    }
+    let head = events.len()
+    if cursor > head {
+        return .Resync { head }
+    }
+    if cursor == head {
+        return .Current
+    }
+    let .Some(event) = events.get_view(cursor) else {
+        fail .Unavailable
+    }
+    if event.seq != cursor + 1 || event.scope != PLAN_SCOPE || event.id != CAPTAIN_ID {
+        fail .Unavailable
+    }
+    .Event(JournalEntry {
+        seq: event.seq,
+        request_id: event.turn_id.clone(),
+        ts_ms: event.ts_ms,
+        event: journal_event(event.event),
+    })
+}
+
+/// Project a committed journal entry into the wire envelope.
+priv fn activity(entry: JournalEntry) -> Activity {
+    Activity {
+        seq: entry.seq,
+        scope: PLAN_SCOPE,
+        id: CAPTAIN_ID,
+        turn_id: entry.request_id.clone(),
+        ts_ms: entry.ts_ms,
+        event: event_wire(entry.event),
+    }
+}
+
+/// Project a journal event into its wire form.
+priv fn event_wire(event: JournalEvent) -> Event {
+    match event {
+        .TurnStarted => .TurnStarted,
+        .TextDelta(delta) => .TextDelta { delta: delta.clone() },
+        .TurnFinished { status, error } => .TurnFinished {
+            status: status.clone(),
+            error: error.clone(),
+        },
+    }
+}
+
+/// Read an envelope's event back as a journal event.
+priv fn journal_event(event: Event) -> JournalEvent {
+    match event {
+        .TurnStarted => .TurnStarted,
+        .TextDelta { delta } => .TextDelta(delta.clone()),
+        .TurnFinished { status, error } => .TurnFinished {
+            status: status.clone(),
+            error: error.clone(),
+        },
+    }
 }

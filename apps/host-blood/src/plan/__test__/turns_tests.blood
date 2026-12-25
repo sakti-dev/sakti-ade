@@ -1,0 +1,1239 @@
+namespace host_blood.plan
+
+// The Plan turn coordinator is exercised against two deterministic layers: an in-memory Store
+// that follows the same interface as SQLite, and a scripted Agent Adapter. The layers borrow
+// their state so a test can still read the committed transcript and the adapter's observations
+// after a `provide` block ends. Every local name here is prefixed `turns` to stay distinct from
+// the SQLite and Project fixtures that share this namespace.
+
+priv const TURNS_REQ_1: str = "11111111-1111-4111-8111-111111111111"
+priv const TURNS_REQ_2: str = "22222222-2222-4222-8222-222222222222"
+priv const TURNS_REQ_3: str = "33333333-3333-4333-8333-333333333333"
+priv const TURNS_REQ_4: str = "44444444-4444-4444-8444-444444444444"
+priv const TURNS_REQ_MIXED: str = "abcdef01-2345-4678-9abc-def012345678"
+
+priv const TURNS_PROJ_A: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const TURNS_PROJ_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const TURNS_PROJ_C: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+
+priv const TURNS_AGENT: str = "vibe"
+
+// ---------------------------------------------------------------------------------------------
+// In-memory Plan Store
+// ---------------------------------------------------------------------------------------------
+
+/// The Store's committed state, plus the storage faults a test can inject.
+///
+/// A fault is either *uncertain* (the write commits and the acknowledgement is lost) or *lost*
+/// (the write does not commit and the failure is reported). Both are real SQLite outcomes, and
+/// the coordinator has to tell them apart by reading the transcript again.
+priv struct TurnsMemoryState {
+    pub turns: Vec<Turn>,
+    pub cursor: u64,
+    pub appends: u64,
+    pub finishes: u64,
+    /// The 1-based index of the append (or finish) that commits and then reports failure.
+    pub uncertain_appends: u64,
+    /// The 1-based index of the append (or finish) that fails without committing.
+    pub lost_appends: u64,
+    pub uncertain_finishes: u64,
+    pub lost_finishes: u64,
+}
+
+priv fn turns_store_new() -> std.sync.Shared<std.sync.Mutex<TurnsMemoryState>> {
+    std.sync.Shared.new_mutex(TurnsMemoryState {
+        turns: [],
+        cursor: 0,
+        appends: 0,
+        finishes: 0,
+        uncertain_appends: 0,
+        lost_appends: 0,
+        uncertain_finishes: 0,
+        lost_finishes: 0,
+    })
+}
+
+priv fn turns_faults(store: std.sync.Shared<std.sync.Mutex<TurnsMemoryState>>, uncertain_appends: u64, lost_appends: u64, uncertain_finishes: u64, lost_finishes: u64) {
+    std.sync.Shared.with_mutex(store) { mut state =>
+        state.uncertain_appends = uncertain_appends
+        state.lost_appends = lost_appends
+        state.uncertain_finishes = uncertain_finishes
+        state.lost_finishes = lost_finishes
+    }
+}
+
+priv fn turns_state(store: std.sync.Shared<std.sync.Mutex<TurnsMemoryState>>) -> TurnsMemoryState {
+    std.sync.Shared.with_mutex(store) { mut state => state.clone() }
+}
+
+priv fn turns_cursor(store: std.sync.Shared<std.sync.Mutex<TurnsMemoryState>>) -> u64 {
+    turns_state(store).cursor
+}
+
+priv fn turns_turn_count(store: std.sync.Shared<std.sync.Mutex<TurnsMemoryState>>) -> u64 {
+    turns_state(store).turns.len()
+}
+
+/// The assistant text of the first committed turn, or `""` when there is none.
+priv fn turns_first_text(store: std.sync.Shared<std.sync.Mutex<TurnsMemoryState>>) -> str {
+    for turn in turns_state(store).turns {
+        return turn.assistant_text.clone()
+    }
+    ""
+}
+
+/// The terminal outcome of the first committed turn.
+priv fn turns_first_terminal(store: std.sync.Shared<std.sync.Mutex<TurnsMemoryState>>) -> Option<Terminal> {
+    for turn in turns_state(store).turns {
+        return turn.terminal.clone()
+    }
+    .None
+}
+
+/// The Project scope of the first committed turn.
+priv fn turns_first_scope(store: std.sync.Shared<std.sync.Mutex<TurnsMemoryState>>) -> Vec<ProjectScope> {
+    for turn in turns_state(store).turns {
+        return turn.project_scope.clone()
+    }
+    []
+}
+
+/// The effective selection of the first committed turn.
+priv fn turns_first_selection(store: std.sync.Shared<std.sync.Mutex<TurnsMemoryState>>) -> Option<host_blood.agents.Selection> {
+    for turn in turns_state(store).turns {
+        return .Some(turn.effective_selection.clone())
+    }
+    .None
+}
+
+priv fn turns_find(state: TurnsMemoryState, request_id: str) -> Option<Turn> {
+    for turn in state.turns {
+        if turn.submission.request_id == request_id {
+            return .Some(turn.clone())
+        }
+    }
+    .None
+}
+
+priv fn turns_running(state: TurnsMemoryState) -> bool {
+    for turn in state.turns {
+        if turn.terminal is .None {
+            return true
+        }
+    }
+    false
+}
+
+priv fn turns_matches(saved: Turn, submission: Submission) -> bool {
+    saved.submission.text == submission.text
+        && saved.submission.project_ids == submission.project_ids
+        && saved.submission.agent_selection == submission.agent_selection
+}
+
+priv fn turns_snapshot(state: TurnsMemoryState) -> Snapshot {
+    Snapshot {
+        turns: state.turns.clone(),
+        cursor: state.cursor,
+    }
+}
+
+priv fn turns_accept(mut state: TurnsMemoryState, submission: Submission, scope: Vec<ProjectScope>, effective: host_blood.agents.Selection) -> Acceptance fails { StoreError } {
+    let saved = turns_find(state, submission.request_id)
+    let .Some(existing) = saved else {
+        return turns_accept_new(mut state, submission, scope, effective)?
+    }
+    if !turns_matches(existing, submission) {
+        fail .RequestIdConflict
+    }
+    .Existing(existing)
+}
+
+priv fn turns_accept_new(mut state: TurnsMemoryState, submission: Submission, scope: Vec<ProjectScope>, effective: host_blood.agents.Selection) -> Acceptance fails { StoreError } {
+    if turns_running(state) {
+        fail .TurnInProgress
+    }
+    let turn = Turn {
+        submission: submission.clone(),
+        assistant_text: "",
+        project_scope: scope.clone(),
+        effective_selection: effective.clone(),
+        terminal: .None,
+    }
+    state.cursor += 1
+    state.turns.push(turn.clone())
+    .Created(turn)
+}
+
+/// Rebuild the transcript with `request_id`'s assistant text extended by `delta`.
+priv fn turns_append(mut state: TurnsMemoryState, request_id: str, delta: str) -> () fails { StoreError } {
+    state.appends += 1
+    if state.lost_appends == state.appends {
+        fail .Unavailable
+    }
+    let uncertain = state.uncertain_appends == state.appends
+    let rebuilt: Vec<Turn> = []
+    let found = false
+    for turn in state.turns {
+        if turn.submission.request_id == request_id {
+            if turn.terminal is .Some(_) {
+                fail .StaleTurn
+            }
+            found = true
+            let text = turn.assistant_text.clone()
+            text.push(delta)
+            rebuilt.push(Turn {
+                submission: turn.submission.clone(),
+                assistant_text: text,
+                project_scope: turn.project_scope.clone(),
+                effective_selection: turn.effective_selection.clone(),
+                terminal: turn.terminal.clone(),
+            })
+        } else {
+            rebuilt.push(turn.clone())
+        }
+    }
+    if !found {
+        fail .StaleTurn
+    }
+    state.turns = rebuilt
+    state.cursor += 1
+    if uncertain {
+        fail .Unavailable
+    }
+}
+
+/// Rebuild the transcript with `request_id` moved to `terminal`.
+priv fn turns_finish(mut state: TurnsMemoryState, request_id: str, terminal: Terminal) -> () fails { StoreError } {
+    state.finishes += 1
+    if state.lost_finishes == state.finishes {
+        fail .Unavailable
+    }
+    let uncertain = state.uncertain_finishes == state.finishes
+    let rebuilt: Vec<Turn> = []
+    let found = false
+    for turn in state.turns {
+        if turn.submission.request_id == request_id {
+            if turn.terminal is .Some(_) {
+                fail .StaleTurn
+            }
+            found = true
+            rebuilt.push(Turn {
+                submission: turn.submission.clone(),
+                assistant_text: turn.assistant_text.clone(),
+                project_scope: turn.project_scope.clone(),
+                effective_selection: turn.effective_selection.clone(),
+                terminal: .Some(terminal.clone()),
+            })
+        } else {
+            rebuilt.push(turn.clone())
+        }
+    }
+    if !found {
+        fail .StaleTurn
+    }
+    state.turns = rebuilt
+    state.cursor += 1
+    if uncertain {
+        fail .Unavailable
+    }
+}
+
+/// End every unfinished turn, as startup recovery does.
+priv fn turns_recover(mut state: TurnsMemoryState) -> () {
+    let rebuilt: Vec<Turn> = []
+    let interrupted: u64 = 0
+    for turn in state.turns {
+        if turn.terminal is .None {
+            interrupted += 1
+            rebuilt.push(Turn {
+                submission: turn.submission.clone(),
+                assistant_text: turn.assistant_text.clone(),
+                project_scope: turn.project_scope.clone(),
+                effective_selection: turn.effective_selection.clone(),
+                terminal: .Some(Terminal.Interrupted),
+            })
+        } else {
+            rebuilt.push(turn.clone())
+        }
+    }
+    state.turns = rebuilt
+    state.cursor += interrupted
+}
+
+priv layer Store.TurnsMemory(cell: view std.sync.Shared<std.sync.Mutex<TurnsMemoryState>>): Store {
+    fn snapshot() -> Snapshot fails { StoreError } {
+        std.sync.Shared.with_mutex(cell) { state => turns_snapshot(state) }
+    }
+
+    fn find(request_id: str) -> Option<Turn> fails { StoreError } {
+        std.sync.Shared.with_mutex(cell) { state => turns_find(state, request_id) }
+    }
+
+    fn accept(submission: Submission, scope: Vec<ProjectScope>, effective_selection: host_blood.agents.Selection, _ts_ms: u64) -> Acceptance fails { StoreError } {
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            turns_accept(mut state, submission, scope, effective_selection)?
+        }
+    }
+
+    fn append_text(request_id: str, delta: str, _ts_ms: u64) fails { StoreError } {
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            turns_append(mut state, request_id, delta)?
+        }
+    }
+
+    fn finish(request_id: str, terminal: Terminal, _ts_ms: u64) fails { StoreError } {
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            turns_finish(mut state, request_id, terminal)?
+        }
+    }
+
+    fn recover(_ts_ms: u64) {
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            turns_recover(mut state)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deterministic Agent Adapter
+// ---------------------------------------------------------------------------------------------
+
+/// One scripted read, in order. The script ends as completed once it is exhausted.
+priv enum TurnsAction {
+    Pending,
+    Delta(str),
+    Complete,
+    Fail(host_blood.agents.AdapterError),
+}
+
+priv struct TurnsScript {
+    pub actions: Vec<TurnsAction>,
+    pub at: u64,
+    pub resolve_fails: bool,
+    pub start_fails: bool,
+    /// What `resolve` answers. `.None` echoes the requested selection unchanged.
+    pub effective: Option<host_blood.agents.Selection>,
+    pub requests: Vec<host_blood.agents.RunRequest>,
+    pub waits: Vec<u64>,
+    pub closed: Vec<str>,
+}
+
+priv fn turns_adapter_new(actions: Vec<TurnsAction>) -> std.sync.Shared<std.sync.Mutex<TurnsScript>> {
+    std.sync.Shared.new_mutex(TurnsScript {
+        actions: actions.clone(),
+        at: 0,
+        resolve_fails: false,
+        start_fails: false,
+        effective: .None,
+        requests: [],
+        waits: [],
+        closed: [],
+    })
+}
+
+/// An adapter that resolves to a configuration the request did not name.
+priv fn turns_adapter_effective(effective: host_blood.agents.Selection) -> std.sync.Shared<std.sync.Mutex<TurnsScript>> {
+    let cell = turns_adapter_new([])
+    std.sync.Shared.with_mutex(cell) { mut state =>
+        state.effective = .Some(effective.clone())
+    }
+    cell
+}
+
+priv fn turns_adapter_failing_start() -> std.sync.Shared<std.sync.Mutex<TurnsScript>> {
+    let cell = turns_adapter_new([])
+    std.sync.Shared.with_mutex(cell) { mut state =>
+        state.start_fails = true
+    }
+    cell
+}
+
+priv fn turns_adapter_failing_resolve() -> std.sync.Shared<std.sync.Mutex<TurnsScript>> {
+    let cell = turns_adapter_new([])
+    std.sync.Shared.with_mutex(cell) { mut state =>
+        state.resolve_fails = true
+    }
+    cell
+}
+
+priv fn turns_script_state(adapter: std.sync.Shared<std.sync.Mutex<TurnsScript>>) -> TurnsScript {
+    std.sync.Shared.with_mutex(adapter) { mut state => state.clone() }
+}
+
+priv fn turns_script_starts(adapter: std.sync.Shared<std.sync.Mutex<TurnsScript>>) -> u64 {
+    turns_script_state(adapter).requests.len()
+}
+
+priv fn turns_script_closes(adapter: std.sync.Shared<std.sync.Mutex<TurnsScript>>) -> u64 {
+    turns_script_state(adapter).closed.len()
+}
+
+/// The run request the adapter was started with.
+priv fn turns_script_request(adapter: std.sync.Shared<std.sync.Mutex<TurnsScript>>) -> Option<host_blood.agents.RunRequest> {
+    for request in turns_script_state(adapter).requests {
+        return .Some(request.clone())
+    }
+    .None
+}
+
+/// The wait each `next` read was given.
+priv fn turns_script_waits(adapter: std.sync.Shared<std.sync.Mutex<TurnsScript>>) -> Vec<u64> {
+    turns_script_state(adapter).waits.clone()
+}
+
+/// The scripted read a `next` call pulls, decided under the lock and interpreted outside it.
+priv enum TurnsPull {
+    UnknownRun,
+    Done,
+    Action(TurnsAction),
+}
+
+priv fn turns_script_resolve(cell: std.sync.Shared<std.sync.Mutex<TurnsScript>>, selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+    let (rejects, effective) = std.sync.Shared.with_mutex(cell) { mut state =>
+        (state.resolve_fails, state.effective.clone())
+    }
+    if rejects {
+        fail .Unavailable
+    }
+    match effective {
+        .Some(effective) => effective,
+        .None => selection.clone(),
+    }
+}
+
+priv fn turns_script_start(cell: std.sync.Shared<std.sync.Mutex<TurnsScript>>, request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+    let rejects = std.sync.Shared.with_mutex(cell) { mut state => state.start_fails }
+    if rejects {
+        fail .Unavailable
+    }
+    std.sync.Shared.with_mutex(cell) { mut state =>
+        state.requests.push(request.clone())
+    }
+    "run-scripted"
+}
+
+priv fn turns_script_next(cell: std.sync.Shared<std.sync.Mutex<TurnsScript>>, run_id: str, wait_ms: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+    let pulled = std.sync.Shared.with_mutex(cell) { mut state =>
+        turns_script_pull(mut state, run_id, wait_ms)
+    }
+    match pulled {
+        .UnknownRun => fail .Failed,
+        .Done => .Completed,
+        .Action(action) => match action {
+            .Pending => .Pending,
+            .Delta(text) => .TextDelta(text.clone()),
+            .Complete => .Completed,
+            .Fail(error) => fail error,
+        },
+    }
+}
+
+priv fn turns_script_pull(mut state: TurnsScript, run_id: str, wait_ms: u64) -> TurnsPull {
+    if run_id != "run-scripted" {
+        return .UnknownRun
+    }
+    state.waits.push(wait_ms)
+    if state.at >= state.actions.len() {
+        return .Done
+    }
+    let .Some(action) = state.actions.get_cloned(state.at) else {
+        return .Done
+    }
+    state.at += 1
+    .Action(action)
+}
+
+priv fn turns_script_close(cell: std.sync.Shared<std.sync.Mutex<TurnsScript>>, run_id: str) {
+    std.sync.Shared.with_mutex(cell) { mut state =>
+        state.closed.push(run_id.clone())
+    }
+}
+
+priv layer host_blood.agents.Adapter.TurnsScripted(cell: view std.sync.Shared<std.sync.Mutex<TurnsScript>>): host_blood.agents.Adapter {
+    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+        turns_script_resolve(cell, selection)?
+    }
+
+    fn start(request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+        turns_script_start(cell, request)?
+    }
+
+    fn next(run_id: str, wait_ms: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+        turns_script_next(cell, run_id, wait_ms)?
+    }
+
+    fn close(run_id: str) {
+        turns_script_close(cell, run_id)
+    }
+}
+
+/// An adapter that refuses every operation, to prove a path never asks for availability.
+priv layer host_blood.agents.Adapter.TurnsUnused: host_blood.agents.Adapter {
+    fn resolve(_selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+        fail .Unavailable
+    }
+
+    fn start(_request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+        fail .Unavailable
+    }
+
+    fn next(_run_id: str, _wait_ms: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+        fail .Unavailable
+    }
+
+    fn close(_run_id: str) fails { host_blood.agents.AdapterError } {
+        fail .Unavailable
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Project registry fixtures
+// ---------------------------------------------------------------------------------------------
+
+priv struct TurnsRegistryFixture {
+    pub projects: Vec<host_blood.projects.Project>,
+    pub unavailable: bool,
+}
+
+/// The default registry, deliberately listed in reverse canonical order: Plan scope must sort.
+priv fn turns_registry_new() -> std.sync.Shared<std.sync.Mutex<TurnsRegistryFixture>> {
+    std.sync.Shared.new_mutex(TurnsRegistryFixture {
+        projects: [
+            host_blood.projects.Project { project_id: TURNS_PROJ_C, name: "Gamma", root_path: "/work/gamma" },
+            host_blood.projects.Project { project_id: TURNS_PROJ_A, name: "Alpha", root_path: "/work/alpha" },
+        ],
+        unavailable: false,
+    })
+}
+
+/// A registry that holds nothing, so any selected Project is unknown.
+priv fn turns_registry_empty() -> std.sync.Shared<std.sync.Mutex<TurnsRegistryFixture>> {
+    std.sync.Shared.new_mutex(TurnsRegistryFixture { projects: [], unavailable: false })
+}
+
+/// A registry whose Store cannot be read.
+priv fn turns_registry_down() -> std.sync.Shared<std.sync.Mutex<TurnsRegistryFixture>> {
+    std.sync.Shared.new_mutex(TurnsRegistryFixture { projects: [], unavailable: true })
+}
+
+priv fn turns_registry_list(cell: std.sync.Shared<std.sync.Mutex<TurnsRegistryFixture>>) -> Vec<host_blood.projects.Project> fails { host_blood.projects.ProjectError } {
+    let (unavailable, projects) = std.sync.Shared.with_mutex(cell) { mut state =>
+        (state.unavailable, state.projects.clone())
+    }
+    if unavailable {
+        fail .StoreUnavailable
+    }
+    projects
+}
+
+priv layer host_blood.projects.Store.TurnsRegistry(cell: view std.sync.Shared<std.sync.Mutex<TurnsRegistryFixture>>): host_blood.projects.Store {
+    fn list() -> host_blood.projects.Snapshot fails { host_blood.projects.ProjectError } {
+        host_blood.projects.Snapshot { projects: turns_registry_list(cell)? }
+    }
+
+    fn register(_checkout: host_blood.projects.Checkout, _project_id: str) -> host_blood.projects.Registration fails { host_blood.projects.ProjectError } {
+        fail .InvalidCheckout
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures and small helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn turns_submission(request_id: str, text: str, project_ids: Vec<str>) -> Submission {
+    Submission {
+        request_id: request_id.clone(),
+        text: text.clone(),
+        project_ids: project_ids.clone(),
+        agent_selection: .None,
+    }
+}
+
+priv fn turns_selection(agent_id: str) -> host_blood.agents.Selection {
+    host_blood.agents.Selection {
+        configuration: host_blood.agents.Configuration {
+            agent_id: agent_id.clone(),
+            model: .None,
+        },
+        profile_id: .None,
+    }
+}
+
+/// The effective configuration the scripted adapter answers with.
+priv fn turns_effective() -> host_blood.agents.Selection {
+    host_blood.agents.Selection {
+        configuration: host_blood.agents.Configuration {
+            agent_id: TURNS_AGENT.clone(),
+            model: .Some("resolved-model"),
+        },
+        profile_id: .None,
+    }
+}
+
+priv fn turns_accepted_created(accepted: Acceptance) -> bool {
+    accepted is .Created(_)
+}
+
+/// The committed turn behind an acceptance, whichever kind it is.
+priv fn turns_accepted_turn(accepted: Acceptance) -> Turn {
+    match accepted {
+        .Created(turn) => turn.clone(),
+        .Existing(turn) => turn.clone(),
+    }
+}
+
+priv fn turns_submit_error(outcome: Result<Acceptance, SubmitError>, expected: SubmitError) -> bool {
+    match outcome {
+        .Err(error) => error == expected,
+        .Ok(_) => false,
+    }
+}
+
+priv fn turns_begin_error(outcome: Result<Started, RunError>, expected: RunError) -> bool {
+    match outcome {
+        .Err(error) => error == expected,
+        .Ok(_) => false,
+    }
+}
+
+priv fn turns_submit(store: std.sync.Shared<std.sync.Mutex<TurnsMemoryState>>, adapter: std.sync.Shared<std.sync.Mutex<TurnsScript>>, registry: std.sync.Shared<std.sync.Mutex<TurnsRegistryFixture>>, configured: Option<host_blood.agents.Selection>, input: Submission) -> Result<Acceptance, SubmitError> {
+    provide {
+        Store.TurnsMemory(store),
+        host_blood.projects.Store.TurnsRegistry(registry),
+        host_blood.agents.Adapter.TurnsScripted(adapter),
+        std.sys.Clock.Fixed,
+    } {
+        try submit(configured, input)
+    }
+}
+
+priv fn turns_begin(store: std.sync.Shared<std.sync.Mutex<TurnsMemoryState>>, adapter: std.sync.Shared<std.sync.Mutex<TurnsScript>>, request_id: str) -> Result<Started, RunError> {
+    provide {
+        Store.TurnsMemory(store),
+        host_blood.agents.Adapter.TurnsScripted(adapter),
+        std.sys.Clock.Fixed,
+    } {
+        try begin(request_id)
+    }
+}
+
+priv fn turns_drive(store: std.sync.Shared<std.sync.Mutex<TurnsMemoryState>>, adapter: std.sync.Shared<std.sync.Mutex<TurnsScript>>, request_id: str) -> Result<Step, RunError> {
+    provide {
+        Store.TurnsMemory(store),
+        host_blood.agents.Adapter.TurnsScripted(adapter),
+        std.sys.Clock.Fixed,
+    } {
+        try drive(request_id, 5)
+    }
+}
+
+priv fn turns_abort(store: std.sync.Shared<std.sync.Mutex<TurnsMemoryState>>, adapter: std.sync.Shared<std.sync.Mutex<TurnsScript>>, request_id: str) -> Result<Step, RunError> {
+    provide {
+        Store.TurnsMemory(store),
+        host_blood.agents.Adapter.TurnsScripted(adapter),
+        std.sys.Clock.Fixed,
+    } {
+        match try begin(request_id) {
+            .Ok(.Running(run)) => .Ok(abort(run)),
+            .Ok(.Finished(terminal)) => .Ok(.Finished(terminal)),
+            .Err(error) => .Err(error),
+        }
+    }
+}
+
+/// Commit one completed turn through the coordinator's own admission path.
+priv fn turns_seed_completed(store: std.sync.Shared<std.sync.Mutex<TurnsMemoryState>>, adapter: std.sync.Shared<std.sync.Mutex<TurnsScript>>, registry: std.sync.Shared<std.sync.Mutex<TurnsRegistryFixture>>, request_id: str, text: str, project_ids: Vec<str>, answer: str) -> () fails { SubmitError, StoreError } {
+    let accepted = turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(request_id, text, project_ids))?
+    let turn = turns_accepted_turn(accepted)
+    provide { Store.TurnsMemory(store), std.sys.Clock.Fixed } {
+        Store.append_text(turn.submission.request_id, answer, 1)?
+        Store.finish(turn.submission.request_id, Terminal.Completed, 2)?
+    }
+}
+
+priv fn turns_step_pending(step: Step) -> bool {
+    step is .Pending
+}
+
+priv fn turns_step_delta(step: Step, expected: str) -> bool {
+    match step {
+        .Delta(delta) => delta == expected,
+        _ => false,
+    }
+}
+
+priv fn turns_step_completed(step: Step) -> bool {
+    match step {
+        .Finished(terminal) => terminal is .Completed,
+        _ => false,
+    }
+}
+
+priv fn turns_step_interrupted(step: Step) -> bool {
+    match step {
+        .Finished(terminal) => terminal is .Interrupted,
+        _ => false,
+    }
+}
+
+/// The failure code of a finished step, or `.None` when it did not finish as a failure.
+priv fn turns_step_failure(step: Step) -> Option<TurnFailure> {
+    match step {
+        .Finished(.Failed { code, project_id: _ }) => .Some(code),
+        _ => .None,
+    }
+}
+
+priv fn turns_step_unavailable(step: Step) -> bool {
+    step is .Unavailable
+}
+
+/// A message of `count` UTF-8 bytes.
+priv fn turns_grown(count: u64) -> str {
+    let text = "x"
+    for i in 1..count {
+        text.push("x")
+    }
+    text
+}
+
+// ---------------------------------------------------------------------------------------------
+// Submission
+// ---------------------------------------------------------------------------------------------
+
+test "submit canonicalizes the request and freezes the adapter's effective selection" {
+    let store = turns_store_new()
+    defer std.sync.Shared.release_mutex(move store)
+    let registry = turns_registry_new()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = turns_adapter_effective(turns_effective())
+    defer std.sync.Shared.release_mutex(move adapter)
+    let accepted = turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), Submission {
+        request_id: "ABCDEF01-2345-4678-9ABC-DEF012345678",
+        text: "  keep my text  ",
+        project_ids: [TURNS_PROJ_C.clone(), TURNS_PROJ_A.clone(), TURNS_PROJ_C.clone()],
+        agent_selection: .None,
+    })?
+    assert turns_accepted_created(accepted)
+    let turn = turns_accepted_turn(accepted)
+    assert turn.submission.request_id == TURNS_REQ_MIXED
+    assert turn.submission.text == "  keep my text  "
+    assert turn.submission.project_ids == [TURNS_PROJ_A, TURNS_PROJ_C]
+    assert turn.project_scope.len() == 2
+    assert turn.project_scope[0].project_id == TURNS_PROJ_A
+    assert turn.project_scope[0].name == "Alpha"
+    assert turn.project_scope[0].commit is .None
+    assert turn.project_scope[1].project_id == TURNS_PROJ_C
+    assert turn.project_scope[1].name == "Gamma"
+    assert turn.assistant_text == ""
+    assert turn.terminal is .None
+    assert turns_turn_count(store) == 1
+    assert turns_first_selection(store) is .Some(effective) && effective.configuration.model is .Some(model) && model == "resolved-model"
+    assert turns_script_starts(adapter) == 0
+}
+
+test "submit replays an equivalent duplicate without consulting availability" {
+    let store = turns_store_new()
+    defer std.sync.Shared.release_mutex(move store)
+    let registry = turns_registry_new()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = turns_adapter_new([])
+    defer std.sync.Shared.release_mutex(move adapter)
+    let first = turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "plan it", [TURNS_PROJ_A.clone(), TURNS_PROJ_C.clone()]))?
+    assert turns_accepted_created(first)
+    provide { Store.TurnsMemory(store), std.sys.Clock.Fixed } {
+        Store.finish(TURNS_REQ_1, Terminal.Completed, 9)?
+    }
+    // A retry may respell the IDs and still replay, with a registry that cannot be read and an
+    // adapter that refuses everything: neither is consulted for a committed request ID.
+    let down = turns_registry_down()
+    defer std.sync.Shared.release_mutex(move down)
+    provide {
+        Store.TurnsMemory(store),
+        host_blood.projects.Store.TurnsRegistry(down),
+        host_blood.agents.Adapter.TurnsUnused,
+        std.sys.Clock.Fixed,
+    } {
+        let again = submit(.None, turns_submission(TURNS_REQ_1, "plan it", [TURNS_PROJ_C.clone(), TURNS_PROJ_A.clone()]))?
+        assert !turns_accepted_created(again)
+        let turn = turns_accepted_turn(again)
+        assert turn.terminal is .Some(.Completed)
+        assert turn.submission.project_ids == [TURNS_PROJ_A, TURNS_PROJ_C]
+    }
+    assert turns_turn_count(store) == 1
+}
+
+test "submit rejects a conflicting duplicate on text, scope, or selection" {
+    let store = turns_store_new()
+    defer std.sync.Shared.release_mutex(move store)
+    let registry = turns_registry_new()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = turns_adapter_new([])
+    defer std.sync.Shared.release_mutex(move adapter)
+    let accepted = turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "plan it", [TURNS_PROJ_A.clone()]))?
+    assert turns_accepted_created(accepted)
+    assert turns_submit_error(
+        turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "plan it twice", [TURNS_PROJ_A.clone()])),
+        .RequestIdConflict,
+    )
+    assert turns_submit_error(
+        turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "plan it", [TURNS_PROJ_A.clone(), TURNS_PROJ_C.clone()])),
+        .RequestIdConflict,
+    )
+    let selected = Submission {
+        request_id: TURNS_REQ_1.clone(),
+        text: "plan it",
+        project_ids: [TURNS_PROJ_A.clone()],
+        agent_selection: .Some(turns_selection(TURNS_AGENT)),
+    }
+    assert turns_submit_error(turns_submit(store, adapter, registry, .None, selected), .RequestIdConflict)
+    assert turns_turn_count(store) == 1
+}
+
+test "submit rejects a new turn while one runs but still replays the running one" {
+    let store = turns_store_new()
+    defer std.sync.Shared.release_mutex(move store)
+    let registry = turns_registry_new()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = turns_adapter_new([])
+    defer std.sync.Shared.release_mutex(move adapter)
+    let accepted = turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "first", []))?
+    assert turns_accepted_created(accepted)
+    assert turns_submit_error(
+        turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_2, "second", [])),
+        .TurnInProgress,
+    )
+    // The duplicate check runs before the running-turn check.
+    let replay = turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "first", []))?
+    assert !turns_accepted_created(replay)
+    assert turns_turn_count(store) == 1
+}
+
+test "submit rejects malformed requests before any availability lookup" {
+    let store = turns_store_new()
+    defer std.sync.Shared.release_mutex(move store)
+    let registry = turns_registry_new()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = turns_adapter_new([])
+    defer std.sync.Shared.release_mutex(move adapter)
+    assert turns_submit_error(turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "   ", [])), .InvalidRequest)
+    assert turns_submit_error(
+        turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission("11111111-1111-1111-8111-111111111111", "text", [])),
+        .InvalidRequest,
+    )
+    assert turns_submit_error(
+        turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "text", ["not-a-uuid"])),
+        .InvalidRequest,
+    )
+    assert turns_submit_error(
+        turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "text", [
+            "00000000-0000-4000-8000-000000000001",
+            "00000000-0000-4000-8000-000000000002",
+            "00000000-0000-4000-8000-000000000003",
+            "00000000-0000-4000-8000-000000000004",
+            "00000000-0000-4000-8000-000000000005",
+            "00000000-0000-4000-8000-000000000006",
+            "00000000-0000-4000-8000-000000000007",
+            "00000000-0000-4000-8000-000000000008",
+            "00000000-0000-4000-8000-000000000009",
+        ])),
+        .InvalidRequest,
+    )
+    assert turns_submit_error(turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, turns_grown(8193), [])), .RequestTooLarge)
+    let bad_profile = Submission {
+        request_id: TURNS_REQ_1.clone(),
+        text: "text",
+        project_ids: [],
+        agent_selection: .Some(host_blood.agents.Selection {
+            configuration: host_blood.agents.Configuration { agent_id: TURNS_AGENT.clone(), model: .None },
+            profile_id: .Some("not-a-profile"),
+        }),
+    }
+    assert turns_submit_error(turns_submit(store, adapter, registry, .None, bad_profile), .InvalidRequest)
+    assert turns_turn_count(store) == 0
+    assert turns_script_starts(adapter) == 0
+}
+
+test "submit reports unknown projects, an unreadable registry, and an unavailable selection" {
+    let store = turns_store_new()
+    defer std.sync.Shared.release_mutex(move store)
+    let registry = turns_registry_new()
+    defer std.sync.Shared.release_mutex(move registry)
+    let empty = turns_registry_empty()
+    defer std.sync.Shared.release_mutex(move empty)
+    let down = turns_registry_down()
+    defer std.sync.Shared.release_mutex(move down)
+    let adapter = turns_adapter_new([])
+    defer std.sync.Shared.release_mutex(move adapter)
+    let rejecting = turns_adapter_failing_resolve()
+    defer std.sync.Shared.release_mutex(move rejecting)
+    assert turns_submit_error(
+        turns_submit(store, adapter, empty, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "text", [TURNS_PROJ_A.clone()])),
+        .UnknownProject,
+    )
+    assert turns_submit_error(
+        turns_submit(store, adapter, down, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "text", [TURNS_PROJ_A.clone()])),
+        .StoreUnavailable,
+    )
+    assert turns_submit_error(
+        turns_submit(store, rejecting, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "text", [])),
+        .AgentSelectionUnavailable,
+    )
+    // With no request and no configured default there is nothing to resolve.
+    assert turns_submit_error(
+        turns_submit(store, adapter, registry, .None, turns_submission(TURNS_REQ_1, "text", [])),
+        .AgentSelectionUnavailable,
+    )
+    assert turns_turn_count(store) == 0
+}
+
+test "submit uses the configured selection when the submission carries none" {
+    let store = turns_store_new()
+    defer std.sync.Shared.release_mutex(move store)
+    let registry = turns_registry_new()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = turns_adapter_effective(turns_effective())
+    defer std.sync.Shared.release_mutex(move adapter)
+    let accepted = turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "text", []))?
+    assert turns_accepted_created(accepted)
+    let turn = turns_accepted_turn(accepted)
+    assert turn.submission.agent_selection is .None
+    assert turns_first_selection(store) is .Some(effective) && effective.configuration.model is .Some(model) && model == "resolved-model"
+}
+
+test "submit replays the turn a concurrent writer committed first" {
+    let store = turns_store_new()
+    defer std.sync.Shared.release_mutex(move store)
+    let registry = turns_registry_new()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = turns_adapter_new([])
+    defer std.sync.Shared.release_mutex(move adapter)
+    provide {
+        Store.TurnsReplayRace,
+        host_blood.projects.Store.TurnsRegistry(registry),
+        host_blood.agents.Adapter.TurnsScripted(adapter),
+        std.sys.Clock.Fixed,
+    } {
+        let accepted = submit(.Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "race", [TURNS_PROJ_A.clone()]))?
+        assert !turns_accepted_created(accepted)
+        let turn = turns_accepted_turn(accepted)
+        assert turn.terminal is .None
+        assert turn.project_scope.len() == 1
+        assert turn.project_scope[0].name == "Alpha"
+    }
+    assert turns_script_starts(adapter) == 0
+    assert turns_turn_count(store) == 0
+}
+
+/// A Store another writer won: `find` misses and `accept` answers `Existing`.
+priv layer Store.TurnsReplayRace: Store {
+    fn snapshot() -> Snapshot fails { StoreError } {
+        Snapshot { turns: [], cursor: 0 }
+    }
+
+    fn find(_request_id: str) -> Option<Turn> fails { StoreError } {
+        .None
+    }
+
+    fn accept(submission: Submission, scope: Vec<ProjectScope>, effective_selection: host_blood.agents.Selection, _ts_ms: u64) -> Acceptance fails { StoreError } {
+        .Existing(Turn {
+            submission: submission.clone(),
+            assistant_text: "",
+            project_scope: scope.clone(),
+            effective_selection: effective_selection.clone(),
+            terminal: .None,
+        })
+    }
+
+    fn append_text(_request_id: str, _delta: str, _ts_ms: u64) fails { StoreError } {
+        fail .StaleTurn
+    }
+
+    fn finish(_request_id: str, _terminal: Terminal, _ts_ms: u64) fails { StoreError } {
+        fail .StaleTurn
+    }
+
+    fn recover(_ts_ms: u64) fails { StoreError } {}
+}
+
+// ---------------------------------------------------------------------------------------------
+// Execution
+// ---------------------------------------------------------------------------------------------
+
+test "drive commits every delta before the completed outcome and closes the run" {
+    let store = turns_store_new()
+    defer std.sync.Shared.release_mutex(move store)
+    let registry = turns_registry_new()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = turns_adapter_new([
+        TurnsAction.Pending,
+        TurnsAction.Delta("hello "),
+        TurnsAction.Delta("world"),
+        TurnsAction.Complete,
+    ])
+    defer std.sync.Shared.release_mutex(move adapter)
+    let accepted = turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "say hello", [TURNS_PROJ_A.clone()]))?
+    assert turns_accepted_created(accepted)
+    let step = turns_drive(store, adapter, TURNS_REQ_1)?
+    assert turns_step_completed(step)
+    assert turns_first_text(store) == "hello world"
+    assert turns_first_terminal(store) is .Some(.Completed)
+    assert turns_script_starts(adapter) == 1
+    assert turns_script_closes(adapter) == 1
+    // One start event, two deltas, one terminal event.
+    assert turns_cursor(store) == 4
+}
+
+test "begin hands the run its frozen selection, prompt, and eligible history" {
+    let store = turns_store_new()
+    defer std.sync.Shared.release_mutex(move store)
+    let registry = turns_registry_new()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = turns_adapter_effective(turns_effective())
+    defer std.sync.Shared.release_mutex(move adapter)
+    turns_seed_completed(store, adapter, registry, TURNS_REQ_1, "unscoped question", [], "unscoped answer")?
+    turns_seed_completed(store, adapter, registry, TURNS_REQ_2, "scoped question", [TURNS_PROJ_A.clone()], "scoped answer")?
+    turns_seed_completed(store, adapter, registry, TURNS_REQ_3, "other scope", [TURNS_PROJ_C.clone()], "other answer")?
+    let accepted = turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_4, "follow up", [TURNS_PROJ_A.clone()]))?
+    assert turns_accepted_created(accepted)
+    let started = turns_begin(store, adapter, TURNS_REQ_4)?
+    match started {
+        .Running(run) => {
+            assert run.applied_bytes == 0
+            assert run.adapter_run_id == "run-scripted"
+        },
+        .Finished(_) => assert false,
+    }
+    let request = turns_script_request(adapter)
+    let .Some(given) = request else {
+        assert false
+        return
+    }
+    assert given.request_id == TURNS_REQ_4
+    assert given.text == "follow up"
+    assert given.effective_selection.configuration.model is .Some(model) && model == "resolved-model"
+    assert given.history.len() == 2
+    assert given.history[0].user_text == "unscoped question"
+    assert given.history[0].assistant_text == "unscoped answer"
+    assert given.history[1].user_text == "scoped question"
+    assert given.history[1].assistant_text == "scoped answer"
+}
+
+test "drive retains committed partial text when the provider fails" {
+    let store = turns_store_new()
+    defer std.sync.Shared.release_mutex(move store)
+    let registry = turns_registry_new()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = turns_adapter_new([
+        TurnsAction.Delta("partial "),
+        TurnsAction.Fail(host_blood.agents.AdapterError.Failed),
+    ])
+    defer std.sync.Shared.release_mutex(move adapter)
+    let accepted = turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "hello", []))?
+    assert turns_accepted_created(accepted)
+    let step = turns_drive(store, adapter, TURNS_REQ_1)?
+    assert turns_step_failure(step) is .Some(.HarnessFailed)
+    assert turns_first_text(store) == "partial "
+    assert turns_first_terminal(store) is .Some(.Failed { code: .HarnessFailed, project_id: .None })
+    assert turns_script_closes(adapter) == 1
+}
+
+test "drive maps every adapter failure to its terminal code" {
+    assert turns_drive_failure(host_blood.agents.AdapterError.Unavailable) is .Some(.HarnessUnavailable)
+    assert turns_drive_failure(host_blood.agents.AdapterError.AuthRequired) is .Some(.HarnessAuthRequired)
+    assert turns_drive_failure(host_blood.agents.AdapterError.Failed) is .Some(.HarnessFailed)
+    assert turns_drive_failure(host_blood.agents.AdapterError.TimedOut) is .Some(.HarnessTimeout)
+}
+
+priv fn turns_drive_failure(error: host_blood.agents.AdapterError) -> Option<TurnFailure> {
+    let store = turns_store_new()
+    defer std.sync.Shared.release_mutex(move store)
+    let registry = turns_registry_new()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = turns_adapter_new([TurnsAction.Fail(error)])
+    defer std.sync.Shared.release_mutex(move adapter)
+    let accepted = turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "hello", []))
+    let step = drive_after(store, adapter, accepted)
+    match step {
+        .Some(finished) => turns_step_failure(finished),
+        .None => .None,
+    }
+}
+
+/// Drive the accepted turn, or report `.None` when admission failed itself.
+priv fn drive_after(store: std.sync.Shared<std.sync.Mutex<TurnsMemoryState>>, adapter: std.sync.Shared<std.sync.Mutex<TurnsScript>>, accepted: Result<Acceptance, SubmitError>) -> Option<Step> {
+    let .Ok(admitted) = accepted else { return .None }
+    if !turns_accepted_created(admitted) {
+        return .None
+    }
+    let .Ok(step) = turns_drive(store, adapter, TURNS_REQ_1) else { return .None }
+    .Some(step)
+}
+
+test "begin commits a refused start as the turn's outcome" {
+    let store = turns_store_new()
+    defer std.sync.Shared.release_mutex(move store)
+    let registry = turns_registry_new()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = turns_adapter_failing_start()
+    defer std.sync.Shared.release_mutex(move adapter)
+    let accepted = turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "hello", []))?
+    assert turns_accepted_created(accepted)
+    let started = turns_begin(store, adapter, TURNS_REQ_1)?
+    match started {
+        .Finished(terminal) => assert terminal is .Failed { code: .HarnessUnavailable, project_id: .None },
+        .Running(_) => assert false,
+    }
+    assert turns_first_text(store) == ""
+    assert turns_first_terminal(store) is .Some(.Failed { code: .HarnessUnavailable, project_id: .None })
+    // No run existed, so nothing was closed.
+    assert turns_script_closes(adapter) == 0
+}
+
+test "begin refuses an unknown or already terminal turn" {
+    let store = turns_store_new()
+    defer std.sync.Shared.release_mutex(move store)
+    let registry = turns_registry_new()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = turns_adapter_new([])
+    defer std.sync.Shared.release_mutex(move adapter)
+    assert turns_begin_error(turns_begin(store, adapter, TURNS_REQ_1), .UnknownTurn)
+    let accepted = turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "hello", []))?
+    assert turns_accepted_created(accepted)
+    provide { Store.TurnsMemory(store), std.sys.Clock.Fixed } {
+        Store.finish(TURNS_REQ_1, Terminal.Completed, 3)?
+    }
+    assert turns_begin_error(turns_begin(store, adapter, TURNS_REQ_1), .AlreadyFinished)
+    assert turns_script_starts(adapter) == 0
+}
+
+test "abort commits the turn as interrupted and closes the run" {
+    let store = turns_store_new()
+    defer std.sync.Shared.release_mutex(move store)
+    let registry = turns_registry_new()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = turns_adapter_new([TurnsAction.Delta("stop ")])
+    defer std.sync.Shared.release_mutex(move adapter)
+    let accepted = turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "long task", []))?
+    assert turns_accepted_created(accepted)
+    let step = turns_abort(store, adapter, TURNS_REQ_1)?
+    assert turns_step_interrupted(step)
+    assert turns_first_terminal(store) is .Some(.Interrupted)
+    assert turns_first_text(store) == ""
+    assert turns_script_closes(adapter) == 1
+}
+
+test "an acknowledged-but-lost append is recovered without duplicating text" {
+    let store = turns_store_new()
+    defer std.sync.Shared.release_mutex(move store)
+    let registry = turns_registry_new()
+    defer std.sync.Shared.release_mutex(move registry)
+    turns_faults(store, 1, 0, 0, 0)
+    let adapter = turns_adapter_new([
+        TurnsAction.Delta("one "),
+        TurnsAction.Delta("two"),
+        TurnsAction.Complete,
+    ])
+    defer std.sync.Shared.release_mutex(move adapter)
+    let accepted = turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "hello", []))?
+    assert turns_accepted_created(accepted)
+    let step = turns_drive(store, adapter, TURNS_REQ_1)?
+    assert turns_step_completed(step)
+    assert turns_first_text(store) == "one two"
+    assert turns_script_closes(adapter) == 1
+}
+
+test "a lost append fails the turn with the text that was committed" {
+    let store = turns_store_new()
+    defer std.sync.Shared.release_mutex(move store)
+    let registry = turns_registry_new()
+    defer std.sync.Shared.release_mutex(move registry)
+    // Lose the second append, so the first delta is already committed.
+    turns_faults(store, 0, 2, 0, 0)
+    let adapter = turns_adapter_new([
+        TurnsAction.Delta("kept"),
+        TurnsAction.Delta("lost"),
+        TurnsAction.Complete,
+    ])
+    defer std.sync.Shared.release_mutex(move adapter)
+    let accepted = turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "hello", []))?
+    assert turns_accepted_created(accepted)
+    let step = turns_drive(store, adapter, TURNS_REQ_1)?
+    assert turns_step_failure(step) is .Some(.IndexUnavailable)
+    assert turns_first_text(store) == "kept"
+    assert turns_first_terminal(store) is .Some(.Failed { code: .IndexUnavailable, project_id: .None })
+    assert turns_script_closes(adapter) == 1
+}
+
+test "an acknowledged-but-lost finish reports the committed terminal outcome" {
+    let store = turns_store_new()
+    defer std.sync.Shared.release_mutex(move store)
+    let registry = turns_registry_new()
+    defer std.sync.Shared.release_mutex(move registry)
+    turns_faults(store, 0, 0, 1, 0)
+    let adapter = turns_adapter_new([TurnsAction.Delta("done"), TurnsAction.Complete])
+    defer std.sync.Shared.release_mutex(move adapter)
+    let accepted = turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "hello", []))?
+    assert turns_accepted_created(accepted)
+    let step = turns_drive(store, adapter, TURNS_REQ_1)?
+    assert turns_step_completed(step)
+    assert turns_first_text(store) == "done"
+    assert turns_first_terminal(store) is .Some(.Completed)
+    assert turns_script_closes(adapter) == 1
+}
+
+test "a lost finish is retried once and commits" {
+    let store = turns_store_new()
+    defer std.sync.Shared.release_mutex(move store)
+    let registry = turns_registry_new()
+    defer std.sync.Shared.release_mutex(move registry)
+    turns_faults(store, 0, 0, 0, 1)
+    let adapter = turns_adapter_new([TurnsAction.Complete])
+    defer std.sync.Shared.release_mutex(move adapter)
+    let accepted = turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "hello", []))?
+    assert turns_accepted_created(accepted)
+    let step = turns_drive(store, adapter, TURNS_REQ_1)?
+    assert turns_step_completed(step)
+    assert turns_first_terminal(store) is .Some(.Completed)
+    assert turns_script_closes(adapter) == 1
+}
+
+test "pump reports one bounded read at a time" {
+    let store = turns_store_new()
+    defer std.sync.Shared.release_mutex(move store)
+    let registry = turns_registry_new()
+    defer std.sync.Shared.release_mutex(move registry)
+    let adapter = turns_adapter_new([
+        TurnsAction.Delta("a"),
+        TurnsAction.Pending,
+        TurnsAction.Complete,
+    ])
+    defer std.sync.Shared.release_mutex(move adapter)
+    let accepted = turns_submit(store, adapter, registry, .Some(turns_selection(TURNS_AGENT)), turns_submission(TURNS_REQ_1, "hello", []))?
+    assert turns_accepted_created(accepted)
+    provide {
+        Store.TurnsMemory(store),
+        host_blood.agents.Adapter.TurnsScripted(adapter),
+        std.sys.Clock.Fixed,
+    } {
+        match begin(TURNS_REQ_1)? {
+            .Running(run) => {
+                let first = pump(mut run, 7)
+                assert turns_step_delta(first, "a")
+                // The delta is durable before the caller can observe it.
+                assert turns_first_text(store) == "a"
+                let second = pump(mut run, 8)
+                assert turns_step_pending(second)
+                let third = pump(mut run, 9)
+                assert turns_step_completed(third)
+            },
+            .Finished(_) => assert false,
+        }
+    }
+    assert turns_script_closes(adapter) == 1
+    let waits = turns_script_waits(adapter)
+    assert waits.len() == 3
+    assert waits[0] == 7
+    assert waits[1] == 8
+    assert waits[2] == 9
+}

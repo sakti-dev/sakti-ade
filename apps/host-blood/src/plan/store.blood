@@ -1,0 +1,77 @@
+namespace host_blood.plan
+
+@derive(std.Json, Eq)
+pub struct Submission {
+    pub request_id: str,
+    pub text: str,
+    pub project_ids: Vec<str> = [],
+    pub agent_selection: Option<host_blood.agents.Selection> = .None,
+}
+
+pub struct ProjectScope {
+    pub project_id: str,
+    pub name: str,
+    pub commit: Option<str> = .None,
+}
+
+@derive(Copy, Eq)
+pub enum TurnFailure {
+    IndexUnavailable,
+    HarnessUnavailable,
+    HarnessAuthRequired,
+    HarnessFailed,
+    HarnessTimeout,
+    ReplyTooLarge,
+    ProjectUnavailable,
+}
+
+pub enum Terminal {
+    Completed,
+    Failed { code: TurnFailure, project_id: Option<str> = .None },
+    Interrupted,
+}
+
+pub struct Turn {
+    pub submission: Submission,
+    pub assistant_text: str,
+    pub project_scope: Vec<ProjectScope>,
+    pub effective_selection: host_blood.agents.Selection,
+    /// None while running. A terminal outcome is immutable.
+    pub terminal: Option<Terminal>,
+}
+
+pub struct Snapshot {
+    pub turns: Vec<Turn>,
+    /// The Plan journal head from the same committed snapshot.
+    pub cursor: u64,
+}
+
+pub enum Acceptance {
+    Created(Turn),
+    Existing(Turn),
+}
+
+@derive(Copy, Eq)
+pub enum StoreError {
+    Unavailable,
+    RequestIdConflict,
+    TurnInProgress,
+    StaleTurn,
+}
+
+pub service Store {
+    fn snapshot() -> Snapshot fails { StoreError }
+    fn find(request_id: str) -> Option<Turn> fails { StoreError }
+
+    /// Resolve duplicate IDs before the active-turn check and commit the start event with the turn.
+    fn accept(submission: Submission, scope: Vec<ProjectScope>, effective_selection: host_blood.agents.Selection, ts_ms: u64) -> Acceptance fails { StoreError }
+
+    /// Append to the transcript and commit the corresponding journal entry atomically.
+    fn append_text(request_id: str, delta: str, ts_ms: u64) fails { StoreError }
+
+    /// Commit the terminal state and its journal entry atomically.
+    fn finish(request_id: str, terminal: Terminal, ts_ms: u64) fails { StoreError }
+
+    /// End an unfinished turn before serving requests after startup.
+    fn recover(ts_ms: u64) fails { StoreError }
+}

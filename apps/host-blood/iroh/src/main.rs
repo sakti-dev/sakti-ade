@@ -1,9 +1,13 @@
 use std::{
     ffi::OsStr,
+    fs::File,
     io::{Read, Write},
     net::SocketAddr,
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -33,6 +37,7 @@ type HandleRequest = unsafe extern "C" fn(*const u8, usize, *mut u8, usize) -> u
 type PollSubscription =
     unsafe extern "C" fn(*const u8, usize, *mut u64, usize, *mut u8, usize) -> i32;
 type ThreadEnter = unsafe extern "C" fn() -> i32;
+type PlanTick = unsafe extern "C" fn(u8) -> i32;
 type ThreadLeave = unsafe extern "C" fn();
 type TrapCode = unsafe extern "C" fn() -> i32;
 
@@ -187,6 +192,23 @@ async fn standalone(library: Library) -> Result<()> {
     let endpoint = bind().await?;
     let address = loopback_address(&endpoint)?;
     let socket = address.ip_addrs().next().context("missing bound address")?;
+    let plan_lock = if let Some(database) = std::env::var_os("SAKTI_BLOOD_PLAN_DB") {
+        let database = Path::new(&database)
+            .canonicalize()
+            .context("open Plan database")?;
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(database.with_extension("blood-plan.lock"))?;
+        lock.try_lock()
+            .context("Plan database is already in use by a Blood Host")?;
+        plan_tick(&library, true)?;
+        Some(lock)
+    } else {
+        None
+    };
     println!(
         "{}",
         serde_json::json!({
@@ -197,19 +219,38 @@ async fn standalone(library: Library) -> Result<()> {
     );
     std::io::stdout().flush()?;
 
+    let stop_plan = Arc::new(AtomicBool::new(false));
+    let (plan_done, mut plan_result) = tokio::sync::oneshot::channel();
+    let plan = plan_lock.as_ref().map(|_| {
+        let library = Arc::clone(&library);
+        let stop = Arc::clone(&stop_plan);
+        std::thread::spawn(move || {
+            let result = (|| {
+                while !stop.load(Ordering::Acquire) {
+                    plan_tick(&library, false)?;
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                Ok(())
+            })();
+            let _ = plan_done.send(result);
+        })
+    });
     let mut connections = JoinSet::new();
-    loop {
+    let result = loop {
         tokio::select! {
             biased;
-            _ = interrupt.recv() => break,
-            _ = terminate.recv() => break,
+            _ = interrupt.recv() => break Ok(()),
+            _ = terminate.recv() => break Ok(()),
+            finished = &mut plan_result, if plan.is_some() => {
+                break finished.context("Plan worker stopped").and_then(|result| result);
+            }
             Some(completed) = connections.join_next() => {
                 if let Err(error) = completed.context("Iroh task failed").and_then(|result| result) {
                     eprintln!("Iroh connection failed: {error:#}");
                 }
             }
             incoming = endpoint.accept(), if connections.len() < MAX_CONNECTIONS => {
-                let incoming = incoming.context("Iroh listener closed")?;
+                let Some(incoming) = incoming else { break Err(anyhow::anyhow!("Iroh listener closed")); };
                 let library = Arc::clone(&library);
                 connections.spawn(async move {
                     let connection = tokio::time::timeout(REQUEST_TIMEOUT, incoming)
@@ -226,9 +267,22 @@ async fn standalone(library: Library) -> Result<()> {
                 });
             }
         }
-    }
+    };
+    stop_plan.store(true, Ordering::Release);
     endpoint.close().await;
     connections.shutdown().await;
+    if let Some(plan) = plan {
+        plan.join()
+            .map_err(|_| anyhow::anyhow!("Plan worker panicked"))?;
+    }
+    result
+}
+
+fn plan_tick(library: &Library, recover: bool) -> Result<()> {
+    // Signature is verified against the generated iroh_abi.h.
+    let tick: Symbol<PlanTick> = unsafe { library.get(b"sakti_iroh_plan_tick")? };
+    let status = with_blood_thread(library, || unsafe { tick(u8::from(recover)) })?;
+    ensure!(status >= 0, "Blood Plan storage or recovery failed");
     Ok(())
 }
 

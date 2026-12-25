@@ -1,0 +1,532 @@
+namespace host_blood.plan
+
+/// Largest accepted user message, in UTF-8 bytes.
+///
+/// The Rust Host rejects a longer body with `413 request_too_large` before it touches
+/// storage, and the accepted text is stored verbatim: no trimming, no normalization.
+pub const PLAN_TEXT_LIMIT: u64 = 8192
+
+/// Model-history budget for one run, matching the Rust Host's `CONTEXT_BYTES`.
+///
+/// Only completed exchanges whose saved Project scope fits inside the new turn's scope are
+/// eligible. Without Project scope, any completed exchange qualifies. The newest exchanges
+/// are kept first; the first one that does not fit ends the selection.
+pub const PLAN_CONTEXT_LIMIT: u64 = 65536
+
+/// A `POST /v1/plan/turns` rejection, in the order the Rust route tests it.
+@derive(Copy, Eq)
+pub enum SubmitError {
+    /// Malformed body, invalid UUID, blank text, or more than eight Projects.
+    InvalidRequest,
+    /// Text longer than [[PLAN_TEXT_LIMIT]].
+    RequestTooLarge,
+    /// A repeated ID whose text, canonical scope, or selection differs.
+    RequestIdConflict,
+    /// A new ID while another turn is still running.
+    TurnInProgress,
+    /// A selected Project ID is not in the registry.
+    UnknownProject,
+    /// The runtime, model, profile, or options cannot serve a Plan turn.
+    AgentSelectionUnavailable,
+    /// The Store could not complete the request.
+    StoreUnavailable,
+}
+
+/// Validates, canonicalizes, and resolves one submission, then commits it.
+///
+/// The order is contractual. `Store.find` runs first, so an equal retry returns the saved
+/// turn and a conflicting one is refused even while the registry or provider catalog is
+/// degraded. Only a submission that is not a duplicate reaches the Project registry and
+/// `Adapter.resolve`, and only `Store.accept` decides whether a new turn may start.
+///
+/// The committed `Submission` keeps the user's text exactly as sent, while the request ID is
+/// lowercased and the Project IDs are canonical, deduplicated, and sorted. `configured` is
+/// the Host's default selection; it is used only when the submission carries none.
+///
+/// `Acceptance.Created` is the accepted running turn and `Acceptance.Existing` is a replay
+/// of an already committed one. Only `Created` may launch an agent.
+pub fn submit(configured: Option<host_blood.agents.Selection>, input: Submission) -> Acceptance needs { Store, host_blood.projects.Store, host_blood.agents.Adapter, std.sys.Clock } fails { SubmitError } {
+    let canonical = normalize(input)?
+    let saved = replay(canonical)?
+    let .Some(existing) = saved else {
+        return accept_new(configured, canonical)?
+    }
+    existing
+}
+
+/// Commits a submission whose ID is not yet known to the Store.
+///
+/// `Store.accept` repeats the duplicate check atomically, so a concurrent writer that won the
+/// race answers `Existing` instead of a second row. It also owns the running-turn check.
+///
+/// The selection is resolved before acceptance because the Store freezes the effective
+/// configuration with the turn. When a turn is already running *and* the selection is
+/// unavailable, this layer answers `agent_selection_unavailable`, where the Rust Host answers
+/// `turn_in_progress`. Every other ordering matches the Rust route.
+priv fn accept_new(configured: Option<host_blood.agents.Selection>, canonical: Submission) -> Acceptance needs { Store, host_blood.projects.Store, host_blood.agents.Adapter, std.sys.Clock } fails { SubmitError } {
+    let scope = resolve_scope(canonical.project_ids)?
+    let effective = resolve_selection(configured, canonical.agent_selection)?
+    Store.accept(canonical, scope, effective, now_ms()) catch {
+        StoreError.RequestIdConflict => fail .RequestIdConflict,
+        StoreError.TurnInProgress => fail .TurnInProgress,
+        StoreError.StaleTurn => fail .StoreUnavailable,
+        StoreError.Unavailable => fail .StoreUnavailable,
+    }
+}
+
+/// Replay an already committed request ID, or report the exact field that differs.
+///
+/// Comparing the canonical submission means a retry may respell UUIDs (case, order, repeats)
+/// and still replay. A committed turn is never compared against today's registry or catalog.
+priv fn replay(canonical: Submission) -> Option<Acceptance> needs { Store } fails { SubmitError } {
+    let saved = Store.find(canonical.request_id) catch {
+        _ => fail .StoreUnavailable,
+    }
+    let .Some(turn) = saved else { return .None }
+    if turn.submission.text != canonical.text {
+        fail .RequestIdConflict
+    }
+    if turn.submission.project_ids != canonical.project_ids {
+        fail .RequestIdConflict
+    }
+    if turn.submission.agent_selection != canonical.agent_selection {
+        fail .RequestIdConflict
+    }
+    .Some(.Existing(turn))
+}
+
+/// Validate the wire submission and return it in canonical form.
+priv fn normalize(input: Submission) -> Submission fails { SubmitError } {
+    if input.text.len() > PLAN_TEXT_LIMIT {
+        fail .RequestTooLarge
+    }
+    let .Some(request_id) = request_uuid(input.request_id) else {
+        fail .InvalidRequest
+    }
+    if input.text.trim().is_empty() {
+        fail .InvalidRequest
+    }
+    let project_ids = canonical_project_ids(input.project_ids)?
+    let agent_selection = canonical_selection(input.agent_selection)?
+    Submission {
+        request_id,
+        text: input.text.clone(),
+        project_ids,
+        agent_selection,
+    }
+}
+
+/// Canonicalize, deduplicate, and sort the selected Project IDs.
+///
+/// The registry owns the rule, so Plan acceptance and the Project selection route agree on
+/// what a canonical scope is: lowercase 8-4-4-4-12 text, sorted, deduplicated, at most
+/// [[host_blood.projects.MAX_SCOPE]] distinct IDs.
+priv fn canonical_project_ids(ids: Vec<str>) -> Vec<str> fails { SubmitError } {
+    host_blood.projects.normalize(ids) catch {
+        host_blood.projects.SelectionError.InvalidRequest => fail .InvalidRequest,
+        host_blood.projects.SelectionError.UnknownProject => fail .UnknownProject,
+        host_blood.projects.SelectionError.StoreUnavailable => fail .StoreUnavailable,
+    }
+}
+
+/// Reject a profile ID that is not a version 4 UUID and return the lowercased spelling.
+///
+/// The configuration is passed through untouched: `Adapter.resolve` is the only place that
+/// decides whether the runtime, model, and options can serve Plan.
+priv fn canonical_selection(selection: Option<host_blood.agents.Selection>) -> Option<host_blood.agents.Selection> fails { SubmitError } {
+    let .Some(given) = selection else { return .None }
+    let profile: Option<str> = match given.profile_id.clone() {
+        .None => .None,
+        .Some(text) => {
+            let .Some(canonical) = request_uuid(text) else {
+                fail .InvalidRequest
+            }
+            .Some(canonical)
+        },
+    }
+    .Some(host_blood.agents.Selection {
+        configuration: given.configuration.clone(),
+        profile_id: profile,
+    })
+}
+
+/// Resolve the requested selection, else the configured default, through the adapter.
+///
+/// Every run starts from an effective configuration the adapter accepted, so a turn is never
+/// committed against a selection that cannot execute it.
+priv fn resolve_selection(configured: Option<host_blood.agents.Selection>, requested: Option<host_blood.agents.Selection>) -> host_blood.agents.Selection needs { host_blood.agents.Adapter } fails { SubmitError } {
+    let selection = match requested {
+        .Some(selection) => selection,
+        .None => match configured {
+            .Some(selection) => selection,
+            .None => fail .AgentSelectionUnavailable,
+        },
+    }
+    host_blood.agents.Adapter.resolve(selection) catch {
+        _ => fail .AgentSelectionUnavailable,
+    }
+}
+
+/// Resolve canonical Project IDs to the public identity the transcript shows.
+///
+/// The registry resolves names in canonical order, and an unscoped turn does not read it at
+/// all. Only public fields are copied, so private common directories and checkout paths never
+/// reach the Plan scope. Commits start null: resolution against a checkout belongs to a later
+/// slice.
+priv fn resolve_scope(ids: Vec<str>) -> Vec<ProjectScope> needs { host_blood.projects.Store } fails { SubmitError } {
+    let resolved = host_blood.projects.resolve(ids) catch {
+        host_blood.projects.SelectionError.InvalidRequest => fail .InvalidRequest,
+        host_blood.projects.SelectionError.UnknownProject => fail .UnknownProject,
+        host_blood.projects.SelectionError.StoreUnavailable => fail .StoreUnavailable,
+    }
+    let scope: Vec<ProjectScope> = []
+    for project in resolved {
+        scope.push(ProjectScope {
+            project_id: project.project_id.clone(),
+            name: project.name.clone(),
+            commit: .None,
+        })
+    }
+    scope
+}
+
+/// A submitted request ID: 36-character version 4 spelled in lowercase.
+///
+/// The textual shape is checked the way the Rust route checks it, including the RFC 9562
+/// version and variant nibbles, so an unusual spelling is `invalid_request` rather than a
+/// fresh turn.
+priv fn request_uuid(text: str) -> Option<str> {
+    if text.len() != 36 {
+        return .None
+    }
+    let uuid = std.Uuid.parse(text) ?? return .None
+    if std.Uuid.version(uuid) != 4 { return .None }
+    let variant = text.byte(19)
+    if variant != 56 && variant != 57 && variant != 65 && variant != 66 && variant != 97 && variant != 98 { return .None }
+    .Some(std.Uuid.text(uuid))
+}
+
+
+/// Wall-clock milliseconds, the timestamp every Store and journal commit carries.
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        return 0
+    }
+    ns.to_u64() / 1000000
+}
+
+/// The process-local handle for one accepted, still running turn.
+///
+/// The adapter owns the provider process; this layer keeps only the identity it needs to save
+/// text and to close the run. `applied_bytes` is the assistant text already committed for this
+/// run, which is how an uncertain `append_text` is told apart from a lost one.
+pub struct Run {
+    pub request_id: str,
+    pub adapter_run_id: str,
+    pub applied_bytes: u64,
+}
+
+/// The answer to [[begin]].
+///
+/// `Finished` means no adapter run was launched: either the turn already reached a terminal
+/// outcome, or the adapter refused to start and the refusal was committed as the outcome.
+pub enum Started {
+    Running(Run),
+    Finished(Terminal),
+}
+
+@derive(Copy, Eq)
+pub enum RunError {
+    /// The request ID has no committed turn.
+    UnknownTurn,
+    /// The turn already holds a terminal outcome.
+    AlreadyFinished,
+    /// The Store could not be read or written.
+    StoreUnavailable,
+}
+
+/// One bounded read of an active run.
+pub enum Step {
+    /// The adapter had nothing to report yet; the run is still open.
+    Pending,
+    /// A text delta is committed. Readers of the journal can already observe it.
+    Delta(str),
+    /// The turn reached and committed a terminal outcome, and the run is closed.
+    Finished(Terminal),
+    /// The Store could not be read or written. The turn was left in the Store's committed
+    /// state and the adapter run is closed; the caller should re-read the transcript.
+    Unavailable,
+}
+
+/// Read the committed transcript and start one adapter run for a still-running turn.
+///
+/// The prompt, the frozen effective selection, and the eligible completed history all come
+/// from one committed snapshot, so a run never sees a half-committed transcript. A turn with
+/// a terminal outcome is refused: only a caller holding a fresh `Acceptance.Created` may
+/// launch, and it may do so exactly once.
+///
+/// The run does not depend on a client connection. The transport calls this from the
+/// long-running entry point it owns for an accepted turn, not from the request that accepted
+/// it, so a disconnect cannot cancel execution.
+pub fn begin(request_id: str) -> Started needs { Store, host_blood.agents.Adapter, std.sys.Clock } fails { RunError } {
+    let snapshot = Store.snapshot() catch {
+        _ => fail .StoreUnavailable,
+    }
+    let .Some(turn) = turn_by_id(snapshot.turns, request_id) else {
+        fail .UnknownTurn
+    }
+    if turn.terminal is .Some(_) {
+        fail .AlreadyFinished
+    }
+    let request = host_blood.agents.RunRequest {
+        request_id: turn.submission.request_id.clone(),
+        effective_selection: turn.effective_selection.clone(),
+        text: turn.submission.text.clone(),
+        history: eligible_history(snapshot.turns, turn),
+    }
+    match try host_blood.agents.Adapter.start(request) {
+        .Ok(adapter_run_id) => .Running(Run {
+            request_id: turn.submission.request_id.clone(),
+            adapter_run_id,
+            applied_bytes: turn.assistant_text.len(),
+        }),
+        .Err(error) => .Finished(commit_terminal(turn.submission.request_id, adapter_failure(error))?),
+    }
+}
+
+/// Drive one accepted turn to its terminal outcome.
+///
+/// This is the entry point a transport hands to a detached run thread: it does not return
+/// until the turn is committed as completed, failed, interrupted, or until storage became
+/// unavailable. Each delta is committed before it is reported, so a reader that polls the
+/// transcript during the run sees a prefix of the answer and never a delta that was not
+/// already durable.
+pub fn drive(request_id: str, wait_ms: u64) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } fails { RunError } {
+    match begin(request_id)? {
+        .Finished(terminal) => .Finished(terminal),
+        .Running(run) => run_to_end(mut run, wait_ms),
+    }
+}
+
+/// Read one bounded update and commit it.
+///
+/// Callers that must observe shutdown, cancellation, or a slow consumer keep their own loop
+/// over [[pump]]; [[drive]] is the loop for a thread that has no other work to do.
+pub fn pump(mut run: Run, wait_ms: u64) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } {
+    let update = match try host_blood.agents.Adapter.next(run.adapter_run_id, wait_ms) {
+        .Ok(update) => update,
+        .Err(error) => return finish_step(run, adapter_failure(error)),
+    }
+    match update {
+        .Pending => .Pending,
+        .TextDelta(delta) => save_delta(mut run, delta),
+        .Completed => finish_step(run, Terminal.Completed),
+    }
+}
+
+/// Stop an active run and commit its turn as interrupted.
+///
+/// This is the shutdown and cancellation exit. Committed partial text stays in the transcript,
+/// and the run is closed on every exit path.
+pub fn abort(run: Run) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } {
+    finish_step(run, Terminal.Interrupted)
+}
+
+/// Read until the run is finished or storage is unavailable.
+priv fn run_to_end(mut run: Run, wait_ms: u64) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } {
+    loop {
+        let step = pump(mut run, wait_ms)
+        if step is .Finished(_) {
+            return step
+        }
+        if step is .Unavailable {
+            return step
+        }
+    }
+}
+
+/// Commit one delta, and decide what an uncertain write means.
+priv fn save_delta(mut run: Run, delta: str) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } {
+    let expected = run.applied_bytes + delta.len()
+    let saved = try Store.append_text(run.request_id, delta, now_ms())
+    match saved {
+        .Ok(_) => {
+            run.applied_bytes = expected
+            .Delta(delta.clone())
+        },
+        .Err(_) => recover_delta(mut run, delta, expected),
+    }
+}
+
+/// Re-read the committed transcript after `append_text` failed.
+///
+/// The interface has no chunk idempotency key, so the only way to know whether the delta landed
+/// is the committed text. A committed length at or past the expected length means this run's
+/// delta is durable; otherwise the turn cannot be kept consistent and is failed as
+/// `index_unavailable` with whatever text was already committed.
+priv fn recover_delta(mut run: Run, delta: str, expected: u64) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } {
+    let found = try Store.find(run.request_id)
+    let .Ok(.Some(turn)) = found else {
+        close_run(run)
+        return .Unavailable
+    }
+    if turn.assistant_text.len() >= expected {
+        run.applied_bytes = turn.assistant_text.len()
+        return .Delta(delta.clone())
+    }
+    match turn.terminal {
+        .Some(committed) => {
+            close_run(run)
+            .Finished(committed)
+        },
+        .None => finish_step(run, Terminal.Failed { code: .IndexUnavailable, project_id: .None }),
+    }
+}
+
+/// Commit a terminal outcome, and decide what an uncertain write means.
+priv fn finish_step(run: Run, terminal: Terminal) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } {
+    let committed = try Store.finish(run.request_id, terminal, now_ms())
+    match committed {
+        .Ok(_) => {
+            close_run(run)
+            .Finished(terminal.clone())
+        },
+        .Err(_) => recover_terminal(run, terminal),
+    }
+}
+
+/// Re-read the committed transcript after `finish` failed.
+///
+/// A terminal state that is already committed is the answer, with or without the original
+/// acknowledgement. A turn that is still running means the commit was lost, so it is attempted
+/// once more; if that also fails the turn is left running for startup recovery to interrupt.
+priv fn recover_terminal(run: Run, terminal: Terminal) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } {
+    let found = try Store.find(run.request_id)
+    let .Ok(.Some(turn)) = found else {
+        close_run(run)
+        return .Unavailable
+    }
+    let .Some(committed) = turn.terminal else {
+        return retry_terminal(run, terminal)
+    }
+    close_run(run)
+    .Finished(committed)
+}
+
+/// One bounded retry of a lost terminal commit.
+priv fn retry_terminal(run: Run, terminal: Terminal) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } {
+    let committed = try Store.finish(run.request_id, terminal, now_ms())
+    match committed {
+        .Ok(_) => {
+            close_run(run)
+            .Finished(terminal.clone())
+        },
+        .Err(_) => {
+            close_run(run)
+            .Unavailable
+        },
+    }
+}
+
+/// Commit a terminal outcome for a turn whose run never started.
+priv fn commit_terminal(request_id: str, terminal: Terminal) -> Terminal needs { Store, std.sys.Clock } fails { RunError } {
+    Store.finish(request_id, terminal, now_ms()) catch {
+        _ => fail .StoreUnavailable
+    }
+    terminal.clone()
+}
+
+/// Release an adapter run, reporting a failed close on stderr.
+///
+/// Cleanup is repeated-safe and the turn's outcome is already committed, so a close failure
+/// cannot change the transcript. It is still reported: a provider process that will not reap is
+/// a leak the operator needs to see.
+priv fn close_run(run: Run) needs { host_blood.agents.Adapter } {
+    let closed = try host_blood.agents.Adapter.close(run.adapter_run_id)
+    match closed {
+        .Ok(_) => (),
+        .Err(error) => {
+            let code = adapter_error_code(error)
+            let _ = dbg("plan_run_close_failed run=${run.adapter_run_id} code=$code")
+        },
+    }
+}
+
+/// A stable text code for a typed adapter failure.
+priv fn adapter_error_code(error: host_blood.agents.AdapterError) -> str {
+    match error {
+        .Unavailable => "unavailable",
+        .AuthRequired => "auth_required",
+        .Failed => "failed",
+        .TimedOut => "timed_out",
+    }
+}
+
+/// The terminal outcome a typed adapter failure commits.
+priv fn adapter_failure(error: host_blood.agents.AdapterError) -> Terminal {
+    match error {
+        .Unavailable => .Failed { code: .HarnessUnavailable, project_id: .None },
+        .AuthRequired => .Failed { code: .HarnessAuthRequired, project_id: .None },
+        .Failed => .Failed { code: .HarnessFailed, project_id: .None },
+        .TimedOut => .Failed { code: .HarnessTimeout, project_id: .None },
+    }
+}
+
+/// Find one committed turn in a snapshot, copied out so the snapshot stays readable.
+priv fn turn_by_id(turns: Vec<Turn>, request_id: str) -> Option<Turn> {
+    for turn in turns {
+        if turn.submission.request_id == request_id {
+            return .Some(turn.clone())
+        }
+    }
+    .None
+}
+
+/// The completed exchanges a new run may be seeded with, oldest first.
+///
+/// `turns` is in durable submission order. The budget is spent newest first, as the Rust Host
+/// does, and the survivors are returned in chronological order.
+priv fn eligible_history(turns: Vec<Turn>, current: Turn) -> Vec<host_blood.agents.Exchange> {
+    let newest_first: Vec<host_blood.agents.Exchange> = []
+    let budget = PLAN_CONTEXT_LIMIT
+    let index = turns.len()
+    while index > 0 {
+        index -= 1
+        let .Some(turn) = turns.get_view(index) else { break }
+        if turn.submission.request_id == current.submission.request_id {
+            continue
+        }
+        if turn.terminal is .Some(.Completed) && scope_covers(current.project_scope, turn.project_scope) {
+            let bytes = turn.submission.text.len() + turn.assistant_text.len()
+            if bytes > budget {
+                break
+            }
+            budget -= bytes
+            newest_first.push(host_blood.agents.Exchange {
+                user_text: turn.submission.text.clone(),
+                assistant_text: turn.assistant_text.clone(),
+            })
+        }
+    }
+    let history: Vec<host_blood.agents.Exchange> = []
+    while !newest_first.is_empty() {
+        let previous = newest_first.pop() ?? break
+        history.push(previous)
+    }
+    history
+}
+
+/// Report whether every selected Project of `candidate` is inside `scope`.
+priv fn scope_covers(scope: Vec<ProjectScope>, candidate: Vec<ProjectScope>) -> bool {
+    let allowed = Set.new<str>()
+    for project in scope {
+        allowed.insert(project.project_id.clone())
+    }
+    for project in candidate {
+        if !allowed.contains(project.project_id) {
+            return false
+        }
+    }
+    true
+}

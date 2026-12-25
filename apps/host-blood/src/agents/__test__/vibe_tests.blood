@@ -1,0 +1,364 @@
+namespace host_blood.agents
+
+// Deterministic fake ACP provider. It is a POSIX shell script fed to
+// `/bin/sh -c`, answers the setup methods the adapter sends, and scripts one
+// prompt outcome per mode. No provider credentials, no network, no fixtures.
+
+priv fn fake_script() -> str {
+    r#"
+mode="$1"
+id_of() {
+  printf '%s' "$1" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'
+}
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$(id_of "$line")" ;;
+    *'"method":"_auth/status"'*)
+      case "$mode" in
+        unauthenticated)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"authenticated":false,"configError":null}}\n' "$(id_of "$line")" ;;
+        unconfigured)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"authenticated":true,"configError":{"message":"bad"}}}\n' "$(id_of "$line")" ;;
+        *)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"authenticated":true,"configError":null}}\n' "$(id_of "$line")" ;;
+      esac ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fake-session"}}\n' "$(id_of "$line")" ;;
+    *'"method":"session/set_model"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"currentModelId":"fake-model"}}\n' "$(id_of "$line")" ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[]}}\n' "$(id_of "$line")" ;;
+    *'"method":"session/prompt"'*)
+      prompt=$(id_of "$line")
+      case "$mode" in
+        provider_error)
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"boom"}}\n' "$prompt" ;;
+        auth_error)
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"login"}}\n' "$prompt" ;;
+        malformed)
+          printf '%s\n' 'this is not json' ;;
+        partial)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"half"}}}}\n'
+          printf '%s\n' 'this is not json' ;;
+        refusal)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"refusal"}}\n' "$prompt" ;;
+        truncated)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"cut"}}}}\n'
+          exit 0 ;;
+        pending)
+          sleep 1
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"late"}}}}\n'
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt" ;;
+        history)
+          case "$line" in
+            *'"prompt":[{"type":"text","text":"first question"},{"type":"text","text":"first answer"},{"type":"text","text":"second"}]'*)
+              printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ordered"}}}}\n' ;;
+            *)
+              printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"unordered"}}}}\n' ;;
+          esac
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt" ;;
+        permission)
+          printf '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"fake-session"}}\n'
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}\n'
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt" ;;
+        *)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello "}}}}\n'
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"world"}}}}\n'
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt" ;;
+      esac ;;
+  esac
+done
+"#
+}
+
+priv fn fake_args(mode: str) -> Vec<str> {
+    ["-c", fake_script(), "sakti-fake-acp", mode.clone()]
+}
+
+priv fn fake_request(text: str) -> RunRequest {
+    RunRequest {
+        request_id: "11111111-1111-4111-8111-111111111111",
+        effective_selection: managed_default(),
+        text: text.clone(),
+        history: [],
+    }
+}
+
+priv fn text_of(update: RunUpdate) -> str {
+    if update is .TextDelta(text) { return text.clone() }
+    ""
+}
+
+priv fn is_completed(update: RunUpdate) -> bool {
+    update is .Completed
+}
+
+priv fn is_pending(update: RunUpdate) -> bool {
+    update is .Pending
+}
+
+priv fn failed(outcome: std.Result<RunUpdate, AdapterError>) -> bool {
+    match outcome {
+        .Err(error) => error == AdapterError.Failed,
+        .Ok(_) => false,
+    }
+}
+
+priv fn selection_unavailable(outcome: std.Result<Selection, AdapterError>) -> bool {
+    match outcome {
+        .Err(error) => error == AdapterError.Unavailable,
+        .Ok(_) => false,
+    }
+}
+
+priv fn start_error(outcome: std.Result<str, AdapterError>) -> bool {
+    match outcome {
+        .Err(error) => error == AdapterError.Unavailable,
+        .Ok(_) => false,
+    }
+}
+
+priv fn start_failed(outcome: std.Result<str, AdapterError>) -> bool {
+    match outcome {
+        .Err(error) => error == AdapterError.Failed,
+        .Ok(_) => false,
+    }
+}
+
+priv fn start_auth_required(outcome: std.Result<str, AdapterError>) -> bool {
+    match outcome {
+        .Err(error) => error == AdapterError.AuthRequired,
+        .Ok(_) => false,
+    }
+}
+
+test "resolve accepts the managed default without spawning" {
+    // The program does not exist: resolve must never reach a process.
+    provide { std.sys.SystemProcess, Vibe("/nonexistent/vibe-bin", [], ".") } {
+        let resolved = Adapter.resolve(managed_default())?
+        assert resolved.configuration.agent_id == "vibe"
+        assert resolved.configuration.model.is_none()
+        assert resolved.profile_id.is_none()
+        assert resolved.configuration.options.len() == 0
+    }
+}
+
+test "resolve accepts an explicit model and reasoning option" {
+    provide { std.sys.SystemProcess, Vibe("/nonexistent/vibe-bin", [], ".") } {
+        let model_selection = Selection {
+            configuration: Configuration { agent_id: "vibe", model: .Some("fake-model") },
+        }
+        let model_resolved = Adapter.resolve(model_selection)?
+        assert model_resolved.configuration.model.is_some()
+
+        let options = Map.new()
+        options.insert("thinking", "high")
+        let option_selection = Selection {
+            configuration: Configuration { agent_id: "vibe", options: options },
+        }
+        let accepted = Adapter.resolve(option_selection)?
+        assert accepted.configuration.options.len() == 1
+    }
+}
+
+test "resolve rejects unsupported runtime, profile, model and options" {
+    provide { std.sys.SystemProcess, Vibe("/nonexistent/vibe-bin", [], ".") } {
+        let other_runtime = Selection { configuration: Configuration { agent_id: "codex" } }
+        assert selection_unavailable(try { Adapter.resolve(other_runtime)? })
+
+        let profile = Selection { configuration: Configuration { agent_id: "vibe" }, profile_id: .Some("work") }
+        assert selection_unavailable(try { Adapter.resolve(profile)? })
+
+        let blank_model = Selection { configuration: Configuration { agent_id: "vibe", model: .Some("  ") } }
+        assert selection_unavailable(try { Adapter.resolve(blank_model)? })
+
+        let option = Map.new()
+        option.insert("temperature", "1")
+        let unknown_option = Selection { configuration: Configuration { agent_id: "vibe", options: option } }
+        assert selection_unavailable(try { Adapter.resolve(unknown_option)? })
+    }
+}
+
+test "start streams ordered deltas and terminal reads are stable" {
+    provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("normal"), ".") } {
+        let run_id = Adapter.start(fake_request("say hello"))?
+        assert run_id != ""
+
+        let first = Adapter.next(run_id, 5000)?
+        assert text_of(first) == "hello "
+        let second = Adapter.next(run_id, 5000)?
+        assert text_of(second) == "world"
+        let third = Adapter.next(run_id, 5000)?
+        assert is_completed(third)
+        let repeated = Adapter.next(run_id, 0)?
+        assert is_completed(repeated)
+    }
+}
+
+test "close is idempotent and ends the handle" {
+    provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("normal"), ".") } {
+        let run_id = Adapter.start(fake_request("close me"))?
+        Adapter.close(run_id)?
+        Adapter.close(run_id)?
+        Adapter.close("vibe-run-unknown")?
+        assert failed(try { Adapter.next(run_id, 0)? })
+    }
+}
+
+test "a short wait reports pending until the provider writes" {
+    provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("pending"), ".") } {
+        let run_id = Adapter.start(fake_request("wait"))?
+        let polled = Adapter.next(run_id, 0)?
+        assert is_pending(polled)
+        let waiting = Adapter.next(run_id, 20)?
+        assert is_pending(waiting)
+        let delta = Adapter.next(run_id, 5000)?
+        assert text_of(delta) == "late"
+        let done = Adapter.next(run_id, 5000)?
+        assert is_completed(done)
+    }
+}
+
+test "a provider that closes its stream fails the turn" {
+    provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("truncated"), ".") } {
+        let run_id = Adapter.start(fake_request("cut"))?
+        let delta = Adapter.next(run_id, 5000)?
+        assert text_of(delta) == "cut"
+        assert failed(try { Adapter.next(run_id, 5000)? })
+    }
+}
+
+test "provider error becomes a typed failure" {
+    provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("provider_error"), ".") } {
+        let run_id = Adapter.start(fake_request("boom"))?
+        assert failed(try { Adapter.next(run_id, 5000)? })
+        Adapter.close(run_id)?
+    }
+}
+
+test "provider auth error is auth required" {
+    provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("auth_error"), ".") } {
+        let run_id = Adapter.start(fake_request("boom"))?
+        let outcome = try { Adapter.next(run_id, 5000)? }
+        match outcome {
+            .Err(error) => assert error == AdapterError.AuthRequired,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "malformed output becomes a typed failure" {
+    provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("malformed"), ".") } {
+        let run_id = Adapter.start(fake_request("garbage"))?
+        assert failed(try { Adapter.next(run_id, 5000)? })
+    }
+}
+
+test "text committed before malformed output survives" {
+    provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("partial"), ".") } {
+        let run_id = Adapter.start(fake_request("half"))?
+        let delta = Adapter.next(run_id, 5000)?
+        assert text_of(delta) == "half"
+        assert failed(try { Adapter.next(run_id, 5000)? })
+    }
+}
+
+test "an unexpected stop reason fails the turn" {
+    provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("refusal"), ".") } {
+        let run_id = Adapter.start(fake_request("refuse"))?
+        assert failed(try { Adapter.next(run_id, 5000)? })
+    }
+}
+
+test "a server permission request does not stall the run" {
+    provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("permission"), ".") } {
+        let run_id = Adapter.start(fake_request("ask"))?
+        let delta = Adapter.next(run_id, 5000)?
+        assert text_of(delta) == "ok"
+        assert is_completed(Adapter.next(run_id, 5000)?)
+    }
+}
+
+test "setup failures map to unavailable and auth required" {
+    provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("unauthenticated"), ".") } {
+        assert start_auth_required(try { Adapter.start(fake_request("hi"))? })
+    }
+    provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("unconfigured"), ".") } {
+        assert start_error(try { Adapter.start(fake_request("hi"))? })
+    }
+}
+
+test "a missing runtime is unavailable" {
+    provide { std.sys.SystemProcess, Vibe("/nonexistent/vibe-bin", [], ".") } {
+        assert start_error(try { Adapter.start(fake_request("hi"))? })
+    }
+}
+
+test "an unaccepted model is unavailable" {
+    provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("normal"), ".") } {
+        let selection = Selection {
+            configuration: Configuration { agent_id: "vibe", model: .Some("other-model") },
+        }
+        let request = RunRequest {
+            request_id: "22222222-2222-4222-8222-222222222222",
+            effective_selection: selection,
+            text: "hi",
+            history: [],
+        }
+        assert start_error(try { Adapter.start(request)? })
+    }
+}
+
+test "a second start while a run is active fails" {
+    provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("normal"), ".") } {
+        let run_id = Adapter.start(fake_request("first"))?
+        assert start_failed(try { Adapter.start(fake_request("second"))? })
+        Adapter.close(run_id)?
+    }
+}
+
+test "leaving the layer reaps an active run" {
+    let run_id = ""
+    provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("pending"), ".") } {
+        run_id = Adapter.start(fake_request("abandon"))?
+    }
+    // A fresh adapter has no handle for the old id: the previous child was reaped.
+    provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("normal"), ".") } {
+        assert failed(try { Adapter.next(run_id, 0)? })
+    }
+}
+
+test "history precedes the new prompt text" {
+    provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("history"), ".") } {
+        let request = RunRequest {
+            request_id: "33333333-3333-4333-8333-333333333333",
+            effective_selection: managed_default(),
+            text: "second",
+            history: [Exchange { user_text: "first question", assistant_text: "first answer" }],
+        }
+        let run_id = Adapter.start(request)?
+        let delta = Adapter.next(run_id, 5000)?
+        assert text_of(delta) == "ordered"
+        assert is_completed(Adapter.next(run_id, 5000)?)
+    }
+}
+
+test "an oversized prompt is rejected before the provider sees it" {
+    provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("normal"), ".") } {
+        let text = "x"
+        let count = 0u64
+        while count < 8192 {
+            text.push("x")
+            count += 1
+        }
+        let request = RunRequest {
+            request_id: "44444444-4444-4444-8444-444444444444",
+            effective_selection: managed_default(),
+            text: text.clone(),
+            history: [],
+        }
+        let outcome = try { Adapter.start(request)? }
+        assert start_failed(outcome)
+    }
+}

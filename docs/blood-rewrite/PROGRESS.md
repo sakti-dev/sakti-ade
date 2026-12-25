@@ -25,6 +25,14 @@ See [MAP.md](MAP.md) for the inventory of Host capabilities to port.
 - A separate Iroh client subscribes to `plan/captain` using the existing `after_seq` cursor shape. Blood turns an atomically replaced fixture into activity envelopes. Rust carries newline-delimited frames over a dedicated Iroh protocol.
 - The end-to-end harness passed live delivery, health during an open subscription, reconnect and ordered replay without duplicates, and resync for a future cursor. The feed is fixture-backed and currently supports text deltas for one conversation.
 
+## Project-to-Plan integration
+
+The Project → Plan → agent integration runs over Iroh against a disposable
+Host database and fake Vibe ACP process. The end-to-end harness verifies
+Project-scoped acceptance, committed text and terminal events, duplicate
+submission, and transcript and cursor replay after restart. Production
+schema migration and a credentialed provider run are still open.
+
 ## Next slices
 
 1. Back the Iroh conversation subscription with a durable activity journal and validate receipt order, replay gaps, and Host restart against the [original stream contract](../architecture/protocol.md#chat-activity-stream).
