@@ -27,6 +27,14 @@ Follow [COMMITS.md](.agents/references/COMMITS.md) after integrating a Dot imple
 - For HTTP changes and compatibility, read the [protocol contract](docs/architecture/protocol.md). For persistence and archive policy, see [Host data](docs/architecture/data.md).
 - Use branch `old` for Electron behavior and archived source references. The `old` branch worktree lives at `/home/eekrain/CODE/sakti-code-old` (relative to this checkout: `../sakti-code-old`).
 
+## Blood Host layout
+
+Keep Blood source under `apps/host-blood/src/`, organized by domain. Put tests
+for one domain or module in its own `__test__/` directory alongside the code,
+for example `apps/host-blood/src/projects/__test__/`. Use the `*_tests.blood`
+suffix for Blood test files. Put cross-module integration and end-to-end
+tests under `apps/host-blood/tests/`.
+
 ## Verify changes
 
 **MANDATORY for every agent and delegated worker.** Use Forge in the default Nix shell for local Rust builds and tests. Direct `cargo check`, `cargo build`, `cargo test`, and `cargo nextest` are prohibited for agent work, including through a different shell, an absolute path, or a script. Carry this requirement into every delegation. The Cargo shell below is for the documented Clippy command.

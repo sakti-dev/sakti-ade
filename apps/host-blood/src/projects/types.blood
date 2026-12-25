@@ -1,0 +1,40 @@
+namespace host_blood.projects
+
+@derive(std.Json, Eq)
+pub struct Project {
+    pub project_id: str,
+    pub name: str,
+    pub root_path: str,
+}
+
+@derive(std.Json, Eq)
+pub struct Snapshot {
+    pub projects: Vec<Project>,
+}
+
+pub struct Checkout {
+    pub name: str,
+    pub root_path: str,
+    pub common_dir: str,
+}
+
+pub struct Registration {
+    pub created: bool,
+    pub project: Project,
+}
+
+@derive(Copy)
+pub enum ProjectError {
+    InvalidRequest,
+    InvalidCheckout,
+    StoreUnavailable,
+}
+
+pub service CheckoutResolver {
+    fn resolve(path: str) -> Checkout fails { ProjectError }
+}
+
+pub service Store {
+    fn list() -> Snapshot fails { ProjectError }
+    fn register(checkout: Checkout, project_id: str) -> Registration fails { ProjectError }
+}

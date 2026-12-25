@@ -1,16 +1,20 @@
 {
-  description = "Sakti desktop and Rust development environment";
+  description = "Sakti desktop, Rust, and Blood development environment";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
+    blood-nix = {
+      url = "github:grisetio/blood-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     forge = {
       url = "github:0xtlt/forge/a0458e3e42dde5c560ee73daf07a3cab49e8cc38";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
 
-  outputs = { nixpkgs, flake-utils, forge, ... }:
+  outputs = { nixpkgs, flake-utils, blood-nix, forge, ... }:
     flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (system:
       let
         pkgs = import nixpkgs {
@@ -104,7 +108,11 @@
           inherit pkgs nshRuntimeLibraries nshCore nshBase nshLinux;
         };
       in {
-        devShells.default = shell [ pkgs.forge testHost buildHost fmtCheck pkgs.uv pkgs.oxfmt pkgs.oxlint pkgs.util-linux pkgs.iproute2 pkgs.procps production.reylo ] {
+        devShells.default = shell [
+          blood-nix.packages.${system}.blood
+          pkgs.forge testHost buildHost fmtCheck pkgs.uv pkgs.oxfmt pkgs.oxlint
+          pkgs.util-linux pkgs.iproute2 pkgs.procps production.reylo
+        ] {
           CARGO = "${nshCargo}";
           SAKTI_CODEDB_BIN = "${production.codedb}/bin/codedb";
           # pkg-config inputs for the custom NSH Linux host and its GTK picker.

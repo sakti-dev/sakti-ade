@@ -39,7 +39,7 @@ let
     inherit version;
     src = lib.fileset.toSource {
       root = ../.;
-      fileset = lib.fileset.unions [ ../Cargo.toml ../Cargo.lock ../apps/host ../contracts ../crates ];
+      fileset = lib.fileset.unions [ ../Cargo.toml ../Cargo.lock ../apps/host ../apps/host-blood/iroh ../contracts ../crates ];
     };
     cargoLock.lockFile = ../Cargo.lock;
     cargoBuildFlags = [ "-p" "sakti-host" "-p" "sakti-codemode-helper" ];

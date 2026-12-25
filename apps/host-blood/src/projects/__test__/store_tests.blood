@@ -1,0 +1,124 @@
+namespace host_blood.projects
+
+/// The Host's `projects` table, exactly as `apps/host/reylo/schema.sql` declares
+/// it. Fixtures prepare the schema; [[SqliteStore]] never migrates.
+priv const STORE_PROJECTS_SCHEMA: str = "CREATE TABLE projects (project_id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, root_path TEXT NOT NULL, common_dir TEXT UNIQUE NOT NULL)"
+
+/// Create an empty Host-schema database at `path`.
+priv fn store_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(STORE_PROJECTS_SCHEMA)?
+}
+
+/// Seed one `projects` row the way the Host's own migrations and tests do.
+priv fn store_seed_fixture(path: str, project_id: str, name: str, root_path: str, common_dir: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [bsqlite.OwnedVal.text(project_id), bsqlite.OwnedVal.text(name), bsqlite.OwnedVal.text(root_path), bsqlite.OwnedVal.text(common_dir)])?
+}
+
+/// Read a stored `project_id` straight from the file, outside the store layer.
+priv fn store_read_project_id(path: str, common_dir: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("SELECT project_id FROM projects WHERE common_dir = ?", [bsqlite.OwnedVal.text(common_dir)])?
+    if rows.is_empty() { return .None }
+    let .Some(cell) = rows.cell(0, 0) else { return .None }
+    match cell.as_str() {
+        .Some(text) => .Some(text.clone()),
+        .None => .None,
+    }
+}
+
+priv fn store_list(path: str) -> Snapshot needs { std.sys.Fs } fails { ProjectError } {
+    provide { SqliteStore(path) } { Store.list()? }
+}
+
+priv fn store_register(path: str, checkout: Checkout, project_id: str) -> Registration needs { std.sys.Fs } fails { ProjectError } {
+    provide { SqliteStore(path) } { Store.register(checkout, project_id)? }
+}
+
+test "SqliteStore lists Host-schema projects in rowid order" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("host-projects-list")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("projects.db")?
+        store_create_fixture(path)?
+        store_seed_fixture(path, "project-zeta", "Zeta", "/work/zeta", "/work/zeta/.git")?
+        store_seed_fixture(path, "project-alpha", "Alpha", "/work/alpha", "/work/alpha/.git")?
+        let snapshot = store_list(path)?
+        assert snapshot.projects.len() == 2
+        assert snapshot.projects[0].project_id == "project-zeta"
+        assert snapshot.projects[0].name == "Zeta"
+        assert snapshot.projects[0].root_path == "/work/zeta"
+        assert snapshot.projects[1].project_id == "project-alpha"
+        assert snapshot.projects[1].name == "Alpha"
+    }
+}
+
+test "SqliteStore registers a checkout once and returns the stored project" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("host-projects-register")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("projects.db")?
+        store_create_fixture(path)?
+        let first = store_register(path, Checkout { name: "Sakti", root_path: "/work/sakti", common_dir: "/work/sakti/.git" }, "project-one")?
+        assert first.created
+        assert first.project.project_id == "project-one"
+        assert first.project.name == "Sakti"
+        assert first.project.root_path == "/work/sakti"
+        let repeated = store_register(path, Checkout { name: "Elsewhere", root_path: "/work/moved", common_dir: "/work/sakti/.git" }, "project-two")?
+        assert !repeated.created
+        assert repeated.project.project_id == "project-one"
+        assert repeated.project.name == "Sakti"
+        assert repeated.project.root_path == "/work/sakti"
+        let snapshot = store_list(path)?
+        assert snapshot.projects.len() == 1
+        assert snapshot.projects[0].project_id == "project-one"
+        let stored = store_read_project_id(path, "/work/sakti/.git")?
+        assert stored is .Some(id) && id == "project-one"
+    }
+}
+
+test "SqliteStore leaves no row behind when a registration cannot be inserted" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("host-projects-conflict")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("projects.db")?
+        store_create_fixture(path)?
+        store_seed_fixture(path, "project-one", "Sakti", "/work/sakti", "/work/sakti/.git")?
+        let rejected = try {
+            let _ = store_register(path, Checkout { name: "Other", root_path: "/work/other", common_dir: "/work/other/.git" }, "project-one")?
+            false
+        } catch { ProjectError.StoreUnavailable => true, _ => ? }
+        assert rejected
+        let absent = store_read_project_id(path, "/work/other/.git")?
+        assert absent is .None
+        let snapshot = store_list(path)?
+        assert snapshot.projects.len() == 1
+        assert snapshot.projects[0].project_id == "project-one"
+    }
+}
+
+test "SqliteStore reports an unavailable store without creating a database" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("host-projects-missing")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("missing.db")?
+        let unavailable = try {
+            let _ = store_list(path)?
+            false
+        } catch {
+            ProjectError.StoreUnavailable => true,
+            _ => ?,
+        }
+        assert unavailable
+        let unwritten = try {
+            let _ = store_register(path, Checkout { name: "Sakti", root_path: "/work/sakti", common_dir: "/work/sakti/.git" }, "project-one")?
+            false
+        } catch { ProjectError.StoreUnavailable => true, _ => ? }
+        assert unwritten
+        assert !(std.sys.Fs.exists(path)?)
+    }
+}

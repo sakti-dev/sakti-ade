@@ -1,0 +1,44 @@
+namespace host_blood.projects
+
+/// Lists the registered Projects exactly as the Store holds them.
+///
+/// `GET /v1/projects` answers with this Snapshot and `Cache-Control: no-store`. A fresh Host
+/// answers with an empty list; a Store failure becomes `503 store_unavailable`. The registry
+/// adds no ordering, filtering, or visibility of its own: the private Git common directory
+/// never reaches the wire, and the Store's order is the answer.
+pub fn list() -> Snapshot needs { Store } fails { ProjectError } {
+    Store.list()?
+}
+
+/// Registers the local checkout at `path` and returns the Project the Store holds for it.
+///
+/// `POST /v1/projects` reaches this with `{"path":"<absolute local directory>"}`. The request
+/// shape is the route's job, so this reads the path only as Rust `projects::resolve` does:
+/// a relative path is `invalid_request` before any capability runs, and every later Git check
+/// (working tree, resolvable HEAD, canonical root, common directory, basename) belongs to the
+/// CheckoutResolver, which reports `invalid_checkout`.
+///
+/// `path` is forwarded verbatim: aliases and nested folders normalize inside the resolver, not
+/// here, so the first registration's root, id, and name survive every later replay.
+///
+/// The candidate Project id is a fresh RFC 9562 version 4 UUID drawn from `std.sys.Random`,
+/// which is what the Rust Store mints. The Store decides whether to use it: when the checkout's
+/// Git common directory is already registered it keeps that Project and returns
+/// `created == false`, so a replay never renames or re-ids anything.
+pub fn register(path: str) -> Registration needs { CheckoutResolver, Store, std.sys.Random } fails { ProjectError } {
+    if !path.starts_with("/") {
+        fail .InvalidRequest
+    }
+    let checkout = CheckoutResolver.resolve(path)?
+    let project_id = candidate_project_id()?
+    Store.register(checkout, project_id)?
+}
+
+/// A fresh version 4 identifier for the Store to accept or ignore.
+///
+/// Entropy is infrastructure rather than a property of the request, so a failure to obtain it
+/// is reported as the unavailable Store the route already answers with `503 store_unavailable`.
+priv fn candidate_project_id() -> str needs { std.sys.Random } fails { ProjectError } {
+    let uuid = std.Uuid.v4() catch { std.os.Errno { .. } => fail .StoreUnavailable }
+    std.Uuid.text(uuid)
+}

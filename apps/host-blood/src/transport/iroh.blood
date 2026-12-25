@@ -1,0 +1,88 @@
+namespace host_blood
+
+@derive(std.Json)
+priv struct Health {
+    protocol_version: u64 = 1
+    status: str = "ok"
+}
+
+@derive(std.Json)
+priv struct IrohRegistration {
+    pub path: str,
+}
+
+@derive(std.Json)
+priv struct IrohRequest {
+    pub method: str,
+    pub path: str,
+    pub body: Option<IrohRegistration> = .None,
+}
+
+priv fn iroh_reply<T: std.Json>(status: u16, body: T) -> str {
+    "{\"status\":$status,\"body\":${std.json.encode(body)}}"
+}
+
+@derive(std.Json)
+priv struct IrohError {
+    pub code: str,
+}
+
+priv fn iroh_error(status: u16, code: str) -> str {
+    iroh_reply(status, IrohError { code: code.clone() })
+}
+
+priv fn project_error(error: host_blood.projects.ProjectError) -> str {
+    match error {
+        .InvalidRequest => iroh_error(400, "invalid_request"),
+        .InvalidCheckout => iroh_error(422, "invalid_checkout"),
+        .StoreUnavailable => iroh_error(503, "store_unavailable"),
+    }
+}
+
+priv fn project_request(req: IrohRequest) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    if req.path != "/v1/projects" {
+        return iroh_error(404, "unknown_request")
+    }
+    let db_path = std.sys.Env.var("SAKTI_BLOOD_PROJECT_DB") ?? return iroh_error(503, "store_unavailable")
+    provide { host_blood.projects.SqliteStore(db_path), host_blood.projects.GitCheckoutResolver } {
+        match req.method {
+            "GET" => {
+                let snapshot = host_blood.projects.list() catch {
+                    error => return project_error(error),
+                }
+                iroh_reply(200, snapshot)
+            },
+            "POST" => {
+                let .Some(body) = req.body else { return iroh_error(400, "invalid_request") }
+                let result = host_blood.projects.register(body.path) catch {
+                    error => return project_error(error),
+                }
+                iroh_reply(if result.created { 201 } else { 200 }, result.project)
+            },
+            _ => iroh_error(405, "method_not_allowed"),
+        }
+    }
+}
+
+priv fn iroh_dispatch(request: [u8]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    if request == b"health" { return std.json.encode(Health {}) }
+    if request == b"unknown" { return "{\"error\":\"unknown_request\"}" }
+    let text = std.text.from_utf8_slice(request) ?? return iroh_error(400, "invalid_request")
+    let parsed = std.json.decode<IrohRequest>(text) ?? return iroh_error(400, "invalid_request")
+    project_request(parsed)
+}
+
+// Each stream carries one request. Zero means no complete response fit the buffer.
+@export("sakti_iroh_request")
+pub fn iroh_request(request: [u8], mut output: [u8]) -> u32 {
+    let response = provide {
+        std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess,
+        std.sys.SystemEnv, std.sys.Random.Live
+    } { iroh_dispatch(request) }
+    let bytes = std.bytes.of_str(response)
+    if bytes.len() > output.len() { return 0 }
+    for i in 0..bytes.len() {
+        output[i] = bytes[i]
+    }
+    bytes.len().to_u32()
+}

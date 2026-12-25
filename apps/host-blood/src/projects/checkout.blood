@@ -1,0 +1,263 @@
+namespace host_blood.projects
+
+/// The Host's read-only Git checkout adapter: `CheckoutResolver` over a real `git` binary.
+///
+/// This is the Blood port of Rust `projects::resolve` and `projects::git::checkout`. A request
+/// path is a Git operand, never a program: it reaches Git as the single argument after `-C`, so
+/// no shell ever parses it and a path can never become an option or a revision.
+///
+/// Git itself is resolved the way the Rust Host resolves it: the first regular `git` file on the
+/// Host's absolute `PATH` directories. The child runs with a replaced environment and the config
+/// guards the Rust Host applies, so repository, user, and system configuration cannot steer
+/// resolution. Every invocation is bounded in time and output.
+///
+/// The public answers, in the order the Rust Host gives them:
+///
+/// - a path that is not absolute is `invalid_request`, before any capability runs;
+/// - a missing folder, a folder that is not a working tree, a bare repository, or an unborn
+///   `HEAD` is `invalid_checkout`;
+/// - otherwise the canonical work tree root, the canonical Git common directory (the main
+///   checkout's `.git` for a linked worktree), and the root's basename.
+pub layer GitCheckoutResolver: CheckoutResolver needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    fn resolve(path: str) -> Checkout fails { ProjectError } {
+        if !std.path.is_abs(path) {
+            fail .InvalidRequest
+        }
+        let .Some(dir) = canonical_dir(path) else { fail .InvalidCheckout }
+        let .Some(program) = git_program() else { fail .InvalidCheckout }
+        let probe = GitProbe { program, started: std.sys.Clock.now() }
+        let .Some(root) = work_tree_root(probe, dir) else { fail .InvalidCheckout }
+        if !is_inside(dir, root) {
+            fail .InvalidCheckout
+        }
+        let .Some(common_dir) = git_absolute_path(probe, root, ["--path-format=absolute", "--git-common-dir"]) else {
+            fail .InvalidCheckout
+        }
+        let .Some(commit) = head_commit(probe, root) else { fail .InvalidCheckout }
+        if !full_oid(commit) {
+            fail .InvalidCheckout
+        }
+        Checkout {
+            name: basename(root),
+            root_path: root,
+            common_dir: common_dir,
+        }
+    }
+}
+
+priv struct GitProbe {
+    program: str,
+    started: u64,
+}
+
+/// The total time allowed for the Git queries in one checkout resolution.
+priv const GIT_TIMEOUT_NS: u64 = 8000000000
+
+/// The most bytes one Git query may print, matching the Rust Host's sixteen KiB.
+priv const GIT_OUTPUT_LIMIT: u64 = 16384
+
+/// Global guards every query carries: no pager, no lazy fetch, no replace objects, no hooks,
+/// no filesystem monitor, no protocol transport, and no automatic maintenance.
+priv fn git_guard(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "--no-lazy-fetch")
+    std.sys.arg(mut cmd, "--no-replace-objects")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.allow=never")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "maintenance.auto=false")
+}
+
+/// The canonical working directory a request path names, or nothing when the path does not
+/// resolve or does not name a directory. Canonicalizing here is what makes aliases and nested
+/// folders agree on one root.
+priv fn canonical_dir(path: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = std.path.resolve(path) ?? return .None
+    let stat = std.sys.Fs.lstat(dir) ?? return .None
+    if stat.kind is .Dir {
+        .Some(dir)
+    } else {
+        .None
+    }
+}
+
+/// The canonical work tree root Git reports for `dir`, or nothing when `dir` is outside a work
+/// tree or is itself bare. The probe must answer exactly `true\nfalse\n`, as the Rust Host
+/// requires both halves of the same query.
+priv fn work_tree_root(probe: GitProbe, dir: str) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let status = git_text(probe, dir, ["--is-inside-work-tree", "--is-bare-repository"]) ?? return .None
+    if status != "true\nfalse\n" {
+        return .None
+    }
+    let line = git_text(probe, dir, ["--path-format=absolute", "--show-toplevel"]) ?? return .None
+    absolute_path_line(line)
+}
+
+/// The canonical absolute path a `rev-parse` query prints on one line.
+priv fn git_absolute_path(probe: GitProbe, where: str, args: [str]) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let line = git_text(probe, where, args) ?? return .None
+    absolute_path_line(line)
+}
+
+/// The commit `HEAD` names, or nothing when `HEAD` is unborn or is not a commit.
+priv fn head_commit(probe: GitProbe, root: str) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let text = git_text(probe, root, ["--verify", "--end-of-options", r"HEAD^{commit}"]) ?? return .None
+    without_final_newline(text)
+}
+
+/// Runs one `rev-parse` query in `where` and returns exactly what Git printed.
+///
+/// A query that cannot start, times out, is cut off, exits nonzero, or prints non-UTF-8 bytes is
+/// no answer at all: the caller reports `invalid_checkout` rather than guessing.
+priv fn git_text(probe: GitProbe, where: str, args: [str]) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let elapsed = std.sys.Clock.now() - probe.started
+    if elapsed >= GIT_TIMEOUT_NS { return .None }
+    let cmd = git_command(probe.program, where, args, GIT_TIMEOUT_NS - elapsed)
+    let out = std.sys.run_bytes(cmd, GIT_OUTPUT_LIMIT) ?? return .None
+    if out.timed_out || out.truncated || out.spawn.is_some() {
+        return .None
+    }
+    let succeeded = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !succeeded {
+        return .None
+    }
+    let text = std.text.from_utf8(out.stdout) ?? return .None
+    .Some(text)
+}
+
+/// The `git` executable to run: the first regular file named `git` on an absolute `PATH`
+/// directory. Relative `PATH` entries are skipped so the current directory cannot supply the
+/// program, matching the Rust Host.
+priv fn git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? return .None
+    for dir in std.path.split_paths(path) {
+        if std.path.is_abs(dir) {
+            let candidate = std.path.join(dir, "git")
+            if git_is_file(candidate) {
+                return .Some(candidate)
+            }
+        }
+    }
+    .None
+}
+
+/// Whether `path` names a regular file, following symbolic links the way Rust's `is_file`
+/// does: an installed `git` is normally a link into a profile or store, so rejecting links here
+/// would lose the executable. A missing entry or a dangling link is not the executable.
+priv fn git_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let target = std.path.resolve(path) ?? return false
+    let stat = std.sys.Fs.lstat(target) ?? return false
+    stat.kind is .File
+}
+
+/// One Git query as a child process: the global guards, `-C <where>`, `rev-parse`, then the
+/// query's own arguments.
+priv fn git_command(git: str, where: str, args: [str], timeout_ns: u64) -> std.sys.Command {
+    let cmd = std.sys.command(git)
+    git_guard(mut cmd)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, where)
+    std.sys.arg(mut cmd, "rev-parse")
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    cmd.env = .Some(git_environment())
+    std.sys.timeout(mut cmd, timeout_ns)
+    cmd
+}
+
+/// The child's whole environment, replacing the Host's: locale, no inherited search path, and
+/// no system, global, or attribute configuration that a repository could otherwise rely on.
+priv fn git_environment() -> Vec<str> {
+    let entries: Vec<str> = []
+    entries.push("LC_ALL=C")
+    entries.push("PATH=/dev/null")
+    entries.push("GIT_EXEC_PATH=/dev/null")
+    entries.push("GIT_CONFIG_NOSYSTEM=1")
+    entries.push("GIT_CONFIG_GLOBAL=/dev/null")
+    entries.push("GIT_ATTR_NOSYSTEM=1")
+    entries.push("GIT_OPTIONAL_LOCKS=0")
+    entries.push("GIT_ALLOW_PROTOCOL=")
+    entries.push("GIT_TERMINAL_PROMPT=0")
+    entries.push("GIT_NO_LAZY_FETCH=1")
+    entries.push("GIT_NO_REPLACE_OBJECTS=1")
+    entries
+}
+
+/// An absolute path Git printed, with the one trailing newline `rev-parse` ends its line with.
+priv fn absolute_path_line(text: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(line) = without_final_newline(text) else { return .None }
+    if !std.path.is_abs(line) {
+        return .None
+    }
+    let resolved = std.path.resolve(line) ?? return .None
+    .Some(resolved)
+}
+
+/// `text` with the single line ending `rev-parse` writes, or nothing when the answer is not
+/// exactly one terminated line. A second newline is part of the path and fails later, as it does
+/// in the Rust Host.
+priv fn without_final_newline(text: str) -> Option<str> {
+    if !text.ends_with("\n") {
+        return .None
+    }
+    let end = text.len() - 1
+    .Some(text[0..end].clone())
+}
+
+/// Whether `path` is `root` itself or one of its descendants. Both are already canonical, so the
+/// comparison is by component, never by raw prefix.
+priv fn is_inside(path: str, root: str) -> bool {
+    if path == root {
+        return true
+    }
+    if root == "/" {
+        return true
+    }
+    if !path.starts_with(root) || path.len() <= root.len() {
+        return false
+    }
+    path.byte(root.len()) == '/'
+}
+
+/// Whether `text` is a full object ID: forty or sixty-four lowercase hexadecimal characters.
+/// Neither an abbreviated ID nor a symbolic name is a commit the Host accepts.
+priv fn full_oid(text: str) -> bool {
+    let n = text.len()
+    if n != 40 && n != 64 {
+        return false
+    }
+    for i in 0..n {
+        let b = text.byte(i)
+        let digit = b >= '0' && b <= '9'
+        let lower = b >= 'a' && b <= 'f'
+        if !digit && !lower {
+            return false
+        }
+    }
+    true
+}
+
+/// The last non-empty segment of a canonical path: the checkout's name. A canonical root is
+/// never the filesystem root in practice, but that case answers the whole path, as Rust's
+/// `file_name().unwrap_or_else(..)` does.
+priv fn basename(path: str) -> str {
+    let parts = path.split("/")
+    loop (i: u64 = parts.len()) {
+        if i == 0 {
+            break path.clone()
+        }
+        let part = parts[i - 1]
+        if !part.is_empty() {
+            break part.clone()
+        }
+        continue(i - 1)
+    }
+}

@@ -21,6 +21,7 @@ out/
 codedb.snapshot
 /vendor/velomark/
 target/
+.b2-link*/
 .nsh/
 *.apk
 *.log

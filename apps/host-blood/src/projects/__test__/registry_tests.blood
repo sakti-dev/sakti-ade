@@ -1,0 +1,216 @@
+namespace host_blood.projects
+
+// The registry is a thin, observable boundary: validate the request path, resolve the checkout,
+// mint a candidate id, delegate to the Store. These layers are deliberately literal so a test
+// can see exactly which call crossed which boundary. Every layer and helper here is owned by
+// the registry tests and prefixed `Registry` to stay distinct from the resolver and route
+// fixtures that share this namespace.
+
+/// Accepts exactly one request path, so a registration that succeeds also proves `register`
+/// forwarded `path` verbatim: no trimming, no trailing-slash folding, no normalization here.
+priv layer CheckoutResolver.RegistryExact: CheckoutResolver {
+    fn resolve(path: str) -> Checkout fails { ProjectError } {
+        if path != "/work/repo" {
+            fail .InvalidCheckout
+        }
+        Checkout {
+            name: "repo",
+            root_path: "/work/repo",
+            common_dir: "/work/repo/.git",
+        }
+    }
+}
+
+/// Reports the `invalid_checkout` answer a non-Git folder earns, whatever the path is.
+priv layer CheckoutResolver.RegistryRejected: CheckoutResolver {
+    fn resolve(_path: str) -> Checkout fails { ProjectError } {
+        fail .InvalidCheckout
+    }
+}
+
+/// Fails with a code other than `invalid_request`, so a test that observes `invalid_request`
+/// also proves the registry refused the request before reaching the resolver.
+priv layer CheckoutResolver.RegistryUnavailable: CheckoutResolver {
+    fn resolve(_path: str) -> Checkout fails { ProjectError } {
+        fail .StoreUnavailable
+    }
+}
+
+/// Accepts only the Checkout `CheckoutResolver.RegistryExact` describes, then builds the Project
+/// the way the Rust Store does: the candidate id, the checkout basename, and the checkout root.
+/// Because the gate checks all three fields, any successful registration also proves the whole
+/// resolved checkout (including the private common directory) reached the Store unchanged.
+priv layer Store.RegistryEcho: Store {
+    fn list() -> Snapshot fails { ProjectError } {
+        Snapshot { projects: [] }
+    }
+
+    fn register(checkout: Checkout, project_id: str) -> Registration fails { ProjectError } {
+        if checkout.name != "repo" {
+            fail .InvalidCheckout
+        }
+        if checkout.root_path != "/work/repo" {
+            fail .InvalidCheckout
+        }
+        if checkout.common_dir != "/work/repo/.git" {
+            fail .InvalidCheckout
+        }
+        Registration {
+            created: true,
+            project: Project {
+                project_id: project_id.clone(),
+                name: checkout.name.clone(),
+                root_path: checkout.root_path.clone(),
+            },
+        }
+    }
+}
+
+/// A registry that already holds the checkout: the first registration owns the Project, so a
+/// replay returns that Project with `created == false` and keeps its id, name, and root.
+priv layer Store.RegistryExisting: Store {
+    fn list() -> Snapshot fails { ProjectError } {
+        Snapshot { projects: [registry_saved_project()] }
+    }
+
+    fn register(_checkout: Checkout, _project_id: str) -> Registration fails { ProjectError } {
+        Registration { created: false, project: registry_saved_project() }
+    }
+}
+
+/// The `503 store_unavailable` answer: the Store cannot be reached at all.
+priv layer Store.RegistryFailing: Store {
+    fn list() -> Snapshot fails { ProjectError } {
+        fail .StoreUnavailable
+    }
+
+    fn register(_checkout: Checkout, _project_id: str) -> Registration fails { ProjectError } {
+        fail .StoreUnavailable
+    }
+}
+
+priv fn registry_saved_project() -> Project {
+    Project {
+        project_id: "8f14e45f-ceea-467a-9c1e-3fbd9b0f2b6a",
+        name: "saved",
+        root_path: "/work/saved",
+    }
+}
+
+/// Names the wire code `POST /v1/projects` would answer for one registration attempt, so a
+/// failing test reads as the request and the error the protocol promises for it.
+priv fn register_code(path: str) -> str needs { CheckoutResolver, Store, std.sys.Random } {
+    try {
+        register(path)?
+        "created"
+    } catch {
+        ProjectError.InvalidRequest => "invalid_request"
+        ProjectError.InvalidCheckout => "invalid_checkout"
+        ProjectError.StoreUnavailable => "store_unavailable"
+    }
+}
+
+/// Names the wire code `GET /v1/projects` would answer.
+priv fn list_code() -> str needs { Store } {
+    try {
+        list()?
+        "listed"
+    } catch {
+        ProjectError.InvalidRequest => "invalid_request"
+        ProjectError.InvalidCheckout => "invalid_checkout"
+        ProjectError.StoreUnavailable => "store_unavailable"
+    }
+}
+
+test "register returns the Project the Store created for the resolved checkout" {
+    provide { CheckoutResolver.RegistryExact, Store.RegistryEcho, std.sys.Random.Fixed } {
+        let registration = register("/work/repo")?
+        assert registration.created
+        assert registration.project.name == "repo"
+        assert registration.project.root_path == "/work/repo"
+    }
+}
+
+test "register mints its candidate id from the Random service" {
+    provide { CheckoutResolver.RegistryExact, Store.RegistryEcho, std.sys.Random.Fixed } {
+        let registration = register("/work/repo")?
+        // Random.Fixed repeats one stream, so the same draw names the id the registry minted.
+        let expected = std.Uuid.text(std.Uuid.v4()?)
+        assert registration.project.project_id == expected
+    }
+}
+
+test "register's candidate id is a canonical version 4 identifier" {
+    provide { CheckoutResolver.RegistryExact, Store.RegistryEcho, std.sys.Random.Fixed } {
+        let registration = register("/work/repo")?
+        let id = registration.project.project_id
+        let parsed = std.Uuid.parse(id)?
+        assert std.Uuid.version(parsed) == 4
+        assert std.Uuid.text(parsed) == id
+    }
+}
+
+test "register forwards the request path verbatim" {
+    provide { CheckoutResolver.RegistryExact, Store.RegistryEcho, std.sys.Random.Fixed } {
+        assert register_code("/work/repo/") == "invalid_checkout"
+        assert register_code("/work/repo/.") == "invalid_checkout"
+        assert register_code("/repo") == "invalid_checkout"
+    }
+}
+
+test "register rejects a relative path before resolving or storing" {
+    provide { CheckoutResolver.RegistryUnavailable, Store.RegistryFailing, std.sys.Random.Fixed } {
+        // A reached resolver or Store would answer `store_unavailable`.
+        assert register_code("work/repo") == "invalid_request"
+        assert register_code("./work/repo") == "invalid_request"
+    }
+}
+
+test "register rejects an empty path" {
+    provide { CheckoutResolver.RegistryUnavailable, Store.RegistryFailing, std.sys.Random.Fixed } {
+        assert register_code("") == "invalid_request"
+    }
+}
+
+test "register reports an invalid checkout without touching the Store" {
+    provide { CheckoutResolver.RegistryRejected, Store.RegistryFailing, std.sys.Random.Fixed } {
+        assert register_code("/work/repo") == "invalid_checkout"
+    }
+}
+
+test "register reports an unavailable Store" {
+    provide { CheckoutResolver.RegistryExact, Store.RegistryFailing, std.sys.Random.Fixed } {
+        assert register_code("/work/repo") == "store_unavailable"
+    }
+}
+
+test "register keeps the Project an already registered checkout has" {
+    provide { CheckoutResolver.RegistryExact, Store.RegistryExisting, std.sys.Random.Fixed } {
+        let saved = registry_saved_project()
+        let registration = register("/work/repo")?
+        assert !registration.created
+        assert registration.project.project_id == saved.project_id
+        assert registration.project.name == saved.name
+        assert registration.project.root_path == saved.root_path
+    }
+}
+
+test "list answers with the Store's snapshot" {
+    provide { Store.RegistryExisting } {
+        let snapshot = list()?
+        assert snapshot == Snapshot { projects: [registry_saved_project()] }
+    }
+}
+
+test "list answers with an empty registry on a fresh Host" {
+    provide { Store.RegistryEcho } {
+        let snapshot = list()?
+        assert snapshot == Snapshot { projects: [] }
+    }
+}
+
+test "list reports an unavailable Store" {
+    provide { Store.RegistryFailing } {
+        assert list_code() == "store_unavailable"
+    }
+}
