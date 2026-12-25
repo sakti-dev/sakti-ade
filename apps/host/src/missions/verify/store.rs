@@ -524,6 +524,9 @@ async fn ledger_sqlx(db: &mut SqliteConnection, m: &str, g: &Gate) -> Res<Option
                         || p.target_branch != t.target
                         || !oid(&p.target_commit)
                         || !oid(&p.mission_commit)
+                        || p.merge_candidate
+                            .as_deref()
+                            .is_some_and(|candidate| !oid(candidate))
                 }))
         {
             return Ok(None);

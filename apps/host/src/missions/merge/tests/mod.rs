@@ -333,3 +333,57 @@ async fn concurrent_edits_and_unwitnessed_external_fast_forward_are_not_adopted(
         h.stop().await;
     }
 }
+
+#[tokio::test]
+async fn unreviewed_candidate_pin_refuses_target_ref_mutation() {
+    // The diverged fixture carries the exact reviewed candidate. An absent
+    // pin (old-format review) or a mismatched one must be refused before any
+    // change reaches the affected target: only the combination Verify sealed
+    // may be merged for that Project.
+    for pin in [None, Some("mismatch")] {
+        let f = Fixture::new("diverged");
+        let target = f.input.projects[1].target_commit.clone();
+        let mut input = f.input.clone();
+        input.review_id = Uuid::new_v4().to_string();
+        let review_id = input.review_id.clone();
+        match pin {
+            None => {
+                input.projects[1].merge_candidate = None;
+            }
+            Some(_) => {
+                input.projects[1].merge_candidate = Some(target.clone());
+            }
+        }
+        let mut db = f.db().await;
+        reylo::sqlx::query("INSERT INTO lifecycle_reviews VALUES(?,?,?,?,?)")
+            .bind(&review_id)
+            .bind(&input.build.build_id)
+            .bind(1)
+            .bind(serde_json::to_string(&input).unwrap())
+            .bind(f.cases["pass"].to_string())
+            .execute(&mut db)
+            .await
+            .unwrap();
+        reylo::sqlx::query(
+            "UPDATE lifecycle_state SET phase='in_review',review_id=?,version=version+1",
+        )
+        .bind(&review_id)
+        .execute(&mut db)
+        .await
+        .unwrap();
+        let h = f.server("accept").await;
+        let mut op = f.command();
+        op["review_id"] = json!(review_id);
+        h.post("", &op, 202).await;
+        let result = h.settled().await;
+        assert_eq!(result["state"], "waiting", "{result}");
+        assert!(result["review_id"].is_null());
+        assert_eq!(f.phase().await, "build");
+        assert_eq!(result["projects"][1]["error_code"], "candidate_unreviewed");
+        assert_eq!(result["projects"][0]["state"], "merged");
+        // The refused Project's target ref is untouched.
+        assert_eq!(f.head(1), target);
+        assert_eq!(f.count().await, 1);
+        h.stop().await;
+    }
+}

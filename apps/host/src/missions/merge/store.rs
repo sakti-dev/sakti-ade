@@ -132,6 +132,10 @@ fn validate_member(
         || !git::oid(&member.base)
         || !git::oid(&project.mission_commit)
         || !git::oid(&project.target_commit)
+        || project
+            .merge_candidate
+            .as_deref()
+            .is_some_and(|candidate| !git::oid(candidate) || candidate == project.mission_commit)
         || prior
             .iter()
             .any(|item| item.location.common == member.location.common)

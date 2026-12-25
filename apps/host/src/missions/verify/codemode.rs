@@ -146,13 +146,15 @@ impl VerifyDispatcher {
 
     fn inspect_commit(&self, a: &Value) -> Result<Value, String> {
         let (pin, mount) = self.select_pin(a["project"].as_str())?;
+        // All pinned evidence describes the exact combined candidate Verify
+        // sealed: what Merge would deliver, not just the Mission commit.
         let raw = self.git_pinned(
             &mount.worktree_root,
             &[
                 "show",
                 "--no-patch",
                 "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1f%b",
-                &pin.mission_commit,
+                pin.read_commit(),
             ],
             64 * 1024,
         )?;
@@ -163,7 +165,7 @@ impl VerifyDispatcher {
         let date = parts.next().unwrap_or("").trim();
         let subject = parts.next().unwrap_or("").trim();
         let body = parts.next().unwrap_or("").trim();
-        let base_range = format!("{}..{}", pin.target_commit, pin.mission_commit);
+        let base_range = format!("{}..{}", pin.target_commit, pin.read_commit());
         let changed_raw = self
             .git_pinned(
                 &mount.worktree_root,
@@ -185,7 +187,7 @@ impl VerifyDispatcher {
                         "--name-only",
                         "-r",
                         "--root",
-                        &pin.mission_commit,
+                        pin.read_commit(),
                     ],
                     64 * 1024,
                 )
@@ -231,7 +233,7 @@ impl VerifyDispatcher {
                     "diff",
                     "--name-only",
                     &pin.target_commit,
-                    &pin.mission_commit,
+                    pin.read_commit(),
                     "--",
                 ],
                 64 * 1024,
@@ -254,7 +256,7 @@ impl VerifyDispatcher {
                 "diff",
                 "--no-ext-diff",
                 &pin.target_commit,
-                &pin.mission_commit,
+                pin.read_commit(),
                 "--",
             ];
             for p in &allowed_paths {
@@ -276,7 +278,7 @@ impl VerifyDispatcher {
         Ok(json!({
             "project_id": pin.project_id,
             "base_commit": pin.target_commit,
-            "head_commit": pin.mission_commit,
+            "head_commit": pin.read_commit(),
             "paths": allowed_paths,
             "diff": bounded,
             "truncated": truncated,
@@ -457,7 +459,7 @@ pub(crate) fn config(
                     .iter()
                     .filter(|m| {
                         m.project_id == p.project_id
-                            && m.pinned_commit.as_ref() == Some(&p.mission_commit)
+                            && m.pinned_commit.as_ref().map(String::as_str) == Some(p.read_commit())
                     })
                     .count()
                     != 1
@@ -531,7 +533,9 @@ pub(super) async fn build_verify_codemode_port(
             project_id: member.id.clone(),
             name: member.id.clone(),
             worktree_root: source.dir.clone(),
-            pinned_commit: Some(pin.mission_commit.clone()),
+            // Mount the exact combined candidate so Code Mode's pinned reads,
+            // listing and CodeDB snapshots all resolve what Merge delivers.
+            pinned_commit: Some(pin.read_commit().to_owned()),
         });
         objects.push(source);
     }

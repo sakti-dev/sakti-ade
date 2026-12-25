@@ -78,6 +78,23 @@ pub struct ReviewedProject {
     pub target_branch: String,
     pub target_commit: String,
     pub merged_commit: Option<String>,
+    /// The exact combined target+Mission candidate Verify inspected. Absent
+    /// when the target never diverged from the reviewed commit, so older
+    /// payloads deserialize unchanged and fast-forward reviews keep their
+    /// serialized form. Merge must recompute exactly this commit or refuse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_candidate: Option<String>,
+}
+
+impl ReviewedProject {
+    /// The commit whose tree Merge would deliver: the reviewed combined
+    /// candidate when the target diverged, else the reviewed Mission commit.
+    /// Every Verify read, diff and approved check must use this commit.
+    pub fn read_commit(&self) -> &str {
+        self.merge_candidate
+            .as_deref()
+            .unwrap_or(&self.mission_commit)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -251,4 +268,52 @@ pub struct PhaseSnapshot {
     pub resume_required: bool,
     pub review_id: Option<String>,
     pub blocker: Option<String>,
+}
+
+#[cfg(test)]
+mod candidate_wire_tests {
+    use super::ReviewedProject;
+    use serde_json::json;
+
+    fn pin() -> serde_json::Value {
+        json!({
+            "project_id":"2c139491-cf7e-495f-8000-000000000004",
+            "mission_commit":"b".repeat(40),
+            "target_branch":"refs/heads/main",
+            "target_commit":"a".repeat(40),
+            "merged_commit":null
+        })
+    }
+
+    #[test]
+    fn a_fast_forward_pin_roundtrips_without_a_candidate() {
+        let raw = pin().to_string();
+        let project: ReviewedProject = serde_json::from_str(&raw).unwrap();
+        assert_eq!(project.merge_candidate, None);
+        assert_eq!(project.read_commit(), project.mission_commit);
+        // Preserving the exact absence keeps every stored digest and receipt
+        // byte-stable across a Host upgrade.
+        assert_eq!(serde_json::to_string(&project).unwrap(), raw);
+    }
+
+    #[test]
+    fn a_combined_candidate_is_optional_and_overrides_the_read_commit() {
+        let mut raw = pin();
+        raw["merge_candidate"] = json!("c".repeat(40));
+        let encoded = raw.to_string();
+        let project: ReviewedProject = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            project.merge_candidate.as_deref(),
+            Some("c".repeat(40).as_str())
+        );
+        assert_eq!(project.read_commit(), "c".repeat(40));
+        assert_eq!(serde_json::to_string(&project).unwrap(), encoded);
+    }
+
+    #[test]
+    fn unknown_fields_stay_rejected() {
+        let mut raw = pin();
+        raw["candidate"] = json!("c".repeat(40));
+        assert!(serde_json::from_str::<ReviewedProject>(&raw.to_string()).is_err());
+    }
 }

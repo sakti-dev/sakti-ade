@@ -22,6 +22,24 @@ def git(repo, *args):
         timeout=10).strip()
 
 
+def candidate_commit(repo, target, mission):
+    """The exact deterministic combined candidate the Host records."""
+    tree = subprocess.check_output(
+        ["git", "merge-tree", "--write-tree", "--name-only",
+         "--no-messages", "-z", target, mission], cwd=repo,
+        env={"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1",
+             "GIT_CONFIG_GLOBAL": "/dev/null"}).split(b"\0")[0].decode()
+    raw = (f"tree {tree}\nparent {target}\nparent {mission}\n"
+           "author Sakti <mission@localhost> 1000000000 +0000\n"
+           "committer Sakti <mission@localhost> 1000000000 +0000\n\n"
+           "Merge approved Mission result\n")
+    return subprocess.check_output(
+        ["git", "hash-object", "-t", "commit", "-w", "--stdin"], cwd=repo,
+        input=raw, text=True,
+        env={"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1",
+             "GIT_CONFIG_GLOBAL": "/dev/null"}).strip()
+
+
 def stamp(p):
     return f"{p.stat().st_dev}:{p.stat().st_ino}"
 
@@ -76,6 +94,10 @@ def seed(tmp, variant, existing=False):
             git(repo, "add", "independent")
             git(repo, "commit", "-qm", "target")
             project["target_commit"] = git(repo, "rev-parse", "HEAD")
+            # A diverged review pins the exact combined candidate; an old
+            # review without one can no longer be merged.
+            project["merge_candidate"] = candidate_commit(
+                repo, project["target_commit"], project["mission_commit"])
         if n == 0 and variant == "detached":
             git(repo, "switch", "--detach", "-q")
         loc = {"root": str(repo), "common": str(repo / ".git"),

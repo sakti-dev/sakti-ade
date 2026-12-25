@@ -34,20 +34,20 @@ pub(super) struct Blocked {
 
 #[derive(Serialize)]
 pub(crate) struct Attachment {
-    project_id: String,
+    pub(crate) project_id: String,
     mission_ref: String,
     mission_commit: String,
     target_ref: String,
-    target_commit: String,
-    comparison_base: String,
-    changes: Vec<Change>,
+    pub(super) target_commit: String,
+    pub(super) comparison_base: String,
+    pub(super) changes: Vec<Change>,
 }
 
 #[derive(Serialize)]
-struct Change {
-    path: String,
-    kind: &'static str,
-    patch: String,
+pub(super) struct Change {
+    pub(super) path: String,
+    pub(super) kind: &'static str,
+    pub(super) patch: String,
 }
 
 pub(super) struct Pins {
@@ -136,6 +136,95 @@ async fn attachment(
         target_ref: pin.target_branch.clone(),
         target_commit: pin.target_commit.clone(),
         comparison_base,
+        changes,
+    })
+}
+
+/// The object-only diff between the pinned target tip and the exact reviewed
+/// candidate, rendered from Git's object storage. Nothing here reads the
+/// Mission worktree, so target-only files appear as retained content rather
+/// than phantom deletions. Git rejections (drivers, filters, protocols) were
+/// already checked on this repository before the combination.
+async fn object_attachment(
+    repo: &Path,
+    pin: &ReviewedProject,
+    target: &str,
+    candidate: &str,
+    stop: &watch::Receiver<bool>,
+) -> Result<Attachment, &'static str> {
+    let args = [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--no-relative",
+        "--no-color",
+        "--ignore-submodules=dirty",
+        "--submodule=short",
+        "-z",
+        "--patch-with-raw",
+        target,
+        candidate,
+        "--",
+    ];
+    let raw = String::from_utf8(
+        repo::run(repo, &args, stop)
+            .await
+            .map_err(|_| UNAVAILABLE)?,
+    )
+    .map_err(|_| INCOMPLETE)?;
+    let mut changes = Vec::new();
+    if !raw.is_empty() {
+        let (records, patch_stream) = raw.split_once("\0\0").ok_or(UNAVAILABLE)?;
+        let mut fields = records.split('\0');
+        let mut patches = patch_stream
+            .strip_prefix("diff --git ")
+            .ok_or(UNAVAILABLE)?
+            .split("\ndiff --git ");
+        while let Some(record) = fields.next() {
+            let path = fields.next().ok_or(UNAVAILABLE)?;
+            let section = patches.next().ok_or(UNAVAILABLE)?;
+            let (_, status) = record.rsplit_once(' ').ok_or(UNAVAILABLE)?;
+            let kind = match status {
+                "A" => "added",
+                "D" => "deleted",
+                "M" => "modified",
+                "T" => "type_changed",
+                _ => return Err(INCOMPLETE),
+            };
+            let patch = format!("diff --git {section}");
+            if changes.len() == 256
+                || patch.len() > 32 * 1024
+                || path.is_empty()
+                || path.starts_with('/')
+                || path.chars().any(char::is_control)
+                || path.split('/').any(|s| {
+                    matches!(s, ".." | ".git" | ".ssh" | ".aws")
+                        || s.starts_with(".env")
+                        || s.ends_with(".pem")
+                        || s.ends_with(".key")
+                })
+                || !review::evidence_safe(&patch)
+            {
+                return Err(INCOMPLETE);
+            }
+            changes.push(Change {
+                path: path.to_owned(),
+                kind,
+                patch,
+            });
+        }
+        if patches.next().is_some() {
+            return Err(UNAVAILABLE);
+        }
+    }
+    Ok(Attachment {
+        project_id: pin.project_id.clone(),
+        mission_ref: pin.target_branch.clone(),
+        mission_commit: candidate.to_owned(),
+        target_ref: pin.target_branch.clone(),
+        target_commit: target.to_owned(),
+        comparison_base: target.to_owned(),
         changes,
     })
 }
@@ -250,12 +339,13 @@ async fn observe(
         .await
         .map_err(|_| "merge_proof_changed")?;
     }
-    let pin = ReviewedProject {
+    let mut pin = ReviewedProject {
         project_id: member.id.clone(),
         mission_commit: member.head.clone(),
         target_branch: member.target.clone(),
         target_commit: tip.clone(),
         merged_commit: member.merged.clone(),
+        merge_candidate: None,
     };
     let (dev, ino) = member.directory.split_once(':').ok_or(UNAVAILABLE)?;
     let mut identity = WorktreeIdentity {
@@ -267,10 +357,41 @@ async fn observe(
         build_base_commit: member.base.clone(),
     };
     let mut evidence = vec![attachment(identity.clone(), &pin).await?];
-    // Never silently reuse a base-only diff after someone advances the target.
-    if member.base != tip && member.head != tip {
-        identity.build_base_commit = tip.clone();
-        evidence.push(attachment(identity, &pin).await?);
+    // The combination reads only object storage; no ref, index or worktree is
+    // touched. Configured merge/diff drivers are rejected first. Only a real
+    // combination commit is pinned for Merge to recompute: a fast-forward
+    // equal to the reviewed Mission commit stays None, and a conflicting
+    // combination is left to Merge's established conflict evidence and repair
+    // recovery instead of stranding the review before any operation exists.
+    let candidate = match repo::combined_commit(&loc.root, &tip, &member.head, stop).await {
+        Ok(repo::Combined::Ready(oid)) => Some(oid),
+        Ok(repo::Combined::Conflict { .. }) => None,
+        Err(_) => return Err(UNAVAILABLE),
+    };
+    pin.merge_candidate = candidate
+        .as_deref()
+        .filter(|oid| *oid != member.head)
+        .map(str::to_owned);
+    // Never silently reuse a base-only diff after someone advances the target,
+    // and never render a live Mission-worktree diff for a diverged target:
+    // that would label target-only files as deleted even though the exact
+    // reviewed candidate retains them. When the target carries changes that
+    // the Mission does not (a real combination or a fast-forward to the
+    // target tip), the second attachment is an object-only diff between the
+    // pinned target tip and the exact candidate, so the reviewer sees precisely
+    // the content Merge would deliver. A conflicting combination contributes
+    // no second attachment: Merge records its real conflict evidence and
+    // parks the Project for repair before any delivery.
+    if member.base != tip
+        && member.head != tip
+        && let Some(candidate_oid) = candidate.as_deref()
+    {
+        if candidate_oid == member.head {
+            identity.build_base_commit = tip.clone();
+            evidence.push(attachment(identity, &pin).await?);
+        } else {
+            evidence.push(object_attachment(&loc.root, &pin, &tip, candidate_oid, stop).await?);
+        }
     }
     if repo::tip(&loc.root, &member.target, stop)
         .await
@@ -389,12 +510,12 @@ impl ReviewObjects {
         pin: &ReviewedProject,
         stop: &watch::Receiver<bool>,
     ) -> Result<Self, &'static str> {
-        let commit = &pin.mission_commit;
+        let commit = pin.read_commit().to_owned();
         let search = std::env::var_os("PATH").ok_or(FILE_UNAVAILABLE)?;
         if member.id != pin.project_id
-            || member.head != *commit
-            || !repo::oid(commit)
+            || !repo::oid(&commit)
             || commit.len() != pin.target_commit.len()
+            || (pin.merge_candidate.is_none() && member.head != commit)
             || std::env::split_paths(&search).any(|dir| !dir.is_absolute())
         {
             return Err(FILE_UNAVAILABLE);
@@ -452,7 +573,9 @@ pub(super) async fn review_file(
     stop: &watch::Receiver<bool>,
 ) -> Result<String, &'static str> {
     let source = ReviewObjects::open(member, pin, stop).await?;
-    let text = literal_blob(&source.dir, &pin.mission_commit, path, stop).await?;
+    // Read the exact combined candidate Verify sealed, not just the Mission
+    // commit: the reviewer must see what Merge would deliver.
+    let text = literal_blob(&source.dir, pin.read_commit(), path, stop).await?;
     source.confirm(stop).await?;
     Ok(text)
 }

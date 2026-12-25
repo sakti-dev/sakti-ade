@@ -26,7 +26,7 @@ impl Service {
     }
 
     async fn problem(&self, job: &Job, index: usize, code: &'static str) -> Res<()> {
-        let end = if code == git::MOVED {
+        let end = if matches!(code, git::MOVED | "candidate_unreviewed") {
             End::Stale(code.into())
         } else {
             End::Attention(code.into())

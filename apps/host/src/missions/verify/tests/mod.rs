@@ -150,6 +150,149 @@ async fn moved_target_changed_spec_or_manual_commit_cannot_pass() {
 }
 
 #[tokio::test]
+async fn diverged_target_is_reviewed_and_pinned_as_its_exact_combined_candidate() {
+    // Stage a disjoint target-only file at the frozen base (it lands in the
+    // base commit the target branch advances from) and then diverge Q's
+    // target with a committed target-side change. The Mission commit keeps
+    // its already integrated content, so the review is a real combination
+    // without any manual ledger edit.
+    let f = Fixture::with_base(|project, root| {
+        if project == Q {
+            fs::write(root.join("target-only"), "seeded at base\n").unwrap();
+            git(
+                root,
+                &[
+                    "-c",
+                    "user.name=fixture",
+                    "-c",
+                    "user.email=test@localhost",
+                    "add",
+                    "target-only",
+                ],
+            );
+        }
+    });
+    let source = f.repo(Q);
+    fs::write(source.join("target-only"), "target side\n").unwrap();
+    git(
+        &source,
+        &[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=test@localhost",
+            "commit",
+            "-qam",
+            "target-side",
+        ],
+    );
+    let s = f.open(pass()).await;
+    tick(&s).await;
+    assert_eq!(
+        f.phase(),
+        "in_review",
+        "{}",
+        http(&s, "", Value::Null, 200).await
+    );
+    let review: Value =
+        serde_json::from_str(&f.get("SELECT input_json FROM lifecycle_reviews")).unwrap();
+    let candidate = review["projects"][1]["merge_candidate"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // A diverged pair is never passed off as the bare Mission commit.
+    assert_ne!(candidate, review["projects"][1]["mission_commit"]);
+    assert_ne!(candidate, review["projects"][1]["target_commit"]);
+    // Fast-forward P records no candidate; the combined Q candidate carries
+    // both parents and the exact combined tree.
+    assert!(review["projects"][0]["merge_candidate"].is_null());
+    let parents = git(&f.repo(Q), &["rev-list", "--parents", "-1", &candidate]);
+    let target = review["projects"][1]["target_commit"].as_str().unwrap();
+    let mission = review["projects"][1]["mission_commit"].as_str().unwrap();
+    assert_eq!(parents, format!("{candidate} {target} {mission}"));
+    assert_eq!(
+        git(&f.repo(Q), &["show", &format!("{candidate}:tracked")]),
+        git(&f.repo(Q), &["show", &format!("{mission}:tracked")]),
+    );
+    assert_eq!(
+        git(&f.repo(Q), &["show", &format!("{candidate}:target-only")]),
+        git(&f.repo(Q), &["show", &format!("{target}:target-only")]),
+    );
+    // The pinned reader reads both sides of the exact candidate: the
+    // combined `tracked` from the Mission commit and the target-only file
+    // from the target tip.
+    let (_tx, stop) = watch::channel(false);
+    let pinned = {
+        let mut db = f.db().await;
+        super::store::load_sqlx(&mut db, M).await.unwrap().unwrap()
+    };
+    let pin_q = pinned.input.as_ref().unwrap().projects.last().unwrap();
+    assert_eq!(pin_q.merge_candidate.as_deref(), Some(candidate.as_str()));
+    let tracked = super::git::review_file(
+        pinned.ledger.as_ref().unwrap().members.last().unwrap(),
+        pin_q,
+        "tracked",
+        &stop,
+    )
+    .await
+    .unwrap();
+    assert!(tracked.contains("integrated"), "{tracked}");
+    let target_only = super::git::review_file(
+        pinned.ledger.as_ref().unwrap().members.last().unwrap(),
+        pin_q,
+        "target-only",
+        &stop,
+    )
+    .await
+    .unwrap();
+    assert_eq!(target_only, "target side\n");
+    // Re-inspecting the settled state re-derives the identical candidate:
+    // the recomputation is byte-exact, not just tree-equal, so Merge can
+    // require the very reviewed OID.
+    let seal: String = f.get("SELECT seal FROM verify_inputs");
+    let snapshot = {
+        let mut db = f.db().await;
+        super::store::load_sqlx(&mut db, M).await.unwrap().unwrap()
+    };
+    let pins = super::git::inspect(&f.root, &snapshot, &stop)
+        .await
+        .unwrap();
+    assert_eq!(pins.input, snapshot.input.unwrap());
+    assert_eq!(pins.seal, seal);
+    assert_eq!(
+        pins.input.projects[1].merge_candidate.as_deref(),
+        Some(candidate.as_str())
+    );
+    // The diverged attachment is an object diff target→candidate rendered
+    // from Git storage, not a live Mission-worktree diff: the target-only
+    // file appears with its exact combined content, never as a deletion,
+    // and the Mission-side base content stays absent from that view.
+    let combined = pins
+        .evidence
+        .iter()
+        .find(|a| {
+            a.project_id == review["projects"][1]["project_id"] && a.comparison_base == target
+        })
+        .unwrap();
+    assert_eq!(combined.comparison_base, target);
+    let changes: Vec<(&String, &str, &String)> = combined
+        .changes
+        .iter()
+        .map(|c| (&c.path, c.kind, &c.patch))
+        .collect();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    // The only change target→candidate is the Mission-side integrated content
+    // arriving; the target-only file is identical on both sides, so it is
+    // absent rather than falsely deleted, and no patch ever removes it.
+    assert_eq!(changes[0].0, "tracked");
+    assert_eq!(changes[0].1, "modified");
+    assert!(changes[0].2.contains("+integrated app"), "{}", changes[0].2);
+    let all = serde_json::to_string(&pins.evidence).unwrap();
+    assert!(!all.contains("-target side"));
+    assert!(!all.contains("deleted"));
+}
+
+#[tokio::test]
 async fn findings_graph_loop_repeat_block_and_exact_human_direction() {
     let f = Fixture::new();
     let cases = cases();

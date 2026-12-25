@@ -61,10 +61,13 @@ pub(crate) async fn run_contract_freeze(
     };
     let pin = ReviewedProject {
         project_id: project.to_owned(),
-        mission_commit: approved.commit,
+        mission_commit: approved.commit.clone(),
         target_branch: target,
         target_commit: approved.base_commit,
         merged_commit: None,
+        // The freeze proves the prepared unpublished candidate itself; there
+        // is no separate combined merge target at this boundary.
+        merge_candidate: None,
     };
     let receipt = run(root, &approved.script, &member, &pin, stop).await?;
     use sha2::{Digest, Sha256};
@@ -108,7 +111,7 @@ impl Receipt {
             && self.project_id == pin.project_id
             && self.script == check.script
             && self.script_commit == member.base
-            && self.checked_commit == pin.mission_commit
+            && self.checked_commit == pin.read_commit()
             && pin.merged_commit.is_none()
     }
 
@@ -187,11 +190,14 @@ pub(super) async fn run(
     fs::write(&script_file, script).map_err(|_| UNAVAILABLE)?;
 
     // Checkout in a clean object store with no project config, hooks or filters.
+    // The checked tree is the exact combined candidate Verify sealed, not the
+    // bare Mission commit: an approved check must prove what Merge delivers.
     let format = if pin.mission_commit.len() == 64 {
         "--object-format=sha256"
     } else {
         "--object-format=sha1"
     };
+    let checked = pin.read_commit().to_owned();
     repo::run(
         &workspace,
         &["init", "--quiet", "--template=", format],
@@ -204,7 +210,7 @@ pub(super) async fn run(
         format!("{}\n", source.dir.join("objects").display()),
     )
     .map_err(|_| UNAVAILABLE)?;
-    repo::run(&workspace, &["read-tree", &pin.mission_commit], stop)
+    repo::run(&workspace, &["read-tree", &checked], stop)
         .await
         .map_err(|_| UNAVAILABLE)?;
     repo::run(&workspace, &["checkout-index", "--all"], stop)
@@ -218,7 +224,8 @@ pub(super) async fn run(
         project_id: member.id.clone(),
         script: check.script.clone(),
         script_commit: member.base.clone(),
-        checked_commit: pin.mission_commit.clone(),
+        // The exact combined candidate the script actually checked.
+        checked_commit: checked,
         exit_code,
         excerpt,
     })

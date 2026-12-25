@@ -304,6 +304,212 @@ pub(crate) async fn no_filters(root: &Path, stop: &Stop) -> G<()> {
     }
 }
 
+/// Reject configured merge and diff drivers before any tree combination or
+/// merge-tree: a configured driver can execute project commands. Scans local
+/// (and per-worktree) configuration without the safe command-line overrides.
+/// Verify and Merge share this exact check.
+pub(crate) async fn no_merge_drivers(root: &Path, stop: &Stop) -> G<()> {
+    let mut config = run(
+        root,
+        &[
+            "config",
+            "--local",
+            "--includes",
+            "--name-only",
+            "--list",
+            "-z",
+        ],
+        stop,
+    )
+    .await?;
+    if config
+        .split(|byte| *byte == 0)
+        .any(|name| name.eq_ignore_ascii_case(b"extensions.worktreeconfig"))
+        && text(
+            root,
+            &[
+                "config",
+                "--local",
+                "--includes",
+                "--bool",
+                "--get",
+                "extensions.worktreeConfig",
+            ],
+            stop,
+        )
+        .await?
+            == "true"
+    {
+        config.extend(
+            run(
+                root,
+                &[
+                    "config",
+                    "--worktree",
+                    "--includes",
+                    "--name-only",
+                    "--list",
+                    "-z",
+                ],
+                stop,
+            )
+            .await?,
+        );
+    }
+    for key in config.split(|b| *b == 0) {
+        let key = String::from_utf8_lossy(key).to_ascii_lowercase();
+        if key.starts_with("merge.")
+            || key.starts_with("diff.")
+            || key.starts_with("submodule.")
+            || matches!(
+                key.as_str(),
+                "core.sparsecheckout"
+                    | "core.worktree"
+                    | "core.ignorestat"
+                    | "core.fsmonitorhookversion"
+                    | "core.alternaterefscommand"
+            )
+        {
+            return Err(E::GitFailed);
+        }
+    }
+    Ok(())
+}
+
+/// The delivered content of one reviewed merge, without touching refs, the
+/// index or any worktree. `Ready` names the exact commit Merge must deliver;
+/// `Conflict` carries the real conflict tree and paths for repair evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Combined {
+    Ready(String),
+    Conflict { tree: String, paths: Vec<String> },
+}
+
+/// True when `a` is an ancestor of `b` in the object graph.
+async fn ancestor_of(root: &Path, a: &str, b: &str, stop: &Stop) -> G<bool> {
+    let args = ["merge-base", "--is-ancestor", a, b];
+    let args = args.iter().map(OsStr::new).collect::<Vec<_>>();
+    match process(root, &args, stop).await?.0 {
+        0 => Ok(true),
+        1 => Ok(false),
+        _ => Err(E::GitFailed),
+    }
+}
+
+/// Combine two pinned commits with indexless merge-tree. Exit 1 with conflict
+/// names is meaningful evidence, not a Git failure. Output stays under the
+/// shared 128 KiB capture cap.
+async fn combine_tree(
+    root: &Path,
+    target: &str,
+    mission: &str,
+    stop: &Stop,
+) -> G<(String, Option<Vec<String>>)> {
+    let args = [
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        "-z",
+        target,
+        mission,
+    ];
+    let args = args.iter().map(OsStr::new).collect::<Vec<_>>();
+    let (code, out) = process(root, &args, stop).await?;
+    if out.last() != Some(&0) {
+        return Err(E::GitFailed);
+    }
+    let raw = String::from_utf8(out[..out.len() - 1].to_vec()).map_err(|_| E::GitFailed)?;
+    let mut parts = raw.split('\0');
+    let tree = parts
+        .next()
+        .filter(|s| oid(s))
+        .ok_or(E::GitFailed)?
+        .to_owned();
+    let paths: Vec<String> = parts.map(str::to_owned).collect();
+    match code {
+        0 if paths.is_empty() => Ok((tree, None)),
+        1 if !paths.is_empty() && paths.iter().all(|p| !p.is_empty()) => Ok((tree, Some(paths))),
+        _ => Err(E::GitFailed),
+    }
+}
+
+/// Build the deterministic merge candidate commit from raw bytes. Every byte
+/// is fixed by the Host: no ambient identity, clock, configuration or filter
+/// can alter the OID, so Verify can persist it and Merge must recompute
+/// exactly this commit. hash-object validates nothing and executes nothing;
+/// `-w` stores the object so the pinned evidence readers can resolve it.
+async fn pin_commit(
+    root: &Path,
+    tree: &str,
+    target: &str,
+    mission: &str,
+    stop: &Stop,
+) -> G<String> {
+    let raw = format!(
+        "tree {tree}\nparent {target}\nparent {mission}\n\
+         author Sakti <mission@localhost> 1000000000 +0000\n\
+         committer Sakti <mission@localhost> 1000000000 +0000\n\
+         \nMerge approved Mission result\n"
+    );
+    let args = ["hash-object", "-t", "commit", "-w", "--stdin"];
+    let args = args.iter().map(OsStr::new).collect::<Vec<_>>();
+    let (code, mut out) = configured_process(
+        root,
+        &args,
+        stop,
+        OsStr::new("git"),
+        Duration::from_secs(25),
+        None,
+        Some(raw.as_bytes()),
+    )
+    .await?;
+    if code != 0 || out.len() > 65 || out.pop() != Some(b'\n') {
+        return Err(E::GitFailed);
+    }
+    let id = String::from_utf8(out).map_err(|_| E::GitFailed)?;
+    if !self::oid(&id) {
+        return Err(E::GitFailed);
+    }
+    Ok(id)
+}
+
+/// Combine the pinned target and Mission commits into the exact commit Merge
+/// would deliver. A fast-forward in either direction needs no tree
+/// combination: when the target already contains the Mission work the
+/// delivered content is the target tip, and when the Mission contains the
+/// target the plain Mission commit is kept. A diverged pair is combined with
+/// merge-tree into a deterministic commit after rejecting configured merge
+/// and diff drivers. No ref, index or worktree is ever mutated.
+pub(crate) async fn combined_commit(
+    root: &Path,
+    target: &str,
+    mission: &str,
+    stop: &Stop,
+) -> G<Combined> {
+    if !oid(target) || !oid(mission) {
+        return Err(E::GitFailed);
+    }
+    if ancestor_of(root, target, mission, stop).await? {
+        // The target is an ancestor of the Mission commit: the merge is a
+        // plain fast-forward to the reviewed Mission work.
+        return Ok(Combined::Ready(mission.to_owned()));
+    }
+    if ancestor_of(root, mission, target, stop).await? {
+        // The target already contains the Mission work: merging is a no-op
+        // and the delivered content is the target tip.
+        return Ok(Combined::Ready(target.to_owned()));
+    }
+    no_merge_drivers(root, stop).await?;
+    let (tree, conflict) = combine_tree(root, target, mission, stop).await?;
+    match conflict {
+        Some(paths) => Ok(Combined::Conflict { tree, paths }),
+        None => Ok(Combined::Ready(
+            pin_commit(root, &tree, target, mission, stop).await?,
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,5 +586,155 @@ mod tests {
             E::GitFailed
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    async fn commit_file(root: &Path, name: &str, body: &str, message: &str) -> String {
+        let (_keep, stop) = watch::channel(false);
+        fs::write(root.join(name), body).unwrap();
+        run(root, &["add", name], &stop).await.unwrap();
+        // The fixture identity is fixed here; combined_commit never reads it.
+        let _ = run(
+            root,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@localhost",
+                "commit",
+                "-qm",
+                message,
+            ],
+            &stop,
+        )
+        .await;
+        text(root, &["rev-parse", "HEAD"], &stop).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn combined_candidate_is_deterministic_and_leaves_refs_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("r");
+        fs::create_dir(&root).unwrap();
+        let (_keep, stop) = watch::channel(false);
+        run(&root, &["init", "-q", "-b", "main"], &stop)
+            .await
+            .unwrap();
+        let base = commit_file(&root, "data.json", "{\"a\":0}\n", "base").await;
+        // Diverge: one target commit and one Mission commit editing the same file.
+        run(&root, &["checkout", "-q", "-b", "mission", &base], &stop)
+            .await
+            .unwrap();
+        let mission = commit_file(&root, "data.json", "{\"a\": 1}\n", "mission").await;
+        run(&root, &["checkout", "-q", "main"], &stop)
+            .await
+            .unwrap();
+        fs::write(root.join("independent"), "target\n").unwrap();
+        run(&root, &["add", "independent"], &stop).await.unwrap();
+        let _ = run(
+            &root,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@localhost",
+                "commit",
+                "-qm",
+                "target side",
+            ],
+            &stop,
+        )
+        .await;
+        let target = text(&root, &["rev-parse", "HEAD"], &stop).await.unwrap();
+
+        let first = combined_commit(&root, &target, &mission, &stop)
+            .await
+            .unwrap();
+        let Combined::Ready(candidate) = &first else {
+            panic!("expected a clean combination");
+        };
+        // Recomputation is byte-exact: same OID, independent of clock or identity.
+        let second = combined_commit(&root, &target, &mission, &stop)
+            .await
+            .unwrap();
+        assert_eq!(first, second);
+        // Both parents pinned, combined tree equals the target tree for the
+        // untouched file and the Mission tree for the merged file.
+        let parents = text(&root, &["rev-list", "--parents", "-1", candidate], &stop)
+            .await
+            .unwrap();
+        assert_eq!(parents, format!("{candidate} {target} {mission}"));
+        let show = |commit: &str, file: &str| {
+            let root = root.clone();
+            let file = file.to_owned();
+            let commit = commit.to_owned();
+            async move {
+                let (_keep, stop) = watch::channel(false);
+                String::from_utf8(
+                    run(&root, &["show", &format!("{commit}:{file}")], &stop)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap()
+            }
+        };
+        assert_eq!(show(candidate, "data.json").await, "{\"a\": 1}\n");
+        assert_eq!(show(candidate, "independent").await, "target\n");
+        // Only the new object was written; neither branch ref moved.
+        assert_eq!(
+            text(&root, &["rev-parse", "main"], &stop).await.unwrap(),
+            target
+        );
+        assert_eq!(
+            text(&root, &["rev-parse", "mission"], &stop).await.unwrap(),
+            mission
+        );
+    }
+
+    #[tokio::test]
+    async fn combined_fast_forward_and_conflict_are_reported_without_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("r");
+        fs::create_dir(&root).unwrap();
+        let (_keep, stop) = watch::channel(false);
+        run(&root, &["init", "-q", "-b", "main"], &stop)
+            .await
+            .unwrap();
+        let base = commit_file(&root, "data.json", "{\"a\":0}\n", "base").await;
+        // Fast-forward: the Mission commit contains the target.
+        run(&root, &["checkout", "-q", "-b", "mission", &base], &stop)
+            .await
+            .unwrap();
+        let mission = commit_file(&root, "data.json", "{\"a\": 1}\n", "ff").await;
+        assert_eq!(
+            combined_commit(&root, &base, &mission, &stop)
+                .await
+                .unwrap(),
+            Combined::Ready(mission.clone())
+        );
+        // Reverse fast-forward: the target contains the Mission work, so the
+        // delivered content is the target tip.
+        assert_eq!(
+            combined_commit(&root, &mission, &base, &stop)
+                .await
+                .unwrap(),
+            Combined::Ready(mission.clone())
+        );
+        // Conflict: both sides change the same line differently.
+        run(&root, &["checkout", "-q", "main"], &stop)
+            .await
+            .unwrap();
+        let _ = commit_file(&root, "data.json", "{\"a\":2}\n", "clash").await;
+        let target = text(&root, &["rev-parse", "HEAD"], &stop).await.unwrap();
+        match combined_commit(&root, &target, &mission, &stop)
+            .await
+            .unwrap()
+        {
+            Combined::Conflict { paths, .. } => assert_eq!(paths, ["data.json"]),
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+        assert_eq!(
+            text(&root, &["rev-parse", "main"], &stop).await.unwrap(),
+            target
+        );
     }
 }

@@ -30,71 +30,10 @@ async fn text(root: &Path, args: &[&str], stop: &Stop) -> Check<String> {
 
 async fn safe(root: &Path, stop: &Stop) -> Check<()> {
     g::no_filters(root, stop).await.map_err(|_| UNSAFE)?;
-    // Check repository scopes without the safe command-line overrides themselves.
-    let mut config = bytes(
-        root,
-        &[
-            "config",
-            "--local",
-            "--includes",
-            "--name-only",
-            "--list",
-            "-z",
-        ],
-        stop,
-    )
-    .await?;
-    if config
-        .split(|byte| *byte == 0)
-        .any(|name| name.eq_ignore_ascii_case(b"extensions.worktreeconfig"))
-        && text(
-            root,
-            &[
-                "config",
-                "--local",
-                "--includes",
-                "--bool",
-                "--get",
-                "extensions.worktreeConfig",
-            ],
-            stop,
-        )
-        .await?
-            == "true"
-    {
-        config.extend(
-            bytes(
-                root,
-                &[
-                    "config",
-                    "--worktree",
-                    "--includes",
-                    "--name-only",
-                    "--list",
-                    "-z",
-                ],
-                stop,
-            )
-            .await?,
-        );
-    }
-    for key in config.split(|b| *b == 0) {
-        let key = String::from_utf8_lossy(key).to_ascii_lowercase();
-        if key.starts_with("merge.")
-            || key.starts_with("diff.")
-            || key.starts_with("submodule.")
-            || matches!(
-                key.as_str(),
-                "core.sparsecheckout"
-                    | "core.worktree"
-                    | "core.ignorestat"
-                    | "core.fsmonitorhookversion"
-                    | "core.alternaterefscommand"
-            )
-        {
-            return Err(UNSAFE);
-        }
-    }
+    // Verify reuses this same driver rejection before its own combination:
+    // its existing no_filters probe alone does not catch a configured
+    // `merge.*` driver that a tree combination could execute.
+    g::no_merge_drivers(root, stop).await.map_err(|_| UNSAFE)?;
     let admin = text(root, &["rev-parse", "--absolute-git-dir"], stop).await?;
     let admin = g::exact(Path::new(&admin)).map_err(|_| UNSAFE)?;
     for name in [
@@ -348,12 +287,7 @@ async fn reap(child: &mut Child) {
     let _ = child.wait().await;
 }
 
-enum Tree {
-    Clean(String),
-    Conflict(Conflict),
-}
-
-async fn merge_tree(root: &Path, p: &ReviewedProject, stop: &Stop) -> Check<Tree> {
+async fn merge_tree(root: &Path, pair: &(String, String), stop: &Stop) -> Check<Conflict> {
     let mut child = spawn(
         root,
         &[
@@ -362,8 +296,8 @@ async fn merge_tree(root: &Path, p: &ReviewedProject, stop: &Stop) -> Check<Tree
             "--name-only",
             "--no-messages",
             "-z",
-            &p.target_commit,
-            &p.mission_commit,
+            &pair.0,
+            &pair.1,
         ],
     )?;
     drop(child.stdin.take());
@@ -388,63 +322,54 @@ async fn merge_tree(root: &Path, p: &ReviewedProject, stop: &Stop) -> Check<Tree
     let tree = parts.next().filter(|s| g::oid(s)).ok_or(FAILED)?.to_owned();
     let paths: Vec<String> = parts.map(str::to_owned).collect();
     match code {
-        0 if paths.is_empty() => Ok(Tree::Clean(tree)),
-        1 if !paths.is_empty() && paths.iter().all(|p| !p.is_empty()) => {
-            Ok(Tree::Conflict(Conflict {
-                conflict_tree: tree,
-                paths,
-            }))
-        }
+        1 if !paths.is_empty() && paths.iter().all(|p| !p.is_empty()) => Ok(Conflict {
+            conflict_tree: tree,
+            paths,
+        }),
         _ => Err(FAILED),
     }
 }
 
-pub(super) enum Candidate {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Candidate {
     Ready(String),
     Conflict(Conflict),
 }
 
+/// The exact commit Merge would deliver for this Project's pinned parents,
+/// computed with the shared deterministic machinery in builds::git.
+pub(super) async fn combined(m: &Member, p: &ReviewedProject, stop: &Stop) -> Check<Candidate> {
+    to_candidate(
+        g::combined_commit(&m.location.root, &p.target_commit, &p.mission_commit, stop)
+            .await
+            .map_err(|_| FAILED)?,
+    )
+}
+
+fn to_candidate(result: g::Combined) -> Check<Candidate> {
+    Ok(match result {
+        g::Combined::Ready(oid) => Candidate::Ready(oid),
+        g::Combined::Conflict { tree, paths } => Candidate::Conflict(Conflict {
+            conflict_tree: tree,
+            paths,
+        }),
+    })
+}
+
+/// The authority gate for Merge. The candidate to deliver is the one Verify
+/// reviewed, persisted in its pins. Recompute it from the same pinned parents
+/// and require exact equality: a moved pin, a diverged target or a stale
+/// proof produces candidate_unreviewed and a fresh Verify instead. An
+/// unreviewed combined candidate (old-format review of a diverged target)
+/// is refused the same way. A recomputed conflict is still reported so the
+/// established conflict evidence and repair recovery keep working.
 pub(super) async fn candidate(m: &Member, p: &ReviewedProject, stop: &Stop) -> Check<Candidate> {
-    let root = &m.location.root;
-    if ancestor(root, &p.target_commit, &p.mission_commit, stop)
-        .await
-        .is_ok()
-    {
-        return Ok(Candidate::Ready(p.mission_commit.clone()));
-    }
-    if ancestor(root, &p.mission_commit, &p.target_commit, stop)
-        .await
-        .is_ok()
-    {
-        return Ok(Candidate::Ready(p.target_commit.clone()));
-    }
-    match merge_tree(root, p, stop).await? {
-        Tree::Conflict(e) => Ok(Candidate::Conflict(e)),
-        Tree::Clean(tree) => {
-            let oid = text(
-                root,
-                &[
-                    "-c",
-                    "user.name=Sakti",
-                    "-c",
-                    "user.email=mission@localhost",
-                    "commit-tree",
-                    &tree,
-                    "-p",
-                    &p.target_commit,
-                    "-p",
-                    &p.mission_commit,
-                    "-m",
-                    "Merge approved Mission result",
-                ],
-                stop,
-            )
-            .await?;
-            if !g::oid(&oid) {
-                return Err(FAILED);
-            }
-            Ok(Candidate::Ready(oid))
-        }
+    let computed = combined(m, p, stop).await?;
+    let reviewed = p.merge_candidate.as_deref().unwrap_or(&p.mission_commit);
+    match &computed {
+        Candidate::Conflict(_) => Ok(computed),
+        Candidate::Ready(oid) if oid == reviewed => Ok(computed),
+        Candidate::Ready(_) => Err("candidate_unreviewed"),
     }
 }
 
@@ -505,9 +430,15 @@ pub(super) async fn equivalent(
     {
         return Err(FAILED);
     }
-    let Tree::Conflict(e) = merge_tree(root, p, stop).await? else {
-        return Err(FAILED);
-    };
+    // The repair proof re-runs merge-tree; the same configured-driver
+    // rejection that guarded the original combination applies here too.
+    g::no_merge_drivers(root, stop).await.map_err(|_| FAILED)?;
+    let e = merge_tree(
+        root,
+        &(p.target_commit.clone(), p.mission_commit.clone()),
+        stop,
+    )
+    .await?;
     if e != req.evidence || e.paths.len() > 32 {
         return Err(FAILED);
     }
@@ -696,7 +627,11 @@ pub(super) async fn observe(job: &Job, effect: &Intent, stop: &Stop) -> Check<Ob
 
 #[cfg(test)]
 mod tests {
-    use super::json_tokens;
+    use super::*;
+    use crate::builds::git as bg;
+    use std::fs;
+    use tokio::sync::watch;
+
     #[test]
     fn lexical_proof_preserves_numbers_strings_and_duplicate_keys() {
         let tokens = |s: &str| json_tokens(s.as_bytes().to_vec()).unwrap();
@@ -705,5 +640,155 @@ mod tests {
         assert_ne!(tokens(r#"["a b"]"#), tokens(r#"["ab"]"#));
         assert_ne!(tokens("[9007199254740992]"), tokens("[9007199254740993]"));
         assert!(json_tokens(b"[1 2]".to_vec()).is_err());
+    }
+
+    struct Repo {
+        _dir: tempfile::TempDir,
+        root: std::path::PathBuf,
+        stop: watch::Receiver<bool>,
+        _keep: watch::Sender<bool>,
+    }
+
+    impl Repo {
+        async fn run(&self, args: &[&str]) -> String {
+            String::from_utf8(bg::run(&self.root, args, &self.stop).await.unwrap())
+                .unwrap()
+                .trim()
+                .to_owned()
+        }
+
+        async fn commit(&self, name: &str, body: &str, message: &str) -> String {
+            fs::write(self.root.join(name), body).unwrap();
+            self.run(&["add", name]).await;
+            self.run(&[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@localhost",
+                "commit",
+                "-qm",
+                message,
+            ])
+            .await;
+            self.run(&["rev-parse", "HEAD"]).await
+        }
+
+        async fn checkout(&self, args: &[&str]) {
+            let mut all = vec!["checkout", "-q"];
+            all.extend_from_slice(args);
+            self.run(&all).await;
+        }
+
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("r");
+            fs::create_dir(&root).unwrap();
+            let (_keep, stop) = watch::channel(false);
+            Self {
+                _dir: dir,
+                root,
+                stop,
+                _keep,
+            }
+        }
+
+        async fn init(&self) {
+            self.run(&["init", "-q", "-b", "main"]).await;
+        }
+    }
+
+    fn pin(mission: &str, target: &str, candidate: Option<&str>) -> ReviewedProject {
+        ReviewedProject {
+            project_id: "p".into(),
+            mission_commit: mission.to_owned(),
+            target_branch: "refs/heads/main".into(),
+            target_commit: target.to_owned(),
+            merged_commit: None,
+            merge_candidate: candidate.map(str::to_owned),
+        }
+    }
+
+    fn member(repo: &Repo) -> Member {
+        Member {
+            project: "p".into(),
+            location: serde_json::from_str(
+                &serde_json::json!({
+                    "root": repo.root,
+                    "common": repo.root.join(".git"),
+                    "root_id": "1:1",
+                    "common_id": "1:2"
+                })
+                .to_string(),
+            )
+            .unwrap(),
+            base: "a".repeat(40),
+            branch: "sakti/m/x/p".into(),
+            tree: repo.root.clone(),
+            directory: "1:3".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_authority_requires_the_reviewed_candidate_or_a_fast_forward() {
+        let repo = Repo::new();
+        repo.init().await;
+        let base = repo.commit("data.json", "{\"a\":0}\n", "base").await;
+        repo.checkout(&["-b", "mission", &base]).await;
+        let mission = repo.commit("data.json", "{\"a\": 1}\n", "mission").await;
+        repo.checkout(&["main"]).await;
+        fs::write(repo.root.join("independent"), "target\n").unwrap();
+        repo.run(&["add", "independent"]).await;
+        repo.run(&[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@localhost",
+            "commit",
+            "-qm",
+            "target",
+        ])
+        .await;
+        let target = repo.run(&["rev-parse", "HEAD"]).await;
+        let m = member(&repo);
+        let (_keep, stop) = watch::channel(false);
+
+        // Diverged pair: an old-format review without a candidate pin is
+        // refused even though a clean combination exists.
+        let computed = combined(&m, &pin(&mission, &target, None), &stop)
+            .await
+            .unwrap();
+        let Candidate::Ready(oid) = &computed else {
+            panic!("expected a clean combination");
+        };
+        assert_ne!(oid, &mission);
+        assert_eq!(
+            candidate(&m, &pin(&mission, &target, None), &stop).await,
+            Err("candidate_unreviewed")
+        );
+        // A different candidate pin is refused; the exact reviewed one passes.
+        assert_eq!(
+            candidate(&m, &pin(&mission, &target, Some(&base)), &stop).await,
+            Err("candidate_unreviewed")
+        );
+        assert_eq!(
+            candidate(&m, &pin(&mission, &target, Some(oid)), &stop).await,
+            Ok(Candidate::Ready(oid.clone()))
+        );
+        // Fast-forward to the Mission commit reviews and merges without a pin.
+        assert_eq!(
+            candidate(&m, &pin(&mission, &base, None), &stop).await,
+            Ok(Candidate::Ready(mission.clone()))
+        );
+        // Fast-forward where the target already contains the Mission work:
+        // the delivered content is the target tip, and an unreviewed
+        // divergence from the pins is still refused.
+        assert_eq!(
+            candidate(&m, &pin(&base, &target, None), &stop).await,
+            Err("candidate_unreviewed")
+        );
+        assert_eq!(
+            candidate(&m, &pin(&base, &target, Some(&target)), &stop).await,
+            Ok(Candidate::Ready(target.clone()))
+        );
     }
 }

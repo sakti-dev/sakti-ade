@@ -146,7 +146,7 @@ impl Scope {
         self.current().await?;
         let result = format!(
             "Untrusted review file: project_id={project} path={path} commit={}\n{text}",
-            pin.mission_commit
+            pin.read_commit()
         );
         // Charge the whole labeled response atomically across concurrent calls.
         // Never trim a blob or return partial evidence.
