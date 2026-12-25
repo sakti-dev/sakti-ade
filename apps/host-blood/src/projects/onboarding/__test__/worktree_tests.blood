@@ -1,0 +1,554 @@
+namespace host_blood.projects.onboarding
+
+// The worktree seam is verified at its public boundary: every test drives the real [[Worktree.Host]]
+// layer over disposable repositories built by the real `git` binary, then asks `Worktree.provision`
+// and `Worktree.reopen`. No fixture stands in for Git, so a passing test also proves the adapter
+// finds and drives the same executable the Host does.
+//
+// Every draft root is a `std.test.TempDir` directory, so a test can never touch the developer's or
+// CI machine's own data directory. Each fixture repository carries its own Git identity.
+
+priv const WT_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const WT_MISSION: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const WT_OTHER_MISSION: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const WT_ATTEMPT: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+priv const WT_PROPOSAL: str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+
+/// A test's Host data directory, fixed once the test knows its temporary path.
+priv layer DraftRoot.Fixed(root: str): DraftRoot {
+    fn root() -> Option<str> {
+        .Some(root.clone())
+    }
+}
+
+/// Identity and signing flags every fixture Git invocation carries, so a commit cannot depend on
+/// the developer's or CI machine's global Git configuration.
+priv fn wt_identity(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+}
+
+/// Runs one fixture Git command in `where` and requires it to succeed.
+priv fn wt_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    wt_identity(mut cmd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// The trimmed stdout of one fixture Git command, or `failed` when it did not answer zero.
+priv fn wt_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    wt_identity(mut cmd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "failed",
+        std.sys.Nonzero { .. } => return "failed",
+    }
+    let text = out.stdout
+    if text.ends_with("\n") {
+        let end = text.len() - 1
+        return text[0..end].clone()
+    }
+    text
+}
+
+/// Writes one fixture file.
+priv fn wt_write(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, name), text)?
+}
+
+/// Reads one fixture file, or a sentinel when it is absent.
+priv fn wt_read(dir: str, name: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(std.path.join(dir, name)) catch {
+        std.sys.IoError { .. } => "missing",
+        std.Malformed { .. } => "malformed",
+    }
+}
+
+/// Whether `path` exists, answering `false` when the filesystem cannot say.
+priv fn wt_present(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// A working tree with one commit: the smallest checkout a Project can register.
+priv fn wt_init(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(dir)?
+    wt_git(dir, ["init", "--quiet", "--initial-branch=main"])?
+    wt_git(dir, ["config", "user.name", "Sakti Fixture"])?
+    wt_git(dir, ["config", "user.email", "sakti@example.invalid"])?
+    wt_git(dir, ["config", "commit.gpgsign", "false"])?
+    wt_write(dir, "README.md", "fixture\n")?
+    wt_write(dir, "keep.md", "keep\n")?
+    wt_git(dir, ["add", "-A"])?
+    wt_git(dir, ["commit", "--quiet", "-m", "fixture"])?
+}
+
+/// Commits every change in `repo` as one more fixture commit.
+priv fn wt_commit_all(repo: str, message: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    wt_git(repo, ["add", "-A"])?
+    wt_git(repo, ["commit", "--quiet", "-m", message.clone()])?
+}
+
+/// The Host data directory one test uses: created, and returned canonical.
+priv fn wt_data(tmp: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.path.join(tmp, "data")
+    std.sys.Fs.make_dir_all(data)?
+    std.path.resolve(data)?
+}
+
+/// The one draft path the seam may create for `mission`.
+priv fn wt_draft_path(data: str, mission: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.resolve(data)?
+    "${root}/onboarding-worktrees/${mission}"
+}
+
+/// The review identity one capture records.
+priv fn wt_key() -> ReviewKey {
+    ReviewKey {
+        project_id: WT_PROJECT,
+        mission_id: WT_MISSION,
+        attempt_id: WT_ATTEMPT,
+        proposal_id: WT_PROPOSAL,
+    }
+}
+
+/// The explicit Host-side confirmation of one captured review.
+priv fn wt_approved(review: DraftReview) -> ApprovedReview {
+    ApprovedReview {
+        review: review.clone(),
+        confirmed_proposal_id: WT_PROPOSAL,
+    }
+}
+
+/// Resolve the Project checkout the way the Host does.
+priv fn wt_preflight(repo: str) -> Result<Preflight, ReviewError> needs { Review } {
+    try Review.preflight(repo)
+}
+
+/// Provision `mission` from the checkout's current identity.
+priv fn wt_provision(repo: str, mission: str) -> Result<ManagedDraft, ReviewError> needs { Review, Worktree } {
+    try {
+        let preflight = Review.preflight(repo)?
+        Worktree.provision(mission, preflight.checkout)?
+    }
+}
+
+/// Provision `mission` from an identity the Host resolved earlier.
+priv fn wt_provision_from(mission: str, identity: CheckoutIdentity) -> Result<ManagedDraft, ReviewError> needs { Worktree } {
+    try Worktree.provision(mission, identity)
+}
+
+/// Reopen one saved draft.
+priv fn wt_reopen(draft: ManagedDraft) -> Result<str, ReviewError> needs { Worktree } {
+    try Worktree.reopen(draft)
+}
+
+/// Capture the review of `draft` against the checkout's current identity.
+priv fn wt_capture(repo: str, draft: str) -> Result<DraftReview, ReviewError> needs { Review } {
+    try {
+        let preflight = Review.preflight(repo)?
+        Review.capture(wt_key(), preflight.checkout, draft)?
+    }
+}
+
+/// Complete one approved review.
+priv fn wt_complete(review: DraftReview) -> Result<ReviewResult, ReviewError> needs { Review } {
+    try Review.complete(wt_approved(review))
+}
+
+/// The outcome code a provisioning attempt answers.
+priv fn wt_provision_code(result: Result<ManagedDraft, ReviewError>) -> str {
+    try {
+        let _ = result?
+        "provisioned"
+    } catch {
+        ReviewError.CheckoutUnavailable => "checkout_unavailable"
+        ReviewError.InvalidDraft => "invalid_draft"
+        ReviewError.StaleProposal => "stale_proposal"
+        ReviewError.StaleAttempt => "stale_attempt"
+        ReviewError.GitFailed => "git_failed"
+    }
+}
+
+/// The outcome code a reopen attempt answers.
+priv fn wt_reopen_code(result: Result<str, ReviewError>) -> str {
+    try {
+        let _ = result?
+        "reopened"
+    } catch {
+        ReviewError.CheckoutUnavailable => "checkout_unavailable"
+        ReviewError.InvalidDraft => "invalid_draft"
+        ReviewError.StaleProposal => "stale_proposal"
+        ReviewError.StaleAttempt => "stale_attempt"
+        ReviewError.GitFailed => "git_failed"
+    }
+}
+
+/// The commit a completion answered, or `conflict` when it refused to mutate.
+priv fn wt_commit_of(result: Result<ReviewResult, ReviewError>) -> str {
+    try {
+        match result? {
+            .Applied { commit_oid } => commit_oid.clone()
+            .AlreadyApplied { commit_oid } => commit_oid.clone()
+            .Conflict { paths } => "conflict",
+        }
+    } catch {
+        ReviewError.CheckoutUnavailable => "checkout_unavailable"
+        ReviewError.InvalidDraft => "invalid_draft"
+        ReviewError.StaleProposal => "stale_proposal"
+        ReviewError.StaleAttempt => "stale_attempt"
+        ReviewError.GitFailed => "git_failed"
+    }
+}
+
+/// Whether a path list contains `path`.
+priv fn wt_has(paths: Vec<str>, path: str) -> bool {
+    for i in 0..paths.len() {
+        if paths[i] == path {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Provisioning
+// ---------------------------------------------------------------------------------------------
+
+test "provision creates a detached draft and reopens it from its saved identity" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-worktree-provision")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        wt_init(repo)?
+        let data = wt_data(tmp.path())?
+        provide { host_blood.projects.GitCheckoutResolver, Review.Git, Worktree.Host, DraftRoot.Fixed(data) } {
+            let preflight = wt_preflight(repo)?
+            let base = preflight.checkout.head_oid
+            let common = preflight.checkout.common_dir
+
+            let draft = wt_provision(repo, WT_MISSION)?
+
+            assert draft.mission_id == WT_MISSION
+            assert draft.base_oid == base
+            assert draft.checkout.root_path == preflight.checkout.root_path
+            assert draft.checkout.common_dir == common
+            assert draft.checkout.target_ref == "refs/heads/main"
+            let path = wt_draft_path(data, WT_MISSION)?
+            let reopened = wt_reopen(draft)?
+            assert reopened == path
+            // A draft is a linked worktree of the same repository, detached at the saved base.
+            assert wt_git_text(path, ["rev-parse", "--abbrev-ref", "HEAD"]) == "HEAD"
+            assert wt_git_text(path, ["rev-parse", "HEAD"]) == base
+            let admin = wt_git_text(path, ["rev-parse", "--path-format=absolute", "--git-dir"])
+            assert admin.starts_with("${common}/worktrees/")
+            // Provisioning a draft never writes the Project checkout.
+            assert wt_git_text(repo, ["rev-parse", "HEAD"]) == base
+            assert wt_git_text(repo, ["status", "--porcelain=v1", "--untracked-files=all"]) == ""
+        }
+    }
+}
+
+test "a repeated provision keeps draft edits and leaves the Project checkout unchanged" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-worktree-repeat")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        wt_init(repo)?
+        let data = wt_data(tmp.path())?
+        provide { host_blood.projects.GitCheckoutResolver, Review.Git, Worktree.Host, DraftRoot.Fixed(data) } {
+            let first = wt_provision(repo, WT_MISSION)?
+            let path = wt_reopen(first)?
+            wt_write(path, "AGENTS.md", "drafted\n")?
+            wt_write(path, "README.md", "drafted readme\n")?
+            std.sys.Fs.remove(std.path.join(path, "keep.md"))?
+            let draft_status = wt_git_text(path, ["status", "--porcelain=v1", "--untracked-files=all"])
+            let project_status = wt_git_text(repo, ["status", "--porcelain=v1", "--untracked-files=all"])
+
+            let second = wt_provision(repo, WT_MISSION)?
+
+            assert second.base_oid == first.base_oid
+            assert wt_reopen(second)? == path
+            // The second provision answered the same draft and did not touch it.
+            assert wt_read(path, "AGENTS.md") == "drafted\n"
+            assert wt_read(path, "README.md") == "drafted readme\n"
+            assert wt_read(path, "keep.md") == "missing"
+            assert wt_git_text(path, ["status", "--porcelain=v1", "--untracked-files=all"]) == draft_status
+            // The Project checkout is exactly as it was: no draft content leaked into it.
+            assert wt_git_text(repo, ["status", "--porcelain=v1", "--untracked-files=all"]) == project_status
+            assert wt_read(repo, "AGENTS.md") == "missing"
+            assert wt_read(repo, "README.md") == "fixture\n"
+        }
+    }
+}
+
+test "provision repins a pristine draft and refuses a draft that has edits" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-worktree-repin")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        wt_init(repo)?
+        let data = wt_data(tmp.path())?
+        provide { host_blood.projects.GitCheckoutResolver, Review.Git, Worktree.Host, DraftRoot.Fixed(data) } {
+            let first = wt_provision(repo, WT_MISSION)?
+            let path = wt_reopen(first)?
+            wt_write(repo, "keep.md", "second\n")?
+            wt_commit_all(repo, "second")?
+            let moved = wt_preflight(repo)?
+            assert moved.checkout.head_oid != first.base_oid
+
+            let repinned = wt_provision_from(WT_MISSION, moved.checkout)?
+
+            assert repinned.base_oid == moved.checkout.head_oid
+            assert wt_reopen(repinned)? == path
+            assert wt_git_text(path, ["rev-parse", "HEAD"]) == repinned.base_oid
+            assert wt_git_text(path, ["rev-parse", "--abbrev-ref", "HEAD"]) == "HEAD"
+            // A draft with edits is never moved: the user's work wins over the new base.
+            wt_write(path, "AGENTS.md", "drafted\n")?
+            wt_write(repo, "keep.md", "third\n")?
+            wt_commit_all(repo, "third")?
+            let again = wt_preflight(repo)?
+            let code = wt_provision_code(wt_provision_from(WT_MISSION, again.checkout))
+            assert code == "invalid_draft"
+            assert wt_read(path, "AGENTS.md") == "drafted\n"
+            assert wt_git_text(path, ["rev-parse", "HEAD"]) == repinned.base_oid
+        }
+    }
+}
+
+test "provision refuses a mission identity a draft path may not carry" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-worktree-mission")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        wt_init(repo)?
+        let data = wt_data(tmp.path())?
+        provide { host_blood.projects.GitCheckoutResolver, Review.Git, Worktree.Host, DraftRoot.Fixed(data) } {
+            let preflight = wt_preflight(repo)?
+            let identity = preflight.checkout.clone()
+            for mission in ["..", "../escape", "/absolute", "not-a-uuid", "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"] {
+                let code = wt_provision_code(wt_provision_from(mission, identity))
+                assert code == "invalid_draft"
+            }
+            // Nothing was created for a refused identity, so no path outside the draft root exists.
+            assert !wt_present("${data}/onboarding-worktrees")
+        }
+    }
+}
+
+test "provision refuses a checkout that moved after the Host resolved it" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-worktree-stale")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        wt_init(repo)?
+        let data = wt_data(tmp.path())?
+        provide { host_blood.projects.GitCheckoutResolver, Review.Git, Worktree.Host, DraftRoot.Fixed(data) } {
+            let preflight = wt_preflight(repo)?
+            wt_write(repo, "keep.md", "moved\n")?
+            wt_commit_all(repo, "moved")?
+
+            let stale = preflight.checkout
+            let code = wt_provision_code(wt_provision_from(WT_MISSION, stale))
+
+            assert code == "checkout_unavailable"
+            assert !wt_present("${data}/onboarding-worktrees")
+        }
+    }
+}
+
+test "provision refuses a directory it did not create instead of adopting it" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-worktree-occupied")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        wt_init(repo)?
+        let data = wt_data(tmp.path())?
+        provide { host_blood.projects.GitCheckoutResolver, Review.Git, Worktree.Host, DraftRoot.Fixed(data) } {
+            let taken = wt_draft_path(data, WT_MISSION)?
+            std.sys.Fs.make_dir_all(taken)?
+            wt_write(taken, "notes.md", "mine\n")?
+
+            let code = wt_provision_code(wt_provision(repo, WT_MISSION))
+
+            assert code == "invalid_draft"
+            assert wt_read(taken, "notes.md") == "mine\n"
+            assert wt_git_text(repo, ["status", "--porcelain=v1", "--untracked-files=all"]) == ""
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reopening
+// ---------------------------------------------------------------------------------------------
+
+test "reopen refuses a missing draft, a moved base, and another Project" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-worktree-reopen")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        wt_init(repo)?
+        let data = wt_data(tmp.path())?
+        provide { host_blood.projects.GitCheckoutResolver, Review.Git, Worktree.Host, DraftRoot.Fixed(data.clone()) } {
+            let draft = wt_provision(repo, WT_MISSION)?
+            let path = wt_reopen(draft)?
+
+            // Another Mission has no draft at its path.
+            let other = ManagedDraft {
+                mission_id: WT_OTHER_MISSION,
+                checkout: draft.checkout.clone(),
+                base_oid: draft.base_oid.clone(),
+            }
+            assert wt_reopen_code(wt_reopen(other)) == "invalid_draft"
+
+            // A base the draft is not pinned at is not the saved draft.
+            wt_write(repo, "keep.md", "second\n")?
+            wt_commit_all(repo, "second")?
+            let ahead = wt_git_text(repo, ["rev-parse", "HEAD"])
+            let retargeted = ManagedDraft {
+                mission_id: WT_MISSION,
+                checkout: draft.checkout.clone(),
+                base_oid: ahead,
+            }
+            assert wt_reopen_code(wt_reopen(retargeted)) == "invalid_draft"
+
+            // A draft of another repository is never adopted, even at the same Mission path.
+            let other_repo = std.path.join(tmp.path(), "other-repo")
+            wt_init(other_repo)?
+            let elsewhere = ManagedDraft {
+                mission_id: WT_MISSION,
+                checkout: CheckoutIdentity {
+                    root_path: std.path.resolve(other_repo)?,
+                    common_dir: std.path.resolve(std.path.join(other_repo, ".git"))?,
+                    target_ref: "refs/heads/main",
+                    head_oid: draft.base_oid.clone(),
+                },
+                base_oid: draft.base_oid.clone(),
+            }
+            assert wt_reopen_code(wt_reopen(elsewhere)) == "invalid_draft"
+
+            // A Project checkout that is gone is reported as unavailable.
+            let gone = std.path.join(tmp.path(), "gone-repo")
+            wt_init(gone)?
+            let removed = ManagedDraft {
+                mission_id: WT_OTHER_MISSION,
+                checkout: CheckoutIdentity {
+                    root_path: std.path.resolve(gone)?,
+                    common_dir: std.path.resolve(std.path.join(gone, ".git"))?,
+                    target_ref: "refs/heads/main",
+                    head_oid: draft.base_oid.clone(),
+                },
+                base_oid: draft.base_oid.clone(),
+            }
+            std.sys.Fs.remove_tree(gone)?
+            assert wt_reopen_code(wt_reopen(removed)) == "checkout_unavailable"
+
+            // A draft that is gone is reported, not recreated.
+            std.sys.Fs.remove_tree(path)?
+            assert wt_reopen_code(wt_reopen(draft)) == "invalid_draft"
+            assert !wt_present(path)
+        }
+    }
+}
+
+test "reopen refuses a worktree whose HEAD moved off the saved base" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-worktree-moved")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        wt_init(repo)?
+        let data = wt_data(tmp.path())?
+        provide { host_blood.projects.GitCheckoutResolver, Review.Git, Worktree.Host, DraftRoot.Fixed(data) } {
+            let draft = wt_provision(repo, WT_MISSION)?
+            let path = wt_reopen(draft)?
+            wt_write(repo, "keep.md", "second\n")?
+            wt_commit_all(repo, "second")?
+            let ahead = wt_git_text(repo, ["rev-parse", "HEAD"])
+            wt_git(path, ["checkout", "--no-overwrite-ignore", "--detach", ahead])?
+
+            assert wt_reopen_code(wt_reopen(draft)) == "invalid_draft"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The draft the review seam accepts
+// ---------------------------------------------------------------------------------------------
+
+test "the provisioned draft is the draft shape capture accepts" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-worktree-capture")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        wt_init(repo)?
+        let data = wt_data(tmp.path())?
+        provide { host_blood.projects.GitCheckoutResolver, Review.Git, Worktree.Host, DraftRoot.Fixed(data) } {
+            let draft = wt_provision(repo, WT_MISSION)?
+            let path = wt_reopen(draft)?
+            wt_write(path, "AGENTS.md", "setup\n")?
+            wt_write(path, "README.md", "reviewed\n")?
+
+            let review = wt_capture(repo, path)?
+
+            assert review.key.mission_id == WT_MISSION
+            assert review.checkout.head_oid == draft.base_oid
+            assert review.draft_root == path
+            assert wt_has(review.changed_paths, "AGENTS.md")
+            assert wt_has(review.changed_paths, "README.md")
+            assert review.diff.contains("setup")
+            assert review.diff.contains("reviewed")
+        }
+    }
+}
+
+test "repeating a completed review after reopening both worktrees answers its existing commit" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-worktree-replay")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        wt_init(repo)?
+        let data = wt_data(tmp.path())?
+        provide { host_blood.projects.GitCheckoutResolver, Review.Git, Worktree.Host, DraftRoot.Fixed(data) } {
+            let draft = wt_provision(repo, WT_MISSION)?
+            let path = wt_reopen(draft)?
+            wt_write(path, "AGENTS.md", "setup\n")?
+            let review = wt_capture(repo, path)?
+
+            let landed = wt_commit_of(wt_complete(review))
+            assert landed != "conflict"
+            assert wt_git_text(repo, ["rev-parse", "HEAD"]) == landed
+
+            // The Git writes already happened. Reopening both sides answers the same identities: the
+            // draft is still the saved draft, and the Project checkout carries the applied review.
+            let reopened = wt_reopen(draft)?
+            assert reopened == path
+            assert wt_git_text(reopened, ["rev-parse", "HEAD"]) == review.checkout.head_oid
+            assert wt_read(reopened, "AGENTS.md") == "setup\n"
+            assert wt_git_text(repo, ["rev-parse", "HEAD"]) == landed
+            // The applied review lands exactly one commit, whatever a retry answers.
+            assert wt_git_text(repo, ["rev-list", "--count", "HEAD"]) == "2"
+
+            let again = wt_complete(review)?
+            match again {
+                .AlreadyApplied { commit_oid } => assert commit_oid == landed,
+                .Applied { .. } => assert false,
+                .Conflict { paths } => assert false,
+            }
+            assert wt_git_text(repo, ["rev-parse", "HEAD"]) == landed
+            assert wt_git_text(repo, ["rev-list", "--count", "HEAD"]) == "2"
+        }
+    }
+}

@@ -648,3 +648,80 @@ test "complete reports an unavailable checkout instead of committing" {
         assert code == "checkout_unavailable"
     }
 }
+
+test "capture refuses a draft whose changed paths need a filter or an encoding" {
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, Review.Git } {
+        let tmp = std.test.TempDir.with_prefix("sakti-review-attributes")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        review_init(repo)?
+        let base = review_git_text(repo, ["rev-parse", "HEAD"])
+        // A per-path filter driver rewrites what `git add` records, so the reviewed tree would no
+        // longer be the tree the reviewer saw. `.gitattributes` carries it, not repository config.
+        let filtered = std.path.join(tmp.path(), "filtered")
+        review_draft(repo, filtered, base)?
+        review_write(filtered, ".gitattributes", "*.md filter=upper\n")?
+        review_write(filtered, "README.md", "reviewed\n")?
+        assert review_capture_code(repo, filtered) == "invalid_draft"
+        // A per-path working-tree encoding changes the recorded bytes the same way.
+        let encoded = std.path.join(tmp.path(), "encoded")
+        review_draft(repo, encoded, base)?
+        review_write(encoded, ".gitattributes", "README.md working-tree-encoding=UTF-16\n")?
+        review_write(encoded, "README.md", "reviewed\n")?
+        assert review_capture_code(repo, encoded) == "invalid_draft"
+    }
+}
+
+test "complete refuses a checkout with a Git operation in progress" {
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, Review.Git } {
+        let tmp = std.test.TempDir.with_prefix("sakti-review-in-progress")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        review_init(repo)?
+        let base = review_git_text(repo, ["rev-parse", "HEAD"])
+        let draft = std.path.join(tmp.path(), "draft")
+        review_draft(repo, draft, base)?
+        review_write(draft, "AGENTS.md", "setup\n")?
+        let review = review_capture(repo, draft)?
+        // A merge in progress already owns the index and HEAD of the registered checkout.
+        review_write(repo, ".git/MERGE_HEAD", "${base}\n")?
+
+        let result = Review.complete(review_approved(review, REVIEW_PROPOSAL))?
+        let paths = review_conflict_of(result)
+
+        assert review_commit_of(result) == "conflict"
+        assert paths.is_empty()
+        // Nothing was written and the draft is untouched, so the user can recover their merge.
+        assert review_git_text(repo, ["rev-parse", "HEAD"]) == base
+        assert review_read(repo, "AGENTS.md") == "missing"
+        assert review_read(draft, "AGENTS.md") == "setup\n"
+    }
+}
+
+test "complete refuses a branch that changed a setup file the review did not touch" {
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, Review.Git } {
+        let tmp = std.test.TempDir.with_prefix("sakti-review-setup")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        review_init(repo)?
+        let base = review_git_text(repo, ["rev-parse", "HEAD"])
+        let draft = std.path.join(tmp.path(), "draft")
+        review_draft(repo, draft, base)?
+        // The review changes no setup file, but onboarding owns AGENTS.md all the same.
+        review_write(draft, "README.md", "reviewed\n")?
+        let review = review_capture(repo, draft)?
+        review_write(repo, "AGENTS.md", "branch setup\n")?
+        review_git(repo, ["add", "AGENTS.md"])?
+        review_git(repo, ["commit", "--quiet", "-m", "setup"])?
+        let advanced = review_git_text(repo, ["rev-parse", "HEAD"])
+
+        let result = Review.complete(review_approved(review, REVIEW_PROPOSAL))?
+        let paths = review_conflict_of(result)
+
+        assert review_commit_of(result) == "conflict"
+        assert review_has(paths, "AGENTS.md")
+        assert review_git_text(repo, ["rev-parse", "HEAD"]) == advanced
+        assert review_read(repo, "AGENTS.md") == "branch setup\n"
+        assert review_read(draft, "README.md") == "reviewed\n"
+    }
+}

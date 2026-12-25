@@ -65,6 +65,14 @@ pub layer Review.Git: Review needs { std.sys.Process, std.sys.Fs, std.sys.Env, s
         if !ignored.is_empty() {
             fail .InvalidDraft
         }
+        // Check every path the draft would record *before* staging it: a per-path filter driver or
+        // working-tree encoding changes the bytes `git add` stores, and Git may refuse outright.
+        let .Some(status) = guarded_text(git, draft, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], GIT_META_LIMIT, .None) else {
+            fail .GitFailed
+        }
+        if !attributes_clear(git, draft, status_paths(status)) {
+            fail .InvalidDraft
+        }
         let .Some(reviewed_oid) = staged_tree(git, draft) else { fail .GitFailed }
         let .Some(base_tree) = tree_of(git, checkout.root_path, checkout.head_oid) else { fail .GitFailed }
         if reviewed_oid == base_tree {
@@ -74,6 +82,9 @@ pub layer Review.Git: Review needs { std.sys.Process, std.sys.Fs, std.sys.Env, s
             fail .GitFailed
         }
         if changed.is_empty() {
+            fail .InvalidDraft
+        }
+        if changed.len() > DRAFT_MAX_PATHS {
             fail .InvalidDraft
         }
         let .Some(diff) = guarded_text(git, checkout.root_path, ["diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", checkout.head_oid.clone(), reviewed_oid.clone(), "--"], GIT_DIFF_LIMIT, .None) else {
@@ -101,6 +112,15 @@ pub layer Review.Git: Review needs { std.sys.Process, std.sys.Fs, std.sys.Env, s
         }
         if live.common_dir != review.checkout.common_dir {
             fail .CheckoutUnavailable
+        }
+        // Completion refuses a repository whose attributes or content drivers could change the
+        // bytes it records, and one with a Git operation in progress: a merge, rebase, cherry-pick,
+        // revert, sequencer, or bisect already owns the index and `HEAD` of this checkout.
+        if !external_filters_clear(git, live.root_path) {
+            return conflict([])
+        }
+        if !ordinary_checkout(git, live.root_path) {
+            return conflict([])
         }
         let base = review.checkout.head_oid.clone()
         match branch_ref(git, live.root_path) {
@@ -133,7 +153,7 @@ pub layer Review.Git: Review needs { std.sys.Process, std.sys.Fs, std.sys.Env, s
             if reviewed_present(git, live.root_path, parent, review.reviewed_oid, review.changed_paths) {
                 return .AlreadyApplied { commit_oid: parent }
             }
-            let touched = committed_overlaps(git, live.root_path, base, parent, review.changed_paths)
+            let touched = committed_overlaps(git, live.root_path, base, parent, protected_paths(review.changed_paths))
             if !touched.is_empty() {
                 return .Conflict { paths: touched }
             }
@@ -169,6 +189,16 @@ pub layer Review.Git: Review needs { std.sys.Process, std.sys.Fs, std.sys.Env, s
 
 /// The commit message one completed review records, matching the Rust Host's draft flow.
 pub const REVIEW_MESSAGE: str = "chore: configure Sakti onboarding"
+
+/// The Project setup files an onboarding review owns, matching the Rust Host's protected set.
+///
+/// A branch that changed either of them while the review was in flight has made a decision the
+/// review must not overwrite, even when the draft happens to leave their bytes alone.
+pub const SETUP_AGENTS: str = "AGENTS.md"
+pub const SETUP_CONFIG: str = ".agents/sakti.json"
+
+/// The most changed paths one review may carry, matching the Rust Host's diff entry budget.
+priv const DRAFT_MAX_PATHS: u64 = 512
 
 /// The total time allowed for the Git calls of one review operation.
 priv const GIT_TIMEOUT_NS: u64 = 15000000000
@@ -315,6 +345,53 @@ priv fn external_filters_clear(git: GitTool, root: str) -> bool needs { std.sys.
     true
 }
 
+/// The repository-relative paths one `git status --porcelain=v1 -z` listing names.
+priv fn status_paths(status: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    for entry in split_nul(status) {
+        if entry.len() >= 4 {
+            paths.push(entry[3..entry.len()].clone())
+        }
+    }
+    paths
+}
+
+/// Whether every changed path records its bytes without a per-path driver or encoding.
+///
+/// `.gitattributes` can give one path a `filter` driver or a `working-tree-encoding`, and both
+/// change the bytes `git add` stores. The Rust Host refuses the same attributes per changed file,
+/// so the reviewed tree is always the tree the reviewer saw.
+priv fn attributes_clear(git: GitTool, where: str, paths: Vec<str>) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if paths.is_empty() {
+        return true
+    }
+    let args: Vec<str> = []
+    args.push("check-attr")
+    args.push("-z")
+    args.push("filter")
+    args.push("working-tree-encoding")
+    args.push("--")
+    for i in 0..paths.len() {
+        args.push(paths[i].clone())
+    }
+    let .Some(text) = guarded_text(git, where, args.view_of(), GIT_META_LIMIT, .None) else {
+        return false
+    }
+    let fields = split_nul(text)
+    // `check-attr -z` writes one record per path and attribute: path, attribute, value.
+    let index: u64 = 0
+    while index < fields.len() {
+        if index % 3 == 2 {
+            let value = fields[index].clone()
+            if value != "unspecified" && value != "unset" {
+                return false
+            }
+        }
+        index += 1
+    }
+    true
+}
+
 /// The tree a normal `git add -A` would commit for the draft's working tree.
 ///
 /// The staging happens in a private scratch index, so the draft's own index is untouched and the
@@ -359,6 +436,35 @@ priv fn changed_between(git: GitTool, where: str, from: str, to: str) -> Option<
 // ---------------------------------------------------------------------------------------------
 // Completion
 // ---------------------------------------------------------------------------------------------
+
+/// The reviewed paths plus the Project setup files an onboarding review owns.
+///
+/// The setup files are part of the review even when the draft already agreed with them, so a
+/// branch that advanced must not have changed them either.
+priv fn protected_paths(paths: Vec<str>) -> Vec<str> {
+    let protected = paths.clone()
+    push_unique(mut protected, SETUP_AGENTS.clone())
+    push_unique(mut protected, SETUP_CONFIG.clone())
+    protected
+}
+
+/// Whether the checkout has no Git operation already in progress.
+///
+/// A merge, rebase, cherry-pick, revert, sequencer, or bisect owns the index and `HEAD` of the
+/// checkout, so completing a review on top of one would race the user's own recovery. The names
+/// and their resolution match the Rust Host's `ordinary_checkout`.
+priv fn ordinary_checkout(git: GitTool, where: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_START"] {
+        let .Some(text) = guarded_text(git, where, ["rev-parse", "--path-format=absolute", "--git-path", name.clone()], GIT_META_LIMIT, .None) else {
+            return false
+        }
+        let .Some(path) = absolute_line(text) else { return false }
+        if fs_present(path) ?? false {
+            return false
+        }
+    }
+    true
+}
 
 /// Whether `tip` has `base` in its history, so a fast-forward splice is possible.
 priv fn descends_from(git: GitTool, where: str, tip: str, base: str) -> bool needs { std.sys.Process, std.sys.Clock } {
@@ -715,6 +821,14 @@ priv fn scratch_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Pr
             return .Some(dir)
         }
         continue(attempt + 1)
+    }
+}
+
+/// Whether `path` exists, or nothing when the filesystem cannot answer.
+priv fn fs_present(path: str) -> Option<bool> needs { std.sys.Fs } {
+    match try std.sys.Fs.exists(path) {
+        .Ok(present) => .Some(present),
+        .Err(_) => .None,
     }
 }
 

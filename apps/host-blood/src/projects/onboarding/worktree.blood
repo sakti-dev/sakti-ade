@@ -1,0 +1,253 @@
+namespace host_blood.projects.onboarding
+
+/// The one directory the Host owns for Onboarding drafts.
+///
+/// A draft is Host-private state, so its location is trusted Host configuration and never request
+/// data. The integration owner supplies this service from the Host's data root; [[Worktree.Host]]
+/// creates `<root>/onboarding-worktrees` inside it and keeps every draft path in there.
+pub service DraftRoot {
+    fn root() -> Option<str>
+}
+
+/// The Host's [[Worktree]] adapter: the only place an Onboarding draft worktree is created,
+/// identified, and reopened.
+///
+/// This is the Blood port of `apps/host/src/projects/onboarding/git.rs` for draft ownership. A
+/// draft is a linked worktree of the registered Project checkout, detached at the commit the
+/// Project resolved to when the Mission was prepared. Its root is
+/// `<draft root>/onboarding-worktrees/<mission id>`; the mission id is a canonical UUID, so one
+/// Mission can never name a path outside that directory.
+///
+/// **Provisioning is idempotent.** `provision` never recreates or rewrites an existing draft. A
+/// repeated call for the same Mission and checkout answers the same [[ManagedDraft]] and leaves
+/// the draft's edits, index, and working tree untouched. The Project checkout itself is only ever
+/// read.
+///
+/// **A draft is accepted only in the exact shape completion needs.** Its root is the canonical
+/// draft path, its Git common directory is the Project's, its administrative directory sits under
+/// `<common dir>/worktrees`, its `HEAD` is detached, and the commit it is pinned at is the saved
+/// base. Anything else — the Project checkout itself, another clone, a worktree on a branch, a
+/// moved commit, a plain directory someone else created — is refused instead of adopted.
+///
+/// **Movement is explicit.** If the Project checkout advanced since the Mission was prepared, a
+/// pristine draft is repinned to the new base, as the Rust Host's `repin_worktree` does. A draft
+/// with edits is never moved: the answer is [[ReviewError.InvalidDraft]], so the user's draft
+/// survives a conflict instead of being rewritten.
+pub layer Worktree.Host: Worktree needs { DraftRoot, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, host_blood.projects.CheckoutResolver } {
+
+    fn provision(mission_id: str, checkout: CheckoutIdentity) -> ManagedDraft fails { ReviewError } {
+        if !host_mission_id(mission_id) {
+            fail .InvalidDraft
+        }
+        let .Some(git) = git_tool() else { fail .GitFailed }
+        let .Some(live) = registered(git, checkout.root_path) else { fail .CheckoutUnavailable }
+        if live.root_path != checkout.root_path || live.common_dir != checkout.common_dir {
+            fail .CheckoutUnavailable
+        }
+        let .Some(branch) = branch_ref(git, live.root_path) else { fail .CheckoutUnavailable }
+        if branch != checkout.target_ref {
+            fail .CheckoutUnavailable
+        }
+        let .Some(head) = head_commit(git, live.root_path) else { fail .CheckoutUnavailable }
+        if head != checkout.head_oid {
+            fail .CheckoutUnavailable
+        }
+        if !external_filters_clear(git, live.root_path) {
+            fail .InvalidDraft
+        }
+        let .Some(directory) = draft_directory() else { fail .CheckoutUnavailable }
+        let path = std.path.join(directory, mission_id)
+        let present = match fs_present(path) {
+            .Some(present) => present,
+            .None => fail .CheckoutUnavailable,
+        }
+        if present {
+            match draft_commit(git, checkout, path) {
+                .Some(pinned) => {
+                    if pinned == checkout.head_oid {
+                        return ManagedDraft {
+                            mission_id: mission_id.clone(),
+                            checkout: checkout.clone(),
+                            base_oid: pinned,
+                        }
+                    }
+                    if !pristine(git, path) {
+                        fail .InvalidDraft
+                    }
+                    let .Some(_) = guarded_text(git, path, ["checkout", "--no-overwrite-ignore", "--detach", checkout.head_oid.clone()], GIT_META_LIMIT, .None) else {
+                        fail .GitFailed
+                    }
+                    let .Some(repinned) = draft_at(git, checkout, path, checkout.head_oid) else {
+                        fail .GitFailed
+                    }
+                    return ManagedDraft {
+                        mission_id: mission_id.clone(),
+                        checkout: checkout.clone(),
+                        base_oid: repinned,
+                    }
+                }
+                .None => fail .InvalidDraft,
+            }
+        }
+        let .Some(_) = guarded_text(git, live.root_path, ["worktree", "add", "--detach", "--", "$path", "$head"], GIT_META_LIMIT, .None) else {
+            fail .GitFailed
+        }
+        let .Some(created) = draft_at(git, checkout, path, head) else {
+            fail .GitFailed
+        }
+        ManagedDraft {
+            mission_id: mission_id.clone(),
+            checkout: checkout.clone(),
+            base_oid: created,
+        }
+    }
+
+    fn reopen(draft: ManagedDraft) -> str fails { ReviewError } {
+        if !host_mission_id(draft.mission_id) {
+            fail .InvalidDraft
+        }
+        if !full_oid(draft.base_oid) {
+            fail .InvalidDraft
+        }
+        let .Some(git) = git_tool() else { fail .GitFailed }
+        let .Some(live) = registered(git, draft.checkout.root_path) else { fail .CheckoutUnavailable }
+        if live.root_path != draft.checkout.root_path || live.common_dir != draft.checkout.common_dir {
+            fail .CheckoutUnavailable
+        }
+        let .Some(directory) = draft_directory() else { fail .CheckoutUnavailable }
+        let path = std.path.join(directory, draft.mission_id)
+        let .Some(_) = draft_at(git, draft.checkout, path, draft.base_oid) else {
+            fail .InvalidDraft
+        }
+        path
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Draft identity
+// ---------------------------------------------------------------------------------------------
+
+/// The commit the worktree at `path` is detached at, when `path` is a draft of `checkout`.
+///
+/// The answer is the whole identity check: a linked worktree of the same repository whose
+/// administrative directory sits under the Project's `worktrees` directory, with a detached
+/// `HEAD`. Nothing outside that shape is a draft, whatever its files contain.
+priv fn draft_commit(git: GitTool, checkout: CheckoutIdentity, path: str) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, host_blood.projects.CheckoutResolver } {
+    let .Some(draft) = registered(git, path) else { return .None }
+    if draft.root_path != path || draft.root_path == checkout.root_path {
+        return .None
+    }
+    if draft.common_dir != checkout.common_dir {
+        return .None
+    }
+    let root = draft.root_path.clone()
+    let .Some(admin_text) = guarded_text(git, root, ["rev-parse", "--path-format=absolute", "--git-dir"], GIT_META_LIMIT, .None) else {
+        return .None
+    }
+    let .Some(admin) = absolute_line(admin_text) else { return .None }
+    let .Some(admin_root) = parent_of(admin) else { return .None }
+    let .Some(worktrees) = absolute_join(checkout.common_dir, "worktrees") else { return .None }
+    if admin_root != worktrees {
+        return .None
+    }
+    let .Some(detached) = guarded_text(git, root, ["rev-parse", "--abbrev-ref", "HEAD"], GIT_META_LIMIT, .None) else {
+        return .None
+    }
+    let .Some(name) = without_final_newline(detached) else { return .None }
+    if name != "HEAD" {
+        return .None
+    }
+    head_commit(git, root)
+}
+
+/// The saved base `path` is pinned at, or nothing when the draft is missing or does not match.
+priv fn draft_at(git: GitTool, checkout: CheckoutIdentity, path: str, base: str) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, host_blood.projects.CheckoutResolver } {
+    let .Some(commit) = draft_commit(git, checkout, path) else { return .None }
+    if commit != base {
+        return .None
+    }
+    .Some(commit)
+}
+
+/// Whether a draft has no staged, unstaged, untracked, or ignored difference from its commit.
+priv fn pristine(git: GitTool, where: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let .Some(status) = guarded_text(git, where, ["status", "--porcelain", "--untracked-files=all"], GIT_META_LIMIT, .None) else {
+        return false
+    }
+    status.is_empty()
+}
+
+/// Whether `id` is a canonical lowercase UUID, the only mission identity a draft path may carry.
+///
+/// The Host mints Mission IDs as canonical UUIDv4 strings and uses them as one path component.
+/// Requiring the same shape here means a Mission ID can never be `.`, `..`, an absolute path, or a
+/// name with a separator in it.
+priv fn host_mission_id(id: str) -> bool {
+    if id.len() != 36 {
+        return false
+    }
+    for i in 0..36 {
+        let byte = id.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if byte != '-' {
+                return false
+            }
+        } else if !(byte >= '0' && byte <= '9' || byte >= 'a' && byte <= 'f') {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Host-owned draft directory
+// ---------------------------------------------------------------------------------------------
+
+/// `<draft root>/onboarding-worktrees`, created `0700` on first use and canonical afterwards.
+///
+/// The directory must already resolve to itself, so a symlinked data path cannot move drafts
+/// outside the Host's data root after the fact. Nothing below here ever resolves to a parent of
+/// itself, and a draft path is only ever this directory joined with a canonical UUID.
+priv fn draft_directory() -> Option<str> needs { DraftRoot, std.sys.Fs } {
+    let .Some(root) = DraftRoot.root() else { return .None }
+    if !std.path.is_abs(root) {
+        return .None
+    }
+    let base = std.path.resolve(root) ?? return .None
+    let .Some(stat) = fs_stat(base) else { return .None }
+    match stat.kind {
+        .Dir => (),
+        _ => return .None,
+    }
+    let directory = std.path.join(base, "onboarding-worktrees")
+    let present = fs_present(directory) ?? return .None
+    if !present {
+        let made = try {
+            std.sys.Fs.create_dir_mode(directory, 0o700)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !made {
+            return .None
+        }
+    }
+    let resolved = std.path.resolve(directory) ?? return .None
+    if resolved != directory {
+        return .None
+    }
+    let .Some(stat) = fs_stat(resolved) else { return .None }
+    match stat.kind {
+        .Dir => (),
+        _ => return .None,
+    }
+    .Some(resolved)
+}
+
+/// The metadata of `path`, or nothing when it cannot be read.
+priv fn fs_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(stat) => .Some(stat),
+        .Err(_) => .None,
+    }
+}

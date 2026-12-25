@@ -54,10 +54,34 @@ detached draft worktree. Completion checks the approved proposal and the
 current checkout, rejects overlapping changes, and can retry an already
 applied review. Focused tests use disposable Git repositories.
 
-The prototype still needs Rust-equivalent protection for setup files and
-in-progress Git operations, per-file filter and encoding validation, and
-recovery for an interrupted index update. The adapter is enabled only
-when the standalone Host is configured with a fixture draft.
+Review now carries the Rust Host's remaining Git protections. Capture refuses
+a changed path whose `.gitattributes` sets a `filter` driver or a
+`working-tree-encoding`, and refuses more than 512 changed paths. Completion
+rechecks the repository's filters, refuses a checkout with a merge, rebase,
+cherry-pick, revert, sequencer, or bisect in progress, and treats `AGENTS.md`
+and `.agents/sakti.json` as part of every review, so a branch that advanced
+by changing a setup file is a conflict even when the draft left it alone.
+
+## Managed draft worktrees
+
+The [Worktree adapter](../../apps/host-blood/src/projects/onboarding/worktree.blood)
+owns the draft lifecycle. `Worktree.provision` creates
+`<draft root>/onboarding-worktrees/<mission id>` as a detached linked worktree
+of the registered Project checkout, and `Worktree.reopen` validates a saved
+`ManagedDraft` against it. Provisioning is idempotent: a repeated call
+answers the same draft and leaves its edits alone, and a draft is only ever
+repinned to a newer base when it is pristine. A mission ID that is not a
+canonical UUID, a moved checkout, a plain directory at the draft path, a
+missing draft, a draft pinned at another base, or a draft of another
+repository is refused with an explicit `ReviewError` instead of being
+adopted or recreated.
+
+The seam needs `DraftRoot`, a Host-owned absolute directory that already
+resolves to itself; provisioning creates `onboarding-worktrees` inside it
+with mode `0700`. Ten focused tests drive the real adapter over disposable
+repositories and cover creation, reopen, repeated provisioning with edits,
+repinning, every refusal, the shape `Review.capture` accepts, and a replay
+that reopens both worktrees and receives the already applied commit.
 
 ## Onboarding Vibe readiness and wire draft
 
@@ -82,6 +106,43 @@ Verified with `blood check --all-errors`, `blood lint` (zero findings),
 `blood test` (132 passed), and the shared-library build. The standalone
 Iroh smoke and parity commands in the [Blood Host README](../../apps/host-blood/README.md)
 both passed.
+
+## Managed Onboarding storage
+
+[The SQLite adapters](../../apps/host-blood/src/projects/onboarding/sqlite.blood)
+run over the Host's migrated database and never create schema. The Host's
+[`onboarding_missions`](../../apps/host/reylo/schema.sql) table decides a
+Project's Mission identity, and `project_onboarding.document` stays the
+authority for a Rust-created Mission's workflow, phase, and permission mode.
+Turn state and the saved review live in `blood_onboarding`; the Host-owned
+draft identity, the completion result, and the phase live in
+`blood_onboarding_managed`. Migration `20261225163216_blood_onboarding_storage.sql`
+adds both tables, so a fresh Host and a released Host converge on one schema.
+
+`Store.prepare` is an atomic get-or-create that adopts an existing Rust
+Mission: it keeps that Mission's ID instead of allocating a second one, and
+keeps its recorded `full_access` or `accept_edits` mode and `ready` phase.
+`MissionStore.stage_review` binds the exact review to the active completed
+attempt and rejects a stale attempt or a second proposal. `record_completion`
+refuses an unconfirmed review, records the applied commit once, replays the
+same commit on retry, and rejects a different commit for the same review, so
+the coordinator can recover a commit Git applied before SQLite recorded it.
+Recovery interrupts the active attempt, keeps committed partial text, and
+appends the matching journal event in the same transaction as every transcript
+change.
+
+Nine focused tests drive the pinned Blood SQLite engine on a throwaway
+database: idempotent Prepare, reopen on a new connection, adoption of a Rust
+Mission, draft identity, stale review and stale attempt rejection, approval
+before completion, completion replay, the Git-ahead recovery gap, atomic
+transcript and journal writes, activity paging, and restart recovery. Two Host
+migration tests cover a fresh database and the upgrade from the prior tracked
+schema, including preservation of the Rust document and permission mode.
+Verified with `test-host --test host_db_migrations onboarding` (2 passed),
+`blood test` on the onboarding tests (43 passed), and `blood lint` (zero
+findings). The parity harness does not yet compare the onboarding tables
+against the migration the way it does the Plan writer; the integration owner
+should extend that check with the combined test.
 
 ## Next slices
 
