@@ -16,10 +16,10 @@ For automatic activation, install direnv on the host and enable its shell hook o
 For one unattended command, use `nix develop -c` from the workspace root.
 
 ```sh
-nix develop -c forge build --locked -p sakti-host
+nix develop -c build-host
 ```
 
-The default shell sets `CARGO` to the pinned Forge executable so NSH uses it for its generated Rust runners. Use `nix develop .#cargo` for the plain Host and protocol toolchain.
+The default shell blocks direct Cargo builds and tests and sets `CARGO` to a Forge wrapper for NSH's generated Rust runners. Use `nix develop -c test-host <filter>` for focused Host tests, `nix develop -c build-host` to build the Host, and `nix develop -c fmt-check` to check Rust formatting. The Host build and test commands cap compilation at two jobs. The `.#cargo` shell provides the plain toolchain for the documented Clippy command.
 
 Without Nix, install Rust at or above the version specified in [Cargo.toml](../Cargo.toml) and a C toolchain for the Host. Install `curl` and `jq` for the Host smoke script. On Linux, the upstream NSH 0.10.0 host needs GTK 4.14 or later and WebKitGTK 6.0 runtime libraries. [Native Shell installation](https://nsh.dev/docs/installation/#linux)
 

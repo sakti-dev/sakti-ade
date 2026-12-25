@@ -56,13 +56,36 @@
         nshLinuxHost = patchNshCrate "nsh-linux-host"
           "656b45e8d8f03beeb43bf81e933a244563c0cc4acb650d4c60a89bf2d0155e6d"
           ./nix/patches/nsh-linux-host-0.10.0-data-dir.patch;
+        guardedCargo = pkgs.writeShellScriptBin "cargo" ''
+          case "''${1-}" in
+            -V|--version|-h|--help|metadata|locate-project|pkgid|tree)
+              exec ${pkgs.cargo}/bin/cargo "$@"
+              ;;
+          esac
+          echo "Direct Cargo commands are blocked in the Sakti dev shell." >&2
+          echo "Use nix develop -c test-host <filter>, build-host, or forge." >&2
+          exit 1
+        '';
+        localForge = pkgs.writeShellScriptBin "forge" ''
+          export PATH="${pkgs.cargo}/bin:$PATH"
+          exec ${pkgs.forge}/bin/forge "$@"
+        '';
+        testHost = pkgs.writeShellScriptBin "test-host" ''
+          exec ${localForge}/bin/forge test --fast --locked -p sakti-host --build-jobs 2 -j 2 "$@"
+        '';
+        buildHost = pkgs.writeShellScriptBin "build-host" ''
+          exec ${localForge}/bin/forge build --locked -p sakti-host --jobs 2 "$@"
+        '';
+        fmtCheck = pkgs.writeShellScriptBin "fmt-check" ''
+          exec ${localForge}/bin/forge fmt --all -- --check
+        '';
         nshCargo = pkgs.writeShellScript "sakti-nsh-cargo" ''
           for argument do
             case "$argument" in
               */apps/client/.nsh/rust/*)
                 # NSH caches this binary across launches. Keep the patch
                 # independent of the data directory chosen at runtime.
-                exec ${pkgs.forge}/bin/forge \
+                exec ${localForge}/bin/forge \
                   --config "patch.crates-io.nsh-core.path='${nshCore}'" \
                   --config "patch.crates-io.nsh-base.path='${nshBase}'" \
                   --config "patch.crates-io.nsh-platform-linux.path='${nshLinux}'" \
@@ -70,7 +93,7 @@
                 ;;
             esac
           done
-          exec ${pkgs.forge}/bin/forge "$@"
+          exec ${localForge}/bin/forge "$@"
         '';
         shell = extras: extraAttrs: pkgs.mkShell ({
           packages = (with pkgs; [
@@ -81,12 +104,13 @@
           inherit pkgs nshRuntimeLibraries nshCore nshBase nshLinux;
         };
       in {
-        devShells.default = shell [ pkgs.forge pkgs.uv pkgs.oxfmt pkgs.oxlint pkgs.util-linux pkgs.iproute2 pkgs.procps production.reylo ] {
+        devShells.default = shell [ pkgs.forge testHost buildHost fmtCheck pkgs.uv pkgs.oxfmt pkgs.oxlint pkgs.util-linux pkgs.iproute2 pkgs.procps production.reylo ] {
           CARGO = "${nshCargo}";
           SAKTI_CODEDB_BIN = "${production.codedb}/bin/codedb";
           # pkg-config inputs for the custom NSH Linux host and its GTK picker.
           buildInputs = nshRuntimeLibraries;
           shellHook = ''
+            export PATH="${guardedCargo}/bin:${localForge}/bin:$PATH"
             # The upstream NSH Linux development host uses system libraries.
             export NIX_LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath nshRuntimeLibraries}''${NIX_LD_LIBRARY_PATH:+:$NIX_LD_LIBRARY_PATH}"
             # The native folder chooser reads GTK's compiled GSettings schema.

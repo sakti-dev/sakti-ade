@@ -29,13 +29,15 @@ Follow [COMMITS.md](.agents/references/COMMITS.md) after integrating a Dot imple
 
 ## Verify changes
 
-Use Forge in the default Nix shell for local Rust builds and tests. Add `-p <package>` to focus a run. Report the commands and results you ran. [Build and test guide](docs/development.md#build-and-test)
+**MANDATORY for every agent and delegated worker.** Use Forge in the default Nix shell for local Rust builds and tests. Direct `cargo check`, `cargo build`, `cargo test`, and `cargo nextest` are prohibited for agent work, including through a different shell, an absolute path, or a script. Carry this requirement into every delegation. The Cargo shell below is for the documented Clippy command.
+
+**MANDATORY build limits.** Start with the smallest relevant package, test binary, or filter. Use at most two build jobs and two test jobs. Assign one agent to run compilation or tests at a time in the checkout. Other workers can edit or review in parallel. Check for an active build before starting another. Report the commands and results you ran. [Build and test guide](docs/development.md#build-and-test)
 
 ```sh
-forge fmt --all -- --check
-forge test --fast --locked --workspace
-nix develop .#cargo -c cargo-clippy clippy --locked --workspace --all-targets -- -D warnings
-forge build --locked -p sakti-host
+nix develop -c fmt-check
+nix develop -c test-host --test builds_service
+nix develop .#cargo -c cargo-clippy clippy --locked -p sakti-host --all-targets --jobs 2 -- -D warnings
+nix develop -c build-host
 SAKTI_SMOKE_HOST_BIN="$PWD/target/debug/sakti-host" scripts/smoke-host.sh
 ```
 
