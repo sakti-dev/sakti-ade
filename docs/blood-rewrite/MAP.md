@@ -1,0 +1,21 @@
+# Blood Host port map
+
+Use this inventory to scope porting assignments. Each row identifies behaviors to carry over and the Rust code or contract to compare against. See [PROGRESS.md](PROGRESS.md) for implementation status, verification, and blockers.
+
+The target is a Blood Host with Rust handling Iroh connections and stream I/O through a C ABI. The rewritten UI will use Iroh. Compare request outcomes, events, and persisted state with the Rust Host over its existing transport.
+
+| Area | What to port or replace | Reference |
+| --- | --- | --- |
+| Host process | Configuration, startup reporting, shutdown, data-directory ownership, and process recovery | [Startup](../../apps/host/src/main.rs), [configuration](../../apps/host/src/config.rs), [Host data](../architecture/data.md) |
+| Transport | Health, request dispatch, error replies, peer authorization, and connection loss. Verify separate client and Host processes, direct connectivity, and relay behavior. | [Host protocol](../architecture/protocol.md), [Iroh probe](../../apps/host-blood/iroh/) |
+| Storage | Schema initialization and migration, write transactions, restart recovery, and compatibility with existing Host data | [Database](../../apps/host/src/db/), [Reylo schema](../../apps/host/reylo/schema.sql), [migration tests](../../apps/host/tests/host_db_migrations.rs) |
+| Project registry | List, register, resolve checkout identity, deduplicate linked worktrees, preserve registration order, and clone | [Project code](../../apps/host/src/projects/), [registry contract](../architecture/protocol.md#local-project-registry) |
+| Project and Mission workspace | Files, Git status and diffs, scripts and managed runs, worktree identity, and checkout recovery | [Project code](../../apps/host/src/projects/), [Mission diffs](../../apps/host/src/missions/diffs/), [workspace tools](../../apps/host/src/toolkits/workspace/) |
+| Conversation activity | Snapshots, subscriptions, persisted events, cursor replay, reconnect, and slow-consumer handling over Iroh | [Conversations](../../apps/host/src/conversations/), [Rust stream hub](../../apps/host/src/ws/), [socket tests](../../apps/host/tests/host_ws.rs) |
+| Agents and provider harnesses | Discovery, profiles, model and role preferences, process lifecycle, session continuity, and interruption | [Agents](../../apps/host/src/agents/), [harnesses](../../apps/host/src/harnesses/) |
+| Global Plan and Exploration | Turn lifecycle, scoped evidence, transcript persistence, cancellation, and recovery | [Plan](../../apps/host/src/plan/), [Global Plan contract](../architecture/protocol.md#global-plan) |
+| Project onboarding | Setup conversation, change review, explicit approvals, and completion | [Onboarding](../../apps/host/src/projects/onboarding/), [onboarding contract](../architecture/protocol.md#project-onboarding) |
+| Mission lifecycle | Proposal and approval, Specify, Build, Verify, Merge, and lifecycle transitions | [Missions](../../apps/host/src/missions/), [product model](../architecture/product-model.md) |
+| Work Slices and Workers | Scheduling, worktree assignment, attempt tracking, handoff, cancellation, and restart recovery | [Work Slices](../../apps/host/src/missions/work_slices/), [workers](../../apps/host/src/workers/), [Host end-to-end test](../../apps/host/tests/work_slice_host_e2e.rs) |
+| Code Mode and managed skills | Tool bindings, permissions, approvals, receipts, sandbox execution, and skill installation and delivery | [Toolkits](../../apps/host/src/toolkits/), [skills](../../apps/host/src/skills/) |
+| Release and cutover | Build and package the Host with the Iroh adapter, connect the rewritten UI, and verify data migration and rollback | [Current Nix packaging](../../nix/package.nix), [Blood Host build](../../apps/host-blood/README.md) |

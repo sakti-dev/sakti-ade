@@ -35,6 +35,10 @@ for example `apps/host-blood/src/projects/__test__/`. Use the `*_tests.blood`
 suffix for Blood test files. Put cross-module integration and end-to-end
 tests under `apps/host-blood/tests/`.
 
+Use the [Blood Host port map](docs/blood-rewrite/MAP.md) to scope slices.
+Update the [progress log](docs/blood-rewrite/PROGRESS.md) when a slice lands
+or its verification status changes.
+
 ## Verify changes
 
 **MANDATORY for every agent and delegated worker.** Use Forge in the default Nix shell for local Rust builds and tests. Direct `cargo check`, `cargo build`, `cargo test`, and `cargo nextest` are prohibited for agent work, including through a different shell, an absolute path, or a script. Carry this requirement into every delegation. The Cargo shell below is for the documented Clippy command.

@@ -1,5 +1,9 @@
 # Blood Host
 
+See the [port map](../../docs/blood-rewrite/MAP.md) for the rewrite scope
+and [progress](../../docs/blood-rewrite/PROGRESS.md) for completed work,
+verification, and blockers.
+
 ## Iroh transport
 
 From the repository root:
