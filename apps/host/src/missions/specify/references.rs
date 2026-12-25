@@ -316,6 +316,33 @@ async fn registration_sqlx(db: &mut SqliteConnection, id: &str) -> ResultOf<Regi
     })
 }
 
+pub(crate) async fn max_parallel_blocker(
+    db: &mut SqliteConnection,
+    mission: &Mission,
+    revision: u32,
+    stop: &git::Stop,
+) -> ResultOf<Option<&'static str>> {
+    let content = store::revision_sqlx(db, &mission.mission_id, revision)
+        .await?
+        .content;
+    let location = if content.verification_check.is_some()
+        && let [project] = mission.projects.as_slice()
+        && let Ok(registration) = registration_sqlx(db, &project.project_id).await
+    {
+        git::location(registration.root, stop)
+            .await
+            .ok()
+            .filter(|location| location.common == registration.common)
+    } else {
+        None
+    };
+    Ok(
+        git::contract_freeze_readiness(&content, &mission.projects, location.as_ref(), stop)
+            .await
+            .err(),
+    )
+}
+
 async fn preflight(
     db: &mut SqliteConnection,
     m: &Mission,

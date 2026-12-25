@@ -62,8 +62,13 @@ fn graph() -> Value {
 }
 
 async fn case(answer: &str) -> Case {
+    case_with_base(answer, |_| {}).await
+}
+
+async fn case_with_base(answer: &str, setup: impl FnOnce(&Path)) -> Case {
     let c = Case::new();
     c.repositories();
+    setup(&c.0.join("API"));
     c.seed_mission();
     // A non-default frozen model must be honored, including after restart.
     let db = SqlitePoolOptions::new()
@@ -382,6 +387,10 @@ async fn build_approval_consumes_the_reviewed_orchestration_selection() {
     submit_orchestration(&c, &superseded).await;
     let submission = id();
     submit_orchestration(&c, &submission).await;
+    assert_eq!(
+        host.get("orchestration/submission").await["max_blocker"],
+        "contract_freeze_single_project_required"
+    );
 
     // A reviewed submission authorizes the current unapproved revision, so the
     // single Build path replaces the selection-only specification approval.
@@ -1035,9 +1044,13 @@ async fn sanitized_errors_and_no_public_writer() {
 }
 
 async fn one_project_case() -> Case {
+    one_project_case_with_base(|_| {}).await
+}
+
+async fn one_project_case_with_base(setup: impl FnOnce(&Path)) -> Case {
     let graph = json!({"slices":[{"id":"api","project_id":API,"title":"API",
         "objective":"Check the result","depends_on":[]}]});
-    let c = case(&graph.to_string()).await;
+    let c = case_with_base(&graph.to_string(), setup).await;
     let db = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(
@@ -1064,6 +1077,59 @@ async fn one_project_case() -> Case {
         .unwrap();
     db.close().await;
     c
+}
+
+#[tokio::test]
+async fn orchestration_max_requires_a_check_committed_at_the_mission_pin() {
+    for (script, blocker) in [
+        (None, Some("contract_freeze_check_required")),
+        (Some("later.sh"), Some("contract_freeze_check_unavailable")),
+        (Some("check.sh"), None),
+    ] {
+        let c = one_project_case_with_base(|repo| {
+            fs::write(repo.join("check.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+            git(repo, &["add", "check.sh"]);
+            git(repo, &["commit", "-qm", "pin verification script"]);
+        })
+        .await;
+        let repo = c.0.join("API");
+        fs::write(repo.join("later.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        git(&repo, &["add", "later.sh"]);
+        git(&repo, &["commit", "-qm", "add another check after pin"]);
+        let host = Host::start(&c).await;
+        let mut save = fixture("specify/save-spec");
+        save["request_id"] = json!(id());
+        if let Some(script) = script {
+            save["content"]["verification_check"] = json!({"script":script});
+        }
+        host.request(Method::PUT, &format!("{MISSION}/specification"), save, 201)
+            .await;
+        let submission = id();
+        submit_orchestration(&c, &submission).await;
+        let plan = host.get("orchestration/submission").await;
+        assert_eq!(plan["max_blocker"].as_str(), blocker);
+        assert!(plan["modes"]["dag"].is_object());
+        let preview = host.get("build-preview").await;
+        let reply = host
+            .request(
+                Method::POST,
+                &format!("{MISSION}/build"),
+                approval(preview["projects"].clone(), Some(&submission), Some("max")),
+                if blocker.is_some() { 422 } else { 202 },
+            )
+            .await;
+        if let Some(blocker) = blocker {
+            assert_eq!(reply["code"], blocker);
+            let db = database(&c).await;
+            let approvals: i64 = sqlx::query_scalar("SELECT count(*) FROM build_authorizations")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            assert_eq!(approvals, 0);
+            db.close().await;
+        }
+        host.exit(false).await;
+    }
 }
 
 #[tokio::test]

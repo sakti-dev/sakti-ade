@@ -43,6 +43,7 @@ export interface OrchestrationSubmission {
   revision: number;
   modes: PlanModes;
   source_turn_id: string;
+  max_blocker?: string | null;
   /** Present once a Build authorization recorded this submission's mode. */
   approved_mode?: Mode | null;
 }
@@ -187,6 +188,7 @@ export function isSubmission(x: unknown): x is OrchestrationSubmission {
     return false;
   if (x.approved_mode !== undefined && x.approved_mode !== null && !isMode(x.approved_mode))
     return false;
+  if (!optional(x.max_blocker) && !nonblank(x.max_blocker, 128)) return false;
   const m = x.modes;
   return (
     record(m.seq) &&

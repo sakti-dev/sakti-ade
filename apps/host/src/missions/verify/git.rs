@@ -488,8 +488,6 @@ pub(super) async fn inspect(
 }
 
 const FILE_UNAVAILABLE: &str = "review_file_unavailable";
-const FILE_INVALID: &str = "review_file_invalid_text";
-const FILE_LIMIT: usize = 16 * 1024;
 
 /// The registration's private common_id is the device:inode stamp of the
 /// object store. Compare it to the open handle, not just its current pathname.
@@ -586,89 +584,9 @@ pub(super) async fn literal_blob(
     path: &str,
     stop: &watch::Receiver<bool>,
 ) -> Result<String, &'static str> {
-    // Same literal, raw-object contract as Specify. The shared runner disables
-    // replacements, external protocols, hooks, filters and lazy fetching.
-    let kind = repo::text(
-        dir,
-        &["--git-dir=.", "--no-lazy-fetch", "cat-file", "-t", commit],
-        stop,
-    )
-    .await
-    .map_err(|_| FILE_UNAVAILABLE)?;
-    if kind != "commit" {
-        return Err(FILE_UNAVAILABLE);
-    }
-    let entry = repo::run(
-        dir,
-        &[
-            "--git-dir=.",
-            "--no-lazy-fetch",
-            "--literal-pathspecs",
-            "ls-tree",
-            "--full-tree",
-            "-z",
-            "-l",
-            commit,
-            "--",
-            path,
-        ],
-        stop,
-    )
-    .await
-    .map_err(|_| FILE_UNAVAILABLE)?;
-    let (header, found) = std::str::from_utf8(&entry)
-        .ok()
-        .and_then(|record| record.strip_suffix('\0'))
-        .and_then(|record| record.split_once('\t'))
-        .ok_or(FILE_UNAVAILABLE)?;
-    let mut fields = header.split_ascii_whitespace();
-    if found != path
-        || !matches!(fields.next(), Some("100644" | "100755"))
-        || fields.next() != Some("blob")
-    {
-        return Err("review_file_not_regular");
-    }
-    let oid = fields.next().ok_or(FILE_UNAVAILABLE)?;
-    let size = fields
-        .next()
-        .and_then(|s| s.parse::<usize>().ok())
-        .ok_or(FILE_UNAVAILABLE)?;
-    if fields.next().is_some() || oid.len() != commit.len() || !repo::oid(oid) {
-        return Err(FILE_UNAVAILABLE);
-    }
-    if size > FILE_LIMIT {
-        return Err("review_file_too_large");
-    }
-    // ls-tree infers the kind from the mode. Reject malformed entries that
-    // would let cat-file peel a tag rather than return the exact object.
-    if repo::text(
-        dir,
-        &["--git-dir=.", "--no-lazy-fetch", "cat-file", "-t", oid],
-        stop,
-    )
-    .await
-    .map_err(|_| FILE_UNAVAILABLE)?
-        != "blob"
-    {
-        return Err("review_file_not_regular");
-    }
-    let bytes = repo::run(
-        dir,
-        &["--git-dir=.", "--no-lazy-fetch", "cat-file", "blob", oid],
-        stop,
-    )
-    .await
-    .map_err(|_| FILE_UNAVAILABLE)?;
-    if bytes.len() != size {
-        return Err(FILE_UNAVAILABLE);
-    }
-    let text = String::from_utf8(bytes).map_err(|_| FILE_INVALID)?;
-    if !review::evidence_safe(&text)
-        || text
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-    {
-        return Err(FILE_INVALID);
+    let text = repo::pinned_text_blob(dir, commit, path, stop).await?;
+    if !review::evidence_safe(&text) {
+        return Err("review_file_invalid_text");
     }
     Ok(text)
 }

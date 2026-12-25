@@ -82,6 +82,8 @@ const buildFailure: Record<string, string> = {
   orchestration_selection_required: "This plan was replaced. Refresh to review the current plan.",
   orchestration_selection_stale: "This plan was replaced. Refresh to review the current plan.",
   contract_freeze_check_required: "Max Parallel needs an approved verification script for Contract Freeze.",
+  contract_freeze_check_unavailable: "The Contract Freeze script is unavailable at the Mission base.",
+  contract_freeze_single_project_required: "Max Parallel verification requires a single Project.",
   sequential_requires_single_project: "Sequential needs one Project. Choose a parallel mode for this Mission.",
   orchestration_not_installed: "This plan was replaced. Refresh to review the current plan.",
   project_unavailable: "A Project checkout or base branch is unavailable. Restore it before starting Build.",
@@ -633,10 +635,21 @@ function Panel(p: Props) {
     const submission = plan();
     if (submission) planChoice.set({ id: submission.submission_id, mode });
   }
+  function planApprovalBlocker(): string | undefined {
+    if (planMode() !== "max" || planStale()) return;
+    const revision = cur();
+    if (!revision) return;
+    const code = plan()?.max_blocker ??
+      (!revision.content.verification_check?.script ? "contract_freeze_check_required" : null);
+    if (!code) return;
+    if (code === "contract_freeze_single_project_required") return buildFailure[code];
+    return (buildFailure[code] ?? "Max Parallel prerequisites are incomplete.") +
+      " Ask the Leader to update the specification and submit the plan again.";
+  }
   function approvePlan() {
     const submission = plan(),
       m = scope();
-    if (!submission || !cur() || !m || blocked() || planApproved() || planStale()) return;
+    if (!submission || !cur() || !m || blocked() || planApproved() || planStale() || planApprovalBlocker()) return;
     const mode = planMode(),
       buildRequest = crypto.randomUUID();
     // One human approval: the Host seals the reviewed revision and authorizes the
@@ -815,6 +828,8 @@ function Panel(p: Props) {
                   stale={planStale()}
                   busy={!!pending()}
                   disabled={blocked()}
+                  approvalBlocker={planApprovalBlocker()}
+                  verificationScript={planStale() ? undefined : cur()?.content.verification_check?.script}
                   projectName={(projectId) =>
                     scope()?.projects.find((project) => project.project_id === projectId)?.name ??
                     "Project"

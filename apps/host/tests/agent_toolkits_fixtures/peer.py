@@ -273,6 +273,9 @@ def specify(current):
           }});"""
         result = script(code.replace("PROJECT", json.dumps(project)).replace("REVISION", str(revision)))
         assert "staged" in result, result
+        if action == "review":
+            assert "contract_freeze_check_required" in result, result
+            assert "specify.propose" in result, result
         wait_at(action)
         return "Orchestration submitted."
     if current == "recover-build":

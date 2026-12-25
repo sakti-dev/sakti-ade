@@ -1153,6 +1153,14 @@ impl DomainDispatcher for Run {
                 None
             };
             let t = &self.turn;
+            let max_blocker = if staged.is_some() {
+                let mut conn = self.db_sqlx().await.map_err(db_err_sqlx)?;
+                specify::references::max_parallel_blocker(&mut conn, &t.mission, t.revision, &stop)
+                    .await
+                    .map_err(|e| e.code().to_owned())?
+            } else {
+                None
+            };
             let mid = &t.mission.mission_id;
             let bid = self.stamp.build.as_deref().unwrap_or("");
             let is_cancel_slice = n == "work_slice.manage"
@@ -1244,7 +1252,19 @@ impl DomainDispatcher for Run {
                         if t.submit.set(input).is_err() {
                             return Err("gate_already_used".into());
                         }
-                        json!({"status":"staged","revision":t.revision})
+                        let mut receipt = json!({"status":"staged","revision":t.revision});
+                        if let Some(code) = max_blocker {
+                            receipt["max_blocker"] = json!(code);
+                            receipt["action"] = json!(match code {
+                                builds::git::SINGLE_PROJECT_REQUIRED =>
+                                    "Contract Freeze verification requires a single-Project Mission.",
+                                builds::git::CHECK_REQUIRED =>
+                                    "Use specify.propose to save a verification_check from the pinned Build base, then submit the saved revision again.",
+                                _ =>
+                                    "Select a valid verification script committed in the pinned Build base, save it with specify.propose, then submit the saved revision again.",
+                            });
+                        }
+                        receipt
                     }
                     "orchestration.launch" => {
                         if !sqlx::query_scalar::<_, bool>(

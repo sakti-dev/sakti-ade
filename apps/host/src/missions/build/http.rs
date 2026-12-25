@@ -61,6 +61,8 @@ impl IntoResponse for Error {
             | "base_unavailable"
             | "project_unavailable"
             | "contract_freeze_check_required"
+            | "contract_freeze_check_unavailable"
+            | "contract_freeze_single_project_required"
             | "sequential_requires_single_project" => Status::UNPROCESSABLE_ENTITY,
             _ => Status::SERVICE_UNAVAILABLE,
         };

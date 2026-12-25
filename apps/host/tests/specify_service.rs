@@ -1952,7 +1952,9 @@ async fn one_proposal_saves_markdown_and_two_documents_atomically() {
     );
     assert_eq!(f.get("/specification").await["current"]["revision"], 1);
     assert_eq!(f.preview(1).await, preview);
-    assert_eq!(f.get("/orchestration/submission").await, plan);
+    let mut expected = plan.clone();
+    expected["max_blocker"] = json!("contract_freeze_single_project_required");
+    assert_eq!(f.get("/orchestration/submission").await, expected);
 }
 
 #[tokio::test]
@@ -2043,7 +2045,9 @@ async fn submission_holds_three_previews_and_supersedes_by_revision() {
         first["modes"],
         serde_json::from_value::<Value>(modes()).unwrap()
     );
-    assert_eq!(f.get("/orchestration/submission").await, first);
+    let mut expected = first.clone();
+    expected["max_blocker"] = json!("contract_freeze_single_project_required");
+    assert_eq!(f.get("/orchestration/submission").await, expected);
     assert_eq!(
         f.get("/specification").await["orchestration_submission"],
         first
@@ -2065,7 +2069,9 @@ async fn submission_holds_three_previews_and_supersedes_by_revision() {
         .unwrap()
         .expect("superseding submission");
     assert_ne!(second["submission_id"], first["submission_id"]);
-    assert_eq!(f.get("/orchestration/submission").await, second);
+    let mut expected = second.clone();
+    expected["max_blocker"] = json!("contract_freeze_single_project_required");
+    assert_eq!(f.get("/orchestration/submission").await, expected);
     f.close_turn(&turn.turn_id).await;
     let count = || async {
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM orchestration_submissions")
@@ -2103,7 +2109,9 @@ async fn submission_holds_three_previews_and_supersedes_by_revision() {
     assert_eq!(count().await, 2);
     // A turn staged for an outdated revision cannot publish a newer plan set.
     assert_eq!(f.submit(&turn, 2, modes()).await.unwrap(), None);
-    assert_eq!(f.get("/orchestration/submission").await, second);
+    let mut expected = second.clone();
+    expected["max_blocker"] = json!("contract_freeze_single_project_required");
+    assert_eq!(f.get("/orchestration/submission").await, expected);
     f.close_turn(&turn.turn_id).await;
     // A new revision invalidates the unapproved submission without deleting it.
     assert_eq!(f.save(&draft(3, "four")).await.0, 201);
@@ -2195,17 +2203,27 @@ async fn orchestration_approval_is_compare_and_set_and_replays() {
         current,
         "the authorization pins the exact submission"
     );
-    // A later draft removes the preview from the approval path but keeps the
-    // accepted authorization readable for launch.
+    // A later draft retires the pending preview but the endpoint still
+    // exposes the recorded authorization and the mode the user selected.
     assert_eq!(f.save(&draft(3, "four")).await.0, 201);
-    assert_eq!(f.get("/orchestration/submission").await, Value::Null);
+    let mut accepted = current.clone();
+    accepted["approved_mode"] = json!("dag");
+    assert_eq!(f.get("/orchestration/submission").await, accepted);
+    assert_eq!(
+        f.service
+            .approve_orchestration(mission.clone(), approval(&current, 3, "dag"))
+            .await
+            .err()
+            .unwrap(),
+        "specification_conflict"
+    );
     assert_eq!(
         f.service
             .approve_orchestration(mission.clone(), approval(&current, 4, "dag"))
             .await
             .err()
             .unwrap(),
-        "specification_conflict"
+        "orchestration_conflict"
     );
     assert_eq!(
         recorded(

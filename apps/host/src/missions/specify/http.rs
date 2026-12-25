@@ -509,7 +509,7 @@ async fn orchestration_submission(
     Path(id): Path<String>,
 ) -> ResultOf<Json<Value>> {
     let id = context::uuid(&id)?;
-    s.mission(&id).await?;
+    let mission = s.mission(&id).await?;
     Ok(Json(
         s.read_sqlx(async move |db| {
             if let Some((submission, mode)) = store::approved_submission_sqlx(db, &id).await? {
@@ -517,9 +517,18 @@ async fn orchestration_submission(
                 value["approved_mode"] = serde_json::to_value(mode)?;
                 return Ok(value);
             }
-            Ok(serde_json::to_value(
-                store::submission_sqlx(db, &id).await?,
-            )?)
+            let Some(submission) = store::submission_sqlx(db, &id).await? else {
+                return Ok(Value::Null);
+            };
+            let (_keep, stop) = tokio::sync::watch::channel(false);
+            let blocker =
+                super::references::max_parallel_blocker(db, &mission, submission.revision, &stop)
+                    .await?;
+            let mut value = serde_json::to_value(submission)?;
+            if let Some(code) = blocker {
+                value["max_blocker"] = serde_json::Value::String(code.to_owned());
+            }
+            Ok(value)
         })
         .await?,
     ))

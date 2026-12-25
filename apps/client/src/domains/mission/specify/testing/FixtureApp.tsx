@@ -71,13 +71,17 @@ function FixtureApp() {
     revisions.set(v.revision, v);
     spec = { ...spec, current: v };
   }
-  function seedPlan(offset = 0) {
-    if (!spec.current) update(fixture);
+  function seedPlan(offset = 0, maxBlocker?: string) {
+    if (!spec.current)
+      update({
+        ...fixture,
+        content: { ...fixture.content, verification_check: { script: "scripts/check.sh" } },
+      });
     const turn = chat.turns[chat.turns.length - 1]?.turn_id;
     if (!turn || !spec.current) return;
     const seeded = orchestrationFixture(spec.current.revision + offset, turn);
     const authorized = deny() && !offset;
-    plan = authorized ? { ...seeded, approved_mode: "dag" } : seeded;
+    plan = authorized ? { ...seeded, approved_mode: "dag" } : { ...seeded, max_blocker: maxBlocker };
     if (authorized) spec = { ...spec, approved_revision: seeded.revision };
   }
   // The reviewed revision with the current base tips, as Build previews it.
@@ -353,6 +357,10 @@ function FixtureApp() {
         />
         <ActionButton label="Fixture: read-only" onPress={() => deny.set(true)} />
         <ActionButton label="Fixture: orchestration plan" onPress={() => seedPlan()} />
+        <ActionButton
+          label="Fixture: blocked Max Parallel"
+          onPress={() => seedPlan(0, "contract_freeze_check_unavailable")}
+        />
         <ActionButton label="Fixture: stale plan" onPress={() => seedPlan(1)} />
         <ActionButton
           label="Fixture: pause reads"

@@ -195,6 +195,23 @@ test("accepts the three preview modes and rejects a plan the Client cannot draw"
   ).toBe(false);
 });
 
+test("an unavailable Max Parallel check is shown before approval", async () => {
+  const app = await open(entry, desktop);
+  await start(app);
+  await plan(app, "Fixture: blocked Max Parallel");
+  await app.press("label:Orchestration mode");
+  await app.press("role:option[Max Parallel · Contract-First]");
+  await app.waitFor(
+    "The Contract Freeze script is unavailable at the Mission base. Ask the Leader to update the specification and submit the plan again.",
+  );
+  expect(writes(app)).toEqual([]);
+  await app.press("label:Orchestration mode");
+  await app.press("role:option[Parallel · DAG]");
+  await app.press("Approve & Start Build");
+  await app.waitFor("Orchestration approved");
+  expect(writes(app).length).toBe(1);
+});
+
 test("the orchestration plan follows its turn and approves exactly the shown mode", async () => {
   const app = await open(entry, desktop);
   await start(app);

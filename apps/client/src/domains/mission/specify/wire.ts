@@ -124,6 +124,12 @@ export function isContent(x: unknown, scope: Scope): x is SpecificationContent {
   return (
     record(x) &&
     nonblank(x.markdown, 48 * KiB) &&
+    (x.verification_check === undefined ||
+      (record(x.verification_check) &&
+        nonblank(x.verification_check.script, 256) &&
+        x.verification_check.script
+          .split("/")
+          .every((part) => /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(part)))) &&
     list(
       x.projects,
       8,
@@ -138,6 +144,7 @@ export function isContent(x: unknown, scope: Scope): x is SpecificationContent {
       JSON.stringify({
         markdown: x.markdown,
         projects: x.projects.map((p) => ({ project_id: p.project_id, markdown: p.markdown })),
+        verification_check: x.verification_check,
       }),
     ) <=
       64 * KiB
@@ -168,6 +175,7 @@ export function isSpecification(x: unknown, scope: Scope): x is MissionSpecifica
 export function sameContent(a: SpecificationContent, b: SpecificationContent) {
   return (
     a.markdown === b.markdown &&
+    a.verification_check?.script === b.verification_check?.script &&
     a.projects.length === b.projects.length &&
     a.projects.every(
       (p, i) => p.project_id === b.projects[i].project_id && p.markdown === b.projects[i].markdown,

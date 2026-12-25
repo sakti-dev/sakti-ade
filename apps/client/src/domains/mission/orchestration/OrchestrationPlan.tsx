@@ -23,6 +23,8 @@ export function OrchestrationPlan(props: {
   stale: boolean;
   busy: boolean;
   disabled: boolean;
+  approvalBlocker?: string;
+  verificationScript?: string;
   projectName(id: string): string;
   onMode(mode: Mode): void;
   onApprove(): void;
@@ -35,7 +37,7 @@ export function OrchestrationPlan(props: {
       return "The specification changed after this plan. Ask the Leader for a new plan.";
     if (props.approved) return "This plan is approved for Build.";
     if (props.frozen) return "This plan was not authorized for Build.";
-    return "";
+    return props.approvalBlocker ?? "";
   };
   return (
     <View testID="orchestration-plan">
@@ -46,7 +48,7 @@ export function OrchestrationPlan(props: {
           settled() ? undefined : (
             <ActionButton
               label={props.busy ? "Starting Build…" : "Approve & Start Build"}
-              disabled={props.busy || props.disabled}
+              disabled={props.busy || props.disabled || !!props.approvalBlocker}
               onPress={props.onApprove}
             />
           )
@@ -74,6 +76,13 @@ export function OrchestrationPlan(props: {
             )}
           </If>
           <OrchestrationGraph nodes={nodes()} projectName={props.projectName} />
+          <If when={props.mode === "max" && !props.approvalBlocker && props.verificationScript}>
+            {(script) => (
+              <Text class="text-xs text-muted-foreground">
+                {"Contract Freeze check · " + script()}
+              </Text>
+            )}
+          </If>
           <If when={message()}>{(line) => <Text class="text-xs text-muted-foreground">{line()}</Text>}</If>
         </View>
       </TransitionCard>

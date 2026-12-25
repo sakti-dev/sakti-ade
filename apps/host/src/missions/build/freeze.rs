@@ -45,7 +45,7 @@ pub(super) const INVALID: &str = "contract_freeze_invalid";
     dead_code,
     reason = "Mounted by the orchestration.freeze Leader binding"
 )]
-pub(crate) const CHECK_REQUIRED: &str = "contract_freeze_check_required";
+pub(crate) use git::CHECK_REQUIRED;
 
 const MAX_PATHS: usize = 128;
 const MAX_PATH_BYTES: usize = 1024;
@@ -607,7 +607,7 @@ pub(crate) type CheckFuture<'a> =
 )]
 pub(crate) struct ApprovedCheck {
     pub script: sakti_protocol::VerificationCheck,
-    /// Prepared specification commit whose tree holds the script.
+    /// Pinned Build base whose tree holds the approved script.
     pub base_commit: String,
     /// Unpublished candidate commit the check must prove.
     pub commit: String,
@@ -758,7 +758,7 @@ async fn publish_inner<'a>(
     let approved = approved_check(db, &member.build_id).await?;
     let receipt = check(ApprovedCheck {
         script: approved.clone(),
-        base_commit: base.clone(),
+        base_commit: member.base_commit.clone(),
         commit: target.clone(),
     })
     .await

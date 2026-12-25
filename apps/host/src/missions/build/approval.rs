@@ -262,6 +262,17 @@ impl Builds {
                 return Err(Error::Code("worktree_conflict"));
             }
         }
+        let max_readiness = if mode.as_deref() == Some("max") {
+            git::contract_freeze_readiness(
+                &preview.specification.content,
+                &preview.projects,
+                locations.first(),
+                &stop,
+            )
+            .await
+        } else {
+            Ok(())
+        };
         let m = mid.clone();
         let result = self.write(move |tx| Box::pin(async move {
             if let Some(b) = store::replay(tx, &m, &op.request_id, "approve", &payload).await? {
@@ -285,10 +296,8 @@ impl Builds {
                 &known,
             )
             .await?;
-            if authorized.as_ref().is_some_and(|plan| plan.mode == sakti_protocol::OrchestrationMode::Max)
-                && preview.specification.content.verification_check.is_none()
-            {
-                return Err(Error::Code("contract_freeze_check_required"));
+            if authorized.as_ref().is_some_and(|plan| plan.mode == sakti_protocol::OrchestrationMode::Max) {
+                max_readiness.map_err(Error::Code)?;
             }
             // One human approval, one transaction: an approved plan authorizes the
             // exact specification revision and the Build together, so no separate

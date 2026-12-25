@@ -510,6 +510,125 @@ pub(crate) async fn combined_commit(
     }
 }
 
+pub(crate) const CHECK_REQUIRED: &str = "contract_freeze_check_required";
+pub(crate) const CHECK_UNAVAILABLE: &str = "contract_freeze_check_unavailable";
+pub(crate) const SINGLE_PROJECT_REQUIRED: &str = "contract_freeze_single_project_required";
+
+pub(crate) async fn contract_freeze_readiness(
+    content: &sakti_protocol::SpecificationContent,
+    projects: &[sakti_protocol::ProposalProject],
+    location: Option<&Location>,
+    stop: &Stop,
+) -> Result<(), &'static str> {
+    let [project] = projects else {
+        return Err(SINGLE_PROJECT_REQUIRED);
+    };
+    let check = content.verification_check.as_ref().ok_or(CHECK_REQUIRED)?;
+    let location = location.ok_or(CHECK_UNAVAILABLE)?;
+    if !check.is_valid() || !oid(&project.base_commit) {
+        return Err(CHECK_UNAVAILABLE);
+    }
+    pinned_text_blob(&location.common, &project.base_commit, &check.script, stop)
+        .await
+        .map_err(|_| CHECK_UNAVAILABLE)?;
+    Ok(())
+}
+
+pub(crate) async fn pinned_text_blob(
+    dir: &Path,
+    commit: &str,
+    path: &str,
+    stop: &watch::Receiver<bool>,
+) -> Result<String, &'static str> {
+    // Read a literal path from a pinned Git object store. The shared runner disables
+    // replacements, external protocols, hooks, filters and lazy fetching.
+    const FILE_UNAVAILABLE: &str = "review_file_unavailable";
+    const FILE_INVALID: &str = "review_file_invalid_text";
+    const FILE_LIMIT: usize = 16 * 1024;
+    let kind = text(
+        dir,
+        &["--git-dir=.", "--no-lazy-fetch", "cat-file", "-t", commit],
+        stop,
+    )
+    .await
+    .map_err(|_| FILE_UNAVAILABLE)?;
+    if kind != "commit" {
+        return Err(FILE_UNAVAILABLE);
+    }
+    let entry = run(
+        dir,
+        &[
+            "--git-dir=.",
+            "--no-lazy-fetch",
+            "--literal-pathspecs",
+            "ls-tree",
+            "--full-tree",
+            "-z",
+            "-l",
+            commit,
+            "--",
+            path,
+        ],
+        stop,
+    )
+    .await
+    .map_err(|_| FILE_UNAVAILABLE)?;
+    let (header, found) = std::str::from_utf8(&entry)
+        .ok()
+        .and_then(|record| record.strip_suffix('\0'))
+        .and_then(|record| record.split_once('\t'))
+        .ok_or(FILE_UNAVAILABLE)?;
+    let mut fields = header.split_ascii_whitespace();
+    if found != path
+        || !matches!(fields.next(), Some("100644" | "100755"))
+        || fields.next() != Some("blob")
+    {
+        return Err("review_file_not_regular");
+    }
+    let oid = fields.next().ok_or(FILE_UNAVAILABLE)?;
+    let size = fields
+        .next()
+        .and_then(|s| s.parse::<usize>().ok())
+        .ok_or(FILE_UNAVAILABLE)?;
+    if fields.next().is_some() || oid.len() != commit.len() || !self::oid(oid) {
+        return Err(FILE_UNAVAILABLE);
+    }
+    if size > FILE_LIMIT {
+        return Err("review_file_too_large");
+    }
+    // ls-tree infers the kind from the mode. Reject malformed entries that
+    // would let cat-file peel a tag rather than return the exact object.
+    if text(
+        dir,
+        &["--git-dir=.", "--no-lazy-fetch", "cat-file", "-t", oid],
+        stop,
+    )
+    .await
+    .map_err(|_| FILE_UNAVAILABLE)?
+        != "blob"
+    {
+        return Err("review_file_not_regular");
+    }
+    let bytes = run(
+        dir,
+        &["--git-dir=.", "--no-lazy-fetch", "cat-file", "blob", oid],
+        stop,
+    )
+    .await
+    .map_err(|_| FILE_UNAVAILABLE)?;
+    if bytes.len() != size {
+        return Err(FILE_UNAVAILABLE);
+    }
+    let text = String::from_utf8(bytes).map_err(|_| FILE_INVALID)?;
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err(FILE_INVALID);
+    }
+    Ok(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

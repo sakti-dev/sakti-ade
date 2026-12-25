@@ -110,7 +110,7 @@ struct Inner {
 }
 
 #[derive(Debug)]
-enum Fault {
+pub(crate) enum Fault {
     Code(&'static str),
     Stale(Box<MissionSpecification>),
 }
@@ -120,7 +120,7 @@ const INVALID: Fault = Fault::Code("invalid_request");
 const LARGE: Fault = Fault::Code("request_too_large");
 
 impl Fault {
-    fn code(&self) -> &'static str {
+    pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::Code(s) => s,
             Self::Stale(_) => "specification_conflict",
