@@ -181,6 +181,33 @@ for line in sys.stdin:
                     edits = {"project": project, "path": "TOOLKIT.md",
                              "edits": [{"old_text": "before", "new_text": "after"}]}
                     code = (
+                        "const found = await tool_search({query:'workspace.read_text'});"
+                        "if (!found.tools.some(t => t.name === 'workspace.read_text')) throw Error('missing tool');"
+                        "if (found.tools.some(t => t.name === 'specify.propose')) throw Error('foreign tool');"
+                        "await tool_call({name:'workspace.read_text', arguments:"
+                        + json.dumps({"project": project, "path": "README.md"}) + "});"
+                        "let refused = false;"
+                        "try { await tool_call({name:'specify.propose', arguments:{}}); }"
+                        "catch (_) { refused = true; }"
+                        "if (!refused) throw Error('ungranted tool');"
+                        "const evidence = await git_status(" + json.dumps({"project": project}) + ");"
+                        "if (evidence.head.length !== 40) throw Error('missing Git head');"
+                        "let foreignGit = false;"
+                        "try { await git_status(" + json.dumps({"project": projects[1]}) + "); }"
+                        "catch (_) { foreignGit = true; }"
+                        "if (!foreignGit) throw Error('foreign Git access');"
+                        "const lines = await read({path:'README.md', offset:1, limit:1, format:'raw'});"
+                        "if (lines.start_line !== 1 || !lines.content.includes('api baseline')) throw Error('read page');"
+                        "const files = await find({pattern:'*.md'});"
+                        "if (!files.files.includes('README.md')) throw Error('missing file');"
+                        "const listing = await ls({});"
+                        "if (!listing.entries.some(e => e.name === 'README.md')) throw Error('missing entry');"
+                        "const matches = await grep({pattern:'api baseline', literal:true});"
+                        "if (!matches.matches.some(m => m.path === 'README.md')) throw Error('missing match');"
+                        "let foreignScan = false;"
+                        "try { await ls(" + json.dumps({"project": projects[1]}) + "); }"
+                        "catch (_) { foreignScan = true; }"
+                        "if (!foreignScan) throw Error('foreign scan access');"
                         "await workspace_apply_patch(" + json.dumps({"project": project, "patch": patch}) + ");"
                         "await workspace_edit_text(" + json.dumps(edits) + ");" + code
                     )

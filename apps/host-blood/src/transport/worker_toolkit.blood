@@ -99,8 +99,24 @@ priv layer WorkerScriptWorkspace: host_blood.toolkits.scripts.ScriptWorkspace ne
     }
 }
 
+priv layer WorkerGitAccess: host_blood.toolkits.workspace.GitAccess needs {
+    host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.codemode.ToolkitAuthority,
+} {
+    fn grant(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> host_blood.toolkits.workspace.EvidenceGrant fails {
+        host_blood.toolkits.workspace.Error,
+    } {
+        let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(scope) ?? fail .Forbidden
+        let _ = host_blood.toolkits.codemode.authorize_project(binding, project_id, false) ?? fail .Forbidden
+        let mount = host_blood.toolkits.workspace.Access.mount(scope, project_id)?
+        host_blood.toolkits.workspace.EvidenceGrant { mount }
+    }
+}
+
 priv layer WorkerToolkitDispatcher: host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.workspace.Files,
+    host_blood.toolkits.workspace.GitEvidence,
+    host_blood.toolkits.workspace.Scan,
     host_blood.toolkits.codemode.ToolkitAuthority,
     host_blood.toolkits.scripts.ScriptWorkspace,
     host_blood.toolkits.scripts.ScriptDiscovery,
@@ -108,6 +124,14 @@ priv layer WorkerToolkitDispatcher: host_blood.toolkits.codemode.ToolDispatcher 
     host_blood.skills.Delivery,
 } {
     fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
+        if worker_scan_tool_names().contains(call.name) {
+            return worker_scan_tool(scope, call)
+        }
+        if host_blood.toolkits.workspace.canonical_git_tool(call.name).is_some() {
+            return provide { host_blood.toolkits.workspace.GitEvidenceTools } {
+                host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+            }
+        }
         match call.name {
             "manage_script" => host_blood.toolkits.scripts.manage_script(scope, call.args_json),
             "read_skill" => host_blood.skills.read_skill_tool(scope, call.args_json),

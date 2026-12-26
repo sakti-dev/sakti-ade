@@ -1,0 +1,1622 @@
+namespace host_blood.toolkits.workspace
+
+// The scoped workspace read and scan surface: `read`, `ls`, `find`, and `grep`
+// beyond the whole-file `workspace.read_text` and path-only
+// `workspace.search_text` tools.
+//
+// Every entry point resolves a grant through [[Access]], then confines the
+// request with the shared [[resolve_target]]/[[mount_root]] path policy. Walks
+// keep the Rust reference budgets (`apps/host/src/toolkits/workspace/scan.rs`):
+// bounded entries, files, bytes, lines and page size, deterministic ordering,
+// `.gitignore` handling, and refusal of symlinks and hardlinks as read targets.
+
+/// One page of `read` text output, in bytes.
+pub const SCAN_READ_PAGE_BYTES: u64 = 65_536u64
+
+/// Default line limit for `read`.
+pub const SCAN_READ_DEFAULT_LIMIT: u64 = 2_000u64
+
+/// Default entry limit for `ls`.
+pub const SCAN_LS_DEFAULT_LIMIT: u64 = 500u64
+
+/// Default file limit for `find`.
+pub const SCAN_FIND_DEFAULT_LIMIT: u64 = 1_000u64
+
+/// Default match limit for `grep`.
+pub const SCAN_GREP_DEFAULT_LIMIT: u64 = 100u64
+
+/// The largest regular file `read` and `grep` may inspect.
+pub const SCAN_MAX_BLOB_BYTES: u64 = 33_554_432u64
+
+/// The largest snippet or context line `grep` returns, in bytes.
+pub const SCAN_SNIPPET_BYTES: u64 = 4_096u64
+
+/// The total rendered grep match budget, in bytes.
+pub const SCAN_MATCH_BYTES: u64 = 1_048_576u64
+
+/// The total bytes one grep may inspect across all files.
+pub const SCAN_GREP_INSPECTED_BYTES: u64 = 134_217_728u64
+
+/// The largest `.gitignore` file read during a recursive scan.
+pub const SCAN_IGNORE_BYTES: u64 = 65_536u64
+
+/// The deepest context lines `grep` may request.
+pub const SCAN_MAX_CONTEXT: u64 = 10u64
+
+@derive(std.Json)
+pub struct ScanEntry {
+    pub name: str,
+    pub kind: str,
+    @std.Json(omit_empty)
+    pub size: Option<u64> = .None,
+}
+
+@derive(std.Json)
+pub struct ScanLs {
+    pub entries: Vec<ScanEntry>,
+    pub truncated: bool,
+}
+
+@derive(std.Json)
+pub struct ScanFind {
+    pub files: Vec<str>,
+    pub truncated: bool,
+}
+
+@derive(std.Json)
+pub struct ScanHit {
+    pub path: str,
+    pub line: u64,
+    pub text: str,
+    @std.Json(omit_empty)
+    pub before: Option<Vec<str>> = .None,
+    @std.Json(omit_empty)
+    pub after: Option<Vec<str>> = .None,
+}
+
+@derive(std.Json)
+pub struct ScanGrep {
+    pub matches: Vec<ScanHit>,
+    pub total_shown: u64,
+    pub truncated: bool,
+}
+
+@derive(std.Json)
+pub struct ScanRead {
+    pub path: str,
+    @std.Json(omit_empty)
+    pub binary: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub bytes: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub mime_hint: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub content: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub start_line: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub end_line: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub total_lines: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub truncated: Option<bool> = .None,
+}
+
+/// Bounded read, directory listing, file search and content search over one
+/// granted worktree.
+pub service Scan {
+    fn read(
+        scope: host_blood.toolkits.codemode.RunScope,
+        project_id: str,
+        path: str,
+        offset: Option<u64>,
+        limit: Option<u64>,
+    ) -> ScanRead fails { Error }
+    fn ls(
+        scope: host_blood.toolkits.codemode.RunScope,
+        project_id: str,
+        path: str,
+        limit: Option<u64>,
+    ) -> ScanLs fails { Error }
+    fn find(
+        scope: host_blood.toolkits.codemode.RunScope,
+        project_id: str,
+        path: str,
+        pattern: str,
+        limit: Option<u64>,
+    ) -> ScanFind fails { Error }
+    fn grep(
+        scope: host_blood.toolkits.codemode.RunScope,
+        project_id: str,
+        path: str,
+        pattern: str,
+        glob: Option<str>,
+        literal: bool,
+        ignore_case: bool,
+        context: Option<u64>,
+        limit: Option<u64>,
+    ) -> ScanGrep fails { Error }
+}
+
+pub layer Scan.Host: Scan needs { Access, std.sys.Fs } {
+
+    fn read(
+        scope: host_blood.toolkits.codemode.RunScope,
+        project_id: str,
+        path: str,
+        offset: Option<u64>,
+        limit: Option<u64>,
+    ) -> ScanRead fails { Error } {
+        let target: Target = scan_target(Access.mount(scope, project_id)?, path)?
+        let stat: std.sys.Stat = match stat_of(target.path.clone())? {
+            .Some(stat) => stat,
+            .None => fail .NotFound,
+        }
+        if stat.kind != .File || stat.nlink > 1u64 {
+            fail .Forbidden
+        }
+        if stat.len > SCAN_MAX_BLOB_BYTES {
+            fail .LimitExceeded
+        }
+        let data = scan_read_bytes(target.path.clone(), SCAN_MAX_BLOB_BYTES)?
+        let view = data.view_of()
+        let text: Option<str> = scan_text_of_data(view)
+        match text {
+            .None => {
+                let hint = scan_mime_hint(path.clone())
+                ScanRead {
+                    path: path.clone(),
+                    binary: .Some(true),
+                    bytes: .Some(view.len()),
+                    mime_hint: .Some(hint),
+                    content: .None,
+                    start_line: .None,
+                    end_line: .None,
+                    total_lines: .None,
+                    truncated: .None,
+                }
+            }
+            .Some(body) => {
+                let start: u64 = match offset {
+                    .Some(value) => value,
+                    .None => 1u64,
+                }
+                if start == 0u64 {
+                    fail .InvalidPath
+                }
+                let cap: u64 = match limit {
+                    .Some(value) => value,
+                    .None => SCAN_READ_DEFAULT_LIMIT,
+                }
+                let lines = scan_split_lines(body)
+                let total = lines.len()
+                let content = ""
+                let shown = 0u64
+                let cut = false
+                let index = 0u64
+                while index < lines.len() {
+                    let line_no = index + 1u64
+                    index += 1u64
+                    if line_no < start {
+                        continue
+                    }
+                    if cut || shown == cap || (shown != 0u64 && content.len() == SCAN_READ_PAGE_BYTES) {
+                        cut = true
+                        continue
+                    }
+                    if shown > 0u64 {
+                        content.push("\n")
+                    }
+                    let remaining = if content.len() >= SCAN_READ_PAGE_BYTES {
+                        0u64
+                    } else {
+                        SCAN_READ_PAGE_BYTES - content.len()
+                    }
+                    let line = lines[line_no - 1u64]
+                    let want = if remaining < line.len() { remaining } else { line.len() }
+                    let n = line.floor_char_boundary(want)
+                    content.push(line[0..n].clone())
+                    if n < line.len() {
+                        cut = true
+                    }
+                    shown += 1u64
+                }
+                let end_line = start.saturating_sub(1u64) + shown
+                ScanRead {
+                    path: path.clone(),
+                    binary: .None,
+                    bytes: .None,
+                    mime_hint: .None,
+                    content: .Some(content),
+                    start_line: .Some(start),
+                    end_line: .Some(end_line),
+                    total_lines: .Some(total),
+                    truncated: .Some(cut),
+                }
+            }
+        }
+    }
+
+    fn ls(
+        scope: host_blood.toolkits.codemode.RunScope,
+        project_id: str,
+        path: str,
+        limit: Option<u64>,
+    ) -> ScanLs fails { Error } {
+        let target: Target = scan_target(Access.mount(scope, project_id)?, path)?
+        let stat: std.sys.Stat = match stat_of(target.path.clone())? {
+            .Some(stat) => stat,
+            .None => fail .NotFound,
+        }
+        if stat.kind != .Dir {
+            fail .Forbidden
+        }
+        let rows = scan_rows(target.root.clone(), target.path.clone(), false)?
+        let cap: u64 = match limit {
+            .Some(value) => value,
+            .None => SCAN_LS_DEFAULT_LIMIT,
+        }
+        let truncated = rows.len() > cap
+        let entries: Vec<ScanEntry> = []
+        let taken = 0u64
+        for row in rows.view_of() {
+            if taken >= cap {
+                break
+            }
+            entries.push(ScanEntry {
+                name: row.name.clone(),
+                kind: row.kind.clone(),
+                size: row.size,
+            })
+            taken += 1u64
+        }
+        ScanLs { entries: entries, truncated: truncated }
+    }
+
+    fn find(
+        scope: host_blood.toolkits.codemode.RunScope,
+        project_id: str,
+        path: str,
+        pattern: str,
+        limit: Option<u64>,
+    ) -> ScanFind fails { Error } {
+        let target: Target = scan_target(Access.mount(scope, project_id)?, path)?
+        let stat: std.sys.Stat = match stat_of(target.path.clone())? {
+            .Some(stat) => stat,
+            .None => fail .NotFound,
+        }
+        if stat.kind != .Dir {
+            fail .Forbidden
+        }
+        let compiled = scan_glob_patterns(pattern.clone())?
+        let rows = scan_rows(target.root.clone(), target.path.clone(), true)?
+        let cap: u64 = match limit {
+            .Some(value) => value,
+            .None => SCAN_FIND_DEFAULT_LIMIT,
+        }
+        let files: Vec<str> = []
+        let truncated = false
+        for row in rows.view_of() {
+            if row.kind != "file" {
+                continue
+            }
+            if !scan_glob_matches(compiled.view_of(), pattern.clone(), row.name.clone()) {
+                continue
+            }
+            if files.len() >= cap {
+                truncated = true
+                break
+            }
+            files.push(row.name.clone())
+        }
+        ScanFind { files: files, truncated: truncated }
+    }
+
+    fn grep(
+        scope: host_blood.toolkits.codemode.RunScope,
+        project_id: str,
+        path: str,
+        pattern: str,
+        glob: Option<str>,
+        literal: bool,
+        ignore_case: bool,
+        context: Option<u64>,
+        limit: Option<u64>,
+    ) -> ScanGrep fails { Error } {
+        let target: Target = scan_target(Access.mount(scope, project_id)?, path)?
+        let stat: std.sys.Stat = match stat_of(target.path.clone())? {
+            .Some(stat) => stat,
+            .None => fail .NotFound,
+        }
+        let single = stat.kind == .File
+        if stat.kind != .File && stat.kind != .Dir {
+            fail .Forbidden
+        }
+        if single && stat.nlink > 1u64 {
+            fail .Forbidden
+        }
+        if single && stat.len > SCAN_MAX_BLOB_BYTES {
+            fail .LimitExceeded
+        }
+        let raw_pattern = if literal { scan_regex_escape(pattern.clone()) } else { pattern.clone() }
+        let prog = scan_regex_compile(raw_pattern)?
+        let glob_patterns: Vec<str> = match glob {
+            .Some(value) => scan_glob_patterns(value.clone())?,
+            .None => [],
+        }
+        let has_glob = glob is .Some(_)
+        let glob_source: str = match glob {
+            .Some(value) => value.clone(),
+            .None => "",
+        }
+        let rows: Vec<ScanRow> = if single {
+            [ScanRow {
+                name: scan_basename(path.clone()),
+                kind: "file",
+                size: .None,
+            }]
+        } else {
+            scan_rows(target.root.clone(), target.path.clone(), true)?
+        }
+        let cap: u64 = match limit {
+            .Some(value) => value,
+            .None => SCAN_GREP_DEFAULT_LIMIT,
+        }
+        let raw_context: u64 = match context {
+            .Some(value) => value,
+            .None => 0u64,
+        }
+        let ctx = if raw_context > SCAN_MAX_CONTEXT { SCAN_MAX_CONTEXT } else { raw_context }
+        let hits: Vec<ScanHit> = []
+        let truncated = false
+        let used = 0u64
+        let inspected = 0u64
+        for row in rows.view_of() {
+            if has_glob && !scan_glob_matches(glob_patterns.view_of(), glob_source.clone(), row.name.clone()) {
+                continue
+            }
+            if row.size is .Some(size) {
+                if size > SCAN_MAX_BLOB_BYTES {
+                    truncated = true
+                    continue
+                }
+            }
+            let file_path: str = if single {
+                target.path.clone()
+            } else {
+                std.path.join(target.path.clone(), row.name.clone())
+            }
+            let data = scan_read_bytes(file_path, SCAN_MAX_BLOB_BYTES)?
+            inspected += data.len()
+            if inspected > SCAN_GREP_INSPECTED_BYTES {
+                truncated = true
+                break
+            }
+            let body: Option<str> = scan_text_of_data(data.view_of())
+            let text = match body {
+                .Some(value) => value,
+                .None => continue,
+            }
+            let lines = scan_split_lines(text)
+            let index = 0u64
+            let stop = false
+            while index < lines.len() {
+                if stop {
+                    break
+                }
+                let line = lines[index]
+                if scan_regex_is_match(prog.view_of(), line.clone(), ignore_case) {
+                    if hits.len() >= cap || used >= SCAN_MATCH_BYTES {
+                        truncated = true
+                        stop = true
+                        break
+                    }
+                    let snippet = scan_snippet(line.clone())
+                    let before: Option<Vec<str>> = if ctx == 0u64 {
+                        .None
+                    } else {
+                        let values: Vec<str> = []
+                        let first = if index > ctx { index - ctx } else { 0u64 }
+                        let j = first
+                        while j < index {
+                            values.push(scan_snippet(lines[j].clone()))
+                            j += 1u64
+                        }
+                        .Some(values)
+                    }
+                    let after: Option<Vec<str>> = if ctx == 0u64 {
+                        .None
+                    } else {
+                        let values: Vec<str> = []
+                        let end = if index + 1u64 + ctx > lines.len() {
+                            lines.len()
+                        } else {
+                            index + 1u64 + ctx
+                        }
+                        let j = index + 1u64
+                        while j < end {
+                            values.push(scan_snippet(lines[j].clone()))
+                            j += 1u64
+                        }
+                        .Some(values)
+                    }
+                    used += snippet.len() + row.name.len() + 64u64
+                    hits.push(ScanHit {
+                        path: row.name.clone(),
+                        line: index + 1u64,
+                        text: snippet,
+                        before: before,
+                        after: after,
+                    })
+                }
+                index += 1u64
+            }
+            if stop {
+                break
+            }
+        }
+        let total_shown = hits.len()
+        ScanGrep { matches: hits, total_shown: total_shown, truncated: truncated }
+    }
+}
+
+/// Resolve a read/scan spelling against the active grant. The scan tools accept
+/// `.` for the granted worktree root; every other spelling keeps the shared
+/// strict `relative_path` rule.
+priv fn scan_target(mount: Mount, raw: str) -> Target needs { std.sys.Fs } fails { Error } {
+    if raw == "." || raw.is_empty() {
+        let root = mount_root(mount)?
+        return Target { root: root.clone(), path: root.clone(), relative: "." }
+    }
+    resolve_target(mount, raw)?
+}
+
+priv fn scan_read_bytes(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read_regular_bounded_nofollow(path, limit) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail .NotFound,
+        std.sys.IoError { kind: .Denied, .. } => fail .Forbidden,
+        std.sys.IoError { kind: .Invalid, .. } => fail .LimitExceeded,
+        std.sys.IoError { kind: .IsDir, .. } => fail .Forbidden,
+        std.sys.IoError { .. } => fail .Unavailable,
+    }
+}
+
+/// Text when the bytes are valid UTF-8 and the first 8192 bytes hold no NUL.
+/// This matches the Rust reference's text/binary split for `read` and `grep`.
+priv fn scan_text_of_data(bytes: [u8]) -> Option<str> {
+    let limit = if bytes.len() < 8_192u64 { bytes.len() } else { 8_192u64 }
+    let i = 0u64
+    while i < limit {
+        if bytes[i] == 0u8 {
+            return .None
+        }
+        i += 1u64
+    }
+    match try std.text.from_utf8_slice(bytes) {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}
+
+priv fn scan_split_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let start = 0u64
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) == '\n' {
+            let end = i
+            if end > start && text.byte(end - 1u64) == '\r' {
+                end -= 1u64
+            }
+            lines.push(text[start..end].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < text.len() {
+        let end = text.len()
+        if end > start && text.byte(end - 1u64) == '\r' {
+            end -= 1u64
+        }
+        lines.push(text[start..end].clone())
+    }
+    lines
+}
+
+priv fn scan_mime_hint(path: str) -> str {
+    match scan_extension(path) {
+        .None => "application/octet-stream",
+        .Some(ext) => {
+            if ext == "png" {
+                "image/png"
+            } else if ext == "jpg" || ext == "jpeg" {
+                "image/jpeg"
+            } else if ext == "pdf" {
+                "application/pdf"
+            } else {
+                "application/octet-stream"
+            }
+        }
+    }
+}
+
+priv fn scan_extension(path: str) -> Option<str> {
+    let i = path.len()
+    let ext_start = 0u64
+    let found = false
+    while i > 0u64 {
+        i -= 1u64
+        let b = path.byte(i)
+        if b == '/' {
+            break
+        }
+        if b == '.' && !found {
+            found = true
+            ext_start = i + 1u64
+        }
+    }
+    if found && ext_start < path.len() {
+        .Some(path[ext_start..path.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn scan_basename(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        if path.byte(i - 1u64) == '/' {
+            return path[i..path.len()].clone()
+        }
+        i -= 1u64
+    }
+    path.clone()
+}
+
+priv fn scan_snippet(line: str) -> str {
+    if line.len() <= SCAN_SNIPPET_BYTES {
+        return line.clone()
+    }
+    let end = line.floor_char_boundary(SCAN_SNIPPET_BYTES)
+    line[0..end].clone()
+}
+
+priv fn scan_text_order(left: str, right: str) -> Ordering {
+    if left < right { return .Less }
+    if left > right { return .Greater }
+    .Equal
+}
+
+// ---------------------------------------------------------------------------------------------
+// Directory walk and `.gitignore`
+// ---------------------------------------------------------------------------------------------
+
+priv struct ScanRow {
+    pub name: str,
+    pub kind: str,
+    pub size: Option<u64>,
+}
+
+priv struct IgnoreRule {
+    pub base: str,
+    pub pattern: str,
+    pub negated: bool,
+    pub dir_only: bool,
+    pub anchored: bool,
+}
+
+priv struct ScanWalker {
+    pub root: str,
+    pub start: str,
+    pub recursive: bool,
+    pub visited: u64,
+    pub rules: Vec<IgnoreRule>,
+    pub rows: Vec<ScanRow>,
+}
+
+priv fn scan_rows(root: str, start: str, recursive: bool) -> Vec<ScanRow> needs { std.sys.Fs } fails { Error } {
+    let walker: ScanWalker = ScanWalker {
+        root: root.clone(),
+        start: start.clone(),
+        recursive: recursive,
+        visited: 0u64,
+        rules: [],
+        rows: [],
+    }
+    if recursive && root != start {
+        scan_load_parent_ignores(mut walker, start.clone())?
+    }
+    scan_walk(mut walker, start.clone(), 0u64)?
+    let rows: Vec<ScanRow> = walker.rows
+    rows.sort_by { left, right => scan_text_order(left.name.clone(), right.name.clone()) }
+    rows
+}
+
+priv fn scan_load_parent_ignores(mut w: ScanWalker, target: str) -> () needs { std.sys.Fs } fails { Error } {
+    scan_load_ignore(mut w, w.root.clone())?
+    let rel = std.path.relative(w.root.clone(), target.clone())
+    if rel == "." || rel.is_empty() {
+        return ()
+    }
+    let parts = rel.split("/")
+    let dir = w.root.clone()
+    let i = 0u64
+    while i + 1u64 < parts.len() {
+        if !parts[i].is_empty() && parts[i] != "." {
+            dir = std.path.join(dir.clone(), parts[i].clone())
+            scan_load_ignore(mut w, dir.clone())?
+        }
+        i += 1u64
+    }
+    ()
+}
+
+priv fn scan_load_ignore(mut w: ScanWalker, dir: str) -> () needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(dir.clone(), ".gitignore")
+    let stat: std.sys.Stat = match stat_of(path.clone())? {
+        .Some(stat) => stat,
+        .None => return (),
+    }
+    if stat.kind != .File || stat.nlink > 1u64 {
+        return ()
+    }
+    if stat.len > SCAN_IGNORE_BYTES {
+        fail .LimitExceeded
+    }
+    let text = match try read_bounded(path.clone(), SCAN_IGNORE_BYTES) {
+        .Ok(value) => value,
+        .Err(_) => return (),
+    }
+    let lines = scan_split_lines(text)
+    for line in lines.view_of() {
+        match scan_parse_ignore(dir.clone(), line.clone()) {
+            .Some(rule) => w.rules.push(rule),
+            .None => (),
+        }
+    }
+}
+
+priv fn scan_parse_ignore(base: str, line: str) -> Option<IgnoreRule> {
+    let text = line.trim_end()
+    if text.is_empty() || text.starts_with("#") {
+        return .None
+    }
+    let body = text.clone()
+    let negated = false
+    if body.starts_with("\\#") || body.starts_with("\\!") {
+        body = body[1..body.len()].clone()
+    } else if body.starts_with("!") {
+        negated = true
+        body = body[1..body.len()].clone()
+    }
+    let dir_only = false
+    if body.ends_with("/") {
+        dir_only = true
+        body = body[0..body.len() - 1u64].clone()
+    }
+    if body.is_empty() {
+        return .None
+    }
+    let anchored = false
+    if body.starts_with("/") {
+        anchored = true
+        body = body[1..body.len()].clone()
+    }
+    if body.contains("/") {
+        anchored = true
+    }
+    if body.is_empty() {
+        return .None
+    }
+    .Some(IgnoreRule {
+        base: base.clone(),
+        pattern: body,
+        negated: negated,
+        dir_only: dir_only,
+        anchored: anchored,
+    })
+}
+
+priv fn scan_rule_matches(rule: IgnoreRule, path: str, name: str, is_dir: bool) -> bool {
+    if rule.dir_only && !is_dir {
+        return false
+    }
+    if rule.anchored {
+        let rel = std.path.relative(rule.base.clone(), path)
+        if rel == ".." || rel.starts_with("../") {
+            return false
+        }
+        return scan_glob_match_any(rule.pattern, rel)
+    }
+    scan_glob_match_any(rule.pattern, name)
+}
+
+priv fn scan_ignored(rules: [IgnoreRule], path: str, name: str, is_dir: bool) -> bool {
+    let i = rules.len()
+    while i > 0u64 {
+        i -= 1u64
+        let rule = rules[i]
+        if scan_rule_matches(rule, path.clone(), name.clone(), is_dir) {
+            return !rule.negated
+        }
+    }
+    false
+}
+
+priv fn scan_walk(mut w: ScanWalker, dir: str, depth: u64) -> () needs { std.sys.Fs } fails { Error } {
+    if depth > MAX_SEARCH_DEPTH {
+        fail .LimitExceeded
+    }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir.clone()) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return (),
+        std.sys.IoError { kind: .Denied, .. } => return (),
+        std.sys.IoError { .. } => fail .Unavailable,
+    }
+    let old_rules = w.rules.len()
+    if w.recursive {
+        scan_load_ignore(mut w, dir.clone())?
+    }
+    for entry in entries.view_of() {
+        w.visited += 1u64
+        if w.visited > MAX_SEARCH_ENTRIES {
+            fail .LimitExceeded
+        }
+        let name = entry.name.clone()
+        if name == ".git" {
+            continue
+        }
+        let path = std.path.join(dir.clone(), name.clone())
+        let stat: std.sys.Stat = match stat_of(path.clone())? {
+            .Some(stat) => stat,
+            .None => continue,
+        }
+        let is_dir = stat.kind == .Dir
+        if w.recursive && scan_ignored(w.rules.view_of(), path.clone(), name.clone(), is_dir) {
+            continue
+        }
+        let kind: str = if stat.kind == .Dir {
+            "dir"
+        } else if stat.kind == .Symlink {
+            "symlink"
+        } else if stat.kind == .File {
+            "file"
+        } else {
+            continue
+        }
+        let size: Option<u64> = .None
+        if stat.kind == .File {
+            if stat.nlink > 1u64 {
+                continue
+            }
+            size = .Some(stat.len)
+        }
+        if !w.recursive || kind == "file" {
+            let rel = std.path.relative(w.start.clone(), path.clone())
+            w.rows.push(ScanRow { name: rel, kind: kind.clone(), size: size })
+        }
+        if w.recursive && is_dir {
+            scan_walk(mut w, path.clone(), depth + 1u64)?
+        }
+    }
+    w.rules.truncate(old_rules)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Glob matching (globset-compatible subset with literal path separators)
+// ---------------------------------------------------------------------------------------------
+
+priv fn scan_glob_patterns(pattern: str) -> Vec<str> fails { Error } {
+    if pattern.is_empty() {
+        fail .InvalidPath
+    }
+    scan_expand_braces(pattern)?
+}
+
+priv fn scan_glob_matches(patterns: [str], source: str, path: str) -> bool {
+    for pattern in patterns {
+        if scan_glob_match_any(pattern.clone(), path.clone()) {
+            return true
+        }
+    }
+    if !source.contains("/") {
+        let base = scan_basename(path)
+        for pattern in patterns {
+            if scan_glob_match_any(pattern.clone(), base.clone()) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn scan_glob_match_any(pattern: str, text: str) -> bool {
+    scan_glob_at(pattern.clone(), 0u64, text.clone(), 0u64, 0u64)
+}
+
+priv fn scan_glob_at(pattern: str, pi: u64, text: str, ti: u64, steps: u64) -> bool {
+    if steps > 100_000u64 {
+        return false
+    }
+    if pi >= pattern.len() {
+        return ti == text.len()
+    }
+    let c = pattern.byte(pi)
+    if c == '\\' && pi + 1u64 < pattern.len() {
+        if ti < text.len() && text.byte(ti) == pattern.byte(pi + 1u64) {
+            return scan_glob_at(pattern, pi + 2u64, text, ti + 1u64, steps + 1u64)
+        }
+        return false
+    }
+    if c == '*' {
+        if pi + 1u64 < pattern.len() && pattern.byte(pi + 1u64) == '*' {
+            let after = pi + 2u64
+            while after < pattern.len() && pattern.byte(after) == '*' {
+                after += 1u64
+            }
+            if after < pattern.len() && pattern.byte(after) == '/' {
+                if scan_glob_at(pattern, after + 1u64, text, ti, steps + 1u64) {
+                    return true
+                }
+            }
+            let k = ti
+            while k <= text.len() {
+                if scan_glob_at(pattern, after, text, k, steps + 1u64) {
+                    return true
+                }
+                k += 1u64
+            }
+            return false
+        }
+        let k = ti
+        loop {
+            if scan_glob_at(pattern, pi + 1u64, text, k, steps + 1u64) {
+                return true
+            }
+            if k >= text.len() || text.byte(k) == '/' {
+                break
+            }
+            k += 1u64
+        }
+        return false
+    }
+    if c == '?' {
+        if ti < text.len() && text.byte(ti) != '/' {
+            return scan_glob_at(pattern, pi + 1u64, text, ti + 1u64, steps + 1u64)
+        }
+        return false
+    }
+    if c == '[' {
+        return scan_glob_class(pattern, pi, text, ti, steps)
+    }
+    if ti < text.len() && text.byte(ti) == c {
+        return scan_glob_at(pattern, pi + 1u64, text, ti + 1u64, steps + 1u64)
+    }
+    false
+}
+
+priv fn scan_glob_class(pattern: str, start: u64, text: str, ti: u64, steps: u64) -> bool {
+    let i = start + 1u64
+    let negated = false
+    if i < pattern.len() && (pattern.byte(i) == '!' || pattern.byte(i) == '^') {
+        negated = true
+        i += 1u64
+    }
+    if ti >= text.len() {
+        return false
+    }
+    let target = text.byte(ti)
+    let hit = false
+    let first = true
+    while i < pattern.len() {
+        let c = pattern.byte(i)
+        if c == ']' && !first {
+            if negated {
+                hit = !hit
+            }
+            if hit && target != '/' {
+                return scan_glob_at(pattern, i + 1u64, text, ti + 1u64, steps + 1u64)
+            }
+            return false
+        }
+        first = false
+        let lo = c
+        if c == '\\' && i + 1u64 < pattern.len() {
+            i += 1u64
+            lo = pattern.byte(i)
+        }
+        if i + 2u64 < pattern.len() && pattern.byte(i + 1u64) == '-' && pattern.byte(i + 2u64) != ']' {
+            i += 2u64
+            let hi = pattern.byte(i)
+            if hi == '\\' && i + 1u64 < pattern.len() {
+                i += 1u64
+                hi = pattern.byte(i)
+            }
+            if target >= lo && target <= hi {
+                hit = true
+            }
+        } else if target == lo {
+            hit = true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn scan_expand_braces(pattern: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let pending: Vec<str> = [pattern.clone()]
+    let guard = 0u64
+    while !pending.is_empty() && guard < 64u64 {
+        let current = match try pending.pop() {
+            .Ok(value) => value,
+            .Err(_) => break,
+        }
+        let open = scan_find_brace(current.clone())
+        match open {
+            .None => out.push(current),
+            .Some(open_at) => {
+                let close = scan_find_close(current.clone(), open_at + 1u64)
+                match close {
+                    .None => out.push(current),
+                    .Some(close_at) => {
+                        let prefix = current[0..open_at].clone()
+                        let suffix = current[close_at + 1u64..current.len()].clone()
+                        let body = current[open_at + 1u64..close_at].clone()
+                        let parts = body.split(",")
+                        if parts.len() < 1u64 {
+                            fail .InvalidPath
+                        }
+                        for part in parts.view_of() {
+                            let next = prefix.clone()
+                            next.push(part.clone())
+                            next.push(suffix.clone())
+                            pending.push(next)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn scan_find_brace(pattern: str) -> Option<u64> {
+    let i = 0u64
+    while i < pattern.len() {
+        let b = pattern.byte(i)
+        if b == '\\' && i + 1u64 < pattern.len() {
+            i += 2u64
+            continue
+        }
+        if b == '{' {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn scan_find_close(pattern: str, from: u64) -> Option<u64> {
+    let i = from
+    while i < pattern.len() {
+        let b = pattern.byte(i)
+        if b == '\\' && i + 1u64 < pattern.len() {
+            i += 2u64
+            continue
+        }
+        if b == '}' {
+            return .Some(i)
+        }
+        if b == '{' {
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Regex matching for grep (a bounded byte-oriented subset of the Rust regex crate)
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum Inst {
+    Byte(u8),
+    Any,
+    Class { lo: u64, hi: u64, negated: bool },
+    Split { first: u64, second: u64 },
+    Jump(u64),
+    AnchorStart,
+    AnchorEnd,
+    Match,
+}
+
+@derive(Copy)
+priv struct Thread {
+    pub pc: u64,
+    pub ti: u64,
+}
+
+priv const RE_EMPTY: u8 = 0u8
+priv const RE_BYTE: u8 = 1u8
+priv const RE_ANY: u8 = 2u8
+priv const RE_CLASS: u8 = 3u8
+priv const RE_SEQ: u8 = 4u8
+priv const RE_ALT: u8 = 5u8
+priv const RE_REPEAT: u8 = 6u8
+priv const RE_START: u8 = 7u8
+priv const RE_END: u8 = 8u8
+priv const RE_INF: u64 = 18_446_744_073_709_551_615u64
+
+priv struct ReNode {
+    pub kind: u8,
+    pub byte: u8,
+    pub lo: u64,
+    pub hi: u64,
+    pub negated: bool,
+    pub children: Vec<u64>,
+    pub min: u64,
+    pub max: u64,
+}
+
+priv struct ReParser {
+    pub src: str,
+    pub pos: u64,
+    pub nodes: Vec<ReNode>,
+}
+
+priv fn scan_regex_compile(pattern: str) -> Vec<Inst> fails { Error } {
+    let parser: ReParser = ReParser { src: pattern.clone(), pos: 0u64, nodes: [] }
+    let root = scan_re_parse_alt(mut parser)?
+    if parser.pos != parser.src.len() {
+        fail .InvalidPath
+    }
+    let prog: Vec<Inst> = []
+    scan_re_compile_node(parser.nodes.view_of(), root, mut prog)?
+    prog.push(.Match)
+    prog
+}
+
+priv fn scan_re_push(mut p: ReParser, node: ReNode) -> u64 {
+    let index = p.nodes.len()
+    p.nodes.push(node.clone())
+    index
+}
+
+priv fn scan_re_parse_alt(mut p: ReParser) -> u64 fails { Error } {
+    let branches: Vec<u64> = []
+    branches.push(scan_re_parse_seq(mut p)?)
+    loop {
+        if p.pos < p.src.len() && p.src.byte(p.pos) == '|' {
+            p.pos += 1u64
+            branches.push(scan_re_parse_seq(mut p)?)
+        } else {
+            break
+        }
+    }
+    if branches.len() == 1u64 {
+        return branches[0u64]
+    }
+    scan_re_push(mut p, ReNode {
+        kind: RE_ALT, byte: 0u8, lo: 0u64, hi: 0u64, negated: false,
+        children: branches, min: 0u64, max: 0u64,
+    })
+}
+
+priv fn scan_re_parse_seq(mut p: ReParser) -> u64 fails { Error } {
+    let children: Vec<u64> = []
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b == '|' || b == ')' {
+            break
+        }
+        children.push(scan_re_parse_repeat(mut p)?)
+    }
+    if children.len() == 1u64 {
+        return children[0u64]
+    }
+    scan_re_push(mut p, ReNode {
+        kind: RE_SEQ, byte: 0u8, lo: 0u64, hi: 0u64, negated: false,
+        children: children, min: 0u64, max: 0u64,
+    })
+}
+
+priv fn scan_re_parse_repeat(mut p: ReParser) -> u64 fails { Error } {
+    let node = scan_re_parse_atom(mut p)?
+    loop {
+        if p.pos >= p.src.len() {
+            break
+        }
+        let b = p.src.byte(p.pos)
+        if b == '*' {
+            p.pos += 1u64
+            node = scan_re_push(mut p, ReNode {
+                kind: RE_REPEAT, byte: 0u8, lo: 0u64, hi: 0u64, negated: false,
+                children: [node], min: 0u64, max: RE_INF,
+            })
+        } else if b == '+' {
+            p.pos += 1u64
+            node = scan_re_push(mut p, ReNode {
+                kind: RE_REPEAT, byte: 0u8, lo: 0u64, hi: 0u64, negated: false,
+                children: [node], min: 1u64, max: RE_INF,
+            })
+        } else if b == '?' {
+            p.pos += 1u64
+            node = scan_re_push(mut p, ReNode {
+                kind: RE_REPEAT, byte: 0u8, lo: 0u64, hi: 0u64, negated: false,
+                children: [node], min: 0u64, max: 1u64,
+            })
+        } else if b == '{' {
+            match scan_re_parse_braces(mut p) {
+                .Some(pair) => {
+                    if pair.1 != RE_INF && pair.1 < pair.0 {
+                        fail .InvalidPath
+                    }
+                    node = scan_re_push(mut p, ReNode {
+                        kind: RE_REPEAT, byte: 0u8, lo: 0u64, hi: 0u64, negated: false,
+                        children: [node], min: pair.0, max: pair.1,
+                    })
+                }
+                .None => break,
+            }
+        } else {
+            break
+        }
+    }
+    node
+}
+
+priv fn scan_re_parse_digits(src: str, from: u64, to: u64) -> u64 {
+    let value = 0u64
+    let i = from
+    while i < to {
+        value = value * 10u64 + (src.byte(i) - 48u8).to_u64()
+        i += 1u64
+    }
+    value
+}
+
+priv fn scan_re_parse_braces(mut p: ReParser) -> Option<(u64, u64)> {
+    if p.pos >= p.src.len() || p.src.byte(p.pos) != '{' {
+        return .None
+    }
+    let i = p.pos + 1u64
+    let min_start = i
+    while i < p.src.len() && p.src.byte(i) >= '0' && p.src.byte(i) <= '9' {
+        i += 1u64
+    }
+    if i == min_start || i >= p.src.len() {
+        return .None
+    }
+    let min = scan_re_parse_digits(p.src.clone(), min_start, i)
+    if p.src.byte(i) == '}' {
+        p.pos = i + 1u64
+        return .Some((min, min))
+    }
+    if p.src.byte(i) != ',' {
+        return .None
+    }
+    i += 1u64
+    let max_start = i
+    while i < p.src.len() && p.src.byte(i) >= '0' && p.src.byte(i) <= '9' {
+        i += 1u64
+    }
+    if i >= p.src.len() || p.src.byte(i) != '}' {
+        return .None
+    }
+    let max = if i == max_start {
+        RE_INF
+    } else {
+        scan_re_parse_digits(p.src.clone(), max_start, i)
+    }
+    p.pos = i + 1u64
+    .Some((min, max))
+}
+
+priv fn scan_re_parse_atom(mut p: ReParser) -> u64 fails { Error } {
+    if p.pos >= p.src.len() {
+        return scan_re_push(mut p, scan_re_empty())
+    }
+    let b = p.src.byte(p.pos)
+    if b == '(' {
+        p.pos += 1u64
+        let inner = scan_re_parse_alt(mut p)?
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != ')' {
+            fail .InvalidPath
+        }
+        p.pos += 1u64
+        return inner
+    }
+    if b == '^' {
+        p.pos += 1u64
+        return scan_re_push(mut p, ReNode {
+            kind: RE_START, byte: 0u8, lo: 0u64, hi: 0u64, negated: false,
+            children: [], min: 0u64, max: 0u64,
+        })
+    }
+    if b == '$' {
+        p.pos += 1u64
+        return scan_re_push(mut p, ReNode {
+            kind: RE_END, byte: 0u8, lo: 0u64, hi: 0u64, negated: false,
+            children: [], min: 0u64, max: 0u64,
+        })
+    }
+    if b == '.' {
+        p.pos += 1u64
+        return scan_re_push(mut p, ReNode {
+            kind: RE_ANY, byte: 0u8, lo: 0u64, hi: 0u64, negated: false,
+            children: [], min: 0u64, max: 0u64,
+        })
+    }
+    if b == '[' {
+        return scan_re_parse_class(mut p)?
+    }
+    if b == '\\' {
+        return scan_re_parse_escape(mut p)?
+    }
+    if b == '*' || b == '+' || b == '?' {
+        fail .InvalidPath
+    }
+    p.pos += 1u64
+    scan_re_push(mut p, ReNode {
+        kind: RE_BYTE, byte: b, lo: 0u64, hi: 0u64, negated: false,
+        children: [], min: 0u64, max: 0u64,
+    })
+}
+
+priv fn scan_re_empty() -> ReNode {
+    ReNode {
+        kind: RE_EMPTY, byte: 0u8, lo: 0u64, hi: 0u64, negated: false,
+        children: [], min: 0u64, max: 0u64,
+    }
+}
+
+priv fn scan_re_bit(lo: u64, hi: u64, byte: u64) -> (u64, u64) {
+    if byte < 64u64 {
+        (lo | (1u64 << byte), hi)
+    } else if byte < 128u64 {
+        (lo, hi | (1u64 << (byte - 64u64)))
+    } else {
+        (lo, hi)
+    }
+}
+
+priv fn scan_re_class_node(mut p: ReParser, lo: u64, hi: u64, negated: bool) -> u64 {
+    scan_re_push(mut p, ReNode {
+        kind: RE_CLASS, byte: 0u8, lo: lo, hi: hi, negated: negated,
+        children: [], min: 0u64, max: 0u64,
+    })
+}
+
+priv fn scan_re_parse_class(mut p: ReParser) -> u64 fails { Error } {
+    p.pos += 1u64
+    let negated = false
+    if p.pos < p.src.len() && (p.src.byte(p.pos) == '^' || p.src.byte(p.pos) == '!') {
+        negated = true
+        p.pos += 1u64
+    }
+    let lo = 0u64
+    let hi = 0u64
+    let first = true
+    while p.pos < p.src.len() {
+        let c = p.src.byte(p.pos)
+        if c == ']' && !first {
+            p.pos += 1u64
+            return scan_re_class_node(mut p, lo, hi, negated)
+        }
+        first = false
+        let start = c
+        p.pos += 1u64
+        if c == '\\' && p.pos < p.src.len() {
+            let esc = p.src.byte(p.pos)
+            p.pos += 1u64
+            if esc == 'd' || esc == 'D' || esc == 'w' || esc == 'W' || esc == 's' || esc == 'S' {
+                let mlo = 0u64
+                let mhi = 0u64
+                let invert = esc == 'D' || esc == 'W' || esc == 'S'
+                if esc == 'd' || esc == 'D' {
+                    let b = 48u64
+                    while b <= 57u64 { let pair = scan_re_bit(mlo, mhi, b); mlo = pair.0; mhi = pair.1; b += 1u64 }
+                } else if esc == 'w' || esc == 'W' {
+                    let b = 0u64
+                    while b < 128u64 {
+                        let ch = b.to_u8()
+                        let keep = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+                        if keep { let pair = scan_re_bit(mlo, mhi, b); mlo = pair.0; mhi = pair.1 }
+                        b += 1u64
+                    }
+                } else {
+                    let b = 0u64
+                    while b < 128u64 {
+                        let ch = b.to_u8()
+                        let keep = ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == 11u8 || ch == 12u8
+                        if keep { let pair = scan_re_bit(mlo, mhi, b); mlo = pair.0; mhi = pair.1 }
+                        b += 1u64
+                    }
+                }
+                if invert {
+                    mlo = mlo ^ 18_446_744_073_709_551_615u64
+                    mhi = mhi ^ 18_446_744_073_709_551_615u64
+                }
+                lo |= mlo
+                hi |= mhi
+                continue
+            }
+            start = esc
+        }
+        let end = start
+        if p.pos + 1u64 < p.src.len() && p.src.byte(p.pos) == '-' && p.src.byte(p.pos + 1u64) != ']' {
+            p.pos += 1u64
+            end = p.src.byte(p.pos)
+            p.pos += 1u64
+            if end == '\\' && p.pos < p.src.len() {
+                end = p.src.byte(p.pos)
+                p.pos += 1u64
+            }
+        }
+        let b = start.to_u64()
+        let last = end.to_u64()
+        while b <= last {
+            let pair = scan_re_bit(lo, hi, b)
+            lo = pair.0
+            hi = pair.1
+            b += 1u64
+        }
+    }
+    fail .InvalidPath
+}
+
+priv fn scan_re_parse_escape(mut p: ReParser) -> u64 fails { Error } {
+    p.pos += 1u64
+    if p.pos >= p.src.len() {
+        fail .InvalidPath
+    }
+    let esc = p.src.byte(p.pos)
+    p.pos += 1u64
+    if esc == 'd' || esc == 'D' || esc == 'w' || esc == 'W' || esc == 's' || esc == 'S' {
+        let lo = 0u64
+        let hi = 0u64
+        let invert = esc == 'D' || esc == 'W' || esc == 'S'
+        if esc == 'd' || esc == 'D' {
+            let b = 48u64
+            while b <= 57u64 { let pair = scan_re_bit(lo, hi, b); lo = pair.0; hi = pair.1; b += 1u64 }
+        } else if esc == 'w' || esc == 'W' {
+            let b = 0u64
+            while b < 128u64 {
+                let ch = b.to_u8()
+                let keep = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+                if keep { let pair = scan_re_bit(lo, hi, b); lo = pair.0; hi = pair.1 }
+                b += 1u64
+            }
+        } else {
+            let b = 0u64
+            while b < 128u64 {
+                let ch = b.to_u8()
+                let keep = ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == 11u8 || ch == 12u8
+                if keep { let pair = scan_re_bit(lo, hi, b); lo = pair.0; hi = pair.1 }
+                b += 1u64
+            }
+        }
+        return scan_re_class_node(mut p, lo, hi, invert)
+    }
+    let byte: u8 = if esc == 'n' {
+        '\n'
+    } else if esc == 'r' {
+        '\r'
+    } else if esc == 't' {
+        '\t'
+    } else {
+        esc
+    }
+    scan_re_push(mut p, ReNode {
+        kind: RE_BYTE, byte: byte, lo: 0u64, hi: 0u64, negated: false,
+        children: [], min: 0u64, max: 0u64,
+    })
+}
+
+priv fn scan_re_compile_node(nodes: [ReNode], id: u64, mut prog: Vec<Inst>) -> () fails { Error } {
+    let node = nodes[id]
+    if node.kind == RE_EMPTY {
+        return ()
+    }
+    if node.kind == RE_BYTE {
+        prog.push(.Byte(node.byte))
+        return ()
+    }
+    if node.kind == RE_ANY {
+        prog.push(.Any)
+        return ()
+    }
+    if node.kind == RE_CLASS {
+        prog.push(.Class { lo: node.lo, hi: node.hi, negated: node.negated })
+        return ()
+    }
+    if node.kind == RE_START {
+        prog.push(.AnchorStart)
+        return ()
+    }
+    if node.kind == RE_END {
+        prog.push(.AnchorEnd)
+        return ()
+    }
+    if node.kind == RE_SEQ {
+        for child in node.children.view_of() {
+            scan_re_compile_node(nodes, child, mut prog)?
+        }
+        return ()
+    }
+    if node.kind == RE_ALT {
+        let jumps: Vec<u64> = []
+        let i = 0u64
+        while i < node.children.len() {
+            if i + 1u64 == node.children.len() {
+                scan_re_compile_node(nodes, node.children[i], mut prog)?
+            } else {
+                let split_idx = prog.len()
+                prog.push(.Split { first: split_idx + 1u64, second: 0u64 })
+                scan_re_compile_node(nodes, node.children[i], mut prog)?
+                let jump_idx = prog.len()
+                prog.push(.Jump(0u64))
+                jumps.push(jump_idx)
+                let alt_start = prog.len()
+                prog[split_idx] = .Split { first: split_idx + 1u64, second: alt_start }
+            }
+            i += 1u64
+        }
+        let end = prog.len()
+        for jump_idx in jumps.view_of() {
+            prog[jump_idx] = .Jump(end)
+        }
+        return ()
+    }
+    if node.kind == RE_REPEAT {
+        let inner = node.children[0u64]
+        let count = 0u64
+        while count < node.min {
+            scan_re_compile_node(nodes, inner, mut prog)?
+            count += 1u64
+        }
+        if node.max == RE_INF {
+            let star_start = prog.len()
+            prog.push(.Split { first: star_start + 1u64, second: 0u64 })
+            scan_re_compile_node(nodes, inner, mut prog)?
+            prog.push(.Jump(star_start))
+            let end = prog.len()
+            prog[star_start] = .Split { first: star_start + 1u64, second: end }
+        } else {
+            let i = node.min
+            while i < node.max {
+                let split_idx = prog.len()
+                prog.push(.Split { first: split_idx + 1u64, second: 0u64 })
+                scan_re_compile_node(nodes, inner, mut prog)?
+                let end = prog.len()
+                prog[split_idx] = .Split { first: split_idx + 1u64, second: end }
+                i += 1u64
+            }
+        }
+        return ()
+    }
+    fail .InvalidPath
+}
+
+priv fn scan_ascii_lower(byte: u8) -> u8 {
+    if byte >= 'A' && byte <= 'Z' {
+        byte + 32u8
+    } else {
+        byte
+    }
+}
+
+priv fn scan_re_byte_eq(a: u8, b: u8, ignore_case: bool) -> bool {
+    if ignore_case {
+        scan_ascii_lower(a) == scan_ascii_lower(b)
+    } else {
+        a == b
+    }
+}
+
+priv fn scan_re_class_has(lo: u64, hi: u64, byte: u8) -> bool {
+    let b = byte.to_u64()
+    if b < 64u64 {
+        ((lo >> b) & 1u64) != 0u64
+    } else if b < 128u64 {
+        ((hi >> (b - 64u64)) & 1u64) != 0u64
+    } else {
+        false
+    }
+}
+
+priv fn scan_re_class_match(lo: u64, hi: u64, negated: bool, byte: u8, ignore_case: bool) -> bool {
+    let hit = scan_re_class_has(lo, hi, byte)
+    if ignore_case {
+        if byte >= 'A' && byte <= 'Z' {
+            hit = hit || scan_re_class_has(lo, hi, byte + 32u8)
+        } else if byte >= 'a' && byte <= 'z' {
+            hit = hit || scan_re_class_has(lo, hi, byte - 32u8)
+        }
+    }
+    if negated { !hit } else { hit }
+}
+
+priv fn scan_regex_is_match(prog: [Inst], line: str, ignore_case: bool) -> bool {
+    let start = 0u64
+    while start <= line.len() {
+        if scan_regex_run(prog, line.clone(), start, ignore_case) {
+            return true
+        }
+        start += 1u64
+    }
+    false
+}
+
+priv fn scan_regex_run(prog: [Inst], text: str, at: u64, ignore_case: bool) -> bool {
+    let stack: Vec<Thread> = []
+    stack.push(Thread { pc: 0u64, ti: at })
+    let steps = 0u64
+    while !stack.is_empty() {
+        steps += 1u64
+        if steps > 200_000u64 {
+            return false
+        }
+        let thread = match try stack.pop() {
+            .Ok(value) => value,
+            .Err(_) => break,
+        }
+        let pc = thread.pc
+        let ti = thread.ti
+        loop {
+            steps += 1u64
+            if steps > 200_000u64 {
+                return false
+            }
+            if pc >= prog.len() {
+                break
+            }
+            let inst = prog[pc]
+            let matched = match inst {
+                .Match => return true,
+                .Jump(target) => {
+                    pc = target
+                    continue
+                },
+                .Split { first, second } => {
+                    stack.push(Thread { pc: second, ti: ti })
+                    pc = first
+                    continue
+                },
+                .AnchorStart => if ti == 0u64 { pc += 1u64; continue } else { false },
+                .AnchorEnd => if ti == text.len() { pc += 1u64; continue } else { false },
+                .Any => if ti < text.len() && text.byte(ti) != '\n' { pc += 1u64; ti += 1u64; continue } else { false },
+                .Byte(byte) => if ti < text.len() && scan_re_byte_eq(text.byte(ti), byte, ignore_case) { pc += 1u64; ti += 1u64; continue } else { false },
+                .Class { lo, hi, negated } => if ti < text.len() && scan_re_class_match(lo, hi, negated, text.byte(ti), ignore_case) { pc += 1u64; ti += 1u64; continue } else { false },
+            }
+            if !matched {
+                break
+            }
+        }
+    }
+    false
+}
+
+priv fn scan_regex_escape(pattern: str) -> str {
+    let out = ""
+    let i = 0u64
+    let segment = 0u64
+    while i < pattern.len() {
+        let b = pattern.byte(i)
+        let meta = b == '\\' || b == '.' || b == '+' || b == '*' || b == '?' || b == '(' || b == ')' || b == '|' || b == '[' || b == ']' || b == '{' || b == '}' || b == '^' || b == '$'
+        if b < 128u8 && meta {
+            if i > segment {
+                out.push(pattern[segment..i].clone())
+            }
+            out.push("\\")
+            out.push(pattern[i..i + 1u64].clone())
+            segment = i + 1u64
+        }
+        i += 1u64
+    }
+    if segment < pattern.len() {
+        out.push(pattern[segment..pattern.len()].clone())
+    }
+    out
+}

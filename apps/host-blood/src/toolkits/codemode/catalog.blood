@@ -11,24 +11,57 @@ pub enum CatalogError {
     DuplicateBinding { name: str }
 }
 
+/// A tool declaration as discovery presents it. Schemas are the raw JSON objects the
+/// Host already owns, kept as text so the schema itself is never invented here.
+@derive(std.Json)
+pub struct ToolDeclaration {
+    pub name: str,
+    pub r#namespace: Option<str> = .None,
+    pub summary: str = "",
+    pub guidelines: Vec<str> = [],
+    pub examples: Vec<str> = [],
+    pub input_schema: str = "{}",
+    pub output_schema: str = "{}",
+    pub mcp_annotations: Option<str> = .None,
+    pub is_mcp: bool = false,
+    pub inline_eligible: bool = true,
+    pub omit_project_for_single_project: bool = true,
+}
+
+@derive(std.Json)
+pub struct NamespaceDeclaration {
+    pub name: str,
+    pub summary: str = "",
+    pub guide: Option<str> = .None,
+    pub is_mcp: bool = false,
+}
+
 pub fn Catalog.empty() -> Catalog {
     Catalog { tools: [] }
 }
 
-/// A catalog in the order the Host issued it, without duplicates.
+/// A catalog in the order the Host issued it, without duplicate names. Two distinct
+/// names that collapse to the same JavaScript global are refused, because a script
+/// could not tell which tool the binding reaches.
 pub fn catalog_of(tools: Vec<str>) -> Catalog fails { CatalogError } {
     let out: Vec<str> = Vec.with_capacity<str>(tools.len())
+    let bindings: Vec<str> = Vec.with_capacity<str>(tools.len())
     for name in tools {
         if name.is_empty() {
             fail .UnknownTool { name: name.clone() }
         }
-        if out.contains(name) {
+        let binding: str = binding_of(name)
+        if js_identifier(binding).is_none() {
+            fail .DuplicateBinding { name: name.clone() }
+        }
+        if out.contains(name.clone()) {
             continue
         }
-        if js_identifier(binding_of(name)).is_none() {
+        if bindings.contains(binding.clone()) {
             fail .DuplicateBinding { name: name.clone() }
         }
         out.push(name.clone())
+        bindings.push(binding)
     }
     Catalog { tools: move out }
 }
@@ -44,7 +77,7 @@ pub fn Catalog.resolve(c: Catalog, requested: Vec<str>) -> Vec<str> fails { Cata
         if !c.allows(name) {
             fail .UnknownTool { name: name.clone() }
         }
-        if !out.contains(name) {
+        if !out.contains(name.clone()) {
             out.push(name.clone())
         }
     }

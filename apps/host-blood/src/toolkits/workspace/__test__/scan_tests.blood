@@ -1,0 +1,384 @@
+namespace host_blood.toolkits.workspace
+
+// The read and scan tools are exercised through a real [[Scan.Host]] layer over
+// disposable worktrees, with a fake [[Access]] that can name two Projects.
+// The fixture includes ignored files, a nested ignore file, `.git`, a binary
+// file and links that try to escape the granted directory.
+
+priv const SC_PROJECT_A: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const SC_PROJECT_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const SC_MISSION: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const SC_ATTEMPT: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+priv const SC_STALE: str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+
+priv fn sc_scope(attempt: str) -> host_blood.toolkits.codemode.RunScope {
+    host_blood.toolkits.codemode.RunScope {
+        mission_id: SC_MISSION,
+        attempt_id: attempt.clone(),
+    }
+}
+
+priv layer Access.Two(
+    active: host_blood.toolkits.codemode.RunScope,
+    root_a: str,
+    root_b: str,
+): Access {
+    fn mount(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> Mount fails { Error } {
+        if scope.mission_id != active.mission_id || scope.attempt_id != active.attempt_id {
+            fail .StaleAttempt
+        }
+        if project_id == SC_PROJECT_A {
+            return Mount { project_id: project_id.clone(), worktree_root: root_a.clone(), can_write: true }
+        }
+        if project_id == SC_PROJECT_B {
+            return Mount { project_id: project_id.clone(), worktree_root: root_b.clone(), can_write: false }
+        }
+        fail .UnknownProject
+    }
+}
+
+priv fn sc_write(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir.clone(), name.clone())
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+}
+
+priv fn sc_binary(dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    bytes.push_byte(0xffu8)
+    bytes.push_byte(0u8)
+    std.sys.Fs.write(std.path.join(dir.clone(), name.clone()), std.bytes.Bytes.into_vec(move bytes))?
+}
+
+test "scan: ignored files, two Projects, and symlinks stay inside the active grant" {
+    provide { std.os.Libc, std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-scan-grant")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let a = std.path.join(root.clone(), "project-a")
+        let b = std.path.join(root.clone(), "project-b")
+        let outside = std.path.join(root.clone(), "outside")
+        std.sys.Fs.make_dir_all(a.clone())?
+        std.sys.Fs.make_dir_all(b.clone())?
+        std.sys.Fs.make_dir_all(outside.clone())?
+        sc_write(a.clone(), ".gitignore", "*.skip\nignored/\n!keep.skip\n")?
+        std.sys.Fs.make_dir_all(std.path.join(a.clone(), "src"))?
+        std.sys.Fs.make_dir_all(std.path.join(a.clone(), "ignored"))?
+        std.sys.Fs.make_dir_all(std.path.join(a.clone(), ".git"))?
+        sc_write(a.clone(), "src/good.rs", "needle frozen\n")?
+        sc_write(a.clone(), "src/bad.skip", "needle skipped\n")?
+        sc_write(a.clone(), "src/keep.skip", "needle kept\n")?
+        sc_write(a.clone(), "src/.gitignore", "nested.log\n")?
+        sc_write(a.clone(), "src/nested.log", "needle nested ignored\n")?
+        sc_write(a.clone(), "ignored/secret.txt", "needle ignored dir\n")?
+        sc_write(a.clone(), ".git/private", "needle git\n")?
+        sc_write(a.clone(), "scan.txt", "prefix\nA.b\naXb\nend\n")?
+        sc_write(b.clone(), "only-b.txt", "needle b\n")?
+        sc_write(outside.clone(), "secret.txt", "needle outside\n")?
+        std.os.symlink(std.path.join(outside.clone(), "secret.txt"), std.path.join(a.clone(), "escape.txt"))?
+        std.os.symlink(outside.clone(), std.path.join(a.clone(), "escape-dir"))?
+
+        let scan_scope = sc_scope(SC_ATTEMPT)
+        let found = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.find(scan_scope.clone(), SC_PROJECT_A, ".", "**/*", .None)
+        }
+        match found {
+            .Ok(result) => {
+                assert result.files.contains("src/good.rs")
+                assert result.files.contains("src/keep.skip")
+                assert result.files.contains("scan.txt")
+                assert !result.files.contains("src/bad.skip")
+                assert !result.files.contains("src/nested.log")
+                assert !result.files.contains("ignored/secret.txt")
+                assert !result.files.contains("escape.txt")
+                assert !result.files.contains("escape-dir/secret.txt")
+                assert !result.files.contains(".git/private")
+            }
+            .Err(_) => assert false,
+        }
+
+        let hits = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.grep(
+                scan_scope.clone(), SC_PROJECT_A, ".", "needle", .None,
+                false, false, .None, .None,
+            )
+        }
+        match hits {
+            .Ok(result) => {
+                assert result.total_shown == 2u64
+                assert result.matches[0u64].path == "src/good.rs"
+                assert result.matches[0u64].line == 1u64
+                assert result.matches[0u64].text == "needle frozen"
+                assert result.matches[1u64].path == "src/keep.skip"
+            }
+            .Err(_) => assert false,
+        }
+
+        let b_hits = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.grep(
+                scan_scope.clone(), SC_PROJECT_B, ".", "needle", .None,
+                false, false, .None, .None,
+            )
+        }
+        match b_hits {
+            .Ok(result) => {
+                assert result.total_shown == 1u64
+                assert result.matches[0u64].path == "only-b.txt"
+            }
+            .Err(_) => assert false,
+        }
+
+        let listed = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.ls(scan_scope.clone(), SC_PROJECT_A, ".", .None)
+        }
+        match listed {
+            .Ok(result) => {
+                assert result.entries.len() > 0u64
+                assert result.entries[0u64].name == ".gitignore"
+                for entry in result.entries.view_of() {
+                    assert entry.name != ".git"
+                }
+            }
+            .Err(_) => assert false,
+        }
+
+        let escape_read: Result<ScanRead, Error> = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.read(scan_scope.clone(), SC_PROJECT_A, "escape.txt", .None, .None)
+        }
+        assert escape_read is .Err(.InvalidPath)
+        let escape_dir_read: Result<ScanRead, Error> = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.read(scan_scope.clone(), SC_PROJECT_A, "escape-dir/secret.txt", .None, .None)
+        }
+        assert escape_dir_read is .Err(.InvalidPath)
+        let traversal: Result<ScanRead, Error> = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.read(scan_scope.clone(), SC_PROJECT_A, "../outside/secret.txt", .None, .None)
+        }
+        assert traversal is .Err(.InvalidPath)
+        let unknown: Result<ScanLs, Error> = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.ls(scan_scope.clone(), "ffffffff-ffff-4fff-8fff-ffffffffffff", ".", .None)
+        }
+        assert unknown is .Err(.UnknownProject)
+        let stale: Result<ScanLs, Error> = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.ls(sc_scope(SC_STALE), SC_PROJECT_A, ".", .None)
+        }
+        assert stale is .Err(.StaleAttempt)
+    }
+}
+
+test "scan: read paginates lines, reports binary data and refuses zero offset" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-scan-read")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let a = std.path.join(root.clone(), "a")
+        let b = std.path.join(root.clone(), "b")
+        std.sys.Fs.make_dir_all(a.clone())?
+        std.sys.Fs.make_dir_all(b.clone())?
+        sc_write(a.clone(), "lines.txt", "one\r\nsecond\n\nfourth")?
+        sc_binary(a.clone(), "image.png")?
+        let scan_scope = sc_scope(SC_ATTEMPT)
+
+        let page = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.read(scan_scope.clone(), SC_PROJECT_A, "lines.txt", .Some(2u64), .Some(1u64))
+        }
+        match page {
+            .Ok(result) => {
+                assert result.content is .Some("second")
+                assert result.start_line is .Some(2u64)
+                assert result.end_line is .Some(2u64)
+                assert result.total_lines is .Some(4u64)
+                assert result.truncated is .Some(true)
+            }
+            .Err(_) => assert false,
+        }
+        let whole = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.read(scan_scope.clone(), SC_PROJECT_A, "lines.txt", .None, .None)
+        }
+        match whole {
+            .Ok(result) => {
+                assert result.content is .Some("one\nsecond\n\nfourth")
+                assert result.end_line is .Some(4u64)
+                assert result.truncated is .Some(false)
+            }
+            .Err(_) => assert false,
+        }
+        let binary = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.read(scan_scope.clone(), SC_PROJECT_A, "image.png", .None, .None)
+        }
+        match binary {
+            .Ok(result) => {
+                assert result.binary is .Some(true)
+                assert result.bytes is .Some(2u64)
+                assert result.mime_hint is .Some("image/png")
+            }
+            .Err(_) => assert false,
+        }
+        let zero: Result<ScanRead, Error> = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.read(scan_scope.clone(), SC_PROJECT_A, "lines.txt", .Some(0u64), .None)
+        }
+        assert zero is .Err(.InvalidPath)
+        let directory: Result<ScanRead, Error> = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.read(scan_scope.clone(), SC_PROJECT_A, ".", .None, .None)
+        }
+        assert directory is .Err(.Forbidden)
+        let missing: Result<ScanRead, Error> = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.read(scan_scope.clone(), SC_PROJECT_A, "missing.txt", .None, .None)
+        }
+        assert missing is .Err(.NotFound)
+    }
+}
+
+test "scan: ls, find and grep truncate deterministically and honour options" {
+    provide { std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-scan-bounds")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let a = std.path.join(root.clone(), "a")
+        let b = std.path.join(root.clone(), "b")
+        std.sys.Fs.make_dir_all(a.clone())?
+        std.sys.Fs.make_dir_all(b.clone())?
+        sc_write(a.clone(), "b.txt", "before\nA.b\naXb\nend\n")?
+        sc_write(a.clone(), "a.txt", "first\nneedle\nthird\n")?
+        std.sys.Fs.make_dir_all(std.path.join(a.clone(), "src/deep"))?
+        sc_write(a.clone(), "src/good.rs", "fn good() {}\n")?
+        sc_write(a.clone(), "src/deep/more.rs", "fn more() {}\n")?
+        let scan_scope = sc_scope(SC_ATTEMPT)
+
+        let limited = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.ls(scan_scope.clone(), SC_PROJECT_A, ".", .Some(1u64))
+        }
+        match limited {
+            .Ok(result) => {
+                assert result.truncated
+                assert result.entries.len() == 1u64
+                assert result.entries[0u64].name == "a.txt"
+            }
+            .Err(_) => assert false,
+        }
+        let again = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.ls(scan_scope.clone(), SC_PROJECT_A, ".", .Some(1u64))
+        }
+        match again {
+            .Ok(result) => assert result.entries[0u64].name == "a.txt",
+            .Err(_) => assert false,
+        }
+
+        let deep = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.find(scan_scope.clone(), SC_PROJECT_A, ".", "src/**/*.rs", .None)
+        }
+        match deep {
+            .Ok(result) => {
+                assert result.files.len() == 2u64
+                assert result.files[0u64] == "src/deep/more.rs"
+                assert result.files[1u64] == "src/good.rs"
+            }
+            .Err(_) => assert false,
+        }
+        let base = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.find(scan_scope.clone(), SC_PROJECT_A, ".", "*.rs", .Some(1u64))
+        }
+        match base {
+            .Ok(result) => {
+                assert result.truncated
+                assert result.files.len() == 1u64
+                assert result.files[0u64] == "src/deep/more.rs"
+            }
+            .Err(_) => assert false,
+        }
+
+        let literal = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.grep(
+                scan_scope.clone(), SC_PROJECT_A, ".", "a.b", .Some("*.txt"),
+                true, true, .Some(1u64), .Some(10u64),
+            )
+        }
+        match literal {
+            .Ok(result) => {
+                assert result.total_shown == 1u64
+                assert result.matches[0u64].path == "b.txt"
+                assert result.matches[0u64].line == 2u64
+                assert result.matches[0u64].text == "A.b"
+                match result.matches[0u64].before {
+                    .Some(values) => {
+                        assert values.len() == 1u64
+                        assert values[0u64] == "before"
+                    }
+                    .None => assert false,
+                }
+                match result.matches[0u64].after {
+                    .Some(values) => {
+                        assert values.len() == 1u64
+                        assert values[0u64] == "aXb"
+                    }
+                    .None => assert false,
+                }
+            }
+            .Err(_) => assert false,
+        }
+        let regex = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.grep(
+                scan_scope.clone(), SC_PROJECT_A, "b.txt", "a.b", .None,
+                false, true, .None, .Some(1u64),
+            )
+        }
+        match regex {
+            .Ok(result) => {
+                assert result.total_shown == 1u64
+                assert result.truncated
+                assert result.matches[0u64].path == "b.txt"
+                assert result.matches[0u64].line == 2u64
+            }
+            .Err(_) => assert false,
+        }
+        let invalid = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.grep(
+                scan_scope.clone(), SC_PROJECT_A, ".", "(", .None,
+                false, false, .None, .None,
+            )
+        }
+        assert invalid is .Err(.InvalidPath)
+    }
+}

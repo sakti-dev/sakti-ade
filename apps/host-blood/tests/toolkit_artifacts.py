@@ -1,0 +1,57 @@
+"""Check a Rust-layout Code Mode artifact through the public Iroh route."""
+
+import sqlite3
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from host_inspection import get
+from projects_parity import DB_FILE, RustHost, iroh_host
+
+
+def run(host, probe, library, root):
+    data = root / "data"
+    data.mkdir(mode=0o700)
+    with RustHost(host, data):
+        pass
+
+    database = data / DB_FILE
+    contents = "a€水😀xyz".encode()
+    artifacts = data / "codemode-artifacts"
+    artifacts.mkdir(mode=0o700)
+    (artifacts / "fixture.txt").write_bytes(contents)
+    with sqlite3.connect(database) as db:
+        db.execute(
+            """INSERT INTO codemode_overflow_artifacts
+               (artifact_id, scope, conversation_id, turn_id, script_id,
+                relative_path, total_bytes, created_ms)
+               VALUES ('fixture', 'worker', 'chat', 'turn', NULL, 'fixture.txt', ?, 0)""",
+            (len(contents),),
+        )
+
+    config = {"SAKTI_BLOOD_DATA_DIR": str(data)}
+    base = "/v1/codemode/artifacts"
+    expected = {
+        "artifact_id": "fixture", "content": "水", "offset_bytes": 4,
+        "returned_bytes": 3, "total_bytes": len(contents), "truncated": True,
+    }
+    for _ in range(2):
+        with iroh_host(probe, library, database, plan_env=config) as (call, _):
+            assert get(call, f"{base}/fixture?offset=2&limit=5") == expected
+            assert get(call, f"{base}/missing", 404) == {"code": "artifact_not_found"}
+            assert get(call, f"{base}/fixture?limit=1&limit=2", 400) == {"code": "invalid_request"}
+
+    (artifacts / "fixture.txt").unlink()
+    outside = root / "outside.txt"
+    outside.write_bytes(contents)
+    (artifacts / "fixture.txt").symlink_to(outside)
+    with iroh_host(probe, library, database, plan_env=config) as (call, _):
+        assert get(call, f"{base}/fixture", 500) == {"code": "artifact_unavailable"}
+    print("Code Mode artifact Iroh passed: restart, UTF-8 slicing, and linked-file refusal")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 4:
+        raise SystemExit("usage: toolkit_artifacts.py HOST_BINARY PROBE_BINARY LIBHOST_BLOOD_SO")
+    with TemporaryDirectory(prefix="sakti-toolkit-artifacts-") as directory:
+        run(*(Path(arg).resolve() for arg in sys.argv[1:]), Path(directory))

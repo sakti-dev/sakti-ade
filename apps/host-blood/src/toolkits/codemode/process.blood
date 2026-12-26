@@ -22,7 +22,14 @@ priv fn exchange(mut child: std.sys.IoChild, script: Script) -> Outcome needs {
 } fails { RuntimeError } {
     let budget = deadline_in(script.timeout_ms)
     let code = std.json.encode(script.code)
-    let tools = std.json.encode(script.tools)
+    let catalog = catalog_of(script.tools.clone()) ?? fail RuntimeError.InvalidFrame
+    let tool_names = catalog.tools.clone()
+    if !tool_names.is_empty() {
+        if catalog.allows("tool_search") || catalog.allows("tool_call") { fail .InvalidFrame }
+        tool_names.push("tool_search")
+        tool_names.push("tool_call")
+    }
+    let tools = std.json.encode(tool_names.clone())
     let vm_timeout = script.timeout_ms
     send_frame(mut child, "{\"type\":\"eval\",\"code\":$code,\"tools\":$tools,\"timeout_ms\":$vm_timeout}")?
     let calls = calls_with_limit(limits_default().max_total_calls)
@@ -47,12 +54,36 @@ priv fn exchange(mut child: std.sys.IoChild, script: Script) -> Outcome needs {
             },
             .ToolCall { call_id, name, args_json } => {
                 let _ = calls.spend() ?? fail RuntimeError.InvalidFrame
-                if call_id != 1u64 || !script.tools.contains(name) { fail .InvalidFrame }
-                let reply = ToolDispatcher.invoke(script.scope, ToolCall { call_id, name, args_json })
+                if call_id != 1u64 || !tool_names.contains(name) { fail .InvalidFrame }
+                let reply = invoke_granted(catalog, script.scope, ToolCall { call_id, name, args_json })
                 if budget.expired() { fail .TimedOut }
                 send_frame(mut child, tool_result_frame(call_id, reply))?
                 pending.clear()
             },
         }
     }
+}
+
+priv fn invoke_granted(catalog: Catalog, scope: RunScope, call: ToolCall) -> ToolReply needs { ToolDispatcher } {
+    let invalid = ToolReply { ok: false, result_json: "{\"code\":\"invalid_request\"}" }
+    if call.name == "tool_search" {
+        let query = parse_tool_search_args(call.args_json) ?? return invalid
+        let matches = search(catalog, [], query) ?? return invalid
+        let names: Vec<str> = []
+        for tool in matches.view_of() { names.push(tool.name.clone()) }
+        let json = discovery_json(Catalog { tools: names }, matches.view_of(), []) ?? return invalid
+        return ToolReply { ok: true, result_json: json }
+    }
+    if call.name == "tool_call" {
+        let target = parse_tool_call_args(catalog, call.args_json) catch {
+            DiscoveryError.OutsideGrant { .. } => {
+                return ToolReply { ok: false, result_json: "{\"code\":\"unknown_tool\"}" }
+            },
+            _ => return invalid,
+        }
+        return ToolDispatcher.invoke(scope, ToolCall {
+            call_id: call.call_id, name: target.name, args_json: target.arguments_json,
+        })
+    }
+    ToolDispatcher.invoke(scope, call)
 }

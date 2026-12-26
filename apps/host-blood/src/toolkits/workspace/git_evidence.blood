@@ -1,0 +1,929 @@
+namespace host_blood.toolkits.workspace
+
+// Scoped, read-only Git evidence for Code Mode toolkits.
+//
+// The Rust reference is `apps/host/src/toolkits/workspace/git.rs` (the
+// read-only Git tool operations) with the role-level pinned-vs-worktree
+// split from `apps/host/src/toolkits/codemode/roles.rs`. The Host issues a
+// [[GitAccess]] grant after checking the active attempt and Project, so a
+// script cannot widen its reach by naming another Project or turning a
+// frozen review into a live worktree read.
+//
+// Every operation runs a fixed Git plumbing command with literal pathspecs,
+// no external diff/textconv drivers, no repository hooks, no lazy object
+// fetches, and a fixed environment. Live status/diff runs against a private
+// copy of the index so a read cannot mutate the checkout. Pinned grants use
+// only the reviewed commit object and never inspect the working tree. There
+// is no general Git command execution.
+
+/// The most bytes one diff, stat, or commit message field returns.
+pub const GIT_MAX_OUTPUT_BYTES: u64 = 262_144u64
+
+/// The most bytes one Git inventory or metadata query accepts.
+pub const GIT_MAX_INVENTORY_BYTES: u64 = 16_777_216u64
+
+/// The most bytes one pinned blob may have, matching the shared evidence bound.
+pub const GIT_MAX_BLOB_BYTES: u64 = 33_554_432u64
+
+/// The longest revision or path argument accepted.
+pub const GIT_MAX_ARG_BYTES: u64 = 1_024u64
+
+/// Default commit count for an unpinned history query.
+pub const GIT_DEFAULT_LOG_LIMIT: u64 = 20u64
+
+/// Largest commit count an unpinned history query returns.
+pub const GIT_MAX_LOG_LIMIT: u64 = 100u64
+
+priv const GE_GIT_TIMEOUT_NS: u64 = 12_000_000_000u64
+priv const GE_META_LIMIT: u64 = 8_192u64
+
+/// The Host-issued mount and review pin. The pin is an immutable full commit
+/// object ID, or nothing for a live worktree grant.
+pub struct EvidenceGrant {
+    pub mount: Mount,
+    pub pinned_commit: Option<str> = .None,
+}
+
+/// Resolve the active turn's grant for one Project. The Host checks attempt,
+/// Project membership, and role pinning before returning anything.
+pub service GitAccess {
+    fn grant(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> EvidenceGrant fails { Error }
+}
+
+@derive(std.Json)
+pub struct GitStatus {
+    pub branch: Option<str>,
+    pub head: Option<str>,
+    pub dirty: bool,
+    pub staged: Vec<str>,
+    pub unstaged: Vec<str>,
+    pub untracked: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct GitDiffResult {
+    pub diff: str,
+    pub stat: str,
+    pub truncated: bool,
+}
+
+@derive(std.Json)
+pub struct GitCommit {
+    pub oid: str,
+    pub short_oid: str,
+    pub author: str,
+    pub date: str,
+    pub subject: str,
+}
+
+@derive(std.Json)
+pub struct GitLogResult {
+    pub commits: Vec<GitCommit>,
+}
+
+@derive(std.Json)
+pub struct GitShowResult {
+    pub oid: str,
+    pub subject: str,
+    pub body: str,
+    pub diff: str,
+    pub truncated: bool,
+}
+
+@derive(std.Json)
+pub struct GitBranch {
+    pub name: str,
+    pub oid: str,
+    pub is_current: bool,
+}
+
+@derive(std.Json)
+pub struct GitBranchesResult {
+    pub current: Option<str>,
+    pub branches: Vec<GitBranch>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GitDiffRequest {
+    pub base: Option<str> = .None,
+    pub head: Option<str> = .None,
+    pub paths: Vec<str> = [],
+    pub path: Option<str> = .None,
+    pub stat_only: bool = false,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GitLogRequest {
+    pub rev: Option<str> = .None,
+    pub limit: Option<u64> = .None,
+    pub path: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GitShowRequest {
+    pub rev: Option<str> = .None,
+    pub path: Option<str> = .None,
+    pub stat_only: bool = false,
+}
+
+/// The read-only Git evidence service bound to the Host's granted mount.
+pub service GitEvidence {
+    fn status(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> GitStatus fails { Error }
+    fn diff(scope: host_blood.toolkits.codemode.RunScope, project_id: str, request: GitDiffRequest) -> GitDiffResult fails { Error }
+    fn log(scope: host_blood.toolkits.codemode.RunScope, project_id: str, request: GitLogRequest) -> GitLogResult fails { Error }
+    fn show(scope: host_blood.toolkits.codemode.RunScope, project_id: str, request: GitShowRequest) -> GitShowResult fails { Error }
+    fn branches(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> GitBranchesResult fails { Error }
+}
+
+/// Canonical name and accepted alias for each read-only Git tool. Discovery
+/// and invocation use the canonical dotted name; the underscore spelling is
+/// kept for historical Code Mode bindings.
+pub fn canonical_git_tool(name: str) -> Option<str> {
+    match name {
+        "git.status" | "git_status" => .Some("git.status"),
+        "git.diff" | "git_diff" => .Some("git.diff"),
+        "git.log" | "git_log" => .Some("git.log"),
+        "git.show" | "git_show" => .Some("git.show"),
+        "git.branches" | "git_branches" => .Some("git.branches"),
+        _ => .None,
+    }
+}
+
+pub fn git_tool_names() -> Vec<str> {
+    let names: Vec<str> = ["git.status", "git.diff", "git.log", "git.show", "git.branches"]
+    names
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GeProjectArgs {
+    pub project: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GeDiffArgs {
+    pub project: str,
+    pub base: Option<str> = .None,
+    pub head: Option<str> = .None,
+    pub paths: Vec<str> = [],
+    pub path: Option<str> = .None,
+    pub stat_only: bool = false,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GeLogArgs {
+    pub project: str,
+    pub rev: Option<str> = .None,
+    pub limit: Option<u64> = .None,
+    pub path: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GeShowArgs {
+    pub project: str,
+    pub rev: Option<str> = .None,
+    pub path: Option<str> = .None,
+    pub stat_only: bool = false,
+}
+
+/// The Code Mode dispatcher for the scoped Git tools. A name outside this
+/// binding is refused; the bridge independently refuses any name absent from
+/// the turn's granted catalog before a call reaches here.
+pub layer GitEvidenceTools: host_blood.toolkits.codemode.ToolDispatcher needs { GitEvidence } {
+    fn invoke(
+        scope: host_blood.toolkits.codemode.RunScope,
+        call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        let canonical: str = match canonical_git_tool(call.name) {
+            .Some(name) => name,
+            .None => return ge_refused("unknown_tool"),
+        }
+        match canonical {
+            "git.status" => {
+                let input = std.json.decode<GeProjectArgs>(call.args_json) ?? return ge_refused("invalid_request")
+                let value = GitEvidence.status(scope, input.project) catch {
+                    error => return ge_refused(Error.code(error)),
+                }
+                ge_ok(std.json.encode(value))
+            },
+            "git.diff" => {
+                let input = std.json.decode<GeDiffArgs>(call.args_json) ?? return ge_refused("invalid_request")
+                let request = GitDiffRequest {
+                    base: input.base, head: input.head, paths: input.paths,
+                    path: input.path, stat_only: input.stat_only,
+                }
+                let value = GitEvidence.diff(scope, input.project, request) catch {
+                    error => return ge_refused(Error.code(error)),
+                }
+                ge_ok(std.json.encode(value))
+            },
+            "git.log" => {
+                let input = std.json.decode<GeLogArgs>(call.args_json) ?? return ge_refused("invalid_request")
+                let request = GitLogRequest {
+                    rev: input.rev, limit: input.limit, path: input.path,
+                }
+                let value = GitEvidence.log(scope, input.project, request) catch {
+                    error => return ge_refused(Error.code(error)),
+                }
+                ge_ok(std.json.encode(value))
+            },
+            "git.show" => {
+                let input = std.json.decode<GeShowArgs>(call.args_json) ?? return ge_refused("invalid_request")
+                let request = GitShowRequest {
+                    rev: input.rev, path: input.path, stat_only: input.stat_only,
+                }
+                let value = GitEvidence.show(scope, input.project, request) catch {
+                    error => return ge_refused(Error.code(error)),
+                }
+                ge_ok(std.json.encode(value))
+            },
+            "git.branches" => {
+                let input = std.json.decode<GeProjectArgs>(call.args_json) ?? return ge_refused("invalid_request")
+                let value = GitEvidence.branches(scope, input.project) catch {
+                    error => return ge_refused(Error.code(error)),
+                }
+                ge_ok(std.json.encode(value))
+            },
+            _ => ge_refused("unknown_tool"),
+        }
+    }
+}
+
+priv fn ge_ok(value: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply { ok: true, result_json: value.clone() }
+}
+
+priv fn ge_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":${std.json.encode(code)}}" }
+}
+
+pub layer GitEvidence.Host: GitEvidence needs {
+    GitAccess, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    fn status(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> GitStatus fails { Error } {
+        let grant = GitAccess.grant(scope, project_id)?
+        let .Some(pin) = grant.pinned_commit else {
+            return ge_live_status(grant)?
+        }
+        ge_validate_pin(pin.clone())?
+        GitStatus {
+            branch: .None, head: .Some(pin.clone()), dirty: false,
+            staged: [], unstaged: [], untracked: [],
+        }
+    }
+
+    fn diff(scope: host_blood.toolkits.codemode.RunScope, project_id: str, request: GitDiffRequest) -> GitDiffResult fails { Error } {
+        let grant = GitAccess.grant(scope, project_id)?
+        let .Some(program) = ge_git_program() else { fail .Unavailable }
+        let root = ge_mount_root(grant.mount.clone())?
+        let git = GeGit { program: program, started: std.sys.Clock.now() }
+        let paths = ge_request_paths(request.paths, request.path)?
+        let pin = grant.pinned_commit.clone()
+        match pin {
+            .Some(pin) => {
+                ge_validate_pin(pin.clone())?
+                if request.base is .Some(base) {
+                    let _ = ge_verify_rev(git, root, base, .Some(pin.clone()))?
+                }
+                if request.head is .Some(head) {
+                    let _ = ge_verify_rev(git, root, head, .Some(pin.clone()))?
+                }
+                GitDiffResult { diff: "", stat: "", truncated: false }
+            },
+            .None => ge_live_diff(git, root, request, paths)?,
+        }
+    }
+
+    fn log(scope: host_blood.toolkits.codemode.RunScope, project_id: str, request: GitLogRequest) -> GitLogResult fails { Error } {
+        let grant = GitAccess.grant(scope, project_id)?
+        let .Some(program) = ge_git_program() else { fail .Unavailable }
+        let root = ge_mount_root(grant.mount.clone())?
+        let git = GeGit { program: program, started: std.sys.Clock.now() }
+        let paths = ge_request_paths([], request.path)?
+        let pin = grant.pinned_commit.clone()
+        let chosen = match request.rev {
+            .Some(rev) => rev,
+            .None => match pin {
+                .Some(pin) => pin,
+                .None => "HEAD",
+            },
+        }
+        let rev = ge_verify_rev(git, root, chosen, pin.clone())?
+        let n = match pin {
+            .Some(_) => std.num.min(request.limit ?? 1u64, 1u64),
+            .None => std.num.min(request.limit ?? GIT_DEFAULT_LOG_LIMIT, GIT_MAX_LOG_LIMIT),
+        }
+        if n == 0u64 {
+            return GitLogResult { commits: [] }
+        }
+        let args: Vec<str> = [
+            "log", "--no-notes", "--no-decorate", "--no-show-signature", "-z",
+            "--format=%H%x00%h%x00%an%x00%aI%x00%s",
+        ]
+        if pin is .Some(_) { args.push("--no-walk") }
+        args.push("-${n}")
+        args.push(rev)
+        ge_paths_after(mut args, paths)
+        let raw = ge_run_strict(git, root, args, GIT_MAX_INVENTORY_BYTES, .None, pin.clone())?
+        ge_parse_log(raw, pin)?
+    }
+
+    fn show(scope: host_blood.toolkits.codemode.RunScope, project_id: str, request: GitShowRequest) -> GitShowResult fails { Error } {
+        let grant = GitAccess.grant(scope, project_id)?
+        let .Some(program) = ge_git_program() else { fail .Unavailable }
+        let root = ge_mount_root(grant.mount.clone())?
+        let git = GeGit { program: program, started: std.sys.Clock.now() }
+        let paths = ge_request_paths([], request.path)?
+        let pin = grant.pinned_commit.clone()
+        let chosen = match request.rev {
+            .Some(rev) => rev,
+            .None => match pin {
+                .Some(pin) => pin,
+                .None => "HEAD",
+            },
+        }
+        let rev = ge_verify_rev(git, root, chosen, pin.clone())?
+        let info_args: Vec<str> = [
+            "show", "-s", "--no-notes", "--no-show-signature",
+            "--format=%s%x00%b", rev.clone(), "--",
+        ]
+        let info = ge_run_strict(git, root, info_args, GIT_MAX_INVENTORY_BYTES, .None, pin.clone())?
+        let split = match ge_find_byte(info.view_of(), 0u8) {
+            .Some(index) => index,
+            .None => fail .Unavailable,
+        }
+        let (subject, t1) = ge_bounded(info.view_of()[0..split], GIT_MAX_OUTPUT_BYTES)
+        let used = subject.len()
+        let body_limit = if used >= GIT_MAX_OUTPUT_BYTES { 0u64 } else { GIT_MAX_OUTPUT_BYTES - used }
+        let (body, t2) = ge_bounded(info.view_of()[split + 1u64..info.len()], body_limit)
+        let args: Vec<str> = []
+        if pin is .Some(_) {
+            let empty_args: Vec<str> = ["hash-object", "-t", "tree", "/dev/null"]
+            let empty_raw = ge_run_strict(git, root.clone(), empty_args, 128u64, .None, pin.clone())?
+            let empty = match ge_trim_newline(ge_lossy(empty_raw)) {
+                .Some(value) => value,
+                .None => fail .Unavailable,
+            }
+            args.push("diff")
+            args.push(empty)
+            args.push(rev.clone())
+        } else {
+            args.push("show")
+            args.push("--format=")
+            args.push(rev.clone())
+        }
+        args.push("--no-ext-diff")
+        args.push("--no-textconv")
+        args.push("--no-renames")
+        args.push("--ignore-submodules=all")
+        args.push("--no-color")
+        if pin is .None { args.push("--no-notes") }
+        if request.stat_only { args.push("--stat") }
+        ge_paths_after(mut args, paths)
+        let used_all = subject.len() + body.len()
+        let diff_limit = if used_all >= GIT_MAX_OUTPUT_BYTES { 0u64 } else { GIT_MAX_OUTPUT_BYTES - used_all }
+        let (diff, t3) = ge_preview(git, root, args, diff_limit, .None, pin.clone())?
+        GitShowResult {
+            oid: rev, subject: subject, body: ge_trim_end_ascii(body),
+            diff: diff, truncated: t1 || t2 || t3,
+        }
+    }
+
+    fn branches(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> GitBranchesResult fails { Error } {
+        let grant = GitAccess.grant(scope, project_id)?
+        let .Some(program) = ge_git_program() else { fail .Unavailable }
+        let root = ge_mount_root(grant.mount.clone())?
+        let git = GeGit { program: program, started: std.sys.Clock.now() }
+        if grant.pinned_commit is .Some(pin) {
+            ge_validate_pin(pin.clone())?
+            return GitBranchesResult { current: .None, branches: [] }
+        }
+        let current = ge_current_branch(git, root.clone())
+        let args: Vec<str> = [
+            "for-each-ref", "--format=%(refname:strip=2)%00%(objectname)", "refs/heads/",
+        ]
+        let raw = ge_run_strict(git, root, args, GIT_MAX_INVENTORY_BYTES, .None, .None)?
+        ge_parse_branches(raw, current)?
+    }
+}
+
+priv struct GeGit {
+    pub program: str,
+    pub started: u64,
+}
+
+/// Prepare one live checkout read: verify the granted root and copy the index
+/// into a private scratch file so status/diff never write the real index.
+priv struct GeLive {
+    pub git: GeGit,
+    pub root: str,
+    pub scratch: str,
+    pub index: str,
+    pub head: Option<str>,
+}
+
+priv fn ge_live_status(grant: EvidenceGrant) -> GitStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    let .Some(program) = ge_git_program() else { fail .Unavailable }
+    let root = ge_mount_root(grant.mount)?
+    let git = GeGit { program: program, started: std.sys.Clock.now() }
+    let live = ge_live(git, root)?
+    defer ge_discard(live.scratch.clone())
+    let args: Vec<str> = [
+        "status", "--porcelain=v1", "-z", "--untracked-files=all",
+        "--no-renames", "--ignore-submodules=all",
+    ]
+    let raw = ge_run_strict(live.git, live.root.clone(), args, GIT_MAX_INVENTORY_BYTES, .Some(live.index.clone()), .None)?
+    let staged: Vec<str> = []
+    let unstaged: Vec<str> = []
+    let untracked: Vec<str> = []
+    let data = raw.view_of()
+    let offset = 0u64
+    loop {
+        if offset >= data.len() { break }
+        let end = match ge_find_byte(data[offset..data.len()], 0u8) {
+            .Some(found) => offset + found,
+            .None => data.len(),
+        }
+        let row = data[offset..end]
+        offset = end + 1u64
+        if row.len() < 4u64 { fail .Unavailable }
+        let path = ge_lossy_slice(row[3..row.len()])
+        if row[0] == 63u8 && row[1] == 63u8 && row[2] == 32u8 {
+            untracked.push(path)
+            continue
+        }
+        if row[0] != 32u8 { staged.push(path.clone()) }
+        if row[1] != 32u8 { unstaged.push(path) }
+    }
+    let branch = ge_current_branch(live.git, live.root.clone())
+    GitStatus {
+        branch: branch, head: live.head.clone(),
+        dirty: !(staged.is_empty() && unstaged.is_empty() && untracked.is_empty()),
+        staged: staged, unstaged: unstaged, untracked: untracked,
+    }
+}
+
+priv fn ge_live_diff(git: GeGit, root: str, request: GitDiffRequest, paths: Vec<str>) -> GitDiffResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    let base: Option<str> = match request.base {
+        .Some(value) => {
+            let verified = ge_verify_rev(git, root.clone(), value, .None)?
+            .Some(verified)
+        },
+        .None => .None,
+    }
+    let end: Option<str> = match request.head {
+        .Some(value) => {
+            let verified = ge_verify_rev(git, root.clone(), value, .None)?
+            .Some(verified)
+        },
+        .None => .None,
+    }
+    let live = ge_live(git, root)?
+    defer ge_discard(live.scratch.clone())
+    let args: Vec<str> = [
+        "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all",
+        "--no-renames", "--no-color",
+    ]
+    if end is .Some(_) && base is .None {
+        match live.head {
+            .Some(head) => args.push(head),
+            .None => fail .Unavailable,
+        }
+    }
+    if base is .Some(value) { args.push(value) }
+    if end is .Some(value) { args.push(value) }
+    let stats: Vec<str> = []
+    for value in args.view_of() { stats.push(value.clone()) }
+    stats.push("--stat")
+    ge_paths_after(mut stats, paths.clone())
+    ge_paths_after(mut args, paths)
+    let index: Option<str> = .Some(live.index.clone())
+    let (stat, tr) = ge_preview(live.git, live.root.clone(), stats, GIT_MAX_OUTPUT_BYTES, index.clone(), .None)?
+    let (diff, cut) = if request.stat_only {
+        ("", false)
+    } else {
+        let room = if stat.len() >= GIT_MAX_OUTPUT_BYTES { 0u64 } else { GIT_MAX_OUTPUT_BYTES - stat.len() }
+        ge_preview(live.git, live.root.clone(), args, room, index, .None)?
+    }
+    GitDiffResult { diff: diff, stat: stat, truncated: tr || cut }
+}
+
+priv fn ge_live(git: GeGit, root: str) -> GeLive needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    let head: Option<str> = match try ge_verify_rev(git, root.clone(), "HEAD", .None) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+    let index_args: Vec<str> = [
+        "rev-parse", "--path-format=absolute", "--git-path", "index",
+    ]
+    let index_raw = ge_run_strict(git, root.clone(), index_args, GE_META_LIMIT, .None, .None)?
+    let index_path = match ge_trim_newline(ge_lossy(index_raw)) {
+        .Some(value) => value,
+        .None => fail .Unavailable,
+    }
+    let shared_args: Vec<str> = [
+        "rev-parse", "--path-format=absolute", "--shared-index-path",
+    ]
+    let shared: Option<str> = match try ge_run_strict(git, root.clone(), shared_args, GE_META_LIMIT, .None, .None) {
+        .Ok(raw) => ge_trim_newline(ge_lossy(raw)),
+        .Err(_) => .None,
+    }
+    let scratch = match ge_scratch_dir() {
+        .Some(dir) => dir,
+        .None => fail .Unavailable,
+    }
+    let target = std.path.join(scratch.clone(), "index")
+    match try ge_copy_index(index_path, target.clone()) {
+        .Ok(_) => (),
+        .Err(error) => {
+            let _ = ge_discard(scratch.clone())
+            fail error
+        },
+    }
+    match shared {
+        .Some(path) => {
+            if !path.is_empty() {
+                let name = ge_basename(path.clone())
+                let valid_name = name.starts_with("sharedindex.") && ge_full_oid(name[12..name.len()].clone())
+                if !valid_name {
+                    let _ = ge_discard(scratch.clone())
+                    fail .Unavailable
+                }
+                match try ge_copy_index(path, std.path.join(scratch.clone(), name)) {
+                    .Ok(_) => (),
+                    .Err(error) => {
+                        let _ = ge_discard(scratch.clone())
+                        fail error
+                    },
+                }
+            }
+        },
+        .None => (),
+    }
+    GeLive { git: git.clone(), root: root.clone(), scratch: scratch, index: target, head: head.clone() }
+}
+
+priv fn ge_copy_index(source: str, target: str) needs { std.sys.Fs } fails { Error } {
+    let stat = match try std.sys.Fs.lstat(source) {
+        .Ok(value) => value,
+        .Err(error) => match error.kind {
+            .NotFound => return (),
+            _ => fail .Unavailable,
+        },
+    }
+    if stat.kind != .File { fail .Unavailable }
+    if stat.len > GIT_MAX_INVENTORY_BYTES { fail .LimitExceeded }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(source, GIT_MAX_INVENTORY_BYTES + 1u64) catch {
+        _ => fail .Unavailable,
+    }
+    if bytes.len() > GIT_MAX_INVENTORY_BYTES { fail .LimitExceeded }
+    std.sys.Fs.write(target, bytes.into_vec()) catch {
+        _ => fail .Unavailable,
+    }
+    ()
+}
+
+priv fn ge_mount_root(mount: Mount) -> str needs { std.sys.Fs } fails { Error } {
+    let root = std.path.resolve(mount.worktree_root) catch {
+        _ => fail .Unavailable,
+    }
+    let stat = match try std.sys.Fs.lstat(root.clone()) {
+        .Ok(value) => value,
+        .Err(_) => fail .Unavailable,
+    }
+    if stat.kind != .Dir { fail .Unavailable }
+    root
+}
+
+priv fn ge_validate_pin(pin: str) fails { Error } {
+    if !ge_full_oid(pin) { fail .Unavailable }
+    ()
+}
+
+priv fn ge_request_paths(paths: Vec<str>, single: Option<str>) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    for path in paths.view_of() {
+        match relative_path(path) {
+            .Some(clean) => out.push(clean),
+            .None => fail .InvalidPath,
+        }
+    }
+    match single {
+        .Some(value) => match relative_path(value) {
+            .Some(clean) => out.push(clean),
+            .None => fail .InvalidPath,
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn ge_paths_after(mut args: Vec<str>, paths: Vec<str>) {
+    args.push("--")
+    for path in paths.view_of() { args.push(path.clone()) }
+}
+
+priv fn ge_verify_rev(git: GeGit, root: str, value: str, pin: Option<str>) -> str needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if value.is_empty() || value.len() > GIT_MAX_ARG_BYTES || value.byte(0) == 45u8 || ge_has_control(value) {
+        fail .InvalidPath
+    }
+    match pin {
+        .Some(expected) => {
+            if value == expected { return value.clone() }
+            fail .Forbidden
+        },
+        .None => {
+            let args: Vec<str> = [
+                "rev-parse", "--verify", "--end-of-options", "${value}^{commit}",
+            ]
+            let raw = ge_run_strict(git, root, args, GE_META_LIMIT, .None, .None)?
+            let oid = match ge_trim_newline(ge_lossy(raw)) {
+                .Some(text) => text,
+                .None => fail .Unavailable,
+            }
+            if !ge_full_oid(oid.clone()) { fail .Unavailable }
+            oid
+        },
+    }
+}
+
+priv fn ge_current_branch(git: GeGit, root: str) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let args: Vec<str> = ["symbolic-ref", "--quiet", "--short", "HEAD"]
+    match try ge_run_strict(git, root, args, GE_META_LIMIT, .None, .None) {
+        .Ok(raw) => ge_trim_newline(ge_lossy(raw)),
+        .Err(_) => .None,
+    }
+}
+
+priv fn ge_parse_branches(raw: Vec<u8>, current: Option<str>) -> GitBranchesResult fails { Error } {
+    let text = ge_lossy(raw)
+    let branches: Vec<GitBranch> = []
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        let split = match ge_find_byte(std.bytes.of_str(line.clone()).view_of(), 0u8) {
+            .Some(index) => index,
+            .None => fail .Unavailable,
+        }
+        let name = line[0..split].clone()
+        let oid = line[split + 1u64..line.len()].clone()
+        let is_current = match current {
+            .Some(value) => value == name,
+            .None => false,
+        }
+        branches.push(GitBranch { name: name, oid: oid, is_current: is_current })
+    }
+    GitBranchesResult { current: current.clone(), branches: branches }
+}
+
+priv fn ge_parse_log(raw: Vec<u8>, pin: Option<str>) -> GitLogResult fails { Error } {
+    let text = ge_lossy(raw)
+    if text.is_empty() { return GitLogResult { commits: [] } }
+    let trimmed = if text.ends_with("\0") { text[0..text.len() - 1u64].clone() } else { text }
+    let fields = trimmed.split("\0")
+    if fields.len() % 5u64 != 0u64 { fail .Unavailable }
+    let commits: Vec<GitCommit> = []
+    let offset = 0u64
+    while offset < fields.len() {
+        let oid = fields[offset].clone()
+        let short_oid = fields[offset + 1u64].clone()
+        let author = fields[offset + 2u64].clone()
+        let date = fields[offset + 3u64].clone()
+        let subject = fields[offset + 4u64].clone()
+        if pin is .Some(expected) && expected != oid { fail .Forbidden }
+        commits.push(GitCommit {
+            oid: oid, short_oid: short_oid, author: author, date: date, subject: subject,
+        })
+        offset += 5u64
+    }
+    GitLogResult { commits: commits }
+}
+
+priv fn ge_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? return .None
+    for dir in std.path.split_paths(path) {
+        if std.path.is_abs(dir) {
+            let candidate = std.path.join(dir, "git")
+            let resolved = std.path.resolve(candidate) ?? continue
+            let stat = std.sys.Fs.lstat(resolved.clone()) ?? continue
+            if stat.kind is .File { return .Some(resolved) }
+        }
+    }
+    .None
+}
+
+priv fn ge_env(git: GeGit, index: Option<str>, attr_source: Option<str>) -> Vec<str> {
+    let env: Vec<str> = []
+    env.push("LC_ALL=C")
+    env.push("PATH=/dev/null")
+    env.push("GIT_EXEC_PATH=/dev/null")
+    env.push("GIT_CONFIG_NOSYSTEM=1")
+    env.push("GIT_CONFIG_GLOBAL=/dev/null")
+    env.push("GIT_ATTR_NOSYSTEM=1")
+    env.push("GIT_OPTIONAL_LOCKS=0")
+    env.push("GIT_ALLOW_PROTOCOL=")
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("GIT_NO_LAZY_FETCH=1")
+    env.push("GIT_NO_REPLACE_OBJECTS=1")
+    env.push("GIT_LITERAL_PATHSPECS=1")
+    match index {
+        .Some(path) => env.push("GIT_INDEX_FILE=${path}"),
+        .None => (),
+    }
+    match attr_source {
+        .Some(source) => env.push("GIT_ATTR_SOURCE=${source}"),
+        .None => (),
+    }
+    let _ = git
+    env
+}
+
+priv fn ge_guards(git: GeGit, mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "--no-lazy-fetch")
+    std.sys.arg(mut cmd, "--no-replace-objects")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.allow=never")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "maintenance.auto=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "gc.auto=0")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "submodule.recurse=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.attributesFile=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.excludesFile=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.quotePath=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "diff.renames=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "log.showSignature=false")
+    std.sys.arg(mut cmd, "--literal-pathspecs")
+    let _ = git
+}
+
+priv fn ge_run_strict(
+    git: GeGit,
+    where: str,
+    args: Vec<str>,
+    limit: u64,
+    index: Option<str>,
+    attr_source: Option<str>,
+) -> Vec<u8> needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let elapsed = std.sys.Clock.now() - git.started
+    if elapsed >= GE_GIT_TIMEOUT_NS { fail .Unavailable }
+    let cmd = std.sys.command(git.program.clone())
+    ge_guards(git, mut cmd)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, where)
+    for value in args.view_of() { std.sys.arg(mut cmd, value.clone()) }
+    cmd.env = .Some(ge_env(git, index, attr_source))
+    std.sys.timeout(mut cmd, GE_GIT_TIMEOUT_NS - elapsed)
+    let out = std.sys.run_bytes(cmd, limit) ?? fail .Unavailable
+    if out.timed_out || out.truncated || out.spawn is .Some(_) { fail .Unavailable }
+    let ok = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !ok { fail .Unavailable }
+    out.stdout.clone()
+}
+
+priv fn ge_preview(
+    git: GeGit,
+    where: str,
+    args: Vec<str>,
+    limit: u64,
+    index: Option<str>,
+    attr_source: Option<str>,
+) -> (str, bool) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let elapsed = std.sys.Clock.now() - git.started
+    if elapsed >= GE_GIT_TIMEOUT_NS { fail .Unavailable }
+    let cmd = std.sys.command(git.program.clone())
+    ge_guards(git, mut cmd)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, where)
+    for value in args.view_of() { std.sys.arg(mut cmd, value.clone()) }
+    cmd.env = .Some(ge_env(git, index, attr_source))
+    std.sys.timeout(mut cmd, GE_GIT_TIMEOUT_NS - elapsed)
+    let read_limit = if limit == 0u64 { 1u64 } else { limit + 1u64 }
+    let out = std.sys.run_bytes(cmd, read_limit) ?? fail .Unavailable
+    if out.timed_out || out.spawn is .Some(_) { fail .Unavailable }
+    let ok = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !out.truncated && !ok { fail .Unavailable }
+    let (text, cut) = ge_bounded(out.stdout.view_of(), limit)
+    (text, cut)
+}
+
+priv fn ge_discard(dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn ge_scratch_dir() -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    loop (attempt: u64 = 0) {
+        if attempt == 8u64 { return .None }
+        let dir = std.path.join(base, "sakti-git-evidence-${pid}-${now}-${attempt}")
+        let made = try {
+            std.sys.Fs.create_dir_mode(dir.clone(), 0o700)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if made { return .Some(dir) }
+        continue(attempt + 1u64)
+    }
+}
+
+priv fn ge_bounded(data: [u8], limit: u64) -> (str, bool) {
+    let n = std.num.min(data.len(), limit)
+    let text = std.text.from_utf8_lossy(data[0..n])
+    let cut = n < data.len() || text.len() > limit
+    let end = text.floor_char_boundary(std.num.min(text.len(), limit))
+    (text[0..end].clone(), cut)
+}
+
+priv fn ge_lossy(raw: Vec<u8>) -> str {
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+priv fn ge_lossy_slice(bytes: [u8]) -> str {
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn ge_trim_newline(text: str) -> Option<str> {
+    if !text.ends_with("\n") { return .None }
+    .Some(text[0..text.len() - 1u64].clone())
+}
+
+priv fn ge_trim_end_ascii(text: str) -> str {
+    let end = text.len()
+    loop {
+        if end == 0u64 { break }
+        let byte = text.byte(end - 1u64)
+        if byte == 32u8 || byte == 9u8 || byte == 10u8 || byte == 13u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    text[0..end].clone()
+}
+
+priv fn ge_find_byte(data: [u8], needle: u8) -> Option<u64> {
+    for index in 0..data.len() {
+        if data[index] == needle { return .Some(index) }
+    }
+    .None
+}
+
+priv fn ge_basename(path: str) -> str {
+    let last = 0u64
+    for index in 0..path.len() {
+        if path.byte(index) == 47u8 { last = index + 1u64 }
+    }
+    path[last..path.len()].clone()
+}
+
+priv fn ge_full_oid(text: str) -> bool {
+    let n = text.len()
+    if n != 40u64 && n != 64u64 { return false }
+    for index in 0..n {
+        let byte = text.byte(index)
+        let digit = byte >= 48u8 && byte <= 57u8
+        let lower = byte >= 97u8 && byte <= 102u8
+        if !digit && !lower { return false }
+    }
+    true
+}
+
+priv fn ge_has_control(text: str) -> bool {
+    for index in 0..text.len() {
+        let byte = text.byte(index)
+        if byte < 32u8 || byte == 127u8 { return true }
+    }
+    false
+}

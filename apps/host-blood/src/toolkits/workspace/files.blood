@@ -173,7 +173,7 @@ pub layer Files.Host: Files needs { Access, std.sys.Fs } {
 ///
 /// `lstat` is the whole point: a symbolic link answers [`std.sys.FileKind.Symlink`] instead of
 /// its target, so a replaced entry is refused rather than silently followed.
-priv fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Error } {
+pub fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Error } {
     match try std.sys.Fs.lstat(path) {
         .Ok(stat) => .Some(stat),
         .Err(error) => match error.kind {
@@ -185,7 +185,7 @@ priv fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { 
 }
 
 /// Read one already-resolved path as UTF-8 text within `limit` bytes.
-priv fn read_bounded(path: str, limit: u64) -> str needs { std.sys.Fs } fails { Error } {
+pub fn read_bounded(path: str, limit: u64) -> str needs { std.sys.Fs } fails { Error } {
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit) catch {
         std.sys.IoError { kind: .NotFound, .. } => fail .NotFound,
         std.sys.IoError { kind: .Denied, .. } => fail .Forbidden,

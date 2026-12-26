@@ -1,0 +1,93 @@
+namespace host_blood
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WorkerReadArgs {
+    pub project: Option<str> = .None,
+    pub path: str,
+    pub offset: Option<u64> = .None,
+    pub limit: Option<u64> = .None,
+    pub format: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WorkerListArgs {
+    pub project: Option<str> = .None,
+    pub path: str = ".",
+    pub limit: Option<u64> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WorkerFindArgs {
+    pub project: Option<str> = .None,
+    pub path: str = ".",
+    pub pattern: str,
+    pub limit: Option<u64> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WorkerGrepArgs {
+    pub project: Option<str> = .None,
+    pub path: str = ".",
+    pub pattern: str,
+    pub glob: Option<str> = .None,
+    pub literal: bool = false,
+    pub ignore_case: bool = false,
+    pub context: Option<u64> = .None,
+    pub limit: Option<u64> = .None,
+}
+
+priv fn worker_scan_tool_names() -> Vec<str> {
+    ["read", "ls", "find", "grep"]
+}
+
+priv fn worker_scan_error(code: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":${std.json.encode(code)}}" }
+}
+
+priv fn worker_scan_call(
+    scope: host_blood.toolkits.codemode.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+) -> str needs { host_blood.toolkits.workspace.Scan, host_blood.toolkits.codemode.ToolkitAuthority } fails {
+    host_blood.toolkits.workspace.Error,
+} {
+    let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(scope) ?? fail .Forbidden
+    let .Some(assigned) = binding.project_ids.get_view(0) else { fail .Forbidden }
+    let project = assigned.clone()
+    match call.name {
+        "read" => {
+            let args = std.json.decode<WorkerReadArgs>(call.args_json) ?? fail .InvalidPath
+            if args.format.is_some() && args.format != .Some("raw") { fail .InvalidPath }
+            std.json.encode(host_blood.toolkits.workspace.Scan.read(scope, args.project ?? project, args.path, args.offset, args.limit)?)
+        },
+        "ls" => {
+            let args = std.json.decode<WorkerListArgs>(call.args_json) ?? fail .InvalidPath
+            std.json.encode(host_blood.toolkits.workspace.Scan.ls(scope, args.project ?? project, args.path, args.limit)?)
+        },
+        "find" => {
+            let args = std.json.decode<WorkerFindArgs>(call.args_json) ?? fail .InvalidPath
+            std.json.encode(host_blood.toolkits.workspace.Scan.find(scope, args.project ?? project, args.path, args.pattern, args.limit)?)
+        },
+        "grep" => {
+            let args = std.json.decode<WorkerGrepArgs>(call.args_json) ?? fail .InvalidPath
+            std.json.encode(host_blood.toolkits.workspace.Scan.grep(
+                scope, args.project ?? project, args.path, args.pattern,
+                args.glob, args.literal, args.ignore_case, args.context, args.limit,
+            )?)
+        },
+        _ => fail .InvalidPath,
+    }
+}
+
+priv fn worker_scan_tool(
+    scope: host_blood.toolkits.codemode.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+) -> host_blood.toolkits.codemode.ToolReply needs { host_blood.toolkits.workspace.Scan, host_blood.toolkits.codemode.ToolkitAuthority } {
+    let result = worker_scan_call(scope, call) catch {
+        error => return worker_scan_error(host_blood.toolkits.workspace.Error.code(error)),
+    }
+    host_blood.toolkits.codemode.ToolReply { ok: true, result_json: result }
+}

@@ -77,6 +77,10 @@ entries record their results at the time of the wave.
   Rust-written `wi_current` row. The current retry command operates
   on Blood-owned single- and multi-Project integration state.
   Verify adoption and retry with the original attempt and Git pins.
+- [ ] Inherit captured Specification references and verification-check
+  snapshots on a later Markdown-only revision. Verify that a plain
+  save preserves the prior evidence and an explicit empty reference
+  list clears it through the referenced-revision route.
 - [ ] Plan and Mission composer permission settings and Code Mode
   approval decisions outside Worker tool dispatch. Verify mode
   persistence, role scope, stale approval refusal and exact replay.
@@ -101,6 +105,8 @@ entries record their results at the time of the wave.
   - [ ] Workspace and evidence tools, including scan, Git, Bash,
     web fetch and CodeDB. Compare available operations and verify
     Project/Worktree scope and permission handling.
+    Extend scan coverage to hashline reads and Rust-compatible regex,
+    and wire pinned Git and scan evidence for the applicable roles.
   - [ ] Code Mode approvals, artifacts, assessment and turn
     supervision. Verify allowed, refused, interrupted and replayed
     operations with fake ACP.

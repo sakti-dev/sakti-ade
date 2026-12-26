@@ -956,7 +956,50 @@ in-place starter. The parent owns the integrated E2E.
 - The integrated package passed all 521 Blood tests. The Mission
   Commands wave is verified for the new routes, with structured
   approval and retry of Rust-owned integrations still tracked.
+- The final lane handoffs match the committed revision. The failing
+  reference fixture needed a Git `PATH` in the test environment.
+  Markdown-only Specification saves still need to inherit references
+  and check snapshots, now tracked in the port map.
 - Full Toolkit parity takes priority for the next wave. The
   [Toolkit checklist](MAP.md#open-acceptance-checklist) now names
   the Rust tool families and the role, dispatch and recovery
   acceptance needed to close them.
+
+## Toolkit parity
+
+- The [wave briefs](briefs/toolkit-parity/README.md) start from
+  Mission Commands commit `e8c4ed8e` and identify the first four
+  lanes. The port map tracks the remaining Toolkit families.
+- The Forge-backed `ba.py --rustc` run emitted the discovery
+  selector with zero blocked functions and diagnostics. The
+  generated package and the in-place starter passed `blood check`.
+- All four lanes were dispatched to Pi DeepSeek. The parent runs
+  the headless Toolkit baseline and integrated acceptance.
+- The pre-wave `plan_to_delivery.py --toolkits` baseline passed
+  with the Mission Commands library. It reached Merge and restart
+  with fake ACP and verified script cleanup and pinned skill receipts.
+- An isolated build with live discovery integration passed the
+  eight catalog/discovery tests and the Toolkit E2E. The fake
+  Worker searches its grant, uses `tool_call` to read an allowed
+  file and receives a refusal for an ungranted Specify tool before
+  the delivery completes. Full declaration metadata is still open.
+- The Code Mode artifact read route is wired using the
+  descriptor-relative reader. The lane's five focused tests
+  passed. The isolated public Iroh scenario used the shared
+  Rust schema and verified byte-bounded UTF-8 slicing after
+  restart, missing artifacts, malformed queries, and linked-file
+  refusal. Blood-owned overflow
+  artifact creation remains part of the turn supervision port.
+- The Git evidence lane passed three focused tests covering pinned
+  and live Worktrees. The parent mounted the tools on the Full
+  Access Worker dispatcher, where each call rechecks the current
+  generation and Project authority. The rebuilt shared package
+  passed the artifact and Toolkit Iroh scenarios together. A fake
+  ACP Worker read Git status in its own Worktree and was refused
+  access to the other Project. Pinned role bindings remain open.
+- Workspace scan is live for Full Access Workers. The fake ACP
+  scenario exercised raw line pagination, ls, find, grep and
+  cross-Project refusal before Merge. All 536 Blood tests passed,
+  and the rebuilt shared library passed both Toolkit Iroh and
+  Code Mode artifact acceptance. Hashline reads, full Rust regex
+  behavior and the remaining role bindings stay in the port map.

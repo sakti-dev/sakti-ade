@@ -1,0 +1,135 @@
+namespace host_blood
+
+// Wire tests for the Code Mode artifact read route over a disposable migrated
+// database and private artifact directory.
+
+priv const CAW_SCHEMA: str = """
+CREATE TABLE codemode_overflow_artifacts (
+    artifact_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    script_id TEXT,
+    relative_path TEXT NOT NULL,
+    total_bytes INTEGER NOT NULL CHECK(total_bytes >= 0),
+    created_ms INTEGER NOT NULL CHECK(created_ms >= 0)
+) STRICT;
+"""
+
+@derive(std.Json)
+priv struct CawSliceReply {
+    pub status: u16,
+    pub body: host_blood.toolkits.codemode.CodemodeOverflowSlice,
+}
+
+@derive(std.Json)
+priv struct CawErrorReply {
+    pub status: u16,
+    pub body: CawErrorBody,
+}
+
+@derive(std.Json)
+priv struct CawErrorBody {
+    pub code: str,
+}
+
+priv fn caw_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv const CAW_INSERT: str = """
+INSERT INTO codemode_overflow_artifacts(artifact_id,scope,conversation_id,turn_id,script_id,relative_path,total_bytes,created_ms)
+VALUES('one','worker','chat','turn',NULL,'one.txt',14,3)
+"""
+
+priv fn caw_fixture(temp: std.test.TempDir) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let root = std.path.join(temp.path(), "data")
+    std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+    let database = std.path.join(root.clone(), "host.sqlite3")
+    std.sys.write_text(database.clone(), "")?
+    caw_exec(database.clone(), CAW_SCHEMA)?
+    caw_exec(database, CAW_INSERT)?
+    let directory = std.path.join(root.clone(), "codemode-artifacts")
+    std.sys.Fs.create_dir_mode(directory.clone(), 0o700)?
+    std.sys.write_text(std.path.join(directory, "one.txt"), "a€水😀xyz")?
+    root
+}
+
+priv fn caw_dispatch(method: str, path: str) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc,
+} {
+    codemode_artifacts_route(IrohRoute { method: method.clone(), path: path.clone() })
+}
+
+test "artifact route reads a slice, honors strict queries, and refuses invalid or missing paths" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("artifacts-wire")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = caw_fixture(temp)?
+        std.sys.Env.Test.set("SAKTI_BLOOD_DATA_DIR", root)
+
+        let reply = caw_dispatch("GET", "/v1/codemode/artifacts/one?offset=2&limit=5") ?? assert false
+        let decoded = std.json.decode<CawSliceReply>(reply)?
+        assert decoded.status == 200
+        assert decoded.body.content == "水"
+        assert decoded.body.offset_bytes == 4u64
+        assert decoded.body.returned_bytes == 3u64
+        assert decoded.body.total_bytes == 14u64
+        assert decoded.body.truncated
+
+        let encoded = caw_dispatch("GET", "/v1/codemode/artifacts/%6Fne") ?? assert false
+        let encoded_reply = std.json.decode<CawSliceReply>(encoded)?
+        assert encoded_reply.status == 200
+        assert encoded_reply.body.content == "a€水😀xyz"
+
+        let missing = caw_dispatch("GET", "/v1/codemode/artifacts/missing") ?? assert false
+        assert missing == iroh_error(404, "artifact_not_found")
+        let invalid = caw_dispatch("GET", "/v1/codemode/artifacts/invalid!") ?? assert false
+        assert invalid == iroh_error(400, "invalid_request")
+        let encoded_escape = caw_dispatch("GET", "/v1/codemode/artifacts/%2e%2e%2fescape") ?? assert false
+        assert encoded_escape == iroh_error(400, "invalid_request")
+        let negative = caw_dispatch("GET", "/v1/codemode/artifacts/one?limit=-1") ?? assert false
+        assert negative == iroh_error(400, "invalid_request")
+        let unknown_field = caw_dispatch("GET", "/v1/codemode/artifacts/one?offset=0&other=1") ?? assert false
+        assert unknown_field == iroh_error(400, "invalid_request")
+        let duplicate = caw_dispatch("GET", "/v1/codemode/artifacts/one?offset=0&offset=1") ?? assert false
+        assert duplicate == iroh_error(400, "invalid_request")
+        let empty_query = caw_dispatch("GET", "/v1/codemode/artifacts/one?") ?? assert false
+        let empty_reply = std.json.decode<CawSliceReply>(empty_query)?
+        assert empty_reply.status == 200
+        assert empty_reply.body.content == "a€水😀xyz"
+
+        let post = caw_dispatch("POST", "/v1/codemode/artifacts/one") ?? assert false
+        assert post == iroh_error(405, "method_not_allowed")
+        assert caw_dispatch("GET", "/v1/codemode/artifacts/one/extra") is .None
+        assert caw_dispatch("GET", "/v1/codemode/artifacts/") is .None
+
+        std.sys.Env.Test.unset("SAKTI_BLOOD_DATA_DIR")
+        let unavailable = caw_dispatch("GET", "/v1/codemode/artifacts/one") ?? assert false
+        assert unavailable == iroh_error(503, "store_unavailable")
+    }
+}
+
+test "artifact route returns 500 for a malformed stored path or foreign artifact directory" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("artifacts-wire-refuse")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = caw_fixture(temp)?
+        std.sys.Env.Test.set("SAKTI_BLOOD_DATA_DIR", root.clone())
+
+        let database = std.path.join(root.clone(), "host.sqlite3")
+        caw_exec(database.clone(), "UPDATE codemode_overflow_artifacts SET relative_path='../secret' WHERE artifact_id='one'")?
+        let malformed = caw_dispatch("GET", "/v1/codemode/artifacts/one") ?? assert false
+        assert malformed == iroh_error(500, "artifact_unavailable")
+
+        caw_exec(database, "UPDATE codemode_overflow_artifacts SET relative_path='one.txt' WHERE artifact_id='one'")?
+        let directory = std.path.join(root.clone(), "codemode-artifacts")
+        let dfd = std.os.DirFd.open_dir(directory)?
+        defer std.os.DirFd.close_quiet(move dfd)
+        std.os.fchmod(std.os.DirFd.borrow(dfd).raw_fd(), 0o755)?
+        let not_private = caw_dispatch("GET", "/v1/codemode/artifacts/one") ?? assert false
+        assert not_private == iroh_error(500, "artifact_unavailable")
+    }
+}

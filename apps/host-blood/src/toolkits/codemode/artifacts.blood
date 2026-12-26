@@ -1,0 +1,218 @@
+namespace host_blood.toolkits.codemode
+
+/// The most bytes one artifact slice returns, matching the Rust HTTP route.
+pub const MAX_ARTIFACT_SLICE_BYTES: u64 = 40_960u64
+
+/// One bounded read of a durable Code Mode overflow artifact, matching
+/// `CodemodeOverflowSlice` in `crates/protocol`.
+@derive(std.Json)
+pub struct CodemodeOverflowSlice {
+    pub artifact_id: str,
+    pub content: str,
+    pub offset_bytes: u64,
+    pub returned_bytes: u64,
+    pub total_bytes: u64,
+    pub truncated: bool,
+}
+
+@derive(Copy)
+pub enum ArtifactReadError {
+    InvalidRequest,
+    Unavailable,
+}
+
+/// Validate an artifact ID and derive the stored relative filename.
+pub fn artifact_name(artifact_id: str) -> Option<str> {
+    let len = artifact_id.len()
+    if len < 1u64 || len > 128u64 {
+        return .None
+    }
+    for index in 0..len {
+        let byte = artifact_id.byte(index)
+        let allowed = (byte >= 48u8 && byte <= 57u8)
+            || (byte >= 65u8 && byte <= 90u8)
+            || (byte >= 97u8 && byte <= 122u8)
+            || byte == 45u8
+            || byte == 95u8
+        if !allowed {
+            return .None
+        }
+    }
+    .Some("${artifact_id}.txt")
+}
+
+/// Locate the Host data directory from the same environment the other Blood
+/// routes use. The SQLite database and `codemode-artifacts/` live in that root.
+pub fn artifacts_data_root() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") is .Some(value) {
+        if !value.is_empty() {
+            return .Some(value)
+        }
+    }
+    let database: Option<str> = match std.sys.Env.var("SAKTI_BLOOD_PROJECT_DB") {
+        .Some(path) => .Some(path),
+        .None => match std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") {
+            .Some(path) => .Some(path),
+            .None => std.sys.Env.var("SAKTI_BLOOD_BUILD_DB"),
+        },
+    }
+    let .Some(path) = database else { return .None }
+    match try std.path.parent(path.clone()) {
+        .Ok(parent) => .Some(parent),
+        .Err(_) => .None,
+    }
+}
+
+/// Read one durable overflow artifact from the Rust-written persistence layout:
+/// the receipt in `host.sqlite3` and the file under `codemode-artifacts/`.
+///
+/// A missing receipt is `.None`. A malformed request, a receipt naming a
+/// different file, an artifact directory that is not private and owned like
+/// the data root, a linked or replaced file, a size mismatch, or invalid UTF-8
+/// fails, matching the Rust reader's refusal.
+pub fn read_overflow(
+    data_root: str,
+    artifact_id: str,
+    offset_bytes: u64,
+    limit_bytes: u64,
+) -> Option<CodemodeOverflowSlice> needs {
+    std.sys.Fs, std.sys.Clock, std.os.Libc,
+} fails { ArtifactReadError } {
+    let .Some(expected) = artifact_name(artifact_id.clone()) else {
+        fail .InvalidRequest
+    }
+    let database = std.path.join(data_root.clone(), "host.sqlite3")
+    let db = host_blood.missions.integration.open_delivery(database, false) catch {
+        _ => fail .Unavailable,
+    }
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT relative_path, total_bytes FROM codemode_overflow_artifacts WHERE artifact_id = ?",
+        [bsqlite.OwnedVal.text(artifact_id.clone())],
+    ) catch {
+        _ => fail .Unavailable,
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    let .Some(path_cell) = rows.cell(0u64, 0u64) else { fail .Unavailable }
+    let .Some(path_value) = path_cell.as_str() else { fail .Unavailable }
+    let relative_path = path_value.clone()
+    let .Some(total_cell) = rows.cell(0u64, 1u64) else { fail .Unavailable }
+    let .Some(total_value) = total_cell.as_i64() else { fail .Unavailable }
+    if total_value < 0i64 {
+        fail .Unavailable
+    }
+    let total = total_value.to_u64()
+    .Some(read_artifact(
+        data_root,
+        artifact_id.clone(),
+        expected,
+        relative_path,
+        total,
+        offset_bytes,
+        limit_bytes,
+    )?)
+}
+
+priv fn read_artifact(
+    data_root: str,
+    artifact_id: str,
+    expected: str,
+    name: str,
+    total: u64,
+    offset_bytes: u64,
+    limit_bytes: u64,
+) -> CodemodeOverflowSlice needs {
+    std.sys.Fs, std.os.Libc,
+} fails { ArtifactReadError } {
+    if name != expected {
+        fail .Unavailable
+    }
+    // Pin the data root and artifact directory with descriptor-relative opens,
+    // so replacing either directory with a symlink cannot redirect the read.
+    let root = std.os.DirFd.open_dir_nofollow(data_root) catch { _ => fail .Unavailable }
+    defer std.os.DirFd.close_quiet(move root)
+    let root_stat = std.os.DirFd.fstatat(root, ".", std.os.AT_SYMLINK_NOFOLLOW) catch {
+        _ => fail .Unavailable,
+    }
+    let directory = std.os.DirFd.open_dir_at_nofollow(root, "codemode-artifacts") catch {
+        _ => fail .Unavailable,
+    }
+    defer std.os.DirFd.close_quiet(move directory)
+    let directory_stat = std.os.DirFd.fstatat(directory, ".", std.os.AT_SYMLINK_NOFOLLOW) catch {
+        _ => fail .Unavailable,
+    }
+    let directory_mode = std.sys.stat_mode(directory_stat)
+    if (directory_mode & 0o077) != 0 {
+        fail .Unavailable
+    }
+    if std.sys.stat_uid(directory_stat) != std.sys.stat_uid(root_stat) {
+        fail .Unavailable
+    }
+    let os_name = std.path.OsPath.from_str(name.clone())
+    let flags = std.sys.open_flags(.ReadNonBlockNoFollow) | std.os.O_CLOEXEC
+    let fd = std.os.DirFd.open_at_bytes(directory, os_name.view_of(), flags, 0u32) catch {
+        _ => fail .Unavailable,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.os.Fd.fstat(fd) catch { _ => fail .Unavailable }
+    let metadata = std.sys.stat_meta(stat)
+    if metadata.kind != .File || metadata.nlink != 1u64 {
+        fail .Unavailable
+    }
+    let size = std.sys.stat_size(stat)
+    if size < 0i64 || size.to_u64() != total {
+        fail .Unavailable
+    }
+    let start = std.num.min(offset_bytes, total)
+    let slice_limit = std.num.min(limit_bytes, MAX_ARTIFACT_SLICE_BYTES)
+    let remaining = total - start
+    // At most three continuation bytes are skipped at the left edge. Never
+    // allocate by file size.
+    let count = std.num.min(remaining, slice_limit + 3u64)
+    let bytes = std.sys.Fs.read_exact_at(fd, start, count) catch {
+        _ => fail .Unavailable,
+    }
+    let skip = 0u64
+    while skip < bytes.len() && (bytes[skip] & 0xc0u8) == 0x80u8 {
+        skip += 1u64
+    }
+    if skip > 3u64 || (start == 0u64 && skip != 0u64) {
+        fail .Unavailable
+    }
+    let piece_end = std.num.min(skip + slice_limit, bytes.len())
+    let piece = bytes[skip..piece_end]
+    let offset = start + skip
+    let content = decode_piece(piece, start + piece_end, total) ?? fail .Unavailable
+    let returned = content.len()
+    CodemodeOverflowSlice {
+        artifact_id: artifact_id.clone(),
+        content: content,
+        offset_bytes: offset,
+        returned_bytes: returned,
+        total_bytes: total,
+        truncated: offset + returned < total,
+    }
+}
+
+/// Decode the bounded slice, mirroring Rust's `str::from_utf8` rule: a valid
+/// whole slice decodes directly, and truncating a multi-byte scalar at the
+/// right edge is allowed only when more file bytes follow the slice.
+priv fn decode_piece(piece: [u8], piece_abs_end: u64, total: u64) -> Option<str> {
+    match try std.text.from_utf8_slice(piece) {
+        .Ok(text) => return .Some(text.clone()),
+        .Err(_) => (),
+    }
+    if piece_abs_end >= total {
+        return .None
+    }
+    let safe = std.bytes.utf8_safe_prefix_len(piece, piece.len())
+    if safe >= piece.len() {
+        return .None
+    }
+    match try std.text.from_utf8_slice(piece[0..safe]) {
+        .Ok(text) => .Some(text.clone()),
+        .Err(_) => .None,
+    }
+}

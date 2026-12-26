@@ -1,0 +1,350 @@
+namespace host_blood.toolkits.codemode
+
+/// Validate a discovery selector before matching it against the turn's granted catalog.
+pub fn valid_discovery_selector(value: str) -> bool {
+    if value.is_empty() || value.len() > 128 { return false }
+    let bytes = std.bytes.of_str(value)
+    for byte in bytes.view_of() {
+        let digit = byte >= '0' && byte <= '9'
+        let upper = byte >= 'A' && byte <= 'Z'
+        let lower = byte >= 'a' && byte <= 'z'
+        let separator = byte == '-' || byte == '_' || byte == ':' || byte == '.'
+        if !(digit || upper || lower || separator) { return false }
+    }
+    true
+}
+
+pub enum DiscoveryError {
+    InvalidSelector
+    InvalidArguments
+    OutsideGrant { name: str }
+    DuplicateDeclaration { name: str }
+    AmbiguousBinding { name: str }
+}
+
+/// The target of a native `tool_call` after its JSON boundary has been checked.
+pub struct ToolCallTarget {
+    pub name: str
+    pub arguments_json: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ToolSearchArgs {
+    query: str
+}
+
+priv fn declaration_is_valid(d: ToolDeclaration) -> bool {
+    valid_discovery_selector(d.name)
+}
+
+/// A declaration table must not declare one tool twice or map two distinct names to
+/// one JavaScript global. This is the same identity discovery and dispatch share.
+pub fn validate_declarations(declarations: [ToolDeclaration]) -> () fails { DiscoveryError } {
+    let names: Vec<str> = Vec.with_capacity<str>(declarations.len())
+    let bindings: Vec<str> = Vec.with_capacity<str>(declarations.len())
+    for declaration in declarations {
+        if !declaration_is_valid(declaration) {
+            fail .InvalidSelector
+        }
+        if names.contains(declaration.name.clone()) {
+            fail .DuplicateDeclaration { name: declaration.name.clone() }
+        }
+        let binding: str = binding_of(declaration.name)
+        if js_identifier(binding.clone()).is_none() {
+            fail .InvalidSelector
+        }
+        if bindings.contains(binding.clone()) {
+            fail .AmbiguousBinding { name: declaration.name.clone() }
+        }
+        names.push(declaration.name.clone())
+        bindings.push(binding)
+    }
+    ()
+}
+
+priv fn default_declaration(name: str) -> ToolDeclaration {
+    let ns: Option<str> = match try std.text.rsplit_once(name, ".") {
+        .Err(_) => .None,
+        .Ok(parts) => .Some(parts.before.clone()),
+    }
+    ToolDeclaration {
+        name: name.clone(),
+        r#namespace: ns,
+        summary: "",
+        guidelines: [],
+        examples: [],
+        input_schema: "{}",
+        output_schema: "{}",
+        mcp_annotations: .None,
+        is_mcp: false,
+        inline_eligible: true,
+        omit_project_for_single_project: true,
+    }
+}
+
+/// The declarations visible under this grant, in the Host's issued order. A granted
+/// tool without a supplied declaration still produces an identity with empty schema.
+pub fn discover(catalog: Catalog, declarations: [ToolDeclaration]) -> Vec<ToolDeclaration> fails { DiscoveryError } {
+    validate_declarations(declarations)?
+    let out: Vec<ToolDeclaration> = Vec.with_capacity<ToolDeclaration>(catalog.tools.len())
+    for name in catalog.tools.view_of() {
+        let found: Option<ToolDeclaration> = .None
+        for declaration in declarations {
+            if declaration.name == name {
+                found = .Some(declaration.clone())
+            }
+        }
+        match found {
+            .Some(declaration) => out.push(declaration),
+            .None => out.push(default_declaration(name)),
+        }
+    }
+    out
+}
+
+/// Resolve one selector (a granted tool name or namespace) inside the active grant.
+/// A selector that names something outside the grant is refused rather than searched.
+pub fn discover_selector(
+    catalog: Catalog,
+    declarations: [ToolDeclaration],
+    selector: str,
+) -> Vec<ToolDeclaration> fails { DiscoveryError } {
+    if !valid_discovery_selector(selector) {
+        fail .InvalidSelector
+    }
+    let visible: Vec<ToolDeclaration> = discover(catalog, declarations)?
+    let out: Vec<ToolDeclaration> = []
+    for declaration in visible.view_of() {
+        if declaration.name == selector {
+            out.push(declaration.clone())
+        } else {
+            match declaration.r#namespace.clone() {
+                .Some(ns) => {
+                    if ns == selector {
+                        out.push(declaration.clone())
+                    }
+                }
+                .None => (),
+            }
+        }
+    }
+    if out.is_empty() {
+        fail .OutsideGrant { name: selector.clone() }
+    }
+    out
+}
+
+/// Rust `tool_search`: exact `{query}` arguments, a trimmed non-empty query of at
+/// most 128 bytes without NUL, then a case-insensitive name/summary substring
+/// search over this grant, capped at eight tools and kept in grant order.
+pub fn parse_tool_search_args(args_json: str) -> str fails { DiscoveryError } {
+    let parsed: ToolSearchArgs = std.json.decode<ToolSearchArgs>(args_json) catch {
+        std.json.Bad { .. } => fail .InvalidArguments,
+    }
+    if parsed.query.len() > 128 || parsed.query.trim().is_empty() {
+        fail .InvalidArguments
+    }
+    for byte in std.bytes.of_str(parsed.query).view_of() {
+        if byte == 0u8 {
+            fail .InvalidArguments
+        }
+    }
+    parsed.query
+}
+
+/// Match the Rust `tool_search` query over the active grant.
+pub fn search(
+    catalog: Catalog,
+    declarations: [ToolDeclaration],
+    query: str,
+) -> Vec<ToolDeclaration> fails { DiscoveryError } {
+    if query.len() > 128 || query.trim().is_empty() {
+        fail .InvalidArguments
+    }
+    for byte in std.bytes.of_str(query).view_of() {
+        if byte == 0u8 {
+            fail .InvalidArguments
+        }
+    }
+    let needle: str = std.text.ascii_lower_str(query)
+    let visible: Vec<ToolDeclaration> = discover(catalog, declarations)?
+    let out: Vec<ToolDeclaration> = []
+    for declaration in visible.view_of() {
+        if out.len() >= 8u64 {
+            break
+        }
+        let name: str = std.text.ascii_lower_str(declaration.name)
+        let summary: str = std.text.ascii_lower_str(declaration.summary)
+        if name.contains(needle) || summary.contains(needle) {
+            out.push(declaration.clone())
+        }
+    }
+    out
+}
+
+/// A direct target call may only name a granted tool, never the discovery
+/// meta-tools themselves.
+pub fn authorize_target(catalog: Catalog, name: str) -> () fails { DiscoveryError } {
+    if !valid_discovery_selector(name) {
+        fail .InvalidSelector
+    }
+    if name == "tool_search" || name == "tool_call" {
+        fail .InvalidArguments
+    }
+    if !catalog.allows(name) {
+        fail .OutsideGrant { name: name.clone() }
+    }
+    ()
+}
+
+/// Rust `tool_call`: exact `{name, arguments}` arguments, an object argument payload
+/// no larger than 65536 bytes, and a target present in the active grant.
+pub fn parse_tool_call_args(catalog: Catalog, args_json: str) -> ToolCallTarget fails { DiscoveryError } {
+    let src: Vec<u8> = std.bytes.of_str(args_json)
+    let c: std.json.Cursor = std.json.Cursor.new(src)
+    if cursor_kind(c)? != .Object {
+        fail .InvalidArguments
+    }
+    let name: Option<str> = .None
+    let arguments_json: Option<str> = .None
+    let fields: u64 = 0u64
+    let it: std.json.Cursor = c
+    loop {
+        match next_field(mut it) {
+            .Some(field) => {
+                fields += 1u64
+                if field.key_eq("name") {
+                    if name is .Some(_) {
+                        fail .InvalidArguments
+                    }
+                    if cursor_kind(field.value)? != .Str {
+                        fail .InvalidArguments
+                    }
+                    name = .Some(cursor_str(field.value)?)
+                } else if field.key_eq("arguments") {
+                    if arguments_json is .Some(_) {
+                        fail .InvalidArguments
+                    }
+                    if cursor_kind(field.value)? != .Object {
+                        fail .InvalidArguments
+                    }
+                    let raw: [u8] = cursor_raw(field.value)?
+                    if raw.len() > 65536u64 {
+                        fail .InvalidArguments
+                    }
+                    let text: str = std.text.from_utf8_slice(raw) catch {
+                        std.Malformed { .. } => fail .InvalidArguments,
+                    }
+                    arguments_json = .Some(text)
+                } else {
+                    fail .InvalidArguments
+                }
+            }
+            .None => break,
+        }
+    }
+    if fields != 2u64 {
+        fail .InvalidArguments
+    }
+    let target: str = match name {
+        .Some(value) => value,
+        .None => fail .InvalidArguments,
+    }
+    let arguments: str = match arguments_json {
+        .Some(value) => value,
+        .None => fail .InvalidArguments,
+    }
+    authorize_target(catalog, target.clone())?
+    ToolCallTarget { name: target, arguments_json: arguments }
+}
+
+/// Render the discovery response with namespaces, schemas and preserved JS bindings.
+/// Schemas are inserted as the raw JSON objects the declarations carry.
+pub fn discovery_json(
+    catalog: Catalog,
+    declarations: [ToolDeclaration],
+    namespaces: [NamespaceDeclaration],
+) -> str fails { DiscoveryError } {
+    let visible: Vec<ToolDeclaration> = discover(catalog, declarations)?
+    let namespace_names: Vec<str> = []
+    let out: str = "{\"tools\":["
+    let first: bool = true
+    for tool in visible.view_of() {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push("{\"name\":")
+        out.push(std.json.encode(tool.name))
+        out.push(",\"binding\":")
+        out.push(std.json.encode(binding_of(tool.name)))
+        out.push(",\"summary\":")
+        out.push(std.json.encode(tool.summary))
+        out.push(",\"namespace\":")
+        match tool.r#namespace.clone() {
+            .Some(ns) => {
+                out.push(std.json.encode(ns.clone()))
+                if !namespace_names.contains(ns.clone()) {
+                    namespace_names.push(ns)
+                }
+            }
+            .None => out.push("null"),
+        }
+        out.push(",\"inputSchema\":")
+        out.push(tool.input_schema)
+        out.push(",\"outputSchema\":")
+        out.push(tool.output_schema)
+        out.push(",\"isMcp\":")
+        out.push(if tool.is_mcp { "true" } else { "false" })
+        out.push("}")
+    }
+    out.push("],\"namespaces\":[")
+    let first_namespace: bool = true
+    for ns in namespace_names.view_of() {
+        if !first_namespace {
+            out.push(",")
+        }
+        first_namespace = false
+        let summary: str = ""
+        let guide: Option<str> = .None
+        let is_mcp: bool = false
+        for declared in namespaces {
+            if declared.name == ns {
+                summary = declared.summary.clone()
+                guide = declared.guide.clone()
+                is_mcp = declared.is_mcp
+            }
+        }
+        out.push("{\"name\":")
+        out.push(std.json.encode(ns.clone()))
+        out.push(",\"summary\":")
+        out.push(std.json.encode(summary))
+        out.push(",\"guide\":")
+        match guide {
+            .Some(text) => out.push(std.json.encode(text)),
+            .None => out.push("null"),
+        }
+        out.push(",\"isMcp\":")
+        out.push(if is_mcp { "true" } else { "false" })
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn cursor_kind(c: std.json.Cursor) -> std.json.Kind fails { DiscoveryError } {
+    c.kind() catch { std.json.Bad { .. } => fail .InvalidArguments }
+}
+
+priv fn cursor_str(c: std.json.Cursor) -> str fails { DiscoveryError } {
+    c.as_str() catch { std.json.Bad { .. } => fail .InvalidArguments }
+}
+
+priv fn cursor_raw(c: std.json.Cursor) -> [u8] fails { DiscoveryError } {
+    c.raw() catch { std.json.Bad { .. } => fail .InvalidArguments }
+}
+
+priv fn next_field(mut c: std.json.Cursor) -> Option<std.json.Field> {
+    try { c.next_field()? } catch { std.json.Bad { .. } => .None }
+}

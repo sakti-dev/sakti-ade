@@ -1,0 +1,309 @@
+namespace host_blood.toolkits.workspace
+
+// Scoped Git evidence is verified at the Host-issued grant seam over real disposable Git
+// repositories. No fixture stands in for Git or the access check: the tests create two commits,
+// dirty the worktree, and compare a pinned review grant with a live worktree grant.
+
+priv const GE_TEST_PROJECT_A: str = "66666666-6666-4666-8666-666666666666"
+priv const GE_TEST_PROJECT_B: str = "77777777-7777-4777-8777-777777777777"
+priv const GE_TEST_MISSION: str = "88888888-8888-4888-8888-888888888888"
+priv const GE_TEST_ATTEMPT: str = "99999999-9999-4999-8999-999999999999"
+
+priv fn ge_test_scope() -> host_blood.toolkits.codemode.RunScope {
+    host_blood.toolkits.codemode.RunScope {
+        mission_id: GE_TEST_MISSION,
+        attempt_id: GE_TEST_ATTEMPT,
+    }
+}
+
+priv layer GitAccess.GeFixed(
+    active: host_blood.toolkits.codemode.RunScope,
+    project_id: str,
+    root: str,
+    pin: Option<str>,
+): GitAccess {
+    fn grant(scope: host_blood.toolkits.codemode.RunScope, project: str) -> EvidenceGrant fails { Error } {
+        if scope.mission_id != active.mission_id || scope.attempt_id != active.attempt_id {
+            fail .StaleAttempt
+        }
+        if project != project_id {
+            fail .UnknownProject
+        }
+        EvidenceGrant {
+            mount: Mount {
+                project_id: project.clone(),
+                worktree_root: root.clone(),
+                can_write: true,
+            },
+            pinned_commit: pin.clone(),
+        }
+    }
+}
+
+priv fn ge_test_identity(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+}
+
+priv fn ge_test_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    ge_test_identity(mut cmd)
+    for index in 0..args.len() { std.sys.arg(mut cmd, args[index].clone()) }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn ge_test_git_trim(text: str) -> str {
+    if text.ends_with("\n") {
+        return text[0..text.len() - 1u64].clone()
+    }
+    text.clone()
+}
+
+priv fn ge_test_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    ge_test_identity(mut cmd)
+    for index in 0..args.len() { std.sys.arg(mut cmd, args[index].clone()) }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "failed",
+        std.sys.Nonzero { .. } => return "failed",
+    }
+    ge_test_git_trim(out.stdout.clone())
+}
+
+priv fn ge_test_init(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(dir)?
+    ge_test_git(dir, ["init", "--quiet", "--initial-branch=main"])?
+}
+
+priv fn ge_test_commit_all(dir: str, message: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    ge_test_git(dir, ["add", "-A"])?
+    ge_test_git(dir, ["commit", "--quiet", "-m", message.clone()])?
+}
+
+priv fn ge_test_write(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, name), text)?
+}
+
+priv fn ge_test_big(count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push("abcdefghij") }
+    out
+}
+
+test "git evidence: pinned grant reads the reviewed commit while worktree grant sees dirty state" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-git-evidence")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        ge_test_init(repo.clone())?
+        ge_test_write(repo.clone(), "README.md", "first\n")?
+        ge_test_commit_all(repo.clone(), "first commit")?
+        let first = ge_test_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        assert ge_full_oid(first.clone())
+
+        ge_test_write(repo.clone(), "README.md", "second\n")?
+        ge_test_write(repo.clone(), "second.txt", "second file\n")?
+        ge_test_commit_all(repo.clone(), "second commit")?
+        let second = ge_test_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        assert second != first
+
+        // Dirty worktree: staged file, modified tracked file, and untracked file.
+        ge_test_write(repo.clone(), "README.md", "dirty worktree\n")?
+        ge_test_write(repo.clone(), "staged.txt", "staged file\n")?
+        ge_test_git(repo.clone(), ["add", "staged.txt"])?
+        ge_test_write(repo.clone(), "new.txt", "untracked file\n")?
+        let scope = ge_test_scope()
+        provide {
+            std.sys.Host,
+            GitAccess.GeFixed(scope.clone(), GE_TEST_PROJECT_A, repo.clone(), .Some(first.clone())),
+            GitEvidence.Host,
+        } {
+            let status = GitEvidence.status(scope.clone(), GE_TEST_PROJECT_A)?
+            assert status.branch is .None
+            assert (status.head ?? "") == first
+            assert !status.dirty
+            assert status.staged.is_empty()
+            assert status.unstaged.is_empty()
+            assert status.untracked.is_empty()
+
+            let log = GitEvidence.log(scope.clone(), GE_TEST_PROJECT_A, GitLogRequest { limit: .Some(10u64) })?
+            assert log.commits.len() == 1u64
+            assert log.commits[0u64].oid == first
+            assert log.commits[0u64].subject == "first commit"
+
+            let show = GitEvidence.show(scope.clone(), GE_TEST_PROJECT_A, GitShowRequest {})?
+            assert show.oid == first
+            assert show.subject == "first commit"
+            assert show.diff.contains("first")
+            assert !show.diff.contains("dirty worktree")
+            assert !show.diff.contains("second file")
+
+            let branches = GitEvidence.branches(scope.clone(), GE_TEST_PROJECT_A)?
+            assert branches.current is .None
+            assert branches.branches.is_empty()
+
+            let diff = GitEvidence.diff(scope.clone(), GE_TEST_PROJECT_A, GitDiffRequest {})?
+            assert diff.diff == ""
+            assert diff.stat == ""
+            assert !diff.truncated
+
+            let refused = try {
+                let _ = GitEvidence.log(scope.clone(), GE_TEST_PROJECT_A, GitLogRequest { rev: .Some(second.clone()) })?
+                false
+            } catch {
+                error => Error.code(error) == "forbidden",
+            }
+            assert refused
+            let refused_diff = try {
+                let _ = GitEvidence.diff(scope.clone(), GE_TEST_PROJECT_A, GitDiffRequest { head: .Some("main".clone()) })?
+                false
+            } catch {
+                error => Error.code(error) == "forbidden",
+            }
+            assert refused_diff
+        }
+
+        provide {
+            std.sys.Host,
+            GitAccess.GeFixed(scope.clone(), GE_TEST_PROJECT_A, repo.clone(), .None),
+            GitEvidence.Host,
+        } {
+            let status = GitEvidence.status(scope.clone(), GE_TEST_PROJECT_A)?
+            assert (status.branch ?? "") == "main"
+            assert (status.head ?? "") == second
+            assert status.dirty
+            assert status.staged.contains("staged.txt")
+            assert status.unstaged.contains("README.md")
+            assert status.untracked.contains("new.txt")
+
+            let diff = GitEvidence.diff(scope.clone(), GE_TEST_PROJECT_A, GitDiffRequest { path: .Some("README.md".clone()) })?
+            assert diff.diff.contains("dirty worktree")
+            assert diff.stat.contains("README.md")
+            assert !diff.truncated
+
+            let log = GitEvidence.log(scope.clone(), GE_TEST_PROJECT_A, GitLogRequest { limit: .Some(5u64) })?
+            assert log.commits.len() == 2u64
+            assert log.commits[0u64].oid == second
+            assert log.commits[0u64].subject == "second commit"
+            assert log.commits[1u64].oid == first
+
+            let show = GitEvidence.show(scope.clone(), GE_TEST_PROJECT_A, GitShowRequest { rev: .Some("HEAD".clone()) })?
+            assert show.oid == second
+            assert show.subject == "second commit"
+            assert show.diff.contains("second file")
+
+            let branches = GitEvidence.branches(scope.clone(), GE_TEST_PROJECT_A)?
+            assert (branches.current ?? "") == "main"
+            assert branches.branches.len() == 1u64
+            assert branches.branches[0u64].name == "main"
+            assert branches.branches[0u64].oid == second
+            assert branches.branches[0u64].is_current
+        }
+    }
+}
+
+test "git evidence: cross-project, aliases, disabled discovery, and flag-like revisions are refused" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-git-disabled")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        ge_test_init(repo.clone())?
+        ge_test_write(repo.clone(), "README.md", "base\n")?
+        ge_test_commit_all(repo.clone(), "base")?
+        let scope = ge_test_scope()
+        provide {
+            std.sys.Host,
+            GitAccess.GeFixed(scope.clone(), GE_TEST_PROJECT_A, repo.clone(), .None),
+            GitEvidence.Host, GitEvidenceTools,
+        } {
+            let cross = try {
+                let _ = GitEvidence.status(scope.clone(), GE_TEST_PROJECT_B)?
+                false
+            } catch {
+                error => Error.code(error) == "unknown_project",
+            }
+            assert cross
+
+            assert canonical_git_tool("git.status") is .Some("git.status")
+            assert canonical_git_tool("git_status") is .Some("git.status")
+            assert canonical_git_tool("git.unknown") is .None
+            assert git_tool_names().len() == 5u64
+
+            let disabled = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 1u64, name: "workspace.read_text",
+                args_json: "{\"project\":\"${GE_TEST_PROJECT_A}\"}",
+            })
+            assert !disabled.ok
+            assert disabled.result_json.contains("unknown_tool")
+
+            let alias = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 2u64, name: "git_status",
+                args_json: "{\"project\":\"${GE_TEST_PROJECT_A}\"}",
+            })
+            assert alias.ok
+            assert alias.result_json.contains("\"dirty\":false")
+
+            let bad_args = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 3u64, name: "git_status",
+                args_json: "{\"project\":\"${GE_TEST_PROJECT_A}\",\"surprise\":true}",
+            })
+            assert !bad_args.ok
+            assert bad_args.result_json.contains("invalid_request")
+
+            let flag = try {
+                let _ = GitEvidence.show(scope.clone(), GE_TEST_PROJECT_A, GitShowRequest { rev: .Some("--exec=not-a-revision".clone()) })?
+                false
+            } catch {
+                error => Error.code(error) == "invalid_path",
+            }
+            assert flag
+            let traversal = try {
+                let _ = GitEvidence.diff(scope.clone(), GE_TEST_PROJECT_A, GitDiffRequest { path: .Some("../outside".clone()) })?
+                false
+            } catch {
+                error => Error.code(error) == "invalid_path",
+            }
+            assert traversal
+        }
+    }
+}
+
+test "git evidence: diff and show keep their output bounds" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-git-bounds")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        ge_test_init(repo.clone())?
+        ge_test_write(repo.clone(), "big.txt", "start\n")?
+        ge_test_commit_all(repo.clone(), "small")?
+        let first = ge_test_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        let big = ge_test_big(30_000u64)
+        ge_test_write(repo.clone(), "big.txt", big)?
+        ge_test_commit_all(repo.clone(), "big")?
+        let scope = ge_test_scope()
+        provide {
+            std.sys.Host,
+            GitAccess.GeFixed(scope.clone(), GE_TEST_PROJECT_A, repo.clone(), .None),
+            GitEvidence.Host,
+        } {
+            let diff = GitEvidence.diff(scope.clone(), GE_TEST_PROJECT_A, GitDiffRequest {
+                base: .Some(first.clone()),
+                head: .Some("HEAD".clone()),
+            })?
+            assert diff.truncated
+            assert diff.diff.len() <= GIT_MAX_OUTPUT_BYTES
+            assert diff.stat.len() <= GIT_MAX_OUTPUT_BYTES
+
+            let show = GitEvidence.show(scope.clone(), GE_TEST_PROJECT_A, GitShowRequest { rev: .Some("HEAD".clone()) })?
+            assert show.truncated
+            assert show.diff.len() <= GIT_MAX_OUTPUT_BYTES
+            assert show.subject == "big"
+        }
+    }
+}

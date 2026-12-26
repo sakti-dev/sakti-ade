@@ -1,0 +1,196 @@
+namespace host_blood.toolkits.codemode
+
+priv fn d_decl(
+    name: str,
+    ns: Option<str>,
+    summary: str,
+) -> ToolDeclaration {
+    ToolDeclaration {
+        name: name.clone(),
+        r#namespace: ns.clone(),
+        summary: summary.clone(),
+        guidelines: [],
+        examples: [],
+        input_schema: "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"}}}",
+        output_schema: "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}",
+        mcp_annotations: .None,
+        is_mcp: false,
+        inline_eligible: true,
+        omit_project_for_single_project: true,
+    }
+}
+
+priv fn d_docs() -> Vec<ToolDeclaration> {
+    [
+        d_decl("onboarding.ready", .Some("onboarding".clone()), "Ready onboarding check"),
+        d_decl("onboarding.main_status", .Some("onboarding".clone()), "Onboarding status"),
+        d_decl("skill.read", .Some("skill".clone()), "Read a skill"),
+    ]
+}
+
+test "discovery: a grant exposes one namespaced tool and refuses another" {
+    let cat: Catalog = catalog_of(["onboarding.ready"])?
+    let docs: Vec<ToolDeclaration> = d_docs()
+    let visible: Vec<ToolDeclaration> = discover(cat.clone(), docs.view_of())?
+    assert visible.len() == 1u64
+    assert visible[0u64].name == "onboarding.ready"
+    assert visible[0u64].r#namespace == .Some("onboarding".clone())
+    assert visible[0u64].summary == "Ready onboarding check"
+    assert visible[0u64].input_schema == "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"}}}"
+    assert binding_of(visible[0u64].name) == "onboarding_ready"
+
+    let selected: Vec<ToolDeclaration> = discover_selector(cat.clone(), docs.view_of(), "onboarding")?
+    assert selected.len() == 1u64
+    let missing = try discover_selector(cat.clone(), docs.view_of(), "skill.read")
+    match missing {
+        .Err(DiscoveryError.OutsideGrant { name }) => assert name == "skill.read",
+        _ => assert false,
+    }
+    let malformed = try discover_selector(cat.clone(), docs.view_of(), "skill read")
+    match malformed {
+        .Err(DiscoveryError.InvalidSelector) => (),
+        _ => assert false,
+    }
+
+    let denied = try parse_tool_call_args(cat.clone(), "{\"name\":\"skill.read\",\"arguments\":{}}")
+    match denied {
+        .Err(DiscoveryError.OutsideGrant { name }) => assert name == "skill.read",
+        _ => assert false,
+    }
+    let call: ToolCallTarget = parse_tool_call_args(
+        cat.clone(),
+        "{\"name\":\"onboarding.ready\",\"arguments\":{\"project\":\"p1\"}}",
+    )?
+    assert call.name == "onboarding.ready"
+    assert call.arguments_json == "{\"project\":\"p1\"}"
+}
+
+test "discovery: duplicate declaration and alias collisions are refused" {
+    let duplicate: Vec<ToolDeclaration> = [
+        d_decl("workspace.read_text", .Some("workspace".clone()), "Read"),
+        d_decl("workspace.read_text", .Some("workspace".clone()), "Read again"),
+    ]
+    match try validate_declarations(duplicate.view_of()) {
+        .Err(DiscoveryError.DuplicateDeclaration { name }) => assert name == "workspace.read_text",
+        _ => assert false,
+    }
+
+    let alias_catalog = try catalog_of(["workspace.read_text", "workspace_read_text"])
+    match alias_catalog {
+        .Err(CatalogError.DuplicateBinding { name }) => assert name == "workspace_read_text",
+        _ => assert false,
+    }
+
+    let alias_docs: Vec<ToolDeclaration> = [
+        d_decl("workspace.read_text", .Some("workspace".clone()), "Read"),
+        d_decl("workspace_read_text", .None, "Read with underscores"),
+    ]
+    match try validate_declarations(alias_docs.view_of()) {
+        .Err(DiscoveryError.AmbiguousBinding { name }) => assert name == "workspace_read_text",
+        _ => assert false,
+    }
+
+    let same: Catalog = catalog_of(["onboarding.ready", "onboarding.ready"])?
+    assert same.tools.len() == 1u64
+}
+
+test "discovery: tool_search and tool_call keep Rust argument boundaries" {
+    let cat: Catalog = catalog_of(["onboarding.ready", "onboarding.main_status"])?
+    let docs: Vec<ToolDeclaration> = d_docs()
+
+    assert parse_tool_search_args("{\"query\":\"ready\"}")? == "ready"
+    match try parse_tool_search_args("{\"query\":\"ready\",\"extra\":1}") {
+        .Err(DiscoveryError.InvalidArguments) => (),
+        _ => assert false,
+    }
+    match try parse_tool_search_args("{\"query\":\"   \"}") {
+        .Err(DiscoveryError.InvalidArguments) => (),
+        _ => assert false,
+    }
+    let long_query: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    match try parse_tool_search_args("{\"query\":\"${long_query}\"}") {
+        .Err(DiscoveryError.InvalidArguments) => (),
+        _ => assert false,
+    }
+
+    let found: Vec<ToolDeclaration> = search(cat.clone(), docs.view_of(), "ONBOARD")?
+    assert found.len() == 2u64
+    assert found[0u64].name == "onboarding.ready"
+    assert found[1u64].name == "onboarding.main_status"
+    let none: Vec<ToolDeclaration> = search(cat.clone(), docs.view_of(), "skill")?
+    assert none.is_empty()
+
+    match try parse_tool_call_args(cat.clone(), "{\"name\":\"onboarding.ready\"}") {
+        .Err(DiscoveryError.InvalidArguments) => (),
+        _ => assert false,
+    }
+    match try parse_tool_call_args(cat.clone(), "{\"name\":\"onboarding.ready\",\"arguments\":{}, \"x\":1}") {
+        .Err(DiscoveryError.InvalidArguments) => (),
+        _ => assert false,
+    }
+    match try parse_tool_call_args(cat.clone(), "{\"name\":\"onboarding.ready\",\"arguments\":[]}") {
+        .Err(DiscoveryError.InvalidArguments) => (),
+        _ => assert false,
+    }
+    match try parse_tool_call_args(cat.clone(), "{\"name\":\"onboarding.ready\",\"arguments\":{},\"arguments\":{}}") {
+        .Err(DiscoveryError.InvalidArguments) => (),
+        _ => assert false,
+    }
+
+    let meta: Catalog = catalog_of(["tool_search", "tool_call"])?
+    match try parse_tool_call_args(meta.clone(), "{\"name\":\"tool_search\",\"arguments\":{}}") {
+        .Err(DiscoveryError.InvalidArguments) => (),
+        _ => assert false,
+    }
+    match try parse_tool_call_args(meta.clone(), "{\"name\":\"tool_call\",\"arguments\":{}}") {
+        .Err(DiscoveryError.InvalidArguments) => (),
+        _ => assert false,
+    }
+
+    let many_names: Vec<str> = []
+    let many_docs: Vec<ToolDeclaration> = []
+    loop (i: u64 = 0u64) {
+        if i >= 10u64 { break }
+        let name: str = "tool_${i}"
+        many_names.push(name.clone())
+        many_docs.push(d_decl(name, .Some("tools".clone()), "A tool"))
+        continue(i + 1u64)
+    }
+    let many_cat: Catalog = catalog_of(many_names)?
+    let capped: Vec<ToolDeclaration> = search(many_cat, many_docs.view_of(), "tool")?
+    assert capped.len() == 8u64
+    assert capped[0u64].name == "tool_0"
+    assert capped[7u64].name == "tool_7"
+
+    let parts: Vec<str> = []
+    loop (i: u64 = 0u64) {
+        if i >= 65540u64 { break }
+        parts.push("a")
+        continue(i + 1u64)
+    }
+    let filler: str = std.text.join(parts, "")
+    let huge: str = "{\"name\":\"onboarding.ready\",\"arguments\":{\"text\":\"${filler}\"}}"
+    match try parse_tool_call_args(cat.clone(), huge) {
+        .Err(DiscoveryError.InvalidArguments) => (),
+        _ => assert false,
+    }
+}
+
+test "discovery: namespaces, schemas and bindings render in stable order" {
+    let cat: Catalog = catalog_of(["onboarding.ready", "onboarding.main_status", "skill.read"])?
+    let docs: Vec<ToolDeclaration> = d_docs()
+    let namespaces: Vec<NamespaceDeclaration> = [
+        NamespaceDeclaration { name: "skill".clone(), summary: "Skill tools".clone(), guide: .None, is_mcp: false },
+        NamespaceDeclaration { name: "onboarding".clone(), summary: "Onboarding tools".clone(), guide: .Some("guide".clone()), is_mcp: false },
+    ]
+    let report: str = discovery_json(cat.clone(), docs.view_of(), namespaces.view_of())?
+    assert report == discovery_json(cat.clone(), docs.view_of(), namespaces.view_of())?
+    assert report.contains("\"name\":\"onboarding.ready\",\"binding\":\"onboarding_ready\"")
+    assert report.contains("\"namespace\":\"onboarding\",\"inputSchema\":{\"type\":\"object\"")
+    assert report.contains("\"namespaces\":[{\"name\":\"onboarding\",\"summary\":\"Onboarding tools\",\"guide\":\"guide\",\"isMcp\":false},{\"name\":\"skill\",\"summary\":\"Skill tools\",\"guide\":null,\"isMcp\":false}]")
+
+    let onboarding: Vec<ToolDeclaration> = discover_selector(cat.clone(), docs.view_of(), "onboarding")?
+    assert onboarding.len() == 2u64
+    assert onboarding[0u64].name == "onboarding.ready"
+    assert onboarding[1u64].name == "onboarding.main_status"
+}

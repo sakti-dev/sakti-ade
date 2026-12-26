@@ -1,0 +1,141 @@
+namespace host_blood
+
+priv fn codemode_artifacts_dispatch(request: [u8]) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc,
+} {
+    let text = std.text.from_utf8_slice(request) ?? return .None
+    let route = std.json.decode<IrohRoute>(text) ?? return .None
+    codemode_artifacts_route(route)
+}
+
+// Connected by the integration owner when the domain reader is ready. The
+// handler needs `std.os.Libc` in the Iroh entry point's provider list because
+// the artifact reader pins descriptor-relative directories and files.
+
+priv fn codemode_artifacts_nibble(byte: u8) -> Option<u8> {
+    if byte >= 48u8 && byte <= 57u8 { return .Some(byte - 48u8) }
+    if byte >= 65u8 && byte <= 70u8 { return .Some(byte - 55u8) }
+    if byte >= 97u8 && byte <= 102u8 { return .Some(byte - 87u8) }
+    .None
+}
+
+priv fn codemode_artifacts_decode(raw: str, plus_space: bool) -> Option<str> {
+    let out: Vec<u8> = []
+    let index = 0u64
+    while index < raw.len() {
+        let byte = raw.byte(index)
+        if byte == 37u8 {
+            if index + 2u64 >= raw.len() {
+                return .None
+            }
+            let high = codemode_artifacts_nibble(raw.byte(index + 1u64)) ?? return .None
+            let low = codemode_artifacts_nibble(raw.byte(index + 2u64)) ?? return .None
+            out.push(high * 16u8 + low)
+            index += 3u64
+        } else {
+            out.push(if plus_space && byte == 43u8 { 32u8 } else { byte })
+            index += 1u64
+        }
+    }
+    match try std.text.from_utf8_slice(out.view_of()) {
+        .Ok(text) => .Some(text.clone()),
+        .Err(_) => .None,
+    }
+}
+
+priv fn codemode_artifacts_page(query: Option<str>) -> Option<(u64, u64)> {
+    let offset: Option<u64> = .None
+    let limit: Option<u64> = .None
+    let .Some(raw) = query else {
+        return .Some((0u64, host_blood.toolkits.codemode.MAX_ARTIFACT_SLICE_BYTES))
+    }
+    if raw.is_empty() {
+        return .Some((0u64, host_blood.toolkits.codemode.MAX_ARTIFACT_SLICE_BYTES))
+    }
+    for field in raw.split("&") {
+        if field.is_empty() {
+            return .None
+        }
+        let parts = field.split("=")
+        if parts.len() != 2 {
+            return .None
+        }
+        let key = codemode_artifacts_decode(parts[0].clone(), true) ?? return .None
+        let value = codemode_artifacts_decode(parts[1].clone(), true) ?? return .None
+        if key == "offset" && offset.is_none() {
+            let parsed = std.num.parse_u64(value.clone()) catch {
+                std.Malformed => return .None,
+                std.Overflow => return .None,
+            }
+            offset = .Some(parsed)
+        } else if key == "limit" && limit.is_none() {
+            let parsed = std.num.parse_u64(value.clone()) catch {
+                std.Malformed => return .None,
+                std.Overflow => return .None,
+            }
+            limit = .Some(parsed)
+        } else {
+            return .None
+        }
+    }
+    .Some((
+        offset ?? 0u64,
+        limit ?? host_blood.toolkits.codemode.MAX_ARTIFACT_SLICE_BYTES,
+    ))
+}
+
+/// Serve `GET /v1/codemode/artifacts/{artifact_id}?offset=&limit=` over the
+/// shared Host database and `codemode-artifacts/` directory.
+///
+/// Unowned paths answer `None` so the integration dispatch keeps its existing
+/// route order. A missing env data root answers `503 store_unavailable`; a
+/// malformed ID or page answers `400`; a missing receipt answers `404`; and a
+/// refused read (foreign ownership, linked file, malformed stored path, size
+/// mismatch, or invalid UTF-8) answers `500`.
+priv fn codemode_artifacts_route(route: IrohRoute) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc,
+} {
+    let query_parts = route.path.split("?")
+    if query_parts.len() > 2u64 {
+        return .None
+    }
+    let base = query_parts[0].clone()
+    let query: Option<str> = if query_parts.len() == 2u64 {
+        .Some(query_parts[1].clone())
+    } else {
+        .None
+    }
+    let parts = base.split("/")
+    if parts.len() != 5u64 || parts[1] != "v1" || parts[2] != "codemode" || parts[3] != "artifacts" {
+        return .None
+    }
+    if base.ends_with("/") {
+        return .None
+    }
+    if route.method != "GET" {
+        return .Some(iroh_error(405, "method_not_allowed"))
+    }
+    let artifact_id = codemode_artifacts_decode(parts[4].clone(), false) ?? return .Some(iroh_error(400, "invalid_request"))
+    if host_blood.toolkits.codemode.artifact_name(artifact_id.clone()) is .None {
+        return .Some(iroh_error(400, "invalid_request"))
+    }
+    let .Some((offset, limit)) = codemode_artifacts_page(query) else {
+        return .Some(iroh_error(400, "invalid_request"))
+    }
+    let .Some(data_root) = host_blood.toolkits.codemode.artifacts_data_root() else {
+        return .Some(iroh_error(503, "store_unavailable"))
+    }
+    let slice = host_blood.toolkits.codemode.read_overflow(
+        data_root,
+        artifact_id,
+        offset,
+        limit,
+    ) catch {
+        host_blood.toolkits.codemode.ArtifactReadError.InvalidRequest => return .Some(iroh_error(400, "invalid_request")),
+        host_blood.toolkits.codemode.ArtifactReadError.Unavailable => return .Some(iroh_error(500, "artifact_unavailable")),
+    }
+    match slice {
+        .Some(value) => .Some(iroh_reply(200, value)),
+        .None => .Some(iroh_error(404, "artifact_not_found")),
+    }
+}

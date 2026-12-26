@@ -1,0 +1,184 @@
+namespace host_blood.toolkits.codemode
+
+// Focused artifact read tests over the Rust-written persistence layout: one
+// durable receipt plus the private `codemode-artifacts/` file.
+
+priv const ART_TEST_SCHEMA: str = """
+CREATE TABLE codemode_overflow_artifacts (
+    artifact_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    script_id TEXT,
+    relative_path TEXT NOT NULL,
+    total_bytes INTEGER NOT NULL CHECK(total_bytes >= 0),
+    created_ms INTEGER NOT NULL CHECK(created_ms >= 0)
+) STRICT;
+"""
+
+priv fn art_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn art_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv struct ArtFixture {
+    pub root: str,
+    pub database: str,
+    pub directory: str,
+}
+
+priv fn art_fixture(base: str, directory_mode: u32) -> ArtFixture needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let root = std.path.join(base, "data")
+    std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+    let database = std.path.join(root.clone(), "host.sqlite3")
+    std.sys.write_text(database.clone(), "")?
+    art_exec(database.clone(), ART_TEST_SCHEMA)?
+    let directory = std.path.join(root.clone(), "codemode-artifacts")
+    std.sys.Fs.create_dir_mode(directory.clone(), directory_mode)?
+    ArtFixture { root: root, database: database, directory: directory }
+}
+
+priv fn art_receipt(fixture: ArtFixture, id: str, relative_path: str, total: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    art_exec_params(
+        fixture.database.clone(),
+        "INSERT INTO codemode_overflow_artifacts(artifact_id,scope,conversation_id,turn_id,script_id,relative_path,total_bytes,created_ms)
+         VALUES(?,'worker','chat','turn',NULL,?,?,3)",
+        [
+            bsqlite.OwnedVal.text(id.clone()),
+            bsqlite.OwnedVal.text(relative_path.clone()),
+            bsqlite.OwnedVal.Int(total),
+        ],
+    )?
+}
+
+priv fn art_write(fixture: ArtFixture, name: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(fixture.directory.clone(), name.clone()), content.clone())?
+}
+
+priv fn art_read(fixture: ArtFixture, id: str, offset: u64, limit: u64) -> Result<Option<CodemodeOverflowSlice>, ArtifactReadError> needs {
+    std.sys.Fs, std.os.Libc, std.sys.Clock,
+} {
+    try read_overflow(fixture.root.clone(), id.clone(), offset, limit)
+}
+
+test "artifact read returns a durable slice after reopen and refuses missing or malformed IDs" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("artifacts-read")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let fixture = art_fixture(temp.path(), 0o700)?
+        let content = "a€水😀xyz"
+        art_write(fixture, "one.txt", content)?
+        art_receipt(fixture, "one", "one.txt", 14i64)?
+
+        let slice = match art_read(fixture, "one", 2u64, 5u64) {
+            .Ok(.Some(value)) => value,
+            _ => assert false,
+        }
+        assert slice.artifact_id == "one"
+        assert slice.content == "水"
+        assert slice.offset_bytes == 4u64
+        assert slice.returned_bytes == 3u64
+        assert slice.total_bytes == 14u64
+        assert slice.truncated
+
+        let tail = match art_read(fixture, "one", 7u64, 18446744073709551615u64) {
+            .Ok(.Some(value)) => value,
+            _ => assert false,
+        }
+        assert tail.content == "😀xyz"
+        assert !tail.truncated
+
+        let eof = match art_read(fixture, "one", 18446744073709551615u64, 18446744073709551615u64) {
+            .Ok(.Some(value)) => value,
+            _ => assert false,
+        }
+        assert eof.offset_bytes == 14u64
+        assert eof.returned_bytes == 0u64
+        assert !eof.truncated
+
+        let missing = art_read(fixture, "missing", 0u64, 1u64)
+        assert missing is .Ok(.None)
+        let malformed = art_read(fixture, "../escape", 0u64, 1u64)
+        assert malformed is .Err(.InvalidRequest)
+        let too_long = art_read(fixture, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0u64, 1u64)
+        assert too_long is .Err(.InvalidRequest)
+    }
+}
+
+test "artifact read bounds a large slice and refuses malformed stored paths, links, ownership and size" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("artifacts-refuse")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let fixture = art_fixture(temp.path(), 0o700)?
+        let large: Vec<u8> = []
+        for _ in 0..100_000u64 {
+            large.push(120u8)
+        }
+        let large_text = match try std.text.from_utf8_slice(large.view_of()) {
+            .Ok(text) => text,
+            .Err(_) => assert false,
+        }
+        art_write(fixture, "large.txt", large_text)?
+        art_receipt(fixture, "large", "large.txt", 100_000i64)?
+        let bounded = match art_read(fixture, "large", 0u64, 18446744073709551615u64) {
+            .Ok(.Some(value)) => value,
+            _ => assert false,
+        }
+        assert bounded.returned_bytes == MAX_ARTIFACT_SLICE_BYTES
+        assert bounded.truncated
+
+        art_write(fixture, "one.txt", "a€水😀xyz")?
+        art_receipt(fixture, "one", "../secret", 14i64)?
+        let malformed_path = art_read(fixture, "one", 0u64, 20u64)
+        assert malformed_path is .Err(.Unavailable)
+
+        let outside = std.test.TempDir.with_prefix("artifacts-outside")?
+        defer std.test.TempDir.close_quiet(move outside)
+        let target = std.path.join(outside.path(), "secret.txt")
+        std.sys.write_text(target.clone(), "secret")?
+        std.os.unlink(std.path.join(fixture.directory.clone(), "one.txt"))?
+        std.os.link(target.clone(), std.path.join(fixture.directory.clone(), "one.txt"))?
+        assert art_read(fixture, "one", 0u64, 20u64) is .Err(.Unavailable)
+
+        std.os.unlink(std.path.join(fixture.directory.clone(), "one.txt"))?
+        std.os.symlink(target.clone(), std.path.join(fixture.directory.clone(), "one.txt"))?
+        assert art_read(fixture, "one", 0u64, 20u64) is .Err(.Unavailable)
+
+        std.os.unlink(std.path.join(fixture.directory.clone(), "one.txt"))?
+        art_write(fixture, "one.txt", "a€水😀xyz")?
+        // Receipt claims a different total size.
+        art_exec_params(
+            fixture.database.clone(),
+            "UPDATE codemode_overflow_artifacts SET relative_path='one.txt', total_bytes=99 WHERE artifact_id='one'",
+            [],
+        )?
+        assert art_read(fixture, "one", 0u64, 20u64) is .Err(.Unavailable)
+
+        // Invalid UTF-8 in the durable file is refused.
+        let bad = std.bytes.Bytes.new()
+        bad.push_byte(97u8)
+        bad.push_byte(255u8)
+        bad.push_byte(98u8)
+        std.sys.Fs.write(std.path.join(fixture.directory.clone(), "invalid.txt"), std.bytes.Bytes.into_vec(move bad))?
+        art_receipt(fixture, "invalid", "invalid.txt", 3i64)?
+        assert art_read(fixture, "invalid", 0u64, 20u64) is .Err(.Unavailable)
+    }
+}
+
+test "artifact read refuses a non-private artifact directory" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("artifacts-mode")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let fixture = art_fixture(temp.path(), 0o755)?
+        art_write(fixture, "one.txt", "secret")?
+        art_receipt(fixture, "one", "one.txt", 6i64)?
+        assert art_read(fixture, "one", 0u64, 20u64) is .Err(.Unavailable)
+    }
+}

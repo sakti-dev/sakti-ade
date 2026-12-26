@@ -241,6 +241,8 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
             host_blood.agents.Vibe(program, ["acp"], cwd),
             host_blood.workers.WorkerAccess(claim), host_blood.toolkits.workspace.Files.Host,
             WorkerToolkitAuthority(path, claim), WorkerScriptWorkspace,
+            WorkerGitAccess, host_blood.toolkits.workspace.GitEvidence.Host,
+            host_blood.toolkits.workspace.Scan.Host,
             host_blood.toolkits.workspace.RegisteredWorkspace.Sqlite(path),
             host_blood.toolkits.workspace.WorkspaceRead.Git,
             host_blood.toolkits.scripts.ScriptDiscovery.Manifest,
@@ -256,6 +258,8 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
             let tools = grant.tools.clone()
             tools.push("workspace.edit_text")
             tools.push("workspace.apply_patch")
+            for name in host_blood.toolkits.workspace.git_tool_names() { tools.push(name.clone()) }
+            for name in worker_scan_tool_names() { tools.push(name.clone()) }
             let outcome = provide {
                 host_blood.workers.Worker.Host(host_blood.workers.RunConfig {
                     selection: selections.worker, use_claim_base: true,
