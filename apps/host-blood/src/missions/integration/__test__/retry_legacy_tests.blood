@@ -1,0 +1,849 @@
+namespace host_blood.missions.integration
+
+// Focused durable acceptance for retrying a failed Rust integration attempt.
+// The database uses the shared Reylo schema and the Git repository is a real
+// disposable checkout with the Rust Mission and Worker refs.
+
+priv const RL_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const RL_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const RL_BUILD: str = "22222222-2222-4222-8222-222222222222"
+priv const RL_ATTEMPT: str = "33333333-3333-4333-8333-333333333333"
+priv const RL_ATTEMPT_OTHER: str = "44444444-4444-4444-8444-444444444444"
+priv const RL_OPERATION: str = "55555555-5555-4555-8555-555555555555"
+priv const RL_REQUEST: str = "66666666-6666-4666-8666-666666666666"
+priv const RL_REQUEST_NEXT: str = "77777777-7777-4777-8777-777777777777"
+priv const RL_ORIGINAL_REQUEST: str = "88888888-8888-4888-8888-888888888888"
+priv const RL_SLICE: str = "legacy-slice"
+
+priv struct RlFixture {
+    pub path: str,
+    pub repo: str,
+    pub base: str,
+    pub result: str,
+}
+
+priv fn rl_identity(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+}
+
+priv fn rl_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    rl_identity(mut cmd)
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index])
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn rl_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    rl_identity(mut cmd)
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index])
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return ""
+        std.sys.Nonzero { .. } => return ""
+    }
+    let text = out.stdout.clone()
+    if text.ends_with("\n") {
+        let end = text.len() - 1
+        return text[0..end].clone()
+    }
+    text
+}
+
+priv fn rl_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn rl_exec_params(path: str, sql: str, params: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn rl_count(path: str, sql: str) -> i64 needs { std.sys.Fs } {
+    let opened = try { bsqlite.Database.open(path)? }
+    catch { _ => return -1 }
+    defer bsqlite.Database.close(move opened)
+    let rows = opened.query(sql) catch { _ => return -1 }
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn rl_text(path: str, sql: str) -> str needs { std.sys.Fs } {
+    let opened = try { bsqlite.Database.open(path)? }
+    catch { _ => return "" }
+    defer bsqlite.Database.close(move opened)
+    let rows = opened.query(sql) catch { _ => return "" }
+    let .Some(cell) = rows.cell(0, 0) else { return "" }
+    let .Some(text) = cell.as_str() else { return "" }
+    text.clone()
+}
+
+priv fn rl_seed(dir: std.test.TempDir, path: str) -> RlFixture needs {
+    std.sys.Fs, std.sys.Process,
+} fails { std.sys.IoError, std.sys.Nonzero, bsqlite.Error, std.Malformed } {
+    let repo = dir.join("repo")?
+    std.sys.Fs.make_dir_all(repo.clone())?
+    rl_git(repo.clone(), ["init", "--quiet", "--initial-branch=main"])?
+    rl_git(repo.clone(), ["config", "user.name", "Sakti Fixture"])?
+    rl_git(repo.clone(), ["config", "user.email", "sakti@example.invalid"])?
+    rl_git(repo.clone(), ["config", "commit.gpgsign", "false"])?
+    std.sys.write_text(std.path.join(repo.clone(), "NOTES.md"), "baseline\n")?
+    rl_git(repo.clone(), ["add", "-A"])?
+    rl_git(repo.clone(), ["commit", "--quiet", "-m", "baseline"])?
+    let base = rl_git_text(repo.clone(), ["rev-parse", "HEAD"])
+    let root = std.path.resolve(repo.clone())?
+    let missions = std.path.join(root.clone(), "data/missions/${RL_MISSION}")
+    let worktrees = std.path.join(missions.clone(), "worktrees")
+    let workers = std.path.join(missions.clone(), "workers")
+    std.sys.Fs.make_dir_all(worktrees.clone())?
+    std.sys.Fs.make_dir_all(workers.clone())?
+    let mission_branch = "sakti/m/${RL_MISSION}/${RL_PROJECT}"
+    let worker_branch = "sakti/w/${RL_MISSION}/${RL_ATTEMPT}"
+    let mission_tree = std.path.join(worktrees, RL_PROJECT.clone())
+    let worker_tree = std.path.join(workers, RL_ATTEMPT.clone())
+    rl_git(repo.clone(), ["worktree", "add", "--quiet", "-b", mission_branch.clone(), mission_tree.clone(), base.clone()])?
+    rl_git(repo.clone(), ["worktree", "add", "--quiet", "-b", worker_branch.clone(), worker_tree.clone(), base.clone()])?
+    std.sys.write_text(std.path.join(worker_tree, "worker.txt"), "worker\n")?
+    rl_git(worker_tree, ["add", "-A"])?
+    rl_git(worker_tree, ["commit", "--quiet", "-m", "worker result"])?
+    let result = rl_git_text(repo.clone(), ["rev-parse", "sakti/w/${RL_MISSION}/${RL_ATTEMPT}"])
+
+    let schema_path = std.path.resolve(std.path.join("..", "host/reylo/schema.sql")) ?? "missing-schema"
+    let schema = std.sys.Fs.read_text(schema_path)?
+    rl_exec(path.clone(), "PRAGMA foreign_keys=OFF;")?
+    rl_exec(path.clone(), schema)?
+    let spec = "{\"mission_id\":\"${RL_MISSION}\",\"revision\":1,\"origin\":\"user\",\"content\":{\"markdown\":\"# Legacy\\n\",\"projects\":[{\"project_id\":\"${RL_PROJECT}\",\"markdown\":\"Do work.\\n\"}],\"deliverables\":[{\"id\":\"${RL_SLICE}\",\"title\":\"Do legacy work\",\"project_id\":\"${RL_PROJECT}\",\"requires\":[],\"reference_ids\":[]}]}}"
+    let location = "{\"root\":\"${root}\",\"common\":\"${root}/.git\",\"root_id\":\"1:1\",\"common_id\":\"1:2\"}"
+    rl_exec_params(path.clone(),
+        "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(RL_PROJECT.clone()),
+            bsqlite.OwnedVal.text("fixture".clone()),
+            bsqlite.OwnedVal.text(root.clone()),
+            bsqlite.OwnedVal.text("${root}/.git"),
+        ],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO mission_approvals(sequence,mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
+         VALUES(1,?,?,1,?,'{}','{}')",
+        [
+            bsqlite.OwnedVal.text(RL_MISSION.clone()),
+            bsqlite.OwnedVal.text(RL_ORIGINAL_REQUEST.clone()),
+            bsqlite.OwnedVal.text(RL_ORIGINAL_REQUEST.clone()),
+        ],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
+         VALUES(?,1,1,?)",
+        [bsqlite.OwnedVal.text(RL_MISSION.clone()), bsqlite.OwnedVal.text(RL_BUILD.clone())],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,error)
+         VALUES(?,?,1,?,'ready',NULL)",
+        [
+            bsqlite.OwnedVal.text(RL_BUILD.clone()),
+            bsqlite.OwnedVal.text(RL_MISSION.clone()),
+            bsqlite.OwnedVal.text(spec),
+        ],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO build_members(
+            build_id,project_id,base_branch,base_commit,branch,location,directory_id,path,state,error)
+         VALUES(?,?,'refs/heads/main',?,?,?,'dir',?,'ready',NULL)",
+        [
+            bsqlite.OwnedVal.text(RL_BUILD.clone()),
+            bsqlite.OwnedVal.text(RL_PROJECT.clone()),
+            bsqlite.OwnedVal.text(base.clone()),
+            bsqlite.OwnedVal.text(mission_branch),
+            bsqlite.OwnedVal.text(location),
+            bsqlite.OwnedVal.text(mission_tree.clone()),
+        ],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO build_operations(request_id,build_id,kind,payload) VALUES(?,?,'approve','{}')",
+        [bsqlite.OwnedVal.text(RL_ORIGINAL_REQUEST.clone()), bsqlite.OwnedVal.text(RL_BUILD.clone())],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO lifecycle_state(build_id,phase,round,version,resume_required,blocker)
+         VALUES(?,'build',1,1,0,NULL)",
+        [bsqlite.OwnedVal.text(RL_BUILD.clone())],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO lifecycle_worker_attempts(
+            attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,
+            state,version,permission_mode,error_code)
+         VALUES(?,?,?,?,?,?,?,'dir','completed',1,'full_access',NULL)",
+        [
+            bsqlite.OwnedVal.text(RL_ATTEMPT.clone()),
+            bsqlite.OwnedVal.text(RL_BUILD.clone()),
+            bsqlite.OwnedVal.text(RL_SLICE.clone()),
+            bsqlite.OwnedVal.text(RL_PROJECT.clone()),
+            bsqlite.OwnedVal.text(base.clone()),
+            bsqlite.OwnedVal.text(worker_branch),
+            bsqlite.OwnedVal.text(worker_tree),
+        ],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO lifecycle_current_workers(build_id,slice_id,project_id,attempt_id) VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(RL_BUILD.clone()),
+            bsqlite.OwnedVal.text(RL_SLICE.clone()),
+            bsqlite.OwnedVal.text(RL_PROJECT.clone()),
+            bsqlite.OwnedVal.text(RL_ATTEMPT.clone()),
+        ],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO lifecycle_completed_attempts(attempt_id,result_commit) VALUES(?,?)",
+        [bsqlite.OwnedVal.text(RL_ATTEMPT.clone()), bsqlite.OwnedVal.text(result.clone())],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO wi_operations(
+            operation_id,build_id,slice_id,project_id,attempt_id,
+            evidence,state,before_oid,candidate,error_code)
+         VALUES(?,?,?,?,?,'{}','conflict',?,NULL,'integration_conflict')",
+        [
+            bsqlite.OwnedVal.text(RL_OPERATION.clone()),
+            bsqlite.OwnedVal.text(RL_BUILD.clone()),
+            bsqlite.OwnedVal.text(RL_SLICE.clone()),
+            bsqlite.OwnedVal.text(RL_PROJECT.clone()),
+            bsqlite.OwnedVal.text(RL_ATTEMPT.clone()),
+            bsqlite.OwnedVal.text(base.clone()),
+        ],
+    )?
+    RlFixture { path: path.clone(), repo: repo, base: base, result: result }
+}
+
+priv fn rl_retry_check(path: str, attempt: str, request_id: str, ts_ms: u64) -> bool needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+} fails { IntegrationRetryError } {
+    retry_integration(path, RL_MISSION, attempt, request_id, ts_ms)?
+}
+
+priv fn rl_retry_rejected(path: str, attempt: str, request_id: str, ts_ms: u64) -> str needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+} {
+    let _ = retry_integration(path, RL_MISSION, attempt, request_id, ts_ms) catch {
+        error => return "rejected",
+    }
+    "accepted"
+}
+
+test "legacy Rust failed integration adopts, replays and publishes once" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+        let shell_path = provide { std.sys.Env.Snapshot } { std.sys.Env.var("PATH") ?? "" }
+        std.sys.Env.Test.set("PATH", shell_path)
+        let dir = std.test.TempDir.with_prefix("legacy-integration-retry")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let fixture = rl_seed(dir, path.clone())?
+        let fresh = provide {
+            host_blood.projects.SqliteStore(path.clone()),
+            host_blood.projects.GitCheckoutResolver,
+        } {
+            rl_retry_check(path.clone(), RL_ATTEMPT.clone(), RL_REQUEST.clone(), 100)?
+        }
+        assert fresh
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_builds WHERE build_id='${RL_BUILD}' AND mission_id='${RL_MISSION}'") == 1
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_pins WHERE build_id='${RL_BUILD}' AND base_commit='${fixture.base}' AND tip_commit='${fixture.base}'") == 1
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_slices WHERE build_id='${RL_BUILD}' AND slice_id='${RL_SLICE}' AND attempt_id='${RL_ATTEMPT}' AND state='awaiting_integration' AND error_code IS NULL AND base_commit='${fixture.base}'") == 1
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_attempts WHERE attempt_id='${RL_ATTEMPT}' AND state='finished'") == 1
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_integration_retries WHERE mission_id='${RL_MISSION}' AND request_id='${RL_REQUEST}' AND attempt_id='${RL_ATTEMPT}' AND layout='multi' AND expected_tip='${fixture.base}'") == 1
+        assert rl_text(path.clone(), "SELECT diff_patch FROM blood_multi_slices WHERE slice_id='${RL_SLICE}'").contains("worker.txt")
+        assert rl_git_text(fixture.repo.clone(), ["rev-parse", "--verify", "--quiet", "refs/heads/sakti/blood-missions/${RL_BUILD}"]) == ""
+
+        let replay = provide {
+            host_blood.projects.SqliteStore(path.clone()),
+            host_blood.projects.GitCheckoutResolver,
+        } {
+            rl_retry_check(path.clone(), RL_ATTEMPT.clone(), RL_REQUEST.clone(), 101)?
+        }
+        assert !replay
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_integration_retries") == 1
+        let second = provide {
+            host_blood.projects.SqliteStore(path.clone()),
+            host_blood.projects.GitCheckoutResolver,
+        } {
+            rl_retry_rejected(path.clone(), RL_ATTEMPT.clone(), RL_REQUEST_NEXT.clone(), 102)
+        }
+        assert second == "rejected"
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_integration_retries") == 1
+        let conflict = provide {
+            host_blood.projects.SqliteStore(path.clone()),
+            host_blood.projects.GitCheckoutResolver,
+        } {
+            retry_integration(path.clone(), RL_MISSION, RL_ATTEMPT_OTHER.clone(), RL_REQUEST.clone(), 103) catch {
+                IntegrationRetryError.RequestConflict => true,
+                _ => false,
+            }
+        }
+        assert conflict
+
+        let job = provide { host_blood.missions.delivery.Scheduler.Sqlite(path.clone()) } {
+            host_blood.missions.delivery.Scheduler.next_integration()?
+        }
+        let .Some(job) = job else {
+            assert false
+            return
+        }
+        let receipt = provide {
+            host_blood.projects.SqliteStore(path.clone()),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.missions.delivery.Integrator.Host,
+        } {
+            host_blood.missions.delivery.Integrator.publish(job.clone())?
+        }
+        provide { host_blood.missions.delivery.Scheduler.Sqlite(path.clone()) } {
+            host_blood.missions.delivery.Scheduler.finish_integration(
+                job.clone(),
+                host_blood.missions.delivery.IntegrationOutcome.Applied(receipt.clone()),
+                200,
+            )?
+        }
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_integrations WHERE build_id='${RL_BUILD}' AND attempt_id='${RL_ATTEMPT}'") == 1
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_slices WHERE slice_id='${RL_SLICE}' AND state='integrated'") == 1
+        assert rl_git_text(fixture.repo.clone(), ["rev-parse", "refs/heads/sakti/blood-missions/${RL_BUILD}"]) == receipt.commit
+        assert rl_git_text(fixture.repo.clone(), ["show", "${receipt.commit}:worker.txt"]) == "worker"
+        let again = provide {
+            host_blood.projects.SqliteStore(path.clone()),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.missions.delivery.Integrator.Host,
+        } {
+            host_blood.missions.delivery.Integrator.publish(job)?
+        }
+        assert again.commit == receipt.commit
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_integrations") == 1
+    }
+}
+
+test "legacy Rust retry rejects a stale Git pin without adopting the attempt" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+        let shell_path = provide { std.sys.Env.Snapshot } { std.sys.Env.var("PATH") ?? "" }
+        std.sys.Env.Test.set("PATH", shell_path)
+        let dir = std.test.TempDir.with_prefix("legacy-integration-stale")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let fixture = rl_seed(dir, path.clone())?
+        rl_exec(path.clone(), "UPDATE build_members SET branch='sakti/m/missing' WHERE build_id='${RL_BUILD}';")?
+        let stale = provide {
+            host_blood.projects.SqliteStore(path.clone()),
+            host_blood.projects.GitCheckoutResolver,
+        } {
+            retry_integration(path.clone(), RL_MISSION, RL_ATTEMPT, RL_REQUEST, 100) catch {
+                IntegrationRetryError.Stale => true,
+                _ => false,
+            }
+        }
+        assert stale
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_builds") == 0
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_pins") == 0
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_slices") == 0
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_integration_retries") == 0
+        assert rl_git_text(fixture.repo.clone(), ["rev-parse", "--verify", "--quiet", "refs/heads/sakti/blood-missions/${RL_BUILD}"]) == ""
+        assert rl_text(path.clone(), "SELECT result_commit FROM lifecycle_completed_attempts WHERE attempt_id='${RL_ATTEMPT}'") == fixture.result
+    }
+}
+
+test "legacy Rust retry rejects already integrated and superseded attempts" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+        let shell_path = provide { std.sys.Env.Snapshot } { std.sys.Env.var("PATH") ?? "" }
+        std.sys.Env.Test.set("PATH", shell_path)
+        let dir = std.test.TempDir.with_prefix("legacy-integration-status")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let fixture = rl_seed(dir, path.clone())?
+        rl_exec_params(path.clone(),
+            "INSERT INTO lifecycle_integrations(
+                build_id,slice_id,project_id,attempt_id,previous_mission_commit,mission_commit)
+             VALUES(?,?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(RL_BUILD.clone()),
+                bsqlite.OwnedVal.text(RL_SLICE.clone()),
+                bsqlite.OwnedVal.text(RL_PROJECT.clone()),
+                bsqlite.OwnedVal.text(RL_ATTEMPT.clone()),
+                bsqlite.OwnedVal.text(fixture.base.clone()),
+                bsqlite.OwnedVal.text(fixture.base.clone()),
+            ],
+        )?
+        let integrated = provide {
+            host_blood.projects.SqliteStore(path.clone()),
+            host_blood.projects.GitCheckoutResolver,
+        } {
+            retry_integration(path.clone(), RL_MISSION, RL_ATTEMPT, RL_REQUEST, 100) catch {
+                IntegrationRetryError.Stale => true,
+                _ => false,
+            }
+        }
+        assert integrated
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_builds") == 0
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_integration_retries") == 0
+
+        rl_exec(path.clone(), "DELETE FROM lifecycle_integrations; DELETE FROM lifecycle_current_workers;")?
+        let superseded = provide {
+            host_blood.projects.SqliteStore(path.clone()),
+            host_blood.projects.GitCheckoutResolver,
+        } {
+            retry_integration(path.clone(), RL_MISSION, RL_ATTEMPT, RL_REQUEST, 101) catch {
+                IntegrationRetryError.Stale => true,
+                _ => false,
+            }
+        }
+        assert superseded
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_builds") == 0
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_integration_retries") == 0
+    }
+}
+
+priv const RL_PROJECT_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const RL_SLICE_FOUNDATION: str = "foundation"
+priv const RL_SLICE_FOLLOWUP: str = "followup"
+priv const RL_SLICE_QUEUED: str = "new-work"
+priv const RL_ATTEMPT_SECOND: str = "99999999-9999-4999-8999-999999999999"
+priv const RL_ATTEMPT_INTEGRATED: str = "aaaaaaaa-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const RL_OPERATION_SECOND: str = "bbbbbbbb-cccc-4ccc-8ccc-bbbbbbbbbbbb"
+priv const RL_OPERATION_FOUNDATION: str = "cccccccc-dddd-4ddd-8ddd-cccccccccccc"
+
+priv struct RlGraphFixture {
+    pub path: str,
+    pub repo_a: str,
+    pub repo_b: str,
+    pub base_a: str,
+    pub base_b: str,
+    pub mission_tip_b: str,
+    pub result_target: str,
+    pub result_second: str,
+    pub result_foundation: str,
+}
+
+priv fn rl_init_repo(repo: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    std.sys.Fs.make_dir_all(repo.clone())?
+    rl_git(repo.clone(), ["init", "--quiet", "--initial-branch=main"])?
+    rl_git(repo.clone(), ["config", "user.name", "Sakti Fixture"])?
+    rl_git(repo.clone(), ["config", "user.email", "sakti@example.invalid"])?
+    rl_git(repo.clone(), ["config", "commit.gpgsign", "false"])?
+    std.sys.write_text(std.path.join(repo.clone(), "NOTES.md"), "baseline\n")?
+    rl_git(repo.clone(), ["add", "-A"])?
+    rl_git(repo.clone(), ["commit", "--quiet", "-m", "baseline"])?
+}
+
+priv fn rl_seed_graph(dir: std.test.TempDir, path: str) -> RlGraphFixture needs {
+    std.sys.Fs, std.sys.Process,
+} fails { std.sys.IoError, std.sys.Nonzero, bsqlite.Error, std.Malformed } {
+    let repo_a = dir.join("repo-a")?
+    let repo_b = dir.join("repo-b")?
+    rl_init_repo(repo_a.clone())?
+    rl_init_repo(repo_b.clone())?
+    let base_a = rl_git_text(repo_a.clone(), ["rev-parse", "HEAD"])
+    let base_b = rl_git_text(repo_b.clone(), ["rev-parse", "HEAD"])
+    let root_a = std.path.resolve(repo_a.clone())?
+    let root_b = std.path.resolve(repo_b.clone())?
+    let missions_a = std.path.join(root_a.clone(), "data/missions/${RL_MISSION}")
+    let missions_b = std.path.join(root_b.clone(), "data/missions/${RL_MISSION}")
+    let mission_branch_a = "sakti/m/${RL_MISSION}/${RL_PROJECT}"
+    let mission_branch_b = "sakti/m/${RL_MISSION}/${RL_PROJECT_B}"
+    let mission_tree_a = std.path.join(missions_a.clone(), "worktrees/${RL_PROJECT}")
+    let mission_tree_b = std.path.join(missions_b.clone(), "worktrees/${RL_PROJECT_B}")
+    std.sys.Fs.make_dir_all(std.path.join(missions_a.clone(), "worktrees"))?
+    std.sys.Fs.make_dir_all(std.path.join(missions_a.clone(), "workers"))?
+    std.sys.Fs.make_dir_all(std.path.join(missions_b.clone(), "worktrees"))?
+    std.sys.Fs.make_dir_all(std.path.join(missions_b.clone(), "workers"))?
+    rl_git(repo_a.clone(), ["worktree", "add", "--quiet", "-b", mission_branch_a.clone(), mission_tree_a.clone(), base_a.clone()])?
+    rl_git(repo_b.clone(), ["worktree", "add", "--quiet", "-b", mission_branch_b.clone(), mission_tree_b.clone(), base_b.clone()])?
+
+    let worker_branch_a = "sakti/w/${RL_MISSION}/${RL_ATTEMPT}"
+    let worker_tree_a = std.path.join(missions_a.clone(), "workers/${RL_ATTEMPT}")
+    rl_git(repo_a.clone(), ["worktree", "add", "--quiet", "-b", worker_branch_a.clone(), worker_tree_a.clone(), base_a.clone()])?
+    std.sys.write_text(std.path.join(worker_tree_a.clone(), "worker.txt"), "worker\n")?
+    rl_git(worker_tree_a.clone(), ["add", "-A"])?
+    rl_git(worker_tree_a.clone(), ["commit", "--quiet", "-m", "worker result"])?
+    let result_target = rl_git_text(repo_a.clone(), ["rev-parse", "refs/heads/${worker_branch_a}"])
+
+    let worker_branch_second = "sakti/w/${RL_MISSION}/${RL_ATTEMPT_SECOND}"
+    let worker_tree_second = std.path.join(missions_b.clone(), "workers/${RL_ATTEMPT_SECOND}")
+    rl_git(repo_b.clone(), ["worktree", "add", "--quiet", "-b", worker_branch_second.clone(), worker_tree_second.clone(), base_b.clone()])?
+    std.sys.write_text(std.path.join(worker_tree_second.clone(), "followup.txt"), "followup\n")?
+    rl_git(worker_tree_second.clone(), ["add", "-A"])?
+    rl_git(worker_tree_second.clone(), ["commit", "--quiet", "-m", "followup result"])?
+    let result_second = rl_git_text(repo_b.clone(), ["rev-parse", "refs/heads/${worker_branch_second}"])
+
+    let worker_branch_foundation = "sakti/w/${RL_MISSION}/${RL_ATTEMPT_INTEGRATED}"
+    let worker_tree_foundation = std.path.join(missions_b.clone(), "workers/${RL_ATTEMPT_INTEGRATED}")
+    rl_git(repo_b.clone(), ["worktree", "add", "--quiet", "-b", worker_branch_foundation.clone(), worker_tree_foundation.clone(), base_b.clone()])?
+    std.sys.write_text(std.path.join(worker_tree_foundation.clone(), "foundation.txt"), "foundation\n")?
+    rl_git(worker_tree_foundation.clone(), ["add", "-A"])?
+    rl_git(worker_tree_foundation.clone(), ["commit", "--quiet", "-m", "foundation result"])?
+    let result_foundation = rl_git_text(repo_b.clone(), ["rev-parse", "refs/heads/${worker_branch_foundation}"])
+    std.sys.write_text(std.path.join(mission_tree_b.clone(), "foundation.txt"), "foundation\n")?
+    rl_git(mission_tree_b.clone(), ["add", "-A"])?
+    rl_git(mission_tree_b.clone(), ["commit", "--quiet", "-m", "integrate foundation"])?
+    let mission_tip_b = rl_git_text(repo_b.clone(), ["rev-parse", "refs/heads/${mission_branch_b}"])
+
+    let schema_path = std.path.resolve(std.path.join("..", "host/reylo/schema.sql")) ?? "missing-schema"
+    let schema = std.sys.Fs.read_text(schema_path)?
+    rl_exec(path.clone(), "PRAGMA foreign_keys=OFF;")?
+    rl_exec(path.clone(), schema)?
+    let spec = "{\"mission_id\":\"${RL_MISSION}\",\"revision\":1,\"origin\":\"user\",\"content\":{\"markdown\":\"# Legacy graph\\n\",\"projects\":[{\"project_id\":\"${RL_PROJECT}\",\"markdown\":\"A\\n\"},{\"project_id\":\"${RL_PROJECT_B}\",\"markdown\":\"B\\n\"}],\"deliverables\":[{\"id\":\"${RL_SLICE_FOUNDATION}\",\"title\":\"Foundation\",\"project_id\":\"${RL_PROJECT_B}\",\"requires\":[],\"reference_ids\":[]},{\"id\":\"${RL_SLICE}\",\"title\":\"Do legacy work\",\"project_id\":\"${RL_PROJECT}\",\"requires\":[\"${RL_SLICE_FOUNDATION}\"],\"reference_ids\":[]},{\"id\":\"${RL_SLICE_FOLLOWUP}\",\"title\":\"Follow up\",\"project_id\":\"${RL_PROJECT_B}\",\"requires\":[\"${RL_SLICE}\"],\"reference_ids\":[]},{\"id\":\"${RL_SLICE_QUEUED}\",\"title\":\"Later work\",\"project_id\":\"${RL_PROJECT}\",\"requires\":[\"${RL_SLICE_FOUNDATION}\"],\"reference_ids\":[]}]}}"
+    let location_a = "{\"root\":\"${root_a}\",\"common\":\"${root_a}/.git\",\"root_id\":\"1:1\",\"common_id\":\"1:2\"}"
+    let location_b = "{\"root\":\"${root_b}\",\"common\":\"${root_b}/.git\",\"root_id\":\"1:3\",\"common_id\":\"1:4\"}"
+    rl_exec_params(path.clone(),
+        "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(RL_PROJECT.clone()),
+            bsqlite.OwnedVal.text("fixture-a".clone()),
+            bsqlite.OwnedVal.text(root_a.clone()),
+            bsqlite.OwnedVal.text("${root_a}/.git"),
+        ],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(RL_PROJECT_B.clone()),
+            bsqlite.OwnedVal.text("fixture-b".clone()),
+            bsqlite.OwnedVal.text(root_b.clone()),
+            bsqlite.OwnedVal.text("${root_b}/.git"),
+        ],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO mission_approvals(sequence,mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
+         VALUES(1,?,?,1,?,'{}','{}')",
+        [
+            bsqlite.OwnedVal.text(RL_MISSION.clone()),
+            bsqlite.OwnedVal.text(RL_ORIGINAL_REQUEST.clone()),
+            bsqlite.OwnedVal.text(RL_ORIGINAL_REQUEST.clone()),
+        ],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
+         VALUES(?,1,1,?)",
+        [bsqlite.OwnedVal.text(RL_MISSION.clone()), bsqlite.OwnedVal.text(RL_BUILD.clone())],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,error)
+         VALUES(?,?,1,?,'ready',NULL)",
+        [
+            bsqlite.OwnedVal.text(RL_BUILD.clone()),
+            bsqlite.OwnedVal.text(RL_MISSION.clone()),
+            bsqlite.OwnedVal.text(spec),
+        ],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO build_members(
+            build_id,project_id,base_branch,base_commit,branch,location,directory_id,path,state,error)
+         VALUES(?,?,'refs/heads/main',?,?,?,'dir',?,'ready',NULL)",
+        [
+            bsqlite.OwnedVal.text(RL_BUILD.clone()),
+            bsqlite.OwnedVal.text(RL_PROJECT.clone()),
+            bsqlite.OwnedVal.text(base_a.clone()),
+            bsqlite.OwnedVal.text(mission_branch_a.clone()),
+            bsqlite.OwnedVal.text(location_a),
+            bsqlite.OwnedVal.text(mission_tree_a.clone()),
+        ],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO build_members(
+            build_id,project_id,base_branch,base_commit,branch,location,directory_id,path,state,error)
+         VALUES(?,?,'refs/heads/main',?,?,?,'dir',?,'ready',NULL)",
+        [
+            bsqlite.OwnedVal.text(RL_BUILD.clone()),
+            bsqlite.OwnedVal.text(RL_PROJECT_B.clone()),
+            bsqlite.OwnedVal.text(base_b.clone()),
+            bsqlite.OwnedVal.text(mission_branch_b.clone()),
+            bsqlite.OwnedVal.text(location_b),
+            bsqlite.OwnedVal.text(mission_tree_b.clone()),
+        ],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO build_operations(request_id,build_id,kind,payload) VALUES(?,?,'approve','{}')",
+        [bsqlite.OwnedVal.text(RL_ORIGINAL_REQUEST.clone()), bsqlite.OwnedVal.text(RL_BUILD.clone())],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO lifecycle_state(build_id,phase,round,version,resume_required,blocker)
+         VALUES(?,'build',1,1,0,NULL)",
+        [bsqlite.OwnedVal.text(RL_BUILD.clone())],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO lifecycle_worker_attempts(
+            attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,
+            state,version,permission_mode,error_code)
+         VALUES(?,?,?,?,?,?,?,'dir','completed',1,'full_access',NULL)",
+        [
+            bsqlite.OwnedVal.text(RL_ATTEMPT.clone()),
+            bsqlite.OwnedVal.text(RL_BUILD.clone()),
+            bsqlite.OwnedVal.text(RL_SLICE.clone()),
+            bsqlite.OwnedVal.text(RL_PROJECT.clone()),
+            bsqlite.OwnedVal.text(base_a.clone()),
+            bsqlite.OwnedVal.text(worker_branch_a.clone()),
+            bsqlite.OwnedVal.text(worker_tree_a.clone()),
+        ],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO lifecycle_worker_attempts(
+            attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,
+            state,version,permission_mode,error_code)
+         VALUES(?,?,?,?,?,?,?,'dir','completed',1,'full_access',NULL)",
+        [
+            bsqlite.OwnedVal.text(RL_ATTEMPT_SECOND.clone()),
+            bsqlite.OwnedVal.text(RL_BUILD.clone()),
+            bsqlite.OwnedVal.text(RL_SLICE_FOLLOWUP.clone()),
+            bsqlite.OwnedVal.text(RL_PROJECT_B.clone()),
+            bsqlite.OwnedVal.text(base_b.clone()),
+            bsqlite.OwnedVal.text(worker_branch_second.clone()),
+            bsqlite.OwnedVal.text(worker_tree_second.clone()),
+        ],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO lifecycle_worker_attempts(
+            attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,
+            state,version,permission_mode,error_code)
+         VALUES(?,?,?,?,?,?,?,'dir','completed',1,'full_access',NULL)",
+        [
+            bsqlite.OwnedVal.text(RL_ATTEMPT_INTEGRATED.clone()),
+            bsqlite.OwnedVal.text(RL_BUILD.clone()),
+            bsqlite.OwnedVal.text(RL_SLICE_FOUNDATION.clone()),
+            bsqlite.OwnedVal.text(RL_PROJECT_B.clone()),
+            bsqlite.OwnedVal.text(base_b.clone()),
+            bsqlite.OwnedVal.text(worker_branch_foundation.clone()),
+            bsqlite.OwnedVal.text(worker_tree_foundation.clone()),
+        ],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO lifecycle_current_workers(build_id,slice_id,project_id,attempt_id) VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(RL_BUILD.clone()),
+            bsqlite.OwnedVal.text(RL_SLICE.clone()),
+            bsqlite.OwnedVal.text(RL_PROJECT.clone()),
+            bsqlite.OwnedVal.text(RL_ATTEMPT.clone()),
+        ],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO lifecycle_current_workers(build_id,slice_id,project_id,attempt_id) VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(RL_BUILD.clone()),
+            bsqlite.OwnedVal.text(RL_SLICE_FOLLOWUP.clone()),
+            bsqlite.OwnedVal.text(RL_PROJECT_B.clone()),
+            bsqlite.OwnedVal.text(RL_ATTEMPT_SECOND.clone()),
+        ],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO lifecycle_current_workers(build_id,slice_id,project_id,attempt_id) VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(RL_BUILD.clone()),
+            bsqlite.OwnedVal.text(RL_SLICE_FOUNDATION.clone()),
+            bsqlite.OwnedVal.text(RL_PROJECT_B.clone()),
+            bsqlite.OwnedVal.text(RL_ATTEMPT_INTEGRATED.clone()),
+        ],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO lifecycle_completed_attempts(attempt_id,result_commit) VALUES(?,?)",
+        [bsqlite.OwnedVal.text(RL_ATTEMPT.clone()), bsqlite.OwnedVal.text(result_target.clone())],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO lifecycle_completed_attempts(attempt_id,result_commit) VALUES(?,?)",
+        [bsqlite.OwnedVal.text(RL_ATTEMPT_SECOND.clone()), bsqlite.OwnedVal.text(result_second.clone())],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO lifecycle_completed_attempts(attempt_id,result_commit) VALUES(?,?)",
+        [bsqlite.OwnedVal.text(RL_ATTEMPT_INTEGRATED.clone()), bsqlite.OwnedVal.text(result_foundation.clone())],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO lifecycle_integrations(
+            build_id,slice_id,project_id,attempt_id,previous_mission_commit,mission_commit)
+         VALUES(?,?,?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(RL_BUILD.clone()),
+            bsqlite.OwnedVal.text(RL_SLICE_FOUNDATION.clone()),
+            bsqlite.OwnedVal.text(RL_PROJECT_B.clone()),
+            bsqlite.OwnedVal.text(RL_ATTEMPT_INTEGRATED.clone()),
+            bsqlite.OwnedVal.text(base_b.clone()),
+            bsqlite.OwnedVal.text(mission_tip_b.clone()),
+        ],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO wi_operations(
+            operation_id,build_id,slice_id,project_id,attempt_id,
+            evidence,state,before_oid,candidate,error_code)
+         VALUES(?,?,?,?,?,'{}','conflict',?,NULL,'integration_conflict')",
+        [
+            bsqlite.OwnedVal.text(RL_OPERATION.clone()),
+            bsqlite.OwnedVal.text(RL_BUILD.clone()),
+            bsqlite.OwnedVal.text(RL_SLICE.clone()),
+            bsqlite.OwnedVal.text(RL_PROJECT.clone()),
+            bsqlite.OwnedVal.text(RL_ATTEMPT.clone()),
+            bsqlite.OwnedVal.text(base_a.clone()),
+        ],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO wi_operations(
+            operation_id,build_id,slice_id,project_id,attempt_id,
+            evidence,state,before_oid,candidate,error_code)
+         VALUES(?,?,?,?,?,'{}','conflict',?,NULL,'integration_conflict')",
+        [
+            bsqlite.OwnedVal.text(RL_OPERATION_SECOND.clone()),
+            bsqlite.OwnedVal.text(RL_BUILD.clone()),
+            bsqlite.OwnedVal.text(RL_SLICE_FOLLOWUP.clone()),
+            bsqlite.OwnedVal.text(RL_PROJECT_B.clone()),
+            bsqlite.OwnedVal.text(RL_ATTEMPT_SECOND.clone()),
+            bsqlite.OwnedVal.text(base_b.clone()),
+        ],
+    )?
+    rl_exec_params(path.clone(),
+        "INSERT INTO wi_operations(
+            operation_id,build_id,slice_id,project_id,attempt_id,
+            evidence,state,before_oid,candidate,error_code)
+         VALUES(?,?,?,?,?,'{}','integrated',?,?,NULL)",
+        [
+            bsqlite.OwnedVal.text(RL_OPERATION_FOUNDATION.clone()),
+            bsqlite.OwnedVal.text(RL_BUILD.clone()),
+            bsqlite.OwnedVal.text(RL_SLICE_FOUNDATION.clone()),
+            bsqlite.OwnedVal.text(RL_PROJECT_B.clone()),
+            bsqlite.OwnedVal.text(RL_ATTEMPT_INTEGRATED.clone()),
+            bsqlite.OwnedVal.text(base_b.clone()),
+            bsqlite.OwnedVal.text(mission_tip_b.clone()),
+        ],
+    )?
+    RlGraphFixture {
+        path: path.clone(),
+        repo_a: repo_a,
+        repo_b: repo_b,
+        base_a: base_a,
+        base_b: base_b,
+        mission_tip_b: mission_tip_b,
+        result_target: result_target,
+        result_second: result_second,
+        result_foundation: result_foundation,
+    }
+}
+
+test "legacy Rust retry adopts the full multi-Project graph and preserves siblings" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+        let shell_path = provide { std.sys.Env.Snapshot } { std.sys.Env.var("PATH") ?? "" }
+        std.sys.Env.Test.set("PATH", shell_path)
+        let dir = std.test.TempDir.with_prefix("legacy-integration-graph")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let fixture = rl_seed_graph(dir, path.clone())?
+        let fresh = provide {
+            host_blood.projects.SqliteStore(path.clone()),
+            host_blood.projects.GitCheckoutResolver,
+        } {
+            rl_retry_check(path.clone(), RL_ATTEMPT.clone(), RL_REQUEST.clone(), 100)?
+        }
+        assert fresh
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_builds WHERE build_id='${RL_BUILD}'") == 1
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_pins WHERE build_id='${RL_BUILD}'") == 2
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_pins WHERE project_id='${RL_PROJECT}' AND base_commit='${fixture.base_a}' AND tip_commit='${fixture.base_a}'") == 1
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_pins WHERE project_id='${RL_PROJECT_B}' AND base_commit='${fixture.base_b}' AND tip_commit='${fixture.mission_tip_b}'") == 1
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_slices WHERE build_id='${RL_BUILD}'") == 4
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_slices WHERE slice_id='${RL_SLICE_FOUNDATION}' AND ordinal=0 AND project_id='${RL_PROJECT_B}' AND state='integrated' AND attempt_id='${RL_ATTEMPT_INTEGRATED}' AND base_commit='${fixture.base_b}' AND error_code IS NULL") == 1
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_slices WHERE slice_id='${RL_SLICE}' AND ordinal=1 AND state='awaiting_integration' AND attempt_id='${RL_ATTEMPT}' AND error_code IS NULL AND base_commit='${fixture.base_a}'") == 1
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_slices WHERE slice_id='${RL_SLICE_FOLLOWUP}' AND ordinal=2 AND state='awaiting_integration' AND attempt_id='${RL_ATTEMPT_SECOND}' AND error_code='integration_conflict' AND base_commit='${fixture.mission_tip_b}'") == 1
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_slices WHERE slice_id='${RL_SLICE_QUEUED}' AND ordinal=3 AND state='queued' AND attempt_id IS NULL AND diff_patch IS NULL") == 1
+        assert rl_text(path.clone(), "SELECT requires_json FROM blood_multi_slices WHERE slice_id='${RL_SLICE_FOLLOWUP}'").contains(RL_SLICE)
+        assert rl_text(path.clone(), "SELECT diff_patch FROM blood_multi_slices WHERE slice_id='${RL_SLICE}'").contains("worker.txt")
+        assert rl_text(path.clone(), "SELECT diff_patch FROM blood_multi_slices WHERE slice_id='${RL_SLICE_FOLLOWUP}'").contains("followup.txt")
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_slices WHERE slice_id='${RL_SLICE_FOUNDATION}' AND diff_patch IS NULL") == 1
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_attempts WHERE state='finished'") == 3
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_integrations WHERE slice_id='${RL_SLICE_FOUNDATION}' AND attempt_id='${RL_ATTEMPT_INTEGRATED}' AND project_id='${RL_PROJECT_B}' AND previous_tip='${fixture.base_b}' AND commit_oid='${fixture.mission_tip_b}'") == 1
+        assert rl_git_text(fixture.repo_b.clone(), ["rev-parse", "refs/heads/sakti/blood-missions/${RL_BUILD}"]) == fixture.mission_tip_b
+        assert rl_git_text(fixture.repo_a.clone(), ["rev-parse", "--verify", "--quiet", "refs/heads/sakti/blood-missions/${RL_BUILD}"]) == ""
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_integration_retries WHERE attempt_id='${RL_ATTEMPT}'") == 1
+
+        let replay = provide {
+            host_blood.projects.SqliteStore(path.clone()),
+            host_blood.projects.GitCheckoutResolver,
+        } {
+            rl_retry_check(path.clone(), RL_ATTEMPT.clone(), RL_REQUEST.clone(), 101)?
+        }
+        assert !replay
+        let original_again = provide {
+            host_blood.projects.SqliteStore(path.clone()),
+            host_blood.projects.GitCheckoutResolver,
+        } {
+            rl_retry_rejected(path.clone(), RL_ATTEMPT.clone(), RL_REQUEST_NEXT.clone(), 102)
+        }
+        assert original_again == "rejected"
+        let second_retry = provide {
+            host_blood.projects.SqliteStore(path.clone()),
+            host_blood.projects.GitCheckoutResolver,
+        } {
+            rl_retry_check(path.clone(), RL_ATTEMPT_SECOND.clone(), RL_REQUEST_NEXT.clone(), 103)?
+        }
+        assert second_retry
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_slices WHERE slice_id='${RL_SLICE_FOLLOWUP}' AND state='awaiting_integration' AND error_code IS NULL") == 1
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_integration_retries") == 2
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_integration_retries WHERE attempt_id='${RL_ATTEMPT}'") == 1
+
+        let job = provide { host_blood.missions.delivery.Scheduler.Sqlite(path.clone()) } {
+            host_blood.missions.delivery.Scheduler.next_integration()?
+        }
+        let .Some(job) = job else {
+            assert false
+            return
+        }
+        assert job.claim.slice.slice_id == RL_SLICE
+        let receipt = provide {
+            host_blood.projects.SqliteStore(path.clone()),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.missions.delivery.Integrator.Host,
+        } {
+            host_blood.missions.delivery.Integrator.publish(job.clone())?
+        }
+        provide { host_blood.missions.delivery.Scheduler.Sqlite(path.clone()) } {
+            host_blood.missions.delivery.Scheduler.finish_integration(
+                job.clone(),
+                host_blood.missions.delivery.IntegrationOutcome.Applied(receipt.clone()),
+                200,
+            )?
+        }
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_integrations") == 2
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_integrations WHERE slice_id='${RL_SLICE_FOUNDATION}' AND commit_oid='${fixture.mission_tip_b}'") == 1
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_slices WHERE slice_id='${RL_SLICE}' AND state='integrated'") == 1
+        assert rl_git_text(fixture.repo_b.clone(), ["rev-parse", "refs/heads/sakti/blood-missions/${RL_BUILD}"]) == fixture.mission_tip_b
+        assert rl_git_text(fixture.repo_b.clone(), ["rev-parse", "refs/heads/sakti/m/${RL_MISSION}/${RL_PROJECT_B}"]) == fixture.mission_tip_b
+    }
+}
+
+test "legacy Rust retry refuses an active sibling without changing the Rust Build" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+        let shell_path = provide { std.sys.Env.Snapshot } { std.sys.Env.var("PATH") ?? "" }
+        std.sys.Env.Test.set("PATH", shell_path)
+        let dir = std.test.TempDir.with_prefix("legacy-integration-active")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let fixture = rl_seed_graph(dir, path.clone())?
+        rl_exec(path.clone(), "UPDATE lifecycle_worker_attempts SET state='running' WHERE attempt_id='${RL_ATTEMPT_SECOND}';")?
+        let refused = provide {
+            host_blood.projects.SqliteStore(path.clone()),
+            host_blood.projects.GitCheckoutResolver,
+        } {
+            retry_integration(path.clone(), RL_MISSION, RL_ATTEMPT, RL_REQUEST, 100) catch {
+                IntegrationRetryError.Stale => true,
+                _ => false,
+            }
+        }
+        assert refused
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_builds") == 0
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_pins") == 0
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_multi_slices") == 0
+        assert rl_count(path.clone(), "SELECT count(*) FROM blood_integration_retries") == 0
+        assert rl_git_text(fixture.repo_a.clone(), ["rev-parse", "--verify", "--quiet", "refs/heads/sakti/blood-missions/${RL_BUILD}"]) == ""
+        assert rl_git_text(fixture.repo_b.clone(), ["rev-parse", "--verify", "--quiet", "refs/heads/sakti/blood-missions/${RL_BUILD}"]) == ""
+        assert rl_count(path.clone(), "SELECT count(*) FROM lifecycle_integrations WHERE slice_id='${RL_SLICE_FOUNDATION}'") == 1
+        assert rl_text(path.clone(), "SELECT result_commit FROM lifecycle_completed_attempts WHERE attempt_id='${RL_ATTEMPT}'") == fixture.result_target
+        assert rl_text(path.clone(), "SELECT result_commit FROM lifecycle_completed_attempts WHERE attempt_id='${RL_ATTEMPT_SECOND}'") == fixture.result_second
+    }
+}

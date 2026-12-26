@@ -1232,3 +1232,12 @@ in-place starter. The parent owns the integrated E2E.
 - The broader `projects_parity.py` suite passed after correcting the
   Onboarding fixture to inspect the patch in `unstaged.entries`. Both Hosts
   stage the review with a temporary index, leaving the Worktree index empty.
+- Legacy Integration retry now adopts the full eligible Rust Build, keeping
+  dependency order, Project pins, terminal attempts and prior Integration
+  receipts. `blood check` and the combined 24 focused tests passed. Both
+  single-slice and two-Project `legacy_integration_retry.py` scenarios passed
+  via Iroh, preserving the sibling receipt and commit and replaying after
+  restart. Builds with active siblings still refuse adoption before writing.
+- Plan and Mission composer permission preferences have checked starters and
+  are assigned in the [Plan brief](briefs/parallel-host-parity/plan-permission.md)
+  and [Mission brief](briefs/parallel-host-parity/mission-permission.md).

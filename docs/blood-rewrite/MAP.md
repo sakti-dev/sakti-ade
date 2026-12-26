@@ -74,11 +74,12 @@ entries record their results at the time of the wave.
   and revision routes, Build preview/retry and Verify/Integration/
   Merge repair. Audit state transitions and idempotent replay
   against the Rust routes before scheduling these implementation lanes.
-- [ ] Retry a failed integration inherited directly from a
+- [x] Retry a failed integration inherited directly from a
   Rust-written `wi_current` row. Verify the retry keeps the original
   attempt and Git pins. Preserve other slices, their dependencies and
   integrated receipts when adopting a multi-slice Build, and verify
-  exact replay after restarting the Host.
+  exact replay after restarting the Host. Active sibling adoption is
+  tracked under inherited Worker states below.
 - [ ] Inherit captured Specification references and verification-check
   snapshots on a later Markdown-only revision. Verify that a plain
   save preserves the prior evidence and an explicit empty reference

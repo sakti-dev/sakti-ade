@@ -450,9 +450,101 @@ priv struct IntegrationRetryCheck {
     pub revision: i64,
 }
 
+priv struct LegacyRetryMember {
+    pub project_id: str,
+    pub base_branch: str,
+    pub base_commit: str,
+    pub branch: str,
+}
+
+/// One Rust-owned slice carried into an adopted Blood Build. The selected
+/// failed attempt is reopened with a null error; siblings keep their durable
+/// outcome, including their integration receipt when Rust already integrated
+/// them.
+priv struct LegacyRetrySlice {
+    pub slice_id: str,
+    pub project_id: str,
+    pub title: str,
+    pub requires_json: str,
+    pub reference_ids_json: str,
+    pub state: str,
+    pub attempt_id: Option<str>,
+    pub base_commit: Option<str>,
+    pub error_code: Option<str>,
+    pub attempt_base: Option<str>,
+    pub result_commit: Option<str>,
+    pub integration_attempt_id: Option<str>,
+    pub integration_previous_tip: Option<str>,
+    pub integration_commit: Option<str>,
+    pub expected_tip: Option<str>,
+}
+
+/// A failed operation read from the Rust `wi_current` view before adoption.
+/// The Git pins and diff are verified outside the SQLite transaction by
+/// [[retry_prepare_legacy]].
+priv struct LegacyRetryCheck {
+    pub mission_id: str,
+    pub build_id: str,
+    pub slice_id: str,
+    pub attempt_id: str,
+    pub project_id: str,
+    pub build_revision: i64,
+    pub failure: str,
+    pub operation_id: str,
+    pub before_oid: Option<str>,
+    pub candidate_present: bool,
+    pub attempt_base: str,
+    pub result_commit: str,
+    pub graph_json: str,
+    pub request_id: str,
+    pub title: str,
+    pub requires_json: str,
+    pub reference_ids_json: str,
+    pub members: Vec<LegacyRetryMember>,
+    pub slices: Vec<LegacyRetrySlice>,
+}
+
+priv struct LegacyPreparedMember {
+    pub project_id: str,
+    pub base_branch: str,
+    pub base_commit: str,
+    pub branch: str,
+    pub root_path: str,
+    pub tip_commit: str,
+}
+
+priv struct LegacyPreparedSlice {
+    pub slice_id: str,
+    pub diff_paths_json: Option<str>,
+    pub diff_patch: Option<str>,
+}
+
+priv struct LegacyPrepared {
+    pub check: LegacyRetryCheck,
+    pub members: Vec<LegacyPreparedMember>,
+    pub slices: Vec<LegacyPreparedSlice>,
+    pub target_tip: str,
+}
+
+@derive(std.Json)
+priv struct LegacySpecContent {
+    pub markdown: str = ""
+    pub projects: Vec<host_blood.missions.specify.ProjectSpecification> = []
+    pub deliverables: Vec<host_blood.missions.specify.Deliverable> = []
+    pub verification_check: Option<host_blood.missions.specify.VerificationCheck> = .None
+}
+
+@derive(std.Json)
+priv struct LegacySpecWrapper {
+    pub mission_id: str,
+    pub revision: u64,
+    pub content: LegacySpecContent
+}
+
 priv enum IntegrationRetryLookup {
     Replay,
     Fresh(IntegrationRetryCheck),
+    Legacy(LegacyRetryCheck),
 }
 
 /// Admit a retry of one failed Worker integration.
@@ -488,20 +580,34 @@ pub fn retry_integration(
         IntegrationRetryError.Stale => fail .Stale,
         _ => fail .StoreUnavailable,
     }
-    let check = match lookup {
+    match lookup {
         .Replay => return false,
-        .Fresh(value) => value,
-    }
-    retry_verify_git(check.clone())?
-    retry_accept(
-        path, mission, attempt, request_id, check, ts_ms,
-    ) catch {
-        IntegrationRetryError.InvalidRequest => fail .InvalidRequest,
-        IntegrationRetryError.MissingMission => fail .MissingMission,
-        IntegrationRetryError.MissingAttempt => fail .MissingAttempt,
-        IntegrationRetryError.RequestConflict => fail .RequestConflict,
-        IntegrationRetryError.Stale => fail .Stale,
-        _ => fail .StoreUnavailable,
+        .Fresh(value) => {
+            retry_verify_git(value.clone())?
+            return retry_accept(
+                path, mission, attempt, request_id, value, ts_ms,
+            ) catch {
+                IntegrationRetryError.InvalidRequest => fail .InvalidRequest,
+                IntegrationRetryError.MissingMission => fail .MissingMission,
+                IntegrationRetryError.MissingAttempt => fail .MissingAttempt,
+                IntegrationRetryError.RequestConflict => fail .RequestConflict,
+                IntegrationRetryError.Stale => fail .Stale,
+                _ => fail .StoreUnavailable,
+            }
+        },
+        .Legacy(value) => {
+            let prepared = retry_prepare_legacy(value)?
+            return retry_accept_legacy(
+                path, mission, attempt, request_id, prepared, ts_ms,
+            ) catch {
+                IntegrationRetryError.InvalidRequest => fail .InvalidRequest,
+                IntegrationRetryError.MissingMission => fail .MissingMission,
+                IntegrationRetryError.MissingAttempt => fail .MissingAttempt,
+                IntegrationRetryError.RequestConflict => fail .RequestConflict,
+                IntegrationRetryError.Stale => fail .Stale,
+                _ => fail .StoreUnavailable,
+            }
+        },
     }
 }
 
@@ -541,6 +647,24 @@ priv fn retry_lookup_tx(
             fail IntegrationRetryError.RequestConflict
         }
     }
+    if inv_exists(mut tx, "wi_retries")? && inv_exists(mut tx, "wi_operations")? {
+        let saved = tx.query_params(
+            "SELECT o.attempt_id FROM wi_retries r
+             JOIN wi_operations o ON o.operation_id=r.previous
+             WHERE r.mission_id=? AND r.request_id=?",
+            [
+                bsqlite.OwnedVal.text(mission.clone()),
+                bsqlite.OwnedVal.text(request_id.clone()),
+            ],
+        )?
+        if !saved.is_empty() {
+            let saved_attempt = retry_text(saved, 0, 0)?
+            if saved_attempt == attempt {
+                return .Replay
+            }
+            fail IntegrationRetryError.RequestConflict
+        }
+    }
     let multi_mission = if inv_exists(mut tx, "blood_multi_builds")? {
         let builds = tx.query_params(
             "SELECT 1 FROM blood_multi_builds WHERE mission_id=? LIMIT 1",
@@ -552,6 +676,43 @@ priv fn retry_lookup_tx(
     }
     if multi_mission {
         return retry_check_multi(mut tx, mission, attempt)?
+    }
+    let single_present = if inv_exists(mut tx, "work_slices")?
+        && inv_exists(mut tx, "build_authorizations")?
+    {
+        let saved = tx.query_params(
+            "SELECT 1 FROM work_slices s JOIN build_authorizations b ON b.build_id=s.build_id
+             WHERE s.attempt_id=? AND b.mission_id=? LIMIT 1",
+            [
+                bsqlite.OwnedVal.text(attempt.clone()),
+                bsqlite.OwnedVal.text(mission.clone()),
+            ],
+        )?
+        !saved.is_empty()
+    } else {
+        false
+    }
+    if single_present {
+        return retry_check_single(mut tx, mission, attempt)?
+    }
+    if inv_exists(mut tx, "wi_current")?
+        && inv_exists(mut tx, "lifecycle_worker_attempts")?
+    {
+        if retry_legacy_operation(mut tx, mission.clone(), attempt.clone())? is .Some(operation_id) {
+            return .Legacy(retry_legacy_check(mut tx, mission, attempt, operation_id)?)
+        }
+        let owned = tx.query_params(
+            "SELECT 1 FROM lifecycle_worker_attempts a
+             JOIN build_authorizations b USING(build_id)
+             WHERE a.attempt_id=? AND b.mission_id=? LIMIT 1",
+            [
+                bsqlite.OwnedVal.text(attempt.clone()),
+                bsqlite.OwnedVal.text(mission.clone()),
+            ],
+        )?
+        if !owned.is_empty() {
+            fail IntegrationRetryError.Stale
+        }
     }
     if inv_exists(mut tx, "blood_delivery_results")?
         && inv_exists(mut tx, "work_slices")?
@@ -813,6 +974,7 @@ priv fn retry_accept(
         let check = match lookup {
             .Replay => return false,
             .Fresh(value) => value,
+            .Legacy(_) => fail IntegrationRetryError.Stale,
         }
         if !retry_check_same(check.clone(), expected.clone()) {
             fail IntegrationRetryError.Stale
@@ -901,4 +1063,1026 @@ priv fn retry_optional_i64(rows: bsqlite.RowSet, index: u64, column: u64) -> Opt
     let .Some(cell) = rows.cell(index, column) else { return .None }
     let .Some(value) = cell.as_i64() else { return .None }
     .Some(value)
+}
+
+priv fn retry_owned_text(value: Option<str>) -> bsqlite.OwnedVal {
+    match value {
+        .Some(text) => bsqlite.OwnedVal.text(text),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn retry_legacy_slice_same(left: LegacyRetrySlice, right: LegacyRetrySlice) -> bool {
+    left.slice_id == right.slice_id
+        && left.project_id == right.project_id
+        && left.title == right.title
+        && left.requires_json == right.requires_json
+        && left.reference_ids_json == right.reference_ids_json
+        && left.state == right.state
+        && left.attempt_id == right.attempt_id
+        && left.base_commit == right.base_commit
+        && left.error_code == right.error_code
+        && left.attempt_base == right.attempt_base
+        && left.result_commit == right.result_commit
+        && left.integration_attempt_id == right.integration_attempt_id
+        && left.integration_previous_tip == right.integration_previous_tip
+        && left.integration_commit == right.integration_commit
+        && left.expected_tip == right.expected_tip
+}
+
+priv fn retry_legacy_same(left: LegacyRetryCheck, right: LegacyRetryCheck) -> bool {
+    if left.mission_id != right.mission_id
+        || left.build_id != right.build_id
+        || left.slice_id != right.slice_id
+        || left.attempt_id != right.attempt_id
+        || left.project_id != right.project_id
+        || left.build_revision != right.build_revision
+        || left.failure != right.failure
+        || left.operation_id != right.operation_id
+        || left.before_oid != right.before_oid
+        || left.candidate_present != right.candidate_present
+        || left.attempt_base != right.attempt_base
+        || left.result_commit != right.result_commit
+        || left.graph_json != right.graph_json
+        || left.request_id != right.request_id
+        || left.title != right.title
+        || left.requires_json != right.requires_json
+        || left.reference_ids_json != right.reference_ids_json
+        || left.members.len() != right.members.len()
+        || left.slices.len() != right.slices.len()
+    {
+        return false
+    }
+    for index in 0..left.members.len() {
+        let a = left.members[index]
+        let b = right.members[index]
+        if a.project_id != b.project_id
+            || a.base_branch != b.base_branch
+            || a.base_commit != b.base_commit
+            || a.branch != b.branch
+        {
+            return false
+        }
+    }
+    for index in 0..left.slices.len() {
+        if !retry_legacy_slice_same(left.slices[index].clone(), right.slices[index].clone()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn retry_legacy_check(
+    mut tx: bsqlite.Database,
+    mission: str,
+    attempt: str,
+    operation_id: str,
+) -> LegacyRetryCheck needs { std.sys.Fs } fails { bsqlite.Error, IntegrationRetryError } {
+    let rows = tx.query_params(
+        "SELECT w.build_id,w.slice_id,w.project_id,w.base_commit,w.result_commit,
+                w.failure,w.expected_tip,q.before_oid,q.candidate,
+                b.revision,b.specification,q.error_code
+         FROM wi_current w
+         JOIN wi_operations q ON q.operation_id=w.operation_id
+         JOIN build_authorizations b ON b.build_id=w.build_id
+         WHERE w.mission_id=? AND w.attempt_id=? AND w.operation_id=?
+           AND w.winner IS NULL AND w.status IN ('conflict','needs_attention')",
+        [
+            bsqlite.OwnedVal.text(mission.clone()),
+            bsqlite.OwnedVal.text(attempt.clone()),
+            bsqlite.OwnedVal.text(operation_id.clone()),
+        ],
+    )?
+    if rows.is_empty() {
+        fail IntegrationRetryError.Stale
+    }
+    if retry_optional_text(rows, 0, 6).is_some() {
+        fail IntegrationRetryError.Stale
+    }
+    let build_id = retry_text(rows, 0, 0)?
+    if inv_exists(mut tx, "lifecycle_state")? {
+        let states = tx.query_params(
+            "SELECT phase,resume_required FROM lifecycle_state WHERE build_id=?",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+        if states.is_empty()
+            || retry_text(states, 0, 0)? != "build"
+            || retry_optional_i64(states, 0, 1) != .Some(0)
+        {
+            fail IntegrationRetryError.Stale
+        }
+    }
+    let member_rows = tx.query_params(
+        "SELECT project_id,base_branch,base_commit,branch,state
+         FROM build_members WHERE build_id=? ORDER BY rowid",
+        [bsqlite.OwnedVal.text(build_id.clone())],
+    )?
+    if member_rows.is_empty() {
+        fail IntegrationRetryError.Stale
+    }
+    let slice_id = retry_text(rows, 0, 1)?
+    let project_id = retry_text(rows, 0, 2)?
+    let members: Vec<LegacyRetryMember> = []
+    let target_member = false
+    for index in 0..member_rows.len() {
+        if retry_text(member_rows, index, 0)? == project_id {
+            target_member = true
+        }
+        if retry_text(member_rows, index, 4)? != "ready" {
+            fail IntegrationRetryError.Stale
+        }
+        members.push(LegacyRetryMember {
+            project_id: retry_text(member_rows, index, 0)?,
+            base_branch: retry_text(member_rows, index, 1)?,
+            base_commit: retry_text(member_rows, index, 2)?,
+            branch: retry_text(member_rows, index, 3)?,
+        })
+    }
+    if !target_member || members.is_empty() {
+        fail IntegrationRetryError.Stale
+    }
+    let .Some(build_revision) = retry_optional_i64(rows, 0, 9) else {
+        fail IntegrationRetryError.Stale
+    }
+    if build_revision <= 0 {
+        fail IntegrationRetryError.Stale
+    }
+    let spec_text = retry_text(rows, 0, 10)?
+    let content: LegacySpecContent = match try std.json.decode<LegacySpecWrapper>(spec_text.clone()) {
+        .Ok(saved) => {
+            if saved.mission_id != mission || saved.revision != build_revision.to_u64() {
+                fail IntegrationRetryError.Stale
+            }
+            saved.content.clone()
+        },
+        .Err(_) => match try std.json.decode<LegacySpecContent>(spec_text) {
+            .Ok(value) => value,
+            .Err(_) => fail IntegrationRetryError.Stale,
+        },
+    }
+    let title = slice_id.clone()
+    let requires_json = "[]".clone()
+    let reference_ids_json = "[]".clone()
+    let deliverables: Vec<host_blood.missions.specify.Deliverable> = []
+    if content.deliverables.is_empty() {
+        deliverables.push(host_blood.missions.specify.Deliverable {
+            id: slice_id.clone(),
+            title: slice_id.clone(),
+            project_id: project_id.clone(),
+            r#requires: [],
+            reference_ids: [],
+        })
+    } else {
+        for deliverable in content.deliverables.view_of() {
+            deliverables.push(deliverable.clone())
+        }
+    }
+    let target_slice_found = false
+    let slices: Vec<LegacyRetrySlice> = []
+    for deliverable in deliverables.view_of() {
+        let d_slice_id = deliverable.id.clone()
+        let d_project_id = deliverable.project_id.clone()
+        let d_title = deliverable.title.clone()
+        let d_requires = std.json.encode(deliverable.r#requires.clone())
+        let d_references = std.json.encode(deliverable.reference_ids.clone())
+        let member_found = false
+        for member in members.view_of() {
+            if member.project_id == d_project_id { member_found = true }
+        }
+        if !member_found { fail IntegrationRetryError.Stale }
+        if d_slice_id.is_empty() || d_slice_id.len() > 64u64 { fail IntegrationRetryError.Stale }
+        let is_target = d_slice_id == slice_id
+        if is_target {
+            target_slice_found = true
+            title = d_title.clone()
+            requires_json = d_requires.clone()
+            reference_ids_json = d_references.clone()
+        }
+        let workers = tx.query_params(
+            "SELECT w.attempt_id,a.state,a.error_code,a.base_commit,c.result_commit
+             FROM lifecycle_current_workers w
+             JOIN lifecycle_worker_attempts a ON a.attempt_id=w.attempt_id
+             LEFT JOIN lifecycle_completed_attempts c ON c.attempt_id=a.attempt_id
+             WHERE w.build_id=? AND w.slice_id=?",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(d_slice_id.clone()),
+            ],
+        )?
+        if workers.is_empty() {
+            if is_target { fail IntegrationRetryError.Stale }
+            slices.push(LegacyRetrySlice {
+                slice_id: d_slice_id,
+                project_id: d_project_id,
+                title: d_title,
+                requires_json: d_requires,
+                reference_ids_json: d_references,
+                state: "queued".clone(),
+                attempt_id: .None,
+                base_commit: .None,
+                error_code: .None,
+                attempt_base: .None,
+                result_commit: .None,
+                integration_attempt_id: .None,
+                integration_previous_tip: .None,
+                integration_commit: .None,
+                expected_tip: .None,
+            })
+            continue
+        }
+        let worker_attempt = retry_text(workers, 0, 0)?
+        let worker_state = retry_text(workers, 0, 1)?
+        let worker_error = retry_optional_text(workers, 0, 2)
+        let worker_base = retry_text(workers, 0, 3)?
+        let worker_result = retry_optional_text(workers, 0, 4)
+        if is_target && worker_attempt != attempt {
+            fail IntegrationRetryError.Stale
+        }
+        let integrations = tx.query_params(
+            "SELECT attempt_id,project_id,previous_mission_commit,mission_commit
+             FROM lifecycle_integrations WHERE build_id=? AND slice_id=?",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(d_slice_id.clone()),
+            ],
+        )?
+        if !integrations.is_empty() {
+            let integration_attempt = retry_text(integrations, 0, 0)?
+            let integration_project = retry_text(integrations, 0, 1)?
+            let previous_tip = retry_text(integrations, 0, 2)?
+            let commit_oid = retry_text(integrations, 0, 3)?
+            if integration_attempt != worker_attempt
+                || integration_project != d_project_id
+                || worker_state != "completed"
+                || is_target
+            {
+                fail IntegrationRetryError.Stale
+            }
+            slices.push(LegacyRetrySlice {
+                slice_id: d_slice_id,
+                project_id: d_project_id,
+                title: d_title,
+                requires_json: d_requires,
+                reference_ids_json: d_references,
+                state: "integrated".clone(),
+                attempt_id: .Some(worker_attempt),
+                base_commit: .Some(previous_tip.clone()),
+                error_code: .None,
+                attempt_base: .Some(worker_base),
+                result_commit: worker_result,
+                integration_attempt_id: .Some(integration_attempt),
+                integration_previous_tip: .Some(previous_tip),
+                integration_commit: .Some(commit_oid),
+                expected_tip: .None,
+            })
+            continue
+        }
+        if worker_state == "completed" {
+            let .Some(slice_result) = worker_result else {
+                fail IntegrationRetryError.Stale
+            }
+            let operations = tx.query_params(
+                "SELECT operation_id,state,error_code FROM wi_operations
+                 WHERE attempt_id=? ORDER BY seq DESC LIMIT 1",
+                [bsqlite.OwnedVal.text(worker_attempt.clone())],
+            )?
+            if operations.is_empty() {
+                if is_target { fail IntegrationRetryError.Stale }
+                slices.push(LegacyRetrySlice {
+                    slice_id: d_slice_id,
+                    project_id: d_project_id,
+                    title: d_title,
+                    requires_json: d_requires,
+                    reference_ids_json: d_references,
+                    state: "awaiting_integration".clone(),
+                    attempt_id: .Some(worker_attempt),
+                    base_commit: .Some(worker_base.clone()),
+                    error_code: .None,
+                    attempt_base: .Some(worker_base),
+                    result_commit: .Some(slice_result),
+                    integration_attempt_id: .None,
+                    integration_previous_tip: .None,
+                    integration_commit: .None,
+                    expected_tip: .None,
+                })
+                continue
+            }
+            let op_id = retry_text(operations, 0, 0)?
+            let op_state = retry_text(operations, 0, 1)?
+            let op_error = retry_optional_text(operations, 0, 2)
+            let expected_tip: Option<str> = .None
+            if inv_exists(mut tx, "wi_retries")? {
+                let retried = tx.query_params(
+                    "SELECT expected_tip FROM wi_retries WHERE previous=?",
+                    [bsqlite.OwnedVal.text(op_id.clone())],
+                )?
+                if !retried.is_empty() {
+                    expected_tip = retry_optional_text(retried, 0, 0)
+                }
+            }
+            if op_state == "checking" || op_state == "applying" || op_state == "recovering" {
+                fail IntegrationRetryError.Stale
+            }
+            if op_state == "integrated" {
+                fail IntegrationRetryError.Stale
+            }
+            if op_state != "conflict" && op_state != "needs_attention" {
+                fail IntegrationRetryError.Stale
+            }
+            if is_target {
+                if op_id != operation_id
+                    || worker_base != retry_text(rows, 0, 3)?
+                    || slice_result != retry_text(rows, 0, 4)?
+                {
+                    fail IntegrationRetryError.Stale
+                }
+                slices.push(LegacyRetrySlice {
+                    slice_id: d_slice_id,
+                    project_id: d_project_id,
+                    title: d_title,
+                    requires_json: d_requires,
+                    reference_ids_json: d_references,
+                    state: "awaiting_integration".clone(),
+                    attempt_id: .Some(worker_attempt),
+                    base_commit: .Some(worker_base.clone()),
+                    error_code: .None,
+                    attempt_base: .Some(worker_base),
+                    result_commit: .Some(slice_result),
+                    integration_attempt_id: .None,
+                    integration_previous_tip: .None,
+                    integration_commit: .None,
+                    expected_tip: .None,
+                })
+                continue
+            }
+            let slice_error: Option<str> = if expected_tip.is_some() {
+                .None
+            } else {
+                let saved = op_error ?? "stale_state".clone()
+                if saved.is_empty() { .Some("stale_state".clone()) } else { .Some(saved) }
+            }
+            slices.push(LegacyRetrySlice {
+                slice_id: d_slice_id,
+                project_id: d_project_id,
+                title: d_title,
+                requires_json: d_requires,
+                reference_ids_json: d_references,
+                state: "awaiting_integration".clone(),
+                attempt_id: .Some(worker_attempt),
+                base_commit: .Some(worker_base.clone()),
+                error_code: slice_error,
+                attempt_base: .Some(worker_base),
+                result_commit: .Some(slice_result),
+                integration_attempt_id: .None,
+                integration_previous_tip: .None,
+                integration_commit: .None,
+                expected_tip: expected_tip,
+            })
+            continue
+        }
+        if worker_state == "prepared"
+            || worker_state == "starting"
+            || worker_state == "running"
+            || worker_state == "waiting_permission"
+            || worker_state == "pausing"
+            || worker_state == "paused"
+        {
+            // A live worker or in-flight integration cannot be handed to the
+            // Blood scheduler without abandoning the Rust-side operation.
+            fail IntegrationRetryError.Stale
+        }
+        if is_target { fail IntegrationRetryError.Stale }
+        let terminal_state = if worker_state == "interrupted" {
+            "interrupted".clone()
+        } else {
+            "failed".clone()
+        }
+        let default_error = if worker_state == "interrupted" {
+            "host_interrupted".clone()
+        } else if worker_state == "cancelled" {
+            "user_cancelled".clone()
+        } else if worker_state == "needs_attention" {
+            "needs_attention".clone()
+        } else {
+            "failed".clone()
+        }
+        let saved_error = worker_error ?? default_error.clone()
+        slices.push(LegacyRetrySlice {
+            slice_id: d_slice_id,
+            project_id: d_project_id,
+            title: d_title,
+            requires_json: d_requires,
+            reference_ids_json: d_references,
+            state: terminal_state,
+            attempt_id: .Some(worker_attempt),
+            base_commit: .Some(worker_base.clone()),
+            error_code: .Some(if saved_error.is_empty() { default_error } else { saved_error }),
+            attempt_base: .Some(worker_base),
+            result_commit: .None,
+            integration_attempt_id: .None,
+            integration_previous_tip: .None,
+            integration_commit: .None,
+            expected_tip: .None,
+        })
+    }
+    if !target_slice_found {
+        fail IntegrationRetryError.Stale
+    }
+    let graph_slices: Vec<host_blood.missions.specify.Deliverable> = []
+    for deliverable in deliverables.view_of() {
+        graph_slices.push(deliverable.clone())
+    }
+    let projects: Vec<host_blood.missions.delivery.ProjectBase> = []
+    for member in members.view_of() {
+        projects.push(host_blood.missions.delivery.ProjectBase {
+            project_id: member.project_id.clone(),
+            target_branch: member.base_branch.clone(),
+            base_commit: member.base_commit.clone(),
+        })
+    }
+    let graph = host_blood.missions.delivery.Graph {
+        mission_id: mission.clone(),
+        build_id: build_id.clone(),
+        revision: build_revision.to_u64(),
+        projects: projects,
+        slices: graph_slices,
+    }
+    let graph_json = std.json.encode(graph)
+    let request_id = if inv_exists(mut tx, "build_operations")? {
+        let requests = tx.query_params(
+            "SELECT request_id FROM build_operations
+             WHERE build_id=? AND kind='approve' ORDER BY rowid LIMIT 1",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+        if requests.is_empty() {
+            "legacy-adopt-${build_id}".clone()
+        } else {
+            retry_optional_text(requests, 0, 0) ?? "legacy-adopt-${build_id}".clone()
+        }
+    } else {
+        "legacy-adopt-${build_id}".clone()
+    }
+    let failure = retry_optional_text(rows, 0, 5)
+        ?? retry_optional_text(rows, 0, 11)
+        ?? "stale_state".clone()
+    let saved_failure = if failure.is_empty() { "stale_state".clone() } else { failure }
+    LegacyRetryCheck {
+        mission_id: mission.clone(),
+        build_id: build_id,
+        slice_id: slice_id,
+        attempt_id: attempt.clone(),
+        project_id: project_id,
+        build_revision: build_revision,
+        failure: saved_failure,
+        operation_id: operation_id.clone(),
+        before_oid: retry_optional_text(rows, 0, 7),
+        candidate_present: retry_optional_text(rows, 0, 8).is_some(),
+        attempt_base: retry_text(rows, 0, 3)?,
+        result_commit: retry_text(rows, 0, 4)?,
+        graph_json: graph_json,
+        request_id: request_id,
+        title: title,
+        requires_json: requires_json,
+        reference_ids_json: reference_ids_json,
+        members: members,
+        slices: slices,
+    }
+}
+
+priv fn retry_prepare_legacy(check: LegacyRetryCheck) -> LegacyPrepared needs {
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+} fails { IntegrationRetryError } {
+    let snapshot = try {
+        host_blood.projects.Store.list()?
+    } catch {
+        _ => fail IntegrationRetryError.StoreUnavailable,
+    }
+    let .Some(git) = git_tool() else { fail IntegrationRetryError.Stale }
+    let prepared_members: Vec<LegacyPreparedMember> = []
+    for member in check.members.view_of() {
+        let saved_root: Option<str> = .None
+        for index in 0..snapshot.projects.len() {
+            if snapshot.projects[index].project_id == member.project_id {
+                saved_root = .Some(snapshot.projects[index].root_path.clone())
+            }
+        }
+        let .Some(root_path) = saved_root else { fail IntegrationRetryError.Stale }
+        let checkout = try {
+            host_blood.projects.CheckoutResolver.resolve(root_path.clone())?
+        } catch {
+            _ => fail IntegrationRetryError.Stale,
+        }
+        let root = checkout.root_path.clone()
+        if !full_oid(member.base_commit)
+            || commit_base(git, root.clone(), member.base_commit.clone()) is .None
+        {
+            fail IntegrationRetryError.Stale
+        }
+        let reference = "refs/heads/${member.branch}"
+        let .Some(.Some(tip)) = ref_tip(git, root.clone(), reference) else {
+            fail IntegrationRetryError.Stale
+        }
+        if !full_oid(tip) || commit_base(git, root.clone(), tip.clone()) is .None {
+            fail IntegrationRetryError.Stale
+        }
+        if guarded_text(
+            git,
+            root.clone(),
+            ["merge-base", "--is-ancestor", member.base_commit.clone(), tip.clone()],
+            GIT_META_LIMIT,
+            .None,
+        ) is .None {
+            fail IntegrationRetryError.Stale
+        }
+        prepared_members.push(LegacyPreparedMember {
+            project_id: member.project_id.clone(),
+            base_branch: member.base_branch.clone(),
+            base_commit: member.base_commit.clone(),
+            branch: member.branch.clone(),
+            root_path: root,
+            tip_commit: tip,
+        })
+    }
+    let target_tip = "".clone()
+    let target_root = "".clone()
+    for member in prepared_members.view_of() {
+        if member.project_id == check.project_id {
+            target_tip = member.tip_commit.clone()
+            target_root = member.root_path.clone()
+        }
+    }
+    if target_tip.is_empty() || target_root.is_empty() {
+        fail IntegrationRetryError.Stale
+    }
+    if !full_oid(check.attempt_base)
+        || commit_base(git, target_root.clone(), check.attempt_base.clone()) is .None
+        || !full_oid(check.result_commit)
+        || commit_base(git, target_root.clone(), check.result_commit.clone()) is .None
+    {
+        fail IntegrationRetryError.Stale
+    }
+    if guarded_text(
+        git,
+        target_root.clone(),
+        ["merge-base", "--is-ancestor", check.attempt_base.clone(), check.result_commit.clone()],
+        GIT_META_LIMIT,
+        .None,
+    ) is .None {
+        fail IntegrationRetryError.Stale
+    }
+    if guarded_text(
+        git,
+        target_root.clone(),
+        ["merge-base", "--is-ancestor", check.attempt_base.clone(), target_tip.clone()],
+        GIT_META_LIMIT,
+        .None,
+    ) is .None {
+        fail IntegrationRetryError.Stale
+    }
+    if guarded_text(
+        git,
+        target_root.clone(),
+        ["merge-base", "--is-ancestor", check.result_commit.clone(), target_tip.clone()],
+        GIT_META_LIMIT,
+        .None,
+    ) is .Some(_) {
+        fail IntegrationRetryError.Stale
+    }
+    match check.before_oid.clone() {
+        .Some(before) => {
+            if !full_oid(before)
+                || commit_base(git, target_root.clone(), before.clone()) is .None
+            {
+                fail IntegrationRetryError.Stale
+            }
+            if check.candidate_present {
+                if before != target_tip {
+                    fail IntegrationRetryError.Stale
+                }
+            } else if guarded_text(
+                git,
+                target_root.clone(),
+                ["merge-base", "--is-ancestor", before, target_tip.clone()],
+                GIT_META_LIMIT,
+                .None,
+            ) is .None {
+                fail IntegrationRetryError.Stale
+            }
+        },
+        .None => if check.candidate_present {
+            fail IntegrationRetryError.Stale
+        },
+    }
+    let prepared_slices: Vec<LegacyPreparedSlice> = []
+    for slice in check.slices.view_of() {
+        let slice_root = "".clone()
+        let slice_tip = "".clone()
+        for member in prepared_members.view_of() {
+            if member.project_id == slice.project_id {
+                slice_root = member.root_path.clone()
+                slice_tip = member.tip_commit.clone()
+            }
+        }
+        if slice_root.is_empty() || slice_tip.is_empty() {
+            fail IntegrationRetryError.Stale
+        }
+        if slice.state == "queued" {
+            prepared_slices.push(LegacyPreparedSlice {
+                slice_id: slice.slice_id.clone(),
+                diff_paths_json: .None,
+                diff_patch: .None,
+            })
+            continue
+        }
+        if slice.state == "integrated" {
+            let .Some(integration_attempt) = slice.integration_attempt_id.clone() else {
+                fail IntegrationRetryError.Stale
+            }
+            let .Some(previous_tip) = slice.integration_previous_tip.clone() else {
+                fail IntegrationRetryError.Stale
+            }
+            let .Some(commit_oid) = slice.integration_commit.clone() else {
+                fail IntegrationRetryError.Stale
+            }
+            if slice.attempt_id != .Some(integration_attempt)
+                || !full_oid(previous_tip.clone())
+                || !full_oid(commit_oid.clone())
+                || commit_base(git, slice_root.clone(), previous_tip) is .None
+                || commit_base(git, slice_root.clone(), commit_oid.clone()) is .None
+            {
+                fail IntegrationRetryError.Stale
+            }
+            if guarded_text(
+                git,
+                slice_root.clone(),
+                ["merge-base", "--is-ancestor", commit_oid, slice_tip.clone()],
+                GIT_META_LIMIT,
+                .None,
+            ) is .None {
+                fail IntegrationRetryError.Stale
+            }
+            match slice.attempt_base.clone() {
+                .Some(base) => {
+                    if !full_oid(base.clone())
+                        || commit_base(git, slice_root.clone(), base) is .None
+                    {
+                        fail IntegrationRetryError.Stale
+                    }
+                },
+                .None => fail IntegrationRetryError.Stale,
+            }
+            prepared_slices.push(LegacyPreparedSlice {
+                slice_id: slice.slice_id.clone(),
+                diff_paths_json: .None,
+                diff_patch: .None,
+            })
+            continue
+        }
+        if slice.state == "failed" || slice.state == "interrupted" {
+            match slice.attempt_base.clone() {
+                .Some(base) => {
+                    if !full_oid(base.clone())
+                        || commit_base(git, slice_root.clone(), base) is .None
+                    {
+                        fail IntegrationRetryError.Stale
+                    }
+                },
+                .None => fail IntegrationRetryError.Stale,
+            }
+            prepared_slices.push(LegacyPreparedSlice {
+                slice_id: slice.slice_id.clone(),
+                diff_paths_json: .None,
+                diff_patch: .None,
+            })
+            continue
+        }
+        if slice.state != "awaiting_integration" {
+            fail IntegrationRetryError.Stale
+        }
+        let .Some(attempt_base) = slice.attempt_base.clone() else {
+            fail IntegrationRetryError.Stale
+        }
+        let .Some(result_commit) = slice.result_commit.clone() else {
+            fail IntegrationRetryError.Stale
+        }
+        if slice.slice_id == check.slice_id {
+            if attempt_base != check.attempt_base || result_commit != check.result_commit {
+                fail IntegrationRetryError.Stale
+            }
+        }
+        match slice.expected_tip.clone() {
+            .Some(expected) => {
+                if expected != slice_tip { fail IntegrationRetryError.Stale }
+            },
+            .None => (),
+        }
+        if !full_oid(attempt_base.clone())
+            || commit_base(git, slice_root.clone(), attempt_base.clone()) is .None
+            || !full_oid(result_commit.clone())
+            || commit_base(git, slice_root.clone(), result_commit.clone()) is .None
+        {
+            fail IntegrationRetryError.Stale
+        }
+        if guarded_text(
+            git,
+            slice_root.clone(),
+            ["merge-base", "--is-ancestor", attempt_base.clone(), result_commit.clone()],
+            GIT_META_LIMIT,
+            .None,
+        ) is .None {
+            fail IntegrationRetryError.Stale
+        }
+        if guarded_text(
+            git,
+            slice_root.clone(),
+            ["merge-base", "--is-ancestor", attempt_base.clone(), slice_tip.clone()],
+            GIT_META_LIMIT,
+            .None,
+        ) is .None {
+            fail IntegrationRetryError.Stale
+        }
+        if guarded_text(
+            git,
+            slice_root.clone(),
+            ["merge-base", "--is-ancestor", result_commit.clone(), slice_tip.clone()],
+            GIT_META_LIMIT,
+            .None,
+        ) is .Some(_) {
+            fail IntegrationRetryError.Stale
+        }
+        let diff = combined_diff(slice_root.clone(), attempt_base, result_commit) catch {
+            _ => fail IntegrationRetryError.Stale,
+        }
+        prepared_slices.push(LegacyPreparedSlice {
+            slice_id: slice.slice_id.clone(),
+            diff_paths_json: .Some(std.json.encode(diff.paths.clone())),
+            diff_patch: .Some(diff.patch.clone()),
+        })
+    }
+    let blood_ref = "refs/heads/sakti/blood-missions/${check.build_id}"
+    for member in prepared_members.view_of() {
+        let .Some(current) = ref_tip(git, member.root_path.clone(), blood_ref.clone()) else {
+            fail IntegrationRetryError.Stale
+        }
+        if member.base_commit == member.tip_commit {
+            if current is .Some(_) {
+                fail IntegrationRetryError.Stale
+            }
+        } else if current is .Some(saved) {
+            if saved != member.tip_commit {
+                fail IntegrationRetryError.Stale
+            }
+        }
+    }
+    for member in prepared_members.view_of() {
+        if member.base_commit == member.tip_commit {
+            continue
+        }
+        let .Some(current) = ref_tip(git, member.root_path.clone(), blood_ref.clone()) else {
+            fail IntegrationRetryError.Stale
+        }
+        if current is .None {
+            let marker = "sakti-legacy-integration:${check.attempt_id}"
+            if !update_ref(
+                git,
+                member.root_path.clone(),
+                blood_ref.clone(),
+                member.tip_commit.clone(),
+                .None,
+                marker,
+            ) {
+                fail IntegrationRetryError.Stale
+            }
+            let .Some(.Some(confirmed)) = ref_tip(git, member.root_path.clone(), blood_ref.clone()) else {
+                fail IntegrationRetryError.Stale
+            }
+            if confirmed != member.tip_commit {
+                fail IntegrationRetryError.Stale
+            }
+        }
+    }
+    LegacyPrepared {
+        check: check.clone(),
+        members: prepared_members,
+        slices: prepared_slices,
+        target_tip: target_tip,
+    }
+}
+
+priv fn retry_accept_legacy(
+    path: str,
+    mission: str,
+    attempt: str,
+    request_id: str,
+    prepared: LegacyPrepared,
+    ts_ms: u64,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, IntegrationRetryError } {
+    let db = open_delivery(path, true) ?? fail IntegrationRetryError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let _ = tx.exec(INTEGRATION_RETRY_SQLITE_SCHEMA)?
+        if inv_exists(mut tx, "blood_integration_retries")? {
+            let saved = tx.query_params(
+                "SELECT attempt_id FROM blood_integration_retries
+                 WHERE mission_id=? AND request_id=?",
+                [
+                    bsqlite.OwnedVal.text(mission.clone()),
+                    bsqlite.OwnedVal.text(request_id.clone()),
+                ],
+            )?
+            if !saved.is_empty() {
+                if retry_text(saved, 0, 0)? == attempt {
+                    return false
+                }
+                fail IntegrationRetryError.RequestConflict
+            }
+        }
+        if inv_exists(mut tx, "wi_retries")? && inv_exists(mut tx, "wi_operations")? {
+            let saved = tx.query_params(
+                "SELECT o.attempt_id FROM wi_retries r
+                 JOIN wi_operations o ON o.operation_id=r.previous
+                 WHERE r.mission_id=? AND r.request_id=?",
+                [
+                    bsqlite.OwnedVal.text(mission.clone()),
+                    bsqlite.OwnedVal.text(request_id.clone()),
+                ],
+            )?
+            if !saved.is_empty() {
+                if retry_text(saved, 0, 0)? == attempt {
+                    return false
+                }
+                fail IntegrationRetryError.RequestConflict
+            }
+        }
+        let .Some(operation_id) = retry_legacy_operation(mut tx, mission.clone(), attempt.clone())? else {
+            fail IntegrationRetryError.Stale
+        }
+        let current = retry_legacy_check(mut tx, mission.clone(), attempt.clone(), operation_id)?
+        if !retry_legacy_same(current.clone(), prepared.check.clone()) {
+            fail IntegrationRetryError.Stale
+        }
+        if inv_exists(mut tx, "blood_multi_builds")? {
+            let existing = tx.query_params(
+                "SELECT 1 FROM blood_multi_builds WHERE build_id=? OR mission_id=? LIMIT 1",
+                [
+                    bsqlite.OwnedVal.text(prepared.check.build_id.clone()),
+                    bsqlite.OwnedVal.text(mission.clone()),
+                ],
+            )?
+            if !existing.is_empty() {
+                fail IntegrationRetryError.Stale
+            }
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO blood_multi_builds(
+                build_id,mission_id,revision,request_id,graph_json,created_ms)
+             VALUES(?,?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(prepared.check.build_id.clone()),
+                bsqlite.OwnedVal.text(mission.clone()),
+                bsqlite.OwnedVal.Int(prepared.check.build_revision),
+                bsqlite.OwnedVal.text(prepared.check.request_id.clone()),
+                bsqlite.OwnedVal.text(prepared.check.graph_json.clone()),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            ],
+        )?
+        for index in 0..prepared.members.len() {
+            let member = prepared.members[index]
+            let _ = tx.exec_params(
+                "INSERT INTO blood_multi_pins(
+                    build_id,ordinal,project_id,target_branch,base_commit,tip_commit)
+                 VALUES(?,?,?,?,?,?)",
+                [
+                    bsqlite.OwnedVal.text(prepared.check.build_id.clone()),
+                    bsqlite.OwnedVal.Int(index.to_i64()),
+                    bsqlite.OwnedVal.text(member.project_id.clone()),
+                    bsqlite.OwnedVal.text(member.base_branch.clone()),
+                    bsqlite.OwnedVal.text(member.base_commit.clone()),
+                    bsqlite.OwnedVal.text(member.tip_commit.clone()),
+                ],
+            )?
+        }
+        if inv_exists(mut tx, "blood_multi_attempts")? {
+            for index in 0..prepared.check.slices.len() {
+                let slice = prepared.check.slices[index].clone()
+                let .Some(attempt_id) = slice.attempt_id.clone() else { continue }
+                let attempt_state = if slice.state == "failed" {
+                    "failed".clone()
+                } else if slice.state == "interrupted" {
+                    "interrupted".clone()
+                } else {
+                    "finished".clone()
+                }
+                let _ = tx.exec_params(
+                    "INSERT INTO blood_multi_attempts(
+                        attempt_id,build_id,slice_id,state,started_ms,ended_ms)
+                     VALUES(?,?,?,?,0,?)",
+                    [
+                        bsqlite.OwnedVal.text(attempt_id),
+                        bsqlite.OwnedVal.text(prepared.check.build_id.clone()),
+                        bsqlite.OwnedVal.text(slice.slice_id.clone()),
+                        bsqlite.OwnedVal.text(attempt_state),
+                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                    ],
+                )?
+            }
+        }
+        for index in 0..prepared.check.slices.len() {
+            let slice = prepared.check.slices[index].clone()
+            let prepared_slice = prepared.slices[index].clone()
+            let slice_base = slice.base_commit.clone()
+            if slice.state == "awaiting_integration" {
+                for member in prepared.members.view_of() {
+                    if member.project_id == slice.project_id {
+                        slice_base = .Some(member.tip_commit.clone())
+                    }
+                }
+            }
+            let _ = tx.exec_params(
+                "INSERT INTO blood_multi_slices(
+                    build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+                    state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                [
+                    bsqlite.OwnedVal.text(prepared.check.build_id.clone()),
+                    bsqlite.OwnedVal.Int(index.to_i64()),
+                    bsqlite.OwnedVal.text(slice.slice_id.clone()),
+                    bsqlite.OwnedVal.text(slice.project_id.clone()),
+                    bsqlite.OwnedVal.text(slice.title.clone()),
+                    bsqlite.OwnedVal.text(slice.requires_json.clone()),
+                    bsqlite.OwnedVal.text(slice.reference_ids_json.clone()),
+                    bsqlite.OwnedVal.text(slice.state.clone()),
+                    retry_owned_text(slice.attempt_id.clone()),
+                    retry_owned_text(slice_base),
+                    retry_owned_text(slice.error_code.clone()),
+                    retry_owned_text(prepared_slice.diff_paths_json.clone()),
+                    retry_owned_text(prepared_slice.diff_patch.clone()),
+                    bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                    bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                ],
+            )?
+        }
+        for index in 0..prepared.check.slices.len() {
+            let slice = prepared.check.slices[index].clone()
+            if slice.state != "integrated" { continue }
+            let .Some(integration_attempt) = slice.integration_attempt_id.clone() else {
+                fail IntegrationRetryError.Stale
+            }
+            let .Some(previous_tip) = slice.integration_previous_tip.clone() else {
+                fail IntegrationRetryError.Stale
+            }
+            let .Some(commit_oid) = slice.integration_commit.clone() else {
+                fail IntegrationRetryError.Stale
+            }
+            let _ = tx.exec_params(
+                "INSERT INTO blood_multi_integrations(
+                    build_id,slice_id,attempt_id,project_id,previous_tip,commit_oid,created_ms)
+                 VALUES(?,?,?,?,?,?,?)",
+                [
+                    bsqlite.OwnedVal.text(prepared.check.build_id.clone()),
+                    bsqlite.OwnedVal.text(slice.slice_id.clone()),
+                    bsqlite.OwnedVal.text(integration_attempt),
+                    bsqlite.OwnedVal.text(slice.project_id.clone()),
+                    bsqlite.OwnedVal.text(previous_tip),
+                    bsqlite.OwnedVal.text(commit_oid),
+                    bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                ],
+            )?
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO blood_integration_retries(
+                mission_id,request_id,build_id,slice_id,attempt_id,
+                project_id,layout,expected_tip,created_ms)
+             VALUES(?,?,?,?,?,?,'multi',?,?)",
+            [
+                bsqlite.OwnedVal.text(mission.clone()),
+                bsqlite.OwnedVal.text(request_id.clone()),
+                bsqlite.OwnedVal.text(prepared.check.build_id.clone()),
+                bsqlite.OwnedVal.text(prepared.check.slice_id.clone()),
+                bsqlite.OwnedVal.text(prepared.check.attempt_id.clone()),
+                bsqlite.OwnedVal.text(prepared.check.project_id.clone()),
+                bsqlite.OwnedVal.text(prepared.target_tip.clone()),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            ],
+        )?
+        true
+    })?
+}
+
+/// Locate the failed Rust operation by its still-current attempt. The retry
+/// adapter must also verify the expected branch tip and immutable result
+/// before admitting this operation to the delivery scheduler.
+priv fn retry_legacy_operation(mut tx: bsqlite.Database, mission: str, attempt: str) -> Option<str> needs {
+    std.sys.Fs,
+} fails { bsqlite.Error, IntegrationRetryError } {
+    if !inv_exists(mut tx, "wi_current")? { return .None }
+    let rows = tx.query_params(
+        "SELECT operation_id FROM wi_current WHERE mission_id=? AND attempt_id=?
+         AND winner IS NULL AND status IN ('conflict','needs_attention')",
+        [bsqlite.OwnedVal.text(mission), bsqlite.OwnedVal.text(attempt)],
+    )?
+    if rows.is_empty() { return .None }
+    .Some(retry_text(rows, 0, 0)?)
 }
