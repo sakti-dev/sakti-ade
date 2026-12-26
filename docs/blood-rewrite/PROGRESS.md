@@ -444,3 +444,28 @@ locked Forge Iroh probe build, `blood check --all-errors`, `blood lint`
 with zero findings, and 300 Blood tests. Rebuilt the Blood shared library,
 passed Iroh smoke, and ran the multi-Project acceptance and the existing
 parity harness as separate processes.
+
+## Plan to multi-Project delivery
+
+The Iroh Mission proposal captures a completed Plan turn and validates the
+chosen Projects against that turn's registered scope. Approval writes the
+Mission and canonical Project membership together. Specify mounts each
+member's managed draft, fences access to the active turn, and retains an
+optional pinned-base check on the saved revision.
+
+The [Plan-to-delivery harness](../../apps/host-blood/tests/plan_to_delivery.py)
+starts with Project registration and a blank migrated database. It uses
+fake ACP and real Psychoscript to drive Plan, Mission approval, a shared
+Specify DAG, parallel Build, Verify, and Merge through Done. It restarts
+before Specify approval and replays persisted writes after Merge.
+
+The narrow DAG verifier matched 14 recorded and 16 custom held-out cases,
+and its canary rejected altered outputs and exit codes. This comparison
+covers shared deliverable graph rules. The Blood pinned-base check across
+all Project candidates is covered by the Iroh flow.
+
+Verification passed with 308 Blood tests, `blood check --all-errors`,
+zero lint findings, a rebuilt Blood shared library, and Iroh smoke. The
+Plan-to-delivery, multi-Project partial Merge, and original parity harnesses
+all passed. Mission approval uses the existing Reylo schema. The Rust Host,
+Iroh probe, and Psychoscript helper were reused.

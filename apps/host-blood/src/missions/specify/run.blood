@@ -8,22 +8,30 @@ pub struct RunConfig {
     pub helper: str,
 }
 
-priv struct MountConfig {
+priv struct MountGrant {
     pub path: str,
     pub project_id: str,
 }
 
-priv layer SpecifyRoot(path: str): host_blood.projects.onboarding.DraftRoot {
-    fn root() -> Option<str> { .Some(path.clone()) }
-    fn directory_name() -> str { "specify-worktrees" }
+priv struct MountConfig {
+    pub mounts: Vec<MountGrant>,
 }
 
-priv layer TurnAccess(mount: MountConfig): host_blood.toolkits.workspace.Access needs { Store } {
+priv layer MountRoot(root: str, name: str): host_blood.projects.onboarding.DraftRoot {
+    fn root() -> Option<str> { .Some(root.clone()) }
+    fn directory_name() -> str { name.clone() }
+}
+
+priv layer TurnAccess(config: MountConfig): host_blood.toolkits.workspace.Access needs { Store } {
     fn mount(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
-        if project_id != mount.project_id { fail .UnknownProject }
         let turn = Store.turn(scope.mission_id, scope.attempt_id) ?? fail host_blood.toolkits.workspace.Error.StaleAttempt
         if turn.state != .Running { fail .StaleAttempt }
-        host_blood.toolkits.workspace.Mount { project_id: project_id.clone(), worktree_root: mount.path.clone(), can_write: true }
+        for grant in config.mounts.view_of() {
+            if grant.project_id == project_id {
+                return host_blood.toolkits.workspace.Mount { project_id: project_id.clone(), worktree_root: grant.path.clone(), can_write: true }
+            }
+        }
+        fail .UnknownProject
     }
 }
 
@@ -89,20 +97,136 @@ priv layer SpecifyTools: host_blood.toolkits.codemode.ToolDispatcher needs { Spe
     }
 }
 
-priv fn prepare_mount(db: str, mission_id: str) -> MountConfig needs {
-    host_blood.projects.Store, host_blood.projects.onboarding.Worktree, host_blood.projects.onboarding.Review, std.sys.Fs
-} fails { StoreError } {
-    let project_id = single_project(db, mission_id)?
-    let projects = host_blood.projects.Store.list() ?? fail StoreError.Unavailable
-    for project in projects.projects {
-        if project.project_id == project_id {
-            let checkout = host_blood.projects.onboarding.Review.preflight(project.root_path) ?? fail StoreError.Unavailable
-            let draft = host_blood.projects.onboarding.Worktree.provision(mission_id, checkout.checkout) ?? fail StoreError.Unavailable
-            let path = host_blood.projects.onboarding.Worktree.reopen(draft) ?? fail StoreError.Unavailable
-            return MountConfig { path, project_id: project_id.clone() }
+/// A Host-owned directory that exists, is canonical, is a directory, and is private.
+priv fn private_dir(path: str) -> bool needs { std.sys.Fs } {
+    let present = match try std.sys.Fs.lstat(path) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if !present {
+        let made = try {
+            std.sys.Fs.create_dir_mode(path, 0o700)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !made {
+            return false
         }
     }
-    fail .Unavailable
+    let resolved = std.path.resolve(path) ?? return false
+    if resolved != path {
+        return false
+    }
+    let stat = match try std.sys.Fs.lstat(resolved) {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    match stat.kind {
+        .Dir => true,
+        _ => false,
+    }
+}
+
+/// Whether a list already contains `value`.
+priv fn contains_mount(values: Vec<str>, value: str) -> bool {
+    for candidate in values.view_of() {
+        if candidate.clone() == value {
+            return true
+        }
+    }
+    false
+}
+
+/// The registered root path of one saved member, or nothing when the registry no longer has it.
+priv fn project_root(projects: host_blood.projects.Snapshot, project_id: str) -> Option<str> {
+    for project in projects.projects.view_of() {
+        if project.project_id == project_id {
+            return .Some(project.root_path.clone())
+        }
+    }
+    .None
+}
+
+/// Provision and reopen one draft under a fresh, private root layer.
+///
+/// Both the draft root and the worktree adapter are supplied together so the adapter resolves the
+/// scoped root rather than the single-Project root held by the Host tick.
+priv fn provision_mount(root: str, draft_id: str, checkout: host_blood.projects.onboarding.CheckoutIdentity) -> Option<str> needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, host_blood.projects.CheckoutResolver
+} {
+    provide {
+        MountRoot(root, "specify-worktrees"),
+        host_blood.projects.onboarding.Worktree.Host
+    } {
+        let draft = match try host_blood.projects.onboarding.Worktree.provision(draft_id, checkout) {
+            .Ok(value) => value,
+            .Err(_) => return .None,
+        }
+        match try host_blood.projects.onboarding.Worktree.reopen(draft) {
+            .Ok(path) => .Some(path),
+            .Err(_) => .None,
+        }
+    }
+}
+
+/// Provision every saved Mission member into a private, per-Project draft.
+///
+/// One member keeps the original `<data>/specify-worktrees/<mission>` draft path. Multiple
+/// members get one draft per Project under `<data>/missions/<mission>/specify-worktrees/<project>`,
+/// so two Projects that happen to share a path name or branch never share a checkout. Every
+/// resolved checkout is compared against the sibling members and a repeated Git common directory
+/// or root is refused as an alias.
+priv fn prepare_mount(db: str, data_dir: str, mission_id: str) -> MountConfig needs {
+    host_blood.projects.Store, host_blood.projects.onboarding.Review,
+    host_blood.projects.CheckoutResolver, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock
+} fails { StoreError } {
+    let members = saved_members(db, mission_id)?
+    if members.is_empty() {
+        fail .WrongPhase
+    }
+    let data = std.path.resolve(data_dir) ?? fail StoreError.Unavailable
+    let multiple = members.len() > 1
+    let mission_root = if multiple {
+        if !valid_uuid(mission_id) {
+            fail .InvalidRequest
+        }
+        let missions = std.path.join(data, "missions")
+        if !private_dir(missions) {
+            fail .Unavailable
+        }
+        let root = std.path.join(missions, mission_id)
+        if !private_dir(root) {
+            fail .Unavailable
+        }
+        root
+    } else {
+        data.clone()
+    }
+    let projects = host_blood.projects.Store.list() ?? fail StoreError.Unavailable
+    let seen_common: Vec<str> = []
+    let seen_roots: Vec<str> = []
+    let mounts: Vec<MountGrant> = []
+    for member_id in members.view_of() {
+        let root_path = match project_root(projects, member_id) {
+            .Some(value) => value,
+            .None => fail StoreError.Unavailable,
+        }
+        let preflight = host_blood.projects.onboarding.Review.preflight(root_path) ?? fail StoreError.Unavailable
+        let checkout = preflight.checkout
+        if contains_mount(seen_common, checkout.common_dir) || contains_mount(seen_roots, checkout.root_path) {
+            fail .InvalidRequest
+        }
+        seen_common.push(checkout.common_dir.clone())
+        seen_roots.push(checkout.root_path.clone())
+        let draft_id = if multiple { member_id } else { mission_id }
+        let path = match provision_mount(mission_root, draft_id, checkout) {
+            .Some(value) => value,
+            .None => fail StoreError.Unavailable,
+        }
+        mounts.push(MountGrant { path, project_id: member_id.clone() })
+    }
+    MountConfig { mounts }
 }
 
 priv fn run_agent(job: QueuedJob, turn: TurnRecord, binding: str) -> Terminal needs {
@@ -147,7 +271,7 @@ pub fn tick(config: RunConfig, recover: bool) -> i32 needs { std.sys.Env, std.sy
     provide {
         Store.Sqlite(config.db), Specify.Live,
         host_blood.projects.SqliteStore(config.db), host_blood.projects.GitCheckoutResolver,
-        SpecifyRoot(config.data_dir), host_blood.projects.onboarding.Worktree.Host, host_blood.projects.onboarding.Review.Git
+        host_blood.projects.onboarding.Review.Git
     } {
         if recover {
             let _ = Store.recover(host_blood.projects.onboarding.now_ms()) ?? return -1
@@ -163,10 +287,11 @@ pub fn tick(config: RunConfig, recover: bool) -> i32 needs { std.sys.Env, std.sy
 }
 
 priv fn run_job(config: RunConfig, job: QueuedJob, turn: TurnRecord) -> Terminal needs {
-    Store, Specify, host_blood.projects.Store, host_blood.projects.onboarding.Worktree, host_blood.projects.onboarding.Review,
-    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
+    Store, Specify, host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review,
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
 } {
-    let mount = prepare_mount(config.db, job.mission_id) ?? return .Failed { code: "harness_failed" }
+    let mount = prepare_mount(config.db, config.data_dir, job.mission_id) ?? return .Failed { code: "harness_failed" }
     let id = std.Uuid.v4() ?? return .Failed { code: "harness_failed" }
     provide {
         host_blood.agents.Vibe(config.program, ["acp"], config.cwd),

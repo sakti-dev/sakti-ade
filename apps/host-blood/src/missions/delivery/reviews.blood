@@ -125,10 +125,9 @@ priv fn review_optional(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str>
 }
 
 /// Durable Worker activity shares the legacy journal and Build identity.
-pub fn poll_worker(path: str, build_id: str, cursor: u64) -> Option<host_blood.conversations.PollResult> needs { std.sys.Fs } {
-    let db = bsqlite.Database.open(path) ?? return .Some(.Unavailable)
+pub fn poll_worker(path: str, build_id: str, cursor: u64) -> Option<host_blood.conversations.PollResult> needs { std.sys.Fs, std.sys.Clock } {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? return .Some(.Unavailable)
     defer bsqlite.Database.close(move db)
-    db.set_busy_timeout(std.time.millis(500))
     let params = [bsqlite.OwnedVal.text(build_id)]
     let found = db.query_params("SELECT build_id FROM blood_multi_builds WHERE build_id=?", params) ?? return .Some(.Unavailable)
     if found.is_empty() { return .None }

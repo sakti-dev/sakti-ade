@@ -76,6 +76,9 @@ priv fn iroh_dispatch(request: [u8]) -> str needs { std.sys.Env, std.sys.Fs, std
     let text = std.text.from_utf8_slice(request) ?? return iroh_error(400, "invalid_request")
     let route = std.json.decode<IrohRoute>(text) ?? return iroh_error(400, "invalid_request")
     if route.path == "/v1/plan" || route.path == "/v1/plan/turns" { return plan_request(route, text) }
+    if route.path == "/v1/mission-proposals" || route.path.starts_with("/v1/mission-proposals/") {
+        return mission_approval_request(route, text)
+    }
     if route.path.starts_with("/v1/chat-stream/onboarding/") { return activity_request(route) }
     if route.path.starts_with("/v1/chat-stream/specify/") { return specify_request(route, text) }
     if route.path.starts_with("/v1/missions/") && (
@@ -119,7 +122,7 @@ priv fn write_response(response: str, mut output: [u8]) -> u32 {
     bytes.len().to_u32()
 }
 
-priv fn poll_subscription(request: [u8], mut state: [u64], mut output: [u8]) -> i32 needs { std.sys.Env, std.sys.Fs } {
+priv fn poll_subscription(request: [u8], mut state: [u64], mut output: [u8]) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let text = std.text.from_utf8_slice(request) ?? return subscription_error("invalid_subscription", mut output)
     let subscription = std.json.decode<host_blood.conversations.Subscription>(text) ?? return subscription_error("invalid_subscription", mut output)
     let cursor = if state[0] == 0 { subscription.after_seq } else { state[1] }
@@ -166,7 +169,7 @@ priv fn subscription_error(code: str, mut output: [u8]) -> i32 {
 @export("sakti_iroh_poll")
 pub fn iroh_poll(request: [u8], mut state: [u64], mut output: [u8]) -> i32 {
     if state.len() != 2 || output.len() < 65536 { return 0 }
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         poll_subscription(request, mut state, mut output)
     }
 }

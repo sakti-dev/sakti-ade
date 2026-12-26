@@ -29,6 +29,16 @@ priv fn v_members() -> Vec<str> {
     [V_MISSION_PROJECT, V_OTHER_PROJECT]
 }
 
+priv fn v_checked_proposal(script: str, source: str) -> Proposal {
+    let deliverables: Vec<Deliverable> = [v_deliverable("result-a", V_MISSION_PROJECT)]
+    Proposal {
+        markdown: "body",
+        projects: [V_MISSION_PROJECT],
+        deliverables: deliverables,
+        verification_check: .Some(VerificationCheck { script: script.clone(), source: source.clone() }),
+    }
+}
+
 test "validator keeps exact Markdown and canonicalizes participating Projects" {
     let deliverables: Vec<Deliverable> = [v_deliverable("result-a", V_MISSION_PROJECT)]
     let proposal = v_proposal("  Keep   this text\n", [V_OTHER_PROJECT, V_MISSION_PROJECT], deliverables)
@@ -179,7 +189,66 @@ test "decoder reads a Rust revision that carries an optional verification_check"
             assert content.markdown == "body"
             assert content.projects[0].markdown == "appendix"
             assert content.deliverables[0].id == "result-a"
+            let .Some(check) = content.verification_check else { assert false; return }
+            assert check.script == "scripts/check.sh"
+            assert check.source == "pinned_base"
         },
         .Err(_) => assert false,
+    }
+}
+
+test "validator saves a pinned-base check unchanged and refuses traversal or unsupported sources" {
+    let check = VerificationCheck {
+        script: "scripts/check-suite_v1.sh",
+        source: "pinned_base",
+    }
+    let content = validate(v_checked_proposal(check.script, check.source), v_members())?
+    let .Some(saved) = content.verification_check else { assert false; return }
+    assert saved.script == "scripts/check-suite_v1.sh"
+    assert saved.source == "pinned_base"
+    let encoded = std.json.encode(content)
+    match try std.json.decode<RevisionContent>(encoded) {
+        .Ok(decoded) => {
+            let .Some(round) = decoded.verification_check else { assert false; return }
+            assert round.script == "scripts/check-suite_v1.sh"
+            assert round.source == "pinned_base"
+        },
+        .Err(_) => assert false,
+    }
+
+    let bad_paths: Vec<str> = [
+        "",
+        "../check.sh",
+        "scripts/../check.sh",
+        "/check.sh",
+        "scripts//check.sh",
+        ".hidden/check.sh",
+        "scripts/./check.sh",
+        "scripts/check script.sh",
+        "scripts/check.sh;exit",
+    ]
+    for path in bad_paths.view_of() {
+        let refused = try validate(v_checked_proposal(path, "pinned_base"), v_members())
+        match refused {
+            .Err(error) => assert error.code() == "invalid_request",
+            .Ok(_) => assert false,
+        }
+    }
+    let too_long: str = "a"
+    for _ in 0..256 {
+        too_long.push("a")
+    }
+    let long_refused = try validate(v_checked_proposal(too_long, "pinned_base"), v_members())
+    match long_refused {
+        .Err(error) => assert error.code() == "invalid_request",
+        .Ok(_) => assert false,
+    }
+    let sources: Vec<str> = ["mission_worktree", "working_tree", ""]
+    for source in sources.view_of() {
+        let refused = try validate(v_checked_proposal("scripts/check.sh", source), v_members())
+        match refused {
+            .Err(error) => assert error.code() == "invalid_request",
+            .Ok(_) => assert false,
+        }
     }
 }

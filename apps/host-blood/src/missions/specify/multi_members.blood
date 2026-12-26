@@ -1,0 +1,22 @@
+namespace host_blood.missions.specify
+
+/// Read the saved Project membership of one Mission in its canonical order.
+///
+/// Membership is Host-owned state written when the Mission approval lands. Mount preparation
+/// trusts only these saved rows, never a Project list carried by a provider message or a tool
+/// argument.
+pub fn saved_members(path: str, mission_id: str) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    let db = bsqlite.Database.open(path) ?? fail StoreError.Unavailable
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT project_id FROM mission_members WHERE mission_id=? ORDER BY ordinal",
+        [bsqlite.OwnedVal.text(mission_id)],
+    ) ?? fail StoreError.Unavailable
+    let members: Vec<str> = []
+    for ordinal in 0..rows.len() {
+        let .Some(cell) = rows.cell(ordinal, 0) else { fail StoreError.Unavailable }
+        let .Some(text) = cell.as_str() else { fail StoreError.Unavailable }
+        members.push(text.clone())
+    }
+    members
+}

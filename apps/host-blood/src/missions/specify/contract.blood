@@ -53,10 +53,19 @@ pub struct Deliverable {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct VerificationCheck {
+    pub script: str,
+    pub source: str = "pinned_base",
+}
+
+@derive(std.Json)
 pub struct Proposal {
     pub markdown: str,
     pub projects: Vec<str>,
     pub deliverables: Vec<Deliverable>,
+    @std.Json(omit_empty)
+    pub verification_check: Option<VerificationCheck> = .None,
 }
 
 @derive(std.Json)

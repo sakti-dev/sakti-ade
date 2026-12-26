@@ -1,0 +1,626 @@
+namespace host_blood.missions.approval
+
+/// Additive Host-schema tables this adapter uses.
+///
+/// The real Host migration already creates these tables from
+/// `apps/host/reylo/schema.sql`; repeating them with `IF NOT EXISTS` lets a
+/// narrow fixture apply this constant and start from the same shape. Proposal
+/// drafts live in `mission_revisions.draft_json`, the completed Plan source in
+/// `evidence_json`, request receipts in `mission_operations`, and the approved
+/// Mission and ordered membership in `mission_approvals` and `mission_members`.
+pub const MISSION_APPROVAL_SQLITE_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS mission_proposals (
+    sequence INTEGER PRIMARY KEY,
+    proposal_id TEXT UNIQUE NOT NULL,
+    origin_id TEXT UNIQUE NOT NULL,
+    current_revision INTEGER NOT NULL CHECK(current_revision BETWEEN 1 AND 4294967295)
+);
+CREATE TABLE IF NOT EXISTS mission_revisions (
+    proposal_id TEXT NOT NULL REFERENCES mission_proposals(proposal_id),
+    revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 4294967295),
+    draft_json TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    PRIMARY KEY(proposal_id, revision)
+);
+CREATE TABLE IF NOT EXISTS mission_approvals (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT UNIQUE NOT NULL,
+    proposal_id TEXT UNIQUE NOT NULL,
+    revision INTEGER NOT NULL,
+    conversation_id TEXT UNIQUE NOT NULL,
+    brief_json TEXT NOT NULL,
+    selection_json TEXT NOT NULL,
+    FOREIGN KEY(proposal_id, revision) REFERENCES mission_revisions(proposal_id, revision)
+);
+CREATE TABLE IF NOT EXISTS mission_members (
+    mission_id TEXT NOT NULL REFERENCES mission_approvals(mission_id),
+    ordinal INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    project_json TEXT NOT NULL,
+    PRIMARY KEY(mission_id, ordinal),
+    UNIQUE(mission_id, project_id)
+);
+CREATE TABLE IF NOT EXISTS mission_operations (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    operation TEXT NOT NULL,
+    target TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    result_id TEXT NOT NULL
+);
+"""
+
+priv const PROPOSE_KIND: str = "propose"
+priv const APPROVE_KIND: str = "approve"
+priv const TITLE_LIMIT: u64 = 128
+priv const MARKDOWN_LIMIT: u64 = 48 * 1024
+priv const PROJECT_LIMIT: u64 = 8
+
+/// The completed Plan source saved with proposal revision 1.
+///
+/// The provider's prose is evidence only: it is stored with the Plan request
+/// and never authorizes a Project or Mission by itself.
+@derive(std.Json)
+priv struct PlanSource {
+    pub plan_request_id: str,
+    pub user_text: str,
+    pub assistant_text: str,
+    pub project_ids: Vec<str>,
+}
+
+/// One stored request receipt from `mission_operations`.
+priv struct Receipt {
+    pub operation: str,
+    pub target: str,
+    pub payload: str,
+    pub result_id: str,
+}
+
+/// Durable [[Missions]] over the Host database.
+///
+/// Plan and Project state are read through their service effects. Every write
+/// is one `BEGIN IMMEDIATE` transaction containing its proposal or approval
+/// rows and its request receipt. The adapter never migrates schema; a fixture
+/// or the Host migration prepares the file first.
+pub layer Missions.Sqlite(path: str): Missions needs {
+    host_blood.plan.Store,
+    host_blood.projects.Store,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    fn propose(request: ProposeRequest) -> AcceptedProposal fails { Error } {
+        approval_propose(path, request) catch {
+            Error.InvalidRequest => fail .InvalidRequest,
+            Error.UnknownPlan => fail .UnknownPlan,
+            Error.PlanNotCompleted => fail .PlanNotCompleted,
+            Error.UnknownProject => fail .UnknownProject,
+            Error.RequestIdConflict => fail .RequestIdConflict,
+            Error.StoreUnavailable => fail .StoreUnavailable,
+            _ => fail .StoreUnavailable,
+        }
+    }
+
+    fn proposal(proposal_id: str) -> Proposal fails { Error } {
+        if !canonical_uuid(proposal_id) {
+            fail .InvalidRequest
+        }
+        approval_read_proposal(path, proposal_id) catch {
+            Error.InvalidRequest => fail .InvalidRequest,
+            Error.UnknownProposal => fail .UnknownProposal,
+            Error.StoreUnavailable => fail .StoreUnavailable,
+            _ => fail .StoreUnavailable,
+        }
+    }
+
+    fn approve(proposal_id: str, request: ApproveRequest) -> AcceptedMission fails { Error } {
+        approval_approve(path, proposal_id, request) catch {
+            Error.InvalidRequest => fail .InvalidRequest,
+            Error.UnknownProposal => fail .UnknownProposal,
+            Error.UnknownProject => fail .UnknownProject,
+            Error.StaleRevision => fail .StaleRevision,
+            Error.RequestIdConflict => fail .RequestIdConflict,
+            Error.StoreUnavailable => fail .StoreUnavailable,
+            _ => fail .StoreUnavailable,
+        }
+    }
+}
+
+// --- Proposal ---------------------------------------------------------------
+
+priv fn approval_propose(path: str, request: ProposeRequest) -> AcceptedProposal needs {
+    host_blood.plan.Store,
+    host_blood.projects.Store,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { bsqlite.Error, Error } {
+    if !valid_propose_shape(request) {
+        fail Error.InvalidRequest
+    }
+    let payload = std.json.encode(request.clone())
+    let saved = approval_receipt_at(path, request.request_id)?
+    if saved is .Some(receipt) {
+        if receipt.operation != PROPOSE_KIND
+            || receipt.target != request.plan_request_id
+            || receipt.payload != payload {
+            fail Error.RequestIdConflict
+        }
+        let .Some(proposal) = approval_proposal_at(path, receipt.result_id)? else {
+            fail Error.StoreUnavailable
+        }
+        return AcceptedProposal { proposal: proposal, replayed: true }
+    }
+
+    let found = host_blood.plan.Store.find(request.plan_request_id) catch {
+        _ => fail Error.StoreUnavailable,
+    }
+    let .Some(turn) = found else {
+        fail Error.UnknownPlan
+    }
+    match turn.terminal {
+        .Some(.Completed) => (),
+        _ => fail Error.PlanNotCompleted,
+    }
+
+    let scope_ids = Set.new<str>()
+    for project in turn.project_scope.view_of() {
+        let _ = scope_ids.insert(project.project_id.clone())
+    }
+    for project_id in request.project_ids.view_of() {
+        if !scope_ids.contains(project_id.clone()) {
+            fail Error.UnknownProject
+        }
+    }
+
+    let projects = host_blood.projects.Store.list() catch {
+        _ => fail Error.StoreUnavailable,
+    }
+    let registered = Set.new<str>()
+    for project in projects.projects.view_of() {
+        let _ = registered.insert(project.project_id.clone())
+    }
+    for project_id in request.project_ids.view_of() {
+        if !registered.contains(project_id.clone()) {
+            fail Error.UnknownProject
+        }
+    }
+
+    let source_ids: Vec<str> = []
+    for project in turn.project_scope.view_of() {
+        source_ids.push(project.project_id.clone())
+    }
+    let source = PlanSource {
+        plan_request_id: request.plan_request_id.clone(),
+        user_text: turn.submission.text.clone(),
+        assistant_text: turn.assistant_text.clone(),
+        project_ids: source_ids,
+    }
+
+    let sorted_ids = canonical_project_ids(request.project_ids)
+    let draft = ProposeRequest {
+        request_id: request.request_id.clone(),
+        plan_request_id: request.plan_request_id.clone(),
+        title: request.title.clone(),
+        markdown: request.markdown.clone(),
+        project_ids: sorted_ids,
+    }
+    let encoded_draft = std.json.encode(draft.clone())
+    let encoded_source = std.json.encode(source)
+    let request_id = request.request_id.clone()
+    let plan_request_id = request.plan_request_id.clone()
+    let proposal_uuid = std.Uuid.v4() ?? fail Error.StoreUnavailable
+    let proposal_id = std.Uuid.text(proposal_uuid)
+
+    store_require_existing(path)?
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> AcceptedProposal {
+        let again = approval_receipt_tx(mut tx, request_id.clone())?
+        if again is .Some(receipt) {
+            if receipt.operation != PROPOSE_KIND
+                || receipt.target != plan_request_id
+                || receipt.payload != payload {
+                fail Error.RequestIdConflict
+            }
+            let .Some(proposal) = approval_proposal_tx(mut tx, receipt.result_id)? else {
+                fail Error.StoreUnavailable
+            }
+            return AcceptedProposal { proposal: proposal, replayed: true }
+        }
+
+        let origin = tx.query_params(
+            "SELECT proposal_id FROM mission_proposals WHERE origin_id=?",
+            [bsqlite.OwnedVal.text(plan_request_id.clone())],
+        )?
+        if !origin.is_empty() {
+            let existing_id = approval_text_cell(origin, 0, 0)?
+            let .Some(existing) = approval_proposal_tx(mut tx, existing_id)? else {
+                fail Error.StoreUnavailable
+            }
+            if std.json.encode(existing.draft.clone()) != encoded_draft {
+                fail Error.RequestIdConflict
+            }
+            let _ = tx.exec_params(
+                "INSERT INTO mission_operations(request_id,operation,target,payload,result_id) VALUES(?,?,?,?,?)",
+                [
+                    bsqlite.OwnedVal.text(request_id.clone()),
+                    bsqlite.OwnedVal.text(PROPOSE_KIND),
+                    bsqlite.OwnedVal.text(plan_request_id.clone()),
+                    bsqlite.OwnedVal.text(payload.clone()),
+                    bsqlite.OwnedVal.text(existing_id),
+                ],
+            )?
+            return AcceptedProposal { proposal: existing, replayed: true }
+        }
+
+        let _ = tx.exec_params(
+            "INSERT INTO mission_proposals(proposal_id,origin_id,current_revision) VALUES(?,?,1)",
+            [
+                bsqlite.OwnedVal.text(proposal_id.clone()),
+                bsqlite.OwnedVal.text(plan_request_id.clone()),
+            ],
+        )?
+        let _ = tx.exec_params(
+            "INSERT INTO mission_revisions(proposal_id,revision,draft_json,evidence_json) VALUES(?,1,?,?)",
+            [
+                bsqlite.OwnedVal.text(proposal_id.clone()),
+                bsqlite.OwnedVal.text(encoded_draft.clone()),
+                bsqlite.OwnedVal.text(encoded_source.clone()),
+            ],
+        )?
+        let _ = tx.exec_params(
+            "INSERT INTO mission_operations(request_id,operation,target,payload,result_id) VALUES(?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(request_id.clone()),
+                bsqlite.OwnedVal.text(PROPOSE_KIND),
+                bsqlite.OwnedVal.text(plan_request_id.clone()),
+                bsqlite.OwnedVal.text(payload.clone()),
+                bsqlite.OwnedVal.text(proposal_id.clone()),
+            ],
+        )?
+        AcceptedProposal {
+            proposal: Proposal {
+                proposal_id: proposal_id.clone(),
+                revision: 1,
+                draft: draft.clone(),
+            },
+            replayed: false,
+        }
+    })?
+}
+
+priv fn approval_read_proposal(path: str, proposal_id: str) -> Proposal needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+    let .Some(proposal) = approval_proposal_at(path, proposal_id)? else {
+        fail Error.UnknownProposal
+    }
+    proposal
+}
+
+// --- Approval ---------------------------------------------------------------
+
+priv fn approval_approve(path: str, proposal_id: str, request: ApproveRequest) -> AcceptedMission needs {
+    host_blood.projects.Store,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { bsqlite.Error, Error } {
+    if !canonical_uuid(proposal_id)
+        || !canonical_uuid(request.request_id)
+        || request.revision == 0 {
+        fail Error.InvalidRequest
+    }
+    let payload = std.json.encode(request.clone())
+    let saved = approval_receipt_at(path, request.request_id)?
+    if saved is .Some(receipt) {
+        if receipt.operation != APPROVE_KIND
+            || receipt.target != proposal_id
+            || receipt.payload != payload {
+            fail Error.RequestIdConflict
+        }
+        let mission = approval_mission_at(path, receipt.result_id)?
+        return AcceptedMission { mission: mission, replayed: true }
+    }
+
+    let .Some(proposal) = approval_proposal_at(path, proposal_id)? else {
+        fail Error.UnknownProposal
+    }
+    if proposal.revision != request.revision {
+        fail Error.StaleRevision
+    }
+
+    let projects = host_blood.projects.Store.list() catch {
+        _ => fail Error.StoreUnavailable,
+    }
+    let registered = Map.new<str, host_blood.projects.Project>()
+    for project in projects.projects.view_of() {
+        let _ = registered.insert(project.project_id.clone(), project.clone())
+    }
+    let project_json: Vec<str> = []
+    for project_id in proposal.draft.project_ids.view_of() {
+        let .Some(project) = registered.lookup(project_id.clone()) else {
+            fail Error.UnknownProject
+        }
+        project_json.push(std.json.encode(project))
+    }
+
+    let brief_json = std.json.encode(proposal.draft.clone())
+    let selection_json = std.json.encode(host_blood.agents.managed_default())
+    let request_id = request.request_id.clone()
+    let revision = request.revision
+    let mission_uuid = std.Uuid.v4() ?? fail Error.StoreUnavailable
+    let mission_id = std.Uuid.text(mission_uuid)
+    let conversation_uuid = std.Uuid.v4() ?? fail Error.StoreUnavailable
+    let conversation_id = std.Uuid.text(conversation_uuid)
+
+    store_require_existing(path)?
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> AcceptedMission {
+        let again = approval_receipt_tx(mut tx, request_id.clone())?
+        if again is .Some(receipt) {
+            if receipt.operation != APPROVE_KIND
+                || receipt.target != proposal_id
+                || receipt.payload != payload {
+                fail Error.RequestIdConflict
+            }
+            let mission = approval_mission_tx(mut tx, receipt.result_id)?
+            return AcceptedMission { mission: mission, replayed: true }
+        }
+
+        let .Some(current) = approval_proposal_tx(mut tx, proposal_id.clone())? else {
+            fail Error.UnknownProposal
+        }
+        let approved = tx.query_params(
+            "SELECT mission_id,revision FROM mission_approvals WHERE proposal_id=?",
+            [bsqlite.OwnedVal.text(proposal_id.clone())],
+        )?
+        if !approved.is_empty() {
+            let saved_mission_id = approval_text_cell(approved, 0, 0)?
+            let saved_revision = approval_u64_cell(approved, 0, 1)?
+            if saved_revision != revision {
+                fail Error.StaleRevision
+            }
+            let _ = tx.exec_params(
+                "INSERT INTO mission_operations(request_id,operation,target,payload,result_id) VALUES(?,?,?,?,?)",
+                [
+                    bsqlite.OwnedVal.text(request_id.clone()),
+                    bsqlite.OwnedVal.text(APPROVE_KIND),
+                    bsqlite.OwnedVal.text(proposal_id.clone()),
+                    bsqlite.OwnedVal.text(payload.clone()),
+                    bsqlite.OwnedVal.text(saved_mission_id),
+                ],
+            )?
+            let mission = approval_mission_tx(mut tx, saved_mission_id)?
+            return AcceptedMission { mission: mission, replayed: true }
+        }
+        if current.revision != revision {
+            fail Error.StaleRevision
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?,?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.text(proposal_id.clone()),
+                bsqlite.OwnedVal.Int(revision.to_i64()),
+                bsqlite.OwnedVal.text(conversation_id.clone()),
+                bsqlite.OwnedVal.text(brief_json.clone()),
+                bsqlite.OwnedVal.text(selection_json.clone()),
+            ],
+        )?
+        let project_ids = current.draft.project_ids.clone()
+        for index in 0..project_ids.len() {
+            let .Some(project_id) = project_ids.get_view(index) else {
+                fail Error.StoreUnavailable
+            }
+            let .Some(saved_project) = project_json.get_view(index) else {
+                fail Error.StoreUnavailable
+            }
+            let _ = tx.exec_params(
+                "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,?,?,?)",
+                [
+                    bsqlite.OwnedVal.text(mission_id.clone()),
+                    bsqlite.OwnedVal.Int(index.to_i64()),
+                    bsqlite.OwnedVal.text(project_id.clone()),
+                    bsqlite.OwnedVal.text(saved_project.clone()),
+                ],
+            )?
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO mission_operations(request_id,operation,target,payload,result_id) VALUES(?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(request_id.clone()),
+                bsqlite.OwnedVal.text(APPROVE_KIND),
+                bsqlite.OwnedVal.text(proposal_id.clone()),
+                bsqlite.OwnedVal.text(payload.clone()),
+                bsqlite.OwnedVal.text(mission_id.clone()),
+            ],
+        )?
+        AcceptedMission {
+            mission: Mission {
+                mission_id: mission_id.clone(),
+                proposal_id: proposal_id.clone(),
+                revision: revision,
+                project_ids: project_ids.clone(),
+            },
+            replayed: false,
+        }
+    })?
+}
+
+// --- Validation -------------------------------------------------------------
+
+/// Canonical lowercase version 4 UUID with the RFC 4122 variant.
+priv fn canonical_uuid(value: str) -> bool {
+    if value.len() != 36 {
+        return false
+    }
+    let parsed = std.Uuid.parse(value) ?? return false
+    if std.Uuid.version(parsed) != 4 {
+        return false
+    }
+    let variant = value.byte(19)
+    if variant != 56 && variant != 57 && variant != 97 && variant != 98 {
+        return false
+    }
+    std.Uuid.text(parsed) == value
+}
+
+priv fn valid_propose_shape(request: ProposeRequest) -> bool {
+    if !canonical_uuid(request.request_id) || !canonical_uuid(request.plan_request_id) {
+        return false
+    }
+    if request.title.trim().is_empty() || request.title.len() > TITLE_LIMIT {
+        return false
+    }
+    let title_bytes = std.bytes.of_str(request.title)
+    for byte in title_bytes.view_of() {
+        if byte < 32 || byte == 127 {
+            return false
+        }
+    }
+    if request.markdown.trim().is_empty() || request.markdown.len() > MARKDOWN_LIMIT {
+        return false
+    }
+    if request.project_ids.len() == 0 || request.project_ids.len() > PROJECT_LIMIT {
+        return false
+    }
+    let seen = Set.new<str>()
+    for project_id in request.project_ids.view_of() {
+        if !canonical_uuid(project_id) {
+            return false
+        }
+        if !seen.insert(project_id.clone()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn canonical_project_ids(ids: Vec<str>) -> Vec<str> {
+    let sorted: Vec<str> = []
+    for project_id in ids.view_of() {
+        sorted.push(project_id.clone())
+    }
+    sorted.sort()
+    sorted
+}
+
+// --- Storage helpers --------------------------------------------------------
+
+priv fn store_require_existing(path: str) needs { std.sys.Fs } fails { Error } {
+    let exists = match try std.sys.Fs.exists(path) {
+        .Ok(value) => value,
+        .Err(_) => fail Error.StoreUnavailable,
+    }
+    if !exists {
+        fail Error.StoreUnavailable
+    }
+}
+
+priv fn approval_receipt_at(path: str, request_id: str) -> Option<Receipt> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+    store_require_existing(path)?
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    approval_receipt_tx(mut db, request_id)?
+}
+
+priv fn approval_receipt_tx(mut db: bsqlite.Database, request_id: str) -> Option<Receipt> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let rows = db.query_params(
+        "SELECT operation,target,payload,result_id FROM mission_operations WHERE request_id=?",
+        [bsqlite.OwnedVal.text(request_id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(Receipt {
+        operation: approval_text_cell(rows, 0, 0)?,
+        target: approval_text_cell(rows, 0, 1)?,
+        payload: approval_text_cell(rows, 0, 2)?,
+        result_id: approval_text_cell(rows, 0, 3)?,
+    })
+}
+
+priv fn approval_proposal_at(path: str, proposal_id: str) -> Option<Proposal> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+    store_require_existing(path)?
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    approval_proposal_tx(mut db, proposal_id)?
+}
+
+priv fn approval_proposal_tx(mut db: bsqlite.Database, proposal_id: str) -> Option<Proposal> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let rows = db.query_params(
+        "SELECT p.proposal_id,p.current_revision,r.draft_json
+         FROM mission_proposals p
+         JOIN mission_revisions r ON r.proposal_id=p.proposal_id AND r.revision=p.current_revision
+         WHERE p.proposal_id=?",
+        [bsqlite.OwnedVal.text(proposal_id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let saved_id = approval_text_cell(rows, 0, 0)?
+    let revision = approval_u64_cell(rows, 0, 1)?
+    let draft_text = approval_text_cell(rows, 0, 2)?
+    let draft = match try std.json.decode<ProposeRequest>(draft_text) {
+        .Ok(value) => value,
+        .Err(_) => fail Error.StoreUnavailable,
+    }
+    .Some(Proposal { proposal_id: saved_id, revision: revision, draft: draft })
+}
+
+priv fn approval_mission_at(path: str, mission_id: str) -> Mission needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
+    store_require_existing(path)?
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    approval_mission_tx(mut db, mission_id)?
+}
+
+priv fn approval_mission_tx(mut db: bsqlite.Database, mission_id: str) -> Mission needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let rows = db.query_params(
+        "SELECT mission_id,proposal_id,revision FROM mission_approvals WHERE mission_id=?",
+        [bsqlite.OwnedVal.text(mission_id)],
+    )?
+    if rows.is_empty() {
+        fail Error.StoreUnavailable
+    }
+    let saved_mission = approval_text_cell(rows, 0, 0)?
+    let proposal_id = approval_text_cell(rows, 0, 1)?
+    let revision = approval_u64_cell(rows, 0, 2)?
+    let member_rows = db.query_params(
+        "SELECT project_id FROM mission_members WHERE mission_id=? ORDER BY ordinal",
+        [bsqlite.OwnedVal.text(mission_id)],
+    )?
+    let project_ids: Vec<str> = []
+    for index in 0..member_rows.len() {
+        project_ids.push(approval_text_cell(member_rows, index, 0)?)
+    }
+    Mission {
+        mission_id: saved_mission,
+        proposal_id: proposal_id,
+        revision: revision,
+        project_ids: project_ids,
+    }
+}
+
+priv fn approval_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> str fails { Error } {
+    let .Some(cell) = rows.cell(ordinal, column) else {
+        fail Error.StoreUnavailable
+    }
+    let .Some(text) = cell.as_str() else {
+        fail Error.StoreUnavailable
+    }
+    text.clone()
+}
+
+priv fn approval_u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> u64 fails { Error } {
+    let .Some(cell) = rows.cell(ordinal, column) else {
+        fail Error.StoreUnavailable
+    }
+    let .Some(value) = cell.as_i64() else {
+        fail Error.StoreUnavailable
+    }
+    if value < 0 {
+        fail Error.StoreUnavailable
+    }
+    value.to_u64()
+}

@@ -149,6 +149,19 @@ priv fn sp_query_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } f
     }
 }
 
+priv fn sp_seed_legacy_revision(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let content = "{\"markdown\":\"old body\",\"projects\":[{\"project_id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"markdown\":\"\"}],\"deliverables\":[]}"
+    let _ = db.exec_params("INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES(?,1,'user',NULL,?)", [
+        bsqlite.OwnedVal.text(SP_MISSION),
+        bsqlite.OwnedVal.text(content),
+    ])?
+    let _ = db.exec_params("INSERT INTO mission_delivery_gate(mission_id,spec_revision) VALUES(?,1)", [
+        bsqlite.OwnedVal.text(SP_MISSION),
+    ])?
+}
+
 priv fn sp_start(path: str, request_id: str, turn_id: str, text: str, revision: u64) -> AcceptOutcome needs { std.sys.Fs } fails { StoreError } {
     provide { Store.Sqlite(path) } {
         Store.start(SP_MISSION, request_id, turn_id, text, "{}", revision, 1_700_000_000_000)?
@@ -321,5 +334,52 @@ test "Store stages a proposal, publishes only after completion, and confirms the
         let replay = provide { Store.Sqlite(path) } { Store.confirm(SP_MISSION, SP_CONFIRM, 1, 100)? }
         assert replay.confirmed
         assert sp_query_int(path, "SELECT count(*) FROM specify_approvals")? == 1
+    }
+}
+
+test "Store saves and reads back an approved check without changing its path" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("specify-lifecycle-check")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        sp_create_fixture(path)?
+        sp_seed_mission(path)?
+        let _ = sp_start(path, SP_REQUEST_1, SP_TURN_1, "check", 0)?
+        let _ = provide { Store.Sqlite(path) } { Store.claim(SP_MISSION, SP_TURN_1)? }
+        let proposal = sp_proposal("Checked body")
+        proposal.verification_check = .Some(VerificationCheck {
+            script: "scripts/checks/verify_all.sh",
+            source: "pinned_base",
+        })
+        let _ = provide { Store.Sqlite(path) } { Store.propose(SP_MISSION, SP_TURN_1, proposal, 10)? }
+        let _ = provide { Store.Sqlite(path) } { Store.finish(SP_MISSION, SP_TURN_1, Terminal.Completed, 20)? }
+        let review = provide { Store.Sqlite(path) } { Store.review(SP_MISSION)? }
+        let .Some(review) = review else { assert false; return }
+        let .Some(check) = review.proposal.verification_check else { assert false; return }
+        assert check.script == "scripts/checks/verify_all.sh"
+        assert check.source == "pinned_base"
+        let confirmed = provide { Store.Sqlite(path) } { Store.confirm(SP_MISSION, SP_CONFIRM, 1, 30)? }
+        let .Some(approved) = confirmed.proposal.verification_check else { assert false; return }
+        assert approved.script == "scripts/checks/verify_all.sh"
+        assert approved.source == "pinned_base"
+    }
+}
+
+test "Store reads an old revision without a verification check as absent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("specify-lifecycle-legacy")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        sp_create_fixture(path)?
+        sp_seed_mission(path)?
+        sp_seed_legacy_revision(path)?
+        let review = provide { Store.Sqlite(path) } { Store.review(SP_MISSION)? }
+        let .Some(review) = review else { assert false; return }
+        assert review.revision == 1
+        assert review.proposal.markdown == "old body"
+        match review.proposal.verification_check {
+            .None => (),
+            .Some(_) => assert false,
+        }
     }
 }

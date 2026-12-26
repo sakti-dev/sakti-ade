@@ -74,15 +74,13 @@ pub struct ProjectSpecification {
 
 /// The exact JSON body stored in `specify_revisions.content`.
 ///
-/// This matches the Rust `SpecificationContent` fields the Blood validator
-/// understands. `verification_check` is deliberately absent: the current
-/// `contract.Proposal` cannot express it. A row written by the Rust Host may
-/// carry it; decoding ignores the extra field.
 @derive(std.Json)
 pub struct RevisionContent {
     pub markdown: str,
     pub projects: Vec<ProjectSpecification>,
     pub deliverables: Vec<Deliverable>,
+    @std.Json(omit_empty)
+    pub verification_check: Option<VerificationCheck> = .None,
 }
 
 /// Validate one proposal against the Mission membership and return the exact
@@ -129,6 +127,14 @@ pub fn validate(proposal: Proposal, member_ids: Vec<str>) -> RevisionContent fai
             fail .InvalidRequest
         }
     }
+    match proposal.verification_check {
+        .Some(check) => {
+            if !valid_verification_check(check) {
+                fail .InvalidRequest
+            }
+        },
+        .None => (),
+    }
     validate_deliverables(proposal.deliverables, unique, member_ids)?
     let projects: Vec<ProjectSpecification> = []
     for id in unique.view_of() {
@@ -141,6 +147,7 @@ pub fn validate(proposal: Proposal, member_ids: Vec<str>) -> RevisionContent fai
         markdown: proposal.markdown.clone(),
         projects: projects,
         deliverables: proposal.deliverables.clone(),
+        verification_check: proposal.verification_check.clone(),
     }
     if std.json.encode(content).len() > REVISION_LIMIT {
         fail .ContentTooLarge
@@ -275,6 +282,34 @@ pub fn contains(values: Vec<str>, value: str) -> bool {
         }
     }
     false
+}
+
+/// A verification check must select the pinned base and name a literal,
+/// portable relative script path with no traversal or shell syntax.
+pub fn valid_verification_check(check: VerificationCheck) -> bool {
+    check.source == "pinned_base" && valid_check_script(check.script)
+}
+
+/// Portable repository-relative script path, matching Rust
+/// `VerificationCheck::is_valid`.
+pub fn valid_check_script(path: str) -> bool {
+    if path.is_empty() || path.len() > 256 {
+        return false
+    }
+    for part in path.split("/") {
+        if part.is_empty() || part.starts_with(".") {
+            return false
+        }
+        for ordinal in 0..part.len() {
+            let byte = part.byte(ordinal)
+            let letter = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+            let digit = byte >= 48 && byte <= 57
+            if !letter && !digit && byte != 46 && byte != 45 && byte != 95 {
+                return false
+            }
+        }
+    }
+    true
 }
 
 /// Canonical RFC 4122 version-4 UUID check, matching `context::uuid`.

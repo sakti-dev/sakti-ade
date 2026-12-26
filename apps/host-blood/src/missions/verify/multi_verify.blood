@@ -330,7 +330,12 @@ priv fn mv_check_shape(specification: str) -> MvCheckShape {
     match shape.verification_check {
         .None => .None,
         .Some(check) => {
-            if check.source == "pinned_base" && check_path(check.script.clone()) {
+            if host_blood.missions.specify.valid_verification_check(
+                host_blood.missions.specify.VerificationCheck {
+                    script: check.script.clone(),
+                    source: check.source.clone(),
+                },
+            ) {
                 .Pinned
             } else {
                 .Unsupported

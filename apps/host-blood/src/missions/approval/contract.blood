@@ -1,0 +1,59 @@
+namespace host_blood.missions.approval
+
+@derive(std.Json)
+pub struct ProposeRequest {
+    pub request_id: str,
+    pub plan_request_id: str,
+    pub title: str,
+    pub markdown: str,
+    pub project_ids: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct Proposal {
+    pub proposal_id: str,
+    pub revision: u64,
+    pub draft: ProposeRequest,
+}
+
+@derive(std.Json)
+pub struct ApproveRequest {
+    pub request_id: str,
+    pub revision: u64,
+}
+
+@derive(std.Json)
+pub struct Mission {
+    pub mission_id: str,
+    pub proposal_id: str,
+    pub revision: u64,
+    pub project_ids: Vec<str>,
+}
+
+pub struct AcceptedProposal {
+    pub proposal: Proposal,
+    pub replayed: bool,
+}
+
+pub struct AcceptedMission {
+    pub mission: Mission,
+    pub replayed: bool,
+}
+
+@derive(Copy)
+pub enum Error {
+    InvalidRequest,
+    UnknownPlan,
+    PlanNotCompleted,
+    UnknownProposal,
+    UnknownProject,
+    StaleRevision,
+    RequestIdConflict,
+    StoreUnavailable,
+}
+
+pub service Missions {
+    fn propose(request: ProposeRequest) -> AcceptedProposal fails { Error }
+    fn proposal(proposal_id: str) -> Proposal fails { Error }
+    fn approve(proposal_id: str, request: ApproveRequest) -> AcceptedMission fails { Error }
+}

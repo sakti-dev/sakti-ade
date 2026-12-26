@@ -651,6 +651,7 @@ priv fn review_at(mut db: bsqlite.Database, mission_id: str, revision: u64, appr
             markdown: content.markdown.clone(),
             projects: projects,
             deliverables: content.deliverables.clone(),
+            verification_check: content.verification_check.clone(),
         },
         confirmed: confirmed,
     }

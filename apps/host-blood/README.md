@@ -194,3 +194,18 @@ nix develop -c env PYTHONDONTWRITEBYTECODE=1 python3 apps/host-blood/tests/multi
 
 The scenario starts with an approved revision in the migrated database. It
 uses fake ACP, actual Psychoscript tool calls, and disposable Git repositories.
+
+To exercise creation and approval through the public Iroh routes from a
+blank migrated database, run:
+
+```sh
+nix develop -c env PYTHONDONTWRITEBYTECODE=1 python3 apps/host-blood/tests/plan_to_delivery.py \
+  target/debug/sakti-host target/debug/sakti-iroh-spike \
+  apps/host-blood/target/libhost_blood.so
+```
+
+The flow submits a scoped Plan turn, posts a Mission proposal to
+`/v1/mission-proposals`, then approves it at
+`/v1/mission-proposals/{id}/approve`. Specify uses one managed worktree
+per Mission member. A revision can carry a pinned-base script that
+Verify runs against every Project candidate.
