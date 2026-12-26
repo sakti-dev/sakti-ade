@@ -88,6 +88,14 @@ priv fn specify_error(error: host_blood.missions.specify.Error) -> str {
         .StaleAttempt => iroh_error(409, "stale_attempt"),
         .StaleRevision => iroh_error(409, "stale_revision"),
         .StoreUnavailable => iroh_error(503, "store_unavailable"),
+        .RevisionExhausted => iroh_error(409, "revision_exhausted"),
+        .CheckSnapshotMissing => iroh_error(422, "contract_freeze_check_snapshot_missing"),
+        .CheckUnavailable => iroh_error(422, "contract_freeze_check_unavailable"),
+        .Rejected { error } => match error {
+            .InvalidRequest => iroh_error(400, "invalid_request"),
+            .ContentTooLarge => iroh_error(413, "request_too_large"),
+            _ => iroh_error(409, host_blood.missions.specify.ProposalError.code(error)),
+        },
     }
 }
 

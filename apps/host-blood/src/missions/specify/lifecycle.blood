@@ -64,6 +64,10 @@ pub enum StoreError {
     StaleAttempt,
     StaleRevision,
     InvalidRequest,
+    RevisionExhausted,
+    CheckSnapshotMissing,
+    CheckUnavailable,
+    Rejected { error: ProposalError },
 }
 
 /// Storage seam owned by the lifecycle worker.

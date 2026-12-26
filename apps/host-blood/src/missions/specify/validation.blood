@@ -44,6 +44,8 @@ pub enum ProposalError {
     DeliverableUnknownRequires,
     /// Attached references repeat or exceed their cap.
     DeliverableInvalidReference,
+    /// A reference entry names no saved reviewable document.
+    DeliverableUnknownReference,
     /// Results depend on one another in a cycle.
     DeliverableCycle,
 }
@@ -61,6 +63,7 @@ pub fn ProposalError.code(error: ProposalError) -> str {
             .DeliverableInvalidRequires => "deliverable_invalid_requires",
             .DeliverableUnknownRequires => "deliverable_unknown_requires",
             .DeliverableInvalidReference => "deliverable_invalid_reference",
+            .DeliverableUnknownReference => "deliverable_unknown_reference",
             .DeliverableCycle => "deliverable_cycle",
         }
 }
@@ -90,6 +93,26 @@ pub struct RevisionContent {
 /// validator. Deliverables keep their submitted order because the Build graph
 /// projection presents them as the Leader wrote them.
 pub fn validate(proposal: Proposal, member_ids: Vec<str>) -> RevisionContent fails { ProposalError } {
+    let empty = Set.new<str>()
+    validate_inner(proposal, member_ids, empty, false)?
+}
+
+/// Validate one proposal whose deliverables may only cite the given saved
+/// reference ids. A plain save uses the validated prior revision snapshot.
+pub fn validate_with_references(
+    proposal: Proposal,
+    member_ids: Vec<str>,
+    reference_ids: Set<str>,
+) -> RevisionContent fails { ProposalError } {
+    validate_inner(proposal, member_ids, reference_ids, true)?
+}
+
+priv fn validate_inner(
+    proposal: Proposal,
+    member_ids: Vec<str>,
+    reference_ids: Set<str>,
+    check_references: bool,
+) -> RevisionContent fails { ProposalError } {
     if proposal.markdown.trim().is_empty() {
         fail .InvalidRequest
     }
@@ -135,7 +158,7 @@ pub fn validate(proposal: Proposal, member_ids: Vec<str>) -> RevisionContent fai
         },
         .None => (),
     }
-    validate_deliverables(proposal.deliverables, unique, member_ids)?
+    validate_deliverables_inner(proposal.deliverables, unique, member_ids, reference_ids, check_references)?
     let projects: Vec<ProjectSpecification> = []
     for id in unique.view_of() {
         projects.push(ProjectSpecification {
@@ -157,6 +180,41 @@ pub fn validate(proposal: Proposal, member_ids: Vec<str>) -> RevisionContent fai
 
 /// Validate the structured result list exactly as `validate_deliverables` does.
 pub fn validate_deliverables(deliverables: Vec<Deliverable>, project_ids: Vec<str>, member_ids: Vec<str>) fails { ProposalError } {
+    let empty = Set.new<str>()
+    validate_deliverables_inner(deliverables, project_ids, member_ids, empty, false)?
+}
+
+/// Validate the result list against the exact saved reviewable document ids.
+pub fn validate_deliverables_with_references(
+    deliverables: Vec<Deliverable>,
+    project_ids: Vec<str>,
+    member_ids: Vec<str>,
+    reference_ids: Set<str>,
+) fails { ProposalError } {
+    validate_deliverables_inner(deliverables, project_ids, member_ids, reference_ids, true)?
+}
+
+/// Check only the deliverable citation set against a validated snapshot.
+pub fn validate_deliverable_references(
+    deliverables: Vec<Deliverable>,
+    reference_ids: Set<str>,
+) fails { ProposalError } {
+    for deliverable in deliverables.view_of() {
+        for reference in deliverable.reference_ids.view_of() {
+            if !reference_ids.contains(reference.clone()) {
+                fail .DeliverableUnknownReference
+            }
+        }
+    }
+}
+
+priv fn validate_deliverables_inner(
+    deliverables: Vec<Deliverable>,
+    project_ids: Vec<str>,
+    member_ids: Vec<str>,
+    reference_ids: Set<str>,
+    check_references: bool,
+) fails { ProposalError } {
     if deliverables.is_empty() {
         fail .DeliverablesRequired
     }
@@ -203,6 +261,13 @@ pub fn validate_deliverables(deliverables: Vec<Deliverable>, project_ids: Vec<st
         for reference in deliverable.reference_ids.view_of() {
             if reference.trim().is_empty() || !references.insert(reference.clone()) {
                 fail .DeliverableInvalidReference
+            }
+        }
+        if check_references {
+            for reference in deliverable.reference_ids.view_of() {
+                if !reference_ids.contains(reference.clone()) {
+                    fail .DeliverableUnknownReference
+                }
             }
         }
     }
@@ -284,10 +349,12 @@ pub fn contains(values: Vec<str>, value: str) -> bool {
     false
 }
 
-/// A verification check must select the pinned base and name a literal,
-/// portable relative script path with no traversal or shell syntax.
+/// A verification check must name a literal, portable relative script path
+/// with no traversal or shell syntax and a known source. The source decides
+/// whether the Host uses the pinned base or a captured Mission-worktree snapshot.
 pub fn valid_verification_check(check: VerificationCheck) -> bool {
-    check.source == "pinned_base" && valid_check_script(check.script)
+    (check.source == "pinned_base" || check.source == "mission_worktree")
+        && valid_check_script(check.script)
 }
 
 /// Portable repository-relative script path, matching Rust

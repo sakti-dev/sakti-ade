@@ -19,6 +19,10 @@ priv const CT_RECOVER_3: str = "cecccccc-cccc-4ccc-8ccc-cccccccccccc"
 priv const CT_RECOVER_4: str = "cfcccccc-cccc-4ccc-8ccc-cccccccccccc"
 priv const CT_RECOVER_5: str = "d0cccccc-cccc-4ccc-8ccc-cccccccccccc"
 priv const CT_BUILD_OP: str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+priv const CT_EVIDENCE_REQUEST_1: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+priv const CT_EVIDENCE_REQUEST_2: str = "dedddddd-dddd-4ddd-8ddd-dddddddddddd"
+priv const CT_EVIDENCE_REQUEST_3: str = "dfdddddd-dddd-4ddd-8ddd-dddddddddddd"
+priv const CT_EVIDENCE_REQUEST_4: str = "e0dddddd-dddd-4ddd-8ddd-dddddddddddd"
 
 priv const CT_SCHEMA: str = """
 CREATE TABLE mission_proposals (
@@ -134,6 +138,32 @@ CREATE TABLE leader_build_recovery (
     turn_id TEXT PRIMARY KEY REFERENCES specify_turns(turn_id),
     build_id TEXT NOT NULL REFERENCES build_authorizations(build_id),
     operation_count INTEGER NOT NULL
+);
+"""
+
+priv const CT_EVIDENCE_SCHEMA: str = """
+CREATE TABLE specify_revision_references (
+    mission_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    ordinal INTEGER NOT NULL CHECK (ordinal BETWEEN 0 AND 7),
+    reference_id TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    content TEXT NOT NULL,
+    sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+    PRIMARY KEY (mission_id, revision, reference_id),
+    UNIQUE (mission_id, revision, ordinal),
+    FOREIGN KEY (mission_id, revision)
+        REFERENCES specify_revisions (mission_id, revision) ON DELETE CASCADE
+);
+CREATE TABLE specify_verification_check_snapshots(
+    mission_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL CHECK(length(sha256)=64),
+    content BLOB NOT NULL CHECK(length(content) BETWEEN 1 AND 16384),
+    PRIMARY KEY(mission_id,revision),
+    FOREIGN KEY(mission_id,revision) REFERENCES specify_revisions(mission_id,revision)
 );
 """
 
@@ -360,7 +390,10 @@ test "saving a revision replays its reply, validates input, freezes after Build 
                 proposal: Proposal { markdown: "Body", projects: [CT_PROJECT], deliverables: [] },
             }, 80)?
             false
-        } catch { StoreError.InvalidRequest => true, _ => ? }
+        } catch {
+            StoreError.Rejected { error } => error.code() == "deliverables_required",
+            _ => ?,
+        }
         assert invalid
         assert ct_query_int(path, "SELECT count(*) FROM specify_revisions")? == 2
 
@@ -521,5 +554,421 @@ test "Build recovery requires the current failed Build and never revises, retrie
         } catch { StoreError.RequestIdConflict => true, _ => ? }
         assert other_mission
         assert ct_query_int(path, "SELECT count(*) FROM specify_turns")? == 2
+    }
+}
+
+test "plain save inherits references and verification snapshots atomically and replays" {
+    provide { std.sys.SystemEnv } {
+        let host_path = std.sys.Env.var("PATH") ?? ""
+        provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+        std.sys.Env.Test.set("PATH", host_path.clone())
+        let dir = std.test.TempDir.with_prefix("specify-controls-evidence")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ct_create(path)?
+        ct_exec(path, CT_EVIDENCE_SCHEMA)?
+        ct_seed_mission(path)?
+
+        let check_text = "#!/bin/sh\nexit 0\n"
+        let first_text = "Exact criteria."
+        let second_text = "Plan bytes\n"
+        let first_meta = ReferenceMetadata {
+            id: "z-api",
+            source: ReferenceSource.Mission { name: "api.md" },
+            purpose: ReferencePurpose.AcceptanceCriteria,
+            audience_project_ids: [],
+            version: ReferenceVersion.Snapshot { sha256: reference_digest(first_text.clone()) },
+        }
+        let second_meta = ReferenceMetadata {
+            id: "a-plan",
+            source: ReferenceSource.Project { project_id: CT_PROJECT, path: "docs/plan.md" },
+            purpose: ReferencePurpose.ImplementationPlan,
+            audience_project_ids: [CT_PROJECT],
+            version: ReferenceVersion.Git { commit: "1111111111111111111111111111111111111111" },
+        }
+        let first_content = RevisionContent {
+            markdown: "Body one",
+            projects: [ProjectSpecification { project_id: CT_PROJECT, markdown: "Appendix" }],
+            deliverables: [Deliverable {
+                id: "result-a",
+                title: "Result",
+                project_id: CT_PROJECT,
+                r#requires: [],
+                reference_ids: [],
+            }],
+            verification_check: .Some(VerificationCheck { script: "scripts/check.sh", source: "mission_worktree" }),
+        }
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec_params(
+                "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES(?,1,'user',NULL,?)",
+                [
+                    bsqlite.OwnedVal.text(CT_MISSION),
+                    bsqlite.OwnedVal.text(std.json.encode(first_content)),
+                ],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO mission_delivery_gate(mission_id,spec_revision) VALUES(?,1)",
+                [bsqlite.OwnedVal.text(CT_MISSION)],
+            )?
+            // Insert higher ordinal first so inheritance must reorder by ordinal.
+            let _ = db.exec_params(
+                "INSERT INTO specify_revision_references(mission_id,revision,ordinal,reference_id,metadata_json,content,sha256) VALUES(?,1,1,?,?,?,?)",
+                [
+                    bsqlite.OwnedVal.text(CT_MISSION),
+                    bsqlite.OwnedVal.text("a-plan"),
+                    bsqlite.OwnedVal.text(std.json.encode(second_meta)),
+                    bsqlite.OwnedVal.text(second_text),
+                    bsqlite.OwnedVal.text(reference_digest(second_text)),
+                ],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO specify_revision_references(mission_id,revision,ordinal,reference_id,metadata_json,content,sha256) VALUES(?,1,0,?,?,?,?)",
+                [
+                    bsqlite.OwnedVal.text(CT_MISSION),
+                    bsqlite.OwnedVal.text("z-api"),
+                    bsqlite.OwnedVal.text(std.json.encode(first_meta)),
+                    bsqlite.OwnedVal.text(first_text),
+                    bsqlite.OwnedVal.text(reference_digest(first_text)),
+                ],
+            )?
+            let check_bytes = std.bytes.of_str(check_text.clone())
+            let _ = db.exec_params(
+                "INSERT INTO specify_verification_check_snapshots(mission_id,revision,project_id,path,sha256,content) VALUES(?,1,?,?,?,?)",
+                [
+                    bsqlite.OwnedVal.text(CT_MISSION),
+                    bsqlite.OwnedVal.text(CT_PROJECT),
+                    bsqlite.OwnedVal.text("scripts/check.sh"),
+                    bsqlite.OwnedVal.text(reference_digest(check_text.clone())),
+                    bsqlite.OwnedVal.blob(check_bytes.view_of()),
+                ],
+            )?
+        }
+
+        let proposal = Proposal {
+            markdown: "Revision two",
+            projects: [CT_PROJECT],
+            deliverables: [Deliverable {
+                id: "result-a",
+                title: "Result",
+                project_id: CT_PROJECT,
+                r#requires: [],
+                reference_ids: ["z-api"],
+            }],
+            verification_check: .Some(VerificationCheck { script: "scripts/check.sh", source: "mission_worktree" }),
+        }
+        let save = host_blood.missions.lifecycle.SaveRevisionRequest {
+            request_id: CT_EVIDENCE_REQUEST_1,
+            expected_revision: 1,
+            proposal: proposal,
+        }
+        let saved = save_revision(path, CT_MISSION, save.clone(), 40)?
+        assert saved.revision == 2
+        let .Some(saved_check) = saved.proposal.verification_check else { assert false; return }
+        assert saved_check.script == "scripts/check.sh"
+        assert saved_check.source == "mission_worktree"
+        assert ct_query_int(path, "SELECT count(*) FROM specify_revisions")? == 2
+        assert ct_query_int(path, "SELECT count(*) FROM specify_revision_references WHERE revision=2")? == 2
+        assert ct_query_int(path, "SELECT count(*) FROM specify_verification_check_snapshots WHERE revision=2")? == 1
+        assert ct_query_text(path, "SELECT content FROM specify_revision_references WHERE mission_id='${CT_MISSION}' AND revision=2 AND reference_id='z-api'")? == .Some(first_text.clone())
+        assert ct_query_text(path, "SELECT content FROM specify_revision_references WHERE mission_id='${CT_MISSION}' AND revision=2 AND reference_id='a-plan'")? == .Some(second_text.clone())
+        assert ct_query_text(path, "SELECT metadata_json FROM specify_revision_references WHERE mission_id='${CT_MISSION}' AND revision=2 AND reference_id='z-api'")? == .Some(std.json.encode(first_meta.clone()))
+        assert ct_query_text(path, "SELECT group_concat(reference_id, ',') FROM (SELECT reference_id FROM specify_revision_references WHERE mission_id='${CT_MISSION}' AND revision=2 ORDER BY rowid)")? == .Some("z-api,a-plan")
+        assert ct_query_text(path, "SELECT hex(content) FROM specify_verification_check_snapshots WHERE mission_id='${CT_MISSION}' AND revision=2")? == ct_query_text(path, "SELECT hex(content) FROM specify_verification_check_snapshots WHERE mission_id='${CT_MISSION}' AND revision=1")?
+        assert ct_query_text(path, "SELECT sha256 FROM specify_verification_check_snapshots WHERE mission_id='${CT_MISSION}' AND revision=2")? == .Some(reference_digest(check_text.clone()))
+
+        let historical = reference_preview(path, CT_MISSION, 1)?
+        let inherited = reference_preview(path, CT_MISSION, 2)?
+        assert std.json.encode(historical.references) == std.json.encode(inherited.references)
+        let .Some(prior_check) = historical.verification_check_snapshot else { assert false; return }
+        let .Some(next_check) = inherited.verification_check_snapshot else { assert false; return }
+        assert prior_check.text == check_text
+        assert next_check.text == check_text
+        assert prior_check.sha256 == next_check.sha256
+        assert prior_check.path == next_check.path
+        assert prior_check.project_id == next_check.project_id
+
+        let replay = save_revision(path, CT_MISSION, save.clone(), 50)?
+        assert std.json.encode(replay) == std.json.encode(saved)
+        assert ct_query_int(path, "SELECT count(*) FROM specify_revisions")? == 2
+        assert ct_query_int(path, "SELECT count(*) FROM specify_revision_references WHERE revision=2")? == 2
+        assert ct_query_int(path, "SELECT count(*) FROM specify_verification_check_snapshots")? == 2
+
+        // Seed a reference under another Mission; a plain save must not borrow it.
+        let _ = ct_seed_named_mission(path, CT_MISSION_B, "p-ct-b", "o-ct-b", "conversation-ct-b")?
+        let foreign_meta = ReferenceMetadata {
+            id: "foreign",
+            source: ReferenceSource.Mission { name: "foreign.md" },
+            purpose: ReferencePurpose.Context,
+            audience_project_ids: [],
+            version: ReferenceVersion.Snapshot { sha256: reference_digest("Foreign bytes") },
+        }
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec_params(
+                "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES(?,1,'user',NULL,?)",
+                [
+                    bsqlite.OwnedVal.text(CT_MISSION_B),
+                    bsqlite.OwnedVal.text(std.json.encode(first_content.clone())),
+                ],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO mission_delivery_gate(mission_id,spec_revision) VALUES(?,1)",
+                [bsqlite.OwnedVal.text(CT_MISSION_B)],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO specify_revision_references(mission_id,revision,ordinal,reference_id,metadata_json,content,sha256) VALUES(?,1,0,?,?,?,?)",
+                [
+                    bsqlite.OwnedVal.text(CT_MISSION_B),
+                    bsqlite.OwnedVal.text("foreign"),
+                    bsqlite.OwnedVal.text(std.json.encode(foreign_meta.clone())),
+                    bsqlite.OwnedVal.text("Foreign bytes"),
+                    bsqlite.OwnedVal.text(reference_digest("Foreign bytes")),
+                ],
+            )?
+        }
+
+        // A missing or foreign reference_id is refused with the typed Rust error
+        // before any revision, receipt, or gate write.
+        let missing_proposal = Proposal {
+            markdown: "Missing reference",
+            projects: [CT_PROJECT],
+            deliverables: [Deliverable {
+                id: "result-a",
+                title: "Result",
+                project_id: CT_PROJECT,
+                r#requires: [],
+                reference_ids: ["missing"],
+            }],
+            verification_check: .Some(VerificationCheck { script: "scripts/check.sh", source: "mission_worktree" }),
+        }
+        let missing = try {
+            save_revision(path, CT_MISSION, host_blood.missions.lifecycle.SaveRevisionRequest {
+                request_id: CT_EVIDENCE_REQUEST_3,
+                expected_revision: 2,
+                proposal: missing_proposal,
+            }, 55)?
+            false
+        } catch {
+            StoreError.Rejected { error } => error.code() == "deliverable_unknown_reference",
+            _ => ?,
+        }
+        assert missing
+        assert ct_query_int(path, "SELECT count(*) FROM specify_revisions WHERE mission_id='${CT_MISSION}'")? == 2
+        assert ct_query_int(path, "SELECT count(*) FROM specify_revision_references WHERE mission_id='${CT_MISSION}' AND revision=2")? == 2
+        assert ct_query_int(path, "SELECT count(*) FROM specify_verification_check_snapshots")? == 2
+        assert ct_query_int(path, "SELECT spec_revision FROM mission_delivery_gate WHERE mission_id='${CT_MISSION}'")? == 2
+        assert ct_query_int(path, "SELECT count(*) FROM specify_operations WHERE request_id='${CT_EVIDENCE_REQUEST_3}'")? == 0
+
+        let foreign_proposal = Proposal {
+            markdown: "Foreign reference",
+            projects: [CT_PROJECT],
+            deliverables: [Deliverable {
+                id: "result-a",
+                title: "Result",
+                project_id: CT_PROJECT,
+                r#requires: [],
+                reference_ids: ["foreign"],
+            }],
+            verification_check: .Some(VerificationCheck { script: "scripts/check.sh", source: "mission_worktree" }),
+        }
+        let foreign = try {
+            save_revision(path, CT_MISSION, host_blood.missions.lifecycle.SaveRevisionRequest {
+                request_id: CT_EVIDENCE_REQUEST_4,
+                expected_revision: 2,
+                proposal: foreign_proposal,
+            }, 56)?
+            false
+        } catch {
+            StoreError.Rejected { error } => error.code() == "deliverable_unknown_reference",
+            _ => ?,
+        }
+        assert foreign
+        assert ct_query_int(path, "SELECT count(*) FROM specify_revisions WHERE mission_id='${CT_MISSION}'")? == 2
+        assert ct_query_int(path, "SELECT count(*) FROM specify_operations WHERE request_id='${CT_EVIDENCE_REQUEST_4}'")? == 0
+        assert ct_query_int(path, "SELECT spec_revision FROM mission_delivery_gate WHERE mission_id='${CT_MISSION}'")? == 2
+
+        // A changed worktree check has no captured bytes and leaves the prior revision and gate intact.
+        let changed = host_blood.missions.lifecycle.SaveRevisionRequest {
+            request_id: CT_EVIDENCE_REQUEST_2,
+            expected_revision: 2,
+            proposal: Proposal {
+                markdown: "Revision three",
+                projects: [CT_PROJECT],
+                deliverables: [Deliverable {
+                    id: "result-a",
+                    title: "Result",
+                    project_id: CT_PROJECT,
+                    r#requires: [],
+                    reference_ids: ["z-api"],
+                }],
+                verification_check: .Some(VerificationCheck { script: "scripts/other.sh", source: "mission_worktree" }),
+            },
+        }
+        let refused = try {
+            save_revision(path, CT_MISSION, changed, 60)?
+            false
+        } catch { StoreError.CheckSnapshotMissing => true, _ => ? }
+        assert refused
+        assert ct_query_int(path, "SELECT count(*) FROM specify_revisions WHERE mission_id='${CT_MISSION}'")? == 2
+        assert ct_query_int(path, "SELECT count(*) FROM specify_verification_check_snapshots")? == 2
+        assert ct_query_int(path, "SELECT spec_revision FROM mission_delivery_gate WHERE mission_id='${CT_MISSION}'")? == 2
+        assert ct_query_int(path, "SELECT count(*) FROM specify_operations WHERE request_id='${CT_EVIDENCE_REQUEST_2}'")? == 0
+
+        // The referenced save refuses the same changed worktree check without writes.
+        let referenced_changed = ReferenceDraft {
+            request_id: CT_EVIDENCE_REQUEST_2,
+            expected_revision: 2,
+            content: ReferenceContent {
+                markdown: "Referenced three",
+                projects: [ProjectSpecification { project_id: CT_PROJECT, markdown: "" }],
+                verification_check: .Some(VerificationCheck { script: "scripts/other.sh", source: "mission_worktree" }),
+                deliverables: .Some([Deliverable {
+                    id: "result-a",
+                    title: "Result",
+                    project_id: CT_PROJECT,
+                    r#requires: [],
+                    reference_ids: [],
+                }]),
+            },
+            references: [],
+        }
+        let referenced_refused = try {
+            let _ = save_referenced(path, CT_MISSION, referenced_changed)?
+            false
+        } catch { ReferenceError.CheckSnapshotMissing => true, _ => ? }
+        assert referenced_refused
+        assert ct_query_int(path, "SELECT count(*) FROM specify_revisions WHERE mission_id='${CT_MISSION}'")? == 2
+        assert ct_query_int(path, "SELECT count(*) FROM specify_verification_check_snapshots")? == 2
+        assert ct_query_int(path, "SELECT spec_revision FROM mission_delivery_gate WHERE mission_id='${CT_MISSION}'")? == 2
+        assert ct_query_int(path, "SELECT count(*) FROM specify_operations WHERE request_id='${CT_EVIDENCE_REQUEST_2}'")? == 0
+
+        // The referenced route inherits the same reviewed check and clears its own
+        // reference set atomically, then replays from the recorded receipt.
+        let referenced_same = ReferenceDraft {
+            request_id: CT_EVIDENCE_REQUEST_2,
+            expected_revision: 2,
+            content: ReferenceContent {
+                markdown: "Referenced three",
+                projects: [ProjectSpecification { project_id: CT_PROJECT, markdown: "" }],
+                verification_check: .Some(VerificationCheck { script: "scripts/check.sh", source: "mission_worktree" }),
+                deliverables: .Some([Deliverable {
+                    id: "result-a",
+                    title: "Result",
+                    project_id: CT_PROJECT,
+                    r#requires: [],
+                    reference_ids: [],
+                }]),
+            },
+            references: [],
+        }
+        let referenced_saved = save_referenced(path, CT_MISSION, referenced_same.clone())?
+        assert !referenced_saved.replayed
+        assert referenced_saved.saved.specification.revision == 3
+        assert referenced_saved.saved.references.len() == 0
+        let .Some(referenced_check) = referenced_saved.saved.verification_check_snapshot else { assert false; return }
+        assert referenced_check.text == check_text
+        let referenced_replay = save_referenced(path, CT_MISSION, referenced_same)?
+        assert referenced_replay.replayed
+        assert std.json.encode(referenced_replay.saved) == std.json.encode(referenced_saved.saved)
+        assert ct_query_int(path, "SELECT count(*) FROM specify_verification_check_snapshots WHERE revision=3")? == 1
+
+        // An older plain request receipt still replays its recorded revision.
+        let late_replay = save_revision(path, CT_MISSION, save.clone(), 65)?
+        assert std.json.encode(late_replay) == std.json.encode(saved)
+        assert ct_query_int(path, "SELECT count(*) FROM specify_revisions WHERE mission_id='${CT_MISSION}'")? == 3
+
+        // Older tables without evidence tables still accept a plain pinned-base save.
+        let old_path = dir.join("old.sqlite3")?
+        ct_create(old_path)?
+        ct_seed_mission(old_path)?
+        let old_saved = save_revision(old_path, CT_MISSION, host_blood.missions.lifecycle.SaveRevisionRequest {
+            request_id: CT_EVIDENCE_REQUEST_1,
+            expected_revision: 0,
+            proposal: Proposal {
+                markdown: "Old body",
+                projects: [CT_PROJECT],
+                deliverables: [Deliverable {
+                    id: "result-a",
+                    title: "Result",
+                    project_id: CT_PROJECT,
+                    r#requires: [],
+                    reference_ids: [],
+                }],
+                verification_check: .Some(VerificationCheck { script: "scripts/check.sh", source: "pinned_base" }),
+            },
+        }, 70)?
+        assert old_saved.revision == 1
+        }
+    }
+}
+
+test "plain and referenced saves refuse a first uncaptured Mission-worktree check without writes" {
+    provide { std.sys.SystemEnv } {
+        let host_path = std.sys.Env.var("PATH") ?? ""
+        provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+        std.sys.Env.Test.set("PATH", host_path.clone())
+        let dir = std.test.TempDir.with_prefix("specify-controls-check-first")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ct_create(path)?
+        ct_exec(path, CT_EVIDENCE_SCHEMA)?
+        ct_seed_mission(path)?
+
+        let plain = host_blood.missions.lifecycle.SaveRevisionRequest {
+            request_id: CT_EVIDENCE_REQUEST_1,
+            expected_revision: 0,
+            proposal: Proposal {
+                markdown: "Plain first check",
+                projects: [CT_PROJECT],
+                deliverables: [Deliverable {
+                    id: "result-a",
+                    title: "Result",
+                    project_id: CT_PROJECT,
+                    r#requires: [],
+                    reference_ids: [],
+                }],
+                verification_check: .Some(VerificationCheck { script: "scripts/check.sh", source: "mission_worktree" }),
+            },
+        }
+        let plain_refused = try {
+            save_revision(path, CT_MISSION, plain, 10)?
+            false
+        } catch { StoreError.CheckSnapshotMissing => true, _ => ? }
+        assert plain_refused
+        assert ct_query_int(path, "SELECT count(*) FROM specify_revisions")? == 0
+        assert ct_query_int(path, "SELECT count(*) FROM specify_operations")? == 0
+        assert ct_query_int(path, "SELECT count(*) FROM mission_delivery_gate")? == 0
+        assert ct_query_int(path, "SELECT count(*) FROM specify_verification_check_snapshots")? == 0
+
+        let referenced = ReferenceDraft {
+            request_id: CT_EVIDENCE_REQUEST_2,
+            expected_revision: 0,
+            content: ReferenceContent {
+                markdown: "Referenced first check",
+                projects: [ProjectSpecification { project_id: CT_PROJECT, markdown: "" }],
+                verification_check: .Some(VerificationCheck { script: "scripts/check.sh", source: "mission_worktree" }),
+                deliverables: .Some([Deliverable {
+                    id: "result-a",
+                    title: "Result",
+                    project_id: CT_PROJECT,
+                    r#requires: [],
+                    reference_ids: [],
+                }]),
+            },
+            references: [],
+        }
+        let referenced_refused = try {
+            let _ = save_referenced(path, CT_MISSION, referenced)?
+            false
+        } catch { ReferenceError.CheckSnapshotMissing => true, _ => ? }
+        assert referenced_refused
+        assert ct_query_int(path, "SELECT count(*) FROM specify_revisions")? == 0
+        assert ct_query_int(path, "SELECT count(*) FROM specify_operations")? == 0
+        assert ct_query_int(path, "SELECT count(*) FROM mission_delivery_gate")? == 0
+        assert ct_query_int(path, "SELECT count(*) FROM specify_verification_check_snapshots")? == 0
+        }
     }
 }

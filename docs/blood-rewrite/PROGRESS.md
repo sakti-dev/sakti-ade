@@ -1188,9 +1188,13 @@ in-place starter. The parent owns the integrated E2E.
 - The [Skills catalog lane](briefs/parallel-host-parity/skills-catalog.md)
   has a checked in-place request validation draft for the public routes and
   has been dispatched.
-- Specification inheritance passed 23 worker tests. Delivery validation
-  against inherited IDs and exact snapshot error responses remain open and
-  are assigned in the [plain-save parity brief](briefs/parallel-host-parity/specification-save-parity.md).
+- Specification inheritance passed 23 worker tests. The
+  [plain-save parity brief](briefs/parallel-host-parity/specification-save-parity.md)
+  now validates deliverables against the inherited reference snapshot, maps
+  deliverable and check-snapshot refusals onto the Rust wire codes, and keeps
+  legacy evidence-table compatibility. In an isolated package the five
+  controls tests, nine validation tests, and `blood check` passed; parent
+  Iroh acceptance remains pending.
 - The multi-Project Verify reviewer now has a read-only CodeDB grant for
   the exact combined candidates. The worker passed 16 checks. The integrated
   fake ACP Toolkit scenario passed with the reviewer resolving a pinned
@@ -1201,3 +1205,9 @@ in-place starter. The parent owns the integrated E2E.
   publication and exact replay after restart. A Build with additional deliverables
   requires preserving all siblings, so the current draft refuses it before
   adoption. The graph adoption worker owns the remaining behavior.
+- The legacy-form Specification save now rejects unknown evidence, retains
+  the immediate prior references, and returns typed snapshot errors.
+  `blood check` and 19 focused tests passed. `specification_save.py` passed
+  over Iroh, covering exact replay, historical evidence and explicit clearing.
+  The canonical Rust editor request and Leader worktree capture are assigned
+  in the [editor contract brief](briefs/parallel-host-parity/specification-editor-contract.md).

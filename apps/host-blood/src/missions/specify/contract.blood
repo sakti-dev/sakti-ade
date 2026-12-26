@@ -10,6 +10,10 @@ pub enum Error {
     StaleAttempt,
     StaleRevision,
     StoreUnavailable,
+    RevisionExhausted,
+    CheckSnapshotMissing,
+    CheckUnavailable,
+    Rejected { error: ProposalError },
 }
 
 @derive(Copy, std.Json)

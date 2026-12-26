@@ -57,6 +57,10 @@ pub fn public_error(error: StoreError) -> Error {
         .StaleAttempt => .StaleAttempt,
         .StaleRevision => .StaleRevision,
         .InvalidRequest => .InvalidRequest,
+        .RevisionExhausted => .RevisionExhausted,
+        .CheckSnapshotMissing => .CheckSnapshotMissing,
+        .CheckUnavailable => .CheckUnavailable,
+        .Rejected { error } => .Rejected { error: error },
     }
 }
 

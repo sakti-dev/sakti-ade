@@ -68,6 +68,9 @@ pub layer Store.Sqlite(db_path: str): Store needs { std.sys.Fs, std.sys.Clock } 
             StoreError.StaleAttempt => fail .StaleAttempt,
             StoreError.StaleRevision => fail .StaleRevision,
             StoreError.InvalidRequest => fail .InvalidRequest,
+            StoreError.CheckSnapshotMissing => fail .CheckSnapshotMissing,
+            StoreError.CheckUnavailable => fail .CheckUnavailable,
+            StoreError.Rejected { error } => fail .Rejected { error: error },
             _ => fail .Unavailable,
         }
     }
@@ -654,6 +657,19 @@ priv fn promote_proposal(mut db: bsqlite.Database, mission_id: str, turn: TurnRe
         if updated != 1 {
             fail StoreError.StaleRevision
         }
+    }
+    let reference_table = db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='specify_revision_references'")?
+    if gate.current != 0u64 && !reference_table.is_empty() {
+        inherit_reference_rows(mut db, mission_id.clone(), gate.current, number) catch {
+            _ => fail StoreError.Unavailable,
+        }
+    }
+    inherit_verification_check(mut db, mission_id.clone(), gate.current, number) catch {
+        error => match error {
+            .CheckSnapshotMissing => fail StoreError.CheckSnapshotMissing,
+            .CheckUnavailable => fail StoreError.CheckUnavailable,
+            _ => fail StoreError.Unavailable,
+        },
     }
     let _ = db.exec_params(
         "UPDATE specify_operations SET result_key=? WHERE request_id=? AND kind='save' AND result_key='pending'",

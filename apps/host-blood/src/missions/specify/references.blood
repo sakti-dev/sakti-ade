@@ -520,6 +520,7 @@ fn ref_from_proposal(error: ProposalError) -> ReferenceError {
         .DeliverableInvalidRequires => .DeliverableInvalidRequires,
         .DeliverableUnknownRequires => .DeliverableUnknownRequires,
         .DeliverableInvalidReference => .DeliverableInvalidReference,
+        .DeliverableUnknownReference => .DeliverableUnknownReference,
         .DeliverableCycle => .DeliverableCycle,
     }
 }
@@ -1444,6 +1445,28 @@ priv fn ref_persist_check(
     ()
 }
 
+/// Copy a captured verification script only when the check configuration is
+/// identical to the immediate prior revision. A Markdown-only save has no new
+/// bytes to capture, so a new or retargeted worktree check fails closed.
+pub fn inherit_verification_check(mut db: bsqlite.Database, mission_id: str, prior: u64, next: u64) -> () needs { std.sys.Fs } fails { ReferenceError } {
+    let specification = ref_revision_tx(mut db, mission_id, next)?
+    ref_persist_check(mut db, specification, prior, .None)?
+    ()
+}
+
+/// Resolve the evidence IDs from the same validated snapshot used by inheritance.
+pub fn inherited_reference_ids(mut db: bsqlite.Database, mission_id: str, prior: u64) -> Set<str> needs { std.sys.Fs } fails { ReferenceError } {
+    let ids = Set.new<str>()
+    if prior == 0u64 { return ids }
+    let table = ref_query(mut db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='specify_revision_references'", [])?
+    if table.is_empty() { return ids }
+    let references = ref_load_references_tx(mut db, mission_id.clone(), prior)?
+    for reference in references.view_of() {
+        let _ = ids.insert(reference.id.clone())
+    }
+    ids
+}
+
 pub fn inherit_reference_rows(mut db: bsqlite.Database, mission_id: str, prior: u64, next: u64) -> () needs { std.sys.Fs } fails { ReferenceError } {
     let references = ref_load_references_tx(mut db, mission_id.clone(), prior)?
     if references.len() == 0 {
@@ -1542,17 +1565,12 @@ pub fn save_referenced(path: str, mission_id: str, draft: ReferenceDraft) -> Ref
                 for item in draft.references.view_of() {
                     let _ = reference_ids.insert(item.id.clone())
                 }
-                let checked = try validate_deliverables(deliverables.clone(), members.clone(), members.clone())
+                let checked = try validate_deliverables_with_references(
+                    deliverables.clone(), members.clone(), members.clone(), reference_ids,
+                )
                 match checked {
                     .Ok(_) => (),
                     .Err(error) => fail ref_from_proposal(error),
-                }
-                for deliverable in deliverables.view_of() {
-                    for reference in deliverable.reference_ids.view_of() {
-                        if !reference_ids.contains(reference.clone()) {
-                            fail .DeliverableUnknownReference
-                        }
-                    }
                 }
             }
             RefPreflight { replay: .None, content: content, locations: locations }

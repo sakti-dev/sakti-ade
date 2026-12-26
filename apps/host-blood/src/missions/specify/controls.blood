@@ -122,8 +122,8 @@ pub fn save_revision(path: str, mission_id: str, request: host_blood.missions.li
     if !valid_uuid(mission_id) || !valid_uuid(request.request_id) {
         fail StoreError.InvalidRequest
     }
-    if request.expected_revision >= 4294967295u64 {
-        fail StoreError.StaleRevision
+    if request.expected_revision > 4294967295u64 {
+        fail StoreError.InvalidRequest
     }
     let payload = std.json.encode(request.clone())
     store_require_existing(path)?
@@ -146,10 +146,25 @@ pub fn save_revision(path: str, mission_id: str, request: host_blood.missions.li
         if gate.current != request.expected_revision {
             fail StoreError.StaleRevision
         }
+        if request.expected_revision == 4294967295u64 {
+            fail StoreError.RevisionExhausted
+        }
         let members = mission_members(mut tx, mission_id.clone())?
-        let content = match try validate(request.proposal.clone(), members) {
-            .Ok(content) => content,
-            .Err(_) => fail StoreError.InvalidRequest,
+        let content = validate(request.proposal.clone(), members.clone()) catch {
+            error => match error {
+                .InvalidRequest => fail StoreError.InvalidRequest,
+                _ => fail StoreError.Rejected { error: error },
+            },
+        }
+        if content.verification_check is .Some(_) && members.len() != 1 {
+            fail StoreError.InvalidRequest
+        }
+        let reference_ids = match try inherited_reference_ids(mut tx, mission_id.clone(), gate.current) {
+            .Ok(value) => value,
+            .Err(_) => fail StoreError.Unavailable,
+        }
+        validate_deliverable_references(content.deliverables.clone(), reference_ids) catch {
+            error => fail StoreError.Rejected { error: error },
         }
         let number = gate.current + 1
         let _ = tx.exec_params(
@@ -161,6 +176,19 @@ pub fn save_revision(path: str, mission_id: str, request: host_blood.missions.li
                 bsqlite.OwnedVal.text(std.json.encode(content)),
             ],
         )?
+        let reference_table = tx.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='specify_revision_references'")?
+        if gate.current != 0u64 && !reference_table.is_empty() {
+            inherit_reference_rows(mut tx, mission_id.clone(), gate.current, number) catch {
+                _ => fail StoreError.Unavailable,
+            }
+        }
+        inherit_verification_check(mut tx, mission_id.clone(), gate.current, number) catch {
+            error => match error {
+                .CheckSnapshotMissing => fail StoreError.CheckSnapshotMissing,
+                .CheckUnavailable => fail StoreError.CheckUnavailable,
+                _ => fail StoreError.Unavailable,
+            },
+        }
         if gate.current == 0 {
             let _ = tx.exec_params(
                 "INSERT INTO mission_delivery_gate(mission_id,spec_revision) VALUES(?,?)",
@@ -202,6 +230,10 @@ pub fn save_revision(path: str, mission_id: str, request: host_blood.missions.li
         StoreError.RequestIdConflict => fail .RequestIdConflict,
         StoreError.StaleRevision => fail .StaleRevision,
         StoreError.StaleAttempt => fail .StaleAttempt,
+        StoreError.RevisionExhausted => fail .RevisionExhausted,
+        StoreError.CheckSnapshotMissing => fail .CheckSnapshotMissing,
+        StoreError.CheckUnavailable => fail .CheckUnavailable,
+        StoreError.Rejected { error } => fail .Rejected { error: error },
         _ => fail .Unavailable,
     }
 }
