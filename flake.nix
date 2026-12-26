@@ -106,6 +106,7 @@
         } // extraAttrs);
         production = import ./nix/package.nix {
           inherit pkgs nshRuntimeLibraries nshCore nshBase nshLinux;
+          blood = blood-nix.packages.${system}.blood;
         };
       in {
         devShells.default = shell [
@@ -133,6 +134,7 @@
           default = production.sakti;
           sakti = production.sakti;
           sakti-host = production.host;
+          sakti-host-blood = production.sakti-host-blood;
         };
       });
 }

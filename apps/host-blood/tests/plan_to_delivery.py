@@ -6,7 +6,7 @@ import uuid
 import sys
 import time
 from collections import Counter
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -19,10 +19,11 @@ from projects_parity import (
     iroh_host,
     iroh_subscription,
     make_checkout,
+    sqlite_snapshot,
 )
 
 
-def check_plan_to_delivery(probe, library, database, home):
+def check_plan_to_delivery(probe, library, database, home, *, packaged=None, adopted_project=None):
     plan_request = "d1111111-1111-4111-8111-111111111111"
     proposal_request = "d2222222-2222-4222-8222-222222222222"
     approval_request = "d3333333-3333-4333-8333-333333333333"
@@ -164,6 +165,26 @@ for line in sys.stdin:
         assert reply["status"] == status, reply
         return reply["body"]
 
+    @contextmanager
+    def activity(startup, cursor=0, **scope):
+        with ExitStack() as streams:
+            receive = streams.enter_context(iroh_subscription(probe, startup, cursor, **scope))
+
+            def next_event():
+                nonlocal receive, cursor
+                frame = receive()
+                for _ in range(5):
+                    if packaged is None or frame != {"error": "stream_unavailable"}:
+                        break
+                    streams.close()
+                    receive = streams.enter_context(iroh_subscription(probe, startup, cursor, **scope))
+                    frame = receive()
+                assert "event" in frame, frame
+                cursor = frame["seq"]
+                return frame
+
+            yield next_event
+
     def wait_for(call, route, phases, timeout=45):
         deadline = time.monotonic() + timeout
         while True:
@@ -179,7 +200,19 @@ for line in sys.stdin:
 
     document = "# Plan to delivery\n\nImplement the reviewed change across both Projects.\n"
     mission = None
-    with iroh_host(probe, library, database, plan_env=env) as (call, startup):
+    with iroh_host(probe, library, database, plan_env=env, packaged=packaged) as (call, startup):
+        endpoint_id = startup["endpoint_id"]
+        if packaged is not None:
+            contender = subprocess.run(
+                [packaged, "--data-dir", database.parent],
+                capture_output=True, text=True, timeout=10,
+            )
+            assert contender.returncode != 0 and "exclusively lock" in contender.stderr, contender
+            existing = expect(call(payload("GET", "/v1/projects")), 200)["projects"]
+            assert [project["project_id"] for project in existing] == (
+                [adopted_project] if adopted_project else []
+            ), existing
+
         projects = [
             expect(call(payload("POST", "/v1/projects", {"path": str(path)})), 201)
             for path in (api, desktop)
@@ -194,10 +227,11 @@ for line in sys.stdin:
             "text": "Plan both Projects",
             "project_ids": ids,
         }
-        with iroh_subscription(probe, startup, 0) as receive:
+        with activity(startup) as receive:
             accepted = call(payload("POST", "/v1/plan/turns", plan_body))
             assert accepted["status"] == 202, accepted
-            assert receive()["event"]["type"] == "turn_started"
+            started = receive()
+            assert started["event"]["type"] == "turn_started", started
             delta = receive()
             assert delta["event"] == {"type": "text_delta", "delta": "Plan covers both Projects."}
             terminal = receive()
@@ -222,6 +256,10 @@ for line in sys.stdin:
         assert proposal["revision"] == 1, proposal
         assert proposal["draft"] == {**proposal_body, "project_ids": canonical_ids}, proposal
         assert uuid_text(proposal["proposal_id"]), proposal
+        if packaged is not None:
+            assert startup["endpoint_id"] == endpoint_id, startup
+            with activity(startup, terminal["seq"] - 1) as receive:
+                assert receive() == terminal
         assert expect(call(payload("GET", f"/v1/mission-proposals/{proposal['proposal_id']}")), 200) == proposal
         assert expect(call(payload("POST", "/v1/mission-proposals", proposal_body)), 200) == proposal
         changed_proposal = payload("POST", "/v1/mission-proposals", {**proposal_body, "title": "Changed title"})
@@ -275,10 +313,11 @@ return {{verified: true}};
             "request_id": specify_request,
             "text": "Write the specification",
         }
-        with iroh_subscription(probe, startup, 0, scope="specify", conversation=mission["mission_id"]) as receive:
+        with activity(startup, scope="specify", conversation=mission["mission_id"]) as receive:
             accepted = call(payload("POST", f"{prefix}/turns", specify_turn))
             assert accepted["status"] == 202, accepted
-            assert receive()["event"]["type"] == "turn_started"
+            started = receive()
+            assert started["event"]["type"] == "turn_started", started
             delta = receive()
             assert delta["event"] == {"type": "text_delta", "delta": "Spec proposed"}, delta
             specify_terminal = receive()
@@ -300,7 +339,11 @@ return {{verified: true}};
         assert check["script"] == "check.sh" and check.get("source", "pinned_base") == "pinned_base", proposed
 
     # Restart before confirming. Exact replay survives restart; stale revisions do not.
-    with iroh_host(probe, library, database, plan_env=env) as (call, startup):
+    with iroh_host(probe, library, database, plan_env=env, packaged=packaged) as (call, startup):
+        if packaged is not None:
+            assert startup["endpoint_id"] == endpoint_id, startup
+            with activity(startup, terminal["seq"] - 1) as receive:
+                assert receive() == terminal
         assert expect(call(payload("GET", f"/v1/mission-proposals/{proposal['proposal_id']}")), 200) == proposal
         assert expect(call(payload("POST", "/v1/mission-proposals", proposal_body)), 200) == proposal
         assert expect(call(payload("POST", approve_route, approval_body)), 200) == mission
@@ -332,7 +375,7 @@ return {{verified: true}};
         slices = expect(call(payload("GET", f"{prefix}/work-slices")), 200)
         assert [item["slice"]["state"] for item in slices] == ["integrated"] * 3, slices
         assert slices[2]["base_commit"] == slices[0]["integrated_commit"], slices
-        with iroh_subscription(probe, startup, 0, scope="worker", conversation=graph["build_id"]) as receive:
+        with activity(startup, scope="worker", conversation=graph["build_id"]) as receive:
             events = [receive() for _ in range(6)]
         assert [event["seq"] for event in events] == list(range(1, 7)), events
         assert [event["event"]["type"] for event in events[:2]] == ["turn_started", "turn_started"], events
@@ -360,7 +403,11 @@ return {{verified: true}};
         assert len(review_prompts) == 1 and "api-slice" in review_prompts[0] and "desktop-slice" in review_prompts[0], review_prompts
 
     # Replay every durable write after another restart without extra work or receipts.
-    with iroh_host(probe, library, database, plan_env=env) as (call, startup):
+    with iroh_host(probe, library, database, plan_env=env, packaged=packaged) as (call, startup):
+        if packaged is not None:
+            assert startup["endpoint_id"] == endpoint_id, startup
+            with activity(startup, terminal["seq"] - 1) as receive:
+                assert receive() == terminal
         assert expect(call(payload("GET", f"/v1/mission-proposals/{proposal['proposal_id']}")), 200) == proposal
         assert expect(call(payload("GET", f"{prefix}/specification")), 200)["current"] == approved
         assert expect(call(payload("GET", f"{prefix}/verify")), 200)["phase"] == "done"

@@ -542,3 +542,26 @@ Iroh probe, and Psychoscript helper were reused.
   separate-process scenarios. The final restricted run includes a crash,
   Resume and Retry, expired and stale consent, public Allow and Deny,
   and the expected durable Git effects.
+
+## Host Bootstrap & Local Cutover
+
+- `sakti-host-blood --data-dir DIR` holds the Rust-compatible data lock,
+  embeds the shared Reylo migrations, and persists the local Iroh identity.
+  The wrapper includes the Blood library, probe, and pinned Psychoscript
+  helper. The old explicit-database probe mode remains available.
+- Worker recovery, repair, and permission tables are part of the shared
+  schema. A packaged restart no longer mistakes them for unmanaged drift.
+- Verified 18 bootstrap/identity/ownership tests and 14 Rust migration
+  tests with Forge. The assembled development Host passed fresh startup
+  through Done and a stable endpoint ID and cursor replay after restart.
+- The final `nix build .#sakti-host-blood` output passed Iroh smoke and
+  `packaged_bootstrap.py` with fake ACP and the packaged Psychoscript
+  helper. Both a fresh data directory and a pre-wave Rust snapshot
+  reached Done. A second Host was refused while either runtime held
+  the lock. The snapshot retained its Project and the restored backup
+  reopened in Rust. The packaged client fixture reconnects from its last
+  cursor when the subscription reports transient `stream_unavailable`.
+- Restore a pre-cutover backup for rollback. The Rust Host read Projects
+  from a database after Blood delivery, but Rust's Build service then
+  failed with `store_unavailable`. In-place handback of live Mission state
+  remains open.

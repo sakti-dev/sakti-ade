@@ -1,5 +1,5 @@
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::File,
     io::{Read, Write},
     net::SocketAddr,
@@ -13,7 +13,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMode,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey,
     endpoint::{Connection, ConnectionError, VarInt, presets},
 };
 use libloading::{Library, Symbol};
@@ -21,6 +21,14 @@ use tokio::{
     signal::unix::{SignalKind, signal},
     task::JoinSet,
 };
+
+mod bootstrap_contract;
+mod bootstrap_db;
+mod bootstrap_root;
+mod endpoint_identity;
+
+use bootstrap_contract::{DATA_DIR_ARG, DATABASE_FILE};
+use bootstrap_root::DataRoot;
 
 const ALPN: &[u8] = b"sakti/health/1";
 const SUBSCRIPTION_ALPN: &[u8] = b"sakti/conversation-fixture/1";
@@ -82,7 +90,15 @@ fn dispatch(library: &Library, request: &[u8]) -> Result<Vec<u8>> {
 }
 
 async fn bind() -> Result<Endpoint> {
-    Ok(Endpoint::builder(presets::Minimal)
+    bind_with_identity(None).await
+}
+
+async fn bind_with_identity(identity: Option<SecretKey>) -> Result<Endpoint> {
+    let mut builder = Endpoint::builder(presets::Minimal);
+    if let Some(identity) = identity {
+        builder = builder.secret_key(identity);
+    }
+    Ok(builder
         .relay_mode(RelayMode::Disabled)
         .clear_ip_transports()
         .bind_addr("127.0.0.1:0".parse::<SocketAddr>()?)?
@@ -185,17 +201,28 @@ async fn exchange(connection: &Connection, bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(recv.read_to_end(MAX_RESPONSE).await?)
 }
 
-async fn standalone(library: Library) -> Result<()> {
+async fn standalone(library: Library, root: Option<DataRoot>) -> Result<()> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let library = Arc::new(library);
-    let endpoint = bind().await?;
-    let address = loopback_address(&endpoint)?;
-    let socket = address.ip_addrs().next().context("missing bound address")?;
-    let plan_lock = if let Some(database) = std::env::var_os("SAKTI_BLOOD_PLAN_DB") {
-        let database = Path::new(&database)
+    let identity = if let Some(root) = root.as_ref() {
+        bootstrap_db::prepare_database(root.database()).await?;
+        Some(endpoint_identity::load_or_create(root.path())?)
+    } else {
+        None
+    };
+    let plan_db = std::env::var_os("SAKTI_BLOOD_PLAN_DB");
+    let _legacy_root;
+    let _legacy_lock = if root.is_none()
+        && let Some(database) = plan_db.as_ref()
+    {
+        let database = Path::new(database)
             .canonicalize()
             .context("open Plan database")?;
+        if database.file_name() == Some(OsStr::new(DATABASE_FILE)) {
+            _legacy_root =
+                DataRoot::acquire(database.parent().context("missing database parent")?)?;
+        }
         let lock = File::options()
             .read(true)
             .write(true)
@@ -204,11 +231,16 @@ async fn standalone(library: Library) -> Result<()> {
             .open(database.with_extension("blood-plan.lock"))?;
         lock.try_lock()
             .context("Plan database is already in use by a Blood Host")?;
-        plan_tick(&library, 1)?;
         Some(lock)
     } else {
         None
     };
+    let endpoint = bind_with_identity(identity).await?;
+    if plan_db.is_some() {
+        plan_tick(&library, 1)?;
+    }
+    let address = loopback_address(&endpoint)?;
+    let socket = address.ip_addrs().next().context("missing bound address")?;
     println!(
         "{}",
         serde_json::json!({
@@ -222,13 +254,12 @@ async fn standalone(library: Library) -> Result<()> {
     let stop_plan = Arc::new(AtomicBool::new(false));
     let (plan_done, mut plan_result) = tokio::sync::oneshot::channel();
     let worker_failed = Arc::new(AtomicBool::new(false));
-    let worker_count = if plan_lock.is_some()
-        && std::env::var("SAKTI_BLOOD_MULTI_PROJECT").as_deref() == Ok("1")
-    {
-        2
-    } else {
-        0
-    };
+    let worker_count =
+        if plan_db.is_some() && std::env::var("SAKTI_BLOOD_MULTI_PROJECT").as_deref() == Ok("1") {
+            2
+        } else {
+            0
+        };
     let workers: Vec<_> = (0..worker_count)
         .map(|_| {
             let library = Arc::clone(&library);
@@ -246,7 +277,7 @@ async fn standalone(library: Library) -> Result<()> {
             })
         })
         .collect();
-    let plan = plan_lock.as_ref().map(|_| {
+    let plan = plan_db.as_ref().map(|_| {
         let library = Arc::clone(&library);
         let stop = Arc::clone(&stop_plan);
         std::thread::spawn(move || {
@@ -447,9 +478,47 @@ fn read_request() -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
-    let mut args = std::env::args_os().skip(1);
+fn main() -> Result<()> {
+    let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let root = if args.get(1).is_some_and(|flag| flag == "--serve") && args.len() > 2 {
+        ensure!(
+            args.len() == 4 && args[2] == DATA_DIR_ARG,
+            "expected --serve [--data-dir DIR]"
+        );
+        ensure!(!args[3].is_empty(), "Host data directory must not be empty");
+        let root = DataRoot::acquire(Path::new(&args[3]))?;
+        args.truncate(2);
+        configure_data_root(&root);
+        Some(root)
+    } else {
+        None
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(args, root))
+}
+
+fn configure_data_root(root: &DataRoot) {
+    // SAFETY: main calls this before any runtime threads or Blood library exist.
+    unsafe {
+        std::env::set_var("SAKTI_BLOOD_DATA_DIR", root.path());
+        for key in ["SAKTI_BLOOD_PROJECT_DB", "SAKTI_BLOOD_PLAN_DB"] {
+            std::env::set_var(key, root.database());
+        }
+        for key in [
+            "SAKTI_BLOOD_SPECIFY",
+            "SAKTI_BLOOD_BUILD",
+            "SAKTI_BLOOD_MULTI_PROJECT",
+            "SAKTI_BLOOD_VERIFY",
+        ] {
+            std::env::set_var(key, "1");
+        }
+    }
+}
+
+async fn run(args: Vec<OsString>, root: Option<DataRoot>) -> Result<()> {
+    let mut args = args.into_iter();
     let path = args.next().context("expected path to libhost_blood.so")?;
     if path == "--connect" || path == "--subscribe" {
         let peer: EndpointId = args
@@ -483,7 +552,7 @@ async fn main() -> Result<()> {
     // The caller supplies the locally built Blood library.
     let library = unsafe { Library::new(path)? };
     match mode.as_deref().and_then(OsStr::to_str) {
-        Some("--serve") => standalone(library).await,
+        Some("--serve") => standalone(library, root).await,
         Some("--request") => print_response(&forward(&library, &read_request()?).await?),
         _ => smoke(&library).await,
     }

@@ -1,4 +1,4 @@
-{ pkgs, nshRuntimeLibraries, nshCore, nshBase, nshLinux }:
+{ pkgs, blood, nshRuntimeLibraries, nshCore, nshBase, nshLinux }:
 let
   inherit (pkgs) lib;
   version = (lib.importTOML ../Cargo.toml).workspace.package.version;
@@ -34,6 +34,27 @@ let
     '';
   };
 
+  # Pinned upstream inputs for the Blood Host package. Keep the revisions in
+  # sync with apps/host-blood/package.lock and psychoscript-helper/build.sh.
+  psychoscriptSource = pkgs.fetchFromGitHub {
+    owner = "anomalyco";
+    repo = "psychoscript";
+    rev = "430022e57b26604c9ea329e3c05abd0f8b3e83ba";
+    hash = "sha256-MxYbXdfJmPtRSyCfMDllL2JDvoNOEl9MTTQ91T/EvVY=";
+  };
+  bloodRegexSource = pkgs.fetchFromGitHub {
+    owner = "anomalyco";
+    repo = "blood";
+    rev = "2d107f137191b2c89b36998034017627a48fbf34";
+    hash = "sha256-fkkoHXXP4HP/PY4C1gzUXuVzPj5fdqMgUkXZyRf23iE=";
+  };
+  bsqliteSource = pkgs.fetchgit {
+    url = "https://github.com/anomalyco/blood.git";
+    rev = "f3fc22cb0beab5bef698feaf274a7d472deb61af";
+    leaveDotGit = true;
+    sha256 = "sha256-eNxZ25ZoEA/nlnlFVqb4+7qZLi2FkdHhwKRFcJazRBU=";
+  };
+
   host = pkgs.rustPlatform.buildRustPackage {
     pname = "sakti-host";
     inherit version;
@@ -53,6 +74,113 @@ let
     '';
     meta.mainProgram = "sakti-host";
   };
+
+  hostBloodLibrary = pkgs.stdenv.mkDerivation {
+    pname = "sakti-host-blood-library";
+    inherit version;
+    src = lib.fileset.toSource {
+      root = ../.;
+      fileset = lib.fileset.unions [
+        ../apps/host-blood/package.blood
+        ../apps/host-blood/package.lock
+        ../apps/host-blood/src
+      ];
+    };
+    nativeBuildInputs = [ blood pkgs.git ];
+    buildPhase = ''
+      runHook preBuild
+      export HOME="$TMPDIR/home" BLOOD_TOOLCHAIN=local BLOOD_OFFLINE=1
+      export BLOOD_PKG_CACHE="$TMPDIR/blood-pkgs"
+      mkdir -p "$HOME" "$BLOOD_PKG_CACHE" "$TMPDIR/official" "$TMPDIR/build"
+      cp -R ${bsqliteSource}/. "$TMPDIR/official"
+      chmod -R u+w "$TMPDIR/official"
+      git -C "$TMPDIR/official" tag -f v0.0.23 HEAD
+      export BLOOD_PKG_OFFICIAL_REPO="file://$TMPDIR/official"
+      cp -R "$src/." "$TMPDIR/build"
+      chmod -R u+w "$TMPDIR/build"
+      cd "$TMPDIR/build/apps/host-blood"
+      blood pkg fetch
+      blood load --stage-only .
+      blood build host_blood --emit cdylib --emit-header iroh_abi.h -o libhost_blood.so
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 libhost_blood.so "$out/lib/libhost_blood.so"
+      install -Dm644 iroh_abi.h "$out/include/iroh_abi.h"
+      runHook postInstall
+    '';
+  };
+
+  psychoscriptHelper = pkgs.stdenv.mkDerivation {
+    pname = "sakti-psychoscript-helper";
+    inherit version;
+    src = lib.fileset.toSource {
+      root = ../.;
+      fileset = lib.fileset.unions [
+        ../apps/host-blood/psychoscript-helper
+        ../apps/host-blood/src/toolkits/codemode
+      ];
+    };
+    nativeBuildInputs = [ blood ];
+    buildPhase = ''
+      runHook preBuild
+      export HOME="$TMPDIR/home" BLOOD_TOOLCHAIN=local BLOOD_OFFLINE=1
+      export BLOOD_PKG_CACHE="$TMPDIR/blood-pkgs"
+      mkdir -p "$HOME" "$BLOOD_PKG_CACHE" "$TMPDIR/workspace"
+      cp -R ${psychoscriptSource}/blood/. "$TMPDIR/workspace"
+      chmod -R u+w "$TMPDIR/workspace"
+      mkdir -p "$TMPDIR/workspace/pkg"
+      cp -R ${bloodRegexSource}/pkg/regex "$TMPDIR/workspace/pkg/regex"
+      cp -R ${bloodRegexSource}/pkg/verify "$TMPDIR/workspace/pkg/verify"
+      chmod -R u+w "$TMPDIR/workspace/pkg"
+      bash "$src/apps/host-blood/psychoscript-helper/stage.sh" \
+        "$TMPDIR/workspace" "$TMPDIR/sakti-psychoscript-helper"
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 "$TMPDIR/sakti-psychoscript-helper" "$out/bin/sakti-psychoscript-helper"
+      runHook postInstall
+    '';
+  };
+
+  # The Iroh executable carries the shared Rust migration module and Reylo
+  # inputs from apps/host as well as the probe crate.
+  irohHost = pkgs.rustPlatform.buildRustPackage {
+    pname = "sakti-iroh-spike";
+    inherit version;
+    src = lib.fileset.toSource {
+      root = ../.;
+      fileset = lib.fileset.unions [
+        ../Cargo.toml
+        ../Cargo.lock
+        ../apps/host
+        ../apps/host-blood/iroh
+        ../contracts
+        ../crates
+      ];
+    };
+    cargoLock.lockFile = ../Cargo.lock;
+    cargoBuildFlags = [ "-p" "sakti-iroh-spike" ];
+    doCheck = false;
+    nativeBuildInputs = [ pkgs.pkg-config pkgs.clang ];
+    buildInputs = [ pkgs.sqlite pkgs.aws-lc pkgs.zstd ];
+  };
+
+  saktiHostBlood = pkgs.runCommand "sakti-host-blood-${version}" {
+    nativeBuildInputs = [ pkgs.makeWrapper ];
+    meta.mainProgram = "sakti-host-blood";
+  } ''
+    mkdir -p "$out/bin" "$out/lib"
+    install -Dm755 ${irohHost}/bin/sakti-iroh-spike "$out/bin/sakti-iroh-spike"
+    install -Dm755 ${hostBloodLibrary}/lib/libhost_blood.so "$out/lib/libhost_blood.so"
+    install -Dm755 ${psychoscriptHelper}/bin/sakti-psychoscript-helper "$out/lib/sakti-psychoscript-helper"
+    makeWrapper ${irohHost}/bin/sakti-iroh-spike "$out/bin/sakti-host-blood" \
+      --suffix PATH : ${lib.makeBinPath [ pkgs.git pkgs.bubblewrap ]} \
+      --set-default SAKTI_BLOOD_CODEMODE_HELPER "$out/lib/sakti-psychoscript-helper" \
+      --add-flags "${hostBloodLibrary}/lib/libhost_blood.so --serve"
+  '';
 
   nsh = pkgs.stdenvNoCC.mkDerivation {
     pname = "nsh-build-cli";
@@ -166,4 +294,5 @@ let
 in
 {
   inherit sakti host codedb reylo;
+  sakti-host-blood = saktiHostBlood;
 }

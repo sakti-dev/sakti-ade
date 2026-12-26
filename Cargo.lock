@@ -3632,6 +3632,7 @@ dependencies = [
  "anyhow",
  "iroh",
  "libloading",
+ "reylo",
  "serde_json",
  "tokio",
 ]

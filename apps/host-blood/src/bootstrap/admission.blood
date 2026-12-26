@@ -1,0 +1,5 @@
+namespace host_blood.bootstrap
+
+pub fn permits_migration(managed: bool, populated: bool) -> bool {
+    (managed || (!populated))
+}

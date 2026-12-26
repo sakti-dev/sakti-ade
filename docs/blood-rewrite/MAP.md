@@ -17,6 +17,7 @@ The [Plan-to-delivery briefs](briefs/plan-to-delivery/README.md) cover the publi
 The [Mission Recovery briefs](briefs/mission-recovery/README.md) cover Worker controls, permission modes, and repair rounds.
 The [Worker Permissions briefs](briefs/worker-permissions/README.md) cover one-shot approvals, attempt fencing, and provider capability checks.
 The [Restricted Worker briefs](briefs/restricted-worker/README.md) cover confined ACP, exact approval continuation, and Mission permission history.
+The [Host Bootstrap briefs](briefs/host-bootstrap/README.md) cover local startup, database adoption, persistent identity, and packaging.
 
 The target is a Blood Host with Rust handling Iroh connections and stream I/O through a C ABI. The rewritten UI will use Iroh. Compare request outcomes, events, and persisted state with the Rust Host over its existing transport.
 

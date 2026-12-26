@@ -138,6 +138,8 @@ class RustHost:
             self.process.wait()
             raise AssertionError("Host ignored SIGTERM") from None
         self.reader.join(timeout=STOP_TIMEOUT)
+        while not self.lines.empty():
+            self.records.append(self.lines.get_nowait().decode("utf-8", "replace").strip())
         if strict:
             assert code == 0, f"Host exited with {code}:\n" + self.tail()
 
@@ -291,14 +293,20 @@ def project_rows(database):
 
 
 @contextmanager
-def iroh_host(probe, library, database, *, fixture=None, plan_env=None, crash=False):
+def iroh_host(probe, library, database, *, fixture=None, plan_env=None, crash=False, packaged=None):
     env = {**os.environ, "SAKTI_BLOOD_PROJECT_DB": str(database)}
     env.pop("SAKTI_BLOOD_ONBOARDING_FIXTURE_DRAFT", None)
     env.update(plan_env or {})
     if fixture is not None:
         env["SAKTI_BLOOD_CHAT_FIXTURE"] = str(fixture)
+    command = [probe, library, "--serve"]
+    if packaged is not None:
+        command = [packaged, "--data-dir", database.parent]
+        for key in ("PROJECT_DB", "PLAN_DB", "DATA_DIR", "SPECIFY", "BUILD",
+                    "MULTI_PROJECT", "VERIFY", "CODEMODE_HELPER"):
+            env.pop(f"SAKTI_BLOOD_{key}", None)
     with subprocess.Popen(
-        [probe, library, "--serve"],
+        command,
         env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -307,7 +315,9 @@ def iroh_host(probe, library, database, *, fixture=None, plan_env=None, crash=Fa
             with selectors.DefaultSelector() as selector:
                 selector.register(host.stdout, selectors.EVENT_READ)
                 assert selector.select(timeout=START_TIMEOUT), "Iroh Host did not start"
-            startup = json.loads(host.stdout.readline())
+            line = host.stdout.readline()
+            assert line, f"Iroh Host exited before startup: {host.wait(timeout=STOP_TIMEOUT)}"
+            startup = json.loads(line)
             assert startup["event"] == "host_started", startup
 
             def call(payload):

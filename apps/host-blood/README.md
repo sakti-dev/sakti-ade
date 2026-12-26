@@ -267,3 +267,35 @@ nix develop -c env PYTHONDONTWRITEBYTECODE=1 python3 apps/host-blood/tests/plan_
   --restricted target/debug/sakti-host target/debug/sakti-iroh-spike \
   apps/host-blood/target/libhost_blood.so
 ```
+
+## Packaged local Host
+
+`nix build .#sakti-host-blood` builds the launcher, Iroh probe, Blood
+library, and Psychoscript helper. Start it with an explicit data directory:
+
+```sh
+./result/bin/sakti-host-blood --data-dir /absolute/path/to/host-data
+```
+
+The Host takes `host.lock` before opening `host.sqlite3` and runs the
+same embedded Reylo migrations as the Rust Host. Start with an empty
+directory or a backup of a supported Rust Host data directory. Stop the
+Rust Host before using its data directory directly. Keep the backup for
+rollback across schema upgrades. Restore that backup to return to Rust
+after Blood has run Missions. The two runtimes keep distinct Mission
+execution state.
+
+Read the `host_started` JSON line from stdout. The persisted local
+endpoint ID survives restart. The client gets the current loopback address
+from each startup and resumes its Iroh subscription from its saved cursor.
+Other devices and relays are outside this local mode. For provider-backed
+turns, supply the existing ACP executable and working-directory settings
+(`SAKTI_BLOOD_VIBE_BIN`, `SAKTI_BLOOD_VIBE_CWD`).
+
+Run the packaged acceptance test with a built Rust Host as the snapshot
+producer and rollback reader:
+
+```sh
+nix develop -c env PYTHONDONTWRITEBYTECODE=1 python3 \
+  apps/host-blood/tests/packaged_bootstrap.py ./result target/debug/sakti-host
+```
