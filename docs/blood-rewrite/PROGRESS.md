@@ -498,3 +498,23 @@ Iroh probe, and Psychoscript helper were reused.
 - The ordinary Plan-to-delivery scenario remains intermittent during Plan
   and Specify, before Build starts. A build from `f9674794` also returned
   a Plan subscription frame without the expected event on a repeat run.
+
+## Worker Permissions & Provider Runtime
+
+- Blood classifies Worker workspace tools by Mission permission mode. The
+  SQLite ledger binds an approval to an exact action and live generation
+  and grants one consumption. The guard rechecks the run before dispatch,
+  including reads and edits that do not need approval.
+- The multi-Project Iroh Host lists permissions and accepts Allow or Deny.
+  Single-Project and multi-Project Build both block restricted modes
+  before launching the current Vibe adapter.
+- The controlled acceptance fixture uses the production SQLite gate,
+  shared Iroh handler and real workspace file layer. It exercises Allow,
+  Deny, exact replay, stale generations and the resulting filesystem
+  effects. Public recovery exercises both restricted-mode blocks and a
+  stale answer before completing delivery with fake ACP in Full Access.
+- End-to-end approval with a live restricted provider still requires a
+  provider that can enforce Host-mediated tool access.
+- `blood check`, all 338 Blood tests, the shared-library rebuild, and
+  Iroh smoke passed. Recovery over separate processes passed on rerun
+  after one Specify fixture run ended with `harness_failed`.

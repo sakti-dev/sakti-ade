@@ -1,0 +1,500 @@
+namespace host_blood.workers
+
+priv const PS_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const PS_BUILD: str = "22222222-2222-4222-8222-222222222222"
+priv const PS_SLICE: str = "slice-1"
+priv const PS_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const PS_ATTEMPT: str = "33333333-3333-4333-8333-333333333333"
+priv const PS_ATTEMPT_OTHER: str = "44444444-4444-4444-8444-444444444444"
+priv const PS_PERM_A: str = "55555555-5555-4555-8555-555555555555"
+priv const PS_PERM_B: str = "66666666-6666-4666-8666-666666666666"
+priv const PS_PERM_C: str = "77777777-7777-4777-8777-777777777777"
+priv const PS_PERM_D: str = "88888888-8888-4888-8888-888888888888"
+priv const PS_PERM_E: str = "99999999-9999-4999-8999-999999999999"
+priv const PS_REQUEST_A: str = "aaaa1111-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const PS_REQUEST_B: str = "bbbb2222-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const PS_REQUEST_C: str = "cccc3333-cccc-4ccc-8ccc-cccccccccccc"
+priv const PS_REQUEST_D: str = "dddd4444-dddd-4ddd-8ddd-dddddddddddd"
+
+priv fn ps_seed(path: str, mode: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+    let _ = db.exec(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
+    let _ = db.exec(host_blood.missions.delivery.MULTI_PERMISSION_SCHEMA)?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_builds(
+            build_id,mission_id,revision,request_id,graph_json,created_ms)
+         VALUES(?,?,1,?,'{}',1)",
+        [
+            bsqlite.OwnedVal.text(PS_BUILD),
+            bsqlite.OwnedVal.text(PS_MISSION),
+            bsqlite.OwnedVal.text("build-request-1"),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_slices(
+            build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+            state,attempt_id,created_ms,updated_ms)
+         VALUES(?,0,?,?,'Slice','[]','[]','running',?,1,1)",
+        [
+            bsqlite.OwnedVal.text(PS_BUILD),
+            bsqlite.OwnedVal.text(PS_SLICE),
+            bsqlite.OwnedVal.text(PS_PROJECT),
+            bsqlite.OwnedVal.text(PS_ATTEMPT),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms)
+         VALUES(?,?,?,'active',1)",
+        [
+            bsqlite.OwnedVal.text(PS_ATTEMPT),
+            bsqlite.OwnedVal.text(PS_BUILD),
+            bsqlite.OwnedVal.text(PS_SLICE),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_worker_control(
+            attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
+         VALUES(?,?,?,?,NULL,0,0,1)",
+        [
+            bsqlite.OwnedVal.text(PS_ATTEMPT),
+            bsqlite.OwnedVal.text(PS_BUILD),
+            bsqlite.OwnedVal.text(PS_SLICE),
+            bsqlite.OwnedVal.text(PS_MISSION),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_permission_modes(mission_id,request_id,mode,created_ms)
+         VALUES(?,?,?,1)",
+        [
+            bsqlite.OwnedVal.text(PS_MISSION),
+            bsqlite.OwnedVal.text(PS_REQUEST_A),
+            bsqlite.OwnedVal.text(mode),
+        ],
+    )?
+}
+
+priv fn ps_set_generation(path: str, generation: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "UPDATE blood_multi_worker_control SET generation=? WHERE attempt_id=?",
+        [
+            bsqlite.OwnedVal.Int(generation.to_i64()),
+            bsqlite.OwnedVal.text(PS_ATTEMPT),
+        ],
+    )?
+}
+
+priv fn ps_set_intent(path: str, intent: Option<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "UPDATE blood_multi_worker_control SET intent=? WHERE attempt_id=?",
+        [
+            match intent {
+                .Some(value) => bsqlite.OwnedVal.text(value),
+                .None => bsqlite.OwnedVal.Null,
+            },
+            bsqlite.OwnedVal.text(PS_ATTEMPT),
+        ],
+    )?
+}
+
+priv fn ps_set_mode(path: str, mode: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "UPDATE blood_multi_permission_modes SET mode=? WHERE mission_id=?",
+        [
+            bsqlite.OwnedVal.text(mode),
+            bsqlite.OwnedVal.text(PS_MISSION),
+        ],
+    )?
+}
+
+priv fn ps_retire_claim(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "UPDATE blood_multi_slices SET state='interrupted',error_code='host_interrupted',updated_ms=2
+         WHERE build_id=? AND slice_id=?",
+        [
+            bsqlite.OwnedVal.text(PS_BUILD),
+            bsqlite.OwnedVal.text(PS_SLICE),
+        ],
+    )?
+    let _ = db.exec_params(
+        "UPDATE blood_multi_attempts SET state='interrupted',ended_ms=2 WHERE attempt_id=?",
+        [bsqlite.OwnedVal.text(PS_ATTEMPT)],
+    )?
+}
+
+priv fn ps_run(generation: u64, mode: host_blood.missions.delivery.PermissionMode) -> PermissionRun {
+    PermissionRun {
+        mission_id: PS_MISSION,
+        build_id: PS_BUILD,
+        slice_id: PS_SLICE,
+        attempt_id: PS_ATTEMPT,
+        generation: generation,
+        project_id: PS_PROJECT,
+        mode: mode,
+    }
+}
+
+priv fn ps_action(args: str) -> PermissionAction {
+    PermissionAction {
+        tool: "workspace.write_text",
+        path: "a.txt",
+        args_json: args.clone(),
+    }
+}
+
+priv fn ps_request(request_id: str, decision: PermissionDecision) -> PermissionDecisionRequest {
+    PermissionDecisionRequest {
+        request_id: request_id.clone(),
+        decision: decision,
+    }
+}
+
+priv fn ps_repeat(byte: u8, count: u64) -> str fails { std.Malformed } {
+    let bytes = std.bytes.Bytes.with_capacity(count)
+    for _ in 0..count {
+        bytes.push_byte(byte)
+    }
+    std.text.from_utf8_slice(bytes.view_of())?
+}
+
+test "permission store: replay, deny, and one-shot consumption" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("permission-store-replay")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ps_seed(path, "ask_for_approval")?
+        let run = ps_run(0, .AskForApproval)
+        let action = ps_action("{\"text\":\"a\\n\"}")
+
+        let opened = host_blood.workers.open_permission(path, run, PS_PERM_A, action)?
+        assert opened.status is .Pending
+        assert opened.permission_id == PS_PERM_A
+        assert opened.attempt_id == PS_ATTEMPT
+        assert opened.generation == 0
+        assert opened.project_id == PS_PROJECT
+        assert opened.tool == "workspace.write_text"
+        assert opened.path == "a.txt"
+
+        // Exact reopen returns the same pending row, never a second grant.
+        let again = host_blood.workers.open_permission(path, run, PS_PERM_A, action)?
+        assert again.status is .Pending
+        assert host_blood.workers.list_permissions(path, PS_MISSION, PS_ATTEMPT)?.len() == 1
+
+        // A different action under the same permission ID conflicts.
+        let conflict = try {
+            let _ = host_blood.workers.open_permission(
+                path, run, PS_PERM_A, ps_action("{\"text\":\"b\\n\"}"),
+            )?
+            false
+        } catch {
+            host_blood.missions.delivery.Error.Conflict => true,
+            _ => ?,
+        }
+        assert conflict
+
+        // Fresh allow is true, exact replay false, changed decision conflicts.
+        assert host_blood.workers.answer_permission(
+            path, PS_MISSION, PS_ATTEMPT, PS_PERM_A, ps_request(PS_REQUEST_A, .Allow),
+        )?
+        assert !host_blood.workers.answer_permission(
+            path, PS_MISSION, PS_ATTEMPT, PS_PERM_A, ps_request(PS_REQUEST_A, .Allow),
+        )?
+        let changed = try {
+            let _ = host_blood.workers.answer_permission(
+                path, PS_MISSION, PS_ATTEMPT, PS_PERM_A, ps_request(PS_REQUEST_A, .Deny),
+            )?
+            false
+        } catch {
+            host_blood.missions.delivery.Error.RequestIdConflict => true,
+            _ => ?,
+        }
+        assert changed
+
+        // Exactly one consume observes Allowed; the next sees Consumed.
+        assert host_blood.workers.consume_permission(path, run, PS_PERM_A, action)? is .Allowed
+        assert host_blood.workers.consume_permission(path, run, PS_PERM_A, action)? is .Consumed
+        let views = host_blood.workers.list_permissions(path, PS_MISSION, PS_ATTEMPT)?
+        assert views.len() == 1
+        assert views[0].status is .Consumed
+
+        // Denied stays denied and cannot be consumed or re-answered.
+        let _ = host_blood.workers.open_permission(path, run, PS_PERM_B, ps_action("{\"text\":\"c\\n\"}"))?
+        assert host_blood.workers.answer_permission(
+            path, PS_MISSION, PS_ATTEMPT, PS_PERM_B, ps_request(PS_REQUEST_B, .Deny),
+        )?
+        assert !host_blood.workers.answer_permission(
+            path, PS_MISSION, PS_ATTEMPT, PS_PERM_B, ps_request(PS_REQUEST_B, .Deny),
+        )?
+        assert host_blood.workers.consume_permission(path, run, PS_PERM_B, ps_action("{\"text\":\"c\\n\"}"))? is .Denied
+        let denied_again = try {
+            let _ = host_blood.workers.answer_permission(
+                path, PS_MISSION, PS_ATTEMPT, PS_PERM_B, ps_request(PS_REQUEST_C, .Allow),
+            )?
+            false
+        } catch {
+            host_blood.missions.delivery.Error.StaleAttempt => true,
+            _ => ?,
+        }
+        assert denied_again
+        let views = host_blood.workers.list_permissions(path, PS_MISSION, PS_ATTEMPT)?
+        assert views.len() == 2
+        assert views[1].status is .Denied
+    }
+}
+
+test "permission store: scope mismatch, request identity, and oversized fields" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("permission-store-scope")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ps_seed(path, "ask_for_approval")?
+        let run = ps_run(0, .AskForApproval)
+        let action = ps_action("{\"text\":\"a\\n\"}")
+
+        // Wrong project, generation, or effective mode cannot open a row.
+        let wrong_project = PermissionRun {
+            mission_id: PS_MISSION,
+            build_id: PS_BUILD,
+            slice_id: PS_SLICE,
+            attempt_id: PS_ATTEMPT,
+            generation: 0,
+            project_id: PS_REQUEST_D,
+            mode: .AskForApproval,
+        }
+        let project_rejected = try {
+            let _ = host_blood.workers.open_permission(path, wrong_project, PS_PERM_A, action)?
+            false
+        } catch {
+            host_blood.missions.delivery.Error.StaleAttempt => true,
+            _ => ?,
+        }
+        assert project_rejected
+        let generation_rejected = try {
+            let _ = host_blood.workers.open_permission(
+                path, ps_run(1, .AskForApproval), PS_PERM_A, action,
+            )?
+            false
+        } catch {
+            host_blood.missions.delivery.Error.StaleAttempt => true,
+            _ => ?,
+        }
+        assert generation_rejected
+        let mode_rejected = try {
+            let _ = host_blood.workers.open_permission(
+                path, ps_run(0, .FullAccess), PS_PERM_A, action,
+            )?
+            false
+        } catch {
+            host_blood.missions.delivery.Error.StaleAttempt => true,
+            _ => ?,
+        }
+        assert mode_rejected
+
+        let _ = host_blood.workers.open_permission(path, run, PS_PERM_A, action)?
+        let _ = host_blood.workers.open_permission(path, run, PS_PERM_B, action)?
+        assert host_blood.workers.answer_permission(
+            path, PS_MISSION, PS_ATTEMPT, PS_PERM_A, ps_request(PS_REQUEST_A, .Allow),
+        )?
+
+        // Consuming a different action or run is a scope mismatch.
+        let action_rejected = try {
+            let status = host_blood.workers.consume_permission(
+                path, run, PS_PERM_A, ps_action("{\"text\":\"other\\n\"}"),
+            )?
+            status is .Allowed
+        } catch {
+            host_blood.missions.delivery.Error.StaleAttempt => true,
+            _ => ?,
+        }
+        assert action_rejected
+        let run_rejected = try {
+            let status = host_blood.workers.consume_permission(
+                path, ps_run(1, .AskForApproval), PS_PERM_A, action,
+            )?
+            status is .Allowed
+        } catch {
+            host_blood.missions.delivery.Error.StaleAttempt => true,
+            _ => ?,
+        }
+        assert run_rejected
+
+        // The same Mission/request ID cannot answer another permission.
+        let identity_conflict = try {
+            let _ = host_blood.workers.answer_permission(
+                path, PS_MISSION, PS_ATTEMPT, PS_PERM_B, ps_request(PS_REQUEST_A, .Allow),
+            )?
+            false
+        } catch {
+            host_blood.missions.delivery.Error.RequestIdConflict => true,
+            _ => ?,
+        }
+        assert identity_conflict
+        let missing = try {
+            let _ = host_blood.workers.answer_permission(
+                path, PS_MISSION, PS_ATTEMPT, PS_PERM_E, ps_request(PS_REQUEST_B, .Allow),
+            )?
+            false
+        } catch {
+            host_blood.missions.delivery.Error.StaleAttempt => true,
+            _ => ?,
+        }
+        assert missing
+
+        // List and answer are scoped to the exact attempt.
+        assert host_blood.workers.list_permissions(path, PS_MISSION, PS_ATTEMPT_OTHER)?.is_empty()
+        let wrong_attempt = try {
+            let _ = host_blood.workers.answer_permission(
+                path, PS_MISSION, PS_ATTEMPT_OTHER, PS_PERM_B, ps_request(PS_REQUEST_B, .Allow),
+            )?
+            false
+        } catch {
+            host_blood.missions.delivery.Error.StaleAttempt => true,
+            _ => ?,
+        }
+        assert wrong_attempt
+
+        // Oversized tool, path, args, and request fields are invalid.
+        let huge_tool = ps_repeat(97u8, 129u64)?
+        let huge_path = ps_repeat(97u8, 4097u64)?
+        let huge_args = ps_repeat(97u8, 32769u64)?
+        let huge_request = ps_repeat(97u8, 129u64)?
+        let bad_action = PermissionAction {
+            tool: huge_tool,
+            path: "a.txt",
+            args_json: "{}",
+        }
+        let tool_rejected = try {
+            let _ = host_blood.workers.open_permission(path, run, PS_PERM_C, bad_action)?
+            false
+        } catch {
+            host_blood.missions.delivery.Error.InvalidRequest => true,
+            _ => ?,
+        }
+        assert tool_rejected
+        let path_rejected = try {
+            let _ = host_blood.workers.open_permission(
+                path, run, PS_PERM_C,
+                PermissionAction { tool: "workspace.write_text", path: huge_path, args_json: "{}" },
+            )?
+            false
+        } catch {
+            host_blood.missions.delivery.Error.InvalidRequest => true,
+            _ => ?,
+        }
+        assert path_rejected
+        let args_rejected = try {
+            let _ = host_blood.workers.open_permission(
+                path, run, PS_PERM_C,
+                PermissionAction { tool: "workspace.write_text", path: "a.txt", args_json: huge_args },
+            )?
+            false
+        } catch {
+            host_blood.missions.delivery.Error.InvalidRequest => true,
+            _ => ?,
+        }
+        assert args_rejected
+        let request_rejected = try {
+            let _ = host_blood.workers.answer_permission(
+                path, PS_MISSION, PS_ATTEMPT, PS_PERM_B, ps_request(huge_request, .Allow),
+            )?
+            false
+        } catch {
+            host_blood.missions.delivery.Error.InvalidRequest => true,
+            _ => ?,
+        }
+        assert request_rejected
+        assert host_blood.workers.list_permissions(path, PS_MISSION, PS_ATTEMPT)?.len() == 2
+    }
+}
+
+test "permission store: generations, pause, mode, and restart expire without reviving history" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("permission-store-expire")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ps_seed(path, "ask_for_approval")?
+        let run0 = ps_run(0, .AskForApproval)
+        let run1 = ps_run(1, .AskForApproval)
+        let action = ps_action("{\"text\":\"a\\n\"}")
+
+        // Pending polls itself, then expires when the generation fence moves.
+        let _ = host_blood.workers.open_permission(path, run0, PS_PERM_A, action)?
+        assert host_blood.workers.consume_permission(path, run0, PS_PERM_A, action)? is .Pending
+        ps_set_generation(path, 1)?
+        let views = host_blood.workers.list_permissions(path, PS_MISSION, PS_ATTEMPT)?
+        assert views[0].status is .Expired
+        assert host_blood.workers.consume_permission(path, run0, PS_PERM_A, action)? is .Expired
+        let stale_answer = try {
+            let _ = host_blood.workers.answer_permission(
+                path, PS_MISSION, PS_ATTEMPT, PS_PERM_A, ps_request(PS_REQUEST_A, .Allow),
+            )?
+            false
+        } catch {
+            host_blood.missions.delivery.Error.StaleAttempt => true,
+            _ => ?,
+        }
+        assert stale_answer
+        assert host_blood.workers.open_permission(path, run0, PS_PERM_A, action)?.status is .Expired
+
+        // A pause expires an allowed grant without executing it.
+        let _ = host_blood.workers.open_permission(path, run1, PS_PERM_B, action)?
+        assert host_blood.workers.answer_permission(
+            path, PS_MISSION, PS_ATTEMPT, PS_PERM_B, ps_request(PS_REQUEST_B, .Allow),
+        )?
+        ps_set_intent(path, .Some("pause"))?
+        assert host_blood.workers.consume_permission(path, run1, PS_PERM_B, action)? is .Expired
+        assert !host_blood.workers.answer_permission(
+            path, PS_MISSION, PS_ATTEMPT, PS_PERM_B, ps_request(PS_REQUEST_B, .Allow),
+        )?
+        ps_set_intent(path, .None)?
+
+        // Record one denied and one consumed row, then retire the claim.
+        let _ = host_blood.workers.open_permission(path, run1, PS_PERM_C, action)?
+        assert host_blood.workers.answer_permission(
+            path, PS_MISSION, PS_ATTEMPT, PS_PERM_C, ps_request(PS_REQUEST_C, .Deny),
+        )?
+        let _ = host_blood.workers.open_permission(path, run1, PS_PERM_D, action)?
+        assert host_blood.workers.answer_permission(
+            path, PS_MISSION, PS_ATTEMPT, PS_PERM_D, ps_request(PS_REQUEST_D, .Allow),
+        )?
+        assert host_blood.workers.consume_permission(path, run1, PS_PERM_D, action)? is .Allowed
+        ps_retire_claim(path)?
+
+        // No row revives a retired claim; consumed and denied stay recognizable.
+        let views = host_blood.workers.list_permissions(path, PS_MISSION, PS_ATTEMPT)?
+        assert views.len() == 4
+        assert views[0].status is .Expired
+        assert views[1].status is .Expired
+        assert views[2].status is .Denied
+        assert views[3].status is .Consumed
+        assert host_blood.workers.consume_permission(path, run1, PS_PERM_B, action)? is .Expired
+        assert host_blood.workers.consume_permission(path, run1, PS_PERM_D, action)? is .Consumed
+        assert host_blood.workers.open_permission(path, run1, PS_PERM_B, action)?.status is .Expired
+        assert !host_blood.workers.answer_permission(
+            path, PS_MISSION, PS_ATTEMPT, PS_PERM_C, ps_request(PS_REQUEST_C, .Deny),
+        )?
+
+        // An effective mode change also expires an allowed grant.
+        let dir2 = std.test.TempDir.with_prefix("permission-store-mode")?
+        defer std.test.TempDir.close_quiet(move dir2)
+        let path2 = dir2.join("host.sqlite3")?
+        ps_seed(path2, "ask_for_approval")?
+        let _ = host_blood.workers.open_permission(path2, run0, PS_PERM_E, action)?
+        assert host_blood.workers.answer_permission(
+            path2, PS_MISSION, PS_ATTEMPT, PS_PERM_E, ps_request(PS_REQUEST_A, .Allow),
+        )?
+        ps_set_mode(path2, "full_access")?
+        assert host_blood.workers.consume_permission(path2, run0, PS_PERM_E, action)? is .Expired
+        let views2 = host_blood.workers.list_permissions(path2, PS_MISSION, PS_ATTEMPT)?
+        assert views2[0].status is .Expired
+    }
+}

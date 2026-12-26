@@ -390,6 +390,9 @@ def check_mission_recovery(probe, library, database, home):
     restrict_request = "a6666666-6666-4666-8666-666666666666"
     retry_api_request = "a7777777-7777-4777-8777-777777777777"
     retry_desktop_request = "a8888888-8888-4888-8888-888888888888"
+    accept_request = "c2222222-2222-4222-8222-222222222222"
+    accept_retry_api_request = "c3333333-3333-4333-8333-333333333333"
+    accept_retry_desktop_request = "c4444444-4444-4444-8444-444444444444"
     pause_request = "a9999999-9999-4999-8999-999999999999"
     cancel_request = "b1111111-1111-4111-8111-111111111111"
     resume_request = "b2222222-2222-4222-8222-222222222222"
@@ -738,6 +741,14 @@ return {{verified: true}};
         assert slices["acceptance-slice"]["slice"]["state"] == "queued", slices
         assert prompt_counts()["worker:api-slice"] == 0
         assert prompt_counts()["worker:desktop-slice"] == 0
+        for attempt_id in failed_attempts.values():
+            assert expect(call(payload("GET", f"{prefix}/workers/{attempt_id}/permissions")), 200) == []
+            missing = f"{prefix}/workers/{attempt_id}/permissions/f1111111-1111-4111-8111-111111111111"
+            answer = {
+                "request_id": "f2222222-2222-4222-8222-222222222222",
+                "decision": "allow",
+            }
+            assert expect(call(payload("POST", missing, answer)), 409) == {"code": "stale_state"}
         blocked_snapshot = [
             (name, slices[name]["slice"]["state"], slices[name]["slice"]["error_code"],
              slices[name]["slice"]["attempt_id"])
@@ -750,6 +761,42 @@ return {{verified: true}};
              stable[name]["slice"]["attempt_id"])
             for name in sorted(stable)
         ] == blocked_snapshot
+        assert prompt_counts()["worker:api-slice"] == 0
+
+        # The other restricted mode also fails closed before ACP.
+        permission("accept_edits", accept_request, 202)
+        permission("accept_edits", accept_request, 200)
+        conflict = expect(call(payload("PUT", f"{prefix}/workers/permission-mode", {
+            "request_id": accept_request, "permission_mode": "full_access",
+        })), 409)
+        assert conflict == {"code": "idempotency_conflict"}, conflict
+        worker(failed_attempts["api-slice"], "retry", accept_retry_api_request, 202)
+        worker(failed_attempts["api-slice"], "retry", accept_retry_api_request, 200)
+        worker(failed_attempts["desktop-slice"], "retry", accept_retry_desktop_request, 202)
+        worker(failed_attempts["desktop-slice"], "retry", accept_retry_desktop_request, 200)
+        slices = wait_slices(restricted_done)
+        for name in ("api-slice", "desktop-slice"):
+            slice_view = slices[name]["slice"]
+            assert slice_view["error_code"] == "unsupported_permission_mode", slices[name]
+            assert uuid_text(slice_view["attempt_id"]), slice_view
+            assert slice_view["attempt_id"] != failed_attempts[name], slices[name]
+            failed_attempts[name] = slice_view["attempt_id"]
+        assert slices["acceptance-slice"]["slice"]["state"] == "queued", slices
+        assert prompt_counts()["worker:api-slice"] == 0
+        assert prompt_counts()["worker:desktop-slice"] == 0
+        for attempt_id in failed_attempts.values():
+            assert expect(call(payload("GET", f"{prefix}/workers/{attempt_id}/permissions")), 200) == []
+        time.sleep(0.25)
+        stable = slices_of()
+        assert [
+            (name, stable[name]["slice"]["state"], stable[name]["slice"]["error_code"],
+             stable[name]["slice"]["attempt_id"])
+            for name in sorted(stable)
+        ] == [
+            (name, slices[name]["slice"]["state"], slices[name]["slice"]["error_code"],
+             slices[name]["slice"]["attempt_id"])
+            for name in sorted(slices)
+        ]
         assert prompt_counts()["worker:api-slice"] == 0
 
         # Full access lets explicit retries start; pause and cancel then race
@@ -945,6 +992,7 @@ return {{verified: true}};
         ):
             worker(attempt, operation, request_id, 200)
         permission("ask_for_approval", restrict_request, 200)
+        permission("accept_edits", accept_request, 200)
         permission("full_access", full_request, 200)
         assert expect(call(payload("POST", f"{prefix}/verify/repair", repair_body)), 200) == repair_ack
         assert expect(call(payload("POST", f"{prefix}/merge", merge_body)), 200) == {

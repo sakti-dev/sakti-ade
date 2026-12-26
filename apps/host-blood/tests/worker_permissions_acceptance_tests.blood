@@ -1,0 +1,566 @@
+namespace host_blood.workers
+
+// Cross-module acceptance fixture for Worker permissions. It wires the real
+// SQLite permission store, the guarded dispatch layer, the real workspace
+// Files adapter, and a real attempt worktree directory so a write that is not
+// explicitly approved never reaches disk. No provider process, credential, or
+// Code Mode helper is involved.
+
+priv const MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const BUILD: str = "22222222-2222-4222-8222-222222222222"
+priv const SLICE: str = "change"
+priv const PROJECT: str = "project"
+priv const ATTEMPT_A: str = "33333333-3333-4333-8333-333333333333"
+priv const ATTEMPT_B: str = "44444444-4444-4444-8444-444444444444"
+priv const PERM_ALLOW: str = "55555555-5555-4555-8555-555555555555"
+priv const PERM_DENY: str = "66666666-6666-4666-8666-666666666666"
+priv const PERM_MISMATCH: str = "77777777-7777-4777-8777-777777777777"
+priv const PERM_RESTART: str = "88888888-8888-4888-8888-888888888888"
+priv const PERM_FRESH: str = "99999999-9999-4999-8999-999999999999"
+priv const PERM_RETRY: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const PERM_SUCCESSOR: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const REQ_ALLOW: str = "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const REQ_DENY: str = "22222222-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const REQ_FRESH: str = "33333333-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const REQ_RETRY: str = "44444444-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const REQ_SUCCESSOR: str = "55555555-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const REQ_MISMATCH: str = "66666666-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const REQ_STALE: str = "77777777-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+
+priv fn acc_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+    let _ = db.exec(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
+    let _ = db.exec(host_blood.missions.delivery.MULTI_PERMISSION_SCHEMA)?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_builds(
+            build_id,mission_id,revision,request_id,graph_json,created_ms)
+         VALUES(?,?,1,?,'{}',1)",
+        [
+            bsqlite.OwnedVal.text(BUILD),
+            bsqlite.OwnedVal.text(MISSION),
+            bsqlite.OwnedVal.text("acceptance-build-request"),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_slices(
+            build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+            state,attempt_id,created_ms,updated_ms)
+         VALUES(?,0,?,?,'Change','[]','[]','running',?,1,1)",
+        [
+            bsqlite.OwnedVal.text(BUILD),
+            bsqlite.OwnedVal.text(SLICE),
+            bsqlite.OwnedVal.text(PROJECT),
+            bsqlite.OwnedVal.text(ATTEMPT_A),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms)
+         VALUES(?,?,?,'active',1)",
+        [
+            bsqlite.OwnedVal.text(ATTEMPT_A),
+            bsqlite.OwnedVal.text(BUILD),
+            bsqlite.OwnedVal.text(SLICE),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_worker_control(
+            attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
+         VALUES(?,?,?,?,NULL,0,0,1)",
+        [
+            bsqlite.OwnedVal.text(ATTEMPT_A),
+            bsqlite.OwnedVal.text(BUILD),
+            bsqlite.OwnedVal.text(SLICE),
+            bsqlite.OwnedVal.text(MISSION),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_permission_modes(mission_id,request_id,mode,created_ms)
+         VALUES(?,?,?,1)",
+        [
+            bsqlite.OwnedVal.text(MISSION),
+            bsqlite.OwnedVal.text("acceptance-mode-request"),
+            bsqlite.OwnedVal.text("ask_for_approval"),
+        ],
+    )?
+}
+
+priv fn acc_retire(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "UPDATE blood_multi_slices SET state='interrupted',error_code='host_restart',updated_ms=2
+         WHERE build_id=? AND slice_id=?",
+        [
+            bsqlite.OwnedVal.text(BUILD),
+            bsqlite.OwnedVal.text(SLICE),
+        ],
+    )?
+    let _ = db.exec_params(
+        "UPDATE blood_multi_attempts SET state='interrupted',ended_ms=2 WHERE attempt_id=?",
+        [bsqlite.OwnedVal.text(ATTEMPT_A)],
+    )?
+}
+
+priv fn acc_resume(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "UPDATE blood_multi_slices SET state='running',error_code=NULL,attempt_id=?,updated_ms=3
+         WHERE build_id=? AND slice_id=?",
+        [
+            bsqlite.OwnedVal.text(ATTEMPT_A),
+            bsqlite.OwnedVal.text(BUILD),
+            bsqlite.OwnedVal.text(SLICE),
+        ],
+    )?
+    let _ = db.exec_params(
+        "UPDATE blood_multi_attempts SET state='active',ended_ms=NULL WHERE attempt_id=?",
+        [bsqlite.OwnedVal.text(ATTEMPT_A)],
+    )?
+    let _ = db.exec_params(
+        "UPDATE blood_multi_worker_control SET intent=NULL,generation=1 WHERE attempt_id=?",
+        [bsqlite.OwnedVal.text(ATTEMPT_A)],
+    )?
+}
+
+priv fn acc_retry(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "UPDATE blood_multi_slices SET state='running',error_code=NULL,attempt_id=?,updated_ms=4
+         WHERE build_id=? AND slice_id=?",
+        [
+            bsqlite.OwnedVal.text(ATTEMPT_B),
+            bsqlite.OwnedVal.text(BUILD),
+            bsqlite.OwnedVal.text(SLICE),
+        ],
+    )?
+    let _ = db.exec_params(
+        "UPDATE blood_multi_attempts SET state='finished',ended_ms=4 WHERE attempt_id=?",
+        [bsqlite.OwnedVal.text(ATTEMPT_A)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms)
+         VALUES(?,?,?,'active',4)",
+        [
+            bsqlite.OwnedVal.text(ATTEMPT_B),
+            bsqlite.OwnedVal.text(BUILD),
+            bsqlite.OwnedVal.text(SLICE),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_worker_control(
+            attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
+         VALUES(?,?,?,?,NULL,0,0,4)",
+        [
+            bsqlite.OwnedVal.text(ATTEMPT_B),
+            bsqlite.OwnedVal.text(BUILD),
+            bsqlite.OwnedVal.text(SLICE),
+            bsqlite.OwnedVal.text(MISSION),
+        ],
+    )?
+}
+
+priv fn acc_run(attempt: str, generation: u64) -> PermissionRun {
+    PermissionRun {
+        mission_id: MISSION,
+        build_id: BUILD,
+        slice_id: SLICE,
+        attempt_id: attempt.clone(),
+        generation: generation,
+        project_id: PROJECT,
+        mode: .AskForApproval,
+    }
+}
+
+priv fn acc_claim(attempt: str) -> host_blood.missions.work_slices.Claim {
+    host_blood.missions.work_slices.Claim {
+        build: host_blood.missions.build.Authorization {
+            mission_id: MISSION,
+            build_id: BUILD,
+            revision: 1,
+            deliverable: host_blood.missions.specify.Deliverable {
+                id: SLICE,
+                title: "Change",
+                project_id: PROJECT,
+                r#requires: [],
+                reference_ids: [],
+            },
+            base_commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        },
+        slice: host_blood.missions.work_slices.Slice {
+            build_id: BUILD,
+            slice_id: SLICE,
+            project_id: PROJECT,
+            state: .Running,
+            attempt_id: .Some(attempt.clone()),
+        },
+        attempt_id: attempt.clone(),
+        generation: 0,
+    }
+}
+
+priv fn acc_scope(attempt: str) -> host_blood.toolkits.codemode.RunScope {
+    host_blood.toolkits.codemode.RunScope {
+        mission_id: MISSION,
+        attempt_id: attempt.clone(),
+    }
+}
+
+priv fn acc_write(path: str, text: str) -> host_blood.toolkits.codemode.ToolCall {
+    host_blood.toolkits.codemode.ToolCall {
+        call_id: 1u64,
+        name: "workspace.write_text",
+        args_json: "{\"project\":\"project\",\"path\":${std.json.encode(path)},\"text\":${std.json.encode(text)}}",
+    }
+}
+
+priv fn acc_read(path: str) -> host_blood.toolkits.codemode.ToolCall {
+    host_blood.toolkits.codemode.ToolCall {
+        call_id: 2u64,
+        name: "workspace.read_text",
+        args_json: "{\"project\":\"project\",\"path\":${std.json.encode(path)}}",
+    }
+}
+
+priv fn acc_bash() -> host_blood.toolkits.codemode.ToolCall {
+    host_blood.toolkits.codemode.ToolCall {
+        call_id: 3u64,
+        name: "bash",
+        args_json: "{\"command\":\"touch escaped\"}",
+    }
+}
+
+priv fn acc_decision(request_id: str, decision: PermissionDecision) -> PermissionDecisionRequest {
+    PermissionDecisionRequest {
+        request_id: request_id.clone(),
+        decision: decision,
+    }
+}
+
+priv fn acc_cell_text(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
+    let cell = rows.cell(row, column) ?? return ""
+    let value = cell.as_str() ?? return ""
+    value.clone()
+}
+
+/// The slice view backed by the same SQLite rows the permission store checks.
+priv layer DbSlices(db_path: str): host_blood.missions.work_slices.Slices needs { std.sys.Fs } {
+    fn materialize(_build: host_blood.missions.build.Authorization, _ts_ms: u64) -> host_blood.missions.work_slices.Slice fails { host_blood.missions.work_slices.Error } {
+        fail .StoreUnavailable
+    }
+
+    fn claim(_build: host_blood.missions.build.Authorization, _attempt_id: str, _ts_ms: u64) -> Option<host_blood.missions.work_slices.Claim> fails { host_blood.missions.work_slices.Error } {
+        .None
+    }
+
+    fn finish(_claim: host_blood.missions.work_slices.Claim, _outcome: host_blood.missions.work_slices.Outcome, _ts_ms: u64) -> host_blood.missions.work_slices.Slice fails { host_blood.missions.work_slices.Error } {
+        fail .StoreUnavailable
+    }
+
+    fn recover(_ts_ms: u64) -> u64 fails { host_blood.missions.work_slices.Error } {
+        fail .StoreUnavailable
+    }
+
+    fn view(build_id: str, _after_seq: u64, _limit: u64) -> Option<host_blood.missions.work_slices.View> fails { host_blood.missions.work_slices.Error } {
+        let db = bsqlite.Database.open(db_path.clone()) catch { _ => fail .StoreUnavailable }
+        defer bsqlite.Database.close(move db)
+        let rows = db.query_params(
+            "SELECT build_id,slice_id,project_id,state,attempt_id,error_code
+             FROM blood_multi_slices WHERE build_id=? LIMIT 1",
+            [bsqlite.OwnedVal.text(build_id)],
+        ) catch { _ => fail .StoreUnavailable }
+        if rows.is_empty() {
+            return .None
+        }
+        let state_text = acc_cell_text(rows, 0, 3)
+        let state: host_blood.missions.work_slices.State = match state_text {
+            "running" => .Running,
+            "interrupted" => .Interrupted,
+            "failed" => .Failed,
+            "integrated" => .Integrated,
+            "awaiting_integration" => .AwaitingIntegration,
+            _ => .Queued,
+        }
+        let attempt_cell = rows.cell(0, 4) ?? return .None
+        let attempt_id: Option<str> = match attempt_cell.as_str() {
+            .Some(value) => Option<str>.Some(value.clone()),
+            .None => .None,
+        }
+        .Some(host_blood.missions.work_slices.View {
+            slice: host_blood.missions.work_slices.Slice {
+                build_id: acc_cell_text(rows, 0, 0),
+                slice_id: acc_cell_text(rows, 0, 1),
+                project_id: acc_cell_text(rows, 0, 2),
+                state: state,
+                attempt_id: attempt_id,
+                error_code: .None,
+            },
+            diff: .None,
+            cursor: 0u64,
+            events: [],
+        })
+    }
+}
+
+@derive(std.Json)
+priv struct AcceptanceWireStatus {
+    pub status: u16,
+}
+
+priv fn acc_answer_wire(db_path: str, permission_id: str, request: PermissionDecisionRequest) -> u16 needs { std.sys.Fs, std.sys.Clock } {
+    let body = std.json.encode(request)
+    let reply = host_blood.worker_permission_wire(
+        db_path, "POST", MISSION, ATTEMPT_A, .Some(permission_id.clone()),
+        "{\"body\":$body}",
+    )
+    let response = std.json.decode<AcceptanceWireStatus>(reply) ?? return 0u16
+    response.status
+}
+
+test "controlled Worker adapter proves exact approved effects and denies everything else" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-permission-dispatch")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let db_path = std.path.join(tmp.path(), "host.sqlite3")
+        let data = std.path.join(tmp.path(), "data")
+        let worktree = std.path.join(std.path.join(data, "worker-worktrees"), ATTEMPT_A)
+        std.sys.Fs.make_dir_all(worktree)?
+        std.sys.write_text(std.path.join(worktree, "README.md"), "fixture read\n")?
+        acc_seed(db_path)?
+        let claim = acc_claim(ATTEMPT_A)
+        let run = acc_run(ATTEMPT_A, 0)
+        provide {
+            host_blood.workers.WorkerDraftRoot(data.clone()),
+            DbSlices(db_path.clone()),
+            host_blood.workers.WorkerAccess(claim),
+            host_blood.toolkits.workspace.Files.Host,
+            host_blood.workers.WorkerTools,
+            host_blood.workers.PermissionGate.Sqlite(db_path.clone()),
+        } {
+            let scope = acc_scope(ATTEMPT_A)
+            // Reads are allowed without a permission row.
+            let read = host_blood.workers.invoke_guarded(
+                run, .New { permission_id: "unused-read" }, scope, acc_read("README.md"),
+            )
+            assert read.ok
+            assert read.result_json.contains("fixture read")
+            assert host_blood.workers.list_permissions(db_path, MISSION, ATTEMPT_A)?.is_empty()
+
+            // A guarded write opens a pending row and does not touch disk.
+            let pending = host_blood.workers.invoke_guarded(
+                run, .New { permission_id: PERM_ALLOW.clone() }, scope, acc_write("RESULT.md", "approved\n"),
+            )
+            assert !pending.ok
+            assert pending.result_json.contains("approval_required")
+            assert pending.result_json.contains(PERM_ALLOW)
+            assert !std.sys.Fs.exists(std.path.join(worktree, "RESULT.md"))?
+
+            let listed = host_blood.worker_permission_wire(db_path, "GET", MISSION, ATTEMPT_A, .None, "")
+            assert listed.contains(PERM_ALLOW)
+            assert listed.contains("pending")
+            assert !listed.contains("args_json")
+            assert !listed.contains("approved")
+
+            // Deny never invokes Files.
+            let denied_pending = host_blood.workers.invoke_guarded(
+                run, .New { permission_id: PERM_DENY.clone() }, scope, acc_write("DENIED.md", "no\n"),
+            )
+            assert !denied_pending.ok
+            assert acc_answer_wire(db_path, PERM_DENY, acc_decision(REQ_DENY, .Deny)) == 202u16
+            assert acc_answer_wire(db_path, PERM_DENY, acc_decision(REQ_DENY, .Deny)) == 200u16
+            let denied = host_blood.workers.invoke_guarded(
+                run, .Existing { permission_id: PERM_DENY.clone() }, scope, acc_write("DENIED.md", "no\n"),
+            )
+            assert !denied.ok
+            assert denied.result_json.contains("permission_denied")
+            assert !std.sys.Fs.exists(std.path.join(worktree, "DENIED.md"))?
+
+            // Allow is consumed exactly once and the exact action is written.
+            assert acc_answer_wire(db_path, PERM_ALLOW, acc_decision(REQ_ALLOW, .Allow)) == 202u16
+            assert acc_answer_wire(db_path, PERM_ALLOW, acc_decision(REQ_ALLOW, .Allow)) == 200u16
+            let allowed = host_blood.workers.invoke_guarded(
+                run, .Existing { permission_id: PERM_ALLOW.clone() }, scope, acc_write("RESULT.md", "approved\n"),
+            )
+            assert allowed.ok
+            assert std.sys.Fs.read_text(std.path.join(worktree, "RESULT.md"))? == "approved\n"
+            let after = host_blood.workers.invoke_guarded(
+                run, .Existing { permission_id: PERM_ALLOW.clone() }, scope, acc_write("RESULT.md", "approved\n"),
+            )
+            assert !after.ok
+            assert after.result_json.contains("permission_consumed")
+
+            // The same approved ID with different arguments cannot write.
+            let mismatch_pending = host_blood.workers.invoke_guarded(
+                run, .New { permission_id: PERM_MISMATCH.clone() }, scope, acc_write("MISMATCH.md", "one\n"),
+            )
+            assert !mismatch_pending.ok
+            assert host_blood.workers.answer_permission(
+                db_path, MISSION, ATTEMPT_A, PERM_MISMATCH, acc_decision(REQ_MISMATCH, .Allow),
+            )?
+            let mismatch = host_blood.workers.invoke_guarded(
+                run, .Existing { permission_id: PERM_MISMATCH.clone() }, scope, acc_write("MISMATCH.md", "two\n"),
+            )
+            assert !mismatch.ok
+            assert !std.sys.Fs.exists(std.path.join(worktree, "MISMATCH.md"))?
+
+            // Unsupported tools stay closed even in an otherwise permissive run.
+            let full = host_blood.workers.PermissionRun {
+                mission_id: MISSION,
+                build_id: BUILD,
+                slice_id: SLICE,
+                attempt_id: ATTEMPT_A,
+                generation: 0,
+                project_id: PROJECT,
+                mode: .FullAccess,
+            }
+            let unsupported = host_blood.workers.invoke_guarded(
+                full, .New { permission_id: "unused-bash" }, scope, acc_bash(),
+            )
+            assert !unsupported.ok
+            assert unsupported.result_json.contains("policy_unsupported")
+
+            let views = host_blood.workers.list_permissions(db_path, MISSION, ATTEMPT_A)?
+            assert views.len() == 3
+            assert views[0].status is .Consumed
+            assert views[1].status is .Denied
+            assert views[2].status is .Allowed
+        }
+    }
+}
+
+test "restart expires consent, retains the draft, and successor generation needs fresh approval" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-permission-restart")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let db_path = std.path.join(tmp.path(), "host.sqlite3")
+        let data = std.path.join(tmp.path(), "data")
+        let worktree_a = std.path.join(std.path.join(data, "worker-worktrees"), ATTEMPT_A)
+        std.sys.Fs.make_dir_all(worktree_a)?
+        std.sys.write_text(std.path.join(worktree_a, "KEEP.md"), "retained draft\n")?
+        acc_seed(db_path)?
+        let claim_a = acc_claim(ATTEMPT_A)
+        let run0 = acc_run(ATTEMPT_A, 0)
+        provide {
+            host_blood.workers.WorkerDraftRoot(data.clone()),
+            DbSlices(db_path.clone()),
+            host_blood.workers.WorkerAccess(claim_a),
+            host_blood.toolkits.workspace.Files.Host,
+            host_blood.workers.WorkerTools,
+            host_blood.workers.PermissionGate.Sqlite(db_path.clone()),
+        } {
+            let scope_a = acc_scope(ATTEMPT_A)
+            let opened = host_blood.workers.invoke_guarded(
+                run0, .New { permission_id: PERM_RESTART.clone() }, scope_a, acc_write("AFTER.md", "after\n"),
+            )
+            assert !opened.ok
+            assert host_blood.workers.list_permissions(db_path, MISSION, ATTEMPT_A)?[0].status is .Pending
+
+            // Host restart interrupts the attempt; unresolved consent is expired.
+            acc_retire(db_path)?
+            let expired = host_blood.workers.list_permissions(db_path, MISSION, ATTEMPT_A)?
+            assert expired.len() == 1 && expired[0].status is .Expired
+            let stale_answer = try {
+                let _ = host_blood.workers.answer_permission(
+                    db_path, MISSION, ATTEMPT_A, PERM_RESTART, acc_decision(REQ_STALE, .Allow),
+                )?
+                false
+            } catch {
+                host_blood.missions.delivery.Error.StaleAttempt => true,
+                _ => ?,
+            }
+            assert stale_answer
+            let expired_call = host_blood.workers.invoke_guarded(
+                run0, .Existing { permission_id: PERM_RESTART.clone() }, scope_a, acc_write("AFTER.md", "after\n"),
+            )
+            assert !expired_call.ok
+            assert expired_call.result_json.contains("stale_attempt")
+            assert !std.sys.Fs.exists(std.path.join(worktree_a, "AFTER.md"))?
+            assert std.sys.Fs.read_text(std.path.join(worktree_a, "KEEP.md"))? == "retained draft\n"
+
+            // Resume keeps the same attempt and draft, but starts generation 1.
+            acc_resume(db_path)?
+            let run1 = acc_run(ATTEMPT_A, 1)
+            let old_read = host_blood.workers.invoke_guarded(
+                run0, .New { permission_id: "unused-read" }, scope_a, acc_read("KEEP.md"),
+            )
+            assert !old_read.ok
+            assert old_read.result_json.contains("stale_attempt")
+            let old_generation = host_blood.workers.invoke_guarded(
+                run1, .Existing { permission_id: PERM_RESTART.clone() }, scope_a, acc_write("AFTER.md", "after\n"),
+            )
+            assert !old_generation.ok
+            assert old_generation.result_json.contains("stale_attempt")
+            assert host_blood.workers.list_permissions(db_path, MISSION, ATTEMPT_A)?[0].status is .Expired
+            let fresh = host_blood.workers.invoke_guarded(
+                run1, .New { permission_id: PERM_FRESH.clone() }, scope_a, acc_write("AFTER.md", "after\n"),
+            )
+            assert !fresh.ok
+            assert host_blood.workers.answer_permission(
+                db_path, MISSION, ATTEMPT_A, PERM_FRESH, acc_decision(REQ_FRESH, .Allow),
+            )?
+            let fresh_call = host_blood.workers.invoke_guarded(
+                run1, .Existing { permission_id: PERM_FRESH.clone() }, scope_a, acc_write("AFTER.md", "after\n"),
+            )
+            assert fresh_call.ok
+            assert std.sys.Fs.read_text(std.path.join(worktree_a, "AFTER.md"))? == "after\n"
+            assert std.sys.Fs.read_text(std.path.join(worktree_a, "KEEP.md"))? == "retained draft\n"
+
+            // A permission still pending in the old attempt cannot be answered
+            // after Retry retires that attempt.
+            let retry_pending = host_blood.workers.invoke_guarded(
+                run1, .New { permission_id: PERM_RETRY.clone() }, scope_a, acc_write("RETRY.md", "stale\n"),
+            )
+            assert !retry_pending.ok
+            acc_retry(db_path)?
+            let views_after_retry = host_blood.workers.list_permissions(db_path, MISSION, ATTEMPT_A)?
+            assert views_after_retry.len() == 3
+            assert views_after_retry[0].status is .Expired
+            assert views_after_retry[1].status is .Consumed
+            assert views_after_retry[2].status is .Expired
+            let stale_retry_answer = try {
+                let _ = host_blood.workers.answer_permission(
+                    db_path, MISSION, ATTEMPT_A, PERM_RETRY, acc_decision(REQ_RETRY, .Allow),
+                )?
+                false
+            } catch {
+                host_blood.missions.delivery.Error.StaleAttempt => true,
+                _ => ?,
+            }
+            assert stale_retry_answer
+            assert !std.sys.Fs.exists(std.path.join(worktree_a, "RETRY.md"))?
+            assert std.sys.Fs.read_text(std.path.join(worktree_a, "KEEP.md"))? == "retained draft\n"
+        }
+
+        // The successor attempt gets its own fresh permission.
+        let worktree_b = std.path.join(std.path.join(data, "worker-worktrees"), ATTEMPT_B)
+        std.sys.Fs.make_dir_all(worktree_b)?
+        let claim_b = acc_claim(ATTEMPT_B)
+        let run_b = acc_run(ATTEMPT_B, 0)
+        provide {
+            host_blood.workers.WorkerDraftRoot(data.clone()),
+            DbSlices(db_path.clone()),
+            host_blood.workers.WorkerAccess(claim_b),
+            host_blood.toolkits.workspace.Files.Host,
+            host_blood.workers.WorkerTools,
+            host_blood.workers.PermissionGate.Sqlite(db_path.clone()),
+        } {
+            let scope_b = acc_scope(ATTEMPT_B)
+            let pending = host_blood.workers.invoke_guarded(
+                run_b, .New { permission_id: PERM_SUCCESSOR.clone() }, scope_b, acc_write("SUCCESSOR.md", "new\n"),
+            )
+            assert !pending.ok
+            assert host_blood.workers.answer_permission(
+                db_path, MISSION, ATTEMPT_B, PERM_SUCCESSOR, acc_decision(REQ_SUCCESSOR, .Allow),
+            )?
+            let written = host_blood.workers.invoke_guarded(
+                run_b, .Existing { permission_id: PERM_SUCCESSOR.clone() }, scope_b, acc_write("SUCCESSOR.md", "new\n"),
+            )
+            assert written.ok
+            assert std.sys.Fs.read_text(std.path.join(worktree_b, "SUCCESSOR.md"))? == "new\n"
+            assert host_blood.workers.list_permissions(db_path, MISSION, ATTEMPT_B)?.len() == 1
+        }
+    }
+}

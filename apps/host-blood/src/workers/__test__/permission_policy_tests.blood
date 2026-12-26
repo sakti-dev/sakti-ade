@@ -1,0 +1,35 @@
+namespace host_blood.workers
+
+// Policy matrix over the three permission modes and the Worker tool catalog.
+// The catalog is Host-owned (`worker_tools`), so a Rust-only tool name must
+// stay Unsupported even in FullAccess.
+
+test "workspace reads are allowed in every mode" {
+    for mode in [host_blood.missions.delivery.PermissionMode.AskForApproval, host_blood.missions.delivery.PermissionMode.AcceptEdits, host_blood.missions.delivery.PermissionMode.FullAccess] {
+        assert worker_tool_policy(mode, "workspace.read_text") == .Allowed
+        assert worker_tool_policy(mode, "workspace.search_text") == .Allowed
+    }
+}
+
+test "workspace write follows the Rust write approval rule" {
+    assert worker_tool_policy(.AskForApproval, "workspace.write_text") == .ApprovalRequired
+    assert worker_tool_policy(.AcceptEdits, "workspace.write_text") == .Allowed
+    assert worker_tool_policy(.FullAccess, "workspace.write_text") == .Allowed
+}
+
+test "unknown Worker tools are unsupported in every mode" {
+    let names = [
+        "bash",
+        "script.manage",
+        "write",
+        "edit",
+        "workspace.delete",
+        "workspace.write_text ",
+        "",
+    ]
+    for mode in [host_blood.missions.delivery.PermissionMode.AskForApproval, host_blood.missions.delivery.PermissionMode.AcceptEdits, host_blood.missions.delivery.PermissionMode.FullAccess] {
+        for name in names {
+            assert worker_tool_policy(mode, name) == .Unsupported
+        }
+    }
+}

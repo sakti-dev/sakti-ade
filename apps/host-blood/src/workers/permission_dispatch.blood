@@ -1,0 +1,312 @@
+namespace host_blood.workers
+
+/// How the Host chose the permission ID for one guarded call.
+///
+/// This value is supplied by the Host out of band. A provider's tool arguments
+/// are never decoded into a permission ID, and an ID hidden in `args_json` is
+/// rejected as an unknown field before any decision is requested.
+pub enum HostPermission {
+    /// The Host selected a fresh ID to open a new pending action.
+    New { permission_id: str },
+    /// The Host selected an existing ID to consume for an exact retry.
+    Existing { permission_id: str },
+}
+
+/// Durable permission decisions behind an injectable boundary.
+///
+/// The SQLite adapter lives with the store lane and closes over its database
+/// path. Tests provide a fake gate that records and answers decisions without
+/// touching a real database or provider.
+pub service PermissionGate {
+    fn live(run: PermissionRun) -> bool fails { host_blood.missions.delivery.Error }
+
+    fn open_permission(
+        run: PermissionRun,
+        permission_id: str,
+        action: PermissionAction,
+    ) -> PermissionView fails { host_blood.missions.delivery.Error }
+
+    fn consume_permission(
+        run: PermissionRun,
+        permission_id: str,
+        action: PermissionAction,
+    ) -> PermissionStatus fails { host_blood.missions.delivery.Error }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GuardReadArgs {
+    pub project: str,
+    pub path: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GuardSearchArgs {
+    pub project: str,
+    pub query: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GuardWriteArgs {
+    pub project: str,
+    pub path: str,
+    pub previous: Option<str> = .None,
+    pub text: str,
+}
+
+/// A call whose arguments, scope, and action identity have already been proved.
+priv struct ValidatedCall {
+    pub call: host_blood.toolkits.codemode.ToolCall,
+    pub action: PermissionAction,
+    pub write: bool,
+}
+
+/// Classify, prove, decide, recheck the Worker workspace scope, then invoke.
+///
+/// `run` is Host-issued authority. Scope and provider arguments are checked
+/// against it before any classification decision or downstream effect. An
+/// approval-required write either opens a pending record and returns a
+/// structured pending reply, or consumes a Host-selected permission ID and
+/// proceeds only when the ledger grants it. The Psychoscript helper is never
+/// held open waiting for a human decision.
+pub fn invoke_guarded(
+    run: PermissionRun,
+    permission: HostPermission,
+    scope: host_blood.toolkits.codemode.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    host_blood.toolkits.codemode.ToolDispatcher,
+    PermissionGate,
+    host_blood.toolkits.workspace.Access,
+} {
+    let policy = worker_tool_policy(run.mode, call.name)
+    if policy is .Unsupported {
+        return guard_refused("policy_unsupported")
+    }
+    let validated = match validate_call(run, scope, call) {
+        .Ok(validated) => validated,
+        .Err(code) => return guard_refused(code),
+    }
+    if policy is .ApprovalRequired {
+        match permission {
+            .New { permission_id } => {
+                if permission_id.is_empty() {
+                    return guard_refused("invalid_permission")
+                }
+                match check_scope(run, scope, true) {
+                    .Ok(()) => (),
+                    .Err(code) => return guard_refused(code),
+                }
+                return open_pending(run, permission_id, validated.action)
+            },
+            .Existing { permission_id } => {
+                if permission_id.is_empty() {
+                    return guard_refused("invalid_permission")
+                }
+                match check_scope(run, scope, true) {
+                    .Ok(()) => (),
+                    .Err(code) => return guard_refused(code),
+                }
+                let status = try {
+                    PermissionGate.consume_permission(run, permission_id.clone(), validated.action.clone())?
+                } catch {
+                    host_blood.missions.delivery.Error.StaleAttempt => return guard_refused("stale_attempt"),
+                    host_blood.missions.delivery.Error.InvalidRequest => return guard_refused("invalid_request"),
+                    _ => return guard_refused("permission_unavailable"),
+                }
+                match status {
+                    .Allowed => (),
+                    .Pending => return guard_pending(permission_id),
+                    .Denied => return guard_refused("permission_denied"),
+                    .Consumed => return guard_refused("permission_consumed"),
+                    .Expired => return guard_refused("permission_expired"),
+                }
+            },
+        }
+    }
+    // Check the generation and mode even for actions that need no consent.
+    let live = PermissionGate.live(run) ?? return guard_refused("permission_unavailable")
+    if !live { return guard_refused("stale_attempt") }
+    match check_scope(run, scope, validated.write) {
+        .Ok(()) => (),
+        .Err(code) => return guard_refused(code),
+    }
+    host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, validated.call)
+}
+
+priv fn open_pending(
+    run: PermissionRun,
+    permission_id: str,
+    action: PermissionAction,
+) -> host_blood.toolkits.codemode.ToolReply needs { PermissionGate } {
+    let view = try {
+        PermissionGate.open_permission(run, permission_id.clone(), action.clone())?
+    } catch {
+        host_blood.missions.delivery.Error.Conflict => return guard_refused("mismatched_action"),
+        host_blood.missions.delivery.Error.StaleAttempt => return guard_refused("stale_attempt"),
+        host_blood.missions.delivery.Error.InvalidRequest => return guard_refused("invalid_request"),
+        _ => return guard_refused("permission_unavailable"),
+    }
+    if view.generation != run.generation {
+        return guard_refused("stale_generation")
+    }
+    if view.permission_id != permission_id
+        || view.attempt_id != run.attempt_id
+        || view.project_id != run.project_id
+        || view.tool != action.tool
+        || view.path != action.path {
+        return guard_refused("mismatched_action")
+    }
+    match view.status {
+        .Pending => guard_pending(view.permission_id),
+        .Allowed => guard_refused("permission_consumed"),
+        .Denied => guard_refused("permission_denied"),
+        .Consumed => guard_refused("permission_consumed"),
+        .Expired => guard_refused("permission_expired"),
+    }
+}
+
+/// Decode strict arguments, bind them to the Host-issued run, and produce the
+/// canonical action identity that a later exact call must reproduce.
+priv fn validate_call(
+    run: PermissionRun,
+    scope: host_blood.toolkits.codemode.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+) -> Result<ValidatedCall, str> {
+    if scope.mission_id != run.mission_id || scope.attempt_id != run.attempt_id {
+        return .Err("stale_attempt")
+    }
+    match call.name {
+        "workspace.read_text" => {
+            let input = std.json.decode<GuardReadArgs>(call.args_json) ?? return .Err("invalid_request")
+            if input.project != run.project_id {
+                return .Err("invalid_request")
+            }
+            let path = match host_blood.toolkits.workspace.relative_path(input.path) {
+                .Some(path) => path,
+                .None => return .Err("invalid_request"),
+            }
+            let canonical = GuardReadArgs {
+                project: run.project_id.clone(),
+                path: path.clone(),
+            }
+            let args_json = std.json.encode(canonical)
+            return .Ok(ValidatedCall {
+                call: host_blood.toolkits.codemode.ToolCall {
+                    call_id: call.call_id,
+                    name: call.name.clone(),
+                    args_json: args_json.clone(),
+                },
+                action: PermissionAction {
+                    tool: call.name.clone(),
+                    path: path,
+                    args_json,
+                },
+                write: false,
+            })
+        },
+        "workspace.search_text" => {
+            let input = std.json.decode<GuardSearchArgs>(call.args_json) ?? return .Err("invalid_request")
+            if input.project != run.project_id
+                || input.query.is_empty()
+                || input.query.len() > host_blood.toolkits.workspace.MAX_QUERY_BYTES {
+                return .Err("invalid_request")
+            }
+            let canonical = GuardSearchArgs {
+                project: run.project_id.clone(),
+                query: input.query.clone(),
+            }
+            let args_json = std.json.encode(canonical)
+            return .Ok(ValidatedCall {
+                call: host_blood.toolkits.codemode.ToolCall {
+                    call_id: call.call_id,
+                    name: call.name.clone(),
+                    args_json: args_json.clone(),
+                },
+                action: PermissionAction {
+                    tool: call.name.clone(),
+                    path: "",
+                    args_json,
+                },
+                write: false,
+            })
+        },
+        "workspace.write_text" => {
+            let input = std.json.decode<GuardWriteArgs>(call.args_json) ?? return .Err("invalid_request")
+            if input.project != run.project_id
+                || input.text.len() > host_blood.toolkits.workspace.MAX_WRITE_BYTES
+                || input.text.contains("\0") {
+                return .Err("invalid_request")
+            }
+            let previous: Option<str> = match input.previous {
+                .Some(text) => {
+                    if text.len() > host_blood.toolkits.workspace.MAX_WRITE_BYTES
+                        || text.contains("\0") {
+                        return .Err("invalid_request")
+                    }
+                    .Some(text)
+                },
+                .None => .None,
+            }
+            let path = match host_blood.toolkits.workspace.relative_path(input.path) {
+                .Some(path) => path,
+                .None => return .Err("invalid_request"),
+            }
+            let canonical = GuardWriteArgs {
+                project: run.project_id.clone(),
+                path: path.clone(),
+                previous: previous,
+                text: input.text.clone(),
+            }
+            let args_json = std.json.encode(canonical)
+            return .Ok(ValidatedCall {
+                call: host_blood.toolkits.codemode.ToolCall {
+                    call_id: call.call_id,
+                    name: call.name.clone(),
+                    args_json: args_json.clone(),
+                },
+                action: PermissionAction {
+                    tool: call.name.clone(),
+                    path: path,
+                    args_json,
+                },
+                write: true,
+            })
+        },
+        _ => .Err("policy_unsupported"),
+    }
+}
+
+/// Recheck the existing Worker workspace scope before a decision or effect.
+priv fn check_scope(
+    run: PermissionRun,
+    scope: host_blood.toolkits.codemode.RunScope,
+    write: bool,
+) -> Result<(), str> needs { host_blood.toolkits.workspace.Access } {
+    let mount = host_blood.toolkits.workspace.Access.mount(scope, run.project_id.clone()) catch {
+        error => return .Err(host_blood.toolkits.workspace.Error.code(error)),
+    }
+    if mount.project_id != run.project_id {
+        return .Err("invalid_request")
+    }
+    if write && !mount.can_write {
+        return .Err("forbidden")
+    }
+    .Ok(())
+}
+
+priv fn guard_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply {
+        ok: false,
+        result_json: "{\"code\":${std.json.encode(code)}}",
+    }
+}
+
+priv fn guard_pending(permission_id: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply {
+        ok: false,
+        result_json: "{\"code\":\"approval_required\",\"permission_id\":${std.json.encode(permission_id)}}",
+    }
+}

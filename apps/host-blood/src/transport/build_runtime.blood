@@ -40,6 +40,12 @@ priv fn build_tick(path: str, recover: bool) -> i32 needs {
         let _ = host_blood.missions.work_slices.Slices.materialize(build, now) ?? return -1
         let claimed = host_blood.missions.work_slices.Slices.claim(build, std.Uuid.text(attempt), now) ?? return -1
         let .Some(claim) = claimed else { return 0 }
+        if vibe_worker_blocker(path, claim.build.mission_id) is .Some(code) {
+            let _ = host_blood.missions.work_slices.Slices.finish(
+                claim, .Failed { code }, host_blood.projects.onboarding.now_ms(),
+            ) ?? return -1
+            return 1
+        }
         provide {
             host_blood.projects.SqliteStore(path), host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git, host_blood.workers.WorkerDraftRoot(data_dir),
@@ -145,4 +151,13 @@ priv fn poll_worker_view(build_id: str, cursor: u64) -> host_blood.conversations
     let .Some(event) = view.events.get_cloned(0) else { return .Resync(head) }
     if event.seq != safe + 1 { return .Resync(head) }
     .Event(event)
+}
+
+/// Vibe has no verified Host-only tool boundary for restricted Worker modes.
+priv fn vibe_worker_blocker(path: str, mission: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    match try host_blood.missions.delivery.permission_mode(path, mission) {
+        .Ok(.FullAccess) => .None,
+        .Ok(_) => .Some("unsupported_permission_mode"),
+        .Err(_) => .Some("permission_mode_unavailable"),
+    }
 }

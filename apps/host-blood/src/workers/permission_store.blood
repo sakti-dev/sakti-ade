@@ -1,0 +1,656 @@
+namespace host_blood.workers
+
+/// Additive durable permission records and answer idempotency keys.
+///
+/// Public views never select `args_json`; every read projects `pending` and
+/// `allowed` against the live claim so a retired generation, pause, cancel,
+/// restart, or mode change reads as `expired` without rewriting history.
+pub const PERMISSION_STORE_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS blood_worker_permissions (
+    sequence INTEGER PRIMARY KEY,
+    permission_id TEXT NOT NULL UNIQUE,
+    mission_id TEXT NOT NULL,
+    build_id TEXT NOT NULL,
+    slice_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK(generation >= 0),
+    project_id TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK(mode IN ('ask_for_approval','accept_edits','full_access')),
+    tool TEXT NOT NULL,
+    path TEXT NOT NULL,
+    args_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK(status IN ('pending','allowed','denied','consumed')),
+    created_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS blood_worker_permissions_by_attempt
+    ON blood_worker_permissions(mission_id, attempt_id, sequence);
+CREATE TABLE IF NOT EXISTS blood_worker_permission_answers (
+    mission_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    permission_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK(decision IN ('allow','deny')),
+    created_ms INTEGER NOT NULL,
+    PRIMARY KEY(mission_id, request_id)
+);
+"""
+
+priv const ID_LIMIT: u64 = 128
+priv const TOOL_LIMIT: u64 = 128
+priv const PATH_LIMIT: u64 = 4096
+priv const ARGS_LIMIT: u64 = 32768
+priv const MAX_I64: u64 = 9223372036854775807
+
+priv struct PermissionRow {
+    pub permission_id: str,
+    pub mission_id: str,
+    pub build_id: str,
+    pub slice_id: str,
+    pub attempt_id: str,
+    pub generation: u64,
+    pub project_id: str,
+    pub mode: str,
+    pub tool: str,
+    pub path: str,
+    pub args_json: str,
+    pub status: str,
+}
+
+priv struct AnswerRow {
+    pub permission_id: str,
+    pub attempt_id: str,
+    pub decision: str,
+}
+
+priv fn mode_label(mode: host_blood.missions.delivery.PermissionMode) -> str {
+    match mode {
+        .AskForApproval => "ask_for_approval",
+        .AcceptEdits => "accept_edits",
+        .FullAccess => "full_access",
+    }
+}
+
+priv fn decision_label(decision: PermissionDecision) -> str {
+    match decision {
+        .Allow => "allow",
+        .Deny => "deny",
+    }
+}
+
+priv fn valid_text(value: str, limit: u64) -> bool {
+    !value.is_empty() && value.len() <= limit
+}
+
+priv fn valid_args(value: str) -> bool {
+    !value.is_empty() && value.len() <= ARGS_LIMIT
+}
+
+priv fn cell_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+priv fn cell_u64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<u64> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_i64() else { return .None }
+    if value < 0 {
+        return .None
+    }
+    .Some(value.to_u64())
+}
+
+priv fn table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
+        [bsqlite.OwnedVal.text(name)],
+    )?
+    if rows.is_empty() {
+        return false
+    }
+    let .Some(value) = cell_u64(rows, 0, 0) else { return false }
+    value > 0
+}
+
+priv fn effective_mode_label(mut db: bsqlite.Database, mission_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !table_exists(mut db, "blood_multi_permission_modes")? {
+        return "full_access"
+    }
+    let rows = db.query_params(
+        "SELECT mode FROM blood_multi_permission_modes
+         WHERE mission_id=? ORDER BY sequence DESC LIMIT 1",
+        [bsqlite.OwnedVal.text(mission_id)],
+    )?
+    if rows.is_empty() {
+        return "full_access"
+    }
+    match cell_text(rows, 0, 0) {
+        .Some(value) => value,
+        .None => "full_access",
+    }
+}
+
+/// The stored row is live only when its exact claim, generation, control
+/// intent, and effective permission mode still match durable state.
+priv fn live_claim(
+    mut db: bsqlite.Database,
+    mission_id: str,
+    build_id: str,
+    slice_id: str,
+    attempt_id: str,
+    generation: u64,
+    project_id: str,
+    mode_label: str,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if generation > MAX_I64 {
+        return false
+    }
+    let builds = db.query_params(
+        "SELECT 1 FROM blood_multi_builds WHERE build_id=? AND mission_id=?",
+        [
+            bsqlite.OwnedVal.text(build_id.clone()),
+            bsqlite.OwnedVal.text(mission_id.clone()),
+        ],
+    )?
+    if builds.is_empty() {
+        return false
+    }
+    let slices = db.query_params(
+        "SELECT 1 FROM blood_multi_slices
+         WHERE build_id=? AND slice_id=? AND project_id=? AND attempt_id=? AND state='running'",
+        [
+            bsqlite.OwnedVal.text(build_id.clone()),
+            bsqlite.OwnedVal.text(slice_id.clone()),
+            bsqlite.OwnedVal.text(project_id.clone()),
+            bsqlite.OwnedVal.text(attempt_id.clone()),
+        ],
+    )?
+    if slices.is_empty() {
+        return false
+    }
+    let attempts = db.query_params(
+        "SELECT 1 FROM blood_multi_attempts
+         WHERE attempt_id=? AND build_id=? AND slice_id=? AND state='active'",
+        [
+            bsqlite.OwnedVal.text(attempt_id.clone()),
+            bsqlite.OwnedVal.text(build_id.clone()),
+            bsqlite.OwnedVal.text(slice_id.clone()),
+        ],
+    )?
+    if attempts.is_empty() {
+        return false
+    }
+    if table_exists(mut db, "blood_multi_worker_control")? {
+        let controls = db.query_params(
+            "SELECT build_id,slice_id,mission_id,intent,generation
+             FROM blood_multi_worker_control WHERE attempt_id=?",
+            [bsqlite.OwnedVal.text(attempt_id.clone())],
+        )?
+        if controls.is_empty() {
+            if generation != 0 {
+                return false
+            }
+        } else {
+            let .Some(cbuild) = cell_text(controls, 0, 0) else { return false }
+            let .Some(cslice) = cell_text(controls, 0, 1) else { return false }
+            let .Some(cmission) = cell_text(controls, 0, 2) else { return false }
+            let .Some(cgeneration) = cell_u64(controls, 0, 4) else { return false }
+            if cbuild != build_id
+                || cslice != slice_id
+                || cmission != mission_id
+                || cgeneration != generation
+            {
+                return false
+            }
+            // Any pending control intent (pause, cancel, resume, retry) fences
+            // the old claim until the scheduler commits the transition.
+            let .Some(cell) = controls.cell(0, 3) else { return false }
+            match cell.as_str() {
+                .Some(_) => return false,
+                .None => (),
+            }
+        }
+    } else if generation != 0 {
+        return false
+    }
+    let effective = effective_mode_label(mut db, mission_id)?
+    effective == mode_label
+}
+
+priv fn load_permission(mut db: bsqlite.Database, permission_id: str) -> Option<PermissionRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT permission_id,mission_id,build_id,slice_id,attempt_id,generation,
+                project_id,mode,tool,path,args_json,status
+         FROM blood_worker_permissions WHERE permission_id=?",
+        [bsqlite.OwnedVal.text(permission_id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let .Some(id) = cell_text(rows, 0, 0) else { return .None }
+    let .Some(mission_id) = cell_text(rows, 0, 1) else { return .None }
+    let .Some(build_id) = cell_text(rows, 0, 2) else { return .None }
+    let .Some(slice_id) = cell_text(rows, 0, 3) else { return .None }
+    let .Some(attempt_id) = cell_text(rows, 0, 4) else { return .None }
+    let .Some(generation) = cell_u64(rows, 0, 5) else { return .None }
+    let .Some(project_id) = cell_text(rows, 0, 6) else { return .None }
+    let .Some(mode) = cell_text(rows, 0, 7) else { return .None }
+    let .Some(tool) = cell_text(rows, 0, 8) else { return .None }
+    let .Some(path) = cell_text(rows, 0, 9) else { return .None }
+    let .Some(args_json) = cell_text(rows, 0, 10) else { return .None }
+    let .Some(status) = cell_text(rows, 0, 11) else { return .None }
+    .Some(PermissionRow {
+        permission_id: id,
+        mission_id: mission_id,
+        build_id: build_id,
+        slice_id: slice_id,
+        attempt_id: attempt_id,
+        generation: generation,
+        project_id: project_id,
+        mode: mode,
+        tool: tool,
+        path: path,
+        args_json: args_json,
+        status: status,
+    })
+}
+
+priv fn load_answer(mut db: bsqlite.Database, mission_id: str, request_id: str) -> Option<AnswerRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT permission_id,attempt_id,decision
+         FROM blood_worker_permission_answers WHERE mission_id=? AND request_id=?",
+        [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.text(request_id),
+        ],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let .Some(permission_id) = cell_text(rows, 0, 0) else { return .None }
+    let .Some(attempt_id) = cell_text(rows, 0, 1) else { return .None }
+    let .Some(decision) = cell_text(rows, 0, 2) else { return .None }
+    .Some(AnswerRow {
+        permission_id: permission_id,
+        attempt_id: attempt_id,
+        decision: decision,
+    })
+}
+
+priv fn permission_view(mut db: bsqlite.Database, move row: PermissionRow) -> PermissionView needs { std.sys.Fs } fails { bsqlite.Error } {
+    let live = if row.status == "consumed" || row.status == "denied" {
+        false
+    } else {
+        live_claim(
+            mut db,
+            row.mission_id.clone(),
+            row.build_id.clone(),
+            row.slice_id.clone(),
+            row.attempt_id.clone(),
+            row.generation,
+            row.project_id.clone(),
+            row.mode.clone(),
+        )?
+    }
+    let status: PermissionStatus = if row.status == "consumed" {
+        .Consumed
+    } else if row.status == "denied" {
+        .Denied
+    } else if row.status == "allowed" {
+        if live { .Allowed } else { .Expired }
+    } else {
+        if live { .Pending } else { .Expired }
+    }
+    PermissionView {
+        permission_id: row.permission_id,
+        attempt_id: row.attempt_id,
+        generation: row.generation,
+        project_id: row.project_id,
+        tool: row.tool,
+        path: row.path,
+        status: status,
+    }
+}
+
+/// Open one exact Host-scoped action. Exact replay returns the stored row's
+/// current projected view; any identity or action change conflicts.
+pub fn open_permission(
+    db_path: str,
+    run: PermissionRun,
+    permission_id: str,
+    action: PermissionAction,
+) -> PermissionView needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+    let mode = mode_label(run.mode)
+    if !valid_text(permission_id, ID_LIMIT)
+        || !valid_text(run.mission_id, ID_LIMIT)
+        || !valid_text(run.build_id, ID_LIMIT)
+        || !valid_text(run.slice_id, ID_LIMIT)
+        || !valid_text(run.attempt_id, ID_LIMIT)
+        || !valid_text(run.project_id, ID_LIMIT)
+        || !valid_text(action.tool, TOOL_LIMIT)
+        || action.path.len() > PATH_LIMIT
+        || !valid_args(action.args_json)
+        || run.generation > MAX_I64
+    {
+        fail host_blood.missions.delivery.Error.InvalidRequest
+    }
+    let now = (std.sys.Clock.now() / 1000000).to_i64()
+    let db = host_blood.missions.integration.open_delivery(db_path, true)
+        ?? fail host_blood.missions.delivery.Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> PermissionView {
+        let _ = tx.exec(PERMISSION_STORE_SCHEMA)?
+        let existing = tx.query_params(
+            "SELECT permission_id,mission_id,build_id,slice_id,attempt_id,generation,
+                    project_id,mode,tool,path,args_json,status
+             FROM blood_worker_permissions WHERE permission_id=?",
+            [bsqlite.OwnedVal.text(permission_id.clone())],
+        )?
+        if !existing.is_empty() {
+            let .Some(saved) = load_permission(mut tx, permission_id.clone())? else {
+                fail host_blood.missions.delivery.Error.StoreUnavailable
+            }
+            if saved.mission_id != run.mission_id
+                || saved.build_id != run.build_id
+                || saved.slice_id != run.slice_id
+                || saved.attempt_id != run.attempt_id
+                || saved.generation != run.generation
+                || saved.project_id != run.project_id
+                || saved.mode != mode
+                || saved.tool != action.tool
+                || saved.path != action.path
+                || saved.args_json != action.args_json
+            {
+                fail host_blood.missions.delivery.Error.Conflict
+            }
+            return permission_view(mut tx, move saved)?
+        }
+        if !live_claim(
+            mut tx,
+            run.mission_id.clone(),
+            run.build_id.clone(),
+            run.slice_id.clone(),
+            run.attempt_id.clone(),
+            run.generation,
+            run.project_id.clone(),
+            mode.clone(),
+        )? {
+            fail host_blood.missions.delivery.Error.StaleAttempt
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO blood_worker_permissions(
+                permission_id,mission_id,build_id,slice_id,attempt_id,generation,
+                project_id,mode,tool,path,args_json,created_ms,updated_ms)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(permission_id.clone()),
+                bsqlite.OwnedVal.text(run.mission_id.clone()),
+                bsqlite.OwnedVal.text(run.build_id.clone()),
+                bsqlite.OwnedVal.text(run.slice_id.clone()),
+                bsqlite.OwnedVal.text(run.attempt_id.clone()),
+                bsqlite.OwnedVal.Int(run.generation.to_i64()),
+                bsqlite.OwnedVal.text(run.project_id.clone()),
+                bsqlite.OwnedVal.text(mode.clone()),
+                bsqlite.OwnedVal.text(action.tool.clone()),
+                bsqlite.OwnedVal.text(action.path.clone()),
+                bsqlite.OwnedVal.text(action.args_json.clone()),
+                bsqlite.OwnedVal.Int(now),
+                bsqlite.OwnedVal.Int(now),
+            ],
+        )?
+        PermissionView {
+            permission_id: permission_id.clone(),
+            attempt_id: run.attempt_id.clone(),
+            generation: run.generation,
+            project_id: run.project_id.clone(),
+            tool: action.tool.clone(),
+            path: action.path.clone(),
+            status: .Pending,
+        }
+    }) catch {
+        host_blood.missions.delivery.Error.InvalidRequest => fail host_blood.missions.delivery.Error.InvalidRequest,
+        host_blood.missions.delivery.Error.Conflict => fail host_blood.missions.delivery.Error.Conflict,
+        host_blood.missions.delivery.Error.StaleAttempt => fail host_blood.missions.delivery.Error.StaleAttempt,
+        _ => fail host_blood.missions.delivery.Error.StoreUnavailable,
+    }
+}
+
+/// List safe views for one Mission attempt in creation order.
+pub fn list_permissions(db_path: str, mission_id: str, attempt_id: str) -> Vec<PermissionView> needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+    if !valid_text(mission_id, ID_LIMIT) || !valid_text(attempt_id, ID_LIMIT) {
+        fail host_blood.missions.delivery.Error.InvalidRequest
+    }
+    let db = host_blood.missions.integration.open_delivery(db_path, false)
+        ?? fail host_blood.missions.delivery.Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let installed = table_exists(mut db, "blood_worker_permissions")
+        ?? fail host_blood.missions.delivery.Error.StoreUnavailable
+    if !installed {
+        return Vec.new()
+    }
+    let rows = db.query_params(
+        "SELECT permission_id,mission_id,build_id,slice_id,attempt_id,generation,
+                project_id,mode,tool,path,args_json,status
+         FROM blood_worker_permissions
+         WHERE mission_id=? AND attempt_id=? ORDER BY sequence ASC",
+        [
+            bsqlite.OwnedVal.text(mission_id.clone()),
+            bsqlite.OwnedVal.text(attempt_id.clone()),
+        ],
+    ) ?? fail host_blood.missions.delivery.Error.StoreUnavailable
+    let views: Vec<PermissionView> = Vec.with_capacity<PermissionView>(rows.len())
+    for ordinal in 0..rows.len() {
+        let .Some(saved) = load_permission(mut db, cell_text(rows, ordinal, 0) ?? "") ?? fail host_blood.missions.delivery.Error.StoreUnavailable else {
+            fail host_blood.missions.delivery.Error.StoreUnavailable
+        }
+        let view = permission_view(mut db, move saved) ?? fail host_blood.missions.delivery.Error.StoreUnavailable
+        views.push(view)
+    }
+    views
+}
+
+/// Accept a fresh decision (`true`) or exact replay (`false`). Reusing the same
+/// Mission/request ID for another decision or identity conflicts.
+pub fn answer_permission(
+    db_path: str,
+    mission_id: str,
+    attempt_id: str,
+    permission_id: str,
+    request: PermissionDecisionRequest,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+    let decision = decision_label(request.decision)
+    if !valid_text(mission_id, ID_LIMIT)
+        || !valid_text(attempt_id, ID_LIMIT)
+        || !valid_text(permission_id, ID_LIMIT)
+        || !valid_text(request.request_id, ID_LIMIT)
+    {
+        fail host_blood.missions.delivery.Error.InvalidRequest
+    }
+    let now = (std.sys.Clock.now() / 1000000).to_i64()
+    let db = host_blood.missions.integration.open_delivery(db_path, true)
+        ?? fail host_blood.missions.delivery.Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let _ = tx.exec(PERMISSION_STORE_SCHEMA)?
+        let prior = load_answer(mut tx, mission_id.clone(), request.request_id.clone())?
+        if prior is .Some(saved) {
+            if saved.permission_id == permission_id
+                && saved.attempt_id == attempt_id
+                && saved.decision == decision
+            {
+                return false
+            }
+            fail host_blood.missions.delivery.Error.RequestIdConflict
+        }
+        let .Some(permission) = load_permission(mut tx, permission_id.clone())? else {
+            fail host_blood.missions.delivery.Error.StaleAttempt
+        }
+        if permission.mission_id != mission_id || permission.attempt_id != attempt_id {
+            fail host_blood.missions.delivery.Error.StaleAttempt
+        }
+        if !live_claim(
+            mut tx,
+            permission.mission_id.clone(),
+            permission.build_id.clone(),
+            permission.slice_id.clone(),
+            permission.attempt_id.clone(),
+            permission.generation,
+            permission.project_id.clone(),
+            permission.mode.clone(),
+        )? {
+            fail host_blood.missions.delivery.Error.StaleAttempt
+        }
+        if permission.status != "pending" {
+            fail host_blood.missions.delivery.Error.StaleAttempt
+        }
+        let next_status = if decision == "allow" { "allowed" } else { "denied" }
+        let updated = tx.exec_params(
+            "UPDATE blood_worker_permissions SET status=?,updated_ms=?
+             WHERE permission_id=? AND status='pending'",
+            [
+                bsqlite.OwnedVal.text(next_status),
+                bsqlite.OwnedVal.Int(now),
+                bsqlite.OwnedVal.text(permission_id.clone()),
+            ],
+        )?
+        if updated != 1 {
+            fail host_blood.missions.delivery.Error.StaleAttempt
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO blood_worker_permission_answers(
+                mission_id,request_id,permission_id,attempt_id,decision,created_ms)
+             VALUES(?,?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.text(request.request_id.clone()),
+                bsqlite.OwnedVal.text(permission_id.clone()),
+                bsqlite.OwnedVal.text(attempt_id.clone()),
+                bsqlite.OwnedVal.text(decision.clone()),
+                bsqlite.OwnedVal.Int(now),
+            ],
+        )?
+        true
+    }) catch {
+        host_blood.missions.delivery.Error.InvalidRequest => fail host_blood.missions.delivery.Error.InvalidRequest,
+        host_blood.missions.delivery.Error.RequestIdConflict => fail host_blood.missions.delivery.Error.RequestIdConflict,
+        host_blood.missions.delivery.Error.StaleAttempt => fail host_blood.missions.delivery.Error.StaleAttempt,
+        _ => fail host_blood.missions.delivery.Error.StoreUnavailable,
+    }
+}
+
+/// Validate the exact run/action, then apply one-shot consumption. Only the
+/// caller that atomically moves `allowed` to `consumed` observes `Allowed`.
+pub fn consume_permission(
+    db_path: str,
+    run: PermissionRun,
+    permission_id: str,
+    action: PermissionAction,
+) -> PermissionStatus needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+    let mode = mode_label(run.mode)
+    if !valid_text(permission_id, ID_LIMIT)
+        || !valid_text(run.mission_id, ID_LIMIT)
+        || !valid_text(run.build_id, ID_LIMIT)
+        || !valid_text(run.slice_id, ID_LIMIT)
+        || !valid_text(run.attempt_id, ID_LIMIT)
+        || !valid_text(run.project_id, ID_LIMIT)
+        || !valid_text(action.tool, TOOL_LIMIT)
+        || action.path.len() > PATH_LIMIT
+        || !valid_args(action.args_json)
+        || run.generation > MAX_I64
+    {
+        fail host_blood.missions.delivery.Error.InvalidRequest
+    }
+    let now = (std.sys.Clock.now() / 1000000).to_i64()
+    let db = host_blood.missions.integration.open_delivery(db_path, true)
+        ?? fail host_blood.missions.delivery.Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> PermissionStatus {
+        let _ = tx.exec(PERMISSION_STORE_SCHEMA)?
+        let .Some(saved) = load_permission(mut tx, permission_id.clone())? else {
+            fail host_blood.missions.delivery.Error.StaleAttempt
+        }
+        if saved.mission_id != run.mission_id
+            || saved.build_id != run.build_id
+            || saved.slice_id != run.slice_id
+            || saved.attempt_id != run.attempt_id
+            || saved.generation != run.generation
+            || saved.project_id != run.project_id
+            || saved.mode != mode
+            || saved.tool != action.tool
+            || saved.path != action.path
+            || saved.args_json != action.args_json
+        {
+            fail host_blood.missions.delivery.Error.StaleAttempt
+        }
+        if saved.status == "consumed" {
+            return .Consumed
+        }
+        if saved.status == "denied" {
+            return .Denied
+        }
+        let live = live_claim(
+            mut tx,
+            saved.mission_id.clone(),
+            saved.build_id.clone(),
+            saved.slice_id.clone(),
+            saved.attempt_id.clone(),
+            saved.generation,
+            saved.project_id.clone(),
+            saved.mode.clone(),
+        )?
+        if saved.status == "pending" {
+            return if live { .Pending } else { .Expired }
+        }
+        if !live {
+            return .Expired
+        }
+        let updated = tx.exec_params(
+            "UPDATE blood_worker_permissions SET status='consumed',updated_ms=?
+             WHERE permission_id=? AND status='allowed'",
+            [
+                bsqlite.OwnedVal.Int(now),
+                bsqlite.OwnedVal.text(permission_id.clone()),
+            ],
+        )?
+        if updated == 1 { .Allowed } else { .Consumed }
+    }) catch {
+        host_blood.missions.delivery.Error.InvalidRequest => fail host_blood.missions.delivery.Error.InvalidRequest,
+        host_blood.missions.delivery.Error.StaleAttempt => fail host_blood.missions.delivery.Error.StaleAttempt,
+        _ => fail host_blood.missions.delivery.Error.StoreUnavailable,
+    }
+}
+
+/// The production store functions exposed through the injectable gate.
+pub layer PermissionGate.Sqlite(db_path: str): PermissionGate needs { std.sys.Fs, std.sys.Clock } {
+    fn live(run: PermissionRun) -> bool fails { host_blood.missions.delivery.Error } {
+        let db = host_blood.missions.integration.open_delivery(db_path, false)
+            ?? fail host_blood.missions.delivery.Error.StoreUnavailable
+        defer bsqlite.Database.close(move db)
+        db.transaction(|mut tx: bsqlite.Database| -> bool {
+            live_claim(
+                mut tx, run.mission_id, run.build_id, run.slice_id, run.attempt_id,
+                run.generation, run.project_id, mode_label(run.mode),
+            )?
+        }) catch {
+            _ => fail host_blood.missions.delivery.Error.StoreUnavailable,
+        }
+    }
+
+    fn open_permission(
+        run: host_blood.workers.PermissionRun,
+        permission_id: str,
+        action: host_blood.workers.PermissionAction,
+    ) -> host_blood.workers.PermissionView fails { host_blood.missions.delivery.Error } {
+        host_blood.workers.open_permission(db_path.clone(), run, permission_id, action)?
+    }
+
+    fn consume_permission(
+        run: host_blood.workers.PermissionRun,
+        permission_id: str,
+        action: host_blood.workers.PermissionAction,
+    ) -> host_blood.workers.PermissionStatus fails { host_blood.missions.delivery.Error } {
+        host_blood.workers.consume_permission(db_path.clone(), run, permission_id, action)?
+    }
+}

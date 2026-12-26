@@ -195,9 +195,7 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
     provide { host_blood.missions.delivery.Scheduler.Sqlite(path) } {
         let claimed = host_blood.missions.delivery.Scheduler.claim_next(std.Uuid.text(attempt), host_blood.projects.onboarding.now_ms()) ?? return 0
         let .Some(claim) = claimed else { return 0 }
-        let mode = try host_blood.missions.delivery.permission_mode(path, claim.build.mission_id)
-        if !(mode is .Ok(.FullAccess)) {
-            let code = if mode.is_ok() { "unsupported_permission_mode" } else { "permission_mode_unavailable" }
+        if vibe_worker_blocker(path, claim.build.mission_id) is .Some(code) {
             return multi_finish_worker(claim, .Failed { code })
         }
         provide {

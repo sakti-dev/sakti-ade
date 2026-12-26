@@ -11,6 +11,11 @@ priv struct PermissionModeEnvelope {
 }
 
 @derive(std.Json)
+priv struct PermissionDecisionEnvelope {
+    pub body: host_blood.workers.PermissionDecisionRequest,
+}
+
+@derive(std.Json)
 priv struct RepairEnvelope {
     pub body: host_blood.missions.delivery.RepairRequest,
 }
@@ -23,6 +28,10 @@ priv fn recovery_route(route: IrohRoute, text: str) -> Option<str> needs {
     if parts.len() < 6 || parts[1] != "v1" || parts[2] != "missions" { return .None }
     let path = build_db() ?? return .None
     let mission = parts[3]
+    if (parts.len() == 7 || parts.len() == 8) && parts[4] == "workers" && parts[6] == "permissions" {
+        let permission: Option<str> = if parts.len() == 8 { .Some(parts[7].clone()) } else { .None }
+        return .Some(worker_permission_wire(path, route.method, mission, parts[5], permission, text))
+    }
     if parts.len() == 6 && parts[4] == "workers" && parts[5] == "permission-mode" {
         if route.method != "PUT" { return .Some(iroh_error(405, "method_not_allowed")) }
         let input = std.json.decode<PermissionModeEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
@@ -65,4 +74,23 @@ priv layer MultiWorkerCancellation(path: str, claim: host_blood.missions.work_sl
         if scope.mission_id != claim.build.mission_id || scope.attempt_id != claim.attempt_id { return true }
         host_blood.missions.delivery.worker_stop_requested(path, claim) ?? true
     }
+}
+
+pub fn worker_permission_wire(path: str, method: str, mission: str, attempt: str, permission: Option<str>, text: str) -> str needs {
+    std.sys.Fs, std.sys.Clock,
+} {
+    let .Some(permission_id) = permission else {
+        if method != "GET" { return iroh_error(405, "method_not_allowed") }
+        let permissions = host_blood.workers.list_permissions(path, mission, attempt) catch {
+            error => return multi_error(error),
+        }
+        return iroh_reply(200, permissions)
+    }
+    if method != "POST" { return iroh_error(405, "method_not_allowed") }
+    let input = std.json.decode<PermissionDecisionEnvelope>(text) ?? return iroh_error(400, "invalid_request")
+    let ack = host_blood.missions.delivery.RecoveryAck { request_id: input.body.request_id.clone() }
+    let fresh = host_blood.workers.answer_permission(path, mission, attempt, permission_id, input.body) catch {
+        error => return multi_error(error),
+    }
+    iroh_reply(if fresh { 202 } else { 200 }, ack)
 }
