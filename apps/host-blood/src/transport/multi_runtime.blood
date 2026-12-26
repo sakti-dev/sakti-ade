@@ -269,7 +269,7 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
         } {
             let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(worker_toolkit_scope(claim)) ?? return multi_finish_worker(claim, .Failed { code: "toolkit_unavailable" })
             let skills = host_blood.skills.Delivery.prepare(binding) ?? return multi_finish_worker(claim, .Failed { code: "skill_store_unavailable" })
-            let grant = host_blood.toolkits.codemode.role_grant(binding, 3000)
+            let grant = host_blood.toolkits.codemode.role_grant(binding, 30_000u64)
             let tools = grant.tools.clone()
             tools.push("bash")
             tools.push("workspace.edit_text")

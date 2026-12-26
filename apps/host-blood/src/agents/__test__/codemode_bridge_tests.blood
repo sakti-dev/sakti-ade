@@ -287,3 +287,86 @@ test "bridge: the default contract layer builds the script from the grant, not t
     assert body.contains("\"code\":\"return 1\"")
     assert !is_error(answered.frame)
 }
+
+priv fn bridge_grant_with_timeout(tools: Vec<str>, timeout_ms: u64, shell_allowed: bool) -> host_blood.toolkits.codemode.TurnGrant {
+    host_blood.toolkits.codemode.TurnGrant {
+        scope: bridge_scope(),
+        tools: tools.clone(),
+        timeout_ms: timeout_ms,
+        shell_allowed: shell_allowed,
+    }
+}
+
+priv fn bridge_answer_timeout(grant: host_blood.toolkits.codemode.TurnGrant, frame: str) -> str needs {
+    host_blood.toolkits.codemode.ProviderCodeMode,
+} {
+    let answered: Answered = answer(bridge_transport(), grant, empty_ledger(), frame, 1_000u64)
+    answered.frame
+}
+
+test "bridge: the discovery schema offers the optional script timeout" {
+    let answered: Answered = answer_with(true, "discovery", empty_ledger(), list_frame("24", "session-1", "bind-1"), 1_000u64)
+    assert answered.frame.contains("\"timeout_ms\":{\"type\":\"integer\"}")
+}
+
+test "bridge: requested script timeouts clamp to role bounds and the enclosing grant" {
+    provide { Granted, EchoRuntime("grant"), host_blood.toolkits.codemode.NoCancellation, std.sys.Clock.Live } {
+        let tools: Vec<str> = ["workspace.read_text"]
+        let absent: str = bridge_answer_timeout(
+            bridge_grant_with_timeout(tools.clone(), 900_000u64, false),
+            call_frame("25", "session-1", "bind-1", "{\"code\":\"return 1\"}"),
+        )
+        assert result_text(absent).contains("\"timeout_ms\":60000")
+        let null_timeout: str = bridge_answer_timeout(
+            bridge_grant_with_timeout(tools.clone(), 900_000u64, false),
+            call_frame("32", "session-1", "bind-1", "{\"code\":\"return 1\",\"timeout_ms\":null}"),
+        )
+        assert result_text(null_timeout).contains("\"timeout_ms\":60000")
+
+        let too_small: str = bridge_answer_timeout(
+            bridge_grant_with_timeout(tools.clone(), 900_000u64, false),
+            call_frame("26", "session-1", "bind-1", "{\"code\":\"return 1\",\"timeout_ms\":10}"),
+        )
+        assert result_text(too_small).contains("\"timeout_ms\":1000")
+
+        let oversized: str = bridge_answer_timeout(
+            bridge_grant_with_timeout(tools.clone(), 900_000u64, false),
+            call_frame("27", "session-1", "bind-1", "{\"code\":\"return 1\",\"timeout_ms\":900000}"),
+        )
+        assert result_text(oversized).contains("\"timeout_ms\":300000")
+
+        let bash_tools: Vec<str> = ["workspace.read_text", "bash"]
+        let shell_large: str = bridge_answer_timeout(
+            bridge_grant_with_timeout(bash_tools.clone(), 900_000u64, true),
+            call_frame("28", "session-1", "bind-1", "{\"code\":\"return 1\",\"timeout_ms\":900000}"),
+        )
+        assert result_text(shell_large).contains("\"timeout_ms\":600000")
+
+        let bounded: str = bridge_answer_timeout(
+            bridge_grant_with_timeout(tools.clone(), 1_500u64, false),
+            call_frame("29", "session-1", "bind-1", "{\"code\":\"return 1\",\"timeout_ms\":5000}"),
+        )
+        assert result_text(bounded).contains("\"timeout_ms\":1500")
+
+        let near_deadline: str = bridge_answer_timeout(
+            bridge_grant_with_timeout(tools.clone(), 500u64, false),
+            call_frame("30", "session-1", "bind-1", "{\"code\":\"return 1\",\"timeout_ms\":5000}"),
+        )
+        assert result_text(near_deadline).contains("\"timeout_ms\":500")
+    }
+}
+
+test "bridge: invalid script timeouts are refused before the ledger opens a call" {
+    let invalid: Vec<str> = [
+        "{\"code\":\"return 1\",\"timeout_ms\":\"9000\"}",
+        "{\"code\":\"return 1\",\"timeout_ms\":-1}",
+        "{\"code\":\"return 1\",\"timeout_ms\":1.5}",
+        "{\"code\":\"return 1\",\"timeout_ms\":true}",
+        "{\"code\":\"return 1\",\"timeout_ms\":1000,\"timeout_ms\":2000}",
+    ]
+    for arguments in invalid {
+        let answered: Answered = answer_with(true, "invalid", empty_ledger(), call_frame("31", "session-1", "bind-1", arguments), 1_000u64)
+        assert error_code(answered.frame) == ERR_INVALID_PARAMS
+        assert answered.ledger.spent.len() == 0u64
+    }
+}

@@ -17,9 +17,6 @@ pub struct RunConfig {
 /// One Worker turn's hard deadline, matching the Specify turn budget.
 priv const TURN_BUDGET_NS: u64 = 30000000000u64
 
-/// The Code Mode budget for Worker runtimes without shell tools.
-priv const GRANT_TIMEOUT_MS: u64 = 3000u64
-
 /// One bounded read from the provider stream.
 priv const READ_WAIT_MS: u64 = 100u64
 
@@ -217,15 +214,12 @@ priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim
         attempt_id: claim.attempt_id.clone(),
     }
     let tools = config.toolkit_tools.clone() ?? worker_tools()
-    let script_limit = if tools.contains("bash") {
-        host_blood.toolkits.workspace.DEFAULT_BASH_TIMEOUT_MS
-    } else {
-        GRANT_TIMEOUT_MS
-    }
+    let shell_allowed = host_blood.toolkits.codemode.role_shell_allowed(host_blood.toolkits.codemode.ToolkitRole.Worker)
     let grant = host_blood.toolkits.codemode.TurnGrant {
         scope: scope.clone(),
         tools,
-        timeout_ms: script_limit,
+        timeout_ms: host_blood.toolkits.codemode.script_timeout_ms(shell_allowed, .None, TURN_BUDGET_NS / 1_000_000u64),
+        shell_allowed: shell_allowed,
     }
     if host_blood.toolkits.codemode.Cancellation.requested(scope) { return .Err(.Interrupted) }
     let launched = try host_blood.agents.Adapter.start(host_blood.agents.RunRequest {
@@ -266,10 +260,11 @@ priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim
                     list_method: host_blood.agents.LIST_METHOD,
                     call_method: host_blood.agents.CALL_METHOD,
                 }
+                if host_blood.toolkits.codemode.Cancellation.requested(scope) { return .Err(.Interrupted) }
                 let elapsed = std.sys.Clock.now() - start
                 if elapsed >= TURN_BUDGET_NS { return .Err(.HarnessTimeout) }
                 let remaining_ms = (TURN_BUDGET_NS - elapsed) / 1_000_000u64
-                grant.timeout_ms = std.num.min(script_limit, remaining_ms)
+                grant.timeout_ms = host_blood.toolkits.codemode.script_timeout_ms(shell_allowed, .None, remaining_ms)
                 let result = host_blood.agents.answer(transport, grant, move ledger, frame, now_ms)
                 ledger = result.ledger
                 if !result.frame.is_empty() {

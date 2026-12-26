@@ -1,0 +1,43 @@
+namespace host_blood.toolkits.codemode
+
+priv fn dt_scope() -> RunScope {
+    RunScope { mission_id: "mission-a", attempt_id: "attempt-a" }
+}
+
+priv fn dt_binding(role: ToolkitRole) -> ToolkitBinding {
+    ToolkitBinding {
+        scope: dt_scope(),
+        role: role,
+        project_ids: ["project-a"],
+        generation: if role == .Worker { .Some(1u64) } else { .None },
+        allow_script_control: false,
+        allow_skills: false,
+    }
+}
+
+test "deadlines: role defaults and maxima match the supervisor clamp" {
+    assert script_timeout_ms(false, .None, 900_000u64) == 60_000u64
+    assert script_timeout_ms(true, .None, 900_000u64) == 120_000u64
+    assert script_timeout_ms(false, .Some(0u64), 900_000u64) == 1_000u64
+    assert script_timeout_ms(true, .Some(1u64), 900_000u64) == 1_000u64
+    assert script_timeout_ms(false, .Some(900_000u64), 900_000u64) == 300_000u64
+    assert script_timeout_ms(true, .Some(900_000u64), 900_000u64) == 600_000u64
+}
+
+test "deadlines: the enclosing turn cap wins even when the deadline is near" {
+    assert script_timeout_ms(false, .Some(60_000u64), 500u64) == 500u64
+    assert script_timeout_ms(true, .Some(900_000u64), 500u64) == 500u64
+    assert script_timeout_ms(false, .None, 250u64) == 250u64
+    assert script_timeout_ms(false, .Some(1u64), 0u64) == 0u64
+}
+
+test "deadlines: role grants carry the shell capability of their role" {
+    assert !role_shell_allowed(.Plan)
+    assert role_shell_allowed(.Specify)
+    assert role_shell_allowed(.Worker)
+    assert !role_shell_allowed(.Verify)
+    assert !role_grant(dt_binding(.Plan), 30_000u64).shell_allowed
+    assert role_grant(dt_binding(.Specify), 30_000u64).shell_allowed
+    assert role_grant(dt_binding(.Worker), 30_000u64).shell_allowed
+    assert !role_grant(dt_binding(.Verify), 30_000u64).shell_allowed
+}

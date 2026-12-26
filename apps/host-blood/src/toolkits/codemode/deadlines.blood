@@ -1,0 +1,19 @@
+namespace host_blood.toolkits.codemode
+
+/// Whether the Host role exposes shell tools, matching the Rust role matrix.
+pub fn role_shell_allowed(role: ToolkitRole) -> bool {
+    match role {
+        .Plan => false,
+        .Specify => true,
+        .Worker => true,
+        .Verify => false,
+    }
+}
+
+/// Resolve the script request against the Host's role and enclosing turn.
+pub fn script_timeout_ms(shell_allowed: bool, requested: Option<u64>, remaining_ms: u64) -> u64 {
+    let default_ms = if shell_allowed { 120_000u64 } else { 60_000u64 }
+    let maximum_ms = if shell_allowed { 600_000u64 } else { 300_000u64 }
+    let duration = std.num.clamp(requested ?? default_ms, 1_000u64, maximum_ms)
+    std.num.min(duration, remaining_ms)
+}

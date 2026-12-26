@@ -240,6 +240,7 @@ priv fn review_turn_tools(
         allow_script_control: false,
         allow_skills: false,
     }
+    let shell_allowed = host_blood.toolkits.codemode.role_shell_allowed(host_blood.toolkits.codemode.ToolkitRole.Verify)
     let grant = host_blood.toolkits.codemode.role_grant(binding, REVIEW_TOOL_TIMEOUT_MS)
     let request = host_blood.agents.RunRequest {
         request_id: input.build.build_id.clone(),
@@ -269,6 +270,10 @@ priv fn review_turn_tools(
             },
             .CodeMode(_) => return .Blocked { code: "tool_not_permitted" },
             .ProviderCall { session_id, frame } => {
+                let elapsed = std.sys.Clock.now() - start
+                if elapsed >= REVIEW_BUDGET_NS { return .Blocked { code: "harness_timeout" } }
+                let remaining_ms = (REVIEW_BUDGET_NS - elapsed) / 1_000_000u64
+                grant.timeout_ms = host_blood.toolkits.codemode.script_timeout_ms(shell_allowed, .None, remaining_ms)
                 let transport = host_blood.agents.TurnTransport {
                     session_id: session_id,
                     binding: scope.attempt_id.clone(),

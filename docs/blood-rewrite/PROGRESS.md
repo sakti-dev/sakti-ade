@@ -1241,3 +1241,9 @@ in-place starter. The parent owns the integrated E2E.
 - Plan and Mission composer permission preferences have checked starters and
   are assigned in the [Plan brief](briefs/parallel-host-parity/plan-permission.md)
   and [Mission brief](briefs/parallel-host-parity/mission-permission.md).
+- Code Mode now accepts optional ACP script timeouts, including Rust's null
+  default, and clamps them to the role and remaining Host turn budget.
+  `blood check`, 19 focused tests and `plan_to_delivery.py --toolkits` passed.
+  The headless Worker exercised a valid timeout and a negative timeout
+  refusal. One earlier run stopped on a skill read `store_unavailable`.
+  The retry passed with the same binary. Additional roles remain on the map.

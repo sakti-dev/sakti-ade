@@ -4,8 +4,9 @@ namespace host_blood.agents
 /// catalog, then runs JavaScript under a correlated provider call ID.
 ///
 /// Authority lives in [[host_blood.toolkits.codemode.TurnGrant]] and nowhere else. The
-/// provider supplies a correlation ID and script text; the binding, session,
-/// scope, catalog and timeout all come from the Host. A forged `mission_id`,
+/// provider supplies a correlation ID, script text and an optional requested
+/// timeout; the binding, session, scope, catalog and enclosing budget all come
+/// from the Host and the timeout is clamped against the role and turn. A forged `mission_id`,
 /// `attempt_id`, `scope` or `tools` member in provider arguments is refused
 /// instead of ignored, so a crafted frame cannot widen what the turn reaches.
 ///
@@ -86,7 +87,7 @@ pub enum BridgeError {
 /// One inbound frame the bridge understands.
 pub enum Inbound {
     Discover { call_id: str, session_id: str, binding: str }
-    Call { call_id: str, session_id: str, binding: str, code: str }
+    Call { call_id: str, session_id: str, binding: str, code: str, timeout_ms: Option<u64> }
     /// The pre-binding Onboarding notification: run it, send no reply.
     Notify { session_id: str, code: str }
     /// A frame that is not for this bridge: the adapter ignores it as before.
@@ -295,18 +296,38 @@ priv fn parse_call(c: std.json.Cursor, params: std.json.Cursor) -> Inbound fails
         fail .Malformed
     }
     let code: str = str_of(args, "code") ?? fail .Malformed
+    let timeout_ms: Option<u64> = .None
+    let timeout_seen = false
     let it: std.json.Cursor = args
     loop {
         match next_field(mut it) {
             .Some(field) => {
-                if !field.key_eq("code") && !field.key_eq("label") {
+                if field.key_eq("code") || field.key_eq("label") {
+                    ()
+                } else if field.key_eq("timeout_ms") {
+                    if timeout_seen {
+                        fail .Malformed
+                    }
+                    timeout_seen = true
+                    let kind: std.json.Kind = match kind_of(field.value) {
+                        .Some(value) => value,
+                        .None => fail .Malformed,
+                    }
+                    timeout_ms = match kind {
+                        .Null => .None,
+                        .Number => .Some(field.value.as_u64() catch {
+                            std.json.Bad { .. } => fail .Malformed,
+                        }),
+                        _ => fail .Malformed,
+                    }
+                } else {
                     fail .ForgedScope
                 }
             }
             .None => break,
         }
     }
-    .Call { call_id: call_id, session_id: session_id, binding: binding, code: code }
+    .Call { call_id: call_id, session_id: session_id, binding: binding, code: code, timeout_ms: timeout_ms }
 }
 
 /// Read the transport one turn advertises. A missing or mismatched version is
@@ -361,7 +382,7 @@ pub fn discovery_frame(call_id: str, tools: Vec<str>) -> str {
     } else {
         "Run JavaScript. This turn grants: ${listed}. Call api(\"group\") or api(\"name\") for signatures."
     }
-    "{\"jsonrpc\":\"2.0\",\"id\":${call_id},\"result\":{\"tools\":[{\"name\":${std.json.encode(CODEMODE_NAME)},\"description\":${std.json.encode(description)},\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"code\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"}},\"required\":[\"code\"]}}]}}"
+    "{\"jsonrpc\":\"2.0\",\"id\":${call_id},\"result\":{\"tools\":[{\"name\":${std.json.encode(CODEMODE_NAME)},\"description\":${std.json.encode(description)},\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"code\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"code\"]}}]}}"
 }
 
 /// The call answer in the same `content`/`isError` shape the Host MCP bridge
@@ -438,12 +459,12 @@ pub fn answer(t: TurnTransport, grant: host_blood.toolkits.codemode.TurnGrant, m
                 return Answered { ledger: ledger, frame: "" }
             }
             let call: host_blood.toolkits.codemode.ProviderScriptCall = host_blood.toolkits.codemode.ProviderScriptCall {
-                call_id: "legacy", code: code,
+                call_id: "legacy", code: code, timeout_ms: .None,
             }
             let _ = host_blood.toolkits.codemode.ProviderCodeMode.run(grant, call)
             Answered { ledger: ledger, frame: "" }
         }
-        .Call { call_id, session_id, binding, code } => {
+        .Call { call_id, session_id, binding, code, timeout_ms } => {
             let fenced: Result<(), BridgeError> = try fence(t, session_id, binding)
             if fenced.is_err() {
                 let error: BridgeError = match fenced {
@@ -460,7 +481,7 @@ pub fn answer(t: TurnTransport, grant: host_blood.toolkits.codemode.TurnGrant, m
                 .Err(error) => refuse(move ledger, call_id, error),
                 .Ok(_) => {
                     let call: host_blood.toolkits.codemode.ProviderScriptCall = host_blood.toolkits.codemode.ProviderScriptCall {
-                        call_id: call_id.clone(), code: code,
+                        call_id: call_id.clone(), code: code, timeout_ms: timeout_ms,
                     }
                     let reply: host_blood.toolkits.codemode.ToolReply = host_blood.toolkits.codemode.ProviderCodeMode.run(grant, call)
                     ledger.settle(call_id)
@@ -496,11 +517,13 @@ pub layer Granted: host_blood.toolkits.codemode.ProviderCodeMode needs {
             .Ok(value) => value,
             .Err(_) => return host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"unknown_tool\"}" },
         }
+        let shell_allowed: bool = grant.shell_allowed || grant.tools.contains("bash")
+        let timeout_ms: u64 = host_blood.toolkits.codemode.script_timeout_ms(shell_allowed, call.timeout_ms, grant.timeout_ms)
         let script: host_blood.toolkits.codemode.Script = host_blood.toolkits.codemode.Script {
             scope: grant.scope.clone(),
             code: call.code.clone(),
             tools: catalog.tools,
-            timeout_ms: grant.timeout_ms,
+            timeout_ms: timeout_ms,
         }
         let report: host_blood.toolkits.codemode.RunReport = host_blood.toolkits.codemode.run_one(script)
         match report.status {

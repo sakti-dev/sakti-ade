@@ -90,16 +90,17 @@ pub fn role_grant(binding: ToolkitBinding, timeout_ms: u64) -> TurnGrant {
     let allow_script_control = binding.allow_script_control
     let allow_skills = binding.allow_skills
     let project_ids = binding.project_ids.clone()
+    let shell_allowed = role_shell_allowed(role)
     if !binding_shape_valid(
         scope.mission_id,
         scope.attempt_id,
         role,
         project_ids.view_of(),
     ) {
-        return TurnGrant { scope, tools: [], timeout_ms }
+        return TurnGrant { scope, tools: [], timeout_ms, shell_allowed }
     }
     if role == .Worker && generation is .None {
-        return TurnGrant { scope, tools: [], timeout_ms }
+        return TurnGrant { scope, tools: [], timeout_ms, shell_allowed }
     }
     let tools = role_tool_names(role)
     if allow_skills && role_has_skills(role) {
@@ -108,7 +109,7 @@ pub fn role_grant(binding: ToolkitBinding, timeout_ms: u64) -> TurnGrant {
     if allow_script_control && role == .Worker {
         tools.push("manage_script")
     }
-    TurnGrant { scope, tools, timeout_ms }
+    TurnGrant { scope, tools, timeout_ms, shell_allowed }
 }
 
 /// Refuse a Project the binding does not include and any script control that

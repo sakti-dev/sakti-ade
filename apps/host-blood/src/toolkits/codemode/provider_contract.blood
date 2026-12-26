@@ -5,12 +5,14 @@ pub struct TurnGrant {
     pub scope: RunScope,
     pub tools: Vec<str>,
     pub timeout_ms: u64,
+    pub shell_allowed: bool = false,
 }
 
 @derive(std.Json)
 pub struct ProviderScriptCall {
     pub call_id: str,
     pub code: str,
+    pub timeout_ms: Option<u64> = .None,
 }
 
 /// The bridge takes scope and catalog from the grant. Provider arguments

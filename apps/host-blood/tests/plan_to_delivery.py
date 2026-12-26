@@ -140,7 +140,7 @@ for line in sys.stdin:
                     ):
                         send({"method": transport["call"], "id": number, "params": {
                             "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
-                            "name": "sakti_codemode", "arguments": {"code": source},
+                            "name": "sakti_codemode", "arguments": {"code": source, "timeout_ms": 120000},
                         }})
                         result = json.loads(sys.stdin.readline())
                         assert result["id"] == number and result["result"]["isError"] == denied_call, result
@@ -151,6 +151,12 @@ for line in sys.stdin:
                         assert time.monotonic() < deadline, "own Project script never ran"
                         time.sleep(0.02)
                     (root / "toolkit-worker-ok").touch()
+                    send({"method": transport["call"], "id": 53, "params": {
+                        "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
+                        "name": "sakti_codemode", "arguments": {"code": "return true;", "timeout_ms": -1},
+                    }})
+                    invalid = json.loads(sys.stdin.readline())
+                    assert invalid["id"] == 53 and invalid["error"]["code"] == -32602, invalid
                 args = json.dumps({"project": project, "path": "RESULT.md", "text": deliverable + "\n"})
                 code = ""
                 if deliverable == "acceptance-slice":

@@ -34,10 +34,12 @@ priv fn drive_exploration(request_id: str, context: str, binding: str) -> i32 ne
         _ => return -1,
     }
     let .Running(run) = started else { return 1 }
+    let shell_allowed = host_blood.toolkits.codemode.role_shell_allowed(host_blood.toolkits.codemode.ToolkitRole.Plan)
     let grant = host_blood.toolkits.codemode.TurnGrant {
         scope: host_blood.toolkits.codemode.RunScope { mission_id: request_id.clone(), attempt_id: request_id.clone() },
         tools: ["workspace.read_text", "workspace.search_text", "read_skill"],
-        timeout_ms: 3000,
+        timeout_ms: host_blood.toolkits.codemode.script_timeout_ms(shell_allowed, .None, 30_000u64),
+        shell_allowed: shell_allowed,
     }
     let ledger = host_blood.agents.empty_ledger()
     let start = std.sys.Clock.now()
@@ -57,6 +59,13 @@ priv fn drive_exploration(request_id: str, context: str, binding: str) -> i32 ne
             },
         }
         if update is .ProviderCall { session_id, frame } {
+            let elapsed = std.sys.Clock.now() - start
+            if elapsed >= 30000000000u64 {
+                let result = host_blood.plan.finish_run(run, .Failed { code: .HarnessTimeout })
+                return if result is .Unavailable { -1 } else { 1 }
+            }
+            let remaining_ms = (30000000000u64 - elapsed) / 1_000_000u64
+            grant.timeout_ms = host_blood.toolkits.codemode.script_timeout_ms(shell_allowed, .None, remaining_ms)
             let transport = host_blood.agents.TurnTransport {
                 session_id: session_id.clone(), binding: binding.clone(), version: host_blood.agents.TRANSPORT_VERSION,
                 list_method: host_blood.agents.LIST_METHOD, call_method: host_blood.agents.CALL_METHOD,

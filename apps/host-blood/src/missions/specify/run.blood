@@ -316,7 +316,12 @@ priv fn run_agent(job: QueuedJob, turn: TurnRecord, binding: str, context: Optio
         ["workspace.read_text", "workspace.search_text", "workspace.write_text", "specify.propose", "read_skill",
          "workspace.edit_text", "workspace.apply_patch"]
     }
-    let grant = host_blood.toolkits.codemode.TurnGrant { scope, tools, timeout_ms: 3000 }
+    let shell_allowed = host_blood.toolkits.codemode.role_shell_allowed(host_blood.toolkits.codemode.ToolkitRole.Specify)
+    let grant = host_blood.toolkits.codemode.TurnGrant {
+        scope, tools,
+        timeout_ms: host_blood.toolkits.codemode.script_timeout_ms(shell_allowed, .None, 30_000u64),
+        shell_allowed: shell_allowed,
+    }
     let text = match context {
         .Some(value) => "${value}\n\nUser request:\n${turn.text}",
         .None => "${turn.text}${required}",
@@ -340,6 +345,10 @@ priv fn run_agent(job: QueuedJob, turn: TurnRecord, binding: str, context: Optio
             .TextDelta(delta) => Store.append(job.mission_id, job.turn_id, delta, now_ms) ?? return .Failed { code: "harness_failed" },
             .CodeMode(_) => return .Failed { code: "harness_failed" },
             .ProviderCall { session_id, frame } => {
+                let elapsed = std.sys.Clock.now() - start
+                if elapsed >= 30000000000u64 { return .Failed { code: "harness_timeout" } }
+                let remaining_ms = (30000000000u64 - elapsed) / 1_000_000u64
+                grant.timeout_ms = host_blood.toolkits.codemode.script_timeout_ms(shell_allowed, .None, remaining_ms)
                 let transport = host_blood.agents.TurnTransport {
                     session_id, binding: binding.clone(), version: host_blood.agents.TRANSPORT_VERSION,
                     list_method: host_blood.agents.LIST_METHOD, call_method: host_blood.agents.CALL_METHOD,
