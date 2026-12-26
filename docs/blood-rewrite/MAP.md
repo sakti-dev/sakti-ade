@@ -75,13 +75,16 @@ entries record their results at the time of the wave.
   Merge repair. Audit state transitions and idempotent replay
   against the Rust routes before scheduling these implementation lanes.
 - [ ] Retry a failed integration inherited directly from a
-  Rust-written `wi_current` row. The current retry command operates
-  on Blood-owned single- and multi-Project integration state.
-  Verify adoption and retry with the original attempt and Git pins.
+  Rust-written `wi_current` row. Verify the retry keeps the original
+  attempt and Git pins. Preserve other slices, their dependencies and
+  integrated receipts when adopting a multi-slice Build, and verify
+  exact replay after restarting the Host.
 - [ ] Inherit captured Specification references and verification-check
   snapshots on a later Markdown-only revision. Verify that a plain
   save preserves the prior evidence and an explicit empty reference
-  list clears it through the referenced-revision route.
+  list clears it through the referenced-revision route. Verify that
+  deliverables cannot refer to missing evidence and that snapshot
+  errors match Rust without writing a revision or receipt.
 - [ ] Plan and Mission composer permission settings and Code Mode
   approval decisions outside Worker tool dispatch. Verify mode
   persistence, role scope, stale approval refusal and exact replay.
@@ -92,8 +95,10 @@ entries record their results at the time of the wave.
 - [ ] Production provider adapters, installation/probe, managed
   credentials and native session recovery. Verify fake-provider
   startup and persistence before requiring any external credentials.
-- [ ] Skills catalog and live Project skill inventory. Verify public
-  list/search and installation with an injected disposable source.
+- [ ] Skills catalog and live Project skill inventory. Public Catalog
+  list/search and source detail passed Iroh acceptance with disposable
+  commands. Verify canonical managed install and enablement with an injected
+  source, the live Project inventory, and upstream connectivity.
 - [ ] Full Toolkit parity is the next wave after Mission Commands.
   Use the Rust role declarations and dispatch paths as the inventory.
   Track each tool through discovery, role grant, execution, persisted
@@ -119,6 +124,9 @@ entries record their results at the time of the wave.
     operations with fake ACP. Wire live approval waiters, session
     consent and durable mode changes. Extend overflow publication
     beyond Full Access Worker results and verify crash cleanup.
+    Match Rust's role-specific Code Mode default and maximum deadlines,
+    including an explicitly requested script timeout and its interaction
+    with the enclosing Worker turn and cancellation.
   - [ ] Leader and subagent tools, Worker observation, activity and
     snapshots. Include `list_missions`, `get_mission`,
     `orchestration_status`, `message_worker`, `manage_work_slice`,

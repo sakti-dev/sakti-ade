@@ -681,9 +681,12 @@ return first;
         assert review["paths"] == ["README.md"] and not review["confirmed"], review
         assert review["summary"] == "Setup README", review
         git_view = expect(call(payload("GET", f"{mission_path}/git")), 200)
-        staged = git_view["projects"][0]["changes"]["staged"]
-        [readme] = [entry for entry in staged["entries"] if entry["path"] == "README.md"]
-        assert "+reviewed setup" in readme["content"]["patch"], staged
+        changes = git_view["projects"][0]["changes"]
+        assert changes["staged"]["entries"] == [], git_view
+        matches = [entry for entry in changes["unstaged"]["entries"] if entry["path"] == "README.md"]
+        assert len(matches) == 1, git_view
+        [readme] = matches
+        assert "+reviewed setup" in readme["content"]["patch"], git_view
         activity = expect(call(payload("GET", f"/v1/chat-stream/onboarding/{mission}")), 200)
         assert activity["cursor"] == last["seq"]
         expect(post("complete", attempt=second_id), 409)

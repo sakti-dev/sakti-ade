@@ -80,6 +80,10 @@ metadata. A Verify turn with pinned CodeDB has the same transport metadata
 as a Worker or Specify turn. Exercise the expected tool on that turn and
 assert a marker in the outer Iroh harness so a tool-free fallback cannot
 silently satisfy the test.
+An Onboarding review snapshots the draft through a temporary Git index.
+For a file edited directly in the draft, assert its patch in the live
+workspace's `unstaged.entries` and verify the actual staged entries stay
+empty. Check the reviewed proposal through the Onboarding route.
 
 ## Isolate a failure before rebuilding
 

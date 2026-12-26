@@ -1227,3 +1227,8 @@ in-place starter. The parent owns the integrated E2E.
 - Code Mode deadline parity has a checked in-place policy draft and a
   [worker brief](briefs/parallel-host-parity/codemode-timeouts.md). It is
   in progress alongside canonical Specification and Integration adoption.
+- Managed Skills compatibility is assigned in the [API brief](briefs/parallel-host-parity/skill-management.md).
+  The canonical install path has a checked in-place draft.
+- The broader `projects_parity.py` suite passed after correcting the
+  Onboarding fixture to inspect the patch in `unstaged.entries`. Both Hosts
+  stage the review with a temporary index, leaving the Worktree index empty.
