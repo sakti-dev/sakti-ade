@@ -1,0 +1,102 @@
+namespace host_blood.plan
+
+pub const PLAN_CANCEL_SQLITE_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS blood_plan_cancellations (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    turn_request_id TEXT NOT NULL REFERENCES plan_turns(request_id),
+    created_ms INTEGER NOT NULL
+);
+"""
+
+/// Cancel one running Plan turn and its matching Exploration, if any.
+///
+/// Returns `true` for a fresh cancellation and `false` for an exact replay of
+/// the same request ID and target turn. A receipt reused for another target is
+/// a conflict, and replay is checked before the target's running state so a
+/// completed cancellation still answers its original request. The receipt,
+/// terminal Plan row, matching Exploration row when present, and one terminal
+/// journal event commit atomically. The terminal rows keep the existing
+/// `host_interrupted` vocabulary required by Reylo; the receipt records that
+/// this interruption was an explicit cancel.
+pub fn cancel_plan_turn(path: str, turn_request_id: str, request: PlanCancelRequest, ts_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { PlanCancelError } {
+    let .Some(request_id) = request_uuid(request.request_id) else {
+        fail .InvalidRequest
+    }
+    let .Some(turn_id) = request_uuid(turn_request_id) else {
+        fail .InvalidRequest
+    }
+    plan_require_existing(path) catch { _ => fail .StoreUnavailable }
+    let db = bsqlite.Database.open_rw(path) ?? fail .StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let existing = tx.query_params(
+            "SELECT turn_request_id FROM blood_plan_cancellations WHERE request_id = ?",
+            [bsqlite.OwnedVal.text(request_id)],
+        )?
+        if !existing.is_empty() {
+            let receipt_turn = cancel_text_cell(existing, 0, 0)?
+            if receipt_turn != turn_id {
+                fail .RequestIdConflict
+            }
+            return false
+        }
+        let target = tx.query_params(
+            "SELECT status FROM plan_turns WHERE request_id = ?",
+            [bsqlite.OwnedVal.text(turn_id)],
+        )?
+        if target.is_empty() {
+            fail .UnknownTurn
+        }
+        let status = cancel_text_cell(target, 0, 0)?
+        if status != "running" {
+            fail .StaleTurn
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO blood_plan_cancellations (request_id, turn_request_id, created_ms) VALUES (?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(request_id),
+                bsqlite.OwnedVal.text(turn_id),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            ],
+        )?
+        let updated = tx.exec_params(
+            "UPDATE plan_turns SET status = 'interrupted', error_code = 'host_interrupted', error_project_id = NULL WHERE request_id = ? AND status = 'running'",
+            [bsqlite.OwnedVal.text(turn_id)],
+        )?
+        if updated != 1 {
+            fail .StaleTurn
+        }
+        cancel_exploration(mut tx, turn_id)?
+        plan_append_journal(mut tx, turn_id, ts_ms, host_blood.conversations.JournalEvent.TurnFinished {
+            status: "interrupted",
+            error: .Some("host_interrupted"),
+        }) catch { _ => fail .StoreUnavailable }
+        true
+    }) catch {
+        PlanCancelError.InvalidRequest => fail .InvalidRequest,
+        PlanCancelError.UnknownTurn => fail .UnknownTurn,
+        PlanCancelError.StaleTurn => fail .StaleTurn,
+        PlanCancelError.RequestIdConflict => fail .RequestIdConflict,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+/// End the matching Exploration row when its adopted Host table has one.
+priv fn cancel_exploration(mut db: bsqlite.Database, request_id: str) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = db.query(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'explorations'",
+    )?
+    if table.is_empty() {
+        return
+    }
+    let _ = db.exec_params(
+        "UPDATE explorations SET status = 'interrupted', error_code = 'host_interrupted', error_project_id = NULL WHERE request_id = ?",
+        [bsqlite.OwnedVal.text(request_id)],
+    )?
+}
+
+priv fn cancel_text_cell(rows: bsqlite.RowSet, index: u64, column: u64) -> str fails { PlanCancelError } {
+    let .Some(cell) = rows.cell(index, column) else { fail .StoreUnavailable }
+    let .Some(text) = cell.as_str() else { fail .StoreUnavailable }
+    text.clone()
+}

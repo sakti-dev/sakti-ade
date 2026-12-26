@@ -8,6 +8,7 @@ pub struct Submission {
     pub agent_selection: Option<host_blood.agents.Selection> = .None,
 }
 
+@derive(std.Json)
 pub struct ProjectScope {
     pub project_id: str,
     pub name: str,
@@ -36,6 +37,7 @@ pub struct Turn {
     pub assistant_text: str,
     pub project_scope: Vec<ProjectScope>,
     pub effective_selection: host_blood.agents.Selection,
+    pub exploration_id: Option<str> = .None,
     /// None while running. A terminal outcome is immutable.
     pub terminal: Option<Terminal>,
 }

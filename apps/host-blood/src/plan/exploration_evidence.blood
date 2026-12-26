@@ -1,0 +1,593 @@
+namespace host_blood.plan
+
+/// Round-robin byte grants. A short participant releases its unused share.
+priv fn fair_shares(wanted: [u64], budget: u64) -> Vec<u64> {
+    let remaining = budget
+    let shares: Vec<u64> = []
+    while shares.len() < wanted.len() { shares.push(0) }
+    loop {
+        let before = remaining
+        for index in 0..wanted.len() {
+            let grant = std.num.min(std.num.min(wanted[index] - shares[index], 1024), remaining)
+            shares[index] += grant
+            remaining -= grant
+        }
+        if remaining == 0 || before == remaining { return shares }
+    }
+}
+
+/// The stable wire code a dispatcher puts in a failed tool result.
+pub fn EvidenceError.code(error: EvidenceError) -> str {
+    match error {
+        .UnknownProject => "unknown_project",
+        .InvalidPath => "invalid_path",
+        .Unavailable => "unavailable",
+        .LimitExceeded => "limit_exceeded",
+    }
+}
+
+/// Git evidence keeps the Rust projects::git bounds and the Explore excerpt budgets.
+priv const EV_GIT_TIMEOUT_NS: u64 = 8000000000
+priv const EV_MAX_PATH_BYTES: u64 = 1024
+priv const EV_MAX_QUERY_BYTES: u64 = 4096
+priv const EV_MAX_BLOB: u64 = 32768
+priv const EV_MAX_TREE_BYTES: u64 = 4194304
+priv const EV_MAX_INSPECTED: u64 = 512
+priv const EV_MAX_MATCHES: u64 = 1024
+priv const EV_MAX_SEARCH_ROWS: u64 = 4096
+priv const EV_FILES_PER_PROJECT: u64 = 4
+priv const EV_PROJECT_BYTES: u64 = 16384
+priv const EV_TOTAL_BYTES: u64 = 65536
+
+/// One parsed `ls-tree -l -z` record for a blob.
+priv struct TreeEntry {
+    pub mode: str,
+    pub kind: str,
+    pub oid: str,
+    pub size: u64,
+    pub path: str,
+}
+
+/// One projected excerpt before the byte budget is applied.
+priv struct ExcerptFile {
+    pub path: str,
+    pub text: str,
+}
+
+/// One Project's candidate files under its pinned commit.
+priv struct ProjectFiles {
+    pub pin: EvidencePin,
+    pub files: Vec<ExcerptFile>,
+}
+
+/// Result of reading one pinned blob: unavailable Git state, non-text content, or text.
+priv enum BlobRead {
+    Unavailable,
+    Invalid,
+    Text(str),
+}
+
+/// Child process output with the limit flag kept so a tree inventory can accept a prefix.
+priv struct GitOutput {
+    pub data: Vec<u8>,
+    pub truncated: bool,
+}
+
+/// Read-only evidence over private pinned checkout identities.
+///
+/// Every method verifies the saved root and common directory before touching the object
+/// database. Git runs against the pinned object store, never the worktree, with fixed
+/// global guards and a replaced environment. Only full tree object IDs and validated
+/// paths reach Git; the commit and path stay separate positional arguments.
+pub layer ExplorationEvidence.Git(pins: Vec<EvidencePin>): ExplorationEvidence needs {
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+} {
+    fn excerpts() -> Vec<EvidenceExcerpt> fails { EvidenceError } {
+        let .Some(program) = ev_git_program() else { fail .Unavailable }
+        let selected: Vec<ProjectFiles> = []
+        for pin in pins.view_of() {
+            if !ev_verify_pin(program, pin) { fail .Unavailable }
+            let files = ev_select_files(program, pin)?
+            selected.push(ProjectFiles { pin: ev_clone_pin(pin), files })
+        }
+        let wanted: Vec<u64> = []
+        for project in selected.view_of() {
+            let total = 0u64
+            for file in project.files.view_of() { total += file.text.len() }
+            wanted.push(std.num.min(total, EV_PROJECT_BYTES))
+        }
+        let budgets = fair_shares(wanted, EV_TOTAL_BYTES)
+        let result: Vec<EvidenceExcerpt> = []
+        for index in 0..selected.len() {
+            let lengths: Vec<u64> = []
+            for file in selected[index].files.view_of() { lengths.push(file.text.len()) }
+            let grants = fair_shares(lengths, budgets[index])
+            for file_index in 0..selected[index].files.len() {
+                let text = selected[index].files[file_index].text.clone()
+                let grant = std.num.min(grants[file_index], text.len())
+                let end = text.floor_char_boundary(grant)
+                let cut = text[0..end].clone()
+                if cut.trim().is_empty() { continue }
+                result.push(EvidenceExcerpt {
+                    project_id: selected[index].pin.project_id.clone(),
+                    name: selected[index].pin.name.clone(),
+                    commit: selected[index].pin.commit.clone(),
+                    path: selected[index].files[file_index].path.clone(),
+                    text: cut,
+                })
+            }
+        }
+        result
+    }
+
+    fn read(project_id: str, path: str) -> str fails { EvidenceError } {
+        let .Some(pin) = ev_find_pin(pins, project_id) else { fail .UnknownProject }
+        let .Some(cleaned) = ev_relative_path(path) else { fail .InvalidPath }
+        let .Some(program) = ev_git_program() else { fail .Unavailable }
+        if !ev_verify_pin(program, pin) { fail .Unavailable }
+        let raw = ev_git_dir(program, pin, ["ls-tree", "-l", "-z", pin.commit.clone(), "--", cleaned.clone()], 16384u64, false) ?? fail .Unavailable
+        let entries = ev_parse_tree(raw.data)
+        let found: Vec<TreeEntry> = []
+        for entry in entries.view_of() {
+            if entry.path == cleaned { found.push(TreeEntry { mode: entry.mode.clone(), kind: entry.kind.clone(), oid: entry.oid.clone(), size: entry.size, path: entry.path.clone() }) }
+        }
+        if found.len() != 1 { fail .InvalidPath }
+        let entry = found[0].clone()
+        if entry.kind != "blob" || !ev_regular_mode(entry.mode) { fail .InvalidPath }
+        if entry.size > EV_MAX_BLOB { fail .LimitExceeded }
+        match ev_blob_text(program, pin, entry) {
+            .Text(text) => text,
+            .Invalid => fail .InvalidPath,
+            .Unavailable => fail .Unavailable,
+        }
+    }
+
+    fn search(project_id: str, query: str) -> Vec<str> fails { EvidenceError } {
+        let .Some(pin) = ev_find_pin(pins, project_id) else { fail .UnknownProject }
+        if query.is_empty() || query.len() > EV_MAX_QUERY_BYTES || ev_has_control(query) {
+            fail .InvalidPath
+        }
+        let .Some(program) = ev_git_program() else { fail .Unavailable }
+        if !ev_verify_pin(program, pin) { fail .Unavailable }
+        let raw = ev_git_dir(program, pin, ["ls-tree", "-rzl", "--full-tree", pin.commit.clone()], EV_MAX_TREE_BYTES, true) ?? fail .Unavailable
+        let entries = ev_parse_tree(raw.data)
+        let paths: Vec<str> = []
+        let rows = 0u64
+        for entry in entries.view_of() {
+            if entry.kind != "blob" || !ev_regular_mode(entry.mode) { continue }
+            rows += 1u64
+            if rows > EV_MAX_SEARCH_ROWS { fail .LimitExceeded }
+            if !entry.path.contains(query) { continue }
+            if entry.size > EV_MAX_BLOB { continue }
+            let .Some(cleaned) = ev_relative_path(entry.path) else { continue }
+            if cleaned != entry.path { continue }
+            match ev_blob_text(program, pin, entry) {
+                .Text(_) => {
+                    if paths.len() >= EV_MAX_MATCHES { fail .LimitExceeded }
+                    paths.push(cleaned)
+                },
+                .Invalid => continue,
+                .Unavailable => fail .Unavailable,
+            }
+        }
+        paths.sort()
+        paths
+    }
+}
+
+/// Read-only workspace evidence tools. The private pin list and the parent's run grant are the
+/// whole scope; there is no write capability and no transport state here.
+pub layer ExplorationTools: host_blood.toolkits.codemode.ToolDispatcher needs { ExplorationEvidence } {
+    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
+        match call.name {
+            "workspace.read_text" => {
+                let input = std.json.decode<EvidenceFileArgs>(call.args_json) ?? return ev_refused("invalid_request")
+                let text = ExplorationEvidence.read(input.project, input.path.clone()) catch {
+                    error => return ev_refused(EvidenceError.code(error)),
+                }
+                ev_ok("{\"path\":${std.json.encode(input.path)},\"bytes\":${text.len()},\"text\":${std.json.encode(text)}}")
+            },
+            "workspace.search_text" => {
+                let input = std.json.decode<EvidenceSearchArgs>(call.args_json) ?? return ev_refused("invalid_request")
+                let paths = ExplorationEvidence.search(input.project, input.query) catch {
+                    error => return ev_refused(EvidenceError.code(error)),
+                }
+                ev_ok("{\"paths\":${std.json.encode(paths)}}")
+            },
+            _ => ev_refused("unknown_tool"),
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct EvidenceFileArgs {
+    pub project: str,
+    pub path: str,
+}
+
+@derive(std.Json)
+priv struct EvidenceSearchArgs {
+    pub project: str,
+    pub query: str,
+}
+
+priv fn ev_ok(value: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply { ok: true, result_json: value.clone() }
+}
+
+priv fn ev_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":${std.json.encode(code)}}" }
+}
+
+priv fn ev_clone_pin(pin: EvidencePin) -> EvidencePin {
+    EvidencePin {
+        project_id: pin.project_id.clone(),
+        name: pin.name.clone(),
+        root: pin.root.clone(),
+        common_dir: pin.common_dir.clone(),
+        commit: pin.commit.clone(),
+    }
+}
+
+priv fn ev_clone_entry(entry: TreeEntry) -> TreeEntry {
+    TreeEntry {
+        mode: entry.mode.clone(),
+        kind: entry.kind.clone(),
+        oid: entry.oid.clone(),
+        size: entry.size,
+        path: entry.path.clone(),
+    }
+}
+
+priv fn ev_find_pin(pins: Vec<EvidencePin>, project_id: str) -> Option<EvidencePin> {
+    for pin in pins.view_of() {
+        if pin.project_id == project_id { return .Some(ev_clone_pin(pin)) }
+    }
+    .None
+}
+
+/// A safe relative path spelling with plain components only.
+priv fn ev_relative_path(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.len() > EV_MAX_PATH_BYTES || std.path.is_abs(raw) || ev_has_control(raw) {
+        return .None
+    }
+    let parts: Vec<str> = []
+    for part in raw.split("/") {
+        if part.is_empty() || part == "." || part == ".." || part == ".git" || ev_has_backslash(part) {
+            return .None
+        }
+        parts.push(part.clone())
+    }
+    if parts.is_empty() { return .None }
+    .Some(std.text.join(parts, "/"))
+}
+
+priv fn ev_has_backslash(text: str) -> bool {
+    for index in 0..text.len() {
+        if text.byte(index) == 92u8 { return true }
+    }
+    false
+}
+
+priv fn ev_has_control(text: str) -> bool {
+    for scalar in text.chars() {
+        if ev_control_scalar(scalar) { return true }
+    }
+    false
+}
+
+priv fn ev_control_scalar(scalar: u32) -> bool {
+    scalar <= 31u32 || (scalar >= 127u32 && scalar <= 159u32)
+}
+
+priv fn ev_regular_mode(mode: str) -> bool {
+    mode == "100644" || mode == "100755"
+}
+
+/// The first regular `git` on an absolute `PATH` entry, matching the Project resolver.
+priv fn ev_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? return .None
+    for dir in std.path.split_paths(path) {
+        if std.path.is_abs(dir) {
+            let candidate = std.path.join(dir, "git")
+            let resolved = std.path.resolve(candidate) ?? continue
+            let stat = std.sys.Fs.lstat(resolved) ?? continue
+            if stat.kind is .File { return .Some(candidate) }
+        }
+    }
+    .None
+}
+
+/// Global Git guards shared by every evidence child.
+priv fn ev_git_guard(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "--no-lazy-fetch")
+    std.sys.arg(mut cmd, "--no-replace-objects")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.allow=never")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "maintenance.auto=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "gc.auto=0")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "submodule.recurse=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.quotePath=false")
+    std.sys.arg(mut cmd, "--literal-pathspecs")
+}
+
+priv fn ev_git_environment() -> Vec<str> {
+    let entries: Vec<str> = []
+    entries.push("LC_ALL=C")
+    entries.push("PATH=/dev/null")
+    entries.push("GIT_EXEC_PATH=/dev/null")
+    entries.push("GIT_CONFIG_NOSYSTEM=1")
+    entries.push("GIT_CONFIG_GLOBAL=/dev/null")
+    entries.push("GIT_ATTR_NOSYSTEM=1")
+    entries.push("GIT_OPTIONAL_LOCKS=0")
+    entries.push("GIT_ALLOW_PROTOCOL=")
+    entries.push("GIT_TERMINAL_PROMPT=0")
+    entries.push("GIT_NO_LAZY_FETCH=1")
+    entries.push("GIT_NO_REPLACE_OBJECTS=1")
+    entries
+}
+
+/// Verify the private pin still names the same canonical checkout and common directory.
+priv fn ev_verify_pin(program: str, pin: EvidencePin) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if !valid_commit_id(pin.commit) { return false }
+    if !std.path.is_abs(pin.root) || !std.path.is_abs(pin.common_dir) { return false }
+    let root = std.path.resolve(pin.root) ?? return false
+    let common = std.path.resolve(pin.common_dir) ?? return false
+    if root != pin.root || common != pin.common_dir { return false }
+    let root_stat = std.sys.Fs.lstat(root) ?? return false
+    if root_stat.kind != .Dir { return false }
+    let common_stat = std.sys.Fs.lstat(common) ?? return false
+    if common_stat.kind != .Dir { return false }
+    let .Some(top_text) = ev_git_in(program, pin.root, ["rev-parse", "--path-format=absolute", "--show-toplevel"], 4096u64) else { return false }
+    let .Some(top_line) = ev_without_newline(top_text) else { return false }
+    let top = std.path.resolve(top_line) ?? return false
+    if top != pin.root { return false }
+    let .Some(common_text) = ev_git_in(program, pin.root, ["rev-parse", "--path-format=absolute", "--git-common-dir"], 4096u64) else { return false }
+    let .Some(common_line) = ev_without_newline(common_text) else { return false }
+    let current_common = std.path.resolve(common_line) ?? return false
+    current_common == pin.common_dir
+}
+
+priv fn ev_without_newline(text: str) -> Option<str> {
+    if !text.ends_with("\n") { return .None }
+    let end = text.len() - 1
+    .Some(text[0..end].clone())
+}
+
+/// Run one guarded query in a worktree with fixed arguments.
+priv fn ev_git_in(program: str, where: str, args: [str], limit: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    ev_git_guard(mut cmd)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, where)
+    for index in 0..args.len() { std.sys.arg(mut cmd, args[index]) }
+    cmd.env = .Some(ev_git_environment())
+    std.sys.timeout(mut cmd, EV_GIT_TIMEOUT_NS)
+    let out = std.sys.run_bytes(cmd, limit) ?? return .None
+    if out.timed_out || out.truncated || out.spawn.is_some() { return .None }
+    let succeeded = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !succeeded { return .None }
+    let text = std.text.from_utf8_slice(out.stdout.view_of()) ?? return .None
+    .Some(text)
+}
+
+/// Run one guarded Git call against the pinned common directory only.
+priv fn ev_git_dir(program: str, pin: EvidencePin, args: [str], limit: u64, allow_prefix: bool) -> Option<GitOutput> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    ev_git_guard(mut cmd)
+    std.sys.arg(mut cmd, "--git-dir")
+    std.sys.arg(mut cmd, pin.common_dir)
+    for index in 0..args.len() { std.sys.arg(mut cmd, args[index]) }
+    cmd.env = .Some(ev_git_environment())
+    std.sys.timeout(mut cmd, EV_GIT_TIMEOUT_NS)
+    let out = std.sys.run_bytes(cmd, limit) ?? return .None
+    if out.timed_out || out.spawn.is_some() { return .None }
+    if out.truncated && !allow_prefix { return .None }
+    let succeeded = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !succeeded && !(allow_prefix && out.truncated && !out.stdout.is_empty()) { return .None }
+    .Some(GitOutput { data: out.stdout, truncated: out.truncated })
+}
+
+/// Decode all complete NUL-terminated `ls-tree -l -z` records.
+priv fn ev_parse_tree(data: [u8]) -> Vec<TreeEntry> {
+    let entries: Vec<TreeEntry> = []
+    let start = 0u64
+    let index = 0u64
+    while index < data.len() {
+        if data[index] == 0u8 {
+            if index > start {
+                let record = data[start..index]
+                match ev_parse_record(record) {
+                    .Some(entry) => entries.push(entry),
+                    .None => (),
+                }
+            }
+            start = index + 1u64
+        }
+        index += 1u64
+    }
+    entries
+}
+
+priv fn ev_parse_record(record: [u8]) -> Option<TreeEntry> {
+    let tab = 0u64
+    let has_tab = false
+    while tab < record.len() {
+        if record[tab] == 9u8 {
+            has_tab = true
+            break
+        }
+        tab += 1u64
+    }
+    if !has_tab { return .None }
+    let meta = ev_meta_tokens(record[0..tab])
+    if meta.len() != 4 { return .None }
+    let mode = meta[0].clone()
+    let kind = meta[1].clone()
+    let oid = meta[2].clone()
+    let size_text = meta[3].clone()
+    if kind != "blob" || !valid_commit_id(oid) { return .None }
+    let size = std.num.parse_u64(size_text) ?? return .None
+    let path = match try std.text.from_utf8_slice(record[tab + 1u64..record.len()]) {
+        .Ok(text) => text.clone(),
+        .Err(_) => return .None,
+    }
+    if path.is_empty() { return .None }
+    .Some(TreeEntry { mode, kind, oid, size, path })
+}
+
+priv fn ev_meta_tokens(meta: [u8]) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let index = 0u64
+    while index < meta.len() {
+        while index < meta.len() && (meta[index] == 32u8 || meta[index] == 9u8) { index += 1u64 }
+        if index >= meta.len() { break }
+        let start = index
+        while index < meta.len() && meta[index] != 32u8 && meta[index] != 9u8 { index += 1u64 }
+        match try std.text.from_utf8_slice(meta[start..index]) {
+            .Ok(token) => tokens.push(token.clone()),
+            .Err(_) => return [],
+        }
+    }
+    tokens
+}
+
+/// Inspect the object type and size in the pinned object store, then read its text.
+priv fn ev_blob_text(program: str, pin: EvidencePin, entry: TreeEntry) -> BlobRead needs { std.sys.Process } {
+    let type_raw = ev_git_dir(program, pin, ["cat-file", "-t", entry.oid.clone()], 64u64, false) ?? return .Unavailable
+    let type_text = std.text.from_utf8_slice(type_raw.data.view_of()) ?? return .Unavailable
+    if type_text.trim() != "blob" { return .Invalid }
+    let size_raw = ev_git_dir(program, pin, ["cat-file", "-s", entry.oid.clone()], 64u64, false) ?? return .Unavailable
+    let size_text = std.text.from_utf8_slice(size_raw.data.view_of()) ?? return .Unavailable
+    let actual_size = std.num.parse_u64(size_text.trim()) ?? return .Unavailable
+    if actual_size != entry.size { return .Invalid }
+    if entry.size > EV_MAX_BLOB { return .Invalid }
+    let raw = ev_git_dir(program, pin, ["cat-file", "blob", entry.oid.clone()], entry.size + 1u64, false) ?? return .Unavailable
+    if raw.data.len() != entry.size { return .Invalid }
+    match ev_source_text(raw.data.view_of()) {
+        .Some(text) => .Text(text),
+        .None => .Invalid,
+    }
+}
+
+/// Valid UTF-8 with no control characters except tab, newline, carriage return, and no private key.
+priv fn ev_source_text(bytes: [u8]) -> Option<str> {
+    let text = match try std.text.from_utf8_slice(bytes) {
+        .Ok(value) => value.clone(),
+        .Err(_) => return .None,
+    }
+    for scalar in text.chars() {
+        if ev_control_scalar(scalar) && scalar != 9u32 && scalar != 10u32 && scalar != 13u32 {
+            return .None
+        }
+    }
+    for line in text.lines() {
+        if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----") {
+            return .None
+        }
+    }
+    .Some(text)
+}
+
+/// Select up to four tracked text files under one pin, within the candidate scan bound.
+priv fn ev_select_files(program: str, pin: EvidencePin) -> Vec<ExcerptFile> needs { std.sys.Process } fails { EvidenceError } {
+    let raw = ev_git_dir(program, pin, ["ls-tree", "-rzl", "--full-tree", pin.commit.clone()], EV_MAX_TREE_BYTES, true) ?? fail .Unavailable
+    let entries = ev_parse_tree(raw.data)
+    let files: Vec<ExcerptFile> = []
+    let inspected = 0u64
+    for entry in entries.view_of() {
+        if inspected >= EV_MAX_INSPECTED { break }
+        if entry.kind != "blob" || !ev_regular_mode(entry.mode) { continue }
+        if entry.size == 0 || entry.size > EV_MAX_BLOB { continue }
+        if !ev_eligible(entry.path) { continue }
+        inspected += 1u64
+        match ev_blob_text(program, pin, ev_clone_entry(entry)) {
+            .Text(text) => {
+                if text.trim().is_empty() { continue }
+                files.push(ExcerptFile { path: entry.path.clone(), text })
+                if files.len() >= EV_FILES_PER_PROJECT { break }
+            },
+            .Invalid => continue,
+            .Unavailable => fail .Unavailable,
+        }
+    }
+    files
+}
+
+/// The eligibility policy from the Rust candidate inventory.
+priv fn ev_eligible(path: str) -> bool {
+    if path.is_empty() || ev_has_backslash(path) || ev_has_control(path) { return false }
+    let lowered = ev_ascii_lower(path)
+    for part in lowered.split("/") {
+        if part.is_empty() || part.starts_with(".") || part == "node_modules" || part == "vendor" || part == "target" || part == "dist" || part == "__pycache__" || part == "coverage" {
+            return false
+        }
+    }
+    let parts = lowered.split("/")
+    if parts.is_empty() { return false }
+    let name = parts[parts.len() - 1].clone()
+    let ext = ev_extension(name)
+    let local_ext = ext == "ini" || ext == "cfg" || ext == "conf" || ext == "json" || ext == "jsonc" || ext == "toml" || ext == "yaml" || ext == "yml" || ext == "properties"
+    let local_config = local_ext && (name.starts_with("config.") || name.starts_with("settings.") || name.starts_with("appsettings.") || name.contains(".local."))
+    if local_config || name == "config" || name.ends_with(".min.js") || name.ends_with(".min.css") || name.starts_with("id_") || name.contains("credentials") || name.contains("secret") || name.ends_with(".lock") || name == "package-lock.json" || name == "pnpm-lock.yaml" || name == "npm-shrinkwrap.json" {
+        return false
+    }
+    let blocked: [str] = [
+        "env", "tfstate", "log", "ndjson", "dump", "bak", "pem", "der", "key", "p8", "p12", "pfx",
+        "kdbx", "jks", "crt", "cer", "map", "bin", "dat", "sqlite", "sqlite3", "db", "pdf", "zip",
+        "tar", "gz", "tgz", "bz2", "xz", "zst", "7z", "rar", "wasm", "exe", "dll", "so", "dylib",
+        "class", "o", "a", "jar", "apk", "png", "jpg", "jpeg", "gif", "webp", "ico", "mp3", "mp4",
+        "woff", "woff2", "ttf", "otf",
+    ]
+    for suffix in blocked {
+        if ext == suffix { return false }
+    }
+    true
+}
+
+priv fn ev_extension(name: str) -> str {
+    let last = 0u64
+    let found = false
+    for index in 0..name.len() {
+        if name.byte(index) == 46u8 {
+            last = index
+            found = true
+        }
+    }
+    if !found { return "" }
+    if last + 1u64 >= name.len() { return "" }
+    name[last + 1u64..name.len()].clone()
+}
+
+/// Lowercase ASCII bytes only, leaving UTF-8 names otherwise unchanged.
+priv fn ev_ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for index in 0..text.len() {
+        let byte = text.byte(index)
+        if byte >= 65u8 && byte <= 90u8 { out.push_byte(byte + 32u8) } else { out.push_byte(byte) }
+    }
+    match try std.text.from_utf8_slice(out.view_of()) {
+        .Ok(value) => value.clone(),
+        .Err(_) => text.clone(),
+    }
+}

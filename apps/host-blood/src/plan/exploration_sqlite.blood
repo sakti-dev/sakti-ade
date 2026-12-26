@@ -1,0 +1,166 @@
+namespace host_blood.plan
+
+/// The adopted Rust schema already has both Exploration tables.
+priv fn exploration_schema_present(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('explorations','exploration_projects')",
+    )?
+    rows.len() == 2
+}
+
+/// Read the durable Exploration record and its accepted scope from one
+/// committed read transaction. Unknown IDs answer None; engine or schema
+/// failures map to [[StoreError.Unavailable]].
+pub fn read_exploration(path: str, exploration_id: str) -> Option<Exploration> needs { std.sys.Fs } fails { StoreError } {
+    try { exploration_read_io(path, exploration_id)? } catch { _ => fail .Unavailable }
+}
+
+priv fn exploration_read_io(path: str, exploration_id: str) -> Option<Exploration> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let exists = match (try std.sys.Fs.exists(path)) {
+        .Ok(value) => value,
+        .Err(_) => fail .Unavailable,
+    }
+    if !exists { fail .Unavailable }
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    db.transaction(|mut tx: bsqlite.Database| -> Option<Exploration> {
+        if !exploration_schema_present(mut tx)? { return .None }
+        let rows = tx.query_params(
+            "SELECT e.exploration_id, e.request_id, e.status, e.findings_text, e.error_code, e.error_project_id, EXISTS (SELECT 1 FROM plan_index_failures f WHERE f.request_id = e.request_id) AS index_unavailable FROM explorations e WHERE e.exploration_id = ?",
+            [bsqlite.OwnedVal.text(exploration_id)],
+        )?
+        if rows.is_empty() { return .None }
+        let stored_error = exploration_optional_text(rows, 0, 4)
+        let index_unavailable = exploration_int_cell(rows, 0, 6)? != 0
+        let error_code = exploration_public_error(stored_error, index_unavailable)
+        let scope_rows = tx.query_params(
+            "SELECT project_id, name, commit_id FROM exploration_projects WHERE exploration_id = ? ORDER BY project_id",
+            [bsqlite.OwnedVal.text(exploration_id)],
+        )?
+        let project_scope: Vec<ProjectScope> = []
+        for index in 0..scope_rows.len() {
+            project_scope.push(ProjectScope {
+                project_id: exploration_text_cell(scope_rows, index, 0)?,
+                name: exploration_text_cell(scope_rows, index, 1)?,
+                commit: exploration_optional_text(scope_rows, index, 2),
+            })
+        }
+        .Some(Exploration {
+            exploration_id: exploration_text_cell(rows, 0, 0)?,
+            request_id: exploration_text_cell(rows, 0, 1)?,
+            status: exploration_text_cell(rows, 0, 2)?,
+            findings_text: exploration_text_cell(rows, 0, 3)?,
+            error_code: error_code,
+            error_project_id: exploration_optional_text(rows, 0, 5),
+            project_scope: project_scope,
+        })
+    })?
+}
+
+/// Pin one accepted Project to an immutable commit. Only a live turn's saved
+/// scope accepts the first pin; repeating the same commit replays, while a
+/// different commit or a Project outside the scope is rejected. Both the
+/// accepted scope mirror and the Exploration row change in one transaction.
+pub fn pin_exploration_project(path: str, request_id: str, project_id: str, commit: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    try {
+        exploration_pin_io(path, request_id, project_id, commit)?
+    } catch {
+        StoreError.RequestIdConflict => fail .RequestIdConflict,
+        StoreError.StaleTurn => fail .StaleTurn,
+        _ => fail .Unavailable,
+    }
+}
+
+priv fn exploration_pin_io(path: str, request_id: str, project_id: str, commit: str) -> () needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let exists = match (try std.sys.Fs.exists(path)) {
+        .Ok(value) => value,
+        .Err(_) => fail .Unavailable,
+    }
+    if !exists { fail .Unavailable }
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        if !exploration_schema_present(mut tx)? { fail StoreError.Unavailable }
+        let live = tx.query_params(
+            "SELECT e.exploration_id, e.status, t.status FROM explorations e JOIN plan_turns t ON t.request_id = e.request_id WHERE e.request_id = ?",
+            [bsqlite.OwnedVal.text(request_id)],
+        )?
+        if live.is_empty() { fail StoreError.StaleTurn }
+        let exploration_id = exploration_text_cell(live, 0, 0)?
+        let exploration_status = exploration_text_cell(live, 0, 1)?
+        let turn_status = exploration_text_cell(live, 0, 2)?
+        if exploration_status != "running" || turn_status != "running" { fail StoreError.StaleTurn }
+        let scoped = tx.query_params(
+            "SELECT commit_id FROM exploration_projects WHERE exploration_id = ? AND project_id = ?",
+            [bsqlite.OwnedVal.text(exploration_id.clone()), bsqlite.OwnedVal.text(project_id.clone())],
+        )?
+        if scoped.is_empty() { fail StoreError.StaleTurn }
+        let existing = exploration_optional_text(scoped, 0, 0)
+        if existing is .Some(current) {
+            if current != commit { fail StoreError.RequestIdConflict }
+        } else {
+            let updated = tx.exec_params(
+                "UPDATE exploration_projects SET commit_id = ? WHERE exploration_id = ? AND project_id = ? AND commit_id IS NULL",
+                [
+                    bsqlite.OwnedVal.text(commit.clone()),
+                    bsqlite.OwnedVal.text(exploration_id.clone()),
+                    bsqlite.OwnedVal.text(project_id.clone()),
+                ],
+            )?
+            if updated != 1 { fail StoreError.StaleTurn }
+        }
+        let mirrored = tx.query_params(
+            "SELECT commit_id FROM plan_turn_projects WHERE request_id = ? AND project_id = ?",
+            [bsqlite.OwnedVal.text(request_id.clone()), bsqlite.OwnedVal.text(project_id.clone())],
+        )?
+        if !mirrored.is_empty() {
+            let saved = exploration_optional_text(mirrored, 0, 0)
+            if saved is .Some(current) {
+                if current != commit { fail StoreError.RequestIdConflict }
+            } else {
+                let updated = tx.exec_params(
+                    "UPDATE plan_turn_projects SET commit_id = ? WHERE request_id = ? AND project_id = ? AND commit_id IS NULL",
+                    [
+                        bsqlite.OwnedVal.text(commit.clone()),
+                        bsqlite.OwnedVal.text(request_id.clone()),
+                        bsqlite.OwnedVal.text(project_id.clone()),
+                    ],
+                )?
+                if updated != 1 { fail StoreError.StaleTurn }
+            }
+        }
+        true
+    })?
+}
+
+/// The public Plan error code keeps `index_unavailable` even though the
+/// constrained SQLite columns store the legacy `harness_unavailable` code.
+priv fn exploration_public_error(stored: Option<str>, index_unavailable: bool) -> Option<str> {
+    match stored {
+        .Some(code) => if code == "harness_unavailable" && index_unavailable {
+            .Some("index_unavailable")
+        } else {
+            .Some(code.clone())
+        },
+        .None => .None,
+    }
+}
+
+priv fn exploration_text_cell(rows: bsqlite.RowSet, index: u64, column: u64) -> str fails { StoreError } {
+    let .Some(cell) = rows.cell(index, column) else { fail .Unavailable }
+    let .Some(text) = cell.as_str() else { fail .Unavailable }
+    text.clone()
+}
+
+priv fn exploration_optional_text(rows: bsqlite.RowSet, index: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(index, column) else { return .None }
+    match cell.as_str() {
+        .Some(text) => .Some(text.clone()),
+        .None => .None,
+    }
+}
+
+priv fn exploration_int_cell(rows: bsqlite.RowSet, index: u64, column: u64) -> i64 fails { StoreError } {
+    let .Some(cell) = rows.cell(index, column) else { fail .Unavailable }
+    cell.as_i64() ?? fail .Unavailable
+}

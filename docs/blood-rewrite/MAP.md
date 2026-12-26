@@ -20,6 +20,7 @@ The [Restricted Worker briefs](briefs/restricted-worker/README.md) cover confine
 The [Host Bootstrap briefs](briefs/host-bootstrap/README.md) cover local startup, database adoption, persistent identity, and packaging.
 The [Mission Lifecycle Parity briefs](briefs/mission-lifecycle/README.md) cover Resume All, shared delivery, Specify recovery, and Work Slice adjustment.
 The [Agent Configuration & Selection briefs](briefs/agent-configuration/README.md) cover discovery, saved profiles and defaults, and effective runtime selection.
+The [Global Plan & Exploration briefs](briefs/plan-exploration/README.md) cover durable scope, immutable Git evidence, and cancellation.
 
 The target is a Blood Host with Rust handling Iroh connections and stream I/O through a C ABI. The rewritten UI will use Iroh. Compare request outcomes, events, and persisted state with the Rust Host over its existing transport.
 

@@ -92,6 +92,8 @@ for line in sys.stdin:
         params = msg["params"]
         prompt = json.dumps(params)
         transport = (params.get("_meta") or {}).get("saktiTools")
+        if "Plan both Projects" in prompt or "Plan after changing default" in prompt:
+            transport = None
         if model is not None:
             with (root / "models.log").open("a") as handle:
                 stage = "delivery" if transport else ("verify" if "Verify reviewer" in prompt else "plan")
@@ -591,6 +593,8 @@ for line in sys.stdin:
         params = msg["params"]
         prompt = json.dumps(params)
         transport = (params.get("_meta") or {}).get("saktiTools")
+        if "Plan both Projects" in prompt:
+            transport = None
         if transport:
             deliverable = next(
                 (name for name in (

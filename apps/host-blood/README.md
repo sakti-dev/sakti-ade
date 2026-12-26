@@ -300,6 +300,24 @@ nix develop -c env PYTHONDONTWRITEBYTECODE=1 python3 apps/host-blood/tests/plan_
   apps/host-blood/target/libhost_blood.so
 ```
 
+## Plan Exploration
+
+A Plan turn with selected Projects creates one Exploration. The Host
+saves each Project commit before running the provider. The Plan reply
+includes `exploration_id`, and `GET /v1/explorations/{exploration_id}`
+reads the saved scope, findings, and status. Evidence tools read tracked
+text and search paths in those commits.
+
+To cancel a running turn, send `POST /v1/plan/turns/{turn_request_id}/cancel`
+with a fresh `request_id`. An exact replay answers with the same receipt.
+Cancellation preserves findings already committed to the transcript.
+
+```sh
+nix develop -c env PYTHONDONTWRITEBYTECODE=1 python3 apps/host-blood/tests/plan_exploration.py \
+  target/debug/sakti-host target/debug/sakti-iroh-spike \
+  apps/host-blood/target/libhost_blood.so
+```
+
 ## Agent configuration
 
 The Iroh agent settings routes expose the Host catalog, role readiness,

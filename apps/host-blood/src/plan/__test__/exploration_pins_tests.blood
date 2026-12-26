@@ -1,0 +1,242 @@
+namespace host_blood.plan
+
+// Git pins are verified at the service boundary against real disposable repositories and a
+// migrated-shape SQLite file. No fixture stands in for the resolver, Git, or the registry row.
+
+priv const PINS_PROJECT_A: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const PINS_PROJECT_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const PINS_PROJECT_C: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const PINS_PROJECT_MISSING: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+
+priv const PINS_SCHEMA: str = """
+CREATE TABLE projects (
+    project_id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    common_dir TEXT UNIQUE NOT NULL
+);
+"""
+
+/// Identity and signing flags for every fixture Git invocation, independent of machine config.
+priv fn pins_identity(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+}
+
+/// Run one fixture Git command in `where` and require success.
+priv fn pins_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    pins_identity(mut cmd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// Trimmed stdout of one fixture Git command, or `failed` when it did not answer zero.
+priv fn pins_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    pins_identity(mut cmd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "failed",
+        std.sys.Nonzero { .. } => return "failed",
+    }
+    let text = out.stdout.clone()
+    if text.ends_with("\n") {
+        let end = text.len() - 1
+        return text[0..end].clone()
+    }
+    text
+}
+
+/// A working tree with one commit.
+priv fn pins_init_repo(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(dir)?
+    pins_git(dir, ["init", "--quiet", "--initial-branch=main"])?
+    std.sys.write_text(std.path.join(dir, "README.md"), "fixture\n")?
+    pins_git(dir, ["add", "README.md"])?
+    pins_git(dir, ["commit", "--quiet", "-m", "fixture"])?
+}
+
+/// Create a database with only the durable Project registry table.
+priv fn pins_schema(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(PINS_SCHEMA)?
+}
+
+/// Create an empty database with no registry table.
+priv fn pins_empty_db(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE unrelated (id INTEGER)")?
+}
+
+/// Seed one registered Project row.
+priv fn pins_seed(path: str, id: str, name: str, root: str, common: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(id),
+            bsqlite.OwnedVal.text(name),
+            bsqlite.OwnedVal.text(root),
+            bsqlite.OwnedVal.text(common),
+        ],
+    )?
+}
+
+/// The admitted scope entry for one Project.
+priv fn pins_scope(id: str, name: str) -> ProjectScope {
+    ProjectScope { project_id: id.clone(), name: name.clone(), commit: .None }
+}
+
+/// The pin failure as a short string for assertions.
+priv fn pins_code(scope: ProjectScope) -> str needs { ExplorationPins } {
+    try {
+        let _ = ExplorationPins.pin(scope)?
+        "pinned"
+    } catch {
+        PinError.ProjectUnavailable => "project_unavailable",
+        PinError.StoreUnavailable => "store_unavailable",
+    }
+}
+
+test "valid_commit_id accepts only full lowercase hexadecimal object IDs" {
+    assert valid_commit_id("0123456789abcdef0123456789abcdef01234567")
+    assert valid_commit_id("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert !valid_commit_id("0123456789abcdef0123456789abcdef0123456")
+    assert !valid_commit_id("0123456789abcdef0123456789abcdef012345678")
+    assert !valid_commit_id("0123456789ABCDEF0123456789abcdef01234567")
+    assert !valid_commit_id("0123456789abcdef0123456789abcdef0123456g")
+    assert !valid_commit_id("")
+}
+
+test "pin returns registered identity and keeps the old commit after the branch advances" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-plan-pins-head")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "api")
+        pins_init_repo(repo)?
+        let root = std.path.resolve(repo) ?? repo.clone()
+        let common = std.path.resolve(std.path.join(root, ".git")) ?? root.clone()
+        let db = std.path.join(tmp.path(), "host.sqlite3")
+        pins_schema(db)?
+        pins_seed(db, PINS_PROJECT_A, "API", root, common)?
+        let scope = pins_scope(PINS_PROJECT_A, "API")
+        provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, ExplorationPins.Git(db.clone()) } {
+            let first = ExplorationPins.pin(scope)?
+            let first_head = pins_git_text(repo, ["rev-parse", "HEAD"])
+            assert first.project_id == PINS_PROJECT_A
+            assert first.name == "API"
+            assert first.root == root
+            assert first.common_dir == common
+            assert first.commit == first_head
+            assert valid_commit_id(first.commit)
+
+            // Dirty worktree content never changes which tracked commit is pinned.
+            std.sys.write_text(std.path.join(repo, "README.md"), "dirty\n")?
+            let dirty = ExplorationPins.pin(scope)?
+            assert dirty.commit == first.commit
+            assert pins_git_text(repo, ["status", "--porcelain=v1", "--untracked-files=all"]) == " M README.md"
+
+            // A new tracked commit advances the next pin; the returned old pin stays unchanged.
+            pins_git(repo, ["add", "README.md"])?
+            pins_git(repo, ["commit", "--quiet", "-m", "advance"])?
+            let advanced = ExplorationPins.pin(scope)?
+            let second_head = pins_git_text(repo, ["rev-parse", "HEAD"])
+            assert second_head != first_head
+            assert advanced.commit == second_head
+            assert first.commit == first_head
+            assert advanced.root == first.root
+            assert advanced.common_dir == first.common_dir
+        }
+    }
+}
+
+test "pin supports a registered linked worktree with the shared common directory" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-plan-pins-worktree")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let main = std.path.join(tmp.path(), "main")
+        pins_init_repo(main)?
+        let side = std.path.join(tmp.path(), "side")
+        pins_git(main, ["worktree", "add", "--quiet", "-b", "side", side.clone()])?
+        let main_root = std.path.resolve(main) ?? main.clone()
+        let side_root = std.path.resolve(side) ?? side.clone()
+        let main_common = std.path.resolve(std.path.join(main_root, ".git")) ?? main_root.clone()
+        let db = std.path.join(tmp.path(), "host.sqlite3")
+        pins_schema(db)?
+        pins_seed(db, PINS_PROJECT_B, "Side", side_root, main_common)?
+        let scope = pins_scope(PINS_PROJECT_B, "Side")
+        provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, ExplorationPins.Git(db.clone()) } {
+            let pin = ExplorationPins.pin(scope)?
+            assert pin.project_id == PINS_PROJECT_B
+            assert pin.name == "Side"
+            assert pin.root == side_root
+            assert pin.common_dir == main_common
+            assert pin.commit == pins_git_text(side, ["rev-parse", "HEAD"])
+        }
+    }
+}
+
+test "pin reports unavailable Projects for missing, mismatched, and unborn checkouts" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-plan-pins-unavailable")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let db = std.path.join(tmp.path(), "host.sqlite3")
+        pins_schema(db)?
+
+        let absent = std.path.join(tmp.path(), "absent")
+        pins_seed(db, PINS_PROJECT_MISSING, "Absent", absent, std.path.join(absent, ".git"))?
+        let unknown = pins_scope("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", "Unknown")
+
+        let repo = std.path.join(tmp.path(), "repo")
+        pins_init_repo(repo)?
+        let root = std.path.resolve(repo) ?? repo.clone()
+        let common = std.path.resolve(std.path.join(root, ".git")) ?? root.clone()
+        let other_common = std.path.resolve(std.path.join(tmp.path(), "other/.git")) ?? common.clone()
+        pins_seed(db, PINS_PROJECT_A, "API", root, other_common)?
+
+        let fresh = std.path.join(tmp.path(), "fresh")
+        std.sys.Fs.make_dir_all(fresh)?
+        pins_git(fresh, ["init", "--quiet", "--initial-branch=main"])?
+        let fresh_root = std.path.resolve(fresh) ?? fresh.clone()
+        let fresh_common = std.path.resolve(std.path.join(fresh_root, ".git")) ?? fresh_root.clone()
+        pins_seed(db, PINS_PROJECT_C, "Fresh", fresh_root, fresh_common)?
+
+        provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, ExplorationPins.Git(db.clone()) } {
+            assert pins_code(unknown) == "project_unavailable"
+            assert pins_code(pins_scope(PINS_PROJECT_MISSING, "Absent")) == "project_unavailable"
+            assert pins_code(pins_scope(PINS_PROJECT_A, "API")) == "project_unavailable"
+            assert pins_code(pins_scope(PINS_PROJECT_C, "Fresh")) == "project_unavailable"
+        }
+    }
+}
+
+test "pin preserves registry store failures separately from unavailable Projects" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-plan-pins-store")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let missing_db = std.path.join(tmp.path(), "absent.sqlite3")
+        let scope = pins_scope(PINS_PROJECT_A, "API")
+        provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, ExplorationPins.Git(missing_db.clone()) } {
+            assert pins_code(scope) == "store_unavailable"
+        }
+        let empty_db = std.path.join(tmp.path(), "empty.sqlite3")
+        pins_empty_db(empty_db)?
+        provide { std.sys.Host, host_blood.projects.GitCheckoutResolver, ExplorationPins.Git(empty_db.clone()) } {
+            assert pins_code(scope) == "store_unavailable"
+        }
+    }
+}

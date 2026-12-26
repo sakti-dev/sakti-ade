@@ -1,0 +1,75 @@
+namespace host_blood.plan
+
+@derive(std.Json)
+pub struct Exploration {
+    pub exploration_id: str,
+    pub request_id: str,
+    pub status: str,
+    pub findings_text: str,
+    pub error_code: Option<str> = .None,
+    pub error_project_id: Option<str> = .None,
+    pub project_scope: Vec<ProjectScope>,
+}
+
+/// Private Git identity. Only the Project ID and the commit are public.
+pub struct EvidencePin {
+    pub project_id: str,
+    pub name: str,
+    pub root: str,
+    pub common_dir: str,
+    pub commit: str,
+}
+
+@derive(Copy, Eq)
+pub enum PinError {
+    ProjectUnavailable,
+    StoreUnavailable,
+}
+
+pub service ExplorationPins {
+    fn pin(project: ProjectScope) -> EvidencePin fails { PinError }
+}
+
+@derive(Copy, Eq)
+pub enum EvidenceError {
+    UnknownProject,
+    InvalidPath,
+    Unavailable,
+    LimitExceeded,
+}
+
+@derive(std.Json)
+pub struct EvidenceExcerpt {
+    pub project_id: str,
+    pub name: str,
+    pub commit: str,
+    pub path: str,
+    pub text: str,
+}
+
+pub service ExplorationEvidence {
+    fn excerpts() -> Vec<EvidenceExcerpt> fails { EvidenceError }
+    fn read(project_id: str, path: str) -> str fails { EvidenceError }
+    fn search(project_id: str, query: str) -> Vec<str> fails { EvidenceError }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PlanCancelRequest {
+    pub request_id: str,
+}
+
+@derive(std.Json)
+pub struct PlanCancelAck {
+    pub request_id: str,
+    pub turn_request_id: str,
+}
+
+@derive(Copy, Eq)
+pub enum PlanCancelError {
+    InvalidRequest,
+    UnknownTurn,
+    StaleTurn,
+    RequestIdConflict,
+    StoreUnavailable,
+}

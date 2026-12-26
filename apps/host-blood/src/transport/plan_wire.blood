@@ -66,6 +66,7 @@ priv fn plan_wire_turn(turn: host_blood.plan.Turn) -> PlanWireTurn {
         error_code,
         error_project_id,
         project_scope,
+        exploration_id: turn.exploration_id.clone(),
         agent_selection: turn.submission.agent_selection.clone(),
     }
 }
@@ -128,7 +129,7 @@ priv fn plan_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, st
     }
 }
 
-priv fn plan_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn plan_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     provide { host_blood.plan.Store.Sqlite(path) } {
         if recover {
             if (try host_blood.plan.Store.recover(host_blood.plan.now_ms())).is_err() {
@@ -139,21 +140,26 @@ priv fn plan_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, std.sys.
         let snapshot = host_blood.plan.Store.snapshot() ?? return -1
         for turn in snapshot.turns {
             if turn.terminal is .None {
-                return plan_run(turn.submission.request_id)
+                if turn.exploration_id.is_some() { return run_pinned_plan(path, turn) }
+                return plan_run(turn.submission.request_id, "")
             }
         }
         0
     }
 }
 
-priv fn plan_run(request_id: str) -> i32 needs { host_blood.plan.Store, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn plan_run(request_id: str, context: str) -> i32 needs { host_blood.plan.Store, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
     provide { host_blood.agents.Vibe(program, ["acp"], cwd) } {
-        let started = host_blood.plan.begin(request_id) ?? return -1
+        let started = host_blood.plan.begin_with_context(request_id, context, .None) ?? return -1
         let .Running(run) = started else { return 1 }
         let start = std.sys.Clock.now()
         loop {
+            if !(host_blood.plan.run_is_active(request_id) ?? true) {
+                let _ = host_blood.plan.abort(run)
+                return 1
+            }
             if std.sys.Clock.now() - start >= 30000000000u64 {
                 let result = host_blood.plan.abort(run)
                 if result is .Unavailable { return -1 }

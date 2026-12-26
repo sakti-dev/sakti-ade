@@ -200,6 +200,20 @@ priv fn store_accept(path: str, submission: Submission, scope: Vec<ProjectScope>
                     plan_optional_param(project.commit),
                 ])?
             }
+            if scope.len() > 0 && exploration_schema_present(mut tx)? {
+                let _ = tx.exec_params("INSERT INTO explorations (exploration_id, request_id, status) VALUES (lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-8' || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6))), ?, 'running')", [bsqlite.OwnedVal.text(submission.request_id)])?
+                let exploration_rows = tx.query_params("SELECT exploration_id FROM explorations WHERE request_id = ?", [bsqlite.OwnedVal.text(submission.request_id)])?
+                let .Some(exploration_id) = plan_optional_text(exploration_rows, 0, 0) else { fail StoreError.Unavailable }
+                for index in 0..scope.len() {
+                    let .Some(project) = scope.get_view(index) else { fail StoreError.Unavailable }
+                    let _ = tx.exec_params("INSERT INTO exploration_projects (exploration_id, project_id, name, commit_id) VALUES (?, ?, ?, ?)", [
+                        bsqlite.OwnedVal.text(exploration_id.clone()),
+                        bsqlite.OwnedVal.text(project.project_id),
+                        bsqlite.OwnedVal.text(project.name),
+                        plan_optional_param(project.commit),
+                    ])?
+                }
+            }
             plan_append_journal(mut tx, submission.request_id, ts_ms, host_blood.conversations.JournalEvent.TurnStarted)?
             let .Some(turn) = plan_read_turn(mut tx, submission.request_id)? else { fail StoreError.Unavailable }
             Acceptance.Created(turn)
@@ -215,6 +229,15 @@ priv fn store_append(path: str, request_id: str, delta: str, ts_ms: u64) needs {
     let _ = db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
         let updated = tx.exec_params("UPDATE plan_turns SET assistant_text = assistant_text || ? WHERE request_id = ? AND status = 'running'", [bsqlite.OwnedVal.text(delta), bsqlite.OwnedVal.text(request_id)])?
         if updated != 1 { fail StoreError.StaleTurn }
+        if exploration_schema_present(mut tx)? {
+            let linked = tx.query_params("SELECT status FROM explorations WHERE request_id = ?", [bsqlite.OwnedVal.text(request_id)])?
+            if !linked.is_empty() {
+                let status = plan_text_cell(linked, 0, 0)?
+                if status != "running" { fail StoreError.StaleTurn }
+                let mirrored = tx.exec_params("UPDATE explorations SET findings_text = findings_text || ? WHERE request_id = ? AND status = 'running'", [bsqlite.OwnedVal.text(delta.clone()), bsqlite.OwnedVal.text(request_id)])?
+                if mirrored != 1 { fail StoreError.StaleTurn }
+            }
+        }
         plan_append_journal(mut tx, request_id, ts_ms, host_blood.conversations.JournalEvent.TextDelta(delta.clone()))?
         true
     })?
@@ -237,6 +260,28 @@ priv fn store_finish(path: str, request_id: str, terminal: Terminal, ts_ms: u64)
         if columns.index_failed {
             let _ = tx.exec_params("INSERT INTO plan_index_failures (request_id) VALUES (?)", [bsqlite.OwnedVal.text(request_id)])?
         }
+        if exploration_schema_present(mut tx)? {
+            let linked = tx.query_params("SELECT exploration_id FROM explorations WHERE request_id = ?", [bsqlite.OwnedVal.text(request_id)])?
+            if linked.is_empty() {
+                if columns.error_project_id is .Some(_) { fail StoreError.Unavailable }
+            } else {
+                let exploration_id = plan_text_cell(linked, 0, 0)?
+                if columns.error_project_id is .Some(project_id) {
+                    let scoped = tx.query_params("SELECT 1 FROM exploration_projects WHERE exploration_id = ? AND project_id = ?", [
+                        bsqlite.OwnedVal.text(exploration_id.clone()),
+                        bsqlite.OwnedVal.text(project_id),
+                    ])?
+                    if scoped.is_empty() { fail StoreError.Unavailable }
+                }
+                let mirrored = tx.exec_params("UPDATE explorations SET status = ?, error_code = ?, error_project_id = ? WHERE exploration_id = ? AND status = 'running'", [
+                    bsqlite.OwnedVal.text(columns.status),
+                    plan_optional_param(columns.error_code),
+                    plan_optional_param(columns.error_project_id),
+                    bsqlite.OwnedVal.text(exploration_id.clone()),
+                ])?
+                if mirrored != 1 { fail StoreError.StaleTurn }
+            }
+        }
         plan_append_journal(mut tx, request_id, ts_ms, host_blood.conversations.JournalEvent.TurnFinished {
             status: columns.status,
             error: columns.event_error,
@@ -252,6 +297,9 @@ priv fn store_recover(path: str, ts_ms: u64) needs { std.sys.Fs } fails { bsqlit
     let db = bsqlite.Database.open_rw(path)?
     defer bsqlite.Database.close(move db)
     let _ = db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        if exploration_schema_present(mut tx)? {
+            let _ = tx.exec("UPDATE explorations SET status = 'interrupted', error_code = 'host_interrupted', error_project_id = NULL WHERE status = 'running'")?
+        }
         let rows = tx.query("SELECT request_id FROM plan_turns WHERE status = 'running' ORDER BY sequence")?
         for index in 0..rows.len() {
             let request_id = plan_text_cell(rows, index, 0)?
@@ -373,6 +421,7 @@ priv fn plan_read_turn(mut db: bsqlite.Database, request_id: str) -> Option<Turn
     let terminal = plan_terminal(status, error_code, error_project_id, index_failed)?
     let (requested_selection, effective_selection) = plan_read_selection(mut db, request_id)?
     let project_scope = plan_read_scope(mut db, request_id)?
+    let exploration_id = plan_read_exploration_id(mut db, request_id)?
     let project_ids: Vec<str> = []
     for project in project_scope.view_of() {
         project_ids.push(project.project_id.clone())
@@ -387,8 +436,17 @@ priv fn plan_read_turn(mut db: bsqlite.Database, request_id: str) -> Option<Turn
         assistant_text: assistant_text,
         project_scope: project_scope,
         effective_selection: effective_selection,
+        exploration_id: exploration_id,
         terminal: terminal,
     })
+}
+
+/// The existing Exploration link for an adopted Rust row or a Blood row.
+priv fn plan_read_exploration_id(mut db: bsqlite.Database, request_id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    if !exploration_schema_present(mut db)? { return .None }
+    let rows = db.query_params("SELECT exploration_id FROM explorations WHERE request_id = ?", [bsqlite.OwnedVal.text(request_id)])?
+    if rows.is_empty() { return .None }
+    .Some(plan_text_cell(rows, 0, 0)?)
 }
 
 /// The ordered public scope: the Blood table first, then the Rust Host's
@@ -397,6 +455,10 @@ priv fn plan_read_scope(mut db: bsqlite.Database, request_id: str) -> Vec<Projec
     let rows = db.query_params("SELECT project_id, name, commit_id FROM plan_turn_projects WHERE request_id = ? ORDER BY ordinal", [bsqlite.OwnedVal.text(request_id)])?
     if !rows.is_empty() {
         return plan_scope_rows(rows)?
+    }
+    if !exploration_schema_present(mut db)? {
+        let empty: Vec<ProjectScope> = []
+        return empty
     }
     let legacy = db.query_params("SELECT p.project_id, p.name, p.commit_id FROM exploration_projects p JOIN explorations e ON e.exploration_id = p.exploration_id WHERE e.request_id = ? ORDER BY p.project_id", [bsqlite.OwnedVal.text(request_id)])?
     plan_scope_rows(legacy)?

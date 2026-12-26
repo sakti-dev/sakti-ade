@@ -1,0 +1,513 @@
+namespace host_blood.plan
+
+// Full adopted Host Plan/Exploration schema: the CHECKs and the deferred
+// composite Project-error foreign key match `apps/host/reylo/schema.sql`, and
+// the Blood-owned Plan tables come from PLAN_SQLITE_SCHEMA.
+priv const EXP_HOST_SCHEMA: str = """
+CREATE TABLE projects (
+    project_id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    common_dir TEXT UNIQUE NOT NULL
+);
+CREATE TABLE plan_turns (
+    sequence INTEGER PRIMARY KEY,
+    request_id TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL,
+    user_text TEXT NOT NULL,
+    assistant_text TEXT NOT NULL DEFAULT '',
+    error_code TEXT,
+    error_project_id TEXT REFERENCES projects(project_id),
+    CHECK (
+      (status IN ('running','completed') AND error_code IS NULL AND error_project_id IS NULL)
+      OR (status = 'interrupted' AND error_code IS NOT NULL
+          AND error_code = 'host_interrupted' AND error_project_id IS NULL)
+      OR (status = 'failed' AND error_code IS NOT NULL AND (
+           (error_code = 'project_unavailable' AND error_project_id IS NOT NULL)
+           OR (error_project_id IS NULL AND error_code IN (
+               'harness_unavailable','harness_auth_required','harness_failed',
+               'harness_timeout','reply_too_large'))))
+    )
+);
+CREATE TABLE explorations (
+    exploration_id TEXT PRIMARY KEY NOT NULL,
+    request_id TEXT NOT NULL UNIQUE REFERENCES plan_turns(request_id),
+    status TEXT NOT NULL,
+    findings_text TEXT NOT NULL DEFAULT '',
+    error_code TEXT,
+    error_project_id TEXT REFERENCES projects(project_id),
+    CHECK (
+      (status IN ('running','completed') AND error_code IS NULL AND error_project_id IS NULL)
+      OR (status = 'interrupted' AND error_code IS NOT NULL
+          AND error_code = 'host_interrupted' AND error_project_id IS NULL)
+      OR (status = 'failed' AND error_code IS NOT NULL AND (
+           (error_code = 'project_unavailable' AND error_project_id IS NOT NULL)
+           OR (error_project_id IS NULL AND error_code IN (
+               'harness_unavailable','harness_auth_required','harness_failed',
+               'harness_timeout','reply_too_large'))))
+    ),
+    FOREIGN KEY (exploration_id, error_project_id)
+        REFERENCES exploration_projects(exploration_id, project_id) DEFERRABLE INITIALLY DEFERRED
+);
+CREATE TABLE exploration_projects (
+    exploration_id TEXT NOT NULL REFERENCES explorations(exploration_id),
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    name TEXT NOT NULL,
+    commit_id TEXT,
+    PRIMARY KEY(exploration_id, project_id)
+);
+CREATE TABLE plan_answer_selections (
+    request_id TEXT PRIMARY KEY NOT NULL REFERENCES plan_turns(request_id),
+    selection_json TEXT NOT NULL CHECK(json_valid(selection_json) AND json_type(selection_json)='object'),
+    configured INTEGER NOT NULL CHECK(configured IN (0,1)),
+    explicit INTEGER NOT NULL DEFAULT 0 CHECK(explicit IN (0,1))
+);
+CREATE TABLE plan_index_failures(
+    request_id TEXT PRIMARY KEY NOT NULL REFERENCES plan_turns(request_id)
+);
+CREATE TABLE chat_stream_events(
+    scope TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    turn TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    envelope TEXT NOT NULL,
+    PRIMARY KEY(scope,conversation,seq)
+);
+"""
+
+priv const EXP_SCHEMA: str = "${EXP_HOST_SCHEMA}${PLAN_SQLITE_SCHEMA}"
+
+priv const EXP_ALPHA: str = "11111111-1111-4111-8111-111111111111"
+priv const EXP_BETA: str = "22222222-2222-4222-8222-222222222222"
+priv const EXP_GAMMA: str = "33333333-3333-4333-8333-333333333333"
+priv const EXP_FIRST: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const EXP_SECOND: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const EXP_THIRD: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const EXP_COMMIT_ONE: str = "1111111111111111111111111111111111111111"
+priv const EXP_COMMIT_TWO: str = "2222222222222222222222222222222222222222"
+
+priv fn exp_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(EXP_SCHEMA)?
+}
+
+priv fn exp_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [
+        bsqlite.OwnedVal.text(project_id),
+        bsqlite.OwnedVal.text(name),
+        bsqlite.OwnedVal.text("$name-root"),
+        bsqlite.OwnedVal.text("$name-root/.git"),
+    ])?
+}
+
+priv fn exp_selection() -> host_blood.agents.Selection {
+    host_blood.agents.Selection {
+        configuration: host_blood.agents.Configuration { agent_id: "pi".clone(), model: .Some("test-model".clone()) },
+    }
+}
+
+priv fn exp_submission(request_id: str, text: str, project_ids: Vec<str>) -> Submission {
+    Submission {
+        request_id: request_id.clone(),
+        text: text.clone(),
+        project_ids: project_ids.clone(),
+        agent_selection: .None,
+    }
+}
+
+priv fn exp_scope(ids: Vec<str>) -> Vec<ProjectScope> {
+    let scope: Vec<ProjectScope> = []
+    for id in ids.view_of() {
+        let name = if id == EXP_ALPHA { "Alpha" } else if id == EXP_BETA { "Beta" } else { "Gamma" }
+        scope.push(ProjectScope { project_id: id.clone(), name: name.clone(), commit: .None })
+    }
+    scope
+}
+
+priv fn exp_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn exp_query_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() { return .None }
+    let .Some(cell) = rows.cell(0, 0) else { return .None }
+    match cell.as_str() {
+        .Some(text) => .Some(text.clone()),
+        .None => .None,
+    }
+}
+
+priv fn exp_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+test "Exploration acceptance mints one link, replays it, and reads back pinned scope" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("plan-exploration-accept")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        exp_create_fixture(path)?
+        exp_seed_project(path, EXP_ALPHA, "Alpha")?
+        exp_seed_project(path, EXP_BETA, "Beta")?
+        exp_seed_project(path, EXP_GAMMA, "Gamma")?
+
+        let scope = exp_scope([EXP_ALPHA, EXP_BETA])
+        let effective = exp_selection()
+        let submission = exp_submission(EXP_FIRST, "plan both", [EXP_BETA, EXP_ALPHA])
+        let exploration_id: str = ""
+        let created = provide { Store.Sqlite(path) } {
+            Store.accept(submission.clone(), scope.clone(), effective.clone(), 100)?
+        }
+        if created is .Created(turn) {
+            assert turn.submission.request_id == EXP_FIRST
+            assert turn.assistant_text == ""
+            if turn.exploration_id is .Some(id) {
+                exploration_id = id.clone()
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        assert !exploration_id.is_empty()
+        assert exp_query_int(path, "SELECT count(*) FROM explorations")? == 1
+        assert exp_query_int(path, "SELECT count(*) FROM exploration_projects")? == 2
+        assert exp_query_int(path, "SELECT count(*) FROM plan_turn_projects")? == 2
+        assert exp_query_int(path, "SELECT count(*) FROM chat_stream_events")? == 1
+
+        let initial = read_exploration(path, exploration_id.clone())?
+        if initial is .Some(record) {
+            assert record.exploration_id == exploration_id
+            assert record.request_id == EXP_FIRST
+            assert record.status == "running"
+            assert record.findings_text == ""
+            assert record.error_code is .None
+            assert record.error_project_id is .None
+            assert record.project_scope.len() == 2
+            assert record.project_scope[0].project_id == EXP_ALPHA
+            assert record.project_scope[1].project_id == EXP_BETA
+            assert record.project_scope[0].commit is .None
+        } else {
+            assert false
+        }
+
+        // An exact retry returns the same Exploration ID and mints no new row or event.
+        let replay = provide { Store.Sqlite(path) } {
+            Store.accept(exp_submission(EXP_FIRST, "plan both", [EXP_ALPHA, EXP_BETA, EXP_ALPHA]), scope.clone(), effective.clone(), 110)?
+        }
+        if replay is .Existing(turn) {
+            assert turn.exploration_id == .Some(exploration_id.clone())
+            assert turn.submission.text == "plan both"
+        } else {
+            assert false
+        }
+        assert exp_query_int(path, "SELECT count(*) FROM explorations")? == 1
+        assert exp_query_int(path, "SELECT count(*) FROM exploration_projects")? == 2
+        assert exp_query_int(path, "SELECT count(*) FROM chat_stream_events")? == 1
+
+        // Pin both accepted Projects into both mirrors in one transaction.
+        pin_exploration_project(path, EXP_FIRST, EXP_ALPHA, EXP_COMMIT_ONE.clone())?
+        pin_exploration_project(path, EXP_FIRST, EXP_BETA, EXP_COMMIT_TWO.clone())?
+        let pinned = read_exploration(path, exploration_id.clone())?
+        if pinned is .Some(record) {
+            assert record.project_scope[0].commit == .Some(EXP_COMMIT_ONE.clone())
+            assert record.project_scope[1].commit == .Some(EXP_COMMIT_TWO.clone())
+        } else {
+            assert false
+        }
+        let found = provide { Store.Sqlite(path) } { Store.find(EXP_FIRST)? }
+        if found is .Some(turn) {
+            assert turn.exploration_id == .Some(exploration_id.clone())
+            assert turn.project_scope.len() == 2
+            assert turn.project_scope[0].commit == .Some(EXP_COMMIT_ONE.clone())
+            assert turn.project_scope[1].commit == .Some(EXP_COMMIT_TWO.clone())
+        } else {
+            assert false
+        }
+
+        // Same-commit replay succeeds; a changed commit or outsider fails.
+        pin_exploration_project(path, EXP_FIRST, EXP_ALPHA, EXP_COMMIT_ONE.clone())?
+        let changed = try {
+            pin_exploration_project(path, EXP_FIRST, EXP_ALPHA, EXP_COMMIT_TWO.clone())?
+            false
+        } catch { StoreError.RequestIdConflict => true, _ => ? }
+        assert changed
+        let outsider = try {
+            pin_exploration_project(path, EXP_FIRST, EXP_GAMMA, EXP_COMMIT_ONE.clone())?
+            false
+        } catch { StoreError.StaleTurn => true, _ => ? }
+        assert outsider
+        if read_exploration(path, exploration_id.clone())? is .Some(record) {
+            assert record.project_scope[0].commit == .Some(EXP_COMMIT_ONE.clone())
+        }
+        assert read_exploration(path, EXP_SECOND)? is .None
+    }
+}
+
+test "Unscoped acceptance and recovery never create an Exploration" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("plan-exploration-unscoped")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        exp_create_fixture(path)?
+        let created = provide { Store.Sqlite(path) } {
+            Store.accept(exp_submission(EXP_FIRST, "no scope", []), [], exp_selection(), 10)?
+        }
+        if created is .Created(turn) {
+            assert turn.exploration_id is .None
+        } else {
+            assert false
+        }
+        provide { Store.Sqlite(path) } {
+            Store.append_text(EXP_FIRST, "partial", 20)?
+            Store.recover(30)?
+        }
+        assert exp_query_int(path, "SELECT count(*) FROM explorations")? == 0
+        assert exp_query_int(path, "SELECT count(*) FROM exploration_projects")? == 0
+    }
+}
+
+test "Partial text, pins, and startup interruption survive restart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("plan-exploration-recover")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        exp_create_fixture(path)?
+        exp_seed_project(path, EXP_ALPHA, "Alpha")?
+        exp_seed_project(path, EXP_BETA, "Beta")?
+
+        let scope = exp_scope([EXP_ALPHA, EXP_BETA])
+        let exploration_id: str = ""
+        let accepted = provide { Store.Sqlite(path) } {
+            Store.accept(exp_submission(EXP_FIRST, "plan", [EXP_ALPHA, EXP_BETA]), scope.clone(), exp_selection(), 100)?
+        }
+        if accepted is .Created(turn) {
+            if turn.exploration_id is .Some(id) { exploration_id = id.clone() } else { assert false }
+        } else {
+            assert false
+        }
+        pin_exploration_project(path, EXP_FIRST, EXP_ALPHA, EXP_COMMIT_ONE.clone())?
+        provide { Store.Sqlite(path) } {
+            Store.append_text(EXP_FIRST, "partial ", 110)?
+            Store.append_text(EXP_FIRST, "findings", 120)?
+        }
+        if read_exploration(path, exploration_id.clone())? is .Some(record) {
+            assert record.status == "running"
+            assert record.findings_text == "partial findings"
+            assert record.project_scope[0].commit == .Some(EXP_COMMIT_ONE.clone())
+        } else {
+            assert false
+        }
+
+        // A fresh Host startup recovers both the turn and its Exploration.
+        provide { Store.Sqlite(path) } { Store.recover(200)? }
+        let recovered = read_exploration(path, exploration_id.clone())?
+        if recovered is .Some(record) {
+            assert record.status == "interrupted"
+            assert record.error_code == .Some("host_interrupted")
+            assert record.error_project_id is .None
+            assert record.findings_text == "partial findings"
+            assert record.project_scope[0].commit == .Some(EXP_COMMIT_ONE.clone())
+        } else {
+            assert false
+        }
+        let found = provide { Store.Sqlite(path) } { Store.find(EXP_FIRST)? }
+        if found is .Some(turn) {
+            assert turn.exploration_id == .Some(exploration_id.clone())
+            assert turn.assistant_text == "partial findings"
+            assert turn.terminal is .Some(.Interrupted)
+            assert turn.project_scope[0].commit == .Some(EXP_COMMIT_ONE.clone())
+        } else {
+            assert false
+        }
+        // A late pin no longer mutates an interrupted Exploration.
+        let late = try {
+            pin_exploration_project(path, EXP_FIRST, EXP_BETA, EXP_COMMIT_TWO.clone())?
+            false
+        } catch { StoreError.StaleTurn => true, _ => ? }
+        assert late
+        // Repeated recovery changes nothing and keeps the same journal head.
+        let head = exp_query_int(path, "SELECT count(*) FROM chat_stream_events")?
+        provide { Store.Sqlite(path) } { Store.recover(300)? }
+        assert exp_query_int(path, "SELECT count(*) FROM chat_stream_events")? == head
+        if read_exploration(path, exploration_id.clone())? is .Some(record) {
+            assert record.findings_text == "partial findings"
+            assert record.status == "interrupted"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "Terminal mirroring stays immutable and preserves the public index code" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("plan-exploration-terminal")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        exp_create_fixture(path)?
+        exp_seed_project(path, EXP_ALPHA, "Alpha")?
+        exp_seed_project(path, EXP_GAMMA, "Gamma")?
+        let scope = exp_scope([EXP_ALPHA])
+
+        let first_id: str = ""
+        let first = provide { Store.Sqlite(path) } {
+            Store.accept(exp_submission(EXP_FIRST, "complete me", [EXP_ALPHA]), scope.clone(), exp_selection(), 10)?
+        }
+        if first is .Created(turn) {
+            if turn.exploration_id is .Some(id) { first_id = id.clone() } else { assert false }
+        } else {
+            assert false
+        }
+        provide { Store.Sqlite(path) } {
+            Store.append_text(EXP_FIRST, "kept", 20)?
+            Store.finish(EXP_FIRST, .Completed, 30)?
+        }
+        if read_exploration(path, first_id.clone())? is .Some(record) {
+            assert record.status == "completed"
+            assert record.findings_text == "kept"
+            assert record.error_code is .None
+            assert record.error_project_id is .None
+        } else {
+            assert false
+        }
+        let late_append = try {
+            provide { Store.Sqlite(path) } { Store.append_text(EXP_FIRST, "late", 40)? }
+            false
+        } catch { StoreError.StaleTurn => true, _ => ? }
+        assert late_append
+        let late_finish = try {
+            provide { Store.Sqlite(path) } { Store.finish(EXP_FIRST, .Interrupted, 50)? }
+            false
+        } catch { StoreError.StaleTurn => true, _ => ? }
+        assert late_finish
+        if read_exploration(path, first_id.clone())? is .Some(record) {
+            assert record.status == "completed"
+            assert record.findings_text == "kept"
+        } else {
+            assert false
+        }
+
+        // Index failure uses the constrained stored code plus the sidecar while
+        // read_exploration exposes the public error code.
+        let second_id: str = ""
+        let second = provide { Store.Sqlite(path) } {
+            Store.accept(exp_submission(EXP_SECOND, "index fails", [EXP_ALPHA]), scope.clone(), exp_selection(), 60)?
+        }
+        if second is .Created(turn) {
+            if turn.exploration_id is .Some(id) { second_id = id.clone() } else { assert false }
+        } else {
+            assert false
+        }
+        provide { Store.Sqlite(path) } {
+            Store.finish(EXP_SECOND, .Failed { code: .IndexUnavailable }, 70)?
+        }
+        if read_exploration(path, second_id.clone())? is .Some(record) {
+            assert record.status == "failed"
+            assert record.error_code == .Some("index_unavailable")
+            assert record.error_project_id is .None
+        } else {
+            assert false
+        }
+        assert exp_query_text(path, "SELECT error_code FROM explorations WHERE exploration_id = '$second_id'")? == .Some("harness_unavailable")
+        assert exp_query_int(path, "SELECT count(*) FROM plan_index_failures WHERE request_id = '$EXP_SECOND'")? == 1
+        let found = provide { Store.Sqlite(path) } { Store.find(EXP_SECOND)? }
+        if found is .Some(turn) {
+            if turn.terminal is .Some(.Failed { code, project_id }) {
+                assert code is .IndexUnavailable
+                assert project_id is .None
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+
+        // An out-of-scope Project failure rolls back; an in-scope one mirrors.
+        let third_id: str = ""
+        let third = provide { Store.Sqlite(path) } {
+            Store.accept(exp_submission(EXP_THIRD, "project fails", [EXP_ALPHA]), scope.clone(), exp_selection(), 80)?
+        }
+        if third is .Created(turn) {
+            if turn.exploration_id is .Some(id) { third_id = id.clone() } else { assert false }
+        } else {
+            assert false
+        }
+        let rejected = try {
+            provide { Store.Sqlite(path) } {
+                Store.finish(EXP_THIRD, .Failed { code: .ProjectUnavailable, project_id: .Some(EXP_GAMMA) }, 90)?
+            }
+            false
+        } catch { _ => true }
+        assert rejected
+        if read_exploration(path, third_id.clone())? is .Some(record) {
+            assert record.status == "running"
+        } else {
+            assert false
+        }
+        provide { Store.Sqlite(path) } {
+            Store.finish(EXP_THIRD, .Failed { code: .ProjectUnavailable, project_id: .Some(EXP_ALPHA) }, 100)?
+        }
+        if read_exploration(path, third_id.clone())? is .Some(record) {
+            assert record.status == "failed"
+            assert record.error_code == .Some("project_unavailable")
+            assert record.error_project_id == .Some(EXP_ALPHA)
+        } else {
+            assert false
+        }
+    }
+}
+
+test "Adopted Rust Exploration rows expose their link and canonical scope" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("plan-exploration-adopted")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        exp_create_fixture(path)?
+        exp_seed_project(path, EXP_ALPHA, "Alpha")?
+        exp_seed_project(path, EXP_BETA, "Beta")?
+        let legacy_id: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        let answer = std.json.encode(exp_selection())
+        exp_exec(path, "INSERT INTO plan_turns (request_id, status, user_text, assistant_text) VALUES ('$EXP_FIRST', 'completed', 'legacy', 'legacy answer')")?
+        exp_exec(path, "INSERT INTO plan_answer_selections (request_id, selection_json, configured, explicit) VALUES ('$EXP_FIRST', '$answer', 1, 0)")?
+        exp_exec(path, "INSERT INTO explorations (exploration_id, request_id, status, findings_text) VALUES ('$legacy_id', '$EXP_FIRST', 'completed', 'legacy answer')")?
+        exp_exec(path, "INSERT INTO exploration_projects (exploration_id, project_id, name, commit_id) VALUES ('$legacy_id', '$EXP_BETA', 'Beta', '$EXP_COMMIT_TWO')")?
+        exp_exec(path, "INSERT INTO exploration_projects (exploration_id, project_id, name, commit_id) VALUES ('$legacy_id', '$EXP_ALPHA', 'Alpha', '$EXP_COMMIT_ONE')")?
+
+        let found = provide { Store.Sqlite(path) } { Store.find(EXP_FIRST)? }
+        if found is .Some(turn) {
+            assert turn.exploration_id == .Some(legacy_id.clone())
+            assert turn.project_scope.len() == 2
+            assert turn.project_scope[0].project_id == EXP_ALPHA
+            assert turn.project_scope[0].commit == .Some(EXP_COMMIT_ONE.clone())
+            assert turn.project_scope[1].project_id == EXP_BETA
+            assert turn.project_scope[1].commit == .Some(EXP_COMMIT_TWO.clone())
+            assert turn.terminal is .Some(.Completed)
+        } else {
+            assert false
+        }
+        if read_exploration(path, legacy_id.clone())? is .Some(record) {
+            assert record.exploration_id == legacy_id
+            assert record.request_id == EXP_FIRST
+            assert record.status == "completed"
+            assert record.findings_text == "legacy answer"
+            assert record.project_scope.len() == 2
+            assert record.project_scope[0].project_id == EXP_ALPHA
+            assert record.project_scope[1].project_id == EXP_BETA
+        } else {
+            assert false
+        }
+    }
+}

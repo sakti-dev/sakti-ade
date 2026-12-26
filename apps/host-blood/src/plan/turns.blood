@@ -210,7 +210,7 @@ priv fn resolve_scope(ids: Vec<str>) -> Vec<ProjectScope> needs { host_blood.pro
 /// The textual shape is checked the way the Rust route checks it, including the RFC 9562
 /// version and variant nibbles, so an unusual spelling is `invalid_request` rather than a
 /// fresh turn.
-priv fn request_uuid(text: str) -> Option<str> {
+pub fn request_uuid(text: str) -> Option<str> {
     if text.len() != 36 {
         return .None
     }
@@ -285,6 +285,10 @@ pub enum Step {
 /// long-running entry point it owns for an accepted turn, not from the request that accepted
 /// it, so a disconnect cannot cancel execution.
 pub fn begin(request_id: str) -> Started needs { Store, host_blood.agents.Adapter, std.sys.Clock } fails { RunError } {
+    begin_with_context(request_id, "", .None)?
+}
+
+pub fn begin_with_context(request_id: str, context: str, binding: Option<str>) -> Started needs { Store, host_blood.agents.Adapter, std.sys.Clock } fails { RunError } {
     let snapshot = Store.snapshot() catch {
         _ => fail .StoreUnavailable,
     }
@@ -297,8 +301,9 @@ pub fn begin(request_id: str) -> Started needs { Store, host_blood.agents.Adapte
     let request = host_blood.agents.RunRequest {
         request_id: turn.submission.request_id.clone(),
         effective_selection: turn.effective_selection.clone(),
-        text: turn.submission.text.clone(),
+        text: "${turn.submission.text}${context}",
         history: eligible_history(snapshot.turns, turn),
+        tool_binding: binding.clone(),
     }
     match try host_blood.agents.Adapter.start(request) {
         .Ok(adapter_run_id) => .Running(Run {
@@ -333,6 +338,10 @@ pub fn pump(mut run: Run, wait_ms: u64) -> Step needs { Store, host_blood.agents
         .Ok(update) => update,
         .Err(error) => return finish_step(run, adapter_failure(error)),
     }
+    apply_update(mut run, update)
+}
+
+pub fn apply_update(mut run: Run, update: host_blood.agents.RunUpdate) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } {
     match update {
         .Pending => .Pending,
         .CodeMode(_) => .Pending,
@@ -340,6 +349,15 @@ pub fn pump(mut run: Run, wait_ms: u64) -> Step needs { Store, host_blood.agents
         .TextDelta(delta) => save_delta(mut run, delta),
         .Completed => finish_step(run, Terminal.Completed),
     }
+}
+
+pub fn finish_run(run: Run, terminal: Terminal) -> Step needs { Store, host_blood.agents.Adapter, std.sys.Clock } {
+    finish_step(run, terminal)
+}
+
+pub fn run_is_active(request_id: str) -> bool needs { Store } fails { StoreError } {
+    let .Some(turn) = Store.find(request_id)? else { return false }
+    turn.terminal.is_none()
 }
 
 /// Stop an active run and commit its turn as interrupted.

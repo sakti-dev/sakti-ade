@@ -1,0 +1,176 @@
+namespace host_blood.plan
+
+/// Full lowercase Git object ID guard from the typed starter.
+pub fn valid_commit_id(id: str) -> bool {
+    if id.len() != 40 && id.len() != 64 { return false }
+    for byte in id.chars() {
+        if !((byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102)) { return false }
+    }
+    true
+}
+
+/// One Project's durable registry identity, including the private Git common directory.
+priv struct RegisteredProject {
+    pub project_id: str,
+    pub name: str,
+    pub root_path: str,
+    pub common_dir: str,
+}
+
+/// Reads the saved root and common directory for `project_id` from the durable registry.
+///
+/// A missing row is [[Option.None]] so the caller can report ProjectUnavailable. Opening or
+/// querying an unprepared/unavailable database remains a storage error.
+priv fn pins_lookup(db_path: str, project_id: str) -> Option<RegisteredProject> needs { std.sys.Fs } fails { bsqlite.Error, PinError } {
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT project_id, name, root_path, common_dir FROM projects WHERE project_id = ?",
+        [bsqlite.OwnedVal.text(project_id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(RegisteredProject {
+        project_id: pins_text(rows, 0, 0)?,
+        name: pins_text(rows, 0, 1)?,
+        root_path: pins_text(rows, 0, 2)?,
+        common_dir: pins_text(rows, 0, 3)?,
+    })
+}
+
+/// One required TEXT cell of the registry row; malformed storage is StoreUnavailable.
+priv fn pins_text(rows: bsqlite.RowSet, index: u64, column: u64) -> str fails { PinError } {
+    let .Some(cell) = rows.cell(index, column) else { fail .StoreUnavailable }
+    let .Some(text) = cell.as_str() else { fail .StoreUnavailable }
+    text.clone()
+}
+
+/// Pins one admitted Project's current tracked `HEAD` against its registered checkout identity.
+///
+/// The durable registry supplies the canonical root and private Git common directory. A live
+/// checkout must still resolve to both saved paths before it can contribute a commit, so a
+/// missing, replaced, or unborn checkout is ProjectUnavailable while a store failure remains
+/// StoreUnavailable. Only read-only Git plumbing runs: no dirty-file content is read and no pin
+/// is written here; the parent commits the returned pin through the storage lane.
+pub layer ExplorationPins.Git(db_path: str): ExplorationPins needs {
+    host_blood.projects.CheckoutResolver,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+} {
+    fn pin(project: ProjectScope) -> EvidencePin fails { PinError } {
+        let found = try { pins_lookup(db_path, project.project_id)? } catch { _ => fail .StoreUnavailable }
+        let .Some(saved) = found else { fail .ProjectUnavailable }
+        let checkout = host_blood.projects.CheckoutResolver.resolve(saved.root_path) catch { _ => fail .ProjectUnavailable }
+        if checkout.root_path != saved.root_path || checkout.common_dir != saved.common_dir {
+            fail .ProjectUnavailable
+        }
+        let .Some(git) = pins_git_program() else { fail .ProjectUnavailable }
+        let .Some(commit) = pins_head_commit(git, checkout.root_path) else { fail .ProjectUnavailable }
+        if !valid_commit_id(commit) {
+            fail .ProjectUnavailable
+        }
+        EvidencePin {
+            project_id: saved.project_id.clone(),
+            name: saved.name.clone(),
+            root: checkout.root_path.clone(),
+            common_dir: checkout.common_dir.clone(),
+            commit,
+        }
+    }
+}
+
+/// The Git queries inherit the checkout resolver's time and output ceilings.
+priv const PINS_GIT_TIMEOUT_NS: u64 = 8000000000
+priv const PINS_GIT_OUTPUT_LIMIT: u64 = 16384
+
+/// The same global guards the Project checkout policy applies to every Git child.
+priv fn pins_git_guard(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "--no-lazy-fetch")
+    std.sys.arg(mut cmd, "--no-replace-objects")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.allow=never")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "maintenance.auto=false")
+}
+
+/// A replaced environment: locale, no inherited search path, no repository-steering config, and
+/// no lazy object fetches or protocol transports.
+priv fn pins_git_environment() -> Vec<str> {
+    let entries: Vec<str> = []
+    entries.push("LC_ALL=C")
+    entries.push("PATH=/dev/null")
+    entries.push("GIT_EXEC_PATH=/dev/null")
+    entries.push("GIT_CONFIG_NOSYSTEM=1")
+    entries.push("GIT_CONFIG_GLOBAL=/dev/null")
+    entries.push("GIT_ATTR_NOSYSTEM=1")
+    entries.push("GIT_OPTIONAL_LOCKS=0")
+    entries.push("GIT_ALLOW_PROTOCOL=")
+    entries.push("GIT_TERMINAL_PROMPT=0")
+    entries.push("GIT_NO_LAZY_FETCH=1")
+    entries.push("GIT_NO_REPLACE_OBJECTS=1")
+    entries
+}
+
+/// The first regular `git` on an absolute `PATH` directory, matching the Project resolver.
+priv fn pins_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? return .None
+    for dir in std.path.split_paths(path) {
+        if std.path.is_abs(dir) {
+            let candidate = std.path.join(dir, "git")
+            if pins_git_is_file(candidate) {
+                return .Some(candidate)
+            }
+        }
+    }
+    .None
+}
+
+/// Whether `path` resolves to a regular file, following the links an installed `git` uses.
+priv fn pins_git_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let target = std.path.resolve(path) ?? return false
+    let stat = std.sys.Fs.lstat(target) ?? return false
+    stat.kind is .File
+}
+
+/// The full commit `HEAD` names in `root`, or nothing when `HEAD` is missing or not a commit.
+priv fn pins_head_commit(git: str, root: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(git)
+    pins_git_guard(mut cmd)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, root)
+    std.sys.arg(mut cmd, "rev-parse")
+    std.sys.arg(mut cmd, "--verify")
+    std.sys.arg(mut cmd, "--end-of-options")
+    std.sys.arg(mut cmd, "HEAD^{commit}")
+    cmd.env = .Some(pins_git_environment())
+    std.sys.timeout(mut cmd, PINS_GIT_TIMEOUT_NS)
+    let out = std.sys.run_bytes(cmd, PINS_GIT_OUTPUT_LIMIT) ?? return .None
+    if out.timed_out || out.truncated || out.spawn.is_some() {
+        return .None
+    }
+    let succeeded = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !succeeded {
+        return .None
+    }
+    let text = std.text.from_utf8(out.stdout) ?? return .None
+    if !text.ends_with("\n") {
+        return .None
+    }
+    let end = text.len() - 1
+    let commit = text[0..end].clone()
+    if !valid_commit_id(commit) {
+        return .None
+    }
+    .Some(commit)
+}

@@ -619,3 +619,29 @@ Iroh probe, and Psychoscript helper were reused.
   Plan turn used the new default.
 - `blood test` passed all 388 tests. Iroh passed the health and
   unknown-request smoke checks and the `--lifecycle` regression.
+
+## Global Plan & Exploration
+
+- The [wave briefs](briefs/plan-exploration/README.md) describe the scoped
+  Exploration, Project pinning, read-only evidence, and cancellation
+  contracts. The Forge-backed typed translation produced both helper
+  bodies and the generated package passed `blood check`.
+- Scoped Plan turns now link to durable Exploration records. The
+  Iroh Host serves lookup and cancellation, and the Plan ACP runner
+  can read and search the immutable Git pins through Code Mode.
+- Git pinning passed five focused tests, including linked worktrees,
+  rejected checkout identity changes, and full immutable commit IDs.
+- Exploration storage passed five focused tests, 13 Plan SQLite tests,
+  and two Mission approval tests. Scope pins, partial findings, and
+  terminal state update within the corresponding Plan transactions.
+- The evidence lane passed two focused tests for immutable reads,
+  scope and path guards, and the shared excerpt budget. Cancellation
+  passed three focused tests for durable replay and late-write fencing.
+- The cancellation receipt migration passed 14 Forge Host migration
+  tests and the Rust Host rebuilt.
+- The [Iroh acceptance scenario](../../apps/host-blood/tests/plan_exploration.py)
+  passed pinned reads after HEAD moved, live cancellation with a reaped
+  provider, retained partial findings, identical acceptance replay,
+  and reopening the same Exploration and cursor after restart.
+- All 403 Blood tests, Iroh smoke, and the Agent Configuration and
+  Mission Lifecycle delivery regressions passed.
