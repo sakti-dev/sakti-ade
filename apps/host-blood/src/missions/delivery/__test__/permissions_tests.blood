@@ -245,3 +245,29 @@ test "permission mode: replay of an accepted request still succeeds while a slic
         )?
     }
 }
+
+test "permission mode changes invalidate only the affected Mission's session grants" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("mission-permission-session")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        pm_create_fixture(path)?
+        pm_seed_mission(path, PM_MISSION_A)?
+        pm_seed_mission(path, PM_MISSION_B)?
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec(host_blood.toolkits.codemode.APPROVAL_LEASE_SCHEMA)?
+        let seed = "INSERT INTO blood_codemode_approval_session_grants
+            (scope,conversation_id,mission_id,native_session,mode,project,target,action_key,created_ms)
+            VALUES('worker','chat',?,'session','full_access','project','target','action',1)"
+        let _ = db.exec_params(seed, [bsqlite.OwnedVal.text(PM_MISSION_A)])?
+        let _ = db.exec_params(seed, [bsqlite.OwnedVal.text(PM_MISSION_B)])?
+        assert set_permission_mode(path, PM_MISSION_A, pm_request(PM_REQUEST_1, .FullAccess))?
+        assert db.query("SELECT mission_id FROM blood_codemode_approval_session_grants")?.len() == 2u64
+        assert set_permission_mode(path, PM_MISSION_A, pm_request(PM_REQUEST_2, .AskForApproval))?
+        assert set_permission_mode(path, PM_MISSION_A, pm_request(PM_REQUEST_3, .FullAccess))?
+        let remaining = db.query("SELECT mission_id FROM blood_codemode_approval_session_grants")?
+        assert remaining.len() == 1u64
+        assert permission_text(remaining, 0, 0) == PM_MISSION_B
+    }
+}

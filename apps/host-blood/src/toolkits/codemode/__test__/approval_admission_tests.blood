@@ -187,7 +187,7 @@ priv layer FakeWait(
     cell: view std.sync.Shared<std.sync.Mutex<AdState>>,
     path: str,
 ): ApprovalDecisionWait needs { Approvals, std.sys.Fs, std.sys.Clock } {
-    fn await_decision(approval_id: str, _timeout_ms: u64) -> bool fails { ApprovalError } {
+    fn await_decision(approval_id: str, _scope: RunScope, _generation: u64, _timeout_ms: u64) -> bool fails { ApprovalError } {
         let plan = std.sync.Shared.with_mutex(cell) { mut state =>
             state.wait_calls += 1u64
             state.wait_ids.push(approval_id.clone())
@@ -742,5 +742,41 @@ test "admission reports a switched mode only after Host authority persisted it" 
             assert ad_opt_text(path, "SELECT switched_mode FROM codemode_pending_approvals WHERE approval_id='${card.approval_id}'")? == .Some("accept_edits")
             assert ad_opt_text(path, "SELECT mode FROM ad_mode_commits")? == .Some("accept_edits")
         }
+    }
+}
+
+priv layer CancelDuringSqlitePoll(cell: view std.sync.Shared<std.sync.Mutex<AdState>>): Cancellation {
+    fn requested(_scope: RunScope) -> bool {
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.wait_calls += 1u64
+            state.wait_calls >= 4u64
+        }
+    }
+}
+
+test "SQLite approval wait retires a pending card on cancellation during polling" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.test.TempDir.with_prefix("codemode-approval-poll")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = ad_fixture(temp.path())?
+        ad_seed_run(path, "script-poll", "turn-poll")?
+        let cell = ad_state()
+        defer std.sync.Shared.release_mutex(move cell)
+        ad_set_authority(cell, 0u64, true, .None, false)
+        let request = ad_request(
+            ad_lease("lease-poll", "script-poll", "turn-poll"),
+            ad_ticket("lease-poll", ad_action(.None, .None), 1u32, .None),
+            0u64, 5_000u64,
+        )
+        let start = std.sys.Clock.now()
+        provide {
+            FakeAuthority(cell), CancelDuringSqlitePoll(cell), Approvals.Sqlite(path.clone()),
+            ApprovalDecisionWait.Sqlite(path.clone(), 1u64), ApprovalAdmission.Live,
+        } {
+            assert ApprovalAdmission.wait(request)? is .Interrupted
+        }
+        assert std.sys.Clock.now() - start < 2_000_000_000u64
+        assert ad_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE script_id='script-poll'")? == .Some("interrupted")
+        assert ad_opt_text(path, "SELECT paused_line FROM codemode_runs WHERE script_id='script-poll'")? is .None
     }
 }

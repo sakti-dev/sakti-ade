@@ -38,20 +38,21 @@ priv layer ReceiptOnlyApprovalAuthority: ApprovalAuthority {
 /// Tests substitute a scripted fake that records approval IDs and drives the
 /// decision, generation or cancellation state between stage and return.
 pub service ApprovalDecisionWait {
-    /// Wait until the receipt for `approval_id` is no longer pending or
-    /// `timeout_ms` elapses. Returns `true` when a decision is visible.
-    fn await_decision(approval_id: str, timeout_ms: u64) -> bool fails { ApprovalError }
+    /// Returns true when a decision is visible. Timeout, cancellation and
+    /// a stale generation end the wait without granting admission.
+    fn await_decision(approval_id: str, scope: RunScope, generation: u64, timeout_ms: u64) -> bool fails { ApprovalError }
 }
 
 /// Default polling wait over the shared durable receipt. The parent may use
 /// this layer or supply an Iroh-notified implementation with the same shape.
 pub layer ApprovalDecisionWait.Sqlite(path: str, poll_ms: u64): ApprovalDecisionWait needs {
-    std.sys.Fs, std.sys.Clock,
+    std.sys.Fs, std.sys.Clock, Cancellation, ApprovalAuthority,
 } {
-    fn await_decision(approval_id: str, timeout_ms: u64) -> bool fails { ApprovalError } {
+    fn await_decision(approval_id: str, scope: RunScope, generation: u64, timeout_ms: u64) -> bool fails { ApprovalError } {
         let start = std.sys.Clock.now()
-        let step = if poll_ms == 0u64 { 10u64 } else { poll_ms }
+        let step = if poll_ms == 0u64 { 10u64 } else { std.num.min(poll_ms, 100u64) }
         loop {
+            if admission_interrupted(scope, generation)? { return false }
             if approval_receipt_resolved(path, approval_id.clone())? {
                 return true
             }
@@ -110,6 +111,7 @@ pub fn admission_wait(
     }
     let _ = Approvals.open_lease(lease.clone())?
     if admission_interrupted(request.scope.clone(), request.generation)? {
+        let _ = Approvals.close_lease(lease.lease_id.clone())?
         return .Interrupted
     }
     if Approvals.session_granted(lease.clone(), ticket.clone())? {
@@ -119,7 +121,14 @@ pub fn admission_wait(
         return .ApprovedForSession
     }
     let card = Approvals.stage(ticket.clone())?
-    let decided = ApprovalDecisionWait.await_decision(card.approval_id.clone(), request.timeout_ms)?
+    let decided = ApprovalDecisionWait.await_decision(
+        card.approval_id.clone(), request.scope.clone(), request.generation, request.timeout_ms,
+    ) catch {
+        error => {
+            let _ = try Approvals.interrupt(card.approval_id.clone())
+            fail error
+        },
+    }
     if admission_interrupted(request.scope.clone(), request.generation)? {
         let _ = Approvals.interrupt(card.approval_id.clone())?
         return .Interrupted

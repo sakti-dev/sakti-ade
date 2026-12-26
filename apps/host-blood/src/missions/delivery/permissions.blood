@@ -92,6 +92,11 @@ pub fn set_permission_mode(path: str, mission_id: str, request: PermissionModeRe
         if !running.is_empty() {
             fail Error.Busy
         }
+        let previous = tx.query_params(
+            "SELECT mode FROM blood_multi_permission_modes WHERE mission_id=? ORDER BY sequence DESC LIMIT 1",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        )?
+        let previous_mode = if previous.is_empty() { "full_access" } else { permission_text(previous, 0, 0) }
         let _ = tx.exec_params(
             "INSERT INTO blood_multi_permission_modes(mission_id,request_id,mode,created_ms)
              VALUES(?,?,?,?)",
@@ -102,6 +107,17 @@ pub fn set_permission_mode(path: str, mission_id: str, request: PermissionModeRe
                 bsqlite.OwnedVal.Int(now),
             ],
         )?
+        if previous_mode != mode {
+            let installed = tx.query(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='blood_codemode_approval_session_grants'",
+            )?
+            if !installed.is_empty() {
+                let _ = tx.exec_params(
+                    "DELETE FROM blood_codemode_approval_session_grants WHERE mission_id=?",
+                    [bsqlite.OwnedVal.text(mission_id.clone())],
+                )?
+            }
+        }
         true
     }) catch {
         Error.InvalidRequest => fail .InvalidRequest,

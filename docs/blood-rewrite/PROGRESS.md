@@ -1133,3 +1133,18 @@ in-place starter. The parent owns the integrated E2E.
   Plan-to-Merge scenario over Iroh. Restricted Worker admission, production
   mode changes, Bash bindings for the remaining roles, and pinned-role
   CodeDB acceptance stay on the port map.
+
+## Approval lifecycle and role bindings
+
+- SQLite approval polling now stops when a turn is cancelled or its
+  generation changes. The admission test cancels during polling and
+  verifies that the pending card is retired and the script pause cleared.
+- Mission permission-mode updates now invalidate session grants in the
+  mode write transaction. Tests cover a same-mode write, a switch away
+  and back, and isolation between Missions. `blood check` and all nine
+  focused admission and permission tests passed.
+- The rebuilt library passed the approval and Bash recovery Iroh
+  scenario and `plan_to_delivery.py --restricted-single`. That scenario
+  verifies the existing structured-edit consent and restart path. Bash
+  admission for Restricted Workers and production mode-switch wiring
+  remain open.
