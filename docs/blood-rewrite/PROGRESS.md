@@ -1258,3 +1258,10 @@ in-place starter. The parent owns the integrated E2E.
   inventory remains open.
 - Mission Explore Report attachment is assigned in the
   [attachment brief](briefs/parallel-host-parity/explore-attachment.md).
+- Plan composer preference now reads and writes the shared Captain singleton
+  through Iroh. `blood check`, four focused tests, and the Plan-only
+  preference scenario passed against Rust HTTP and Blood Iroh, including
+  strict input, exact repeat writes and restart persistence. Mission
+  preference acceptance is still pending.
+- Mission Leader retry is assigned in the
+  [retry brief](briefs/parallel-host-parity/leader-retry.md).

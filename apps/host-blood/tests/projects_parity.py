@@ -149,7 +149,7 @@ def http_call(address, exchange):
     method = exchange["method"]
     headers = {}
     data = None
-    if method == "POST":
+    if method in {"POST", "PUT", "PATCH"}:
         data = json.dumps(exchange["body"]).encode("utf-8")
         headers["Content-Type"] = "application/json"
     request = Request(

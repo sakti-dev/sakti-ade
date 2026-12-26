@@ -1,0 +1,162 @@
+namespace host_blood
+
+priv const PPW_SCHEMA: str = """
+CREATE TABLE captain_identity (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    mission_id TEXT NOT NULL UNIQUE,
+    permission_mode TEXT NOT NULL DEFAULT 'accept_edits'
+        CHECK(permission_mode IN ('ask_for_approval','accept_edits','full_access'))
+) STRICT;
+CREATE TABLE mission_permission_modes (
+    mission_id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL CHECK(mode IN ('ask_for_approval','accept_edits','full_access'))
+);
+CREATE TABLE worker_modes (
+    build_id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL CHECK(mode IN ('ask_for_approval','accept_edits','full_access'))
+);
+"""
+
+priv const PPW_ROUTE: str = "/v1/plan/permission-mode"
+
+@derive(Copy, std.Json)
+priv struct PpwPick {
+    pub permission_mode: host_blood.workers.CapabilityMode,
+}
+
+@derive(Copy, std.Json)
+priv struct PpwPickReply {
+    pub status: u16,
+    pub body: PpwPick,
+}
+
+@derive(std.Json)
+priv struct PpwErrorBody {
+    pub code: str,
+}
+
+@derive(std.Json)
+priv struct PpwErrorReply {
+    pub status: u16,
+    pub body: PpwErrorBody,
+}
+
+priv fn ppw_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn ppw_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn ppw_query_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return "" }
+    let .Some(text) = cell.as_str() else { return "" }
+    text.clone()
+}
+
+priv fn ppw_envelope(method: str, path: str, body: str) -> str {
+    "{\"method\":${std.json.encode(method)},\"path\":${std.json.encode(path)},\"body\":${body}}"
+}
+
+priv fn ppw_call(method: str, path: str, text: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    plan_permission_route(IrohRoute { method: method.clone(), path: path.clone() }, text)
+}
+
+priv fn ppw_reply(reply: str) -> (u16, host_blood.workers.CapabilityMode) fails { std.json.Bad } {
+    let decoded = std.json.decode<PpwPickReply>(reply)?
+    (decoded.status, decoded.body.permission_mode)
+}
+
+priv fn ppw_error(reply: str) -> (u16, str) fails { std.json.Bad } {
+    let decoded = std.json.decode<PpwErrorReply>(reply)?
+    (decoded.status, decoded.body.code)
+}
+
+test "Plan permission wire defaults, saves, reopens, and leaves Mission and Worker rows alone" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("plan-permission-wire")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ppw_exec(path, PPW_SCHEMA)?
+        std.sys.Env.Test.set("SAKTI_BLOOD_PLAN_DB", path)
+        defer std.sys.Env.Test.unset("SAKTI_BLOOD_PLAN_DB")
+
+        let get_text = "{\"method\":\"GET\",\"path\":\"${PPW_ROUTE}\"}"
+        let default = ppw_call("GET", PPW_ROUTE, get_text) ?? "null"
+        assert ppw_reply(default)? == (200u16, .AcceptEdits)
+
+        ppw_exec_params(path, "INSERT INTO mission_permission_modes(mission_id,mode) VALUES(?,?)", [
+            bsqlite.OwnedVal.text("mission-a"),
+            bsqlite.OwnedVal.text("accept_edits"),
+        ])?
+        ppw_exec_params(path, "INSERT INTO worker_modes(build_id,mode) VALUES(?,?)", [
+            bsqlite.OwnedVal.text("build-a"),
+            bsqlite.OwnedVal.text("accept_edits"),
+        ])?
+
+        let pick = "{\"permission_mode\":\"ask_for_approval\"}"
+        let saved = ppw_call("PUT", PPW_ROUTE, ppw_envelope("PUT", PPW_ROUTE, pick)) ?? "null"
+        assert ppw_reply(saved)? == (200u16, .AskForApproval)
+        let reopened = ppw_call("GET", PPW_ROUTE, get_text) ?? "null"
+        assert ppw_reply(reopened)? == (200u16, .AskForApproval)
+        assert ppw_query_text(path, "SELECT mode FROM mission_permission_modes WHERE mission_id='mission-a'")? == "accept_edits"
+        assert ppw_query_text(path, "SELECT mode FROM worker_modes WHERE build_id='build-a'")? == "accept_edits"
+
+        let accept = ppw_call("PUT", PPW_ROUTE, ppw_envelope("PUT", PPW_ROUTE, "{\"permission_mode\":\"accept_edits\"}")) ?? "null"
+        assert ppw_reply(accept)? == (200u16, .AcceptEdits)
+
+        let other = ppw_call("GET", "/v1/plan/other", get_text)
+        assert other is .None
+        let wrong_method = ppw_call("POST", PPW_ROUTE, ppw_envelope("POST", PPW_ROUTE, pick)) ?? "null"
+        assert ppw_error(wrong_method)? == (405u16, "invalid_request")
+
+        std.sys.Env.Test.unset("SAKTI_BLOOD_PLAN_DB")
+        let missing_store = ppw_call("GET", PPW_ROUTE, get_text) ?? "null"
+        assert ppw_error(missing_store)? == (503u16, "store_unavailable")
+    }
+}
+
+test "Plan permission wire rejects non-strict payloads and undecodable stored modes" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("plan-permission-wire-strict")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ppw_exec(path, PPW_SCHEMA)?
+        std.sys.Env.Test.set("SAKTI_BLOOD_PLAN_DB", path)
+        defer std.sys.Env.Test.unset("SAKTI_BLOOD_PLAN_DB")
+
+        let invalid_bodies: Vec<str> = []
+        invalid_bodies.push("{}")
+        invalid_bodies.push("{\"permission_mode\":null}")
+        invalid_bodies.push("{\"permission_mode\":1}")
+        invalid_bodies.push("{\"permission_mode\":\"always\"}")
+        invalid_bodies.push("{\"permission_mode\":\"accept_edits\",\"extra\":true}")
+        invalid_bodies.push("{\"permission_mode\":\"accept_edits\",\"permission_mode\":\"full_access\"}")
+        invalid_bodies.push("null")
+        invalid_bodies.push("[]")
+        for body in invalid_bodies.view_of() {
+            let reply = ppw_call("PUT", PPW_ROUTE, ppw_envelope("PUT", PPW_ROUTE, body)) ?? "null"
+            assert ppw_error(reply)? == (400u16, "invalid_request")
+        }
+        let invalid_json = ppw_call("PUT", PPW_ROUTE, "{\"method\":\"PUT\",\"path\":\"${PPW_ROUTE}\",\"body\":{") ?? "null"
+        assert ppw_error(invalid_json)? == (400u16, "invalid_request")
+        let extra_outer = "{\"method\":\"PUT\",\"path\":\"${PPW_ROUTE}\",\"body\":{\"permission_mode\":\"accept_edits\"},\"extra\":true}"
+        let extra_reply = ppw_call("PUT", PPW_ROUTE, extra_outer) ?? "null"
+        assert ppw_error(extra_reply)? == (400u16, "invalid_request")
+
+        let corrupt = dir.join("corrupt.sqlite3")?
+        ppw_exec(corrupt, "CREATE TABLE captain_identity(singleton INTEGER PRIMARY KEY, mission_id TEXT NOT NULL, permission_mode TEXT NOT NULL)")?
+        ppw_exec(corrupt, "INSERT INTO captain_identity VALUES(1,'captain','maybe')")?
+        std.sys.Env.Test.set("SAKTI_BLOOD_PLAN_DB", corrupt)
+        let reply = ppw_call("GET", PPW_ROUTE, "{\"method\":\"GET\",\"path\":\"${PPW_ROUTE}\"}") ?? "null"
+        assert ppw_error(reply)? == (503u16, "store_unavailable")
+    }
+}

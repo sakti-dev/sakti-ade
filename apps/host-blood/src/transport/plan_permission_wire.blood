@@ -1,0 +1,49 @@
+namespace host_blood
+
+// Strict decoder for the PUT body's exact one-field shape. The outer Iroh
+// envelope still carries `method`, `path`, and `body`.
+priv fn plan_permission_pick(text: str) -> Option<host_blood.plan.PermissionPick> {
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    let mode = try {
+        wire_check_object(root, ["method", "path", "body"], ["method", "path", "body"])?
+        let body = wire_field(root, "body")?
+        wire_check_object(body, ["permission_mode"], ["permission_mode"])?
+        let label = wire_str(wire_field(body, "permission_mode")?)?
+        let .Some(mode) = host_blood.plan.permission_mode_from_label(label) else {
+            fail AgentWireDecodeError.Invalid
+        }
+        mode
+    } catch {
+        AgentWireDecodeError.Invalid => return .None,
+    }
+    .Some(host_blood.plan.PermissionPick { permission_mode: mode })
+}
+
+/// GET and PUT `/v1/plan/permission-mode` over the shared Plan database.
+/// Parent wiring adds this matcher to Iroh dispatch.
+priv fn plan_permission_route(route: IrohRoute, text: str) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs,
+} {
+    if route.path != "/v1/plan/permission-mode" {
+        return .None
+    }
+    if route.method != "GET" && route.method != "PUT" {
+        return .Some(iroh_error(405, "invalid_request"))
+    }
+    let requested: Option<host_blood.workers.CapabilityMode> = if route.method == "PUT" {
+        let .Some(pick) = plan_permission_pick(text) else {
+            return .Some(iroh_error(400, "invalid_request"))
+        }
+        .Some(pick.permission_mode)
+    } else {
+        .None
+    }
+    let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return .Some(iroh_error(503, "store_unavailable"))
+    let mode = host_blood.plan.permission_preference(path, requested) catch {
+        host_blood.plan.StoreError.Unavailable => return .Some(iroh_error(503, "store_unavailable")),
+        host_blood.plan.StoreError.RequestIdConflict => return .Some(iroh_error(503, "store_unavailable")),
+        host_blood.plan.StoreError.TurnInProgress => return .Some(iroh_error(503, "store_unavailable")),
+        host_blood.plan.StoreError.StaleTurn => return .Some(iroh_error(503, "store_unavailable")),
+    }
+    .Some(iroh_reply(200, host_blood.plan.PermissionPick { permission_mode: mode }))
+}

@@ -1,0 +1,123 @@
+namespace host_blood.plan
+
+priv const PERMISSION_SCHEMA: str = """
+CREATE TABLE captain_identity (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    mission_id TEXT NOT NULL UNIQUE,
+    permission_mode TEXT NOT NULL DEFAULT 'accept_edits'
+        CHECK(permission_mode IN ('ask_for_approval','accept_edits','full_access'))
+) STRICT;
+CREATE TABLE mission_permission_modes (
+    mission_id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL CHECK(mode IN ('ask_for_approval','accept_edits','full_access'))
+);
+CREATE TABLE worker_modes (
+    build_id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL CHECK(mode IN ('ask_for_approval','accept_edits','full_access'))
+);
+CREATE TABLE blood_multi_permission_modes (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK(mode IN ('ask_for_approval','accept_edits','full_access')),
+    created_ms INTEGER NOT NULL,
+    UNIQUE(mission_id, request_id)
+);
+"""
+
+priv fn pm_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn pm_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn pm_query_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return "" }
+    let .Some(text) = cell.as_str() else { return "" }
+    text.clone()
+}
+
+test "Captain preference defaults, persists across reopen, and leaves Mission and Worker rows alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("plan-permission-mode")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        pm_exec(path, PERMISSION_SCHEMA)?
+
+        // Fresh migrated schema, before the singleton captain row is seeded.
+        assert permission_preference(path, .None)? is .AcceptEdits
+
+        // The first write seeds the singleton row with a UUID and persists.
+        assert permission_preference(path, .Some(.FullAccess))? is .FullAccess
+        assert permission_preference(path, .None)? is .FullAccess
+        assert pm_query_text(path, "SELECT CAST(count(*) AS TEXT) FROM captain_identity")? == "1"
+        let mission = pm_query_text(path, "SELECT mission_id FROM captain_identity WHERE singleton=1")?
+        assert mission.len() == 36
+
+        // Unrelated Mission and Worker permission rows must not move.
+        pm_exec_params(path, "INSERT INTO mission_permission_modes(mission_id,mode) VALUES(?,?)", [
+            bsqlite.OwnedVal.text("mission-a"),
+            bsqlite.OwnedVal.text("accept_edits"),
+        ])?
+        pm_exec_params(path, "INSERT INTO worker_modes(build_id,mode) VALUES(?,?)", [
+            bsqlite.OwnedVal.text("build-a"),
+            bsqlite.OwnedVal.text("full_access"),
+        ])?
+        pm_exec_params(path, "INSERT INTO blood_multi_permission_modes(sequence,mission_id,request_id,mode,created_ms) VALUES(1,?,?,?,1)", [
+            bsqlite.OwnedVal.text("mission-a"),
+            bsqlite.OwnedVal.text("request-a"),
+            bsqlite.OwnedVal.text("ask_for_approval"),
+        ])?
+
+        assert permission_preference(path, .Some(.AskForApproval))? is .AskForApproval
+        assert permission_preference(path, .None)? is .AskForApproval
+        assert pm_query_text(path, "SELECT mission_id FROM captain_identity WHERE singleton=1")? == mission
+        assert pm_query_text(path, "SELECT mode FROM mission_permission_modes WHERE mission_id='mission-a'")? == "accept_edits"
+        assert pm_query_text(path, "SELECT mode FROM worker_modes WHERE build_id='build-a'")? == "full_access"
+        assert pm_query_text(path, "SELECT mode FROM blood_multi_permission_modes WHERE mission_id='mission-a'")? == "ask_for_approval"
+
+        assert permission_preference(path, .Some(.AcceptEdits))? is .AcceptEdits
+        assert permission_preference(path, .None)? is .AcceptEdits
+    }
+}
+
+test "Captain preference refuses an undecodable stored mode and preserves a seeded identity" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("plan-permission-seeded")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        pm_exec(path, PERMISSION_SCHEMA)?
+        pm_exec_params(path, "INSERT INTO captain_identity(singleton,mission_id,permission_mode) VALUES(1,?,?)", [
+            bsqlite.OwnedVal.text("existing-captain"),
+            bsqlite.OwnedVal.text("full_access"),
+        ])?
+        assert permission_preference(path, .None)? is .FullAccess
+        assert permission_preference(path, .Some(.AskForApproval))? is .AskForApproval
+        assert pm_query_text(path, "SELECT mission_id FROM captain_identity WHERE singleton=1")? == "existing-captain"
+
+        let corrupt = dir.join("corrupt.sqlite3")?
+        pm_exec(corrupt, "CREATE TABLE captain_identity(singleton INTEGER PRIMARY KEY, mission_id TEXT NOT NULL, permission_mode TEXT NOT NULL)")?
+        pm_exec(corrupt, "INSERT INTO captain_identity VALUES(1,'captain','maybe')")?
+        let refused = try {
+            let _ = permission_preference(corrupt, .None)?
+            false
+        } catch { StoreError.Unavailable => true, _ => ? }
+        assert refused
+
+        let missing = dir.join("missing.sqlite3")?
+        let absent = try {
+            let _ = permission_preference(missing, .None)?
+            false
+        } catch { StoreError.Unavailable => true, _ => ? }
+        assert absent
+    }
+}
