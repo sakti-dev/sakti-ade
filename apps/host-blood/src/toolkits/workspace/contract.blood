@@ -29,4 +29,5 @@ pub service Files {
     fn read_text(scope: host_blood.toolkits.codemode.RunScope, project_id: str, path: str) -> str fails { Error }
     fn search_text(scope: host_blood.toolkits.codemode.RunScope, project_id: str, query: str) -> Vec<str> fails { Error }
     fn write_text(scope: host_blood.toolkits.codemode.RunScope, project_id: str, path: str, previous: Option<str>, text: str) fails { Error }
+    fn delete_text(scope: host_blood.toolkits.codemode.RunScope, project_id: str, path: str, previous: str) fails { Error }
 }

@@ -811,17 +811,47 @@ Iroh probe, and Psychoscript helper were reused.
   the single-Project Restricted Worker crash and Resume All scenario.
   All 30 native Iroh tests passed through Forge.
 
-## Next wave
+## Host handoff and recovery
 
-- **Active Build handoff.** Resume a supported Rust-written Build in
-  Blood with the same IDs, worktree, and Git history. Verify crash and
-  retry do not repeat Git effects. Keep the explicit refusal for
-  unsupported inherited states.
-- **Restricted workspace tooling.** Route structured edit and patch
-  through scoped approval, then cover Delete and Move with tests for
-  partial failure and replay.
-- **Pinned skill files.** Resolve supporting-file reads through the
-  approved Project and role pin. Verify that publishing a newer
-  revision leaves the approved Markdown and supporting files intact.
-- **Remote Iroh.** Verify HTTPS relay and direct connectivity between
-  physical machines, including peer admission and cursor replay.
+The [wave briefs](briefs/host-handoff/README.md) assign the four
+implementation lanes. Typed translation generated the inherited
+generation predicate and Blood Host passed `blood check` with the
+in-place starter. The parent owns the integrated E2E.
+
+- The Restricted Worker lane passed 25 focused tests in isolated
+  packages. The shared integration now exposes all patch targets to
+  the approver without exposing the patch body. The Iroh acceptance
+  test covers a fresh structured edit approval and an approved move
+  and delete after crash recovery. The shared package and E2E checks
+  passed with the rebuilt Blood library. The standalone Mission landed
+  the approved edit, move and delete after the restart.
+- The parent ran direct and HTTPS relay-only admission and cursor replay
+  across isolated Linux network namespaces. The Docker version also
+  passed with separate Host and client containers. In the relay case,
+  only the HTTPS relay joined both internal networks. Both probes used
+  the generated CA with normal certificate verification. These runs
+  simulate separate machines on one physical Docker host.
+- Plan Exploration Iroh passed against a rewritten catalog head.
+  The Plan turn still read revision 1 Markdown and supporting file
+  after revision 2 and its different file were stored.
+
+- The Active Build cutover E2E passed with the rebuilt development
+  launcher. It adopts a real Rust-written snapshot and retains the
+  Build identity. It kills Blood with an approval pending, refuses the
+  stale decision after restart, resumes the same Worker attempt with a
+  new generation, and lands one Git commit touching the approved
+  file through Verify and Merge. Replaying both Resume All requests
+  and Merge after another restart leaves the Git tip unchanged. Rust
+  reopens the saved snapshot with the original Mission and Build IDs.
+  Handoff supports a ready inherited Build before Rust Work Slice
+  attempts exist. Unsupported inherited states retain explicit refusal.
+- All 483 Blood tests, 14 Rust Host migration tests, and 32 native
+  Iroh tests passed. Native Iroh and Rust Host builds used Forge.
+- The Nix release package passed active cutover, fresh bootstrap,
+  adoption of a Rust Project snapshot, and direct and HTTPS relay
+  Docker runs. The restore fixture waits for Rust to reattach the
+  Worktree when its diff route briefly returns `worktree_not_ready`.
+  Plan Exploration also passed with the release Blood library.
+- Physical-machine Iroh connectivity remains unverified. The Docker
+  and network namespace runs cover direct and HTTPS relay-only
+  admission and replay on the local machine.

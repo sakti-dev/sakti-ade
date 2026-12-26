@@ -6,6 +6,8 @@ priv struct RoleSkillArgs {
     pub name: Option<str> = .None,
     pub path: Option<str> = .None,
     pub offset: Option<u64> = .None,
+    pub project_id: Option<str> = .None,
+    pub project: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -108,9 +110,26 @@ pub fn role_skill_context(
     context
 }
 
+priv fn role_pinned_error_code(error: InstallError) -> str {
+    match error {
+        .InvalidRequest => "invalid_request",
+        .NotFound => "stale_revision",
+        .Ambiguous => "skill_ambiguous",
+        .StaleRevision => "stale_revision",
+        .Forbidden => "forbidden",
+        .Unavailable => "skill_unavailable",
+        .Busy => "skill_unavailable",
+        .UnsafeFiles => "skill_unavailable",
+        .Download => "skill_unavailable",
+        .RequestIdConflict => "skill_unavailable",
+    }
+}
+
 /// The read_skill tool for Plan, Specify, and Onboarding scopes.
 ///
 /// Existing Worker calls with `{skill_id}` stay on Delivery in `read_skill_tool`.
+/// A name bound by an approved Project/role pin reads the exact frozen revision;
+/// unrelated names keep optional enabled-skill discovery.
 pub fn role_skill_tool(
     args_json: str,
     role: host_blood.toolkits.codemode.ToolkitRole,
@@ -118,7 +137,9 @@ pub fn role_skill_tool(
 ) -> host_blood.toolkits.codemode.ToolReply needs { Registry, SkillInstall } {
     let input = std.json.decode<RoleSkillArgs>(args_json) ?? return role_refused("invalid_request")
     if input.name is .None {
-        if input.path is .Some(_) { return role_refused("invalid_request") }
+        if input.path is .Some(_) || input.project_id is .Some(_) || input.project is .Some(_) {
+            return role_refused("invalid_request")
+        }
         let offset = match input.offset {
             .Some(value) => std.num.min(value, 8192u64),
             .None => 0u64,
@@ -149,6 +170,27 @@ pub fn role_skill_tool(
         .None => "SKILL.md".clone(),
     }
     if file_path.is_empty() || file_path.len() > 512 { return role_refused("invalid_request") }
+    let selector: Option<str> = match input.project_id.clone() {
+        .Some(left) => match input.project.clone() {
+            .Some(right) => {
+                if left != right { return role_refused("invalid_request") }
+                Option.Some(left)
+            },
+            .None => Option.Some(left),
+        },
+        .None => input.project.clone(),
+    }
+    let pinned = SkillInstall.read_workflow(
+        projects.clone(), role, SkillIdentity.Name(name.clone()), selector, .Some(file_path.clone()),
+    ) catch {
+        error => return role_refused(role_pinned_error_code(error)),
+    }
+    if pinned is .Some(document) {
+        return role_ok(std.json.encode(RoleSkillRead {
+            name: name, path: file_path, content: document.content,
+            skill_id: document.skill_id, revision: document.revision,
+        }))
+    }
     let items = role_enabled_items(role, projects) catch { _ => return role_refused("skill_unavailable") }
     let found: Option<SkillItem> = .None
     for item in items.view_of() {

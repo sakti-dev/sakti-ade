@@ -154,6 +154,30 @@ for line in sys.stdin:
         notes.write_text("Changed source file.\n")
         projects = [request(call, "POST", "/v1/projects", 201, {"path": str(path)}) for path in repositories]
         ids = [project["project_id"] for project in projects]
+        # Set up an approved workflow, then roll the catalog head forward.
+        # The provider's ordinary read_skill call must still use revision 1.
+        with sqlite3.connect(database) as db:
+            db.executemany(
+                "INSERT INTO blood_project_workflow_approvals(project_id, approval_key) VALUES (?, ?)",
+                [(project_id, "plan-exploration-fixture") for project_id in ids],
+            )
+            db.executemany(
+                "INSERT INTO blood_project_workflow_items "
+                "(project_id, role, position, skill_id, revision, name) VALUES (?, 'plan', 0, ?, 1, ?)",
+                [(project_id, skill_id, installed["name"]) for project_id in ids],
+            )
+        revision_two = request(call, "POST", skill_route, 200, {
+            "request_id": str(uuid.uuid4()), "skill_id": skill_id, "expected_revision": 1,
+            "name": installed["name"], "description": installed["description"],
+            "markdown": "New catalog instructions.", "roles": installed["roles"],
+            "project_ids": installed["project_ids"],
+        })
+        assert revision_two["revision"] == 2, revision_two
+        with sqlite3.connect(database) as db:
+            db.execute(
+                "INSERT INTO blood_skill_files(skill_id, revision, path, content) VALUES (?, 2, ?, ?)",
+                (skill_id, "references/notes.md", "New catalog supporting file.\n"),
+            )
         (workspace / "projects.json").write_text(json.dumps(ids))
         scope = dict(zip(ids, (commits[path.name] for path in repositories)))
         body = {"request_id": str(uuid.uuid4()), "text": "Read the pinned Projects", "project_ids": ids[::-1]}
@@ -213,9 +237,9 @@ for line in sys.stdin:
 
     with iroh_host(probe, library, database, plan_env=env) as (call, startup):
         persisted = request(call, "GET", skill_route, 200)["skills"]
-        for stable_id in (legacy_id, skill_id):
+        for stable_id, revision in ((legacy_id, 1), (skill_id, 2)):
             matches = [row for row in persisted if row["skill_id"] == stable_id]
-            assert len(matches) == 1 and matches[0]["revision"] == 1 and matches[0]["enabled"], persisted
+            assert len(matches) == 1 and matches[0]["revision"] == revision and matches[0]["enabled"], persisted
         assert request(call, "GET", path, 200) == completed
         assert request(call, "GET", interrupted_path, 200) == interrupted
         assert request(call, "POST", "/v1/plan/turns", 200, body)["exploration_id"] == turn["exploration_id"]

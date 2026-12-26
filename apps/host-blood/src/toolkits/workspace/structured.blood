@@ -41,6 +41,15 @@ priv struct PatchOp {
     pub path: str,
     pub content: str,
     pub edits: Vec<TextEdit>,
+    pub move_to: Option<str>,
+}
+
+priv struct PatchState {
+    pub path: str,
+    pub initial_present: bool,
+    pub initial_text: str,
+    pub present: bool,
+    pub text: str,
 }
 
 priv fn structured_span_order(left: EditSpan, right: EditSpan) -> Ordering {
@@ -49,22 +58,19 @@ priv fn structured_span_order(left: EditSpan, right: EditSpan) -> Ordering {
     .Equal
 }
 
-/// Apply disjoint exact replacements atomically through the compare-and-swap
-/// write boundary. Any missing, duplicate or overlapping `old_text` leaves the
-/// file untouched.
-pub fn edit_text(
-    scope: host_blood.toolkits.codemode.RunScope,
-    project_id: str,
-    path: str,
-    edits: Vec<TextEdit>,
-) -> EditOutcome needs { Files } fails { Error } {
+/// Apply disjoint exact replacements to one in-memory text. Any missing,
+/// duplicate or overlapping `old_text` fails before a caller writes anything.
+pub fn apply_text_edits(original: str, edits: Vec<TextEdit>) -> str fails { Error } {
     if edits.is_empty() {
         fail .InvalidPath
     }
-    let original = Files.read_text(scope.clone(), project_id.clone(), path.clone())?
     let spans: Vec<EditSpan> = []
     for edit in edits.view_of() {
-        if edit.old_text.is_empty() {
+        if edit.old_text.is_empty()
+            || edit.old_text.len() > MAX_WRITE_BYTES
+            || edit.new_text.len() > MAX_WRITE_BYTES
+            || edit.old_text.contains("\0")
+            || edit.new_text.contains("\0") {
             fail .InvalidPath
         }
         let start = match try original.find(edit.old_text.clone()) {
@@ -96,19 +102,35 @@ pub fn edit_text(
         cursor = span.end
     }
     updated.push(original[cursor..original.len()].clone())
+    updated
+}
+
+/// Apply disjoint exact replacements atomically through the compare-and-swap
+/// write boundary. Any missing, duplicate or overlapping `old_text` leaves the
+/// file untouched.
+pub fn edit_text(
+    scope: host_blood.toolkits.codemode.RunScope,
+    project_id: str,
+    path: str,
+    edits: Vec<TextEdit>,
+) -> EditOutcome needs { Files } fails { Error } {
+    if edits.is_empty() {
+        fail .InvalidPath
+    }
+    let original = Files.read_text(scope.clone(), project_id.clone(), path.clone())?
+    let updated = apply_text_edits(original.clone(), edits.clone())?
     Files.write_text(
         scope, project_id, path.clone(), .Some(original), updated.clone(),
     )?
     EditOutcome {
         path: path.clone(),
-        edits_applied: spans.len(),
+        edits_applied: edits.len(),
         bytes_written: updated.len(),
     }
 }
 
-/// Parse a Codex-format patch into add/update operations. Delete File and
-/// Move to are refused explicitly because the frozen workspace grant has no
-/// remove authority.
+/// Parse a Codex-format patch into add/update/delete operations with optional
+/// move destinations. It performs no filesystem access.
 priv fn structured_parse_patch(patch: str) -> Vec<PatchOp> fails { Error } {
     let lines = patch.split("\n")
     if lines.len() < 2u64 || lines[0].trim() != "*** Begin Patch" {
@@ -140,7 +162,21 @@ priv fn structured_parse_patch(patch: str) -> Vec<PatchOp> fails { Error } {
             }
             ops.push(PatchOp {
                 kind: "add".clone(), path: path, content: content, edits: [],
+                move_to: .None,
             })
+            continue
+        }
+        let delete_prefix = "*** Delete File: "
+        if line.starts_with(delete_prefix) {
+            let path = line[delete_prefix.len()..].trim().clone()
+            if path.is_empty() {
+                fail .InvalidPath
+            }
+            ops.push(PatchOp {
+                kind: "delete".clone(), path: path, content: "", edits: [],
+                move_to: .None,
+            })
+            index += 1u64
             continue
         }
         let update_prefix = "*** Update File: "
@@ -150,6 +186,16 @@ priv fn structured_parse_patch(patch: str) -> Vec<PatchOp> fails { Error } {
                 fail .InvalidPath
             }
             index += 1u64
+            let move_to: Option<str> = .None
+            let move_prefix = "*** Move to: "
+            if index < lines.len() && lines[index].starts_with(move_prefix) {
+                let destination = lines[index][move_prefix.len()..].trim().clone()
+                if destination.is_empty() {
+                    fail .InvalidPath
+                }
+                move_to = .Some(destination)
+                index += 1u64
+            }
             let edits: Vec<TextEdit> = []
             let old_lines: Vec<str> = []
             let new_lines: Vec<str> = []
@@ -202,10 +248,11 @@ priv fn structured_parse_patch(patch: str) -> Vec<PatchOp> fails { Error } {
             }
             ops.push(PatchOp {
                 kind: "update".clone(), path: path, content: "", edits: edits,
+                move_to: move_to,
             })
             continue
         }
-        if line.starts_with("*** Delete File: ") || line.starts_with("*** Move to: ") {
+        if line.starts_with("*** Move to: ") {
             fail .InvalidPath
         }
         fail .InvalidPath
@@ -213,8 +260,98 @@ priv fn structured_parse_patch(patch: str) -> Vec<PatchOp> fails { Error } {
     fail .InvalidPath
 }
 
-/// Apply a bounded multi-file patch. Add and Update route through [[Files]];
-/// unsupported deletion or moves are refused before any write.
+priv fn structured_normalize_patch(patch: str) -> Vec<PatchOp> fails { Error } {
+    let parsed = structured_parse_patch(patch)?
+    let ops: Vec<PatchOp> = []
+    for op in parsed.view_of() {
+        let path = match relative_path(op.path.clone()) {
+            .Some(path) => path,
+            .None => fail .InvalidPath,
+        }
+        let move_to: Option<str> = match op.move_to {
+            .Some(raw) => match relative_path(raw.clone()) {
+                .Some(destination) => .Some(destination),
+                .None => fail .InvalidPath,
+            },
+            .None => .None,
+        }
+        for edit in op.edits.view_of() {
+            if edit.old_text.is_empty()
+                || edit.old_text.len() > MAX_WRITE_BYTES
+                || edit.new_text.len() > MAX_WRITE_BYTES
+                || edit.old_text.contains("\0")
+                || edit.new_text.contains("\0") {
+                fail .InvalidPath
+            }
+        }
+        ops.push(PatchOp {
+            kind: op.kind.clone(),
+            path: path,
+            content: op.content.clone(),
+            edits: op.edits.clone(),
+            move_to: move_to,
+        })
+    }
+    ops
+}
+
+/// Validate a patch's syntax and every source/destination path without
+/// touching the filesystem. The Host uses this before approving a patch.
+pub fn validate_patch(patch: str) -> Vec<str> fails { Error } {
+    if patch.is_empty() || patch.len() > 1_048_576u64 || patch.contains("\0") {
+        fail .InvalidPath
+    }
+    let ops = structured_normalize_patch(patch)?
+    if ops.is_empty() {
+        fail .InvalidPath
+    }
+    let paths: Vec<str> = []
+    for op in ops.view_of() {
+        paths.push(op.path.clone())
+        match op.move_to {
+            .Some(destination) => paths.push(destination.clone()),
+            .None => (),
+        }
+    }
+    paths
+}
+
+priv fn patch_state(
+    mut states: Vec<PatchState>,
+    scope: host_blood.toolkits.codemode.RunScope,
+    project_id: str,
+    path: str,
+) -> u64 needs { Files } fails { Error } {
+    let index: u64 = 0u64
+    while index < states.len() {
+        if states[index].path == path {
+            return index
+        }
+        index += 1u64
+    }
+    let text = match try Files.read_text(scope, project_id, path.clone()) {
+        .Ok(value) => value.clone(),
+        .Err(.NotFound) => {
+            states.push(PatchState {
+                path: path.clone(), initial_present: false, initial_text: "",
+                present: false, text: "",
+            })
+            return states.len() - 1u64
+        },
+        .Err(error) => fail error,
+    }
+    states.push(PatchState {
+        path: path.clone(), initial_present: true, initial_text: text.clone(),
+        present: true, text: text,
+    })
+    states.len() - 1u64
+}
+
+/// Apply a bounded multi-file patch. Every path, expected source and edit is
+/// preflighted in memory before the first effect. Add, Update, Delete and Move
+/// mutate only through [[Files]] compare-and-swap operations; reusing an
+/// already-partial patch refuses at preflight instead of repeating or
+/// overwriting unrelated content.
 pub fn apply_patch(
     scope: host_blood.toolkits.codemode.RunScope,
     project_id: str,
@@ -223,23 +360,88 @@ pub fn apply_patch(
     if patch.is_empty() || patch.len() > 1_048_576u64 || patch.contains("\0") {
         fail .InvalidPath
     }
-    let ops = structured_parse_patch(patch)?
+    let ops = structured_normalize_patch(patch)?
+    if ops.is_empty() {
+        fail .InvalidPath
+    }
+    let states: Vec<PatchState> = []
     let added: Vec<str> = []
     let updated: Vec<str> = []
+    let deleted: Vec<str> = []
     for op in ops.view_of() {
         if op.kind == "add" {
-            Files.write_text(
-                scope.clone(), project_id.clone(), op.path.clone(), .None, op.content.clone(),
-            )?
+            let index = patch_state(mut states, scope.clone(), project_id.clone(), op.path.clone())?
+            if states[index].present {
+                fail .Conflict
+            }
+            states[index].present = true
+            states[index].text = op.content.clone()
             added.push(op.path.clone())
         } else if op.kind == "update" {
-            let _ = edit_text(scope.clone(), project_id.clone(), op.path.clone(), op.edits.clone())?
-            updated.push(op.path.clone())
+            let index = patch_state(mut states, scope.clone(), project_id.clone(), op.path.clone())?
+            if !states[index].present {
+                fail .NotFound
+            }
+            let next = apply_text_edits(states[index].text.clone(), op.edits.clone())?
+            match op.move_to {
+                .Some(destination) => {
+                    if destination == op.path {
+                        states[index].text = next
+                        updated.push(op.path.clone())
+                    } else {
+                        let destination_index = patch_state(
+                            mut states, scope.clone(), project_id.clone(), destination.clone(),
+                        )?
+                        if states[destination_index].present {
+                            fail .Conflict
+                        }
+                        states[destination_index].present = true
+                        states[destination_index].text = next
+                        states[index].present = false
+                        states[index].text = ""
+                        updated.push(destination.clone())
+                    }
+                },
+                .None => {
+                    states[index].text = next
+                    updated.push(op.path.clone())
+                },
+            }
+        } else if op.kind == "delete" {
+            let index = patch_state(mut states, scope.clone(), project_id.clone(), op.path.clone())?
+            if !states[index].present {
+                fail .NotFound
+            }
+            states[index].present = false
+            states[index].text = ""
+            deleted.push(op.path.clone())
         } else {
             fail .InvalidPath
         }
     }
-    PatchOutcome { added: added, updated: updated, deleted: [] }
+    // Writes land before removals so a partial move keeps the source until the
+    // destination exists. Every transition still uses [[Files]] compare-and-swap.
+    for state in states.view_of() {
+        if !state.present {
+            continue
+        }
+        if state.initial_present && state.initial_text == state.text {
+            continue
+        }
+        let previous: Option<str> = if state.initial_present { .Some(state.initial_text.clone()) } else { .None }
+        Files.write_text(
+            scope.clone(), project_id.clone(), state.path.clone(), previous, state.text.clone(),
+        )?
+    }
+    for state in states.view_of() {
+        if state.present || !state.initial_present {
+            continue
+        }
+        Files.delete_text(
+            scope.clone(), project_id.clone(), state.path.clone(), state.initial_text.clone(),
+        )?
+    }
+    PatchOutcome { added: added, updated: updated, deleted: deleted }
 }
 
 @derive(std.Json)

@@ -22,6 +22,7 @@ priv fn d_error_code(error: SkillError) -> str {
         .RequestIdConflict => "request_id_conflict",
         .StaleRevision => "stale_revision",
         .Forbidden => "forbidden",
+        .Ambiguous => "skill_ambiguous",
         .Unavailable => "store_unavailable",
     }
 }
@@ -151,7 +152,7 @@ priv fn d_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
 }
 
 test "delivery: prepare filters enabled versioned skills by role and bounded Project scope" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("skill-delivery-filter")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -173,7 +174,7 @@ test "delivery: prepare filters enabled versioned skills by role and bounded Pro
 }
 
 test "delivery: repeated prepare and read stay pinned after publish or disable" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("skill-delivery-pin")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -255,7 +256,7 @@ test "delivery: repeated prepare and read stay pinned after publish or disable" 
 }
 
 test "delivery: empty prepare stays pinned and ungranted reads are refused" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("skill-delivery-empty")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -305,7 +306,7 @@ test "delivery: empty prepare stays pinned and ungranted reads are refused" {
 }
 
 test "delivery: stale generation is refused but historical receipt lookup still replays" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("skill-delivery-stale")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -378,7 +379,7 @@ test "delivery: stale generation is refused but historical receipt lookup still 
 }
 
 test "delivery: read_skill_tool accepts skill_id and optional path, rejects other fields and returns the pinned body" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("skill-delivery-tool")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

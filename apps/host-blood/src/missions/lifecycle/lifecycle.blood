@@ -89,7 +89,7 @@ pub fn legacy_resume_blocked(path: str, mission_id: str) -> bool needs { std.sys
     if build.multi {
         return false
     }
-    lc_legacy_worker_unresumable(mut db, build.build_id) catch { _ => return false }
+    lc_legacy_worker_unresumable(mut db, mission_id, build.build_id) catch { _ => return false }
 }
 
 /// Explicitly resume Host-interrupted work for one Mission.
@@ -104,7 +104,7 @@ pub fn resume_all(
     mission_id: str,
     request: ResumeRequest,
     ts_ms: u64,
-) -> bool needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { host_blood.missions.delivery.Error } {
     if !host_blood.missions.specify.valid_uuid(mission_id)
         || !host_blood.missions.specify.valid_uuid(request.request_id)
     {
@@ -314,10 +314,10 @@ priv fn lc_snapshot_legacy(
             let generation_state = lc_text(generations, 0, 0)?
             let generation_error = lc_text_at(generations, 0, 1)
             if generation_state == "interrupted" || generation_state == "failed" {
-                let blocker: Option<str> = if generation_state == "interrupted"
-                    && generation_error == .Some("host_interrupted")
-                {
-                    .Some("legacy_resume_unsupported")
+                let inherited = generation_state == "interrupted" && generation_error == .Some("host_interrupted")
+                let convertible = inherited && handoff_eligible_tx(mut tx, mission_id.clone(), build_id.clone())
+                let blocker: Option<str> = if inherited {
+                    if convertible { .Some("host_interrupted") } else { .Some("legacy_resume_unsupported") }
                 } else {
                     generation_error
                 }
@@ -328,7 +328,7 @@ priv fn lc_snapshot_legacy(
                     phase: .Build,
                     review_id: .None,
                     blocker: blocker,
-                    resume_required: false,
+                    resume_required: convertible,
                 }
             }
         }
@@ -695,7 +695,7 @@ priv fn lc_resume_all(
     mission_id: str,
     request_id: str,
     ts_ms: u64,
-) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, host_blood.missions.delivery.Error } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error, host_blood.missions.delivery.Error } {
     let db = host_blood.missions.integration.open_delivery(path, true) ?? fail host_blood.missions.delivery.Error.StoreUnavailable
     defer bsqlite.Database.close(move db)
     let state = lc_mission_state(mut db, mission_id) catch {
@@ -704,10 +704,15 @@ priv fn lc_resume_all(
     let .Some(build) = state.build else {
         fail host_blood.missions.delivery.Error.StaleRevision
     }
-    if !build.multi && (lc_legacy_worker_unresumable(mut db, build.build_id) catch {
-        _ => fail host_blood.missions.delivery.Error.StoreUnavailable,
-    }) {
-        fail host_blood.missions.delivery.Error.StaleAttempt
+    if !build.multi {
+        if handoff_eligible_tx(mut db, mission_id.clone(), build.build_id.clone()) {
+            return handoff_resume(mut db, mission_id, build.build_id, request_id, ts_ms)?
+        }
+        if lc_legacy_worker_unresumable(mut db, mission_id, build.build_id) catch {
+            _ => fail host_blood.missions.delivery.Error.StoreUnavailable,
+        } {
+            fail host_blood.missions.delivery.Error.StaleAttempt
+        }
     }
     let prepared = lc_prepare_resume(mut db, mission_id, request_id, ts_ms)?
     let .Some(build_id) = prepared else { return false }
@@ -775,7 +780,7 @@ priv fn lc_prepare_resume(
 /// path: `work_slices` has no generation and rejects a queued row carrying an
 /// attempt id. A legacy Build interrupted before its Worker row exists is also
 /// refused rather than launched as a replacement.
-priv fn lc_legacy_worker_unresumable(mut db: bsqlite.Database, build_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn lc_legacy_worker_unresumable(mut db: bsqlite.Database, mission_id: str, build_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     if lc_table_exists(mut db, "work_slices")? {
         let slices = db.query_params(
             "SELECT 1 FROM work_slices
@@ -803,7 +808,7 @@ priv fn lc_legacy_worker_unresumable(mut db: bsqlite.Database, build_id: str) ->
             [bsqlite.OwnedVal.text(build_id.clone())],
         )?
         if !generations.is_empty() {
-            return true
+            return !handoff_eligible_tx(mut db, mission_id.clone(), build_id.clone())
         }
     }
     if lc_table_exists(mut db, "build_authorizations")? {

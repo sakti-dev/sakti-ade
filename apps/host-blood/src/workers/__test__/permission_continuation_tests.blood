@@ -36,6 +36,34 @@ priv layer CpCountingTools(cell: view std.sync.Shared<std.sync.Mutex<CpEffects>>
     }
 }
 
+priv layer CpRootAccess(root: str): host_blood.toolkits.workspace.Access {
+    fn mount(
+        _scope: host_blood.toolkits.codemode.RunScope,
+        project_id: str,
+    ) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
+        if project_id != CP_PROJECT { fail .UnknownProject }
+        host_blood.toolkits.workspace.Mount {
+            project_id: project_id.clone(), worktree_root: root.clone(), can_write: true,
+        }
+    }
+}
+
+priv layer CpStructuredTools: host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.workspace.Files,
+} {
+    fn invoke(
+        scope: host_blood.toolkits.codemode.RunScope,
+        call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        match call.name {
+            "workspace.edit_text" | "workspace.apply_patch" => {
+                host_blood.toolkits.workspace.structured_tool(scope, call)
+            },
+            _ => host_blood.workers.worker_workspace_tool(scope, call),
+        }
+    }
+}
+
 priv layer CpAccess(): host_blood.toolkits.workspace.Access {
     fn mount(
         _scope: host_blood.toolkits.codemode.RunScope,
@@ -153,6 +181,21 @@ priv fn cp_read(path: str) -> host_blood.toolkits.codemode.ToolCall {
         call_id: 2u64,
         name: "workspace.read_text",
         args_json: "{\"project\":\"${CP_PROJECT}\",\"path\":${std.json.encode(path)}}",
+    }
+}
+
+priv fn cp_edit(path: str, old_text: str, new_text: str) -> host_blood.toolkits.codemode.ToolCall {
+    host_blood.toolkits.codemode.ToolCall {
+        call_id: 7u64,
+        name: "workspace.edit_text",
+        args_json: "{\"project\":\"${CP_PROJECT}\",\"path\":${std.json.encode(path)},\"edits\":[{\"old_text\":${std.json.encode(old_text)},\"new_text\":${std.json.encode(new_text)}}]}",
+    }
+}
+
+priv fn cp_file(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => "missing",
+        std.Malformed { .. } => "malformed",
     }
 }
 
@@ -360,6 +403,86 @@ test "continuation: an old generation cannot reuse consent and needs a fresh app
             let applied = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, cp_write("GEN.md", "old\n"))
             assert applied.ok
             assert cp_writes(effects) == 1u64
+        }
+    }
+}
+
+
+test "continuation: denied structured edit never reaches the filesystem" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-structured-denied")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let target = std.path.join(root, "README.md")
+        std.sys.write_text(target.clone(), "Draft\n")?
+        let db_path = std.path.join(root, "host.sqlite3")
+        cp_seed(db_path)?
+        let run = cp_run(0u64)
+        let scope = cp_scope()
+        provide { CpRootAccess(root.clone()), host_blood.toolkits.workspace.Files.Host, CpStructuredTools, RestrictedWorkerTools(db_path.clone(), run) } {
+            let pending = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, cp_edit("README.md", "Draft", "Changed"))
+            assert !pending.ok
+            assert pending.result_json.contains("approval_required")
+            let permission_id = cp_permission_id(pending)
+            assert host_blood.workers.answer_permission(
+                db_path, CP_MISSION, CP_ATTEMPT, permission_id, cp_decision("structured-deny", .Deny),
+            )?
+            let denied = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, cp_edit("README.md", "Draft", "Changed"))
+            assert !denied.ok
+            assert denied.result_json.contains("permission_denied")
+            assert cp_file(target.clone()) == "Draft\n"
+        }
+    }
+}
+
+test "continuation: structured edit stale consent and changed arguments cannot mutate" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-structured-consent")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let target = std.path.join(root, "README.md")
+        std.sys.write_text(target.clone(), "Draft\n")?
+        let db_path = std.path.join(root, "host.sqlite3")
+        cp_seed(db_path)?
+        let run0 = cp_run(0u64)
+        let scope = cp_scope()
+        let permission_id = {
+            provide { CpRootAccess(root.clone()), host_blood.toolkits.workspace.Files.Host, CpStructuredTools, RestrictedWorkerTools(db_path.clone(), run0) } {
+                let pending = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, cp_edit("README.md", "Draft", "Old"))
+                assert !pending.ok
+                cp_permission_id(pending)
+            }
+        }
+        assert host_blood.workers.answer_permission(
+            db_path, CP_MISSION, CP_ATTEMPT, permission_id, cp_decision("structured-old", .Allow),
+        )?
+        cp_set_generation(db_path, 1u64)?
+        provide { CpRootAccess(root.clone()), host_blood.toolkits.workspace.Files.Host, CpStructuredTools, RestrictedWorkerTools(db_path.clone(), run0) } {
+            let stale = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, cp_edit("README.md", "Draft", "Old"))
+            assert !stale.ok
+            assert stale.result_json.contains("stale_attempt") || stale.result_json.contains("permission_expired")
+            assert cp_file(target.clone()) == "Draft\n"
+        }
+        let run1 = cp_run(1u64)
+        provide { CpRootAccess(root.clone()), host_blood.toolkits.workspace.Files.Host, CpStructuredTools, RestrictedWorkerTools(db_path.clone(), run1) } {
+            let fresh = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, cp_edit("README.md", "Draft", "Old"))
+            assert !fresh.ok
+            assert fresh.result_json.contains("approval_required")
+            let fresh_id = cp_permission_id(fresh)
+            assert fresh_id != permission_id
+            assert cp_file(target.clone()) == "Draft\n"
+            assert host_blood.workers.answer_permission(
+                db_path, CP_MISSION, CP_ATTEMPT, fresh_id.clone(), cp_decision("structured-fresh", .Allow),
+            )?
+            let changed = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, cp_edit("README.md", "Draft", "Other"))
+            assert !changed.ok
+            assert changed.result_json.contains("approval_required")
+            let changed_id = cp_permission_id(changed)
+            assert changed_id != fresh_id
+            assert cp_file(target.clone()) == "Draft\n"
+            let exact = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, cp_edit("README.md", "Draft", "Old"))
+            assert exact.ok
+            assert cp_file(target.clone()) == "Old\n"
         }
     }
 }

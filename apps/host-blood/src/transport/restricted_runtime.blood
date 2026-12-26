@@ -7,6 +7,22 @@ priv fn restricted_provider_config() -> Option<host_blood.workers.RestrictedProv
     .Some(std.json.decode<host_blood.workers.RestrictedProvider>(raw) ?? return .None)
 }
 
+priv layer RestrictedWorkspaceTools: host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.workspace.Files,
+} {
+    fn invoke(
+        scope: host_blood.toolkits.codemode.RunScope,
+        call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        match call.name {
+            "workspace.edit_text" | "workspace.apply_patch" => {
+                host_blood.toolkits.workspace.structured_tool(scope, call)
+            },
+            _ => host_blood.workers.worker_workspace_tool(scope, call),
+        }
+    }
+}
+
 priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slices.Claim, data_dir: str, helper: str, mode: host_blood.missions.delivery.PermissionMode, selection: host_blood.agents.Selection, required: str) -> host_blood.missions.work_slices.Outcome needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
     host_blood.missions.delivery.Scheduler,
@@ -24,6 +40,9 @@ priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slic
         slice_id: claim.slice.slice_id.clone(), attempt_id: claim.attempt_id.clone(),
         generation: claim.generation, project_id: claim.slice.project_id.clone(), mode,
     }
+    let tools = host_blood.workers.worker_tools()
+    tools.push("workspace.edit_text")
+    tools.push("workspace.apply_patch")
     let outcome = provide {
         host_blood.missions.work_slices.Slices.ForClaim(claim.slice.slice_id),
         host_blood.projects.SqliteStore(db_path), host_blood.projects.GitCheckoutResolver,
@@ -31,11 +50,12 @@ priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slic
         host_blood.projects.onboarding.Worktree.ForBuild(claim.build.build_id),
         host_blood.agents.Vibe(launch.program, launch.arguments, launch.session_cwd),
         host_blood.workers.WorkerAccess(claim), host_blood.toolkits.workspace.Files.Host,
-        host_blood.workers.WorkerTools, host_blood.workers.RestrictedWorkerTools(db_path, run),
+        RestrictedWorkspaceTools, host_blood.workers.RestrictedWorkerTools(db_path, run),
         MultiWorkerCancellation(db_path, claim), host_blood.toolkits.codemode.ProcessRuntime(helper),
         host_blood.agents.Granted,
         host_blood.workers.Worker.Host(host_blood.workers.RunConfig {
-            selection: selection.clone(), use_claim_base: true, restricted: true, toolkit_context: required.clone(),
+            selection: selection.clone(), use_claim_base: true, restricted: true,
+            toolkit_tools: .Some(tools), toolkit_context: required.clone(),
         }),
     } {
         host_blood.workers.Worker.run(claim)

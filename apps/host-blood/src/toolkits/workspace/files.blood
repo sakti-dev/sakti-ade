@@ -146,6 +146,27 @@ pub layer Files.Host: Files needs { Access, std.sys.Fs } {
             std.sys.IoError { .. } => fail .Unavailable,
         }
     }
+
+    fn delete_text(scope: host_blood.toolkits.codemode.RunScope, project_id: str, path: str, previous: str) -> () fails { Error } {
+        let mount: Mount = Access.mount(scope, project_id)?
+        if !mount.can_write {
+            fail .Forbidden
+        }
+        if previous.contains("\0") || previous.len() > MAX_WRITE_BYTES {
+            fail .Forbidden
+        }
+        let target: Target = resolve_target(mount, path)?
+        check_previous(target.path, .Some(previous.clone()))?
+        let fresh: Target = resolve_target(Access.mount(scope, project_id)?, path)?
+        if fresh.root != target.root || fresh.path != target.path {
+            fail .Conflict
+        }
+        std.sys.Fs.remove(target.path) catch {
+            std.sys.IoError { kind: .NotFound, .. } => fail .NotFound,
+            std.sys.IoError { kind: .Denied, .. } => fail .Forbidden,
+            std.sys.IoError { .. } => fail .Unavailable,
+        }
+    }
 }
 
 /// The metadata of `path` itself, or `.None` when nothing stands there.

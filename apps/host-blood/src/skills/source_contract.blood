@@ -16,6 +16,7 @@ pub struct InstallSkillSource {
 pub struct ReadPinnedSkill {
     pub skill_id: str,
     pub path: Option<str> = .None,
+    pub revision: Option<u64> = .None,
 }
 
 /// ASCII parity with the Rust installer slug rule.

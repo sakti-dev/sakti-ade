@@ -136,6 +136,23 @@ priv struct SavedProject {
     pub base_commit: str,
 }
 
+/// Rust-written Build::authorizations specification wrapper (mission, revision,
+/// content). Blood stores the content directly for new Multi-Project Builds.
+@derive(std.Json)
+priv struct InheritedSpecification {
+    pub mission_id: str,
+    pub revision: u64,
+    pub content: InheritedSpecificationContent,
+}
+
+@derive(std.Json)
+priv struct InheritedSpecificationContent {
+    pub markdown: str = "",
+    pub projects: Vec<host_blood.missions.specify.ProjectSpecification> = [],
+    pub deliverables: Vec<host_blood.missions.specify.Deliverable> = [],
+    pub verification_check: Option<host_blood.missions.specify.VerificationCheck> = .None,
+}
+
 /// One scheduler slice row flattened for claim and integration decisions.
 priv struct SliceRecord {
     pub build_id: str,
@@ -489,7 +506,7 @@ priv fn mission_project_pins(mut db: bsqlite.Database, mission_id: str) -> Vec<P
 }
 
 /// Validate the approved revision as a nonempty DAG over exact Mission members.
-priv fn validate_graph(content: host_blood.missions.specify.RevisionContent, projects: Vec<ProjectBase>) -> () fails { Error } {
+pub fn validate_graph(content: host_blood.missions.specify.RevisionContent, projects: Vec<ProjectBase>) -> () fails { Error } {
     if content.deliverables.is_empty() || content.deliverables.len() > 64 {
         fail Error.InvalidRequest
     }
@@ -633,13 +650,21 @@ priv fn graph_by_build(mut db: bsqlite.Database, build_id: str) -> Option<Graph>
         .Ok(value) => value,
         .Err(_) => fail Error.StoreUnavailable,
     }
-    let original = std.json.decode<host_blood.missions.specify.RevisionContent>(text_cell(rows, 0, 1)?) ?? fail Error.StoreUnavailable
+    let specification = text_cell(rows, 0, 1)?
+    let original: Vec<host_blood.missions.specify.Deliverable> = match try std.json.decode<host_blood.missions.specify.RevisionContent>(specification.clone()) {
+        .Ok(value) => value.deliverables,
+        .Err(_) => match try std.json.decode<InheritedSpecification>(specification.clone()) {
+            .Ok(saved) => saved.content.deliverables,
+            .Err(_) => fail Error.StoreUnavailable,
+        },
+    }
+    let slices = if original.is_empty() { graph.slices.clone() } else { original }
     .Some(Graph {
         mission_id: graph.mission_id,
         build_id: graph.build_id,
         revision: graph.revision,
         projects: graph.projects,
-        slices: original.deliverables,
+        slices: slices,
     })
 }
 

@@ -12,6 +12,7 @@
 use std::{
     collections::HashSet,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    path::Path,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -20,14 +21,43 @@ mod relay_fixture;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey,
     endpoint::{Builder, Connection, presets},
+    tls::CaTlsConfig,
 };
 
 const LOCAL_BIND: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+const TRUST_ROOT_ENV: &str = "SAKTI_BLOOD_IROH_TRUST_ROOT";
+
+/// Builds a TLS trust configuration that trusts only the supplied DER-encoded
+/// test root certificate while keeping ordinary certificate and SAN checks.
+pub fn trust_root_from_der(der: Vec<u8>) -> CaTlsConfig {
+    CaTlsConfig::custom_roots(std::iter::once(der.into()))
+}
+
+/// Loads a DER-encoded test trust root certificate from a file.
+pub fn trust_root_from_der_file(path: impl AsRef<Path>) -> Result<CaTlsConfig> {
+    let path = path.as_ref();
+    let der =
+        std::fs::read(path).with_context(|| format!("read Iroh trust root {}", path.display()))?;
+    ensure!(
+        !der.is_empty(),
+        "Iroh trust root {} is empty",
+        path.display()
+    );
+    Ok(trust_root_from_der(der))
+}
+
+fn configured_trust_root() -> Result<Option<CaTlsConfig>> {
+    match std::env::var_os(TRUST_ROOT_ENV) {
+        Some(path) if !path.is_empty() => Ok(Some(trust_root_from_der_file(Path::new(&path))?)),
+        _ => Ok(None),
+    }
+}
 
 /// Policy selecting local-only or explicitly configured remote Iroh access.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum PeerPolicy {
     /// The historical loopback-only endpoint with relays disabled.
+    #[default]
     LocalOnly,
     /// A remotely reachable endpoint restricted to an explicit peer allowlist.
     Remote(RemotePolicy),
@@ -36,12 +66,6 @@ pub enum PeerPolicy {
     /// No direct IP transport is configured, so the endpoint cannot advertise or
     /// accept a direct address. The configured relay URL is the only transport.
     RelayOnly(RelayPolicy),
-}
-
-impl Default for PeerPolicy {
-    fn default() -> Self {
-        Self::LocalOnly
-    }
 }
 
 /// Validated configuration for [`PeerPolicy::Remote`].
@@ -277,12 +301,31 @@ impl PeerPolicy {
     }
 
     /// Binds an endpoint with this policy and the given supported ALPNs.
+    ///
+    /// When `SAKTI_BLOOD_IROH_TRUST_ROOT` names a DER-encoded test root
+    /// certificate, ordinary relay certificate verification uses that root.
     pub async fn bind_endpoint(
         &self,
         identity: Option<SecretKey>,
         alpns: Vec<Vec<u8>>,
     ) -> Result<Endpoint> {
-        let builder = self.configure_builder(Endpoint::builder(presets::Minimal), identity)?;
+        let trust_root = configured_trust_root()?;
+        self.bind_endpoint_with_ca(identity, alpns, trust_root)
+            .await
+    }
+
+    /// Binds an endpoint with this policy, the given supported ALPNs, and an
+    /// optional explicit TLS trust configuration for relay connections.
+    pub async fn bind_endpoint_with_ca(
+        &self,
+        identity: Option<SecretKey>,
+        alpns: Vec<Vec<u8>>,
+        ca_tls_config: Option<CaTlsConfig>,
+    ) -> Result<Endpoint> {
+        let mut builder = self.configure_builder(Endpoint::builder(presets::Minimal), identity)?;
+        if let Some(ca_tls_config) = ca_tls_config {
+            builder = builder.ca_tls_config(ca_tls_config);
+        }
         builder
             .alpns(alpns)
             .bind()
@@ -410,7 +453,10 @@ fn parse_relay_url(value: &str) -> Result<RelayUrl> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     use super::*;
     use iroh::endpoint::VarInt;
@@ -855,6 +901,260 @@ mod tests {
         }
 
         server.close().await;
+        relay.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn https_relay_only_verifies_test_root_admission_and_reconnect_on_both_alpns() {
+        let relay = relay_fixture::TestRelay::start_tls().await.unwrap();
+        assert!(relay.url().as_str().starts_with("https://"));
+        let trust_root = relay
+            .trust_root_der()
+            .expect("TLS relay exposes a test trust root")
+            .to_vec();
+        let ca = trust_root_from_der(trust_root);
+        let relay_url = relay.url().clone();
+        let allowed_secret = SecretKey::from_bytes(&[41u8; 32]);
+        let unknown_secret = SecretKey::from_bytes(&[42u8; 32]);
+        let server_policy =
+            PeerPolicy::relay_only([allowed_secret.public()], relay_url.clone()).unwrap();
+        let server = server_policy
+            .bind_endpoint_with_ca(
+                None,
+                vec![REQUEST_ALPN.to_vec(), SUBSCRIPTION_ALPN.to_vec()],
+                Some(ca.clone()),
+            )
+            .await
+            .unwrap();
+        wait_online(&server).await.unwrap();
+        let report = server_policy.transport_report(&server).unwrap();
+        assert!(report.direct.is_none());
+        assert_eq!(report.relay_url.as_ref(), Some(&relay_url));
+        let address = report.endpoint_addr();
+        assert_eq!(address.ip_addrs().count(), 0);
+        assert_eq!(address.relay_urls().next(), Some(&relay_url));
+
+        let allowed_policy = PeerPolicy::relay_only([server.id()], relay_url.clone()).unwrap();
+        let unknown_policy = PeerPolicy::relay_only([server.id()], relay_url.clone()).unwrap();
+        for alpn in [REQUEST_ALPN, SUBSCRIPTION_ALPN] {
+            for attempt in 0..2 {
+                let allowed_client = allowed_policy
+                    .bind_endpoint_with_ca(Some(allowed_secret.clone()), vec![], Some(ca.clone()))
+                    .await
+                    .unwrap();
+                wait_online(&allowed_client).await.unwrap();
+                let allowed_accept =
+                    accept_checked(&server_policy, &server, alpn, Some(ExpectedPath::Relay));
+                let allowed_connect =
+                    connect_once(&allowed_client, address.clone(), alpn, ExpectedPath::Relay);
+                let (admitted, ()) = tokio::try_join!(allowed_accept, allowed_connect).unwrap();
+                assert!(
+                    admitted,
+                    "allowed HTTPS relay peer rejected on ALPN {alpn:?} attempt {attempt}"
+                );
+                allowed_client.close().await;
+            }
+
+            let unknown_client = unknown_policy
+                .bind_endpoint_with_ca(Some(unknown_secret.clone()), vec![], Some(ca.clone()))
+                .await
+                .unwrap();
+            wait_online(&unknown_client).await.unwrap();
+            let unknown_accept = accept_checked(&server_policy, &server, alpn, None);
+            let unknown_connect = connect_denied(&unknown_client, address.clone(), alpn);
+            let (admitted, ()) = tokio::try_join!(unknown_accept, unknown_connect).unwrap();
+            assert!(
+                !admitted,
+                "unlisted HTTPS relay peer admitted on ALPN {alpn:?}"
+            );
+            unknown_client.close().await;
+        }
+
+        // Without the test trust root, ordinary verification rejects the
+        // self-issued relay certificate instead of skipping validation.
+        let untrusted_policy = PeerPolicy::relay_only([server.id()], relay_url).unwrap();
+        let untrusted = untrusted_policy
+            .bind_endpoint_with_ca(Some(SecretKey::from_bytes(&[43u8; 32])), vec![], None)
+            .await
+            .unwrap();
+        let online = tokio::time::timeout(Duration::from_millis(1200), untrusted.online()).await;
+        assert!(
+            online.is_err(),
+            "HTTPS relay accepted without a trusted root"
+        );
+        untrusted.close().await;
+        server.close().await;
+        relay.shutdown().await.unwrap();
+    }
+
+    fn subscription_frame(seq: u64) -> String {
+        format!(
+            "{{\"seq\":{seq},\"scope\":\"plan\",\"id\":\"captain\",\"turn_id\":\"fixture\",\"ts_ms\":{seq},\"event\":{{\"type\":\"text_delta\",\"delta\":\"{seq}\"}}}}"
+        )
+    }
+
+    fn parse_after_seq(request: &[u8]) -> u64 {
+        let text = std::str::from_utf8(request).unwrap();
+        let marker = "\"after_seq\":";
+        let start = text.find(marker).unwrap() + marker.len();
+        text[start..]
+            .chars()
+            .take_while(|character| character.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .unwrap()
+    }
+
+    fn cursor_poll(
+        frames: Arc<Mutex<Vec<String>>>,
+    ) -> impl FnMut(&[u8], &mut [u64; 2], &mut [u8]) -> Result<i32> {
+        move |request, state, output| {
+            if state[0] == 0 {
+                state[0] = 1;
+                state[1] = parse_after_seq(request);
+            }
+            let frames = frames.lock().unwrap();
+            let cursor = state[1] as usize;
+            if cursor >= frames.len() {
+                return Ok(0);
+            }
+            let bytes = frames[cursor].as_bytes();
+            output[..bytes.len()].copy_from_slice(bytes);
+            state[1] += 1;
+            Ok(bytes.len() as i32)
+        }
+    }
+
+    async fn read_line(recv: &mut iroh::endpoint::RecvStream, buffer: &mut Vec<u8>) -> String {
+        loop {
+            if let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = buffer.drain(..=position).collect();
+                return String::from_utf8(line)
+                    .unwrap()
+                    .trim_end_matches('\n')
+                    .to_owned();
+            }
+            let chunk = tokio::time::timeout(Duration::from_secs(5), recv.read_chunk(64 * 1024))
+                .await
+                .expect("subscription frame timed out")
+                .expect("subscription read failed")
+                .expect("subscription ended before delivering a frame");
+            buffer.extend_from_slice(&chunk);
+        }
+    }
+
+    async fn open_subscription(
+        connection: &Connection,
+        after_seq: u64,
+    ) -> (iroh::endpoint::RecvStream, Vec<u8>) {
+        let (mut send, recv) = connection.open_bi().await.unwrap();
+        let request = format!(
+            "{{\"type\":\"subscribe\",\"scope\":\"plan\",\"id\":\"captain\",\"after_seq\":{after_seq}}}"
+        );
+        send.write_all(request.as_bytes()).await.unwrap();
+        send.finish().unwrap();
+        (recv, Vec::new())
+    }
+
+    #[tokio::test]
+    async fn https_relay_reconnect_resumes_from_last_applied_cursor() {
+        let relay = relay_fixture::TestRelay::start_tls().await.unwrap();
+        let ca = trust_root_from_der(relay.trust_root_der().unwrap().to_vec());
+        let relay_url = relay.url().clone();
+        let allowed_secret = SecretKey::from_bytes(&[51u8; 32]);
+        let server_policy =
+            PeerPolicy::relay_only([allowed_secret.public()], relay_url.clone()).unwrap();
+        let server = server_policy
+            .bind_endpoint_with_ca(None, vec![SUBSCRIPTION_ALPN.to_vec()], Some(ca.clone()))
+            .await
+            .unwrap();
+        wait_online(&server).await.unwrap();
+        let address = server_policy
+            .transport_report(&server)
+            .unwrap()
+            .endpoint_addr();
+        let server_id = server.id();
+        let frames = Arc::new(Mutex::new(vec![
+            subscription_frame(1),
+            subscription_frame(2),
+        ]));
+        let server_task = tokio::spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            for _ in 0..2 {
+                let incoming = tokio::time::timeout(Duration::from_secs(10), server.accept())
+                    .await
+                    .expect("accept timed out")
+                    .expect("listener closed");
+                let connection = incoming.await.unwrap();
+                assert_eq!(connection.alpn(), SUBSCRIPTION_ALPN);
+                wait_for_path(&connection, ExpectedPath::Relay)
+                    .await
+                    .unwrap();
+                let frames = Arc::clone(&frames);
+                tasks.spawn(async move {
+                    let outcome = crate::subscription::serve_subscription(
+                        &connection,
+                        cursor_poll(frames),
+                        crate::subscription::SubscriptionConfig {
+                            poll_interval: Duration::from_millis(5),
+                            write_deadline: Duration::from_millis(500),
+                            max_request: 4096,
+                            max_frame: crate::subscription::MAX_FRAME,
+                        },
+                        std::future::pending::<()>(),
+                    )
+                    .await;
+                    connection.close(VarInt::from(0u32), b"cursor test complete");
+                    outcome
+                });
+            }
+            while let Some(joined) = tasks.join_next().await {
+                joined.unwrap().unwrap();
+            }
+            server.close().await;
+        });
+
+        let client_policy = PeerPolicy::relay_only([server_id], relay_url).unwrap();
+        let client = client_policy
+            .bind_endpoint_with_ca(Some(allowed_secret), vec![], Some(ca))
+            .await
+            .unwrap();
+        wait_online(&client).await.unwrap();
+
+        let first = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.connect(address.clone(), SUBSCRIPTION_ALPN),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        wait_for_path(&first, ExpectedPath::Relay).await.unwrap();
+        let (mut recv, mut buffer) = open_subscription(&first, 0).await;
+        let applied = read_line(&mut recv, &mut buffer).await;
+        assert_eq!(applied, subscription_frame(1));
+        first.close(VarInt::from(0u32), b"applied seq 1");
+        let _ = first.closed().await;
+
+        let resumed = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.connect(address, SUBSCRIPTION_ALPN),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        wait_for_path(&resumed, ExpectedPath::Relay).await.unwrap();
+        let (mut recv, mut buffer) = open_subscription(&resumed, 1).await;
+        assert_eq!(
+            read_line(&mut recv, &mut buffer).await,
+            subscription_frame(2)
+        );
+        resumed.close(VarInt::from(0u32), b"resumed complete");
+        let _ = resumed.closed().await;
+        tokio::time::timeout(Duration::from_secs(10), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        client.close().await;
         relay.shutdown().await.unwrap();
     }
 

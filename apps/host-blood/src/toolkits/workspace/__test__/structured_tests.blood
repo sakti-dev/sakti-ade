@@ -119,3 +119,125 @@ test "structured: read-only grants and traversal are refused before mutation" {
         assert st_read(std.path.join(root, "README.md")) == "Draft\n"
     }
 }
+
+
+test "structured: multi-target confined patch applies add update move and delete" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("sakti-structured-multi")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        st_write(std.path.join(root, "README.md"), "Draft\n")?
+        st_write(std.path.join(root, "gone.txt"), "bye\n")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
+        st_write(std.path.join(root, "src/old.txt"), "old\n")?
+        let patch = "*** Begin Patch\n*** Add File: src/new.txt\n+fresh\n*** Update File: README.md\n@@\n-Draft\n+Ready\n*** Update File: src/old.txt\n*** Move to: src/moved.txt\n@@\n-old\n+new\n*** Delete File: gone.txt\n*** End Patch"
+        let outcome = provide {
+            Access.StructuredFixed(root.clone(), true), Files.Host,
+        } {
+            apply_patch(st_scope(), ST_PROJECT, patch)?
+        }
+        assert outcome.added.len() == 1u64
+        assert outcome.added[0] == "src/new.txt"
+        assert outcome.updated.len() == 2u64
+        assert outcome.updated[0] == "README.md"
+        assert outcome.updated[1] == "src/moved.txt"
+        assert outcome.deleted.len() == 1u64
+        assert outcome.deleted[0] == "gone.txt"
+        assert st_read(std.path.join(root, "README.md")) == "Ready\n"
+        assert st_read(std.path.join(root, "src/new.txt")) == "fresh\n"
+        assert st_read(std.path.join(root, "src/moved.txt")) == "new\n"
+        assert !std.sys.Fs.exists(std.path.join(root, "src/old.txt"))?
+        assert !std.sys.Fs.exists(std.path.join(root, "gone.txt"))?
+
+        // A bad later target is rejected in preflight, before earlier targets mutate.
+        let escape = "*** Begin Patch\n*** Add File: pwn.txt\n+nope\n*** Delete File: ../outside.txt\n*** End Patch"
+        let refused = try {
+            let _ = provide {
+                Access.StructuredFixed(root.clone(), true), Files.Host,
+            } {
+                apply_patch(st_scope(), ST_PROJECT, escape)?
+            }
+            false
+        } catch {
+            error => Error.code(error) == "invalid_path",
+        }
+        assert refused
+        assert !std.sys.Fs.exists(std.path.join(root, "pwn.txt"))?
+
+        // A symlink leaving the grant is rejected before a move can overwrite it.
+        let ext = std.test.TempDir.with_prefix("sakti-structured-ext")?
+        defer std.test.TempDir.close_quiet(move ext)
+        st_write(std.path.join(ext.path(), "victim.txt"), "safe\n")?
+        std.sys.Fs.symlink(std.path.join(ext.path(), "victim.txt"), std.path.join(root, "escape.txt"))?
+        let escape_patch = "*** Begin Patch\n*** Update File: README.md\n@@\n-Ready\n+Changed\n*** Add File: escape.txt\n+pwn\n*** End Patch"
+        let blocked = try {
+            let _ = provide {
+                Access.StructuredFixed(root.clone(), true), Files.Host,
+            } {
+                apply_patch(st_scope(), ST_PROJECT, escape_patch)?
+            }
+            false
+        } catch {
+            error => Error.code(error) == "invalid_path" || Error.code(error) == "conflict",
+        }
+        assert blocked
+        assert st_read(std.path.join(root, "README.md")) == "Ready\n"
+        assert st_read(std.path.join(ext.path(), "victim.txt")) == "safe\n"
+    }
+}
+
+test "structured: a partly applied patch refuses retry without overwriting unrelated data" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("sakti-structured-partial")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        st_write(std.path.join(root, "README.md"), "Draft\n")?
+        let patch = "*** Begin Patch\n*** Add File: after.txt\n+new\n*** Update File: README.md\n@@\n-Draft\n+Ready\n*** End Patch"
+        // Simulate a partial first attempt: the add landed, the update did not.
+        st_write(std.path.join(root, "after.txt"), "new\n")?
+        let first_retry = try {
+            let _ = provide {
+                Access.StructuredFixed(root.clone(), true), Files.Host,
+            } {
+                apply_patch(st_scope(), ST_PROJECT, patch.clone())?
+            }
+            false
+        } catch {
+            error => Error.code(error) == "conflict",
+        }
+        assert first_retry
+        assert st_read(std.path.join(root, "README.md")) == "Draft\n"
+        // An unrelated edit to the destination is never overwritten either.
+        st_write(std.path.join(root, "after.txt"), "unrelated\n")?
+        let second_retry = try {
+            let _ = provide {
+                Access.StructuredFixed(root.clone(), true), Files.Host,
+            } {
+                apply_patch(st_scope(), ST_PROJECT, patch)?
+            }
+            false
+        } catch {
+            error => Error.code(error) == "conflict",
+        }
+        assert second_retry
+        assert st_read(std.path.join(root, "after.txt")) == "unrelated\n"
+        assert st_read(std.path.join(root, "README.md")) == "Draft\n"
+
+        // A stale expected input in a later update aborts before an earlier add.
+        st_write(std.path.join(root, "README.md"), "Ready\n")?
+        let retry_patch = "*** Begin Patch\n*** Add File: untouched.txt\n+nope\n*** Update File: README.md\n@@\n-Draft\n+Ready\n*** End Patch"
+        let conflict = try {
+            let _ = provide {
+                Access.StructuredFixed(root.clone(), true), Files.Host,
+            } {
+                apply_patch(st_scope(), ST_PROJECT, retry_patch)?
+            }
+            false
+        } catch {
+            error => Error.code(error) == "conflict",
+        }
+        assert conflict
+        assert !std.sys.Fs.exists(std.path.join(root, "untouched.txt"))?
+        assert st_read(std.path.join(root, "README.md")) == "Ready\n"
+    }
+}

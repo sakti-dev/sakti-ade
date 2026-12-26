@@ -22,6 +22,7 @@ priv fn skill_wire_error(error: host_blood.skills.SkillError) -> str {
         .RequestIdConflict => iroh_error(409, "request_id_conflict"),
         .StaleRevision => iroh_error(409, "stale_revision"),
         .Forbidden => iroh_error(403, "forbidden"),
+        .Ambiguous => iroh_error(409, "skill_ambiguous"),
         .Unavailable => iroh_error(503, "store_unavailable"),
     }
 }

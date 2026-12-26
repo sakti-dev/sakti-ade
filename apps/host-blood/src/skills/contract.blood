@@ -7,7 +7,14 @@ pub enum SkillError {
     RequestIdConflict,
     StaleRevision,
     Forbidden,
+    Ambiguous,
     Unavailable,
+}
+
+/// The two existing read_skill caller identities: Worker skill IDs and role names.
+pub enum SkillIdentity {
+    Id(str),
+    Name(str),
 }
 
 @derive(std.Json)
@@ -72,5 +79,11 @@ pub service Delivery {
     fn prepare(binding: host_blood.toolkits.codemode.ToolkitBinding) -> Vec<SkillItem> fails { SkillError }
     fn read(scope: host_blood.toolkits.codemode.RunScope, skill_id: str) -> SkillVersion fails { SkillError }
     fn read_file(scope: host_blood.toolkits.codemode.RunScope, skill_id: str, path: str) -> PinnedSkillDocument fails { SkillError }
+    fn read_workflow(
+        scope: host_blood.toolkits.codemode.RunScope,
+        identity: SkillIdentity,
+        project_selector: Option<str>,
+        relative_path: Option<str>,
+    ) -> Option<PinnedSkillDocument> fails { SkillError }
     fn receipts(binding: host_blood.toolkits.codemode.ToolkitBinding) -> Vec<SkillReceipt> fails { SkillError }
 }

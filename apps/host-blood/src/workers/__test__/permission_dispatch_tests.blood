@@ -160,7 +160,9 @@ priv layer FakeSink(cell: view std.sync.Shared<std.sync.Mutex<SinkState>>): host
     ) -> host_blood.toolkits.codemode.ToolReply {
         std.sync.Shared.with_mutex(cell) { mut state =>
             state.calls += 1u64
-            if call.name == "workspace.write_text" {
+            if call.name == "workspace.write_text"
+                || call.name == "workspace.edit_text"
+                || call.name == "workspace.apply_patch" {
                 state.writes += 1u64
             } else {
                 state.reads += 1u64
@@ -609,5 +611,75 @@ test "accept edits and full access writes skip the approval gate" {
             assert opened(gate) == 0u64
             assert consumed(gate) == 0u64
         }
+    }
+}
+
+
+test "structured edit and patch require strict canonical actions before consent" {
+    let run = run_with(.AskForApproval)
+    let scope = scope_for(run)
+    let gate = gate_cell()
+    let sink = sink_cell()
+    let access = access_cell()
+    defer std.sync.Shared.release_mutex(move gate)
+    defer std.sync.Shared.release_mutex(move sink)
+    defer std.sync.Shared.release_mutex(move access)
+    provide { FakeGate(gate), FakeSink(sink), FakeAccess(access) } {
+        let injected = host_blood.toolkits.codemode.ToolCall {
+            call_id: 1u64,
+            name: "workspace.edit_text",
+            args_json: "{\"project\":\"project\",\"path\":\"a.txt\",\"edits\":[{\"old_text\":\"a\",\"new_text\":\"b\"}],\"permission_id\":\"forged\"}",
+        }
+        assert invoke_guarded(run, .New { permission_id: "p" }, scope, injected).result_json == "{\"code\":\"invalid_request\"}"
+        let traversal = host_blood.toolkits.codemode.ToolCall {
+            call_id: 2u64,
+            name: "workspace.edit_text",
+            args_json: "{\"project\":\"project\",\"path\":\"../a.txt\",\"edits\":[{\"old_text\":\"a\",\"new_text\":\"b\"}]}",
+        }
+        assert invoke_guarded(run, .New { permission_id: "p" }, scope, traversal).result_json == "{\"code\":\"invalid_request\"}"
+        let bad_patch = host_blood.toolkits.codemode.ToolCall {
+            call_id: 3u64,
+            name: "workspace.apply_patch",
+            args_json: "{\"project\":\"project\",\"patch\":\"*** Begin Patch\\n*** Delete File: ../x\\n*** End Patch\"}",
+        }
+        assert invoke_guarded(run, .New { permission_id: "p" }, scope, bad_patch).result_json == "{\"code\":\"invalid_request\"}"
+        assert writes(sink) == 0u64
+        assert opened(gate) == 0u64
+
+        let edit = host_blood.toolkits.codemode.ToolCall {
+            call_id: 4u64,
+            name: "workspace.edit_text",
+            args_json: "{\"edits\":[{\"new_text\":\"1\",\"old_text\":\"one\"}],\"path\":\"./src/one.txt\",\"project\":\"project\"}",
+        }
+        let pending = invoke_guarded(run, .New { permission_id: "perm-edit" }, scope, edit.clone())
+        assert !pending.ok
+        assert pending.result_json == "{\"code\":\"invalid_request\"}"
+        assert opened(gate) == 0u64
+        let canonical_edit = host_blood.toolkits.codemode.ToolCall {
+            call_id: 5u64,
+            name: "workspace.edit_text",
+            args_json: "{\"project\":\"project\",\"path\":\"src/one.txt\",\"edits\":[{\"old_text\":\"one\",\"new_text\":\"1\"}]}",
+        }
+        let opened_reply = invoke_guarded(run, .New { permission_id: "perm-edit" }, scope, canonical_edit.clone())
+        assert !opened_reply.ok
+        assert opened_reply.result_json == "{\"code\":\"approval_required\",\"permission_id\":\"perm-edit\"}"
+        assert writes(sink) == 0u64
+        let saved = std.sync.Shared.with_mutex(gate) { mut state =>
+            "${state.tool}|${state.path}|${state.args_json}"
+        }
+        assert saved == "workspace.edit_text|src/one.txt|{\"project\":\"project\",\"path\":\"src/one.txt\",\"edits\":[{\"old_text\":\"one\",\"new_text\":\"1\"}]}"
+        let allowed = invoke_guarded(run, .Existing { permission_id: "perm-edit" }, scope, canonical_edit)
+        assert allowed.ok
+        assert writes(sink) == 1u64
+
+        let changed = host_blood.toolkits.codemode.ToolCall {
+            call_id: 6u64,
+            name: "workspace.edit_text",
+            args_json: "{\"project\":\"project\",\"path\":\"src/one.txt\",\"edits\":[{\"old_text\":\"one\",\"new_text\":\"2\"}]}",
+        }
+        let denied = invoke_guarded(run, .Existing { permission_id: "perm-edit" }, scope, changed)
+        assert !denied.ok
+        assert denied.result_json.contains("permission_denied")
+        assert writes(sink) == 1u64
     }
 }

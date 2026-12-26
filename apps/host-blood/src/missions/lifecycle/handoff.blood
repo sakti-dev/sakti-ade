@@ -1,0 +1,859 @@
+namespace host_blood.missions.lifecycle
+
+// Durable bridge for a Rust-written active Build whose Build Leader graph
+// generation was interrupted by the Host before any Work Slice effect.
+//
+// The bridge keeps the Build ID and pins, derives the graph from the frozen
+// approved Specification, verifies and reuses the recorded Build ref and
+// worktree, and commits the multi-Build admission rows together with the
+// Resume All conversion receipt. Exact request replay returns the saved
+// receipt without repeating any Git or SQLite effect.
+
+@derive(std.Json)
+priv struct HhMissionProject {
+    pub project_id: str,
+    pub name: str = "",
+    pub base_branch: str,
+    pub base_commit: str,
+}
+
+@derive(std.Json)
+priv struct HhLocation {
+    pub root: str,
+    pub common: str,
+    pub root_id: str = "",
+    pub common_id: str = "",
+}
+
+@derive(std.Json)
+priv struct HhRevisionContent {
+    pub markdown: str = "",
+    pub projects: Vec<host_blood.missions.specify.ProjectSpecification> = [],
+    pub deliverables: Vec<host_blood.missions.specify.Deliverable> = [],
+    pub verification_check: Option<host_blood.missions.specify.VerificationCheck> = .None,
+}
+
+@derive(std.Json)
+priv struct HhSavedSpecification {
+    pub mission_id: str,
+    pub revision: u64,
+    pub content: HhRevisionContent,
+}
+
+priv struct HhMember {
+    pub project_id: str,
+    pub name: str,
+    pub base_branch: str,
+    pub base_commit: str,
+    pub branch: str,
+    pub path: str,
+    pub root_path: str,
+    pub common_dir: str,
+    pub location: HhLocation,
+}
+
+priv struct HhBound {
+    pub mission_id: str,
+    pub build_id: str,
+    pub revision: u64,
+    pub operation_id: str,
+    pub original_request_id: str,
+    pub members: Vec<HhMember>,
+    pub slices: Vec<host_blood.missions.specify.Deliverable>,
+}
+
+priv struct HhTip {
+    pub project_id: str,
+    pub branch: str,
+    pub base_commit: str,
+    pub tip_commit: str,
+    pub root_path: str,
+    pub common_dir: str,
+}
+
+const HH_GIT_TIMEOUT_NS: u64 = 10000000000
+
+priv fn hh_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
+        [bsqlite.OwnedVal.text(name)],
+    )?
+    !rows.is_empty() && (hh_i64(rows, 0, 0) ?? 0) > 0
+}
+
+priv fn hh_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    match cell.as_str() {
+        .Some(value) => .Some(value.clone()),
+        .None => .None,
+    }
+}
+
+priv fn hh_i64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<i64> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    cell.as_i64()
+}
+
+priv fn hh_count(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(sql, params)?
+    !rows.is_empty() && (hh_i64(rows, 0, 0) ?? 0) > 0
+}
+
+priv fn hh_full_oid(value: str) -> bool {
+    if value.len() != 40 && value.len() != 64 {
+        return false
+    }
+    for index in 0..value.len() {
+        let byte = value.byte(index)
+        let digit = byte >= '0' && byte <= '9'
+        let lower = byte >= 'a' && byte <= 'f'
+        if !digit && !lower {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hh_without_newline(text: str) -> str {
+    if !text.ends_with("\n") {
+        return text.clone()
+    }
+    let end = text.len() - 1
+    text[0..end].clone()
+}
+
+priv fn hh_git(where: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.allow=never")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, where)
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index])
+    }
+    std.sys.timeout(mut cmd, HH_GIT_TIMEOUT_NS)
+    let out = std.sys.run_bytes(cmd, 65536) ?? return .None
+    if out.timed_out || out.truncated || out.spawn.is_some() {
+        return .None
+    }
+    let succeeded = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !succeeded {
+        return .None
+    }
+    match try std.text.from_utf8_slice(out.stdout.view_of()) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+priv fn hh_git_line(where: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let text = hh_git(where, args) ?? return .None
+    .Some(hh_without_newline(text))
+}
+
+priv fn hh_parent_of(path: str) -> Option<str> {
+    match try std.path.parent(path) {
+        .Ok(parent) => .Some(parent),
+        .Err(_) => .None,
+    }
+}
+
+priv fn hh_resolve(path: str) -> Option<str> needs { std.sys.Fs } {
+    match try std.path.resolve(path) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+/// Derive the durable conversion plan for an inherited Build, or nothing when
+/// the durable row shape is unsupported, ambiguous or already has an effect.
+priv fn hh_bound_tx(
+    mut db: bsqlite.Database,
+    mission_id: str,
+    build_id: str,
+) -> Option<HhBound> needs { std.sys.Fs } fails { bsqlite.Error } {
+    // The frozen Build, gate and approval revision must all agree.
+    let build_rows = db.query_params(
+        "SELECT revision,specification,state,error FROM build_authorizations WHERE build_id=? AND mission_id=?",
+        [
+            bsqlite.OwnedVal.text(build_id),
+            bsqlite.OwnedVal.text(mission_id),
+        ],
+    )?
+    if build_rows.is_empty() {
+        return .None
+    }
+    let .Some(revision) = hh_i64(build_rows, 0, 0) else { return .None }
+    if revision <= 0 {
+        return .None
+    }
+    if hh_text(build_rows, 0, 2) != .Some("ready") || hh_text(build_rows, 0, 3) is .Some(_) {
+        return .None
+    }
+    let build_revision = revision.to_u64()
+    let .Some(build_specification) = hh_text(build_rows, 0, 1) else { return .None }
+
+    let gate_rows = db.query_params(
+        "SELECT spec_revision,approved_revision,build_id FROM mission_delivery_gate WHERE mission_id=?",
+        [bsqlite.OwnedVal.text(mission_id)],
+    )?
+    if gate_rows.is_empty() {
+        return .None
+    }
+    if hh_i64(gate_rows, 0, 0) != .Some(revision)
+        || hh_i64(gate_rows, 0, 1) != .Some(revision)
+        || hh_text(gate_rows, 0, 2) != .Some(build_id.clone()) {
+        return .None
+    }
+    if !hh_table_exists(mut db, "specify_approvals")? {
+        return .None
+    }
+    let approved = db.query_params(
+        "SELECT 1 FROM specify_approvals WHERE mission_id=? AND revision=?",
+        [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.Int(revision),
+        ],
+    )?
+    if approved.is_empty() {
+        return .None
+    }
+
+    // The interrupted Leader generation must be the only graph attempt and
+    // must have stopped before any Work Slice effect was recorded.
+    let generation_rows = db.query_params(
+        "SELECT operation_id,state,error_code,graph FROM slice_generations WHERE build_id=?",
+        [bsqlite.OwnedVal.text(build_id)],
+    )?
+    if generation_rows.is_empty() {
+        return .None
+    }
+    let .Some(operation_id) = hh_text(generation_rows, 0, 0) else { return .None }
+    if operation_id.is_empty() {
+        return .None
+    }
+    let generation_state = hh_text(generation_rows, 0, 1) ?? ""
+    let generation_error = hh_text(generation_rows, 0, 2) ?? ""
+    let graph_saved = hh_text(generation_rows, 0, 3) is .Some(_)
+    if !inherited_interrupted_generation(generation_state, generation_error, graph_saved) {
+        return .None
+    }
+
+    let turn_rows = db.query_params(
+        "SELECT mission_id,state,error,dispatch_evidence,revision_at_submit FROM specify_turns WHERE turn_id=?",
+        [bsqlite.OwnedVal.text(operation_id)],
+    )?
+    if turn_rows.is_empty() {
+        return .None
+    }
+    if hh_text(turn_rows, 0, 0) != .Some(mission_id.clone())
+        || hh_text(turn_rows, 0, 1) != .Some("interrupted")
+        || hh_text(turn_rows, 0, 2) != .Some("host_interrupted")
+        || hh_i64(turn_rows, 0, 4) != .Some(revision) {
+        return .None
+    }
+    let .Some(dispatch) = hh_text(turn_rows, 0, 3) else { return .None }
+    if dispatch != "dispatched" && dispatch != "not_dispatched" {
+        return .None
+    }
+    let active_turns = db.query_params(
+        "SELECT count(*) FROM specify_turns WHERE mission_id=? AND state IN ('queued','running')",
+        [bsqlite.OwnedVal.text(mission_id)],
+    )?
+    if (hh_i64(active_turns, 0, 0) ?? 0) > 0 {
+        return .None
+    }
+
+    if hh_count(mut db, "SELECT count(*) FROM blood_multi_builds WHERE build_id=? OR mission_id=?", [
+        bsqlite.OwnedVal.text(build_id), bsqlite.OwnedVal.text(mission_id),
+    ])? { return .None }
+    if hh_table_exists(mut db, "work_slices")? && hh_count(mut db, "SELECT count(*) FROM work_slices WHERE build_id=?", [bsqlite.OwnedVal.text(build_id)])? {
+        return .None
+    }
+    if hh_table_exists(mut db, "work_slice_attempts")? && hh_count(mut db, "SELECT count(*) FROM work_slice_attempts WHERE build_id=?", [bsqlite.OwnedVal.text(build_id)])? {
+        return .None
+    }
+    if hh_table_exists(mut db, "slice_attempts")? && hh_count(mut db, "SELECT count(*) FROM slice_attempts WHERE build_id=?", [bsqlite.OwnedVal.text(build_id)])? {
+        return .None
+    }
+    if hh_table_exists(mut db, "build_admissions")? && hh_count(mut db, "SELECT count(*) FROM build_admissions WHERE build_id=?", [bsqlite.OwnedVal.text(build_id)])? {
+        return .None
+    }
+    if hh_table_exists(mut db, "blood_multi_slices")? && hh_count(mut db, "SELECT count(*) FROM blood_multi_slices WHERE build_id=?", [bsqlite.OwnedVal.text(build_id)])? {
+        return .None
+    }
+    if hh_table_exists(mut db, "blood_multi_attempts")? && hh_count(mut db, "SELECT count(*) FROM blood_multi_attempts WHERE build_id=?", [bsqlite.OwnedVal.text(build_id)])? {
+        return .None
+    }
+    if hh_table_exists(mut db, "blood_multi_integrations")? && hh_count(mut db, "SELECT count(*) FROM blood_multi_integrations WHERE build_id=?", [bsqlite.OwnedVal.text(build_id)])? {
+        return .None
+    }
+    if hh_table_exists(mut db, "blood_delivery_results")? && hh_count(mut db, "SELECT count(*) FROM blood_delivery_results WHERE build_id=?", [bsqlite.OwnedVal.text(build_id)])? {
+        return .None
+    }
+    if hh_table_exists(mut db, "blood_merge_operations")? && hh_count(mut db, "SELECT count(*) FROM blood_merge_operations WHERE build_id=?", [bsqlite.OwnedVal.text(build_id)])? {
+        return .None
+    }
+    if hh_table_exists(mut db, "blood_multi_reviews")? && hh_count(mut db, "SELECT count(*) FROM blood_multi_reviews WHERE build_id=?", [bsqlite.OwnedVal.text(build_id)])? {
+        return .None
+    }
+    if hh_table_exists(mut db, "blood_multi_merge_operations")? && hh_count(mut db, "SELECT count(*) FROM blood_multi_merge_operations WHERE build_id=?", [bsqlite.OwnedVal.text(build_id)])? {
+        return .None
+    }
+
+    let original_rows = db.query_params(
+        "SELECT request_id FROM build_operations WHERE build_id=? AND kind='approve' ORDER BY rowid LIMIT 1",
+        [bsqlite.OwnedVal.text(build_id)],
+    )?
+    if original_rows.is_empty() {
+        return .None
+    }
+    let .Some(original_request_id) = hh_text(original_rows, 0, 0) else { return .None }
+    if original_request_id.is_empty()
+        || hh_table_exists(mut db, "blood_multi_builds")?
+            && hh_count(mut db, "SELECT count(*) FROM blood_multi_builds WHERE request_id=?", [bsqlite.OwnedVal.text(original_request_id.clone())])? {
+        return .None
+    }
+
+    let revision_rows = db.query_params(
+        "SELECT content FROM specify_revisions WHERE mission_id=? AND revision=?",
+        [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.Int(revision),
+        ],
+    )?
+    if revision_rows.is_empty() {
+        return .None
+    }
+    let .Some(content_text) = hh_text(revision_rows, 0, 0) else { return .None }
+    let content = match try std.json.decode<HhRevisionContent>(content_text.clone()) {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    let saved_spec = match try std.json.decode<HhSavedSpecification>(build_specification.clone()) {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    if saved_spec.mission_id != mission_id || saved_spec.revision != build_revision {
+        return .None
+    }
+    if std.json.encode(saved_spec.content.clone()) != std.json.encode(content.clone()) {
+        return .None
+    }
+
+    // Bind every Mission Project to its ready recorded Build member, ref and
+    // worktree identity. Pins come from the Build member rows, never re-derived.
+    let mission_rows = db.query_params(
+        "SELECT project_id,project_json FROM mission_members WHERE mission_id=? ORDER BY ordinal",
+        [bsqlite.OwnedVal.text(mission_id)],
+    )?
+    if mission_rows.is_empty() || mission_rows.len() > 8 {
+        return .None
+    }
+    let member_count_rows = db.query_params(
+        "SELECT count(*) FROM build_members WHERE build_id=?",
+        [bsqlite.OwnedVal.text(build_id)],
+    )?
+    if (hh_i64(member_count_rows, 0, 0) ?? -1) != mission_rows.len().to_i64() {
+        return .None
+    }
+    if !hh_table_exists(mut db, "projects")? {
+        return .None
+    }
+    let members: Vec<HhMember> = []
+    for index in 0..mission_rows.len() {
+        let .Some(project_id) = hh_text(mission_rows, index, 0) else { return .None }
+        let .Some(project_json) = hh_text(mission_rows, index, 1) else { return .None }
+        let saved_project = match try std.json.decode<HhMissionProject>(project_json) {
+            .Ok(value) => value,
+            .Err(_) => return .None,
+        }
+        if saved_project.project_id != project_id {
+            return .None
+        }
+        let member_rows = db.query_params(
+            "SELECT base_branch,base_commit,branch,location,directory_id,path,state,error
+             FROM build_members WHERE build_id=? AND project_id=?",
+            [
+                bsqlite.OwnedVal.text(build_id),
+                bsqlite.OwnedVal.text(project_id.clone()),
+            ],
+        )?
+        if member_rows.is_empty() {
+            return .None
+        }
+        let .Some(base_branch) = hh_text(member_rows, 0, 0) else { return .None }
+        let .Some(base_commit) = hh_text(member_rows, 0, 1) else { return .None }
+        let .Some(branch) = hh_text(member_rows, 0, 2) else { return .None }
+        let .Some(location_text) = hh_text(member_rows, 0, 3) else { return .None }
+        let .Some(directory_id) = hh_text(member_rows, 0, 4) else { return .None }
+        let .Some(path) = hh_text(member_rows, 0, 5) else { return .None }
+        if hh_text(member_rows, 0, 6) != .Some("ready") || hh_text(member_rows, 0, 7) is .Some(_) {
+            return .None
+        }
+        if !hh_full_oid(base_commit.clone())
+            || base_branch != saved_project.base_branch
+            || base_commit != saved_project.base_commit
+            || branch != "sakti/m/${mission_id}/${project_id}"
+            || path.is_empty() || !std.path.is_abs(path.clone())
+            || directory_id.is_empty() {
+            return .None
+        }
+        let location = match try std.json.decode<HhLocation>(location_text) {
+            .Ok(value) => value,
+            .Err(_) => return .None,
+        }
+        let project_rows = db.query_params(
+            "SELECT root_path,common_dir FROM projects WHERE project_id=?",
+            [bsqlite.OwnedVal.text(project_id.clone())],
+        )?
+        if project_rows.is_empty() {
+            return .None
+        }
+        let .Some(root_path) = hh_text(project_rows, 0, 0) else { return .None }
+        let .Some(common_dir) = hh_text(project_rows, 0, 1) else { return .None }
+        if root_path.is_empty() || common_dir.is_empty()
+            || location.root != root_path || location.common != common_dir {
+            return .None
+        }
+        members.push(HhMember {
+            project_id: project_id,
+            name: saved_project.name.clone(),
+            base_branch: base_branch,
+            base_commit: base_commit,
+            branch: branch,
+            path: path,
+            root_path: root_path,
+            common_dir: common_dir,
+            location: location,
+        })
+    }
+
+    let pins: Vec<host_blood.missions.delivery.ProjectBase> = []
+    for member in members.view_of() {
+        pins.push(host_blood.missions.delivery.ProjectBase {
+            project_id: member.project_id.clone(),
+            target_branch: member.base_branch.clone(),
+            base_commit: member.base_commit.clone(),
+        })
+    }
+
+    let slices: Vec<host_blood.missions.specify.Deliverable> = []
+    if !content.deliverables.is_empty() {
+        for deliverable in content.deliverables.view_of() {
+            slices.push(deliverable.clone())
+        }
+    } else {
+        // A legacy single-Project Build has no structured deliverables: the
+        // approved Specification is the whole-project slice. Multi-Project
+        // legacy graphs need the graph planning seam and stay refused.
+        if members.len() != 1 {
+            return .None
+        }
+        let member = members[0].clone()
+        if content.markdown.trim().is_empty() || content.projects.is_empty() {
+            return .None
+        }
+        let project_spec = Set.new<str>()
+        for project in content.projects.view_of() {
+            project_spec.insert(project.project_id.clone())
+        }
+        if !project_spec.contains(member.project_id.clone()) {
+            return .None
+        }
+        let title = member.name.trim()
+        if title.is_empty() || title.len() > 128 {
+            return .None
+        }
+        slices.push(host_blood.missions.specify.Deliverable {
+            id: member.project_id.clone(),
+            title: title.clone(),
+            project_id: member.project_id.clone(),
+            r#requires: [],
+            reference_ids: [],
+        })
+    }
+    let canonical = host_blood.missions.specify.RevisionContent {
+        markdown: content.markdown.clone(),
+        projects: content.projects.clone(),
+        deliverables: slices.clone(),
+        verification_check: content.verification_check.clone(),
+    }
+    let valid = try host_blood.missions.delivery.validate_graph(canonical, pins.clone())
+    match valid {
+        .Ok(()) => (),
+        .Err(_) => return .None,
+    }
+
+    .Some(HhBound {
+        mission_id: mission_id.clone(),
+        build_id: build_id.clone(),
+        revision: build_revision,
+        operation_id: operation_id.clone(),
+        original_request_id: original_request_id.clone(),
+        members: members,
+        slices: slices,
+    })
+}
+
+/// Whether the durable row shape can be imported by Resume All. Git identity
+/// and cleanliness are additionally checked inside the admission transaction.
+pub fn handoff_eligible_tx(mut db: bsqlite.Database, mission_id: str, build_id: str) -> bool needs { std.sys.Fs } {
+    match try hh_bound_tx(mut db, mission_id, build_id) {
+        .Ok(bound) => bound is .Some(_),
+        .Err(_) => false,
+    }
+}
+
+priv fn hh_verify_git(bound: HhBound) -> Option<Vec<HhTip>> needs { std.sys.Process, std.sys.Fs } {
+    let tips: Vec<HhTip> = []
+    for member in bound.members.view_of() {
+        let .Some(base_commit) = hh_git_line(member.root_path.clone(),
+            ["rev-parse", "--verify", "--quiet", member.base_commit.clone()]) else {
+            return .None
+        }
+        if base_commit != member.base_commit {
+            return .None
+        }
+        let .Some(branch_oid) = hh_git_line(member.root_path.clone(),
+            ["rev-parse", "--verify", "--quiet", "refs/heads/${member.branch}"]) else {
+            return .None
+        }
+        if !hh_full_oid(branch_oid.clone()) {
+            return .None
+        }
+        let .Some(worktree_branch) = hh_git_line(member.path.clone(),
+            ["rev-parse", "--abbrev-ref", "HEAD"]) else {
+            return .None
+        }
+        if worktree_branch != member.branch {
+            return .None
+        }
+        let .Some(worktree_head) = hh_git_line(member.path.clone(),
+            ["rev-parse", "HEAD"]) else {
+            return .None
+        }
+        if worktree_head != branch_oid {
+            return .None
+        }
+        let .Some(top) = hh_git_line(member.path.clone(),
+            ["rev-parse", "--show-toplevel"]) else {
+            return .None
+        }
+        let .Some(resolved_path) = hh_resolve(member.path.clone()) else { return .None }
+        let .Some(resolved_top) = hh_resolve(top) else { return .None }
+        if resolved_path != resolved_top || resolved_path == member.root_path {
+            return .None
+        }
+        let .Some(common_text) = hh_git_line(member.path.clone(),
+            ["rev-parse", "--path-format=absolute", "--git-common-dir"]) else {
+            return .None
+        }
+        let .Some(resolved_common) = hh_resolve(common_text) else { return .None }
+        let .Some(expected_common) = hh_resolve(member.common_dir.clone()) else { return .None }
+        if resolved_common != expected_common {
+            return .None
+        }
+        let .Some(admin_text) = hh_git_line(member.path.clone(),
+            ["rev-parse", "--path-format=absolute", "--git-dir"]) else {
+            return .None
+        }
+        let .Some(admin) = hh_resolve(admin_text) else { return .None }
+        let .Some(admin_parent) = hh_parent_of(admin) else { return .None }
+        let .Some(expected_worktrees) = hh_resolve(std.path.join(expected_common.clone(), "worktrees")) else { return .None }
+        if admin_parent != expected_worktrees {
+            return .None
+        }
+        let .Some(status) = hh_git(member.path.clone(),
+            ["status", "--porcelain=v1", "--untracked-files=all"]) else {
+            return .None
+        }
+        if !status.is_empty() {
+            return .None
+        }
+        let ancestor = hh_git(member.root_path.clone(),
+            ["merge-base", "--is-ancestor", member.base_commit.clone(), worktree_head.clone()])
+        if ancestor is .None {
+            return .None
+        }
+        tips.push(HhTip {
+            project_id: member.project_id.clone(),
+            branch: member.branch.clone(),
+            base_commit: member.base_commit.clone(),
+            tip_commit: worktree_head,
+            root_path: member.root_path.clone(),
+            common_dir: member.common_dir.clone(),
+        })
+    }
+    .Some(tips)
+}
+
+priv fn hh_prepare_mission_refs(build_id: str, tips: Vec<HhTip>) -> bool needs { std.sys.Process } {
+    for tip in tips.view_of() {
+        let mission_ref = "refs/heads/sakti/blood-missions/${build_id}"
+        let current = hh_git_line(tip.root_path.clone(),
+            ["rev-parse", "--verify", "--quiet", mission_ref.clone()])
+        if tip.tip_commit == tip.base_commit {
+            // The Blood integrator expects the Mission ref absent for a first
+            // integration from the frozen base. A pre-existing ref is ambiguous.
+            if current is .Some(_) {
+                return false
+            }
+            continue
+        }
+        match current {
+            .Some(saved) => {
+                if saved != tip.tip_commit {
+                    return false
+                }
+            },
+            .None => {
+                let zeros = "0".repeat(tip.tip_commit.len())
+                let created = hh_git(tip.root_path.clone(),
+                    ["update-ref", mission_ref.clone(), tip.tip_commit.clone(), zeros])
+                if created is .None {
+                    return false
+                }
+                let .Some(confirmed) = hh_git_line(tip.root_path.clone(),
+                    ["rev-parse", "--verify", "--quiet", mission_ref.clone()]) else {
+                    return false
+                }
+                if confirmed != tip.tip_commit {
+                    return false
+                }
+            },
+        }
+    }
+    true
+}
+
+priv fn hh_existing_handoff(
+    mut db: bsqlite.Database,
+    mission_id: str,
+    request_id: str,
+) -> Option<(str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !hh_table_exists(mut db, "blood_lifecycle_handoffs")? {
+        return .None
+    }
+    let rows = db.query_params(
+        "SELECT build_id,operation_id FROM blood_lifecycle_handoffs WHERE mission_id=? AND request_id=?",
+        [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.text(request_id),
+        ],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let .Some(build) = hh_text(rows, 0, 0) else { return .None }
+    let .Some(operation) = hh_text(rows, 0, 1) else { return .None }
+    .Some((build, operation))
+}
+
+pub fn handoff_resume(
+    mut db: bsqlite.Database,
+    mission_id: str,
+    build_id: str,
+    request_id: str,
+    ts_ms: u64,
+) -> bool needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error, host_blood.missions.delivery.Error } {
+    // Resolve an exact replay before any Git inspection or effect.
+    let saved_handoff = hh_existing_handoff(mut db, mission_id.clone(), request_id.clone())?
+    if saved_handoff is .Some(saved) {
+        if saved.0 != build_id {
+            fail host_blood.missions.delivery.Error.RequestIdConflict
+        }
+        let operation_rows = db.query_params(
+            "SELECT operation_id FROM slice_generations WHERE build_id=?",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+        if operation_rows.is_empty() || hh_text(operation_rows, 0, 0) != .Some(saved.1) {
+            fail host_blood.missions.delivery.Error.RequestIdConflict
+        }
+        return false
+    }
+    if hh_table_exists(mut db, "blood_lifecycle_resumes")? {
+        let existing = db.query_params(
+            "SELECT build_id FROM blood_lifecycle_resumes WHERE mission_id=? AND request_id=?",
+            [
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.text(request_id.clone()),
+            ],
+        )?
+        if !existing.is_empty() {
+            fail host_blood.missions.delivery.Error.RequestIdConflict
+        }
+    }
+
+    let bound_result = db.transaction(|mut tx: bsqlite.Database| -> Option<HhBound> {
+        hh_bound_tx(mut tx, mission_id.clone(), build_id.clone())?
+    })?
+    let .Some(bound) = bound_result else {
+        fail host_blood.missions.delivery.Error.StaleAttempt
+    }
+    let .Some(tips) = hh_verify_git(bound.clone()) else {
+        fail host_blood.missions.delivery.Error.PinChanged
+    }
+    if !hh_prepare_mission_refs(build_id.clone(), tips.clone()) {
+        fail host_blood.missions.delivery.Error.PinChanged
+    }
+
+    let converted = db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let _ = tx.exec(HANDOFF_SCHEMA)?
+        let _ = tx.exec(LIFECYCLE_RESUME_SCHEMA)?
+        // A concurrent exact replay may have committed while Git was checked.
+        let raced = hh_existing_handoff(mut tx, mission_id.clone(), request_id.clone())?
+        if raced is .Some(saved) {
+            if saved.0 != build_id || saved.1 != bound.operation_id {
+                fail host_blood.missions.delivery.Error.RequestIdConflict
+            }
+            return false
+        }
+        let existing = tx.query_params(
+            "SELECT build_id FROM blood_lifecycle_resumes WHERE mission_id=? AND request_id=?",
+            [
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.text(request_id.clone()),
+            ],
+        )?
+        if !existing.is_empty() {
+            fail host_blood.missions.delivery.Error.RequestIdConflict
+        }
+        let again_result = hh_bound_tx(mut tx, mission_id.clone(), build_id.clone())?
+        let .Some(again) = again_result else {
+            fail host_blood.missions.delivery.Error.StaleRevision
+        }
+        let same_pins = {
+            let left: Vec<host_blood.missions.delivery.ProjectBase> = []
+            let right: Vec<host_blood.missions.delivery.ProjectBase> = []
+            for member in bound.members.view_of() {
+                left.push(host_blood.missions.delivery.ProjectBase {
+                    project_id: member.project_id.clone(),
+                    target_branch: member.base_branch.clone(),
+                    base_commit: member.base_commit.clone(),
+                })
+            }
+            for member in again.members.view_of() {
+                right.push(host_blood.missions.delivery.ProjectBase {
+                    project_id: member.project_id.clone(),
+                    target_branch: member.base_branch.clone(),
+                    base_commit: member.base_commit.clone(),
+                })
+            }
+            std.json.encode(left) == std.json.encode(right)
+        }
+        if again.revision != bound.revision
+            || again.operation_id != bound.operation_id
+            || again.original_request_id != bound.original_request_id
+            || std.json.encode(again.slices.clone()) != std.json.encode(bound.slices.clone())
+            || !same_pins {
+            fail host_blood.missions.delivery.Error.StaleRevision
+        }
+
+        let pins: Vec<host_blood.missions.delivery.ProjectBase> = []
+        for member in bound.members.view_of() {
+            pins.push(host_blood.missions.delivery.ProjectBase {
+                project_id: member.project_id.clone(),
+                target_branch: member.base_branch.clone(),
+                base_commit: member.base_commit.clone(),
+            })
+        }
+        let graph = host_blood.missions.delivery.Graph {
+            mission_id: mission_id.clone(),
+            build_id: build_id.clone(),
+            revision: bound.revision,
+            projects: pins,
+            slices: bound.slices.clone(),
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms)
+             VALUES(?,?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.Int(bound.revision.to_i64()),
+                bsqlite.OwnedVal.text(bound.original_request_id.clone()),
+                bsqlite.OwnedVal.text(std.json.encode(graph)),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            ],
+        )?
+        let pin_ordinal: u64 = 0
+        for member in bound.members.view_of() {
+            let tip = ""
+            for candidate in tips.view_of() {
+                if candidate.project_id == member.project_id {
+                    tip = candidate.tip_commit.clone()
+                }
+            }
+            if tip.is_empty() {
+                fail host_blood.missions.delivery.Error.PinChanged
+            }
+            let _ = tx.exec_params(
+                "INSERT INTO blood_multi_pins(build_id,ordinal,project_id,target_branch,base_commit,tip_commit)
+                 VALUES(?,?,?,?,?,?)",
+                [
+                    bsqlite.OwnedVal.text(build_id.clone()),
+                    bsqlite.OwnedVal.Int(pin_ordinal.to_i64()),
+                    bsqlite.OwnedVal.text(member.project_id.clone()),
+                    bsqlite.OwnedVal.text(member.base_branch.clone()),
+                    bsqlite.OwnedVal.text(member.base_commit.clone()),
+                    bsqlite.OwnedVal.text(tip),
+                ],
+            )?
+            pin_ordinal += 1
+        }
+        let slice_ordinal: u64 = 0
+        for deliverable in bound.slices.view_of() {
+            let _ = tx.exec_params(
+                "INSERT INTO blood_multi_slices(
+                    build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+                    state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+                 VALUES(?,?,?,?,?,?,?,'queued',NULL,NULL,NULL,NULL,NULL,?,?)",
+                [
+                    bsqlite.OwnedVal.text(build_id.clone()),
+                    bsqlite.OwnedVal.Int(slice_ordinal.to_i64()),
+                    bsqlite.OwnedVal.text(deliverable.id.clone()),
+                    bsqlite.OwnedVal.text(deliverable.project_id.clone()),
+                    bsqlite.OwnedVal.text(deliverable.title.clone()),
+                    bsqlite.OwnedVal.text(std.json.encode(deliverable.r#requires.clone())),
+                    bsqlite.OwnedVal.text(std.json.encode(deliverable.reference_ids.clone())),
+                    bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                    bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                ],
+            )?
+            slice_ordinal += 1
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO blood_lifecycle_handoffs(mission_id,request_id,build_id,operation_id,created_ms)
+             VALUES(?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.text(request_id.clone()),
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(bound.operation_id.clone()),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            ],
+        )?
+        let _ = tx.exec_params(
+            "INSERT INTO blood_lifecycle_resumes(mission_id,request_id,build_id,completed,created_ms,completed_ms)
+             VALUES(?,?,?,1,?,?)",
+            [
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.text(request_id.clone()),
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            ],
+        )?
+        true
+    })?
+    converted
+}

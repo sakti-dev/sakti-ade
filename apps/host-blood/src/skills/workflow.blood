@@ -658,3 +658,165 @@ pub fn required_prompt(
     }
     context
 }
+
+priv struct WorkflowPinRow {
+    pub project_id: str,
+    pub role: str,
+    pub skill_id: str,
+    pub revision: u64,
+    pub name: str,
+}
+
+priv fn workflow_items_ready(path: str) -> bool needs { std.sys.Fs } fails { SkillError } {
+    let db = workflow_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    workflow_table_exists(mut db, "blood_project_workflow_items")?
+}
+
+priv fn workflow_bound_projects(projects: Vec<str>) -> Vec<str> fails { SkillError } {
+    let out: Vec<str> = []
+    for raw in projects.view_of() {
+        let .Some(project) = workflow_uuid(raw.clone()) else { fail .InvalidRequest }
+        if !out.contains(project.clone()) {
+            let _ = out.push(project)
+        }
+    }
+    out
+}
+
+priv fn workflow_pin_rows(path: str) -> Vec<WorkflowPinRow> needs { std.sys.Fs } fails { SkillError } {
+    let db = workflow_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    let rows = try {
+        db.query(
+            "SELECT project_id,role,skill_id,revision,name
+             FROM blood_project_workflow_items
+             ORDER BY project_id,role,position",
+        )?
+    } catch {
+        _ => fail .Unavailable,
+    }
+    let out: Vec<WorkflowPinRow> = []
+    for index in 0..rows.len() {
+        let project_id = workflow_cell_text(rows, index, 0) ?? fail .Unavailable
+        let role = workflow_cell_text(rows, index, 1) ?? fail .Unavailable
+        let skill_id = workflow_cell_text(rows, index, 2) ?? fail .Unavailable
+        let revision_value = workflow_cell_i64(rows, index, 3) ?? fail .Unavailable
+        if revision_value < 1i64 { fail .Unavailable }
+        let name = workflow_cell_text(rows, index, 4) ?? fail .Unavailable
+        out.push(WorkflowPinRow {
+            project_id: project_id,
+            role: role,
+            skill_id: skill_id,
+            revision: revision_value.to_u64(),
+            name: name,
+        })
+    }
+    out
+}
+
+priv fn workflow_row_matches(
+    row: WorkflowPinRow, wanted_id: Option<str>, wanted_name: Option<str>,
+) -> bool {
+    match wanted_id {
+        .Some(skill_id) => row.skill_id == skill_id,
+        .None => match wanted_name {
+            .Some(name) => row.name == name,
+            .None => false,
+        },
+    }
+}
+
+/// Read one SKILL.md or supporting file from an approved Project/role pin.
+///
+/// Returns `.None` only when no pin anywhere mentions the identity, leaving
+/// optional discovery for unrelated skills to the caller. A pin on a foreign
+/// Project or role fails `Forbidden`; a name that matches conflicting pins
+/// fails `Ambiguous` unless an exact bound Project selector chooses one.
+/// Once a pin applies, the exact frozen revision is read; a missing frozen
+/// revision or file fails `StaleRevision` instead of falling back to the head.
+pub fn read_workflow_skill_file(
+    path: str,
+    projects: Vec<str>,
+    role: host_blood.toolkits.codemode.ToolkitRole,
+    identity: SkillIdentity,
+    project_selector: Option<str>,
+    relative_path: Option<str>,
+) -> Option<PinnedSkillDocument> needs {
+    Registry, std.sys.Fs, std.sys.Clock,
+} fails { SkillError } {
+    let bound = workflow_bound_projects(projects)?
+    let file_path = match relative_path {
+        .Some(value) => value,
+        .None => "SKILL.md".clone(),
+    }
+    if !valid_relative_path(file_path.clone()) { fail .InvalidRequest }
+    let selector: Option<str> = match project_selector {
+        .Some(raw) => {
+            let .Some(project) = workflow_uuid(raw) else { fail .InvalidRequest }
+            if !bound.contains(project.clone()) { fail .Forbidden }
+            Option.Some(project)
+        },
+        .None => Option.None,
+    }
+    let wanted_id: Option<str> = .None
+    let wanted_name: Option<str> = .None
+    match identity {
+        SkillIdentity.Id(raw) => {
+            let .Some(skill_id) = workflow_uuid(raw) else { fail .InvalidRequest }
+            wanted_id = .Some(skill_id)
+        },
+        SkillIdentity.Name(raw) => {
+            if raw.is_empty() || raw.len() > 256 || raw.trim() != raw { fail .InvalidRequest }
+            wanted_name = .Some(raw.clone())
+        },
+    }
+    if !workflow_items_ready(path)? { return .None }
+
+    let applicable: Vec<ProjectSkillPin> = []
+    for project in bound.view_of() {
+        let pins = approved_pins(path, project.clone(), role)?
+        for pin in pins.view_of() {
+            let matches = match wanted_id {
+                .Some(id) => pin.skill_id == id,
+                .None => match wanted_name {
+                    .Some(name) => pin.name == name,
+                    .None => false,
+                },
+            }
+            if !matches { continue }
+            if selector is .Some(chosen) && pin.project_id != chosen { continue }
+            let _ = applicable.push(pin.clone())
+        }
+    }
+    if applicable.is_empty() {
+        let rows = workflow_pin_rows(path)?
+        for row in rows.view_of() {
+            if workflow_row_matches(row.clone(), wanted_id.clone(), wanted_name.clone()) {
+                fail .Forbidden
+            }
+        }
+        return .None
+    }
+    let chosen = applicable[0].clone()
+    for pin in applicable.view_of() {
+        if pin.skill_id != chosen.skill_id || pin.revision != chosen.revision {
+            fail .Ambiguous
+        }
+    }
+    let document = read_pinned_revision(
+        path, chosen.skill_id.clone(), chosen.revision, file_path,
+    ) catch {
+        InstallError.InvalidRequest => fail .InvalidRequest,
+        InstallError.NotFound => fail .StaleRevision,
+        InstallError.Ambiguous => fail .Ambiguous,
+        InstallError.StaleRevision => fail .StaleRevision,
+        InstallError.Forbidden => fail .Forbidden,
+        InstallError.Busy => fail .Unavailable,
+        InstallError.UnsafeFiles => fail .Unavailable,
+        InstallError.Download => fail .Unavailable,
+        InstallError.RequestIdConflict => fail .Unavailable,
+        InstallError.Unavailable => fail .Unavailable,
+    }
+    .Some(document)
+}

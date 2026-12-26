@@ -342,6 +342,7 @@ priv fn registry_list(path: str) -> Vec<SkillItem> needs { std.sys.Fs, std.sys.C
         SkillError.RequestIdConflict => fail .RequestIdConflict,
         SkillError.StaleRevision => fail .StaleRevision,
         SkillError.Forbidden => fail .Forbidden,
+        SkillError.Ambiguous => fail .Ambiguous,
         SkillError.Unavailable => fail .Unavailable,
         _ => fail .Unavailable,
     }
@@ -511,6 +512,7 @@ priv fn registry_publish(path: str, request: PublishSkill) -> SkillItem needs { 
         SkillError.RequestIdConflict => fail .RequestIdConflict,
         SkillError.StaleRevision => fail .StaleRevision,
         SkillError.Forbidden => fail .Forbidden,
+        SkillError.Ambiguous => fail .Ambiguous,
         SkillError.Unavailable => fail .Unavailable,
         _ => fail .Unavailable,
     }
@@ -570,6 +572,7 @@ priv fn registry_set_enabled(path: str, request: SetSkillEnabled) -> SkillItem n
         SkillError.RequestIdConflict => fail .RequestIdConflict,
         SkillError.StaleRevision => fail .StaleRevision,
         SkillError.Forbidden => fail .Forbidden,
+        SkillError.Ambiguous => fail .Ambiguous,
         SkillError.Unavailable => fail .Unavailable,
         _ => fail .Unavailable,
     }
@@ -591,6 +594,7 @@ priv fn registry_version(path: str, skill_id: str, revision: u64) -> SkillVersio
         SkillError.RequestIdConflict => fail .RequestIdConflict,
         SkillError.StaleRevision => fail .StaleRevision,
         SkillError.Forbidden => fail .Forbidden,
+        SkillError.Ambiguous => fail .Ambiguous,
         SkillError.Unavailable => fail .Unavailable,
         _ => fail .Unavailable,
     }

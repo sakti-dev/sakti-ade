@@ -1,0 +1,20 @@
+namespace host_blood.missions.lifecycle
+
+/// Eligibility of the interrupted generation row. Build, approval, Git and
+/// dispatch evidence must also be checked before importing it.
+pub fn inherited_interrupted_generation(state: str, error: str, graph_saved: bool) -> bool {
+    state == "interrupted" && error == "host_interrupted" && !graph_saved
+}
+
+/// Durable conversion receipts for inherited Builds. The coordinator may also
+/// add this to the common Reylo migration; conversion installs it idempotently.
+pub const HANDOFF_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS blood_lifecycle_handoffs (
+    mission_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    build_id TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    PRIMARY KEY(mission_id, request_id)
+);
+"""

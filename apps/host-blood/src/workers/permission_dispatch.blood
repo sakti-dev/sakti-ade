@@ -56,6 +56,21 @@ priv struct GuardWriteArgs {
     pub text: str,
 }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GuardEditArgs {
+    pub project: str,
+    pub path: str,
+    pub edits: Vec<host_blood.toolkits.workspace.TextEdit>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct GuardPatchArgs {
+    pub project: str,
+    pub patch: str,
+}
+
 /// A call whose arguments, scope, and action identity have already been proved.
 pub struct ValidatedCall {
     pub call: host_blood.toolkits.codemode.ToolCall,
@@ -273,6 +288,81 @@ pub fn validate_guarded_call(
                 action: PermissionAction {
                     tool: call.name.clone(),
                     path: path,
+                    args_json,
+                },
+                write: true,
+            })
+        },
+        "workspace.edit_text" => {
+            let input = std.json.decode<GuardEditArgs>(call.args_json) ?? return .Err("invalid_request")
+            if input.project != run.project_id || input.edits.is_empty() {
+                return .Err("invalid_request")
+            }
+            let path = match host_blood.toolkits.workspace.relative_path(input.path) {
+                .Some(path) => path,
+                .None => return .Err("invalid_request"),
+            }
+            for edit in input.edits.view_of() {
+                if edit.old_text.is_empty()
+                    || edit.old_text.len() > host_blood.toolkits.workspace.MAX_WRITE_BYTES
+                    || edit.new_text.len() > host_blood.toolkits.workspace.MAX_WRITE_BYTES
+                    || edit.old_text.contains("\0")
+                    || edit.new_text.contains("\0") {
+                    return .Err("invalid_request")
+                }
+            }
+            let canonical = GuardEditArgs {
+                project: run.project_id.clone(),
+                path: path.clone(),
+                edits: input.edits.clone(),
+            }
+            let args_json = std.json.encode(canonical)
+            return .Ok(ValidatedCall {
+                call: host_blood.toolkits.codemode.ToolCall {
+                    call_id: call.call_id,
+                    name: call.name.clone(),
+                    args_json: args_json.clone(),
+                },
+                action: PermissionAction {
+                    tool: call.name.clone(),
+                    path: path,
+                    args_json,
+                },
+                write: true,
+            })
+        },
+        "workspace.apply_patch" => {
+            let input = std.json.decode<GuardPatchArgs>(call.args_json) ?? return .Err("invalid_request")
+            if input.project != run.project_id {
+                return .Err("invalid_request")
+            }
+            let paths = match try host_blood.toolkits.workspace.validate_patch(input.patch.clone()) {
+                .Ok(paths) => paths,
+                .Err(_) => return .Err("invalid_request"),
+            }
+            if paths.is_empty() {
+                return .Err("invalid_request")
+            }
+            // Show every source and destination to the approver, without
+            // exposing the patch body in public permission history.
+            let display = std.json.encode(paths)
+            if display.len() > 4096u64 {
+                return .Err("invalid_request")
+            }
+            let canonical = GuardPatchArgs {
+                project: run.project_id.clone(),
+                patch: input.patch.clone(),
+            }
+            let args_json = std.json.encode(canonical)
+            return .Ok(ValidatedCall {
+                call: host_blood.toolkits.codemode.ToolCall {
+                    call_id: call.call_id,
+                    name: call.name.clone(),
+                    args_json: args_json.clone(),
+                },
+                action: PermissionAction {
+                    tool: call.name.clone(),
+                    path: display,
                     args_json,
                 },
                 write: true,

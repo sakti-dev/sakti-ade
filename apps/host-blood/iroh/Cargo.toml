@@ -16,3 +16,5 @@ tokio.workspace = true
 
 [dev-dependencies]
 iroh-relay = { version = "=1.7.0", default-features = false, features = ["server"] }
+rcgen = "=0.14.12"
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "tls12", "ring"] }

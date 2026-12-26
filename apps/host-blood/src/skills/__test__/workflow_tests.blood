@@ -10,6 +10,8 @@ priv fn wf_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec("CREATE TABLE blood_skill_registry (skill_id TEXT PRIMARY KEY NOT NULL CHECK(length(skill_id) = 36), revision INTEGER NOT NULL CHECK(revision >= 1), enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1))) STRICT; CREATE TABLE blood_skill_versions (skill_id TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision >= 1), name TEXT NOT NULL CHECK(length(name) > 0 AND length(CAST(name AS BLOB)) <= 128), description TEXT NOT NULL CHECK(length(CAST(description AS BLOB)) <= 1024), markdown TEXT NOT NULL CHECK(length(CAST(markdown AS BLOB)) <= 32768), roles_json TEXT NOT NULL CHECK(json_valid(roles_json)), project_ids_json TEXT NOT NULL CHECK(json_valid(project_ids_json)), PRIMARY KEY(skill_id, revision), FOREIGN KEY(skill_id) REFERENCES blood_skill_registry(skill_id)) STRICT;")?
     let _ = db.exec(SKILL_WORKFLOW_SQLITE_SCHEMA)?
     let _ = db.exec("CREATE TABLE project_onboarding (project_id TEXT PRIMARY KEY, document TEXT NOT NULL);")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS blood_skill_files (skill_id TEXT NOT NULL CHECK(length(skill_id) = 36), revision INTEGER NOT NULL CHECK(revision >= 1), path TEXT NOT NULL CHECK(length(CAST(path AS BLOB)) BETWEEN 1 AND 512), content TEXT NOT NULL CHECK(length(CAST(content AS BLOB)) <= 12582912), PRIMARY KEY(skill_id, revision, path), FOREIGN KEY(skill_id, revision) REFERENCES blood_skill_versions(skill_id, revision)) STRICT;")?
+    let _ = db.exec(SKILL_DELIVERY_SQLITE_SCHEMA)?
 }
 
 priv fn wf_seed_skill(
@@ -65,6 +67,7 @@ priv fn wf_code(error: SkillError) -> str {
         .RequestIdConflict => "request_id_conflict",
         .StaleRevision => "stale_revision",
         .Forbidden => "forbidden",
+        .Ambiguous => "skill_ambiguous",
         .Unavailable => "store_unavailable",
     }
 }
@@ -200,5 +203,326 @@ test "workflow: Rust document approval adopts stable IDs and keeps the document"
         )?
         let saved = workflow_cell_text(rows, 0, 0) ?? ""
         assert saved == rust_doc
+    }
+}
+
+priv fn wf_seed_file(
+    path: str,
+    skill_id: str,
+    revision: u64,
+    file_path: str,
+    content: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO blood_skill_files(skill_id,revision,path,content)
+         VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(skill_id),
+            bsqlite.OwnedVal.Int(revision.to_i64()),
+            bsqlite.OwnedVal.text(file_path),
+            bsqlite.OwnedVal.text(content),
+        ],
+    )?
+}
+
+priv fn wf_seed_scope(
+    path: str,
+    skill_id: str,
+    revision: u64,
+    roles_json: str,
+    project_ids_json: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "UPDATE blood_skill_versions SET roles_json=?, project_ids_json=?
+         WHERE skill_id=? AND revision=?",
+        [
+            bsqlite.OwnedVal.text(roles_json),
+            bsqlite.OwnedVal.text(project_ids_json),
+            bsqlite.OwnedVal.text(skill_id),
+            bsqlite.OwnedVal.Int(revision.to_i64()),
+        ],
+    )?
+}
+
+priv layer WfAuthority(binding: host_blood.toolkits.codemode.ToolkitBinding): host_blood.toolkits.codemode.ToolkitAuthority {
+    fn binding(_scope: host_blood.toolkits.codemode.RunScope) -> host_blood.toolkits.codemode.ToolkitBinding fails {
+        host_blood.toolkits.codemode.ToolkitError,
+    } {
+        binding.clone()
+    }
+}
+
+test "workflow: frozen skill files follow Project pins across updates and restart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("skill-workflow-files")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        wf_fixture(path)?
+        let project_c = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        let other_skill = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+        wf_seed_skill(path, WF_SKILL, 1u64, "same-skill", "version one", true)?
+        wf_seed_file(path, WF_SKILL, 1u64, "references/notes.md", "notes one")?
+        publish_workflow(path, "approval-a1", WF_PROJECT_A, wf_groups([], [], ["same-skill"], []))?
+        wf_seed_skill(path, WF_SKILL, 2u64, "same-skill", "version two", true)?
+        wf_seed_file(path, WF_SKILL, 2u64, "references/notes.md", "notes two")?
+        publish_workflow(path, "approval-b1", WF_PROJECT_B, wf_groups([], [], ["same-skill"], []))?
+
+        let reads = provide { Registry.Sqlite(path) } {
+            let a = read_workflow_skill_file(
+                path, [WF_PROJECT_A], .Worker,
+                SkillIdentity.Id(WF_SKILL.clone()), .None, .None,
+            )?
+            let a_notes = read_workflow_skill_file(
+                path, [WF_PROJECT_A], .Worker,
+                SkillIdentity.Id(WF_SKILL.clone()), .None, .Some("references/notes.md".clone()),
+            )?
+            let b = read_workflow_skill_file(
+                path, [WF_PROJECT_B], .Worker,
+                SkillIdentity.Id(WF_SKILL.clone()), .None, .None,
+            )?
+            let b_notes = read_workflow_skill_file(
+                path, [WF_PROJECT_B], .Worker,
+                SkillIdentity.Id(WF_SKILL.clone()), .None, .Some("references/notes.md".clone()),
+            )?
+            let ambiguity = try {
+                let _ = read_workflow_skill_file(
+                    path, [WF_PROJECT_A, WF_PROJECT_B], .Worker,
+                    SkillIdentity.Name("same-skill".clone()), .None, .None,
+                )?
+                false
+            } catch {
+                error => wf_code(error) == "skill_ambiguous",
+            }
+            let selected_a = read_workflow_skill_file(
+                path, [WF_PROJECT_A, WF_PROJECT_B], .Worker,
+                SkillIdentity.Name("same-skill".clone()), .Some(WF_PROJECT_A.clone()), .None,
+            )?
+            let selected_b = read_workflow_skill_file(
+                path, [WF_PROJECT_A, WF_PROJECT_B], .Worker,
+                SkillIdentity.Name("same-skill".clone()), .Some(WF_PROJECT_B.clone()), .None,
+            )?
+            let foreign_role = try {
+                let _ = read_workflow_skill_file(
+                    path, [WF_PROJECT_A], .Plan,
+                    SkillIdentity.Id(WF_SKILL.clone()), .None, .None,
+                )?
+                false
+            } catch {
+                error => wf_code(error) == "forbidden",
+            }
+            let foreign_project = try {
+                let _ = read_workflow_skill_file(
+                    path, [project_c.clone()], .Worker,
+                    SkillIdentity.Id(WF_SKILL.clone()), .None, .None,
+                )?
+                false
+            } catch {
+                error => wf_code(error) == "forbidden",
+            }
+            let traversal = try {
+                let _ = read_workflow_skill_file(
+                    path, [WF_PROJECT_A], .Worker,
+                    SkillIdentity.Id(WF_SKILL.clone()), .None, .Some("../outside.md".clone()),
+                )?
+                false
+            } catch {
+                error => wf_code(error) == "invalid_request",
+            }
+            let unrelated = read_workflow_skill_file(
+                path, [WF_PROJECT_A], .Worker,
+                SkillIdentity.Name("unrelated-skill".clone()), .None, .None,
+            )?
+            (a, a_notes, b, b_notes, ambiguity, selected_a, selected_b, foreign_role, foreign_project, traversal, unrelated)
+        }
+        match reads.0 {
+            .Some(document) => {
+                assert document.revision == 1u64
+                assert document.content == "version one"
+            },
+            .None => assert false,
+        }
+        match reads.1 {
+            .Some(document) => assert document.content == "notes one",
+            .None => assert false,
+        }
+        match reads.2 {
+            .Some(document) => {
+                assert document.revision == 2u64
+                assert document.content == "version two"
+            },
+            .None => assert false,
+        }
+        match reads.3 {
+            .Some(document) => assert document.content == "notes two",
+            .None => assert false,
+        }
+        assert reads.4
+        match reads.5 {
+            .Some(document) => assert document.revision == 1u64,
+            .None => assert false,
+        }
+        match reads.6 {
+            .Some(document) => assert document.revision == 2u64,
+            .None => assert false,
+        }
+        assert reads.7
+        assert reads.8
+        assert reads.9
+        match reads.10 {
+            .Some(_) => assert false,
+            .None => (),
+        }
+
+        // A later catalog publish moves the Registry head only.
+        wf_seed_skill(path, WF_SKILL, 3u64, "same-skill", "version three", true)?
+        wf_seed_file(path, WF_SKILL, 3u64, "references/notes.md", "notes three")?
+        wf_seed_skill(path, other_skill.clone(), 1u64, "unrelated-skill", "unrelated v1", true)?
+        wf_seed_file(path, WF_SKILL, 1u64, "references/extra.md", "extra one")?
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec_params(
+            "DELETE FROM blood_skill_files WHERE skill_id=? AND revision=1 AND path='references/extra.md'",
+            [bsqlite.OwnedVal.text(WF_SKILL.clone())],
+        )?
+        let stale_file = provide { Registry.Sqlite(path) } {
+            try {
+                let _ = read_workflow_skill_file(
+                    path, [WF_PROJECT_A], .Worker,
+                    SkillIdentity.Name("same-skill".clone()), .None, .Some("references/extra.md".clone()),
+                )?
+                false
+            } catch {
+                error => wf_code(error) == "stale_revision",
+            }
+        }
+        assert stale_file
+
+        // Reopening the database (a Host restart) keeps the same frozen files.
+        let restarted = provide { Registry.Sqlite(path) } {
+            let a = read_workflow_skill_file(
+                path, [WF_PROJECT_A], .Worker,
+                SkillIdentity.Id(WF_SKILL.clone()), .None, .Some("references/notes.md".clone()),
+            )?
+            let b = read_workflow_skill_file(
+                path, [WF_PROJECT_B], .Worker,
+                SkillIdentity.Id(WF_SKILL.clone()), .None, .None,
+            )?
+            (a, b)
+        }
+        match restarted.0 {
+            .Some(document) => assert document.content == "notes one",
+            .None => assert false,
+        }
+        match restarted.1 {
+            .Some(document) => {
+                assert document.revision == 2u64
+                assert document.content == "version two"
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "role glue: pinned names keep frozen files while unrelated discovery uses the head" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("skill-workflow-role")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        wf_fixture(path)?
+        let other_skill = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+        wf_seed_skill(path, WF_SKILL, 1u64, "pinned-skill", "pinned one", true)?
+        wf_seed_scope(path, WF_SKILL, 1u64, "[\"plan\"]", "[]")?
+        wf_seed_file(path, WF_SKILL, 1u64, "references/notes.md", "pinned notes one")?
+        publish_workflow(path, "approval-plan", WF_PROJECT_A, wf_groups(["pinned-skill"], [], [], []))?
+        wf_seed_skill(path, other_skill.clone(), 1u64, "other-skill", "other one", true)?
+        wf_seed_scope(path, other_skill.clone(), 1u64, "[\"plan\"]", "[]")?
+        wf_seed_skill(path, WF_SKILL, 2u64, "pinned-skill", "pinned two", true)?
+        wf_seed_scope(path, WF_SKILL, 2u64, "[\"plan\"]", "[]")?
+        wf_seed_file(path, WF_SKILL, 2u64, "references/notes.md", "pinned notes two")?
+        wf_seed_skill(path, other_skill.clone(), 2u64, "other-skill", "other two", true)?
+        wf_seed_scope(path, other_skill, 2u64, "[\"plan\"]", "[]")?
+
+        let replies = provide {
+            Registry.Sqlite(path), SkillFs.Host,
+            PackageSource.Fixture("".clone()), SkillInstall.Sqlite(path),
+        } {
+            let pinned = role_skill_tool("{\"name\":\"pinned-skill\"}", .Plan, [WF_PROJECT_A])
+            let notes = role_skill_tool(
+                "{\"name\":\"pinned-skill\",\"path\":\"references/notes.md\"}",
+                .Plan, [WF_PROJECT_A],
+            )
+            let unrelated = role_skill_tool("{\"name\":\"other-skill\"}", .Plan, [WF_PROJECT_A])
+            let listed = role_skill_tool("{}", .Plan, [WF_PROJECT_A])
+            let foreign = role_skill_tool("{\"name\":\"pinned-skill\"}", .Plan, [WF_PROJECT_B])
+            let ambiguous = {
+                let projects: Vec<str> = [WF_PROJECT_A.clone(), WF_PROJECT_B.clone()]
+                publish_workflow(path, "approval-b", WF_PROJECT_B, wf_groups(["pinned-skill"], [], [], []))?
+                role_skill_tool("{\"name\":\"pinned-skill\"}", .Plan, projects)
+            }
+            (pinned, notes, unrelated, listed, foreign, ambiguous)
+        }
+        assert replies.0.ok
+        assert replies.0.result_json.contains("pinned one")
+        assert !replies.0.result_json.contains("pinned two")
+        assert replies.0.result_json.contains("\"revision\":1")
+        assert replies.1.ok
+        assert replies.1.result_json.contains("pinned notes one")
+        assert !replies.1.result_json.contains("pinned notes two")
+        assert replies.2.ok
+        assert replies.2.result_json.contains("other two")
+        assert replies.3.ok
+        assert replies.3.result_json.contains("pinned-skill")
+        assert replies.3.result_json.contains("other-skill")
+        assert !replies.4.ok
+        assert replies.4.result_json.contains("forbidden")
+        assert !replies.5.ok
+        assert replies.5.result_json.contains("skill_ambiguous")
+    }
+}
+
+test "workflow: worker read_skill by ID keeps the frozen SKILL.md and supporting file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("skill-workflow-worker")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        wf_fixture(path)?
+        wf_seed_skill(path, WF_SKILL, 1u64, "worker-skill", "worker one", true)?
+        wf_seed_file(path, WF_SKILL, 1u64, "references/notes.md", "worker notes one")?
+        publish_workflow(path, "approval-worker", WF_PROJECT_A, wf_groups([], [], ["worker-skill"], []))?
+        wf_seed_skill(path, WF_SKILL, 2u64, "worker-skill", "worker two", true)?
+        wf_seed_file(path, WF_SKILL, 2u64, "references/notes.md", "worker notes two")?
+        let scope = host_blood.toolkits.codemode.RunScope {
+            mission_id: "11111111-1111-4111-8111-111111111111".clone(),
+            attempt_id: "22222222-2222-4222-8222-222222222222".clone(),
+        }
+        let binding = host_blood.toolkits.codemode.ToolkitBinding {
+            scope: scope.clone(),
+            role: .Worker,
+            project_ids: [WF_PROJECT_A],
+            generation: .Some(1u64),
+            allow_script_control: true,
+            allow_skills: true,
+        }
+        let replies = provide {
+            WfAuthority(binding), Registry.Sqlite(path), Delivery.Sqlite(path),
+        } {
+            let body = read_skill_tool(scope.clone(), "{\"skill_id\":\"${WF_SKILL}\"}")
+            let notes = read_skill_tool(
+                scope,
+                "{\"skill_id\":\"${WF_SKILL}\",\"path\":\"references/notes.md\"}",
+            )
+            (body, notes)
+        }
+        assert replies.0.ok
+        assert replies.0.result_json.contains("worker one")
+        assert replies.0.result_json.contains("\"revision\":1")
+        assert !replies.0.result_json.contains("worker two")
+        assert replies.1.ok
+        assert replies.1.result_json.contains("worker notes one")
+        assert !replies.1.result_json.contains("worker notes two")
     }
 }

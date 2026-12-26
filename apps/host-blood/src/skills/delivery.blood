@@ -59,6 +59,7 @@ pub layer Delivery.Sqlite(path: str): Delivery needs {
     Registry,
     host_blood.toolkits.codemode.ToolkitAuthority,
     std.sys.Fs,
+    std.sys.Clock,
 } {
     fn prepare(binding: host_blood.toolkits.codemode.ToolkitBinding) -> Vec<SkillItem> fails { SkillError } {
         delivery_prepare(path, binding)?
@@ -72,6 +73,25 @@ pub layer Delivery.Sqlite(path: str): Delivery needs {
         delivery_read_file(path, scope, skill_id, file_path)?
     }
 
+    fn read_workflow(
+        scope: host_blood.toolkits.codemode.RunScope,
+        identity: SkillIdentity,
+        project_selector: Option<str>,
+        relative_path: Option<str>,
+    ) -> Option<PinnedSkillDocument> fails { SkillError } {
+        let live = delivery_live_binding(scope.clone())?
+        let document = read_workflow_skill_file(
+            path, live.project_ids.clone(), live.role, identity, project_selector, relative_path,
+        )?
+        match document {
+            .Some(value) => {
+                delivery_record_receipt(path, scope, live, value.skill_id.clone(), value.revision)?
+                Option.Some(value)
+            },
+            .None => Option.None,
+        }
+    }
+
     fn receipts(binding: host_blood.toolkits.codemode.ToolkitBinding) -> Vec<SkillReceipt> fails { SkillError } {
         delivery_receipts(path, binding)?
     }
@@ -79,18 +99,52 @@ pub layer Delivery.Sqlite(path: str): Delivery needs {
 
 pub fn read_skill_tool(scope: host_blood.toolkits.codemode.RunScope, args_json: str) -> host_blood.toolkits.codemode.ToolReply needs { Delivery } {
     let input = std.json.decode<ReadSkillToolArgs>(args_json) ?? return delivery_refused("invalid_request")
-    let .Some(skill_id) = input.skill_id else { return delivery_refused("invalid_request") }
+    let .Some(skill_id) = input.skill_id.clone() else { return delivery_refused("invalid_request") }
     if skill_id.is_empty() || skill_id.trim() != skill_id {
         return delivery_refused("invalid_request")
     }
     if input.path is .Some(file_path) {
         if file_path.is_empty() || file_path.len() > 512 { return delivery_refused("invalid_request") }
+    }
+    let selector: Option<str> = match input.project_id.clone() {
+        .Some(left) => match input.project.clone() {
+            .Some(right) => {
+                if left != right { return delivery_refused("invalid_request") }
+                Option.Some(left)
+            },
+            .None => Option.Some(left),
+        },
+        .None => input.project.clone(),
+    }
+    let pinned = Delivery.read_workflow(
+        scope.clone(), SkillIdentity.Id(skill_id.clone()), selector, input.path.clone(),
+    ) catch {
+        SkillError.InvalidRequest => return delivery_refused("invalid_request"),
+        SkillError.UnknownSkill => return delivery_refused("unknown_skill"),
+        SkillError.RequestIdConflict => return delivery_refused("request_id_conflict"),
+        SkillError.StaleRevision => return delivery_refused("stale_revision"),
+        SkillError.Forbidden => return delivery_refused("forbidden"),
+        SkillError.Ambiguous => return delivery_refused("skill_ambiguous"),
+        SkillError.Unavailable => return delivery_refused("store_unavailable"),
+    }
+    if pinned is .Some(document) {
+        if input.path is .Some(_) {
+            return host_blood.toolkits.codemode.ToolReply { ok: true, result_json: std.json.encode(document) }
+        }
+        let encoded_content = std.json.encode(document.content.clone())
+        return host_blood.toolkits.codemode.ToolReply {
+            ok: true,
+            result_json: "{\"skill_id\":${std.json.encode(document.skill_id)},\"revision\":${document.revision},\"path\":${std.json.encode(document.path)},\"content\":${encoded_content},\"markdown\":${encoded_content}}",
+        }
+    }
+    if input.path is .Some(file_path) {
         let document = Delivery.read_file(scope, skill_id, file_path) catch {
             SkillError.InvalidRequest => return delivery_refused("invalid_request"),
             SkillError.UnknownSkill => return delivery_refused("unknown_skill"),
             SkillError.RequestIdConflict => return delivery_refused("request_id_conflict"),
             SkillError.StaleRevision => return delivery_refused("stale_revision"),
             SkillError.Forbidden => return delivery_refused("forbidden"),
+            SkillError.Ambiguous => return delivery_refused("skill_ambiguous"),
             SkillError.Unavailable => return delivery_refused("store_unavailable"),
         }
         return host_blood.toolkits.codemode.ToolReply { ok: true, result_json: std.json.encode(document) }
@@ -101,6 +155,7 @@ pub fn read_skill_tool(scope: host_blood.toolkits.codemode.RunScope, args_json: 
         SkillError.RequestIdConflict => return delivery_refused("request_id_conflict"),
         SkillError.StaleRevision => return delivery_refused("stale_revision"),
         SkillError.Forbidden => return delivery_refused("forbidden"),
+        SkillError.Ambiguous => return delivery_refused("skill_ambiguous"),
         SkillError.Unavailable => return delivery_refused("store_unavailable"),
     }
     host_blood.toolkits.codemode.ToolReply { ok: true, result_json: std.json.encode(version) }
@@ -111,6 +166,8 @@ pub fn read_skill_tool(scope: host_blood.toolkits.codemode.RunScope, args_json: 
 priv struct ReadSkillToolArgs {
     pub skill_id: Option<str> = .None,
     pub path: Option<str> = .None,
+    pub project_id: Option<str> = .None,
+    pub project: Option<str> = .None,
 }
 
 priv fn delivery_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
@@ -216,6 +273,7 @@ priv fn delivery_registry_error(error: SkillError) -> SkillError {
         .RequestIdConflict => .RequestIdConflict,
         .StaleRevision => .StaleRevision,
         .Forbidden => .Forbidden,
+        .Ambiguous => .Ambiguous,
         .Unavailable => .Unavailable,
     }
 }

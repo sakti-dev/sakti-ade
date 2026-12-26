@@ -919,7 +919,19 @@ def restore_snapshot(snapshot_dir, target_root, rust_binary):
         assert branches == target["ids"]["build_branch"], (branches, target["ids"])
         assert member["branch"] == target["ids"]["build_branch"], member
 
-        diff = host.get(f"/v1/missions/{mission_id}/projects/{project_id}/diff")
+        diff_path = f"/v1/missions/{mission_id}/projects/{project_id}/diff"
+        deadline = time.monotonic() + 15
+        while True:
+            status, diff = host.call("GET", diff_path)
+            if status == 200:
+                break
+            # Rust can serve the saved Build row while startup recovery is
+            # still reattaching the worktree used by the diff route.
+            assert status == 409 and diff == {"code": "worktree_not_ready"}, (
+                diff_path, status, diff, host.tail(),
+            )
+            assert time.monotonic() < deadline, (diff_path, diff, host.tail())
+            time.sleep(0.05)
         assert diff["base_commit"] == target["oids"]["base_commit"], diff
         assert diff["head_commit"] == target["oids"]["worktree_head"], diff
 

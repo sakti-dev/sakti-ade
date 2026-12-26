@@ -422,3 +422,8 @@ producer and rollback reader:
 nix develop -c env PYTHONDONTWRITEBYTECODE=1 python3 \
   apps/host-blood/tests/packaged_bootstrap.py ./result target/debug/sakti-host
 ```
+
+For an inherited active Build, add `active` before the package path.
+This scenario uses fake ACP and a disposable Rust snapshot. It exercises
+Resume All, a restart during Worker approval, Verify and Merge, Git
+replay, and restoring the saved snapshot in Rust.

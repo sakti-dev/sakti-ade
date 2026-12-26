@@ -25,12 +25,29 @@ def prompt(params):
         assert write(transport, project, "DENIED.md") == "denied"
     path = "ACCEPTANCE.md" if "(acceptance-slice)" in text else "RESULT.md"
     assert write(transport, project, path) == "written"
+    if len(sys.argv) > 2 and path == "RESULT.md":
+        edit = {
+            "project": project, "path": path,
+            "edits": [{"old_text": "guarded", "new_text": "approved structured edit"}],
+        }
+        assert mutate(transport, "workspace_edit_text", edit) == "written"
+        patch = (
+            "*** Begin Patch\n"
+            "*** Update File: MOVE-ME.md\n*** Move to: MOVED.md\n@@\n"
+            "-before move\n+after move\n"
+            "*** Delete File: DELETE-ME.md\n*** End Patch"
+        )
+        assert mutate(transport, "workspace_apply_patch", {"project": project, "patch": patch}) == "written"
 
 
 def write(transport, project, path):
-    args = json.dumps({"project": project, "path": path, "text": "guarded\n"})
+    return mutate(transport, "workspace_write_text",
+                  {"project": project, "path": path, "text": "guarded\n"})
+
+
+def mutate(transport, tool, args):
     code = (
-        "try { await workspace_write_text(" + args + "); return 'written'; } "
+        f"try {{ await {tool}(" + json.dumps(args) + "); return 'written'; } "
         "catch (error) { return String(error); }"
     )
     assert os.getcwd() == "/tmp/session"

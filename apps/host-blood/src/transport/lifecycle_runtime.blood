@@ -26,7 +26,7 @@ priv struct SpecifyRecoveryEnvelope {
 }
 
 priv fn lifecycle_route(route: IrohRoute, text: str) -> Option<str> needs {
-    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random,
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
 } {
     let parts = route.path.split("/")
     if parts.len() < 5 || parts[1] != "v1" || parts[2] != "missions" { return .None }

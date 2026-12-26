@@ -308,7 +308,7 @@ priv fn lt_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.
 }
 
 test "Resume All resumes host-interrupted claims only and replays exactly" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live, std.sys.SystemProcess } {
         let dir = std.test.TempDir.with_prefix("lifecycle-resume-all")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -377,7 +377,7 @@ test "Resume All resumes host-interrupted claims only and replays exactly" {
 }
 
 test "Resume All refuses a moved pin and keeps durable partial progress" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live, std.sys.SystemProcess } {
         let dir = std.test.TempDir.with_prefix("lifecycle-pin-progress")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -422,7 +422,7 @@ test "Resume All refuses a moved pin and keeps durable partial progress" {
 }
 
 test "Resume All fences pending explicit intent and reuses Verify retry semantics" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live, std.sys.SystemProcess } {
         let dir = std.test.TempDir.with_prefix("lifecycle-verify-retry")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -484,7 +484,7 @@ test "Resume All fences pending explicit intent and reuses Verify retry semantic
 }
 
 test "snapshot reads review and Merge blockers, and Resume All never authorizes Merge" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live, std.sys.SystemProcess } {
         let dir = std.test.TempDir.with_prefix("lifecycle-merge-state")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -527,7 +527,7 @@ test "snapshot reads review and Merge blockers, and Resume All never authorizes 
 }
 
 test "legacy Worker interruption is refused explicitly and leaves no completed resume receipt" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live, std.sys.SystemProcess } {
         let dir = std.test.TempDir.with_prefix("lifecycle-legacy-worker")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -557,7 +557,7 @@ test "legacy Worker interruption is refused explicitly and leaves no completed r
 }
 
 test "legacy Rust interrupted generation is explicitly refused before Resume All" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live, std.sys.SystemProcess } {
         let dir = std.test.TempDir.with_prefix("lifecycle-legacy-rust-shape")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -584,7 +584,7 @@ test "legacy Rust interrupted generation is explicitly refused before Resume All
 }
 
 test "Resume All refuses an exhausted worker generation without wrapping" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live, std.sys.SystemProcess } {
         let dir = std.test.TempDir.with_prefix("lifecycle-generation-bound")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -612,7 +612,7 @@ test "Resume All refuses an exhausted worker generation without wrapping" {
 }
 
 test "legacy Verify interruption reuses retry semantics" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live, std.sys.SystemProcess } {
         let dir = std.test.TempDir.with_prefix("lifecycle-legacy-verify")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

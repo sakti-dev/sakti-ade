@@ -697,6 +697,10 @@ def check_mission_recovery(probe, library, database, home, *, restricted=False, 
     for checkout in checkouts:
         (checkout / "check.sh").write_text("true\n" if restricted else "test -f RESULT.md\n")
         git(home, "add", "check.sh", cwd=checkout)
+        if single_project:
+            (checkout / "MOVE-ME.md").write_text("before move\n")
+            (checkout / "DELETE-ME.md").write_text("delete fixture\n")
+            git(home, "add", "MOVE-ME.md", "DELETE-ME.md", cwd=checkout)
         git(home, "commit", "-qm", "add pinned check", cwd=checkout)
     checkout_bases = [git(home, "rev-parse", "HEAD", cwd=checkout) for checkout in checkouts]
     api_base = checkout_bases[0]
@@ -890,7 +894,7 @@ for line in sys.stdin:
             "launcher": shutil.which("bwrap"),
             "executable": str(python),
             "runtime_roots": closure,
-            "arguments": ["-I", "-c", fixture, str(api)],
+            "arguments": ["-I", "-c", fixture, str(api)] + (["structured"] if single_project else []),
         })
         provider.write_text(provider.read_text().replace("if count == 1\n                else", "if False\n                else"))
 
@@ -1477,9 +1481,10 @@ def check_restricted_delivery(call, restart_restricted, payload, expect, prefix,
         assert expect(call(payload("POST", path, body)), 202) == {"request_id": body["request_id"]}
         assert expect(call(payload("POST", path, body)), 200) == {"request_id": body["request_id"]}
 
-    def pending(path, attempt=None):
+    def pending(path, attempt=None, *, tool=None):
         def find(rows):
-            return next((row for row in rows if row["path"] == path
+            return next((row for row in rows if (path is None or row["path"] == path)
+                         and (tool is None or row["tool"] == tool)
                          and row["status"] == "pending"
                          and (attempt is None or row["attempt_id"] == attempt)), None)
 
@@ -1528,6 +1533,19 @@ def check_restricted_delivery(call, restart_restricted, payload, expect, prefix,
 
     if desktop_old is not None:
         answer(pending("RESULT.md", denied["attempt_id"]), "allow")
+    else:
+        edit = pending("RESULT.md", resumed["attempt_id"])
+        assert edit["permission_id"] != resumed["permission_id"]
+        assert edit["generation"] == resumed["generation"]
+        worktree_file = workspace / "worker-worktrees" / edit["attempt_id"] / "RESULT.md"
+        assert worktree_file.read_text() == "guarded\n"
+        answer(edit, "allow")
+        patch = pending(None, resumed["attempt_id"], tool="workspace.apply_patch")
+        assert set(json.loads(patch["path"])) == {"MOVE-ME.md", "MOVED.md", "DELETE-ME.md"}
+        assert (worktree_file.parent / "MOVE-ME.md").exists()
+        assert (worktree_file.parent / "DELETE-ME.md").exists()
+        assert not (worktree_file.parent / "MOVED.md").exists()
+        answer(patch, "allow")
     answer(pending("ACCEPTANCE.md"), "allow")
     wait(lambda: get("work-slices"), lambda items: all(
         entry["slice"]["state"] == "integrated" for entry in items
@@ -1540,10 +1558,14 @@ def check_restricted_delivery(call, restart_restricted, payload, expect, prefix,
     statuses = {"expired", "consumed"} if desktop is None else {"expired", "denied", "consumed"}
     assert {row["status"] for row in entries} == statuses, entries
     assert all("args_json" not in row for row in entries)
-    assert (api / "RESULT.md").read_text() == "guarded\n"
+    expected = "approved structured edit\n" if desktop is None else "guarded\n"
+    assert (api / "RESULT.md").read_text() == expected
     assert (api / "ACCEPTANCE.md").read_text() == "guarded\n"
     if desktop is None:
-        assert len(entries) == 3, entries
+        assert (api / "MOVED.md").read_text() == "after move\n"
+        assert not (api / "MOVE-ME.md").exists()
+        assert not (api / "DELETE-ME.md").exists()
+        assert len(entries) == 5, entries
         print("Single-Project Restricted Worker Iroh passed: crash, Resume All, fresh consent, and Merge to Done")
     else:
         assert (desktop / "RESULT.md").read_text() == "guarded\n"

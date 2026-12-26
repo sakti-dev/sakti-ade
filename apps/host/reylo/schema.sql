@@ -2084,3 +2084,11 @@ CREATE TABLE blood_project_workflow_items (
     FOREIGN KEY (project_id) REFERENCES blood_project_workflow_approvals(project_id),
     FOREIGN KEY (skill_id, revision) REFERENCES blood_skill_versions(skill_id, revision)
 ) STRICT;
+CREATE TABLE blood_lifecycle_handoffs (
+    mission_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    build_id TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    PRIMARY KEY(mission_id, request_id)
+);

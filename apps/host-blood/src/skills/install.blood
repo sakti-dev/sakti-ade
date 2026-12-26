@@ -230,8 +230,13 @@ priv fn registry_error(error: SkillError) -> InstallError {
         .RequestIdConflict => .RequestIdConflict,
         .StaleRevision => .StaleRevision,
         .Forbidden => .Forbidden,
+        .Ambiguous => .Ambiguous,
         .Unavailable => .Unavailable,
     }
+}
+
+pub fn install_from_skill(error: SkillError) -> InstallError {
+    registry_error(error)
 }
 
 // --- Filesystem walk ---------------------------------------------------------
@@ -834,17 +839,41 @@ priv fn read_pinned_skill(path: str, request: ReadPinnedSkill) -> PinnedSkillDoc
         .None => "SKILL.md".clone(),
     }
     if !valid_relative_path(file_path.clone()) { fail .InvalidRequest }
-    let .Some(revision) = head_revision(path, skill_id.clone())? else { fail .NotFound }
+    let revision = match request.revision {
+        .Some(exact) => {
+            if exact < 1u64 { fail .InvalidRequest }
+            exact
+        },
+        .None => match head_revision(path, skill_id.clone())? {
+            .Some(head) => head,
+            .None => fail .NotFound,
+        },
+    }
     if file_path == "SKILL.md" {
         let version = Registry.version(skill_id.clone(), revision) catch { error => fail registry_error(error) }
+        if version.skill_id != skill_id || version.revision != revision { fail .NotFound }
         return PinnedSkillDocument {
             skill_id: skill_id, revision: revision, path: file_path, content: version.markdown,
         }
+    }
+    if request.revision is .Some(_) {
+        let _ = Registry.version(skill_id.clone(), revision) catch { error => fail registry_error(error) }
     }
     let .Some(content) = file_content(path, skill_id.clone(), revision, file_path.clone())? else {
         fail .NotFound
     }
     PinnedSkillDocument { skill_id: skill_id, revision: revision, path: file_path, content: content }
+}
+
+/// Read one file from an exact frozen Registry revision through the shared reader.
+pub fn read_pinned_revision(
+    path: str, skill_id: str, revision: u64, file_path: str,
+) -> PinnedSkillDocument needs {
+    Registry, std.sys.Fs, std.sys.Clock,
+} fails { InstallError } {
+    read_pinned_skill(path, ReadPinnedSkill {
+        skill_id: skill_id.clone(), path: .Some(file_path.clone()), revision: .Some(revision),
+    })?
 }
 
 // --- Local inventory and publication -----------------------------------------
@@ -1070,6 +1099,7 @@ priv fn publish_project_inventory(
         SkillError.RequestIdConflict => fail .RequestIdConflict,
         SkillError.StaleRevision => fail .StaleRevision,
         SkillError.Forbidden => fail .Forbidden,
+        SkillError.Ambiguous => fail .Ambiguous,
         SkillError.Unavailable => fail .Unavailable,
     }
 }
@@ -1099,6 +1129,21 @@ pub layer SkillInstall.Sqlite(path: str): SkillInstall needs {
 
     fn read_pinned(request: ReadPinnedSkill) -> PinnedSkillDocument fails { InstallError } {
         read_pinned_skill(path, request)?
+    }
+
+    fn read_workflow(
+        projects: Vec<str>,
+        role: host_blood.toolkits.codemode.ToolkitRole,
+        identity: SkillIdentity,
+        project_selector: Option<str>,
+        relative_path: Option<str>,
+    ) -> Option<PinnedSkillDocument> fails { InstallError } {
+        let document = read_workflow_skill_file(
+            path, projects, role, identity, project_selector, relative_path,
+        ) catch {
+            error => fail install_from_skill(error),
+        }
+        document
     }
 
     fn adopt(data_dir: str) -> () fails { InstallError } {

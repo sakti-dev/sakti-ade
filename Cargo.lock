@@ -4042,7 +4042,9 @@ dependencies = [
  "iroh-relay",
  "libc",
  "libloading",
+ "rcgen",
  "reylo",
+ "rustls",
  "serde_json",
  "tokio",
 ]

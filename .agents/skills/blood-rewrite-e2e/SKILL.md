@@ -21,7 +21,7 @@ artifacts already built from the relevant inputs.
 | Python harness only | Rerun the harness with the same binaries. |
 | Blood Host source or package inputs | Run a focused Blood test, then build `apps/host-blood/target/libhost_blood.so` and its generated header. |
 | Iroh probe or Rust-side ABI | Build `sakti-iroh-spike` with Forge and run Iroh smoke before parity. Rebuild the library too if the ABI changed. |
-| Reylo schema or Rust Host behavior used by the harness | Run the relevant Forge test and `nix develop -c build-host`. The harness needs the Rust Host binary carrying the intended migrations. |
+| Reylo schema or Rust Host behavior used by the harness | Run the relevant Forge test and `nix develop -c build-host`. After migration changes, rebuild the Iroh probe with Forge too. Both binaries embed Reylo migrations and need to agree before cutover. |
 | Psychoscript helper source, copied Code Mode inputs, or upstream pin | Run `nix develop -c bash apps/host-blood/psychoscript-helper/build.sh`. The harness resolves the helper next to the Blood shared library. |
 
 For a local iteration on Blood transport or domain behavior, the build
@@ -62,6 +62,14 @@ claim the work with its usual fresh candidate ID. Check the returned attempt
 ID and read an edit from the original worktree in the resumed provider turn.
 In scheduler tests, also submit an outcome from the earlier run generation
 after resuming and assert that it cannot publish.
+
+For Iroh network isolation on one machine with Docker, run
+`nix develop -c python3 -B apps/host-blood/tests/iroh_docker.py` with the
+probe, Blood library and Forge-built `relay_fixture` example paths. The
+direct case uses separate containers on one internal network. The HTTPS
+case gives Host and client separate internal networks joined by the relay,
+with the test CA and relay-only mode on both peers. Record this as a Docker
+simulation and track physical-machine coverage separately.
 
 For permission continuation, keep ACP request IDs unique across the entire
 provider session, including repeated calls with identical tool arguments.

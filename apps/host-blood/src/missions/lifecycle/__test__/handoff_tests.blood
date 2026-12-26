@@ -1,0 +1,475 @@
+namespace host_blood.missions.lifecycle
+
+// Focused durable tests for the inherited Rust Build handoff bridge.
+
+priv const HT_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const HT_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const HT_BUILD: str = "22222222-2222-4222-8222-222222222222"
+priv const HT_OTHER_BUILD: str = "23232323-2323-4232-8232-232323232323"
+priv const HT_ATTEMPT: str = "33333333-3333-4333-8333-333333333333"
+priv const HT_REQUEST_1: str = "55555555-5555-4555-8555-555555555555"
+priv const HT_REQUEST_2: str = "66666666-6666-4666-8666-666666666666"
+priv const HT_OPERATION: str = "77777777-7777-4777-8777-777777777777"
+priv const HT_ORIGINAL_REQUEST: str = "99999999-9999-4999-8999-999999999999"
+
+@derive(std.Json)
+priv struct HtProjectJson {
+    pub project_id: str,
+    pub name: str,
+    pub base_branch: str,
+    pub base_commit: str,
+}
+
+priv fn ht_git(where: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index])
+    }
+    let out = std.sys.run_bytes(cmd, 65536) ?? return false
+    if out.timed_out || out.truncated || out.spawn.is_some() {
+        return false
+    }
+    match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+priv fn ht_git_text(where: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index])
+    }
+    let out = std.sys.run_bytes(cmd, 65536) ?? return ""
+    if out.timed_out || out.truncated || out.spawn.is_some() {
+        return ""
+    }
+    let ok = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !ok {
+        return ""
+    }
+    let text = std.text.from_utf8_slice(out.stdout.view_of()) ?? return ""
+    if text.ends_with("\n") {
+        let end = text.len() - 1
+        return text[0..end].clone()
+    }
+    text
+}
+
+priv fn ht_exec_params(path: str, sql: str, params: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn ht_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn ht_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn ht_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() {
+        return .None
+    }
+    let .Some(cell) = rows.cell(0, 0) else { return .None }
+    match cell.as_str() {
+        .Some(value) => .Some(value.clone()),
+        .None => .None,
+    }
+}
+
+priv fn ht_worktree_branch() -> str {
+    "sakti/m/${HT_MISSION}/${HT_PROJECT}".clone()
+}
+
+priv fn ht_deliverable(title: str) -> host_blood.missions.specify.Deliverable {
+    host_blood.missions.specify.Deliverable {
+        id: "notes".clone(),
+        title: title.clone(),
+        project_id: HT_PROJECT.clone(),
+        r#requires: [],
+        reference_ids: [],
+    }
+}
+
+/// Build a Rust-written active Build with a real registered checkout and linked
+/// Build worktree. `deliverables` false mirrors the legacy whole-Project
+/// specification shape used by the cutover fixture.
+priv fn ht_seed_build(
+    path: str,
+    root: str,
+    include_deliverables: bool,
+) needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error, std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let repo = std.path.join(root.clone(), "repo")
+    std.sys.Fs.make_dir_all(repo.clone())?
+    assert ht_git(repo.clone(), ["init", "--quiet", "--initial-branch=main"])
+    assert ht_git(repo.clone(), ["config", "user.name", "Sakti Fixture"])
+    assert ht_git(repo.clone(), ["config", "user.email", "sakti@example.invalid"])
+    assert ht_git(repo.clone(), ["config", "commit.gpgsign", "false"])
+    std.sys.write_text(std.path.join(repo.clone(), "NOTES.md"), "baseline\n")?
+    assert ht_git(repo.clone(), ["add", "-A"])
+    assert ht_git(repo.clone(), ["commit", "--quiet", "-m", "baseline"])
+    let base = ht_git_text(repo.clone(), ["rev-parse", "HEAD"])
+    assert base.len() == 40
+
+    let worktrees = std.path.join(root.clone(), "data/missions/${HT_MISSION}/worktrees")
+    std.sys.Fs.make_dir_all(worktrees.clone())?
+    let worktree = std.path.join(worktrees, HT_PROJECT)
+    let branch = ht_worktree_branch()
+    assert ht_git(repo.clone(), ["worktree", "add", "--quiet", "-b", branch.clone(), worktree.clone(), base.clone()])
+    assert ht_git_text(repo.clone(), ["rev-parse", "--abbrev-ref", "HEAD"]) == "main"
+
+    let deliverables: Vec<host_blood.missions.specify.Deliverable> = []
+    if include_deliverables {
+        deliverables.push(ht_deliverable("Append one line to NOTES.md"))
+    }
+    let project_specs: Vec<host_blood.missions.specify.ProjectSpecification> = [
+        host_blood.missions.specify.ProjectSpecification {
+            project_id: HT_PROJECT.clone(),
+            markdown: "Append one line to NOTES.md.\n".clone(),
+        },
+    ]
+    let content = host_blood.missions.specify.RevisionContent {
+        markdown: "# Cutover fixture\n".clone(),
+        projects: project_specs,
+        deliverables: deliverables.clone(),
+        verification_check: .None,
+    }
+    let content_json = if include_deliverables {
+        std.json.encode(content)
+    } else {
+        "{\"markdown\":\"# Cutover fixture\\n\",\"projects\":[{\"project_id\":\"${HT_PROJECT}\",\"markdown\":\"Append one line to NOTES.md.\\n\"}]}".clone()
+    }
+    let saved_spec = "{\"mission_id\":\"${HT_MISSION}\",\"revision\":1,\"origin\":\"user\",\"source_turn_id\":null,\"content\":${content_json}}"
+    let saved_project = HtProjectJson {
+        project_id: HT_PROJECT.clone(),
+        name: "app".clone(),
+        base_branch: "refs/heads/main".clone(),
+        base_commit: base.clone(),
+    }
+    let project_json = std.json.encode(saved_project)
+    let location = "{\"root\":\"${repo}\",\"common\":\"${repo}/.git\",\"root_id\":\"1:1\",\"common_id\":\"1:2\"}"
+
+    ht_exec(path,
+        "CREATE TABLE IF NOT EXISTS mission_approvals(sequence INTEGER PRIMARY KEY,mission_id TEXT UNIQUE NOT NULL,proposal_id TEXT UNIQUE NOT NULL,revision INTEGER NOT NULL,conversation_id TEXT UNIQUE NOT NULL,brief_json TEXT NOT NULL,selection_json TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS mission_members(mission_id TEXT NOT NULL,ordinal INTEGER NOT NULL,project_id TEXT NOT NULL,project_json TEXT NOT NULL,PRIMARY KEY(mission_id,ordinal),UNIQUE(mission_id,project_id));
+         CREATE TABLE IF NOT EXISTS mission_delivery_gate(mission_id TEXT PRIMARY KEY NOT NULL,spec_revision INTEGER NOT NULL,approved_revision INTEGER,build_id TEXT UNIQUE);
+         CREATE TABLE IF NOT EXISTS specify_revisions(mission_id TEXT NOT NULL,revision INTEGER NOT NULL,origin TEXT NOT NULL,source_turn_id TEXT,content TEXT NOT NULL,PRIMARY KEY(mission_id,revision));
+         CREATE TABLE IF NOT EXISTS specify_approvals(mission_id TEXT NOT NULL,revision INTEGER NOT NULL,PRIMARY KEY(mission_id,revision));
+         CREATE TABLE IF NOT EXISTS build_authorizations(build_id TEXT PRIMARY KEY NOT NULL,mission_id TEXT NOT NULL UNIQUE,revision INTEGER NOT NULL,specification TEXT NOT NULL,state TEXT NOT NULL,error TEXT);
+         CREATE TABLE IF NOT EXISTS build_members(build_id TEXT NOT NULL,project_id TEXT NOT NULL,base_branch TEXT NOT NULL,base_commit TEXT NOT NULL,branch TEXT NOT NULL,location TEXT NOT NULL,directory_id TEXT,path TEXT,state TEXT NOT NULL,error TEXT,PRIMARY KEY(build_id,project_id));
+         CREATE TABLE IF NOT EXISTS build_operations(request_id TEXT PRIMARY KEY NOT NULL,build_id TEXT NOT NULL,kind TEXT NOT NULL,payload TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS slice_generations(build_id TEXT PRIMARY KEY NOT NULL,operation_id TEXT NOT NULL,state TEXT NOT NULL,error_code TEXT,graph TEXT);
+         CREATE TABLE IF NOT EXISTS specify_turns(turn_id TEXT PRIMARY KEY NOT NULL,mission_id TEXT NOT NULL,state TEXT NOT NULL,error TEXT,dispatch_evidence TEXT,revision_at_submit INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS projects(project_id TEXT PRIMARY KEY NOT NULL,name TEXT NOT NULL,root_path TEXT NOT NULL,common_dir TEXT UNIQUE NOT NULL);")?
+    assert exec_multi(path)
+    assert exec_control(path)
+    assert exec_lifecycle(path)
+    assert exec_handoff(path)
+
+    ht_exec_params(path,
+        "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?,?,1,?,'{}','{}')",
+        [
+            bsqlite.OwnedVal.text(HT_MISSION.clone()),
+            bsqlite.OwnedVal.text("88888888-8888-4888-8888-888888888888"),
+            bsqlite.OwnedVal.text("98989898-9898-4898-8898-989898989898"),
+        ],
+    )?
+    ht_exec_params(path,
+        "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,0,?,?)",
+        [
+            bsqlite.OwnedVal.text(HT_MISSION.clone()),
+            bsqlite.OwnedVal.text(HT_PROJECT.clone()),
+            bsqlite.OwnedVal.text(project_json),
+        ],
+    )?
+    ht_exec_params(path,
+        "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(HT_PROJECT.clone()),
+            bsqlite.OwnedVal.text("app"),
+            bsqlite.OwnedVal.text(repo.clone()),
+            bsqlite.OwnedVal.text("${repo}/.git"),
+        ],
+    )?
+    ht_exec_params(path,
+        "INSERT INTO specify_revisions(mission_id,revision,origin,content) VALUES(?,1,'user',?)",
+        [
+            bsqlite.OwnedVal.text(HT_MISSION.clone()),
+            bsqlite.OwnedVal.text(std.json.encode(content)),
+        ],
+    )?
+    ht_exec_params(path,
+        "INSERT INTO specify_approvals(mission_id,revision) VALUES(?,1)",
+        [bsqlite.OwnedVal.text(HT_MISSION.clone())],
+    )?
+    ht_exec_params(path,
+        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES(?,1,1,?)",
+        [bsqlite.OwnedVal.text(HT_MISSION.clone()), bsqlite.OwnedVal.text(HT_BUILD.clone())],
+    )?
+    ht_exec_params(path,
+        "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state) VALUES(?,?,1,?,'ready')",
+        [
+            bsqlite.OwnedVal.text(HT_BUILD.clone()),
+            bsqlite.OwnedVal.text(HT_MISSION.clone()),
+            bsqlite.OwnedVal.text(saved_spec),
+        ],
+    )?
+    ht_exec_params(path,
+        "INSERT INTO build_members(build_id,project_id,base_branch,base_commit,branch,location,directory_id,path,state) VALUES(?,?,'refs/heads/main',?,?,?,'1:3',?,'ready')",
+        [
+            bsqlite.OwnedVal.text(HT_BUILD.clone()),
+            bsqlite.OwnedVal.text(HT_PROJECT.clone()),
+            bsqlite.OwnedVal.text(base),
+            bsqlite.OwnedVal.text(branch),
+            bsqlite.OwnedVal.text(location),
+            bsqlite.OwnedVal.text(worktree),
+        ],
+    )?
+    ht_exec_params(path,
+        "INSERT INTO build_operations(request_id,build_id,kind,payload) VALUES(?,?,'approve','{}')",
+        [bsqlite.OwnedVal.text(HT_ORIGINAL_REQUEST.clone()), bsqlite.OwnedVal.text(HT_BUILD.clone())],
+    )?
+    ht_exec_params(path,
+        "INSERT INTO slice_generations(build_id,operation_id,state,error_code,graph) VALUES(?,?,'interrupted','host_interrupted',NULL)",
+        [bsqlite.OwnedVal.text(HT_BUILD.clone()), bsqlite.OwnedVal.text(HT_OPERATION.clone())],
+    )?
+    ht_exec_params(path,
+        "INSERT INTO specify_turns(turn_id,mission_id,state,error,dispatch_evidence,revision_at_submit) VALUES(?,?,'interrupted','host_interrupted','dispatched',1)",
+        [bsqlite.OwnedVal.text(HT_OPERATION.clone()), bsqlite.OwnedVal.text(HT_MISSION.clone())],
+    )?
+}
+
+priv fn exec_multi(path: str) -> bool needs { std.sys.Fs } {
+    let db = bsqlite.Database.open_rw(path) catch { _ => return false }
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA) catch { _ => return false }
+    true
+}
+
+priv fn exec_control(path: str) -> bool needs { std.sys.Fs } {
+    let db = bsqlite.Database.open_rw(path) catch { _ => return false }
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA) catch { _ => return false }
+    true
+}
+
+priv fn exec_lifecycle(path: str) -> bool needs { std.sys.Fs } {
+    let db = bsqlite.Database.open_rw(path) catch { _ => return false }
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(LIFECYCLE_RESUME_SCHEMA) catch { _ => return false }
+    true
+}
+
+priv fn exec_handoff(path: str) -> bool needs { std.sys.Fs } {
+    let db = bsqlite.Database.open_rw(path) catch { _ => return false }
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(HANDOFF_SCHEMA) catch { _ => return false }
+    true
+}
+
+priv fn ht_repo(root: str) -> str {
+    std.path.join(root.clone(), "repo")
+}
+
+priv fn ht_worktree(root: str) -> str {
+    std.path.join(root.clone(), "data/missions/${HT_MISSION}/worktrees/${HT_PROJECT}")
+}
+
+test "supported inherited Build converts once, preserves pins and reuses its Worktree" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("handoff-supported")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let path = dir.join("host.sqlite3")?
+        ht_seed_build(path, root.clone(), true)?
+        let repo = ht_repo(root.clone())
+        let worktree = ht_worktree(root.clone())
+        let base = ht_git_text(repo.clone(), ["rev-parse", "HEAD"])
+
+        let before = snapshot(path, HT_MISSION)?
+        assert before.phase == .Build
+        assert before.build_id == .Some(HT_BUILD.clone())
+        assert before.blocker == .Some("host_interrupted")
+        assert before.resume_required
+        assert !legacy_resume_blocked(path, HT_MISSION)
+
+        let fresh = resume_all(path, HT_MISSION, ResumeRequest { request_id: HT_REQUEST_1.clone() }, 100)?
+        assert fresh
+        assert ht_text(path, "SELECT build_id FROM blood_multi_builds")? == .Some(HT_BUILD.clone())
+        assert ht_text(path, "SELECT request_id FROM blood_multi_builds")? == .Some(HT_ORIGINAL_REQUEST.clone())
+        assert ht_text(path, "SELECT mission_id FROM blood_multi_builds")? == .Some(HT_MISSION.clone())
+        assert ht_text(path, "SELECT slice_id FROM blood_multi_slices")? == .Some("notes".clone())
+        assert ht_text(path, "SELECT state FROM blood_multi_slices")? == .Some("queued".clone())
+        assert ht_text(path, "SELECT base_commit FROM blood_multi_pins")? == .Some(base.clone())
+        assert ht_text(path, "SELECT tip_commit FROM blood_multi_pins")? == .Some(base.clone())
+        assert ht_int(path, "SELECT count(*) FROM blood_lifecycle_handoffs")? == 1
+        assert ht_int(path, "SELECT count(*) FROM blood_lifecycle_resumes WHERE completed=1")? == 1
+        assert ht_text(path, "SELECT state FROM build_authorizations")? == .Some("ready".clone())
+        assert ht_text(path, "SELECT state FROM slice_generations")? == .Some("interrupted".clone())
+        assert ht_git_text(worktree.clone(), ["rev-parse", "HEAD"]) == base
+        assert ht_git_text(worktree.clone(), ["rev-parse", "--abbrev-ref", "HEAD"]) == ht_worktree_branch()
+
+        let after = snapshot(path, HT_MISSION)?
+        assert after.phase == .Build
+        assert after.build_id == .Some(HT_BUILD.clone())
+        assert after.blocker == .None
+        assert !after.resume_required
+
+        // Exact replay returns 200 semantics and never repeats conversion rows.
+        assert !resume_all(path, HT_MISSION, ResumeRequest { request_id: HT_REQUEST_1.clone() }, 101)?
+        assert ht_int(path, "SELECT count(*) FROM blood_multi_builds")? == 1
+        assert ht_int(path, "SELECT count(*) FROM blood_multi_pins")? == 1
+        assert ht_int(path, "SELECT count(*) FROM blood_multi_slices")? == 1
+        assert ht_int(path, "SELECT count(*) FROM blood_lifecycle_handoffs")? == 1
+    }
+}
+
+test "legacy single-Project approved Specification derives its whole-Project slice" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("handoff-legacy-single")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let path = dir.join("host.sqlite3")?
+        ht_seed_build(path, root.clone(), false)?
+
+        assert resume_all(path, HT_MISSION, ResumeRequest { request_id: HT_REQUEST_1.clone() }, 100)?
+        assert ht_text(path, "SELECT slice_id FROM blood_multi_slices")? == .Some(HT_PROJECT.clone())
+        assert ht_text(path, "SELECT title FROM blood_multi_slices")? == .Some("app".clone())
+        assert ht_int(path, "SELECT count(*) FROM blood_multi_builds")? == 1
+    }
+}
+
+test "conflicting inherited resume receipt refuses without admission or Git effects" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("handoff-conflict")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let path = dir.join("host.sqlite3")?
+        ht_seed_build(path, root.clone(), true)?
+        ht_exec_params(path,
+            "INSERT INTO blood_lifecycle_handoffs(mission_id,request_id,build_id,operation_id,created_ms) VALUES(?,?,?,?,0)",
+            [
+                bsqlite.OwnedVal.text(HT_MISSION.clone()),
+                bsqlite.OwnedVal.text(HT_REQUEST_1.clone()),
+                bsqlite.OwnedVal.text(HT_OTHER_BUILD.clone()),
+                bsqlite.OwnedVal.text(HT_OPERATION.clone()),
+            ],
+        )?
+
+        let refused = try {
+            let _ = resume_all(path, HT_MISSION, ResumeRequest { request_id: HT_REQUEST_1.clone() }, 100)?
+            false
+        } catch {
+            host_blood.missions.delivery.Error.RequestIdConflict => true,
+            _ => ?,
+        }
+        assert refused
+        assert ht_int(path, "SELECT count(*) FROM blood_multi_builds")? == 0
+        assert ht_int(path, "SELECT count(*) FROM blood_multi_pins")? == 0
+        assert ht_int(path, "SELECT count(*) FROM blood_multi_slices")? == 0
+        assert ht_int(path, "SELECT count(*) FROM blood_lifecycle_resumes")? == 0
+    }
+}
+
+test "stale Git pins refuse before conversion and leave Build rows unchanged" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("handoff-stale-git")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let path = dir.join("host.sqlite3")?
+        ht_seed_build(path, root.clone(), true)?
+        let worktree = ht_worktree(root.clone())
+        let repo = ht_repo(root.clone())
+        // Detach the recorded Build worktree from its recorded Build branch.
+        assert ht_git(worktree.clone(), ["checkout", "--quiet", "--detach", "HEAD"])
+
+        let refused = try {
+            let _ = resume_all(path, HT_MISSION, ResumeRequest { request_id: HT_REQUEST_1.clone() }, 100)?
+            false
+        } catch {
+            host_blood.missions.delivery.Error.PinChanged => true,
+            _ => ?,
+        }
+        assert refused
+        assert ht_int(path, "SELECT count(*) FROM blood_multi_builds")? == 0
+        assert ht_int(path, "SELECT count(*) FROM blood_multi_pins")? == 0
+        assert ht_int(path, "SELECT count(*) FROM blood_multi_slices")? == 0
+        assert ht_int(path, "SELECT count(*) FROM blood_lifecycle_handoffs")? == 0
+        assert ht_int(path, "SELECT count(*) FROM blood_lifecycle_resumes")? == 0
+        assert ht_text(path, "SELECT state FROM build_authorizations")? == .Some("ready".clone())
+        assert ht_git_text(repo, ["rev-parse", "--verify", "--quiet", ht_worktree_branch()]) != ""
+    }
+}
+
+test "a second Resume All invocation resumes an interrupted converted slice" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("handoff-second")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let path = dir.join("host.sqlite3")?
+        ht_seed_build(path, root.clone(), true)?
+        let repo = ht_repo(root.clone())
+        let base = ht_git_text(repo, ["rev-parse", "HEAD"])
+        assert resume_all(path, HT_MISSION, ResumeRequest { request_id: HT_REQUEST_1.clone() }, 100)?
+
+        ht_exec_params(path,
+            "UPDATE blood_multi_slices SET state='interrupted',attempt_id=?,base_commit=?,error_code='host_interrupted' WHERE slice_id='notes'",
+            [bsqlite.OwnedVal.text(HT_ATTEMPT.clone()), bsqlite.OwnedVal.text(base)],
+        )?
+        ht_exec_params(path,
+            "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms,ended_ms) VALUES(?,?,'notes','interrupted',0,10)",
+            [bsqlite.OwnedVal.text(HT_ATTEMPT.clone()), bsqlite.OwnedVal.text(HT_BUILD.clone())],
+        )?
+        ht_exec_params(path,
+            "INSERT INTO blood_multi_worker_control(attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms) VALUES(?,?,'notes',?,NULL,0,0,0)",
+            [
+                bsqlite.OwnedVal.text(HT_ATTEMPT.clone()),
+                bsqlite.OwnedVal.text(HT_BUILD.clone()),
+                bsqlite.OwnedVal.text(HT_MISSION.clone()),
+            ],
+        )?
+
+        let before = snapshot(path, HT_MISSION)?
+        assert before.blocker == .Some("host_interrupted")
+        assert before.resume_required
+        assert resume_all(path, HT_MISSION, ResumeRequest { request_id: HT_REQUEST_2.clone() }, 200)?
+        assert ht_text(path, "SELECT state FROM blood_multi_slices WHERE slice_id='notes'")? == .Some("queued".clone())
+        assert ht_text(path, "SELECT error_code FROM blood_multi_slices WHERE slice_id='notes'")? == .None
+        assert ht_text(path, "SELECT attempt_id FROM blood_multi_slices WHERE slice_id='notes'")? == .Some(HT_ATTEMPT.clone())
+        assert ht_int(path, "SELECT generation FROM blood_multi_worker_control WHERE attempt_id='${HT_ATTEMPT}'")? == 1
+        assert !resume_all(path, HT_MISSION, ResumeRequest { request_id: HT_REQUEST_2.clone() }, 201)?
+        assert ht_int(path, "SELECT generation FROM blood_multi_worker_control WHERE attempt_id='${HT_ATTEMPT}'")? == 1
+        // The original conversion request remains an exact replay too.
+        assert !resume_all(path, HT_MISSION, ResumeRequest { request_id: HT_REQUEST_1.clone() }, 202)?
+    }
+}

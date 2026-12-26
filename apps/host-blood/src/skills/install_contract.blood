@@ -123,6 +123,13 @@ pub service SkillInstall {
     fn installed(source: str, slug: str) -> bool fails { InstallError }
     fn install(request: InstallSkillSource) -> SkillItem fails { InstallError }
     fn read_pinned(request: ReadPinnedSkill) -> PinnedSkillDocument fails { InstallError }
+    fn read_workflow(
+        projects: Vec<str>,
+        role: host_blood.toolkits.codemode.ToolkitRole,
+        identity: SkillIdentity,
+        project_selector: Option<str>,
+        relative_path: Option<str>,
+    ) -> Option<PinnedSkillDocument> fails { InstallError }
     fn adopt(data_dir: str) -> () fails { InstallError }
     fn publish_local(roots: Vec<str>, data_dir: str) -> Vec<LocalSkillItem> fails { InstallError }
     fn set_local_enabled(id: str, enabled: bool, roots: Vec<str>) -> LocalSkillItem fails { InstallError }
