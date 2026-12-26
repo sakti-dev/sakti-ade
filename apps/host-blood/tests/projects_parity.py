@@ -747,7 +747,7 @@ return first;
     print("Onboarding Iroh passed: managed draft, real Psychoscript, recovery, approval, and completion")
 
 
-def check_specify(probe, library, database, checkout):
+def check_specify(probe, library, database, checkout, *, native_check=False):
     mission = "b1111111-1111-4111-8111-111111111111"
     request = "b2222222-2222-4222-8222-222222222222"
     provider = database.parent / "specify-acp"
@@ -814,6 +814,12 @@ for line in sys.stdin:
     spec = payload("GET", f"{prefix}/specification")
     activity = payload("GET", f"/v1/chat-stream/specify/{mission}")
     document = "# Specify\n\nImplement the reviewed change.\n"
+    script = 'test "$(cat IMPLEMENTED.md)" = "Worker implemented the change."\n'
+    script_write = ""
+    check_field = ""
+    if native_check:
+        script_write = 'await workspace_write_text({project, path: "draft-check.sh", text: ' + json.dumps(script) + '});'
+        check_field = ', verification_check: {script: "draft-check.sh", source: "mission_worktree"}'
     with iroh_host(probe, library, database, plan_env=env) as (call, startup):
         project = expect(call(payload("POST", PROJECTS, {"path": str(checkout)})), 201)
         project_id = project["project_id"]
@@ -824,7 +830,11 @@ for line in sys.stdin:
                 "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?,?,1,?,'{}','{}')",
                 (mission, mission, "b3333333-3333-4333-8333-333333333333"),
             )
-            db.execute("INSERT INTO mission_members VALUES(?,0,?,?)", (mission, project_id, json.dumps(project)))
+            pinned = project
+            if native_check:
+                base = git(checkout.parent / "home", "rev-parse", "HEAD", cwd=checkout)
+                pinned = {**project, "base_branch": "refs/heads/main", "base_commit": base}
+            db.execute("INSERT INTO mission_members VALUES(?,0,?,?)", (mission, project_id, json.dumps(pinned)))
         provider.with_suffix(".js").write_text(f"""
 const project = {json.dumps(project_id)};
 const markdown = {json.dumps(document)};
@@ -843,9 +853,10 @@ try {{
 }} catch (error) {{ outside = String(error).includes("unknown_project"); }}
 if (!outside) throw Error("out-of-scope Project was not refused");
 await workspace_write_text({{project, path: "SPEC.md", text: markdown}});
+{script_write}
 const proposal = await specify_propose({{markdown, projects: [project], deliverables: [{{
   id: "spec", title: "Specify the change", project_id: project, requires: [], reference_ids: []
-}}]}});
+}}]{check_field}}});
 if (proposal.revision !== 1) throw Error("unexpected revision");
 return {{verified: true}};
 """)
@@ -881,14 +892,13 @@ return {{verified: true}};
             assert db.execute(
                 "SELECT count(*) FROM specify_operations WHERE mission_id=? AND kind='approve'", (mission,),
             ).fetchone() == (1,)
-    # Adopt the verification check field from the Rust revision shape.
-    # Blood Specify currently authors revisions without this optional field.
-    with sqlite3.connect(database) as db:
-        db.execute(
-            "UPDATE specify_revisions SET content=json_set(content,'$.verification_check',json(?)) "
-            "WHERE mission_id=? AND revision=1",
-            (json.dumps({"script": "check-build.sh"}), mission),
-        )
+    if not native_check:
+        with sqlite3.connect(database) as db:
+            db.execute(
+                "UPDATE specify_revisions SET content=json_set(content,'$.verification_check',json(?)) "
+                "WHERE mission_id=? AND revision=1",
+                (json.dumps({"script": "check-build.sh"}), mission),
+            )
     print("Specify Iroh passed: ACP discovery, Psychoscript workspace edit, review and restart")
     build_provider = provider.with_name("build-acp")
     shutil.copy2(provider, build_provider)
@@ -910,7 +920,25 @@ return {{verified: true}};
     env.update(SAKTI_BLOOD_BUILD="1", SAKTI_BLOOD_VIBE_BIN=str(build_provider))
     with iroh_host(probe, library, database, plan_env=env) as (call, startup):
         expect(call(payload("POST", build, {**build_input, "revision": 2})), 409)
+        if native_check:
+            preview = expect(call(payload("GET", f"{prefix}/build-preview")), 200)
+            assert preview["specification"]["content"]["verification_check"] == {
+                "script": "draft-check.sh", "source": "mission_worktree",
+            }
+            draft_check = database.parent / "specify-worktrees" / mission / "draft-check.sh"
+            draft_check.write_text("exit 11\n")
+            refused = expect(call(authorize), 422)
+            assert refused == {"code": "contract_freeze_check_snapshot_stale"}, refused
+            draft_check.write_text(script)
         authorization = expect(call(authorize), 202)
+        if native_check:
+            with sqlite3.connect(database) as db:
+                frozen = db.execute(
+                    "SELECT b.verification_check_sha256, s.sha256, s.content FROM build_authorizations b "
+                    "JOIN specify_verification_check_snapshots s USING(mission_id, revision) WHERE b.build_id=?",
+                    (authorization["build_id"],),
+                ).fetchone()
+            assert frozen and frozen[0] == frozen[1] and frozen[2] == script.encode(), frozen
         build_id = authorization["build_id"]
         assert expect(call(payload("GET", build)), 200) == authorization
         # An early poll can precede durable materialization. Wait for the
@@ -940,6 +968,8 @@ return {{verified: true}};
             assert receive() == finished
         assert build_provider.with_suffix(".prompts").read_text().splitlines() == ["prompt"]
     print("Build Iroh passed: approved Specify revision, real Worker diff, and restart replay")
+    if native_check:
+        draft_check.write_text("exit 17\n")
 
     reviewer = database.parent / "verify-acp"
     code_db_enabled = bool(os.environ.get("SAKTI_CODEDB_BIN"))
@@ -1005,11 +1035,17 @@ for line in sys.stdin:
     interrupted_db = verify_snapshot("blood-verify-interrupted")
     failed_db = verify_snapshot("blood-verify-failed")
     with sqlite3.connect(failed_db) as db:
-        db.execute(
-            "UPDATE build_authorizations SET specification=json_set(specification,'$.verification_check.script',?) "
-            "WHERE build_id=?",
-            ("check-fail.sh", build_id),
-        )
+        if native_check:
+            db.execute(
+                "UPDATE build_authorizations SET verification_check_sha256=? WHERE build_id=?",
+                ("0" * 64, build_id),
+            )
+        else:
+            db.execute(
+                "UPDATE build_authorizations SET specification=json_set(specification,'$.verification_check.script',?) "
+                "WHERE build_id=?",
+                ("check-fail.sh", build_id),
+            )
 
     def wait_for_verify(call):
         deadline = time.monotonic() + 15
@@ -1071,7 +1107,8 @@ for line in sys.stdin:
     with iroh_host(probe, library, failed_db, plan_env=failed_env) as (call, _):
         blocked = wait_for_verify(call)
         assert blocked["phase"] == "verify_blocked" and blocked["mission_commit"] == commit, blocked
-        assert "verification_check_failed" in json.dumps(blocked["verdict"]), blocked
+        failure_code = "verification_check_unavailable" if native_check else "verification_check_failed"
+        assert failure_code in json.dumps(blocked["verdict"]), blocked
     assert reviewer.with_suffix(".prompts").read_text().splitlines() == prompts
     print("Integrate and Verify Iroh passed: Mission commit, pinned check, read-only review, and restart")
     # The Merge lane reads the reviewed pin from the passing Verify snapshot.
@@ -1518,15 +1555,29 @@ def run(host_binary, probe_binary, library, root):
 
 
 def main():
-    if len(sys.argv) != 4:
+    args = sys.argv[1:]
+    native_check = args[:1] == ["--native-check"]
+    if native_check:
+        args = args[1:]
+    if len(args) != 3:
         raise SystemExit(
-            "usage: projects_parity.py HOST_BINARY PROBE_BINARY LIBHOST_BLOOD_SO"
+            "usage: projects_parity.py [--native-check] HOST_BINARY PROBE_BINARY LIBHOST_BLOOD_SO"
         )
-    host_binary, probe_binary, library = (Path(arg).resolve() for arg in sys.argv[1:])
+    host_binary, probe_binary, library = (Path(arg).resolve() for arg in args)
     for path in (host_binary, probe_binary, library, library.with_name("sakti-psychoscript-helper")):
         assert path.is_file(), f"missing {path}"
     root = Path(tempfile.mkdtemp(prefix="sakti-projects-parity-")).resolve()
     try:
+        if native_check:
+            with RustHost(host_binary, root / "baseline"):
+                pass
+            database = sqlite_snapshot(root / "baseline" / DB_FILE, root / "blood" / DB_FILE)
+            home = root / "home"
+            home.mkdir()
+            checkout = make_checkout(home, root / "project", "repository evidence")
+            check_specify(probe_binary, library, database, checkout, native_check=True)
+            print("Native verification check passed: stale draft refused, frozen bytes executed after restart")
+            return
         run(host_binary, probe_binary, library, root)
     finally:
         shutil.rmtree(root, ignore_errors=True)

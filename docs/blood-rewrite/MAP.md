@@ -89,9 +89,11 @@ entries record their results at the time of the wave.
   list clears it through the referenced-revision route. Verify that
   deliverables cannot refer to missing evidence and that snapshot
   errors match Rust without writing a revision or receipt.
-  Verify a worktree check captured in a Blood-native Specify draft can be
-  reviewed in Build preview, frozen at approval, and used at Verify. Exercise
-  stale draft content and restart with the stored snapshot.
+- [x] Single-Project Build preview and authorization consume a verification
+  check captured from a Blood-native Specify draft. Verify rejects stale
+  draft content before authorization and uses frozen bytes after restart.
+- [ ] Apply the same check rules to the graph Build entry point, including
+  Rust's refusal for a worktree check with multiple Projects.
 - [ ] Plan and Mission composer permission settings and Code Mode
   approval decisions outside Worker tool dispatch. Verify mode
   persistence, role scope, stale approval refusal and exact replay.

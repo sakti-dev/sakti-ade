@@ -32,7 +32,7 @@ priv struct SavedRevision {
 }
 
 /// Durable [[Store]] over the Host database.
-pub layer Store.Sqlite(db_path: str): Store needs { std.sys.Fs } {
+pub layer Store.Sqlite(db_path: str): Store needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     fn admission(mission_id: str, request: Request) -> Admission fails { Error } {
         store_admission(db_path, mission_id, request) catch {
             Error.InvalidRequest => fail .InvalidRequest,
@@ -60,6 +60,10 @@ pub layer Store.Sqlite(db_path: str): Store needs { std.sys.Fs } {
             Error.RequestIdConflict => fail .RequestIdConflict,
             Error.BuildExists => fail .BuildExists,
             Error.BaseUnavailable => fail .BaseUnavailable,
+            Error.CheckUnavailable => fail .CheckUnavailable,
+            Error.CheckSnapshotMissing => fail .CheckSnapshotMissing,
+            Error.CheckSnapshotStale => fail .CheckSnapshotStale,
+            Error.SingleProjectRequired => fail .SingleProjectRequired,
             _ => fail .StoreUnavailable,
         }
     }
@@ -105,7 +109,9 @@ priv fn store_admission(path: str, mission_id: str, request: Request) -> Admissi
 /// `BEGIN IMMEDIATE` transaction: single-Project scope, the approved revision,
 /// and the absence of an earlier Build. The gate update is the compare-and-set
 /// that keeps one Build per Mission.
-priv fn store_authorize(path: str, mission_id: str, request: Request, prepared: Prepared, base_commit: str, build_id: str) -> Authorization needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+priv fn store_authorize(path: str, mission_id: str, request: Request, prepared: Prepared, base_commit: str, build_id: str) -> Authorization needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { bsqlite.Error, Error } {
     if !host_blood.missions.specify.valid_uuid(build_id) {
         fail Error.StoreUnavailable
     }
@@ -113,6 +119,17 @@ priv fn store_authorize(path: str, mission_id: str, request: Request, prepared: 
         fail Error.BaseUnavailable
     }
     store_require_existing(path)?
+    let data_dir = host_blood.missions.build.check_data_dir(path.clone())
+    let digest = host_blood.missions.build.approval_check_digest(
+        path.clone(), data_dir, mission_id.clone(), request.revision,
+        prepared.project_id.clone(), base_commit.clone(),
+    ) catch {
+        PreviewError.CheckUnavailable => fail Error.CheckUnavailable,
+        PreviewError.CheckSnapshotMissing => fail Error.CheckSnapshotMissing,
+        PreviewError.CheckSnapshotStale => fail Error.CheckSnapshotStale,
+        PreviewError.SingleProjectRequired => fail Error.SingleProjectRequired,
+        _ => fail Error.StoreUnavailable,
+    }
     let db = bsqlite.Database.open_rw(path)?
     defer bsqlite.Database.close(move db)
     db.transaction_immediate(|mut tx: bsqlite.Database| -> Authorization {
@@ -130,14 +147,30 @@ priv fn store_authorize(path: str, mission_id: str, request: Request, prepared: 
         check_gate(gate, request.revision)?
         let revision = revision_content(mut tx, mission_id.clone(), request.revision)?
         let deliverable = std.json.encode(prepared.deliverable.clone())
+        if digest is .Some(expected) {
+            let .Some(check) = revision.content.verification_check.clone() else {
+                fail Error.CheckSnapshotStale
+            }
+            let frozen = check_snapshot_digest_in_db(
+                mut tx, mission_id.clone(), request.revision, project_id.clone(), check,
+            ) catch {
+                PreviewError.CheckSnapshotMissing => fail Error.CheckSnapshotMissing,
+                PreviewError.CheckUnavailable => fail Error.CheckUnavailable,
+                _ => fail Error.CheckSnapshotStale,
+            }
+            if frozen != expected {
+                fail Error.CheckSnapshotStale
+            }
+        }
         let _ = tx.exec_params(
-            "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
-             VALUES(?,?,?,?,'preparing')",
+            "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,verification_check_sha256)
+             VALUES(?,?,?,?,'preparing',?)",
             [
                 bsqlite.OwnedVal.text(build_id.clone()),
                 bsqlite.OwnedVal.text(mission_id.clone()),
                 bsqlite.OwnedVal.Int(request.revision.to_i64()),
                 bsqlite.OwnedVal.text(revision.text),
+                owned_optional(digest.clone()),
             ],
         )?
         let _ = tx.exec_params(
@@ -175,6 +208,13 @@ priv fn store_authorize(path: str, mission_id: str, request: Request, prepared: 
         }
         build
     })?
+}
+
+priv fn owned_optional(value: Option<str>) -> bsqlite.OwnedVal {
+    match value {
+        .Some(text) => bsqlite.OwnedVal.text(text),
+        .None => bsqlite.OwnedVal.Null,
+    }
 }
 
 // --- Reads ------------------------------------------------------------------

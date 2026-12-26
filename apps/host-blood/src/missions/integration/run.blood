@@ -26,9 +26,15 @@ pub fn run(path: str, candidate: Candidate) -> i32 needs {
         start_review(path, job, fresh.commit) ?? return -1
         fresh
     }
+    let check_snapshot = host_blood.missions.build.approved_check_snapshot(
+        path.clone(), job.build.build_id.clone(), job.build.mission_id.clone(),
+        job.build.revision, job.build.deliverable.project_id.clone(),
+        candidate.specification.clone(),
+    )
     let input = host_blood.missions.verify.Input {
         build: job.build.clone(), published: published.clone(),
         specification: candidate.specification.clone(), diff: job.diff.clone(),
+        check_snapshot: check_snapshot,
     }
     let prepared = prepare_review(input) catch {
         error => {
@@ -70,6 +76,7 @@ priv fn prepare_review(input: host_blood.missions.verify.Input) -> (ReviewTarget
         target_commit: .Some(checkout.checkout.head_oid.clone()),
         target_branch: .Some(checkout.checkout.target_ref.clone()),
         specification: input.specification.clone(),
+        check_snapshot: input.check_snapshot.clone(),
         diff,
     }
     (ReviewTarget {

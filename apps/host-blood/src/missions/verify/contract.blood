@@ -21,6 +21,7 @@ pub struct Input {
     pub target_branch: Option<str> = .None,
     pub specification: str,
     pub diff: host_blood.missions.work_slices.ResultDiff,
+    pub check_snapshot: Option<host_blood.missions.specify.VerificationCheckSnapshot> = .None,
 }
 
 pub service Reviewer {

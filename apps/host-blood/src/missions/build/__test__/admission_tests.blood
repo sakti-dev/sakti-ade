@@ -218,7 +218,7 @@ priv fn ba_count(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlit
 }
 
 test "approve binds one Build and replays it, refusing a changed payload" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("build-admission-authorize")?
         defer std.test.TempDir.close_quiet(move dir)
         let db = dir.join("host.sqlite3")?
@@ -260,7 +260,7 @@ test "approve binds one Build and replays it, refusing a changed payload" {
 }
 
 test "approve refuses an unapproved or stale revision without side effects" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("build-admission-gate")?
         defer std.test.TempDir.close_quiet(move dir)
         let db = dir.join("host.sqlite3")?
@@ -293,7 +293,7 @@ test "approve refuses an unapproved or stale revision without side effects" {
 }
 
 test "approve keeps the frozen base on reopen after the live base moves" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("build-admission-reopen")?
         defer std.test.TempDir.close_quiet(move dir)
         let db = dir.join("host.sqlite3")?
@@ -322,7 +322,7 @@ test "approve keeps the frozen base on reopen after the live base moves" {
 }
 
 test "approve refuses an unknown Mission, a two-Project Mission, and an unknown deliverable" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("build-admission-errors")?
         defer std.test.TempDir.close_quiet(move dir)
         let db = dir.join("host.sqlite3")?
@@ -362,7 +362,7 @@ test "approve refuses an unknown Mission, a two-Project Mission, and an unknown 
 }
 
 test "approve refuses when the Project base is unavailable and writes nothing" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("build-admission-base")?
         defer std.test.TempDir.close_quiet(move dir)
         let db = dir.join("host.sqlite3")?

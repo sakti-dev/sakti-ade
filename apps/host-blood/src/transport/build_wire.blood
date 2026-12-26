@@ -32,6 +32,10 @@ priv fn build_wire_error(error: host_blood.missions.build.Error) -> str {
         .RequestIdConflict => iroh_error(409, "request_id_conflict"),
         .BuildExists => iroh_error(409, "build_in_progress"),
         .BaseUnavailable => iroh_error(422, "base_unavailable"),
+        .CheckUnavailable => iroh_error(422, "contract_freeze_check_unavailable"),
+        .CheckSnapshotMissing => iroh_error(422, "contract_freeze_check_snapshot_missing"),
+        .CheckSnapshotStale => iroh_error(422, "contract_freeze_check_snapshot_stale"),
+        .SingleProjectRequired => iroh_error(422, "contract_freeze_single_project_required"),
         .StoreUnavailable => iroh_error(503, "store_unavailable"),
     }
 }

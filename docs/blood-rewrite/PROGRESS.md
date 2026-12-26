@@ -1282,15 +1282,20 @@ in-place starter. The parent owns the integrated E2E.
   verified Blood-native Specify drafts. Capture failure now settles the turn
   as failed without publishing a revision. `blood check`, 42 focused tests,
   and `specification_save.py` passed, including editor replay, exact snapshot
-  bytes after restart and refusal of a missing Leader check. Build preview
-  and freeze still need to consume checks captured in a Blood-native draft.
+  bytes after restart and refusal of a missing Leader check.
 - Mission composer permission writes now update the Mission override and
   the existing Build's mode atomically, and retire saved session grants.
   Mission detail and Worker admission read the effective mode. `blood check`,
   13 parent-run focused tests, and `permission_preferences.py` passed over
   Iroh. Live mode changes for pending approvals and active leases remain open.
-- Build preview and Verify for checks captured in Blood-native drafts are
-  assigned in the [check freeze brief](briefs/parallel-host-parity/build-check-freeze.md).
+- Single-Project Build preview and approval verify the captured draft check
+  before freezing its digest. Verify runs the frozen bytes against the combined
+  candidate and rejects a mismatched digest. Package check and 44 focused
+  tests passed. `projects_parity.py --native-check` passed over Iroh using
+  real Git, SQLite, the sandbox and fake ACP. It refused changed draft bytes
+  before authorization and used the frozen snapshot after restart. The
+  pinned-base Specify-to-Verify scenario also passed. The graph Build entry
+  point remains open for this check source.
 
 ## Toolkit source audit
 
@@ -1299,3 +1304,10 @@ in-place starter. The parent owns the integrated E2E.
   tools, and the scope of existing runtime evidence. Anchored read and
   `hashline_edit` are missing from Blood's callable surface. Full Toolkit
   parity stays open. No runtime verification was added in this audit.
+
+## Toolkit workspace and tool requests
+
+- Started [the Toolkit wave](briefs/workspace-hashline/README.md) with
+  in-place Blood starters for anchored reads, hashline edits, skill reads
+  and managed scripts. The paint2blood comparison passed for four
+  standalone hashline helpers. Host acceptance stays open for all four lanes.

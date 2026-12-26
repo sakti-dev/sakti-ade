@@ -754,16 +754,14 @@ priv fn verify_worktree(
     true
 }
 
-priv fn reviewed_check_snapshot(
-    path: str,
+priv fn check_snapshot_on(
+    mut db: bsqlite.Database,
     mission_id: str,
     revision: u64,
     project_id: str,
     check: host_blood.missions.specify.VerificationCheck,
-) -> CheckSnapshot needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bsqlite.Error, PreviewError } {
+) -> CheckSnapshot needs { std.sys.Fs } fails { bsqlite.Error, PreviewError } {
     if !valid_check_path(check.script.clone()) { fail PreviewError.CheckUnavailable }
-    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail PreviewError.StoreUnavailable
-    defer bsqlite.Database.close(move db)
     let rows = db.query_params(
         "SELECT sha256,content FROM specify_verification_check_snapshots
          WHERE mission_id=? AND revision=? AND project_id=? AND path=?",
@@ -793,6 +791,188 @@ priv fn reviewed_check_snapshot(
     }
 }
 
+priv fn reviewed_check_snapshot(
+    path: str,
+    mission_id: str,
+    revision: u64,
+    project_id: str,
+    check: host_blood.missions.specify.VerificationCheck,
+) -> CheckSnapshot needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, PreviewError } {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail PreviewError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    check_snapshot_on(mut db, mission_id, revision, project_id, check)?
+}
+
+/// Re-read the frozen snapshot digest inside the approval write transaction.
+pub fn check_snapshot_digest_in_db(
+    mut db: bsqlite.Database,
+    mission_id: str,
+    revision: u64,
+    project_id: str,
+    check: host_blood.missions.specify.VerificationCheck,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error, PreviewError } {
+    let snapshot = check_snapshot_on(mut db, mission_id, revision, project_id, check)?
+    snapshot.sha256
+}
+
+@derive(std.Json)
+priv struct DirectCheckSpecification {
+    pub verification_check: Option<host_blood.missions.specify.VerificationCheck> = .None,
+}
+
+@derive(std.Json)
+priv struct WrappedCheckSpecification {
+    pub content: DirectCheckSpecification,
+}
+
+/// Decode the optional verification check from a Blood content object or a
+/// Rust-written SpecificationRevision wrapper.
+pub fn specification_verification_check(specification: str) -> Option<host_blood.missions.specify.VerificationCheck> {
+    let direct = match try std.json.decode<DirectCheckSpecification>(specification.clone()) {
+        .Ok(value) => value,
+        .Err(_) => DirectCheckSpecification { verification_check: .None },
+    }
+    match direct.verification_check {
+        .Some(check) => return .Some(check),
+        .None => (),
+    }
+    let wrapped = match try std.json.decode<WrappedCheckSpecification>(specification) {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    match wrapped.content.verification_check {
+        .Some(check) => .Some(check),
+        .None => .None,
+    }
+}
+
+pub fn check_data_dir(db_path: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") {
+        .Some(value) => {
+            if !value.is_empty() { return value }
+        },
+        .None => (),
+    }
+    match try std.path.parent(db_path.clone()) {
+        .Ok(parent) => parent,
+        .Err(_) => db_path,
+    }
+}
+
+priv fn approval_revision_raw(db_path: str, mission_id: str, revision: u64) -> str needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { bsqlite.Error, PreviewError } {
+    let db = host_blood.missions.integration.open_delivery(db_path, false) ?? fail PreviewError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT content FROM specify_revisions WHERE mission_id=? AND revision=?",
+        [bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.Int(revision.to_i64())],
+    )?
+    if rows.is_empty() { return "" }
+    pv_text_cell(rows, 0, 0)?
+}
+
+/// Validate the reviewed Mission-worktree check before Build approval and
+/// return the exact digest to freeze on the authorization.
+pub fn approval_check_digest(
+    db_path: str,
+    data_dir: str,
+    mission_id: str,
+    revision: u64,
+    project_id: str,
+    expected_base: str,
+) -> Option<str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { bsqlite.Error, PreviewError } {
+    let raw = approval_revision_raw(db_path.clone(), mission_id.clone(), revision)?
+    if raw.is_empty() { fail PreviewError.StoreUnavailable }
+    let content = match try std.json.decode<host_blood.missions.specify.RevisionContent>(raw) {
+        .Ok(value) => value,
+        .Err(_) => fail PreviewError.StoreUnavailable,
+    }
+    let .Some(check) = content.verification_check else { return .None }
+    if check.source == "pinned_base" || check.source.is_empty() {
+        return .None
+    }
+    let projects = read_mission_projects(db_path.clone(), mission_id.clone())?
+    if projects.len() != 1 { fail PreviewError.SingleProjectRequired }
+    let project = projects[0].clone()
+    if project.project_id != project_id { fail PreviewError.CheckSnapshotStale }
+    if !expected_base.is_empty() && project.base_commit != expected_base {
+        fail PreviewError.CheckSnapshotStale
+    }
+    let snapshot = reviewed_check_snapshot(
+        db_path.clone(), mission_id.clone(), revision, project_id.clone(), check.clone(),
+    )?
+    let locations = resolve_locations(db_path, [project.clone()])?
+    let .Some(loc) = locations.get_view(0) else { fail PreviewError.CheckSnapshotStale }
+    confirm_verification_worktree(
+        data_dir, mission_id, project, loc.clone(), check, snapshot.sha256.clone(),
+    )?
+    .Some(snapshot.sha256)
+}
+
+/// Load the frozen Mission-worktree check snapshot after approval or restart.
+/// The authorization digest must match both the snapshot row and its bytes.
+pub fn approved_check_snapshot(
+    db_path: str,
+    build_id: str,
+    mission_id: str,
+    revision: u64,
+    project_id: str,
+    specification: str,
+) -> Option<host_blood.missions.specify.VerificationCheckSnapshot> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(check) = specification_verification_check(specification) else { return .None }
+    if check.source == "pinned_base" || check.source.is_empty() {
+        return .None
+    }
+    if !valid_check_path(check.script.clone()) { return .None }
+    let db = host_blood.missions.integration.open_delivery(db_path, false) ?? return .None
+    defer bsqlite.Database.close(move db)
+    let has_members = table_exists(mut db, "build_members") catch { _ => false }
+    let rows = if has_members {
+        db.query_params(
+            "SELECT a.verification_check_sha256 FROM build_authorizations a
+             WHERE a.build_id=? AND a.mission_id=? AND a.revision=?
+               AND (EXISTS (SELECT 1 FROM build_admissions d WHERE d.build_id=a.build_id AND d.project_id=?)
+                 OR EXISTS (SELECT 1 FROM build_members m WHERE m.build_id=a.build_id AND m.project_id=?))
+             LIMIT 1",
+            [
+                bsqlite.OwnedVal.text(build_id),
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.Int(revision.to_i64()),
+                bsqlite.OwnedVal.text(project_id.clone()),
+                bsqlite.OwnedVal.text(project_id.clone()),
+            ],
+        ) ?? return .None
+    } else {
+        db.query_params(
+            "SELECT a.verification_check_sha256 FROM build_authorizations a
+             WHERE a.build_id=? AND a.mission_id=? AND a.revision=?
+               AND EXISTS (SELECT 1 FROM build_admissions d WHERE d.build_id=a.build_id AND d.project_id=?)
+             LIMIT 1",
+            [
+                bsqlite.OwnedVal.text(build_id),
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.Int(revision.to_i64()),
+                bsqlite.OwnedVal.text(project_id.clone()),
+            ],
+        ) ?? return .None
+    }
+    if rows.is_empty() { return .None }
+    let .Some(digest) = optional_pv_text_cell(rows, 0, 0) else { return .None }
+    let snapshot = check_snapshot_on(mut db, mission_id, revision, project_id, check) catch {
+        _ => return .None,
+    }
+    if snapshot.sha256 != digest { return .None }
+    .Some(host_blood.missions.specify.VerificationCheckSnapshot {
+        project_id: snapshot.project_id,
+        path: snapshot.path,
+        sha256: snapshot.sha256,
+        text: snapshot.text,
+    })
+}
+
 pub fn reviewed_check_digest(
     db_path: str,
     data_dir: str,
@@ -817,6 +997,23 @@ pub fn reviewed_check_digest(
     .Some(snapshot.sha256)
 }
 
+priv fn confirm_native_verification_worktree(
+    data_dir: str,
+    mission_id: str,
+    project: PreviewProject,
+    loc: Location,
+    check: host_blood.missions.specify.VerificationCheck,
+    digest: str,
+) -> () needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { PreviewError } {
+    let found = host_blood.missions.specify.capture_mission_worktree_check(
+        data_dir, mission_id, project.project_id, loc.root, loc.common,
+        project.base_branch, project.base_commit, check,
+    ) catch { _ => fail PreviewError.CheckSnapshotStale }
+    if found.sha256 != digest { fail PreviewError.CheckSnapshotStale }
+}
+
 priv fn confirm_verification_worktree(
     data_dir: str,
     mission_id: str,
@@ -827,11 +1024,46 @@ priv fn confirm_verification_worktree(
 ) -> () needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
 } fails { PreviewError } {
-    let .Some(reservation) = read_reservation(data_dir, mission_id.clone(), project.project_id.clone()) else {
+    let receipts = receipt_dir(data_dir.clone(), mission_id.clone())
+    let dir_stat = match try std.sys.Fs.lstat(receipts.clone()) {
+        .Ok(value) => value,
+        .Err(_) => {
+            confirm_native_verification_worktree(data_dir, mission_id, project, loc, check, digest)?
+            return ()
+        },
+    }
+    if dir_stat.kind != .Dir { fail PreviewError.CheckSnapshotStale }
+    let receipt_path = std.path.join(receipts, project.project_id.clone())
+    match try std.sys.Fs.lstat(receipt_path) {
+        .Ok(_) => (),
+        .Err(_) => {
+            confirm_native_verification_worktree(data_dir, mission_id, project, loc, check, digest)?
+            return ()
+        },
+    }
+    // A present but unreadable, malformed, or mismatched reservation fails
+    // closed instead of falling back to the native Specify draft path.
+    let .Some(reservation) = read_reservation(data_dir.clone(), mission_id.clone(), project.project_id.clone()) else {
         fail PreviewError.CheckSnapshotStale
     }
-    let _ = verify_worktree(data_dir, mission_id.clone(), project.clone(), loc, reservation.clone())?
-    let tree = worktree_path(data_dir, mission_id, project.project_id.clone())
+    confirm_reserved_verification_worktree(data_dir, mission_id, project, loc, reservation, check, digest)?
+}
+
+priv fn confirm_reserved_verification_worktree(
+    data_dir: str,
+    mission_id: str,
+    project: PreviewProject,
+    loc: Location,
+    reservation: Reservation,
+    check: host_blood.missions.specify.VerificationCheck,
+    digest: str,
+) -> () needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { PreviewError } {
+    let _ = verify_worktree(data_dir.clone(), mission_id.clone(), project.clone(), loc.clone(), reservation.clone()) catch {
+        _ => fail PreviewError.CheckSnapshotStale,
+    }
+    let tree = worktree_path(data_dir.clone(), mission_id.clone(), project.project_id.clone())
     let stat = std.sys.Fs.lstat(tree.clone()) catch { _ => fail PreviewError.CheckSnapshotStale }
     if stat.kind != .Dir || "${stat.dev}:${stat.inode}" != reservation.directory {
         fail PreviewError.CheckSnapshotStale
@@ -843,6 +1075,9 @@ priv fn confirm_verification_worktree(
     let text = std.text.from_utf8_slice(raw.view_of()) ?? fail PreviewError.CheckSnapshotStale
     let actual = sha256_of_text(text) ?? fail PreviewError.CheckSnapshotStale
     if actual != digest { fail PreviewError.CheckSnapshotStale }
+    let _ = verify_worktree(data_dir, mission_id, project, loc, reservation) catch {
+        _ => fail PreviewError.CheckSnapshotStale,
+    }
     ()
 }
 
@@ -1219,37 +1454,8 @@ priv fn scratch_dir(prefix: str) -> Option<str> needs {
     }
 }
 
-priv fn sha256_of_text(text: str) -> Option<str> needs {
-    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
-} {
-    let bytes = std.bytes.of_str(text)
-    sha256_of_bytes(bytes.view_of())
-}
-
-priv fn sha256_of_bytes(bytes: [u8]) -> Option<str> needs {
-    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
-} {
-    let scratch = scratch_dir("preview-sha") ?? return .None
-    defer std.sys.Fs.remove_tree(scratch.clone()) catch { _ => () }
-    let file = std.path.join(scratch, "input")
-    let wrote = try {
-        std.sys.Fs.write_atomic(file.clone(), bytes)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !wrote { return .None }
-    let cmd = std.sys.command("sha256sum")
-    std.sys.arg(mut cmd, file)
-    let out = std.sys.Process.run(cmd) catch {
-        std.sys.IoError { .. } => return .None,
-        std.sys.Nonzero { .. } => return .None,
-    }
-    let text = out.stdout.clone()
-    if text.len() < 64 { return .None }
-    let hex = text[0..64].clone()
-    if !valid_sha(hex.clone()) { return .None }
-    .Some(hex)
+priv fn sha256_of_text(text: str) -> Option<str> {
+    .Some(host_blood.missions.specify.reference_digest(text))
 }
 
 priv fn valid_sha(value: str) -> bool {

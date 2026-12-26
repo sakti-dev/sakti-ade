@@ -1,31 +1,34 @@
 namespace host_blood.missions.verify
 
-@derive(std.Json)
-priv struct PinnedCheck {
-    pub script: str,
-    pub source: str = "pinned_base",
-}
-
-@derive(std.Json)
-priv struct ApprovedCheck {
-    pub verification_check: PinnedCheck,
-}
-
 /// Execute the approved base script against the published Mission commit.
 /// The sandbox exposes the Git object store read-only and materializes the
 /// candidate in a fresh, bounded tmpfs with no registered repository config.
 pub fn check_approved(input: Input) -> Option<str> needs {
     host_blood.projects.onboarding.Review, std.sys.Process, std.sys.Fs, std.sys.Env
 } {
-    let approval = std.json.decode<ApprovedCheck>(input.specification) ?? return .Some("verification_check_unavailable")
-    let check = approval.verification_check
-    if !host_blood.missions.specify.valid_verification_check(
-        host_blood.missions.specify.VerificationCheck {
-            script: check.script.clone(),
-            source: check.source.clone(),
-        },
-    ) {
+    let .Some(check) = host_blood.missions.build.specification_verification_check(input.specification.clone()) else {
         return .Some("verification_check_unavailable")
+    }
+    if !host_blood.missions.specify.valid_verification_check(check.clone()) {
+        return .Some("verification_check_unavailable")
+    }
+    let frozen_text: str = ""
+    if check.source == "pinned_base" {
+        if input.check_snapshot is .Some(_) {
+            return .Some("verification_check_unavailable")
+        }
+    } else {
+        let .Some(snapshot) = input.check_snapshot.clone() else {
+            return .Some("verification_check_unavailable")
+        }
+        if snapshot.project_id != input.build.deliverable.project_id
+            || snapshot.path != check.script
+            || !valid_snapshot_text(snapshot.text.clone())
+            || host_blood.missions.specify.reference_digest(snapshot.text.clone()) != snapshot.sha256
+        {
+            return .Some("verification_check_unavailable")
+        }
+        frozen_text = snapshot.text.clone()
     }
     let checkout = host_blood.projects.onboarding.Review.preflight(input.published.checkout) ?? return .Some("verification_check_unavailable")
     let objects = std.path.join(checkout.checkout.common_dir, "objects")
@@ -63,9 +66,22 @@ pub fn check_approved(input: Input) -> Option<str> needs {
         "--setenv", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "/objects",
         "--setenv", "GIT_ALLOW_PROTOCOL", "",
         "--setenv", "GIT_NO_REPLACE_OBJECTS", "1",
-        "--chdir", "/workspace", "--", shell_bin.clone(), "-eu", "-c", CHECK_SCRIPT,
-        shell_bin, input.build.base_commit.clone(), candidate.clone(), check.script.clone(), format,
+        "--chdir", "/workspace", "--", shell_bin.clone(), "-eu", "-c",
     ]
+    if check.source == "pinned_base" {
+        args.push(CHECK_SCRIPT.clone())
+        args.push(shell_bin.clone())
+        args.push(input.build.base_commit.clone())
+        args.push(candidate.clone())
+        args.push(check.script.clone())
+        args.push(format.clone())
+    } else {
+        args.push(FROZEN_CHECK_SCRIPT.clone())
+        args.push(shell_bin.clone())
+        args.push(candidate.clone())
+        args.push(format.clone())
+        args.push(frozen_text.clone())
+    }
     for arg in args { std.sys.arg(mut cmd, arg) }
     cmd.env = .Some([])
     std.sys.timeout(mut cmd, 60000000000u64)
@@ -101,6 +117,29 @@ else
     printf 'failed\n'
 fi
 """
+
+priv const FROZEN_CHECK_SCRIPT: str = """
+git init --quiet --template= --object-format="$2"
+git read-tree "$1"
+git checkout-index --all
+rm -rf .git
+printf '%s' "$3" >/tmp/approved-check.sh
+if "$0" /tmp/approved-check.sh >&2; then
+    printf '0\n'
+else
+    printf 'failed\n'
+fi
+"""
+
+priv fn valid_snapshot_text(text: str) -> bool {
+    if text.len() > 16 * 1024 || text.trim().is_empty() { return false }
+    for index in 0..text.len() {
+        let b = text.byte(index)
+        let allowed_control = b == 10 || b == 13 || b == 9
+        if (b < 32 || b == 127) && !allowed_control { return false }
+    }
+    true
+}
 
 priv fn check_program(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
     let resolved = std.path.resolve(std.path.join(dir, name)) ?? return .None

@@ -11,6 +11,10 @@ pub enum Error {
     RequestIdConflict,
     BuildExists,
     BaseUnavailable,
+    CheckUnavailable,
+    CheckSnapshotMissing,
+    CheckSnapshotStale,
+    SingleProjectRequired,
     StoreUnavailable,
 }
 
