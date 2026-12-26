@@ -1256,8 +1256,13 @@ in-place starter. The parent owns the integrated E2E.
   Blood revision and role fields alongside the Rust fields. Legacy records
   without readable skill files stay read-only, and live Project skill
   inventory remains open.
-- Mission Explore Report attachment is assigned in the
-  [attachment brief](briefs/parallel-host-parity/explore-attachment.md).
+- Mission Explore Report attachment pins the completed Captain attempt in
+  the same transaction as the limit check. Blood package check, four focused
+  tests, and [HTTP/Iroh parity](../../apps/host-blood/tests/mission_explore_reports.py)
+  passed on a disposable migrated database, including Project scope refusal,
+  the eight-report limit and replay after a newer attempt and restart. The
+  Rust Worker observation tooling that consumes these pins remains tracked
+  in the Toolkit audit.
 - Plan composer preference now reads and writes the shared Captain singleton
   through Iroh. `blood check`, four focused tests, and the Plan-only
   preference scenario passed against Rust HTTP and Blood Iroh, including

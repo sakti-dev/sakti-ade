@@ -69,8 +69,11 @@ entries record their results at the time of the wave.
 - [x] Match Rust's same-user ownership check for the Pi config file. Verify
   owner mismatch in the metadata policy and valid, writable and symlinked
   profiles through the Iroh model inventory.
+- [x] Attach completed Captain Explore Reports to a Mission. Verify scope and
+  capacity against Rust HTTP and replay the original attempt over Iroh after
+  restart, even when a newer attempt exists.
 - [ ] Remaining Mission commands, including proposal revision,
-  Explore Report attachment, Leader retry, Specification reference
+  Leader retry, Specification reference
   and revision routes, Build preview/retry and Verify/Integration/
   Merge repair. Audit state transitions and idempotent replay
   against the Rust routes before scheduling these implementation lanes.

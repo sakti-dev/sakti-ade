@@ -1043,37 +1043,16 @@ priv fn pf_snapshot_tx(mut tx: bsqlite.Database, proposal: MissionProposal, evid
             }
             project_ids.push(project.project_id.clone())
         }
-        let projects_json = std.json.encode(project_ids)
         for index in 0..proposal.brief.explore_worker_ids.len() {
             let .Some(worker) = proposal.brief.explore_worker_ids.get_cloned(index) else {
                 fail ProposalWriteError.StoreUnavailable
             }
-            let rows = tx.query_params(
-                "SELECT t.attempt_id FROM subagent_runs r
-                 JOIN subagent_assignments a ON a.child_id=r.id
-                 JOIN subagent_attempts t ON t.attempt_id=a.current_attempt AND t.child_id=r.id
-                 WHERE r.id=? AND r.parent_scope='plan' AND a.parent_conversation='captain'
-                   AND r.preset='explore' AND r.status='completed' AND t.state='completed'
-                   AND a.cancelled=0
-                   AND (length(trim(t.final_report))>0 OR length(trim(t.reply))>0)
-                   AND json_type(a.mounts)='array' AND json_array_length(a.mounts)>0
-                   AND NOT EXISTS (
-                       SELECT 1 FROM json_each(a.mounts) mount
-                       WHERE NOT EXISTS (
-                           SELECT 1 FROM json_each(?) project
-                           WHERE project.value=json_extract(mount.value,'$.project_id')
-                       )
-                   )
-                   AND coalesce(json_array_length(r.arguments,'$.paths'),0)=0",
-                [
-                    pf_owned_text(worker),
-                    pf_owned_text(projects_json),
-                ],
-            )?
-            if rows.is_empty() {
+            let attempt = completed_attempt_in_db(mut tx, worker, project_ids) catch {
+                _ => fail ProposalWriteError.StoreUnavailable,
+            }
+            let .Some(attempt_id) = attempt else {
                 fail ProposalWriteError.ExploreReportUnavailable
             }
-            let attempt_id = pf_text_cell(rows, 0, 0)?
             let _ = tx.exec_params(
                 "INSERT INTO proposal_explore_reports(proposal_id,revision,worker_id,attempt_id) VALUES(?,?,?,?)",
                 [

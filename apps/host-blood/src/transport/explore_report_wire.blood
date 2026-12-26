@@ -1,0 +1,84 @@
+namespace host_blood
+
+// Strict decoder for the POST body's exact one-field shape. The outer Iroh
+// envelope still carries `method`, `path`, and `body`.
+priv fn explore_report_pick(text: str) -> Option<str> {
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    let worker_id = try {
+        wire_check_object(root, ["method", "path", "body"], ["method", "path", "body"])?
+        let body = wire_field(root, "body")?
+        wire_check_object(body, ["worker_id"], ["worker_id"])?
+        wire_str(wire_field(body, "worker_id")?)?
+    } catch {
+        AgentWireDecodeError.Invalid => return .None,
+    }
+    .Some(worker_id)
+}
+
+priv fn explore_report_canonical_uuid(value: str) -> bool {
+    if value.len() != 36 {
+        return false
+    }
+    let parsed = std.Uuid.parse(value) ?? return false
+    if std.Uuid.version(parsed) != 4 {
+        return false
+    }
+    let variant = value.byte(19)
+    if variant != 56 && variant != 57 && variant != 97 && variant != 98 {
+        return false
+    }
+    std.Uuid.text(parsed) == value
+}
+
+priv fn explore_report_error(
+    error: host_blood.missions.approval.ExploreReportError,
+) -> str {
+    match error {
+        host_blood.missions.approval.ExploreReportError.InvalidRequest => iroh_error(400, "invalid_request"),
+        host_blood.missions.approval.ExploreReportError.UnknownMission => iroh_error(404, "mission_not_found"),
+        host_blood.missions.approval.ExploreReportError.Limit => iroh_error(422, "explore_report_limit"),
+        host_blood.missions.approval.ExploreReportError.Unavailable => iroh_error(422, "explore_report_unavailable"),
+        host_blood.missions.approval.ExploreReportError.StoreUnavailable => iroh_error(503, "store_unavailable"),
+    }
+}
+
+/// `POST /v1/missions/{id}/explore-reports` over the shared Host database.
+/// Parent wiring adds this matcher to Iroh dispatch before generic Mission reads.
+priv fn explore_report_route(
+    route: IrohRoute,
+    text: str,
+) -> Option<str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let parts = route.path.split("/")
+    if parts.len() != 5u64 || parts[1] != "v1" || parts[2] != "missions"
+        || parts[4] != "explore-reports"
+    {
+        return .None
+    }
+    if route.method != "POST" {
+        return .Some(iroh_error(405, "invalid_request"))
+    }
+    let mission_id = parts[3]
+    if !explore_report_canonical_uuid(mission_id) {
+        return .Some(iroh_error(400, "invalid_request"))
+    }
+    let .Some(worker_id) = explore_report_pick(text) else {
+        return .Some(iroh_error(400, "invalid_request"))
+    }
+    if !explore_report_canonical_uuid(worker_id) {
+        return .Some(iroh_error(400, "invalid_request"))
+    }
+    let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB")
+        ?? return .Some(iroh_error(503, "store_unavailable"))
+    let attachment = host_blood.missions.approval.attach_explore_report(
+        path,
+        mission_id,
+        worker_id,
+    ) catch {
+        error => return .Some(explore_report_error(error)),
+    }
+    .Some(iroh_reply(200, attachment))
+}
