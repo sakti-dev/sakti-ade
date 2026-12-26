@@ -1,0 +1,349 @@
+namespace host_blood.projects
+
+// Workspace views are verified at their public boundary: disposable Git repositories built by
+// the real `git` binary, a prepared Host-schema database, the real [[GitCheckoutResolver]], and
+// the real [[host_blood.toolkits.workspace.WorkspaceRead.Git]] and
+// [[host_blood.toolkits.workspace.RegisteredWorkspace.Sqlite]] layers.
+
+priv const WV_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const WV_SCHEMA: str = "CREATE TABLE projects (project_id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, root_path TEXT NOT NULL, common_dir TEXT UNIQUE NOT NULL)"
+
+priv fn wv_identity(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+}
+
+priv fn wv_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    wv_identity(mut cmd)
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index].clone())
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn wv_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    wv_identity(mut cmd)
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index].clone())
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "failed",
+        std.sys.Nonzero { .. } => return "failed",
+    }
+    let text = out.stdout.clone()
+    if text.ends_with("\n") {
+        let end = text.len() - 1
+        return text[0..end].clone()
+    }
+    text
+}
+
+priv fn wv_init(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(dir)?
+    wv_git(dir, ["init", "--quiet", "--initial-branch=main"])?
+    wv_write(dir, "README.md", "base\n")?
+    wv_git(dir, ["add", "-A"])?
+    wv_git(dir, ["commit", "--quiet", "-m", "base"])?
+}
+
+priv fn wv_write(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, name), text)?
+}
+
+priv fn wv_write_bytes(dir: str, name: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(std.path.join(dir, name), bytes)?
+}
+
+priv fn wv_commit_all(dir: str, message: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    wv_git(dir, ["add", "-A"])?
+    wv_git(dir, ["commit", "--quiet", "-m", message.clone()])?
+}
+
+priv fn wv_create_db(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(WV_SCHEMA)?
+}
+
+priv fn wv_seed_db(path: str, project_id: str, name: str, root: str, common: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)",
+        [bsqlite.OwnedVal.text(project_id), bsqlite.OwnedVal.text(name), bsqlite.OwnedVal.text(root), bsqlite.OwnedVal.text(common)],
+    )?
+}
+
+priv fn wv_has_path(paths: Vec<str>, wanted: str) -> bool {
+    for path in paths {
+        if path == wanted { return true }
+    }
+    false
+}
+
+priv fn wv_find_entry(entries: Vec<host_blood.toolkits.workspace.FileChange>, wanted: str) -> Option<host_blood.toolkits.workspace.FileChange> {
+    for entry in entries {
+        if entry.path == wanted { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+priv fn wv_files_code(tree: host_blood.toolkits.workspace.ViewRoot) -> str needs { host_blood.toolkits.workspace.WorkspaceRead } {
+    try {
+        let _ = host_blood.toolkits.workspace.WorkspaceRead.files(tree)?
+        "ok"
+    } catch {
+        host_blood.toolkits.workspace.ViewError.InvalidRequest => "invalid_request",
+        host_blood.toolkits.workspace.ViewError.UnknownProject => "unknown_project",
+        host_blood.toolkits.workspace.ViewError.UnknownMission => "unknown_mission",
+        host_blood.toolkits.workspace.ViewError.BuildNotFound => "build_not_found",
+        host_blood.toolkits.workspace.ViewError.WorktreeNotReady => "worktree_not_ready",
+        host_blood.toolkits.workspace.ViewError.FileUnreadable => "file_unreadable",
+        host_blood.toolkits.workspace.ViewError.CheckoutUnavailable => "checkout_unavailable",
+        host_blood.toolkits.workspace.ViewError.StoreUnavailable => "store_unavailable",
+    }
+}
+
+priv fn wv_preview_code(tree: host_blood.toolkits.workspace.ViewRoot, path: str) -> str needs { host_blood.toolkits.workspace.WorkspaceRead } {
+    try {
+        let _ = host_blood.toolkits.workspace.WorkspaceRead.preview(tree, path)?
+        "ok"
+    } catch {
+        host_blood.toolkits.workspace.ViewError.InvalidRequest => "invalid_request",
+        host_blood.toolkits.workspace.ViewError.UnknownProject => "unknown_project",
+        host_blood.toolkits.workspace.ViewError.UnknownMission => "unknown_mission",
+        host_blood.toolkits.workspace.ViewError.BuildNotFound => "build_not_found",
+        host_blood.toolkits.workspace.ViewError.WorktreeNotReady => "worktree_not_ready",
+        host_blood.toolkits.workspace.ViewError.FileUnreadable => "file_unreadable",
+        host_blood.toolkits.workspace.ViewError.CheckoutUnavailable => "checkout_unavailable",
+        host_blood.toolkits.workspace.ViewError.StoreUnavailable => "store_unavailable",
+    }
+}
+
+priv fn wv_find_code(project_id: str) -> str needs { host_blood.toolkits.workspace.RegisteredWorkspace } {
+    try {
+        let _ = host_blood.toolkits.workspace.RegisteredWorkspace.find(project_id)?
+        "ok"
+    } catch {
+        host_blood.toolkits.workspace.ViewError.InvalidRequest => "invalid_request",
+        host_blood.toolkits.workspace.ViewError.UnknownProject => "unknown_project",
+        host_blood.toolkits.workspace.ViewError.UnknownMission => "unknown_mission",
+        host_blood.toolkits.workspace.ViewError.BuildNotFound => "build_not_found",
+        host_blood.toolkits.workspace.ViewError.WorktreeNotReady => "worktree_not_ready",
+        host_blood.toolkits.workspace.ViewError.FileUnreadable => "file_unreadable",
+        host_blood.toolkits.workspace.ViewError.CheckoutUnavailable => "checkout_unavailable",
+        host_blood.toolkits.workspace.ViewError.StoreUnavailable => "store_unavailable",
+    }
+}
+
+test "modified registered checkout has different live and committed file and Git views" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-workspace-views-live")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        wv_init(repo.clone())?
+        let base = wv_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        wv_write(repo.clone(), "notes.txt", "committed\n")?
+        wv_commit_all(repo.clone(), "tip")?
+        let tip = wv_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        let root = std.path.resolve(repo.clone())?
+        let common = std.path.resolve(std.path.join(root.clone(), ".git"))?
+        let db = std.path.join(tmp.path(), "projects.db")
+        wv_create_db(db.clone())?
+        wv_seed_db(db.clone(), WV_PROJECT, "repo", root.clone(), common.clone())?
+        provide { std.sys.Host, GitCheckoutResolver, host_blood.toolkits.workspace.RegisteredWorkspace.Sqlite(db), host_blood.toolkits.workspace.WorkspaceRead.Git } {
+            let member = host_blood.toolkits.workspace.RegisteredWorkspace.find(WV_PROJECT)?
+            assert member.status == "ready"
+            let .Some(live) = member.tree else { assert false }
+            let live_files = host_blood.toolkits.workspace.WorkspaceRead.files(live.clone())?
+            assert !live_files.incomplete
+            assert wv_has_path(live_files.paths.clone(), "README.md")
+            assert wv_has_path(live_files.paths.clone(), "notes.txt")
+            assert host_blood.toolkits.workspace.WorkspaceRead.preview(live.clone(), "notes.txt")?.source == "committed\n"
+
+            wv_write(root.clone(), "README.md", "live edit\n")?
+            wv_write(root.clone(), "local.txt", "local\n")?
+            let live_after = host_blood.toolkits.workspace.WorkspaceRead.files(live.clone())?
+            assert wv_has_path(live_after.paths.clone(), "local.txt")
+            assert host_blood.toolkits.workspace.WorkspaceRead.preview(live.clone(), "README.md")?.source == "live edit\n"
+
+            let committed = host_blood.toolkits.workspace.ViewRoot {
+                root: root.clone(),
+                common_dir: common.clone(),
+                base_commit: .Some(base.clone()),
+                commit: .Some(tip.clone()),
+            }
+            let committed_files = host_blood.toolkits.workspace.WorkspaceRead.files(committed.clone())?
+            assert !committed_files.incomplete
+            assert wv_has_path(committed_files.paths.clone(), "notes.txt")
+            assert !wv_has_path(committed_files.paths.clone(), "local.txt")
+            assert host_blood.toolkits.workspace.WorkspaceRead.preview(committed.clone(), "README.md")?.source == "base\n"
+
+            let live_changes = host_blood.toolkits.workspace.WorkspaceRead.changes(live)?
+            assert live_changes.base_commit == tip
+            assert live_changes.head_commit == tip
+            assert live_changes.integrated.entries.len() == 0
+            assert live_changes.unstaged.entries.len() == 1
+            let .Some(readme_change) = wv_find_entry(live_changes.unstaged.entries.clone(), "README.md") else { assert false }
+            assert readme_change.kind == "modified"
+            assert readme_change.path_hex == "524541444d452e6d64"
+            let .Some(untracked_change) = wv_find_entry(live_changes.untracked.entries.clone(), "local.txt") else { assert false }
+            assert untracked_change.kind == "added"
+            assert untracked_change.content.kind == "text"
+            let .Some(untracked_patch) = untracked_change.content.patch else { assert false }
+            assert untracked_patch.contains("+local\n")
+
+            let committed_changes = host_blood.toolkits.workspace.WorkspaceRead.changes(committed)?
+            assert committed_changes.base_commit == base
+            assert committed_changes.head_commit == tip
+            assert committed_changes.integrated.entries.len() == 1
+            let .Some(added) = wv_find_entry(committed_changes.integrated.entries.clone(), "notes.txt") else { assert false }
+            assert added.kind == "added"
+            assert added.content.kind == "text"
+            let .Some(patch) = added.content.patch else { assert false }
+            assert patch.contains("+committed\n")
+            assert committed_changes.staged.entries.len() == 0
+            assert committed_changes.unstaged.entries.len() == 0
+            assert committed_changes.untracked.entries.len() == 0
+            assert !committed_changes.staged.incomplete
+            assert !committed_changes.unstaged.incomplete
+            assert !committed_changes.untracked.incomplete
+        }
+    }
+}
+
+test "live changes split committed, staged, unstaged and untracked sections and reject unsafe paths" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("sakti-workspace-views-dirty")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        let outside = std.path.join(tmp.path(), "outside")
+        wv_init(repo.clone())?
+        let base = wv_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        wv_write(repo.clone(), "README.md", "integrated\n")?
+        wv_commit_all(repo.clone(), "integrate")?
+        let head = wv_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        wv_write(repo.clone(), "README.md", "staged\n")?
+        wv_git(repo.clone(), ["add", "README.md"])?
+        wv_write(repo.clone(), "README.md", "unstaged\n")?
+
+        wv_write(repo.clone(), "new.txt", "local\n")?
+        wv_write_bytes(repo.clone(), "binary.dat", [0u8, 1u8, 2u8])?
+        std.sys.Fs.make_dir_all(outside.clone())?
+        wv_write(outside.clone(), "secret.txt", "secret\n")?
+        std.os.symlink("new.txt", std.path.join(repo.clone(), "link.txt"))?
+        std.os.symlink(outside.clone(), std.path.join(repo.clone(), "escape"))?
+
+        let root = std.path.resolve(repo.clone())?
+        let common = std.path.resolve(std.path.join(root.clone(), ".git"))?
+        let db = std.path.join(tmp.path(), "projects.db")
+        wv_create_db(db.clone())?
+        wv_seed_db(db.clone(), WV_PROJECT, "repo", root.clone(), common.clone())?
+        provide { std.sys.Host, GitCheckoutResolver, host_blood.toolkits.workspace.RegisteredWorkspace.Sqlite(db.clone()), host_blood.toolkits.workspace.WorkspaceRead.Git } {
+            let member = host_blood.toolkits.workspace.RegisteredWorkspace.find(WV_PROJECT)?
+            let .Some(found) = member.tree else { assert false }
+            let live = host_blood.toolkits.workspace.ViewRoot {
+                root: found.root.clone(),
+                common_dir: found.common_dir.clone(),
+                base_commit: .Some(base.clone()),
+                commit: .None,
+            }
+            let changes = host_blood.toolkits.workspace.WorkspaceRead.changes(live.clone())?
+            assert changes.base_commit == base
+            assert changes.head_commit == head
+            assert changes.integrated.entries.len() == 1
+            let .Some(integrated) = wv_find_entry(changes.integrated.entries.clone(), "README.md") else { assert false }
+            let .Some(integrated_patch) = integrated.content.patch else { assert false }
+            assert integrated_patch.contains("+integrated\n")
+            assert changes.staged.entries.len() == 1
+            let .Some(staged) = wv_find_entry(changes.staged.entries.clone(), "README.md") else { assert false }
+            let .Some(staged_patch) = staged.content.patch else { assert false }
+            assert staged_patch.contains("+staged\n")
+            assert changes.unstaged.entries.len() == 1
+            let .Some(unstaged) = wv_find_entry(changes.unstaged.entries.clone(), "README.md") else { assert false }
+            let .Some(unstaged_patch) = unstaged.content.patch else { assert false }
+            assert unstaged_patch.contains("+unstaged\n")
+
+            assert changes.untracked.entries.len() == 4
+            assert changes.untracked.entries[0].path == "binary.dat"
+            assert changes.untracked.entries[0].content.kind == "binary"
+            assert changes.untracked.entries[1].path == "escape"
+            assert changes.untracked.entries[1].content.kind == "unavailable"
+            assert changes.untracked.entries[2].path == "link.txt"
+            assert changes.untracked.entries[2].content.kind == "unavailable"
+            assert changes.untracked.entries[3].path == "new.txt"
+
+            let listing = host_blood.toolkits.workspace.WorkspaceRead.files(live.clone())?
+            assert !wv_has_path(listing.paths.clone(), "link.txt")
+            assert !wv_has_path(listing.paths.clone(), "escape")
+            assert wv_has_path(listing.paths.clone(), "new.txt")
+
+            assert wv_preview_code(live.clone(), "../outside/secret.txt") == "invalid_request"
+            assert wv_preview_code(live.clone(), ".git/config") == "invalid_request"
+            assert wv_preview_code(live.clone(), "escape/secret.txt") == "file_unreadable"
+            assert wv_preview_code(live.clone(), "link.txt") == "file_unreadable"
+            assert host_blood.toolkits.workspace.WorkspaceRead.preview(live.clone(), "new.txt")?.source == "local\n"
+
+            // A missing registered checkout is unavailable rather than a silent fallback.
+            std.sys.Fs.remove_tree(repo.clone())?
+            assert wv_find_code(WV_PROJECT) == "checkout_unavailable"
+            assert wv_files_code(live.clone()) == "checkout_unavailable"
+            assert wv_find_code("missing-project") == "unknown_project"
+        }
+    }
+}
+
+test "raw untracked path keeps lossless hex and bounded text content" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-workspace-views-raw")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        wv_init(repo.clone())?
+        let root = std.path.resolve(repo.clone())?
+        let common = std.path.resolve(std.path.join(root.clone(), ".git"))?
+        let target = std.bytes.Bytes.new()
+        target.push_str(root.clone())
+        target.push_byte(47u8)
+        target.push_bytes([111u8, 100u8, 100u8, 255u8])
+        std.sys.Fs.write_atomic_os(std.path.OsPath.from_owned_bytes(move target), std.bytes.of_str("raw\n"))?
+        let db = std.path.join(tmp.path(), "projects.db")
+        wv_create_db(db.clone())?
+        wv_seed_db(db.clone(), WV_PROJECT, "repo", root.clone(), common.clone())?
+        provide { std.sys.Host, GitCheckoutResolver, host_blood.toolkits.workspace.RegisteredWorkspace.Sqlite(db), host_blood.toolkits.workspace.WorkspaceRead.Git } {
+            let member = host_blood.toolkits.workspace.RegisteredWorkspace.find(WV_PROJECT)?
+            let .Some(live) = member.tree else { assert false }
+            let listing = host_blood.toolkits.workspace.WorkspaceRead.files(live.clone())?
+            assert listing.incomplete
+            assert wv_has_path(listing.paths.clone(), "README.md")
+            assert !wv_has_path(listing.paths.clone(), "odd\u{ff}")
+
+            let changes = host_blood.toolkits.workspace.WorkspaceRead.changes(live)?
+            assert changes.untracked.entries.len() == 1
+            let entry = changes.untracked.entries[0]
+            assert entry.path_hex == "6f6464ff"
+            assert entry.kind == "added"
+            assert entry.content.kind == "text"
+            let .Some(patch) = entry.content.patch else { assert false }
+            assert patch.contains("+raw\n")
+            assert patch.contains("\\377")
+
+            wv_git(repo.clone(), ["add", "-A"])?
+            let staged = host_blood.toolkits.workspace.WorkspaceRead.changes(live)?
+            assert staged.untracked.entries.len() == 0
+            assert staged.staged.entries.len() == 1
+            let staged_entry = staged.staged.entries[0]
+            assert staged_entry.path_hex == "6f6464ff"
+            assert staged_entry.content.kind == "text"
+            let .Some(staged_patch) = staged_entry.content.patch else { assert false }
+            assert staged_patch.contains("+raw\n")
+        }
+    }
+}

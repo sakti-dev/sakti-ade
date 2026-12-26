@@ -1,0 +1,60 @@
+namespace host_blood.toolkits.scripts
+
+extern service ScriptBridge {
+    fn register(address: u64) -> () = "sakti_script_process_register"
+    fn dispatch(input: [u8], mut output: [u8]) -> u32 = "sakti_script_process_dispatch"
+}
+
+@export("sakti_iroh_script_bridge")
+pub fn install_script_bridge(address: u64) needs { ScriptBridge } {
+    ScriptBridge.register(address)
+}
+
+@derive(std.Json)
+priv struct ProcessRequest {
+    pub operation: str,
+    pub run_id: str,
+    pub manager: Option<Manager> = .None,
+    pub name: Option<str> = .None,
+    pub cwd: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct ProcessReply {
+    pub snapshot: Option<ProcessSnapshot> = .None,
+    pub error: Option<str> = .None,
+}
+
+priv fn process_request(request: ProcessRequest) -> Option<ProcessSnapshot> needs { ScriptBridge } fails { ScriptError } {
+    let input = std.json.encode(request)
+    let output = Vec.with_capacity<u8>(150000)
+    for _ in 0..150000 { output.push(0) }
+    let length = ScriptBridge.dispatch(std.bytes.of_str(input), mut output).to_u64()
+    if length == 0 || length > output.len() { fail .StoreUnavailable }
+    let text = std.text.from_utf8_slice(output[0..length]) ?? fail ScriptError.StoreUnavailable
+    let reply = std.json.decode<ProcessReply>(text) ?? fail ScriptError.StoreUnavailable
+    if reply.error is .Some(error) {
+        match error {
+            "launch_failed" => fail .LaunchFailed,
+            "cleanup_failed" => fail .CleanupFailed,
+            "busy" => fail .Busy,
+            _ => fail .StoreUnavailable,
+        }
+    }
+    reply.snapshot
+}
+
+pub layer ScriptProcess.Native: ScriptProcess needs { ScriptBridge } {
+    fn start(run_id: str, command: RunnableScript) -> ProcessSnapshot fails { ScriptError } {
+        process_request(ProcessRequest {
+            operation: "start", run_id: run_id.clone(), manager: .Some(command.manager),
+            name: .Some(command.script.name.clone()), cwd: .Some(command.tree.root.clone()),
+        })? ?? fail .LaunchFailed
+    }
+    fn poll(run_id: str) -> Option<ProcessSnapshot> fails { ScriptError } {
+        process_request(ProcessRequest { operation: "poll", run_id: run_id.clone() })?
+    }
+    fn stop(run_id: str) -> ProcessSnapshot fails { ScriptError } {
+        process_request(ProcessRequest { operation: "stop", run_id: run_id.clone() })? ?? fail .CleanupFailed
+    }
+}

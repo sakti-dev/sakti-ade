@@ -338,6 +338,25 @@ nix develop -c env PYTHONDONTWRITEBYTECODE=1 python3 apps/host-blood/tests/plan_
   apps/host-blood/target/libhost_blood.so
 ```
 
+## Project and Mission workspace
+
+Project Iroh routes expose `/v1/projects/{id}/files`, `/git`, and
+`/scripts`. File previews accept an encoded `?path=`. Mission file and
+diff routes take a Project ID and can read the integrated commit even
+when there is no live Mission worktree.
+
+Script actions resolve the script ID against the Project or Mission
+manifest and use the Host's package manager. Launch requires a live
+workspace. Status reads persist the latest observed output in SQLite.
+On a graceful Host shutdown, the native supervisor stops its managed
+children. Startup marks previously running records interrupted.
+
+```sh
+nix develop -c env PYTHONDONTWRITEBYTECODE=1 python3 apps/host-blood/tests/workspace_parity.py \
+  target/debug/sakti-host target/debug/sakti-iroh-spike \
+  apps/host-blood/target/libhost_blood.so
+```
+
 ## Packaged local Host
 
 `nix build .#sakti-host-blood` builds the launcher, Iroh probe, Blood

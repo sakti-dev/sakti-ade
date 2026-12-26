@@ -1,0 +1,470 @@
+namespace host_blood.toolkits.scripts
+
+priv struct FakeProcessState {
+    pub events: Vec<str>,
+    pub start_ids: Vec<str>,
+    pub stop_ids: Vec<str>,
+    pub snapshots: Map<str, ProcessSnapshot>,
+    pub start_state: RunState,
+    pub start_output: str,
+    pub start_fails: bool,
+    pub stop_state: RunState,
+    pub stop_output: str,
+    pub stop_fails: bool,
+    pub poll_fails: bool,
+    pub poll_none: bool,
+}
+
+priv fn fake_state() -> std.sync.Shared<std.sync.Mutex<FakeProcessState>> {
+    std.sync.Shared.new_mutex(FakeProcessState {
+        events: [],
+        start_ids: [],
+        stop_ids: [],
+        snapshots: Map.new<str, ProcessSnapshot>(),
+        start_state: .Running,
+        start_output: "",
+        start_fails: false,
+        stop_state: .Stopped,
+        stop_output: "",
+        stop_fails: false,
+        poll_fails: false,
+        poll_none: false,
+    })
+}
+
+priv fn fake_config_start(cell: std.sync.Shared<std.sync.Mutex<FakeProcessState>>, state: RunState, output: str, fails: bool) {
+    std.sync.Shared.with_mutex(cell) { mut current =>
+        current.start_state = state
+        current.start_output = output.clone()
+        current.start_fails = fails
+    }
+}
+
+priv fn fake_config_stop(cell: std.sync.Shared<std.sync.Mutex<FakeProcessState>>, state: RunState, output: str, fails: bool) {
+    std.sync.Shared.with_mutex(cell) { mut current =>
+        current.stop_state = state
+        current.stop_output = output.clone()
+        current.stop_fails = fails
+    }
+}
+
+priv fn fake_set_snapshot(cell: std.sync.Shared<std.sync.Mutex<FakeProcessState>>, run_id: str, snapshot: ProcessSnapshot) {
+    std.sync.Shared.with_mutex(cell) { mut current =>
+        current.snapshots.insert(run_id.clone(), snapshot.clone())
+    }
+}
+
+priv fn fake_set_poll_none(cell: std.sync.Shared<std.sync.Mutex<FakeProcessState>>, none: bool) {
+    std.sync.Shared.with_mutex(cell) { mut current =>
+        current.poll_none = none
+    }
+}
+
+priv fn fake_events(cell: std.sync.Shared<std.sync.Mutex<FakeProcessState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(cell) { state => state.events.clone() }
+}
+
+priv fn fake_starts(cell: std.sync.Shared<std.sync.Mutex<FakeProcessState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(cell) { state => state.start_ids.clone() }
+}
+
+priv fn fake_stops(cell: std.sync.Shared<std.sync.Mutex<FakeProcessState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(cell) { state => state.stop_ids.clone() }
+}
+
+priv layer FakeProcess(cell: view std.sync.Shared<std.sync.Mutex<FakeProcessState>>): ScriptProcess {
+    fn start(run_id: str, command: RunnableScript) -> ProcessSnapshot fails { ScriptError } {
+        let fails = std.sync.Shared.with_mutex(cell) { mut state =>
+            state.events.push("start:${run_id}")
+            state.start_ids.push(run_id.clone())
+            let snapshot = ProcessSnapshot {
+                state: state.start_state,
+                exit_code: .None,
+                output: state.start_output.clone(),
+            }
+            state.snapshots.insert(run_id.clone(), snapshot)
+            state.start_fails
+        }
+        if fails { fail .LaunchFailed }
+        let current = std.sync.Shared.with_mutex(cell) { state =>
+            state.snapshots.get_cloned(run_id.clone())
+        }
+        let .Some(snapshot) = current else { fail .LaunchFailed }
+        let _ = command.script.id
+        snapshot
+    }
+
+    fn poll(run_id: str) -> Option<ProcessSnapshot> fails { ScriptError } {
+        let fails = std.sync.Shared.with_mutex(cell) { state => state.poll_fails }
+        if fails { fail .StoreUnavailable }
+        let none = std.sync.Shared.with_mutex(cell) { state => state.poll_none }
+        if none { return .None }
+        std.sync.Shared.with_mutex(cell) { state =>
+            state.snapshots.get_cloned(run_id.clone())
+        }
+    }
+
+    fn stop(run_id: str) -> ProcessSnapshot fails { ScriptError } {
+        let fails = std.sync.Shared.with_mutex(cell) { mut state =>
+            state.events.push("stop:${run_id}")
+            state.stop_ids.push(run_id.clone())
+            state.stop_fails
+        }
+        if fails { fail .CleanupFailed }
+        let next = std.sync.Shared.with_mutex(cell) { mut state =>
+            let snapshot = ProcessSnapshot {
+                state: state.stop_state,
+                exit_code: .None,
+                output: state.stop_output.clone(),
+            }
+            state.snapshots.insert(run_id.clone(), snapshot.clone())
+            snapshot
+        }
+        next
+    }
+}
+
+priv fn run_command(script_id: str) -> RunnableScript {
+    RunnableScript {
+        manager: .Npm,
+        tree: host_blood.toolkits.workspace.ViewRoot {
+            root: "/fixture/tree",
+            common_dir: "/fixture/tree/.git",
+        },
+        script: Script {
+            id: script_id.clone(),
+            name: "test",
+            command: "npm run test",
+        },
+    }
+}
+
+priv fn runs_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SCRIPT_RUN_SQLITE_SCHEMA)?
+}
+
+priv fn runs_seed_lease(path: str, scope_key: str, script_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO blood_script_run_leases(scope_key,script_id,operation,run_id)
+         VALUES(?,?,'restart',NULL)",
+        [
+            bsqlite.OwnedVal.text(scope_key.clone()),
+            bsqlite.OwnedVal.text(script_id.clone()),
+        ],
+    )?
+}
+
+test "run reuses a live id and restart stops the old process before starting another" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let dir = std.test.TempDir.with_prefix("script-runs-reuse")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        runs_fixture(path)?
+        let proc = fake_state()
+        defer std.sync.Shared.release_mutex(move proc)
+        fake_config_start(proc, .Running, "boot", false)
+        fake_config_stop(proc, .Stopped, "final", false)
+        let scope = "project:one"
+        let command = run_command("project-one:test")
+
+        let absent = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.apply(scope, .Stop, command.clone())?
+        }
+        assert absent is .None
+
+        let first = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.apply(scope, .Run, command.clone())?
+        }
+        let .Some(first_run) = first else { fail ScriptError.StoreUnavailable }
+        assert first_run.state == .Running
+        assert first_run.run_id.len() > 0
+        assert fake_starts(proc).len() == 1
+        assert fake_events(proc).len() == 1
+
+        let reused = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.apply(scope, .Run, command.clone())?
+        }
+        let .Some(reused_run) = reused else { fail ScriptError.StoreUnavailable }
+        assert reused_run.run_id == first_run.run_id
+        assert reused_run.state == .Running
+        assert fake_starts(proc).len() == 1
+        assert fake_stops(proc).len() == 0
+
+        let restarted = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.apply(scope, .Restart, command.clone())?
+        }
+        let .Some(second_run) = restarted else { fail ScriptError.StoreUnavailable }
+        assert second_run.run_id != first_run.run_id
+        assert second_run.state == .Running
+        let starts = fake_starts(proc)
+        let stops = fake_stops(proc)
+        assert starts.len() == 2
+        assert stops.len() == 1
+        assert stops[0] == first_run.run_id
+        let events = fake_events(proc)
+        assert events.len() == 3
+        assert events[0] == "start:${first_run.run_id}"
+        assert events[1] == "stop:${first_run.run_id}"
+        assert events[2] == "start:${second_run.run_id}"
+
+        let listed = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.list(scope)?
+        }
+        assert listed.len() == 1
+        assert listed[0].run_id == second_run.run_id
+    }
+}
+
+test "cleanup failure is durable and a failed replacement start keeps the stopped row" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("script-runs-cleanup")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        runs_fixture(path)?
+        let proc = fake_state()
+        defer std.sync.Shared.release_mutex(move proc)
+        fake_config_start(proc, .Running, "running-output", false)
+        fake_config_stop(proc, .Stopped, "final-output", false)
+        let cleanup_scope = "project:cleanup"
+        let cleanup_cmd = run_command("cleanup:test")
+
+        let started = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.apply(cleanup_scope, .Run, cleanup_cmd.clone())?
+        }
+        let .Some(cleanup_run) = started else { fail ScriptError.StoreUnavailable }
+        fake_config_stop(proc, .CleanupFailed, "cleanup-tail", false)
+
+        let cleanup_failed = try {
+            let _ = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+                ScriptRuns.apply(cleanup_scope, .Restart, cleanup_cmd.clone())?
+            }
+            false
+        } catch { ScriptError.CleanupFailed => true, _ => ? }
+        assert cleanup_failed
+        assert fake_starts(proc).len() == 1
+        assert fake_stops(proc).len() == 1
+
+        let after_cleanup = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.list(cleanup_scope)?
+        }
+        assert after_cleanup.len() == 1
+        assert after_cleanup[0].state == .CleanupFailed
+        assert after_cleanup[0].run_id == cleanup_run.run_id
+        assert after_cleanup[0].output == "cleanup-tail"
+
+        let stop_failed = try {
+            let _ = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+                ScriptRuns.apply(cleanup_scope, .Stop, cleanup_cmd.clone())?
+            }
+            false
+        } catch { ScriptError.CleanupFailed => true, _ => ? }
+        assert stop_failed
+        let still_kept = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.list(cleanup_scope)?
+        }
+        assert still_kept[0].output == "cleanup-tail"
+
+        // A stop that succeeds before a failed start must leave the old run
+        // stopped, not stale-running and not replaced by an unstarted row.
+        let failed_scope = "project:failure"
+        let failed_cmd = run_command("failure:test")
+        fake_config_start(proc, .Running, "fresh", false)
+        fake_config_stop(proc, .Stopped, "old-final", false)
+        let old = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.apply(failed_scope, .Run, failed_cmd.clone())?
+        }
+        let .Some(old_run) = old else { fail ScriptError.StoreUnavailable }
+        fake_config_start(proc, .Running, "unused", true)
+        let launch_failed = try {
+            let _ = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+                ScriptRuns.apply(failed_scope, .Restart, failed_cmd.clone())?
+            }
+            false
+        } catch { ScriptError.LaunchFailed => true, _ => ? }
+        assert launch_failed
+        let preserved = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.list(failed_scope)?
+        }
+        assert preserved.len() == 1
+        assert preserved[0].run_id == old_run.run_id
+        assert preserved[0].state == .Stopped
+        assert preserved[0].output == "old-final"
+
+        fake_config_start(proc, .Running, "recovered", false)
+        let retried = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.apply(failed_scope, .Run, failed_cmd.clone())?
+        }
+        let .Some(retried_run) = retried else { fail ScriptError.StoreUnavailable }
+        assert retried_run.run_id != old_run.run_id
+        assert retried_run.state == .Running
+        assert retried_run.output == "recovered"
+    }
+}
+
+test "stop preserves bounded newest output across reopen and restart replaces latest run" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("script-runs-output")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        runs_fixture(path)?
+        let proc = fake_state()
+        defer std.sync.Shared.release_mutex(move proc)
+        let scope = "mission:output"
+        let command = run_command("output:test")
+        fake_config_start(proc, .Running, "start-output", false)
+
+        let started = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.apply(scope, .Run, command.clone())?
+        }
+        let .Some(first_run) = started else { fail ScriptError.StoreUnavailable }
+        let large = "x"
+        for _ in 0..9000 {
+            large.push("€")
+        }
+        large.push("TAIL-END")
+        assert large.len() > SCRIPT_OUTPUT_LIMIT
+        fake_config_stop(proc, .Stopped, large.clone(), false)
+
+        let stopped = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.apply(scope, .Stop, command.clone())?
+        }
+        let .Some(stopped_run) = stopped else { fail ScriptError.StoreUnavailable }
+        assert stopped_run.state == .Stopped
+        assert stopped_run.output.len() <= SCRIPT_OUTPUT_LIMIT
+        assert stopped_run.output.ends_with("TAIL-END")
+        assert stopped_run.output.starts_with("€")
+
+        let reopened = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.list(scope)?
+        }
+        assert reopened.len() == 1
+        assert reopened[0].state == .Stopped
+        assert reopened[0].output == stopped_run.output
+        assert reopened[0].run_id == first_run.run_id
+
+        fake_config_start(proc, .Running, "newest-output", false)
+        fake_config_stop(proc, .Stopped, "unused", false)
+        let restarted = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.apply(scope, .Restart, command.clone())?
+        }
+        let .Some(second_run) = restarted else { fail ScriptError.StoreUnavailable }
+        assert second_run.run_id != first_run.run_id
+        assert second_run.output == "newest-output"
+        let latest = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.list(scope)?
+        }
+        assert latest.len() == 1
+        assert latest[0].run_id == second_run.run_id
+        assert latest[0].output == "newest-output"
+    }
+}
+
+test "recovery marks live rows interrupted without relaunching and clears leases" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("script-runs-recover")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        runs_fixture(path)?
+        let proc = fake_state()
+        defer std.sync.Shared.release_mutex(move proc)
+        let scope = "mission:recover"
+        let command = run_command("recover:test")
+        fake_config_start(proc, .Running, "partial-output", false)
+
+        let started = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.apply(scope, .Run, command.clone())?
+        }
+        let .Some(run) = started else { fail ScriptError.StoreUnavailable }
+        runs_seed_lease(path, scope, "recover:test")?
+        fake_set_poll_none(proc, true)
+
+        provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.recover()?
+        }
+        assert fake_starts(proc).len() == 1
+
+        let recovered = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.list(scope)?
+        }
+        assert recovered.len() == 1
+        assert recovered[0].run_id == run.run_id
+        assert recovered[0].state == .Interrupted
+        assert recovered[0].output == "partial-output"
+
+        fake_set_poll_none(proc, false)
+        fake_config_start(proc, .Running, "fresh-after-recover", false)
+        let resumed = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.apply(scope, .Run, command.clone())?
+        }
+        let .Some(resumed_run) = resumed else { fail ScriptError.StoreUnavailable }
+        assert fake_starts(proc).len() == 2
+        assert resumed_run.run_id != run.run_id
+        assert resumed_run.state == .Running
+        assert resumed_run.output == "fresh-after-recover"
+    }
+}
+
+test "status persists polled output and terminal state before a later run starts a new id" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("script-runs-poll")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        runs_fixture(path)?
+        let proc = fake_state()
+        defer std.sync.Shared.release_mutex(move proc)
+        let scope = "project:poll"
+        let command = run_command("poll:test")
+        fake_config_start(proc, .Running, "initial-output", false)
+
+        let started = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.apply(scope, .Run, command.clone())?
+        }
+        let .Some(run) = started else { fail ScriptError.StoreUnavailable }
+        fake_set_snapshot(proc, run.run_id.clone(), ProcessSnapshot {
+            state: .Running,
+            exit_code: .None,
+            output: "polled-live-output",
+        })
+        let live = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.apply(scope, .Status, command.clone())?
+        }
+        let .Some(live_run) = live else { fail ScriptError.StoreUnavailable }
+        assert live_run.state == .Running
+        assert live_run.output == "polled-live-output"
+        assert fake_starts(proc).len() == 1
+
+        fake_set_snapshot(proc, run.run_id.clone(), ProcessSnapshot {
+            state: .Finished,
+            exit_code: .Some(7),
+            output: "finished-output",
+        })
+        let finished = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.apply(scope, .Status, command.clone())?
+        }
+        let .Some(finished_run) = finished else { fail ScriptError.StoreUnavailable }
+        assert finished_run.state == .Finished
+        assert finished_run.exit_code == .Some(7)
+        assert finished_run.output == "finished-output"
+        let persisted = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.list(scope)?
+        }
+        assert persisted.len() == 1
+        assert persisted[0].state == .Finished
+        assert persisted[0].output == "finished-output"
+
+        fake_config_start(proc, .Running, "next-output", false)
+        let next = provide { FakeProcess(proc), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.apply(scope, .Run, command.clone())?
+        }
+        let .Some(next_run) = next else { fail ScriptError.StoreUnavailable }
+        assert next_run.run_id != run.run_id
+        assert next_run.state == .Running
+        assert next_run.output == "next-output"
+        assert fake_starts(proc).len() == 2
+        assert fake_stops(proc).len() == 0
+    }
+}

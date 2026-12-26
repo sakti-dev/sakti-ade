@@ -645,3 +645,35 @@ Iroh probe, and Psychoscript helper were reused.
   and reopening the same Exploration and cursor after restart.
 - All 403 Blood tests, Iroh smoke, and the Agent Configuration and
   Mission Lifecycle delivery regressions passed.
+
+## Project & Mission Workspace
+
+- The [wave briefs](briefs/project-workspace/README.md) capture the
+  Project file and Git reader, Mission views, script discovery, and
+  managed runs. The typed translation produced three helpers. Both the
+  generated package and the shared contract passed `blood check`.
+- The managed run migration passed 14 Forge Host migration tests.
+  Blood owns the script journal and admission. The Iroh process owns
+  the native child handles through a narrow callback.
+- Both script lanes passed five focused tests. Separate Iroh processes
+  verified script reuse, stop-before-restart, retained stdout and stderr,
+  graceful shutdown recovery, and two-Project Mission views after Merge.
+  The Mission view read committed content even after an edit in the
+  registered checkout.
+- Project views passed three focused tests, including non-UTF-8 path
+  identity. An oversized untracked file with a non-UTF-8 name may show
+  an unavailable patch while retaining its path identity.
+- Mission views passed three focused tests for partial availability,
+  current Worker filtering, and Mission membership. The worker kept
+  the live-workspace guard and moved receipt filtering out of a
+  correlated subquery that bsqlite rejected.
+- All 419 Blood tests passed. The Iroh Host was rebuilt with Forge
+  and the shared library passed the Iroh health and unknown-request
+  smoke checks.
+- Script launch requires a verified live workspace. A commit-only
+  Mission member can expose its manifest and refuses launch. Recovery
+  preserves the latest observed output and changes interrupted run
+  records without relaunching a script.
+- The final Workspace Iroh run also reopened a Project-only database
+  that predates the script journal. The script-run tests passed again
+  after that compatibility fix.

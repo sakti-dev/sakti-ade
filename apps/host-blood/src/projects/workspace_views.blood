@@ -1,0 +1,1359 @@
+namespace host_blood.projects
+
+/// Lowercase hex from raw Git path bytes, adapted from the typed starter.
+priv fn workspace_path_hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let result = ""
+    for byte in bytes {
+        std.text.push_scalar(mut result, digits.byte((byte / 16).to_u64()).to_u32())
+        std.text.push_scalar(mut result, digits.byte((byte % 16).to_u64()).to_u32())
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------------------------
+// Read-only workspace views: WorkspaceRead.Git and RegisteredWorkspace.Sqlite
+// ---------------------------------------------------------------------------------------------
+
+priv const VIEW_GIT_TIMEOUT_NS: u64 = 10_000_000_000u64
+priv const VIEW_META_LIMIT: u64 = 16_384u64
+priv const VIEW_LIST_BYTES: u64 = 1_048_576u64
+priv const VIEW_LIST_ENTRIES: u64 = 4_096u64
+priv const VIEW_SOURCE_BYTES: u64 = 262_144u64
+priv const VIEW_MAX_PATH: u64 = 4_096u64
+priv const VIEW_DIFF_LIST_BYTES: u64 = 4_194_304u64
+priv const VIEW_MAX_FILES: u64 = 8_192u64
+priv const VIEW_MAX_ENTRIES: u64 = 512u64
+priv const VIEW_MAX_PATCH: u64 = 32_768u64
+priv const VIEW_MAX_TOTAL_PATCH: u64 = 262_144u64
+priv const VIEW_SAMPLE_PER_FILE: u64 = 1_048_576u64
+priv const VIEW_SAMPLE_TOTAL: u64 = 33_554_432u64
+
+priv struct ViewGit {
+    pub program: str,
+    pub started: u64,
+}
+
+priv struct GitAnswer {
+    pub ok: bool,
+    pub out: Vec<u8>,
+    pub truncated: bool,
+}
+
+@derive(Copy)
+priv struct CheckoutStamp {
+    pub root_dev: u64,
+    pub root_ino: u64,
+    pub root_hi: u64,
+    pub common_dev: u64,
+    pub common_ino: u64,
+    pub common_hi: u64,
+}
+
+/// The registered Project checkout and proof it still names the saved canonical identity.
+pub layer host_blood.toolkits.workspace.RegisteredWorkspace.Sqlite(path: str): host_blood.toolkits.workspace.RegisteredWorkspace needs {
+    host_blood.projects.CheckoutResolver,
+    std.sys.Fs,
+} {
+    fn find(project_id: str) -> host_blood.toolkits.workspace.WorkspaceMember fails { host_blood.toolkits.workspace.ViewError } {
+        let db = bsqlite.Database.open(path) catch {
+            _ => fail .StoreUnavailable,
+        }
+        defer bsqlite.Database.close(move db)
+        let rows = db.query_params(
+            "SELECT name, root_path, common_dir FROM projects WHERE project_id = ?",
+            [bsqlite.OwnedVal.text(project_id.clone())],
+        ) catch {
+            _ => fail .StoreUnavailable,
+        }
+        if rows.is_empty() {
+            fail .UnknownProject
+        }
+        let name = view_cell_text(rows, 0u64, 0u64)?
+        let root = view_cell_text(rows, 0u64, 1u64)?
+        let common = view_cell_text(rows, 0u64, 2u64)?
+        let checkout = CheckoutResolver.resolve(root.clone()) catch {
+            _ => fail .CheckoutUnavailable,
+        }
+        if checkout.root_path != root || checkout.common_dir != common {
+            fail .CheckoutUnavailable
+        }
+        host_blood.toolkits.workspace.WorkspaceMember {
+            project_id: project_id.clone(),
+            name: name,
+            status: "ready",
+            tree: .Some(host_blood.toolkits.workspace.ViewRoot {
+                root: root,
+                common_dir: common,
+                base_commit: .None,
+                commit: .None,
+            }),
+            workers: [],
+        }
+    }
+}
+
+priv fn view_cell_text(rows: bsqlite.RowSet, row: u64, column: u64) -> str fails { host_blood.toolkits.workspace.ViewError } {
+    let .Some(cell) = rows.cell(row, column) else {
+        fail .StoreUnavailable
+    }
+    let .Some(text) = cell.as_str() else {
+        fail .StoreUnavailable
+    }
+    text.clone()
+}
+
+/// The read-only Git workspace reader. Every operation re-proves the saved checkout root and
+/// common directory, uses fixed read-only Git arguments and guards, and never writes Git state.
+pub layer host_blood.toolkits.workspace.WorkspaceRead.Git: host_blood.toolkits.workspace.WorkspaceRead needs {
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+} {
+    fn files(tree: host_blood.toolkits.workspace.ViewRoot) -> host_blood.toolkits.workspace.FileListing fails { host_blood.toolkits.workspace.ViewError } {
+        let .Some(program) = view_git_program() else { fail .CheckoutUnavailable }
+        let git = ViewGit { program: program, started: std.sys.Clock.now() }
+        let commit = tree.commit.clone()
+        match commit {
+            .Some(chosen) => {
+                if !view_full_oid(chosen.clone()) { fail .InvalidRequest }
+                let .Some(stamp) = view_verify_checkout(tree, git) else { fail .CheckoutUnavailable }
+                if !view_object_is_commit(git, tree.root.clone(), chosen.clone()) {
+                    fail .CheckoutUnavailable
+                }
+                let .Some(listing) = view_list_commit(git, tree.root.clone(), chosen) else {
+                    fail .CheckoutUnavailable
+                }
+                if !view_same_checkout(tree, git, stamp) { fail .CheckoutUnavailable }
+                listing
+            },
+            .None => {
+                let .Some(stamp) = view_verify_checkout(tree, git) else { fail .CheckoutUnavailable }
+                let .Some(listing) = view_list_live(git, tree.root.clone()) else {
+                    fail .CheckoutUnavailable
+                }
+                if !view_same_checkout(tree, git, stamp) { fail .CheckoutUnavailable }
+                listing
+            },
+        }
+    }
+
+    fn preview(tree: host_blood.toolkits.workspace.ViewRoot, path: str) -> host_blood.toolkits.workspace.FilePreview fails { host_blood.toolkits.workspace.ViewError } {
+        if !view_valid_path(path.clone()) { fail .InvalidRequest }
+        let .Some(program) = view_git_program() else { fail .CheckoutUnavailable }
+        let git = ViewGit { program: program, started: std.sys.Clock.now() }
+        let commit = tree.commit.clone()
+        match commit {
+            .Some(chosen) => {
+                if !view_full_oid(chosen.clone()) { fail .InvalidRequest }
+                let .Some(stamp) = view_verify_checkout(tree, git) else { fail .CheckoutUnavailable }
+                if !view_object_is_commit(git, tree.root.clone(), chosen.clone()) {
+                    fail .CheckoutUnavailable
+                }
+                let text = view_preview_commit(git, tree.root.clone(), chosen, path)
+                if !view_same_checkout(tree, git, stamp) { fail .CheckoutUnavailable }
+                let .Some(source) = text else { fail .FileUnreadable }
+                host_blood.toolkits.workspace.FilePreview { source: source }
+            },
+            .None => {
+                let .Some(stamp) = view_verify_checkout(tree, git) else { fail .CheckoutUnavailable }
+                let text = view_preview_live(tree.root.clone(), path)
+                if !view_same_checkout(tree, git, stamp) { fail .CheckoutUnavailable }
+                let .Some(source) = text else { fail .FileUnreadable }
+                host_blood.toolkits.workspace.FilePreview { source: source }
+            },
+        }
+    }
+
+    fn changes(tree: host_blood.toolkits.workspace.ViewRoot) -> host_blood.toolkits.workspace.GitChanges fails { host_blood.toolkits.workspace.ViewError } {
+        let .Some(program) = view_git_program() else { fail .CheckoutUnavailable }
+        let git = ViewGit { program: program, started: std.sys.Clock.now() }
+        let commit = tree.commit.clone()
+        match commit {
+            .Some(chosen) => {
+                if !view_full_oid(chosen.clone()) { fail .InvalidRequest }
+                let .Some(base) = tree.base_commit.clone() else { fail .InvalidRequest }
+                if !view_full_oid(base.clone()) { fail .InvalidRequest }
+                let .Some(changes) = view_changes_commit(git, tree, base, chosen) else {
+                    fail .CheckoutUnavailable
+                }
+                changes
+            },
+            .None => {
+                let .Some(changes) = view_changes_live(git, tree) else { fail .CheckoutUnavailable }
+                changes
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Git process plumbing
+// ---------------------------------------------------------------------------------------------
+
+priv fn view_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? return .None
+    for dir in std.path.split_paths(path) {
+        if std.path.is_abs(dir) {
+            let candidate = std.path.join(dir, "git")
+            let resolved = std.path.resolve(candidate.clone()) ?? continue
+            let stat = std.sys.Fs.lstat(resolved) ?? continue
+            if stat.kind is .File { return .Some(candidate) }
+        }
+    }
+    .None
+}
+
+priv fn view_git_guards(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "--no-lazy-fetch")
+    std.sys.arg(mut cmd, "--no-replace-objects")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.allow=never")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "maintenance.auto=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "gc.auto=0")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "submodule.recurse=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.untrackedCache=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.splitIndex=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.attributesFile=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.excludesFile=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.quotePath=true")
+}
+
+priv fn view_git_env() -> Vec<str> {
+    let env: Vec<str> = []
+    env.push("LC_ALL=C")
+    env.push("PATH=/dev/null")
+    env.push("GIT_EXEC_PATH=/dev/null")
+    env.push("GIT_CONFIG_NOSYSTEM=1")
+    env.push("GIT_CONFIG_GLOBAL=/dev/null")
+    env.push("GIT_ATTR_NOSYSTEM=1")
+    env.push("GIT_OPTIONAL_LOCKS=0")
+    env.push("GIT_ALLOW_PROTOCOL=")
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("GIT_NO_LAZY_FETCH=1")
+    env.push("GIT_NO_REPLACE_OBJECTS=1")
+    env.push("GIT_LITERAL_PATHSPECS=1")
+    env
+}
+
+priv fn view_run(git: ViewGit, where: str, args: [str], limit: u64) -> Option<GitAnswer> needs { std.sys.Process, std.sys.Clock } {
+    let elapsed = std.sys.Clock.now() - git.started
+    if elapsed >= VIEW_GIT_TIMEOUT_NS { return .None }
+    let cmd = std.sys.command(git.program.clone())
+    view_git_guards(mut cmd)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, where)
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index].clone())
+    }
+    cmd.env = .Some(view_git_env())
+    std.sys.timeout(mut cmd, VIEW_GIT_TIMEOUT_NS - elapsed)
+    let out = std.sys.run_bytes(cmd, limit) ?? return .None
+    if out.timed_out || out.spawn.is_some() { return .None }
+    let ok = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    .Some(GitAnswer { ok: ok, out: out.stdout.clone(), truncated: out.truncated })
+}
+
+priv fn view_git_text(git: ViewGit, where: str, args: [str], limit: u64) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let answer = view_run(git, where, args, limit) ?? return .None
+    if !answer.ok || answer.truncated { return .None }
+    match try std.text.from_utf8(answer.out) {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}
+
+priv fn view_without_newline(text: str) -> Option<str> {
+    if !text.ends_with("\n") { return .None }
+    let end = text.len() - 1
+    .Some(text[0..end].clone())
+}
+
+priv fn view_full_oid(text: str) -> bool {
+    let n = text.len()
+    if n != 40 && n != 64 { return false }
+    for index in 0..n {
+        let byte = text.byte(index)
+        let digit = byte >= 48u8 && byte <= 57u8
+        let lower = byte >= 97u8 && byte <= 102u8
+        if !digit && !lower { return false }
+    }
+    true
+}
+
+priv fn view_head(git: ViewGit, where: str) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let text = view_git_text(git, where, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], VIEW_META_LIMIT) ?? return .None
+    let .Some(oid) = view_without_newline(text) else { return .None }
+    if !view_full_oid(oid.clone()) { return .None }
+    .Some(oid)
+}
+
+priv fn view_object_is_commit(git: ViewGit, where: str, oid: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if !view_full_oid(oid.clone()) { return false }
+    let .Some(kind) = view_git_text(git, where.clone(), ["cat-file", "-t", oid.clone()], 64u64) else { return false }
+    if kind != "commit\n" { return false }
+    let .Some(resolved) = view_git_text(git, where, ["rev-parse", "--verify", "--end-of-options", "${oid}^{commit}"], VIEW_META_LIMIT) else {
+        return false
+    }
+    let .Some(line) = view_without_newline(resolved) else { return false }
+    std.text.ascii_lower_str(line) == oid
+}
+
+// ---------------------------------------------------------------------------------------------
+// Checkout identity proof
+// ---------------------------------------------------------------------------------------------
+
+priv fn view_verify_checkout(tree: host_blood.toolkits.workspace.ViewRoot, git: ViewGit) -> Option<CheckoutStamp> needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock,
+} {
+    let root = tree.root.clone()
+    let common = tree.common_dir.clone()
+    if !std.path.is_abs(root.clone()) || !std.path.is_abs(common.clone()) { return .None }
+    let resolved_root = std.path.resolve(root.clone()) ?? return .None
+    if resolved_root != root { return .None }
+    let resolved_common = std.path.resolve(common.clone()) ?? return .None
+    if resolved_common != common { return .None }
+    let root_stat = std.sys.Fs.lstat(root.clone()) ?? return .None
+    if root_stat.kind != .Dir { return .None }
+    let common_stat = std.sys.Fs.lstat(common.clone()) ?? return .None
+    if common_stat.kind != .Dir { return .None }
+    let marker = std.sys.Fs.lstat(std.path.join(root.clone(), ".git")) ?? return .None
+    if marker.kind != .Dir && marker.kind != .File { return .None }
+    let top_text = view_git_text(git, root.clone(), ["rev-parse", "--path-format=absolute", "--show-toplevel"], 4096u64) ?? return .None
+    let .Some(top_line) = view_without_newline(top_text) else { return .None }
+    let top = std.path.resolve(top_line) ?? return .None
+    if top != root { return .None }
+    let common_text = view_git_text(git, root.clone(), ["rev-parse", "--path-format=absolute", "--git-common-dir"], 4096u64) ?? return .None
+    let .Some(common_line) = view_without_newline(common_text) else { return .None }
+    let current_common = std.path.resolve(common_line) ?? return .None
+    if current_common != common { return .None }
+    .Some(CheckoutStamp {
+        root_dev: root_stat.dev,
+        root_ino: root_stat.inode,
+        root_hi: root_stat.inode_hi,
+        common_dev: common_stat.dev,
+        common_ino: common_stat.inode,
+        common_hi: common_stat.inode_hi,
+    })
+}
+
+priv fn view_same_checkout(tree: host_blood.toolkits.workspace.ViewRoot, git: ViewGit, before: CheckoutStamp) -> bool needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock,
+} {
+    let .Some(after) = view_verify_checkout(tree, git) else { return false }
+    after.root_dev == before.root_dev
+        && after.root_ino == before.root_ino
+        && after.root_hi == before.root_hi
+        && after.common_dev == before.common_dev
+        && after.common_ino == before.common_ino
+        && after.common_hi == before.common_hi
+}
+
+// ---------------------------------------------------------------------------------------------
+// Paths and filesystem reads
+// ---------------------------------------------------------------------------------------------
+
+priv fn view_is_control(scalar: u32) -> bool {
+    scalar < 32u32 || (scalar >= 127u32 && scalar <= 159u32)
+}
+
+priv fn view_valid_path(path: str) -> bool {
+    if path.is_empty() || path.len() > VIEW_MAX_PATH { return false }
+    for scalar in path.chars() {
+        if view_is_control(scalar) { return false }
+    }
+    for index in 0..path.len() {
+        if path.byte(index) == 92u8 { return false }
+    }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." || std.text.eq_ignore_ascii_case(part, ".git") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn view_valid_change_path(raw: [u8]) -> bool {
+    if raw.len() == 0 || raw.len() > VIEW_MAX_PATH { return false }
+    if raw[0] == 47u8 { return false }
+    let start = 0u64
+    for index in 0..raw.len() {
+        if raw[index] == 0u8 { return false }
+        if raw[index] == 47u8 {
+            if view_bytes_str(raw[start..index], ".") || view_bytes_str(raw[start..index], "..") {
+                return false
+            }
+            start = index + 1u64
+        }
+    }
+    if view_bytes_str(raw[start..raw.len()], ".") || view_bytes_str(raw[start..raw.len()], "..") {
+        return false
+    }
+    true
+}
+
+priv fn view_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for index in 0..a.len() {
+        if a[index] != b[index] { return false }
+    }
+    true
+}
+
+priv fn view_bytes_str(a: [u8], b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for index in 0..a.len() {
+        if a[index] != b.byte(index) { return false }
+    }
+    true
+}
+
+priv fn view_copy_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for index in 0..data.len() {
+        out.push(data[index])
+    }
+    out
+}
+
+priv fn view_contains_nul(data: [u8]) -> bool {
+    for index in 0..data.len() {
+        if data[index] == 0u8 { return true }
+    }
+    false
+}
+
+priv fn view_text_of(bytes: [u8]) -> Option<str> {
+    if view_contains_nul(bytes) { return .None }
+    match try std.text.from_utf8_slice(bytes) {
+        .Ok(text) => .Some(text.clone()),
+        .Err(_) => .None,
+    }
+}
+
+/// `lstat` each component beneath a canonical root without following any symbolic link.
+priv fn view_lstat_beneath(root: str, path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let parts = path.split("/")
+    if parts.is_empty() { return .None }
+    let current = root.clone()
+    for index in 0..parts.len() {
+        current = std.path.join(current, parts[index].clone())
+        let stat = std.sys.Fs.lstat(current.clone()) ?? return .None
+        if stat.kind is .Symlink { return .None }
+        if index + 1u64 < parts.len() && stat.kind != .Dir { return .None }
+        if index + 1u64 == parts.len() { return .Some(stat) }
+    }
+    .None
+}
+
+priv fn view_same_stamp(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.kind == b.kind
+        && a.len == b.len
+        && a.dev == b.dev
+        && a.inode == b.inode
+        && a.inode_hi == b.inode_hi
+        && a.mode == b.mode
+        && a.modified == b.modified
+        && a.changed == b.changed
+}
+
+priv fn view_preview_live(root: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let before = view_lstat_beneath(root.clone(), path.clone()) ?? return .None
+    if before.kind != .File { return .None }
+    if before.len > VIEW_SOURCE_BYTES { return .None }
+    let full = std.path.join(root.clone(), path.clone())
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(full, VIEW_SOURCE_BYTES) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if bytes.len() > VIEW_SOURCE_BYTES { return .None }
+    let .Some(after) = view_lstat_beneath(root, path) else { return .None }
+    if !view_same_stamp(before, after) { return .None }
+    view_text_of(bytes.view_of())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live and committed file listings / previews
+// ---------------------------------------------------------------------------------------------
+
+priv fn view_find_nul(data: [u8], from: u64) -> Option<u64> {
+    for index in from..data.len() {
+        if data[index] == 0u8 { return .Some(index) }
+    }
+    .None
+}
+
+priv fn view_list_live(git: ViewGit, root: str) -> Option<host_blood.toolkits.workspace.FileListing> needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock,
+} {
+    let args: Vec<str> = ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]
+    let answer = view_run(git, root.clone(), args.view_of(), VIEW_LIST_BYTES) ?? return .None
+    if !answer.ok && !answer.truncated { return .None }
+    let incomplete = answer.truncated
+    let paths: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let offset = 0u64
+    let data = answer.out.view_of()
+    loop {
+        if offset >= data.len() { break }
+        let .Some(end) = view_find_nul(data, offset) else {
+            incomplete = true
+            break
+        }
+        let raw = data[offset..end]
+        offset = end + 1u64
+        let .Some(text) = view_text_of(raw) else {
+            incomplete = true
+            continue
+        }
+        if !view_valid_path(text.clone()) {
+            incomplete = true
+            continue
+        }
+        let .Some(stat) = view_lstat_beneath(root, text) else { continue }
+        if stat.kind != .File { continue }
+        if paths.len() >= VIEW_LIST_ENTRIES && !seen.contains(text.clone()) {
+            incomplete = true
+            break
+        }
+        if seen.insert(text.clone()) {
+            paths.push(text)
+        }
+    }
+    paths.sort()
+    .Some(host_blood.toolkits.workspace.FileListing { paths: paths, incomplete: incomplete })
+}
+
+priv fn view_regular_mode(mode: [u8]) -> bool {
+    view_bytes_str(mode, "100644") || view_bytes_str(mode, "100755")
+}
+
+priv fn view_list_commit(git: ViewGit, where: str, commit: str) -> Option<host_blood.toolkits.workspace.FileListing> needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock,
+} {
+    let args: Vec<str> = ["ls-tree", "-r", "-z", "--full-tree", commit.clone()]
+    let answer = view_run(git, where, args.view_of(), VIEW_LIST_BYTES) ?? return .None
+    if !answer.ok && !answer.truncated { return .None }
+    let incomplete = answer.truncated
+    let paths: Vec<str> = []
+    let offset = 0u64
+    let data = answer.out.view_of()
+    loop {
+        if offset >= data.len() { break }
+        let .Some(end) = view_find_nul(data, offset) else {
+            incomplete = true
+            break
+        }
+        let record = data[offset..end]
+        offset = end + 1u64
+        let .Some(entry) = view_parse_tree_record(record) else {
+            incomplete = true
+            continue
+        }
+        if entry.kind != "blob" || !view_regular_mode(entry.mode_bytes.view_of()) {
+            continue
+        }
+        let .Some(text) = view_text_of(entry.path_raw.view_of()) else {
+            incomplete = true
+            continue
+        }
+        if !view_valid_path(text.clone()) {
+            incomplete = true
+            continue
+        }
+        if paths.len() >= VIEW_LIST_ENTRIES {
+            incomplete = true
+            break
+        }
+        paths.push(text)
+    }
+    paths.sort()
+    .Some(host_blood.toolkits.workspace.FileListing { paths: paths, incomplete: incomplete })
+}
+
+priv struct TreeRecord {
+    pub mode_bytes: Vec<u8>,
+    pub kind: str,
+    pub oid: str,
+    pub path_raw: Vec<u8>,
+}
+
+priv fn view_parse_tree_record(record: [u8]) -> Option<TreeRecord> {
+    let tab = 0u64
+    let found_tab = false
+    for index in 0..record.len() {
+        if record[index] == 9u8 {
+            tab = index
+            found_tab = true
+            break
+        }
+    }
+    if !found_tab { return .None }
+    let tokens = view_split_bytes(record[0..tab], 32u8)
+    if tokens.len() != 3 { return .None }
+    let kind = match try std.text.from_utf8_slice(tokens[1].view_of()) {
+        .Ok(text) => text.clone(),
+        .Err(_) => return .None,
+    }
+    let oid = match try std.text.from_utf8_slice(tokens[2].view_of()) {
+        .Ok(text) => text.clone(),
+        .Err(_) => return .None,
+    }
+    if !view_full_oid(oid.clone()) { return .None }
+    let path_raw = view_copy_bytes(record[tab + 1u64..record.len()])
+    if path_raw.len() == 0 { return .None }
+    .Some(TreeRecord {
+        mode_bytes: tokens[0].clone(),
+        kind: kind,
+        oid: oid,
+        path_raw: path_raw,
+    })
+}
+
+priv fn view_split_bytes(data: [u8], sep: u8) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let start = 0u64
+    for index in 0..data.len() {
+        if data[index] == sep {
+            out.push(view_copy_bytes(data[start..index]))
+            start = index + 1u64
+        }
+    }
+    out.push(view_copy_bytes(data[start..data.len()]))
+    out
+}
+
+priv fn view_commit_entry(git: ViewGit, where: str, commit: str, path: str) -> Option<TreeRecord> needs {
+    std.sys.Process, std.sys.Clock,
+} {
+    let args: Vec<str> = ["ls-tree", "-z", "--full-tree", commit.clone(), "--", path.clone()]
+    let answer = view_run(git, where, args.view_of(), VIEW_META_LIMIT) ?? return .None
+    if !answer.ok || answer.truncated { return .None }
+    let data = answer.out.view_of()
+    let .Some(end) = view_find_nul(data, 0u64) else { return .None }
+    let .Some(entry) = view_parse_tree_record(data[0..end]) else { return .None }
+    if !view_bytes_str(entry.path_raw.view_of(), path) { return .None }
+    .Some(entry)
+}
+
+priv fn view_preview_commit(git: ViewGit, where: str, commit: str, path: str) -> Option<str> needs {
+    std.sys.Process, std.sys.Clock,
+} {
+    let entry = view_commit_entry(git, where.clone(), commit, path)?
+    if entry.kind != "blob" || !view_regular_mode(entry.mode_bytes.view_of()) { return .None }
+    let size_text = view_git_text(git, where.clone(), ["cat-file", "-s", entry.oid.clone()], 64u64) ?? return .None
+    let .Some(size_line) = view_without_newline(size_text) else { return .None }
+    let size = std.num.parse_u64(size_line) ?? return .None
+    if size > VIEW_SOURCE_BYTES { return .None }
+    let args: Vec<str> = ["cat-file", "blob", entry.oid]
+    let answer = view_run(git, where, args.view_of(), VIEW_SOURCE_BYTES + 1u64) ?? return .None
+    if !answer.ok || answer.truncated { return .None }
+    if answer.out.len() != size { return .None }
+    view_text_of(answer.out.view_of())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Git change listings, observations and patch rendering
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum DiffRange {
+    Integrated,
+    Staged,
+    Unstaged,
+    Untracked,
+}
+
+priv struct Observation {
+    pub present: bool,
+    pub has_sample: bool,
+    pub len: u64,
+    pub mode: u16,
+    pub sample: Vec<u8>,
+}
+
+priv struct DiffEntry {
+    pub kind: str,
+    pub special: bool,
+    pub path: str,
+    pub path_raw: Vec<u8>,
+    pub path_utf8: Option<str>,
+    pub path_hex: str,
+    pub observed: Observation,
+}
+
+priv struct DiffListing {
+    pub entries: Vec<DiffEntry>,
+    pub incomplete: bool,
+}
+
+@derive(Copy)
+priv struct RenderBudget {
+    pub entries: u64,
+    pub patch_per_file: u64,
+    pub patch_total: u64,
+}
+
+priv fn view_observation_none() -> Observation {
+    Observation { present: false, has_sample: false, len: 0u64, mode: 0u16, sample: [] }
+}
+
+priv fn view_diff_base_args(patch: bool) -> Vec<str> {
+    let args: Vec<str> = [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--no-relative",
+        "--no-color",
+        "--ignore-submodules=dirty",
+        "--submodule=short",
+        "-z",
+    ]
+    if patch {
+        args.push("--numstat")
+        args.push("--patch")
+    } else {
+        args.push("--raw")
+        args.push("--no-abbrev")
+    }
+    args
+}
+
+priv fn view_diff_args(range: DiffRange, patch: bool, base: str, head: str) -> Vec<str> {
+    let args = view_diff_base_args(patch)
+    match range {
+        .Integrated => {
+            args.push(base.clone())
+            args.push(head.clone())
+        },
+        .Staged => {
+            args.push("--cached")
+            args.push(head.clone())
+        },
+        .Unstaged => (),
+        .Untracked => (),
+    }
+    args.push("--")
+    args
+}
+
+priv fn view_raw_order(a: [u8], b: [u8]) -> Ordering {
+    let left = a.len()
+    let right = b.len()
+    let count = std.num.min(left, right)
+    for index in 0..count {
+        if a[index] < b[index] { return .Less }
+        if a[index] > b[index] { return .Greater }
+    }
+    if left < right { return .Less }
+    if left > right { return .Greater }
+    .Equal
+}
+
+priv fn view_kind_from_status(status: u8) -> str {
+    match status {
+        65u8 => "added",
+        77u8 => "modified",
+        68u8 => "deleted",
+        84u8 => "type_changed",
+        85u8 => "unmerged",
+        _ => "other",
+    }
+}
+
+priv fn view_capture_listing(git: ViewGit, where: str, range: DiffRange, base: str, head: str) -> Option<DiffListing> needs {
+    std.sys.Process, std.sys.Clock,
+} {
+    let args = if range is .Untracked {
+        let untracked: Vec<str> = ["ls-files", "-z", "--others", "--exclude-standard", "--"]
+        untracked
+    } else {
+        view_diff_args(range, false, base, head)
+    }
+    let answer = view_run(git, where, args.view_of(), VIEW_DIFF_LIST_BYTES) ?? return .None
+    if !answer.ok && !answer.truncated { return .None }
+    let incomplete = answer.truncated
+    let entries: Vec<DiffEntry> = []
+    let offset = 0u64
+    let data = answer.out.view_of()
+    loop {
+        if offset >= data.len() { break }
+        if range is .Untracked {
+            if entries.len() >= VIEW_MAX_FILES {
+                incomplete = true
+                break
+            }
+            let .Some(end) = view_find_nul(data, offset) else {
+                incomplete = true
+                break
+            }
+            let raw = data[offset..end]
+            offset = end + 1u64
+            if raw.len() > VIEW_MAX_PATH {
+                incomplete = true
+                continue
+            }
+            if !view_valid_change_path(raw) { return .None }
+            let utf8: Option<str> = match try std.text.from_utf8_slice(raw) {
+                .Ok(text) => .Some(text.clone()),
+                .Err(_) => .None,
+            }
+            let path = match utf8 {
+                .Some(text) => text.clone(),
+                .None => std.text.from_utf8_lossy(raw),
+            }
+            entries.push(DiffEntry {
+                kind: "added",
+                special: false,
+                path: path,
+                path_raw: view_copy_bytes(raw),
+                path_utf8: utf8,
+                path_hex: workspace_path_hex(raw),
+                observed: view_observation_none(),
+            })
+        } else {
+            if entries.len() >= VIEW_MAX_FILES {
+                incomplete = true
+                break
+            }
+            let .Some(header_end) = view_find_nul(data, offset) else {
+                if answer.truncated { incomplete = true; break }
+                return .None
+            }
+            let header = data[offset..header_end]
+            offset = header_end + 1u64
+            let .Some(parsed) = view_parse_raw_header(header) else { return .None }
+            let .Some(name_end) = view_find_nul(data, offset) else {
+                if answer.truncated { incomplete = true; break }
+                return .None
+            }
+            let raw = data[offset..name_end]
+            offset = name_end + 1u64
+            if raw.len() > VIEW_MAX_PATH {
+                incomplete = true
+                continue
+            }
+            if !view_valid_change_path(raw) { return .None }
+            let utf8: Option<str> = match try std.text.from_utf8_slice(raw) {
+                .Ok(text) => .Some(text.clone()),
+                .Err(_) => .None,
+            }
+            let path = match utf8 {
+                .Some(text) => text.clone(),
+                .None => std.text.from_utf8_lossy(raw),
+            }
+            let entry = DiffEntry {
+                kind: parsed.kind,
+                special: parsed.special,
+                path: path,
+                path_raw: view_copy_bytes(raw),
+                path_utf8: utf8,
+                path_hex: workspace_path_hex(raw),
+                observed: view_observation_none(),
+            }
+            let found = false
+            for index in 0..entries.len() {
+                if view_bytes_eq(entries[index].path_raw.view_of(), raw) {
+                    found = true
+                    if entries[index].kind != "unmerged" {
+                        entries[index] = entry.clone()
+                    }
+                    break
+                }
+            }
+            if !found {
+                entries.push(entry)
+            }
+        }
+    }
+    entries.sort_by { a, b => view_raw_order(a.path_raw.view_of(), b.path_raw.view_of()) }
+    .Some(DiffListing { entries: entries, incomplete: incomplete })
+}
+
+priv struct RawHeader {
+    pub kind: str,
+    pub special: bool,
+}
+
+priv fn view_parse_raw_header(header: [u8]) -> Option<RawHeader> {
+    if header.len() < 2 || header[0] != 58u8 { return .None }
+    let tokens = view_split_bytes(header[1..header.len()], 32u8)
+    if tokens.len() < 5 { return .None }
+    let status_token = tokens[4]
+    if status_token.len() == 0 { return .None }
+    let kind = view_kind_from_status(status_token[0])
+    let special = view_bytes_str(tokens[0].view_of(), "160000")
+        || view_bytes_str(tokens[1].view_of(), "160000")
+        || view_bytes_str(tokens[0].view_of(), "120000")
+        || view_bytes_str(tokens[1].view_of(), "120000")
+        || kind == "unmerged"
+        || kind == "other"
+    .Some(RawHeader { kind: kind, special: special })
+}
+
+priv fn view_observe_untracked(root: str, mut listing: DiffListing, mut budget: u64) -> Option<()> needs { std.sys.Fs } {
+    for index in 0..listing.entries.len() {
+        let entry_raw = listing.entries[index].path_raw.clone()
+        let entry_utf8 = listing.entries[index].path_utf8.clone()
+        let observed = match entry_utf8 {
+            .Some(path) => view_observe_path(root, path, mut budget)?,
+            .None => view_observe_raw(root, entry_raw, mut budget)?,
+        }
+        listing.entries[index].observed = observed
+    }
+    .Some(())
+}
+
+priv fn view_observe_path(root: str, path: str, mut budget: u64) -> Option<Observation> needs { std.sys.Fs } {
+    let .Some(before) = view_lstat_beneath(root.clone(), path.clone()) else {
+        return .Some(view_observation_none())
+    }
+    if before.kind != .File {
+        return .Some(Observation { present: true, has_sample: false, len: before.len, mode: before.mode, sample: [] })
+    }
+    if budget == 0u64 && before.len != 0u64 {
+        return .Some(Observation { present: true, has_sample: false, len: before.len, mode: before.mode, sample: [] })
+    }
+    let cap = std.num.min(budget, VIEW_SAMPLE_PER_FILE)
+    let sample: Vec<u8> = []
+    if before.len <= cap {
+        if before.len == 0u64 {
+            sample = []
+        } else {
+            let full = std.path.join(root.clone(), path.clone())
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(full, cap) catch {
+                std.sys.IoError { .. } => return .Some(Observation { present: true, has_sample: false, len: before.len, mode: before.mode, sample: [] }),
+            }
+            sample = bytes.into_vec()
+        }
+    } else {
+        let full = std.path.join(root.clone(), path.clone())
+        let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(full), .ReadNonBlockNoFollow) catch {
+            std.sys.IoError { .. } => return .Some(Observation { present: true, has_sample: false, len: before.len, mode: before.mode, sample: [] }),
+        }
+        let bytes = std.sys.Fs.read_exact_at(fd, 0u64, cap) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Fs.close_quiet(move fd)
+                return .Some(Observation { present: true, has_sample: false, len: before.len, mode: before.mode, sample: [] })
+            },
+        }
+        std.sys.Fs.close_quiet(move fd)
+        sample = bytes
+    }
+    let .Some(after) = view_lstat_beneath(root, path) else { return .None }
+    if !view_same_stamp(before, after) { return .None }
+    budget -= sample.len()
+    .Some(Observation { present: true, has_sample: true, len: before.len, mode: before.mode, sample: sample })
+}
+
+priv fn view_observe_raw(root: str, raw: [u8], mut budget: u64) -> Option<Observation> needs { std.sys.Fs } {
+    if budget == 0u64 {
+        return .Some(Observation { present: true, has_sample: false, len: 0u64, mode: 33188u16, sample: [] })
+    }
+    let cap = std.num.min(budget, VIEW_SAMPLE_PER_FILE)
+    let full = view_os_path(root, raw)
+    let fd = std.sys.Fs.open_os(full, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => return .Some(view_observation_none()),
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, cap) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Some(Observation { present: true, has_sample: false, len: 0u64, mode: 33188u16, sample: [] })
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let sample = bytes.into_vec()
+    budget -= sample.len()
+    .Some(Observation { present: true, has_sample: true, len: sample.len(), mode: 33188u16, sample: sample })
+}
+
+priv fn view_os_path(root: str, raw: [u8]) -> std.path.OsPath {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(root)
+    bytes.push_byte(47u8)
+    bytes.push_bytes(raw)
+    std.path.OsPath.from_owned_bytes(move bytes)
+}
+
+priv fn view_text_prefix(bytes: [u8], clipped: bool) -> Option<str> {
+    match try std.text.from_utf8_slice(bytes) {
+        .Ok(text) => .Some(text.clone()),
+        .Err(_) => {
+            if !clipped { return .None }
+            let end = bytes.len()
+            while end > 0u64 {
+                let trimmed = end - 1u64
+                match try std.text.from_utf8_slice(bytes[0..trimmed]) {
+                    .Ok(text) => return .Some(text.clone()),
+                    .Err(_) => (),
+                }
+                end = trimmed
+            }
+            .Some("")
+        },
+    }
+}
+
+priv fn view_bounded_text(text: str, clipped: bool, limit: u64) -> host_blood.toolkits.workspace.ChangeContent {
+    let cut = std.num.min(limit, text.len())
+    let end = text.floor_char_boundary(cut)
+    let patch = text[0..end].clone()
+    host_blood.toolkits.workspace.ChangeContent {
+        kind: "text",
+        patch: .Some(patch),
+        truncated: .Some(clipped || end < text.len()),
+    }
+}
+
+priv fn view_unavailable_content() -> host_blood.toolkits.workspace.ChangeContent {
+    host_blood.toolkits.workspace.ChangeContent { kind: "unavailable", patch: .None, truncated: .None }
+}
+
+priv fn view_binary_content() -> host_blood.toolkits.workspace.ChangeContent {
+    host_blood.toolkits.workspace.ChangeContent { kind: "binary", patch: .None, truncated: .None }
+}
+
+priv fn view_quote_path(raw: [u8]) -> str {
+    let name = ""
+    for index in 0..raw.len() {
+        let byte = raw[index]
+        if byte == 34u8 {
+            name.push("\\\"")
+        } else if byte == 92u8 {
+            name.push("\\\\")
+        } else if byte >= 32u8 && byte <= 126u8 {
+            std.text.push_scalar(mut name, byte.to_u32())
+        } else {
+            name.push("\\")
+            let hundreds = (byte / 64u8).to_u32() + 48u32
+            let tens = ((byte / 8u8) % 8u8).to_u32() + 48u32
+            let ones = (byte % 8u8).to_u32() + 48u32
+            std.text.push_scalar(mut name, hundreds)
+            std.text.push_scalar(mut name, tens)
+            std.text.push_scalar(mut name, ones)
+        }
+    }
+    name
+}
+
+priv fn view_line_count(text: str) -> u64 {
+    let count = 0u64
+    for index in 0..text.len() {
+        if text.byte(index) == 10u8 { count += 1u64 }
+    }
+    if text.len() > 0 && text.byte(text.len() - 1u64) != 10u8 {
+        count += 1u64
+    }
+    count
+}
+
+priv fn view_patch_addition(observed: Observation, path_raw: [u8], limit: u64) -> host_blood.toolkits.workspace.ChangeContent {
+    if !observed.present || !observed.has_sample {
+        return view_unavailable_content()
+    }
+    if view_contains_nul(observed.sample.view_of()) {
+        return view_binary_content()
+    }
+    let clipped = observed.len > observed.sample.len()
+    let .Some(text) = view_text_prefix(observed.sample.view_of(), clipped) else {
+        return view_binary_content()
+    }
+    let name = view_quote_path(path_raw)
+    let mode = if (observed.mode & 0o111) == 0u16 { "100644" } else { "100755" }
+    let patch = "diff --git \"a/${name}\" \"b/${name}\"\nnew file mode ${mode}\n"
+    if !text.is_empty() {
+        let lines = view_line_count(text.clone())
+        patch.push("--- /dev/null\n+++ \"b/${name}\"\n@@ -0,0 +1,${lines} @@\n")
+        let start = 0u64
+        while start < text.len() {
+            let next = text.len()
+            for scan in start..text.len() {
+                if text.byte(scan) == 10u8 {
+                    next = scan
+                    break
+                }
+            }
+            let end = if next < text.len() { next + 1u64 } else { text.len() }
+            if patch.len() > limit { break }
+            patch.push("+")
+            patch.push(text[start..end].clone())
+            start = end
+        }
+        if !clipped && !text.ends_with("\n") {
+            patch.push("\n\\ No newline at end of file\n")
+        }
+    }
+    view_bounded_text(patch, clipped, limit)
+}
+
+priv fn view_find_byte(data: [u8], needle: u8, from: u64) -> Option<u64> {
+    for index in from..data.len() {
+        if data[index] == needle { return .Some(index) }
+    }
+    .None
+}
+
+priv fn view_raw_bytes_of_str(text: str) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    bytes
+}
+
+priv fn view_raw_env() -> Option<std.sys.EnvMap> {
+    let pairs: Vec<(str, str)> = []
+    for entry in view_git_env() {
+        let at = entry.len()
+        for index in 0..entry.len() {
+            if entry.byte(index) == 61u8 {
+                at = index
+                break
+            }
+        }
+        if at < entry.len() {
+            pairs.push((entry[0..at].clone(), entry[at + 1u64..entry.len()].clone()))
+        }
+    }
+    let env = std.sys.EnvMap.from(pairs.view_of()) catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(env)
+}
+
+priv fn view_run_raw(git: ViewGit, where: str, args: [str], extra_raw: Vec<u8>, limit: u64) -> Option<GitAnswer> needs {
+    std.sys.Process, std.sys.Clock, std.sys.Env,
+} {
+    let elapsed = std.sys.Clock.now() - git.started
+    if elapsed >= VIEW_GIT_TIMEOUT_NS { return .None }
+    let .Some(env) = view_raw_env() else { return .None }
+    let argv: Vec<std.bytes.Bytes> = []
+    argv.push(view_raw_bytes_of_str(git.program.clone()))
+    let guards: Vec<str> = [
+        "--no-pager", "--no-lazy-fetch", "--no-replace-objects",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "core.fsmonitor=false",
+        "-c", "protocol.allow=never",
+        "-c", "maintenance.auto=false",
+        "-c", "gc.auto=0",
+        "-c", "submodule.recurse=false",
+        "-c", "core.untrackedCache=false",
+        "-c", "core.splitIndex=false",
+        "-c", "core.attributesFile=/dev/null",
+        "-c", "core.excludesFile=/dev/null",
+        "-c", "core.quotePath=true",
+        "-C", where.clone(),
+    ]
+    for guard in guards {
+        argv.push(view_raw_bytes_of_str(guard))
+    }
+    for index in 0..args.len() {
+        argv.push(view_raw_bytes_of_str(args[index].clone()))
+    }
+    let raw_arg = view_raw_bytes_of_str("")
+    raw_arg.push_bytes(extra_raw)
+    argv.push(raw_arg)
+    let cmd = std.sys.RawCommand.new(move argv)
+    cmd.env = .Some(env)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Inherit,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_stdout_raw(cmd, opts) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let bytes = std.bytes.Bytes.with_capacity(4096)
+    let deadline = std.sys.Clock.now() + (VIEW_GIT_TIMEOUT_NS - elapsed)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            std.sys.ReadPipeChild.abort(move child)
+            return .None
+        }
+        let read = std.sys.ReadPipeChild.read_within(mut child, mut bytes, deadline - now) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            std.sys.IoError { .. } => {
+                std.sys.ReadPipeChild.abort(move child)
+                return .None
+            },
+        }
+        if read == 0 { break }
+        if bytes.len() > limit {
+            let data = bytes.view_of()
+            let out = view_copy_bytes(data[0..limit])
+            std.sys.ReadPipeChild.abort(move child)
+            return .Some(GitAnswer { ok: false, out: out, truncated: true })
+        }
+    }
+    let exit = std.sys.ReadPipeChild.close(move child) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let ok = match exit {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    .Some(GitAnswer { ok: ok, out: bytes.into_vec(), truncated: false })
+}
+
+priv fn view_patch_diff(git: ViewGit, where: str, range: DiffRange, base: str, head: str, entry: DiffEntry, limit: u64) -> host_blood.toolkits.workspace.ChangeContent needs {
+    std.sys.Process, std.sys.Clock, std.sys.Env,
+} {
+    let path_opt = entry.path_utf8.clone()
+    let args = view_diff_args(range, true, base, head)
+    let cap = limit + entry.path_raw.len() + 128u64
+    let answer = match path_opt {
+        .Some(path) => {
+            args.push(path)
+            view_run(git, where, args.view_of(), cap) ?? return view_unavailable_content()
+        },
+        .None => view_run_raw(git, where, args.view_of(), entry.path_raw.clone(), cap) ?? return view_unavailable_content(),
+    }
+    if !answer.ok && !answer.truncated { return view_unavailable_content() }
+    let data = answer.out.view_of()
+    let .Some(end) = view_find_nul(data, 0u64) else { return view_unavailable_content() }
+    let record = data[0..end]
+    let .Some(tab1) = view_find_byte(record, 9u8, 0u64) else { return view_unavailable_content() }
+    let .Some(tab2) = view_find_byte(record, 9u8, tab1 + 1u64) else { return view_unavailable_content() }
+    let added = record[0..tab1]
+    let removed = record[tab1 + 1u64..tab2]
+    let name = record[tab2 + 1u64..record.len()]
+    if !view_bytes_eq(name, entry.path_raw.view_of()) { return view_unavailable_content() }
+    if view_bytes_str(added, "-") || view_bytes_str(removed, "-") {
+        return view_binary_content()
+    }
+    if end + 1u64 >= data.len() || data[end + 1u64] != 0u8 {
+        return view_unavailable_content()
+    }
+    let patch_start = end + 2u64
+    if patch_start > data.len() { return view_unavailable_content() }
+    let patch = data[patch_start..data.len()]
+    if patch.len() == 0 || view_contains_nul(patch) {
+        return view_unavailable_content()
+    }
+    match view_text_prefix(patch, answer.truncated) {
+        .Some(text) => view_bounded_text(text, answer.truncated, limit),
+        .None => view_binary_content(),
+    }
+}
+
+priv fn view_render_listing(git: ViewGit, where: str, listing: DiffListing, range: DiffRange, base: str, head: str, mut budget: RenderBudget) -> Option<host_blood.toolkits.workspace.ChangeSection> needs {
+    std.sys.Process, std.sys.Clock, std.sys.Env,
+} {
+    let count = listing.entries.len()
+    let take = std.num.min(count, budget.entries)
+    let incomplete = listing.incomplete || count > budget.entries
+    let entries: Vec<host_blood.toolkits.workspace.FileChange> = []
+    for index in 0..take {
+        let entry = listing.entries[index].clone()
+        let cap = std.num.min(budget.patch_per_file, budget.patch_total)
+        let content = if entry.special {
+            view_unavailable_content()
+        } else if range is .Untracked {
+            view_patch_addition(entry.observed, entry.path_raw.view_of(), cap)
+        } else {
+            view_patch_diff(git, where, range, base, head, entry, cap)
+        }
+        let text_len = match content.patch {
+            .Some(value) => value.len(),
+            .None => 0u64,
+        }
+        budget.patch_total -= text_len
+        entries.push(host_blood.toolkits.workspace.FileChange {
+            path: entry.path.clone(),
+            path_hex: entry.path_hex.clone(),
+            kind: entry.kind.clone(),
+            content: content,
+        })
+    }
+    budget.entries -= take
+    .Some(host_blood.toolkits.workspace.ChangeSection { entries: entries, incomplete: incomplete })
+}
+
+priv fn view_empty_section() -> host_blood.toolkits.workspace.ChangeSection {
+    host_blood.toolkits.workspace.ChangeSection { entries: [], incomplete: false }
+}
+
+priv fn view_changes_live(git: ViewGit, tree: host_blood.toolkits.workspace.ViewRoot) -> Option<host_blood.toolkits.workspace.GitChanges> needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env,
+} {
+    let root = tree.root.clone()
+    let .Some(stamp) = view_verify_checkout(tree, git) else { return .None }
+    let .Some(head) = view_head(git, root.clone()) else { return .None }
+    let base = match tree.base_commit.clone() {
+        .Some(value) => value,
+        .None => head.clone(),
+    }
+    if !view_object_is_commit(git, root.clone(), base.clone()) { return .None }
+    if !view_object_is_commit(git, root.clone(), head.clone()) { return .None }
+    let .Some(integrated_list) = view_capture_listing(git, root.clone(), DiffRange.Integrated, base.clone(), head.clone()) else { return .None }
+    let .Some(staged_list) = view_capture_listing(git, root.clone(), DiffRange.Staged, base.clone(), head.clone()) else { return .None }
+    let .Some(unstaged_list) = view_capture_listing(git, root.clone(), DiffRange.Unstaged, base.clone(), head.clone()) else { return .None }
+    let .Some(untracked_list) = view_capture_listing(git, root.clone(), DiffRange.Untracked, base.clone(), head.clone()) else { return .None }
+    let sample_budget = VIEW_SAMPLE_TOTAL
+    let _ = view_observe_untracked(root, mut untracked_list, mut sample_budget)?
+    let untracked_list = untracked_list.clone()
+    let budget = RenderBudget {
+        entries: VIEW_MAX_ENTRIES,
+        patch_per_file: VIEW_MAX_PATCH,
+        patch_total: VIEW_MAX_TOTAL_PATCH,
+    }
+    let .Some(integrated) = view_render_listing(git, root.clone(), integrated_list, DiffRange.Integrated, base.clone(), head.clone(), mut budget) else { return .None }
+    let .Some(staged) = view_render_listing(git, root.clone(), staged_list, DiffRange.Staged, base.clone(), head.clone(), mut budget) else { return .None }
+    let .Some(unstaged) = view_render_listing(git, root.clone(), unstaged_list, DiffRange.Unstaged, base.clone(), head.clone(), mut budget) else { return .None }
+    let .Some(untracked) = view_render_listing(git, root.clone(), untracked_list, DiffRange.Untracked, base.clone(), head.clone(), mut budget) else { return .None }
+    if !view_same_checkout(tree, git, stamp) { return .None }
+    let .Some(after_head) = view_head(git, root) else { return .None }
+    if after_head != head { return .None }
+    .Some(host_blood.toolkits.workspace.GitChanges {
+        base_commit: base.clone(),
+        head_commit: head,
+        integrated: integrated,
+        staged: staged,
+        unstaged: unstaged,
+        untracked: untracked,
+    })
+}
+
+priv fn view_changes_commit(git: ViewGit, tree: host_blood.toolkits.workspace.ViewRoot, base: str, head: str) -> Option<host_blood.toolkits.workspace.GitChanges> needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env,
+} {
+    let root = tree.root.clone()
+    let .Some(stamp) = view_verify_checkout(tree, git) else { return .None }
+    if !view_object_is_commit(git, root.clone(), base.clone()) { return .None }
+    if !view_object_is_commit(git, root.clone(), head.clone()) { return .None }
+    let .Some(integrated_list) = view_capture_listing(git, root.clone(), DiffRange.Integrated, base.clone(), head.clone()) else { return .None }
+    let budget = RenderBudget {
+        entries: VIEW_MAX_ENTRIES,
+        patch_per_file: VIEW_MAX_PATCH,
+        patch_total: VIEW_MAX_TOTAL_PATCH,
+    }
+    let .Some(integrated) = view_render_listing(git, root, integrated_list, DiffRange.Integrated, base.clone(), head.clone(), mut budget) else { return .None }
+    if !view_same_checkout(tree, git, stamp) { return .None }
+    .Some(host_blood.toolkits.workspace.GitChanges {
+        base_commit: base.clone(),
+        head_commit: head.clone(),
+        integrated: integrated,
+        staged: view_empty_section(),
+        unstaged: view_empty_section(),
+        untracked: view_empty_section(),
+    })
+}

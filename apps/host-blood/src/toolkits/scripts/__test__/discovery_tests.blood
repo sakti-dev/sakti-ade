@@ -1,0 +1,233 @@
+namespace host_blood.toolkits.scripts
+
+priv const DISC_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+
+priv layer FakeRead(
+    paths: Vec<str>,
+    manifest: Option<str>,
+    fail_preview: bool,
+    fail_files: bool,
+): host_blood.toolkits.workspace.WorkspaceRead {
+    fn files(tree: host_blood.toolkits.workspace.ViewRoot) -> host_blood.toolkits.workspace.FileListing fails { host_blood.toolkits.workspace.ViewError } {
+        if fail_files {
+            fail host_blood.toolkits.workspace.ViewError.CheckoutUnavailable
+        }
+        host_blood.toolkits.workspace.FileListing { paths: paths.clone(), incomplete: false }
+    }
+
+    fn preview(
+        tree: host_blood.toolkits.workspace.ViewRoot,
+        path: str,
+    ) -> host_blood.toolkits.workspace.FilePreview fails { host_blood.toolkits.workspace.ViewError } {
+        if path != "package.json" {
+            fail host_blood.toolkits.workspace.ViewError.FileUnreadable
+        }
+        if fail_preview {
+            fail host_blood.toolkits.workspace.ViewError.FileUnreadable
+        }
+        match manifest {
+            .Some(source) => host_blood.toolkits.workspace.FilePreview { source: source.clone() },
+            .None => fail host_blood.toolkits.workspace.ViewError.FileUnreadable,
+        }
+    }
+
+    fn changes(tree: host_blood.toolkits.workspace.ViewRoot) -> host_blood.toolkits.workspace.GitChanges fails { host_blood.toolkits.workspace.ViewError } {
+        fail host_blood.toolkits.workspace.ViewError.CheckoutUnavailable
+    }
+}
+
+priv fn disc_tree(commit: Option<str>) -> host_blood.toolkits.workspace.ViewRoot {
+    host_blood.toolkits.workspace.ViewRoot {
+        root: "/fixture",
+        common_dir: "/fixture/.git",
+        commit: commit.clone(),
+    }
+}
+
+priv fn disc_member(tree: Option<host_blood.toolkits.workspace.ViewRoot>) -> host_blood.toolkits.workspace.WorkspaceMember {
+    host_blood.toolkits.workspace.WorkspaceMember {
+        project_id: DISC_PROJECT,
+        name: "API",
+        status: "ready",
+        tree: tree.clone(),
+    }
+}
+
+priv fn disc_live() -> host_blood.toolkits.workspace.WorkspaceMember {
+    disc_member(.Some(disc_tree(.None)))
+}
+
+priv fn disc_catalog(
+    paths: Vec<str>,
+    source: Option<str>,
+    fail_preview: bool,
+    fail_files: bool,
+    member: host_blood.toolkits.workspace.WorkspaceMember,
+) -> Result<ScriptCatalog, ScriptError> {
+    provide { FakeRead(paths, source, fail_preview, fail_files), ScriptDiscovery.Manifest } {
+        try ScriptDiscovery.catalog(member)
+    }
+}
+
+priv fn disc_resolve(
+    paths: Vec<str>,
+    source: Option<str>,
+    fail_preview: bool,
+    fail_files: bool,
+    member: host_blood.toolkits.workspace.WorkspaceMember,
+    script_id: str,
+) -> Result<RunnableScript, ScriptError> {
+    provide { FakeRead(paths, source, fail_preview, fail_files), ScriptDiscovery.Manifest } {
+        try ScriptDiscovery.resolve(member, script_id)
+    }
+}
+
+test "discovery: explicit manager wins over lockfile and scripts sort by stable ID" {
+    let paths: Vec<str> = ["package.json", "bun.lock", "pnpm-lock.yaml"]
+    let source: Option<str> = .Some(r#"{"packageManager":"pnpm@9.15.0","scripts":{"test":"vitest","build":"vite build"}}"#)
+    let catalog: ScriptCatalog = disc_catalog(paths, source, false, false, disc_live()).ok() ?? assert false
+    assert catalog.id == DISC_PROJECT
+    assert catalog.name == "API"
+    assert catalog.notice is .None
+    assert catalog.scripts.len() == 2u64
+    assert catalog.scripts[0u64].id == "${DISC_PROJECT}:build"
+    assert catalog.scripts[0u64].name == "build"
+    assert catalog.scripts[0u64].command == "pnpm run build"
+    assert catalog.scripts[1u64].id == "${DISC_PROJECT}:test"
+    assert catalog.scripts[1u64].command == "pnpm run test"
+
+    let resolved: RunnableScript = disc_resolve(
+        paths,
+        source,
+        false,
+        false,
+        disc_live(),
+        "${DISC_PROJECT}:test",
+    ).ok() ?? assert false
+    assert resolved.manager == .Pnpm
+    assert resolved.script.name == "test"
+    assert resolved.script.command == "pnpm run test"
+    assert resolved.tree.commit is .None
+}
+
+test "discovery: invalid names are dropped and groups keep declared member order" {
+    let paths: Vec<str> = ["package.json"]
+    let source: Option<str> = .Some(r#"{"scripts":{"-bad":"x","z":"z","a":"a","has space":"x","ok:name":"x","":"x","z.z":"x"},"sakti":{"scriptGroups":{"Bad":["z","-bad"],"First":["a","z"],"Same":["a","a"],"Second":["z","a"],"Missing":["a","nope"]}}}"#)
+    let catalog: ScriptCatalog = disc_catalog(paths, source, false, false, disc_live()).ok() ?? assert false
+    assert catalog.scripts.len() == 4u64
+    assert catalog.scripts[0u64].name == "a"
+    assert catalog.scripts[1u64].name == "ok:name"
+    assert catalog.scripts[2u64].name == "z"
+    assert catalog.scripts[3u64].name == "z.z"
+    assert catalog.scripts[0u64].id == "${DISC_PROJECT}:a"
+    assert catalog.scripts[0u64].command == "npm run a"
+    assert catalog.splits.len() == 2u64
+    assert catalog.splits[0u64].name == "First"
+    assert catalog.splits[0u64].script_ids.len() == 2u64
+    assert catalog.splits[0u64].script_ids[0u64] == "${DISC_PROJECT}:a"
+    assert catalog.splits[0u64].script_ids[1u64] == "${DISC_PROJECT}:z"
+    assert catalog.splits[1u64].name == "Second"
+    assert catalog.splits[1u64].script_ids[0u64] == "${DISC_PROJECT}:z"
+    assert catalog.splits[1u64].script_ids[1u64] == "${DISC_PROJECT}:a"
+}
+
+test "discovery: lockfile fallback honors bun, pnpm, yarn then npm" {
+    let paths_bun: Vec<str> = ["package.json", "bun.lockb", "pnpm-lock.yaml"]
+    let source: Option<str> = .Some(r#"{"scripts":{"check":"echo ok"}}"#)
+    let bun: RunnableScript = disc_resolve(paths_bun, source, false, false, disc_live(), "${DISC_PROJECT}:check").ok() ?? assert false
+    assert bun.manager == .Bun
+    assert bun.script.command == "bun run check"
+
+    let paths_pnpm: Vec<str> = ["package.json", "pnpm-lock.yaml", "yarn.lock"]
+    let pnpm: RunnableScript = disc_resolve(paths_pnpm, source, false, false, disc_live(), "${DISC_PROJECT}:check").ok() ?? assert false
+    assert pnpm.manager == .Pnpm
+
+    let paths_yarn: Vec<str> = ["package.json", "yarn.lock"]
+    let yarn: RunnableScript = disc_resolve(paths_yarn, source, false, false, disc_live(), "${DISC_PROJECT}:check").ok() ?? assert false
+    assert yarn.manager == .Yarn
+
+    let paths_none: Vec<str> = ["package.json"]
+    let npm: RunnableScript = disc_resolve(paths_none, source, false, false, disc_live(), "${DISC_PROJECT}:check").ok() ?? assert false
+    assert npm.manager == .Npm
+    assert npm.script.command == "npm run check"
+}
+
+test "discovery: resolve refuses a stale script ID or a commit-only member" {
+    let paths: Vec<str> = ["package.json"]
+    let source: Option<str> = .Some(r#"{"scripts":{"new":"echo new"}}"#)
+    let stale: Result<RunnableScript, ScriptError> = disc_resolve(
+        paths,
+        source,
+        false,
+        false,
+        disc_live(),
+        "${DISC_PROJECT}:stale",
+    )
+    assert stale is .Err(.UnknownScript)
+
+    let commit = disc_member(.Some(disc_tree(.Some("0123456789012345678901234567890123456789"))))
+    let catalog: ScriptCatalog = disc_catalog(paths, source, false, false, commit).ok() ?? assert false
+    assert catalog.scripts.len() == 1u64
+    assert catalog.scripts[0u64].id == "${DISC_PROJECT}:new"
+    let refused: Result<RunnableScript, ScriptError> = disc_resolve(
+        paths,
+        source,
+        false,
+        false,
+        commit,
+        "${DISC_PROJECT}:new",
+    )
+    assert refused is .Err(.WorktreeNotReady)
+
+    let no_tree: Result<RunnableScript, ScriptError> = disc_resolve(
+        paths,
+        source,
+        false,
+        false,
+        disc_member(.None),
+        "${DISC_PROJECT}:new",
+    )
+    assert no_tree is .Err(.WorktreeNotReady)
+}
+
+test "discovery: unsupported managers and unreadable or missing manifests surface without scripts" {
+    let paths: Vec<str> = ["package.json", "bun.lock"]
+    let unsupported: Option<str> = .Some(r#"{"packageManager":"deno@2.0.0","scripts":{"check":"echo ok"}}"#)
+    let catalog: ScriptCatalog = disc_catalog(paths, unsupported, false, false, disc_live()).ok() ?? assert false
+    assert catalog.notice is .Some("This Project uses an unsupported package manager.")
+    assert catalog.scripts.len() == 0u64
+    assert catalog.splits.len() == 0u64
+    let refused: Result<RunnableScript, ScriptError> = disc_resolve(
+        paths,
+        unsupported,
+        false,
+        false,
+        disc_live(),
+        "${DISC_PROJECT}:check",
+    )
+    assert refused is .Err(.UnsupportedManager)
+
+    let unreadable: ScriptCatalog = disc_catalog(
+        paths,
+        .Some("{not json"),
+        false,
+        false,
+        disc_live(),
+    ).ok() ?? assert false
+    assert unreadable.notice is .Some("Sakti could not read scripts from this checkout.")
+    assert unreadable.scripts.len() == 0u64
+
+    let missing: ScriptCatalog = disc_catalog([], .None, false, false, disc_live()).ok() ?? assert false
+    assert missing.notice is .Some("No package scripts in this Project.")
+    assert missing.scripts.len() == 0u64
+
+    let failed_preview: ScriptCatalog = disc_catalog(
+        paths,
+        .None,
+        true,
+        false,
+        disc_live(),
+    ).ok() ?? assert false
+    assert failed_preview.notice is .Some("Sakti could not read scripts from this checkout.")
+    assert failed_preview.scripts.len() == 0u64
+}

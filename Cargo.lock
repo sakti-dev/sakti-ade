@@ -3631,6 +3631,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "iroh",
+ "libc",
  "libloading",
  "reylo",
  "serde_json",

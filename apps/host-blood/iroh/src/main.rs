@@ -26,6 +26,7 @@ mod bootstrap_contract;
 mod bootstrap_db;
 mod bootstrap_root;
 mod endpoint_identity;
+mod script_process;
 
 use bootstrap_contract::{DATA_DIR_ARG, DATABASE_FILE};
 use bootstrap_root::DataRoot;
@@ -236,6 +237,13 @@ async fn standalone(library: Library, root: Option<DataRoot>) -> Result<()> {
         None
     };
     let endpoint = bind_with_identity(identity).await?;
+    type RecoverScripts = unsafe extern "C" fn() -> i32;
+    if let Ok(recover) = unsafe { library.get::<RecoverScripts>(b"sakti_iroh_recover_scripts") } {
+        ensure!(
+            with_blood_thread(&library, || unsafe { recover() })? == 0,
+            "Blood script recovery failed"
+        );
+    }
     if plan_db.is_some() {
         plan_tick(&library, 1)?;
     }
@@ -331,6 +339,7 @@ async fn standalone(library: Library, root: Option<DataRoot>) -> Result<()> {
     stop_plan.store(true, Ordering::Release);
     endpoint.close().await;
     connections.shutdown().await;
+    script_process::shutdown();
     if let Some(plan) = plan {
         plan.join()
             .map_err(|_| anyhow::anyhow!("Plan worker panicked"))?;
@@ -551,6 +560,15 @@ async fn run(args: Vec<OsString>, root: Option<DataRoot>) -> Result<()> {
     let path = Path::new(&path).canonicalize()?;
     // The caller supplies the locally built Blood library.
     let library = unsafe { Library::new(path)? };
+    type InstallScriptProcess = unsafe extern "C" fn(u64);
+    if mode.as_deref() == Some(OsStr::new("--serve"))
+        && let Ok(install) =
+            unsafe { library.get::<InstallScriptProcess>(b"sakti_iroh_script_bridge") }
+    {
+        with_blood_thread(&library, || unsafe {
+            install(script_process::dispatch as *const () as usize as u64)
+        })?;
+    }
     match mode.as_deref().and_then(OsStr::to_str) {
         Some("--serve") => standalone(library, root).await,
         Some("--request") => print_response(&forward(&library, &read_request()?).await?),

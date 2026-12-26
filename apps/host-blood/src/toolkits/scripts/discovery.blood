@@ -1,0 +1,387 @@
+namespace host_blood.toolkits.scripts
+
+/// Match the Host's bounded manifest read.
+pub const MAX_MANIFEST_BYTES: u64 = 256 * 1024
+
+/// Match the Host's discovery caps.
+pub const MAX_SCRIPTS: u64 = 128
+pub const MAX_GROUPS: u64 = 32
+
+pub fn valid_script_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 96 || name.starts_with("-") { return false }
+    for byte in name.chars() {
+        let alphanumeric = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90)
+            || (byte >= 97 && byte <= 122)
+        if !(alphanumeric || byte == 58 || byte == 95 || byte == 46 || byte == 45) { return false }
+    }
+    true
+}
+
+priv fn explicit_manager(label: str) -> Option<Manager> {
+    match label {
+        "npm" => .Some(.Npm),
+        "pnpm" => .Some(.Pnpm),
+        "yarn" => .Some(.Yarn),
+        "bun" => .Some(.Bun),
+        _ => .None,
+    }
+}
+
+priv fn manager_label(manager: Manager) -> str {
+    match manager {
+        .Npm => "npm",
+        .Pnpm => "pnpm",
+        .Yarn => "yarn",
+        .Bun => "bun",
+    }
+}
+
+priv struct ScriptGroup {
+    left: str,
+    right: str,
+}
+
+priv struct Manifest {
+    scripts: Map<str, str>,
+    manager: Option<str>,
+    groups: Map<str, ScriptGroup>,
+}
+
+@derive(Copy, Eq)
+priv enum LoadOutcome {
+    Ready,
+    NotReady,
+    Unreadable,
+    Missing,
+    Unsupported,
+}
+
+priv struct Discovery {
+    catalog: ScriptCatalog,
+    manager: Option<Manager>,
+    outcome: LoadOutcome,
+}
+
+priv fn json_kind(c: std.json.Cursor) -> Option<std.json.Kind> {
+    match try c.kind() {
+        .Ok(kind) => .Some(kind),
+        .Err(_) => .None,
+    }
+}
+
+priv fn json_str(c: std.json.Cursor) -> Option<str> {
+    match json_kind(c) {
+        .Some(.Str) => match try c.as_str() {
+            .Ok(text) => .Some(text),
+            .Err(_) => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn parse_groups(c: std.json.Cursor) -> Option<Map<str, ScriptGroup>> {
+    match json_kind(c) {
+        .Some(.Object) => (),
+        _ => return .None,
+    }
+    let groups: Map<str, ScriptGroup> = Map.new()
+    let it = c
+    loop {
+        let field = match try it.next_field() {
+            .Ok(.Some(field)) => field,
+            .Ok(.None) => break,
+            .Err(_) => return .None,
+        }
+        let name = match try field.key_str() {
+            .Ok(name) => name,
+            .Err(_) => return .None,
+        }
+        let value = field.value
+        match json_kind(value) {
+            .Some(.Array) => (),
+            _ => return .None,
+        }
+        let elems: Vec<str> = []
+        let items = value
+        loop {
+            let elem = match try items.next_elem() {
+                .Ok(.Some(elem)) => elem,
+                .Ok(.None) => break,
+                .Err(_) => return .None,
+            }
+            if elems.len() >= 3u64 {
+                return .None
+            }
+            let .Some(text) = json_str(elem) else { return .None }
+            elems.push(text)
+        }
+        if elems.len() != 2u64 {
+            return .None
+        }
+        groups.insert(name, ScriptGroup {
+            left: elems[0u64].clone(),
+            right: elems[1u64].clone(),
+        })
+    }
+    .Some(groups)
+}
+
+priv fn parse_manifest(source: str) -> Option<Manifest> {
+    if source.len() > MAX_MANIFEST_BYTES {
+        return .None
+    }
+    let c = std.json.Cursor.new(std.bytes.of_str(source))
+    match json_kind(c) {
+        .Some(.Object) => (),
+        _ => return .None,
+    }
+    let scripts: Map<str, str> = Map.new()
+    let groups: Map<str, ScriptGroup> = Map.new()
+    let manager: Option<str> = .None
+
+    match try c.opt_field("packageManager") {
+        .Ok(.Some(value)) => match json_kind(value) {
+            .Some(.Null) => (),
+            .Some(.Str) => {
+                let .Some(text) = json_str(value) else { return .None }
+                manager = .Some(text)
+            },
+            _ => return .None,
+        },
+        .Ok(.None) => (),
+        .Err(_) => return .None,
+    }
+
+    match try c.opt_field("scripts") {
+        .Ok(.Some(value)) => {
+            match json_kind(value) {
+                .Some(.Object) => (),
+                _ => return .None,
+            }
+            let it = value
+            loop {
+                let field = match try it.next_field() {
+                    .Ok(.Some(field)) => field,
+                    .Ok(.None) => break,
+                    .Err(_) => return .None,
+                }
+                let name = match try field.key_str() {
+                    .Ok(name) => name,
+                    .Err(_) => return .None,
+                }
+                let .Some(command) = json_str(field.value) else { return .None }
+                scripts.insert(name, command)
+            }
+        },
+        .Ok(.None) => (),
+        .Err(_) => return .None,
+    }
+
+    match try c.opt_field("sakti") {
+        .Ok(.Some(settings)) => {
+            match json_kind(settings) {
+                .Some(.Object) => (),
+                _ => return .None,
+            }
+            match try settings.opt_field("scriptGroups") {
+                .Ok(.Some(value)) => {
+                    let .Some(parsed) = parse_groups(value) else { return .None }
+                    groups = parsed
+                },
+                .Ok(.None) => (),
+                .Err(_) => return .None,
+            }
+        },
+        .Ok(.None) => (),
+        .Err(_) => return .None,
+    }
+
+    .Some(Manifest { scripts: scripts, manager: manager, groups: groups })
+}
+
+priv fn catalog_base(member: host_blood.toolkits.workspace.WorkspaceMember) -> ScriptCatalog {
+    ScriptCatalog {
+        id: member.project_id.clone(),
+        name: member.name.clone(),
+        notice: .None,
+        scripts: [],
+        splits: [],
+    }
+}
+
+priv fn failed_catalog(
+    member: host_blood.toolkits.workspace.WorkspaceMember,
+    notice: str,
+    outcome: LoadOutcome,
+) -> Discovery {
+    let catalog = catalog_base(member)
+    catalog.notice = .Some(notice.clone())
+    Discovery { catalog: catalog, manager: .None, outcome: outcome }
+}
+
+priv fn has_root_file(paths: Vec<str>, name: str) -> bool {
+    for path in paths {
+        if path == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lockfile_manager(paths: Vec<str>) -> Manager {
+    if has_root_file(paths, "bun.lock") || has_root_file(paths, "bun.lockb") {
+        return .Bun
+    }
+    if has_root_file(paths, "pnpm-lock.yaml") {
+        return .Pnpm
+    }
+    if has_root_file(paths, "yarn.lock") {
+        return .Yarn
+    }
+    .Npm
+}
+
+priv fn explicit_label_manager(label: str) -> Option<Manager> {
+    let parts = label.split("@")
+    let base: str = match parts.get_cloned(0u64) {
+        .Some(part) => part,
+        .None => label.clone(),
+    }
+    explicit_manager(base)
+}
+
+priv fn discover(member: host_blood.toolkits.workspace.WorkspaceMember) -> Discovery needs { host_blood.toolkits.workspace.WorkspaceRead } {
+    let tree: host_blood.toolkits.workspace.ViewRoot = match member.tree.clone() {
+        .Some(tree) => tree,
+        .None => return failed_catalog(member, "The Mission’s working copy isn’t ready yet.", .NotReady),
+    }
+
+    let source: str = match try host_blood.toolkits.workspace.WorkspaceRead.preview(tree, "package.json") {
+        .Ok(preview) => preview.source,
+        .Err(_) => {
+            let listed = match try host_blood.toolkits.workspace.WorkspaceRead.files(tree) {
+                .Ok(listing) => listing,
+                .Err(_) => return failed_catalog(member, "Sakti could not read scripts from this checkout.", .Unreadable),
+            }
+            if has_root_file(listed.paths, "package.json") {
+                return failed_catalog(member, "Sakti could not read scripts from this checkout.", .Unreadable)
+            }
+            return failed_catalog(member, "No package scripts in this Project.", .Missing)
+        },
+    }
+    if source.len() > MAX_MANIFEST_BYTES {
+        return failed_catalog(member, "Sakti could not read scripts from this checkout.", .Unreadable)
+    }
+    let .Some(manifest) = parse_manifest(source) else {
+        return failed_catalog(member, "Sakti could not read scripts from this checkout.", .Unreadable)
+    }
+
+    let chosen: Manager = match manifest.manager.clone() {
+        .Some(label) => match explicit_label_manager(label) {
+            .Some(manager) => manager,
+            .None => return failed_catalog(member, "This Project uses an unsupported package manager.", .Unsupported),
+        },
+        .None => {
+            match try host_blood.toolkits.workspace.WorkspaceRead.files(tree) {
+                .Ok(listing) => lockfile_manager(listing.paths),
+                .Err(_) => return failed_catalog(member, "Sakti could not read scripts from this checkout.", .Unreadable),
+            }
+        },
+    }
+    let label: str = manager_label(chosen)
+
+    let names: Vec<str> = []
+    for name in manifest.scripts.keys_view() {
+        if valid_script_name(name) {
+            names.push(name.clone())
+        }
+    }
+    names.sort()
+
+    let scripts: Vec<Script> = []
+    let by_name: Map<str, str> = Map.new()
+    for name in names {
+        if scripts.len() >= MAX_SCRIPTS {
+            break
+        }
+        let id: str = "${member.project_id}:${name}"
+        let command: str = "${label} run ${name}"
+        scripts.push(Script { id: id.clone(), name: name.clone(), command: command })
+        by_name.insert(name.clone(), id)
+    }
+
+    let splits: Vec<ScriptSplit> = []
+    let group_names: Vec<str> = []
+    for name in manifest.groups.keys_view() {
+        group_names.push(name.clone())
+    }
+    group_names.sort()
+    let examined: u64 = 0u64
+    for name in group_names {
+        if examined >= MAX_GROUPS {
+            break
+        }
+        examined += 1u64
+        if name.trim().is_empty() || name.len() > 96 {
+            continue
+        }
+        let .Some(group) = manifest.groups.lookup(name.clone()) else { continue }
+        if group.left == group.right {
+            continue
+        }
+        let .Some(left_id) = by_name.lookup(group.left.clone()) else { continue }
+        let .Some(right_id) = by_name.lookup(group.right.clone()) else { continue }
+        let script_ids: Vec<str> = []
+        script_ids.push(left_id.clone())
+        script_ids.push(right_id.clone())
+        splits.push(ScriptSplit { name: name.clone(), script_ids: script_ids })
+    }
+
+    let catalog = catalog_base(member)
+    catalog.scripts = scripts
+    catalog.splits = splits
+    if catalog.scripts.is_empty() {
+        catalog.notice = .Some("No package scripts in this Project.")
+    }
+    Discovery { catalog: catalog, manager: .Some(chosen), outcome: .Ready }
+}
+
+pub layer ScriptDiscovery.Manifest: ScriptDiscovery needs { host_blood.toolkits.workspace.WorkspaceRead } {
+    fn catalog(member: host_blood.toolkits.workspace.WorkspaceMember) -> ScriptCatalog fails { ScriptError } {
+        let loaded = discover(member)
+        loaded.catalog
+    }
+
+    fn resolve(
+        member: host_blood.toolkits.workspace.WorkspaceMember,
+        script_id: str,
+    ) -> RunnableScript fails { ScriptError } {
+        let tree: host_blood.toolkits.workspace.ViewRoot = match member.tree.clone() {
+            .Some(tree) => tree,
+            .None => fail .WorktreeNotReady,
+        }
+        if tree.commit.is_some() {
+            fail .WorktreeNotReady
+        }
+        let loaded = discover(member)
+        if loaded.outcome == .Unsupported {
+            fail .UnsupportedManager
+        }
+        let manager: Manager = match loaded.manager {
+            .Some(manager) => manager,
+            .None => fail .UnknownScript,
+        }
+        let selected: Option<Script> = .None
+        for script in loaded.catalog.scripts {
+            if script.id == script_id {
+                selected = .Some(script.clone())
+                break
+            }
+        }
+        let script: Script = match selected {
+            .Some(script) => script,
+            .None => fail .UnknownScript,
+        }
+        RunnableScript { manager: manager, tree: tree, script: script }
+    }
+}

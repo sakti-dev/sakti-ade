@@ -1,0 +1,121 @@
+namespace host_blood.toolkits.workspace
+
+@derive(Copy, Eq)
+pub enum ViewError {
+    InvalidRequest,
+    UnknownProject,
+    UnknownMission,
+    BuildNotFound,
+    WorktreeNotReady,
+    FileUnreadable,
+    CheckoutUnavailable,
+    StoreUnavailable,
+}
+
+/// Host-resolved identity. Never decoded from a public request.
+pub struct ViewRoot {
+    pub root: str,
+    pub common_dir: str,
+    pub base_commit: Option<str> = .None,
+    /// A committed tree view has no live index or working-tree changes.
+    pub commit: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct FileListing {
+    pub paths: Vec<str>,
+    pub incomplete: bool,
+}
+
+@derive(std.Json)
+pub struct FilePreview {
+    pub source: str,
+}
+
+@derive(std.Json)
+pub struct ChangeContent {
+    pub kind: str,
+    @std.Json(omit_empty)
+    pub patch: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub truncated: Option<bool> = .None,
+}
+
+@derive(std.Json)
+pub struct FileChange {
+    pub path: str,
+    pub path_hex: str,
+    pub kind: str,
+    pub content: ChangeContent,
+}
+
+@derive(std.Json)
+pub struct ChangeSection {
+    pub entries: Vec<FileChange> = [],
+    pub incomplete: bool = false,
+}
+
+@derive(std.Json)
+pub struct GitChanges {
+    pub base_commit: str,
+    pub head_commit: str,
+    pub integrated: ChangeSection,
+    pub staged: ChangeSection,
+    pub unstaged: ChangeSection,
+    pub untracked: ChangeSection,
+}
+
+pub struct WorkerWorkspace {
+    pub attempt_id: str,
+    pub title: str,
+    pub tree: Option<ViewRoot>,
+}
+
+pub struct WorkspaceMember {
+    pub project_id: str,
+    pub name: str,
+    pub status: str,
+    pub tree: Option<ViewRoot>,
+    pub workers: Vec<WorkerWorkspace> = [],
+}
+
+@derive(std.Json)
+pub struct WorkerChanges {
+    pub attempt_id: str,
+    pub title: str,
+    pub changes: Option<GitChanges>,
+}
+
+@derive(std.Json)
+pub struct MissionProjectChanges {
+    pub project_id: str,
+    pub name: str,
+    pub status: str,
+    pub changes: Option<GitChanges>,
+    pub workers: Vec<WorkerChanges>,
+}
+
+@derive(std.Json)
+pub struct MissionGitView {
+    pub mission_id: str,
+    @std.Json(omit_empty)
+    pub workflow: Option<str> = .None,
+    pub projects: Vec<MissionProjectChanges>,
+    pub incomplete: bool,
+}
+
+pub service WorkspaceRead {
+    fn files(tree: ViewRoot) -> FileListing fails { ViewError }
+    fn preview(tree: ViewRoot, path: str) -> FilePreview fails { ViewError }
+    fn changes(tree: ViewRoot) -> GitChanges fails { ViewError }
+}
+
+pub service RegisteredWorkspace {
+    fn find(project_id: str) -> WorkspaceMember fails { ViewError }
+}
+
+pub service MissionWorkspace {
+    fn members(mission_id: str) -> Vec<WorkspaceMember> fails { ViewError }
+    fn project(mission_id: str, project_id: str) -> WorkspaceMember fails { ViewError }
+    fn changes(mission_id: str) -> MissionGitView fails { ViewError }
+}

@@ -1,0 +1,902 @@
+namespace host_blood.missions.workspace
+
+/// Read-only Mission and Worker workspace projection over the Host store.
+///
+/// Build views are commit-only roots over the registered Project checkout's
+/// proven identity, so reading an integrated tip never creates or moves a
+/// worktree. Worker and Onboarding views are live roots only after their
+/// host-controlled path, canonical Git common directory, and saved base are
+/// proven. The adapter never writes Git state.
+priv const WS_MAX_WORKERS: u64 = 64u64
+priv const WS_GIT_TIMEOUT_NS: u64 = 8000000000u64
+priv const WS_GIT_OUTPUT_LIMIT: u64 = 16384u64
+
+priv struct ProjectKey {
+    pub mission_id: str,
+    pub project_id: str,
+}
+
+priv struct MemberInfo {
+    pub project_id: str,
+    pub name: str,
+}
+
+priv struct PinInfo {
+    pub project_id: str,
+    pub base_commit: str,
+    pub tip_commit: str,
+}
+
+priv struct WorkerInfo {
+    pub attempt_id: str,
+    pub project_id: str,
+    pub title: str,
+    pub base_commit: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct SavedCheckout {
+    pub root_path: str,
+    pub common_dir: str,
+    pub target_ref: str = "",
+    pub head_oid: str = "",
+}
+
+@derive(std.Json)
+priv struct SavedManagedDraft {
+    pub mission_id: str,
+    pub checkout: SavedCheckout,
+    pub base_oid: str,
+}
+
+@derive(std.Json)
+priv struct LegacyDraftDocument {
+    pub state: Option<str> = .None,
+    pub base_commit: Option<str> = .None,
+    pub worktree_path: Option<str> = .None,
+}
+
+priv enum OnboardingDraftSource {
+    Missing,
+    Invalid,
+    Managed(SavedManagedDraft),
+    Legacy(LegacyDraftDocument),
+}
+
+priv struct MissionRecord {
+    pub mission_id: str = "",
+    pub onboarding: bool = false,
+    pub onboarding_project: Option<MemberInfo> = .None,
+    pub onboarding_draft: OnboardingDraftSource = OnboardingDraftSource.Missing,
+    pub members: Vec<MemberInfo> = [],
+    pub build_id: Option<str> = .None,
+    pub pins: Vec<PinInfo> = [],
+    pub workers: Vec<WorkerInfo> = [],
+    pub workers_incomplete: bool = false,
+}
+
+priv enum TreeState {
+    Ready(host_blood.toolkits.workspace.ViewRoot),
+    NotReady,
+    Unavailable,
+}
+
+/// Only a proven live workspace can be passed through for script execution.
+priv fn live_workspace(tree: host_blood.toolkits.workspace.ViewRoot) -> bool {
+    tree.commit.is_none()
+}
+
+priv enum ChangeOutcome {
+    Ready(host_blood.toolkits.workspace.GitChanges),
+    NotReady,
+    Unavailable,
+}
+
+/// Mission workspace adapter over the Host SQLite file and data directory.
+pub layer host_blood.toolkits.workspace.MissionWorkspace.Sqlite(path: str, data_dir: str): host_blood.toolkits.workspace.MissionWorkspace needs {
+    host_blood.toolkits.workspace.WorkspaceRead,
+    host_blood.toolkits.workspace.RegisteredWorkspace,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+} {
+    fn members(mission_id: str) -> Vec<host_blood.toolkits.workspace.WorkspaceMember> fails { host_blood.toolkits.workspace.ViewError } {
+        ws_members_at(path, data_dir, mission_id) catch {
+            host_blood.toolkits.workspace.ViewError.InvalidRequest => fail .InvalidRequest,
+            host_blood.toolkits.workspace.ViewError.UnknownMission => fail .UnknownMission,
+            host_blood.toolkits.workspace.ViewError.UnknownProject => fail .UnknownProject,
+            host_blood.toolkits.workspace.ViewError.BuildNotFound => fail .BuildNotFound,
+            host_blood.toolkits.workspace.ViewError.WorktreeNotReady => fail .WorktreeNotReady,
+            host_blood.toolkits.workspace.ViewError.FileUnreadable => fail .FileUnreadable,
+            host_blood.toolkits.workspace.ViewError.CheckoutUnavailable => fail .CheckoutUnavailable,
+            _ => fail .StoreUnavailable,
+        }
+    }
+
+    fn project(mission_id: str, project_id: str) -> host_blood.toolkits.workspace.WorkspaceMember fails { host_blood.toolkits.workspace.ViewError } {
+        ws_project_at(path, data_dir, ProjectKey { mission_id: mission_id.clone(), project_id: project_id.clone() }) catch {
+            host_blood.toolkits.workspace.ViewError.InvalidRequest => fail .InvalidRequest,
+            host_blood.toolkits.workspace.ViewError.UnknownMission => fail .UnknownMission,
+            host_blood.toolkits.workspace.ViewError.UnknownProject => fail .UnknownProject,
+            host_blood.toolkits.workspace.ViewError.BuildNotFound => fail .BuildNotFound,
+            host_blood.toolkits.workspace.ViewError.WorktreeNotReady => fail .WorktreeNotReady,
+            host_blood.toolkits.workspace.ViewError.FileUnreadable => fail .FileUnreadable,
+            host_blood.toolkits.workspace.ViewError.CheckoutUnavailable => fail .CheckoutUnavailable,
+            _ => fail .StoreUnavailable,
+        }
+    }
+
+    fn changes(mission_id: str) -> host_blood.toolkits.workspace.MissionGitView fails { host_blood.toolkits.workspace.ViewError } {
+        ws_changes_at(path, data_dir, mission_id) catch {
+            host_blood.toolkits.workspace.ViewError.InvalidRequest => fail .InvalidRequest,
+            host_blood.toolkits.workspace.ViewError.UnknownMission => fail .UnknownMission,
+            host_blood.toolkits.workspace.ViewError.UnknownProject => fail .UnknownProject,
+            host_blood.toolkits.workspace.ViewError.BuildNotFound => fail .BuildNotFound,
+            host_blood.toolkits.workspace.ViewError.WorktreeNotReady => fail .WorktreeNotReady,
+            host_blood.toolkits.workspace.ViewError.FileUnreadable => fail .FileUnreadable,
+            host_blood.toolkits.workspace.ViewError.CheckoutUnavailable => fail .CheckoutUnavailable,
+            _ => fail .StoreUnavailable,
+        }
+    }
+}
+
+// --- Public operations ------------------------------------------------------
+
+priv fn ws_members_at(path: str, data_dir: str, mission_id: str) -> Vec<host_blood.toolkits.workspace.WorkspaceMember> needs {
+    host_blood.toolkits.workspace.RegisteredWorkspace,
+    std.sys.Process, std.sys.Fs, std.sys.Env,
+} fails { bsqlite.Error, host_blood.toolkits.workspace.ViewError } {
+    if !host_blood.missions.specify.valid_uuid(mission_id) {
+        fail host_blood.toolkits.workspace.ViewError.InvalidRequest
+    }
+    let db = bsqlite.Database.open(path) ?? fail host_blood.toolkits.workspace.ViewError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let record = ws_load(mut db, mission_id, data_dir)?
+    ws_record_members(record, data_dir)
+}
+
+priv fn ws_project_at(path: str, data_dir: str, key: ProjectKey) -> host_blood.toolkits.workspace.WorkspaceMember needs {
+    host_blood.toolkits.workspace.RegisteredWorkspace,
+    std.sys.Process, std.sys.Fs, std.sys.Env,
+} fails { bsqlite.Error, host_blood.toolkits.workspace.ViewError } {
+    if !host_blood.missions.specify.valid_uuid(key.mission_id) || !host_blood.missions.specify.valid_uuid(key.project_id) {
+        fail host_blood.toolkits.workspace.ViewError.InvalidRequest
+    }
+    let db = bsqlite.Database.open(path) ?? fail host_blood.toolkits.workspace.ViewError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let record = ws_load(mut db, key.mission_id, data_dir)?
+    if record.onboarding {
+        let .Some(project) = record.onboarding_project else {
+            fail host_blood.toolkits.workspace.ViewError.UnknownMission
+        }
+        if project.project_id != key.project_id {
+            fail host_blood.toolkits.workspace.ViewError.UnknownProject
+        }
+        return ws_onboarding_member(record, data_dir)
+    }
+    let found: Option<MemberInfo> = .None
+    for member in record.members.view_of() {
+        if member.project_id == key.project_id {
+            found = .Some(member.clone())
+            break
+        }
+    }
+    let .Some(member) = found else {
+        fail host_blood.toolkits.workspace.ViewError.UnknownProject
+    }
+    let .Some(_) = record.build_id else {
+        fail host_blood.toolkits.workspace.ViewError.BuildNotFound
+    }
+    let pin: Option<PinInfo> = .None
+    for entry in record.pins.view_of() {
+        if entry.project_id == key.project_id {
+            pin = .Some(entry.clone())
+            break
+        }
+    }
+    let .Some(saved) = pin else {
+        fail host_blood.toolkits.workspace.ViewError.WorktreeNotReady
+    }
+    if !ws_valid_oid(saved.base_commit) || !ws_valid_oid(saved.tip_commit) {
+        fail host_blood.toolkits.workspace.ViewError.WorktreeNotReady
+    }
+    let .Some(base) = ws_registered_tree(key.project_id) else {
+        fail host_blood.toolkits.workspace.ViewError.CheckoutUnavailable
+    }
+    if base.root.is_empty() || base.common_dir.is_empty() {
+        fail host_blood.toolkits.workspace.ViewError.CheckoutUnavailable
+    }
+    let tree = host_blood.toolkits.workspace.ViewRoot {
+        root: base.root.clone(),
+        common_dir: base.common_dir.clone(),
+        base_commit: .Some(saved.base_commit.clone()),
+        commit: .Some(saved.tip_commit.clone()),
+    }
+    let workers: Vec<host_blood.toolkits.workspace.WorkerWorkspace> = []
+    for worker in record.workers.view_of() {
+        if worker.project_id != member.project_id { continue }
+        let wtree: Option<host_blood.toolkits.workspace.ViewRoot> = ws_worker_tree(data_dir, worker.attempt_id, worker.base_commit, base.common_dir)
+        workers.push(host_blood.toolkits.workspace.WorkerWorkspace {
+            attempt_id: worker.attempt_id.clone(),
+            title: worker.title.clone(),
+            tree: wtree,
+        })
+    }
+    host_blood.toolkits.workspace.WorkspaceMember {
+        project_id: member.project_id.clone(),
+        name: member.name.clone(),
+        status: "ready",
+        tree: .Some(tree),
+        workers: workers,
+    }
+}
+
+priv fn ws_changes_at(path: str, data_dir: str, mission_id: str) -> host_blood.toolkits.workspace.MissionGitView needs {
+    host_blood.toolkits.workspace.WorkspaceRead,
+    host_blood.toolkits.workspace.RegisteredWorkspace,
+    std.sys.Process, std.sys.Fs, std.sys.Env,
+} fails { bsqlite.Error, host_blood.toolkits.workspace.ViewError } {
+    if !host_blood.missions.specify.valid_uuid(mission_id) {
+        fail host_blood.toolkits.workspace.ViewError.InvalidRequest
+    }
+    let db = bsqlite.Database.open(path) ?? fail host_blood.toolkits.workspace.ViewError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let record = ws_load(mut db, mission_id, data_dir)?
+    let incomplete = record.workers_incomplete
+    if record.onboarding {
+        let member = ws_onboarding_member(record, data_dir)
+        let project = ws_project_changes(member)
+        let projects: Vec<host_blood.toolkits.workspace.MissionProjectChanges> = [project]
+        return host_blood.toolkits.workspace.MissionGitView {
+            mission_id: mission_id.clone(),
+            workflow: .Some("onboarding"),
+            projects: projects,
+            incomplete: false,
+        }
+    }
+    let members = ws_record_members(record, data_dir)
+    let projects: Vec<host_blood.toolkits.workspace.MissionProjectChanges> = []
+    for member in members.view_of() {
+        projects.push(ws_project_changes(member))
+    }
+    host_blood.toolkits.workspace.MissionGitView {
+        mission_id: mission_id.clone(),
+        workflow: .None,
+        projects: projects,
+        incomplete: incomplete,
+    }
+}
+
+// --- Membership and projection ---------------------------------------------
+
+priv fn ws_record_members(record: MissionRecord, data_dir: str) -> Vec<host_blood.toolkits.workspace.WorkspaceMember> needs {
+    host_blood.toolkits.workspace.RegisteredWorkspace,
+    std.sys.Process, std.sys.Fs, std.sys.Env,
+} {
+    let result: Vec<host_blood.toolkits.workspace.WorkspaceMember> = []
+    if record.onboarding {
+        result.push(ws_onboarding_member(record, data_dir))
+        return result
+    }
+    for member in record.members.view_of() {
+        result.push(ws_build_member(record, member, data_dir))
+    }
+    result
+}
+
+priv fn ws_build_member(record: MissionRecord, member: MemberInfo, data_dir: str) -> host_blood.toolkits.workspace.WorkspaceMember needs {
+    host_blood.toolkits.workspace.RegisteredWorkspace,
+    std.sys.Process, std.sys.Fs, std.sys.Env,
+} {
+    let pin: Option<PinInfo> = .None
+    for entry in record.pins.view_of() {
+        if entry.project_id == member.project_id {
+            pin = .Some(entry.clone())
+            break
+        }
+    }
+    let registered = ws_registered_tree(member.project_id)
+    let project_common: Option<str> = match registered {
+        .Some(base) => if base.root.is_empty() || base.common_dir.is_empty() { .None } else { .Some(base.common_dir.clone()) },
+        .None => .None,
+    }
+    let tree: Option<host_blood.toolkits.workspace.ViewRoot> = .None
+    let status = match pin {
+        .Some(saved) => {
+            if !ws_valid_oid(saved.base_commit) || !ws_valid_oid(saved.tip_commit) {
+                "not_ready"
+            } else {
+                match registered {
+                    .Some(base) => {
+                        if base.root.is_empty() || base.common_dir.is_empty() {
+                            "unavailable"
+                        } else {
+                            tree = .Some(host_blood.toolkits.workspace.ViewRoot {
+                                root: base.root.clone(),
+                                common_dir: base.common_dir.clone(),
+                                base_commit: .Some(saved.base_commit.clone()),
+                                commit: .Some(saved.tip_commit.clone()),
+                            })
+                            "ready"
+                        }
+                    }
+                    .None => "unavailable",
+                }
+            }
+        }
+        .None => "not_ready",
+    }
+    let workers: Vec<host_blood.toolkits.workspace.WorkerWorkspace> = []
+    for worker in record.workers.view_of() {
+        if worker.project_id != member.project_id { continue }
+        let wtree: Option<host_blood.toolkits.workspace.ViewRoot> = match project_common {
+            .Some(common) => ws_worker_tree(data_dir, worker.attempt_id, worker.base_commit, common),
+            .None => .None,
+        }
+        workers.push(host_blood.toolkits.workspace.WorkerWorkspace {
+            attempt_id: worker.attempt_id.clone(),
+            title: worker.title.clone(),
+            tree: wtree,
+        })
+    }
+    host_blood.toolkits.workspace.WorkspaceMember {
+        project_id: member.project_id.clone(),
+        name: member.name.clone(),
+        status: status,
+        tree: tree,
+        workers: workers,
+    }
+}
+
+priv fn ws_onboarding_member(record: MissionRecord, data_dir: str) -> host_blood.toolkits.workspace.WorkspaceMember needs {
+    host_blood.toolkits.workspace.RegisteredWorkspace,
+    std.sys.Process, std.sys.Fs, std.sys.Env,
+} {
+    let .Some(project) = record.onboarding_project else {
+        return host_blood.toolkits.workspace.WorkspaceMember {
+            project_id: "", name: "", status: "not_ready", tree: .None, workers: [],
+        }
+    }
+    let registered = ws_registered_tree(project.project_id)
+    let state = match record.onboarding_draft {
+        .Missing => TreeState.NotReady,
+        .Invalid => TreeState.Unavailable,
+        .Managed(draft) => ws_managed_onboarding_state(draft, registered, data_dir),
+        .Legacy(document) => ws_legacy_onboarding_state(record.mission_id, document, registered, data_dir),
+    }
+    let tree: Option<host_blood.toolkits.workspace.ViewRoot> = .None
+    let status = match state {
+        .Ready(value) => { tree = .Some(value); "ready" }
+        .NotReady => "not_ready"
+        .Unavailable => "unavailable"
+    }
+    host_blood.toolkits.workspace.WorkspaceMember {
+        project_id: project.project_id.clone(),
+        name: project.name.clone(),
+        status: status,
+        tree: tree,
+        workers: [],
+    }
+}
+
+priv fn ws_managed_onboarding_state(draft: SavedManagedDraft, registered: Option<host_blood.toolkits.workspace.ViewRoot>, data_dir: str) -> TreeState needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env,
+} {
+    if !ws_valid_oid(draft.base_oid) || draft.checkout.common_dir.is_empty() || draft.checkout.root_path.is_empty() {
+        return .Unavailable
+    }
+    let .Some(base) = registered else { return .Unavailable }
+    if base.root != draft.checkout.root_path || base.common_dir != draft.checkout.common_dir {
+        return .Unavailable
+    }
+    let .Some(expected) = ws_draft_root(data_dir, draft.mission_id) else { return .Unavailable }
+    match ws_live_tree(expected, draft.checkout.common_dir, draft.base_oid, true) {
+        .Some(tree) => .Ready(tree),
+        .None => .Unavailable,
+    }
+}
+
+priv fn ws_legacy_onboarding_state(mission_id: str, document: LegacyDraftDocument, registered: Option<host_blood.toolkits.workspace.ViewRoot>, data_dir: str) -> TreeState needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env,
+} {
+    let .Some(state) = document.state else { return .NotReady }
+    if state != "running" && state != "discussing" && state != "ready" && state != "failed" {
+        return .NotReady
+    }
+    let .Some(base_commit) = document.base_commit else { return .Unavailable }
+    let .Some(saved_path) = document.worktree_path else { return .Unavailable }
+    if !ws_valid_oid(base_commit) { return .Unavailable }
+    let .Some(base) = registered else { return .Unavailable }
+    if base.root.is_empty() || base.common_dir.is_empty() { return .Unavailable }
+    let .Some(expected) = ws_draft_root(data_dir, mission_id) else { return .Unavailable }
+    if !std.path.is_abs(saved_path) { return .Unavailable }
+    let resolved_saved = std.path.resolve(saved_path) ?? return .Unavailable
+    if resolved_saved != expected { return .Unavailable }
+    match ws_live_tree(expected, base.common_dir, base_commit, true) {
+        .Some(tree) => .Ready(tree),
+        .None => .Unavailable,
+    }
+}
+
+// --- Store reads ------------------------------------------------------------
+
+priv fn ws_load(mut db: bsqlite.Database, mission_id: str, data_dir: str) -> MissionRecord needs { std.sys.Fs } fails { bsqlite.Error, host_blood.toolkits.workspace.ViewError } {
+    let onboarding_project = ws_onboarding_project(mut db, mission_id)?
+    if onboarding_project is .Some(project) {
+        let draft = ws_onboarding_draft(mut db, mission_id, project.project_id)?
+        let members: Vec<MemberInfo> = [project.clone()]
+        return MissionRecord {
+            mission_id: mission_id.clone(),
+            onboarding: true,
+            onboarding_project: .Some(project),
+            onboarding_draft: draft,
+            members: members,
+            build_id: .None,
+            pins: [],
+            workers: [],
+            workers_incomplete: false,
+        }
+    }
+    let members = ws_members(mut db, mission_id)?
+    if members.is_empty() && !ws_mission_exists(mut db, mission_id)? {
+        fail host_blood.toolkits.workspace.ViewError.UnknownMission
+    }
+    let build_id = ws_current_build(mut db, mission_id)?
+    let pins: Vec<PinInfo> = match build_id {
+        .Some(id) => ws_pins(mut db, id)?,
+        .None => [],
+    }
+    let (workers, incomplete): (Vec<WorkerInfo>, bool) = match build_id {
+        .Some(id) => ws_workers(mut db, id)?,
+        .None => ([], false),
+    }
+    let _ = data_dir
+    MissionRecord {
+        mission_id: mission_id.clone(),
+        onboarding: false,
+        onboarding_project: .None,
+        onboarding_draft: OnboardingDraftSource.Missing,
+        members: members,
+        build_id: build_id,
+        pins: pins,
+        workers: workers,
+        workers_incomplete: incomplete,
+    }
+}
+
+priv fn ws_onboarding_project(mut db: bsqlite.Database, mission_id: str) -> Option<MemberInfo> needs { std.sys.Fs } fails { bsqlite.Error, host_blood.toolkits.workspace.ViewError } {
+    if !ws_table_exists(mut db, "onboarding_missions")? {
+        return .None
+    }
+    let rows = db.query_params("SELECT project_id FROM onboarding_missions WHERE mission_id=?", [bsqlite.OwnedVal.text(mission_id)])?
+    if rows.is_empty() {
+        return .None
+    }
+    let project_id = ws_text(rows, 0, 0)?
+    let name = ws_project_name(mut db, project_id)?
+    .Some(MemberInfo { project_id: project_id, name: name })
+}
+
+priv fn ws_project_name(mut db: bsqlite.Database, project_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error, host_blood.toolkits.workspace.ViewError } {
+    if !ws_table_exists(mut db, "projects")? {
+        return project_id.clone()
+    }
+    let rows = db.query_params("SELECT name FROM projects WHERE project_id=?", [bsqlite.OwnedVal.text(project_id)])?
+    if rows.is_empty() {
+        return project_id.clone()
+    }
+    ws_text(rows, 0, 0)?
+}
+
+priv fn ws_onboarding_draft(mut db: bsqlite.Database, mission_id: str, project_id: str) -> OnboardingDraftSource needs { std.sys.Fs } fails { bsqlite.Error, host_blood.toolkits.workspace.ViewError } {
+    if ws_table_exists(mut db, "blood_onboarding_managed")? {
+        let rows = db.query_params("SELECT draft_json FROM blood_onboarding_managed WHERE mission_id=?", [bsqlite.OwnedVal.text(mission_id)])?
+        if !rows.is_empty() {
+            if ws_optional_text(rows, 0, 0) is .Some(raw) {
+                let draft = match try std.json.decode<SavedManagedDraft>(raw) {
+                    .Ok(value) => value,
+                    .Err(_) => return .Invalid,
+                }
+                if draft.mission_id != mission_id {
+                    return .Invalid
+                }
+                return .Managed(draft)
+            }
+        }
+    }
+    if ws_table_exists(mut db, "project_onboarding")? {
+        let rows = db.query_params("SELECT document FROM project_onboarding WHERE project_id=?", [bsqlite.OwnedVal.text(project_id)])?
+        if !rows.is_empty() {
+            let raw = ws_text(rows, 0, 0)?
+            let document = match try std.json.decode<LegacyDraftDocument>(raw) {
+                .Ok(value) => value,
+                .Err(_) => return .Invalid,
+            }
+            return .Legacy(document)
+        }
+    }
+    .Missing
+}
+
+priv fn ws_members(mut db: bsqlite.Database, mission_id: str) -> Vec<MemberInfo> needs { std.sys.Fs } fails { bsqlite.Error, host_blood.toolkits.workspace.ViewError } {
+    let rows = db.query_params(
+        "SELECT project_id, CAST(coalesce(json_extract(project_json,'$.name'),project_id) AS TEXT)
+         FROM mission_members WHERE mission_id=? ORDER BY ordinal",
+        [bsqlite.OwnedVal.text(mission_id)],
+    )?
+    let members: Vec<MemberInfo> = []
+    for index in 0..rows.len() {
+        members.push(MemberInfo {
+            project_id: ws_text(rows, index, 0)?,
+            name: ws_text(rows, index, 1)?,
+        })
+    }
+    members
+}
+
+priv fn ws_mission_exists(mut db: bsqlite.Database, mission_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if ws_table_exists(mut db, "mission_approvals")? {
+        let rows = db.query_params("SELECT 1 FROM mission_approvals WHERE mission_id=?", [bsqlite.OwnedVal.text(mission_id)])?
+        if !rows.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ws_current_build(mut db: bsqlite.Database, mission_id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !ws_table_exists(mut db, "mission_delivery_gate")? || !ws_table_exists(mut db, "blood_multi_builds")? {
+        return .None
+    }
+    let rows = db.query_params("SELECT build_id FROM mission_delivery_gate WHERE mission_id=?", [bsqlite.OwnedVal.text(mission_id)])?
+    if rows.is_empty() {
+        return .None
+    }
+    let .Some(build_id) = ws_optional_text(rows, 0, 0) else {
+        return .None
+    }
+    let exists = db.query_params(
+        "SELECT 1 FROM blood_multi_builds WHERE build_id=? AND mission_id=?",
+        [bsqlite.OwnedVal.text(build_id), bsqlite.OwnedVal.text(mission_id)],
+    )?
+    if exists.is_empty() {
+        return .None
+    }
+    .Some(build_id)
+}
+
+priv fn ws_pins(mut db: bsqlite.Database, build_id: str) -> Vec<PinInfo> needs { std.sys.Fs } fails { bsqlite.Error, host_blood.toolkits.workspace.ViewError } {
+    if !ws_table_exists(mut db, "blood_multi_pins")? {
+        return []
+    }
+    let rows = db.query_params(
+        "SELECT project_id,base_commit,tip_commit FROM blood_multi_pins WHERE build_id=? ORDER BY ordinal",
+        [bsqlite.OwnedVal.text(build_id)],
+    )?
+    let pins: Vec<PinInfo> = []
+    for index in 0..rows.len() {
+        pins.push(PinInfo {
+            project_id: ws_text(rows, index, 0)?,
+            base_commit: ws_text(rows, index, 1)?,
+            tip_commit: ws_text(rows, index, 2)?,
+        })
+    }
+    pins
+}
+
+priv fn ws_workers(mut db: bsqlite.Database, build_id: str) -> (Vec<WorkerInfo>, bool) needs { std.sys.Fs } fails { bsqlite.Error, host_blood.toolkits.workspace.ViewError } {
+    if !ws_table_exists(mut db, "blood_multi_slices")? {
+        return ([], false)
+    }
+    let integrated_slices = Set.new<str>()
+    let integrated_attempts = Set.new<str>()
+    if ws_table_exists(mut db, "blood_multi_integrations")? {
+        let receipts = db.query_params(
+            "SELECT slice_id,attempt_id FROM blood_multi_integrations WHERE build_id=?",
+            [bsqlite.OwnedVal.text(build_id)],
+        )?
+        for index in 0..receipts.len() {
+            let _ = integrated_slices.insert(ws_text(receipts, index, 0)?)
+            let _ = integrated_attempts.insert(ws_text(receipts, index, 1)?)
+        }
+    }
+    let rows = db.query_params(
+        "SELECT s.attempt_id,s.project_id,s.title,s.slice_id,s.base_commit
+         FROM blood_multi_slices s
+         WHERE s.build_id=? AND s.attempt_id IS NOT NULL
+           AND s.state != 'integrated'
+           AND (s.error_code IS NULL OR s.error_code != 'slice_retired')
+         ORDER BY s.project_id,s.slice_id,s.ordinal",
+        [bsqlite.OwnedVal.text(build_id)],
+    )?
+    let workers: Vec<WorkerInfo> = []
+    let incomplete = for index in 0..rows.len() {
+        let slice_id = ws_text(rows, index, 3)?
+        let attempt_id = ws_text(rows, index, 0)?
+        if integrated_slices.contains(slice_id.clone()) || integrated_attempts.contains(attempt_id.clone()) {
+            continue
+        }
+        if workers.len() >= WS_MAX_WORKERS {
+            break true
+        }
+        workers.push(WorkerInfo {
+            attempt_id: attempt_id,
+            project_id: ws_text(rows, index, 1)?,
+            title: ws_text(rows, index, 2)?,
+            base_commit: ws_optional_text(rows, index, 4),
+        })
+    } else { false }
+    (workers, incomplete)
+}
+
+// --- Workspace reads --------------------------------------------------------
+
+priv fn ws_project_changes(member: host_blood.toolkits.workspace.WorkspaceMember) -> host_blood.toolkits.workspace.MissionProjectChanges needs {
+    host_blood.toolkits.workspace.WorkspaceRead,
+} {
+    let outcome = match member.tree {
+        .Some(tree) => ws_read_outcome(tree),
+        .None => if member.status == "not_ready" { ChangeOutcome.NotReady } else { ChangeOutcome.Unavailable },
+    }
+    let changes: Option<host_blood.toolkits.workspace.GitChanges> = .None
+    let status = match outcome {
+        .Ready(value) => { changes = .Some(value); "ready" }
+        .NotReady => "not_ready"
+        .Unavailable => "unavailable"
+    }
+    let workers: Vec<host_blood.toolkits.workspace.WorkerChanges> = []
+    for worker in member.workers.view_of() {
+        let worker_changes: Option<host_blood.toolkits.workspace.GitChanges> = match worker.tree {
+            .Some(tree) => match ws_read_outcome(tree) {
+                .Ready(value) => .Some(value),
+                _ => .None,
+            },
+            .None => .None,
+        }
+        workers.push(host_blood.toolkits.workspace.WorkerChanges {
+            attempt_id: worker.attempt_id.clone(),
+            title: worker.title.clone(),
+            changes: worker_changes,
+        })
+    }
+    host_blood.toolkits.workspace.MissionProjectChanges {
+        project_id: member.project_id.clone(),
+        name: member.name.clone(),
+        status: status,
+        changes: changes,
+        workers: workers,
+    }
+}
+
+priv fn ws_read_outcome(tree: host_blood.toolkits.workspace.ViewRoot) -> ChangeOutcome needs { host_blood.toolkits.workspace.WorkspaceRead } {
+    let value = try { host_blood.toolkits.workspace.WorkspaceRead.changes(tree)? } catch {
+        error => return ws_view_failure(error),
+    }
+    ChangeOutcome.Ready(value)
+}
+
+priv fn ws_view_failure(error: host_blood.toolkits.workspace.ViewError) -> ChangeOutcome {
+    match error {
+        .WorktreeNotReady => ChangeOutcome.NotReady,
+        _ => ChangeOutcome.Unavailable,
+    }
+}
+
+// --- Registered and live identity ------------------------------------------
+
+priv fn ws_registered_tree(project_id: str) -> Option<host_blood.toolkits.workspace.ViewRoot> needs { host_blood.toolkits.workspace.RegisteredWorkspace } {
+    let found = try { host_blood.toolkits.workspace.RegisteredWorkspace.find(project_id)? } catch {
+        error => return ws_registered_failure(error),
+    }
+    found.tree
+}
+
+priv fn ws_registered_failure(error: host_blood.toolkits.workspace.ViewError) -> Option<host_blood.toolkits.workspace.ViewRoot> {
+    let _ = error
+    .None
+}
+
+priv fn ws_worker_tree(data_dir: str, attempt_id: str, base_commit: Option<str>, common_expected: str) -> Option<host_blood.toolkits.workspace.ViewRoot> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env,
+} {
+    let .Some(base) = base_commit else { return .None }
+    if !ws_valid_oid(base) || !ws_safe_component(attempt_id) { return .None }
+    let .Some(data_root) = ws_data_root(data_dir) else { return .None }
+    let expected = std.path.join(std.path.join(data_root, "worker-worktrees"), attempt_id)
+    ws_live_tree(expected, common_expected, base, true)
+}
+
+priv fn ws_draft_root(data_dir: str, mission_id: str) -> Option<str> needs { std.sys.Fs } {
+    if !ws_safe_component(mission_id) { return .None }
+    let .Some(data_root) = ws_data_root(data_dir) else { return .None }
+    .Some(std.path.join(std.path.join(data_root, "onboarding-worktrees"), mission_id))
+}
+
+priv fn ws_data_root(data_dir: str) -> Option<str> needs { std.sys.Fs } {
+    if !std.path.is_abs(data_dir) { return .None }
+    let resolved = std.path.resolve(data_dir) ?? return .None
+    let stat = std.sys.Fs.lstat(resolved) ?? return .None
+    match stat.kind {
+        .Dir => .Some(resolved),
+        _ => .None,
+    }
+}
+
+priv fn ws_live_tree(root: str, common_expected: str, base_expected: str, require_detached: bool) -> Option<host_blood.toolkits.workspace.ViewRoot> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env,
+} {
+    if !ws_valid_oid(base_expected) { return .None }
+    if !std.path.is_abs(root) || !std.path.is_abs(common_expected) { return .None }
+    let resolved_root = std.path.resolve(root) ?? return .None
+    if resolved_root != root { return .None }
+    let resolved_common = std.path.resolve(common_expected) ?? return .None
+    if resolved_common != common_expected { return .None }
+    let stat = std.sys.Fs.lstat(root) ?? return .None
+    match stat.kind { .Dir => (), _ => return .None }
+    let common_stat = std.sys.Fs.lstat(common_expected) ?? return .None
+    match common_stat.kind { .Dir => (), _ => return .None }
+    let .Some(git) = ws_git_program() else { return .None }
+    let .Some(top_text) = ws_git_text(git, root, ["rev-parse", "--path-format=absolute", "--show-toplevel"], WS_GIT_OUTPUT_LIMIT) else {
+        return .None
+    }
+    let .Some(top_line) = ws_without_newline(top_text) else { return .None }
+    let top = std.path.resolve(top_line) ?? return .None
+    if top != root { return .None }
+    let .Some(common_text) = ws_git_text(git, root, ["rev-parse", "--path-format=absolute", "--git-common-dir"], WS_GIT_OUTPUT_LIMIT) else {
+        return .None
+    }
+    let .Some(common_line) = ws_without_newline(common_text) else { return .None }
+    let current_common = std.path.resolve(common_line) ?? return .None
+    if current_common != common_expected { return .None }
+    let .Some(head_text) = ws_git_text(git, root, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], WS_GIT_OUTPUT_LIMIT) else {
+        return .None
+    }
+    let .Some(head) = ws_without_newline(head_text) else { return .None }
+    if head != base_expected { return .None }
+    if require_detached {
+        let branch = ws_git_text(git, root, ["symbolic-ref", "--quiet", "HEAD"], WS_GIT_OUTPUT_LIMIT)
+        if branch is .Some(_) { return .None }
+    }
+    let view = host_blood.toolkits.workspace.ViewRoot {
+        root: root.clone(),
+        common_dir: common_expected.clone(),
+        base_commit: .Some(base_expected.clone()),
+        commit: .None,
+    }
+    if !live_workspace(view) { return .None }
+    .Some(view)
+}
+
+priv fn ws_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? return .None
+    for dir in std.path.split_paths(path) {
+        if std.path.is_abs(dir) {
+            let candidate = std.path.join(dir, "git")
+            if ws_git_is_file(candidate) {
+                return .Some(candidate)
+            }
+        }
+    }
+    .None
+}
+
+priv fn ws_git_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let target = std.path.resolve(path) ?? return false
+    let stat = std.sys.Fs.lstat(target) ?? return false
+    stat.kind is .File
+}
+
+priv fn ws_git_guard(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "--no-lazy-fetch")
+    std.sys.arg(mut cmd, "--no-replace-objects")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.allow=never")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "maintenance.auto=false")
+}
+
+priv fn ws_git_environment() -> Vec<str> {
+    let entries: Vec<str> = []
+    entries.push("LC_ALL=C")
+    entries.push("PATH=/dev/null")
+    entries.push("GIT_EXEC_PATH=/dev/null")
+    entries.push("GIT_CONFIG_NOSYSTEM=1")
+    entries.push("GIT_CONFIG_GLOBAL=/dev/null")
+    entries.push("GIT_ATTR_NOSYSTEM=1")
+    entries.push("GIT_OPTIONAL_LOCKS=0")
+    entries.push("GIT_ALLOW_PROTOCOL=")
+    entries.push("GIT_TERMINAL_PROMPT=0")
+    entries.push("GIT_NO_LAZY_FETCH=1")
+    entries.push("GIT_NO_REPLACE_OBJECTS=1")
+    entries
+}
+
+priv fn ws_git_text(git: str, where: str, args: [str], limit: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(git)
+    ws_git_guard(mut cmd)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, where)
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index])
+    }
+    cmd.env = .Some(ws_git_environment())
+    std.sys.timeout(mut cmd, WS_GIT_TIMEOUT_NS)
+    let out = std.sys.run_bytes(cmd, limit) ?? return .None
+    if out.timed_out || out.truncated || out.spawn.is_some() {
+        return .None
+    }
+    let succeeded = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !succeeded { return .None }
+    let text = std.text.from_utf8_slice(out.stdout.view_of()) ?? return .None
+    .Some(text)
+}
+
+priv fn ws_without_newline(text: str) -> Option<str> {
+    if !text.ends_with("\n") { return .None }
+    let end = text.len() - 1
+    .Some(text[0..end].clone())
+}
+
+// --- Small guards -----------------------------------------------------------
+
+priv fn ws_valid_oid(text: str) -> bool {
+    let n = text.len()
+    if n != 40 && n != 64 { return false }
+    for index in 0..n {
+        let byte = text.byte(index)
+        if !((byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ws_safe_component(value: str) -> bool {
+    if value.is_empty() || value == "." || value == ".." || value.len() > 128 {
+        return false
+    }
+    for index in 0..value.len() {
+        let byte = value.byte(index)
+        if byte == '/' || byte == '\\' || byte == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ws_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
+        [bsqlite.OwnedVal.text(name)],
+    )?
+    if rows.is_empty() { return false }
+    let .Some(cell) = rows.cell(0, 0) else { return false }
+    let .Some(value) = cell.as_i64() else { return false }
+    value > 0
+}
+
+priv fn ws_text(rows: bsqlite.RowSet, index: u64, column: u64) -> str fails { host_blood.toolkits.workspace.ViewError } {
+    let .Some(cell) = rows.cell(index, column) else {
+        fail host_blood.toolkits.workspace.ViewError.StoreUnavailable
+    }
+    let .Some(text) = cell.as_str() else {
+        fail host_blood.toolkits.workspace.ViewError.StoreUnavailable
+    }
+    text.clone()
+}
+
+priv fn ws_optional_text(rows: bsqlite.RowSet, index: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(index, column) else { return .None }
+    match cell.as_str() {
+        .Some(text) => .Some(text.clone()),
+        .None => .None,
+    }
+}

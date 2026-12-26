@@ -1,7 +1,10 @@
 Package {
     name: "host_blood"
     version: "0.1.0"
-    ffi: Ffi { symbols: ["sakti_iroh_request", "sakti_iroh_poll", "sakti_iroh_plan_tick"] }
+    ffi: Ffi {
+        symbols: ["sakti_iroh_request", "sakti_iroh_poll", "sakti_iroh_plan_tick", "sakti_iroh_script_bridge", "sakti_iroh_recover_scripts", "sakti_script_process_*"],
+        common: Link { c_sources: ["src/toolkits/scripts/process_bridge.c"] },
+    }
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]

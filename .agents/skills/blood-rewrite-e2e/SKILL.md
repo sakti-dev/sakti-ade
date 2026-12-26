@@ -29,6 +29,11 @@ command in the README can take `--opt 0 --lto off`. Use the requested
 release configuration for release verification. Time the build and the
 harness separately when investigating a slow run.
 
+For a new native callback, smoke-test registration and buffer framing in
+isolation before the full Host build. Use a bounded dynamic buffer for
+large JSON responses in Blood. A large fixed array literal can make
+native code generation dominate the run.
+
 ## Drive the public flow
 
 ```sh

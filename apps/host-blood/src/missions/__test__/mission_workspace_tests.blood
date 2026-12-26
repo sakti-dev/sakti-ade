@@ -1,0 +1,529 @@
+namespace host_blood.missions.workspace
+
+// Mission workspace projection is verified through fake WorkspaceRead and
+// RegisteredWorkspace layers over a throwaway SQLite fixture. Worker and
+// Onboarding live roots use disposable Git repositories so canonical common
+// identity and saved-base checks exercise the real Git plumbing.
+
+priv const WS_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const WS_OTHER_MISSION: str = "22222222-2222-4222-8222-222222222222"
+priv const WS_NO_BUILD_MISSION: str = "29292929-2929-4929-8929-292929292929"
+priv const WS_ONBOARDING_MISSION: str = "31313131-3131-4131-8131-313131313131"
+priv const WS_PROJECT_A: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const WS_PROJECT_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const WS_PROJECT_C: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const WS_BUILD: str = "33333333-3333-4333-8333-333333333333"
+priv const WS_OTHER_BUILD: str = "44444444-4444-4444-8444-444444444444"
+priv const WS_BASE_A: str = "1111111111111111111111111111111111111111"
+priv const WS_TIP_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const WS_BASE_B: str = "2222222222222222222222222222222222222222"
+priv const WS_TIP_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const WS_BASE_C: str = "5555555555555555555555555555555555555555"
+priv const WS_TIP_C: str = "cccccccccccccccccccccccccccccccccccccccc"
+priv const WS_ATTEMPT_CURRENT: str = "61616161-6161-4161-8161-616161616161"
+priv const WS_ATTEMPT_BAD: str = "62626262-6262-4262-8262-626262626262"
+priv const WS_ATTEMPT_INTEGRATED: str = "63636363-6363-4363-8363-636363636363"
+priv const WS_ATTEMPT_RETIRED: str = "64646464-6464-4464-8464-646464646464"
+
+priv struct RegisteredEntry {
+    pub project_id: str,
+    pub name: str,
+    pub root: str,
+    pub common_dir: str,
+}
+
+pub layer WsRegistered(entries: Vec<RegisteredEntry>): host_blood.toolkits.workspace.RegisteredWorkspace {
+    fn find(project_id: str) -> host_blood.toolkits.workspace.WorkspaceMember fails { host_blood.toolkits.workspace.ViewError } {
+        for entry in entries.view_of() {
+            if entry.project_id == project_id {
+                return host_blood.toolkits.workspace.WorkspaceMember {
+                    project_id: entry.project_id.clone(),
+                    name: entry.name.clone(),
+                    status: "ready",
+                    tree: .Some(host_blood.toolkits.workspace.ViewRoot {
+                        root: entry.root.clone(),
+                        common_dir: entry.common_dir.clone(),
+                        base_commit: .None,
+                        commit: .None,
+                    }),
+                    workers: [],
+                }
+            }
+        }
+        fail .UnknownProject
+    }
+}
+
+pub layer WsRead(fail_root: str): host_blood.toolkits.workspace.WorkspaceRead {
+    fn files(_tree: host_blood.toolkits.workspace.ViewRoot) -> host_blood.toolkits.workspace.FileListing fails { host_blood.toolkits.workspace.ViewError } {
+        fail .InvalidRequest
+    }
+
+    fn preview(_tree: host_blood.toolkits.workspace.ViewRoot, _path: str) -> host_blood.toolkits.workspace.FilePreview fails { host_blood.toolkits.workspace.ViewError } {
+        fail .InvalidRequest
+    }
+
+    fn changes(tree: host_blood.toolkits.workspace.ViewRoot) -> host_blood.toolkits.workspace.GitChanges fails { host_blood.toolkits.workspace.ViewError } {
+        if !fail_root.is_empty() && tree.root == fail_root {
+            fail .WorktreeNotReady
+        }
+        let base: str = "live-base"
+        match tree.base_commit {
+            .Some(value) => base = value.clone(),
+            .None => (),
+        }
+        let head: str = ""
+        match tree.commit {
+            .Some(value) => head = value.clone(),
+            .None => head = tree.root.clone(),
+        }
+        host_blood.toolkits.workspace.GitChanges {
+            base_commit: base,
+            head_commit: head,
+            integrated: ws_empty_section(),
+            staged: ws_empty_section(),
+            unstaged: ws_empty_section(),
+            untracked: ws_empty_section(),
+        }
+    }
+}
+
+priv fn ws_empty_section() -> host_blood.toolkits.workspace.ChangeSection {
+    host_blood.toolkits.workspace.ChangeSection { entries: [], incomplete: false }
+}
+
+priv const WS_SCHEMA: str = """
+CREATE TABLE projects (
+    project_id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    common_dir TEXT UNIQUE NOT NULL
+);
+CREATE TABLE onboarding_missions (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT NOT NULL UNIQUE,
+    project_id TEXT NOT NULL UNIQUE REFERENCES projects(project_id)
+);
+CREATE TABLE blood_onboarding_managed (
+    mission_id TEXT PRIMARY KEY NOT NULL,
+    draft_json TEXT,
+    completion_json TEXT,
+    phase TEXT NOT NULL DEFAULT 'discussing'
+);
+CREATE TABLE project_onboarding (
+    project_id TEXT PRIMARY KEY NOT NULL,
+    document TEXT NOT NULL
+);
+CREATE TABLE mission_approvals (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT UNIQUE NOT NULL,
+    proposal_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    conversation_id TEXT NOT NULL,
+    brief_json TEXT NOT NULL,
+    selection_json TEXT NOT NULL
+);
+CREATE TABLE mission_members (
+    mission_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    project_json TEXT NOT NULL,
+    PRIMARY KEY(mission_id, ordinal),
+    UNIQUE(mission_id, project_id)
+);
+CREATE TABLE mission_delivery_gate (
+    mission_id TEXT PRIMARY KEY NOT NULL,
+    spec_revision INTEGER NOT NULL,
+    approved_revision INTEGER,
+    build_id TEXT UNIQUE
+);
+"""
+
+priv fn ws_make_db(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(WS_SCHEMA)?
+    let _ = db.exec(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+}
+
+priv fn ws_exec(path: str, sql: str, values: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, values)?
+}
+
+priv fn ws_seed_mission(path: str, mission_id: str, build_id: Option<str>, projects: Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?,?,1,?,'{}','{}')",
+        [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.text("proposal-${mission_id}"),
+            bsqlite.OwnedVal.text("conversation-${mission_id}"),
+        ],
+    )?
+    for ordinal in 0..projects.len() {
+        let project_id = projects[ordinal]
+        let _ = db.exec_params(
+            "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(mission_id),
+                bsqlite.OwnedVal.Int(ordinal.to_i64()),
+                bsqlite.OwnedVal.text(project_id),
+                bsqlite.OwnedVal.text("{\"project_id\":\"$project_id\",\"name\":\"Name $project_id\"}"),
+            ],
+        )?
+    }
+    match build_id {
+        .Some(id) => {
+            let _ = db.exec_params(
+                "INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms) VALUES(?,?,1,?,'{}',0)",
+                [
+                    bsqlite.OwnedVal.text(id),
+                    bsqlite.OwnedVal.text(mission_id),
+                    bsqlite.OwnedVal.text("request-${id}"),
+                ],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES(?,1,1,?)",
+                [bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.text(id)],
+            )?
+        },
+        .None => {
+            let _ = db.exec_params(
+                "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision) VALUES(?,1,1)",
+                [bsqlite.OwnedVal.text(mission_id)],
+            )?
+        },
+    }
+}
+
+priv fn ws_seed_pin(path: str, build_id: str, ordinal: u64, project_id: str, base: str, tip: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    ws_exec(
+        path,
+        "INSERT INTO blood_multi_pins(build_id,ordinal,project_id,target_branch,base_commit,tip_commit) VALUES(?,?,?,'refs/heads/main',?,?)",
+        [
+            bsqlite.OwnedVal.text(build_id),
+            bsqlite.OwnedVal.Int(ordinal.to_i64()),
+            bsqlite.OwnedVal.text(project_id),
+            bsqlite.OwnedVal.text(base),
+            bsqlite.OwnedVal.text(tip),
+        ],
+    )?
+}
+
+priv fn ws_seed_slice(path: str, build_id: str, ordinal: u64, slice_id: str, project_id: str, title: str, state: str, attempt_id: str, base: str, error_code: Option<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let code = match error_code {
+        .Some(value) => bsqlite.OwnedVal.text(value),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let _ = ws_exec(
+        path,
+        "INSERT INTO blood_multi_slices(build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,state,attempt_id,base_commit,error_code,created_ms,updated_ms) VALUES(?,?,?,?,?,'[]','[]',?,?,?,?,0,0)",
+        [
+            bsqlite.OwnedVal.text(build_id),
+            bsqlite.OwnedVal.Int(ordinal.to_i64()),
+            bsqlite.OwnedVal.text(slice_id),
+            bsqlite.OwnedVal.text(project_id),
+            bsqlite.OwnedVal.text(title),
+            bsqlite.OwnedVal.text(state),
+            bsqlite.OwnedVal.text(attempt_id),
+            bsqlite.OwnedVal.text(base),
+            code,
+        ],
+    )?
+}
+
+priv fn ws_view_code(mission_id: str) -> str needs { host_blood.toolkits.workspace.MissionWorkspace } {
+    try {
+        let _ = host_blood.toolkits.workspace.MissionWorkspace.members(mission_id)?
+        "ok"
+    } catch {
+        host_blood.toolkits.workspace.ViewError.InvalidRequest => "invalid_request",
+        host_blood.toolkits.workspace.ViewError.UnknownProject => "unknown_project",
+        host_blood.toolkits.workspace.ViewError.UnknownMission => "unknown_mission",
+        host_blood.toolkits.workspace.ViewError.BuildNotFound => "build_not_found",
+        host_blood.toolkits.workspace.ViewError.WorktreeNotReady => "worktree_not_ready",
+        host_blood.toolkits.workspace.ViewError.FileUnreadable => "file_unreadable",
+        host_blood.toolkits.workspace.ViewError.CheckoutUnavailable => "checkout_unavailable",
+        host_blood.toolkits.workspace.ViewError.StoreUnavailable => "store_unavailable",
+    }
+}
+
+priv fn ws_project_code(mission_id: str, project_id: str) -> str needs { host_blood.toolkits.workspace.MissionWorkspace } {
+    try {
+        let _ = host_blood.toolkits.workspace.MissionWorkspace.project(mission_id, project_id)?
+        "ok"
+    } catch {
+        host_blood.toolkits.workspace.ViewError.InvalidRequest => "invalid_request",
+        host_blood.toolkits.workspace.ViewError.UnknownProject => "unknown_project",
+        host_blood.toolkits.workspace.ViewError.UnknownMission => "unknown_mission",
+        host_blood.toolkits.workspace.ViewError.BuildNotFound => "build_not_found",
+        host_blood.toolkits.workspace.ViewError.WorktreeNotReady => "worktree_not_ready",
+        host_blood.toolkits.workspace.ViewError.FileUnreadable => "file_unreadable",
+        host_blood.toolkits.workspace.ViewError.CheckoutUnavailable => "checkout_unavailable",
+        host_blood.toolkits.workspace.ViewError.StoreUnavailable => "store_unavailable",
+    }
+}
+
+// --- Git fixture helpers ----------------------------------------------------
+
+priv fn ws_git_identity(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+}
+
+priv fn ws_git_ok(where: str, args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    ws_git_identity(mut cmd)
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index])
+    }
+    let out = std.sys.run_bytes(cmd, 4096u64) ?? return false
+    match out.status {
+        .Code { code } => if code == 0 && !out.timed_out && !out.truncated && out.spawn.is_none() { true } else { false },
+        _ => false,
+    }
+}
+
+priv fn ws_test_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    ws_git_identity(mut cmd)
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index])
+    }
+    let out = std.sys.run_bytes(cmd, 4096u64) ?? return ""
+    let succeeded = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !succeeded || out.timed_out || out.truncated || out.spawn.is_some() { return "" }
+    let text = std.text.from_utf8_slice(out.stdout.view_of()) ?? return ""
+    if !text.ends_with("\n") { return text }
+    let end = text.len() - 1
+    text[0..end].clone()
+}
+
+priv fn ws_repo(dir: str, first: str, second: str) -> (str, str) needs { std.sys.Process, std.sys.Fs } {
+    let _ = std.sys.Fs.make_dir_all(dir) ?? return ("", "")
+    if !ws_git_ok(dir, ["init", "--quiet", "--initial-branch=main"]) { return ("", "") }
+    if !ws_git_ok(dir, ["config", "user.name", "Sakti Fixture"]) { return ("", "") }
+    if !ws_git_ok(dir, ["config", "user.email", "sakti.invalid"]) { return ("", "") }
+    if !ws_git_ok(dir, ["config", "commit.gpgsign", "false"]) { return ("", "") }
+    let _ = std.sys.write_text(std.path.join(dir, "README.md"), first) ?? return ("", "")
+    if !ws_git_ok(dir, ["add", "README.md"]) { return ("", "") }
+    if !ws_git_ok(dir, ["commit", "--quiet", "-m", "first"]) { return ("", "") }
+    let base = ws_test_git_text(dir, ["rev-parse", "HEAD"])
+    let _ = std.sys.write_text(std.path.join(dir, "README.md"), second) ?? return ("", "")
+    if !ws_git_ok(dir, ["add", "README.md"]) { return ("", "") }
+    if !ws_git_ok(dir, ["commit", "--quiet", "-m", "second"]) { return ("", "") }
+    let tip = ws_test_git_text(dir, ["rev-parse", "HEAD"])
+    (base, tip)
+}
+
+test "mission projection keeps a healthy commit pin readable when another Project is missing" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-mission-workspace")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let data = std.path.join(tmp.path(), "data")
+        std.sys.Fs.make_dir_all(data)?
+        let data = std.path.resolve(data) ?? data
+        let db = std.path.join(data, "host.sqlite3")
+        ws_make_db(db)?
+        ws_seed_mission(db, WS_MISSION, .Some(WS_BUILD), [WS_PROJECT_A, WS_PROJECT_B])?
+        ws_seed_pin(db, WS_BUILD, 0, WS_PROJECT_A, WS_BASE_A, WS_TIP_A)?
+        ws_seed_pin(db, WS_BUILD, 1, WS_PROJECT_B, WS_BASE_B, WS_TIP_B)?
+        ws_seed_mission(db, WS_OTHER_MISSION, .Some(WS_OTHER_BUILD), [WS_PROJECT_C])?
+        ws_seed_pin(db, WS_OTHER_BUILD, 0, WS_PROJECT_C, WS_BASE_C, WS_TIP_C)?
+        ws_seed_mission(db, WS_NO_BUILD_MISSION, .None, [WS_PROJECT_A])?
+        let entries: Vec<RegisteredEntry> = [
+            RegisteredEntry {
+                project_id: WS_PROJECT_A,
+                name: "Alpha",
+                root: "/fixture/a",
+                common_dir: "/fixture/a/.git",
+            },
+        ]
+        provide { WsRegistered(entries), WsRead(""), host_blood.toolkits.workspace.MissionWorkspace.Sqlite(db, data) } {
+            let members = host_blood.toolkits.workspace.MissionWorkspace.members(WS_MISSION)?
+            assert members.len() == 2
+            assert members[0].project_id == WS_PROJECT_A
+            assert members[0].status == "ready"
+            assert members[0].tree is .Some(_)
+            let .Some(tree) = members[0].tree else { assert false }
+            assert tree.root == "/fixture/a"
+            assert tree.common_dir == "/fixture/a/.git"
+            assert tree.base_commit == .Some(WS_BASE_A)
+            assert tree.commit == .Some(WS_TIP_A)
+            assert members[0].workers.len() == 0
+            assert members[1].project_id == WS_PROJECT_B
+            assert members[1].status == "unavailable"
+            assert members[1].tree is .None
+
+            let view = host_blood.toolkits.workspace.MissionWorkspace.changes(WS_MISSION)?
+            assert view.mission_id == WS_MISSION
+            assert view.workflow is .None
+            assert !view.incomplete
+            assert view.projects.len() == 2
+            assert view.projects[0].status == "ready"
+            assert view.projects[0].changes is .Some(_)
+            let .Some(changes) = view.projects[0].changes else { assert false }
+            assert changes.base_commit == WS_BASE_A
+            assert changes.head_commit == WS_TIP_A
+            assert view.projects[1].status == "unavailable"
+            assert view.projects[1].changes is .None
+
+            let single = host_blood.toolkits.workspace.MissionWorkspace.project(WS_MISSION, WS_PROJECT_A)?
+            assert single.status == "ready"
+            assert single.tree is .Some(_)
+            let .Some(single_tree) = single.tree else { assert false }
+            assert single_tree.commit == .Some(WS_TIP_A)
+        }
+        provide { WsRegistered([RegisteredEntry { project_id: WS_PROJECT_A, name: "Alpha", root: "/fixture/a", common_dir: "/fixture/a/.git" }]), WsRead("/fixture/a"), host_blood.toolkits.workspace.MissionWorkspace.Sqlite(db, data) } {
+            let view = host_blood.toolkits.workspace.MissionWorkspace.changes(WS_MISSION)?
+            assert view.projects[0].status == "not_ready"
+            assert view.projects[0].changes is .None
+        }
+        provide { WsRegistered([RegisteredEntry { project_id: WS_PROJECT_A, name: "Alpha", root: "/fixture/a", common_dir: "/fixture/a/.git" }]), WsRead(""), host_blood.toolkits.workspace.MissionWorkspace.Sqlite(db, data) } {
+            assert ws_project_code(WS_MISSION, WS_PROJECT_B) == "checkout_unavailable"
+            assert ws_project_code(WS_OTHER_MISSION, WS_PROJECT_A) == "unknown_project"
+            assert ws_project_code("99999999-9999-4999-8999-999999999999", WS_PROJECT_A) == "unknown_mission"
+            assert ws_project_code(WS_NO_BUILD_MISSION, WS_PROJECT_A) == "build_not_found"
+            assert ws_view_code("99999999-9999-4999-8999-999999999999") == "unknown_mission"
+        }
+    }
+}
+
+test "mission and Worker views exclude integrated and retired attempts and validate live bases" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-mission-workers")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        let (base, tip) = ws_repo(repo, "first\n", "second\n")
+        let root = std.path.resolve(repo) ?? repo
+        let common = std.path.resolve(std.path.join(root, ".git")) ?? root
+        let data = std.path.join(tmp.path(), "data")
+        std.sys.Fs.make_dir_all(data)?
+        let data = std.path.resolve(data) ?? data
+        let expected = std.path.join(std.path.join(data, "worker-worktrees"), WS_ATTEMPT_CURRENT)
+        let bad = std.path.join(std.path.join(data, "worker-worktrees"), WS_ATTEMPT_BAD)
+        assert ws_git_ok(root, ["worktree", "add", "--quiet", "--detach", expected.clone(), base.clone()])
+        assert ws_git_ok(root, ["worktree", "add", "--quiet", "--detach", bad.clone(), tip.clone()])
+        let db = std.path.join(data, "host.sqlite3")
+        ws_make_db(db)?
+        ws_seed_mission(db, WS_MISSION, .Some(WS_BUILD), [WS_PROJECT_A])?
+        ws_seed_pin(db, WS_BUILD, 0, WS_PROJECT_A, base, tip)?
+        ws_seed_slice(db, WS_BUILD, 0, "current", WS_PROJECT_A, "Current work", "awaiting_integration", WS_ATTEMPT_CURRENT, base, .None)?
+        ws_seed_slice(db, WS_BUILD, 1, "wrong-base", WS_PROJECT_A, "Wrong base", "running", WS_ATTEMPT_BAD, base, .None)?
+        ws_seed_slice(db, WS_BUILD, 2, "integrated", WS_PROJECT_A, "Integrated work", "integrated", WS_ATTEMPT_INTEGRATED, base, .None)?
+        ws_seed_slice(db, WS_BUILD, 3, "retired", WS_PROJECT_A, "Retired work", "interrupted", WS_ATTEMPT_RETIRED, base, .Some("slice_retired"))?
+        ws_exec(
+            db,
+            "INSERT INTO blood_multi_integrations(build_id,slice_id,attempt_id,project_id,previous_tip,commit_oid,created_ms) VALUES(?,?,?,?,?,?,0)",
+            [
+                bsqlite.OwnedVal.text(WS_BUILD),
+                bsqlite.OwnedVal.text("integrated"),
+                bsqlite.OwnedVal.text(WS_ATTEMPT_INTEGRATED),
+                bsqlite.OwnedVal.text(WS_PROJECT_A),
+                bsqlite.OwnedVal.text(base),
+                bsqlite.OwnedVal.text(tip),
+            ],
+        )?
+        let entries: Vec<RegisteredEntry> = [
+            RegisteredEntry { project_id: WS_PROJECT_A, name: "Alpha", root: root.clone(), common_dir: common.clone() },
+        ]
+        provide { WsRegistered(entries), WsRead(""), host_blood.toolkits.workspace.MissionWorkspace.Sqlite(db, data) } {
+            let members = host_blood.toolkits.workspace.MissionWorkspace.members(WS_MISSION)?
+            assert members.len() == 1
+            let workers = members[0].workers
+            assert workers.len() == 2
+            assert workers[0].attempt_id == WS_ATTEMPT_CURRENT
+            assert workers[0].title == "Current work"
+            assert workers[0].tree is .Some(_)
+            assert workers[1].attempt_id == WS_ATTEMPT_BAD
+            assert workers[1].tree is .None
+            let view = host_blood.toolkits.workspace.MissionWorkspace.changes(WS_MISSION)?
+            assert view.projects.len() == 1
+            assert view.projects[0].status == "ready"
+            assert view.projects[0].workers.len() == 2
+            assert view.projects[0].workers[0].attempt_id == WS_ATTEMPT_CURRENT
+            assert view.projects[0].workers[0].changes is .Some(_)
+            let .Some(worker_changes) = view.projects[0].workers[0].changes else { assert false }
+            assert worker_changes.base_commit == base
+            assert worker_changes.head_commit == expected
+            assert view.projects[0].workers[1].attempt_id == WS_ATTEMPT_BAD
+            assert view.projects[0].workers[1].changes is .None
+        }
+    }
+}
+
+test "onboarding projection proves the saved managed draft and keeps wrong-Mission lookup typed" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-mission-onboarding")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        let (base, _tip) = ws_repo(repo, "first\n", "second\n")
+        let root = std.path.resolve(repo) ?? repo
+        let common = std.path.resolve(std.path.join(root, ".git")) ?? root
+        let data = std.path.join(tmp.path(), "data")
+        std.sys.Fs.make_dir_all(data)?
+        let data = std.path.resolve(data) ?? data
+        let draft_root = std.path.join(std.path.join(data, "onboarding-worktrees"), WS_ONBOARDING_MISSION)
+        assert ws_git_ok(root, ["worktree", "add", "--quiet", "--detach", draft_root.clone(), base.clone()])
+        let db = std.path.join(data, "host.sqlite3")
+        ws_make_db(db)?
+        ws_exec(
+            db,
+            "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(WS_PROJECT_A),
+                bsqlite.OwnedVal.text("Onboarding Project"),
+                bsqlite.OwnedVal.text(root),
+                bsqlite.OwnedVal.text(common),
+            ],
+        )?
+        ws_exec(
+            db,
+            "INSERT INTO onboarding_missions(mission_id,project_id) VALUES(?,?)",
+            [bsqlite.OwnedVal.text(WS_ONBOARDING_MISSION), bsqlite.OwnedVal.text(WS_PROJECT_A)],
+        )?
+        let draft_json = "{\"mission_id\":\"$WS_ONBOARDING_MISSION\",\"checkout\":{\"root_path\":\"$root\",\"common_dir\":\"$common\",\"target_ref\":\"HEAD\",\"head_oid\":\"$base\"},\"base_oid\":\"$base\"}"
+        ws_exec(
+            db,
+            "INSERT INTO blood_onboarding_managed(mission_id,draft_json,phase) VALUES(?,?,'ready')",
+            [bsqlite.OwnedVal.text(WS_ONBOARDING_MISSION), bsqlite.OwnedVal.text(draft_json)],
+        )?
+        let entries: Vec<RegisteredEntry> = [
+            RegisteredEntry { project_id: WS_PROJECT_A, name: "Onboarding Project", root: root.clone(), common_dir: common.clone() },
+        ]
+        provide { WsRegistered(entries), WsRead(""), host_blood.toolkits.workspace.MissionWorkspace.Sqlite(db, data) } {
+            let members = host_blood.toolkits.workspace.MissionWorkspace.members(WS_ONBOARDING_MISSION)?
+            assert members.len() == 1
+            assert members[0].project_id == WS_PROJECT_A
+            assert members[0].name == "Onboarding Project"
+            assert members[0].status == "ready"
+            assert members[0].tree is .Some(_)
+            let .Some(tree) = members[0].tree else { assert false }
+            assert tree.root == draft_root
+            assert tree.common_dir == common
+            assert tree.base_commit == .Some(base.clone())
+            assert tree.commit is .None
+            let view = host_blood.toolkits.workspace.MissionWorkspace.changes(WS_ONBOARDING_MISSION)?
+            assert view.workflow == .Some("onboarding")
+            assert view.projects.len() == 1
+            assert view.projects[0].status == "ready"
+            let .Some(changes) = view.projects[0].changes else { assert false }
+            assert changes.base_commit == base.clone()
+            assert changes.head_commit == draft_root
+            assert ws_project_code(WS_ONBOARDING_MISSION, WS_PROJECT_A) == "ok"
+            assert ws_project_code(WS_ONBOARDING_MISSION, WS_PROJECT_B) == "unknown_project"
+        }
+    }
+}

@@ -1,0 +1,192 @@
+namespace host_blood
+
+@derive(std.Json)
+priv struct WorkspaceScriptEnvelope {
+    pub body: host_blood.toolkits.scripts.ScriptRequest,
+}
+
+@derive(std.Json)
+priv struct WorkspaceScriptView {
+    pub projects: Vec<host_blood.toolkits.scripts.ScriptCatalog>,
+    pub runs: Vec<host_blood.toolkits.scripts.ScriptRun>,
+}
+
+@derive(std.Json)
+priv struct WorkspaceScriptReply {
+    pub run: Option<host_blood.toolkits.scripts.ScriptRun>,
+}
+
+priv fn workspace_view_error(error: host_blood.toolkits.workspace.ViewError) -> str {
+    match error {
+        .InvalidRequest => iroh_error(400, "invalid_request"),
+        .UnknownProject => iroh_error(404, "unknown_project"),
+        .UnknownMission => iroh_error(404, "unknown_mission"),
+        .BuildNotFound => iroh_error(404, "build_not_found"),
+        .WorktreeNotReady => iroh_error(409, "worktree_not_ready"),
+        .FileUnreadable => iroh_error(422, "file_unreadable"),
+        .CheckoutUnavailable => iroh_error(422, "checkout_unavailable"),
+        .StoreUnavailable => iroh_error(503, "store_unavailable"),
+    }
+}
+
+priv fn workspace_script_error(error: host_blood.toolkits.scripts.ScriptError) -> str {
+    match error {
+        .InvalidRequest => iroh_error(400, "invalid_request"),
+        .UnknownScript => iroh_error(404, "unknown_script"),
+        .WorktreeNotReady => iroh_error(409, "worktree_not_ready"),
+        .UnsupportedManager => iroh_error(422, "unsupported_manager"),
+        .Busy => iroh_error(409, "operation_active"),
+        .LaunchFailed => iroh_error(503, "launch_failed"),
+        .CleanupFailed => iroh_error(503, "cleanup_failed"),
+        .StoreUnavailable => iroh_error(503, "store_unavailable"),
+    }
+}
+
+priv fn workspace_query_path(query: str) -> str fails { host_blood.toolkits.workspace.ViewError } {
+    if !query.starts_with("path=") || query.contains("&") { fail .InvalidRequest }
+    let out: Vec<u8> = []
+    let i = 5u64
+    while i < query.len() {
+        let byte = query.byte(i)
+        if byte == 37 {
+            if i + 2 >= query.len() { fail .InvalidRequest }
+            let high = workspace_nibble(query.byte(i + 1)) ?? fail host_blood.toolkits.workspace.ViewError.InvalidRequest
+            let low = workspace_nibble(query.byte(i + 2)) ?? fail host_blood.toolkits.workspace.ViewError.InvalidRequest
+            out.push(high * 16 + low)
+            i += 3
+        } else {
+            out.push(if byte == 43 { 32 } else { byte })
+            i += 1
+        }
+    }
+    std.text.from_utf8_slice(out) ?? fail .InvalidRequest
+}
+
+priv fn workspace_nibble(byte: u8) -> Option<u8> {
+    if byte >= 48 && byte <= 57 { return .Some(byte - 48) }
+    if byte >= 65 && byte <= 70 { return .Some(byte - 55) }
+    if byte >= 97 && byte <= 102 { return .Some(byte - 87) }
+    .None
+}
+
+priv fn workspace_dispatch(request: [u8]) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+    host_blood.toolkits.scripts.ScriptBridge,
+} {
+    let text = std.text.from_utf8_slice(request) ?? return .None
+    let route = std.json.decode<IrohRoute>(text) ?? return .None
+    workspace_route(route, text)
+}
+
+priv fn workspace_route(route: IrohRoute, text: str) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+    host_blood.toolkits.scripts.ScriptBridge,
+} {
+    let query = route.path.split("?")
+    let parts = query[0].split("/")
+    if parts.len() != 5 && parts.len() != 7 { return .None }
+    if parts[1] != "v1" { return .None }
+    let mission = parts[2] == "missions"
+    if !mission && parts[2] != "projects" { return .None }
+    let action = parts[parts.len() - 1]
+    let member = parts.len() == 7
+    if member {
+        if !mission || parts[4] != "projects" || (action != "files" && action != "diff") { return .None }
+    } else {
+        if action != "git" && action != "scripts" && !(action == "files" && !mission) { return .None }
+    }
+    let id = host_blood.plan.request_uuid(parts[3]) ?? return .Some(iroh_error(400, "invalid_request"))
+    if route.method != "GET" && !(action == "scripts" && route.method == "POST") {
+        return .Some(iroh_error(405, "method_not_allowed"))
+    }
+    if query.len() > 2 || (query.len() == 2 && action != "files") { return .Some(iroh_error(400, "invalid_request")) }
+    let path = std.sys.Env.var("SAKTI_BLOOD_PROJECT_DB") ?? return .Some(iroh_error(503, "store_unavailable"))
+    let data = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? (std.path.parent(path) ?? "")
+    provide {
+        host_blood.projects.GitCheckoutResolver,
+        host_blood.toolkits.workspace.WorkspaceRead.Git,
+        host_blood.toolkits.workspace.RegisteredWorkspace.Sqlite(path),
+        host_blood.toolkits.workspace.MissionWorkspace.Sqlite(path, data),
+        host_blood.toolkits.scripts.ScriptDiscovery.Manifest,
+        host_blood.toolkits.scripts.ScriptProcess.Native,
+        host_blood.toolkits.scripts.ScriptRuns.Sqlite(path),
+    } {
+        if action == "git" && mission {
+            let value = host_blood.toolkits.workspace.MissionWorkspace.changes(id) catch {
+                host_blood.toolkits.workspace.ViewError.UnknownMission => return .None,
+                error => return .Some(workspace_view_error(error)),
+            }
+            return .Some(iroh_reply(200, value))
+        }
+        if action == "scripts" {
+            let members: Vec<host_blood.toolkits.workspace.WorkspaceMember> = if mission {
+                host_blood.toolkits.workspace.MissionWorkspace.members(id) catch { error => return .Some(workspace_view_error(error)) }
+            } else {
+                [host_blood.toolkits.workspace.RegisteredWorkspace.find(id) catch { error => return .Some(workspace_view_error(error)) }]
+            }
+            let scope = if mission { "mission:${id}" } else { "project:${id}" }
+            return .Some(workspace_scripts(scope, members, route.method, text))
+        }
+        let target = if member {
+            let project = host_blood.plan.request_uuid(parts[5]) ?? return .Some(iroh_error(400, "invalid_request"))
+            host_blood.toolkits.workspace.MissionWorkspace.project(id, project) catch { error => return .Some(workspace_view_error(error)) }
+        } else {
+            host_blood.toolkits.workspace.RegisteredWorkspace.find(id) catch { error => return .Some(workspace_view_error(error)) }
+        }
+        let .Some(tree) = target.tree else { return .Some(iroh_error(409, "worktree_not_ready")) }
+        if action != "files" {
+            let value = host_blood.toolkits.workspace.WorkspaceRead.changes(tree) catch { error => return .Some(workspace_view_error(error)) }
+            return .Some(iroh_reply(200, value))
+        }
+        if query.len() == 2 {
+            let relative = workspace_query_path(query[1]) catch { error => return .Some(workspace_view_error(error)) }
+            let value = host_blood.toolkits.workspace.WorkspaceRead.preview(tree, relative) catch { error => return .Some(workspace_view_error(error)) }
+            return .Some(iroh_reply(200, value))
+        }
+        let value = host_blood.toolkits.workspace.WorkspaceRead.files(tree) catch { error => return .Some(workspace_view_error(error)) }
+        .Some(iroh_reply(200, value))
+    }
+}
+
+priv fn workspace_scripts(scope: str, members: Vec<host_blood.toolkits.workspace.WorkspaceMember>, method: str, text: str) -> str needs {
+    host_blood.toolkits.scripts.ScriptDiscovery, host_blood.toolkits.scripts.ScriptRuns,
+} {
+    let input = if method == "GET" {
+        host_blood.toolkits.scripts.ScriptRequest { action: .Status }
+    } else {
+        let value = std.json.decode<WorkspaceScriptEnvelope>(text) ?? return iroh_error(400, "invalid_request")
+        value.body
+    }
+    if input.action == .Status {
+        let projects: Vec<host_blood.toolkits.scripts.ScriptCatalog> = []
+        for member in members.view_of() {
+            projects.push(host_blood.toolkits.scripts.ScriptDiscovery.catalog(member) catch { error => return workspace_script_error(error) })
+        }
+        let runs = host_blood.toolkits.scripts.ScriptRuns.list(scope) catch { error => return workspace_script_error(error) }
+        let filtered: Vec<host_blood.toolkits.scripts.ScriptRun> = []
+        for run in runs.view_of() {
+            if input.script_id.is_none() || input.script_id == .Some(run.script_id.clone()) { filtered.push(run.clone()) }
+        }
+        return iroh_reply(200, WorkspaceScriptView { projects, runs: filtered })
+    }
+    let .Some(script_id) = input.script_id else { return iroh_error(400, "invalid_request") }
+    for member in members.view_of() {
+        if !script_id.starts_with("${member.project_id}:") { continue }
+        let command = host_blood.toolkits.scripts.ScriptDiscovery.resolve(member, script_id) catch { error => return workspace_script_error(error) }
+        let run = host_blood.toolkits.scripts.ScriptRuns.apply(scope, input.action, command) catch { error => return workspace_script_error(error) }
+        if run.is_none() { return iroh_error(404, "unknown_script") }
+        return iroh_reply(200, WorkspaceScriptReply { run })
+    }
+    iroh_error(404, "unknown_script")
+}
+
+@export("sakti_iroh_recover_scripts")
+pub fn recover_scripts() -> i32 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, host_blood.toolkits.scripts.ScriptBridge } {
+        let path = std.sys.Env.var("SAKTI_BLOOD_PROJECT_DB") ?? return 0
+        provide { host_blood.toolkits.scripts.ScriptProcess.Native, host_blood.toolkits.scripts.ScriptRuns.Sqlite(path) } {
+            host_blood.toolkits.scripts.ScriptRuns.recover() ?? return -1
+            0
+        }
+    }
+}

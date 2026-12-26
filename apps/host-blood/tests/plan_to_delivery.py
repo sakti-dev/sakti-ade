@@ -44,7 +44,8 @@ def delivery_activity(probe, startup, cursor=0, **scope):
         yield next_event
 
 
-def check_plan_to_delivery(probe, library, database, home, *, packaged=None, adopted_project=None, agent_configuration=False):
+def check_plan_to_delivery(probe, library, database, home, *, packaged=None, adopted_project=None,
+                           agent_configuration=False, workspace_check=None):
     plan_request = "d1111111-1111-4111-8111-111111111111"
     proposal_request = "d2222222-2222-4222-8222-222222222222"
     approval_request = "d3333333-3333-4333-8333-333333333333"
@@ -57,6 +58,9 @@ def check_plan_to_delivery(probe, library, database, home, *, packaged=None, ado
     for checkout in (api, desktop):
         (checkout / "check.sh").write_text("test -f RESULT.md\n")
         git(home, "add", "check.sh", cwd=checkout)
+        if workspace_check is not None:
+            (checkout / "package.json").write_text('{"scripts":{"dev":"echo fixture"}}\n')
+            git(home, "add", "package.json", cwd=checkout)
         git(home, "commit", "-qm", "add pinned check", cwd=checkout)
     api_base = git(home, "rev-parse", "HEAD", cwd=api)
     desktop_base = git(home, "rev-parse", "HEAD", cwd=desktop)
@@ -505,6 +509,9 @@ return {{verified: true}};
                 assert receive()["event"]["status"] == "completed"
             assert (workspace / "models.log").read_text().splitlines()[-1] == "plan:fixture-review"
             print("Agent configuration Iroh passed: profile replay, role snapshots, restart, and delivered Mission")
+
+        if workspace_check is not None:
+            workspace_check(call, prefix, ids, (api, desktop))
 
     print("Plan-to-delivery Iroh passed: Plan, Mission approval, Specify DAG, Build, Verify, Merge, replay and restart")
 
