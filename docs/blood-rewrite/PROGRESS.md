@@ -1282,3 +1282,11 @@ in-place starter. The parent owns the integrated E2E.
   Iroh. Live mode changes for pending approvals and active leases remain open.
 - Build preview and Verify for checks captured in Blood-native drafts are
   assigned in the [check freeze brief](briefs/parallel-host-parity/build-check-freeze.md).
+
+## Toolkit source audit
+
+- Compared the Rust and Blood toolkit trees and production role dispatch.
+  The [audit](TOOLKIT-PARITY.md) records contract differences, gaps in callable
+  tools, and the scope of existing runtime evidence. Anchored read and
+  `hashline_edit` are missing from Blood's callable surface. Full Toolkit
+  parity stays open. No runtime verification was added in this audit.

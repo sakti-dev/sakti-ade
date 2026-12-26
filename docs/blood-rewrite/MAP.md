@@ -103,7 +103,8 @@ entries record their results at the time of the wave.
   list/search and source detail passed Iroh acceptance with disposable
   commands. Verify canonical managed install and enablement with an injected
   source, the live Project inventory, and upstream connectivity.
-- [ ] Full Toolkit parity is the next wave after Mission Commands.
+- [ ] Full Toolkit parity. See the [Toolkit parity audit](TOOLKIT-PARITY.md)
+  for the Rust-to-Blood comparison of workspace tools, runtime, and roles.
   Use the Rust role declarations and dispatch paths as the inventory.
   Track each tool through discovery, role grant, execution, persisted
   result and restart where applicable.
@@ -115,19 +116,23 @@ entries record their results at the time of the wave.
   - [ ] Workspace and evidence tools, including scan, Git, Bash,
     web fetch and CodeDB. Compare available operations and verify
     Project/Worktree scope and permission handling.
-    Extend scan coverage to hashline reads and Rust-compatible regex,
-    and wire pinned Git and scan evidence for the applicable roles.
+    Port anchored `read` and callable `hashline_edit` as a pair. Compare the
+    canonical `edit`, `write`, and `apply_patch` schemas and replies. Match
+    Rust regex behavior and bind pinned Git and scan evidence for applicable
+    roles. Port `web_fetch` and its bounded response and overflow behavior.
     For Bash, verify descriptor-pinned Worktree admission, link
     preflight, the sanitized read-only Git view, persistent output
     and filtering before exposing the full shell surface.
     CodeDB has a scoped scanner and private index lifecycle. Full Access
-    Worker dispatch is verified over Iroh. Add the pinned-role bindings
-    and match the Rust scanner's syscall restrictions and ownership checks.
+    Worker dispatch and candidate-pinned Verify are verified over Iroh.
+    Match remaining role bindings and the Rust scanner's syscall restrictions
+    and ownership checks.
   - [ ] Code Mode approvals, artifacts, assessment and turn
     supervision. Verify allowed, refused, interrupted and replayed
     operations with fake ACP. Wire live approval waiters, session
     consent and durable mode changes. Extend overflow publication
     beyond Full Access Worker results and verify crash cleanup.
+    Match the durable Code Mode store and atomic run settlement.
     Match Rust's role-specific Code Mode default and maximum deadlines,
     including an explicitly requested script timeout and its interaction
     with the enclosing Worker turn and cancellation.
