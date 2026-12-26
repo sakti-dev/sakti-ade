@@ -1,0 +1,363 @@
+namespace host_blood
+
+priv const CANW_PLAN_TURN: str = "11111111-1111-4111-8111-111111111111"
+priv const CANW_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const CANW_CREATE_REQUEST: str = "22222222-2222-4222-8222-222222222222"
+priv const CANW_EXPLORATION: str = "77777777-7777-4777-8777-777777777777"
+
+priv const CANW_HOST_SCHEMA: str = """
+CREATE TABLE projects (
+    project_id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    common_dir TEXT UNIQUE NOT NULL
+);
+CREATE TABLE plan_turns (
+    sequence INTEGER PRIMARY KEY,
+    request_id TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL,
+    user_text TEXT NOT NULL,
+    assistant_text TEXT NOT NULL DEFAULT '',
+    error_code TEXT,
+    error_project_id TEXT REFERENCES projects(project_id)
+);
+CREATE TABLE plan_index_failures(
+    request_id TEXT PRIMARY KEY NOT NULL REFERENCES plan_turns(request_id)
+);
+CREATE TABLE explorations (
+    exploration_id TEXT PRIMARY KEY NOT NULL,
+    request_id TEXT NOT NULL UNIQUE REFERENCES plan_turns(request_id),
+    status TEXT NOT NULL,
+    findings_text TEXT NOT NULL DEFAULT '',
+    error_code TEXT,
+    error_project_id TEXT REFERENCES projects(project_id)
+);
+CREATE TABLE exploration_projects (
+    exploration_id TEXT NOT NULL REFERENCES explorations(exploration_id),
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    name TEXT NOT NULL,
+    commit_id TEXT,
+    PRIMARY KEY (exploration_id, project_id)
+);
+CREATE TABLE plan_answer_selections (
+    request_id TEXT PRIMARY KEY NOT NULL REFERENCES plan_turns(request_id),
+    selection_json TEXT NOT NULL CHECK(json_valid(selection_json) AND json_type(selection_json)='object'),
+    configured INTEGER NOT NULL CHECK(configured IN (0,1)),
+    explicit INTEGER NOT NULL DEFAULT 0 CHECK(explicit IN (0,1))
+);
+CREATE TABLE chat_stream_events(
+    scope TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    turn TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    envelope TEXT NOT NULL,
+    PRIMARY KEY(scope,conversation,seq)
+);
+CREATE TABLE mission_attempts (
+    sequence INTEGER PRIMARY KEY,
+    attempt_id TEXT UNIQUE NOT NULL,
+    mission_id TEXT NOT NULL REFERENCES mission_approvals(mission_id),
+    state TEXT NOT NULL,
+    reply TEXT NOT NULL DEFAULT '',
+    error_code TEXT
+);
+CREATE TABLE mission_permission_modes (
+    mission_id TEXT PRIMARY KEY REFERENCES mission_approvals(mission_id),
+    mode TEXT NOT NULL
+);
+CREATE TABLE mission_permission_overrides (
+    mission_id TEXT PRIMARY KEY REFERENCES mission_approvals(mission_id),
+    mode TEXT NOT NULL
+);
+CREATE TABLE mission_explore_reports (
+    mission_id TEXT NOT NULL REFERENCES mission_approvals(mission_id),
+    worker_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    PRIMARY KEY(mission_id, worker_id)
+);
+"""
+
+@derive(std.Json)
+priv struct CanwResultReply {
+    pub status: u16,
+    pub body: host_blood.missions.approval.CanonicalApprovalResult,
+}
+
+@derive(std.Json)
+priv struct CanwErrorBody {
+    pub code: str,
+}
+
+@derive(std.Json)
+priv struct CanwErrorReply {
+    pub status: u16,
+    pub body: CanwErrorBody,
+}
+
+@derive(std.Json)
+priv struct CanwConflictReply {
+    pub status: u16,
+    pub body: host_blood.missions.approval.ProposalConflict,
+}
+
+@derive(std.Json)
+priv struct CanwEnvelope {
+    pub method: str,
+    pub path: str,
+    pub body: host_blood.missions.approval.CanonicalApprovalRequest,
+}
+
+priv fn canw_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn canw_exec_params(path: str, sql: str, args: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, args)?
+}
+
+priv fn canw_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index])
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn canw_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Process } fails {
+    bsqlite.Error,
+    std.sys.IoError,
+    std.sys.Nonzero,
+    host_blood.plan.StoreError,
+} {
+    canw_exec(path, CANW_HOST_SCHEMA)?
+    canw_exec(path, host_blood.plan.PLAN_SQLITE_SCHEMA)?
+    canw_exec(path, host_blood.missions.approval.MISSION_APPROVAL_SQLITE_SCHEMA)?
+    std.sys.Fs.make_dir_all(repo)?
+    canw_git(repo.clone(), ["init", "--quiet", "--initial-branch=main"])?
+    std.sys.write_text(std.path.join(repo.clone(), "README.md"), "fixture\n")?
+    canw_git(repo.clone(), ["add", "-A"])?
+    canw_git(repo.clone(), ["commit", "--quiet", "-m", "fixture"])?
+    let root = std.path.resolve(repo.clone()) ?? repo.clone()
+    let common = std.path.join(root.clone(), ".git")
+    canw_exec_params(
+        path,
+        "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(CANW_PROJECT),
+            bsqlite.OwnedVal.text("Fixture Repo"),
+            bsqlite.OwnedVal.text(root),
+            bsqlite.OwnedVal.text(common),
+        ],
+    )?
+    provide { host_blood.plan.Store.Sqlite(path) } {
+        let submission = host_blood.plan.Submission {
+            request_id: CANW_PLAN_TURN,
+            text: "Plan the fixture",
+            project_ids: [CANW_PROJECT],
+            agent_selection: .Some(host_blood.agents.managed_default()),
+        }
+        let scope: Vec<host_blood.plan.ProjectScope> = [
+            host_blood.plan.ProjectScope { project_id: CANW_PROJECT, name: "Fixture Repo", commit: .None },
+        ]
+        let _ = host_blood.plan.Store.accept(
+            submission,
+            scope,
+            host_blood.agents.managed_default(),
+            100,
+        )?
+        host_blood.plan.Store.finish(CANW_PLAN_TURN, .Completed, 200)?
+    }
+    canw_exec_params(
+        path,
+        "UPDATE explorations SET exploration_id=?, status='completed', findings_text=? WHERE request_id=?",
+        [
+            bsqlite.OwnedVal.text(CANW_EXPLORATION),
+            bsqlite.OwnedVal.text("Pinned finding"),
+            bsqlite.OwnedVal.text(CANW_PLAN_TURN),
+        ],
+    )?
+}
+
+priv fn canw_proposal(path: str) -> host_blood.missions.approval.MissionProposal needs {
+    host_blood.plan.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.agents.Catalog,
+    host_blood.agents.Profiles,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+} fails { host_blood.missions.approval.ProposalWriteError } {
+    let accepted = provide {
+        host_blood.plan.Store.Sqlite(path),
+        host_blood.projects.GitCheckoutResolver,
+        host_blood.agents.Catalog.ManagedVibe("", ""),
+        host_blood.agents.Profiles.Sqlite(path),
+        host_blood.missions.approval.ProposalDrafts.Sqlite(path),
+    } {
+        host_blood.missions.approval.ProposalDrafts.create(
+            host_blood.missions.approval.CreateMissionProposal {
+                request_id: CANW_CREATE_REQUEST,
+                origin_request_id: CANW_PLAN_TURN,
+                input: host_blood.missions.approval.ProposalInput {
+                    brief: host_blood.missions.approval.ProposalBriefInput {
+                        title: "Wire approval",
+                        objective: "Deliver the reviewed fixture change.",
+                        constraints: ["Stay inside the fixture."],
+                        acceptance_criteria: ["The fixture check passes."],
+                        exploration_ids: [CANW_EXPLORATION],
+                        explore_worker_ids: [],
+                    },
+                    projects: [
+                        host_blood.missions.approval.ProposalProjectInput {
+                            project_id: CANW_PROJECT,
+                            base_branch: "refs/heads/main",
+                        },
+                    ],
+                    leader_selection: .None,
+                },
+            },
+        )?
+    }
+    accepted.proposal
+}
+
+test "canonical approval wire keeps legacy approve separate and enforces strict reviewed input" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Env.Test,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Random.Live,
+    } {
+        let shell_path = provide { std.sys.Env.Snapshot } { std.sys.Env.var("PATH") ?? "" }
+        std.sys.Env.Test.set("PATH", shell_path)
+        let dir = std.test.TempDir.with_prefix("canonical-approval-wire")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let repo = dir.join("repo")?
+        let _ = canw_fixture(path, repo.clone())?
+        let proposal = provide {
+            host_blood.plan.Store.Sqlite(path),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.agents.Catalog.ManagedVibe("", ""),
+            host_blood.agents.Profiles.Sqlite(path),
+            host_blood.missions.approval.ProposalDrafts.Sqlite(path),
+        } {
+            canw_proposal(path)?
+        }
+        let proposal_id = proposal.proposal_id.clone()
+        std.sys.Env.Test.set("SAKTI_BLOOD_PLAN_DB", path)
+        defer std.sys.Env.Test.unset("SAKTI_BLOOD_PLAN_DB")
+        std.sys.Env.Test.set("SAKTI_BLOOD_VIBE_BIN", "")
+        defer std.sys.Env.Test.unset("SAKTI_BLOOD_VIBE_BIN")
+        std.sys.Env.Test.set("SAKTI_BLOOD_VIBE_CWD", "")
+        defer std.sys.Env.Test.unset("SAKTI_BLOOD_VIBE_CWD")
+
+        let route_path = "/v1/mission-proposals/${proposal_id}/approval"
+        let request = host_blood.missions.approval.CanonicalApprovalRequest {
+            revision: 1,
+            leader_selection: host_blood.agents.managed_default(),
+            permission_mode: .Some(.AcceptEdits),
+        }
+        let envelope = std.json.encode(CanwEnvelope {
+            method: "POST",
+            path: route_path.clone(),
+            body: request.clone(),
+        })
+        let created_raw = mission_approval_request(
+            IrohRoute { method: "POST", path: route_path.clone() },
+            envelope.clone(),
+        )
+        let created = std.json.decode<CanwResultReply>(created_raw) ?? assert false
+        assert created.status == 201
+        assert created.body.proposal.status == "approved"
+        assert created.body.mission.proposal_revision == 1
+        assert created.body.mission.leader_attempt.status == "queued"
+        assert created.body.mission.permission_mode is .Some(.AcceptEdits)
+        let mission_id = created.body.mission.mission_id.clone()
+
+        canw_git(repo.clone(), ["commit", "--allow-empty", "-qm", "moved after approval"])?
+        let replay_raw = mission_approval_request(
+            IrohRoute { method: "POST", path: route_path.clone() },
+            envelope,
+        )
+        let replay = std.json.decode<CanwResultReply>(replay_raw) ?? assert false
+        assert replay.status == 200
+        assert replay.body.mission.mission_id == mission_id
+
+        let invalid_bodies: Vec<str> = [
+            "{\"revision\":1}",
+            "{\"revision\":1,\"leader_selection\":{\"configuration\":{\"agent_id\":\"vibe\",\"model\":null,\"options\":{}},\"profile_id\":null},\"permission_mode\":null}",
+            "{\"revision\":1,\"leader_selection\":{\"configuration\":{\"agent_id\":\"vibe\",\"model\":null,\"options\":{}},\"profile_id\":null},\"permission_mode\":\"always\"}",
+            "{\"revision\":1,\"leader_selection\":{\"configuration\":{\"agent_id\":\"vibe\",\"model\":null,\"options\":{}},\"profile_id\":null},\"extra\":true}",
+            "{\"revision\":1,\"leader_selection\":{\"configuration\":{\"agent_id\":\"vibe\",\"model\":null,\"options\":{}}}}",
+        ]
+        for body in invalid_bodies.view_of() {
+            let raw = "{\"method\":\"POST\",\"path\":\"${route_path}\",\"body\":${body.clone()}}"
+            let reply = std.json.decode<CanwErrorReply>(mission_approval_request(
+                IrohRoute { method: "POST", path: route_path.clone() },
+                raw,
+            )) ?? assert false
+            assert reply.status == 400
+            assert reply.body.code == "invalid_request"
+        }
+
+        let wrong_method = std.json.decode<CanwErrorReply>(mission_approval_request(
+            IrohRoute { method: "GET", path: route_path.clone() },
+            "{}",
+        )) ?? assert false
+        assert wrong_method.status == 405
+        assert wrong_method.body.code == "invalid_request"
+
+        let bad_id_path = "/v1/mission-proposals/not-a-uuid/approval"
+        let bad_id = std.json.decode<CanwErrorReply>(mission_approval_request(
+            IrohRoute { method: "POST", path: bad_id_path.clone() },
+            "{}",
+        )) ?? assert false
+        assert bad_id.status == 400
+        assert bad_id.body.code == "invalid_request"
+
+        // The legacy narrow approval path is still owned by the existing handler.
+        let legacy_path = "/v1/mission-proposals/${proposal_id}/approve"
+        let legacy_raw = mission_approval_request(
+            IrohRoute { method: "POST", path: legacy_path.clone() },
+            "{\"method\":\"POST\",\"path\":\"${legacy_path}\",\"body\":{}}",
+        )
+        let legacy = std.json.decode<CanwErrorReply>(legacy_raw) ?? assert false
+        assert legacy.status == 400
+        assert legacy.body.code == "invalid_request"
+
+        // Moving the branch does not disturb replay, but stale revisions and different selections conflict.
+        let stale_body = "{\"revision\":2,\"leader_selection\":{\"configuration\":{\"agent_id\":\"vibe\",\"model\":null,\"options\":{}},\"profile_id\":null}}"
+        let stale_raw = mission_approval_request(
+            IrohRoute { method: "POST", path: route_path.clone() },
+            "{\"method\":\"POST\",\"path\":\"${route_path}\",\"body\":${stale_body}}",
+        )
+        let stale = std.json.decode<CanwConflictReply>(stale_raw) ?? assert false
+        assert stale.status == 409
+        assert stale.body.code == "stale_revision"
+
+        let wrong_body = "{\"revision\":1,\"leader_selection\":{\"configuration\":{\"agent_id\":\"vibe\",\"model\":\"other\",\"options\":{}},\"profile_id\":null}}"
+        let wrong_raw = mission_approval_request(
+            IrohRoute { method: "POST", path: route_path.clone() },
+            "{\"method\":\"POST\",\"path\":\"${route_path}\",\"body\":${wrong_body}}",
+        )
+        let wrong = std.json.decode<CanwErrorReply>(wrong_raw) ?? assert false
+        assert wrong.status == 409
+        assert wrong.body.code == "request_id_conflict"
+    }
+}

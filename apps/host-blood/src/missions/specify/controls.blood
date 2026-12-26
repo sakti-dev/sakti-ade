@@ -100,6 +100,14 @@ pub fn cancel_turn(path: str, mission_id: str, request: host_blood.missions.life
                 error: .Some("user_cancelled"),
             },
         )?
+        leader_attempt_sync_terminal(
+            mut tx,
+            mission_id.clone(),
+            request.turn_id.clone(),
+            "cancelled",
+            .Some("user_cancelled"),
+            turn.assistant_text.clone(),
+        )?
         true
     }) catch {
         StoreError.InvalidRequest => fail .InvalidRequest,

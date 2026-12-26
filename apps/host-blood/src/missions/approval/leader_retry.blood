@@ -1,0 +1,352 @@
+namespace host_blood.missions.approval
+
+/// Compare the expected terminal Leader attempt before admitting a new run.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RetryMissionLeader {
+    pub request_id: str,
+    pub expected_attempt_id: str,
+}
+
+pub fn leader_retryable(status: str) -> bool {
+    status == "failed" || status == "interrupted"
+}
+
+@derive(Copy)
+pub enum LeaderRetryError {
+    InvalidRequest,
+    UnknownMission,
+    RequestIdConflict,
+    LeaderAttemptConflict,
+    StoreUnavailable,
+}
+
+pub struct LeaderRetryOutcome {
+    pub fresh: bool,
+    pub mission: DeliveryMission,
+}
+
+@derive(std.Json)
+priv struct RetryDraftBrief {
+    pub title: str = "",
+    pub markdown: str = "",
+}
+
+@derive(std.Json)
+priv struct RetryKickoffOperation {
+    pub source: str,
+    pub prompt: str,
+    pub selection: str,
+}
+
+priv fn lr_canonical_uuid(value: str) -> bool {
+    if value.len() != 36 {
+        return false
+    }
+    let parsed = std.Uuid.parse(value) ?? return false
+    if std.Uuid.version(parsed) != 4 {
+        return false
+    }
+    let variant = value.byte(19)
+    if variant != 56 && variant != 57 && variant != 97 && variant != 98 {
+        return false
+    }
+    std.Uuid.text(parsed) == value
+}
+
+priv fn lr_text_cell(
+    rows: bsqlite.RowSet,
+    ordinal: u64,
+    column: u64,
+) -> str fails { LeaderRetryError } {
+    let .Some(cell) = rows.cell(ordinal, column) else {
+        fail LeaderRetryError.StoreUnavailable
+    }
+    let .Some(text) = cell.as_str() else {
+        fail LeaderRetryError.StoreUnavailable
+    }
+    text.clone()
+}
+
+priv fn lr_optional_text(
+    rows: bsqlite.RowSet,
+    ordinal: u64,
+    column: u64,
+) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else {
+        return .None
+    }
+    let .Some(text) = cell.as_str() else {
+        return .None
+    }
+    .Some(text.clone())
+}
+
+priv fn lr_u64_cell(
+    rows: bsqlite.RowSet,
+    ordinal: u64,
+    column: u64,
+) -> u64 fails { LeaderRetryError } {
+    let .Some(cell) = rows.cell(ordinal, column) else {
+        fail LeaderRetryError.StoreUnavailable
+    }
+    let .Some(value) = cell.as_i64() else {
+        fail LeaderRetryError.StoreUnavailable
+    }
+    if value < 0 {
+        fail LeaderRetryError.StoreUnavailable
+    }
+    value.to_u64()
+}
+
+priv fn lr_table_exists(
+    mut db: bsqlite.Database,
+    name: str,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
+        [bsqlite.OwnedVal.text(name)],
+    )?
+    !rows.is_empty()
+}
+
+priv fn lr_kickoff_prompt(brief_json: str) -> str fails { LeaderRetryError } {
+    let prompt = match try std.json.decode<MissionBrief>(brief_json.clone()) {
+        .Ok(brief) => brief.objective,
+        .Err(_) => match try std.json.decode<RetryDraftBrief>(brief_json) {
+            .Ok(draft) => {
+                if draft.markdown.trim().is_empty() {
+                    draft.title
+                } else {
+                    draft.markdown
+                }
+            },
+            .Err(_) => fail LeaderRetryError.StoreUnavailable,
+        },
+    }
+    if prompt.trim().is_empty() {
+        fail LeaderRetryError.StoreUnavailable
+    }
+    if prompt.len() > 8192 {
+        let end = prompt.floor_char_boundary(8192)
+        return prompt[0..end].clone()
+    }
+    prompt
+}
+
+priv fn lr_mission_phase_is_specify(
+    mut db: bsqlite.Database,
+    mission_id: str,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error, LeaderRetryError } {
+    let authorized = if lr_table_exists(mut db, "mission_delivery_gate")? {
+        let rows = db.query_params(
+            "SELECT build_id FROM mission_delivery_gate WHERE mission_id=?",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        )?
+        !rows.is_empty() && lr_optional_text(rows, 0, 0).is_some()
+    } else {
+        false
+    }
+    if !authorized {
+        return true
+    }
+    if !lr_table_exists(mut db, "lifecycle_state")? {
+        return false
+    }
+    let rows = db.query_params(
+        "SELECT s.phase FROM mission_delivery_gate g
+         JOIN lifecycle_state s USING(build_id) WHERE g.mission_id=?",
+        [bsqlite.OwnedVal.text(mission_id)],
+    )?
+    if rows.is_empty() {
+        return false
+    }
+    lr_text_cell(rows, 0, 0)? == "specify"
+}
+
+/// Queue the Specify kickoff in the same transaction as the matching Leader attempt.
+priv fn queue_leader_kickoff_in_db(
+    mut tx: bsqlite.Database,
+    mission_id: str,
+    next_attempt: str,
+    brief_json: str,
+    selection_json: str,
+) needs { std.sys.Fs } fails { bsqlite.Error, LeaderRetryError } {
+    // Wake the existing Specify runner with a kickoff turn bound to the
+    // new attempt id, matching Rust's Leader first-turn dispatch.
+    if lr_table_exists(mut tx, "specify_turns")? {
+        let prompt = lr_kickoff_prompt(brief_json)?
+        let selection = match try std.json.decode<host_blood.agents.Selection>(selection_json.clone()) {
+            .Ok(value) => std.json.encode(value),
+            .Err(_) => std.json.encode(host_blood.agents.managed_default()),
+        }
+        let revision = if lr_table_exists(mut tx, "mission_delivery_gate")? {
+            let rows = tx.query_params(
+                "SELECT spec_revision FROM mission_delivery_gate WHERE mission_id=?",
+                [bsqlite.OwnedVal.text(mission_id.clone())],
+            )?
+            if rows.is_empty() { 0u64 } else { lr_u64_cell(rows, 0, 0)? }
+        } else {
+            0u64
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO specify_turns(
+                turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state)
+             VALUES(?,?,?,?,?,?,'queued')",
+            [
+                bsqlite.OwnedVal.text(next_attempt.clone()),
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.text(next_attempt.clone()),
+                bsqlite.OwnedVal.text(prompt.clone()),
+                bsqlite.OwnedVal.text(selection.clone()),
+                bsqlite.OwnedVal.Int(revision.to_i64()),
+            ],
+        )?
+        if lr_table_exists(mut tx, "specify_operations")? {
+            let operation_payload = std.json.encode(RetryKickoffOperation {
+                source: "kickoff",
+                prompt: prompt,
+                selection: selection,
+            })
+            let _ = tx.exec_params(
+                "INSERT INTO specify_operations(
+                    request_id,mission_id,kind,payload,result_key)
+                 VALUES(?,?,'turn',?,?)",
+                [
+                    bsqlite.OwnedVal.text(next_attempt.clone()),
+                    bsqlite.OwnedVal.text(mission_id.clone()),
+                    bsqlite.OwnedVal.text(operation_payload),
+                    bsqlite.OwnedVal.text(next_attempt.clone()),
+                ],
+            )?
+        }
+    }
+}
+
+/// Admit one fresh Leader attempt and queue its kickoff Specify turn in the
+/// same transaction. Exact request replay returns the current Mission.
+pub fn retry_mission_leader(
+    path: str,
+    mission_id: str,
+    request: RetryMissionLeader,
+) -> LeaderRetryOutcome needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { LeaderRetryError } {
+    if !lr_canonical_uuid(mission_id)
+        || !lr_canonical_uuid(request.request_id.clone())
+        || !lr_canonical_uuid(request.expected_attempt_id.clone())
+    {
+        fail .InvalidRequest
+    }
+    let exists = match try std.sys.Fs.exists(path) {
+        .Ok(value) => value,
+        .Err(_) => fail .StoreUnavailable,
+    }
+    if !exists {
+        fail .StoreUnavailable
+    }
+    let payload = std.json.encode(request.clone())
+    let db = host_blood.missions.integration.open_delivery(path, true)
+        ?? fail .StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let admitted = db.transaction_immediate(
+        |mut tx: bsqlite.Database| -> (bool, str) {
+            let previous = tx.query_params(
+                "SELECT operation,target,payload,result_id FROM mission_operations WHERE request_id=?",
+                [bsqlite.OwnedVal.text(request.request_id.clone())],
+            )?
+            if !previous.is_empty() {
+                let operation = lr_text_cell(previous, 0, 0)?
+                let target = lr_text_cell(previous, 0, 1)?
+                let saved = lr_text_cell(previous, 0, 2)?
+                let result_id = lr_text_cell(previous, 0, 3)?
+                if operation != "retry" || target != mission_id || saved != payload {
+                    fail LeaderRetryError.RequestIdConflict
+                }
+                return (false, result_id)
+            }
+
+            let mission_rows = tx.query_params(
+                "SELECT brief_json,selection_json FROM mission_approvals WHERE mission_id=?",
+                [bsqlite.OwnedVal.text(mission_id.clone())],
+            )?
+            if mission_rows.is_empty() {
+                fail LeaderRetryError.UnknownMission
+            }
+            let brief_json = lr_text_cell(mission_rows, 0, 0)?
+            let selection_json = lr_text_cell(mission_rows, 0, 1)?
+
+            if !lr_mission_phase_is_specify(mut tx, mission_id.clone())? {
+                fail LeaderRetryError.LeaderAttemptConflict
+            }
+            if lr_table_exists(mut tx, "specify_turns")? {
+                let active = tx.query_params(
+                    "SELECT 1 FROM specify_turns
+                     WHERE mission_id=? AND state IN ('queued','running') LIMIT 1",
+                    [bsqlite.OwnedVal.text(mission_id.clone())],
+                )?
+                if !active.is_empty() {
+                    fail LeaderRetryError.LeaderAttemptConflict
+                }
+            }
+            if !lr_table_exists(mut tx, "mission_attempts")? {
+                fail LeaderRetryError.StoreUnavailable
+            }
+            let attempts = tx.query_params(
+                "SELECT attempt_id,state FROM mission_attempts
+                 WHERE mission_id=? ORDER BY sequence DESC LIMIT 1",
+                [bsqlite.OwnedVal.text(mission_id.clone())],
+            )?
+            if attempts.is_empty() {
+                fail LeaderRetryError.StoreUnavailable
+            }
+            let attempt_id = lr_text_cell(attempts, 0, 0)?
+            let attempt_state = lr_text_cell(attempts, 0, 1)?
+            if attempt_id != request.expected_attempt_id
+                || !leader_retryable(attempt_state)
+            {
+                fail LeaderRetryError.LeaderAttemptConflict
+            }
+
+            let attempt_uuid = std.Uuid.v4() ?? fail LeaderRetryError.StoreUnavailable
+            let next_attempt = std.Uuid.text(attempt_uuid)
+            let _ = tx.exec_params(
+                "INSERT INTO mission_attempts(attempt_id,mission_id,state)
+                 VALUES(?,?,'queued')",
+                [
+                    bsqlite.OwnedVal.text(next_attempt.clone()),
+                    bsqlite.OwnedVal.text(mission_id.clone()),
+                ],
+            )?
+            let _ = tx.exec_params(
+                "INSERT INTO mission_operations(request_id,operation,target,payload,result_id)
+                 VALUES(?,?,?,?,?)",
+                [
+                    bsqlite.OwnedVal.text(request.request_id.clone()),
+                    bsqlite.OwnedVal.text("retry"),
+                    bsqlite.OwnedVal.text(mission_id.clone()),
+                    bsqlite.OwnedVal.text(payload),
+                    bsqlite.OwnedVal.text(mission_id.clone()),
+                ],
+            )?
+
+            queue_leader_kickoff_in_db(mut tx, mission_id.clone(), next_attempt, brief_json, selection_json)?
+            (true, mission_id.clone())
+        },
+    ) catch {
+        LeaderRetryError.InvalidRequest => fail .InvalidRequest,
+        LeaderRetryError.UnknownMission => fail .UnknownMission,
+        LeaderRetryError.RequestIdConflict => fail .RequestIdConflict,
+        LeaderRetryError.LeaderAttemptConflict => fail .LeaderAttemptConflict,
+        _ => fail .StoreUnavailable,
+    }
+    let mission = read_mission(path, admitted.1.clone()) catch {
+        _ => fail .StoreUnavailable,
+    }
+    let .Some(mission) = mission else {
+        fail .UnknownMission
+    }
+    LeaderRetryOutcome { fresh: admitted.0, mission: mission }
+}

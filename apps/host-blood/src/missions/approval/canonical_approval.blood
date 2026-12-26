@@ -1,0 +1,449 @@
+namespace host_blood.missions.approval
+
+/// The Rust approval endpoint takes the reviewed revision and displayed Leader selection.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CanonicalApprovalRequest {
+    pub revision: u64,
+    pub leader_selection: host_blood.agents.Selection,
+    pub permission_mode: Option<host_blood.workers.CapabilityMode> = .None,
+}
+
+/// The canonical `ApprovalResult`: the approved proposal and the created Mission.
+@derive(std.Json)
+pub struct CanonicalApprovalResult {
+    pub proposal: MissionProposal,
+    pub mission: DeliveryMission,
+}
+
+pub struct AcceptedCanonicalApproval {
+    pub result: CanonicalApprovalResult,
+    pub created: bool,
+}
+
+/// Rejections from the canonical proposal approval route.
+pub enum CanonicalApprovalError {
+    InvalidRequest,
+    RequestTooLarge,
+    ProposalNotFound,
+    OriginTurnNotFound,
+    OriginTurnNotCompleted,
+    ExplorationUnavailable,
+    ExploreReportUnavailable,
+    UnknownProject,
+    ProjectUnavailable,
+    BaseUnavailable,
+    UnknownAgent,
+    AgentUnavailable,
+    UnsupportedConfiguration,
+    ProfileMismatch,
+    RequestIdConflict,
+    StoreUnavailable,
+    Conflict { conflict: ProposalConflict }
+}
+
+pub service CanonicalApproval {
+    fn approve(proposal_id: str, request: CanonicalApprovalRequest) -> AcceptedCanonicalApproval fails { CanonicalApprovalError }
+}
+
+/// Canonical Mission approval over the Host database.
+///
+/// Replay is resolved from the existing Mission before any mutable Git or
+/// selection validation. A fresh approval revalidates the completed Plan
+/// origin, immutable Exploration evidence, exact selection and Project branch
+/// tips, then writes the Mission, membership, permission mode, Explore pins and
+/// queued Leader attempt in one immediate transaction.
+pub layer CanonicalApproval.Sqlite(path: str): CanonicalApproval needs {
+    host_blood.plan.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.agents.Catalog,
+    host_blood.agents.Profiles,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+} {
+    fn approve(proposal_id: str, request: CanonicalApprovalRequest) -> AcceptedCanonicalApproval fails { CanonicalApprovalError } {
+        ca_approve(path, proposal_id, request) catch {
+            CanonicalApprovalError.InvalidRequest => fail .InvalidRequest,
+            CanonicalApprovalError.RequestTooLarge => fail .RequestTooLarge,
+            CanonicalApprovalError.ProposalNotFound => fail .ProposalNotFound,
+            CanonicalApprovalError.OriginTurnNotFound => fail .OriginTurnNotFound,
+            CanonicalApprovalError.OriginTurnNotCompleted => fail .OriginTurnNotCompleted,
+            CanonicalApprovalError.ExplorationUnavailable => fail .ExplorationUnavailable,
+            CanonicalApprovalError.ExploreReportUnavailable => fail .ExploreReportUnavailable,
+            CanonicalApprovalError.UnknownProject => fail .UnknownProject,
+            CanonicalApprovalError.ProjectUnavailable => fail .ProjectUnavailable,
+            CanonicalApprovalError.BaseUnavailable => fail .BaseUnavailable,
+            CanonicalApprovalError.UnknownAgent => fail .UnknownAgent,
+            CanonicalApprovalError.AgentUnavailable => fail .AgentUnavailable,
+            CanonicalApprovalError.UnsupportedConfiguration => fail .UnsupportedConfiguration,
+            CanonicalApprovalError.ProfileMismatch => fail .ProfileMismatch,
+            CanonicalApprovalError.RequestIdConflict => fail .RequestIdConflict,
+            CanonicalApprovalError.StoreUnavailable => fail .StoreUnavailable,
+            CanonicalApprovalError.Conflict { conflict } => fail .Conflict { conflict: conflict.clone() },
+            _ => fail .StoreUnavailable,
+        }
+    }
+}
+
+priv fn ca_write_error(error: ProposalWriteError) -> CanonicalApprovalError {
+    match error {
+        .InvalidRequest => .InvalidRequest,
+        .RequestTooLarge => .RequestTooLarge,
+        .OriginTurnNotFound => .OriginTurnNotFound,
+        .OriginTurnNotCompleted => .OriginTurnNotCompleted,
+        .ExplorationUnavailable => .ExplorationUnavailable,
+        .ExploreReportUnavailable => .ExploreReportUnavailable,
+        .UnknownProject => .UnknownProject,
+        .ProjectUnavailable => .ProjectUnavailable,
+        .BaseUnavailable => .BaseUnavailable,
+        .UnknownAgent => .UnknownAgent,
+        .AgentUnavailable => .AgentUnavailable,
+        .UnsupportedConfiguration => .UnsupportedConfiguration,
+        .ProfileMismatch => .ProfileMismatch,
+        .RequestIdConflict => .RequestIdConflict,
+        .RevisionExhausted => .StoreUnavailable,
+        .ProposalNotFound => .ProposalNotFound,
+        .StoreUnavailable => .StoreUnavailable,
+        .Conflict { conflict } => .Conflict { conflict: conflict.clone() },
+    }
+}
+
+priv fn ca_require_existing(path: str) needs { std.sys.Fs } fails { CanonicalApprovalError } {
+    let exists = match try std.sys.Fs.exists(path) {
+        .Ok(value) => value,
+        .Err(_) => fail .StoreUnavailable,
+    }
+    if !exists {
+        fail .StoreUnavailable
+    }
+}
+
+priv fn ca_initial_mode_tx(mut db: bsqlite.Database, mission_id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = db.query_params(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mission_permission_modes'",
+        [],
+    )?
+    if table.is_empty() {
+        return .None
+    }
+    let rows = db.query_params(
+        "SELECT mode FROM mission_permission_modes WHERE mission_id=?",
+        [bsqlite.OwnedVal.text(mission_id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let .Some(cell) = rows.cell(0, 0) else { return .None }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+priv fn ca_approval_state_tx(
+    mut db: bsqlite.Database,
+    proposal_id: str,
+    request: CanonicalApprovalRequest,
+) -> (MissionProposal, Option<DeliveryMission>) needs { std.sys.Fs } fails {
+    bsqlite.Error,
+    CanonicalApprovalError,
+} {
+    let loaded = pf_load_tx(mut db, proposal_id.clone()) catch {
+        _ => fail .StoreUnavailable,
+    }
+    let .Some(entry) = loaded else {
+        fail .ProposalNotFound
+    }
+    let proposal = entry.0
+
+    if proposal.mission_id is .Some(mission_id) {
+        let mission = inv_mission_tx(mut db, mission_id.clone()) catch {
+            _ => fail .StoreUnavailable,
+        }
+        if mission.leader_selection != request.leader_selection {
+            fail .RequestIdConflict
+        }
+        if request.permission_mode is .Some(mode) {
+            let initial = ca_initial_mode_tx(mut db, mission_id.clone())?
+            if initial != .Some(permission_mode_label(mode)) {
+                fail .RequestIdConflict
+            }
+        }
+        if mission.proposal_revision != request.revision {
+            fail .Conflict {
+                conflict: ProposalConflict {
+                    code: "stale_revision",
+                    proposal: proposal.clone(),
+                    changed_projects: [],
+                },
+            }
+        }
+        return (proposal, .Some(mission))
+    }
+
+    if proposal.status == "approved" {
+        fail .Conflict {
+            conflict: ProposalConflict {
+                code: "proposal_approved",
+                proposal: proposal.clone(),
+                changed_projects: [],
+            },
+        }
+    }
+    if proposal.revision != request.revision {
+        fail .Conflict {
+            conflict: ProposalConflict {
+                code: "stale_revision",
+                proposal: proposal.clone(),
+                changed_projects: [],
+            },
+        }
+    }
+    (proposal, .None)
+}
+
+priv fn ca_approval_state_at(
+    path: str,
+    proposal_id: str,
+    request: CanonicalApprovalRequest,
+) -> (MissionProposal, Option<DeliveryMission>) needs { std.sys.Fs, std.sys.Clock } fails {
+    bsqlite.Error,
+    CanonicalApprovalError,
+} {
+    ca_require_existing(path)?
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail .StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction(|mut tx: bsqlite.Database| -> (MissionProposal, Option<DeliveryMission>) {
+        ca_approval_state_tx(mut tx, proposal_id.clone(), request.clone())?
+    })?
+}
+
+priv fn ca_preflight(
+    path: str,
+    proposal: MissionProposal,
+    request: CanonicalApprovalRequest,
+) -> Vec<ChangedProposalProject> needs {
+    host_blood.plan.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.agents.Catalog,
+    host_blood.agents.Profiles,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+} fails { CanonicalApprovalError } {
+    let found_turn = host_blood.plan.Store.find(proposal.origin_request_id.clone()) catch {
+        _ => fail .StoreUnavailable,
+    }
+    let .Some(turn) = found_turn else {
+        fail .OriginTurnNotFound
+    }
+    match turn.terminal {
+        .Some(.Completed) => (),
+        _ => fail .OriginTurnNotCompleted,
+    }
+
+    for index in 0..proposal.brief.exploration_ids.len() {
+        let .Some(exploration_id) = proposal.brief.exploration_ids.get_cloned(index) else {
+            fail .ExplorationUnavailable
+        }
+        let found = host_blood.plan.read_exploration(path, exploration_id.clone()) catch {
+            _ => fail .StoreUnavailable,
+        }
+        let .Some(record) = found else {
+            fail .ExplorationUnavailable
+        }
+        if record.exploration_id != exploration_id.clone() || record.status != "completed" {
+            fail .ExplorationUnavailable
+        }
+    }
+
+    if proposal.leader_selection is .Some(saved) {
+        if saved != request.leader_selection {
+            fail .RequestIdConflict
+        }
+    }
+    let _validated = pf_validate_selection(request.leader_selection.clone()) catch {
+        error => fail ca_write_error(error),
+    }
+
+    let changes: Vec<ChangedProposalProject> = []
+    for index in 0..proposal.projects.len() {
+        let .Some(project) = proposal.projects.get_cloned(index) else {
+            fail .StoreUnavailable
+        }
+        let root = pf_project_root(path, project.project_id.clone()) catch {
+            ProposalWriteError.UnknownProject => fail .UnknownProject,
+            ProposalWriteError.ProjectUnavailable => fail .ProjectUnavailable,
+            ProposalWriteError.StoreUnavailable => fail .StoreUnavailable,
+            _ => fail .StoreUnavailable,
+        }
+        let tip = pf_tip(root.clone(), project.base_branch.clone()) catch {
+            error => fail ca_write_error(error),
+        }
+        let same = match tip.clone() {
+            .Some(current) => current == project.base_commit,
+            .None => false,
+        }
+        if !same {
+            changes.push(ChangedProposalProject {
+                project_id: project.project_id.clone(),
+                expected_commit: project.base_commit.clone(),
+                current_commit: tip.clone(),
+            })
+        }
+    }
+    changes
+}
+
+priv fn ca_approve(
+    path: str,
+    proposal_id: str,
+    request: CanonicalApprovalRequest,
+) -> AcceptedCanonicalApproval needs {
+    host_blood.plan.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.agents.Catalog,
+    host_blood.agents.Profiles,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+} fails { bsqlite.Error, CanonicalApprovalError } {
+    if !canonical_uuid(proposal_id.clone())
+        || request.revision == 0
+        || request.revision > 4294967295 {
+        fail .InvalidRequest
+    }
+
+    let state = ca_approval_state_at(path, proposal_id.clone(), request.clone())?
+    let proposal = state.0
+    let existing = state.1
+    if existing is .Some(mission) {
+        return AcceptedCanonicalApproval {
+            result: CanonicalApprovalResult { proposal: proposal, mission: mission },
+            created: false,
+        }
+    }
+
+    let preflight = try ca_preflight(path, proposal.clone(), request.clone())
+    ca_require_existing(path)?
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail .StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> AcceptedCanonicalApproval {
+        let current_state = ca_approval_state_tx(mut tx, proposal_id.clone(), request.clone())?
+        let current = current_state.0
+        let existing_mission = current_state.1
+        if existing_mission is .Some(mission) {
+            return AcceptedCanonicalApproval {
+                result: CanonicalApprovalResult { proposal: current, mission: mission },
+                created: false,
+            }
+        }
+        let changes = match preflight {
+            .Ok(value) => value,
+            .Err(error) => fail error,
+        }
+        if !changes.is_empty() {
+            fail .Conflict {
+                conflict: ProposalConflict {
+                    code: "base_changed",
+                    proposal: current.clone(),
+                    changed_projects: changes.clone(),
+                },
+            }
+        }
+
+        let mission_uuid = std.Uuid.v4() ?? fail .StoreUnavailable
+        let mission_id = std.Uuid.text(mission_uuid)
+        let conversation_uuid = std.Uuid.v4() ?? fail .StoreUnavailable
+        let conversation_id = std.Uuid.text(conversation_uuid)
+        let attempt_uuid = std.Uuid.v4() ?? fail .StoreUnavailable
+        let attempt_id = std.Uuid.text(attempt_uuid)
+        let brief_json = std.json.encode(current.brief.clone())
+        let selection_json = std.json.encode(request.leader_selection.clone())
+
+        let _ = tx.exec_params(
+            "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?,?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.text(current.proposal_id.clone()),
+                bsqlite.OwnedVal.Int(current.revision.to_i64()),
+                bsqlite.OwnedVal.text(conversation_id.clone()),
+                bsqlite.OwnedVal.text(brief_json.clone()),
+                bsqlite.OwnedVal.text(selection_json.clone()),
+            ],
+        )?
+
+        for index in 0..current.projects.len() {
+            let .Some(project) = current.projects.get_cloned(index) else {
+                fail .StoreUnavailable
+            }
+            let project_json = std.json.encode(project.clone())
+            let _ = tx.exec_params(
+                "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,?,?,?)",
+                [
+                    bsqlite.OwnedVal.text(mission_id.clone()),
+                    bsqlite.OwnedVal.Int(index.to_i64()),
+                    bsqlite.OwnedVal.text(project.project_id.clone()),
+                    bsqlite.OwnedVal.text(project_json),
+                ],
+            )?
+        }
+
+        if request.permission_mode is .Some(mode) {
+            let _ = tx.exec_params(
+                "INSERT INTO mission_permission_modes(mission_id,mode) VALUES(?,?)",
+                [
+                    bsqlite.OwnedVal.text(mission_id.clone()),
+                    bsqlite.OwnedVal.text(permission_mode_label(mode)),
+                ],
+            )?
+        }
+
+        if !current.brief.explore_worker_ids.is_empty() {
+            let linked = tx.exec_params(
+                "INSERT INTO mission_explore_reports(mission_id,worker_id,attempt_id)
+                 SELECT ?,worker_id,attempt_id FROM proposal_explore_reports
+                 WHERE proposal_id=? AND revision=?",
+                [
+                    bsqlite.OwnedVal.text(mission_id.clone()),
+                    bsqlite.OwnedVal.text(current.proposal_id.clone()),
+                    bsqlite.OwnedVal.Int(current.revision.to_i64()),
+                ],
+            )?
+            if linked != current.brief.explore_worker_ids.len().to_i64() {
+                fail .ExploreReportUnavailable
+            }
+        }
+
+        let _ = tx.exec_params(
+            "INSERT INTO mission_attempts(attempt_id,mission_id,state) VALUES(?,?,'queued')",
+            [
+                bsqlite.OwnedVal.text(attempt_id.clone()),
+                bsqlite.OwnedVal.text(mission_id.clone()),
+            ],
+        )?
+
+        queue_leader_kickoff_in_db(mut tx, mission_id.clone(), attempt_id, brief_json, selection_json) catch {
+            _ => fail .StoreUnavailable,
+        }
+
+        let loaded = pf_load_tx(mut tx, proposal_id.clone()) catch {
+            _ => fail .StoreUnavailable,
+        }
+        let .Some(entry) = loaded else {
+            fail .StoreUnavailable
+        }
+        let approved = entry.0
+        let mission = inv_mission_tx(mut tx, mission_id.clone()) catch {
+            _ => fail .StoreUnavailable,
+        }
+        AcceptedCanonicalApproval {
+            result: CanonicalApprovalResult { proposal: approved, mission: mission },
+            created: true,
+        }
+    })?
+}

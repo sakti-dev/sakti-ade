@@ -54,13 +54,13 @@ entries record their results at the time of the wave.
 
 - [x] Mission and proposal inventory, including pagination and board
   projection. Verify empty and populated Iroh pages and cursor scope.
-- [ ] Complete proposal evidence, Git pins and Leader attempt
-  provenance with the proposal/approval write contracts. Verify
-  collection reads retain all fields accepted by the write contract.
-  Port structured `POST /v1/mission-proposals/{id}/approval` with
-  reviewed pins, effective selection and permission mode. Verify
-  that approval creates the Leader attempt and preserves the full
-  proposal in Mission detail without losing existing narrow-route behavior.
+- [ ] Verify proposal collection and approval round trips for the full Rust
+  evidence payload, including inherited Explore pins and concurrent changes.
+- [x] Structured `POST /v1/mission-proposals/{id}/approval` with reviewed pins,
+  selected Leader configuration and permission mode. Verify fresh approval,
+  persisted Mission detail and replay with fake ACP through Iroh.
+- [x] Retry a failed Mission Leader kickoff. Verify attempt fencing, execution,
+  stale refusal and durable replay through Iroh with fake ACP.
 - [x] Worker attempt history, details, blockers and integration
   receipts. Verify real Build history and persisted receipts after
   restarting the Host.
@@ -73,7 +73,7 @@ entries record their results at the time of the wave.
   capacity against Rust HTTP and replay the original attempt over Iroh after
   restart, even when a newer attempt exists.
 - [ ] Remaining Mission commands, including proposal revision,
-  Leader retry, Specification reference
+  Specification reference
   and revision routes, Build preview/retry and Verify/Integration/
   Merge repair. Audit state transitions and idempotent replay
   against the Rust routes before scheduling these implementation lanes.

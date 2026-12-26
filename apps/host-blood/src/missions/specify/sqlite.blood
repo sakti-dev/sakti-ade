@@ -279,6 +279,75 @@ pub fn accept_configured(path: str, mission_id: str, request: TurnRequest, fallb
 
 // --- Running a turn ---------------------------------------------------------
 
+/// Sync a matching Mission Leader attempt row when a kickoff turn changes.
+/// Ordinary human Specify turns have no attempt row and are untouched.
+priv fn leader_attempt_sync_claim(
+    mut db: bsqlite.Database,
+    mission_id: str,
+    turn_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = db.query_params(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mission_attempts'",
+        [],
+    )?
+    if table.is_empty() {
+        return
+    }
+    let _ = db.exec_params(
+        "UPDATE mission_attempts SET state='running'
+         WHERE mission_id=? AND attempt_id=? AND state='queued'",
+        [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.text(turn_id),
+        ],
+    )?
+}
+
+priv fn leader_attempt_sync_terminal(
+    mut db: bsqlite.Database,
+    mission_id: str,
+    turn_id: str,
+    state: str,
+    error: Option<str>,
+    reply: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = db.query_params(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mission_attempts'",
+        [],
+    )?
+    if table.is_empty() {
+        return
+    }
+    let attempt_state = if state == "completed" {
+        "completed"
+    } else if state == "failed" && error != .Some("host_interrupted") {
+        "failed"
+    } else {
+        "interrupted"
+    }
+    let attempt_error: Option<str> = if attempt_state == "completed" {
+        .None
+    } else if attempt_state == "interrupted" {
+        .Some("host_interrupted")
+    } else {
+        match error {
+            .Some(code) => .Some(code.clone()),
+            .None => .Some("harness_failed"),
+        }
+    }
+    let _ = db.exec_params(
+        "UPDATE mission_attempts SET state=?,reply=?,error_code=?
+         WHERE mission_id=? AND attempt_id=? AND state IN ('queued','running')",
+        [
+            bsqlite.OwnedVal.text(attempt_state),
+            bsqlite.OwnedVal.text(reply),
+            optional_param(attempt_error),
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.text(turn_id),
+        ],
+    )?
+}
+
 priv fn store_claim(path: str, mission_id: str, turn_id: str) -> TurnRecord needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
     store_require_existing(path)?
     let db = bsqlite.Database.open_rw(path)?
@@ -298,6 +367,7 @@ priv fn store_claim(path: str, mission_id: str, turn_id: str) -> TurnRecord need
         if updated != 1 {
             fail StoreError.StaleAttempt
         }
+        leader_attempt_sync_claim(mut tx, mission_id.clone(), turn_id.clone())?
         let .Some(turn) = read_turn(mut tx, mission_id.clone(), turn_id.clone())? else { fail StoreError.StaleAttempt }
         turn
     })?
@@ -358,7 +428,7 @@ priv fn store_finish(path: str, mission_id: str, turn_id: str, terminal: Termina
              WHERE mission_id=? AND turn_id=? AND state='running'",
             [
                 bsqlite.OwnedVal.text(state_text),
-                optional_param(error),
+                optional_param(error.clone()),
                 bsqlite.OwnedVal.text(mission_id.clone()),
                 bsqlite.OwnedVal.text(turn_id.clone()),
             ],
@@ -374,11 +444,19 @@ priv fn store_finish(path: str, mission_id: str, turn_id: str, terminal: Termina
             ts_ms,
             host_blood.conversations.Event.TurnFinished {
                 status: state_text.clone(),
-                error: match error {
-                    .Some(code) => .Some(code),
+                error: match error.clone() {
+                    .Some(code) => .Some(code.clone()),
                     .None => .None,
                 },
             },
+        )?
+        leader_attempt_sync_terminal(
+            mut tx,
+            mission_id.clone(),
+            turn_id.clone(),
+            state_text.clone(),
+            error,
+            turn.assistant_text.clone(),
         )?
         let .Some(turn) = read_turn(mut tx, mission_id.clone(), turn_id.clone())? else { fail StoreError.StaleAttempt }
         turn
@@ -391,20 +469,29 @@ priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs } fails {
     defer bsqlite.Database.close(move db)
     db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
         let rows = tx.query(
-            "SELECT turn_id,mission_id FROM specify_turns WHERE state='running' ORDER BY seq",
+            "SELECT turn_id,mission_id,reply FROM specify_turns WHERE state='running' ORDER BY seq",
         )?
         let count: u64 = 0
         for ordinal in 0..rows.len() {
             let turn_id = text_cell(rows, ordinal, 0)?
             let mission_id = text_cell(rows, ordinal, 1)?
+            let reply = text_cell(rows, ordinal, 2)?
             let updated = tx.exec_params(
                 "UPDATE specify_turns SET state='interrupted', error='host_interrupted'
                  WHERE mission_id=? AND turn_id=? AND state='running'",
-                [bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.text(turn_id)],
+                [bsqlite.OwnedVal.text(mission_id.clone()), bsqlite.OwnedVal.text(turn_id.clone())],
             )?
             if updated == 1 {
                 count += 1
-                discard_pending(mut tx, turn_id)?
+                discard_pending(mut tx, turn_id.clone())?
+                leader_attempt_sync_terminal(
+                    mut tx,
+                    mission_id.clone(),
+                    turn_id.clone(),
+                    "interrupted".clone(),
+                    .Some("host_interrupted".clone()),
+                    reply,
+                )?
                 let conversation_id = mission_conversation(mut tx, mission_id)?
                 append_activity(
                     mut tx,

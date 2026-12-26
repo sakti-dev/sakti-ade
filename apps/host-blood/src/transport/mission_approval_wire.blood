@@ -54,7 +54,10 @@ pub fn mission_approval_wire(route: IrohRoute, text: str) -> str needs { host_bl
     iroh_reply(if accepted.replayed { 200 } else { 202 }, accepted.mission)
 }
 
-priv fn mission_approval_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn mission_approval_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if canonical_approval_route(route.clone(), text.clone()) is .Some(reply) {
+        return reply
+    }
     let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return iroh_error(503, "store_unavailable")
     provide {
         host_blood.plan.Store.Sqlite(path), host_blood.projects.SqliteStore(path),
@@ -62,4 +65,113 @@ priv fn mission_approval_request(route: IrohRoute, text: str) -> str needs { std
     } {
         mission_approval_wire(route, text)
     }
+}
+
+// --- Canonical structured approval -----------------------------------------
+
+priv fn canonical_approval_error(
+    error: host_blood.missions.approval.CanonicalApprovalError,
+) -> str {
+    match error {
+        .InvalidRequest => iroh_error(400, "invalid_request"),
+        .RequestTooLarge => iroh_error(413, "request_too_large"),
+        .ProposalNotFound => iroh_error(404, "proposal_not_found"),
+        .OriginTurnNotFound => iroh_error(404, "origin_turn_not_found"),
+        .OriginTurnNotCompleted => iroh_error(422, "origin_turn_not_completed"),
+        .ExplorationUnavailable => iroh_error(422, "exploration_unavailable"),
+        .ExploreReportUnavailable => iroh_error(422, "explore_report_unavailable"),
+        .UnknownProject => iroh_error(422, "unknown_project"),
+        .ProjectUnavailable => iroh_error(422, "project_unavailable"),
+        .BaseUnavailable => iroh_error(422, "base_unavailable"),
+        .UnknownAgent => iroh_error(422, "unknown_agent"),
+        .AgentUnavailable => iroh_error(422, "agent_unavailable"),
+        .UnsupportedConfiguration => iroh_error(422, "unsupported_configuration"),
+        .ProfileMismatch => iroh_error(422, "profile_mismatch"),
+        .RequestIdConflict => iroh_error(409, "request_id_conflict"),
+        .StoreUnavailable => iroh_error(503, "store_unavailable"),
+        .Conflict { conflict } => iroh_reply(409, conflict),
+    }
+}
+
+priv fn canonical_approval_request_body(
+    text: str,
+) -> Option<host_blood.missions.approval.CanonicalApprovalRequest> {
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    let request = try {
+        let _ = std.json.decode<std.json.Value>(text) ?? fail AgentWireDecodeError.Invalid
+        wire_check_object(root, ["method", "path", "body"], ["method", "path", "body"])?
+        let body = wire_field(root, "body")?
+        wire_check_object(body, ["revision", "leader_selection", "permission_mode"], ["revision", "leader_selection"])?
+        let revision = wire_u64(wire_field(body, "revision")?)?
+        let selection = wire_selection(wire_field(body, "leader_selection")?)?
+        let permission: Option<host_blood.workers.CapabilityMode> = .None
+        let field = wire_get_field(body, "permission_mode")?
+        if field is .Some(cursor) {
+            let label = wire_str(cursor)?
+            let .Some(mode) = host_blood.missions.approval.permission_mode_from_label(label) else {
+                fail AgentWireDecodeError.Invalid
+            }
+            permission = .Some(mode)
+        }
+        host_blood.missions.approval.CanonicalApprovalRequest {
+            revision: revision,
+            leader_selection: selection,
+            permission_mode: permission,
+        }
+    } catch {
+        _ => return .None,
+    }
+    .Some(request)
+}
+
+priv fn canonical_approval_dispatch(
+    proposal_id: str,
+    request: host_blood.missions.approval.CanonicalApprovalRequest,
+) -> str needs { host_blood.missions.approval.CanonicalApproval } {
+    let accepted = host_blood.missions.approval.CanonicalApproval.approve(proposal_id, request) catch {
+        error => return canonical_approval_error(error),
+    }
+    iroh_reply(if accepted.created { 201 } else { 200 }, accepted.result)
+}
+
+/// `POST /v1/mission-proposals/{id}/approval`, kept separate from the legacy
+/// `/approve` route. Parent dispatch connects this handler after domain bind.
+priv fn canonical_approval_route(route: IrohRoute, text: str) -> Option<str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Random,
+} {
+    let parts = route.path.split("/")
+    if parts.len() != 5
+        || parts[1] != "v1"
+        || parts[2] != "mission-proposals"
+        || parts[4] != "approval"
+    {
+        return .None
+    }
+    if route.method != "POST" {
+        return .Some(iroh_error(405, "invalid_request"))
+    }
+    let proposal_id = parts[3]
+    if !host_blood.missions.specify.valid_uuid(proposal_id) {
+        return .Some(iroh_error(400, "invalid_request"))
+    }
+    let .Some(request) = canonical_approval_request_body(text) else {
+        return .Some(iroh_error(400, "invalid_request"))
+    }
+    let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return .Some(iroh_error(503, "store_unavailable"))
+    let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
+    let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
+    let reply = provide {
+        host_blood.plan.Store.Sqlite(path),
+        host_blood.projects.GitCheckoutResolver,
+        host_blood.agents.Catalog.ManagedVibe(program, cwd),
+        host_blood.agents.Profiles.Sqlite(path),
+        host_blood.missions.approval.CanonicalApproval.Sqlite(path),
+    } {
+        canonical_approval_dispatch(proposal_id.clone(), request)
+    }
+    .Some(reply)
 }

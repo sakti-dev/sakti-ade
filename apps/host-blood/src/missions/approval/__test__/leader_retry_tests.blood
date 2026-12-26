@@ -1,0 +1,321 @@
+namespace host_blood.missions.approval
+
+priv const LR_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const LR_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const LR_ATTEMPT_OLD: str = "22222222-2222-4222-8222-222222222222"
+priv const LR_ATTEMPT_OTHER: str = "33333333-3333-4333-8333-333333333333"
+priv const LR_REQUEST: str = "44444444-4444-4444-8444-444444444444"
+priv const LR_REQUEST_OTHER: str = "55555555-5555-4555-8555-555555555555"
+priv const LR_BUILD: str = "66666666-6666-4666-8666-666666666666"
+priv const LR_CONVERSATION: str = "77777777-7777-4777-8777-777777777777"
+
+priv const LR_SCHEMA: str = """
+CREATE TABLE mission_approvals (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT UNIQUE NOT NULL,
+    proposal_id TEXT UNIQUE NOT NULL,
+    revision INTEGER NOT NULL,
+    conversation_id TEXT UNIQUE NOT NULL,
+    brief_json TEXT NOT NULL,
+    selection_json TEXT NOT NULL
+);
+CREATE TABLE mission_members (
+    mission_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    project_json TEXT NOT NULL,
+    PRIMARY KEY(mission_id, ordinal)
+);
+CREATE TABLE mission_attempts (
+    sequence INTEGER PRIMARY KEY,
+    attempt_id TEXT UNIQUE NOT NULL,
+    mission_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    reply TEXT NOT NULL DEFAULT '',
+    error_code TEXT
+);
+CREATE TABLE mission_operations (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    operation TEXT NOT NULL,
+    target TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    result_id TEXT NOT NULL
+);
+CREATE TABLE mission_delivery_gate (
+    mission_id TEXT PRIMARY KEY NOT NULL,
+    spec_revision INTEGER NOT NULL,
+    approved_revision INTEGER,
+    build_id TEXT UNIQUE
+);
+CREATE TABLE lifecycle_state (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    phase TEXT NOT NULL,
+    round INTEGER NOT NULL DEFAULT 1,
+    version INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE specify_turns (
+    seq INTEGER PRIMARY KEY,
+    turn_id TEXT UNIQUE NOT NULL,
+    mission_id TEXT NOT NULL,
+    request_id TEXT UNIQUE NOT NULL,
+    prompt TEXT NOT NULL,
+    selection TEXT NOT NULL,
+    revision_at_submit INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    reply TEXT NOT NULL DEFAULT '',
+    error TEXT,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    dispatch_evidence TEXT
+);
+CREATE TABLE specify_operations (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    mission_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    result_key TEXT NOT NULL
+);
+CREATE TABLE chat_stream_events (
+    scope TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    turn TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    envelope TEXT NOT NULL,
+    PRIMARY KEY(scope, conversation, seq)
+);
+"""
+
+priv fn lr_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn lr_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn lr_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn lr_query_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return "" }
+    let .Some(value) = cell.as_str() else { return "" }
+    value.clone()
+}
+
+priv fn lr_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    lr_exec(path, LR_SCHEMA)?
+    let brief = MissionBrief {
+        title: "Retry Mission".clone(),
+        objective: "Draft the shared contract".clone(),
+        constraints: [],
+        acceptance_criteria: ["Retry completes".clone()],
+        exploration_ids: [],
+        explore_worker_ids: [],
+    }
+    lr_exec_params(
+        path,
+        "INSERT INTO mission_approvals(
+            mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
+         VALUES(?,?,1,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(LR_MISSION),
+            bsqlite.OwnedVal.text("proposal-${LR_MISSION}"),
+            bsqlite.OwnedVal.text(LR_CONVERSATION),
+            bsqlite.OwnedVal.text(std.json.encode(brief)),
+            bsqlite.OwnedVal.text(std.json.encode(host_blood.agents.managed_default())),
+        ],
+    )?
+    let project = std.json.encode(ProposalProject {
+        project_id: LR_PROJECT,
+        name: "Alpha".clone(),
+        base_branch: "refs/heads/main".clone(),
+        base_commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+    })
+    lr_exec_params(
+        path,
+        "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json)
+         VALUES(?,0,?,?)",
+        [
+            bsqlite.OwnedVal.text(LR_MISSION),
+            bsqlite.OwnedVal.text(LR_PROJECT),
+            bsqlite.OwnedVal.text(project),
+        ],
+    )?
+    lr_exec_params(
+        path,
+        "INSERT INTO mission_attempts(attempt_id,mission_id,state,reply,error_code)
+         VALUES(?,?,'failed','', 'harness_unavailable')",
+        [
+            bsqlite.OwnedVal.text(LR_ATTEMPT_OLD),
+            bsqlite.OwnedVal.text(LR_MISSION),
+        ],
+    )?
+    lr_exec(
+        path,
+        "INSERT INTO mission_delivery_gate(mission_id,spec_revision) VALUES('${LR_MISSION}',1)",
+    )?
+}
+
+priv fn lr_request(request_id: str, expected: str) -> RetryMissionLeader {
+    RetryMissionLeader {
+        request_id: request_id.clone(),
+        expected_attempt_id: expected.clone(),
+    }
+}
+
+test "leader retry admits once, replays exactly, and queues a kickoff turn" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("leader-retry-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        lr_seed(path)?
+        let request = lr_request(LR_REQUEST, LR_ATTEMPT_OLD)
+
+        let first = retry_mission_leader(path, LR_MISSION, request.clone())?
+        assert first.fresh
+        let next_attempt = first.mission.leader_attempt.attempt_id.clone()
+        assert next_attempt != LR_ATTEMPT_OLD
+        assert first.mission.leader_attempt.status == "queued"
+        assert lr_query_int(path, "SELECT count(*) FROM mission_attempts")? == 2
+        assert lr_query_int(path, "SELECT count(*) FROM mission_operations WHERE operation='retry' AND target='${LR_MISSION}' AND result_id='${LR_MISSION}'")? == 1
+        assert lr_query_int(path, "SELECT count(*) FROM specify_turns WHERE state='queued' AND turn_id='${next_attempt}' AND mission_id='${LR_MISSION}'")? == 1
+        assert lr_query_text(path, "SELECT prompt FROM specify_turns WHERE turn_id='${next_attempt}'")? == "Draft the shared contract"
+
+        let replay = retry_mission_leader(path, LR_MISSION, request)?
+        assert !replay.fresh
+        assert replay.mission.leader_attempt.attempt_id == next_attempt
+        assert lr_query_int(path, "SELECT count(*) FROM mission_attempts")? == 2
+        assert lr_query_int(path, "SELECT count(*) FROM specify_turns")? == 1
+
+        let conflict = try {
+            let _ = retry_mission_leader(path, LR_MISSION, lr_request(LR_REQUEST, next_attempt))?
+            false
+        } catch { LeaderRetryError.RequestIdConflict => true, _ => ? }
+        assert conflict
+        assert lr_query_int(path, "SELECT count(*) FROM mission_attempts")? == 2
+    }
+}
+
+test "leader retry fences exact attempt, terminal state, active Specify and Build" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("leader-retry-fences")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        lr_seed(path)?
+
+        let stale = try {
+            let _ = retry_mission_leader(path, LR_MISSION, lr_request(LR_REQUEST_OTHER, LR_ATTEMPT_OTHER))?
+            false
+        } catch { LeaderRetryError.LeaderAttemptConflict => true, _ => ? }
+        assert stale
+
+        lr_exec_params(
+            path,
+            "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state)
+             VALUES(?,?,?,'Busy','{}',1,'running')",
+            [
+                bsqlite.OwnedVal.text(LR_ATTEMPT_OTHER),
+                bsqlite.OwnedVal.text(LR_MISSION),
+                bsqlite.OwnedVal.text(LR_ATTEMPT_OTHER),
+            ],
+        )?
+        let busy = try {
+            let _ = retry_mission_leader(path, LR_MISSION, lr_request(LR_REQUEST_OTHER, LR_ATTEMPT_OLD))?
+            false
+        } catch { LeaderRetryError.LeaderAttemptConflict => true, _ => ? }
+        assert busy
+        lr_exec(path, "DELETE FROM specify_turns")?
+
+        lr_exec_params(
+            path,
+            "UPDATE mission_attempts SET state='completed',error_code=NULL WHERE attempt_id=?",
+            [bsqlite.OwnedVal.text(LR_ATTEMPT_OLD)],
+        )?
+        let completed = try {
+            let _ = retry_mission_leader(path, LR_MISSION, lr_request(LR_REQUEST_OTHER, LR_ATTEMPT_OLD))?
+            false
+        } catch { LeaderRetryError.LeaderAttemptConflict => true, _ => ? }
+        assert completed
+        lr_exec_params(
+            path,
+            "UPDATE mission_attempts SET state='interrupted',error_code='host_interrupted' WHERE attempt_id=?",
+            [bsqlite.OwnedVal.text(LR_ATTEMPT_OLD)],
+        )?
+
+        lr_exec(
+            path,
+            "UPDATE mission_delivery_gate SET build_id='${LR_BUILD}' WHERE mission_id='${LR_MISSION}';
+             INSERT INTO lifecycle_state(build_id,phase) VALUES('${LR_BUILD}','build');",
+        )?
+        let frozen = try {
+            let _ = retry_mission_leader(path, LR_MISSION, lr_request(LR_REQUEST_OTHER, LR_ATTEMPT_OLD))?
+            false
+        } catch { LeaderRetryError.LeaderAttemptConflict => true, _ => ? }
+        assert frozen
+        assert lr_query_int(path, "SELECT count(*) FROM mission_attempts")? == 1
+        assert lr_query_int(path, "SELECT count(*) FROM mission_operations")? == 0
+
+        lr_exec(path, "DELETE FROM lifecycle_state")?
+        let built = try {
+            let _ = retry_mission_leader(path, LR_MISSION, lr_request(LR_REQUEST_OTHER, LR_ATTEMPT_OLD))?
+            false
+        } catch { LeaderRetryError.LeaderAttemptConflict => true, _ => ? }
+        assert built
+    }
+}
+
+test "leader retry kickoff follows claim, finish, cancellation and restart recovery" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.SystemProcess,
+    } {
+        let dir = std.test.TempDir.with_prefix("leader-retry-runner")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        lr_seed(path)?
+        let first = retry_mission_leader(path, LR_MISSION, lr_request(LR_REQUEST, LR_ATTEMPT_OLD))?
+        let attempt = first.mission.leader_attempt.attempt_id.clone()
+
+        provide { host_blood.missions.specify.Store.Sqlite(path) } {
+            let claimed = host_blood.missions.specify.Store.claim(LR_MISSION, attempt.clone())?
+            assert claimed.state is host_blood.missions.specify.TurnState.Running
+        }
+        assert lr_query_text(path, "SELECT state FROM mission_attempts WHERE attempt_id='${attempt}'")? == "running"
+
+        let interrupted = provide { host_blood.missions.specify.Store.Sqlite(path) } {
+            host_blood.missions.specify.Store.recover(2_000)?
+        }
+        assert interrupted == 1
+        assert lr_query_int(path, "SELECT count(*) FROM mission_attempts")? == 2
+        assert lr_query_text(path, "SELECT state FROM mission_attempts WHERE attempt_id='${attempt}'")? == "interrupted"
+        assert lr_query_text(path, "SELECT error_code FROM mission_attempts WHERE attempt_id='${attempt}'")? == "host_interrupted"
+
+        let second = retry_mission_leader(path, LR_MISSION, lr_request(LR_REQUEST_OTHER, attempt.clone()))?
+        assert second.fresh
+        let next = second.mission.leader_attempt.attempt_id.clone()
+        assert next != attempt
+        provide { host_blood.missions.specify.Store.Sqlite(path) } {
+            let _ = host_blood.missions.specify.Store.claim(LR_MISSION, next.clone())?
+            let _ = host_blood.missions.specify.Store.append(LR_MISSION, next.clone(), "Visible reply".clone(), 3_000)?
+            let finished = host_blood.missions.specify.Store.finish(
+                LR_MISSION, next.clone(), host_blood.missions.specify.Terminal.Completed, 4_000,
+            )?
+            assert finished.state is host_blood.missions.specify.TurnState.Completed
+        }
+        assert lr_query_text(path, "SELECT state FROM mission_attempts WHERE attempt_id='${next}'")? == "completed"
+        assert lr_query_text(path, "SELECT reply FROM mission_attempts WHERE attempt_id='${next}'")? == "Visible reply"
+        assert lr_query_int(path, "SELECT count(*) FROM mission_attempts WHERE error_code IS NOT NULL AND attempt_id='${next}'")? == 0
+    }
+}

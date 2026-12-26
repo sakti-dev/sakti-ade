@@ -1268,10 +1268,14 @@ in-place starter. The parent owns the integrated E2E.
   preference scenario passed against Rust HTTP and Blood Iroh, including
   strict input, exact repeat writes and restart persistence. Mission
   preference acceptance is still pending.
-- Mission Leader retry is assigned in the
-  [retry brief](briefs/parallel-host-parity/leader-retry.md).
-- Canonical Mission proposal approval is assigned in the
-  [proposal brief](briefs/parallel-host-parity/proposal-approval.md).
+- Canonical Mission proposal approval and Leader retry enqueue the matching
+  Specify kickoff and project its durable attempt through Mission detail.
+  Approval replay checks the saved review before validating mutable inputs.
+  Package check and 37 focused tests passed. The
+  [headless acceptance](../../apps/host-blood/tests/mission_leader_approval.py)
+  ran over separate Iroh processes and fake ACP. It verified approval, a
+  failed kickoff, successful retry with a new attempt, stale refusal and both
+  replays after restart. The full proposal evidence matrix remains open.
 - Canonical Specification editor saves preserve Project appendices, inherit
   omitted Deliverables, and reject unknown evidence atomically. Leader
   promotion captures worktree check bytes from reserved Rust worktrees and

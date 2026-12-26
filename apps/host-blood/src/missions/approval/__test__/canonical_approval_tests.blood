@@ -1,0 +1,531 @@
+namespace host_blood.missions.approval
+
+priv const CA_PLAN_TURN: str = "11111111-1111-4111-8111-111111111111"
+priv const CA_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const CA_CREATE_REQUEST: str = "22222222-2222-4222-8222-222222222222"
+priv const CA_EXPLORATION: str = "77777777-7777-4777-8777-777777777777"
+
+priv const CA_HOST_SCHEMA: str = """
+CREATE TABLE projects (
+    project_id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    common_dir TEXT UNIQUE NOT NULL
+);
+CREATE TABLE plan_turns (
+    sequence INTEGER PRIMARY KEY,
+    request_id TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL,
+    user_text TEXT NOT NULL,
+    assistant_text TEXT NOT NULL DEFAULT '',
+    error_code TEXT,
+    error_project_id TEXT REFERENCES projects(project_id)
+);
+CREATE TABLE plan_index_failures(
+    request_id TEXT PRIMARY KEY NOT NULL REFERENCES plan_turns(request_id)
+);
+CREATE TABLE explorations (
+    exploration_id TEXT PRIMARY KEY NOT NULL,
+    request_id TEXT NOT NULL UNIQUE REFERENCES plan_turns(request_id),
+    status TEXT NOT NULL,
+    findings_text TEXT NOT NULL DEFAULT '',
+    error_code TEXT,
+    error_project_id TEXT REFERENCES projects(project_id)
+);
+CREATE TABLE exploration_projects (
+    exploration_id TEXT NOT NULL REFERENCES explorations(exploration_id),
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    name TEXT NOT NULL,
+    commit_id TEXT,
+    PRIMARY KEY (exploration_id, project_id)
+);
+CREATE TABLE plan_answer_selections (
+    request_id TEXT PRIMARY KEY NOT NULL REFERENCES plan_turns(request_id),
+    selection_json TEXT NOT NULL CHECK(json_valid(selection_json) AND json_type(selection_json)='object'),
+    configured INTEGER NOT NULL CHECK(configured IN (0,1)),
+    explicit INTEGER NOT NULL DEFAULT 0 CHECK(explicit IN (0,1))
+);
+CREATE TABLE chat_stream_events(
+    scope TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    turn TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    envelope TEXT NOT NULL,
+    PRIMARY KEY(scope,conversation,seq)
+);
+CREATE TABLE mission_attempts (
+    sequence INTEGER PRIMARY KEY,
+    attempt_id TEXT UNIQUE NOT NULL,
+    mission_id TEXT NOT NULL REFERENCES mission_approvals(mission_id),
+    state TEXT NOT NULL CHECK(state IN ('queued','running','failed','completed','interrupted')),
+    reply TEXT NOT NULL DEFAULT '',
+    error_code TEXT,
+    CHECK((state IN ('queued','running','completed') AND error_code IS NULL)
+       OR (state='interrupted' AND error_code='host_interrupted' AND error_code IS NOT NULL)
+       OR (state='failed' AND error_code IS NOT NULL))
+);
+CREATE TABLE mission_permission_modes (
+    mission_id TEXT PRIMARY KEY REFERENCES mission_approvals(mission_id),
+    mode TEXT NOT NULL CHECK(mode IN ('ask_for_approval','accept_edits','full_access'))
+);
+CREATE TABLE mission_permission_overrides (
+    mission_id TEXT PRIMARY KEY REFERENCES mission_approvals(mission_id),
+    mode TEXT NOT NULL CHECK(mode IN ('ask_for_approval','accept_edits','full_access'))
+);
+CREATE TABLE mission_explore_reports (
+    mission_id TEXT NOT NULL REFERENCES mission_approvals(mission_id),
+    worker_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    PRIMARY KEY(mission_id, worker_id)
+);
+"""
+
+priv fn ca_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn ca_exec_params(path: str, sql: str, args: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, args)?
+}
+
+priv fn ca_count(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn ca_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return "" }
+    let .Some(value) = cell.as_str() else { return "" }
+    value.clone()
+}
+
+priv fn ca_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index])
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn ca_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Process } fails {
+    bsqlite.Error,
+    std.sys.IoError,
+    std.sys.Nonzero,
+    host_blood.plan.StoreError,
+} {
+    ca_exec(path, CA_HOST_SCHEMA)?
+    ca_exec(path, host_blood.plan.PLAN_SQLITE_SCHEMA)?
+    ca_exec(path, MISSION_APPROVAL_SQLITE_SCHEMA)?
+    std.sys.Fs.make_dir_all(repo)?
+    ca_git(repo.clone(), ["init", "--quiet", "--initial-branch=main"])?
+    std.sys.write_text(std.path.join(repo.clone(), "README.md"), "fixture\n")?
+    ca_git(repo.clone(), ["add", "-A"])?
+    ca_git(repo.clone(), ["commit", "--quiet", "-m", "fixture"])?
+    let root = std.path.resolve(repo.clone()) ?? repo.clone()
+    let common = std.path.join(root.clone(), ".git")
+    ca_exec_params(
+        path,
+        "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(CA_PROJECT),
+            bsqlite.OwnedVal.text("Fixture Repo"),
+            bsqlite.OwnedVal.text(root),
+            bsqlite.OwnedVal.text(common),
+        ],
+    )?
+    provide { host_blood.plan.Store.Sqlite(path) } {
+        let submission = host_blood.plan.Submission {
+            request_id: CA_PLAN_TURN,
+            text: "Plan the fixture",
+            project_ids: [CA_PROJECT],
+            agent_selection: .Some(host_blood.agents.managed_default()),
+        }
+        let scope: Vec<host_blood.plan.ProjectScope> = [
+            host_blood.plan.ProjectScope { project_id: CA_PROJECT, name: "Fixture Repo", commit: .None },
+        ]
+        let _ = host_blood.plan.Store.accept(
+            submission,
+            scope,
+            host_blood.agents.managed_default(),
+            100,
+        )?
+        host_blood.plan.Store.finish(CA_PLAN_TURN, .Completed, 200)?
+    }
+    ca_exec_params(
+        path,
+        "UPDATE explorations SET exploration_id=?, status='completed', findings_text=? WHERE request_id=?",
+        [
+            bsqlite.OwnedVal.text(CA_EXPLORATION),
+            bsqlite.OwnedVal.text("Pinned finding"),
+            bsqlite.OwnedVal.text(CA_PLAN_TURN),
+        ],
+    )?
+}
+
+priv fn ca_input(title: str) -> ProposalInput {
+    ProposalInput {
+        brief: ProposalBriefInput {
+            title: title.clone(),
+            objective: "Deliver the reviewed fixture change.",
+            constraints: ["Stay inside the fixture."],
+            acceptance_criteria: ["The fixture check passes."],
+            exploration_ids: [CA_EXPLORATION],
+            explore_worker_ids: [],
+        },
+        projects: [
+            ProposalProjectInput {
+                project_id: CA_PROJECT,
+                base_branch: "refs/heads/main",
+            },
+        ],
+        leader_selection: .None,
+    }
+}
+
+priv fn ca_create(path: str, input: ProposalInput) -> MissionProposal needs {
+    host_blood.plan.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.agents.Catalog,
+    host_blood.agents.Profiles,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+} fails { ProposalWriteError } {
+    let accepted = provide {
+        host_blood.plan.Store.Sqlite(path),
+        host_blood.projects.GitCheckoutResolver,
+        host_blood.agents.Catalog.ManagedVibe("", ""),
+        host_blood.agents.Profiles.Sqlite(path),
+        ProposalDrafts.Sqlite(path),
+    } {
+        ProposalDrafts.create(CreateMissionProposal {
+            request_id: CA_CREATE_REQUEST,
+            origin_request_id: CA_PLAN_TURN,
+            input: input.clone(),
+        })?
+    }
+    accepted.proposal
+}
+
+priv fn ca_selection() -> host_blood.agents.Selection {
+    host_blood.agents.managed_default()
+}
+
+priv fn ca_request(revision: u64, permission: Option<host_blood.workers.CapabilityMode>) -> CanonicalApprovalRequest {
+    CanonicalApprovalRequest {
+        revision: revision,
+        leader_selection: ca_selection(),
+        permission_mode: permission,
+    }
+}
+
+test "canonical approval replays the same Mission, preserves evidence, and queues a Leader attempt" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("canonical-approval-replay")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let repo = dir.join("repo")?
+        let _ = ca_fixture(path, repo.clone())?
+        let proposal = provide {
+            host_blood.plan.Store.Sqlite(path),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.agents.Catalog.ManagedVibe("", ""),
+            host_blood.agents.Profiles.Sqlite(path),
+            ProposalDrafts.Sqlite(path),
+        } {
+            ca_create(path, ca_input("Canonical approval"))?
+        }
+        let proposal_id = proposal.proposal_id.clone()
+        let base = proposal.projects[0].base_commit.clone()
+
+        let request = ca_request(1, .Some(.AcceptEdits))
+        let first = provide {
+            host_blood.plan.Store.Sqlite(path),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.agents.Catalog.ManagedVibe("", ""),
+            host_blood.agents.Profiles.Sqlite(path),
+            CanonicalApproval.Sqlite(path),
+        } {
+            CanonicalApproval.approve(proposal_id.clone(), request.clone())?
+        }
+        assert first.created
+        assert first.result.proposal.status == "approved"
+        assert first.result.proposal.mission_id is .Some(_)
+        let .Some(proposal_mission) = first.result.proposal.mission_id else { assert false }
+        assert first.result.mission.mission_id == proposal_mission
+        assert first.result.mission.proposal_id == proposal_id
+        assert first.result.mission.proposal_revision == 1
+        assert first.result.mission.phase == "specify"
+        assert first.result.mission.projects[0].base_commit == base
+        assert first.result.mission.brief.exploration_ids[0] == CA_EXPLORATION
+        assert first.result.mission.leader_selection == ca_selection()
+        assert first.result.mission.leader_attempt.status == "queued"
+        assert first.result.mission.leader_attempt.attempt_id.len() == 36
+        assert first.result.mission.leader_attempt.attempt_id != first.result.mission.mission_id
+        assert first.result.mission.permission_mode is .Some(.AcceptEdits)
+        let mission_id = first.result.mission.mission_id.clone()
+        let attempt_id = first.result.mission.leader_attempt.attempt_id.clone()
+
+        assert ca_count(path, "SELECT count(*) FROM mission_approvals")? == 1
+        assert ca_count(path, "SELECT count(*) FROM mission_members")? == 1
+        assert ca_count(path, "SELECT count(*) FROM mission_attempts WHERE state='queued'")? == 1
+        assert ca_count(path, "SELECT count(*) FROM mission_permission_modes WHERE mode='accept_edits'")? == 1
+        assert ca_count(path, "SELECT count(*) FROM mission_revisions WHERE json_extract(evidence_json,'$[0].findings_text')='Pinned finding'")? == 1
+        assert ca_count(path, "SELECT count(*) FROM proposal_explore_reports")? == 0
+
+        ca_git(repo.clone(), ["commit", "--allow-empty", "-qm", "moved after review"])?
+        let replay = provide {
+            host_blood.plan.Store.Sqlite(path),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.agents.Catalog.ManagedVibe("", ""),
+            host_blood.agents.Profiles.Sqlite(path),
+            CanonicalApproval.Sqlite(path),
+        } {
+            CanonicalApproval.approve(proposal_id.clone(), request.clone())?
+        }
+        assert !replay.created
+        assert replay.result.mission.mission_id == mission_id
+        assert replay.result.mission.leader_attempt.attempt_id == attempt_id
+        assert replay.result.proposal.status == "approved"
+        assert ca_count(path, "SELECT count(*) FROM mission_approvals")? == 1
+        assert ca_count(path, "SELECT count(*) FROM mission_attempts")? == 1
+
+        let wrong_mode = request.clone()
+        wrong_mode.permission_mode = .Some(.AskForApproval)
+        let mode_conflict = try {
+            let _ = provide {
+                host_blood.plan.Store.Sqlite(path),
+                host_blood.projects.GitCheckoutResolver,
+                host_blood.agents.Catalog.ManagedVibe("", ""),
+                host_blood.agents.Profiles.Sqlite(path),
+                CanonicalApproval.Sqlite(path),
+            } {
+                CanonicalApproval.approve(proposal_id.clone(), wrong_mode)?
+            }
+            false
+        } catch {
+            CanonicalApprovalError.RequestIdConflict => true,
+            _ => ?,
+        }
+        assert mode_conflict
+
+        let wrong_selection = request.clone()
+        wrong_selection.leader_selection.configuration.model = .Some("different-model")
+        let selection_conflict = try {
+            let _ = provide {
+                host_blood.plan.Store.Sqlite(path),
+                host_blood.projects.GitCheckoutResolver,
+                host_blood.agents.Catalog.ManagedVibe("", ""),
+                host_blood.agents.Profiles.Sqlite(path),
+                CanonicalApproval.Sqlite(path),
+            } {
+                CanonicalApproval.approve(proposal_id.clone(), wrong_selection)?
+            }
+            false
+        } catch {
+            CanonicalApprovalError.RequestIdConflict => true,
+            _ => ?,
+        }
+        assert selection_conflict
+        assert ca_count(path, "SELECT count(*) FROM mission_approvals")? == 1
+    }
+}
+
+test "canonical approval refuses stale pins and stale revisions without writing a Mission" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("canonical-approval-stale")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let repo = dir.join("repo")?
+        let _ = ca_fixture(path, repo.clone())?
+        let proposal = provide {
+            host_blood.plan.Store.Sqlite(path),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.agents.Catalog.ManagedVibe("", ""),
+            host_blood.agents.Profiles.Sqlite(path),
+            ProposalDrafts.Sqlite(path),
+        } {
+            ca_create(path, ca_input("Stale pin"))?
+        }
+        let proposal_id = proposal.proposal_id.clone()
+        let base = proposal.projects[0].base_commit.clone()
+        let stale_outcome: Option<ProposalConflict> = try {
+            let _ = provide {
+                host_blood.plan.Store.Sqlite(path),
+                host_blood.projects.GitCheckoutResolver,
+                host_blood.agents.Catalog.ManagedVibe("", ""),
+                host_blood.agents.Profiles.Sqlite(path),
+                CanonicalApproval.Sqlite(path),
+            } {
+                CanonicalApproval.approve(proposal_id.clone(), ca_request(2, .None))?
+            }
+            .None
+        } catch {
+            CanonicalApprovalError.Conflict { conflict } => .Some(conflict.clone()),
+            _ => ?,
+        }
+        let stale_revision = stale_outcome ?? assert false
+        assert stale_revision.code == "stale_revision"
+        assert stale_revision.proposal.revision == 1
+        assert stale_revision.changed_projects.is_empty()
+
+        ca_git(repo.clone(), ["commit", "--allow-empty", "-qm", "moved before approval"])?
+        let moved_outcome: Option<ProposalConflict> = try {
+            let _ = provide {
+                host_blood.plan.Store.Sqlite(path),
+                host_blood.projects.GitCheckoutResolver,
+                host_blood.agents.Catalog.ManagedVibe("", ""),
+                host_blood.agents.Profiles.Sqlite(path),
+                CanonicalApproval.Sqlite(path),
+            } {
+                CanonicalApproval.approve(proposal_id.clone(), ca_request(1, .None))?
+            }
+            .None
+        } catch {
+            CanonicalApprovalError.Conflict { conflict } => .Some(conflict.clone()),
+            _ => ?,
+        }
+        let moved = moved_outcome ?? assert false
+        assert moved.code == "base_changed"
+        assert moved.proposal.revision == 1
+        assert moved.changed_projects.len() == 1
+        assert moved.changed_projects[0].project_id == CA_PROJECT
+        assert moved.changed_projects[0].expected_commit == base
+        assert moved.changed_projects[0].current_commit is .Some(_)
+        assert ca_count(path, "SELECT count(*) FROM mission_approvals")? == 0
+        assert ca_count(path, "SELECT count(*) FROM mission_members")? == 0
+        assert ca_count(path, "SELECT count(*) FROM mission_attempts")? == 0
+    }
+}
+
+test "canonical approval validates selection and permission mode and fences an approved revision" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("canonical-approval-selection")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let repo = dir.join("repo")?
+        let _ = ca_fixture(path, repo.clone())?
+        let proposal = provide {
+            host_blood.plan.Store.Sqlite(path),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.agents.Catalog.ManagedVibe("", ""),
+            host_blood.agents.Profiles.Sqlite(path),
+            ProposalDrafts.Sqlite(path),
+        } {
+            ca_create(path, ca_input("Selection and permission"))?
+        }
+        let proposal_id = proposal.proposal_id.clone()
+
+        let unknown = ca_request(1, .Some(.FullAccess))
+        unknown.leader_selection.configuration.agent_id = "not-an-agent"
+        let refused = try {
+            let _ = provide {
+                host_blood.plan.Store.Sqlite(path),
+                host_blood.projects.GitCheckoutResolver,
+                host_blood.agents.Catalog.ManagedVibe("", ""),
+                host_blood.agents.Profiles.Sqlite(path),
+                CanonicalApproval.Sqlite(path),
+            } {
+                CanonicalApproval.approve(proposal_id.clone(), unknown)?
+            }
+            false
+        } catch {
+            CanonicalApprovalError.UnknownAgent => true,
+            _ => ?,
+        }
+        assert refused
+        assert ca_count(path, "SELECT count(*) FROM mission_approvals")? == 0
+
+        let approved = provide {
+            host_blood.plan.Store.Sqlite(path),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.agents.Catalog.ManagedVibe("", ""),
+            host_blood.agents.Profiles.Sqlite(path),
+            CanonicalApproval.Sqlite(path),
+        } {
+            CanonicalApproval.approve(proposal_id.clone(), ca_request(1, .Some(.FullAccess)))?
+        }
+        assert approved.created
+        let mission_id = approved.result.mission.mission_id.clone()
+        assert approved.result.mission.permission_mode is .Some(.FullAccess)
+        assert ca_text(path, "SELECT mode FROM mission_permission_modes WHERE mission_id='${mission_id}'")? == "full_access"
+
+        let stale_outcome: Option<ProposalConflict> = try {
+            let _ = provide {
+                host_blood.plan.Store.Sqlite(path),
+                host_blood.projects.GitCheckoutResolver,
+                host_blood.agents.Catalog.ManagedVibe("", ""),
+                host_blood.agents.Profiles.Sqlite(path),
+                CanonicalApproval.Sqlite(path),
+            } {
+                CanonicalApproval.approve(proposal_id.clone(), ca_request(2, .Some(.FullAccess)))?
+            }
+            .None
+        } catch {
+            CanonicalApprovalError.Conflict { conflict } => .Some(conflict.clone()),
+            _ => ?,
+        }
+        let stale = stale_outcome ?? assert false
+        assert stale.code == "stale_revision"
+        assert stale.proposal.status == "approved"
+        assert stale.proposal.mission_id == .Some(mission_id.clone())
+        assert stale.changed_projects.is_empty()
+
+        let mode_conflict = try {
+            let _ = provide {
+                host_blood.plan.Store.Sqlite(path),
+                host_blood.projects.GitCheckoutResolver,
+                host_blood.agents.Catalog.ManagedVibe("", ""),
+                host_blood.agents.Profiles.Sqlite(path),
+                CanonicalApproval.Sqlite(path),
+            } {
+                CanonicalApproval.approve(proposal_id.clone(), ca_request(1, .Some(.AskForApproval)))?
+            }
+            false
+        } catch {
+            CanonicalApprovalError.RequestIdConflict => true,
+            _ => ?,
+        }
+        assert mode_conflict
+        assert ca_count(path, "SELECT count(*) FROM mission_approvals")? == 1
+        assert ca_count(path, "SELECT count(*) FROM mission_attempts")? == 1
+    }
+}

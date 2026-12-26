@@ -194,6 +194,33 @@ pub fn inventory_board(
     }
 }
 
+/// Read one Delivery Mission projection, or nothing when the Mission does not exist.
+pub fn read_mission(
+    path: str,
+    mission_id: str,
+) -> Option<DeliveryMission> needs { std.sys.Fs, std.sys.Clock } fails { InventoryError } {
+    if !inv_store_exists(path)? {
+        fail InventoryError.StoreUnavailable
+    }
+    let db = host_blood.missions.integration.open_delivery(path, false)
+        ?? fail InventoryError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let found = db.transaction(|mut tx: bsqlite.Database| -> Option<DeliveryMission> {
+        let rows = tx.query_params(
+            "SELECT 1 FROM mission_approvals WHERE mission_id=?",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        )?
+        if rows.is_empty() {
+            return .None
+        }
+        .Some(inv_mission_tx(mut tx, mission_id.clone())?)
+    }) catch {
+        InventoryError.InvalidRequest => fail .InvalidRequest,
+        _ => fail .StoreUnavailable,
+    }
+    found
+}
+
 priv fn inv_store_exists(path: str) -> bool needs { std.sys.Fs } fails { InventoryError } {
     match try std.sys.Fs.exists(path) {
         .Ok(value) => value,

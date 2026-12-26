@@ -92,6 +92,7 @@ priv fn iroh_dispatch(request: [u8]) -> str needs { std.sys.Env, std.sys.Fs, std
     if plan_exploration_route(route, text) is .Some(reply) { return reply }
     if route.path == "/v1/plan" || route.path == "/v1/plan/turns" { return plan_request(route, text) }
     if explore_report_route(route, text) is .Some(reply) { return reply }
+    if leader_retry_route(route, text) is .Some(reply) { return reply }
     if mission_inventory_route(route) is .Some(reply) { return reply }
     if proposal_revision_route(route, text) is .Some(reply) { return reply }
     if route.path == "/v1/mission-proposals" || route.path.starts_with("/v1/mission-proposals/") {
