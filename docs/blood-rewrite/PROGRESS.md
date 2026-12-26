@@ -421,3 +421,26 @@ Verified with `fmt-check`, 14 Forge migration tests, `build-host`,
 library build, Iroh smoke, and full separate-process parity. The parity run
 covers fresh approval for the two-parent candidate, replay after restart,
 and a conflicting candidate that leaves the target unchanged.
+
+## Multi-Project delivery
+
+With `SAKTI_BLOOD_MULTI_PROJECT=1`, Build admission reads Git pins from the
+registered checkouts. The scheduler grants two Worker slots and waits for
+durable prerequisite integration receipts. Each Project has a Mission ref
+and each attempt has a detached worktree. Verify checks all candidates and
+records one review for the graph. Merge preflights the ordered pins before
+Git effects and preserves receipts across a partially applied operation.
+
+The [Iroh acceptance harness](../../apps/host-blood/tests/multi_delivery.py)
+starts from an approved revision in the migrated database with API and
+desktop Projects. It exercises simultaneous ACP Workers, a dependent slice
+on the new Mission tip, Bubblewrap checks, one combined review, a missing
+checkout before any Merge effect, and a dirty second checkout after the
+first Project lands. A restart and a fresh approval complete the second
+Project using the saved receipt for the first.
+
+Verified with `fmt-check`, 14 Forge migration tests, `build-host`, the
+locked Forge Iroh probe build, `blood check --all-errors`, `blood lint`
+with zero findings, and 300 Blood tests. Rebuilt the Blood shared library,
+passed Iroh smoke, and ran the multi-Project acceptance and the existing
+parity harness as separate processes.

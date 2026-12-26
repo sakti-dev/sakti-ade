@@ -37,7 +37,7 @@ pub fn combine(root: str, target: str, mission: str) -> str needs {
     without_final_newline(oid) ?? fail CombineError.Unavailable
 }
 
-priv fn combined_diff(root: str, target: str, candidate: str) -> host_blood.missions.work_slices.ResultDiff needs {
+pub fn combined_diff(root: str, target: str, candidate: str) -> host_blood.missions.work_slices.ResultDiff needs {
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
 } fails { CombineError } {
     let git = git_tool() ?? fail CombineError.Unavailable

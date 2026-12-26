@@ -13,6 +13,7 @@ interface change. Edit only the paths assigned in your brief.
 - [Mission foundation and managed Onboarding](mission-foundation/README.md)
 - [Code Mode workspace and Specify](specify/README.md)
 - [First Build and Work Slice](build/README.md)
+- [Multi-Project delivery](multi-project/README.md)
 
 ### Project → Plan → agent
 [Project → Plan interfaces](../INTERFACES.md)

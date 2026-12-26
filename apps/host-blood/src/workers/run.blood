@@ -8,6 +8,7 @@ namespace host_blood.workers
 /// attempt, and this config cannot name one either.
 pub struct RunConfig {
     pub selection: host_blood.agents.Selection,
+    pub use_claim_base: bool = false,
 }
 
 /// One Worker turn's hard deadline, matching the Specify turn budget.
@@ -109,7 +110,7 @@ priv fn worker_run(config: RunConfig, claim: host_blood.missions.work_slices.Cla
     std.sys.Process,
     std.sys.Clock,
 } {
-    let attempt = prepare(claim)?
+    let attempt = prepare(claim, config.use_claim_base)?
     run_turn(config, claim)?
     capture_result(claim, attempt.checkout, attempt.worktree_root)
 }
@@ -120,7 +121,7 @@ priv fn worker_run(config: RunConfig, claim: host_blood.missions.work_slices.Cla
 /// Nothing here touches the worktree's files: the durable attempt is rechecked
 /// before provisioning, and provisioning itself refuses a checkout that moved
 /// off the frozen base.
-priv fn prepare(claim: host_blood.missions.work_slices.Claim) -> Result<Attempt, RunError> needs {
+priv fn prepare(claim: host_blood.missions.work_slices.Claim, use_claim_base: bool) -> Result<Attempt, RunError> needs {
     host_blood.missions.work_slices.Slices,
     host_blood.projects.Store,
     host_blood.projects.onboarding.Review,
@@ -132,6 +133,7 @@ priv fn prepare(claim: host_blood.missions.work_slices.Claim) -> Result<Attempt,
     }
     durable_attempt(claim)?
     let checkout = resolve_checkout(claim.build.deliverable.project_id)?
+    if use_claim_base { checkout.head_oid = claim.build.base_commit.clone() }
     let draft = match try provision_worker_worktree(claim, checkout) {
         .Ok(draft) => draft,
         .Err(.StaleAttempt) => return .Err(.StaleAttempt),

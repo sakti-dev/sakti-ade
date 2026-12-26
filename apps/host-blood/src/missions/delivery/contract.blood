@@ -1,0 +1,164 @@
+namespace host_blood.missions.delivery
+
+@derive(std.Json)
+pub struct BuildRequest {
+    pub request_id: str,
+    pub revision: u64,
+}
+
+@derive(std.Json)
+pub struct ProjectBase {
+    pub project_id: str,
+    pub target_branch: str,
+    pub base_commit: str,
+}
+
+@derive(std.Json)
+pub struct Graph {
+    pub mission_id: str,
+    pub build_id: str,
+    pub revision: u64,
+    pub projects: Vec<ProjectBase>,
+    pub slices: Vec<host_blood.missions.specify.Deliverable>,
+}
+
+pub struct Accepted {
+    pub graph: Graph,
+    pub replayed: bool,
+}
+
+@derive(Copy)
+pub enum Error {
+    InvalidRequest,
+    UnknownMission,
+    StaleRevision,
+    RequestIdConflict,
+    BuildExists,
+    Busy,
+    StaleAttempt,
+    PinChanged,
+    Conflict,
+    DirtyCheckout,
+    GitUnavailable,
+    StoreUnavailable,
+}
+
+@derive(std.Json)
+pub struct SliceView {
+    pub slice: host_blood.missions.work_slices.Slice,
+    pub base_commit: Option<str>,
+    pub diff: Option<host_blood.missions.work_slices.ResultDiff>,
+    pub integrated_commit: Option<str>,
+}
+
+pub struct IntegrationJob {
+    pub claim: host_blood.missions.work_slices.Claim,
+    pub project: ProjectBase,
+    pub expected_tip: str,
+    pub diff: host_blood.missions.work_slices.ResultDiff,
+}
+
+@derive(std.Json)
+pub struct IntegrationReceipt {
+    pub build_id: str,
+    pub slice_id: str,
+    pub attempt_id: str,
+    pub project_id: str,
+    pub previous_tip: str,
+    pub commit: str,
+}
+
+pub enum IntegrationOutcome {
+    Applied(IntegrationReceipt),
+    Blocked { code: str },
+}
+
+/// Scheduler transactions fence claims, outcomes, and integration receipts.
+pub service Scheduler {
+    fn approve(mission_id: str, request: BuildRequest) -> Accepted fails { Error }
+    fn current(mission_id: str) -> Option<Graph> fails { Error }
+    fn slices(build_id: str) -> Vec<SliceView> fails { Error }
+    fn claim_next(attempt_id: str, ts_ms: u64) -> Option<host_blood.missions.work_slices.Claim> fails { Error }
+    fn finish_worker(claim: host_blood.missions.work_slices.Claim, outcome: host_blood.missions.work_slices.Outcome, ts_ms: u64) fails { Error }
+    fn next_integration() -> Option<IntegrationJob> fails { Error }
+    fn finish_integration(job: IntegrationJob, outcome: IntegrationOutcome, ts_ms: u64) fails { Error }
+    fn recover(ts_ms: u64) -> u64 fails { Error }
+}
+
+pub service Integrator {
+    fn publish(job: IntegrationJob) -> IntegrationReceipt fails { Error }
+}
+
+@derive(std.Json)
+pub struct ProjectPin {
+    pub project: ProjectBase,
+    pub mission_commit: str,
+    pub target_commit: str,
+    pub candidate: str,
+    pub merged_commit: Option<str> = .None,
+}
+
+pub struct VerifyInput {
+    pub graph: Graph,
+    pub specification: str,
+    pub projects: Vec<ProjectPin>,
+}
+
+pub struct ProjectTip {
+    pub project: ProjectBase,
+    pub mission_commit: str,
+    pub merged_commit: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct Review {
+    pub review_id: str,
+    pub build_id: str,
+    pub revision: u64,
+    pub projects: Vec<ProjectPin>,
+    pub verdict: host_blood.missions.verify.Verdict,
+}
+
+pub service Verifier {
+    fn prepare(tips: Vec<ProjectTip>) -> Vec<ProjectPin> fails { Error }
+    fn verify(input: VerifyInput) -> host_blood.missions.verify.Verdict
+}
+
+@derive(std.Json)
+pub struct MergeRequest {
+    pub request_id: str,
+    pub review_id: str,
+}
+
+@derive(std.Json)
+pub struct MergedProject {
+    pub project_id: str,
+    pub commit: str,
+}
+
+@derive(std.Json)
+pub struct MergeReceipt {
+    pub request_id: str,
+    pub review_id: str,
+    pub phase: str,
+    pub merged: Vec<MergedProject>,
+    pub blocked_project: Option<str> = .None,
+    pub error_code: Option<str> = .None,
+}
+
+/// The caller validates the current passing review. The store fences the
+/// saved review and persists each applied Project before dispatching another.
+pub service Merger {
+    fn approve(mission_id: str, request: MergeRequest, review: Review) -> bool fails { Error }
+    fn replay(mission_id: str, request: MergeRequest) -> bool fails { Error }
+    fn current(build_id: str) -> Option<MergeReceipt> fails { Error }
+    fn tick() -> bool fails { Error }
+}
+
+/// Every prerequisite must carry a durable integration receipt.
+pub fn prerequisites_integrated(deliverable: host_blood.missions.specify.Deliverable, integrated_ids: Vec<str>) -> bool {
+    for required in deliverable.r#requires {
+        if !integrated_ids.contains(required) { return false }
+    }
+    true
+}

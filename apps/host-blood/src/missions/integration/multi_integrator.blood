@@ -1,0 +1,173 @@
+namespace host_blood.missions.integration
+
+/// Delivery-facing integration: publishes one Worker result onto a Project's per-Build Mission ref.
+///
+/// This is the thin seam between the coordinator's [[host_blood.missions.delivery.Integrator]]
+/// contract and the private Git plumbing in `git.blood`. The coordinator owns durable receipts
+/// and claim state; this layer only validates the supplied claim identity, resolves the Project's
+/// checkout through the registry, computes the deterministic commit, and applies the
+/// expected-old compare-and-set to `refs/heads/sakti/blood-missions/<build id>`.
+///
+/// The registered checkout and the Worker draft are only ever read. Staging happens in a private
+/// scratch index, commit objects are written with fixed metadata keyed by the exact attempt, and
+/// a failed or blocked publish leaves the Mission ref untouched.
+pub layer host_blood.missions.delivery.Integrator.Host: host_blood.missions.delivery.Integrator needs {
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    fn publish(job: host_blood.missions.delivery.IntegrationJob) -> host_blood.missions.delivery.IntegrationReceipt fails { host_blood.missions.delivery.Error } {
+        let mission_id = job.claim.build.mission_id.clone()
+        let build_id = job.claim.build.build_id.clone()
+        let slice_id = job.claim.slice.slice_id.clone()
+        let attempt_id = job.claim.attempt_id.clone()
+        let project_id = job.project.project_id.clone()
+
+        if !host_blood.missions.specify.valid_uuid(mission_id)
+            || !host_blood.missions.specify.valid_uuid(build_id)
+            || !host_blood.missions.specify.valid_uuid(attempt_id)
+            || !host_blood.missions.specify.valid_uuid(project_id) {
+            fail .InvalidRequest
+        }
+        if job.claim.slice.build_id != build_id
+            || job.claim.slice.slice_id != job.claim.build.deliverable.id
+            || job.claim.slice.project_id != project_id
+            || job.claim.build.deliverable.project_id != project_id {
+            fail .InvalidRequest
+        }
+        let .Some(slice_attempt) = job.claim.slice.attempt_id else {
+            fail .InvalidRequest
+        }
+        if slice_attempt != attempt_id {
+            fail .InvalidRequest
+        }
+        if job.claim.slice.state != host_blood.missions.work_slices.State.AwaitingIntegration {
+            fail .InvalidRequest
+        }
+
+        let base = job.project.base_commit.clone()
+        if !full_oid(base) || !full_oid(job.expected_tip) || job.claim.build.base_commit != job.expected_tip {
+            fail .InvalidRequest
+        }
+
+        let .Some(project_path) = mi_project_path(project_id)? else {
+            fail .InvalidRequest
+        }
+        let .Some(git) = git_tool() else { fail .GitUnavailable }
+        let checkout = try {
+            host_blood.projects.CheckoutResolver.resolve(project_path)?
+        } catch {
+            _ => fail .StoreUnavailable,
+        }
+        let root = checkout.root_path.clone()
+
+        // The frozen base must still resolve to the exact commit saved at admission.
+        let .Some(_) = commit_base(git, root, base) else {
+            fail .PinChanged
+        }
+
+        // The first integration expects the frozen base with an absent Mission ref; later ones
+        // expect the supplied previous tip to name the Mission ref in this Project's object store.
+        let first = job.expected_tip == base
+        let parent = if first { base.clone() } else { job.expected_tip.clone() }
+        let expected_old: Option<str> = if first { .None } else { .Some(parent.clone()) }
+
+        let tree = match apply_patch(git, root, parent, job.diff.patch) {
+            .Tree(tree) => tree,
+            .Conflict => fail .Conflict,
+            .Failed => fail .GitUnavailable,
+        }
+        let .Some(changed) = changed_between(git, root, parent, tree) else {
+            fail .GitUnavailable
+        }
+        if !same_paths(changed, job.diff.paths) {
+            fail .Conflict
+        }
+        let saved_job = Job {
+            build: job.claim.build.clone(),
+            attempt_id: attempt_id.clone(),
+            diff: host_blood.missions.work_slices.ResultDiff {
+                paths: job.diff.paths.clone(),
+                patch: job.diff.patch.clone(),
+            },
+        }
+        let .Some(commit) = make_commit(git, root, tree, parent, saved_job) else {
+            fail .GitUnavailable
+        }
+
+        let branch = "refs/heads/sakti/blood-missions/${build_id}"
+        let .Some(current) = ref_tip(git, root, branch) else {
+            fail .GitUnavailable
+        }
+        let replay = match current {
+            .Some(tip) => {
+                if tip == commit {
+                    true
+                } else {
+                    if first || tip != parent {
+                        fail .PinChanged
+                    }
+                    false
+                }
+            },
+            .None => {
+                if !first {
+                    fail .PinChanged
+                }
+                false
+            },
+        }
+        if !replay {
+            let marker = "sakti-mission-integration:${attempt_id}"
+            if !update_ref(git, root, branch, commit, expected_old, marker) {
+                // A concurrent replay may have published this exact commit; any other tip blocks.
+                let .Some(after) = ref_tip(git, root, branch) else {
+                    fail .GitUnavailable
+                }
+                match after {
+                    .Some(tip) => {
+                        if tip != commit {
+                            fail .PinChanged
+                        }
+                    },
+                    .None => fail .PinChanged,
+                }
+            }
+            let .Some(confirmed) = ref_tip(git, root, branch) else {
+                fail .GitUnavailable
+            }
+            match confirmed {
+                .Some(tip) => {
+                    if tip != commit {
+                        fail .PinChanged
+                    }
+                },
+                .None => fail .PinChanged,
+            }
+        }
+
+        host_blood.missions.delivery.IntegrationReceipt {
+            build_id: build_id,
+            slice_id: slice_id,
+            attempt_id: attempt_id,
+            project_id: project_id,
+            previous_tip: job.expected_tip.clone(),
+            commit: commit,
+        }
+    }
+}
+
+/// The Project root the registry saved for `project_id`, mapped to the delivery error type.
+priv fn mi_project_path(project_id: str) -> Option<str> needs { host_blood.projects.Store } fails { host_blood.missions.delivery.Error } {
+    let snapshot = try {
+        host_blood.projects.Store.list()?
+    } catch {
+        _ => fail .StoreUnavailable,
+    }
+    for i in 0..snapshot.projects.len() {
+        if snapshot.projects[i].project_id == project_id {
+            return .Some(snapshot.projects[i].root_path.clone())
+        }
+    }
+    .None
+}

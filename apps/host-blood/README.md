@@ -173,3 +173,24 @@ branches diverged, Verify checks a combined candidate and exposes its commit
 as `merge_candidate`. Approve the new review ID to deliver that candidate.
 A conflict returns `merge_conflict` in the Verify verdict. This path serves
 one Project and requires a clean registered target checkout.
+
+## Multi-Project delivery over Iroh
+
+Set `SAKTI_BLOOD_MULTI_PROJECT=1` with the Build, Plan database, data
+directory, and provider settings. Submit `{"request_id":"<uuid>","revision":1}`
+to the existing Build route to admit the whole approved revision. The
+Work Slices route returns the graph's slice states. Subscribe to `worker`
+with the Build ID to replay attempt activity. The Verify route returns one
+review over the Project candidates, and the Merge route accepts its
+`review_id` and reports partial receipts.
+
+Run the separate-process acceptance scenario with the built artifacts:
+
+```sh
+nix develop -c env PYTHONDONTWRITEBYTECODE=1 python3 apps/host-blood/tests/multi_delivery.py \
+  target/debug/sakti-host target/debug/sakti-iroh-spike \
+  apps/host-blood/target/libhost_blood.so
+```
+
+The scenario starts with an approved revision in the migrated database. It
+uses fake ACP, actual Psychoscript tool calls, and disposable Git repositories.

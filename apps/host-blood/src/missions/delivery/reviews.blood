@@ -1,0 +1,152 @@
+namespace host_blood.missions.delivery
+
+pub struct ReviewJob {
+    pub graph: Graph,
+    pub specification: str,
+    pub tips: Vec<ProjectTip>,
+}
+
+@derive(std.Json)
+pub struct ReviewView {
+    pub phase: str,
+    pub review: Option<Review>,
+}
+
+pub fn next_review(path: str) -> Option<ReviewJob> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let ready = db.query(
+        "SELECT b.graph_json,a.specification FROM blood_multi_builds b
+         JOIN build_authorizations a USING(build_id)
+         LEFT JOIN blood_multi_reviews r USING(build_id)
+         WHERE (r.build_id IS NULL OR r.phase='retry')
+            AND b.build_id NOT IN (SELECT build_id FROM blood_multi_slices WHERE state!='integrated')
+         ORDER BY b.sequence LIMIT 1",
+    ) ?? fail Error.StoreUnavailable
+    if ready.is_empty() { return .None }
+    let graph = std.json.decode<Graph>(review_text(ready, 0, 0)?) ?? fail Error.StoreUnavailable
+    let specification = review_text(ready, 0, 1)?
+    let rows = db.query_params(
+        "SELECT p.project_id,p.target_branch,p.base_commit,p.tip_commit,m.merged_commit
+         FROM blood_multi_pins p LEFT JOIN blood_multi_merge_receipts m
+         ON m.build_id=p.build_id AND m.project_id=p.project_id
+         WHERE p.build_id=? ORDER BY p.ordinal",
+        [bsqlite.OwnedVal.text(graph.build_id)],
+    ) ?? fail Error.StoreUnavailable
+    if rows.len() != graph.projects.len() { fail .StoreUnavailable }
+    let tips: Vec<ProjectTip> = []
+    for index in 0..rows.len() {
+        tips.push(ProjectTip {
+            project: ProjectBase {
+                project_id: review_text(rows, index, 0)?,
+                target_branch: review_text(rows, index, 1)?,
+                base_commit: review_text(rows, index, 2)?,
+            },
+            mission_commit: review_text(rows, index, 3)?,
+            merged_commit: review_optional(rows, index, 4),
+        })
+    }
+    .Some(ReviewJob { graph, specification, tips })
+}
+
+pub fn begin_review(path: str, build_id: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    review_write(path,
+        "INSERT INTO blood_multi_reviews(build_id,phase) VALUES(?,'verifying')
+         ON CONFLICT(build_id) DO UPDATE SET phase='verifying',review_json=NULL WHERE phase='retry'",
+        [bsqlite.OwnedVal.text(build_id)],
+    )?
+}
+
+pub fn save_review(path: str, review: Review) -> () needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let phase = match review.verdict {
+        .Passed => "in_review",
+        .ChangesRequested { .. } => "changes_requested",
+        .Blocked { .. } => "verify_blocked",
+    }
+    review_write(path, "UPDATE blood_multi_reviews SET phase=?,review_json=? WHERE build_id=? AND phase='verifying'",
+        [bsqlite.OwnedVal.text(phase), bsqlite.OwnedVal.text(std.json.encode(review)), bsqlite.OwnedVal.text(review.build_id)],
+    )?
+}
+
+pub fn review_view(path: str, build_id: str) -> Option<ReviewView> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT r.phase,r.review_json,
+            (SELECT phase FROM blood_multi_merge_operations WHERE build_id=r.build_id
+                 AND review_id=json_extract(r.review_json,'$.review_id') ORDER BY rowid DESC LIMIT 1)
+         FROM blood_multi_reviews r WHERE r.build_id=?",
+        [bsqlite.OwnedVal.text(build_id)],
+    ) ?? fail Error.StoreUnavailable
+    if rows.is_empty() { return .None }
+    let phase = review_text(rows, 0, 0)?
+    let merged = review_optional(rows, 0, 2)
+    let raw = review_optional(rows, 0, 1)
+    let review: Option<Review> = if raw is .Some(text) {
+        .Some(std.json.decode<Review>(text) ?? fail Error.StoreUnavailable)
+    } else { .None }
+    let state = if phase == "in_review" && merged == .Some("stale") {
+        "verify_blocked"
+    } else if merged == .Some("done") { "done" } else { phase }
+    .Some(ReviewView { phase: state, review })
+}
+
+pub fn queue_review(path: str, build_id: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    review_write(path,
+        "UPDATE blood_multi_reviews SET phase='retry',review_json=NULL WHERE build_id=?
+         AND (phase='verify_blocked' OR (phase='in_review' AND json_extract(review_json,'$.review_id') IN
+           (SELECT review_id FROM blood_multi_merge_operations WHERE phase='stale')))
+         AND build_id NOT IN (SELECT build_id FROM blood_multi_merge_operations WHERE phase IN ('queued','running','done'))",
+        [bsqlite.OwnedVal.text(build_id)],
+    )?
+}
+
+pub fn recover_reviews(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("UPDATE blood_multi_reviews SET phase='verify_blocked' WHERE phase='verifying'") ?? fail Error.StoreUnavailable
+}
+
+priv fn review_write(path: str, sql: str, params: Vec<bsqlite.OwnedVal>) -> () needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let changed = db.exec_params(sql, params) ?? fail Error.StoreUnavailable
+    if changed != 1 { fail .StaleRevision }
+}
+
+priv fn review_text(rows: bsqlite.RowSet, row: u64, col: u64) -> str fails { Error } {
+    review_optional(rows, row, col) ?? fail Error.StoreUnavailable
+}
+
+priv fn review_optional(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    let cell = rows.cell(row, col) ?? return .None
+    let text = cell.as_str() ?? return .None
+    .Some(text.clone())
+}
+
+/// Durable Worker activity shares the legacy journal and Build identity.
+pub fn poll_worker(path: str, build_id: str, cursor: u64) -> Option<host_blood.conversations.PollResult> needs { std.sys.Fs } {
+    let db = bsqlite.Database.open(path) ?? return .Some(.Unavailable)
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(500))
+    let params = [bsqlite.OwnedVal.text(build_id)]
+    let found = db.query_params("SELECT build_id FROM blood_multi_builds WHERE build_id=?", params) ?? return .Some(.Unavailable)
+    if found.is_empty() { return .None }
+    let head_rows = db.query_params(
+        "SELECT coalesce(max(last_seq),0) FROM chat_stream_events WHERE scope='worker' AND conversation=?",
+        params,
+    ) ?? return .Some(.Unavailable)
+    let cell = head_rows.cell(0, 0) ?? return .Some(.Unavailable)
+    let value = cell.as_i64() ?? return .Some(.Unavailable)
+    let head = value.to_u64()
+    if cursor > head { return .Some(.Resync(head)) }
+    if cursor == head { return .Some(.Idle) }
+    let rows = db.query_params(
+        "SELECT envelope FROM chat_stream_events WHERE scope='worker' AND conversation=? AND seq>? ORDER BY seq LIMIT 1",
+        [bsqlite.OwnedVal.text(build_id), bsqlite.OwnedVal.Int(cursor.to_i64())],
+    ) ?? return .Some(.Unavailable)
+    let raw = review_optional(rows, 0, 0) ?? return .Some(.Resync(head))
+    let event = std.json.decode<host_blood.conversations.Activity>(raw) ?? return .Some(.Unavailable)
+    if event.seq != cursor + 1 { return .Some(.Resync(head)) }
+    .Some(.Event(event))
+}

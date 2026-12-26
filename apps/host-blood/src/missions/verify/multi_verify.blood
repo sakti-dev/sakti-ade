@@ -1,0 +1,609 @@
+namespace host_blood.missions.verify
+
+/// Delivery-facing multi-Project Verify.
+///
+/// `prepare` pins each Project's registered checkout and target branch tip, verifies
+/// any already-merged receipt still names an ancestor of that tip, and builds the exact
+/// combined candidate from immutable target and Mission commits. `verify` rechecks every
+/// live pin, runs each applicable approved pinned-base check against its own exact
+/// candidate, then gives one tool-free reviewer every target-relative diff and pinned ID.
+/// Private checkout paths never enter the prompt or the verdict.
+pub layer host_blood.missions.delivery.Verifier.Host: host_blood.missions.delivery.Verifier needs {
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review,
+    host_blood.agents.Adapter,
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process,
+} {
+    fn prepare(tips: Vec<host_blood.missions.delivery.ProjectTip>) -> Vec<host_blood.missions.delivery.ProjectPin> fails { host_blood.missions.delivery.Error } {
+        if tips.is_empty() { fail .InvalidRequest }
+        let seen = Set.new<str>()
+        let pins: Vec<host_blood.missions.delivery.ProjectPin> = []
+        for tip in tips.view_of() {
+            let project = tip.project
+            if !host_blood.missions.specify.valid_uuid(project.project_id)
+                || !seen.insert(project.project_id.clone()) {
+                fail .InvalidRequest
+            }
+            if !mv_heads_ref(project.target_branch) || !mv_full_oid(project.base_commit)
+                || !mv_full_oid(tip.mission_commit) {
+                fail .InvalidRequest
+            }
+            let root = match mv_lookup(project.project_id) {
+                .Found(path) => path.clone(),
+                .Missing => fail .PinChanged,
+                .Unavailable => fail .StoreUnavailable,
+            }
+            let checkout = try {
+                host_blood.projects.CheckoutResolver.resolve(root)?
+            } catch {
+                host_blood.projects.ProjectError.StoreUnavailable => fail .StoreUnavailable,
+                _ => fail .PinChanged,
+            }
+            let preflight = try {
+                host_blood.projects.onboarding.Review.preflight(checkout.root_path)?
+            } catch {
+                _ => fail .PinChanged,
+            }
+            if preflight.checkout.target_ref != project.target_branch { fail .PinChanged }
+            let actual_root = checkout.root_path.clone()
+            let target_commit = preflight.checkout.head_oid.clone()
+            let git = mv_git_tool() ?? fail .GitUnavailable
+            if !mv_commit(git, actual_root, project.base_commit)
+                || !mv_commit(git, actual_root, tip.mission_commit)
+                || !mv_commit(git, actual_root, target_commit)
+                || !mv_ancestor(git, actual_root, project.base_commit, target_commit)
+                || !mv_ancestor(git, actual_root, project.base_commit, tip.mission_commit) {
+                fail .PinChanged
+            }
+            match tip.merged_commit {
+                .Some(merged) => {
+                    if !mv_full_oid(merged)
+                        || !mv_commit(git, actual_root, merged)
+                        || !mv_ancestor(git, actual_root, merged, target_commit)
+                        || !mv_ancestor(git, actual_root, tip.mission_commit, merged) {
+                        fail .PinChanged
+                    }
+                },
+                .None => (),
+            }
+            let candidate = host_blood.missions.integration.combine(
+                actual_root,
+                target_commit,
+                tip.mission_commit,
+            ) catch {
+                host_blood.missions.integration.CombineError.Conflict => fail .Conflict,
+                host_blood.missions.integration.CombineError.Unavailable => fail .GitUnavailable,
+            }
+            if tip.merged_commit is .Some(merged) {
+                if !mv_ancestor(git, actual_root, merged, candidate) {
+                    fail .PinChanged
+                }
+            }
+            pins.push(host_blood.missions.delivery.ProjectPin {
+                project: project.clone(),
+                mission_commit: tip.mission_commit.clone(),
+                target_commit: target_commit.clone(),
+                candidate: candidate.clone(),
+                merged_commit: tip.merged_commit.clone(),
+            })
+        }
+        pins
+    }
+
+    fn verify(input: host_blood.missions.delivery.VerifyInput) -> host_blood.missions.verify.Verdict {
+        if !mv_valid_graph(input) { return .Blocked { code: "invalid_request" } }
+        let check_shape = mv_check_shape(input.specification)
+        if check_shape is .Unsupported {
+            return .Blocked { code: "verification_check_unavailable" }
+        }
+        let live = match mv_inspect(input.graph.build_id, input.projects) {
+            .Ok(live) => live,
+            .Err(code) => return .Blocked { code },
+        }
+        if check_shape is .Pinned {
+            for i in 0..input.projects.len() {
+                let pin = input.projects[i]
+                let check_input = host_blood.missions.verify.Input {
+                    build: host_blood.missions.build.Authorization {
+                        mission_id: input.graph.mission_id.clone(),
+                        build_id: input.graph.build_id.clone(),
+                        revision: input.graph.revision,
+                        deliverable: host_blood.missions.specify.Deliverable {
+                            id: "verify-check",
+                            title: "Verify approved check",
+                            project_id: pin.project.project_id.clone(),
+                            r#requires: [],
+                            reference_ids: [],
+                        },
+                        base_commit: pin.project.base_commit.clone(),
+                    },
+                    published: host_blood.missions.integration.Published {
+                        commit: pin.mission_commit.clone(),
+                        checkout: live.roots[i].clone(),
+                    },
+                    merge_candidate: .Some(pin.candidate.clone()),
+                    target_commit: .Some(pin.target_commit.clone()),
+                    specification: input.specification.clone(),
+                    diff: live.diffs[i].clone(),
+                }
+                if check_approved(check_input) is .Some(code) {
+                    return .Blocked { code }
+                }
+            }
+        }
+        // Refuse a moved pin before starting a reviewer turn.
+        let before = mv_inspect(input.graph.build_id, input.projects)
+        if before is .Err(code) { return .Blocked { code } }
+        let verdict = mv_review_turn(input, live.diffs, live.roots)
+        // Refuse a pin that changed while the checks or reviewer were running.
+        let after = mv_inspect(input.graph.build_id, input.projects)
+        if after is .Err(code) { return .Blocked { code } }
+        if mv_leaks_paths(verdict, live.roots) {
+            return .Blocked { code: "invalid_response" }
+        }
+        verdict
+    }
+}
+
+// --- Live pins and diffs ------------------------------------------------------
+
+priv struct MvLive {
+    pub roots: Vec<str>,
+    pub diffs: Vec<host_blood.missions.work_slices.ResultDiff>,
+}
+
+priv enum MvLookup {
+    Found(str),
+    Missing,
+    Unavailable,
+}
+
+priv fn mv_lookup(project_id: str) -> MvLookup needs { host_blood.projects.Store } {
+    let snapshot = try {
+        host_blood.projects.Store.list()?
+    } catch {
+        host_blood.projects.ProjectError.InvalidRequest => return .Unavailable,
+        host_blood.projects.ProjectError.InvalidCheckout => return .Unavailable,
+        host_blood.projects.ProjectError.StoreUnavailable => return .Unavailable,
+    }
+    for project in snapshot.projects.view_of() {
+        if project.project_id == project_id {
+            return .Found(project.root_path.clone())
+        }
+    }
+    .Missing
+}
+
+priv fn mv_valid_graph(input: host_blood.missions.delivery.VerifyInput) -> bool {
+    if !host_blood.missions.specify.valid_uuid(input.graph.mission_id)
+        || !host_blood.missions.specify.valid_uuid(input.graph.build_id)
+        || input.graph.projects.is_empty()
+        || input.graph.projects.len() != input.projects.len() {
+        return false
+    }
+    let seen = Set.new<str>()
+    for i in 0..input.graph.projects.len() {
+        let expected = input.graph.projects[i]
+        let pin = input.projects[i]
+        if !host_blood.missions.specify.valid_uuid(pin.project.project_id)
+            || !seen.insert(pin.project.project_id.clone()) {
+            return false
+        }
+        if pin.project.project_id != expected.project_id
+            || pin.project.target_branch != expected.target_branch
+            || pin.project.base_commit != expected.base_commit {
+            return false
+        }
+        if !mv_heads_ref(pin.project.target_branch)
+            || !mv_full_oid(pin.project.base_commit)
+            || !mv_full_oid(pin.mission_commit)
+            || !mv_full_oid(pin.target_commit)
+            || !mv_full_oid(pin.candidate) {
+            return false
+        }
+        match pin.merged_commit {
+            .Some(merged) => if !mv_full_oid(merged) { return false },
+            .None => (),
+        }
+    }
+    true
+}
+
+priv fn mv_inspect(build_id: str, pins: Vec<host_blood.missions.delivery.ProjectPin>) -> Result<MvLive, str> needs {
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review, std.sys.Clock, std.sys.Env,
+    std.sys.Fs, std.sys.Process,
+} {
+    let roots: Vec<str> = []
+    let diffs: Vec<host_blood.missions.work_slices.ResultDiff> = []
+    for pin in pins.view_of() {
+        let root = match mv_lookup(pin.project.project_id) {
+            .Found(path) => path.clone(),
+            .Missing => return .Err("project_unavailable"),
+            .Unavailable => return .Err("store_unavailable"),
+        }
+        let checkout = try {
+            host_blood.projects.CheckoutResolver.resolve(root)?
+        } catch {
+            host_blood.projects.ProjectError.StoreUnavailable => return .Err("store_unavailable"),
+            _ => return .Err("project_unavailable"),
+        }
+        let actual_root = checkout.root_path.clone()
+        let preflight = try {
+            host_blood.projects.onboarding.Review.preflight(actual_root)?
+        } catch {
+            _ => return .Err("review_pin_changed"),
+        }
+        if preflight.checkout.target_ref != pin.project.target_branch
+            || preflight.checkout.head_oid != pin.target_commit {
+            return .Err("review_pin_changed")
+        }
+        let git = mv_git_tool() ?? return .Err("candidate_unavailable")
+        if !mv_commit(git, actual_root, pin.project.base_commit)
+            || !mv_commit(git, actual_root, pin.mission_commit)
+            || !mv_commit(git, actual_root, pin.target_commit)
+            || !mv_ancestor(git, actual_root, pin.project.base_commit, pin.target_commit)
+            || !mv_ancestor(git, actual_root, pin.project.base_commit, pin.mission_commit) {
+            return .Err("review_pin_changed")
+        }
+        let mission_ref = "refs/heads/sakti/blood-missions/${build_id}"
+        let .Some(ref_tip) = mv_ref_tip(git, actual_root, mission_ref) else {
+            return .Err("candidate_unavailable")
+        }
+        let .Some(typed_mission) = ref_tip else {
+            return .Err("review_pin_changed")
+        }
+        if typed_mission != pin.mission_commit { return .Err("review_pin_changed") }
+        if pin.project.target_branch == mission_ref { return .Err("invalid_request") }
+        match pin.merged_commit {
+            .Some(merged) => {
+                if !mv_commit(git, actual_root, merged)
+                    || !mv_ancestor(git, actual_root, merged, pin.target_commit)
+                    || !mv_ancestor(git, actual_root, pin.mission_commit, merged) {
+                    return .Err("review_pin_changed")
+                }
+            },
+            .None => (),
+        }
+        let candidate = host_blood.missions.integration.combine(
+            actual_root,
+            pin.target_commit,
+            pin.mission_commit,
+        ) catch {
+            host_blood.missions.integration.CombineError.Conflict => return .Err("merge_conflict"),
+            host_blood.missions.integration.CombineError.Unavailable => return .Err("candidate_unavailable"),
+        }
+        if candidate != pin.candidate { return .Err("review_pin_changed") }
+        if pin.merged_commit is .Some(merged) {
+            if !mv_ancestor(git, actual_root, merged, candidate) {
+                return .Err("review_pin_changed")
+            }
+        }
+        let diff = host_blood.missions.integration.combined_diff(
+            actual_root,
+            pin.target_commit,
+            candidate,
+        ) catch {
+            _ => return .Err("candidate_unavailable"),
+        }
+        roots.push(actual_root.clone())
+        diffs.push(diff)
+    }
+    .Ok(MvLive { roots: roots, diffs: diffs })
+}
+
+// --- Check shape --------------------------------------------------------------
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MvPinnedCheck {
+    pub script: str,
+    pub source: str = "pinned_base",
+}
+
+@derive(std.Json)
+priv struct MvSpecification {
+    pub verification_check: Option<MvPinnedCheck> = .None,
+    pub checks: Option<str> = .None,
+}
+
+@derive(Copy)
+priv enum MvCheckShape {
+    None,
+    Pinned,
+    Unsupported,
+}
+
+priv fn mv_check_shape(specification: str) -> MvCheckShape {
+    let parsed = (try std.json.decode<MvSpecification>(specification.clone()))
+    let shape = match parsed {
+        .Ok(value) => value,
+        .Err(_) => {
+            if specification.contains("\"verification_check\"") || specification.contains("\"checks\"") {
+                return .Unsupported
+            }
+            return .None
+        },
+    }
+    if shape.checks is .Some(_) { return .Unsupported }
+    match shape.verification_check {
+        .None => .None,
+        .Some(check) => {
+            if check.source == "pinned_base" && check_path(check.script.clone()) {
+                .Pinned
+            } else {
+                .Unsupported
+            }
+        },
+    }
+}
+
+// --- One tool-free reviewer over every Project --------------------------------
+
+@derive(std.Json)
+priv struct MvReviewProject {
+    pub project_id: str,
+    pub target_branch: str,
+    pub base_commit: str,
+    pub mission_commit: str,
+    pub target_commit: str,
+    pub candidate: str,
+    pub merged_commit: Option<str>,
+    pub paths: Vec<str>,
+    pub patch: str,
+}
+
+@derive(std.Json)
+priv struct MvReviewRequest {
+    pub graph: host_blood.missions.delivery.Graph,
+    pub specification: str,
+    pub projects: Vec<MvReviewProject>,
+}
+
+priv const MV_REVIEW_INSTRUCTIONS: str = """
+You are the read-only multi-Project Verify reviewer. Judge every Project's target-relative diff against the approved specification and complete graph. When merged_commit is present, that commit is prior proof already on the Project target. Do not edit files and do not call tools. Do not repeat secrets, credentials, environment values, or absolute host paths.
+
+Reply with exactly one JSON object, no prose and no Markdown fence:
+{"verdict":"passed","summary":"why every Project candidate satisfies the specification"}
+or
+{"verdict":"changes_requested","findings":[{"summary":"the required change and where it applies"}]}
+
+A changes_requested verdict needs at least one finding. Anything else is invalid.
+
+Review exactly this request JSON:
+"""
+
+priv fn mv_review_turn(
+    input: host_blood.missions.delivery.VerifyInput,
+    diffs: Vec<host_blood.missions.work_slices.ResultDiff>,
+    roots: Vec<str>,
+) -> host_blood.missions.verify.Verdict needs { host_blood.agents.Adapter, std.sys.Clock } {
+    let request = host_blood.agents.RunRequest {
+        request_id: input.graph.build_id.clone(),
+        effective_selection: host_blood.agents.managed_default(),
+        text: mv_review_prompt(input, diffs),
+        history: [],
+        tool_binding: .None,
+    }
+    let run_id = host_blood.agents.Adapter.start(request) ?? return .Blocked { code: "harness_failed" }
+    defer { host_blood.agents.Adapter.close(run_id) ?? () }
+    let reply: str = ""
+    let start = std.sys.Clock.now()
+    loop {
+        if std.sys.Clock.now() - start >= REVIEW_BUDGET_NS {
+            return .Blocked { code: "harness_timeout" }
+        }
+        let update = host_blood.agents.Adapter.next(run_id, READ_WAIT_MS) ?? return .Blocked { code: "harness_failed" }
+        match update {
+            .Pending => (),
+            .Completed => return judge(reply),
+            .TextDelta(delta) => {
+                if delta.len() > REPLY_LIMIT - reply.len() {
+                    return .Blocked { code: "reply_too_large" }
+                }
+                reply.push(delta)
+            },
+            .CodeMode(_) => return .Blocked { code: "tool_not_permitted" },
+            .ProviderCall { .. } => return .Blocked { code: "tool_not_permitted" },
+        }
+    }
+}
+
+priv fn mv_review_prompt(
+    input: host_blood.missions.delivery.VerifyInput,
+    diffs: Vec<host_blood.missions.work_slices.ResultDiff>,
+) -> str {
+    let projects: Vec<MvReviewProject> = []
+    for i in 0..input.projects.len() {
+        let pin = input.projects[i]
+        projects.push(MvReviewProject {
+            project_id: pin.project.project_id.clone(),
+            target_branch: pin.project.target_branch.clone(),
+            base_commit: pin.project.base_commit.clone(),
+            mission_commit: pin.mission_commit.clone(),
+            target_commit: pin.target_commit.clone(),
+            candidate: pin.candidate.clone(),
+            merged_commit: pin.merged_commit.clone(),
+            paths: diffs[i].paths.clone(),
+            patch: diffs[i].patch.clone(),
+        })
+    }
+    let request = MvReviewRequest {
+        graph: input.graph.clone(),
+        specification: input.specification.clone(),
+        projects: projects,
+    }
+    "${MV_REVIEW_INSTRUCTIONS}${std.json.encode(request)}"
+}
+
+priv fn mv_leaks_paths(verdict: host_blood.missions.verify.Verdict, roots: Vec<str>) -> bool {
+    match verdict {
+        .ChangesRequested { findings } => {
+            for finding in findings.view_of() {
+                for root in roots.view_of() {
+                    if !root.is_empty() && finding.summary.contains(root) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+// --- Guarded Git reads --------------------------------------------------------
+
+priv const MV_GIT_TIMEOUT_NS: u64 = 15000000000u64
+priv const MV_META_LIMIT: u64 = 1048576u64
+
+priv struct MvGit {
+    pub program: str,
+    pub dir: str,
+    pub started: u64,
+}
+
+priv struct MvAnswer {
+    pub ok: bool,
+    pub out: Vec<u8>,
+}
+
+priv fn mv_git_tool() -> Option<MvGit> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(path) = std.sys.Env.var("PATH") else { return .None }
+    let dirs = std.path.split_paths(path)
+    loop (index: u64 = 0) {
+        if index >= dirs.len() { break .None }
+        let dir = dirs[index]
+        if !std.path.is_abs(dir) { continue(index + 1) }
+        let candidate = std.path.join(dir, "git")
+        let program = std.path.resolve(candidate) ?? continue(index + 1)
+        let stat = std.sys.Fs.lstat(program) ?? continue(index + 1)
+        if stat.kind is .File {
+            let parent = std.path.resolve(dir) ?? continue(index + 1)
+            break .Some(MvGit { program: program, dir: parent, started: std.sys.Clock.now() })
+        }
+        continue(index + 1)
+    }
+}
+
+priv fn mv_guards(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "--no-lazy-fetch")
+    std.sys.arg(mut cmd, "--no-replace-objects")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.allow=never")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "maintenance.auto=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "gc.auto=0")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "submodule.recurse=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    std.sys.arg(mut cmd, "--literal-pathspecs")
+}
+
+priv fn mv_guarded_env(git: MvGit) -> Vec<str> {
+    let env: Vec<str> = []
+    env.push("LC_ALL=C")
+    env.push("PATH=${git.dir}")
+    env.push("GIT_EXEC_PATH=/dev/null")
+    env.push("GIT_CONFIG_NOSYSTEM=1")
+    env.push("GIT_CONFIG_GLOBAL=/dev/null")
+    env.push("GIT_ATTR_NOSYSTEM=1")
+    env.push("GIT_OPTIONAL_LOCKS=0")
+    env.push("GIT_ALLOW_PROTOCOL=")
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("GIT_NO_LAZY_FETCH=1")
+    env.push("GIT_NO_REPLACE_OBJECTS=1")
+    env
+}
+
+priv fn mv_run(git: MvGit, where: str, args: [str]) -> Option<MvAnswer> needs { std.sys.Process, std.sys.Clock } {
+    let elapsed = std.sys.Clock.now() - git.started
+    if elapsed >= MV_GIT_TIMEOUT_NS { return .None }
+    let cmd = std.sys.command(git.program)
+    mv_guards(mut cmd)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, where)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    cmd.env = .Some(mv_guarded_env(git))
+    std.sys.timeout(mut cmd, MV_GIT_TIMEOUT_NS - elapsed)
+    let out = std.sys.run_bytes(cmd, MV_META_LIMIT) ?? return .None
+    if out.timed_out || out.truncated || out.spawn.is_some() { return .None }
+    let ok = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    .Some(MvAnswer { ok: ok, out: out.stdout.clone() })
+}
+
+priv fn mv_ok(git: MvGit, where: str, args: [str]) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let .Some(answer) = mv_run(git, where, args) else { return false }
+    answer.ok
+}
+
+priv fn mv_ancestor(git: MvGit, where: str, base: str, descendant: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    mv_ok(git, where, ["merge-base", "--is-ancestor", base.clone(), descendant.clone()])
+}
+
+priv fn mv_commit(git: MvGit, where: str, commit: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if !mv_full_oid(commit) { return false }
+    let .Some(answer) = mv_run(git, where, ["rev-parse", "--verify", "--end-of-options", "${commit}^{commit}"]) else {
+        return false
+    }
+    if !answer.ok { return false }
+    let .Some(text) = mv_text_of(answer.out) else { return false }
+    let .Some(oid) = mv_without_newline(text) else { return false }
+    oid == commit
+}
+
+priv fn mv_ref_tip(git: MvGit, where: str, reference: str) -> Option<Option<str>> needs { std.sys.Process, std.sys.Clock } {
+    let .Some(answer) = mv_run(git, where, ["rev-parse", "--verify", "--quiet", "--end-of-options", reference.clone()]) else {
+        return .None
+    }
+    if !answer.ok {
+        if answer.out.is_empty() { return .Some(.None) }
+        return .None
+    }
+    let .Some(text) = mv_text_of(answer.out) else { return .None }
+    let .Some(oid) = mv_without_newline(text) else { return .None }
+    if !mv_full_oid(oid) { return .None }
+    .Some(.Some(oid))
+}
+
+priv fn mv_text_of(move out: Vec<u8>) -> Option<str> {
+    match try std.text.from_utf8(out) {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}
+
+priv fn mv_without_newline(text: str) -> Option<str> {
+    if !text.ends_with("\n") { return .None }
+    let end = text.len() - 1
+    .Some(text[0..end].clone())
+}
+
+priv fn mv_heads_ref(text: str) -> bool {
+    text.starts_with("refs/heads/") && text.len() > 11
+}
+
+priv fn mv_full_oid(text: str) -> bool {
+    let n = text.len()
+    if n != 40 && n != 64 { return false }
+    for i in 0..n {
+        let byte = text.byte(i)
+        let digit = byte >= '0' && byte <= '9'
+        let lower = byte >= 'a' && byte <= 'f'
+        if !digit && !lower { return false }
+    }
+    true
+}

@@ -1,0 +1,342 @@
+namespace host_blood.missions.verify
+
+// Multi-Project Verify at its public boundary: real disposable Git repositories,
+// a registry fixture, and a scripted ACP adapter. The first test proves both
+// Project pins and target-relative diffs reach one reviewer turn. The second
+// proves an approved check failure on the second Project blocks before review.
+
+priv const MV_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const MV_BUILD: str = "22222222-2222-4222-8222-222222222222"
+priv const MV_PROJECT_1: str = "33333333-3333-4333-8333-333333333333"
+priv const MV_PROJECT_2: str = "44444444-4444-4444-8444-444444444444"
+priv const MV_PASS: str = "{\"verdict\":\"passed\",\"summary\":\"Both Project candidates satisfy the approved specification.\"}"
+
+priv struct MvFixture {
+    pub projects: Vec<host_blood.projects.Project>,
+}
+
+priv fn mv_state() -> std.sync.Shared<std.sync.Mutex<MvFixture>> {
+    std.sync.Shared.new_mutex(MvFixture { projects: [] })
+}
+
+priv fn mv_register_both(cell: std.sync.Shared<std.sync.Mutex<MvFixture>>, root1: str, root2: str) {
+    std.sync.Shared.with_mutex(cell) { mut state =>
+        state.projects = [
+            host_blood.projects.Project {
+                project_id: MV_PROJECT_1.clone(),
+                name: "api",
+                root_path: root1.clone(),
+            },
+            host_blood.projects.Project {
+                project_id: MV_PROJECT_2.clone(),
+                name: "desktop",
+                root_path: root2.clone(),
+            },
+        ]
+    }
+}
+
+priv layer host_blood.projects.Store.MvFixtureStore(cell: view std.sync.Shared<std.sync.Mutex<MvFixture>>): host_blood.projects.Store {
+    fn list() -> host_blood.projects.Snapshot fails { host_blood.projects.ProjectError } {
+        let projects = std.sync.Shared.with_mutex(cell) { mut state => state.projects.clone() }
+        host_blood.projects.Snapshot { projects: projects }
+    }
+
+    fn register(_checkout: host_blood.projects.Checkout, _project_id: str) -> host_blood.projects.Registration fails { host_blood.projects.ProjectError } {
+        fail .StoreUnavailable
+    }
+}
+
+priv struct MvScript {
+    pub steps: Vec<str>,
+    pub at: u64,
+    pub requests: Vec<host_blood.agents.RunRequest>,
+    pub closed: Vec<str>,
+}
+
+priv fn mv_script(steps: Vec<str>) -> std.sync.Shared<std.sync.Mutex<MvScript>> {
+    std.sync.Shared.new_mutex(MvScript {
+        steps: steps.clone(),
+        at: 0u64,
+        requests: [],
+        closed: [],
+    })
+}
+
+priv fn mv_requests(cell: std.sync.Shared<std.sync.Mutex<MvScript>>) -> Vec<host_blood.agents.RunRequest> {
+    std.sync.Shared.with_mutex(cell) { mut state => state.requests.clone() }
+}
+
+priv fn mv_closes(cell: std.sync.Shared<std.sync.Mutex<MvScript>>) -> u64 {
+    std.sync.Shared.with_mutex(cell) { mut state => state.closed.len() }
+}
+
+priv enum MvPull {
+    Done,
+    Step(str),
+}
+
+priv fn mv_pull(mut state: MvScript) -> MvPull {
+    if state.at >= state.steps.len() { return .Done }
+    let step = state.steps[state.at].clone()
+    state.at += 1u64
+    .Step(step)
+}
+
+priv layer host_blood.agents.Adapter.MvScripted(cell: view std.sync.Shared<std.sync.Mutex<MvScript>>): host_blood.agents.Adapter {
+    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+        selection.clone()
+    }
+
+    fn start(request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.requests.push(request.clone())
+        }
+        "run-multi-verify"
+    }
+
+    fn next(run_id: str, _wait_ms: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+        if run_id != "run-multi-verify" { fail .Failed }
+        let pulled = std.sync.Shared.with_mutex(cell) { mut state => mv_pull(mut state) }
+        match pulled {
+            .Done => .Completed,
+            .Step(text) => .TextDelta(text.clone()),
+        }
+    }
+
+    fn close(run_id: str) {
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.closed.push(run_id.clone())
+        }
+    }
+}
+
+priv fn mv_identity(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+}
+
+priv fn mv_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    mv_identity(mut cmd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn mv_output(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    mv_identity(mut cmd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "failed",
+        std.sys.Nonzero { .. } => return "failed",
+    }
+    out.stdout.clone()
+}
+
+priv fn mv_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let text = mv_output(where, args)
+    if text.ends_with("\n") {
+        let end = text.len() - 1
+        return text[0..end].clone()
+    }
+    text
+}
+
+priv fn mv_write(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, name), text)?
+}
+
+priv fn mv_init(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(dir)?
+    mv_git(dir, ["init", "--quiet", "--initial-branch=main"])?
+    mv_git(dir, ["config", "user.name", "Sakti Fixture"])?
+    mv_git(dir, ["config", "user.email", "sakti@example.invalid"])?
+    mv_git(dir, ["config", "commit.gpgsign", "false"])?
+    mv_write(dir, "README.md", "fixture\n")?
+    mv_git(dir, ["add", "-A"])?
+    mv_git(dir, ["commit", "--quiet", "-m", "fixture"])?
+}
+
+priv fn mv_test_commit(dir: str, name: str, body: str, message: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    mv_write(dir, name, body)?
+    mv_git(dir, ["add", "--", name.clone()])?
+    mv_git(dir, ["commit", "--quiet", "-m", message.clone()])?
+    mv_text(dir, ["rev-parse", "HEAD"])
+}
+
+priv fn mv_mission(repo: str, base: str, name: str, body: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    mv_git(repo, ["checkout", "--quiet", "-b", "mission", base.clone()])?
+    let written = mv_test_commit(repo, name, body, "mission")?
+    mv_git(repo, ["checkout", "--quiet", "main"])?
+    mv_git(repo, ["update-ref", "refs/heads/sakti/blood-missions/${MV_BUILD}", written.clone()])?
+    written
+}
+
+priv fn mv_project(project_id: str, base: str) -> host_blood.missions.delivery.ProjectBase {
+    host_blood.missions.delivery.ProjectBase {
+        project_id: project_id.clone(),
+        target_branch: "refs/heads/main",
+        base_commit: base.clone(),
+    }
+}
+
+priv fn mv_tip(project: host_blood.missions.delivery.ProjectBase, mission_commit: str) -> host_blood.missions.delivery.ProjectTip {
+    host_blood.missions.delivery.ProjectTip {
+        project: project.clone(),
+        mission_commit: mission_commit.clone(),
+        merged_commit: .None,
+    }
+}
+
+priv fn mv_graph(p1: host_blood.missions.delivery.ProjectBase, p2: host_blood.missions.delivery.ProjectBase) -> host_blood.missions.delivery.Graph {
+    let slices: Vec<host_blood.missions.specify.Deliverable> = [
+        host_blood.missions.specify.Deliverable {
+            id: "api-change",
+            title: "API change",
+            project_id: MV_PROJECT_1.clone(),
+            r#requires: [],
+            reference_ids: [],
+        },
+        host_blood.missions.specify.Deliverable {
+            id: "desktop-change",
+            title: "Desktop change",
+            project_id: MV_PROJECT_2.clone(),
+            r#requires: [],
+            reference_ids: [],
+        },
+    ]
+    host_blood.missions.delivery.Graph {
+        mission_id: MV_MISSION.clone(),
+        build_id: MV_BUILD.clone(),
+        revision: 3u64,
+        projects: [p1.clone(), p2.clone()],
+        slices: slices,
+    }
+}
+
+test "multi verify sends two Project pins and diffs to one reviewer without private paths" {
+    let state = mv_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let adapter = mv_script([MV_PASS])
+    defer std.sync.Shared.release_mutex(move adapter)
+    provide {
+        std.sys.Host,
+        host_blood.projects.GitCheckoutResolver,
+        host_blood.projects.Store.MvFixtureStore(state),
+        host_blood.projects.onboarding.Review.Git,
+        host_blood.agents.Adapter.MvScripted(adapter),
+        host_blood.missions.delivery.Verifier.Host,
+    } {
+        let tmp = std.test.TempDir.with_prefix("sakti-multi-verify")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo1 = std.path.join(tmp.path(), "api")
+        let repo2 = std.path.join(tmp.path(), "desktop")
+        mv_init(repo1)?
+        mv_init(repo2)?
+        let base1 = mv_text(repo1, ["rev-parse", "HEAD"])
+        let base2 = mv_text(repo2, ["rev-parse", "HEAD"])
+        let mission1 = mv_mission(repo1, base1, "api.txt", "api\n")?
+        let mission2 = mv_mission(repo2, base2, "desktop.txt", "desktop\n")?
+        let root1 = std.path.resolve(repo1)?
+        let root2 = std.path.resolve(repo2)?
+        mv_register_both(state, root1, root2)
+
+        let p1 = mv_project(MV_PROJECT_1, base1)
+        let p2 = mv_project(MV_PROJECT_2, base2)
+        let tips: Vec<host_blood.missions.delivery.ProjectTip> = [
+            mv_tip(p1, mission1),
+            mv_tip(p2, mission2),
+        ]
+        let pins = host_blood.missions.delivery.Verifier.prepare(tips)?
+        assert pins.len() == 2
+        assert pins[0].project.project_id == MV_PROJECT_1
+        assert pins[0].candidate == mission1
+        assert pins[1].project.project_id == MV_PROJECT_2
+        assert pins[1].candidate == mission2
+        assert pins[0].target_commit == base1
+        assert pins[1].target_commit == base2
+
+        let input = host_blood.missions.delivery.VerifyInput {
+            graph: mv_graph(p1, p2),
+            specification: "{\"markdown\":\"Keep the API and desktop changes aligned.\"}",
+            projects: pins.clone(),
+        }
+        let verdict = host_blood.missions.delivery.Verifier.verify(input)
+        assert verdict is .Passed
+        let requests = mv_requests(adapter)
+        assert requests.len() == 1
+        assert mv_closes(adapter) == 1
+        let text = requests[0].text
+        assert requests[0].tool_binding is .None
+        assert requests[0].history.len() == 0
+        assert text.contains(MV_PROJECT_1)
+        assert text.contains(MV_PROJECT_2)
+        assert text.contains(mission1)
+        assert text.contains(mission2)
+        assert text.contains(base1)
+        assert text.contains(base2)
+        assert text.contains("+api")
+        assert text.contains("+desktop")
+        assert text.contains("Keep the API and desktop changes aligned.")
+        assert text.contains("\"merged_commit\":null")
+        // Neither registered checkout path is serialized into the reviewer prompt.
+        assert !text.contains(root1)
+        assert !text.contains(root2)
+    }
+}
+
+test "multi verify blocks on an approved check failure on the second Project candidate" {
+    let state = mv_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let adapter = mv_script([])
+    defer std.sync.Shared.release_mutex(move adapter)
+    provide {
+        std.sys.Host,
+        host_blood.projects.GitCheckoutResolver,
+        host_blood.projects.Store.MvFixtureStore(state),
+        host_blood.projects.onboarding.Review.Git,
+        host_blood.agents.Adapter.MvScripted(adapter),
+        host_blood.missions.delivery.Verifier.Host,
+    } {
+        let tmp = std.test.TempDir.with_prefix("sakti-multi-verify-check")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo1 = std.path.join(tmp.path(), "api")
+        let repo2 = std.path.join(tmp.path(), "desktop")
+        mv_init(repo1)?
+        mv_init(repo2)?
+        let pass_base = mv_test_commit(repo1, "check.sh", "exit 0\n", "passing check")?
+        let fail_base = mv_test_commit(repo2, "check.sh", "exit 1\n", "failing check")?
+        let mission1 = mv_mission(repo1, pass_base, "api.txt", "api\n")?
+        let mission2 = mv_mission(repo2, fail_base, "desktop.txt", "desktop\n")?
+        let root1 = std.path.resolve(repo1)?
+        let root2 = std.path.resolve(repo2)?
+        mv_register_both(state, root1, root2)
+
+        let p1 = mv_project(MV_PROJECT_1, pass_base)
+        let p2 = mv_project(MV_PROJECT_2, fail_base)
+        let tips: Vec<host_blood.missions.delivery.ProjectTip> = [
+            mv_tip(p1, mission1),
+            mv_tip(p2, mission2),
+        ]
+        let pins = host_blood.missions.delivery.Verifier.prepare(tips)?
+        let input = host_blood.missions.delivery.VerifyInput {
+            graph: mv_graph(p1, p2),
+            specification: "{\"markdown\":\"Run the approved check.\",\"verification_check\":{\"script\":\"check.sh\",\"source\":\"pinned_base\"}}",
+            projects: pins.clone(),
+        }
+        let verdict = host_blood.missions.delivery.Verifier.verify(input)
+        assert verdict is .Blocked { code: "verification_check_failed" }
+        assert mv_requests(adapter).len() == 0
+    }
+}

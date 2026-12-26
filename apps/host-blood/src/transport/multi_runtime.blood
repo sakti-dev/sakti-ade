@@ -1,0 +1,227 @@
+namespace host_blood
+
+@derive(std.Json)
+priv struct MultiBuildEnvelope {
+    pub body: host_blood.missions.delivery.BuildRequest,
+}
+
+@derive(std.Json)
+priv struct MultiMergeEnvelope {
+    pub body: host_blood.missions.delivery.MergeRequest,
+}
+
+priv fn multi_enabled() -> bool needs { std.sys.Env } {
+    build_db().is_some() && (std.sys.Env.var("SAKTI_BLOOD_MULTI_PROJECT") ?? "") == "1"
+}
+
+priv fn multi_route(route: IrohRoute, text: str) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+} {
+    if !multi_enabled() { return .None }
+    let parts = route.path.split("/")
+    if parts.len() != 5 && parts.len() != 6 { return .None }
+    let mission = parts[3]
+    if parts[1] != "v1" || parts[2] != "missions" { return .None }
+    let action = parts[4]
+    if parts.len() == 6 && (action != "verify" || parts[5] != "retry") { return .None }
+    if action != "build" && action != "work-slices" && action != "verify" && action != "merge" { return .None }
+    let path = build_db() ?? return .None
+    provide {
+        host_blood.missions.delivery.Scheduler.Sqlite(path),
+        host_blood.projects.SqliteStore(path), host_blood.projects.GitCheckoutResolver,
+        host_blood.projects.onboarding.Review.Git,
+        host_blood.missions.merge.Git.Host, host_blood.missions.delivery.Merger.Sqlite(path, true),
+    } {
+        if action == "build" && route.method == "POST" {
+            if (try std.json.decode<BuildApprovalEnvelope>(text)).is_ok() { return .None }
+            let input = std.json.decode<MultiBuildEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
+            let accepted = host_blood.missions.delivery.approve_registered(path, mission, input.body) catch {
+                error => return .Some(multi_error(error)),
+            }
+            return .Some(iroh_reply(if accepted.replayed { 200 } else { 202 }, accepted.graph))
+        }
+        let graph = host_blood.missions.delivery.Scheduler.current(mission) catch {
+            error => return .Some(multi_error(error)),
+        }
+        let .Some(saved) = graph else { return .None }
+        if action == "verify" && parts.len() == 6 && route.method == "POST" {
+            host_blood.missions.delivery.queue_review(path, saved.build_id) catch { error => return .Some(multi_error(error)) }
+            return .Some(iroh_reply(202, true))
+        }
+        if action == "merge" && route.method == "POST" {
+            return .Some(multi_approve_merge(path, saved, text))
+        }
+        if route.method != "GET" || parts.len() != 5 { return .Some(iroh_error(405, "method_not_allowed")) }
+        match action {
+            "build" => .Some(iroh_reply(200, saved)),
+            "work-slices" => {
+                let slices = host_blood.missions.delivery.Scheduler.slices(saved.build_id) catch {
+                    error => return .Some(multi_error(error)),
+                }
+                .Some(iroh_reply(200, slices))
+            },
+            "verify" => {
+                let result = host_blood.missions.delivery.review_view(path, saved.build_id) catch {
+                    error => return .Some(multi_error(error)),
+                }
+                .Some(iroh_reply(200, result))
+            },
+            _ => {
+                let receipt = host_blood.missions.delivery.Merger.current(saved.build_id) catch {
+                    error => return .Some(multi_error(error)),
+                }
+                .Some(iroh_reply(200, receipt))
+            },
+        }
+    }
+}
+
+priv fn multi_approve_merge(path: str, graph: host_blood.missions.delivery.Graph, text: str) -> str needs {
+    host_blood.missions.delivery.Merger, std.sys.Fs, std.sys.Clock,
+} {
+    let input = std.json.decode<MultiMergeEnvelope>(text) ?? return iroh_error(400, "invalid_request")
+    let replay = host_blood.missions.delivery.Merger.replay(graph.mission_id, input.body) catch {
+        error => return multi_error(error),
+    }
+    let ack = MergeAck { request_id: input.body.request_id.clone() }
+    if replay { return iroh_reply(200, ack) }
+    let saved = host_blood.missions.delivery.review_view(path, graph.build_id) ?? return iroh_error(503, "store_unavailable")
+    let .Some(view) = saved else { return iroh_error(409, "stale_state") }
+    let .Some(review) = view.review else { return iroh_error(409, "stale_state") }
+    if view.phase != "in_review" || review.review_id != input.body.review_id {
+        return iroh_error(409, "stale_state")
+    }
+    let accepted = host_blood.missions.delivery.Merger.approve(graph.mission_id, input.body, review) catch {
+        error => return multi_error(error),
+    }
+    iroh_reply(if accepted { 202 } else { 200 }, ack)
+}
+
+priv fn multi_error(error: host_blood.missions.delivery.Error) -> str {
+    match error {
+        .InvalidRequest => iroh_error(400, "invalid_request"),
+        .UnknownMission => iroh_error(404, "unknown_mission"),
+        .RequestIdConflict => iroh_error(409, "idempotency_conflict"),
+        .BuildExists => iroh_error(409, "build_exists"),
+        .Busy => iroh_error(409, "operation_active"),
+        .StaleRevision | .StaleAttempt | .PinChanged => iroh_error(409, "stale_state"),
+        .Conflict => iroh_error(409, "merge_conflict"),
+        .DirtyCheckout => iroh_error(409, "dirty_target"),
+        .GitUnavailable => iroh_error(503, "checkout_unavailable"),
+        .StoreUnavailable => iroh_error(503, "store_unavailable"),
+    }
+}
+
+priv fn multi_tick(path: str, recover: bool) -> i32 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+} {
+    if !multi_enabled() { return 0 }
+    provide {
+        host_blood.missions.delivery.Scheduler.Sqlite(path),
+        host_blood.projects.SqliteStore(path), host_blood.projects.GitCheckoutResolver,
+        host_blood.projects.onboarding.Review.Git,
+        host_blood.missions.delivery.Integrator.Host,
+        host_blood.missions.merge.Git.Host, host_blood.missions.delivery.Merger.Sqlite(path, true),
+    } {
+        if recover {
+            let _ = host_blood.missions.delivery.Scheduler.recover(host_blood.projects.onboarding.now_ms()) ?? return -1
+            host_blood.missions.delivery.recover_reviews(path) ?? return -1
+            return 0
+        }
+        let pending = host_blood.missions.delivery.Scheduler.next_integration() ?? return 0
+        if pending is .Some(job) {
+            let receipt = match try host_blood.missions.delivery.Integrator.publish(job) {
+                .Ok(result) => result.clone(),
+                .Err(.PinChanged) => return multi_block_integration(job, "mission_commit_changed"),
+                .Err(.Conflict) => return multi_block_integration(job, "integration_conflict"),
+                .Err(_) => return multi_block_integration(job, "integration_unavailable"),
+            }
+            host_blood.missions.delivery.Scheduler.finish_integration(job, .Applied(receipt), host_blood.projects.onboarding.now_ms()) ?? return -1
+            return 1
+        }
+        let merged = host_blood.missions.delivery.Merger.tick() ?? return 0
+        if merged { return 1 }
+        let ready = host_blood.missions.delivery.next_review(path) ?? return 0
+        if ready is .Some(job) {
+            let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? return -1
+            let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? return -1
+            provide { host_blood.agents.Vibe(program, ["acp"], cwd), host_blood.missions.delivery.Verifier.Host } {
+                return multi_review(path, job)
+            }
+        }
+        0
+    }
+}
+
+priv fn multi_block_integration(job: host_blood.missions.delivery.IntegrationJob, code: str) -> i32 needs { host_blood.missions.delivery.Scheduler, std.sys.Clock } {
+    host_blood.missions.delivery.Scheduler.finish_integration(job, .Blocked { code: code.clone() }, host_blood.projects.onboarding.now_ms()) ?? return -1
+    1
+}
+
+priv fn multi_review(path: str, job: host_blood.missions.delivery.ReviewJob) -> i32 needs {
+    host_blood.missions.delivery.Verifier, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    let id = std.Uuid.v4() ?? return -1
+    host_blood.missions.delivery.begin_review(path, job.graph.build_id) ?? return -1
+    let prepared = try host_blood.missions.delivery.Verifier.prepare(job.tips)
+    let (pins, verdict): (Vec<host_blood.missions.delivery.ProjectPin>, host_blood.missions.verify.Verdict) = match prepared {
+        .Ok(projects) => {
+            let result = host_blood.missions.delivery.Verifier.verify(host_blood.missions.delivery.VerifyInput {
+                graph: job.graph.clone(), specification: job.specification.clone(), projects: projects.clone(),
+            })
+            (projects.clone(), result)
+        },
+        .Err(.Conflict) => ([], .Blocked { code: "merge_conflict" }),
+        .Err(.PinChanged) => ([], .Blocked { code: "review_pin_changed" }),
+        .Err(_) => ([], .Blocked { code: "verification_unavailable" }),
+    }
+    host_blood.missions.delivery.save_review(path, host_blood.missions.delivery.Review {
+        review_id: std.Uuid.text(id), build_id: job.graph.build_id.clone(),
+        revision: job.graph.revision, projects: pins, verdict,
+    }) ?? return -1
+    1
+}
+
+priv fn multi_worker_tick(path: str) -> i32 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+} {
+    if !multi_enabled() { return 0 }
+    if !multi_worker_ready(path) { return 0 }
+    let data_dir = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? return -1
+    let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? return -1
+    let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? return -1
+    let helper = std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER") ?? return -1
+    let attempt = std.Uuid.v4() ?? return -1
+    provide { host_blood.missions.delivery.Scheduler.Sqlite(path) } {
+        let claimed = host_blood.missions.delivery.Scheduler.claim_next(std.Uuid.text(attempt), host_blood.projects.onboarding.now_ms()) ?? return 0
+        let .Some(claim) = claimed else { return 0 }
+        provide {
+            host_blood.missions.work_slices.Slices.ForClaim(claim.slice.slice_id),
+            host_blood.projects.SqliteStore(path), host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.onboarding.Review.Git, host_blood.workers.WorkerDraftRoot(data_dir),
+            host_blood.projects.onboarding.Worktree.ForBuild(claim.build.build_id),
+            host_blood.agents.Vibe(program, ["acp"], cwd),
+            host_blood.workers.WorkerAccess(claim), host_blood.toolkits.workspace.Files.Host,
+            host_blood.workers.WorkerTools, host_blood.toolkits.codemode.NoCancellation,
+            host_blood.toolkits.codemode.ProcessRuntime(helper), host_blood.agents.Granted,
+            host_blood.workers.Worker.Host(host_blood.workers.RunConfig {
+                selection: host_blood.agents.managed_default(), use_claim_base: true,
+            }),
+        } {
+            let outcome = host_blood.workers.Worker.run(claim)
+            for _ in 0..25 {
+                let result = try host_blood.missions.delivery.Scheduler.finish_worker(claim, outcome, host_blood.projects.onboarding.now_ms())
+                if result.is_ok() { return 1 }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            -1
+        }
+    }
+}
+
+priv fn multi_worker_ready(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? return false
+    defer bsqlite.Database.close(move db)
+    let queued = db.query("SELECT 1 FROM blood_multi_slices WHERE state='queued' LIMIT 1") ?? return false
+    !queued.is_empty()
+}

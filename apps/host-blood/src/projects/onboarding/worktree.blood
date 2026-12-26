@@ -37,92 +37,113 @@ pub service DraftRoot {
 pub layer Worktree.Host: Worktree needs { DraftRoot, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, host_blood.projects.CheckoutResolver } {
 
     fn provision(mission_id: str, checkout: CheckoutIdentity) -> ManagedDraft fails { ReviewError } {
-        if !host_mission_id(mission_id) {
-            fail .InvalidDraft
-        }
-        let .Some(git) = git_tool() else { fail .GitFailed }
-        let .Some(live) = registered(git, checkout.root_path) else { fail .CheckoutUnavailable }
-        if live.root_path != checkout.root_path || live.common_dir != checkout.common_dir {
-            fail .CheckoutUnavailable
-        }
-        let .Some(branch) = branch_ref(git, live.root_path) else { fail .CheckoutUnavailable }
-        if branch != checkout.target_ref {
-            fail .CheckoutUnavailable
-        }
-        let .Some(head) = head_commit(git, live.root_path) else { fail .CheckoutUnavailable }
-        if head != checkout.head_oid {
-            fail .CheckoutUnavailable
-        }
-        if !external_filters_clear(git, live.root_path) {
-            fail .InvalidDraft
-        }
-        let .Some(directory) = draft_directory() else { fail .CheckoutUnavailable }
-        let path = std.path.join(directory, mission_id)
-        let present = match fs_present(path) {
-            .Some(present) => present,
-            .None => fail .CheckoutUnavailable,
-        }
-        if present {
-            match draft_commit(git, checkout, path) {
-                .Some(pinned) => {
-                    if pinned == checkout.head_oid {
-                        return ManagedDraft {
-                            mission_id: mission_id.clone(),
-                            checkout: checkout.clone(),
-                            base_oid: pinned,
-                        }
-                    }
-                    if !pristine(git, path) {
-                        fail .InvalidDraft
-                    }
-                    let .Some(_) = guarded_text(git, path, ["checkout", "--no-overwrite-ignore", "--detach", checkout.head_oid.clone()], GIT_META_LIMIT, .None) else {
-                        fail .GitFailed
-                    }
-                    let .Some(repinned) = draft_at(git, checkout, path, checkout.head_oid) else {
-                        fail .GitFailed
-                    }
+        provision_draft(mission_id, checkout, .None)?
+    }
+
+    fn reopen(draft: ManagedDraft) -> str fails { ReviewError } { reopen_draft(draft)? }
+}
+
+pub layer Worktree.ForBuild(build_id: str): Worktree needs { DraftRoot, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, host_blood.projects.CheckoutResolver } {
+    fn provision(mission_id: str, checkout: CheckoutIdentity) -> ManagedDraft fails { ReviewError } {
+        provision_draft(mission_id, checkout, .Some(build_id.clone()))?
+    }
+
+    fn reopen(draft: ManagedDraft) -> str fails { ReviewError } { reopen_draft(draft)? }
+}
+
+priv fn provision_draft(mission_id: str, checkout: CheckoutIdentity, build_id: Option<str>) -> ManagedDraft needs { DraftRoot, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, host_blood.projects.CheckoutResolver } fails { ReviewError } {
+    if !host_mission_id(mission_id) {
+        fail .InvalidDraft
+    }
+    let .Some(git) = git_tool() else { fail .GitFailed }
+    let .Some(live) = registered(git, checkout.root_path) else { fail .CheckoutUnavailable }
+    if live.root_path != checkout.root_path || live.common_dir != checkout.common_dir {
+        fail .CheckoutUnavailable
+    }
+    let .Some(branch) = branch_ref(git, live.root_path) else { fail .CheckoutUnavailable }
+    if branch != checkout.target_ref {
+        fail .CheckoutUnavailable
+    }
+    let head = checkout.head_oid.clone()
+    let actual = head_commit(git, live.root_path) ?? fail ReviewError.CheckoutUnavailable
+    if actual != head {
+        let .Some(build) = build_id else { fail .CheckoutUnavailable }
+        if !host_mission_id(build) { fail .InvalidDraft }
+        let ref_name = "refs/heads/sakti/blood-missions/${build}"
+        let tip = guarded_text(git, live.root_path, ["rev-parse", "--verify", ref_name], GIT_META_LIMIT, .None) ?? fail ReviewError.CheckoutUnavailable
+        if tip != "${head}\n" { fail .CheckoutUnavailable }
+    }
+    if !external_filters_clear(git, live.root_path) {
+        fail .InvalidDraft
+    }
+    let .Some(directory) = draft_directory() else { fail .CheckoutUnavailable }
+    let path = std.path.join(directory, mission_id)
+    let present = match fs_present(path) {
+        .Some(present) => present,
+        .None => fail .CheckoutUnavailable,
+    }
+    if present {
+        match draft_commit(git, checkout, path) {
+            .Some(pinned) => {
+                if pinned == checkout.head_oid {
                     return ManagedDraft {
                         mission_id: mission_id.clone(),
                         checkout: checkout.clone(),
-                        base_oid: repinned,
+                        base_oid: pinned,
                     }
                 }
-                .None => fail .InvalidDraft,
+                if !pristine(git, path) {
+                    fail .InvalidDraft
+                }
+                let .Some(_) = guarded_text(git, path, ["checkout", "--no-overwrite-ignore", "--detach", checkout.head_oid.clone()], GIT_META_LIMIT, .None) else {
+                    fail .GitFailed
+                }
+                let .Some(repinned) = draft_at(git, checkout, path, checkout.head_oid) else {
+                    fail .GitFailed
+                }
+                return ManagedDraft {
+                    mission_id: mission_id.clone(),
+                    checkout: checkout.clone(),
+                    base_oid: repinned,
+                }
             }
-        }
-        let .Some(_) = guarded_text(git, live.root_path, ["worktree", "add", "--detach", "--", "$path", "$head"], GIT_META_LIMIT, .None) else {
-            fail .GitFailed
-        }
-        let .Some(created) = draft_at(git, checkout, path, head) else {
-            fail .GitFailed
-        }
-        ManagedDraft {
-            mission_id: mission_id.clone(),
-            checkout: checkout.clone(),
-            base_oid: created,
+            .None => fail .InvalidDraft,
         }
     }
-
-    fn reopen(draft: ManagedDraft) -> str fails { ReviewError } {
-        if !host_mission_id(draft.mission_id) {
-            fail .InvalidDraft
-        }
-        if !full_oid(draft.base_oid) {
-            fail .InvalidDraft
-        }
-        let .Some(git) = git_tool() else { fail .GitFailed }
-        let .Some(live) = registered(git, draft.checkout.root_path) else { fail .CheckoutUnavailable }
-        if live.root_path != draft.checkout.root_path || live.common_dir != draft.checkout.common_dir {
-            fail .CheckoutUnavailable
-        }
-        let .Some(directory) = draft_directory() else { fail .CheckoutUnavailable }
-        let path = std.path.join(directory, draft.mission_id)
-        let .Some(_) = draft_at(git, draft.checkout, path, draft.base_oid) else {
-            fail .InvalidDraft
-        }
-        path
+    let .Some(_) = guarded_text(git, live.root_path, ["worktree", "add", "--detach", "--", "$path", "$head"], GIT_META_LIMIT, .None) else {
+        fail .GitFailed
+    }
+    let .Some(created) = draft_at(git, checkout, path, head) else {
+        fail .GitFailed
+    }
+    ManagedDraft {
+        mission_id: mission_id.clone(),
+        checkout: checkout.clone(),
+        base_oid: created,
     }
 }
+
+
+priv fn reopen_draft(draft: ManagedDraft) -> str needs { DraftRoot, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, host_blood.projects.CheckoutResolver } fails { ReviewError } {
+    if !host_mission_id(draft.mission_id) {
+        fail .InvalidDraft
+    }
+    if !full_oid(draft.base_oid) {
+        fail .InvalidDraft
+    }
+    let .Some(git) = git_tool() else { fail .GitFailed }
+    let .Some(live) = registered(git, draft.checkout.root_path) else { fail .CheckoutUnavailable }
+    if live.root_path != draft.checkout.root_path || live.common_dir != draft.checkout.common_dir {
+        fail .CheckoutUnavailable
+    }
+    let .Some(directory) = draft_directory() else { fail .CheckoutUnavailable }
+    let path = std.path.join(directory, draft.mission_id)
+    let .Some(_) = draft_at(git, draft.checkout, path, draft.base_oid) else {
+        fail .InvalidDraft
+    }
+    path
+}
+
 
 // ---------------------------------------------------------------------------------------------
 // Draft identity

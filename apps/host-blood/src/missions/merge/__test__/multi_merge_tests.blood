@@ -1,0 +1,504 @@
+namespace host_blood.missions.merge
+
+// The merge runner's first contract is ordering and recovery: a fake Git
+// service lands Project 1, blocks Project 2, and after reopening the store a
+// fresh approval touches only Project 2. Preflight stale-pin checks use real
+// disposable repositories, while Git effects stay behind the fake service so
+// the test also asserts exactly which Projects were dispatched.
+
+priv const MM_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const MM_BUILD: str = "22222222-2222-4222-8222-222222222222"
+priv const MM_REVIEW: str = "33333333-3333-4333-8333-333333333333"
+priv const MM_REVIEW_2: str = "44444444-4444-4444-8444-444444444444"
+priv const MM_REQUEST_1: str = "55555555-5555-4555-8555-555555555555"
+priv const MM_REQUEST_2: str = "66666666-6666-4666-8666-666666666666"
+priv const MM_REQUEST_3: str = "77777777-7777-4777-8777-777777777777"
+priv const MM_PROJECT_1: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const MM_PROJECT_2: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const MM_TARGET_1: str = "1000000000000000000000000000000000000000"
+priv const MM_TARGET_2: str = "2000000000000000000000000000000000000000"
+priv const MM_MISSION_1: str = "3000000000000000000000000000000000000000"
+priv const MM_MISSION_2: str = "4000000000000000000000000000000000000000"
+priv const MM_CANDIDATE_1: str = "5000000000000000000000000000000000000000"
+priv const MM_CANDIDATE_2: str = "6000000000000000000000000000000000000000"
+
+priv const MM_HOST_SCHEMA: str = """
+CREATE TABLE build_authorizations (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    mission_id TEXT NOT NULL,
+    revision INTEGER NOT NULL
+);
+"""
+
+priv struct FakeCall {
+    pub request_id: str,
+    pub project_id: str,
+}
+
+priv struct FakeGitState {
+    pub calls: Vec<FakeCall>,
+    pub fail_project: Option<str>,
+    pub fail_error: host_blood.missions.merge.Error,
+}
+
+priv fn mm_git_state() -> std.sync.Shared<std.sync.Mutex<FakeGitState>> {
+    std.sync.Shared.new_mutex(FakeGitState {
+        calls: [],
+        fail_project: .None,
+        fail_error: host_blood.missions.merge.Error.GitFailed,
+    })
+}
+
+priv fn mm_git_block(cell: std.sync.Shared<std.sync.Mutex<FakeGitState>>, project_id: str, error: host_blood.missions.merge.Error) {
+    std.sync.Shared.with_mutex(cell) { mut state =>
+        state.fail_project = .Some(project_id.clone())
+        state.fail_error = error
+    }
+}
+
+priv fn mm_git_clear(cell: std.sync.Shared<std.sync.Mutex<FakeGitState>>) {
+    std.sync.Shared.with_mutex(cell) { mut state =>
+        state.fail_project = .None
+        state.calls.clear()
+    }
+}
+
+priv fn mm_git_calls(cell: std.sync.Shared<std.sync.Mutex<FakeGitState>>) -> Vec<FakeCall> {
+    std.sync.Shared.with_mutex(cell) { mut state => state.calls.clone() }
+}
+
+priv layer FakeGit(cell: view std.sync.Shared<std.sync.Mutex<FakeGitState>>): host_blood.missions.merge.Git {
+    fn apply(intent: host_blood.missions.merge.Intent) -> str fails { host_blood.missions.merge.Error } {
+        let request_id = intent.request_id.clone()
+        let project_id = intent.pin.project_id.clone()
+        let candidate = intent.pin.merge_candidate ?? intent.pin.mission_commit.clone()
+        let blocked: Option<host_blood.missions.merge.Error> = std.sync.Shared.with_mutex(cell) { mut state =>
+            state.calls.push(FakeCall {
+                request_id: request_id.clone(),
+                project_id: project_id.clone(),
+            })
+            if state.fail_project.clone() == .Some(project_id.clone()) {
+                .Some(state.fail_error)
+            } else {
+                Option.None
+            }
+        }
+        let .Some(error) = blocked else { return candidate.clone() }
+        fail error
+    }
+}
+
+priv struct MultiMergeFixture {
+    pub projects: Vec<host_blood.projects.Project>,
+}
+
+priv fn mm_store_state() -> std.sync.Shared<std.sync.Mutex<MultiMergeFixture>> {
+    std.sync.Shared.new_mutex(MultiMergeFixture { projects: [] })
+}
+
+priv fn mm_register(cell: std.sync.Shared<std.sync.Mutex<MultiMergeFixture>>, project_id: str, root: str) {
+    std.sync.Shared.with_mutex(cell) { mut state =>
+        state.projects.push(host_blood.projects.Project {
+            project_id: project_id.clone(),
+            name: "repo",
+            root_path: root.clone(),
+        })
+    }
+}
+
+priv layer host_blood.projects.Store.MultiMergeFixture(cell: view std.sync.Shared<std.sync.Mutex<MultiMergeFixture>>): host_blood.projects.Store {
+    fn list() -> host_blood.projects.Snapshot fails { host_blood.projects.ProjectError } {
+        let projects = std.sync.Shared.with_mutex(cell) { mut state => state.projects.clone() }
+        host_blood.projects.Snapshot { projects: projects }
+    }
+
+    fn register(_checkout: host_blood.projects.Checkout, _project_id: str) -> host_blood.projects.Registration fails { host_blood.projects.ProjectError } {
+        fail .StoreUnavailable
+    }
+}
+
+priv fn mm_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(MM_HOST_SCHEMA)?
+    let _ = db.exec(MERGE_SQLITE_SCHEMA)?
+}
+
+priv fn mm_seed_build(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO build_authorizations(build_id,mission_id,revision) VALUES(?,?,?)",
+        [
+            bsqlite.OwnedVal.text(MM_BUILD),
+            bsqlite.OwnedVal.text(MM_MISSION),
+            bsqlite.OwnedVal.Int(1),
+        ],
+    )?
+}
+
+priv fn mm_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn mm_query_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() {
+        return .None
+    }
+    let .Some(cell) = rows.cell(0, 0) else { return .None }
+    match cell.as_str() {
+        .Some(text) => .Some(text.clone()),
+        .None => .None,
+    }
+}
+
+priv fn mm_pin(project_id: str, target: str, mission: str, candidate: str, merged: Option<str>) -> host_blood.missions.delivery.ProjectPin {
+    host_blood.missions.delivery.ProjectPin {
+        project: host_blood.missions.delivery.ProjectBase {
+            project_id: project_id.clone(),
+            target_branch: "refs/heads/main",
+            base_commit: target.clone(),
+        },
+        mission_commit: mission.clone(),
+        target_commit: target.clone(),
+        candidate: candidate.clone(),
+        merged_commit: merged.clone(),
+    }
+}
+
+priv fn mm_pins() -> Vec<host_blood.missions.delivery.ProjectPin> {
+    [
+        mm_pin(MM_PROJECT_1, MM_TARGET_1, MM_MISSION_1, MM_CANDIDATE_1, .None),
+        mm_pin(MM_PROJECT_2, MM_TARGET_2, MM_MISSION_2, MM_CANDIDATE_2, .None),
+    ]
+}
+
+priv fn mm_review(review_id: str, projects: Vec<host_blood.missions.delivery.ProjectPin>) -> host_blood.missions.delivery.Review {
+    host_blood.missions.delivery.Review {
+        review_id: review_id.clone(),
+        build_id: MM_BUILD,
+        revision: 1,
+        projects: projects.clone(),
+        verdict: host_blood.missions.verify.Verdict.Passed,
+    }
+}
+
+priv fn mm_request(request_id: str, review_id: str) -> host_blood.missions.delivery.MergeRequest {
+    host_blood.missions.delivery.MergeRequest {
+        request_id: request_id.clone(),
+        review_id: review_id.clone(),
+    }
+}
+
+priv fn mm_identity(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+}
+
+priv fn mm_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    mm_identity(mut cmd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn mm_output(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    mm_identity(mut cmd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "failed",
+        std.sys.Nonzero { .. } => return "failed",
+    }
+    let text = out.stdout.clone()
+    if text.ends_with("\n") {
+        let end = text.len() - 1
+        return text[0..end].clone()
+    }
+    text
+}
+
+priv fn mm_init(repo: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(repo)?
+    mm_git(repo, ["init", "-q", "-b", "main"])?
+    mm_git(repo, ["config", "user.name", "Sakti Fixture"])?
+    mm_git(repo, ["config", "user.email", "sakti@example.invalid"])?
+    std.sys.write_text(std.path.join(repo, "README.md"), "fixture\n")?
+    mm_git(repo, ["add", "README.md"])?
+    mm_git(repo, ["commit", "-qm", "base"])?
+}
+
+test "multi merge: fake Git lands Project 1, blocks Project 2, and a fresh approval resumes only Project 2" {
+    provide { std.sys.Host } {
+    let store = mm_store_state()
+    defer std.sync.Shared.release_mutex(move store)
+    let git_state = mm_git_state()
+    defer std.sync.Shared.release_mutex(move git_state)
+    let tmp = std.test.TempDir.with_prefix("sakti-multi-merge")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let path = std.path.join(tmp.path(), "host.sqlite3")
+    mm_create_fixture(path)?
+    mm_seed_build(path)?
+
+    // First approval persists the ordered pins, lands Project 1, then blocks
+    // Project 2 without losing the first receipt.
+    mm_git_block(git_state, MM_PROJECT_2, host_blood.missions.merge.Error.DirtyTarget)
+    let first = provide {
+        host_blood.projects.GitCheckoutResolver,
+        host_blood.projects.Store.MultiMergeFixture(store),
+        FakeGit(git_state),
+        host_blood.missions.delivery.Merger.Sqlite(path, false),
+    } {
+        let fresh = host_blood.missions.delivery.Merger.approve(
+            MM_MISSION,
+            mm_request(MM_REQUEST_1, MM_REVIEW),
+            mm_review(MM_REVIEW, mm_pins()),
+        )?
+        assert fresh
+        let replay = host_blood.missions.delivery.Merger.approve(
+            MM_MISSION,
+            mm_request(MM_REQUEST_1, MM_REVIEW),
+            mm_review(MM_REVIEW, mm_pins()),
+        )?
+        assert !replay
+        assert host_blood.missions.delivery.Merger.replay(MM_MISSION, mm_request(MM_REQUEST_1, MM_REVIEW))?
+        let progressed = host_blood.missions.delivery.Merger.tick()?
+        assert progressed
+        let receipt = host_blood.missions.delivery.Merger.current(MM_BUILD)?
+        let .Some(receipt) = receipt else {
+            assert false
+            return
+        }
+        assert receipt.request_id == MM_REQUEST_1
+        assert receipt.review_id == MM_REVIEW
+        assert receipt.phase == "blocked"
+        assert receipt.merged.len() == 1
+        assert receipt.merged[0].project_id == MM_PROJECT_1
+        assert receipt.merged[0].commit == MM_CANDIDATE_1
+        assert receipt.blocked_project == .Some(MM_PROJECT_2)
+        assert receipt.error_code == .Some("dirty_target")
+        assert mm_query_int(path, "SELECT count(*) FROM blood_multi_merge_receipts")? == 1
+        assert mm_query_text(path, "SELECT project_id FROM blood_multi_merge_receipts")? == .Some(MM_PROJECT_1)
+        receipt
+    }
+    assert first.phase == "blocked"
+    let calls = mm_git_calls(git_state)
+    assert calls.len() == 2
+    assert calls[0].project_id == MM_PROJECT_1
+    assert calls[1].project_id == MM_PROJECT_2
+
+    // Reopen the store with the obstruction cleared: a fresh request under the
+    // same passing Review honors Project 1's receipt and dispatches only
+    // Project 2.
+    mm_git_clear(git_state)
+    provide {
+        host_blood.projects.GitCheckoutResolver,
+        host_blood.projects.Store.MultiMergeFixture(store),
+        FakeGit(git_state),
+        host_blood.missions.delivery.Merger.Sqlite(path, false),
+    } {
+        let resumed = host_blood.missions.delivery.Merger.approve(
+            MM_MISSION,
+            mm_request(MM_REQUEST_2, MM_REVIEW),
+            mm_review(MM_REVIEW, mm_pins()),
+        )?
+        assert resumed
+        assert host_blood.missions.delivery.Merger.tick()?
+        let receipt = host_blood.missions.delivery.Merger.current(MM_BUILD)?
+        let .Some(receipt) = receipt else {
+            assert false
+            return
+        }
+        assert receipt.request_id == MM_REQUEST_2
+        assert receipt.phase == "done"
+        assert receipt.merged.len() == 2
+        assert receipt.merged[0].project_id == MM_PROJECT_1
+        assert receipt.merged[0].commit == MM_CANDIDATE_1
+        assert receipt.merged[1].project_id == MM_PROJECT_2
+        assert receipt.merged[1].commit == MM_CANDIDATE_2
+        assert receipt.blocked_project.is_none()
+        assert receipt.error_code.is_none()
+        assert mm_query_int(path, "SELECT count(*) FROM blood_multi_merge_receipts")? == 2
+        // The exact old request still replays after state moved on.
+        assert host_blood.missions.delivery.Merger.replay(MM_MISSION, mm_request(MM_REQUEST_1, MM_REVIEW))?
+    }
+    let resumed_calls = mm_git_calls(git_state)
+    assert resumed_calls.len() == 1
+    assert resumed_calls[0].project_id == MM_PROJECT_2
+    assert resumed_calls[0].request_id == MM_REQUEST_2
+    }
+}
+
+test "multi merge: stale later pin is refused before the first effect" {
+    provide { std.sys.Host } {
+        let store = mm_store_state()
+        defer std.sync.Shared.release_mutex(move store)
+        let git_state = mm_git_state()
+        defer std.sync.Shared.release_mutex(move git_state)
+        let tmp = std.test.TempDir.with_prefix("sakti-multi-merge-stale")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "host.sqlite3")
+        mm_create_fixture(path)?
+        mm_seed_build(path)?
+
+        let repo1 = std.path.join(tmp.path(), "repo1")
+        let repo2 = std.path.join(tmp.path(), "repo2")
+        mm_init(repo1)?
+        mm_init(repo2)?
+        let base1 = mm_output(repo1, ["rev-parse", "HEAD"])
+        let base2 = mm_output(repo2, ["rev-parse", "HEAD"])
+        let mission1 = mm_output(repo1, ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "mission"])
+        let mission2 = mm_output(repo2, ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "mission"])
+        let branch = "refs/heads/sakti/blood-missions/${MM_BUILD}"
+        mm_git(repo1, ["update-ref", branch.clone(), mission1.clone()])?
+        mm_git(repo2, ["update-ref", branch.clone(), mission2.clone()])?
+        // Project 2's target moved after the Review pinned it; Project 1 is current.
+        std.sys.write_text(std.path.join(repo2, "moved.txt"), "moved\n")?
+        mm_git(repo2, ["add", "moved.txt"])?
+        mm_git(repo2, ["commit", "-qm", "moved"])?
+        mm_register(store, MM_PROJECT_1, std.path.resolve(repo1)?)
+        mm_register(store, MM_PROJECT_2, std.path.resolve(repo2)?)
+
+        let pins: Vec<host_blood.missions.delivery.ProjectPin> = [
+            mm_pin(MM_PROJECT_1, base1, mission1, mission1, .None),
+            mm_pin(MM_PROJECT_2, base2, mission2, mission2, .None),
+        ]
+        provide {
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.Store.MultiMergeFixture(store),
+            FakeGit(git_state),
+            host_blood.missions.delivery.Merger.Sqlite(path, false),
+        } {
+            assert host_blood.missions.delivery.Merger.approve(
+                MM_MISSION,
+                mm_request(MM_REQUEST_1, MM_REVIEW),
+                mm_review(MM_REVIEW, pins),
+            )?
+            assert host_blood.missions.delivery.Merger.tick()?
+            let receipt = host_blood.missions.delivery.Merger.current(MM_BUILD)?
+            let .Some(receipt) = receipt else {
+                assert false
+                return
+            }
+            assert receipt.phase == "stale"
+            assert receipt.merged.is_empty()
+            assert receipt.blocked_project == .Some(MM_PROJECT_2)
+            assert receipt.error_code == .Some("review_pin_changed")
+            // Exact replay still answers accepted after the operation went stale.
+            assert !host_blood.missions.delivery.Merger.approve(
+                MM_MISSION,
+                mm_request(MM_REQUEST_1, MM_REVIEW),
+                mm_review(MM_REVIEW, pins),
+            )?
+            assert host_blood.missions.delivery.Merger.replay(MM_MISSION, mm_request(MM_REQUEST_1, MM_REVIEW))?
+        }
+        // No Project was dispatched: the later stale pin was refused before Project 1.
+        assert mm_git_calls(git_state).is_empty()
+        assert mm_query_int(path, "SELECT count(*) FROM blood_multi_merge_receipts")? == 0
+    }
+}
+
+test "multi merge: a fresh Review must carry prior receipts and only dispatches the remaining Project" {
+    let store = mm_store_state()
+    defer std.sync.Shared.release_mutex(move store)
+    let git_state = mm_git_state()
+    defer std.sync.Shared.release_mutex(move git_state)
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-multi-merge-review")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "host.sqlite3")
+        mm_create_fixture(path)?
+        mm_seed_build(path)?
+
+        mm_git_block(git_state, MM_PROJECT_2, host_blood.missions.merge.Error.DirtyTarget)
+        provide {
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.Store.MultiMergeFixture(store),
+            FakeGit(git_state),
+            host_blood.missions.delivery.Merger.Sqlite(path, false),
+        } {
+            assert host_blood.missions.delivery.Merger.approve(
+                MM_MISSION,
+                mm_request(MM_REQUEST_1, MM_REVIEW),
+                mm_review(MM_REVIEW, mm_pins()),
+            )?
+            assert host_blood.missions.delivery.Merger.tick()?
+        }
+        mm_git_clear(git_state)
+
+        // A fresh Review that omits the already-landed Project 1 receipt is stale.
+        let missing_receipts: Vec<host_blood.missions.delivery.ProjectPin> = [
+            mm_pin(MM_PROJECT_1, MM_TARGET_1, MM_MISSION_1, MM_CANDIDATE_1, .None),
+            mm_pin(MM_PROJECT_2, MM_TARGET_2, MM_MISSION_2, MM_CANDIDATE_2, .None),
+        ]
+        provide {
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.Store.MultiMergeFixture(store),
+            FakeGit(git_state),
+            host_blood.missions.delivery.Merger.Sqlite(path, false),
+        } {
+            let rejected = try {
+                let _ = host_blood.missions.delivery.Merger.approve(
+                    MM_MISSION,
+                    mm_request(MM_REQUEST_3, MM_REVIEW_2),
+                    mm_review(MM_REVIEW_2, missing_receipts),
+                )?
+                false
+            } catch {
+                host_blood.missions.delivery.Error.StaleRevision => true,
+                _ => ?,
+            }
+            assert rejected
+        }
+
+        // Carrying Project 1's receipt forward admits the fresh Review and
+        // dispatches only the remaining Project.
+        let carried: Vec<host_blood.missions.delivery.ProjectPin> = [
+            mm_pin(MM_PROJECT_1, MM_TARGET_1, MM_MISSION_1, MM_CANDIDATE_1, .Some(MM_CANDIDATE_1)),
+            mm_pin(MM_PROJECT_2, MM_TARGET_2, MM_MISSION_2, MM_CANDIDATE_2, .None),
+        ]
+        provide {
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.Store.MultiMergeFixture(store),
+            FakeGit(git_state),
+            host_blood.missions.delivery.Merger.Sqlite(path, false),
+        } {
+            assert host_blood.missions.delivery.Merger.approve(
+                MM_MISSION,
+                mm_request(MM_REQUEST_3, MM_REVIEW_2),
+                mm_review(MM_REVIEW_2, carried),
+            )?
+            assert host_blood.missions.delivery.Merger.tick()?
+            let receipt = host_blood.missions.delivery.Merger.current(MM_BUILD)?
+            let .Some(receipt) = receipt else {
+                assert false
+                return
+            }
+            assert receipt.phase == "done"
+            assert receipt.merged.len() == 2
+            assert receipt.merged[0].commit == MM_CANDIDATE_1
+            assert receipt.merged[1].commit == MM_CANDIDATE_2
+        }
+        let calls = mm_git_calls(git_state)
+        assert calls.len() == 1
+        assert calls[0].project_id == MM_PROJECT_2
+        assert calls[0].request_id == MM_REQUEST_3
+    }
+}

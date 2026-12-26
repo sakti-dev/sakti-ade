@@ -1,0 +1,18 @@
+namespace host_blood.missions.work_slices
+
+/// The existing Worker only reads its own durable slice through this adapter.
+pub layer Slices.ForClaim(slice_id: str): Slices needs { host_blood.missions.delivery.Scheduler } {
+    fn materialize(build: host_blood.missions.build.Authorization, ts_ms: u64) -> Slice fails { Error } { fail .InvalidRequest }
+    fn claim(build: host_blood.missions.build.Authorization, attempt_id: str, ts_ms: u64) -> Option<Claim> fails { Error } { fail .InvalidRequest }
+    fn finish(claim: Claim, outcome: Outcome, ts_ms: u64) -> Slice fails { Error } { fail .InvalidRequest }
+    fn recover(ts_ms: u64) -> u64 fails { Error } { fail .InvalidRequest }
+    fn view(build_id: str, after_seq: u64, limit: u64) -> Option<View> fails { Error } {
+        let slices = host_blood.missions.delivery.Scheduler.slices(build_id) ?? fail Error.StoreUnavailable
+        for saved in slices {
+            if saved.slice.slice_id == slice_id {
+                return .Some(View { slice: saved.slice.clone(), diff: saved.diff.clone(), cursor: 0, events: [] })
+            }
+        }
+        .None
+    }
+}

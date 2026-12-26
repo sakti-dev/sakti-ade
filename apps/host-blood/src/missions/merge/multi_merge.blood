@@ -1,0 +1,710 @@
+namespace host_blood.missions.merge
+
+/// Additive tables owned by the multi-Project Merge lane.
+///
+/// One operation row stores the ordered pin set approved from a passing
+/// [[host_blood.missions.delivery.Review]] before any Git effect. The receipts
+/// table is durable across later failures and fresh Reviews: once a Project has
+/// landed, every later operation honors that commit instead of applying it
+/// again. The Git witness remains the existing per-request, per-Project
+/// `refs/sakti/mission-merge/<request id>/<project id>` ref created by the
+/// single-Project [[Git.Host]] adapter.
+pub const MERGE_SQLITE_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS blood_multi_merge_operations (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    mission_id TEXT NOT NULL,
+    build_id TEXT NOT NULL,
+    review_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    phase TEXT NOT NULL CHECK(phase IN ('queued','running','done','blocked','stale')),
+    pins_json TEXT NOT NULL,
+    merged_json TEXT NOT NULL,
+    blocked_project TEXT,
+    error_code TEXT,
+    created_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS blood_multi_merge_receipts (
+    build_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    review_id TEXT NOT NULL,
+    target_branch TEXT NOT NULL,
+    target_commit TEXT NOT NULL,
+    mission_commit TEXT NOT NULL,
+    merged_commit TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    PRIMARY KEY(build_id, project_id)
+);
+"""
+
+/// One queued or observed Merge operation reloaded from the store.
+priv struct MergeOp {
+    pub request_id: str,
+    pub mission_id: str,
+    pub build_id: str,
+    pub review_id: str,
+    pub revision: u64,
+    pub phase: str,
+    pub pins: Vec<host_blood.missions.delivery.ProjectPin>,
+    pub merged: Vec<host_blood.missions.delivery.MergedProject>,
+    pub blocked_project: Option<str>,
+    pub error_code: Option<str>,
+}
+
+@derive(Copy, Eq)
+priv enum MmPinCheck {
+    Current,
+    Stale,
+    Unknown,
+}
+
+/// Ordered multi-Project Merge over the shared Host database.
+///
+/// `approve` persists the exact passing Review's ordered pin set before any Git
+/// effect and returns `true` only for a fresh request; an exact request replay
+/// (same request, Mission, and review ID) returns `false` without inspecting
+/// current refs or receipts. `tick` preflights every remaining pin before the
+/// first effect, rechecks remaining pins before each Project, reuses the
+/// per-Project Git witness for crash reconciliation, and persists a receipt
+/// after every Project before dispatching the next. `done` requires a receipt
+/// for every Project in the ordered set.
+pub layer host_blood.missions.delivery.Merger.Sqlite(path: str, strict_pins: bool): host_blood.missions.delivery.Merger needs {
+    host_blood.missions.merge.Git,
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    fn approve(mission_id: str, request: host_blood.missions.delivery.MergeRequest, review: host_blood.missions.delivery.Review) -> bool fails { host_blood.missions.delivery.Error } {
+        try {
+            mm_approve(path, mission_id, request, review)?
+        } catch {
+            error => fail error,
+        }
+    }
+
+    fn replay(mission_id: str, request: host_blood.missions.delivery.MergeRequest) -> bool fails { host_blood.missions.delivery.Error } {
+        try {
+            mm_replay(path, mission_id, request)?
+        } catch {
+            error => fail error,
+        }
+    }
+
+    fn current(build_id: str) -> Option<host_blood.missions.delivery.MergeReceipt> fails { host_blood.missions.delivery.Error } {
+        try {
+            mm_current(path, build_id)?
+        } catch {
+            error => fail error,
+        }
+    }
+
+    fn tick() -> bool fails { host_blood.missions.delivery.Error } {
+        try {
+            mm_tick(path, strict_pins)?
+        } catch {
+            error => fail error,
+        }
+    }
+}
+
+// --- Approval and exact replay ---------------------------------------------
+
+priv fn mm_approve(path: str, mission_id: str, request: host_blood.missions.delivery.MergeRequest, review: host_blood.missions.delivery.Review) -> bool needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+    if !host_blood.missions.specify.valid_uuid(mission_id)
+        || !host_blood.missions.specify.valid_uuid(request.request_id)
+        || !host_blood.missions.specify.valid_uuid(request.review_id)
+    {
+        fail .InvalidRequest
+    }
+    if request.review_id != review.review_id || !mm_review_valid(review) {
+        fail .InvalidRequest
+    }
+    let request_id = request.request_id.clone()
+    let review_id = review.review_id.clone()
+    let build_id = review.build_id.clone()
+    let revision = review.revision
+    let pins = review.projects.clone()
+    let pins_json = std.json.encode(pins.clone())
+    let now = (std.sys.Clock.now() / 1000000).to_i64()
+    let db = mm_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let existing = tx.query_params(
+            "SELECT mission_id,review_id,build_id FROM blood_multi_merge_operations WHERE request_id=?",
+            [bsqlite.OwnedVal.text(request_id.clone())],
+        )?
+        if !existing.is_empty() {
+            if mm_text(existing, 0, 0)? != mission_id
+                || mm_text(existing, 0, 1)? != review_id
+                || mm_text(existing, 0, 2)? != build_id {
+                fail host_blood.missions.delivery.Error.RequestIdConflict
+            }
+            return false
+        }
+        let builds = tx.query_params(
+            "SELECT mission_id,revision FROM build_authorizations WHERE build_id=?",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+        if builds.is_empty() {
+            fail host_blood.missions.delivery.Error.UnknownMission
+        }
+        if mm_text(builds, 0, 0)? != mission_id {
+            fail host_blood.missions.delivery.Error.UnknownMission
+        }
+        if mm_int(builds, 0, 1)? != revision.to_i64() {
+            fail host_blood.missions.delivery.Error.StaleRevision
+        }
+        let active = tx.query_params(
+            "SELECT request_id FROM blood_multi_merge_operations
+             WHERE build_id=? AND phase IN ('queued','running')",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+        if !active.is_empty() {
+            fail host_blood.missions.delivery.Error.Busy
+        }
+        let _ = mm_receipts_in(mut tx, build_id.clone(), review_id.clone(), pins.clone())?
+        let empty_merged: Vec<host_blood.missions.delivery.MergedProject> = []
+        let merged_json = std.json.encode(empty_merged)
+        let _ = tx.exec_params(
+            "INSERT INTO blood_multi_merge_operations(
+                request_id,mission_id,build_id,review_id,revision,phase,
+                pins_json,merged_json,blocked_project,error_code,created_ms,updated_ms)
+             VALUES(?,?,?,?,?,'queued',?,?,NULL,NULL,?,?)",
+            [
+                bsqlite.OwnedVal.text(request_id.clone()),
+                bsqlite.OwnedVal.text(mission_id),
+                bsqlite.OwnedVal.text(build_id),
+                bsqlite.OwnedVal.text(review_id),
+                bsqlite.OwnedVal.Int(revision.to_i64()),
+                bsqlite.OwnedVal.text(pins_json),
+                bsqlite.OwnedVal.text(merged_json),
+                bsqlite.OwnedVal.Int(now),
+                bsqlite.OwnedVal.Int(now),
+            ],
+        )?
+        true
+    }) catch {
+        host_blood.missions.delivery.Error.RequestIdConflict => fail .RequestIdConflict,
+        host_blood.missions.delivery.Error.UnknownMission => fail .UnknownMission,
+        host_blood.missions.delivery.Error.StaleRevision => fail .StaleRevision,
+        host_blood.missions.delivery.Error.Busy => fail .Busy,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+priv fn mm_replay(path: str, mission_id: str, request: host_blood.missions.delivery.MergeRequest) -> bool needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+    if !host_blood.missions.specify.valid_uuid(mission_id)
+        || !host_blood.missions.specify.valid_uuid(request.request_id)
+        || !host_blood.missions.specify.valid_uuid(request.review_id)
+    {
+        fail .InvalidRequest
+    }
+    let db = mm_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT mission_id,review_id FROM blood_multi_merge_operations WHERE request_id=?",
+        [bsqlite.OwnedVal.text(request.request_id)],
+    ) catch {
+        _ => fail .StoreUnavailable,
+    }
+    if rows.is_empty() {
+        return false
+    }
+    if mm_text(rows, 0, 0)? != mission_id || mm_text(rows, 0, 1)? != request.review_id {
+        fail .RequestIdConflict
+    }
+    true
+}
+
+priv fn mm_current(path: str, build_id: str) -> Option<host_blood.missions.delivery.MergeReceipt> needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+    if !host_blood.missions.specify.valid_uuid(build_id) {
+        fail .InvalidRequest
+    }
+    let db = mm_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT request_id,review_id,phase,merged_json,blocked_project,error_code
+         FROM blood_multi_merge_operations WHERE build_id=? ORDER BY rowid DESC LIMIT 1",
+        [bsqlite.OwnedVal.text(build_id)],
+    ) catch {
+        _ => fail .StoreUnavailable,
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    let merged = mm_decode_merged(mm_text(rows, 0, 3)?)?
+    .Some(host_blood.missions.delivery.MergeReceipt {
+        request_id: mm_text(rows, 0, 0)?,
+        review_id: mm_text(rows, 0, 1)?,
+        phase: mm_text(rows, 0, 2)?,
+        merged: merged,
+        blocked_project: mm_optional(rows, 0, 4),
+        error_code: mm_optional(rows, 0, 5),
+    })
+}
+
+// --- Runner ----------------------------------------------------------------
+
+priv fn mm_tick(path: str, strict_pins: bool) -> bool needs {
+    host_blood.missions.merge.Git,
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} fails { host_blood.missions.delivery.Error } {
+    let .Some(active) = mm_active(path)? else { return false }
+    let request_id = active.request_id.clone()
+    let worked = false
+    loop {
+        let .Some(op) = mm_load(path, request_id)? else { return worked }
+        if op.phase != "queued" && op.phase != "running" {
+            return worked
+        }
+        let receipts = mm_receipts(path, op.build_id, op.review_id, op.pins) catch {
+            host_blood.missions.delivery.Error.StaleRevision => {
+                mm_mark_terminal(path, request_id, "stale", op.merged, .None, .Some("review_pin_changed"))?
+                return true
+            },
+            host_blood.missions.delivery.Error.PinChanged => {
+                mm_mark_terminal(path, request_id, "stale", op.merged, .None, .Some("review_pin_changed"))?
+                return true
+            },
+            _ => fail .StoreUnavailable,
+        }
+        let merged = mm_merged(op.pins, receipts)
+        // Recheck remaining pins and the live evidence for saved receipts
+        // before writing another repository or marking the operation done.
+        let stale_project: Option<str> = .None
+        let unavailable_project: Option<str> = .None
+        for pin in op.pins.view_of() {
+            let saved = receipts.lookup(pin.project.project_id.clone())
+            let check = mm_pin_check(pin, op.build_id, request_id, saved)
+            if check is .Stale && stale_project.is_none() {
+                stale_project = .Some(pin.project.project_id.clone())
+            }
+            if check is .Unknown && unavailable_project.is_none() {
+                unavailable_project = .Some(pin.project.project_id.clone())
+            }
+        }
+        if stale_project is .Some(project_id) {
+            mm_mark_terminal(path, request_id, "stale", merged, .Some(project_id), .Some("review_pin_changed"))?
+            return true
+        }
+
+        if strict_pins && unavailable_project is .Some(project_id) {
+            mm_mark_terminal(path, request_id, "blocked", merged, .Some(project_id), .Some("checkout_unavailable"))?
+            return true
+        }
+
+        let next: Option<host_blood.missions.delivery.ProjectPin> = .None
+        for pin in op.pins.view_of() {
+            if next.is_none() && receipts.lookup(pin.project.project_id.clone()).is_none() {
+                next = .Some(pin.clone())
+            }
+        }
+        let .Some(pin) = next else {
+            mm_mark_terminal(path, request_id, "done", merged, .None, .None)?
+            return true
+        }
+        let project_id = pin.project.project_id.clone()
+        let intent = host_blood.missions.merge.Intent {
+            request_id: op.request_id.clone(),
+            pin: host_blood.missions.merge.Pin {
+                build_id: op.build_id.clone(),
+                project_id: project_id.clone(),
+                target_branch: pin.project.target_branch.clone(),
+                target_commit: pin.target_commit.clone(),
+                mission_commit: pin.mission_commit.clone(),
+                merge_candidate: .Some(pin.candidate.clone()),
+            },
+        }
+        let applied = host_blood.missions.merge.Git.apply(intent) catch {
+            host_blood.missions.merge.Error.ReviewPinChanged => {
+                mm_mark_terminal(path, request_id, "stale", merged, .Some(project_id.clone()), .Some("review_pin_changed"))?
+                return true
+            },
+            error => {
+                let code = mm_git_code(error)
+                mm_mark_terminal(path, request_id, "blocked", merged, .Some(project_id.clone()), .Some(code))?
+                return true
+            },
+        }
+        if !mg_full_oid(applied) || applied != pin.candidate {
+            mm_mark_terminal(path, request_id, "blocked", merged, .Some(project_id.clone()), .Some("git_failed"))?
+            return true
+        }
+        let _ = receipts.insert(project_id.clone(), applied.clone())
+        let updated = mm_merged(op.pins, receipts)
+        mm_record_applied(path, op, pin, applied, updated)?
+        worked = true
+    }
+    worked
+}
+
+// --- Store transitions ------------------------------------------------------
+
+priv fn mm_record_applied(path: str, op: MergeOp, pin: host_blood.missions.delivery.ProjectPin, oid: str, merged: Vec<host_blood.missions.delivery.MergedProject>) needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+    let now = (std.sys.Clock.now() / 1000000).to_i64()
+    let merged_json = std.json.encode(merged)
+    let db = mm_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let _ = tx.exec_params(
+            "INSERT INTO blood_multi_merge_receipts(
+                build_id,project_id,request_id,review_id,target_branch,target_commit,mission_commit,merged_commit,created_ms)
+             VALUES(?,?,?,?,?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(op.build_id),
+                bsqlite.OwnedVal.text(pin.project.project_id.clone()),
+                bsqlite.OwnedVal.text(op.request_id),
+                bsqlite.OwnedVal.text(op.review_id),
+                bsqlite.OwnedVal.text(pin.project.target_branch.clone()),
+                bsqlite.OwnedVal.text(pin.target_commit.clone()),
+                bsqlite.OwnedVal.text(pin.mission_commit.clone()),
+                bsqlite.OwnedVal.text(oid.clone()),
+                bsqlite.OwnedVal.Int(now),
+            ],
+        )?
+        let changed = tx.exec_params(
+            "UPDATE blood_multi_merge_operations
+             SET phase='running',merged_json=?,blocked_project=NULL,error_code=NULL,updated_ms=?
+             WHERE request_id=? AND phase IN ('queued','running')",
+            [
+                bsqlite.OwnedVal.text(merged_json.clone()),
+                bsqlite.OwnedVal.Int(now),
+                bsqlite.OwnedVal.text(op.request_id),
+            ],
+        )?
+        if changed != 1 {
+            fail host_blood.missions.delivery.Error.StoreUnavailable
+        }
+    }) catch {
+        host_blood.missions.delivery.Error.StoreUnavailable => fail .StoreUnavailable,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+priv fn mm_mark_terminal(path: str, request_id: str, phase: str, merged: Vec<host_blood.missions.delivery.MergedProject>, blocked_project: Option<str>, error_code: Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+    let now = (std.sys.Clock.now() / 1000000).to_i64()
+    let merged_json = std.json.encode(merged)
+    let db = mm_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let changed = tx.exec_params(
+            "UPDATE blood_multi_merge_operations
+             SET phase=?,merged_json=?,blocked_project=?,error_code=?,updated_ms=?
+             WHERE request_id=? AND phase IN ('queued','running')",
+            [
+                bsqlite.OwnedVal.text(phase.clone()),
+                bsqlite.OwnedVal.text(merged_json.clone()),
+                mm_owned_optional(blocked_project.clone()),
+                mm_owned_optional(error_code.clone()),
+                bsqlite.OwnedVal.Int(now),
+                bsqlite.OwnedVal.text(request_id.clone()),
+            ],
+        )?
+        if changed != 1 {
+            fail host_blood.missions.delivery.Error.StoreUnavailable
+        }
+    }) catch {
+        host_blood.missions.delivery.Error.StoreUnavailable => fail .StoreUnavailable,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+// --- Receipts and pins ------------------------------------------------------
+
+priv fn mm_receipts(path: str, build_id: str, review_id: str, pins: Vec<host_blood.missions.delivery.ProjectPin>) -> Map<str, str> needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+    let db = mm_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    try {
+        mm_receipts_in(mut db, build_id, review_id, pins)?
+    } catch {
+        error => fail error,
+    }
+}
+
+/// Validate every saved receipt against the current Review's exact pins.
+///
+/// A receipt from the same Review must not be pre-pinned as merged; a receipt
+/// from an earlier Review must be carried forward as `merged_commit`. This is
+/// what makes an approval renewal honor prior successes and refuses a moved pin
+/// without a fresh Review.
+priv fn mm_receipts_in(mut db: bsqlite.Database, build_id: str, review_id: str, pins: Vec<host_blood.missions.delivery.ProjectPin>) -> Map<str, str> needs { std.sys.Fs } fails { host_blood.missions.delivery.Error } {
+    let rows = db.query_params(
+        "SELECT project_id,review_id,target_branch,mission_commit,merged_commit
+         FROM blood_multi_merge_receipts WHERE build_id=?",
+        [bsqlite.OwnedVal.text(build_id)],
+    ) catch {
+        _ => fail .StoreUnavailable,
+    }
+    let result: Map<str, str> = Map.new()
+    for ordinal in 0..rows.len() {
+        let pid = mm_text(rows, ordinal, 0)?
+        let saved_review = mm_text(rows, ordinal, 1)?
+        let branch = mm_text(rows, ordinal, 2)?
+        let mission = mm_text(rows, ordinal, 3)?
+        let oid = mm_text(rows, ordinal, 4)?
+        if !mg_full_oid(oid) {
+            fail .StaleRevision
+        }
+        let matched = false
+        for pin in pins.view_of() {
+            if pin.project.project_id == pid {
+                matched = true
+                if pin.project.target_branch != branch || pin.mission_commit != mission {
+                    fail .StaleRevision
+                }
+                let expected: Option<str> = if saved_review == review_id { .None } else { .Some(oid.clone()) }
+                if pin.merged_commit.clone() != expected {
+                    fail .StaleRevision
+                }
+            }
+        }
+        if !matched {
+            fail .StaleRevision
+        }
+        let _ = result.insert(pid, oid)
+    }
+    for pin in pins.view_of() {
+        if pin.merged_commit.is_some() {
+            let pid = pin.project.project_id.clone()
+            if result.lookup(pid) != pin.merged_commit.clone() {
+                fail .StaleRevision
+            }
+        }
+    }
+    result
+}
+
+priv fn mm_pin_check(pin: host_blood.missions.delivery.ProjectPin, build_id: str, request_id: str, landed: Option<str>) -> MmPinCheck needs {
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    let .Some(git) = mg_git_tool() else { return .Unknown }
+    let snapshot = try {
+        host_blood.projects.Store.list()?
+    } catch {
+        host_blood.projects.ProjectError.InvalidRequest => return .Unknown,
+        host_blood.projects.ProjectError.InvalidCheckout => return .Unknown,
+        host_blood.projects.ProjectError.StoreUnavailable => return .Unknown,
+    }
+    let saved: Option<str> = .None
+    for index in 0..snapshot.projects.len() {
+        if snapshot.projects[index].project_id == pin.project.project_id {
+            saved = .Some(snapshot.projects[index].root_path.clone())
+        }
+    }
+    let .Some(project_path) = saved else { return .Unknown }
+    let resolved = try {
+        host_blood.projects.CheckoutResolver.resolve(project_path)?
+    } catch {
+        host_blood.projects.ProjectError.InvalidRequest => return .Unknown,
+        host_blood.projects.ProjectError.InvalidCheckout => return .Unknown,
+        host_blood.projects.ProjectError.StoreUnavailable => return .Unknown,
+    }
+    let root = resolved.root_path.clone()
+    if !mg_live(project_path, root, resolved.common_dir) {
+        return .Unknown
+    }
+    if landed is .Some(commit) {
+        let observed = mg_ref_tip(git, root, pin.project.target_branch) ?? return .Unknown
+        let .Some(tip) = observed else { return .Unknown }
+        if !mg_direct(git, root, pin.project.target_branch, tip) { return .Unknown }
+        if !mg_ancestor(git, root, commit, tip) { return .Stale }
+        return .Current
+    }
+    let target_tip = mg_ref_tip(git, root, pin.project.target_branch) ?? return .Unknown
+    match target_tip {
+        .None => return .Unknown,
+        .Some(tip) => {
+            // The candidate tip is accepted here so a crash after the witness
+            // update can reach Git.apply's exact witness reconciliation.
+            if tip != pin.target_commit {
+                let witness = "refs/sakti/mission-merge/${request_id}/${pin.project.project_id}"
+                if tip != pin.candidate || !mg_direct(git, root, witness, pin.candidate) {
+                    return .Stale
+                }
+            }
+        },
+    }
+    let mission_ref = "refs/heads/sakti/blood-missions/${build_id}"
+    let mission_tip = mg_ref_tip(git, root, mission_ref) ?? return .Unknown
+    match mission_tip {
+        .None => return .Unknown,
+        .Some(tip) => {
+            if tip != pin.mission_commit {
+                return .Stale
+            }
+        },
+    }
+    let computed = host_blood.missions.integration.combine(
+        root,
+        pin.target_commit,
+        pin.mission_commit,
+    ) catch {
+        host_blood.missions.integration.CombineError.Conflict => return .Stale,
+        host_blood.missions.integration.CombineError.Unavailable => return .Unknown,
+    }
+    if computed != pin.candidate {
+        return .Stale
+    }
+    .Current
+}
+
+priv fn mm_review_valid(review: host_blood.missions.delivery.Review) -> bool {
+    if !host_blood.missions.specify.valid_uuid(review.review_id)
+        || !host_blood.missions.specify.valid_uuid(review.build_id) {
+        return false
+    }
+    if !(review.verdict is .Passed) {
+        return false
+    }
+    if review.projects.is_empty() || review.projects.len() > 8 {
+        return false
+    }
+    let seen: Set<str> = Set.new()
+    for pin in review.projects.view_of() {
+        let project_id = pin.project.project_id.clone()
+        if !host_blood.missions.specify.valid_uuid(project_id) || !seen.insert(project_id) {
+            return false
+        }
+        if !mg_heads_ref(pin.project.target_branch) {
+            return false
+        }
+        if !mg_full_oid(pin.target_commit)
+            || !mg_full_oid(pin.mission_commit)
+            || !mg_full_oid(pin.candidate) {
+            return false
+        }
+        if pin.merged_commit.is_some() {
+            let .Some(oid) = pin.merged_commit.clone() else { return false }
+            if !mg_full_oid(oid) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// --- Rows and small helpers -------------------------------------------------
+
+priv fn mm_open(path: str, writer: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+    host_blood.missions.integration.open_delivery(path, writer) catch {
+        _ => fail .StoreUnavailable,
+    }
+}
+
+priv fn mm_active(path: str) -> Option<MergeOp> needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+    let db = mm_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(
+        "SELECT request_id,mission_id,build_id,review_id,revision,phase,
+                pins_json,merged_json,blocked_project,error_code
+         FROM blood_multi_merge_operations
+         WHERE phase IN ('queued','running') ORDER BY rowid LIMIT 1",
+    ) catch {
+        _ => fail .StoreUnavailable,
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    try {
+        mm_row_op(rows, 0)?
+    } catch {
+        error => fail error,
+    }
+}
+
+priv fn mm_load(path: str, request_id: str) -> Option<MergeOp> needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+    let db = mm_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT request_id,mission_id,build_id,review_id,revision,phase,
+                pins_json,merged_json,blocked_project,error_code
+         FROM blood_multi_merge_operations WHERE request_id=?",
+        [bsqlite.OwnedVal.text(request_id)],
+    ) catch {
+        _ => fail .StoreUnavailable,
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    try {
+        mm_row_op(rows, 0)?
+    } catch {
+        error => fail error,
+    }
+}
+
+priv fn mm_row_op(rows: bsqlite.RowSet, ordinal: u64) -> Option<MergeOp> fails { host_blood.missions.delivery.Error } {
+    let pins = std.json.decode<Vec<host_blood.missions.delivery.ProjectPin>>(mm_text(rows, ordinal, 6)?) ?? fail .StoreUnavailable
+    let merged = mm_decode_merged(mm_text(rows, ordinal, 7)?)?
+    .Some(MergeOp {
+        request_id: mm_text(rows, ordinal, 0)?,
+        mission_id: mm_text(rows, ordinal, 1)?,
+        build_id: mm_text(rows, ordinal, 2)?,
+        review_id: mm_text(rows, ordinal, 3)?,
+        revision: mm_int(rows, ordinal, 4)?.to_u64(),
+        phase: mm_text(rows, ordinal, 5)?,
+        pins: pins,
+        merged: merged,
+        blocked_project: mm_optional(rows, ordinal, 8),
+        error_code: mm_optional(rows, ordinal, 9),
+    })
+}
+
+priv fn mm_decode_merged(raw: str) -> Vec<host_blood.missions.delivery.MergedProject> fails { host_blood.missions.delivery.Error } {
+    std.json.decode<Vec<host_blood.missions.delivery.MergedProject>>(raw) ?? fail .StoreUnavailable
+}
+
+priv fn mm_merged(pins: Vec<host_blood.missions.delivery.ProjectPin>, receipts: Map<str, str>) -> Vec<host_blood.missions.delivery.MergedProject> {
+    let merged: Vec<host_blood.missions.delivery.MergedProject> = []
+    for pin in pins.view_of() {
+        let pid = pin.project.project_id.clone()
+        if receipts.lookup(pid.clone()) is .Some(oid) {
+            merged.push(host_blood.missions.delivery.MergedProject {
+                project_id: pid,
+                commit: oid,
+            })
+        }
+    }
+    merged
+}
+
+priv fn mm_git_code(error: host_blood.missions.merge.Error) -> str {
+    match error {
+        .InvalidRequest => "invalid_request",
+        .UnknownBuild => "unknown_build",
+        .StaleReview => "stale_state",
+        .RequestIdConflict => "idempotency_conflict",
+        .MergeInProgress => "merge_in_progress",
+        .ReviewPinChanged => "review_pin_changed",
+        .CheckoutUnavailable => "checkout_unavailable",
+        .DirtyTarget => "dirty_target",
+        .GitFailed => "git_failed",
+        .StoreUnavailable => "store_unavailable",
+    }
+}
+
+priv fn mm_owned_optional(value: Option<str>) -> bsqlite.OwnedVal {
+    match value {
+        .None => bsqlite.OwnedVal.Null,
+        .Some(text) => bsqlite.OwnedVal.text(text),
+    }
+}
+
+priv fn mm_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> str fails { host_blood.missions.delivery.Error } {
+    mm_optional(rows, ordinal, column) ?? fail .StoreUnavailable
+}
+
+priv fn mm_optional(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let cell = rows.cell(ordinal, column) ?? return .None
+    let text = cell.as_str() ?? return .None
+    .Some(text.clone())
+}
+
+priv fn mm_int(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> i64 fails { host_blood.missions.delivery.Error } {
+    let cell = rows.cell(ordinal, column) ?? fail .StoreUnavailable
+    cell.as_i64() ?? fail .StoreUnavailable
+}

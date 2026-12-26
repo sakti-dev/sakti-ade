@@ -1,0 +1,750 @@
+namespace host_blood.missions.delivery
+
+// Multi-Project scheduler fixtures repeat the Host's Mission, Specify, Build,
+// Project registry, and worker journal tables, then apply our additive schema.
+
+priv const MS_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const MS_PROJECT_A: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const MS_PROJECT_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const MS_PROJECT_C: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const MS_REQUEST: str = "22222222-2222-4222-8222-222222222222"
+priv const MS_REQUEST_2: str = "23232323-2323-4232-8232-232323232323"
+priv const MS_ATTEMPT_A: str = "33333333-3333-4333-8333-333333333333"
+priv const MS_ATTEMPT_B: str = "44444444-4444-4444-8444-444444444444"
+priv const MS_ATTEMPT_C: str = "55555555-5555-4555-8555-555555555555"
+priv const MS_ATTEMPT_D: str = "66666666-6666-4666-8666-666666666666"
+priv const MS_ATTEMPT_E: str = "77777777-7777-4777-8777-777777777777"
+priv const MS_BASE_A: str = "1111111111111111111111111111111111111111"
+priv const MS_BASE_B: str = "2222222222222222222222222222222222222222"
+priv const MS_BASE_C: str = "3333333333333333333333333333333333333333"
+priv const MS_COMMIT_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const MS_COMMIT_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const MS_COMMIT_C: str = "cccccccccccccccccccccccccccccccccccccccc"
+
+priv const MS_BASE_SCHEMA: str = """
+CREATE TABLE mission_proposals (
+    sequence INTEGER PRIMARY KEY,
+    proposal_id TEXT UNIQUE NOT NULL,
+    origin_id TEXT UNIQUE NOT NULL,
+    current_revision INTEGER NOT NULL
+);
+CREATE TABLE mission_revisions (
+    proposal_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    draft_json TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    PRIMARY KEY(proposal_id, revision)
+);
+CREATE TABLE mission_approvals (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT UNIQUE NOT NULL,
+    proposal_id TEXT UNIQUE NOT NULL,
+    revision INTEGER NOT NULL,
+    conversation_id TEXT UNIQUE NOT NULL,
+    brief_json TEXT NOT NULL,
+    selection_json TEXT NOT NULL
+);
+CREATE TABLE mission_members (
+    mission_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    project_json TEXT NOT NULL,
+    PRIMARY KEY(mission_id, ordinal),
+    UNIQUE(mission_id, project_id)
+);
+CREATE TABLE mission_delivery_gate (
+    mission_id TEXT PRIMARY KEY NOT NULL,
+    spec_revision INTEGER NOT NULL,
+    approved_revision INTEGER,
+    build_id TEXT UNIQUE
+);
+CREATE TABLE specify_revisions (
+    mission_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    origin TEXT NOT NULL,
+    source_turn_id TEXT,
+    content TEXT NOT NULL,
+    PRIMARY KEY(mission_id, revision)
+);
+CREATE TABLE build_authorizations (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    mission_id TEXT NOT NULL UNIQUE,
+    revision INTEGER NOT NULL,
+    specification TEXT NOT NULL,
+    state TEXT NOT NULL,
+    error TEXT
+);
+CREATE TABLE build_operations (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    build_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE TABLE projects (
+    project_id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    common_dir TEXT UNIQUE NOT NULL
+);
+CREATE TABLE chat_stream_events (
+    scope TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    turn TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    envelope TEXT NOT NULL,
+    PRIMARY KEY(scope,conversation,seq)
+);
+"""
+
+@derive(std.Json)
+priv struct MsProjectJson {
+    pub project_id: str,
+    pub name: str,
+    pub base_branch: str,
+    pub base_commit: str,
+}
+
+priv struct MsProject {
+    pub project_id: str,
+    pub base_branch: str,
+    pub base_commit: str,
+    pub common_dir: str,
+}
+
+priv fn ms_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(MS_BASE_SCHEMA)?
+    let _ = db.exec(MULTI_SCHEDULER_SQLITE_SCHEMA)?
+}
+
+priv fn ms_seed_mission(path: str, mission_id: str, projects: Vec<MsProject>, content: host_blood.missions.specify.RevisionContent) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let proposal = "p-${mission_id}"
+    let origin = "o-${mission_id}"
+    let conversation = "conversation-${mission_id}"
+    let _ = db.exec_params(
+        "INSERT INTO mission_proposals(proposal_id,origin_id,current_revision) VALUES(?,?,1)",
+        [bsqlite.OwnedVal.text(proposal), bsqlite.OwnedVal.text(origin)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_revisions(proposal_id,revision,draft_json,evidence_json) VALUES(?,1,'{}','{}')",
+        [bsqlite.OwnedVal.text(proposal)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
+         VALUES(?,?,1,?,'{}','{}')",
+        [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.text(proposal),
+            bsqlite.OwnedVal.text(conversation),
+        ],
+    )?
+    let ordinal: u64 = 0
+    for project in projects.view_of() {
+        let saved = MsProjectJson {
+            project_id: project.project_id.clone(),
+            name: "project-${ordinal}",
+            base_branch: project.base_branch.clone(),
+            base_commit: project.base_commit.clone(),
+        }
+        let _ = db.exec_params(
+            "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(mission_id),
+                bsqlite.OwnedVal.Int(ordinal.to_i64()),
+                bsqlite.OwnedVal.text(project.project_id),
+                bsqlite.OwnedVal.text(std.json.encode(saved)),
+            ],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(project.project_id),
+                bsqlite.OwnedVal.text("project-${ordinal}"),
+                bsqlite.OwnedVal.text("/tmp/project-${ordinal}"),
+                bsqlite.OwnedVal.text(project.common_dir),
+            ],
+        )?
+        ordinal += 1
+    }
+    let _ = db.exec_params(
+        "INSERT INTO specify_revisions(mission_id,revision,origin,content) VALUES(?,1,'user',?)",
+        [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.text(std.json.encode(content)),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision) VALUES(?,1,1)",
+        [bsqlite.OwnedVal.text(mission_id)],
+    )?
+}
+
+priv fn ms_content(deliverables: Vec<host_blood.missions.specify.Deliverable>, projects: Vec<str>) -> host_blood.missions.specify.RevisionContent {
+    let specs: Vec<host_blood.missions.specify.ProjectSpecification> = []
+    for project in projects.view_of() {
+        specs.push(host_blood.missions.specify.ProjectSpecification {
+            project_id: project.clone(),
+            markdown: "Project body",
+        })
+    }
+    host_blood.missions.specify.RevisionContent {
+        markdown: "Spec body",
+        projects: specs,
+        deliverables: deliverables.clone(),
+    }
+}
+
+priv fn ms_deliverable(id: str, project_id: str, needs_ids: Vec<str>) -> host_blood.missions.specify.Deliverable {
+    host_blood.missions.specify.Deliverable {
+        id: id.clone(),
+        title: "Tile ${id}",
+        project_id: project_id.clone(),
+        r#requires: needs_ids.clone(),
+        reference_ids: [],
+    }
+}
+
+priv fn ms_project_a() -> MsProject {
+    MsProject {
+        project_id: MS_PROJECT_A,
+        base_branch: "refs/heads/main",
+        base_commit: MS_BASE_A,
+        common_dir: "/tmp/sakti-ms-a.git",
+    }
+}
+
+priv fn ms_project_b() -> MsProject {
+    MsProject {
+        project_id: MS_PROJECT_B,
+        base_branch: "refs/heads/main",
+        base_commit: MS_BASE_B,
+        common_dir: "/tmp/sakti-ms-b.git",
+    }
+}
+
+priv fn ms_project_c() -> MsProject {
+    MsProject {
+        project_id: MS_PROJECT_C,
+        base_branch: "refs/heads/main",
+        base_commit: MS_BASE_C,
+        common_dir: "/tmp/sakti-ms-c.git",
+    }
+}
+
+priv fn ms_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() {
+        return .None
+    }
+    let .Some(cell) = rows.cell(0, 0) else { return .None }
+    match cell.as_str() {
+        .Some(text) => .Some(text.clone()),
+        .None => .None,
+    }
+}
+
+priv fn ms_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn ms_count(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn ms_find(views: Vec<SliceView>, slice_id: str) -> Option<SliceView> {
+    for view in views.view_of() {
+        if view.slice.slice_id == slice_id {
+            return .Some(view.clone())
+        }
+    }
+    .None
+}
+
+test "two independent workers finish, integration receipts unlock the acceptance slice" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed } {
+        let dir = std.test.TempDir.with_prefix("multi-scheduler-accept")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ms_create_fixture(path)?
+        let content = ms_content(
+            [
+                ms_deliverable("api-slice", MS_PROJECT_A, []),
+                ms_deliverable("desktop-slice", MS_PROJECT_B, []),
+                ms_deliverable("acceptance", MS_PROJECT_A, ["api-slice", "desktop-slice"]),
+            ],
+            [MS_PROJECT_A, MS_PROJECT_B],
+        )
+        ms_seed_mission(path, MS_MISSION, [ms_project_a(), ms_project_b()], content)?
+        let request = BuildRequest { request_id: MS_REQUEST, revision: 1 }
+
+        let accepted = provide { Scheduler.Sqlite(path) } { Scheduler.approve(MS_MISSION, request)? }
+        assert !accepted.replayed
+        let graph = accepted.graph
+        assert graph.mission_id == MS_MISSION
+        assert graph.revision == 1
+        assert graph.projects.len() == 2
+        assert graph.projects[0].project_id == MS_PROJECT_A
+        assert graph.projects[1].project_id == MS_PROJECT_B
+        assert graph.projects[0].target_branch == "refs/heads/main"
+        assert graph.projects[0].base_commit == MS_BASE_A
+        assert graph.slices.len() == 3
+        assert ms_text(path, "SELECT build_id FROM mission_delivery_gate")? == .Some(graph.build_id.clone())
+        assert ms_text(path, "SELECT state FROM blood_multi_slices WHERE slice_id='acceptance'")? == .Some("queued")
+
+        let replay = provide { Scheduler.Sqlite(path) } { Scheduler.approve(MS_MISSION, request)? }
+        assert replay.replayed
+        assert replay.graph.build_id == graph.build_id
+        let current = provide { Scheduler.Sqlite(path) } { Scheduler.current(MS_MISSION)? }
+        let .Some(current) = current else {
+            assert false
+            return
+        }
+        assert current.build_id == graph.build_id
+
+        let first = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_A, 100)? }
+        let .Some(first) = first else {
+            assert false
+            return
+        }
+        assert first.slice.slice_id == "api-slice"
+        assert first.build.deliverable.id == "api-slice"
+        assert first.build.deliverable.project_id == MS_PROJECT_A
+        assert first.build.base_commit == MS_BASE_A
+        let second = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_B, 101)? }
+        let .Some(second) = second else {
+            assert false
+            return
+        }
+        assert second.slice.slice_id == "desktop-slice"
+        assert second.build.base_commit == MS_BASE_B
+        let blocked = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_C, 102)? }
+        assert blocked.is_none()
+
+        let diff_a = host_blood.missions.work_slices.ResultDiff {
+            paths: ["api.txt"],
+            patch: "diff --git a/api.txt b/api.txt\n",
+        }
+        let diff_b = host_blood.missions.work_slices.ResultDiff {
+            paths: ["desktop.txt"],
+            patch: "diff --git a/desktop.txt b/desktop.txt\n",
+        }
+        let _ = provide { Scheduler.Sqlite(path) } {
+            Scheduler.finish_worker(first, host_blood.missions.work_slices.Outcome.Finished(diff_a.clone()), 200)?
+        }
+        let _ = provide { Scheduler.Sqlite(path) } {
+            Scheduler.finish_worker(second, host_blood.missions.work_slices.Outcome.Finished(diff_b), 201)?
+        }
+
+        let job_a = provide { Scheduler.Sqlite(path) } { Scheduler.next_integration()? }
+        let .Some(job_a) = job_a else {
+            assert false
+            return
+        }
+        assert job_a.claim.slice.slice_id == "api-slice"
+        assert job_a.claim.attempt_id == MS_ATTEMPT_A
+        assert job_a.project.project_id == MS_PROJECT_A
+        assert job_a.project.base_commit == MS_BASE_A
+        assert job_a.claim.build.base_commit == MS_BASE_A
+        assert job_a.expected_tip == MS_BASE_A
+        assert job_a.diff.patch == diff_a.patch
+        let receipt_a = IntegrationReceipt {
+            build_id: graph.build_id.clone(),
+            slice_id: "api-slice",
+            attempt_id: MS_ATTEMPT_A,
+            project_id: MS_PROJECT_A,
+            previous_tip: MS_BASE_A,
+            commit: MS_COMMIT_A,
+        }
+        let _ = provide { Scheduler.Sqlite(path) } {
+            Scheduler.finish_integration(job_a, IntegrationOutcome.Applied(receipt_a.clone()), 300)?
+        }
+
+        // One receipt is not enough for a slice requiring both prerequisites.
+        let still_blocked = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_C, 301)? }
+        assert still_blocked.is_none()
+
+        let job_b = provide { Scheduler.Sqlite(path) } { Scheduler.next_integration()? }
+        let .Some(job_b) = job_b else {
+            assert false
+            return
+        }
+        assert job_b.claim.slice.slice_id == "desktop-slice"
+        assert job_b.project.project_id == MS_PROJECT_B
+        assert job_b.expected_tip == MS_BASE_B
+        let receipt_b = IntegrationReceipt {
+            build_id: graph.build_id.clone(),
+            slice_id: "desktop-slice",
+            attempt_id: MS_ATTEMPT_B,
+            project_id: MS_PROJECT_B,
+            previous_tip: MS_BASE_B,
+            commit: MS_COMMIT_B,
+        }
+        let _ = provide { Scheduler.Sqlite(path) } {
+            Scheduler.finish_integration(job_b, IntegrationOutcome.Applied(receipt_b), 310)?
+        }
+
+        let acceptance = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_D, 320)? }
+        let .Some(acceptance) = acceptance else {
+            assert false
+            return
+        }
+        assert acceptance.slice.slice_id == "acceptance"
+        assert acceptance.build.base_commit == MS_COMMIT_A
+        assert acceptance.slice.project_id == MS_PROJECT_A
+
+        let api_view = ms_find(provide { Scheduler.Sqlite(path) } { Scheduler.slices(graph.build_id)? }, "api-slice")
+        let .Some(api_view) = api_view else {
+            assert false
+            return
+        }
+        assert api_view.integrated_commit == .Some(MS_COMMIT_A)
+        assert api_view.slice.state == host_blood.missions.work_slices.State.Integrated
+        let .Some(api_diff) = api_view.diff else {
+            assert false
+            return
+        }
+        assert api_diff.patch == diff_a.patch
+        let desktop_view = ms_find(provide { Scheduler.Sqlite(path) } { Scheduler.slices(graph.build_id)? }, "desktop-slice")
+        let .Some(desktop_view) = desktop_view else {
+            assert false
+            return
+        }
+        assert desktop_view.integrated_commit == .Some(MS_COMMIT_B)
+        assert desktop_view.slice.state == host_blood.missions.work_slices.State.Integrated
+        let acceptance_view = ms_find(provide { Scheduler.Sqlite(path) } { Scheduler.slices(graph.build_id)? }, "acceptance")
+        let .Some(acceptance_view) = acceptance_view else {
+            assert false
+            return
+        }
+        assert acceptance_view.slice.state == host_blood.missions.work_slices.State.Running
+        assert acceptance_view.slice.attempt_id == .Some(MS_ATTEMPT_D)
+        assert ms_count(path, "SELECT count(*) FROM blood_multi_integrations")? == 2
+        assert ms_count(path, "SELECT count(*) FROM chat_stream_events")? == 5
+
+        // Exact receipt replay is a no-op; a different outcome conflicts.
+        let _ = provide { Scheduler.Sqlite(path) } {
+            Scheduler.finish_integration(job_a, IntegrationOutcome.Applied(receipt_a), 330)?
+        }
+        assert ms_count(path, "SELECT count(*) FROM blood_multi_integrations")? == 2
+    }
+}
+
+test "awaiting integration blocks a same-Project claim; blockage keeps the diff while worker failure does not" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed } {
+        let dir = std.test.TempDir.with_prefix("multi-scheduler-block")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ms_create_fixture(path)?
+        let content = ms_content(
+            [
+                ms_deliverable("first-a", MS_PROJECT_A, []),
+                ms_deliverable("second-a", MS_PROJECT_A, []),
+                ms_deliverable("failed-b", MS_PROJECT_B, []),
+            ],
+            [MS_PROJECT_A, MS_PROJECT_B],
+        )
+        ms_seed_mission(path, MS_MISSION, [ms_project_a(), ms_project_b()], content)?
+        let request = BuildRequest { request_id: MS_REQUEST, revision: 1 }
+        let graph = provide { Scheduler.Sqlite(path) } { Scheduler.approve(MS_MISSION, request)? }.graph
+
+        let first = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_A, 10)? }
+        let .Some(first) = first else {
+            assert false
+            return
+        }
+        assert first.slice.slice_id == "first-a"
+        let failed = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_B, 11)? }
+        let .Some(failed) = failed else {
+            assert false
+            return
+        }
+        assert failed.slice.slice_id == "failed-b"
+
+        let patch = "diff --git a/first.txt b/first.txt\n"
+        let diff = host_blood.missions.work_slices.ResultDiff { paths: ["first.txt"], patch: patch.clone() }
+        let _ = provide { Scheduler.Sqlite(path) } {
+            Scheduler.finish_worker(first, host_blood.missions.work_slices.Outcome.Finished(diff), 20)?
+        }
+        let _ = provide { Scheduler.Sqlite(path) } {
+            Scheduler.finish_worker(failed, host_blood.missions.work_slices.Outcome.Failed { code: "worker_boom" }, 21)?
+        }
+
+        // first-a is awaiting integration, so second-a cannot claim even with capacity.
+        let blocked = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_C, 30)? }
+        assert blocked.is_none()
+
+        let job = provide { Scheduler.Sqlite(path) } { Scheduler.next_integration()? }
+        let .Some(job) = job else {
+            assert false
+            return
+        }
+        assert job.claim.slice.slice_id == "first-a"
+        let _ = provide { Scheduler.Sqlite(path) } {
+            Scheduler.finish_integration(job, IntegrationOutcome.Blocked { code: "integration_conflict" }, 40)?
+        }
+        let blocked_view = ms_find(provide { Scheduler.Sqlite(path) } { Scheduler.slices(graph.build_id)? }, "first-a")
+        let .Some(blocked_view) = blocked_view else {
+            assert false
+            return
+        }
+        assert blocked_view.slice.state == host_blood.missions.work_slices.State.AwaitingIntegration
+        assert blocked_view.slice.error_code == .Some("integration_conflict")
+        assert blocked_view.integrated_commit.is_none()
+        let .Some(kept_diff) = blocked_view.diff else {
+            assert false
+            return
+        }
+        assert kept_diff.patch == patch
+
+        let worker_failed_view = ms_find(provide { Scheduler.Sqlite(path) } { Scheduler.slices(graph.build_id)? }, "failed-b")
+        let .Some(failed_view) = worker_failed_view else {
+            assert false
+            return
+        }
+        assert failed_view.slice.state == host_blood.missions.work_slices.State.Failed
+        assert failed_view.slice.error_code == .Some("worker_boom")
+        assert failed_view.diff.is_none()
+
+        // The background loop skips blocked work. An explicit recovery may
+        // still submit a receipt with the same durable identity.
+        let retry = provide { Scheduler.Sqlite(path) } { Scheduler.next_integration()? }
+        assert retry.is_none()
+        let receipt = IntegrationReceipt {
+            build_id: graph.build_id.clone(),
+            slice_id: "first-a",
+            attempt_id: MS_ATTEMPT_A,
+            project_id: MS_PROJECT_A,
+            previous_tip: MS_BASE_A,
+            commit: MS_COMMIT_A,
+        }
+        let _ = provide { Scheduler.Sqlite(path) } {
+            Scheduler.finish_integration(job, IntegrationOutcome.Applied(receipt), 50)?
+        }
+        let integrated_view = ms_find(provide { Scheduler.Sqlite(path) } { Scheduler.slices(graph.build_id)? }, "first-a")
+        let .Some(integrated_view) = integrated_view else {
+            assert false
+            return
+        }
+        assert integrated_view.slice.error_code.is_none()
+        assert integrated_view.integrated_commit == .Some(MS_COMMIT_A)
+        let .Some(inspected) = integrated_view.diff else {
+            assert false
+            return
+        }
+        assert inspected.patch == patch
+
+        let second = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_D, 60)? }
+        let .Some(second) = second else {
+            assert false
+            return
+        }
+        assert second.slice.slice_id == "second-a"
+        assert second.build.base_commit == MS_COMMIT_A
+    }
+}
+
+test "recovery fences only running attempts and keeps queued and completed work" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed } {
+        let dir = std.test.TempDir.with_prefix("multi-scheduler-recover")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ms_create_fixture(path)?
+        let content = ms_content(
+            [
+                ms_deliverable("a", MS_PROJECT_A, []),
+                ms_deliverable("b", MS_PROJECT_B, []),
+                ms_deliverable("c", MS_PROJECT_C, []),
+            ],
+            [MS_PROJECT_A, MS_PROJECT_B, MS_PROJECT_C],
+        )
+        ms_seed_mission(path, MS_MISSION, [ms_project_a(), ms_project_b(), ms_project_c()], content)?
+        let request = BuildRequest { request_id: MS_REQUEST, revision: 1 }
+        let graph = provide { Scheduler.Sqlite(path) } { Scheduler.approve(MS_MISSION, request)? }.graph
+
+        let claim_a = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_A, 10)? }
+        let .Some(claim_a) = claim_a else {
+            assert false
+            return
+        }
+        let claim_b = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_B, 11)? }
+        let .Some(claim_b) = claim_b else {
+            assert false
+            return
+        }
+        assert claim_a.slice.slice_id == "a"
+        assert claim_b.slice.slice_id == "b"
+        let diff = host_blood.missions.work_slices.ResultDiff {
+            paths: ["a.txt"],
+            patch: "diff --git a/a.txt b/a.txt\n",
+        }
+        let _ = provide { Scheduler.Sqlite(path) } {
+            Scheduler.finish_worker(claim_a, host_blood.missions.work_slices.Outcome.Finished(diff), 20)?
+        }
+
+        let interrupted = provide { Scheduler.Sqlite(path) } { Scheduler.recover(30)? }
+        assert interrupted == 1
+        let b_view = ms_find(provide { Scheduler.Sqlite(path) } { Scheduler.slices(graph.build_id)? }, "b")
+        let .Some(b_view) = b_view else {
+            assert false
+            return
+        }
+        assert b_view.slice.state == host_blood.missions.work_slices.State.Interrupted
+        assert b_view.slice.attempt_id == .Some(MS_ATTEMPT_B)
+        assert b_view.slice.error_code == .Some("host_interrupted")
+        let a_view = ms_find(provide { Scheduler.Sqlite(path) } { Scheduler.slices(graph.build_id)? }, "a")
+        let .Some(a_view) = a_view else {
+            assert false
+            return
+        }
+        assert a_view.slice.state == host_blood.missions.work_slices.State.AwaitingIntegration
+        assert a_view.diff.is_some()
+        let c_view = ms_find(provide { Scheduler.Sqlite(path) } { Scheduler.slices(graph.build_id)? }, "c")
+        let .Some(c_view) = c_view else {
+            assert false
+            return
+        }
+        assert c_view.slice.state == host_blood.missions.work_slices.State.Queued
+        assert ms_text(path, "SELECT state FROM blood_multi_attempts WHERE attempt_id='${MS_ATTEMPT_B}'")? == .Some("interrupted")
+
+        let again = provide { Scheduler.Sqlite(path) } { Scheduler.recover(40)? }
+        assert again == 0
+        let claim_c = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_C, 50)? }
+        let .Some(claim_c) = claim_c else {
+            assert false
+            return
+        }
+        assert claim_c.slice.slice_id == "c"
+        let replay_b = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_B, 51)? }
+        assert replay_b.is_none()
+        assert ms_count(path, "SELECT count(*) FROM chat_stream_events")? == 5
+    }
+}
+
+test "validation refuses cycles, wrong membership, aliases, stale revisions, and stale attempts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed } {
+        let dir = std.test.TempDir.with_prefix("multi-scheduler-validate")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cycle_path = dir.join("cycle.sqlite3")?
+        ms_create_fixture(cycle_path)?
+        let cycle = ms_content(
+            [
+                ms_deliverable("a", MS_PROJECT_A, ["b"]),
+                ms_deliverable("b", MS_PROJECT_A, ["a"]),
+            ],
+            [MS_PROJECT_A],
+        )
+        ms_seed_mission(cycle_path, MS_MISSION, [ms_project_a()], cycle)?
+        let request = BuildRequest { request_id: MS_REQUEST, revision: 1 }
+        let cycle_refused = try {
+            provide { Scheduler.Sqlite(cycle_path) } { Scheduler.approve(MS_MISSION, request)? }
+            false
+        } catch {
+            Error.InvalidRequest => true,
+            _ => ?,
+        }
+        assert cycle_refused
+
+        let membership_path = dir.join("membership.sqlite3")?
+        ms_create_fixture(membership_path)?
+        let wrong = ms_content(
+            [ms_deliverable("a", MS_PROJECT_B, [])],
+            [MS_PROJECT_B],
+        )
+        ms_seed_mission(membership_path, MS_MISSION, [ms_project_a()], wrong)?
+        let wrong_refused = try {
+            provide { Scheduler.Sqlite(membership_path) } { Scheduler.approve(MS_MISSION, request)? }
+            false
+        } catch {
+            Error.InvalidRequest => true,
+            _ => ?,
+        }
+        assert wrong_refused
+
+        let alias_path = dir.join("alias.sqlite3")?
+        ms_create_fixture(alias_path)?
+        let valid = ms_content(
+            [ms_deliverable("a", MS_PROJECT_A, [])],
+            [MS_PROJECT_A],
+        )
+        ms_seed_mission(alias_path, MS_MISSION, [ms_project_a(), ms_project_b()], valid)?
+        ms_exec(alias_path, "UPDATE projects SET root_path='/tmp/project-0' WHERE project_id='${MS_PROJECT_B}'")?
+        let alias_refused = try {
+            provide { Scheduler.Sqlite(alias_path) } { Scheduler.approve(MS_MISSION, request)? }
+            false
+        } catch {
+            Error.InvalidRequest => true,
+            _ => ?,
+        }
+        assert alias_refused
+
+        let path = dir.join("valid.sqlite3")?
+        ms_create_fixture(path)?
+        ms_seed_mission(path, MS_MISSION, [ms_project_a(), ms_project_b()], valid)?
+        let _accepted = provide { Scheduler.Sqlite(path) } { Scheduler.approve(MS_MISSION, request)? }
+        assert ms_count(path, "SELECT count(*) FROM build_operations")? == 1
+        let conflict = try {
+            provide { Scheduler.Sqlite(path) } {
+                Scheduler.approve(MS_MISSION, BuildRequest { request_id: MS_REQUEST, revision: 2 })?
+            }
+            false
+        } catch {
+            Error.RequestIdConflict => true,
+            _ => ?,
+        }
+        assert conflict
+        let duplicate = try {
+            provide { Scheduler.Sqlite(path) } {
+                Scheduler.approve(MS_MISSION, BuildRequest { request_id: MS_REQUEST_2, revision: 1 })?
+            }
+            false
+        } catch {
+            Error.BuildExists => true,
+            _ => ?,
+        }
+        assert duplicate
+        let stale_revision = try {
+            provide { Scheduler.Sqlite(path) } {
+                Scheduler.approve(MS_MISSION, BuildRequest { request_id: "88888888-8888-4888-8888-888888888888", revision: 2 })?
+            }
+            false
+        } catch {
+            Error.StaleRevision => true,
+            _ => ?,
+        }
+        assert stale_revision
+
+        let claim = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_A, 10)? }
+        let .Some(claim) = claim else {
+            assert false
+            return
+        }
+        let wrong_attempt = host_blood.missions.work_slices.Claim {
+            build: claim.build,
+            slice: claim.slice,
+            attempt_id: MS_ATTEMPT_E,
+        }
+        let stale = try {
+            provide { Scheduler.Sqlite(path) } {
+                Scheduler.finish_worker(wrong_attempt, host_blood.missions.work_slices.Outcome.Failed { code: "late" }, 20)?
+            }
+            false
+        } catch {
+            Error.StaleAttempt => true,
+            _ => ?,
+        }
+        assert stale
+        assert ms_text(path, "SELECT state FROM blood_multi_slices WHERE slice_id='a'")? == .Some("running")
+    }
+}

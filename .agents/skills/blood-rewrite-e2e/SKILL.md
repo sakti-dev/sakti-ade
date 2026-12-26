@@ -57,6 +57,9 @@ assert the failed or interrupted turn leaves no review available.
 - **Startup or missing tables** — check the startup output and the
   Rust baseline's migration version. Confirm the test copied the
   migrated database and passed its absolute path.
+- **Store failures on an approved write** — compare the statements and
+  stored values against the migrated schema's checks and triggers.
+  A small lane fixture can accept values the real Host schema rejects.
 - **Iroh or FFI** — run the probe's health and unknown-request smoke.
   For manual requests, use the current endpoint ID and address from a
   standalone Host. See the README's separate-process example.

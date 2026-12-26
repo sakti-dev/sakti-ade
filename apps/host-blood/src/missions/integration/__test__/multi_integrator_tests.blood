@@ -1,0 +1,249 @@
+namespace host_blood.missions.integration
+
+// Multi-Project integration is verified at its public boundary: every test drives the real
+// [[host_blood.missions.delivery.Integrator.Host]] layer over a disposable repository built by
+// the real `git` binary. The fixture registers one Project and publishes sequential slices of one
+// Build onto that Project's managed Mission ref.
+
+priv const MI_PROJECT: str = "11111111-1111-4111-8111-111111111111"
+priv const MI_MISSION: str = "22222222-2222-4222-8222-222222222222"
+priv const MI_BUILD: str = "33333333-3333-4333-8333-333333333333"
+priv const MI_ATTEMPT_1: str = "44444444-4444-4444-8444-444444444444"
+priv const MI_ATTEMPT_2: str = "55555555-5555-4555-8555-555555555555"
+priv const MI_ATTEMPT_3: str = "66666666-6666-4666-8666-666666666666"
+
+priv struct MultiIntegrationFixture {
+    pub projects: Vec<host_blood.projects.Project>,
+}
+
+priv fn mi_state() -> std.sync.Shared<std.sync.Mutex<MultiIntegrationFixture>> {
+    std.sync.Shared.new_mutex(MultiIntegrationFixture { projects: [] })
+}
+
+priv fn mi_register(cell: std.sync.Shared<std.sync.Mutex<MultiIntegrationFixture>>, root: str) {
+    std.sync.Shared.with_mutex(cell) { mut state =>
+        state.projects = [host_blood.projects.Project {
+            project_id: MI_PROJECT.clone(),
+            name: "repo",
+            root_path: root.clone(),
+        }]
+    }
+}
+
+priv layer host_blood.projects.Store.MultiIntegrationFixture(cell: view std.sync.Shared<std.sync.Mutex<MultiIntegrationFixture>>): host_blood.projects.Store {
+    fn list() -> host_blood.projects.Snapshot fails { host_blood.projects.ProjectError } {
+        let projects = std.sync.Shared.with_mutex(cell) { mut state => state.projects.clone() }
+        host_blood.projects.Snapshot { projects: projects }
+    }
+
+    fn register(_checkout: host_blood.projects.Checkout, _project_id: str) -> host_blood.projects.Registration fails { host_blood.projects.ProjectError } {
+        fail .StoreUnavailable
+    }
+}
+
+priv fn mi_identity(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+}
+
+priv fn mi_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    mi_identity(mut cmd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn mi_output(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    mi_identity(mut cmd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "failed",
+        std.sys.Nonzero { .. } => return "failed",
+    }
+    out.stdout.clone()
+}
+
+priv fn mi_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let text = mi_output(where, args)
+    if text.ends_with("\n") {
+        let end = text.len() - 1
+        return text[0..end].clone()
+    }
+    text
+}
+
+priv fn mi_write(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, name), text)?
+}
+
+priv fn mi_init(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(dir)?
+    mi_git(dir, ["init", "--quiet", "--initial-branch=main"])?
+    mi_git(dir, ["config", "user.name", "Sakti Fixture"])?
+    mi_git(dir, ["config", "user.email", "sakti@example.invalid"])?
+    mi_git(dir, ["config", "commit.gpgsign", "false"])?
+    mi_write(dir, "README.md", "fixture\n")?
+    mi_git(dir, ["add", "-A"])?
+    mi_git(dir, ["commit", "--quiet", "-m", "fixture"])?
+}
+
+/// A detached Worker draft at `base` with one staged file; answers its saved patch.
+priv fn mi_patch(repo: str, draft: str, base: str, name: str, body: str) -> str needs {
+    std.sys.Process, std.sys.Fs,
+} fails { std.sys.IoError, std.sys.Nonzero } {
+    mi_git(repo, ["worktree", "add", "--quiet", "--detach", draft.clone(), base.clone()])?
+    mi_write(draft, name, body)?
+    mi_git(draft, ["add", "--", name.clone()])?
+    mi_output(draft, ["diff", "--cached", "--no-color", "--no-ext-diff", "--no-renames"])
+}
+
+priv fn mi_paths(name: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    paths.push(name.clone())
+    paths
+}
+
+priv fn mi_job(slice_id: str, attempt_id: str, expected_tip: str, base: str, patch: str, paths: Vec<str>) -> host_blood.missions.delivery.IntegrationJob {
+    host_blood.missions.delivery.IntegrationJob {
+        claim: host_blood.missions.work_slices.Claim {
+            build: host_blood.missions.build.Authorization {
+                mission_id: MI_MISSION,
+                build_id: MI_BUILD,
+                revision: 1,
+                deliverable: host_blood.missions.specify.Deliverable {
+                    id: slice_id.clone(),
+                    title: "Slice",
+                    project_id: MI_PROJECT,
+                    r#requires: [],
+                    reference_ids: [],
+                },
+                base_commit: expected_tip.clone(),
+            },
+            slice: host_blood.missions.work_slices.Slice {
+                build_id: MI_BUILD,
+                slice_id: slice_id.clone(),
+                project_id: MI_PROJECT,
+                state: .AwaitingIntegration,
+                attempt_id: .Some(attempt_id.clone()),
+                error_code: .None,
+            },
+            attempt_id: attempt_id.clone(),
+        },
+        project: host_blood.missions.delivery.ProjectBase {
+            project_id: MI_PROJECT,
+            target_branch: "main",
+            base_commit: base.clone(),
+        },
+        expected_tip: expected_tip.clone(),
+        diff: host_blood.missions.work_slices.ResultDiff {
+            paths: paths.clone(),
+            patch: patch.clone(),
+        },
+    }
+}
+
+priv fn mi_code(job: host_blood.missions.delivery.IntegrationJob) -> str needs { host_blood.missions.delivery.Integrator } {
+    try {
+        let _ = host_blood.missions.delivery.Integrator.publish(job)?
+        "published"
+    } catch {
+        host_blood.missions.delivery.Error.PinChanged => "pin_changed",
+        _ => {
+            assert false
+            "other"
+        },
+    }
+}
+
+test "multi integration: two sequential slices share one Project ref, replay, and a moved ref blocks" {
+    let state = mi_state()
+    defer std.sync.Shared.release_mutex(move state)
+    provide {
+        std.sys.Host,
+        host_blood.projects.GitCheckoutResolver,
+        host_blood.projects.Store.MultiIntegrationFixture(state),
+        host_blood.missions.delivery.Integrator.Host,
+    } {
+        let tmp = std.test.TempDir.with_prefix("sakti-multi-integration")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        mi_init(repo)?
+        let base = mi_text(repo, ["rev-parse", "HEAD"])
+        let root = std.path.resolve(repo)?
+        mi_register(state, root)
+
+        let worker1 = std.path.join(tmp.path(), "worker1")
+        let worker2 = std.path.join(tmp.path(), "worker2")
+        let worker3 = std.path.join(tmp.path(), "worker3")
+        let patch1 = mi_patch(repo, worker1, base, "one.txt", "one\n")?
+        let patch2 = mi_patch(repo, worker2, base, "two.txt", "two\n")?
+        let patch3 = mi_patch(repo, worker3, base, "three.txt", "three\n")?
+        assert !patch1.is_empty()
+        assert !patch2.is_empty()
+        assert !patch3.is_empty()
+
+        let head_before = mi_text(repo, ["rev-parse", "HEAD"])
+        let main_before = mi_text(repo, ["rev-parse", "refs/heads/main"])
+        let status_before = mi_text(repo, ["status", "--porcelain=v1", "--untracked-files=all"])
+        let index_before = mi_text(repo, ["diff", "--cached", "--name-status"])
+        let draft_before = mi_text(worker3, ["status", "--porcelain=v1", "--untracked-files=all"])
+        let draft_head_before = mi_text(worker3, ["rev-parse", "HEAD"])
+
+        let branch = "refs/heads/sakti/blood-missions/${MI_BUILD}"
+        let job1 = mi_job("slice-one", MI_ATTEMPT_1, base, base, patch1, mi_paths("one.txt"))
+        let first = host_blood.missions.delivery.Integrator.publish(job1)?
+        assert first.build_id == MI_BUILD
+        assert first.slice_id == "slice-one"
+        assert first.attempt_id == MI_ATTEMPT_1
+        assert first.project_id == MI_PROJECT
+        assert first.previous_tip == base
+        assert mi_text(repo, ["rev-parse", branch.clone()]) == first.commit
+        assert mi_text(repo, ["rev-parse", "${first.commit}^"]) == base
+        assert mi_text(repo, ["show", "${first.commit}:one.txt"]) == "one"
+
+        let job2 = mi_job("slice-two", MI_ATTEMPT_2, first.commit, base, patch2, mi_paths("two.txt"))
+        let second = host_blood.missions.delivery.Integrator.publish(job2)?
+        assert second.previous_tip == first.commit
+        assert second.commit != first.commit
+        assert mi_text(repo, ["rev-parse", branch.clone()]) == second.commit
+        // The second slice is built on the first slice's published commit.
+        assert mi_text(repo, ["rev-parse", "${second.commit}^"]) == first.commit
+        assert mi_text(repo, ["show", "${second.commit}:one.txt"]) == "one"
+        assert mi_text(repo, ["show", "${second.commit}:two.txt"]) == "two"
+
+        // Replaying the exact attempt recomputes the same commit instead of trusting the ref.
+        let replay = host_blood.missions.delivery.Integrator.publish(job2)?
+        assert replay.build_id == second.build_id
+        assert replay.slice_id == second.slice_id
+        assert replay.attempt_id == second.attempt_id
+        assert replay.project_id == second.project_id
+        assert replay.previous_tip == second.previous_tip
+        assert replay.commit == second.commit
+        assert mi_text(repo, ["rev-parse", branch.clone()]) == second.commit
+
+        // A ref moved away from the supplied tip blocks and is left untouched.
+        mi_git(repo, ["update-ref", branch.clone(), first.commit.clone()])?
+        let job3 = mi_job("slice-three", MI_ATTEMPT_3, second.commit, base, patch3, mi_paths("three.txt"))
+        assert mi_code(job3) == "pin_changed"
+        assert mi_text(repo, ["rev-parse", branch]) == first.commit
+
+        // Neither the registered checkout nor the Worker drafts moved.
+        assert mi_text(repo, ["rev-parse", "HEAD"]) == head_before
+        assert mi_text(repo, ["rev-parse", "refs/heads/main"]) == main_before
+        assert mi_text(repo, ["status", "--porcelain=v1", "--untracked-files=all"]) == status_before
+        assert mi_text(repo, ["diff", "--cached", "--name-status"]) == index_before
+        assert mi_text(worker3, ["status", "--porcelain=v1", "--untracked-files=all"]) == draft_before
+        assert mi_text(worker3, ["rev-parse", "HEAD"]) == draft_head_before
+    }
+}

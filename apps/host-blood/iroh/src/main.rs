@@ -204,7 +204,7 @@ async fn standalone(library: Library) -> Result<()> {
             .open(database.with_extension("blood-plan.lock"))?;
         lock.try_lock()
             .context("Plan database is already in use by a Blood Host")?;
-        plan_tick(&library, true)?;
+        plan_tick(&library, 1)?;
         Some(lock)
     } else {
         None
@@ -221,13 +221,42 @@ async fn standalone(library: Library) -> Result<()> {
 
     let stop_plan = Arc::new(AtomicBool::new(false));
     let (plan_done, mut plan_result) = tokio::sync::oneshot::channel();
+    let worker_failed = Arc::new(AtomicBool::new(false));
+    let worker_count = if plan_lock.is_some()
+        && std::env::var("SAKTI_BLOOD_MULTI_PROJECT").as_deref() == Ok("1")
+    {
+        2
+    } else {
+        0
+    };
+    let workers: Vec<_> = (0..worker_count)
+        .map(|_| {
+            let library = Arc::clone(&library);
+            let stop = Arc::clone(&stop_plan);
+            let failed = Arc::clone(&worker_failed);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    if let Err(error) = plan_tick(&library, 2) {
+                        failed.store(true, Ordering::Release);
+                        return Err(error);
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                Ok(())
+            })
+        })
+        .collect();
     let plan = plan_lock.as_ref().map(|_| {
         let library = Arc::clone(&library);
         let stop = Arc::clone(&stop_plan);
         std::thread::spawn(move || {
             let result = (|| {
                 while !stop.load(Ordering::Acquire) {
-                    plan_tick(&library, false)?;
+                    ensure!(
+                        !worker_failed.load(Ordering::Acquire),
+                        "Blood Build worker failed"
+                    );
+                    plan_tick(&library, 0)?;
                     std::thread::sleep(Duration::from_millis(150));
                 }
                 Ok(())
@@ -275,15 +304,30 @@ async fn standalone(library: Library) -> Result<()> {
         plan.join()
             .map_err(|_| anyhow::anyhow!("Plan worker panicked"))?;
     }
+    for worker in workers {
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("Blood Build worker panicked"))??;
+    }
     result
 }
 
-fn plan_tick(library: &Library, recover: bool) -> Result<()> {
+fn plan_tick(library: &Library, mode: u8) -> Result<()> {
     // Signature is verified against the generated iroh_abi.h.
     let tick: Symbol<PlanTick> = unsafe { library.get(b"sakti_iroh_plan_tick")? };
-    let status = with_blood_thread(library, || unsafe { tick(u8::from(recover)) })?;
-    ensure!(status >= 0, "Blood Plan storage or recovery failed");
-    Ok(())
+    for attempt in 0..=25 {
+        let status = with_blood_thread(library, || unsafe { tick(mode) })?;
+        if status >= 0 {
+            return Ok(());
+        }
+        // The dispatcher and Worker threads share a WAL. An idle coordinator
+        // tick can race a short transaction from another lane.
+        if mode != 0 || attempt == 25 {
+            anyhow::bail!("Blood Host tick {mode} failed");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    unreachable!("the last tick returns a result")
 }
 
 async fn connect(address: EndpointAddr, bytes: &[u8]) -> Result<Vec<u8>> {
