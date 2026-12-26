@@ -1,0 +1,471 @@
+namespace host_blood
+
+// Delivery routing evidence through the public Iroh request entry point.
+//
+// The canonical two-field Build request must use the shared delivery scheduler
+// for one Project and for several, while an explicit legacy approval keeps the
+// legacy Build path. Both schedulers share `mission_delivery_gate.build_id`, so
+// admitting from either route fences the other from enqueueing a second Build.
+
+priv const DR_MISSION_ONE: str = "11111111-1111-4111-8111-111111111111"
+priv const DR_MISSION_LEGACY: str = "22222222-2222-4222-8222-222222222222"
+priv const DR_MISSION_TWO: str = "33333333-3333-4333-8333-333333333333"
+priv const DR_PROJECT_A: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const DR_PROJECT_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const DR_REQUEST: str = "44444444-4444-4444-8444-444444444444"
+priv const DR_REQUEST_OTHER: str = "55555555-5555-4555-8555-555555555555"
+
+priv const DR_SCHEMA: str = """
+CREATE TABLE mission_proposals (
+    sequence INTEGER PRIMARY KEY,
+    proposal_id TEXT UNIQUE NOT NULL,
+    origin_id TEXT UNIQUE NOT NULL,
+    current_revision INTEGER NOT NULL
+);
+CREATE TABLE mission_approvals (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT UNIQUE NOT NULL,
+    proposal_id TEXT UNIQUE NOT NULL,
+    revision INTEGER NOT NULL,
+    conversation_id TEXT UNIQUE NOT NULL,
+    brief_json TEXT NOT NULL,
+    selection_json TEXT NOT NULL
+);
+CREATE TABLE mission_members (
+    mission_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    project_json TEXT NOT NULL,
+    PRIMARY KEY(mission_id, ordinal),
+    UNIQUE(mission_id, project_id)
+);
+CREATE TABLE mission_delivery_gate (
+    mission_id TEXT PRIMARY KEY NOT NULL,
+    spec_revision INTEGER NOT NULL,
+    approved_revision INTEGER,
+    build_id TEXT UNIQUE
+);
+CREATE TABLE specify_revisions (
+    mission_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    origin TEXT NOT NULL,
+    source_turn_id TEXT,
+    content TEXT NOT NULL,
+    PRIMARY KEY(mission_id, revision)
+);
+CREATE TABLE build_authorizations (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    mission_id TEXT NOT NULL UNIQUE,
+    revision INTEGER NOT NULL,
+    specification TEXT NOT NULL,
+    state TEXT NOT NULL,
+    error TEXT
+);
+CREATE TABLE build_admissions (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    project_id TEXT NOT NULL,
+    deliverable TEXT NOT NULL,
+    base_commit TEXT NOT NULL
+);
+CREATE TABLE build_operations (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    build_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE TABLE projects (
+    project_id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    common_dir TEXT UNIQUE NOT NULL
+);
+CREATE TABLE chat_stream_events (
+    scope TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    turn TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    envelope TEXT NOT NULL,
+    PRIMARY KEY(scope,conversation,seq)
+);
+"""
+
+@derive(std.Json)
+priv struct DrProjectJson {
+    pub project_id: str,
+    pub name: str,
+    pub base_branch: str,
+    pub base_commit: str,
+}
+
+@derive(std.Json)
+priv struct DrErrorBody {
+    pub code: str,
+}
+
+@derive(std.Json)
+priv struct DrErrorReply {
+    pub status: u16,
+    pub body: DrErrorBody,
+}
+
+@derive(std.Json)
+priv struct DrGraphReply {
+    pub status: u16,
+    pub body: host_blood.missions.delivery.Graph,
+}
+
+@derive(std.Json)
+priv struct DrBuildReply {
+    pub status: u16,
+    pub body: host_blood.missions.build.Authorization,
+}
+
+priv fn dr_identity(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+}
+
+priv fn dr_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    dr_identity(mut cmd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn dr_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    dr_identity(mut cmd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "",
+        std.sys.Nonzero { .. } => return "",
+    }
+    let text = out.stdout.clone()
+    if text.ends_with("\n") {
+        let end = text.len() - 1
+        return text[0..end].clone()
+    }
+    text
+}
+
+priv fn dr_init_repo(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(dir)?
+    dr_git(dir, ["init", "--quiet", "--initial-branch=main"])?
+    dr_git(dir, ["config", "user.name", "Sakti Fixture"])?
+    dr_git(dir, ["config", "user.email", "sakti@example.invalid"])?
+    dr_git(dir, ["config", "commit.gpgsign", "false"])?
+    std.sys.write_text(std.path.join(dir, "README.md"), "fixture\n")?
+    dr_git(dir, ["add", "-A"])?
+    dr_git(dir, ["commit", "--quiet", "-m", "fixture"])?
+}
+
+priv fn dr_deliverable(id: str, project_id: str) -> host_blood.missions.specify.Deliverable {
+    host_blood.missions.specify.Deliverable {
+        id: id.clone(),
+        title: "Deliver ${id}",
+        project_id: project_id.clone(),
+        r#requires: [],
+        reference_ids: [],
+    }
+}
+
+priv fn dr_content(
+    projects: Vec<str>,
+    deliverables: Vec<host_blood.missions.specify.Deliverable>,
+) -> host_blood.missions.specify.RevisionContent {
+    let specs: Vec<host_blood.missions.specify.ProjectSpecification> = []
+    for project in projects.view_of() {
+        specs.push(host_blood.missions.specify.ProjectSpecification {
+            project_id: project.clone(),
+            markdown: "Project body",
+        })
+    }
+    host_blood.missions.specify.RevisionContent {
+        markdown: "Shared delivery specification",
+        projects: specs,
+        deliverables: deliverables.clone(),
+    }
+}
+
+priv fn dr_create_db(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(DR_SCHEMA)?
+    let _ = db.exec(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+    let _ = db.exec(host_blood.missions.work_slices.SLICES_SQLITE_SCHEMA)?
+}
+
+priv fn dr_seed_mission(
+    path: str,
+    mission: str,
+    projects: Vec<(str, str, str)>,
+    content: host_blood.missions.specify.RevisionContent,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
+         VALUES(?,?,1,?,'{}','{}')",
+        [
+            bsqlite.OwnedVal.text(mission),
+            bsqlite.OwnedVal.text("proposal-${mission}"),
+            bsqlite.OwnedVal.text("conversation-${mission}"),
+        ],
+    )?
+    let ordinal: u64 = 0
+    for entry in projects.view_of() {
+        let (project_id, root, base) = entry.clone()
+        let saved = DrProjectJson {
+            project_id: project_id.clone(),
+            name: "project-${ordinal}",
+            base_branch: "refs/heads/main",
+            base_commit: base,
+        }
+        let _ = db.exec_params(
+            "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(mission),
+                bsqlite.OwnedVal.Int(ordinal.to_i64()),
+                bsqlite.OwnedVal.text(project_id),
+                bsqlite.OwnedVal.text(std.json.encode(saved)),
+            ],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(project_id),
+                bsqlite.OwnedVal.text("project-${ordinal}"),
+                bsqlite.OwnedVal.text(root),
+                bsqlite.OwnedVal.text("${root}/.git"),
+            ],
+        )?
+        ordinal += 1
+    }
+    let _ = db.exec_params(
+        "INSERT INTO specify_revisions(mission_id,revision,origin,content) VALUES(?,1,'user',?)",
+        [
+            bsqlite.OwnedVal.text(mission),
+            bsqlite.OwnedVal.text(std.json.encode(content)),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision) VALUES(?,1,1)",
+        [bsqlite.OwnedVal.text(mission)],
+    )?
+}
+
+priv fn dr_count(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn dr_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return "" }
+    let .Some(text) = cell.as_str() else { return "" }
+    text.clone()
+}
+
+priv fn dr_enable(path: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("SAKTI_BLOOD_BUILD", "1")
+    std.sys.Env.Test.set("SAKTI_BLOOD_PLAN_DB", path)
+    std.sys.Env.Test.set("SAKTI_BLOOD_MULTI_PROJECT", "1")
+}
+
+priv fn dr_disable() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.unset("SAKTI_BLOOD_BUILD")
+    std.sys.Env.Test.unset("SAKTI_BLOOD_PLAN_DB")
+    std.sys.Env.Test.unset("SAKTI_BLOOD_MULTI_PROJECT")
+    std.sys.Env.Test.unset("SAKTI_BLOOD_VERIFY")
+    std.sys.Env.Test.unset("SAKTI_BLOOD_MERGE")
+}
+
+priv fn dr_dispatch(text: str) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+} {
+    let bytes = std.bytes.of_str(text)
+    iroh_dispatch(bytes.view_of())
+}
+
+priv fn dr_build_route(method: str, mission: str) -> str {
+    "{\"method\":\"$method\",\"path\":\"/v1/missions/$mission/build\"}"
+}
+
+priv fn dr_canonical_route(mission: str, request: str) -> str {
+    "{\"method\":\"POST\",\"path\":\"/v1/missions/$mission/build\",\"body\":{\"request_id\":\"$request\",\"revision\":1}}"
+}
+
+priv fn dr_legacy_route(mission: str, request: str, deliverable: str) -> str {
+    "{\"method\":\"POST\",\"path\":\"/v1/missions/$mission/build\",\"body\":{\"request_id\":\"$request\",\"revision\":1,\"deliverable_id\":\"$deliverable\"}}"
+}
+
+test "canonical Build uses the delivery graph for one Project and fences a duplicate legacy approval" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("delivery-routing-one")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let repo = dir.join("repo-a")?
+        dr_init_repo(repo)?
+        let base = dr_git_text(repo, ["rev-parse", "HEAD"])
+        dr_create_db(path)?
+        dr_seed_mission(path, DR_MISSION_ONE, [(DR_PROJECT_A.clone(), repo.clone(), base.clone())],
+            dr_content([DR_PROJECT_A], [dr_deliverable("only", DR_PROJECT_A)]))?
+        let shell_path = provide { std.sys.Env.Snapshot } { std.sys.Env.var("PATH") ?? "" }
+        std.sys.Env.Test.set("PATH", shell_path)
+        dr_enable(path)
+
+        let accepted = std.json.decode<DrGraphReply>(dr_dispatch(dr_canonical_route(DR_MISSION_ONE, DR_REQUEST)))?
+        assert accepted.status == 202
+        assert accepted.body.mission_id == DR_MISSION_ONE
+        assert accepted.body.revision == 1
+        assert accepted.body.projects.len() == 1
+        assert accepted.body.projects[0].project_id == DR_PROJECT_A
+        assert accepted.body.projects[0].base_commit == base
+        assert accepted.body.slices.len() == 1
+        assert accepted.body.slices[0].id == "only"
+        let graph_id = accepted.body.build_id.clone()
+
+        let replay = std.json.decode<DrGraphReply>(dr_dispatch(dr_canonical_route(DR_MISSION_ONE, DR_REQUEST)))?
+        assert replay.status == 200
+        assert replay.body.build_id == graph_id
+
+        let legacy_same = std.json.decode<DrErrorReply>(
+            dr_dispatch(dr_legacy_route(DR_MISSION_ONE, DR_REQUEST, "only")),
+        )?
+        assert legacy_same.status == 409
+        assert legacy_same.body.code == "request_id_conflict"
+        let legacy_new = std.json.decode<DrErrorReply>(
+            dr_dispatch(dr_legacy_route(DR_MISSION_ONE, DR_REQUEST_OTHER, "only")),
+        )?
+        assert legacy_new.status == 409
+        assert legacy_new.body.code == "build_in_progress"
+
+        assert dr_count(path, "SELECT count(*) FROM blood_multi_builds")? == 1
+        assert dr_count(path, "SELECT count(*) FROM blood_multi_slices")? == 1
+        assert dr_count(path, "SELECT count(*) FROM build_authorizations")? == 1
+        assert dr_count(path, "SELECT count(*) FROM build_admissions")? == 0
+        assert dr_count(path, "SELECT count(*) FROM work_slices")? == 0
+        assert dr_count(path, "SELECT count(*) FROM build_operations")? == 1
+        assert dr_text(path, "SELECT build_id FROM mission_delivery_gate")? == graph_id
+        dr_disable()
+    }
+}
+
+test "legacy approval remains readable through Build and fences a canonical duplicate" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("delivery-routing-legacy")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let repo = dir.join("repo-a")?
+        dr_init_repo(repo)?
+        let base = dr_git_text(repo, ["rev-parse", "HEAD"])
+        dr_create_db(path)?
+        dr_seed_mission(path, DR_MISSION_LEGACY, [(DR_PROJECT_A.clone(), repo.clone(), base.clone())],
+            dr_content([DR_PROJECT_A], [dr_deliverable("only", DR_PROJECT_A)]))?
+        let shell_path = provide { std.sys.Env.Snapshot } { std.sys.Env.var("PATH") ?? "" }
+        std.sys.Env.Test.set("PATH", shell_path)
+        dr_enable(path)
+
+        let accepted = std.json.decode<DrBuildReply>(
+            dr_dispatch(dr_legacy_route(DR_MISSION_LEGACY, DR_REQUEST, "only")),
+        )?
+        assert accepted.status == 202
+        assert accepted.body.mission_id == DR_MISSION_LEGACY
+        assert accepted.body.revision == 1
+        assert accepted.body.deliverable.id == "only"
+        assert accepted.body.base_commit == base
+        let build_id = accepted.body.build_id.clone()
+
+        let replay = std.json.decode<DrBuildReply>(
+            dr_dispatch(dr_legacy_route(DR_MISSION_LEGACY, DR_REQUEST, "only")),
+        )?
+        assert replay.status == 200
+        assert replay.body.build_id == build_id
+        let read = std.json.decode<DrBuildReply>(dr_dispatch(dr_build_route("GET", DR_MISSION_LEGACY)))?
+        assert read.status == 200
+        assert read.body.build_id == build_id
+
+        let same = std.json.decode<DrErrorReply>(
+            dr_dispatch(dr_canonical_route(DR_MISSION_LEGACY, DR_REQUEST)),
+        )?
+        assert same.status == 409
+        assert same.body.code == "idempotency_conflict"
+        let fresh = std.json.decode<DrErrorReply>(
+            dr_dispatch(dr_canonical_route(DR_MISSION_LEGACY, DR_REQUEST_OTHER)),
+        )?
+        assert fresh.status == 409
+        assert fresh.body.code == "build_exists"
+
+        assert dr_count(path, "SELECT count(*) FROM blood_multi_builds")? == 0
+        assert dr_count(path, "SELECT count(*) FROM blood_multi_slices")? == 0
+        assert dr_count(path, "SELECT count(*) FROM build_authorizations")? == 1
+        assert dr_count(path, "SELECT count(*) FROM build_admissions")? == 1
+        assert dr_count(path, "SELECT count(*) FROM work_slices")? == 0
+        assert dr_count(path, "SELECT count(*) FROM build_operations")? == 1
+        assert dr_text(path, "SELECT build_id FROM mission_delivery_gate")? == build_id
+        dr_disable()
+    }
+}
+
+test "canonical Build uses the delivery graph for two Projects" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("delivery-routing-two")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let repo_a = dir.join("repo-a")?
+        let repo_b = dir.join("repo-b")?
+        dr_init_repo(repo_a)?
+        dr_init_repo(repo_b)?
+        let base_a = dr_git_text(repo_a, ["rev-parse", "HEAD"])
+        let base_b = dr_git_text(repo_b, ["rev-parse", "HEAD"])
+        dr_create_db(path)?
+        dr_seed_mission(path, DR_MISSION_TWO, [
+            (DR_PROJECT_A.clone(), repo_a.clone(), base_a.clone()),
+            (DR_PROJECT_B.clone(), repo_b.clone(), base_b.clone()),
+        ], dr_content(
+            [DR_PROJECT_A, DR_PROJECT_B],
+            [dr_deliverable("api", DR_PROJECT_A), dr_deliverable("desktop", DR_PROJECT_B)],
+        ))?
+        let shell_path = provide { std.sys.Env.Snapshot } { std.sys.Env.var("PATH") ?? "" }
+        std.sys.Env.Test.set("PATH", shell_path)
+        dr_enable(path)
+
+        let accepted = std.json.decode<DrGraphReply>(dr_dispatch(dr_canonical_route(DR_MISSION_TWO, DR_REQUEST)))?
+        assert accepted.status == 202
+        assert accepted.body.projects.len() == 2
+        assert accepted.body.projects[0].project_id == DR_PROJECT_A
+        assert accepted.body.projects[1].project_id == DR_PROJECT_B
+        assert accepted.body.slices.len() == 2
+        let graph_id = accepted.body.build_id.clone()
+
+        let replay = std.json.decode<DrGraphReply>(dr_dispatch(dr_canonical_route(DR_MISSION_TWO, DR_REQUEST)))?
+        assert replay.status == 200
+        assert replay.body.build_id == graph_id
+
+        let legacy = std.json.decode<DrErrorReply>(
+            dr_dispatch(dr_legacy_route(DR_MISSION_TWO, DR_REQUEST_OTHER, "api")),
+        )?
+        assert legacy.status == 400
+        assert legacy.body.code == "invalid_request"
+        assert dr_count(path, "SELECT count(*) FROM blood_multi_builds")? == 1
+        assert dr_count(path, "SELECT count(*) FROM build_admissions")? == 0
+        assert dr_count(path, "SELECT count(*) FROM work_slices")? == 0
+        dr_disable()
+    }
+}

@@ -27,7 +27,7 @@ priv struct JournalEnvelope {
 /// its operation receipt, and its activity envelope. Reads use one transaction
 /// for a consistent gate/transcript snapshot. The adapter never creates or
 /// migrates schema: the Host migration prepares the database first.
-pub layer Store.Sqlite(db_path: str): Store needs { std.sys.Fs } {
+pub layer Store.Sqlite(db_path: str): Store needs { std.sys.Fs, std.sys.Clock } {
     fn start(mission_id: str, request_id: str, turn_id: str, text: str, selection_json: str, revision_at_submit: u64, ts_ms: u64) -> AcceptOutcome fails { StoreError } {
         try {
             store_start(db_path, mission_id, request_id, StartStrings { turn_id: turn_id.clone(), text: text.clone(), selection_json: selection_json.clone() }, revision_at_submit, ts_ms)?
@@ -377,9 +377,9 @@ priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs } fails {
 
 // --- Reads ------------------------------------------------------------------
 
-priv fn store_turn(path: str, mission_id: str, turn_id: str) -> TurnRecord needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn store_turn(path: str, mission_id: str, turn_id: str) -> TurnRecord needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
     store_require_existing(path)?
-    let db = bsqlite.Database.open(path)?
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail StoreError.Unavailable
     defer bsqlite.Database.close(move db)
     db.transaction(|mut tx: bsqlite.Database| -> TurnRecord {
         let .Some(turn) = read_turn(mut tx, mission_id.clone(), turn_id.clone())? else { fail StoreError.StaleAttempt }
@@ -387,9 +387,9 @@ priv fn store_turn(path: str, mission_id: str, turn_id: str) -> TurnRecord needs
     })?
 }
 
-priv fn store_conversation(path: str, mission_id: str) -> ConversationView needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn store_conversation(path: str, mission_id: str) -> ConversationView needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
     store_require_existing(path)?
-    let db = bsqlite.Database.open(path)?
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail StoreError.Unavailable
     defer bsqlite.Database.close(move db)
     db.transaction(|mut tx: bsqlite.Database| -> ConversationView {
         let conversation_id = mission_conversation(mut tx, mission_id.clone())?

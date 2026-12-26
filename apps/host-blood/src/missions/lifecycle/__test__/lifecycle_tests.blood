@@ -1,0 +1,547 @@
+namespace host_blood.missions.lifecycle
+
+priv const LC_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const LC_PROJECT_A: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const LC_PROJECT_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const LC_BUILD: str = "22222222-2222-4222-8222-222222222222"
+priv const LC_ATTEMPT_A: str = "33333333-3333-4333-8333-333333333333"
+priv const LC_ATTEMPT_B: str = "44444444-4444-4444-8444-444444444444"
+priv const LC_REQUEST_1: str = "55555555-5555-4555-8555-555555555555"
+priv const LC_REQUEST_2: str = "66666666-6666-4666-8666-666666666666"
+priv const LC_REVIEW_1: str = "77777777-7777-4777-8777-777777777777"
+priv const LC_BASE_A: str = "1111111111111111111111111111111111111111"
+priv const LC_BASE_B: str = "2222222222222222222222222222222222222222"
+priv const LC_TIP_B: str = "3333333333333333333333333333333333333333"
+
+priv const LC_FIXTURE_SCHEMA: str = """
+CREATE TABLE mission_approvals (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT UNIQUE NOT NULL,
+    proposal_id TEXT UNIQUE NOT NULL,
+    revision INTEGER NOT NULL,
+    conversation_id TEXT UNIQUE NOT NULL,
+    brief_json TEXT NOT NULL,
+    selection_json TEXT NOT NULL
+);
+CREATE TABLE mission_delivery_gate (
+    mission_id TEXT PRIMARY KEY NOT NULL,
+    spec_revision INTEGER NOT NULL,
+    approved_revision INTEGER,
+    build_id TEXT UNIQUE
+);
+CREATE TABLE build_authorizations (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    mission_id TEXT NOT NULL UNIQUE,
+    revision INTEGER NOT NULL,
+    specification TEXT NOT NULL,
+    state TEXT NOT NULL,
+    error TEXT
+);
+CREATE TABLE blood_multi_reviews (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    phase TEXT NOT NULL,
+    review_json TEXT
+);
+CREATE TABLE blood_multi_merge_operations (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    mission_id TEXT NOT NULL,
+    build_id TEXT NOT NULL,
+    review_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    phase TEXT NOT NULL,
+    pins_json TEXT NOT NULL,
+    merged_json TEXT NOT NULL,
+    blocked_project TEXT,
+    error_code TEXT,
+    created_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
+CREATE TABLE blood_multi_merge_receipts (
+    build_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    review_id TEXT NOT NULL,
+    target_branch TEXT NOT NULL,
+    target_commit TEXT NOT NULL,
+    mission_commit TEXT NOT NULL,
+    merged_commit TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    PRIMARY KEY(build_id, project_id)
+);
+CREATE TABLE chat_stream_events (
+    scope TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    turn TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    envelope TEXT NOT NULL,
+    PRIMARY KEY(scope,conversation,seq)
+);
+CREATE TABLE work_slices (
+    build_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    attempt_id TEXT,
+    error_code TEXT,
+    diff_patch TEXT,
+    updated_ms INTEGER NOT NULL
+);
+CREATE TABLE blood_delivery_results (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    attempt_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    phase TEXT NOT NULL,
+    mission_commit TEXT,
+    result TEXT,
+    review_id TEXT,
+    target_branch TEXT,
+    target_commit TEXT,
+    merge_candidate TEXT,
+    reverify INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE blood_merge_operations (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    build_id TEXT NOT NULL,
+    review_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    target_branch TEXT NOT NULL,
+    target_commit TEXT NOT NULL,
+    mission_commit TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    merged_commit TEXT,
+    error_code TEXT
+);
+"""
+
+priv fn lt_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(LC_FIXTURE_SCHEMA)?
+    let _ = db.exec(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+    let _ = db.exec(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
+}
+
+priv fn lt_seed_mission(path: str, multi: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
+         VALUES(?,?,1,?,'{}','{}')",
+        [
+            bsqlite.OwnedVal.text(LC_MISSION),
+            bsqlite.OwnedVal.text("99999999-9999-4999-8999-999999999999"),
+            bsqlite.OwnedVal.text("88888888-8888-4888-8888-888888888888"),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
+         VALUES(?,1,1,?)",
+        [bsqlite.OwnedVal.text(LC_MISSION), bsqlite.OwnedVal.text(LC_BUILD)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
+         VALUES(?,?,1,'{}','ready')",
+        [bsqlite.OwnedVal.text(LC_BUILD), bsqlite.OwnedVal.text(LC_MISSION)],
+    )?
+    if multi {
+        let _ = db.exec_params(
+            "INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms)
+             VALUES(?,?,1,?,'{}',0)",
+            [
+                bsqlite.OwnedVal.text(LC_BUILD),
+                bsqlite.OwnedVal.text(LC_MISSION),
+                bsqlite.OwnedVal.text("aaaaaaaa-1111-4111-8111-111111111111"),
+            ],
+        )?
+    }
+}
+
+priv fn lt_seed_pin(
+    path: str,
+    ordinal: i64,
+    project_id: str,
+    base: str,
+    tip: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_pins(build_id,ordinal,project_id,target_branch,base_commit,tip_commit)
+         VALUES(?,?,?,'refs/heads/main',?,?)",
+        [
+            bsqlite.OwnedVal.text(LC_BUILD),
+            bsqlite.OwnedVal.Int(ordinal),
+            bsqlite.OwnedVal.text(project_id),
+            bsqlite.OwnedVal.text(base),
+            bsqlite.OwnedVal.text(tip),
+        ],
+    )?
+}
+
+priv fn lt_seed_slice(
+    path: str,
+    ordinal: i64,
+    slice_id: str,
+    project_id: str,
+    state: str,
+    attempt_id: Option<str>,
+    base: Option<str>,
+    error_code: Option<str>,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let attempt = match attempt_id {
+        .Some(value) => bsqlite.OwnedVal.text(value),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let base_value = match base {
+        .Some(value) => bsqlite.OwnedVal.text(value),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let error_value = match error_code {
+        .Some(value) => bsqlite.OwnedVal.text(value),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_slices(
+            build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+            state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+         VALUES(?,?,?,?,?,'[]','[]',?,?,?,?,NULL,NULL,0,0)",
+        [
+            bsqlite.OwnedVal.text(LC_BUILD),
+            bsqlite.OwnedVal.Int(ordinal),
+            bsqlite.OwnedVal.text(slice_id),
+            bsqlite.OwnedVal.text(project_id),
+            bsqlite.OwnedVal.text(slice_id),
+            bsqlite.OwnedVal.text(state),
+            attempt,
+            base_value,
+            error_value,
+        ],
+    )?
+}
+
+priv fn lt_seed_attempt(
+    path: str,
+    attempt_id: str,
+    slice_id: str,
+    state: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let ended = match state {
+        "active" => bsqlite.OwnedVal.Null,
+        _ => bsqlite.OwnedVal.Int(10),
+    }
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms,ended_ms)
+         VALUES(?,?,?,?,0,?)",
+        [
+            bsqlite.OwnedVal.text(attempt_id),
+            bsqlite.OwnedVal.text(LC_BUILD),
+            bsqlite.OwnedVal.text(slice_id),
+            bsqlite.OwnedVal.text(state),
+            ended,
+        ],
+    )?
+}
+
+priv fn lt_seed_control(
+    path: str,
+    attempt_id: str,
+    slice_id: str,
+    intent: Option<str>,
+    generation: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let intent_value = match intent {
+        .Some(value) => bsqlite.OwnedVal.text(value),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_worker_control(
+            attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
+         VALUES(?,?,?,?,?,?,0,0)",
+        [
+            bsqlite.OwnedVal.text(attempt_id),
+            bsqlite.OwnedVal.text(LC_BUILD),
+            bsqlite.OwnedVal.text(slice_id),
+            bsqlite.OwnedVal.text(LC_MISSION),
+            intent_value,
+            bsqlite.OwnedVal.Int(generation),
+        ],
+    )?
+}
+
+priv fn lt_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn lt_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() {
+        return .None
+    }
+    let .Some(cell) = rows.cell(0, 0) else { return .None }
+    match cell.as_str() {
+        .Some(value) => .Some(value.clone()),
+        .None => .None,
+    }
+}
+
+priv fn lt_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+test "Resume All resumes host-interrupted claims only and replays exactly" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("lifecycle-resume-all")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        lt_create_fixture(path)?
+        lt_seed_mission(path, true)?
+        lt_seed_pin(path, 0, LC_PROJECT_A, LC_BASE_A, LC_BASE_A)?
+        lt_seed_pin(path, 1, LC_PROJECT_B, LC_BASE_B, LC_BASE_B)?
+        lt_seed_slice(path, 0, "api", LC_PROJECT_A, "interrupted", .Some(LC_ATTEMPT_A), .Some(LC_BASE_A), .Some("host_interrupted"))?
+        lt_seed_slice(path, 1, "desktop", LC_PROJECT_B, "interrupted", .Some(LC_ATTEMPT_B), .Some(LC_BASE_B), .Some("user_paused"))?
+        lt_seed_attempt(path, LC_ATTEMPT_A, "api", "interrupted")?
+        lt_seed_attempt(path, LC_ATTEMPT_B, "desktop", "interrupted")?
+        lt_seed_control(path, LC_ATTEMPT_A, "api", .None, 2)?
+        lt_seed_control(path, LC_ATTEMPT_B, "desktop", .None, 1)?
+
+        let before = snapshot(path, LC_MISSION)?
+        assert before.phase == .Build
+        assert before.build_id == .Some(LC_BUILD)
+        assert before.spec_revision == 1
+        assert before.blocker == .Some("host_interrupted")
+        assert before.resume_required
+
+        let fresh = resume_all(path, LC_MISSION, ResumeRequest { request_id: LC_REQUEST_1 }, 100)?
+        assert fresh
+        assert lt_text(path, "SELECT state FROM blood_multi_slices WHERE slice_id='api'")? == .Some("queued")
+        assert lt_text(path, "SELECT error_code FROM blood_multi_slices WHERE slice_id='api'")? == .None
+        assert lt_text(path, "SELECT attempt_id FROM blood_multi_slices WHERE slice_id='api'")? == .Some(LC_ATTEMPT_A)
+        assert lt_text(path, "SELECT base_commit FROM blood_multi_slices WHERE slice_id='api'")? == .Some(LC_BASE_A)
+        assert lt_int(path, "SELECT generation FROM blood_multi_worker_control WHERE attempt_id='${LC_ATTEMPT_A}'")? == 3
+        assert lt_int(path, "SELECT requeued FROM blood_multi_worker_control WHERE attempt_id='${LC_ATTEMPT_A}'")? == 1
+        assert lt_text(path, "SELECT intent FROM blood_multi_worker_control WHERE attempt_id='${LC_ATTEMPT_A}'")? == .None
+
+        assert lt_text(path, "SELECT state FROM blood_multi_slices WHERE slice_id='desktop'")? == .Some("interrupted")
+        assert lt_text(path, "SELECT error_code FROM blood_multi_slices WHERE slice_id='desktop'")? == .Some("user_paused")
+        assert lt_int(path, "SELECT generation FROM blood_multi_worker_control WHERE attempt_id='${LC_ATTEMPT_B}'")? == 1
+        assert lt_int(path, "SELECT requeued FROM blood_multi_worker_control WHERE attempt_id='${LC_ATTEMPT_B}'")? == 0
+
+        let middle = snapshot(path, LC_MISSION)?
+        assert middle.phase == .Build
+        assert middle.blocker == .Some("user_paused")
+        assert !middle.resume_required
+
+        // Exact replay is false and does not bump the generation again.
+        assert !resume_all(path, LC_MISSION, ResumeRequest { request_id: LC_REQUEST_1 }, 101)?
+        assert lt_int(path, "SELECT generation FROM blood_multi_worker_control WHERE attempt_id='${LC_ATTEMPT_A}'")? == 3
+
+        // The resumed claim keeps its attempt, base and bumped generation.
+        provide { host_blood.missions.delivery.Scheduler.Sqlite(path) } {
+            let claimed = host_blood.missions.delivery.Scheduler.claim_next("aaaaaaaa-2222-4222-8222-222222222222", 200)?
+            let .Some(claim) = claimed else {
+                assert false
+                return
+            }
+            assert claim.attempt_id == LC_ATTEMPT_A
+            assert claim.slice.slice_id == "api"
+            assert claim.slice.state == host_blood.missions.work_slices.State.Running
+            assert claim.build.base_commit == LC_BASE_A
+            assert claim.generation == 3
+        }
+
+        // A fresh request that finds only user-paused work is an accepted
+        // no-op: explicit Worker Resume is still required.
+        assert resume_all(path, LC_MISSION, ResumeRequest { request_id: LC_REQUEST_2 }, 300)?
+        assert lt_text(path, "SELECT state FROM blood_multi_slices WHERE slice_id='desktop'")? == .Some("interrupted")
+        assert lt_int(path, "SELECT generation FROM blood_multi_worker_control WHERE attempt_id='${LC_ATTEMPT_B}'")? == 1
+    }
+}
+
+test "Resume All refuses a moved pin and keeps durable partial progress" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("lifecycle-pin-progress")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        lt_create_fixture(path)?
+        lt_seed_mission(path, true)?
+        lt_seed_pin(path, 0, LC_PROJECT_A, LC_BASE_A, LC_BASE_A)?
+        lt_seed_pin(path, 1, LC_PROJECT_B, LC_BASE_B, LC_TIP_B)?
+        lt_seed_slice(path, 0, "api", LC_PROJECT_A, "interrupted", .Some(LC_ATTEMPT_A), .Some(LC_BASE_A), .Some("host_interrupted"))?
+        lt_seed_slice(path, 1, "desktop", LC_PROJECT_B, "interrupted", .Some(LC_ATTEMPT_B), .Some(LC_BASE_B), .Some("host_interrupted"))?
+        lt_seed_attempt(path, LC_ATTEMPT_A, "api", "interrupted")?
+        lt_seed_attempt(path, LC_ATTEMPT_B, "desktop", "interrupted")?
+        lt_seed_control(path, LC_ATTEMPT_A, "api", .None, 0)?
+        lt_seed_control(path, LC_ATTEMPT_B, "desktop", .None, 0)?
+
+        let refused = try {
+            let _ = resume_all(path, LC_MISSION, ResumeRequest { request_id: LC_REQUEST_1 }, 100)?
+            false
+        } catch {
+            host_blood.missions.delivery.Error.PinChanged => true,
+            _ => ?,
+        }
+        assert refused
+        // First slice committed before the second pin check failed.
+        assert lt_text(path, "SELECT state FROM blood_multi_slices WHERE slice_id='api'")? == .Some("queued")
+        assert lt_int(path, "SELECT generation FROM blood_multi_worker_control WHERE attempt_id='${LC_ATTEMPT_A}'")? == 1
+        assert lt_text(path, "SELECT state FROM blood_multi_slices WHERE slice_id='desktop'")? == .Some("interrupted")
+        assert lt_int(path, "SELECT generation FROM blood_multi_worker_control WHERE attempt_id='${LC_ATTEMPT_B}'")? == 0
+        assert lt_int(path, "SELECT completed FROM blood_lifecycle_resumes WHERE request_id='${LC_REQUEST_1}'")? == 0
+        assert lt_int(path, "SELECT count(*) FROM blood_lifecycle_resume_items WHERE request_id='${LC_REQUEST_1}'")? == 1
+
+        // Repairing the pin lets the exact request finish without repeating
+        // the first slice or bumping its generation twice.
+        lt_exec(path, "UPDATE blood_multi_pins SET tip_commit='${LC_BASE_B}' WHERE project_id='${LC_PROJECT_B}'")?
+        assert resume_all(path, LC_MISSION, ResumeRequest { request_id: LC_REQUEST_1 }, 200)?
+        assert lt_text(path, "SELECT state FROM blood_multi_slices WHERE slice_id='desktop'")? == .Some("queued")
+        assert lt_int(path, "SELECT generation FROM blood_multi_worker_control WHERE attempt_id='${LC_ATTEMPT_A}'")? == 1
+        assert lt_int(path, "SELECT generation FROM blood_multi_worker_control WHERE attempt_id='${LC_ATTEMPT_B}'")? == 1
+        assert lt_int(path, "SELECT completed FROM blood_lifecycle_resumes WHERE request_id='${LC_REQUEST_1}'")? == 1
+        assert !resume_all(path, LC_MISSION, ResumeRequest { request_id: LC_REQUEST_1 }, 201)?
+        assert lt_int(path, "SELECT generation FROM blood_multi_worker_control WHERE attempt_id='${LC_ATTEMPT_A}'")? == 1
+    }
+}
+
+test "Resume All fences pending explicit intent and reuses Verify retry semantics" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("lifecycle-verify-retry")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        lt_create_fixture(path)?
+        lt_seed_mission(path, true)?
+        lt_seed_pin(path, 0, LC_PROJECT_A, LC_BASE_A, LC_BASE_A)?
+        lt_seed_slice(path, 0, "api", LC_PROJECT_A, "integrated", .Some(LC_ATTEMPT_A), .Some(LC_BASE_A), .None)?
+        lt_seed_slice(path, 1, "desktop", LC_PROJECT_B, "interrupted", .Some(LC_ATTEMPT_B), .Some(LC_BASE_B), .Some("host_interrupted"))?
+        lt_seed_attempt(path, LC_ATTEMPT_B, "desktop", "interrupted")?
+        lt_seed_control(path, LC_ATTEMPT_B, "desktop", .Some("pause"), 4)?
+        // A pending explicit intent fences automatic resume even with a
+        // host-interrupted row.
+        assert resume_all(path, LC_MISSION, ResumeRequest { request_id: LC_REQUEST_2 }, 50)?
+        assert lt_text(path, "SELECT state FROM blood_multi_slices WHERE slice_id='desktop'")? == .Some("interrupted")
+        assert lt_int(path, "SELECT generation FROM blood_multi_worker_control WHERE attempt_id='${LC_ATTEMPT_B}'")? == 4
+
+        // Oops: the mission above still has an unfinished slice. Use a clean
+        // Verify fixture for the interruption path below.
+        let verify_dir = std.test.TempDir.with_prefix("lifecycle-verify-retry-clean")?
+        defer std.test.TempDir.close_quiet(move verify_dir)
+        let verify_path = verify_dir.join("host.sqlite3")?
+        lt_create_fixture(verify_path)?
+        lt_seed_mission(verify_path, true)?
+        lt_seed_pin(verify_path, 0, LC_PROJECT_A, LC_BASE_A, LC_BASE_A)?
+        lt_seed_slice(verify_path, 0, "api", LC_PROJECT_A, "integrated", .Some(LC_ATTEMPT_A), .Some(LC_BASE_A), .None)?
+        lt_exec(verify_path, "INSERT INTO blood_multi_reviews(build_id,phase,review_json) VALUES('${LC_BUILD}','verify_blocked',NULL)")?
+
+        let before = snapshot(verify_path, LC_MISSION)?
+        assert before.phase == .Verify
+        assert before.blocker == .Some("host_interrupted")
+        assert before.resume_required
+        assert before.review_id == .None
+        assert resume_all(verify_path, LC_MISSION, ResumeRequest { request_id: LC_REQUEST_1 }, 100)?
+        assert lt_text(verify_path, "SELECT phase FROM blood_multi_reviews WHERE build_id='${LC_BUILD}'")? == .Some("retry")
+        assert lt_text(verify_path, "SELECT review_json FROM blood_multi_reviews WHERE build_id='${LC_BUILD}'")? == .None
+        assert lt_int(verify_path, "SELECT count(*) FROM blood_multi_merge_operations")? == 0
+        let after = snapshot(verify_path, LC_MISSION)?
+        assert after.phase == .Verify
+        assert after.blocker == .None
+        assert !after.resume_required
+        assert !resume_all(verify_path, LC_MISSION, ResumeRequest { request_id: LC_REQUEST_1 }, 101)?
+
+        // A persisted Verify blocker is not auto-retried by Resume All.
+        let blocked = host_blood.missions.delivery.Review {
+            review_id: LC_REVIEW_1,
+            build_id: LC_BUILD,
+            revision: 1,
+            projects: [],
+            verdict: .Blocked { code: "verification_check_failed" },
+        }
+        lt_exec(verify_path, "UPDATE blood_multi_reviews SET phase='verify_blocked',review_json='${std.json.encode(blocked)}' WHERE build_id='${LC_BUILD}'")?
+        let saved = snapshot(verify_path, LC_MISSION)?
+        assert saved.phase == .Verify
+        assert saved.blocker == .Some("verification_check_failed")
+        assert !saved.resume_required
+        assert resume_all(verify_path, LC_MISSION, ResumeRequest { request_id: LC_REQUEST_2 }, 200)?
+        assert lt_text(verify_path, "SELECT phase FROM blood_multi_reviews WHERE build_id='${LC_BUILD}'")? == .Some("verify_blocked")
+    }
+}
+
+test "snapshot reads review and Merge blockers, and Resume All never authorizes Merge" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("lifecycle-merge-state")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        lt_create_fixture(path)?
+        lt_seed_mission(path, true)?
+        lt_seed_pin(path, 0, LC_PROJECT_A, LC_BASE_A, LC_BASE_A)?
+        lt_seed_slice(path, 0, "api", LC_PROJECT_A, "integrated", .Some(LC_ATTEMPT_A), .Some(LC_BASE_A), .None)?
+        let review = host_blood.missions.delivery.Review {
+            review_id: LC_REVIEW_1,
+            build_id: LC_BUILD,
+            revision: 1,
+            projects: [],
+            verdict: .Passed,
+        }
+        let review_json = std.json.encode(review)
+        lt_exec(path, "INSERT INTO blood_multi_reviews(build_id,phase,review_json) VALUES('${LC_BUILD}','in_review','${review_json}')")?
+
+        let in_review = snapshot(path, LC_MISSION)?
+        assert in_review.phase == .InReview
+        assert in_review.review_id == .Some(LC_REVIEW_1)
+        assert in_review.blocker == .None
+        assert !in_review.resume_required
+        assert resume_all(path, LC_MISSION, ResumeRequest { request_id: LC_REQUEST_1 }, 100)?
+        assert lt_int(path, "SELECT count(*) FROM blood_multi_merge_operations")? == 0
+
+        lt_exec(path, "INSERT INTO blood_multi_merge_operations(
+            request_id,mission_id,build_id,review_id,revision,phase,pins_json,merged_json,blocked_project,error_code,created_ms,updated_ms)
+            VALUES('${LC_REQUEST_2}','${LC_MISSION}','${LC_BUILD}','${LC_REVIEW_1}',1,'blocked','[]','[]','${LC_PROJECT_A}','merge_conflict',0,0)")?
+        let blocked = snapshot(path, LC_MISSION)?
+        assert blocked.phase == .Merge
+        assert blocked.blocker == .Some("merge_conflict")
+        assert blocked.review_id == .Some(LC_REVIEW_1)
+
+        lt_exec(path, "UPDATE blood_multi_merge_operations SET phase='done',error_code=NULL")?
+        let done = snapshot(path, LC_MISSION)?
+        assert done.phase == .Done
+        assert done.blocker == .None
+        assert !done.resume_required
+    }
+}
+
+test "legacy Verify interruption reuses retry semantics" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("lifecycle-legacy-verify")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        lt_create_fixture(path)?
+        lt_seed_mission(path, false)?
+        let verdict: host_blood.missions.verify.Verdict = .Blocked { code: "host_interrupted" }
+        let verdict_json = std.json.encode(verdict)
+        lt_exec(path, "INSERT INTO work_slices(build_id,state,attempt_id,error_code,diff_patch,updated_ms)
+            VALUES('${LC_BUILD}','awaiting_integration','${LC_ATTEMPT_A}',NULL,'',0)")?
+        lt_exec(path, "INSERT INTO blood_delivery_results(
+            build_id,attempt_id,revision,phase,mission_commit,result,reverify)
+            VALUES('${LC_BUILD}','${LC_ATTEMPT_A}',1,'verify_blocked','${LC_BASE_A}','${verdict_json}',0)")?
+
+        let before = snapshot(path, LC_MISSION)?
+        assert before.phase == .Verify
+        assert before.blocker == .Some("host_interrupted")
+        assert before.resume_required
+        assert resume_all(path, LC_MISSION, ResumeRequest { request_id: LC_REQUEST_1 }, 100)?
+        assert lt_int(path, "SELECT reverify FROM blood_delivery_results WHERE build_id='${LC_BUILD}'")? == 1
+        assert lt_text(path, "SELECT phase FROM blood_delivery_results WHERE build_id='${LC_BUILD}'")? == .Some("verify_blocked")
+        assert !resume_all(path, LC_MISSION, ResumeRequest { request_id: LC_REQUEST_1 }, 101)?
+    }
+}

@@ -1,0 +1,14 @@
+namespace host_blood.missions.lifecycle
+
+/// Rust lifecycle labels plus the Specify and Merge projections used by Blood.
+pub fn phase_from_label(phase: str) -> Option<Phase> {
+    match phase {
+        "build" => .Some(.Build),
+        "verify" => .Some(.Verify),
+        "in_review" => .Some(.InReview),
+        "done" => .Some(.Done),
+        "specify" => .Some(.Specify),
+        "merge" => .Some(.Merge),
+        _ => .None,
+    }
+}

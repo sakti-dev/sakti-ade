@@ -565,3 +565,36 @@ Iroh probe, and Psychoscript helper were reused.
   from a database after Blood delivery, but Rust's Build service then
   failed with `store_unavailable`. In-place handback of live Mission state
   remains open.
+
+## Mission Lifecycle Parity
+
+- The Iroh Host exposes a Mission lifecycle snapshot and Resume All.
+  Resume All requeues host-interrupted work with the retained Worker
+  attempt and worktree. It records per-item progress for replay after a
+  partial failure. Paused and cancelled Workers keep their explicit
+  Resume and Retry paths.
+- Specify supports cancelling an active turn, saving against the exact
+  previous revision, and opening a read-only recovery turn tied to the
+  approved Build. The recovery runner passes the Build's revision and
+  blocked slice context to ACP without granting workspace tools.
+- Work Slice adjustment updates the delivery graph transactionally,
+  stores the retired state and attempt, and fences new claims and stale
+  Worker controls. Verify checks the active graph before starting.
+  Build approval replay returns the original graph, while the Build
+  read reflects the active slices.
+  The canonical Build route shares the delivery graph for one or more
+  Projects. Older Blood graphs with a `preparing` authorization remain
+  eligible for adjustment and Build-bound recovery.
+- The [shared Reylo migration](../../apps/host/reylo/migrations/20261226120002_blood_mission_lifecycle.sql)
+  adds the adjustment and Resume All journals. All 14 Rust Host migration
+  tests passed.
+- The [lifecycle scenario](../../apps/host-blood/tests/plan_to_delivery.py)
+  drove Cancel, Save, Build-bound recovery, and Work Slice adjustment over
+  Iroh with fake ACP and real Psychoscript. It killed the Host during
+  Build, reopened its database, verified retained edits on the resumed
+  attempt, and checked the replacement slice's file after Merge reached
+  Done. The scenario registers and approves its Mission through the
+  public routes.
+- `blood check`, all 370 Blood tests, the shared-library build, and the
+  Iroh health and unknown-request smoke passed. Both the `--lifecycle`
+  and `--recovery` Iroh scenarios reached Done.

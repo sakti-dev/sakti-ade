@@ -347,7 +347,7 @@ priv fn store_approve(path: str, mission_id: str, request: BuildRequest, supplie
         }
         let _ = tx.exec_params(
             "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
-             VALUES(?,?,?,?,'preparing')",
+             VALUES(?,?,?,?,'ready')",
             [
                 bsqlite.OwnedVal.text(candidate_id.clone()),
                 bsqlite.OwnedVal.text(mission_id.clone()),
@@ -610,7 +610,8 @@ priv fn store_current(path: str, mission_id: str) -> Option<Graph> needs { std.s
 
 priv fn graph_by_build(mut db: bsqlite.Database, build_id: str) -> Option<Graph> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
     let rows = db.query_params(
-        "SELECT graph_json FROM blood_multi_builds WHERE build_id=?",
+        "SELECT b.graph_json,a.specification FROM blood_multi_builds b
+         JOIN build_authorizations a USING(build_id) WHERE b.build_id=?",
         [bsqlite.OwnedVal.text(build_id)],
     )?
     if rows.is_empty() {
@@ -621,7 +622,14 @@ priv fn graph_by_build(mut db: bsqlite.Database, build_id: str) -> Option<Graph>
         .Ok(value) => value,
         .Err(_) => fail Error.StoreUnavailable,
     }
-    .Some(graph)
+    let original = std.json.decode<host_blood.missions.specify.RevisionContent>(text_cell(rows, 0, 1)?) ?? fail Error.StoreUnavailable
+    .Some(Graph {
+        mission_id: graph.mission_id,
+        build_id: graph.build_id,
+        revision: graph.revision,
+        projects: graph.projects,
+        slices: original.deliverables,
+    })
 }
 
 priv fn store_slices(path: str, build_id: str) -> Vec<SliceView> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
@@ -643,7 +651,7 @@ priv fn store_slices(path: str, build_id: str) -> Vec<SliceView> needs { std.sys
         let rows = tx.query_params(
             "SELECT build_id,slice_id,project_id,title,requires_json,reference_ids_json,
                     state,attempt_id,base_commit,error_code,diff_paths,diff_patch
-             FROM blood_multi_slices WHERE build_id=? ORDER BY ordinal",
+             FROM blood_multi_slices WHERE build_id=? AND error_code IS NOT 'slice_retired' ORDER BY ordinal",
             [bsqlite.OwnedVal.text(build_id.clone())],
         )?
         let views: Vec<SliceView> = []
@@ -706,7 +714,7 @@ priv fn store_claim_next(path: str, attempt_id: str, ts_ms: u64) -> Option<host_
                 fail Error.StoreUnavailable
             }
             let record = slice_record(rows, 0)?
-            if record.attempt_id != .Some(attempt_id.clone()) {
+            if record.attempt_id != .Some(attempt_id.clone()) || record.error_code == .Some("slice_retired") {
                 return .None
             }
             if attempt_state == "active" {
@@ -985,7 +993,7 @@ priv fn store_finish_worker(path: str, claim: host_blood.missions.work_slices.Cl
             fail Error.UnknownMission
         }
         let saved = slice_record(rows, 0)?
-        if saved.attempt_id != .Some(claim.attempt_id.clone()) {
+        if saved.attempt_id != .Some(claim.attempt_id.clone()) || saved.error_code == .Some("slice_retired") {
             fail Error.StaleAttempt
         }
         if saved.state == "running" {
@@ -1551,7 +1559,7 @@ pub fn control_worker(
             fail Error.StoreUnavailable
         }
         let record = slice_record(slice_rows, 0)?
-        if record.attempt_id != .Some(attempt_id.clone()) {
+        if record.attempt_id != .Some(attempt_id.clone()) || record.error_code == .Some("slice_retired") {
             fail Error.StaleAttempt
         }
         ensure_control(

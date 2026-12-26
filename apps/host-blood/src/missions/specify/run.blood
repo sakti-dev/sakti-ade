@@ -229,21 +229,66 @@ priv fn prepare_mount(db: str, data_dir: str, mission_id: str) -> MountConfig ne
     MountConfig { mounts }
 }
 
-priv fn run_agent(job: QueuedJob, turn: TurnRecord, binding: str) -> Terminal needs {
+priv fn recovery_context(path: str, job: QueuedJob) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail StoreError.Unavailable
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT r.build_id,b.revision,substr(b.specification,1,12000),b.state,r.operation_count
+         FROM leader_build_recovery r JOIN build_authorizations b USING(build_id)
+         WHERE r.turn_id=? AND b.mission_id=?",
+        [bsqlite.OwnedVal.text(job.turn_id), bsqlite.OwnedVal.text(job.mission_id)],
+    ) ?? fail StoreError.Unavailable
+    if rows.is_empty() { return .None }
+    let build = text_cell(rows, 0, 0)?
+    let revision = u64_cell(rows, 0, 1)?
+    let spec = text_cell(rows, 0, 2)?
+    let state = text_cell(rows, 0, 3)?
+    let count = u64_cell(rows, 0, 4)?
+    let blocked = db.query_params(
+        "SELECT slice_id,state,coalesce(error_code,'') FROM blood_multi_slices
+         WHERE build_id=? AND state IN ('failed','interrupted') AND error_code IS NOT 'slice_retired'
+         ORDER BY ordinal LIMIT 20",
+        [bsqlite.OwnedVal.text(build.clone())],
+    ) ?? fail StoreError.Unavailable
+    let details = ""
+    for index in 0..blocked.len() {
+        let slice = text_cell(blocked, index, 0)?
+        let status = text_cell(blocked, index, 1)?
+        let code = text_cell(blocked, index, 2)?
+        details = "${details}\n${slice}: ${status} ${code}"
+    }
+    .Some("Discuss recovery for Build ${build}, approved revision ${revision}, authorization ${state}, recorded operations ${count}. This is a read-only advisory turn.\nBlocked Work Slices:${details}\nApproved specification excerpt:\n${spec}")
+}
+
+priv layer SpecifyCancellation: host_blood.toolkits.codemode.Cancellation needs { Store } {
+    fn requested(scope: host_blood.toolkits.codemode.RunScope) -> bool {
+        let turn = Store.turn(scope.mission_id, scope.attempt_id) ?? return true
+        turn.state != .Running
+    }
+}
+
+priv fn run_agent(job: QueuedJob, turn: TurnRecord, binding: str, context: Option<str>) -> Terminal needs {
     Store, host_blood.agents.Adapter, host_blood.agents.AcpReply, host_blood.toolkits.codemode.ProviderCodeMode, std.sys.Clock
 } {
     let scope = host_blood.toolkits.codemode.RunScope { mission_id: job.mission_id.clone(), attempt_id: job.turn_id.clone() }
-    let grant = host_blood.toolkits.codemode.TurnGrant {
-        scope, tools: ["workspace.read_text", "workspace.search_text", "workspace.write_text", "specify.propose"], timeout_ms: 3000,
+    let tools: Vec<str> = if context.is_some() { [] } else {
+        ["workspace.read_text", "workspace.search_text", "workspace.write_text", "specify.propose"]
+    }
+    let grant = host_blood.toolkits.codemode.TurnGrant { scope, tools, timeout_ms: 3000 }
+    let text = match context {
+        .Some(value) => "${value}\n\nUser request:\n${turn.text}",
+        .None => turn.text.clone(),
     }
     let run_id = host_blood.agents.Adapter.start(host_blood.agents.RunRequest {
         request_id: turn.turn_id.clone(), effective_selection: job.selection.clone(),
-        text: turn.text.clone(), history: [], tool_binding: .Some(binding.clone()),
+        text, history: [], tool_binding: if context.is_some() { .None } else { .Some(binding.clone()) },
     }) ?? return .Failed { code: "harness_failed" }
     defer { host_blood.agents.Adapter.close(run_id) ?? () }
     let ledger = host_blood.agents.empty_ledger()
     let start = std.sys.Clock.now()
     loop {
+        let current = Store.turn(job.mission_id, job.turn_id) ?? return .Failed { code: "store_unavailable" }
+        if current.state != .Running { return .Cancelled }
         if std.sys.Clock.now() - start >= 30000000000u64 { return .Failed { code: "harness_timeout" } }
         let update = host_blood.agents.Adapter.next(run_id, 100) ?? return .Failed { code: "harness_failed" }
         let now_ms = host_blood.projects.onboarding.now_ms()
@@ -279,10 +324,16 @@ pub fn tick(config: RunConfig, recover: bool) -> i32 needs { std.sys.Env, std.sy
         }
         let next = next_job(config.db) ?? return -1
         let .Some(job) = next else { return 0 }
-        let turn = Store.claim(job.mission_id, job.turn_id) ?? return -1
+        let turn = match try Store.claim(job.mission_id, job.turn_id) {
+            .Ok(value) => value,
+            .Err(.StaleAttempt) => return 0,
+            .Err(_) => return -1,
+        }
         let terminal = run_job(config, job, turn)
-        let _ = Store.finish(job.mission_id, job.turn_id, terminal, host_blood.projects.onboarding.now_ms()) ?? return -1
-        1
+        match try Store.finish(job.mission_id, job.turn_id, terminal, host_blood.projects.onboarding.now_ms()) {
+            .Ok(_) | .Err(.StaleAttempt) => 1,
+            .Err(_) => -1,
+        }
     }
 }
 
@@ -291,13 +342,16 @@ priv fn run_job(config: RunConfig, job: QueuedJob, turn: TurnRecord) -> Terminal
     host_blood.projects.onboarding.Review,
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
 } {
-    let mount = prepare_mount(config.db, config.data_dir, job.mission_id) ?? return .Failed { code: "harness_failed" }
+    let context = recovery_context(config.db, job) ?? return .Failed { code: "store_unavailable" }
+    let mount = if context.is_some() { MountConfig { mounts: [] } } else {
+        prepare_mount(config.db, config.data_dir, job.mission_id) ?? return .Failed { code: "harness_failed" }
+    }
     let id = std.Uuid.v4() ?? return .Failed { code: "harness_failed" }
     provide {
         host_blood.agents.Vibe(config.program, ["acp"], config.cwd),
         TurnAccess(mount), host_blood.toolkits.workspace.Files.Host, SpecifyTools,
-        host_blood.toolkits.codemode.NoCancellation, host_blood.toolkits.codemode.ProcessRuntime(config.helper), host_blood.agents.Granted
+        SpecifyCancellation, host_blood.toolkits.codemode.ProcessRuntime(config.helper), host_blood.agents.Granted
     } {
-        run_agent(job, turn, std.Uuid.text(id))
+        run_agent(job, turn, std.Uuid.text(id), context)
     }
 }

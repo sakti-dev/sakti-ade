@@ -1,0 +1,74 @@
+namespace host_blood.missions.lifecycle
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Phase {
+    Specify,
+    Build,
+    Verify,
+    InReview,
+    Merge,
+    Done,
+}
+
+@derive(std.Json)
+pub struct Snapshot {
+    pub mission_id: str,
+    pub build_id: Option<str> = .None,
+    pub spec_revision: u64,
+    pub phase: Phase,
+    pub review_id: Option<str> = .None,
+    pub blocker: Option<str> = .None,
+    pub resume_required: bool,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ResumeRequest {
+    pub request_id: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SaveRevisionRequest {
+    pub request_id: str,
+    pub expected_revision: u64,
+    pub proposal: host_blood.missions.specify.Proposal,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CancelSpecifyRequest {
+    pub request_id: str,
+    pub turn_id: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RecoverSpecifyRequest {
+    pub request_id: str,
+    pub build_id: str,
+    pub text: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AdjustmentRequest {
+    pub request_id: str,
+    pub build_id: str,
+    pub retire: Vec<str>,
+    pub add: Vec<host_blood.missions.specify.Deliverable>,
+}
+
+@derive(std.Json)
+pub struct AdjustmentReceipt {
+    pub request_id: str,
+    pub build_id: str,
+    pub retired: Vec<str>,
+    pub added: Vec<str>,
+}
+
+pub struct AdjustmentAccepted {
+    pub receipt: AdjustmentReceipt,
+    pub replayed: bool,
+}

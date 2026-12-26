@@ -162,7 +162,7 @@ priv fn multi_review(path: str, job: host_blood.missions.delivery.ReviewJob) -> 
     host_blood.missions.delivery.Verifier, std.sys.Fs, std.sys.Clock, std.sys.Random,
 } {
     let id = std.Uuid.v4() ?? return -1
-    host_blood.missions.delivery.begin_review(path, job.graph.build_id) ?? return -1
+    if !(host_blood.missions.delivery.begin_review(path, job.graph.clone()) ?? return -1) { return 0 }
     let prepared = try host_blood.missions.delivery.Verifier.prepare(job.tips)
     let (pins, verdict): (Vec<host_blood.missions.delivery.ProjectPin>, host_blood.missions.verify.Verdict) = match prepared {
         .Ok(projects) => {

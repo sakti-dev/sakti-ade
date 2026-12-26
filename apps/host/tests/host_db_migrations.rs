@@ -248,7 +248,12 @@ async fn plan_table_ddl(db: &mut SqliteConnection, name: &str) -> String {
 /// adds.
 async fn roll_back_the_build_slice_release(db: &mut SqliteConnection) {
     sqlx::raw_sql(
-        "DROP TABLE blood_worker_permission_answers;
+        "DROP TABLE blood_lifecycle_resume_items;
+         DROP TABLE blood_lifecycle_resumes;
+         DROP TABLE blood_multi_slice_retirements;
+         DROP TABLE blood_multi_adjustments;
+         DELETE FROM __reylo_migrations WHERE name='20261226120002_blood_mission_lifecycle.sql';
+         DROP TABLE blood_worker_permission_answers;
          DROP TABLE blood_worker_permissions;
          DROP TABLE blood_multi_worker_commands;
          DROP TABLE blood_multi_worker_control;

@@ -74,12 +74,20 @@ bridge tracks the transport request IDs independently.
 - **Iroh or FFI** — run the probe's health and unknown-request smoke.
   For manual requests, use the current endpoint ID and address from a
   standalone Host. See the README's separate-process example.
+- **Transient `stream_unavailable`** — reconnect from the last event
+  sequence you consumed, with a bounded retry. Keep assertions for
+  strictly increasing sequences and the expected terminal event.
 - **ACP or helper** — check the provider reply ID, session, turn grant,
   and helper path. Distinguish provider exit, script refusal, and Host
   timeout. A timeout test should assert the child was reaped.
 - **Replay or approval** — compare the persisted turn or revision with
   the response and subscription cursor. Check that retries preserve the
   original identity and do not repeat side effects.
+- **Lifecycle gate** — rerun the scenario with a retained disposable
+  directory and read the delivery gate, authorization, and effective
+  slice rows together. An older Blood Build may have a persisted graph
+  and a `preparing` authorization. Confirm whether the failing step read
+  that state or hit a transient SQLite error during background dispatch.
 - **Cloning a WAL fixture** — after stopping the source Host, use SQLite's
   backup API when forking a scenario into parallel recovery cases. Let
   each process open its own WAL and shared-memory files.

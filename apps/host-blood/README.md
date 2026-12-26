@@ -239,6 +239,38 @@ nix develop -c env PYTHONDONTWRITEBYTECODE=1 python3 apps/host-blood/tests/plan_
   apps/host-blood/target/libhost_blood.so
 ```
 
+### Mission lifecycle
+
+With multi-Project delivery enabled, `GET /v1/missions/{id}/lifecycle`
+returns the current phase, revision, Build and review IDs, blocker, and
+whether an interrupted step needs to be resumed. The canonical Build
+request uses `request_id` and `revision` for one or more Projects.
+
+- `POST /v1/missions/{id}/resume-all` takes a `request_id` and
+  resumes work interrupted by Host shutdown. An explicitly paused or
+  cancelled Worker still needs its individual command.
+- `POST /v1/missions/{id}/work-slices/adjust` takes `request_id`,
+  `build_id`, `retire` (slice IDs), and `add` (deliverables). It
+  changes the active graph while retaining the retired attempt records.
+- `POST /v1/missions/{id}/turns/cancel` takes `request_id` and the
+  `turn_id` returned by Specify. It preserves committed text and discards
+  the pending proposal.
+- `PUT /v1/missions/{id}/specification` takes `request_id`,
+  `expected_revision`, and `proposal`. Approve the saved revision before
+  authorizing Build.
+- `POST /v1/missions/{id}/turns` with `recovery_build_id` starts an
+  advisory conversation against a blocked Build's approved revision. The
+  turn receives bounded Build context and has no tool grant.
+
+Exercise the public lifecycle commands and a kill-and-reopen of the Iroh
+Host using disposable Git repositories and fake ACP:
+
+```sh
+nix develop -c env PYTHONDONTWRITEBYTECODE=1 python3 apps/host-blood/tests/plan_to_delivery.py \
+  --lifecycle target/debug/sakti-host target/debug/sakti-iroh-spike \
+  apps/host-blood/target/libhost_blood.so
+```
+
 ### Confined Worker runtime
 
 Multi-Project Build can use a separately configured ACP executable for

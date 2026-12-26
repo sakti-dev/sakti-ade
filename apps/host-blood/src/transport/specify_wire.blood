@@ -14,11 +14,12 @@ pub const SPECIFY_TEXT_LIMIT: u64 = 8192
 
 /// One committed Specify turn.
 ///
-/// The reference `MissionTurn` also carries `turn_id`, `origin`, `selection`, and
-/// `activity`; this slice identifies a turn by its stable `request_id` and the
-/// contract carries none of the others (see the narrowing notes below).
+/// SQLite-backed replies include the Host `turn_id` for cancellation and the
+/// stable `request_id` for replay.
 @derive(std.Json)
 priv struct SpecifyWireTurn {
+    @std.Json(omit_empty)
+    pub turn_id: Option<str> = .None,
     pub request_id: str,
     pub user_text: str,
     pub assistant_text: str,
@@ -54,8 +55,8 @@ priv struct SpecifyWireSpecification {
 
 /// The `POST /v1/missions/{id}/turns` body.
 ///
-/// `recovery_build_id` is decoded so the reference body cannot be silently half-read; this
-/// slice has no Build preparation to retry and refuses it instead of dropping it.
+/// The Iroh runtime dispatches requests carrying `recovery_build_id` to the
+/// Build-bound recovery runner.
 @derive(std.Json)
 priv struct SpecifyWireTurnRequest {
     pub request_id: str,
@@ -138,6 +139,7 @@ priv fn specify_before(path: str) -> (bool, Option<u64>) {
 
 priv fn specify_wire_turn(turn: host_blood.missions.specify.Turn) -> SpecifyWireTurn {
     SpecifyWireTurn {
+        turn_id: turn.turn_id.clone(),
         request_id: turn.request_id.clone(),
         user_text: turn.text.clone(),
         assistant_text: turn.assistant_text.clone(),
@@ -294,17 +296,14 @@ pub fn specify_activity_read(method: str, path: str) -> str needs { host_blood.m
 
 // Narrower behavior in this slice, for the integration owner and the parity harness:
 //
-// - Turn identity is `request_id`. The contract `Turn` has no Host `turn_id`, `origin`,
-//   `selection`, or `activity`, so those reference fields are absent rather than invented.
-// - `POST .../turns` refuses `recovery_build_id` with `422 recovery_unsupported`; there is no
-//   Build preparation to retry until a later slice. `POST .../turns/cancel` is not served:
-//   the contract has no cancel operation.
+// - The turn view omits the reference `origin`, `selection`, and `activity` fields.
+// - Build-bound recovery, cancellation, and revision save are dispatched
+//   alongside these wire projections in the Iroh runtime.
 // - `GET .../conversation` has no `conversation_id` or `default_selection`; `cursor` is added.
 // - Approval carries `revision` only. Replay is by revision, not by an operation `request_id`,
 //   and a stale approval answers `409 stale_revision` without the current specification body.
-// - Revision save (`PUT .../specification`), reference preview, referenced revisions, and
-//   orchestration submission are not served here; a proposal is saved by the turn runner
-//   through `Specify.propose`, not by a client route.
+// - Reference preview, referenced revisions, and orchestration submission
+//   are outside this projection.
 // - The specification body repeats the confirmed revision as `approved_revision` and keeps
 //   `current.confirmed`; the review itself is the exact saved revision.
 // - The activity page size is [[ACTIVITY_PAGE_LIMIT]] and only `?before=` is honored.

@@ -1,0 +1,5 @@
+namespace host_blood.missions.delivery
+
+pub fn preserves_dependency(retired: bool, inherited: bool) -> bool {
+    (retired || inherited)
+}

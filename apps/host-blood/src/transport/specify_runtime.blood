@@ -24,6 +24,13 @@ priv fn specify_request(route: IrohRoute, text: str) -> str needs { std.sys.Env,
         if route.method != "POST" { return iroh_error(405, "method_not_allowed") }
         if route.path.ends_with("/turns") {
             let input = std.json.decode<SpecifyTurnEnvelope>(text) ?? return iroh_error(400, "invalid_request")
+            if input.body.recovery_build_id is .Some(build_id) {
+                if input.body.selection.is_some() { return iroh_error(400, "invalid_request") }
+                let mission = specify_mission_id(route.path, "turns") ?? return iroh_error(404, "unknown_request")
+                return specify_recovery_reply(path, mission, host_blood.missions.lifecycle.RecoverSpecifyRequest {
+                    request_id: input.body.request_id.clone(), build_id: build_id.clone(), text: input.body.text.clone(),
+                })
+            }
             return specify_turn_wire(route.method, route.path, std.json.encode(input.body))
         }
         let input = std.json.decode<SpecifyApprovalEnvelope>(text) ?? return iroh_error(400, "invalid_request")

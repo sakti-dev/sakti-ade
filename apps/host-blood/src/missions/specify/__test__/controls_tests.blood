@@ -1,0 +1,525 @@
+namespace host_blood.missions.specify
+
+priv const CT_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const CT_MISSION_B: str = "12111111-1111-4111-8111-111111111111"
+priv const CT_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const CT_REQUEST_1: str = "22222222-2222-4222-8222-222222222222"
+priv const CT_TURN_1: str = "33333333-3333-4333-8333-333333333333"
+priv const CT_REQUEST_2: str = "44444444-4444-4444-8444-444444444444"
+priv const CT_TURN_2: str = "55555555-5555-4555-8555-555555555555"
+priv const CT_CONFIRM_1: str = "66666666-6666-4666-8666-666666666666"
+priv const CT_CONFIRM_2: str = "77777777-7777-4777-8777-777777777777"
+priv const CT_SAVE_1: str = "88888888-8888-4888-8888-888888888888"
+priv const CT_CANCEL_1: str = "99999999-9999-4999-8999-999999999999"
+priv const CT_CANCEL_2: str = "9a999999-9999-4999-8999-999999999999"
+priv const CT_BUILD: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const CT_RECOVER_1: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const CT_RECOVER_2: str = "cdcccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const CT_RECOVER_3: str = "cecccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const CT_RECOVER_4: str = "cfcccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const CT_RECOVER_5: str = "d0cccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const CT_BUILD_OP: str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+
+priv const CT_SCHEMA: str = """
+CREATE TABLE mission_proposals (
+    sequence INTEGER PRIMARY KEY,
+    proposal_id TEXT UNIQUE NOT NULL,
+    origin_id TEXT UNIQUE NOT NULL,
+    current_revision INTEGER NOT NULL
+);
+CREATE TABLE mission_revisions (
+    proposal_id TEXT NOT NULL REFERENCES mission_proposals(proposal_id),
+    revision INTEGER NOT NULL,
+    draft_json TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    PRIMARY KEY(proposal_id, revision)
+);
+CREATE TABLE mission_approvals (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT UNIQUE NOT NULL,
+    proposal_id TEXT UNIQUE NOT NULL,
+    revision INTEGER NOT NULL,
+    conversation_id TEXT UNIQUE NOT NULL,
+    brief_json TEXT NOT NULL,
+    selection_json TEXT NOT NULL,
+    FOREIGN KEY(proposal_id, revision) REFERENCES mission_revisions(proposal_id, revision)
+);
+CREATE TABLE mission_members (
+    mission_id TEXT NOT NULL REFERENCES mission_approvals(mission_id),
+    ordinal INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    project_json TEXT NOT NULL,
+    PRIMARY KEY(mission_id, ordinal),
+    UNIQUE(mission_id, project_id)
+);
+CREATE TABLE mission_delivery_gate (
+ mission_id TEXT PRIMARY KEY NOT NULL REFERENCES mission_approvals(mission_id),
+ spec_revision INTEGER NOT NULL CHECK(spec_revision BETWEEN 1 AND 4294967295),
+ approved_revision INTEGER CHECK(approved_revision BETWEEN 1 AND spec_revision),
+ build_id TEXT UNIQUE
+);
+CREATE TABLE specify_turns(
+ seq INTEGER PRIMARY KEY,
+ turn_id TEXT UNIQUE NOT NULL,
+ mission_id TEXT NOT NULL REFERENCES mission_approvals(mission_id),
+ request_id TEXT UNIQUE NOT NULL,
+ prompt TEXT NOT NULL CHECK(length(CAST(prompt AS BLOB)) BETWEEN 1 AND 8192),
+ selection TEXT NOT NULL,
+ revision_at_submit INTEGER NOT NULL,
+ state TEXT NOT NULL CHECK(state IN ('queued','running','completed','failed','cancelled','interrupted')),
+ reply TEXT NOT NULL DEFAULT '' CHECK(length(CAST(reply AS BLOB)) <= 32768),
+ error TEXT,
+ cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0,1)),
+ dispatch_evidence TEXT CHECK(dispatch_evidence IN ('not_dispatched','dispatched')),
+ CHECK((state IN ('queued','running','completed')) = (error IS NULL)),
+ CHECK(state != 'cancelled' OR error = 'user_cancelled'),
+ CHECK(state != 'interrupted' OR error = 'host_interrupted')
+);
+CREATE TABLE specify_revisions(
+ mission_id TEXT NOT NULL REFERENCES mission_approvals(mission_id),
+ revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 4294967295),
+ origin TEXT NOT NULL CHECK(origin IN ('leader','user')),
+ source_turn_id TEXT UNIQUE REFERENCES specify_turns(turn_id),
+ content TEXT NOT NULL CHECK(length(CAST(content AS BLOB)) <= 65536),
+ PRIMARY KEY(mission_id, revision),
+ CHECK((origin='leader')=(source_turn_id IS NOT NULL))
+);
+CREATE TABLE specify_approvals(
+ mission_id TEXT NOT NULL,
+ revision INTEGER NOT NULL,
+ PRIMARY KEY(mission_id,revision),
+ FOREIGN KEY(mission_id,revision) REFERENCES specify_revisions(mission_id,revision)
+);
+CREATE TABLE specify_operations(
+ request_id TEXT PRIMARY KEY NOT NULL,
+ mission_id TEXT NOT NULL REFERENCES mission_approvals(mission_id),
+ kind TEXT NOT NULL CHECK(kind IN ('turn','cancel','save','approve')),
+ payload TEXT NOT NULL,
+ result_key TEXT NOT NULL
+);
+CREATE TABLE chat_stream_events(
+    scope TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    turn TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    envelope TEXT NOT NULL,
+    PRIMARY KEY(scope,conversation,seq)
+);
+CREATE TABLE build_authorizations (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    mission_id TEXT NOT NULL UNIQUE REFERENCES mission_delivery_gate(mission_id),
+    revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 4294967295),
+    specification TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('preparing','ready','failed','interrupted')),
+    error TEXT,
+    CHECK ((state IN ('failed','interrupted')) = (error IS NOT NULL))
+);
+CREATE TABLE build_operations (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    build_id TEXT NOT NULL REFERENCES build_authorizations(build_id),
+    kind TEXT NOT NULL CHECK (kind IN ('approve','retry')),
+    payload TEXT NOT NULL
+);
+CREATE TABLE lifecycle_state (
+    build_id TEXT PRIMARY KEY REFERENCES build_authorizations(build_id),
+    phase TEXT NOT NULL CHECK(phase IN ('build','verify','in_review','done')),
+    round INTEGER NOT NULL CHECK(round BETWEEN 1 AND 4294967295),
+    version INTEGER NOT NULL CHECK(version >= 1),
+    review_id TEXT,
+    resume_required INTEGER NOT NULL DEFAULT 0 CHECK(resume_required IN (0,1)),
+    blocker TEXT
+);
+CREATE TABLE leader_build_recovery (
+    turn_id TEXT PRIMARY KEY REFERENCES specify_turns(turn_id),
+    build_id TEXT NOT NULL REFERENCES build_authorizations(build_id),
+    operation_count INTEGER NOT NULL
+);
+"""
+
+priv fn ct_create(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(CT_SCHEMA)?
+}
+
+priv fn ct_seed_mission(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    ct_seed_named_mission(path, CT_MISSION, "p-ct", "o-ct", "conversation-ct")?
+}
+
+priv fn ct_seed_named_mission(path: str, mission_id: str, proposal_id: str, origin_id: str, conversation: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params("INSERT INTO mission_proposals (proposal_id, origin_id, current_revision) VALUES (?, ?, 1)", [
+        bsqlite.OwnedVal.text(proposal_id.clone()),
+        bsqlite.OwnedVal.text(origin_id),
+    ])?
+    let _ = db.exec_params("INSERT INTO mission_revisions (proposal_id, revision, draft_json, evidence_json) VALUES (?, 1, '{}', '{}')", [
+        bsqlite.OwnedVal.text(proposal_id.clone()),
+    ])?
+    let _ = db.exec_params("INSERT INTO mission_approvals (mission_id, proposal_id, revision, conversation_id, brief_json, selection_json) VALUES (?, ?, 1, ?, '{}', '{}')", [
+        bsqlite.OwnedVal.text(mission_id.clone()),
+        bsqlite.OwnedVal.text(proposal_id),
+        bsqlite.OwnedVal.text(conversation),
+    ])?
+    let _ = db.exec_params("INSERT INTO mission_members (mission_id, ordinal, project_id, project_json) VALUES (?, 0, ?, '{}')", [
+        bsqlite.OwnedVal.text(mission_id),
+        bsqlite.OwnedVal.text(CT_PROJECT),
+    ])?
+}
+
+priv fn ct_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn ct_query_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() { return .None }
+    let .Some(cell) = rows.cell(0, 0) else { return .None }
+    match cell.as_str() {
+        .Some(text) => .Some(text.clone()),
+        .None => .None,
+    }
+}
+
+priv fn ct_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn ct_proposal(markdown: str) -> Proposal {
+    Proposal {
+        markdown: markdown.clone(),
+        projects: [CT_PROJECT],
+        deliverables: [Deliverable {
+            id: "result-a",
+            title: "Result",
+            project_id: CT_PROJECT,
+            r#requires: [],
+            reference_ids: [],
+        }],
+    }
+}
+
+priv fn ct_start(path: str, request_id: str, turn_id: str, text: str, revision: u64) -> AcceptOutcome needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    provide { Store.Sqlite(path) } {
+        Store.start(CT_MISSION, request_id, turn_id, text, "{}", revision, 1_700_000_000_000)?
+    }
+}
+
+priv fn ct_publish_revision(path: str) -> Review needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let _ = ct_start(path, CT_REQUEST_1, CT_TURN_1, "draft", 0)?
+    let _ = provide { Store.Sqlite(path) } { Store.claim(CT_MISSION, CT_TURN_1)? }
+    let _ = provide { Store.Sqlite(path) } { Store.propose(CT_MISSION, CT_TURN_1, ct_proposal("Revision one"), 10)? }
+    let _ = provide { Store.Sqlite(path) } { Store.finish(CT_MISSION, CT_TURN_1, Terminal.Completed, 20)? }
+    let saved = provide { Store.Sqlite(path) } { Store.review(CT_MISSION)? }
+    let .Some(review) = saved else { fail StoreError.Unavailable }
+    review
+}
+
+test "cancelling a running turn drops its staged proposal, keeps partial text, and fences late publish" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("specify-controls-cancel")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ct_create(path)?
+        ct_seed_mission(path)?
+        let _ = ct_start(path, CT_REQUEST_1, CT_TURN_1, "draft", 0)?
+        let _ = provide { Store.Sqlite(path) } { Store.claim(CT_MISSION, CT_TURN_1)? }
+        provide { Store.Sqlite(path) } {
+            Store.append(CT_MISSION, CT_TURN_1, "partial ", 10)?
+            Store.propose(CT_MISSION, CT_TURN_1, ct_proposal("Pending body"), 20)?
+        }
+        assert ct_query_int(path, "SELECT count(*) FROM specify_operations WHERE request_id='${CT_TURN_1}' AND result_key='pending'")? == 1
+        let cancel = host_blood.missions.lifecycle.CancelSpecifyRequest {
+            request_id: CT_CANCEL_1,
+            turn_id: CT_TURN_1,
+        }
+        assert cancel_turn(path, CT_MISSION, cancel.clone(), 30)?
+        let cancelled = provide { Store.Sqlite(path) } { Store.turn(CT_MISSION, CT_TURN_1)? }
+        assert cancelled.state == TurnState.Cancelled
+        assert cancelled.assistant_text == "partial "
+        assert cancelled.error_code == .Some("user_cancelled")
+        assert cancelled.text == "draft"
+        assert ct_query_int(path, "SELECT cancel_requested FROM specify_turns WHERE turn_id='${CT_TURN_1}'")? == 1
+        assert ct_query_int(path, "SELECT count(*) FROM specify_operations WHERE request_id='${CT_TURN_1}' AND result_key='pending'")? == 0
+        assert ct_query_int(path, "SELECT count(*) FROM specify_revisions")? == 0
+        match provide { Store.Sqlite(path) } { Store.review(CT_MISSION)? } {
+            .None => {},
+            .Some(_) => assert false,
+        }
+        assert ct_query_int(path, "SELECT count(*) FROM chat_stream_events")? == 3
+        assert !cancel_turn(path, CT_MISSION, cancel, 40)?
+        assert ct_query_int(path, "SELECT count(*) FROM chat_stream_events")? == 3
+        assert ct_query_int(path, "SELECT count(*) FROM specify_operations WHERE request_id='${CT_CANCEL_1}'")? == 1
+
+        let late_propose = try {
+            provide { Store.Sqlite(path) } { Store.propose(CT_MISSION, CT_TURN_1, ct_proposal("Late body"), 50)? }
+            false
+        } catch { StoreError.StaleAttempt => true, _ => ? }
+        assert late_propose
+        let late_append = try {
+            provide { Store.Sqlite(path) } { Store.append(CT_MISSION, CT_TURN_1, "late", 60)? }
+            false
+        } catch { StoreError.StaleAttempt => true, _ => ? }
+        assert late_append
+        let late_finish = try {
+            provide { Store.Sqlite(path) } { Store.finish(CT_MISSION, CT_TURN_1, Terminal.Completed, 70)? }
+            false
+        } catch { StoreError.StaleAttempt => true, _ => ? }
+        assert late_finish
+        assert ct_query_int(path, "SELECT count(*) FROM specify_revisions")? == 0
+        match provide { Store.Sqlite(path) } { Store.review(CT_MISSION)? } {
+            .None => {},
+            .Some(_) => assert false,
+        }
+        let other_cancel = try {
+            cancel_turn(path, CT_MISSION, host_blood.missions.lifecycle.CancelSpecifyRequest {
+                request_id: CT_CANCEL_2,
+                turn_id: CT_TURN_1,
+            }, 80)?
+            false
+        } catch { StoreError.StaleAttempt => true, _ => ? }
+        assert other_cancel
+
+        let _ = ct_start(path, CT_REQUEST_2, CT_TURN_2, "queued draft", 0)?
+        let queued = cancel_turn(path, CT_MISSION, host_blood.missions.lifecycle.CancelSpecifyRequest {
+            request_id: CT_CANCEL_2,
+            turn_id: CT_TURN_2,
+        }, 90)?
+        assert queued
+        assert ct_query_text(path, "SELECT state FROM specify_turns WHERE turn_id='${CT_TURN_2}'")? == .Some("cancelled")
+        assert ct_query_text(path, "SELECT dispatch_evidence FROM specify_turns WHERE turn_id='${CT_TURN_2}'")? == .Some("not_dispatched")
+    }
+}
+
+test "saving a revision replays its reply, validates input, freezes after Build authorization, and makes an old approval stale" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("specify-controls-save")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ct_create(path)?
+        ct_seed_mission(path)?
+        let _ = ct_publish_revision(path)?
+        let approved = provide { Store.Sqlite(path) } { Store.confirm(CT_MISSION, CT_CONFIRM_1, 1, 30)? }
+        assert approved.confirmed
+        assert ct_query_int(path, "SELECT approved_revision FROM mission_delivery_gate")? == 1
+
+        let save = host_blood.missions.lifecycle.SaveRevisionRequest {
+            request_id: CT_SAVE_1,
+            expected_revision: 1,
+            proposal: ct_proposal("Revision two"),
+        }
+        let saved = save_revision(path, CT_MISSION, save.clone(), 40)?
+        assert saved.revision == 2
+        assert saved.proposal.markdown == "Revision two"
+        assert !saved.confirmed
+        assert ct_query_int(path, "SELECT spec_revision FROM mission_delivery_gate")? == 2
+        assert ct_query_int(path, "SELECT approved_revision FROM mission_delivery_gate")? == 1
+        assert ct_query_int(path, "SELECT count(*) FROM specify_revisions")? == 2
+        assert ct_query_int(path, "SELECT count(*) FROM specify_revisions WHERE origin='user' AND source_turn_id IS NULL")? == 1
+        assert ct_query_int(path, "SELECT count(*) FROM specify_operations WHERE kind='save' AND request_id='${CT_SAVE_1}'")? == 1
+
+        let replay = save_revision(path, CT_MISSION, save.clone(), 50)?
+        assert replay.revision == 2
+        assert replay.proposal.markdown == "Revision two"
+        assert !replay.confirmed
+        assert ct_query_int(path, "SELECT count(*) FROM specify_revisions")? == 2
+
+        let conflict = try {
+            save_revision(path, CT_MISSION, host_blood.missions.lifecycle.SaveRevisionRequest {
+                request_id: CT_SAVE_1,
+                expected_revision: 1,
+                proposal: ct_proposal("Changed body"),
+            }, 60)?
+            false
+        } catch { StoreError.RequestIdConflict => true, _ => ? }
+        assert conflict
+
+        let stale_save = try {
+            save_revision(path, CT_MISSION, host_blood.missions.lifecycle.SaveRevisionRequest {
+                request_id: CT_REQUEST_2,
+                expected_revision: 1,
+                proposal: ct_proposal("Stale expected"),
+            }, 70)?
+            false
+        } catch { StoreError.StaleRevision => true, _ => ? }
+        assert stale_save
+
+        let invalid = try {
+            save_revision(path, CT_MISSION, host_blood.missions.lifecycle.SaveRevisionRequest {
+                request_id: CT_REQUEST_2,
+                expected_revision: 2,
+                proposal: Proposal { markdown: "Body", projects: [CT_PROJECT], deliverables: [] },
+            }, 80)?
+            false
+        } catch { StoreError.InvalidRequest => true, _ => ? }
+        assert invalid
+        assert ct_query_int(path, "SELECT count(*) FROM specify_revisions")? == 2
+
+        let stale_approval = try {
+            provide { Store.Sqlite(path) } { Store.confirm(CT_MISSION, CT_CONFIRM_2, 1, 90)? }
+            false
+        } catch { StoreError.StaleRevision => true, _ => ? }
+        assert stale_approval
+        let confirmed = provide { Store.Sqlite(path) } { Store.confirm(CT_MISSION, CT_CONFIRM_2, 2, 100)? }
+        assert confirmed.confirmed
+        assert ct_query_int(path, "SELECT approved_revision FROM mission_delivery_gate")? == 2
+
+        let _ = ct_seed_named_mission(path, CT_MISSION_B, "p-ct-b", "o-ct-b", "conversation-ct-b")?
+        let other_mission = try {
+            save_revision(path, CT_MISSION_B, save, 110)?
+            false
+        } catch { StoreError.RequestIdConflict => true, _ => ? }
+        assert other_mission
+
+        ct_exec(path, "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,error) VALUES('${CT_BUILD}','${CT_MISSION}',2,'{}','ready',NULL); UPDATE mission_delivery_gate SET build_id='${CT_BUILD}' WHERE mission_id='${CT_MISSION}'")?
+        let frozen = try {
+            save_revision(path, CT_MISSION, host_blood.missions.lifecycle.SaveRevisionRequest {
+                request_id: CT_RECOVER_1,
+                expected_revision: 2,
+                proposal: ct_proposal("After Build"),
+            }, 120)?
+            false
+        } catch { StoreError.WrongPhase => true, _ => ? }
+        assert frozen
+        assert ct_query_int(path, "SELECT spec_revision FROM mission_delivery_gate")? == 2
+        assert ct_query_int(path, "SELECT count(*) FROM specify_revisions")? == 2
+    }
+}
+
+test "Build recovery requires the current failed Build and never revises, retries, or broadens it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("specify-controls-recover")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ct_create(path)?
+        ct_seed_mission(path)?
+        let _ = ct_publish_revision(path)?
+        let _ = provide { Store.Sqlite(path) } { Store.confirm(CT_MISSION, CT_CONFIRM_1, 1, 30)? }
+        ct_exec(path, "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,error) VALUES('${CT_BUILD}','${CT_MISSION}',1,'{}','failed','base_unavailable'); UPDATE mission_delivery_gate SET build_id='${CT_BUILD}' WHERE mission_id='${CT_MISSION}'; INSERT INTO build_operations(request_id,build_id,kind,payload) VALUES('${CT_BUILD_OP}','${CT_BUILD}','approve','{}')")?
+
+        let events_before = ct_query_int(path, "SELECT count(*) FROM chat_stream_events")?
+        let request = host_blood.missions.lifecycle.RecoverSpecifyRequest {
+            request_id: CT_RECOVER_1,
+            build_id: CT_BUILD,
+            text: "Inspect the failed Build state and continue from durable evidence.",
+        }
+        let turn = recover_for_build(path, CT_MISSION, request.clone(), 40)?
+        assert turn.request_id == CT_RECOVER_1
+        assert turn.text == request.text
+        assert turn.state == TurnState.Queued
+        assert turn.revision == 1
+        assert turn.turn_id.len() == 36
+        assert ct_query_text(path, "SELECT build_id FROM leader_build_recovery WHERE turn_id='${turn.turn_id}'")? == .Some(CT_BUILD)
+        assert ct_query_int(path, "SELECT operation_count FROM leader_build_recovery WHERE turn_id='${turn.turn_id}'")? == 1
+        assert ct_query_int(path, "SELECT spec_revision FROM mission_delivery_gate")? == 1
+        assert ct_query_int(path, "SELECT approved_revision FROM mission_delivery_gate")? == 1
+        assert ct_query_text(path, "SELECT build_id FROM mission_delivery_gate")? == .Some(CT_BUILD)
+        assert ct_query_int(path, "SELECT count(*) FROM specify_revisions")? == 1
+        assert ct_query_int(path, "SELECT count(*) FROM build_operations")? == 1
+        assert ct_query_int(path, "SELECT count(*) FROM chat_stream_events")? == events_before + 1
+
+        let replay = recover_for_build(path, CT_MISSION, request.clone(), 50)?
+        assert replay.turn_id == turn.turn_id
+        assert ct_query_int(path, "SELECT count(*) FROM specify_turns WHERE request_id='${CT_RECOVER_1}'")? == 1
+        assert ct_query_int(path, "SELECT count(*) FROM leader_build_recovery")? == 1
+        assert ct_query_int(path, "SELECT count(*) FROM chat_stream_events")? == events_before + 1
+        assert ct_query_int(path, "SELECT count(*) FROM build_operations")? == 1
+
+        let conflict = try {
+            recover_for_build(path, CT_MISSION, host_blood.missions.lifecycle.RecoverSpecifyRequest {
+                request_id: CT_RECOVER_1,
+                build_id: CT_BUILD,
+                text: "Changed payload under the same request.",
+            }, 60)?
+            false
+        } catch { StoreError.RequestIdConflict => true, _ => ? }
+        assert conflict
+
+        let busy = try {
+            recover_for_build(path, CT_MISSION, host_blood.missions.lifecycle.RecoverSpecifyRequest {
+                request_id: CT_RECOVER_2,
+                build_id: CT_BUILD,
+                text: "Second recovery while first is active.",
+            }, 70)?
+            false
+        } catch { StoreError.Busy => true, _ => ? }
+        assert busy
+
+        let cancel = cancel_turn(path, CT_MISSION, host_blood.missions.lifecycle.CancelSpecifyRequest {
+            request_id: CT_CANCEL_1,
+            turn_id: turn.turn_id.clone(),
+        }, 80)?
+        assert cancel
+        let missing_build = try {
+            recover_for_build(path, CT_MISSION, host_blood.missions.lifecycle.RecoverSpecifyRequest {
+                request_id: CT_RECOVER_3,
+                build_id: CT_MISSION_B,
+                text: "Unknown Build must not open recovery.",
+            }, 90)?
+            false
+        } catch { StoreError.StaleRevision => true, _ => ? }
+        assert missing_build
+
+        ct_exec(path, "UPDATE build_authorizations SET state='ready',error=NULL WHERE build_id='${CT_BUILD}'")?
+        let ready_build = try {
+            recover_for_build(path, CT_MISSION, host_blood.missions.lifecycle.RecoverSpecifyRequest {
+                request_id: CT_RECOVER_3,
+                build_id: CT_BUILD,
+                text: "A ready Build is not recoverable.",
+            }, 100)?
+            false
+        } catch { StoreError.StaleRevision => true, _ => ? }
+        assert ready_build
+
+        ct_exec(path, "UPDATE build_authorizations SET state='failed',error='base_unavailable' WHERE build_id='${CT_BUILD}'; INSERT INTO lifecycle_state(build_id,phase,round,version,resume_required) VALUES('${CT_BUILD}','verify',1,1,0)")?
+        let verify_phase = try {
+            recover_for_build(path, CT_MISSION, host_blood.missions.lifecycle.RecoverSpecifyRequest {
+                request_id: CT_RECOVER_4,
+                build_id: CT_BUILD,
+                text: "A Verify Build is not in Build recovery.",
+            }, 110)?
+            false
+        } catch { StoreError.StaleRevision => true, _ => ? }
+        assert verify_phase
+
+        let oversized: str = ""
+        for _ in 0..8193u64 {
+            oversized.push("x")
+        }
+        let too_large = try {
+            recover_for_build(path, CT_MISSION, host_blood.missions.lifecycle.RecoverSpecifyRequest {
+                request_id: CT_RECOVER_5,
+                build_id: CT_BUILD,
+                text: oversized,
+            }, 120)?
+            false
+        } catch { StoreError.InvalidRequest => true, _ => ? }
+        assert too_large
+        let blank = try {
+            recover_for_build(path, CT_MISSION, host_blood.missions.lifecycle.RecoverSpecifyRequest {
+                request_id: CT_RECOVER_5,
+                build_id: CT_BUILD,
+                text: "  \n",
+            }, 130)?
+            false
+        } catch { StoreError.InvalidRequest => true, _ => ? }
+        assert blank
+
+        let _ = ct_seed_named_mission(path, CT_MISSION_B, "p-ct-b", "o-ct-b", "conversation-ct-b")?
+        let other_mission = try {
+            recover_for_build(path, CT_MISSION_B, request, 140)?
+            false
+        } catch { StoreError.RequestIdConflict => true, _ => ? }
+        assert other_mission
+        assert ct_query_int(path, "SELECT count(*) FROM specify_turns")? == 2
+    }
+}

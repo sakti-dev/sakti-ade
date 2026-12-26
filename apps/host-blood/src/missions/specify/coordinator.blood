@@ -60,7 +60,7 @@ pub fn public_error(error: StoreError) -> Error {
     }
 }
 
-priv fn public_turn(turn: TurnRecord) -> Turn {
+pub fn public_turn(turn: TurnRecord) -> Turn {
     let status = match turn.state {
         .Queued => TurnStatus.Queued,
         .Running => TurnStatus.Running,
@@ -70,6 +70,7 @@ priv fn public_turn(turn: TurnRecord) -> Turn {
         .Cancelled => TurnStatus.Interrupted,
     }
     Turn {
+        turn_id: .Some(turn.turn_id.clone()),
         request_id: turn.request_id.clone(), text: turn.text.clone(), assistant_text: turn.assistant_text.clone(),
         status, error_code: turn.error_code.clone(),
     }

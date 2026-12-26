@@ -20,7 +20,7 @@ pub fn next_review(path: str) -> Option<ReviewJob> needs { std.sys.Fs, std.sys.C
          JOIN build_authorizations a USING(build_id)
          LEFT JOIN blood_multi_reviews r USING(build_id)
          WHERE (r.build_id IS NULL OR r.phase='retry')
-            AND b.build_id NOT IN (SELECT build_id FROM blood_multi_slices WHERE state!='integrated')
+            AND b.build_id NOT IN (SELECT build_id FROM blood_multi_slices WHERE state!='integrated' AND error_code IS NOT 'slice_retired')
          ORDER BY b.sequence LIMIT 1",
     ) ?? fail Error.StoreUnavailable
     if ready.is_empty() { return .None }
@@ -49,12 +49,19 @@ pub fn next_review(path: str) -> Option<ReviewJob> needs { std.sys.Fs, std.sys.C
     .Some(ReviewJob { graph, specification, tips })
 }
 
-pub fn begin_review(path: str, build_id: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { Error } {
-    review_write(path,
-        "INSERT INTO blood_multi_reviews(build_id,phase) VALUES(?,'verifying')
+pub fn begin_review(path: str, graph: Graph) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let changed = db.exec_params(
+        "INSERT INTO blood_multi_reviews(build_id,phase)
+         SELECT build_id,'verifying' FROM blood_multi_builds b
+         WHERE b.build_id=? AND b.graph_json=?
+           AND NOT EXISTS(SELECT 1 FROM blood_multi_slices s WHERE s.build_id=b.build_id
+               AND s.state!='integrated' AND s.error_code IS NOT 'slice_retired')
          ON CONFLICT(build_id) DO UPDATE SET phase='verifying',review_json=NULL WHERE phase='retry'",
-        [bsqlite.OwnedVal.text(build_id)],
-    )?
+        [bsqlite.OwnedVal.text(graph.build_id), bsqlite.OwnedVal.text(std.json.encode(graph))],
+    ) ?? fail Error.StoreUnavailable
+    changed == 1
 }
 
 pub fn save_review(path: str, review: Review) -> () needs { std.sys.Fs, std.sys.Clock } fails { Error } {

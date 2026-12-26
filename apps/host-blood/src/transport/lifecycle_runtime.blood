@@ -1,0 +1,95 @@
+namespace host_blood
+
+@derive(std.Json)
+priv struct ResumeAllEnvelope {
+    pub body: host_blood.missions.lifecycle.ResumeRequest,
+}
+
+@derive(std.Json)
+priv struct AdjustmentEnvelope {
+    pub body: host_blood.missions.lifecycle.AdjustmentRequest,
+}
+
+@derive(std.Json)
+priv struct SpecifyCancelEnvelope {
+    pub body: host_blood.missions.lifecycle.CancelSpecifyRequest,
+}
+
+@derive(std.Json)
+priv struct SpecifySaveEnvelope {
+    pub body: host_blood.missions.lifecycle.SaveRevisionRequest,
+}
+
+@derive(std.Json)
+priv struct SpecifyRecoveryEnvelope {
+    pub body: host_blood.missions.lifecycle.RecoverSpecifyRequest,
+}
+
+priv fn lifecycle_route(route: IrohRoute, text: str) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    let parts = route.path.split("/")
+    if parts.len() < 5 || parts[1] != "v1" || parts[2] != "missions" { return .None }
+    let mission = parts[3]
+    if multi_enabled() && parts.len() == 5 && parts[4] == "lifecycle" {
+        if route.method != "GET" { return .Some(iroh_error(405, "method_not_allowed")) }
+        let path = build_db() ?? return .Some(iroh_error(503, "store_unavailable"))
+        let value = host_blood.missions.lifecycle.snapshot(path, mission) catch {
+            error => return .Some(multi_error(error)),
+        }
+        return .Some(iroh_reply(200, value))
+    }
+    if multi_enabled() && parts.len() == 5 && parts[4] == "resume-all" {
+        if route.method != "POST" { return .Some(iroh_error(405, "method_not_allowed")) }
+        let path = build_db() ?? return .Some(iroh_error(503, "store_unavailable"))
+        let input = std.json.decode<ResumeAllEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
+        let ack = host_blood.missions.delivery.RecoveryAck { request_id: input.body.request_id.clone() }
+        let fresh = host_blood.missions.lifecycle.resume_all(path, mission, input.body, host_blood.projects.onboarding.now_ms()) catch {
+            error => return .Some(multi_error(error)),
+        }
+        return .Some(iroh_reply(if fresh { 202 } else { 200 }, ack))
+    }
+    if multi_enabled() && parts.len() == 6 && parts[4] == "work-slices" && parts[5] == "adjust" {
+        if route.method != "POST" { return .Some(iroh_error(405, "method_not_allowed")) }
+        let path = build_db() ?? return .Some(iroh_error(503, "store_unavailable"))
+        let input = std.json.decode<AdjustmentEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
+        let accepted = host_blood.missions.delivery.adjust_slices(path, mission, input.body, host_blood.projects.onboarding.now_ms()) catch {
+            error => return .Some(multi_error(error)),
+        }
+        return .Some(iroh_reply(if accepted.replayed { 200 } else { 202 }, accepted.receipt))
+    }
+    let path = specify_db() ?? return .None
+    if parts.len() == 5 && parts[4] == "specification" && route.method == "PUT" {
+        let input = std.json.decode<SpecifySaveEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
+        let review = host_blood.missions.specify.save_revision(path, mission, input.body, host_blood.projects.onboarding.now_ms()) catch {
+            error => return .Some(specify_error(host_blood.missions.specify.public_error(error))),
+        }
+        return .Some(iroh_reply(200, review))
+    }
+    if parts.len() != 6 || parts[4] != "turns" { return .None }
+    if parts[5] == "cancel" {
+        if route.method != "POST" { return .Some(iroh_error(405, "method_not_allowed")) }
+        let input = std.json.decode<SpecifyCancelEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
+        let ack = host_blood.missions.delivery.RecoveryAck { request_id: input.body.request_id.clone() }
+        let fresh = host_blood.missions.specify.cancel_turn(path, mission, input.body, host_blood.projects.onboarding.now_ms()) catch {
+            error => return .Some(specify_error(host_blood.missions.specify.public_error(error))),
+        }
+        return .Some(iroh_reply(if fresh { 202 } else { 200 }, ack))
+    }
+    if parts[5] == "recovery" {
+        if route.method != "POST" { return .Some(iroh_error(405, "method_not_allowed")) }
+        let input = std.json.decode<SpecifyRecoveryEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
+        return .Some(specify_recovery_reply(path, mission, input.body))
+    }
+    .None
+}
+
+priv fn specify_recovery_reply(path: str, mission: str, request: host_blood.missions.lifecycle.RecoverSpecifyRequest) -> str needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    let accepted = host_blood.missions.specify.recover_for_build_with_outcome(path, mission, request, host_blood.projects.onboarding.now_ms()) catch {
+        error => return specify_error(host_blood.missions.specify.public_error(error)),
+    }
+    let turn = specify_wire_turn(host_blood.missions.specify.public_turn(accepted.turn))
+    iroh_reply(if accepted.replayed { 200 } else { 202 }, turn)
+}

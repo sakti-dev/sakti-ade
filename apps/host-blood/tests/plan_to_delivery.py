@@ -23,6 +23,27 @@ from projects_parity import (
 )
 
 
+@contextmanager
+def delivery_activity(probe, startup, cursor=0, **scope):
+    with ExitStack() as streams:
+        receive = streams.enter_context(iroh_subscription(probe, startup, cursor, **scope))
+
+        def next_event():
+            nonlocal receive, cursor
+            frame = receive()
+            for _ in range(5):
+                if frame != {"error": "stream_unavailable"}:
+                    break
+                streams.close()
+                receive = streams.enter_context(iroh_subscription(probe, startup, cursor, **scope))
+                frame = receive()
+            assert "event" in frame and frame["seq"] > cursor, frame
+            cursor = frame["seq"]
+            return frame
+
+        yield next_event
+
+
 def check_plan_to_delivery(probe, library, database, home, *, packaged=None, adopted_project=None):
     plan_request = "d1111111-1111-4111-8111-111111111111"
     proposal_request = "d2222222-2222-4222-8222-222222222222"
@@ -165,26 +186,6 @@ for line in sys.stdin:
         assert reply["status"] == status, reply
         return reply["body"]
 
-    @contextmanager
-    def activity(startup, cursor=0, **scope):
-        with ExitStack() as streams:
-            receive = streams.enter_context(iroh_subscription(probe, startup, cursor, **scope))
-
-            def next_event():
-                nonlocal receive, cursor
-                frame = receive()
-                for _ in range(5):
-                    if packaged is None or frame != {"error": "stream_unavailable"}:
-                        break
-                    streams.close()
-                    receive = streams.enter_context(iroh_subscription(probe, startup, cursor, **scope))
-                    frame = receive()
-                assert "event" in frame, frame
-                cursor = frame["seq"]
-                return frame
-
-            yield next_event
-
     def wait_for(call, route, phases, timeout=45):
         deadline = time.monotonic() + timeout
         while True:
@@ -227,7 +228,7 @@ for line in sys.stdin:
             "text": "Plan both Projects",
             "project_ids": ids,
         }
-        with activity(startup) as receive:
+        with delivery_activity(probe, startup) as receive:
             accepted = call(payload("POST", "/v1/plan/turns", plan_body))
             assert accepted["status"] == 202, accepted
             started = receive()
@@ -258,7 +259,7 @@ for line in sys.stdin:
         assert uuid_text(proposal["proposal_id"]), proposal
         if packaged is not None:
             assert startup["endpoint_id"] == endpoint_id, startup
-            with activity(startup, terminal["seq"] - 1) as receive:
+            with delivery_activity(probe, startup, terminal["seq"] - 1) as receive:
                 assert receive() == terminal
         assert expect(call(payload("GET", f"/v1/mission-proposals/{proposal['proposal_id']}")), 200) == proposal
         assert expect(call(payload("POST", "/v1/mission-proposals", proposal_body)), 200) == proposal
@@ -313,7 +314,7 @@ return {{verified: true}};
             "request_id": specify_request,
             "text": "Write the specification",
         }
-        with activity(startup, scope="specify", conversation=mission["mission_id"]) as receive:
+        with delivery_activity(probe, startup, scope="specify", conversation=mission["mission_id"]) as receive:
             accepted = call(payload("POST", f"{prefix}/turns", specify_turn))
             assert accepted["status"] == 202, accepted
             started = receive()
@@ -342,7 +343,7 @@ return {{verified: true}};
     with iroh_host(probe, library, database, plan_env=env, packaged=packaged) as (call, startup):
         if packaged is not None:
             assert startup["endpoint_id"] == endpoint_id, startup
-            with activity(startup, terminal["seq"] - 1) as receive:
+            with delivery_activity(probe, startup, terminal["seq"] - 1) as receive:
                 assert receive() == terminal
         assert expect(call(payload("GET", f"/v1/mission-proposals/{proposal['proposal_id']}")), 200) == proposal
         assert expect(call(payload("POST", "/v1/mission-proposals", proposal_body)), 200) == proposal
@@ -375,7 +376,7 @@ return {{verified: true}};
         slices = expect(call(payload("GET", f"{prefix}/work-slices")), 200)
         assert [item["slice"]["state"] for item in slices] == ["integrated"] * 3, slices
         assert slices[2]["base_commit"] == slices[0]["integrated_commit"], slices
-        with activity(startup, scope="worker", conversation=graph["build_id"]) as receive:
+        with delivery_activity(probe, startup, scope="worker", conversation=graph["build_id"]) as receive:
             events = [receive() for _ in range(6)]
         assert [event["seq"] for event in events] == list(range(1, 7)), events
         assert [event["event"]["type"] for event in events[:2]] == ["turn_started", "turn_started"], events
@@ -406,7 +407,7 @@ return {{verified: true}};
     with iroh_host(probe, library, database, plan_env=env, packaged=packaged) as (call, startup):
         if packaged is not None:
             assert startup["endpoint_id"] == endpoint_id, startup
-            with activity(startup, terminal["seq"] - 1) as receive:
+            with delivery_activity(probe, startup, terminal["seq"] - 1) as receive:
                 assert receive() == terminal
         assert expect(call(payload("GET", f"/v1/mission-proposals/{proposal['proposal_id']}")), 200) == proposal
         assert expect(call(payload("GET", f"{prefix}/specification")), 200)["current"] == approved
@@ -431,7 +432,7 @@ return {{verified: true}};
     print("Plan-to-delivery Iroh passed: Plan, Mission approval, Specify DAG, Build, Verify, Merge, replay and restart")
 
 
-def check_mission_recovery(probe, library, database, home, *, restricted=False):
+def check_mission_recovery(probe, library, database, home, *, restricted=False, lifecycle=False):
     """Recovery, permission guard, repair and fresh review over public Iroh."""
     plan_request = "a1111111-1111-4111-8111-111111111111"
     proposal_request = "a2222222-2222-4222-8222-222222222222"
@@ -518,7 +519,7 @@ for line in sys.stdin:
         if transport:
             deliverable = next(
                 (name for name in (
-                    "api-slice", "desktop-slice", "acceptance-slice", "repair-slice",
+                    "api-slice", "desktop-slice", "acceptance-slice", "repair-slice", "replacement-slice",
                 ) if f"({name})" in prompt),
                 None,
             )
@@ -559,8 +560,13 @@ for line in sys.stdin:
                         + '); return {ok:true};'
                     )
                     tool(transport, code)
+                elif deliverable == "replacement-slice":
+                    write_tool(transport, api_project, "REPLACEMENT.md", "replacement-slice\n")
                 else:
                     write_tool(transport, api_project, "REPAIR.md", "repair-slice\n")
+            elif "Cancel this draft" in prompt:
+                log("specify-gated")
+                wait_gate("release-specify")
             else:
                 log("specify")
                 scope = {"sessionId": "mission-recovery-fixture", "binding": transport["binding"]}
@@ -582,6 +588,15 @@ for line in sys.stdin:
                         "content": {"type": "text", "text": "Spec proposed"},
                     },
                 }})
+        elif "read-only advisory turn" in prompt:
+            assert transport is None and "unsupported_permission_mode" in prompt, prompt
+            log("specify-recovery")
+            send({"method": "session/update", "params": {
+                "sessionId": "mission-recovery-fixture", "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Two blocked Work Slices need attention."},
+                },
+            }})
         elif "Verify reviewer" in prompt:
             log("verify")
             count = bump("verify")
@@ -667,7 +682,7 @@ for line in sys.stdin:
     document = "# Mission recovery\n\nImplement the reviewed change and repair.\n"
     with ExitStack() as host_stack:
         call, startup = host_stack.enter_context(
-            iroh_host(probe, library, database, plan_env=env, crash=restricted)
+            iroh_host(probe, library, database, plan_env=env, crash=restricted or lifecycle)
         )
 
         def restart_restricted():
@@ -688,7 +703,7 @@ for line in sys.stdin:
             "text": "Plan both Projects",
             "project_ids": ids,
         }
-        with iroh_subscription(probe, startup, 0) as receive:
+        with delivery_activity(probe, startup) as receive:
             accepted = call(payload("POST", "/v1/plan/turns", plan_body))
             assert accepted["status"] == 202, accepted
             assert receive()["event"]["type"] == "turn_started"
@@ -715,6 +730,23 @@ for line in sys.stdin:
         assert mission["project_ids"] == canonical_ids, mission
         assert uuid_text(mission["mission_id"]), mission
         prefix = f"/v1/missions/{mission['mission_id']}"
+
+        def lifecycle_state():
+            return expect(call(payload("GET", f"{prefix}/lifecycle")), 200)
+
+        if lifecycle:
+            assert lifecycle_state()["phase"] == "specify"
+            cancelled = expect(call(payload("POST", f"{prefix}/turns", {
+                "request_id": str(uuid.uuid4()), "text": "Cancel this draft",
+            })), 202)
+            wait_log("specify-gated")
+            cancel = {"request_id": str(uuid.uuid4()), "turn_id": cancelled["turn_id"]}
+            cancel_route = f"{prefix}/turns/cancel"
+            expect(call(payload("POST", cancel_route, cancel)), 202)
+            expect(call(payload("POST", cancel_route, cancel)), 200)
+            turns = expect(call(payload("GET", f"{prefix}/conversation")), 200)["turns"]
+            assert turns[-1]["status"] == "interrupted" and turns[-1]["error_code"] == "user_cancelled", turns
+            (workspace / "release-specify").touch()
 
         # Specify turn proposes the baseline DAG and pinned check.
         provider.with_suffix(".js").write_text(
@@ -743,7 +775,11 @@ return {{verified: true}};
 """
         )
         specify_turn = {"request_id": specify_request, "text": "Write the specification"}
-        with iroh_subscription(probe, startup, 0, scope="specify", conversation=mission["mission_id"]) as receive:
+        with delivery_activity(
+            probe, startup,
+            expect(call(payload("GET", f"{prefix}/conversation")), 200)["cursor"] if lifecycle else 0,
+            scope="specify", conversation=mission["mission_id"],
+        ) as receive:
             accepted = call(payload("POST", f"{prefix}/turns", specify_turn))
             assert accepted["status"] == 202, accepted
             assert receive()["event"]["type"] == "turn_started"
@@ -751,8 +787,21 @@ return {{verified: true}};
             assert delta["event"] == {"type": "text_delta", "delta": "Spec proposed"}, delta
             terminal = receive()
             assert terminal["event"]["status"] == "completed", terminal
-        approved = expect(call(payload("POST", f"{prefix}/specification/approval", {"revision": 1})), 200)
-        assert approved["confirmed"] and approved["revision"] == 1, approved
+        revision = 1
+        if lifecycle:
+            current = expect(call(payload("GET", f"{prefix}/specification")), 200)["current"]
+            proposal = current["proposal"]
+            proposal["deliverables"].append({
+                "id": "retired-slice", "title": "Old follow-up", "project_id": ids[0],
+                "requires": ["acceptance-slice"], "reference_ids": [],
+            })
+            save = {"request_id": str(uuid.uuid4()), "expected_revision": revision, "proposal": proposal}
+            saved = expect(call(payload("PUT", f"{prefix}/specification", save)), 200)
+            assert saved == expect(call(payload("PUT", f"{prefix}/specification", save)), 200)
+            revision = saved["revision"]
+            expect(call(payload("POST", f"{prefix}/specification/approval", {"revision": 1})), 409)
+        approved = expect(call(payload("POST", f"{prefix}/specification/approval", {"revision": revision})), 200)
+        assert approved["confirmed"] and approved["revision"] == revision, approved
 
         def slices_of():
             items = expect(call(payload("GET", f"{prefix}/work-slices")), 200)
@@ -789,7 +838,7 @@ return {{verified: true}};
         })), 409)
         assert conflict == {"code": "idempotency_conflict"}, conflict
 
-        build_body = {"request_id": build_request, "revision": 1}
+        build_body = {"request_id": build_request, "revision": revision}
         graph = expect(call(payload("POST", f"{prefix}/build", build_body)), 202)
         assert [project["base_commit"] for project in graph["projects"]] == [
             bases[pid] for pid in canonical_ids
@@ -837,6 +886,46 @@ return {{verified: true}};
             for name in sorted(stable)
         ] == blocked_snapshot
         assert prompt_counts()["worker:api-slice"] == 0
+
+        lifecycle_prompts = Counter()
+        if lifecycle:
+            snapshot = lifecycle_state()
+            assert snapshot["phase"] == "build" and snapshot["spec_revision"] == revision, snapshot
+            recovery_body = {
+                "request_id": str(uuid.uuid4()), "recovery_build_id": graph["build_id"],
+                "text": "Explain the blocker.",
+            }
+            recovery_route = f"{prefix}/turns"
+            recovery_turn = expect(call(payload("POST", recovery_route, recovery_body)), 202)
+            deadline = time.monotonic() + 20
+            while True:
+                turns = expect(call(payload("GET", f"{prefix}/conversation")), 200)["turns"]
+                recovery_turn = next(turn for turn in turns if turn["turn_id"] == recovery_turn["turn_id"])
+                if recovery_turn["status"] == "completed":
+                    break
+                assert time.monotonic() < deadline, recovery_turn
+                time.sleep(0.05)
+            assert recovery_turn["assistant_text"] == "Two blocked Work Slices need attention.", recovery_turn
+            assert expect(call(payload("POST", recovery_route, recovery_body)), 200) == recovery_turn
+            assert lifecycle_state() == snapshot
+            adjust_route = f"{prefix}/work-slices/adjust"
+            adjustment = {
+                "request_id": str(uuid.uuid4()), "build_id": graph["build_id"], "retire": ["retired-slice"],
+                "add": [{
+                    "id": "replacement-slice", "title": "New follow-up", "project_id": ids[0],
+                    "requires": ["acceptance-slice"], "reference_ids": [],
+                }],
+            }
+            receipt = expect(call(payload("POST", adjust_route, adjustment)), 202)
+            assert receipt == expect(call(payload("POST", adjust_route, adjustment)), 200)
+            assert receipt["retired"] == ["retired-slice"] and receipt["added"] == ["replacement-slice"]
+            assert "retired-slice" not in slices_of()
+            assert expect(call(payload("POST", f"{prefix}/build", build_body)), 200) == graph
+            active_slices = expect(call(payload("GET", f"{prefix}/build")), 200)["slices"]
+            assert {item["id"] for item in active_slices} == {
+                "api-slice", "desktop-slice", "acceptance-slice", "replacement-slice",
+            }, active_slices
+            lifecycle_prompts.update({"specify-gated": 1, "specify-recovery": 1, "worker:replacement-slice": 1})
 
         # The other restricted mode also fails closed before ACP.
         permission("accept_edits", accept_request, 202)
@@ -899,41 +988,61 @@ return {{verified: true}};
         wait_log("worker:api-slice")
         wait_log("worker:desktop-slice")
 
-        worker(api_attempt, "pause", pause_request, 202)
-        worker(api_attempt, "pause", pause_request, 200)
-        conflict = expect(call(payload("POST", f"{prefix}/workers/{desktop_attempt}/cancel", {
-            "request_id": pause_request,
-        })), 409)
-        assert conflict == {"code": "idempotency_conflict"}, conflict
-        worker(desktop_attempt, "cancel", cancel_request, 202)
-        worker(desktop_attempt, "cancel", cancel_request, 200)
+        if not lifecycle:
+            worker(api_attempt, "pause", pause_request, 202)
+            worker(api_attempt, "pause", pause_request, 200)
+            conflict = expect(call(payload("POST", f"{prefix}/workers/{desktop_attempt}/cancel", {
+                "request_id": pause_request,
+            })), 409)
+            assert conflict == {"code": "idempotency_conflict"}, conflict
+            worker(desktop_attempt, "cancel", cancel_request, 202)
+            worker(desktop_attempt, "cancel", cancel_request, 200)
 
-        (workspace / "release-api").write_text("go\n")
-        (workspace / "release-desktop").write_text("go\n")
+            (workspace / "release-api").write_text("go\n")
+            (workspace / "release-desktop").write_text("go\n")
 
-        def settled(items):
-            return all(
-                items[name]["slice"]["state"] == "interrupted"
-                for name in ("api-slice", "desktop-slice")
-            )
+            def settled(items):
+                return all(
+                    items[name]["slice"]["state"] == "interrupted"
+                    for name in ("api-slice", "desktop-slice")
+                )
 
-        slices = wait_slices(settled)
-        api_settled = slices["api-slice"]["slice"]
-        desktop_settled = slices["desktop-slice"]["slice"]
-        assert api_settled["attempt_id"] == api_attempt, slices
-        assert desktop_settled["attempt_id"] == desktop_attempt, slices
-        assert api_settled["error_code"] and "pause" in api_settled["error_code"], slices
-        assert desktop_settled["error_code"] and "cancel" in desktop_settled["error_code"], slices
-        assert slices["acceptance-slice"]["slice"]["state"] == "queued", slices
-        assert git(home, "rev-parse", "HEAD", cwd=api) == api_base
-        assert git(home, "rev-parse", "HEAD", cwd=desktop) == desktop_base
+            slices = wait_slices(settled)
+            api_settled = slices["api-slice"]["slice"]
+            desktop_settled = slices["desktop-slice"]["slice"]
+            assert api_settled["attempt_id"] == api_attempt, slices
+            assert desktop_settled["attempt_id"] == desktop_attempt, slices
+            assert api_settled["error_code"] and "pause" in api_settled["error_code"], slices
+            assert desktop_settled["error_code"] and "cancel" in desktop_settled["error_code"], slices
+            assert slices["acceptance-slice"]["slice"]["state"] == "queued", slices
+            assert git(home, "rev-parse", "HEAD", cwd=api) == api_base
+            assert git(home, "rev-parse", "HEAD", cwd=desktop) == desktop_base
+        else:
+            worker(desktop_attempt, "cancel", cancel_request, 202)
+            (workspace / "release-desktop").touch()
+            wait_slices(lambda items: items["desktop-slice"]["slice"]["state"] == "interrupted")
 
     # Restart after pause and cancel settle, before resuming or retrying.
     with iroh_host(probe, library, database, plan_env=env) as (call, startup):
         # Resume keeps the same attempt, worktree and partial edit. Retry
         # requeues a fresh attempt ID after cancellation.
-        worker(api_attempt, "resume", resume_request, 202)
-        worker(api_attempt, "resume", resume_request, 200)
+        if lifecycle:
+            (workspace / "release-api").touch()
+            deadline = time.monotonic() + 20
+            while True:
+                snapshot = lifecycle_state()
+                if snapshot["resume_required"]:
+                    break
+                assert time.monotonic() < deadline, snapshot
+                time.sleep(0.05)
+            assert snapshot["phase"] == "build", snapshot
+            resume = {"request_id": resume_request}
+            expect(call(payload("POST", f"{prefix}/resume-all", resume)), 202)
+            expect(call(payload("POST", f"{prefix}/resume-all", resume)), 200)
+            assert slices_of()["desktop-slice"]["slice"]["error_code"] == "user_cancelled"
+        else:
+            worker(api_attempt, "resume", resume_request, 202)
+            worker(api_attempt, "resume", resume_request, 200)
         worker(desktop_attempt, "retry", retry_cancel_request, 202)
         worker(desktop_attempt, "retry", retry_cancel_request, 200)
 
@@ -973,7 +1082,7 @@ return {{verified: true}};
             "plan": 1, "specify": 1, "verify": 1,
             "worker:api-slice": 2, "worker:desktop-slice": 2,
             "worker:acceptance-slice": 1,
-        }), prompt_counts()
+        }) + lifecycle_prompts, prompt_counts()
         stale = expect(call(payload("POST", f"{prefix}/merge", {
             "request_id": stale_merge_request,
             "review_id": first_review_id,
@@ -1040,7 +1149,7 @@ return {{verified: true}};
             "plan": 1, "specify": 1, "verify": 2,
             "worker:api-slice": 2, "worker:desktop-slice": 2,
             "worker:acceptance-slice": 1, "worker:repair-slice": 1,
-        }), prompt_counts()
+        }) + lifecycle_prompts, prompt_counts()
         assert len((workspace / "review-prompt").read_text().splitlines()) == 2
 
         # Fresh review approves Merge to Done; exact replays stay quiet.
@@ -1059,13 +1168,17 @@ return {{verified: true}};
         assert [item["project_id"] for item in done["merged"]] == canonical_ids, done
         assert expect(call(payload("GET", f"{prefix}/verify")), 200)["phase"] == "done"
 
-        for attempt, operation, request_id in (
-            (api_attempt, "pause", pause_request),
-            (desktop_attempt, "cancel", cancel_request),
-            (api_attempt, "resume", resume_request),
-            (desktop_attempt, "retry", retry_cancel_request),
-        ):
-            worker(attempt, operation, request_id, 200)
+        worker(desktop_attempt, "cancel", cancel_request, 200)
+        worker(desktop_attempt, "retry", retry_cancel_request, 200)
+        if lifecycle:
+            state = lifecycle_state()
+            assert state["phase"] == "done" and state["review_id"] == second_review_id, state
+            assert not state["resume_required"], state
+            assert (api / "REPLACEMENT.md").read_text() == "replacement-slice\n"
+            expect(call(payload("POST", f"{prefix}/resume-all", resume)), 200)
+        else:
+            worker(api_attempt, "pause", pause_request, 200)
+            worker(api_attempt, "resume", resume_request, 200)
         permission("ask_for_approval", restrict_request, 200)
         permission("accept_edits", accept_request, 200)
         permission("full_access", full_request, 200)
@@ -1077,7 +1190,7 @@ return {{verified: true}};
             "plan": 1, "specify": 1, "verify": 2,
             "worker:api-slice": 2, "worker:desktop-slice": 2,
             "worker:acceptance-slice": 1, "worker:repair-slice": 1,
-        }), prompt_counts()
+        }) + lifecycle_prompts, prompt_counts()
 
         assert (api / "RESULT.md").read_text() == "api-slice\n"
         assert (api / "ACCEPTANCE.md").read_text() == "checked\n"
@@ -1088,10 +1201,13 @@ return {{verified: true}};
         assert git(home, "rev-parse", "HEAD", cwd=api) != api_base
         assert git(home, "rev-parse", "HEAD", cwd=desktop) != desktop_base
 
-    print(
-        "Mission-recovery Iroh passed: restricted mode, pause/resume, cancel/retry, "
-        "changes-requested repair, fresh review and Merge to Done"
-    )
+    if lifecycle:
+        print("Mission-lifecycle Iroh passed: Cancel, Save, recovery, adjustment, crash/Resume All, and Merge to Done")
+    else:
+        print(
+            "Mission-recovery Iroh passed: restricted mode, pause/resume, cancel/retry, "
+            "changes-requested repair, fresh review and Merge to Done"
+        )
 
 
 def check_restricted_delivery(call, restart_restricted, payload, expect, prefix, api, desktop, workspace):
@@ -1179,14 +1295,14 @@ def check_restricted_delivery(call, restart_restricted, payload, expect, prefix,
     print("Restricted Worker Iroh passed: confinement, public Allow/Deny, fresh generation, history, and Merge to Done")
 
 
-def run_mission_recovery(host, probe, library, root, *, restricted=False):
+def run_mission_recovery(host, probe, library, root, *, restricted=False, lifecycle=False):
     home = root / "mission-recovery-home"
     home.mkdir()
     baseline = root / "mission-recovery-baseline"
     with RustHost(host, baseline):
         pass
     database = copy_store(baseline, root / "blood-mission-recovery") / DB_FILE
-    check_mission_recovery(probe, library, database, home, restricted=restricted)
+    check_mission_recovery(probe, library, database, home, restricted=restricted, lifecycle=lifecycle)
 
 def uuid_text(value):
     return (
@@ -1213,17 +1329,18 @@ def run_plan_to_delivery(host, probe, library, root):
 if __name__ == "__main__":
     arguments = sys.argv[1:]
     restricted = bool(arguments and arguments[0] == "--restricted")
-    recovery = restricted or bool(arguments and arguments[0] == "--recovery")
+    lifecycle = bool(arguments and arguments[0] == "--lifecycle")
+    recovery = restricted or lifecycle or bool(arguments and arguments[0] == "--recovery")
     if recovery:
         arguments = arguments[1:]
     if len(arguments) != 3:
         raise SystemExit(
-            "usage: plan_to_delivery.py [--recovery|--restricted] HOST_BINARY PROBE_BINARY LIBHOST_BLOOD_SO"
+            "usage: plan_to_delivery.py [--recovery|--restricted|--lifecycle] HOST_BINARY PROBE_BINARY LIBHOST_BLOOD_SO"
         )
     host, probe, library = (Path(value).resolve() for value in arguments)
     prefix = "sakti-mission-recovery-e2e-" if recovery else "sakti-plan-delivery-e2e-"
     with TemporaryDirectory(prefix=prefix) as root:
         if recovery:
-            run_mission_recovery(host, probe, library, Path(root), restricted=restricted)
+            run_mission_recovery(host, probe, library, Path(root), restricted=restricted, lifecycle=lifecycle)
         else:
             run_plan_to_delivery(host, probe, library, Path(root))

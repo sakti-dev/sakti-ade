@@ -31,6 +31,8 @@ pub struct TurnRequest {
 
 @derive(std.Json)
 pub struct Turn {
+    @std.Json(omit_empty)
+    pub turn_id: Option<str> = .None,
     pub request_id: str,
     pub text: str,
     pub assistant_text: str,
