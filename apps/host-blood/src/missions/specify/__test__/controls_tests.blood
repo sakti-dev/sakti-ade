@@ -238,13 +238,13 @@ priv fn ct_proposal(markdown: str) -> Proposal {
     }
 }
 
-priv fn ct_start(path: str, request_id: str, turn_id: str, text: str, revision: u64) -> AcceptOutcome needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+priv fn ct_start(path: str, request_id: str, turn_id: str, text: str, revision: u64) -> AcceptOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError } {
     provide { Store.Sqlite(path) } {
         Store.start(CT_MISSION, request_id, turn_id, text, "{}", revision, 1_700_000_000_000)?
     }
 }
 
-priv fn ct_publish_revision(path: str) -> Review needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+priv fn ct_publish_revision(path: str) -> Review needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError } {
     let _ = ct_start(path, CT_REQUEST_1, CT_TURN_1, "draft", 0)?
     let _ = provide { Store.Sqlite(path) } { Store.claim(CT_MISSION, CT_TURN_1)? }
     let _ = provide { Store.Sqlite(path) } { Store.propose(CT_MISSION, CT_TURN_1, ct_proposal("Revision one"), 10)? }
@@ -255,7 +255,7 @@ priv fn ct_publish_revision(path: str) -> Review needs { std.sys.Fs, std.sys.Clo
 }
 
 test "cancelling a running turn drops its staged proposal, keeps partial text, and fences late publish" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
         let dir = std.test.TempDir.with_prefix("specify-controls-cancel")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -331,7 +331,7 @@ test "cancelling a running turn drops its staged proposal, keeps partial text, a
 }
 
 test "saving a revision replays its reply, validates input, freezes after Build authorization, and makes an old approval stale" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
         let dir = std.test.TempDir.with_prefix("specify-controls-save")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -429,7 +429,7 @@ test "saving a revision replays its reply, validates input, freezes after Build 
 }
 
 test "Build recovery requires the current failed Build and never revises, retries, or broadens it" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess } {
         let dir = std.test.TempDir.with_prefix("specify-controls-recover")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -969,6 +969,302 @@ test "plain and referenced saves refuse a first uncaptured Mission-worktree chec
         assert ct_query_int(path, "SELECT count(*) FROM specify_operations")? == 0
         assert ct_query_int(path, "SELECT count(*) FROM mission_delivery_gate")? == 0
         assert ct_query_int(path, "SELECT count(*) FROM specify_verification_check_snapshots")? == 0
+        }
+    }
+}
+
+test "canonical editor save preserves appendix, inherited deliverables, and legacy replay" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("specify-editor-plain")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ct_create(path)?
+        ct_exec(path, CT_EVIDENCE_SCHEMA)?
+        ct_seed_mission(path)?
+
+        let deliverable = Deliverable {
+            id: "result-a",
+            title: "Result",
+            project_id: CT_PROJECT,
+            r#requires: [],
+            reference_ids: ["context"],
+        }
+        let initial = ReferenceContent {
+            markdown: "Initial",
+            projects: [ProjectSpecification { project_id: CT_PROJECT, markdown: "Appendix one" }],
+            verification_check: .None,
+            deliverables: .Some([deliverable.clone()]),
+        }
+        let captured = save_referenced(path, CT_MISSION, ReferenceDraft {
+            request_id: CT_EVIDENCE_REQUEST_1,
+            expected_revision: 0,
+            content: initial,
+            references: [ReferenceSelection {
+                id: "context",
+                source: ReferenceSource.Mission { name: "context.md" },
+                purpose: ReferencePurpose.Context,
+                audience_project_ids: [],
+                input: ReferenceInput.Text { text: "  Exact evidence.\n" },
+            }],
+        })?
+        assert captured.saved.specification.revision == 1
+
+        let plain = PlainSaveRequest {
+            request_id: CT_SAVE_1,
+            expected_revision: 1,
+            content: ReferenceContent {
+                markdown: "Revised",
+                projects: [ProjectSpecification { project_id: CT_PROJECT, markdown: "Appendix two" }],
+                verification_check: .None,
+                deliverables: .None,
+            },
+        }
+        let saved = save_plain(path, CT_MISSION, plain.clone(), 10)?
+        assert !saved.replayed
+        assert saved.saved.revision == 2
+        assert saved.saved.origin == "user"
+        assert saved.saved.source_turn_id is .None
+        assert saved.saved.content.markdown == "Revised"
+        assert saved.saved.content.projects[0].markdown == "Appendix two"
+        let .Some(inherited) = saved.saved.content.deliverables else { assert false; return }
+        assert inherited[0].id == "result-a"
+        assert inherited[0].reference_ids[0] == "context"
+        let replay = save_plain(path, CT_MISSION, plain.clone(), 20)?
+        assert replay.replayed
+        assert std.json.encode(replay.saved) == std.json.encode(saved.saved)
+        assert ct_query_int(path, "SELECT count(*) FROM specify_revisions")? == 2
+        assert ct_query_int(path, "SELECT spec_revision FROM mission_delivery_gate")? == 2
+
+        let empty = PlainSaveRequest {
+            request_id: CT_EVIDENCE_REQUEST_2,
+            expected_revision: 2,
+            content: ReferenceContent {
+                markdown: "Empty",
+                projects: [],
+                verification_check: .None,
+                deliverables: .Some([]),
+            },
+        }
+        let empty_refused = try {
+            let _ = save_plain(path, CT_MISSION, empty, 30)?
+            false
+        } catch {
+            StoreError.Rejected { error } => error.code() == "deliverables_required",
+            _ => ?,
+        }
+        assert empty_refused
+
+        let missing = PlainSaveRequest {
+            request_id: CT_EVIDENCE_REQUEST_3,
+            expected_revision: 2,
+            content: ReferenceContent {
+                markdown: "Missing",
+                projects: [],
+                verification_check: .None,
+                deliverables: .Some([Deliverable {
+                    id: "result-b",
+                    title: "Result",
+                    project_id: CT_PROJECT,
+                    r#requires: [],
+                    reference_ids: ["missing"],
+                }]),
+            },
+        }
+        let missing_refused = try {
+            let _ = save_plain(path, CT_MISSION, missing, 40)?
+            false
+        } catch {
+            StoreError.Rejected { error } => error.code() == "deliverable_unknown_reference",
+            _ => ?,
+        }
+        assert missing_refused
+        assert ct_query_int(path, "SELECT count(*) FROM specify_revisions")? == 2
+        assert ct_query_int(path, "SELECT count(*) FROM specify_operations")? == 2
+        assert ct_query_int(path, "SELECT spec_revision FROM mission_delivery_gate")? == 2
+
+        let legacy = host_blood.missions.lifecycle.SaveRevisionRequest {
+            request_id: CT_REQUEST_1,
+            expected_revision: 2,
+            proposal: ct_proposal("Legacy form"),
+        }
+        let legacy_saved = save_revision(path, CT_MISSION, legacy.clone(), 50)?
+        assert legacy_saved.revision == 3
+        assert legacy_saved.proposal.markdown == "Legacy form"
+        let legacy_replay = save_revision(path, CT_MISSION, legacy, 60)?
+        assert std.json.encode(legacy_replay) == std.json.encode(legacy_saved)
+    }
+}
+
+test "canonical editor save keeps omitted deliverables distinct from explicit empty" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("specify-editor-omitted")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ct_create(path)?
+        ct_seed_mission(path)?
+        let first = PlainSaveRequest {
+            request_id: CT_SAVE_1,
+            expected_revision: 0,
+            content: ReferenceContent {
+                markdown: "Body",
+                projects: [ProjectSpecification { project_id: CT_PROJECT, markdown: "Appendix" }],
+                verification_check: .None,
+                deliverables: .None,
+            },
+        }
+        let saved = save_plain(path, CT_MISSION, first, 10)?
+        assert saved.saved.revision == 1
+        assert saved.saved.content.deliverables is .None
+        let raw = ct_query_text(path, "SELECT content FROM specify_revisions WHERE mission_id='${CT_MISSION}' AND revision=1")? ?? ""
+        assert !raw.contains("\"deliverables\"")
+        assert raw.contains("Appendix")
+        let review = provide { Store.Sqlite(path) } { Store.review(CT_MISSION)? }
+        let .Some(view) = review else { assert false; return }
+        assert view.revision == 1
+        let empty = PlainSaveRequest {
+            request_id: CT_EVIDENCE_REQUEST_2,
+            expected_revision: 1,
+            content: ReferenceContent {
+                markdown: "Body two",
+                projects: [],
+                verification_check: .None,
+                deliverables: .Some([]),
+            },
+        }
+        let refused = try {
+            let _ = save_plain(path, CT_MISSION, empty, 20)?
+            false
+        } catch {
+            StoreError.Rejected { error } => error.code() == "deliverables_required",
+            _ => ?,
+        }
+        assert refused
+        assert ct_query_int(path, "SELECT count(*) FROM specify_revisions")? == 1
+    }
+}
+
+priv fn ec_git_text(where: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "",
+        std.sys.Nonzero { .. } => return "",
+    }
+    let text = out.stdout.clone()
+    if text.ends_with("\n") { return text[0..text.len() - 1].clone() }
+    text
+}
+
+priv fn ec_git_ok(where: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "Leader promotion captures an explicit mission worktree check and rolls back a failed capture" {
+    provide { std.sys.SystemEnv } {
+        let host_path = std.sys.Env.var("PATH") ?? ""
+        provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+            std.sys.Env.Test.set("PATH", host_path.clone())
+            let dir = std.test.TempDir.with_prefix("specify-editor-leader-check")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let data = std.path.resolve(dir.path()) ?? dir.path()
+            std.sys.Env.Test.unset("SAKTI_BLOOD_DATA_DIR")
+            let repo = std.path.join(data.clone(), "repo")
+            std.sys.Fs.make_dir_all(repo.clone())?
+            ec_git_ok(repo.clone(), ["init", "--quiet", "--initial-branch=main"])?
+            std.sys.write_text(std.path.join(repo.clone(), "check.sh"), "#!/bin/sh\nexit 0\n")?
+            ec_git_ok(repo.clone(), ["add", "-A"])?
+            ec_git_ok(repo.clone(), ["commit", "--quiet", "-m", "baseline"])?
+            let root = std.path.resolve(repo.clone()) ?? repo
+            let base = ec_git_text(root.clone(), ["rev-parse", "HEAD"])
+            let common = std.path.resolve(std.path.join(root.clone(), ".git")) ?? std.path.join(root.clone(), ".git")
+            let path = std.path.join(data.clone(), "host.sqlite3")
+            ct_create(path)?
+            ct_exec(path, CT_EVIDENCE_SCHEMA)?
+            ct_seed_mission(path)?
+            ct_exec(path, "CREATE TABLE projects(project_id TEXT PRIMARY KEY NOT NULL,name TEXT NOT NULL,root_path TEXT NOT NULL,common_dir TEXT UNIQUE NOT NULL)")?
+            ct_exec(path, "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES('${CT_PROJECT}','API','${root}','${common}')")?
+            ct_exec(path, "UPDATE mission_members SET project_json='{\"project_id\":\"${CT_PROJECT}\",\"base_branch\":\"refs/heads/main\",\"base_commit\":\"${base}\"}' WHERE mission_id='${CT_MISSION}'")?
+
+            let branch = "sakti/m/${CT_MISSION}/${CT_PROJECT}"
+            let tree_parent = std.path.join(std.path.join(std.path.join(data.clone(), "missions"), CT_MISSION), "worktrees")
+            std.sys.Fs.make_dir_all(tree_parent.clone())?
+            let tree = std.path.join(tree_parent, CT_PROJECT)
+            ec_git_ok(root.clone(), ["worktree", "add", "--quiet", "--no-track", "-b", branch.clone(), tree.clone(), base.clone()])?
+            let tree_stat = std.sys.Fs.lstat(tree.clone())?
+            let directory = "${tree_stat.dev}:${tree_stat.inode}"
+            let root_stat = std.sys.Fs.lstat(root.clone())?
+            let common_stat = std.sys.Fs.lstat(common.clone())?
+            let receipts = std.path.join(std.path.join(std.path.join(data.clone(), "missions"), CT_MISSION), "specify-reservations")
+            std.sys.Fs.make_dir_all(receipts.clone())?
+            let reservation = "{\"mission\":\"${CT_MISSION}\",\"project\":\"${CT_PROJECT}\",\"branch\":\"${branch}\",\"base\":\"${base}\",\"directory\":\"${directory}\",\"location\":{\"root\":\"${root}\",\"common\":\"${common}\",\"root_id\":\"${root_stat.dev}:${root_stat.inode}\",\"common_id\":\"${common_stat.dev}:${common_stat.inode}\"}}"
+            std.sys.write_text(std.path.join(receipts, CT_PROJECT), reservation)?
+
+            let _ = ct_start(path, CT_REQUEST_1, CT_TURN_1, "draft", 0)?
+            let _ = provide { Store.Sqlite(path) } { Store.claim(CT_MISSION, CT_TURN_1)? }
+            let proposal = Proposal {
+                markdown: "Checked body",
+                projects: [CT_PROJECT],
+                deliverables: [Deliverable {
+                    id: "result-a",
+                    title: "Result",
+                    project_id: CT_PROJECT,
+                    r#requires: [],
+                    reference_ids: [],
+                }],
+                verification_check: .Some(VerificationCheck { script: "check.sh", source: "mission_worktree" }),
+            }
+            let _ = provide { Store.Sqlite(path) } { Store.propose(CT_MISSION, CT_TURN_1, proposal, 10)? }
+            let completed = provide { Store.Sqlite(path) } { Store.finish(CT_MISSION, CT_TURN_1, Terminal.Completed, 20)? }
+            assert completed.state == TurnState.Completed
+            assert ct_query_int(path, "SELECT count(*) FROM specify_revisions")? == 1
+            assert ct_query_int(path, "SELECT count(*) FROM specify_verification_check_snapshots WHERE revision=1")? == 1
+            let check_text = "#!/bin/sh\nexit 0\n"
+            assert ct_query_text(path, "SELECT sha256 FROM specify_verification_check_snapshots WHERE revision=1")? == .Some(reference_digest(check_text.clone()))
+            let preview = reference_preview(path, CT_MISSION, 1)?
+            let .Some(snapshot) = preview.verification_check_snapshot else { assert false; return }
+            assert snapshot.path == "check.sh"
+            assert snapshot.text == check_text
+            assert snapshot.project_id == CT_PROJECT
+
+            let _ = ct_start(path, CT_REQUEST_2, CT_TURN_2, "draft", 1)?
+            let _ = provide { Store.Sqlite(path) } { Store.claim(CT_MISSION, CT_TURN_2)? }
+            let missing_check = Proposal {
+                markdown: "Missing check",
+                projects: [CT_PROJECT],
+                deliverables: [Deliverable {
+                    id: "result-b",
+                    title: "Result",
+                    project_id: CT_PROJECT,
+                    r#requires: [],
+                    reference_ids: [],
+                }],
+                verification_check: .Some(VerificationCheck { script: "missing.sh", source: "mission_worktree" }),
+            }
+            let _ = provide { Store.Sqlite(path) } { Store.propose(CT_MISSION, CT_TURN_2, missing_check, 30)? }
+            let failed = try {
+                let _ = provide { Store.Sqlite(path) } { Store.finish(CT_MISSION, CT_TURN_2, Terminal.Completed, 40)? }
+                false
+            } catch { StoreError.CheckUnavailable => true, _ => ? }
+            assert failed
+            assert ct_query_int(path, "SELECT count(*) FROM specify_revisions")? == 1
+            assert ct_query_int(path, "SELECT spec_revision FROM mission_delivery_gate")? == 1
+            assert ct_query_int(path, "SELECT count(*) FROM specify_verification_check_snapshots")? == 1
         }
     }
 }

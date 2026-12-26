@@ -1,0 +1,191 @@
+namespace host_blood.missions.specify
+
+/// The editor request preserves per-Project Markdown and omitted Deliverables.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PlainSaveRequest {
+    pub request_id: str,
+    pub expected_revision: u64,
+    pub content: ReferenceContent,
+}
+
+/// Inherit the immediate prior Deliverables only when the editor omits them.
+pub fn plain_content_for_prior(content: ReferenceContent, prior: Option<ReferenceContent>) -> ReferenceContent {
+    let saved = content.clone()
+    if saved.deliverables is .None {
+        if prior is .Some(previous) {
+            saved.deliverables = previous.deliverables.clone()
+        }
+    }
+    saved
+}
+
+pub struct PlainSaveOutcome {
+    pub saved: ReferenceRevision,
+    pub replayed: bool,
+}
+
+/// `PUT /v1/missions/{id}/specification`: save canonical editor content.
+///
+/// A creation answers status 201 with the exact Rust revision shape; an exact
+/// retry answers 200 with the recorded revision. Omitted deliverables inherit
+/// the prior revision's list, an explicit list replaces it, and every saved
+/// citation is checked against the prior validated evidence snapshot.
+pub fn save_plain(path: str, mission_id: str, request: PlainSaveRequest, _ts_ms: u64) -> PlainSaveOutcome needs { std.sys.Fs } fails { StoreError } {
+    if !valid_uuid(mission_id) || !valid_uuid(request.request_id) {
+        fail StoreError.InvalidRequest
+    }
+    if request.expected_revision > 4294967295u64 {
+        fail StoreError.InvalidRequest
+    }
+    let validated = validate_reference_content(request.content.clone()) catch {
+        error => match error {
+            .RequestTooLarge => fail StoreError.Rejected { error: ProposalError.ContentTooLarge },
+            _ => fail StoreError.InvalidRequest,
+        },
+    }
+    let payload = std.json.encode(PlainSaveRequest {
+        request_id: request.request_id.clone(),
+        expected_revision: request.expected_revision,
+        content: validated.clone(),
+    })
+    let request_id = request.request_id.clone()
+    let expected = request.expected_revision
+    store_require_existing(path)?
+    let db = bsqlite.Database.open_rw(path) ?? fail StoreError.Unavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> PlainSaveOutcome {
+        let _ = mission_conversation(mut tx, mission_id.clone())?
+        let existing = control_receipt(mut tx, request_id.clone())?
+        if existing is .Some(receipt) {
+            if !control_matches(receipt, mission_id.clone(), "save", payload.clone()) {
+                fail StoreError.RequestIdConflict
+            }
+            let number = std.num.parse_u64(receipt.result_key.clone()) ?? fail StoreError.Unavailable
+            let content = reference_content_at(mut tx, mission_id.clone(), number) catch {
+                _ => fail StoreError.Unavailable,
+            }
+            return PlainSaveOutcome {
+                saved: ReferenceRevision {
+                    mission_id: mission_id.clone(),
+                    revision: number,
+                    origin: "user",
+                    source_turn_id: .None,
+                    content: content,
+                },
+                replayed: true,
+            }
+        }
+        let gate = read_gate(mut tx, mission_id.clone())?
+        if gate.build is .Some(_) {
+            fail StoreError.WrongPhase
+        }
+        if gate.current != expected {
+            fail StoreError.StaleRevision
+        }
+        if expected == 4294967295u64 {
+            fail StoreError.RevisionExhausted
+        }
+        let members = mission_members(mut tx, mission_id.clone())?
+        validate_reference_scope(validated.clone(), members.clone()) catch {
+            _ => fail StoreError.InvalidRequest,
+        }
+        let prior: Option<ReferenceContent> = .None
+        if gate.current != 0u64 {
+            let content = reference_content_at(mut tx, mission_id.clone(), gate.current) catch {
+                _ => fail StoreError.Unavailable,
+            }
+            prior = .Some(content)
+        }
+        let content = plain_content_for_prior(validated.clone(), prior)
+        let reference_ids = match try inherited_reference_ids(mut tx, mission_id.clone(), gate.current) {
+            .Ok(value) => value,
+            .Err(_) => fail StoreError.Unavailable,
+        }
+        if content.deliverables is .Some(deliverables) {
+            validate_deliverables_with_references(
+                deliverables.clone(), members.clone(), members.clone(), reference_ids,
+            ) catch {
+                error => fail StoreError.Rejected { error: error },
+            }
+        }
+        let number = gate.current + 1
+        let _ = tx.exec_params(
+            "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content)
+             VALUES(?,?,'user',NULL,?)",
+            [
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.Int(number.to_i64()),
+                bsqlite.OwnedVal.text(std.json.encode(content.clone())),
+            ],
+        )?
+        let reference_table = tx.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='specify_revision_references'")?
+        if gate.current != 0u64 && !reference_table.is_empty() {
+            inherit_reference_rows(mut tx, mission_id.clone(), gate.current, number) catch {
+                _ => fail StoreError.Unavailable,
+            }
+        }
+        inherit_verification_check(mut tx, mission_id.clone(), gate.current, number) catch {
+            error => match error {
+                .CheckSnapshotMissing => fail StoreError.CheckSnapshotMissing,
+                .CheckUnavailable => fail StoreError.CheckUnavailable,
+                _ => fail StoreError.Unavailable,
+            },
+        }
+        if gate.current == 0 {
+            let _ = tx.exec_params(
+                "INSERT INTO mission_delivery_gate(mission_id,spec_revision) VALUES(?,?)",
+                [
+                    bsqlite.OwnedVal.text(mission_id.clone()),
+                    bsqlite.OwnedVal.Int(number.to_i64()),
+                ],
+            )?
+        } else {
+            let updated = tx.exec_params(
+                "UPDATE mission_delivery_gate SET spec_revision=?
+                 WHERE mission_id=? AND spec_revision=? AND build_id IS NULL",
+                [
+                    bsqlite.OwnedVal.Int(number.to_i64()),
+                    bsqlite.OwnedVal.text(mission_id.clone()),
+                    bsqlite.OwnedVal.Int(gate.current.to_i64()),
+                ],
+            )?
+            if updated != 1 {
+                fail StoreError.StaleRevision
+            }
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO specify_operations(request_id,mission_id,kind,payload,result_key)
+             VALUES(?,?,'save',?,?)",
+            [
+                bsqlite.OwnedVal.text(request_id.clone()),
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.text(payload),
+                bsqlite.OwnedVal.text("${number}"),
+            ],
+        )?
+        PlainSaveOutcome {
+            saved: ReferenceRevision {
+                mission_id: mission_id.clone(),
+                revision: number,
+                origin: "user",
+                source_turn_id: .None,
+                content: content,
+            },
+            replayed: false,
+        }
+    }) catch {
+        StoreError.InvalidRequest => fail .InvalidRequest,
+        StoreError.UnknownMission => fail .UnknownMission,
+        StoreError.WrongPhase => fail .WrongPhase,
+        StoreError.Busy => fail .Busy,
+        StoreError.RequestIdConflict => fail .RequestIdConflict,
+        StoreError.StaleAttempt => fail .StaleAttempt,
+        StoreError.StaleRevision => fail .StaleRevision,
+        StoreError.RevisionExhausted => fail .RevisionExhausted,
+        StoreError.CheckSnapshotMissing => fail .CheckSnapshotMissing,
+        StoreError.CheckUnavailable => fail .CheckUnavailable,
+        StoreError.Rejected { error } => fail .Rejected { error: error },
+        _ => fail .Unavailable,
+    }
+}

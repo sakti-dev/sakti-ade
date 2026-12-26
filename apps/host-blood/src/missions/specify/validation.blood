@@ -81,7 +81,7 @@ pub struct ProjectSpecification {
 pub struct RevisionContent {
     pub markdown: str,
     pub projects: Vec<ProjectSpecification>,
-    pub deliverables: Vec<Deliverable>,
+    pub deliverables: Vec<Deliverable> = [],
     @std.Json(omit_empty)
     pub verification_check: Option<VerificationCheck> = .None,
 }

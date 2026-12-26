@@ -21,6 +21,11 @@ priv struct SpecifySaveEnvelope {
 }
 
 @derive(std.Json)
+priv struct SpecifyPlainSaveEnvelope {
+    pub body: host_blood.missions.specify.PlainSaveRequest,
+}
+
+@derive(std.Json)
 priv struct SpecifyRecoveryEnvelope {
     pub body: host_blood.missions.lifecycle.RecoverSpecifyRequest,
 }
@@ -63,11 +68,25 @@ priv fn lifecycle_route(route: IrohRoute, text: str) -> Option<str> needs {
     }
     let path = specify_db() ?? return .None
     if parts.len() == 5 && parts[4] == "specification" && route.method == "PUT" {
-        let input = std.json.decode<SpecifySaveEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
-        let review = host_blood.missions.specify.save_revision(path, mission, input.body, host_blood.projects.onboarding.now_ms()) catch {
-            error => return .Some(specify_error(host_blood.missions.specify.public_error(error))),
+        match try std.json.decode<SpecifySaveEnvelope>(text) {
+            .Ok(input) => {
+                let review = host_blood.missions.specify.save_revision(path, mission, input.body, host_blood.projects.onboarding.now_ms()) catch {
+                    error => return .Some(specify_error(host_blood.missions.specify.public_error(error))),
+                }
+                return .Some(iroh_reply(200, review))
+            },
+            .Err(_) => (),
         }
-        return .Some(iroh_reply(200, review))
+        match try std.json.decode<SpecifyPlainSaveEnvelope>(text) {
+            .Ok(input) => {
+                let outcome = host_blood.missions.specify.save_plain(path, mission, input.body, host_blood.projects.onboarding.now_ms()) catch {
+                    error => return .Some(specify_error(host_blood.missions.specify.public_error(error))),
+                }
+                return .Some(iroh_reply(if outcome.replayed { 200 } else { 201 }, outcome.saved))
+            },
+            .Err(_) => (),
+        }
+        return .Some(iroh_error(400, "invalid_request"))
     }
     if parts.len() != 6 || parts[4] != "turns" { return .None }
     if parts[5] == "cancel" {

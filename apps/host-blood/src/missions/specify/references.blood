@@ -471,6 +471,11 @@ fn ref_scope(content: ReferenceContent, members: Vec<str>) -> () fails { Referen
     }
 }
 
+/// Validate a canonical editor body's Project scope against the Mission members.
+pub fn validate_reference_scope(content: ReferenceContent, members: Vec<str>) -> () fails { ReferenceError } {
+    ref_scope(content, members)?
+}
+
 fn ref_budget(items: Vec<ResolvedReference>) -> () fails { ReferenceError } {
     if std.json.encode(items).len() > REFERENCE_ARRAY_BYTES {
         fail .ReferenceTooLarge
@@ -1268,6 +1273,176 @@ priv struct RefCaptured {
     pub locations: Map<str, RefRegistration>,
 }
 
+// --- Mission-worktree check capture -----------------------------------------
+
+@derive(std.Json)
+priv struct RefCheckLocation {
+    pub root: str,
+    pub common: str,
+    pub root_id: str,
+    pub common_id: str,
+}
+
+@derive(std.Json)
+priv struct RefCheckReservation {
+    pub mission: str,
+    pub project: str,
+    pub branch: str,
+    pub base: str,
+    pub directory: str,
+    pub location: RefCheckLocation,
+}
+
+priv fn ref_valid_branch(value: str) -> bool {
+    if value.len() > 255 || !value.starts_with("refs/heads/") || value.ends_with(".") {
+        return false
+    }
+    if value.contains("..") || value.contains("@{") { return false }
+    for part in value.split("/") {
+        if part.is_empty() || part.starts_with(".") || part.ends_with(".lock") { return false }
+    }
+    for index in 0..value.len() {
+        let b = value.byte(index)
+        if b <= 32 || b == 127 { return false }
+        let forbidden = b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == '\\'
+        if forbidden { return false }
+    }
+    true
+}
+
+priv fn ref_valid_check_text(text: str) -> bool {
+    if text.len() > REFERENCE_TEXT_BYTES || text.trim().is_empty() {
+        return false
+    }
+    for scalar in text.chars() {
+        if ref_is_control(scalar) && scalar != 10u32 && scalar != 13u32 && scalar != 9u32 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ref_verify_mission_tree(
+    program: str,
+    tree: str,
+    common: str,
+    directory: str,
+    expected_ref: Option<str>,
+    base_commit: str,
+) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { ReferenceError } {
+    let stat = std.sys.Fs.lstat(tree.clone()) catch { _ => fail ReferenceError.CheckUnavailable }
+    if stat.kind != .Dir || "${stat.dev}:${stat.inode}" != directory {
+        fail .CheckUnavailable
+    }
+    let resolved = std.path.resolve(tree.clone()) ?? fail ReferenceError.CheckUnavailable
+    if resolved != tree { fail .CheckUnavailable }
+    let top = ref_git_text(program.clone(), tree.clone(), ["rev-parse", "--show-toplevel"], 4096u64) ?? fail ReferenceError.CheckUnavailable
+    let top_resolved = std.path.resolve(top) ?? fail ReferenceError.CheckUnavailable
+    if top_resolved != tree { fail .CheckUnavailable }
+    let common_text = ref_git_text(program.clone(), tree.clone(), ["rev-parse", "--path-format=absolute", "--git-common-dir"], 4096u64) ?? fail ReferenceError.CheckUnavailable
+    let common_resolved = std.path.resolve(common_text) ?? fail ReferenceError.CheckUnavailable
+    if common_resolved != common { fail .CheckUnavailable }
+    let admin = ref_git_text(program.clone(), tree.clone(), ["rev-parse", "--path-format=absolute", "--git-dir"], 4096u64) ?? fail ReferenceError.CheckUnavailable
+    let admin_resolved = std.path.resolve(admin.clone()) ?? fail ReferenceError.CheckUnavailable
+    if admin_resolved != admin { fail .CheckUnavailable }
+    let admin_parent = std.path.parent(admin.clone()) catch { _ => fail ReferenceError.CheckUnavailable }
+    if admin_parent != std.path.join(common.clone(), "worktrees") { fail .CheckUnavailable }
+    let expected_git = std.path.join(tree.clone(), ".git")
+    let git_stat = std.sys.Fs.lstat(expected_git.clone()) catch { _ => fail ReferenceError.CheckUnavailable }
+    if git_stat.kind != .File { fail .CheckUnavailable }
+    let back_path = std.path.join(admin.clone(), "gitdir")
+    let back_stat = std.sys.Fs.lstat(back_path.clone()) catch { _ => fail ReferenceError.CheckUnavailable }
+    if back_stat.kind != .File || back_stat.len > 8192 { fail .CheckUnavailable }
+    let back_raw = std.sys.Fs.read_regular_bounded_nofollow(back_path, 8193) catch { _ => fail ReferenceError.CheckUnavailable }
+    let back_text = std.text.from_utf8_slice(back_raw.view_of()) ?? fail ReferenceError.CheckUnavailable
+    let line = if back_text.ends_with("\n") { back_text[0..back_text.len() - 1].clone() } else { back_text }
+    let actual = if std.path.is_abs(line.clone()) { line } else { std.path.join(admin.clone(), line) }
+    let actual_resolved = std.path.resolve(actual) ?? fail ReferenceError.CheckUnavailable
+    if actual_resolved != expected_git { fail .CheckUnavailable }
+    let head_ref = ref_git_text(program.clone(), tree.clone(), ["symbolic-ref", "--quiet", "HEAD"], 4096u64)
+    if head_ref != expected_ref { fail .CheckUnavailable }
+    let head = ref_git_text(program, tree, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], 4096u64) ?? fail ReferenceError.CheckUnavailable
+    if head != base_commit { fail .CheckUnavailable }
+    ()
+}
+
+/// Read an explicit Mission-worktree check from the Host-approved checkout.
+///
+/// The reservation must bind the Mission, Project, branch, pinned base,
+/// registered Project location and directory stamp, and the live worktree must
+/// still match before its exact script bytes are captured.
+pub fn capture_mission_worktree_check(
+    data_dir: str,
+    mission_id: str,
+    project_id: str,
+    root_path: str,
+    common_dir: str,
+    base_branch: str,
+    base_commit: str,
+    check: VerificationCheck,
+) -> VerificationCheckSnapshot needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env,
+} fails { ReferenceError } {
+    if !valid_uuid(mission_id) || !valid_uuid(project_id) {
+        fail .CheckUnavailable
+    }
+    if !valid_reference_check(check.clone()) || !ref_valid_branch(base_branch) || !ref_full_oid(base_commit.clone()) {
+        fail .CheckUnavailable
+    }
+    let data = std.path.resolve(data_dir) ?? fail ReferenceError.CheckUnavailable
+    let .Some(program) = ref_git_program() else { fail .CheckUnavailable }
+    let registration = RefRegistration { root: root_path.clone(), common: common_dir.clone() }
+    let checkout = ref_open_checkout(registration) catch { _ => fail ReferenceError.CheckUnavailable }
+    let root_stat = std.sys.Fs.lstat(root_path.clone()) catch { _ => fail ReferenceError.CheckUnavailable }
+    let common_stat = std.sys.Fs.lstat(common_dir.clone()) catch { _ => fail ReferenceError.CheckUnavailable }
+    let root_id = "${root_stat.dev}:${root_stat.inode}"
+    let common_id = "${common_stat.dev}:${common_stat.inode}"
+    let receipts = std.path.join(std.path.join(std.path.join(data, "missions"), mission_id.clone()), "specify-reservations")
+    let receipt_path = std.path.join(receipts, project_id.clone())
+    if !(std.sys.Fs.exists(receipt_path.clone()) ?? fail ReferenceError.CheckUnavailable) {
+        let tree = std.path.join(std.path.join(data, "specify-worktrees"), mission_id.clone())
+        let stat = std.sys.Fs.lstat(tree.clone()) catch { _ => fail ReferenceError.CheckUnavailable }
+        let directory = "${stat.dev}:${stat.inode}"
+        ref_verify_mission_tree(program.clone(), tree.clone(), common_dir.clone(), directory.clone(), .None, base_commit.clone())?
+        let text = ref_worktree_text(tree.clone(), check.script.clone()) catch { _ => fail ReferenceError.CheckUnavailable }
+        if !ref_valid_check_text(text.clone()) { fail .CheckUnavailable }
+        ref_verify_mission_tree(program, tree, common_dir, directory, .None, base_commit)?
+        if !ref_verify_checkout(checkout) { fail .CheckUnavailable }
+        return VerificationCheckSnapshot {
+            project_id: project_id.clone(), path: check.script.clone(),
+            sha256: reference_digest(text.clone()), text: text,
+        }
+    }
+    let receipt_stat = std.sys.Fs.lstat(receipt_path.clone()) catch { _ => fail ReferenceError.CheckUnavailable }
+    if receipt_stat.kind != .File || receipt_stat.nlink != 1 || receipt_stat.len > 16384 || (receipt_stat.mode & 0o077) != 0 {
+        fail .CheckUnavailable
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(receipt_path, 16385) catch { _ => fail ReferenceError.CheckUnavailable }
+    if raw.len() == 0 || raw.len() > 16384 { fail .CheckUnavailable }
+    let raw_text = std.text.from_utf8_slice(raw.view_of()) ?? fail ReferenceError.CheckUnavailable
+    let reservation = std.json.decode<RefCheckReservation>(raw_text) ?? fail ReferenceError.CheckUnavailable
+    let expected_branch = "sakti/m/${mission_id}/${project_id}"
+    if reservation.mission != mission_id || reservation.project != project_id
+        || reservation.branch != expected_branch || reservation.base != base_commit
+        || reservation.location.root != root_path || reservation.location.common != common_dir
+        || reservation.location.root_id != root_id || reservation.location.common_id != common_id {
+        fail .CheckUnavailable
+    }
+    let tree = std.path.join(std.path.join(std.path.join(std.path.join(data, "missions"), mission_id.clone()), "worktrees"), project_id.clone())
+    let head_ref: Option<str> = .Some("refs/heads/${expected_branch}")
+    ref_verify_mission_tree(program.clone(), tree.clone(), common_dir.clone(), reservation.directory.clone(), head_ref.clone(), base_commit.clone())?
+    let text = ref_worktree_text(tree.clone(), check.script.clone()) catch { _ => fail ReferenceError.CheckUnavailable }
+    if !ref_valid_check_text(text.clone()) { fail .CheckUnavailable }
+    ref_verify_mission_tree(program, tree, common_dir, reservation.directory, head_ref, base_commit)?
+    if !ref_verify_checkout(checkout) { fail .CheckUnavailable }
+    VerificationCheckSnapshot {
+        project_id: project_id.clone(),
+        path: check.script.clone(),
+        sha256: reference_digest(text.clone()),
+        text: text,
+    }
+}
+
 priv fn ref_preflight(
     mut db: bsqlite.Database,
     mission_id: str,
@@ -1452,6 +1627,33 @@ pub fn inherit_verification_check(mut db: bsqlite.Database, mission_id: str, pri
     let specification = ref_revision_tx(mut db, mission_id, next)?
     ref_persist_check(mut db, specification, prior, .None)?
     ()
+}
+
+/// Persist one revision's check, using captured bytes when the caller captured
+/// an explicit Mission-worktree check and inheriting saved bytes otherwise.
+pub fn persist_verification_check(
+    mut db: bsqlite.Database,
+    mission_id: str,
+    prior: u64,
+    next: u64,
+    snapshot: Option<VerificationCheckSnapshot>,
+) -> () needs { std.sys.Fs } fails { ReferenceError } {
+    let specification = ref_revision_tx(mut db, mission_id, next)?
+    ref_persist_check(mut db, specification, prior, snapshot)?
+    ()
+}
+
+/// The verification check configuration saved on one revision.
+pub fn inherited_verification_check(mut db: bsqlite.Database, mission_id: str, prior: u64) -> Option<VerificationCheck> needs { std.sys.Fs } fails { ReferenceError } {
+    if prior == 0u64 { return .None }
+    let revision = ref_revision_tx(mut db, mission_id, prior)?
+    revision.content.verification_check.clone()
+}
+
+/// The exact saved content of one revision, including its optional deliverables.
+pub fn reference_content_at(mut db: bsqlite.Database, mission_id: str, number: u64) -> ReferenceContent needs { std.sys.Fs } fails { ReferenceError } {
+    let revision = ref_revision_tx(mut db, mission_id, number)?
+    revision.content.clone()
 }
 
 /// Resolve the evidence IDs from the same validated snapshot used by inheritance.

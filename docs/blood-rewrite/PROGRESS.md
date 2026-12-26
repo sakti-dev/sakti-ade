@@ -1265,3 +1265,13 @@ in-place starter. The parent owns the integrated E2E.
   preference acceptance is still pending.
 - Mission Leader retry is assigned in the
   [retry brief](briefs/parallel-host-parity/leader-retry.md).
+- Canonical Mission proposal approval is assigned in the
+  [proposal brief](briefs/parallel-host-parity/proposal-approval.md).
+- Canonical Specification editor saves preserve Project appendices, inherit
+  omitted Deliverables, and reject unknown evidence atomically. Leader
+  promotion captures worktree check bytes from reserved Rust worktrees and
+  verified Blood-native Specify drafts. Capture failure now settles the turn
+  as failed without publishing a revision. `blood check`, 42 focused tests,
+  and `specification_save.py` passed, including editor replay, exact snapshot
+  bytes after restart and refusal of a missing Leader check. Build preview
+  and freeze still need to consume checks captured in a Blood-native draft.

@@ -381,7 +381,20 @@ pub fn tick(config: RunConfig, recover: bool) -> i32 needs { std.sys.Env, std.sy
             .Err(_) => return -1,
         }
         let terminal = run_job(config, job, turn)
-        match try Store.finish(job.mission_id, job.turn_id, terminal, host_blood.projects.onboarding.now_ms()) {
+        let now = host_blood.projects.onboarding.now_ms()
+        let settled = try Store.finish(job.mission_id, job.turn_id, terminal, now)
+        let check_error: Option<str> = match settled {
+            .Err(.CheckUnavailable) => .Some("contract_freeze_check_unavailable"),
+            .Err(.CheckSnapshotMissing) => .Some("contract_freeze_check_snapshot_missing"),
+            _ => .None,
+        }
+        if check_error is .Some(code) {
+            // The promotion transaction rolled back. Settle the turn without
+            // publishing the proposal so subscribers receive a terminal event.
+            Store.finish(job.mission_id, job.turn_id, .Failed { code: code.clone() }, now) ?? return -1
+            return 1
+        }
+        match settled {
             .Ok(_) | .Err(.StaleAttempt) => 1,
             .Err(_) => -1,
         }

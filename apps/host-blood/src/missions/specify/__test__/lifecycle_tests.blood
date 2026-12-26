@@ -162,7 +162,7 @@ priv fn sp_seed_legacy_revision(path: str) needs { std.sys.Fs } fails { bsqlite.
     ])?
 }
 
-priv fn sp_start(path: str, request_id: str, turn_id: str, text: str, revision: u64) -> AcceptOutcome needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+priv fn sp_start(path: str, request_id: str, turn_id: str, text: str, revision: u64) -> AcceptOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError } {
     provide { Store.Sqlite(path) } {
         Store.start(SP_MISSION, request_id, turn_id, text, "{}", revision, 1_700_000_000_000)?
     }
@@ -183,7 +183,7 @@ priv fn sp_proposal(markdown: str) -> Proposal {
 }
 
 test "Store.start keeps exact text, replays an identical request, and refuses overlap or conflict" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
         let dir = std.test.TempDir.with_prefix("specify-lifecycle-start")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -232,7 +232,7 @@ test "Store.start keeps exact text, replays an identical request, and refuses ov
 }
 
 test "Store writes transcript and activity together and recovery retains partial text" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
         let dir = std.test.TempDir.with_prefix("specify-lifecycle-recovery")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -271,7 +271,7 @@ test "Store writes transcript and activity together and recovery retains partial
 }
 
 test "Store stages a proposal, publishes only after completion, and confirms the exact revision" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
         let dir = std.test.TempDir.with_prefix("specify-lifecycle-review")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -338,7 +338,7 @@ test "Store stages a proposal, publishes only after completion, and confirms the
 }
 
 test "Store saves and reads back an approved check without changing its path" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
         let dir = std.test.TempDir.with_prefix("specify-lifecycle-check")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -366,7 +366,7 @@ test "Store saves and reads back an approved check without changing its path" {
 }
 
 test "Store reads an old revision without a verification check as absent" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
         let dir = std.test.TempDir.with_prefix("specify-lifecycle-legacy")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

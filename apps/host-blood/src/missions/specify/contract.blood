@@ -54,8 +54,8 @@ pub struct Deliverable {
     pub id: str,
     pub title: str,
     pub project_id: str,
-    pub r#requires: Vec<str>,
-    pub reference_ids: Vec<str>,
+    pub r#requires: Vec<str> = [],
+    pub reference_ids: Vec<str> = [],
 }
 
 @derive(std.Json)

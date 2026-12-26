@@ -27,7 +27,7 @@ priv struct JournalEnvelope {
 /// its operation receipt, and its activity envelope. Reads use one transaction
 /// for a consistent gate/transcript snapshot. The adapter never creates or
 /// migrates schema: the Host migration prepares the database first.
-pub layer Store.Sqlite(db_path: str): Store needs { std.sys.Fs, std.sys.Clock } {
+pub layer Store.Sqlite(db_path: str): Store needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     fn start(mission_id: str, request_id: str, turn_id: str, text: str, selection_json: str, revision_at_submit: u64, ts_ms: u64) -> AcceptOutcome fails { StoreError } {
         try {
             store_start(db_path, mission_id, request_id, StartStrings { turn_id: turn_id.clone(), text: text.clone(), selection_json: selection_json.clone() }, revision_at_submit, ts_ms)?
@@ -334,7 +334,7 @@ priv fn store_append(path: str, mission_id: str, turn_id: str, append: AppendDel
 
 // --- Finishing and recovery -------------------------------------------------
 
-priv fn store_finish(path: str, mission_id: str, turn_id: str, terminal: Terminal, ts_ms: u64) -> TurnRecord needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn store_finish(path: str, mission_id: str, turn_id: str, terminal: Terminal, ts_ms: u64) -> TurnRecord needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bsqlite.Error, StoreError } {
     store_require_existing(path)?
     let db = bsqlite.Database.open_rw(path)?
     defer bsqlite.Database.close(move db)
@@ -348,7 +348,7 @@ priv fn store_finish(path: str, mission_id: str, turn_id: str, terminal: Termina
             fail StoreError.StaleAttempt
         }
         if wanted is .Completed {
-            promote_proposal(mut tx, mission_id, turn)?
+            promote_proposal(mut tx, path.clone(), mission_id, turn)?
         } else {
             discard_pending(mut tx, turn_id.clone())?
         }
@@ -600,12 +600,20 @@ priv fn store_confirm(path: str, mission_id: str, request_id: str, revision: u64
 
 // --- Revision promotion -----------------------------------------------------
 
+@derive(std.Json)
+priv struct LeaderMemberProject {
+    pub base_branch: str = "",
+    pub base_commit: str = "",
+}
+
 /// Persist the staged proposal for a successful turn.
 ///
 /// Called only inside the turn's completion transaction. A rejected or stale
 /// proposal cannot leave a partial revision because every step rolls back with
-/// the turn row.
-priv fn promote_proposal(mut db: bsqlite.Database, mission_id: str, turn: TurnRecord) needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+/// the turn row. An explicit Mission-worktree check captures its bytes from the
+/// Host-approved worktree before the revision is written; an omitted check
+/// inherits the prior saved configuration and bytes.
+priv fn promote_proposal(mut db: bsqlite.Database, path: str, mission_id: str, turn: TurnRecord) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bsqlite.Error, StoreError } {
     let rows = db.query_params(
         "SELECT payload FROM specify_operations
          WHERE request_id=? AND kind='save' AND result_key='pending'",
@@ -619,21 +627,77 @@ priv fn promote_proposal(mut db: bsqlite.Database, mission_id: str, turn: TurnRe
         .Ok(proposal) => proposal,
         .Err(_) => fail StoreError.InvalidRequest,
     }
-    let gate = read_gate(mut db, mission_id)?
+    let gate = read_gate(mut db, mission_id.clone())?
     if gate.build is .Some(_) || gate.current != turn.revision {
         fail StoreError.StaleRevision
     }
-    let members = mission_members(mut db, mission_id)?
-    let content = match try validate(proposal, members) {
+    let members = mission_members(mut db, mission_id.clone())?
+    let reference_ids = match try inherited_reference_ids(mut db, mission_id.clone(), gate.current) {
+        .Ok(value) => value,
+        .Err(_) => fail StoreError.Unavailable,
+    }
+    let explicit_check = proposal.verification_check.is_some()
+    let checked = proposal.clone()
+    if !explicit_check && gate.current != 0u64 {
+        let prior_check = inherited_verification_check(mut db, mission_id.clone(), gate.current) catch {
+            _ => fail StoreError.Unavailable,
+        }
+        if prior_check is .Some(check) {
+            checked.verification_check = .Some(check)
+        }
+    }
+    let content = match try validate_with_references(checked, members.clone(), reference_ids) {
         .Ok(content) => content,
-        .Err(_) => fail StoreError.InvalidRequest,
+        .Err(error) => match error {
+            .InvalidRequest => fail StoreError.InvalidRequest,
+            _ => fail StoreError.Rejected { error: error },
+        },
+    }
+    if content.verification_check is .Some(_) && members.len() != 1 {
+        fail StoreError.InvalidRequest
+    }
+    let snapshot: Option<VerificationCheckSnapshot> = .None
+    if explicit_check {
+        if content.verification_check is .Some(check) && check.source != "pinned_base" {
+            let project_rows = db.query_params(
+                "SELECT m.project_id,p.root_path,p.common_dir,m.project_json
+                 FROM mission_members m JOIN projects p ON p.project_id=m.project_id
+                 WHERE m.mission_id=? ORDER BY m.ordinal",
+                [bsqlite.OwnedVal.text(mission_id.clone())],
+            )?
+            if project_rows.len() != 1 {
+                fail StoreError.InvalidRequest
+            }
+            let project_id = text_cell(project_rows, 0, 0)?
+            let root_path = text_cell(project_rows, 0, 1)?
+            let common_dir = text_cell(project_rows, 0, 2)?
+            let project_json = text_cell(project_rows, 0, 3)?
+            let saved = std.json.decode<LeaderMemberProject>(project_json) ?? fail StoreError.Unavailable
+            let data_dir: str = ""
+            if std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") is .Some(value) {
+                data_dir = value
+            } else {
+                data_dir = std.path.parent(path.clone()) catch { _ => fail StoreError.Unavailable }
+            }
+            let captured = capture_mission_worktree_check(
+                data_dir, mission_id.clone(), project_id, root_path, common_dir,
+                saved.base_branch.clone(), saved.base_commit.clone(), check.clone(),
+            ) catch {
+                error => match error {
+                    .CheckSnapshotMissing => fail StoreError.CheckSnapshotMissing,
+                    .CheckUnavailable => fail StoreError.CheckUnavailable,
+                    _ => fail StoreError.CheckUnavailable,
+                },
+            }
+            snapshot = .Some(captured)
+        }
     }
     let number = gate.current + 1
     let _ = db.exec_params(
         "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content)
          VALUES(?,?,'leader',?,?)",
         [
-            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.text(mission_id.clone()),
             bsqlite.OwnedVal.Int(number.to_i64()),
             bsqlite.OwnedVal.text(turn.turn_id),
             bsqlite.OwnedVal.text(std.json.encode(content)),
@@ -642,7 +706,7 @@ priv fn promote_proposal(mut db: bsqlite.Database, mission_id: str, turn: TurnRe
     if gate.current == 0 {
         let _ = db.exec_params(
             "INSERT INTO mission_delivery_gate(mission_id,spec_revision) VALUES(?,?)",
-            [bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.Int(number.to_i64())],
+            [bsqlite.OwnedVal.text(mission_id.clone()), bsqlite.OwnedVal.Int(number.to_i64())],
         )?
     } else {
         let updated = db.exec_params(
@@ -650,7 +714,7 @@ priv fn promote_proposal(mut db: bsqlite.Database, mission_id: str, turn: TurnRe
              WHERE mission_id=? AND spec_revision=? AND build_id IS NULL",
             [
                 bsqlite.OwnedVal.Int(number.to_i64()),
-                bsqlite.OwnedVal.text(mission_id),
+                bsqlite.OwnedVal.text(mission_id.clone()),
                 bsqlite.OwnedVal.Int(gate.current.to_i64()),
             ],
         )?
@@ -664,7 +728,7 @@ priv fn promote_proposal(mut db: bsqlite.Database, mission_id: str, turn: TurnRe
             _ => fail StoreError.Unavailable,
         }
     }
-    inherit_verification_check(mut db, mission_id.clone(), gate.current, number) catch {
+    persist_verification_check(mut db, mission_id.clone(), gate.current, number, snapshot) catch {
         error => match error {
             .CheckSnapshotMissing => fail StoreError.CheckSnapshotMissing,
             .CheckUnavailable => fail StoreError.CheckUnavailable,
