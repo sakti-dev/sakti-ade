@@ -1148,3 +1148,8 @@ in-place starter. The parent owns the integrated E2E.
   verifies the existing structured-edit consent and restart path. Bash
   admission for Restricted Workers and production mode-switch wiring
   remain open.
+- Bash startup recovery now drops a writing receipt when its spool
+  identity has changed. It preserves the replacement file. Lock or I/O
+  failures remain recovery errors and preserve the receipt. `blood check`,
+  both focused spool tests and the Iroh restart scenario passed, including
+  the same-path replacement case. Orphan spool cleanup remains open.

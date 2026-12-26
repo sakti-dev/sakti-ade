@@ -58,6 +58,10 @@ def seed_interrupted_bash_output(database):
     spool.touch(mode=0o600, exist_ok=False)
     committed = b"captured output\n"
     spool.write_bytes(committed + b"uncommitted tail")
+    replacement_id = "run-0123456789ad"
+    replacement = directory / f"{replacement_id}.bashlog"
+    replacement.touch(mode=0o600, exist_ok=False)
+    replacement.write_bytes(b"replacement bytes are kept")
     metadata = spool.stat()
     identity = struct.pack("<QQ", metadata.st_dev, metadata.st_ino)
     birth = subprocess.check_output(["stat", "-c", "%w", spool], text=True).strip()
@@ -75,6 +79,7 @@ def seed_interrupted_bash_output(database):
         )
         db.execute(sql, (output_id, 1, identity, len(committed)))
         db.execute(sql, ("run-0123456789ac", 2, identity, len(committed)))
+        db.execute(sql, (replacement_id, 3, identity, len(committed)))
     return output_id, spool, committed
 
 
@@ -108,7 +113,9 @@ def run(host, probe, library, root):
             ).fetchone()
             assert receipt == ("interrupted", len(committed), 1), receipt
             assert db.execute("SELECT 1 FROM codemode_bash_output WHERE id='run-0123456789ac'").fetchone() is None
+            assert db.execute("SELECT 1 FROM codemode_bash_output WHERE id='run-0123456789ad'").fetchone() is None
         assert spool.read_bytes() == committed
+        assert spool.with_name("run-0123456789ad.bashlog").read_bytes() == b"replacement bytes are kept"
     print("Code Mode approval Iroh passed: decision, duplicate refusal, and startup lease retirement")
     print("Bash output Iroh restart passed: interrupted receipt and committed bytes recovered")
 

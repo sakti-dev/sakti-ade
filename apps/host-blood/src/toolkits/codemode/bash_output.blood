@@ -67,23 +67,19 @@ priv fn bash_open_spool_at(directory: std.os.DirFd, id: str, expected: [u8], tot
             fail .Unavailable
         },
     }
-    let valid = try {
-        bash_validate_spool(fd, directory_stat, expected, total, writable)?
-        true
-    } catch {
-        _ => false,
+    match try bash_validate_spool(fd, directory_stat, expected, total, writable) {
+        .Ok(_) => move fd,
+        .Err(error) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail error
+        },
     }
-    if !valid {
-        std.sys.Fs.close_quiet(move fd)
-        fail .Refused
-    }
-    move fd
 }
 
 priv fn bash_validate_spool(
     fd: std.os.Fd, directory_stat: std.sys.CStat, expected: [u8], total: u64, writable: bool,
 ) -> () needs { std.os.Libc } fails { BashOutputError } {
-    std.os.flock(fd, if writable { .ExclusiveNonBlocking } else { .SharedNonBlocking }) catch { _ => fail .Refused }
+    std.os.flock(fd, if writable { .ExclusiveNonBlocking } else { .SharedNonBlocking }) catch { _ => fail .Unavailable }
     let stat = std.os.Fd.fstat(fd) catch { _ => fail .Unavailable }
     let size = std.sys.stat_size(stat)
     if std.sys.stat_meta(stat).kind != .File || std.sys.stat_nlink(stat) != 1u64
@@ -315,14 +311,14 @@ pub layer BashOutputStore.Sqlite(path: str, root: str): BashOutputStore needs {
             let cell = rows.cell(index, 0) ?? fail .Unavailable
             let id = cell.as_str() ?? fail .Unavailable
             finish_bash_output(path, root, id, BashOutputEnd { status: .Interrupted, exit_code: .None }) catch {
-                BashOutputError.NotFound => recover_missing_bash_spool(path, id)?,
+                BashOutputError.NotFound | BashOutputError.Refused => discard_unusable_bash_receipt(path, id)?,
                 error => fail error,
             }
         }
     }
 }
 
-priv fn recover_missing_bash_spool(path: str, id: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { BashOutputError } {
+priv fn discard_unusable_bash_receipt(path: str, id: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { BashOutputError } {
     let db = host_blood.missions.integration.open_delivery(path, true) catch { _ => fail .Unavailable }
     defer bsqlite.Database.close(move db)
     let _ = db.exec_params(
