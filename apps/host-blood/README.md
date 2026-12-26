@@ -209,3 +209,32 @@ The flow submits a scoped Plan turn, posts a Mission proposal to
 `/v1/mission-proposals/{id}/approve`. Specify uses one managed worktree
 per Mission member. A revision can carry a pinned-base script that
 Verify runs against every Project candidate.
+
+### Mission recovery and controls
+
+With multi-Project delivery enabled, send these requests over the same
+Iroh request framing as Build and Merge:
+
+- `POST /v1/missions/{id}/workers/{attempt}/{pause|resume|cancel|retry}`
+  accepts a `request_id`. Resume restarts the provider turn in the retained
+  worktree with the same attempt ID and a new run generation. Retry assigns
+  a new attempt and keeps the previous draft.
+- `PUT /v1/missions/{id}/workers/permission-mode` accepts a `request_id` and
+  a `permission_mode`. The default is `full_access`. The current Worker
+  adapter records an `unsupported_permission_mode` failure for
+  `ask_for_approval` or `accept_edits` before launching a provider.
+- `POST /v1/missions/{id}/verify/repair` accepts a `request_id`,
+  `review_id`, and repair `slices`. Repair adds slices to unfinished
+  Projects and schedules a fresh review after integration.
+
+All three return `202` when accepted and `200` on an exact replay. The
+`GET /v1/missions/{id}/work-slices` view includes each slice's current
+attempt and error code.
+
+Run the recovery scenario against disposable repositories and fake ACP:
+
+```sh
+nix develop -c env PYTHONDONTWRITEBYTECODE=1 python3 apps/host-blood/tests/plan_to_delivery.py \
+  --recovery target/debug/sakti-host target/debug/sakti-iroh-spike \
+  apps/host-blood/target/libhost_blood.so
+```

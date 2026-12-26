@@ -33,6 +33,7 @@ pub struct Claim {
     pub build: host_blood.missions.build.Authorization,
     pub slice: Slice,
     pub attempt_id: str,
+    pub generation: u64 = 0,
 }
 
 @derive(std.Json)

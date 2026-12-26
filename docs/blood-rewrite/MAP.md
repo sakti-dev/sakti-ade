@@ -14,6 +14,7 @@ The [Merge briefs](briefs/merge/README.md) scope the first verified fast-forward
 The [combined Merge brief](briefs/combined-merge/README.md) covers re-reviewing a diverged target.
 The [multi-Project delivery briefs](briefs/multi-project/README.md) cover parallel slices through Merge and Done.
 The [Plan-to-delivery briefs](briefs/plan-to-delivery/README.md) cover the public flow that creates and approves the multi-Project revision.
+The [Mission Recovery briefs](briefs/mission-recovery/README.md) cover Worker controls, permission modes, and repair rounds.
 
 The target is a Blood Host with Rust handling Iroh connections and stream I/O through a C ABI. The rewritten UI will use Iroh. Compare request outcomes, events, and persisted state with the Rust Host over its existing transport.
 

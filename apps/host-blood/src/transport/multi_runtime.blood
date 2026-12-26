@@ -195,6 +195,11 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
     provide { host_blood.missions.delivery.Scheduler.Sqlite(path) } {
         let claimed = host_blood.missions.delivery.Scheduler.claim_next(std.Uuid.text(attempt), host_blood.projects.onboarding.now_ms()) ?? return 0
         let .Some(claim) = claimed else { return 0 }
+        let mode = try host_blood.missions.delivery.permission_mode(path, claim.build.mission_id)
+        if !(mode is .Ok(.FullAccess)) {
+            let code = if mode.is_ok() { "unsupported_permission_mode" } else { "permission_mode_unavailable" }
+            return multi_finish_worker(claim, .Failed { code })
+        }
         provide {
             host_blood.missions.work_slices.Slices.ForClaim(claim.slice.slice_id),
             host_blood.projects.SqliteStore(path), host_blood.projects.GitCheckoutResolver,
@@ -202,21 +207,30 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
             host_blood.projects.onboarding.Worktree.ForBuild(claim.build.build_id),
             host_blood.agents.Vibe(program, ["acp"], cwd),
             host_blood.workers.WorkerAccess(claim), host_blood.toolkits.workspace.Files.Host,
-            host_blood.workers.WorkerTools, host_blood.toolkits.codemode.NoCancellation,
+            host_blood.workers.WorkerTools, MultiWorkerCancellation(path, claim),
             host_blood.toolkits.codemode.ProcessRuntime(helper), host_blood.agents.Granted,
             host_blood.workers.Worker.Host(host_blood.workers.RunConfig {
                 selection: host_blood.agents.managed_default(), use_claim_base: true,
             }),
         } {
             let outcome = host_blood.workers.Worker.run(claim)
-            for _ in 0..25 {
-                let result = try host_blood.missions.delivery.Scheduler.finish_worker(claim, outcome, host_blood.projects.onboarding.now_ms())
-                if result.is_ok() { return 1 }
-                std.sys.Clock.sleep(std.time.millis(20))
-            }
-            -1
+            multi_finish_worker(claim, outcome)
         }
     }
+}
+
+priv fn multi_finish_worker(claim: host_blood.missions.work_slices.Claim, outcome: host_blood.missions.work_slices.Outcome) -> i32 needs {
+    host_blood.missions.delivery.Scheduler, std.sys.Clock,
+} {
+    for _ in 0..25 {
+        let result = try host_blood.missions.delivery.Scheduler.finish_worker(claim, outcome, host_blood.projects.onboarding.now_ms())
+        match result {
+            .Ok(_) => return 1,
+            .Err(.StaleAttempt) => return 0,
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(20)),
+        }
+    }
+    -1
 }
 
 priv fn multi_worker_ready(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {

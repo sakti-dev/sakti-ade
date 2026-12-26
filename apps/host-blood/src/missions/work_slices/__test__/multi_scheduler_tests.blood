@@ -273,7 +273,7 @@ priv fn ms_find(views: Vec<SliceView>, slice_id: str) -> Option<SliceView> {
 }
 
 test "two independent workers finish, integration receipts unlock the acceptance slice" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("multi-scheduler-accept")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -442,7 +442,7 @@ test "two independent workers finish, integration receipts unlock the acceptance
 }
 
 test "awaiting integration blocks a same-Project claim; blockage keeps the diff while worker failure does not" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("multi-scheduler-block")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -556,7 +556,7 @@ test "awaiting integration blocks a same-Project claim; blockage keeps the diff 
 }
 
 test "recovery fences only running attempts and keeps queued and completed work" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("multi-scheduler-recover")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -633,7 +633,7 @@ test "recovery fences only running attempts and keeps queued and completed work"
 }
 
 test "validation refuses cycles, wrong membership, aliases, stale revisions, and stale attempts" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("multi-scheduler-validate")?
         defer std.test.TempDir.close_quiet(move dir)
         let cycle_path = dir.join("cycle.sqlite3")?
@@ -746,5 +746,534 @@ test "validation refuses cycles, wrong membership, aliases, stale revisions, and
         }
         assert stale
         assert ms_text(path, "SELECT state FROM blood_multi_slices WHERE slice_id='a'")? == .Some("running")
+    }
+}
+
+test "pause races finish, resume uses the same attempt at a greater generation, and stale outcomes are refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("multi-scheduler-control")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ms_create_fixture(path)?
+        let content = ms_content(
+            [ms_deliverable("a", MS_PROJECT_A, [])],
+            [MS_PROJECT_A],
+        )
+        ms_seed_mission(path, MS_MISSION, [ms_project_a()], content)?
+        let request = BuildRequest { request_id: MS_REQUEST, revision: 1 }
+        let graph = provide { Scheduler.Sqlite(path) } { Scheduler.approve(MS_MISSION, request)? }.graph
+
+        let claimed = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_A, 10)? }
+        let .Some(claim) = claimed else {
+            assert false
+            return
+        }
+        assert claim.generation == 0
+        assert claim.build.base_commit == MS_BASE_A
+        assert !worker_stop_requested(path, claim)?
+
+        let pause = WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222223" }
+        assert control_worker(path, MS_MISSION, MS_ATTEMPT_A, WorkerCommand.Pause, pause, 20)?
+        assert worker_stop_requested(path, claim)?
+        assert !control_worker(path, MS_MISSION, MS_ATTEMPT_A, WorkerCommand.Pause, pause, 21)?
+        assert ms_count(path, "SELECT count(*) FROM chat_stream_events")? == 1
+
+        let conflict = try {
+            control_worker(path, MS_MISSION, MS_ATTEMPT_A, WorkerCommand.Cancel, pause, 22)?
+            false
+        } catch {
+            Error.RequestIdConflict => true,
+            _ => ?,
+        }
+        assert conflict
+        let wrong_mission = try {
+            control_worker(
+                path,
+                "99999999-9999-4999-8999-999999999999",
+                MS_ATTEMPT_A,
+                WorkerCommand.Pause,
+                WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222229" },
+                23,
+            )?
+            false
+        } catch {
+            Error.UnknownMission => true,
+            _ => ?,
+        }
+        assert wrong_mission
+
+        let raced = host_blood.missions.work_slices.ResultDiff {
+            paths: ["a.txt"],
+            patch: "diff --git a/a.txt b/a.txt\n",
+        }
+        let _ = provide { Scheduler.Sqlite(path) } {
+            Scheduler.finish_worker(claim, host_blood.missions.work_slices.Outcome.Finished(raced), 30)?
+        }
+        let paused_view = ms_find(provide { Scheduler.Sqlite(path) } { Scheduler.slices(graph.build_id)? }, "a")
+        let .Some(paused_view) = paused_view else {
+            assert false
+            return
+        }
+        assert paused_view.slice.state == host_blood.missions.work_slices.State.Interrupted
+        assert paused_view.slice.error_code == .Some("user_paused")
+        assert paused_view.slice.attempt_id == .Some(MS_ATTEMPT_A)
+        assert paused_view.diff.is_none()
+        assert ms_count(path, "SELECT count(*) FROM chat_stream_events")? == 2
+        assert ms_text(path, "SELECT error_code FROM blood_multi_slices WHERE slice_id='a'")? == .Some("user_paused")
+
+        let resume = WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222224" }
+        assert control_worker(path, MS_MISSION, MS_ATTEMPT_A, WorkerCommand.Resume, resume, 40)?
+        let queued_view = ms_find(provide { Scheduler.Sqlite(path) } { Scheduler.slices(graph.build_id)? }, "a")
+        let .Some(queued_view) = queued_view else {
+            assert false
+            return
+        }
+        assert queued_view.slice.state == host_blood.missions.work_slices.State.Queued
+        assert queued_view.slice.attempt_id == .Some(MS_ATTEMPT_A)
+        assert queued_view.slice.error_code.is_none()
+
+        // The runtime allocates a fresh UUID each tick; the scheduler still
+        // claims the resumed same attempt and its original base.
+        let fresh_id = "88888888-8888-4888-8888-888888888881"
+        let resumed = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(fresh_id, 50)? }
+        let .Some(resumed) = resumed else {
+            assert false
+            return
+        }
+        assert resumed.attempt_id == MS_ATTEMPT_A
+        assert resumed.slice.attempt_id == .Some(MS_ATTEMPT_A)
+        assert resumed.generation == 1
+        assert resumed.build.base_commit == MS_BASE_A
+        assert worker_stop_requested(path, claim)?
+        assert !worker_stop_requested(path, resumed)?
+
+        let stale = try {
+            provide { Scheduler.Sqlite(path) } {
+                Scheduler.finish_worker(claim, host_blood.missions.work_slices.Outcome.Failed { code: "late" }, 60)?
+            }
+            false
+        } catch {
+            Error.StaleAttempt => true,
+            _ => ?,
+        }
+        assert stale
+        assert ms_text(path, "SELECT state FROM blood_multi_slices WHERE slice_id='a'")? == .Some("running")
+
+        let accepted_diff = host_blood.missions.work_slices.ResultDiff {
+            paths: ["a.txt"],
+            patch: "diff --git a/a.txt b/a.txt\n@@ resumed\n",
+        }
+        let _ = provide { Scheduler.Sqlite(path) } {
+            Scheduler.finish_worker(resumed, host_blood.missions.work_slices.Outcome.Finished(accepted_diff.clone()), 70)?
+        }
+        assert !control_worker(path, MS_MISSION, MS_ATTEMPT_A, WorkerCommand.Resume, resume, 80)?
+        let done_view = ms_find(provide { Scheduler.Sqlite(path) } { Scheduler.slices(graph.build_id)? }, "a")
+        let .Some(done_view) = done_view else {
+            assert false
+            return
+        }
+        assert done_view.slice.state == host_blood.missions.work_slices.State.AwaitingIntegration
+        let .Some(saved_diff) = done_view.diff else {
+            assert false
+            return
+        }
+        assert saved_diff.patch == accepted_diff.patch
+    }
+}
+
+test "cancel supersedes pause, cancellation of paused work settles, and retry requeues a new attempt at the current tip" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("multi-scheduler-retry")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ms_create_fixture(path)?
+        let content = ms_content(
+            [
+                ms_deliverable("a", MS_PROJECT_A, []),
+                ms_deliverable("b", MS_PROJECT_B, []),
+            ],
+            [MS_PROJECT_A, MS_PROJECT_B],
+        )
+        ms_seed_mission(path, MS_MISSION, [ms_project_a(), ms_project_b()], content)?
+        let request = BuildRequest { request_id: MS_REQUEST, revision: 1 }
+        let graph = provide { Scheduler.Sqlite(path) } { Scheduler.approve(MS_MISSION, request)? }.graph
+
+        let claim_a = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_A, 10)? }
+        let .Some(claim_a) = claim_a else {
+            assert false
+            return
+        }
+        let claim_b = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_B, 11)? }
+        let .Some(claim_b) = claim_b else {
+            assert false
+            return
+        }
+
+        let pause_a = WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222231" }
+        let cancel_a = WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222232" }
+        assert control_worker(path, MS_MISSION, MS_ATTEMPT_A, WorkerCommand.Pause, pause_a, 20)?
+        assert control_worker(path, MS_MISSION, MS_ATTEMPT_A, WorkerCommand.Cancel, cancel_a, 21)?
+        assert worker_stop_requested(path, claim_a)?
+        let diff = host_blood.missions.work_slices.ResultDiff { paths: ["a.txt"], patch: "diff\n" }
+        let _ = provide { Scheduler.Sqlite(path) } {
+            Scheduler.finish_worker(claim_a, host_blood.missions.work_slices.Outcome.Finished(diff), 30)?
+        }
+        assert ms_text(path, "SELECT error_code FROM blood_multi_slices WHERE slice_id='a'")? == .Some("user_cancelled")
+
+        // Cancelling paused work is allowed directly.
+        let pause_b = WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222233" }
+        let cancel_b = WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222234" }
+        assert control_worker(path, MS_MISSION, MS_ATTEMPT_B, WorkerCommand.Pause, pause_b, 40)?
+        let _ = provide { Scheduler.Sqlite(path) } {
+            Scheduler.finish_worker(claim_b, host_blood.missions.work_slices.Outcome.Interrupted, 41)?
+        }
+        assert ms_text(path, "SELECT error_code FROM blood_multi_slices WHERE slice_id='b'")? == .Some("user_paused")
+        assert control_worker(path, MS_MISSION, MS_ATTEMPT_B, WorkerCommand.Cancel, cancel_b, 42)?
+        assert ms_text(path, "SELECT error_code FROM blood_multi_slices WHERE slice_id='b'")? == .Some("user_cancelled")
+
+        let retry_a = WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222235" }
+        assert control_worker(path, MS_MISSION, MS_ATTEMPT_A, WorkerCommand.Retry, retry_a, 50)?
+        assert ms_text(path, "SELECT state FROM blood_multi_slices WHERE slice_id='a'")? == .Some("queued")
+        assert ms_text(path, "SELECT attempt_id FROM blood_multi_slices WHERE slice_id='a'")?.is_none()
+        assert ms_text(path, "SELECT state FROM blood_multi_attempts WHERE attempt_id='${MS_ATTEMPT_A}'")? == .Some("interrupted")
+        assert ms_count(path, "SELECT count(*) FROM blood_multi_attempts WHERE attempt_id='${MS_ATTEMPT_A}'")? == 1
+
+        // Retry uses the current Project tip, not the old attempt base.
+        ms_exec(path, "UPDATE blood_multi_pins SET tip_commit='${MS_COMMIT_A}' WHERE build_id='${graph.build_id}' AND project_id='${MS_PROJECT_A}'")?
+        let retried = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_D, 60)? }
+        let .Some(retried) = retried else {
+            assert false
+            return
+        }
+        assert retried.attempt_id == MS_ATTEMPT_D
+        assert retried.slice.slice_id == "a"
+        assert retried.build.base_commit == MS_COMMIT_A
+
+        let _ = provide { Scheduler.Sqlite(path) } {
+            Scheduler.finish_worker(retried, host_blood.missions.work_slices.Outcome.Failed { code: "worker_boom" }, 70)?
+        }
+        assert ms_text(path, "SELECT state FROM blood_multi_slices WHERE slice_id='a'")? == .Some("failed")
+        let retry_failed = WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222236" }
+        assert control_worker(path, MS_MISSION, MS_ATTEMPT_D, WorkerCommand.Retry, retry_failed, 80)?
+        assert ms_text(path, "SELECT state FROM blood_multi_attempts WHERE attempt_id='${MS_ATTEMPT_D}'")? == .Some("failed")
+        let again = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_E, 90)? }
+        let .Some(again) = again else {
+            assert false
+            return
+        }
+        assert again.attempt_id == MS_ATTEMPT_E
+        assert again.build.base_commit == MS_COMMIT_A
+
+        let accepted = host_blood.missions.work_slices.ResultDiff { paths: ["a.txt"], patch: "diff2\n" }
+        let _ = provide { Scheduler.Sqlite(path) } {
+            Scheduler.finish_worker(again, host_blood.missions.work_slices.Outcome.Finished(accepted), 100)?
+        }
+        let never = try {
+            control_worker(
+                path,
+                MS_MISSION,
+                MS_ATTEMPT_E,
+                WorkerCommand.Retry,
+                WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222237" },
+                110,
+            )?
+            false
+        } catch {
+            Error.StaleAttempt => true,
+            _ => ?,
+        }
+        assert never
+        assert ms_text(path, "SELECT state FROM blood_multi_slices WHERE slice_id='a'")? == .Some("awaiting_integration")
+    }
+}
+
+test "restart settles pending pause and cancel intent before exposing interrupted work and resume checks the tip" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("multi-scheduler-restart")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ms_create_fixture(path)?
+        let content = ms_content(
+            [
+                ms_deliverable("a", MS_PROJECT_A, []),
+                ms_deliverable("b", MS_PROJECT_B, []),
+            ],
+            [MS_PROJECT_A, MS_PROJECT_B],
+        )
+        ms_seed_mission(path, MS_MISSION, [ms_project_a(), ms_project_b()], content)?
+        let request = BuildRequest { request_id: MS_REQUEST, revision: 1 }
+        let graph = provide { Scheduler.Sqlite(path) } { Scheduler.approve(MS_MISSION, request)? }.graph
+        let claim_a = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_A, 10)? }
+        let .Some(claim_a) = claim_a else {
+            assert false
+            return
+        }
+        let claim_b = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_B, 11)? }
+        let .Some(claim_b) = claim_b else {
+            assert false
+            return
+        }
+        assert control_worker(
+            path,
+            MS_MISSION,
+            MS_ATTEMPT_A,
+            WorkerCommand.Pause,
+            WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222241" },
+            20,
+        )?
+        assert control_worker(
+            path,
+            MS_MISSION,
+            MS_ATTEMPT_B,
+            WorkerCommand.Pause,
+            WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222242" },
+            21,
+        )?
+        assert control_worker(
+            path,
+            MS_MISSION,
+            MS_ATTEMPT_B,
+            WorkerCommand.Cancel,
+            WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222243" },
+            22,
+        )?
+
+        let recovered = provide { Scheduler.Sqlite(path) } { Scheduler.recover(30)? }
+        assert recovered == 2
+        let a_paused = ms_find(provide { Scheduler.Sqlite(path) } { Scheduler.slices(graph.build_id)? }, "a")
+        let .Some(a_paused) = a_paused else {
+            assert false
+            return
+        }
+        assert a_paused.slice.state == host_blood.missions.work_slices.State.Interrupted
+        assert a_paused.slice.error_code == .Some("user_paused")
+        assert a_paused.slice.attempt_id == .Some(MS_ATTEMPT_A)
+        let b_cancelled = ms_find(provide { Scheduler.Sqlite(path) } { Scheduler.slices(graph.build_id)? }, "b")
+        let .Some(b_cancelled) = b_cancelled else {
+            assert false
+            return
+        }
+        assert b_cancelled.slice.state == host_blood.missions.work_slices.State.Interrupted
+        assert b_cancelled.slice.error_code == .Some("user_cancelled")
+        assert ms_text(path, "SELECT state FROM blood_multi_attempts WHERE attempt_id='${MS_ATTEMPT_B}'")? == .Some("interrupted")
+        assert provide { Scheduler.Sqlite(path) } { Scheduler.recover(31)? } == 0
+
+        // A moved Project tip prevents resuming the old base.
+        ms_exec(path, "UPDATE blood_multi_pins SET tip_commit='${MS_COMMIT_A}' WHERE build_id='${graph.build_id}' AND project_id='${MS_PROJECT_A}'")?
+        let blocked = try {
+            control_worker(
+                path,
+                MS_MISSION,
+                MS_ATTEMPT_A,
+                WorkerCommand.Resume,
+                WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222244" },
+                40,
+            )?
+            false
+        } catch {
+            Error.PinChanged => true,
+            _ => ?,
+        }
+        assert blocked
+        assert ms_text(path, "SELECT error_code FROM blood_multi_slices WHERE slice_id='a'")? == .Some("user_paused")
+        ms_exec(path, "UPDATE blood_multi_pins SET tip_commit='${MS_BASE_A}' WHERE build_id='${graph.build_id}' AND project_id='${MS_PROJECT_A}'")?
+
+        assert control_worker(
+            path,
+            MS_MISSION,
+            MS_ATTEMPT_A,
+            WorkerCommand.Resume,
+            WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222245" },
+            41,
+        )?
+        let resumed = provide { Scheduler.Sqlite(path) } {
+            Scheduler.claim_next("88888888-8888-4888-8888-888888888882", 42)?
+        }
+        let .Some(resumed) = resumed else {
+            assert false
+            return
+        }
+        assert resumed.attempt_id == MS_ATTEMPT_A
+        assert resumed.generation == 1
+        assert resumed.build.base_commit == MS_BASE_A
+        assert provide { Scheduler.Sqlite(path) } { Scheduler.recover(50)? } == 1
+        let restarted = ms_find(provide { Scheduler.Sqlite(path) } { Scheduler.slices(graph.build_id)? }, "a")
+        let .Some(restarted) = restarted else {
+            assert false
+            return
+        }
+        assert restarted.slice.error_code == .Some("host_interrupted")
+
+        // Interrupted attempts can be cancelled and then retried, not resumed.
+        assert control_worker(
+            path,
+            MS_MISSION,
+            MS_ATTEMPT_A,
+            WorkerCommand.Cancel,
+            WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222246" },
+            60,
+        )?
+        assert ms_text(path, "SELECT error_code FROM blood_multi_slices WHERE slice_id='a'")? == .Some("user_cancelled")
+        let not_resumable = try {
+            control_worker(
+                path,
+                MS_MISSION,
+                MS_ATTEMPT_A,
+                WorkerCommand.Resume,
+                WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222247" },
+                61,
+            )?
+            false
+        } catch {
+            Error.StaleAttempt => true,
+            _ => ?,
+        }
+        assert not_resumable
+        assert !worker_stop_requested(path, resumed)?
+    }
+}
+
+test "resume admission rejects a busy same-Project slice and claims queued resumes before fresh work" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("multi-scheduler-resume-admit")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("busy.sqlite3")?
+        ms_create_fixture(path)?
+        let content = ms_content(
+            [
+                ms_deliverable("first", MS_PROJECT_A, []),
+                ms_deliverable("second", MS_PROJECT_A, []),
+            ],
+            [MS_PROJECT_A],
+        )
+        ms_seed_mission(path, MS_MISSION, [ms_project_a()], content)?
+        let request = BuildRequest { request_id: MS_REQUEST, revision: 1 }
+        let graph = provide { Scheduler.Sqlite(path) } { Scheduler.approve(MS_MISSION, request)? }.graph
+        let claim_first = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_A, 10)? }
+        let .Some(claim_first) = claim_first else {
+            assert false
+            return
+        }
+        assert control_worker(
+            path,
+            MS_MISSION,
+            MS_ATTEMPT_A,
+            WorkerCommand.Pause,
+            WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222251" },
+            11,
+        )?
+        let _ = provide { Scheduler.Sqlite(path) } {
+            Scheduler.finish_worker(claim_first, host_blood.missions.work_slices.Outcome.Interrupted, 12)?
+        }
+        let claim_second = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_B, 20)? }
+        let .Some(claim_second) = claim_second else {
+            assert false
+            return
+        }
+        assert claim_second.slice.slice_id == "second"
+        let busy = try {
+            control_worker(
+                path,
+                MS_MISSION,
+                MS_ATTEMPT_A,
+                WorkerCommand.Resume,
+                WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222252" },
+                30,
+            )?
+            false
+        } catch {
+            Error.Busy => true,
+            _ => ?,
+        }
+        assert busy
+        let _ = provide { Scheduler.Sqlite(path) } {
+            Scheduler.finish_worker(claim_second, host_blood.missions.work_slices.Outcome.Failed { code: "boom" }, 40)?
+        }
+        assert control_worker(
+            path,
+            MS_MISSION,
+            MS_ATTEMPT_A,
+            WorkerCommand.Resume,
+            WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222253" },
+            50,
+        )?
+        let resumed = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_D, 60)? }
+        let .Some(resumed) = resumed else {
+            assert false
+            return
+        }
+        assert resumed.attempt_id == MS_ATTEMPT_A
+        assert resumed.slice.slice_id == "first"
+        assert resumed.generation == 1
+
+        let priority_path = dir.join("priority.sqlite3")?
+        ms_create_fixture(priority_path)?
+        let priority_content = ms_content(
+            [
+                ms_deliverable("fresh", MS_PROJECT_A, []),
+                ms_deliverable("resumable", MS_PROJECT_B, []),
+            ],
+            [MS_PROJECT_A, MS_PROJECT_B],
+        )
+        ms_seed_mission(priority_path, MS_MISSION, [ms_project_a(), ms_project_b()], priority_content)?
+        let priority_graph = provide { Scheduler.Sqlite(priority_path) } { Scheduler.approve(MS_MISSION, request)? }.graph
+        let fresh = provide { Scheduler.Sqlite(priority_path) } { Scheduler.claim_next(MS_ATTEMPT_A, 10)? }
+        let .Some(fresh) = fresh else {
+            assert false
+            return
+        }
+        assert fresh.slice.slice_id == "fresh"
+        let _ = provide { Scheduler.Sqlite(priority_path) } {
+            Scheduler.finish_worker(fresh, host_blood.missions.work_slices.Outcome.Failed { code: "boom" }, 11)?
+        }
+        let resumable = provide { Scheduler.Sqlite(priority_path) } { Scheduler.claim_next(MS_ATTEMPT_B, 20)? }
+        let .Some(resumable) = resumable else {
+            assert false
+            return
+        }
+        assert resumable.slice.slice_id == "resumable"
+        assert control_worker(
+            priority_path,
+            MS_MISSION,
+            MS_ATTEMPT_B,
+            WorkerCommand.Pause,
+            WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222254" },
+            21,
+        )?
+        let _ = provide { Scheduler.Sqlite(priority_path) } {
+            Scheduler.finish_worker(resumable, host_blood.missions.work_slices.Outcome.Interrupted, 22)?
+        }
+        assert control_worker(
+            priority_path,
+            MS_MISSION,
+            MS_ATTEMPT_A,
+            WorkerCommand.Retry,
+            WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222255" },
+            30,
+        )?
+        assert control_worker(
+            priority_path,
+            MS_MISSION,
+            MS_ATTEMPT_B,
+            WorkerCommand.Resume,
+            WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222256" },
+            31,
+        )?
+        let .Some(fresh) = ms_find(
+            provide { Scheduler.Sqlite(priority_path) } { Scheduler.slices(priority_graph.build_id)? },
+            "fresh",
+        ) else { assert false; return }
+        assert fresh.slice.state == host_blood.missions.work_slices.State.Queued
+        let picked = provide { Scheduler.Sqlite(priority_path) } {
+            Scheduler.claim_next("88888888-8888-4888-8888-888888888883", 40)?
+        }
+        let .Some(picked) = picked else {
+            assert false
+            return
+        }
+        assert picked.slice.slice_id == "resumable"
+        assert picked.attempt_id == MS_ATTEMPT_B
+        assert picked.generation == 1
+        assert graph.build_id.len() > 0
     }
 }

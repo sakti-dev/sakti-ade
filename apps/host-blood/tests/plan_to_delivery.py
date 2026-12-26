@@ -380,6 +380,606 @@ return {{verified: true}};
     print("Plan-to-delivery Iroh passed: Plan, Mission approval, Specify DAG, Build, Verify, Merge, replay and restart")
 
 
+def check_mission_recovery(probe, library, database, home):
+    """Recovery, permission guard, repair and fresh review over public Iroh."""
+    plan_request = "a1111111-1111-4111-8111-111111111111"
+    proposal_request = "a2222222-2222-4222-8222-222222222222"
+    approval_request = "a3333333-3333-4333-8333-333333333333"
+    specify_request = "a4444444-4444-4444-8444-444444444444"
+    build_request = "a5555555-5555-4555-8555-555555555555"
+    restrict_request = "a6666666-6666-4666-8666-666666666666"
+    retry_api_request = "a7777777-7777-4777-8777-777777777777"
+    retry_desktop_request = "a8888888-8888-4888-8888-888888888888"
+    pause_request = "a9999999-9999-4999-8999-999999999999"
+    cancel_request = "b1111111-1111-4111-8111-111111111111"
+    resume_request = "b2222222-2222-4222-8222-222222222222"
+    retry_cancel_request = "b3333333-3333-4333-8333-333333333333"
+    full_request = "b4444444-4444-4444-8444-444444444444"
+    repair_request = "b5555555-5555-4555-8555-555555555555"
+    stale_repair_request = "b6666666-6666-4666-8666-666666666666"
+    repair_conflict_request = "b7777777-7777-4777-8777-777777777777"
+    stale_merge_request = "b8888888-8888-4888-8888-888888888888"
+    merge_request = "b9999999-9999-4999-8999-999999999999"
+    missing_review = "c1111111-1111-4111-8111-111111111111"
+    workspace = database.parent
+    api = make_checkout(home, workspace / "api", "api baseline")
+    desktop = make_checkout(home, workspace / "desktop", "desktop baseline")
+    for checkout in (api, desktop):
+        (checkout / "check.sh").write_text("test -f RESULT.md\n")
+        git(home, "add", "check.sh", cwd=checkout)
+        git(home, "commit", "-qm", "add pinned check", cwd=checkout)
+    api_base = git(home, "rev-parse", "HEAD", cwd=api)
+    desktop_base = git(home, "rev-parse", "HEAD", cwd=desktop)
+
+    # Fake ACP fixture with bounded gates for pause and cancel, plus a review
+    # fixture that requests changes first and passes after the appended repair.
+    provider = workspace / "mission-recovery-acp"
+    provider.write_text(
+        f"#!{sys.executable}\n"
+        + r'''
+import json
+import sys
+import time
+from pathlib import Path
+
+root = Path(__file__).parent
+
+def send(frame):
+    print(json.dumps({"jsonrpc": "2.0", **frame}), flush=True)
+
+def log(stage):
+    with (root / "prompts.log").open("a") as handle:
+        handle.write(stage + "\n")
+
+def bump(name):
+    path = root / (name + ".count")
+    count = int(path.read_text()) + 1 if path.exists() else 1
+    path.write_text(str(count))
+    return count
+
+def wait_gate(name, seconds=20):
+    deadline = time.monotonic() + seconds
+    while not (root / name).exists():
+        assert time.monotonic() < deadline, "gate not released: " + name
+        time.sleep(0.02)
+
+def tool(transport, code):
+    send({"method": transport["call"], "id": 42, "params": {
+        "sessionId": "mission-recovery-fixture", "binding": transport["binding"],
+        "name": "sakti_codemode", "arguments": {"code": code},
+    }})
+    reply = json.loads(sys.stdin.readline())
+    assert reply["id"] == 42 and not reply["result"]["isError"], reply
+
+def write_tool(transport, project, path, text):
+    args = json.dumps({"project": project, "path": path, "text": text})
+    tool(transport, "await workspace_write_text(" + args + "); return {ok:true};")
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["method"] == "session/prompt":
+        params = msg["params"]
+        prompt = json.dumps(params)
+        transport = (params.get("_meta") or {}).get("saktiTools")
+        if transport:
+            deliverable = next(
+                (name for name in (
+                    "api-slice", "desktop-slice", "acceptance-slice", "repair-slice",
+                ) if f"({name})" in prompt),
+                None,
+            )
+            if deliverable is not None:
+                log("worker:" + deliverable)
+                count = bump(deliverable)
+                projects = json.loads((root / "projects.json").read_text())
+                api_project = projects[0]
+                desktop_project = projects[1]
+                if deliverable == "api-slice":
+                    if count == 1:
+                        write_tool(transport, api_project, "PARTIAL.md", "partial\n")
+                        (root / "api-partial-ready").touch()
+                        wait_gate("release-api")
+                    else:
+                        code = (
+                            'const prior = await workspace_read_text('
+                            + json.dumps({"project": api_project, "path": "PARTIAL.md"})
+                            + '); if (!prior.text.includes("partial")) throw Error("lost partial edit");'
+                            + 'await workspace_write_text('
+                            + json.dumps({"project": api_project, "path": "RESULT.md", "text": "api-slice\n"})
+                            + '); return {ok:true};'
+                        )
+                        tool(transport, code)
+                elif deliverable == "desktop-slice":
+                    if count == 1:
+                        (root / "desktop-gated").touch()
+                        wait_gate("release-desktop")
+                    else:
+                        write_tool(transport, desktop_project, "RESULT.md", "desktop-slice\n")
+                elif deliverable == "acceptance-slice":
+                    code = (
+                        'const prior = await workspace_read_text('
+                        + json.dumps({"project": api_project, "path": "RESULT.md"})
+                        + '); if (!prior.text.includes("api-slice")) throw Error("wrong base");'
+                        + 'await workspace_write_text('
+                        + json.dumps({"project": api_project, "path": "ACCEPTANCE.md", "text": "checked\n"})
+                        + '); return {ok:true};'
+                    )
+                    tool(transport, code)
+                else:
+                    write_tool(transport, api_project, "REPAIR.md", "repair-slice\n")
+            else:
+                log("specify")
+                scope = {"sessionId": "mission-recovery-fixture", "binding": transport["binding"]}
+                send({"method": transport["list"], "id": "discover", "params": scope})
+                discovery = json.loads(sys.stdin.readline())
+                assert discovery["id"] == "discover", discovery
+                assert discovery["result"]["tools"][0]["name"] == "sakti_codemode", discovery
+                send({"method": transport["call"], "id": 43, "params": {
+                    **scope, "name": "sakti_codemode", "arguments": {
+                        "code": Path(__file__).with_suffix(".js").read_text(),
+                    },
+                }})
+                reply = json.loads(sys.stdin.readline())
+                assert reply["id"] == 43 and not reply["result"]["isError"], reply
+                assert json.loads(reply["result"]["content"][0]["text"]) == {"verified": True}, reply
+                send({"method": "session/update", "params": {
+                    "sessionId": "mission-recovery-fixture", "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Spec proposed"},
+                    },
+                }})
+        elif "Verify reviewer" in prompt:
+            log("verify")
+            count = bump("verify")
+            with (root / "review-prompt").open("a") as handle:
+                handle.write(prompt + "\n")
+            verdict = (
+                '{"verdict":"changes_requested","findings":[{"summary":"Add the repair marker."}]}'
+                if count == 1
+                else '{"verdict":"passed","summary":"Both Projects pass after repair."}'
+            )
+            send({"method": "session/update", "params": {
+                "sessionId": "mission-recovery-fixture", "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": verdict},
+                },
+            }})
+        else:
+            log("plan")
+            send({"method": "session/update", "params": {
+                "sessionId": "mission-recovery-fixture", "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Plan covers both Projects."},
+                },
+            }})
+    result = {
+        "initialize": {"protocolVersion": 1},
+        "_auth/status": {"authenticated": True, "configError": None},
+        "session/new": {"sessionId": "mission-recovery-fixture"},
+        "session/prompt": {"stopReason": "end_turn"},
+    }[msg["method"]]
+    send({"id": msg["id"], "result": result})
+'''
+    )
+    provider.chmod(0o700)
+    env = {
+        "SAKTI_BLOOD_PLAN_DB": str(database),
+        "SAKTI_BLOOD_SPECIFY": "1",
+        "SAKTI_BLOOD_BUILD": "1",
+        "SAKTI_BLOOD_MULTI_PROJECT": "1",
+        "SAKTI_BLOOD_VERIFY": "1",
+        "SAKTI_BLOOD_DATA_DIR": str(workspace),
+        "SAKTI_BLOOD_VIBE_BIN": str(provider),
+        "SAKTI_BLOOD_VIBE_CWD": str(workspace),
+        "SAKTI_BLOOD_CODEMODE_HELPER": str(library.with_name("sakti-psychoscript-helper")),
+    }
+
+    def payload(method, path, body=None):
+        return json.dumps(envelope(method, path, body)).encode()
+
+    def expect(reply, status):
+        assert reply["status"] == status, reply
+        return reply["body"]
+
+    def prompt_counts():
+        log = workspace / "prompts.log"
+        return Counter(log.read_text().splitlines()) if log.exists() else Counter()
+
+    def wait_file(path, timeout=20):
+        deadline = time.monotonic() + timeout
+        while not path.exists():
+            assert time.monotonic() < deadline, f"fixture marker missing: {path.name}"
+            time.sleep(0.02)
+
+    def wait_log(text, count=1, timeout=30):
+        deadline = time.monotonic() + timeout
+        while prompt_counts()[text] < count:
+            assert time.monotonic() < deadline, (text, prompt_counts(), workspace / "prompts.log")
+            time.sleep(0.05)
+
+    document = "# Mission recovery\n\nImplement the reviewed change and repair.\n"
+    with iroh_host(probe, library, database, plan_env=env) as (call, startup):
+        projects = [
+            expect(call(payload("POST", "/v1/projects", {"path": str(path)})), 201)
+            for path in (api, desktop)
+        ]
+        ids = [project["project_id"] for project in projects]
+        canonical_ids = sorted(ids)
+        bases = dict(zip(ids, (api_base, desktop_base)))
+        assert len(set(ids)) == 2, ids
+        (workspace / "projects.json").write_text(json.dumps(ids))
+
+        plan_body = {
+            "request_id": plan_request,
+            "text": "Plan both Projects",
+            "project_ids": ids,
+        }
+        with iroh_subscription(probe, startup, 0) as receive:
+            accepted = call(payload("POST", "/v1/plan/turns", plan_body))
+            assert accepted["status"] == 202, accepted
+            assert receive()["event"]["type"] == "turn_started"
+            delta = receive()
+            assert delta["event"] == {"type": "text_delta", "delta": "Plan covers both Projects."}
+            terminal = receive()
+            assert terminal["event"]["status"] == "completed", terminal
+        saved_plan = expect(call(payload("GET", "/v1/plan")), 200)
+        plan_turn = next(turn for turn in saved_plan["turns"] if turn["request_id"] == plan_request)
+        assert plan_turn["status"] == "completed", plan_turn
+
+        proposal_body = {
+            "request_id": proposal_request,
+            "plan_request_id": plan_request,
+            "title": "Mission recovery",
+            "markdown": document,
+            "project_ids": ids,
+        }
+        proposal = expect(call(payload("POST", "/v1/mission-proposals", proposal_body)), 202)
+        assert proposal["revision"] == 1, proposal
+        approval_body = {"request_id": approval_request, "revision": 1}
+        approve_route = f"/v1/mission-proposals/{proposal['proposal_id']}/approve"
+        mission = expect(call(payload("POST", approve_route, approval_body)), 202)
+        assert mission["project_ids"] == canonical_ids, mission
+        assert uuid_text(mission["mission_id"]), mission
+        prefix = f"/v1/missions/{mission['mission_id']}"
+
+        # Specify turn proposes the baseline DAG and pinned check.
+        provider.with_suffix(".js").write_text(
+            f"""
+const api = {json.dumps(ids[0])};
+const desktop = {json.dumps(ids[1])};
+const a = await workspace_read_text({{project: api, path: "README.md"}});
+if (!a.text.includes("api baseline")) throw Error("wrong api base");
+const d = await workspace_read_text({{project: desktop, path: "README.md"}});
+if (!d.text.includes("desktop baseline")) throw Error("wrong desktop base");
+const markdown = {json.dumps(document)};
+await workspace_write_text({{project: api, path: "SPEC.md", text: markdown}});
+const proposal = await specify_propose({{
+    markdown,
+    projects: [api, desktop],
+    deliverables: [
+        {{id: "api-slice", title: "API", project_id: api, requires: [], reference_ids: []}},
+        {{id: "desktop-slice", title: "Desktop", project_id: desktop, requires: [], reference_ids: []}},
+        {{id: "acceptance-slice", title: "Acceptance", project_id: api,
+          requires: ["api-slice", "desktop-slice"], reference_ids: []}},
+    ],
+    verification_check: {{script: "check.sh", source: "pinned_base"}},
+}});
+if (proposal.revision !== 1) throw Error("unexpected revision");
+return {{verified: true}};
+"""
+        )
+        specify_turn = {"request_id": specify_request, "text": "Write the specification"}
+        with iroh_subscription(probe, startup, 0, scope="specify", conversation=mission["mission_id"]) as receive:
+            accepted = call(payload("POST", f"{prefix}/turns", specify_turn))
+            assert accepted["status"] == 202, accepted
+            assert receive()["event"]["type"] == "turn_started"
+            delta = receive()
+            assert delta["event"] == {"type": "text_delta", "delta": "Spec proposed"}, delta
+            terminal = receive()
+            assert terminal["event"]["status"] == "completed", terminal
+        approved = expect(call(payload("POST", f"{prefix}/specification/approval", {"revision": 1})), 200)
+        assert approved["confirmed"] and approved["revision"] == 1, approved
+
+        def slices_of():
+            items = expect(call(payload("GET", f"{prefix}/work-slices")), 200)
+            return {item["slice"]["slice_id"]: item for item in items}
+
+        def wait_slices(predicate, timeout=45):
+            deadline = time.monotonic() + timeout
+            while True:
+                items = slices_of()
+                if predicate(items):
+                    return items
+                assert time.monotonic() < deadline, items
+                time.sleep(0.05)
+
+        def worker(attempt, operation, request_id, status):
+            route = f"{prefix}/workers/{attempt}/{operation}"
+            body = {"request_id": request_id}
+            ack = expect(call(payload("POST", route, body)), status)
+            assert ack == {"request_id": request_id}, ack
+            return ack
+
+        def permission(mode, request_id, status):
+            route = f"{prefix}/workers/permission-mode"
+            body = {"request_id": request_id, "permission_mode": mode}
+            ack = expect(call(payload("PUT", route, body)), status)
+            assert ack == {"request_id": request_id}, ack
+            return ack
+
+        # Restricted mode blocks dispatch before ACP and stays stable.
+        permission("ask_for_approval", restrict_request, 202)
+        permission("ask_for_approval", restrict_request, 200)
+        conflict = expect(call(payload("PUT", f"{prefix}/workers/permission-mode", {
+            "request_id": restrict_request, "permission_mode": "full_access",
+        })), 409)
+        assert conflict == {"code": "idempotency_conflict"}, conflict
+
+        build_body = {"request_id": build_request, "revision": 1}
+        graph = expect(call(payload("POST", f"{prefix}/build", build_body)), 202)
+        assert [project["base_commit"] for project in graph["projects"]] == [
+            bases[pid] for pid in canonical_ids
+        ], graph
+        assert expect(call(payload("POST", f"{prefix}/build", build_body)), 200) == graph
+
+        def restricted_done(items):
+            return all(
+                items[name]["slice"]["state"] == "failed"
+                for name in ("api-slice", "desktop-slice")
+            )
+
+        slices = wait_slices(restricted_done)
+        failed_attempts = {}
+        for name in ("api-slice", "desktop-slice"):
+            slice_view = slices[name]["slice"]
+            assert slice_view["error_code"] == "unsupported_permission_mode", slices[name]
+            assert uuid_text(slice_view["attempt_id"]), slice_view
+            failed_attempts[name] = slice_view["attempt_id"]
+        assert slices["acceptance-slice"]["slice"]["state"] == "queued", slices
+        assert prompt_counts()["worker:api-slice"] == 0
+        assert prompt_counts()["worker:desktop-slice"] == 0
+        blocked_snapshot = [
+            (name, slices[name]["slice"]["state"], slices[name]["slice"]["error_code"],
+             slices[name]["slice"]["attempt_id"])
+            for name in sorted(slices)
+        ]
+        time.sleep(0.25)
+        stable = slices_of()
+        assert [
+            (name, stable[name]["slice"]["state"], stable[name]["slice"]["error_code"],
+             stable[name]["slice"]["attempt_id"])
+            for name in sorted(stable)
+        ] == blocked_snapshot
+        assert prompt_counts()["worker:api-slice"] == 0
+
+        # Full access lets explicit retries start; pause and cancel then race
+        # the running attempts behind bounded ACP gates.
+        permission("full_access", full_request, 202)
+        permission("full_access", full_request, 200)
+        worker(failed_attempts["api-slice"], "retry", retry_api_request, 202)
+        worker(failed_attempts["api-slice"], "retry", retry_api_request, 200)
+        worker(failed_attempts["desktop-slice"], "retry", retry_desktop_request, 202)
+        worker(failed_attempts["desktop-slice"], "retry", retry_desktop_request, 200)
+
+        def both_running(items):
+            return all(
+                items[name]["slice"]["state"] == "running"
+                for name in ("api-slice", "desktop-slice")
+            )
+
+        slices = wait_slices(both_running)
+        api_attempt = slices["api-slice"]["slice"]["attempt_id"]
+        desktop_attempt = slices["desktop-slice"]["slice"]["attempt_id"]
+        assert uuid_text(api_attempt) and api_attempt != failed_attempts["api-slice"]
+        assert uuid_text(desktop_attempt) and desktop_attempt != failed_attempts["desktop-slice"]
+        wait_file(workspace / "api-partial-ready")
+        wait_file(workspace / "desktop-gated")
+        wait_log("worker:api-slice")
+        wait_log("worker:desktop-slice")
+
+        worker(api_attempt, "pause", pause_request, 202)
+        worker(api_attempt, "pause", pause_request, 200)
+        conflict = expect(call(payload("POST", f"{prefix}/workers/{desktop_attempt}/cancel", {
+            "request_id": pause_request,
+        })), 409)
+        assert conflict == {"code": "idempotency_conflict"}, conflict
+        worker(desktop_attempt, "cancel", cancel_request, 202)
+        worker(desktop_attempt, "cancel", cancel_request, 200)
+
+        (workspace / "release-api").write_text("go\n")
+        (workspace / "release-desktop").write_text("go\n")
+
+        def settled(items):
+            return all(
+                items[name]["slice"]["state"] == "interrupted"
+                for name in ("api-slice", "desktop-slice")
+            )
+
+        slices = wait_slices(settled)
+        api_settled = slices["api-slice"]["slice"]
+        desktop_settled = slices["desktop-slice"]["slice"]
+        assert api_settled["attempt_id"] == api_attempt, slices
+        assert desktop_settled["attempt_id"] == desktop_attempt, slices
+        assert api_settled["error_code"] and "pause" in api_settled["error_code"], slices
+        assert desktop_settled["error_code"] and "cancel" in desktop_settled["error_code"], slices
+        assert slices["acceptance-slice"]["slice"]["state"] == "queued", slices
+        assert git(home, "rev-parse", "HEAD", cwd=api) == api_base
+        assert git(home, "rev-parse", "HEAD", cwd=desktop) == desktop_base
+
+    # Restart after pause and cancel settle, before resuming or retrying.
+    with iroh_host(probe, library, database, plan_env=env) as (call, startup):
+        # Resume keeps the same attempt, worktree and partial edit. Retry
+        # requeues a fresh attempt ID after cancellation.
+        worker(api_attempt, "resume", resume_request, 202)
+        worker(api_attempt, "resume", resume_request, 200)
+        worker(desktop_attempt, "retry", retry_cancel_request, 202)
+        worker(desktop_attempt, "retry", retry_cancel_request, 200)
+
+        def all_integrated(items):
+            return all(
+                items[name]["slice"]["state"] == "integrated"
+                for name in ("api-slice", "desktop-slice", "acceptance-slice")
+            )
+
+        slices = wait_slices(all_integrated)
+        assert slices["api-slice"]["slice"]["attempt_id"] == api_attempt, slices
+        desktop_retry = slices["desktop-slice"]["slice"]["attempt_id"]
+        assert uuid_text(desktop_retry) and desktop_retry != desktop_attempt, slices
+        assert prompt_counts()["worker:api-slice"] == 2, prompt_counts()
+        assert prompt_counts()["worker:desktop-slice"] == 2, prompt_counts()
+        assert prompt_counts()["worker:acceptance-slice"] == 1, prompt_counts()
+        assert git(home, "rev-parse", "HEAD", cwd=api) == api_base
+        assert git(home, "rev-parse", "HEAD", cwd=desktop) == desktop_base
+
+        # First Verify requests changes and cannot authorize Merge.
+        def first_review():
+            deadline = time.monotonic() + 45
+            while True:
+                snapshot = expect(call(payload("GET", f"{prefix}/verify")), 200)
+                if snapshot and snapshot["phase"] in {
+                    "changes_requested", "in_review", "verify_blocked",
+                }:
+                    return snapshot
+                assert time.monotonic() < deadline, (snapshot, slices_of())
+                time.sleep(0.05)
+
+        verified = first_review()
+        assert verified["phase"] == "changes_requested", verified
+        first_review_id = verified["review"]["review_id"]
+        assert uuid_text(first_review_id), verified
+        assert prompt_counts() == Counter({
+            "plan": 1, "specify": 1, "verify": 1,
+            "worker:api-slice": 2, "worker:desktop-slice": 2,
+            "worker:acceptance-slice": 1,
+        }), prompt_counts()
+        stale = expect(call(payload("POST", f"{prefix}/merge", {
+            "request_id": stale_merge_request,
+            "review_id": first_review_id,
+        })), 409)
+        assert stale == {"code": "stale_state"}, stale
+
+        # Append an explicit repair slice and replay/refuse its commands.
+        repair_slices = [{
+            "id": "repair-slice",
+            "title": "Repair marker",
+            "project_id": ids[0],
+            "requires": ["acceptance-slice"],
+            "reference_ids": [],
+        }]
+        stale_repair = expect(call(payload("POST", f"{prefix}/verify/repair", {
+            "request_id": stale_repair_request,
+            "review_id": missing_review,
+            "slices": repair_slices,
+        })), 409)
+        assert stale_repair == {"code": "stale_state"}, stale_repair
+        repair_body = {
+            "request_id": repair_request,
+            "review_id": first_review_id,
+            "slices": repair_slices,
+        }
+        repair_ack = expect(call(payload("POST", f"{prefix}/verify/repair", repair_body)), 202)
+        assert repair_ack == {"request_id": repair_request}, repair_ack
+        assert expect(call(payload("POST", f"{prefix}/verify/repair", repair_body)), 200) == repair_ack
+        conflict = expect(call(payload("POST", f"{prefix}/verify/repair", {
+            **repair_body,
+            "slices": [{**repair_slices[0], "title": "Different repair"}],
+        })), 409)
+        assert conflict == {"code": "idempotency_conflict"}, conflict
+        conflict = expect(call(payload("POST", f"{prefix}/verify/repair", {
+            "request_id": repair_conflict_request,
+            "review_id": first_review_id,
+        })), 400)
+        assert conflict == {"code": "invalid_request"}, conflict
+
+        slices = wait_slices(lambda items: "repair-slice" in items)
+        assert slices["repair-slice"]["slice"]["project_id"] == ids[0], slices
+        wait_log("worker:repair-slice")
+
+        def second_review():
+            deadline = time.monotonic() + 45
+            while True:
+                snapshot = expect(call(payload("GET", f"{prefix}/verify")), 200)
+                review = snapshot.get("review") if snapshot else None
+                if (snapshot and snapshot["phase"] == "in_review" and review
+                        and review["review_id"] != first_review_id):
+                    return snapshot
+                assert time.monotonic() < deadline, (snapshot, slices_of())
+                time.sleep(0.05)
+
+        verified = second_review()
+        second_review_id = verified["review"]["review_id"]
+        assert uuid_text(second_review_id) and second_review_id != first_review_id, verified
+        assert "passed" in json.dumps(verified["review"]["verdict"]), verified
+        slices = wait_slices(lambda items: all(
+            items[name]["slice"]["state"] == "integrated"
+            for name in ("api-slice", "desktop-slice", "acceptance-slice", "repair-slice")
+        ))
+        assert prompt_counts() == Counter({
+            "plan": 1, "specify": 1, "verify": 2,
+            "worker:api-slice": 2, "worker:desktop-slice": 2,
+            "worker:acceptance-slice": 1, "worker:repair-slice": 1,
+        }), prompt_counts()
+        assert len((workspace / "review-prompt").read_text().splitlines()) == 2
+
+        # Fresh review approves Merge to Done; exact replays stay quiet.
+        merge_body = {"request_id": merge_request, "review_id": second_review_id}
+        assert expect(call(payload("POST", f"{prefix}/merge", merge_body)), 202) == {
+            "request_id": merge_request,
+        }
+        deadline = time.monotonic() + 45
+        while True:
+            done = expect(call(payload("GET", f"{prefix}/merge")), 200)
+            if done and done["phase"] == "done":
+                break
+            assert time.monotonic() < deadline, (done, slices_of())
+            time.sleep(0.05)
+        assert done["review_id"] == second_review_id, done
+        assert [item["project_id"] for item in done["merged"]] == canonical_ids, done
+        assert expect(call(payload("GET", f"{prefix}/verify")), 200)["phase"] == "done"
+
+        for attempt, operation, request_id in (
+            (api_attempt, "pause", pause_request),
+            (desktop_attempt, "cancel", cancel_request),
+            (api_attempt, "resume", resume_request),
+            (desktop_attempt, "retry", retry_cancel_request),
+        ):
+            worker(attempt, operation, request_id, 200)
+        permission("ask_for_approval", restrict_request, 200)
+        permission("full_access", full_request, 200)
+        assert expect(call(payload("POST", f"{prefix}/verify/repair", repair_body)), 200) == repair_ack
+        assert expect(call(payload("POST", f"{prefix}/merge", merge_body)), 200) == {
+            "request_id": merge_request,
+        }
+        assert prompt_counts() == Counter({
+            "plan": 1, "specify": 1, "verify": 2,
+            "worker:api-slice": 2, "worker:desktop-slice": 2,
+            "worker:acceptance-slice": 1, "worker:repair-slice": 1,
+        }), prompt_counts()
+
+        assert (api / "RESULT.md").read_text() == "api-slice\n"
+        assert (api / "ACCEPTANCE.md").read_text() == "checked\n"
+        assert (api / "REPAIR.md").read_text() == "repair-slice\n"
+        assert (desktop / "RESULT.md").read_text() == "desktop-slice\n"
+        assert not (api / "SPEC.md").exists()
+        assert (api / "PARTIAL.md").read_text() == "partial\n"
+        assert git(home, "rev-parse", "HEAD", cwd=api) != api_base
+        assert git(home, "rev-parse", "HEAD", cwd=desktop) != desktop_base
+
+    print(
+        "Mission-recovery Iroh passed: restricted mode, pause/resume, cancel/retry, "
+        "changes-requested repair, fresh review and Merge to Done"
+    )
+
+
+def run_mission_recovery(host, probe, library, root):
+    home = root / "mission-recovery-home"
+    home.mkdir()
+    baseline = root / "mission-recovery-baseline"
+    with RustHost(host, baseline):
+        pass
+    database = copy_store(baseline, root / "blood-mission-recovery") / DB_FILE
+    check_mission_recovery(probe, library, database, home)
+
 def uuid_text(value):
     return (
         isinstance(value, str)
@@ -403,8 +1003,18 @@ def run_plan_to_delivery(host, probe, library, root):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
-        raise SystemExit("usage: plan_to_delivery.py HOST_BINARY PROBE_BINARY LIBHOST_BLOOD_SO")
-    host, probe, library = (Path(value).resolve() for value in sys.argv[1:])
-    with TemporaryDirectory(prefix="sakti-plan-delivery-e2e-") as root:
-        run_plan_to_delivery(host, probe, library, Path(root))
+    arguments = sys.argv[1:]
+    recovery = bool(arguments and arguments[0] == "--recovery")
+    if recovery:
+        arguments = arguments[1:]
+    if len(arguments) != 3:
+        raise SystemExit(
+            "usage: plan_to_delivery.py [--recovery] HOST_BINARY PROBE_BINARY LIBHOST_BLOOD_SO"
+        )
+    host, probe, library = (Path(value).resolve() for value in arguments)
+    prefix = "sakti-mission-recovery-e2e-" if recovery else "sakti-plan-delivery-e2e-"
+    with TemporaryDirectory(prefix=prefix) as root:
+        if recovery:
+            run_mission_recovery(host, probe, library, Path(root))
+        else:
+            run_plan_to_delivery(host, probe, library, Path(root))

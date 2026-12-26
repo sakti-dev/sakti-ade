@@ -81,6 +81,30 @@ CREATE INDEX IF NOT EXISTS blood_multi_attempts_by_build
     ON blood_multi_attempts(build_id);
 """
 
+/// Additive durable Worker control state. The setter and scheduler
+/// transactions also install this idempotently so older Multi-Project
+/// databases gain the tables before their first command.
+pub const MULTI_CONTROL_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS blood_multi_worker_control (
+    attempt_id TEXT PRIMARY KEY NOT NULL,
+    build_id TEXT NOT NULL,
+    slice_id TEXT NOT NULL,
+    mission_id TEXT NOT NULL,
+    intent TEXT CHECK(intent IN ('pause','cancel','resume','retry')),
+    generation INTEGER NOT NULL DEFAULT 0 CHECK(generation >= 0),
+    requeued INTEGER NOT NULL DEFAULT 0 CHECK(requeued IN (0,1)),
+    updated_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS blood_multi_worker_commands (
+    mission_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    command TEXT NOT NULL CHECK(command IN ('pause','resume','cancel','retry')),
+    created_ms INTEGER NOT NULL,
+    PRIMARY KEY(mission_id, request_id)
+);
+"""
+
 priv const APPROVE_MULTI_KIND: str = "approve"
 priv const WORKER_SCOPE: str = "worker"
 priv const ATTEMPT_LIMIT: u64 = 128
@@ -127,6 +151,13 @@ priv struct SliceRecord {
     pub diff: Option<host_blood.missions.work_slices.ResultDiff>,
 }
 
+/// Durable per-attempt control intent, generation fence, and requeue flag.
+priv struct WorkerControl {
+    pub intent: Option<str>,
+    pub generation: u64,
+    pub requeued: bool,
+}
+
 /// One terminal Worker outcome flattened into row columns and its event.
 priv struct FinishPlan {
     pub state: str,
@@ -138,7 +169,7 @@ priv struct FinishPlan {
 }
 
 /// Durable [[Scheduler]] over the Host database.
-pub layer Scheduler.Sqlite(db_path: str): Scheduler needs { std.sys.Fs, std.sys.Random } {
+pub layer Scheduler.Sqlite(db_path: str): Scheduler needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     fn approve(mission_id: str, request: BuildRequest) -> Accepted fails { Error } {
         store_approve(db_path, mission_id, request, .None) catch {
             Error.InvalidRequest => fail .InvalidRequest,
@@ -554,12 +585,12 @@ priv fn member_contains(values: Vec<str>, value: str) -> bool {
 
 // --- Reads ------------------------------------------------------------------
 
-priv fn store_current(path: str, mission_id: str) -> Option<Graph> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+priv fn store_current(path: str, mission_id: str) -> Option<Graph> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
     if mission_id.is_empty() {
         fail Error.InvalidRequest
     }
     store_require_existing(path)?
-    let db = bsqlite.Database.open(path)?
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail Error.StoreUnavailable
     defer bsqlite.Database.close(move db)
     db.set_busy_timeout(std.time.millis(500))
     let rows = db.query_params(
@@ -593,12 +624,12 @@ priv fn graph_by_build(mut db: bsqlite.Database, build_id: str) -> Option<Graph>
     .Some(graph)
 }
 
-priv fn store_slices(path: str, build_id: str) -> Vec<SliceView> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+priv fn store_slices(path: str, build_id: str) -> Vec<SliceView> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Error } {
     if build_id.is_empty() {
         fail Error.InvalidRequest
     }
     store_require_existing(path)?
-    let db = bsqlite.Database.open(path)?
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail Error.StoreUnavailable
     defer bsqlite.Database.close(move db)
     db.set_busy_timeout(std.time.millis(500))
     db.transaction(|mut tx: bsqlite.Database| -> Vec<SliceView> {
@@ -653,6 +684,7 @@ priv fn store_claim_next(path: str, attempt_id: str, ts_ms: u64) -> Option<host_
     defer bsqlite.Database.close(move db)
     db.set_busy_timeout(std.time.millis(500))
     db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<host_blood.missions.work_slices.Claim> {
+        control_install(mut tx)?
         let existing = tx.query_params(
             "SELECT build_id,slice_id,state FROM blood_multi_attempts WHERE attempt_id=?",
             [bsqlite.OwnedVal.text(attempt_id.clone())],
@@ -661,9 +693,6 @@ priv fn store_claim_next(path: str, attempt_id: str, ts_ms: u64) -> Option<host_
             let build_id = text_cell(existing, 0, 0)?
             let slice_id = text_cell(existing, 0, 1)?
             let attempt_state = text_cell(existing, 0, 2)?
-            if attempt_state != "active" {
-                return .None
-            }
             let rows = tx.query_params(
                 "SELECT build_id,slice_id,project_id,title,requires_json,reference_ids_json,
                         state,attempt_id,base_commit,error_code,diff_paths,diff_patch
@@ -677,11 +706,25 @@ priv fn store_claim_next(path: str, attempt_id: str, ts_ms: u64) -> Option<host_
                 fail Error.StoreUnavailable
             }
             let record = slice_record(rows, 0)?
-            if record.state != "running" || record.attempt_id != .Some(attempt_id.clone()) {
+            if record.attempt_id != .Some(attempt_id.clone()) {
                 return .None
             }
-            let tip = project_tip(mut tx, build_id, record.project_id)?
-            return .Some(make_claim(mut tx, record, attempt_id.clone(), tip)?)
+            if attempt_state == "active" {
+                if record.state != "running" {
+                    return .None
+                }
+                let tip = project_tip(mut tx, build_id, record.project_id)?
+                let generation = match load_control(mut tx, attempt_id.clone())? {
+                    .Some(control) => control.generation,
+                    .None => 0,
+                }
+                let base = match record.base_commit.clone() {
+                    .Some(saved) => saved,
+                    .None => tip,
+                }
+                return .Some(make_claim(mut tx, record, attempt_id.clone(), base, generation)?)
+            }
+            return .None
         }
         let running = tx.query(
             "SELECT count(*) FROM blood_multi_slices WHERE state='running'",
@@ -693,7 +736,8 @@ priv fn store_claim_next(path: str, attempt_id: str, ts_ms: u64) -> Option<host_
             "SELECT s.build_id,s.slice_id,s.project_id,s.title,s.requires_json,s.reference_ids_json,
                     s.state,s.attempt_id,s.base_commit,s.error_code,s.diff_paths,s.diff_patch
              FROM blood_multi_slices s JOIN blood_multi_builds b ON b.build_id=s.build_id
-             WHERE s.state='queued' ORDER BY b.sequence, s.ordinal",
+             WHERE s.state='queued'
+             ORDER BY CASE WHEN s.attempt_id IS NULL THEN 1 ELSE 0 END, b.sequence, s.ordinal",
         )?
         let chosen: Option<SliceRecord> = .None
         for ordinal in 0..rows.len() {
@@ -722,51 +766,150 @@ priv fn store_claim_next(path: str, attempt_id: str, ts_ms: u64) -> Option<host_
             break
         }
         let .Some(record) = chosen else { return .None }
-        let tip = project_tip(mut tx, record.build_id, record.project_id)?
-        let updated = tx.exec_params(
-            "UPDATE blood_multi_slices
-             SET state='running',attempt_id=?,base_commit=?,error_code=NULL,diff_paths=NULL,diff_patch=NULL,updated_ms=?
-             WHERE build_id=? AND slice_id=? AND state='queued'",
-            [
-                bsqlite.OwnedVal.text(attempt_id.clone()),
-                bsqlite.OwnedVal.text(tip),
-                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                bsqlite.OwnedVal.text(record.build_id),
-                bsqlite.OwnedVal.text(record.slice_id),
-            ],
-        )?
-        if updated != 1 {
-            fail Error.StoreUnavailable
+        match record.attempt_id.clone() {
+            .Some(existing_attempt) => {
+                let .Some(control) = load_control(mut tx, existing_attempt)? else {
+                    return .None
+                }
+                if !control.requeued || control.intent.is_some() {
+                    return .None
+                }
+                let .Some(base) = record.base_commit.clone() else {
+                    return .None
+                }
+                let tip = project_tip(mut tx, record.build_id, record.project_id)?
+                if tip != base {
+                    fail Error.PinChanged
+                }
+                let updated = tx.exec_params(
+                    "UPDATE blood_multi_slices
+                     SET state='running',base_commit=?,error_code=NULL,updated_ms=?
+                     WHERE build_id=? AND slice_id=? AND state='queued' AND attempt_id=?",
+                    [
+                        bsqlite.OwnedVal.text(base),
+                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                        bsqlite.OwnedVal.text(record.build_id),
+                        bsqlite.OwnedVal.text(record.slice_id),
+                        bsqlite.OwnedVal.text(existing_attempt),
+                    ],
+                )?
+                if updated != 1 {
+                    fail Error.StoreUnavailable
+                }
+                let resumed = tx.exec_params(
+                    "UPDATE blood_multi_attempts SET state='active',ended_ms=NULL,started_ms=?
+                     WHERE attempt_id=? AND state='interrupted'",
+                    [
+                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                        bsqlite.OwnedVal.text(existing_attempt),
+                    ],
+                )?
+                if resumed != 1 {
+                    fail Error.StaleAttempt
+                }
+                let _ = tx.exec_params(
+                    "UPDATE blood_multi_worker_control SET intent=NULL,requeued=0,updated_ms=? WHERE attempt_id=?",
+                    [
+                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                        bsqlite.OwnedVal.text(existing_attempt),
+                    ],
+                )?
+                append_activity(
+                    mut tx,
+                    record.build_id,
+                    existing_attempt,
+                    ts_ms,
+                    host_blood.conversations.Event.TurnStarted,
+                )?
+                let claimed = tx.query_params(
+                    "SELECT build_id,slice_id,project_id,title,requires_json,reference_ids_json,
+                            state,attempt_id,base_commit,error_code,diff_paths,diff_patch
+                     FROM blood_multi_slices WHERE build_id=? AND slice_id=?",
+                    [
+                        bsqlite.OwnedVal.text(record.build_id),
+                        bsqlite.OwnedVal.text(record.slice_id),
+                    ],
+                )?
+                if claimed.is_empty() {
+                    fail Error.StoreUnavailable
+                }
+                let saved = slice_record(claimed, 0)?
+                .Some(make_claim(mut tx, saved, existing_attempt, base, control.generation)?)
+            },
+            .None => {
+                let tip = project_tip(mut tx, record.build_id, record.project_id)?
+                let updated = tx.exec_params(
+                    "UPDATE blood_multi_slices
+                     SET state='running',attempt_id=?,base_commit=?,error_code=NULL,diff_paths=NULL,diff_patch=NULL,updated_ms=?
+                     WHERE build_id=? AND slice_id=? AND state='queued' AND attempt_id IS NULL",
+                    [
+                        bsqlite.OwnedVal.text(attempt_id.clone()),
+                        bsqlite.OwnedVal.text(tip),
+                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                        bsqlite.OwnedVal.text(record.build_id),
+                        bsqlite.OwnedVal.text(record.slice_id),
+                    ],
+                )?
+                if updated != 1 {
+                    fail Error.StoreUnavailable
+                }
+                let _ = tx.exec_params(
+                    "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms)
+                     VALUES(?,?,?,'active',?)",
+                    [
+                        bsqlite.OwnedVal.text(attempt_id.clone()),
+                        bsqlite.OwnedVal.text(record.build_id),
+                        bsqlite.OwnedVal.text(record.slice_id),
+                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                    ],
+                )?
+                let build_rows = tx.query_params(
+                    "SELECT mission_id FROM blood_multi_builds WHERE build_id=?",
+                    [bsqlite.OwnedVal.text(record.build_id)],
+                )?
+                if build_rows.is_empty() {
+                    fail Error.UnknownMission
+                }
+                let mission_id = text_cell(build_rows, 0, 0)?
+                let _ = tx.exec_params(
+                    "INSERT INTO blood_multi_worker_control(
+                        attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
+                     VALUES(?,?,?,?,NULL,0,0,?)",
+                    [
+                        bsqlite.OwnedVal.text(attempt_id.clone()),
+                        bsqlite.OwnedVal.text(record.build_id),
+                        bsqlite.OwnedVal.text(record.slice_id),
+                        bsqlite.OwnedVal.text(mission_id),
+                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                    ],
+                )?
+                append_activity(
+                    mut tx,
+                    record.build_id,
+                    attempt_id.clone(),
+                    ts_ms,
+                    host_blood.conversations.Event.TurnStarted,
+                )?
+                let claimed = tx.query_params(
+                    "SELECT build_id,slice_id,project_id,title,requires_json,reference_ids_json,
+                            state,attempt_id,base_commit,error_code,diff_paths,diff_patch
+                     FROM blood_multi_slices WHERE build_id=? AND slice_id=?",
+                    [
+                        bsqlite.OwnedVal.text(record.build_id),
+                        bsqlite.OwnedVal.text(record.slice_id),
+                    ],
+                )?
+                if claimed.is_empty() {
+                    fail Error.StoreUnavailable
+                }
+                let saved = slice_record(claimed, 0)?
+                .Some(make_claim(mut tx, saved, attempt_id.clone(), tip, 0)?)
+            },
         }
-        let _ = tx.exec_params(
-            "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms)
-             VALUES(?,?,?,'active',?)",
-            [
-                bsqlite.OwnedVal.text(attempt_id.clone()),
-                bsqlite.OwnedVal.text(record.build_id),
-                bsqlite.OwnedVal.text(record.slice_id),
-                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-            ],
-        )?
-        append_activity(mut tx, record.build_id, attempt_id.clone(), ts_ms, host_blood.conversations.Event.TurnStarted)?
-        let claimed = tx.query_params(
-            "SELECT build_id,slice_id,project_id,title,requires_json,reference_ids_json,
-                    state,attempt_id,base_commit,error_code,diff_paths,diff_patch
-             FROM blood_multi_slices WHERE build_id=? AND slice_id=?",
-            [
-                bsqlite.OwnedVal.text(record.build_id),
-                bsqlite.OwnedVal.text(record.slice_id),
-            ],
-        )?
-        if claimed.is_empty() {
-            fail Error.StoreUnavailable
-        }
-        let saved = slice_record(claimed, 0)?
-        .Some(make_claim(mut tx, saved, attempt_id.clone(), tip)?)
     })?
 }
 
-priv fn make_claim(mut db: bsqlite.Database, record: SliceRecord, attempt_id: str, tip: str) -> host_blood.missions.work_slices.Claim needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+priv fn make_claim(mut db: bsqlite.Database, record: SliceRecord, attempt_id: str, base_commit: str, generation: u64) -> host_blood.missions.work_slices.Claim needs { std.sys.Fs } fails { bsqlite.Error, Error } {
     let rows = db.query_params(
         "SELECT mission_id,revision FROM blood_multi_builds WHERE build_id=?",
         [bsqlite.OwnedVal.text(record.build_id)],
@@ -783,10 +926,11 @@ priv fn make_claim(mut db: bsqlite.Database, record: SliceRecord, attempt_id: st
             build_id: record.build_id.clone(),
             revision: revision,
             deliverable: deliverable,
-            base_commit: tip.clone(),
+            base_commit: base_commit.clone(),
         },
         slice: project_slice(record),
         attempt_id: attempt_id.clone(),
+        generation: generation,
     }
 }
 
@@ -810,6 +954,24 @@ priv fn store_finish_worker(path: str, claim: host_blood.missions.work_slices.Cl
     defer bsqlite.Database.close(move db)
     db.set_busy_timeout(std.time.millis(500))
     db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        control_install(mut tx)?
+        let build_rows = tx.query_params(
+            "SELECT mission_id FROM blood_multi_builds WHERE build_id=?",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+        if build_rows.is_empty() {
+            fail Error.UnknownMission
+        }
+        if text_cell(build_rows, 0, 0)? != claim.build.mission_id {
+            fail Error.InvalidRequest
+        }
+        let (intent, generation): (Option<str>, u64) = match load_control(mut tx, claim.attempt_id.clone())? {
+            .Some(control) => (control.intent.clone(), control.generation),
+            .None => (.None, 0),
+        }
+        if generation != claim.generation {
+            fail Error.StaleAttempt
+        }
         let rows = tx.query_params(
             "SELECT build_id,slice_id,project_id,title,requires_json,reference_ids_json,
                     state,attempt_id,base_commit,error_code,diff_paths,diff_patch
@@ -826,7 +988,55 @@ priv fn store_finish_worker(path: str, claim: host_blood.missions.work_slices.Cl
         if saved.attempt_id != .Some(claim.attempt_id.clone()) {
             fail Error.StaleAttempt
         }
-        if saved.state != "running" {
+        if saved.state == "running" {
+            let pending = match intent {
+                .Some(value) => value,
+                .None => "",
+            }
+            if pending == "pause" || pending == "cancel" {
+                let code = if pending == "cancel" { "user_cancelled" } else { "user_paused" }
+                let updated = tx.exec_params(
+                    "UPDATE blood_multi_slices
+                     SET state='interrupted',error_code=?,diff_paths=NULL,diff_patch=NULL,updated_ms=?
+                     WHERE build_id=? AND slice_id=? AND state='running' AND attempt_id=?",
+                    [
+                        bsqlite.OwnedVal.text(code),
+                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                        bsqlite.OwnedVal.text(build_id.clone()),
+                        bsqlite.OwnedVal.text(slice_id.clone()),
+                        bsqlite.OwnedVal.text(claim.attempt_id.clone()),
+                    ],
+                )?
+                if updated != 1 {
+                    fail Error.StaleAttempt
+                }
+                let ended = tx.exec_params(
+                    "UPDATE blood_multi_attempts SET state='interrupted',ended_ms=?
+                     WHERE attempt_id=? AND build_id=? AND slice_id=? AND state='active'",
+                    [
+                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                        bsqlite.OwnedVal.text(claim.attempt_id.clone()),
+                        bsqlite.OwnedVal.text(build_id.clone()),
+                        bsqlite.OwnedVal.text(slice_id.clone()),
+                    ],
+                )?
+                if ended != 1 {
+                    fail Error.StaleAttempt
+                }
+                clear_control_intent(mut tx, claim.attempt_id.clone(), ts_ms)?
+                append_activity(
+                    mut tx,
+                    build_id.clone(),
+                    claim.attempt_id.clone(),
+                    ts_ms,
+                    host_blood.conversations.Event.TurnFinished {
+                        status: "interrupted",
+                        error: .Some(code.clone()),
+                    },
+                )?
+                return ()
+            }
+        } else {
             if worker_outcome_matches(saved, plan.clone()) {
                 return ()
             }
@@ -1198,6 +1408,7 @@ priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs } fails {
     defer bsqlite.Database.close(move db)
     db.set_busy_timeout(std.time.millis(500))
     db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
+        control_install(mut tx)?
         let rows = tx.query(
             "SELECT s.build_id,s.slice_id,s.attempt_id
              FROM blood_multi_slices s JOIN blood_multi_builds b ON b.build_id=s.build_id
@@ -1208,11 +1419,26 @@ priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs } fails {
             let build_id = text_cell(rows, ordinal, 0)?
             let slice_id = text_cell(rows, ordinal, 1)?
             let .Some(attempt_id) = optional_text_cell(rows, ordinal, 2) else { continue }
+            let intent = match load_control(mut tx, attempt_id)? {
+                .Some(control) => match control.intent {
+                    .Some(value) => value,
+                    .None => "",
+                },
+                .None => "",
+            }
+            let code = if intent == "cancel" {
+                "user_cancelled"
+            } else if intent == "pause" {
+                "user_paused"
+            } else {
+                "host_interrupted"
+            }
             let updated = tx.exec_params(
                 "UPDATE blood_multi_slices
-                 SET state='interrupted',error_code='host_interrupted',updated_ms=?
+                 SET state='interrupted',error_code=?,updated_ms=?
                  WHERE build_id=? AND slice_id=? AND state='running' AND attempt_id=?",
                 [
+                    bsqlite.OwnedVal.text(code),
                     bsqlite.OwnedVal.Int(ts_ms.to_i64()),
                     bsqlite.OwnedVal.text(build_id),
                     bsqlite.OwnedVal.text(slice_id),
@@ -1230,6 +1456,7 @@ priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs } fails {
                     bsqlite.OwnedVal.text(attempt_id),
                 ],
             )?
+            clear_control_intent(mut tx, attempt_id, ts_ms)?
             append_activity(
                 mut tx,
                 build_id,
@@ -1237,13 +1464,333 @@ priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs } fails {
                 ts_ms,
                 host_blood.conversations.Event.TurnFinished {
                     status: "interrupted",
-                    error: .Some("host_interrupted"),
+                    error: .Some(code.clone()),
                 },
             )?
             count += 1
         }
         count
     })?
+}
+
+// --- Durable Worker commands ------------------------------------------------
+
+/// Apply one Mission-scoped Worker lifecycle command.
+///
+/// Returns true for a fresh command and false for an identical replay.
+/// A reused request id with a different payload fails RequestIdConflict.
+pub fn control_worker(
+    path: str,
+    mission_id: str,
+    attempt_id: str,
+    command: WorkerCommand,
+    request: WorkerCommandRequest,
+    ts_ms: u64,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !host_blood.missions.specify.valid_uuid(mission_id)
+        || !host_blood.missions.specify.valid_uuid(request.request_id)
+        || attempt_id.is_empty() || attempt_id.len() > ATTEMPT_LIMIT
+    {
+        fail .InvalidRequest
+    }
+    store_require_existing(path)?
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let label = worker_command_label(command)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        control_install(mut tx)?
+        let replay = tx.query_params(
+            "SELECT attempt_id,command FROM blood_multi_worker_commands
+             WHERE mission_id=? AND request_id=?",
+            [
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.text(request.request_id.clone()),
+            ],
+        )?
+        if !replay.is_empty() {
+            let saved_attempt = text_cell(replay, 0, 0)?
+            let saved_command = text_cell(replay, 0, 1)?
+            if saved_attempt != attempt_id || saved_command != label {
+                fail Error.RequestIdConflict
+            }
+            return false
+        }
+        let attempt_rows = tx.query_params(
+            "SELECT a.build_id,a.slice_id,a.state,b.mission_id
+             FROM blood_multi_attempts a JOIN blood_multi_builds b ON b.build_id=a.build_id
+             WHERE a.attempt_id=?",
+            [bsqlite.OwnedVal.text(attempt_id.clone())],
+        )?
+        if attempt_rows.is_empty() {
+            fail Error.UnknownMission
+        }
+        let build_id = text_cell(attempt_rows, 0, 0)?
+        let slice_id = text_cell(attempt_rows, 0, 1)?
+        let attempt_state = text_cell(attempt_rows, 0, 2)?
+        let saved_mission = text_cell(attempt_rows, 0, 3)?
+        if saved_mission != mission_id {
+            fail Error.UnknownMission
+        }
+        let mission_rows = tx.query_params(
+            "SELECT 1 FROM mission_approvals WHERE mission_id=?",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        )?
+        if mission_rows.is_empty() {
+            fail Error.UnknownMission
+        }
+        let slice_rows = tx.query_params(
+            "SELECT build_id,slice_id,project_id,title,requires_json,reference_ids_json,
+                    state,attempt_id,base_commit,error_code,diff_paths,diff_patch
+             FROM blood_multi_slices WHERE build_id=? AND slice_id=?",
+            [
+                bsqlite.OwnedVal.text(build_id),
+                bsqlite.OwnedVal.text(slice_id),
+            ],
+        )?
+        if slice_rows.is_empty() {
+            fail Error.StoreUnavailable
+        }
+        let record = slice_record(slice_rows, 0)?
+        if record.attempt_id != .Some(attempt_id.clone()) {
+            fail Error.StaleAttempt
+        }
+        ensure_control(
+            mut tx,
+            attempt_id.clone(),
+            record,
+            mission_id.clone(),
+            ts_ms,
+        )?
+        let .Some(control) = load_control(mut tx, attempt_id.clone())? else {
+            fail Error.StoreUnavailable
+        }
+        match command {
+            .Pause => {
+                if record.state == "running" {
+                    if control.intent.is_some() {
+                        fail Error.StaleAttempt
+                    }
+                    let _ = tx.exec_params(
+                        "UPDATE blood_multi_worker_control SET intent='pause',updated_ms=? WHERE attempt_id=?",
+                        [bsqlite.OwnedVal.Int(ts_ms.to_i64()), bsqlite.OwnedVal.text(attempt_id.clone())],
+                    )?
+                } else if record.state == "queued" {
+                    if control.intent.is_some() {
+                        fail Error.StaleAttempt
+                    }
+                    let updated = tx.exec_params(
+                        "UPDATE blood_multi_slices SET state='interrupted',error_code='user_paused',updated_ms=?
+                         WHERE build_id=? AND slice_id=? AND state='queued' AND attempt_id=?",
+                        [
+                            bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                            bsqlite.OwnedVal.text(build_id),
+                            bsqlite.OwnedVal.text(slice_id),
+                            bsqlite.OwnedVal.text(attempt_id.clone()),
+                        ],
+                    )?
+                    if updated != 1 {
+                        fail Error.StaleAttempt
+                    }
+                    clear_control_intent(mut tx, attempt_id.clone(), ts_ms)?
+                } else {
+                    fail Error.StaleAttempt
+                }
+            },
+            .Cancel => {
+                if record.state == "running" {
+                    if control.intent == .Some("cancel") {
+                        fail Error.StaleAttempt
+                    }
+                    let _ = tx.exec_params(
+                        "UPDATE blood_multi_worker_control SET intent='cancel',updated_ms=? WHERE attempt_id=?",
+                        [bsqlite.OwnedVal.Int(ts_ms.to_i64()), bsqlite.OwnedVal.text(attempt_id.clone())],
+                    )?
+                } else if record.state == "interrupted"
+                    && (record.error_code == .Some("user_paused") || record.error_code == .Some("host_interrupted"))
+                {
+                    if control.intent.is_some() {
+                        fail Error.StaleAttempt
+                    }
+                    let updated = tx.exec_params(
+                        "UPDATE blood_multi_slices SET error_code='user_cancelled',updated_ms=?
+                         WHERE build_id=? AND slice_id=? AND state='interrupted' AND attempt_id=?
+                           AND error_code IN ('user_paused','host_interrupted')",
+                        [
+                            bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                            bsqlite.OwnedVal.text(build_id),
+                            bsqlite.OwnedVal.text(slice_id),
+                            bsqlite.OwnedVal.text(attempt_id.clone()),
+                        ],
+                    )?
+                    if updated != 1 {
+                        fail Error.StaleAttempt
+                    }
+                    let _ = tx.exec_params(
+                        "UPDATE blood_multi_attempts SET state='interrupted',ended_ms=COALESCE(ended_ms,?)
+                         WHERE attempt_id=? AND state='active'",
+                        [
+                            bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                            bsqlite.OwnedVal.text(attempt_id.clone()),
+                        ],
+                    )?
+                    clear_control_intent(mut tx, attempt_id.clone(), ts_ms)?
+                } else if record.state == "queued" {
+                    if control.intent.is_some() {
+                        fail Error.StaleAttempt
+                    }
+                    let updated = tx.exec_params(
+                        "UPDATE blood_multi_slices SET state='interrupted',error_code='user_cancelled',updated_ms=?
+                         WHERE build_id=? AND slice_id=? AND state='queued' AND attempt_id=?",
+                        [
+                            bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                            bsqlite.OwnedVal.text(build_id),
+                            bsqlite.OwnedVal.text(slice_id),
+                            bsqlite.OwnedVal.text(attempt_id.clone()),
+                        ],
+                    )?
+                    if updated != 1 {
+                        fail Error.StaleAttempt
+                    }
+                    clear_control_intent(mut tx, attempt_id.clone(), ts_ms)?
+                } else {
+                    fail Error.StaleAttempt
+                }
+            },
+            .Resume => {
+                let paused = record.state == "interrupted" && record.error_code == .Some("user_paused")
+                let interrupted = record.state == "interrupted" && record.error_code == .Some("host_interrupted")
+                if !can_resume(paused, interrupted, control.intent.is_some())
+                    || attempt_state != "interrupted"
+                {
+                    fail Error.StaleAttempt
+                }
+                let busy = tx.query_params(
+                    "SELECT 1 FROM blood_multi_slices
+                     WHERE project_id=? AND (state IN ('running','awaiting_integration')
+                        OR (state='queued' AND attempt_id IS NOT NULL)) LIMIT 1",
+                    [bsqlite.OwnedVal.text(record.project_id)],
+                )?
+                if !busy.is_empty() {
+                    fail Error.Busy
+                }
+                let .Some(base) = record.base_commit.clone() else {
+                    fail Error.StoreUnavailable
+                }
+                let tip = project_tip(mut tx, build_id, record.project_id)?
+                if tip != base {
+                    fail Error.PinChanged
+                }
+                let updated = tx.exec_params(
+                    "UPDATE blood_multi_slices
+                     SET state='queued',error_code=NULL,updated_ms=?
+                     WHERE build_id=? AND slice_id=? AND state='interrupted' AND attempt_id=? AND error_code=?",
+                    [
+                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                        bsqlite.OwnedVal.text(build_id),
+                        bsqlite.OwnedVal.text(slice_id),
+                        bsqlite.OwnedVal.text(attempt_id.clone()),
+                        optional_param(record.error_code),
+                    ],
+                )?
+                if updated != 1 {
+                    fail Error.StaleAttempt
+                }
+                let _ = tx.exec_params(
+                    "UPDATE blood_multi_worker_control
+                     SET intent=NULL,requeued=1,generation=generation+1,updated_ms=?
+                     WHERE attempt_id=?",
+                    [bsqlite.OwnedVal.Int(ts_ms.to_i64()), bsqlite.OwnedVal.text(attempt_id.clone())],
+                )?
+            },
+            .Retry => {
+                let cancelled = record.state == "interrupted" && record.error_code == .Some("user_cancelled")
+                let failed = record.state == "failed"
+                if !can_retry(cancelled, failed, false, control.intent.is_some())
+                    || record.state == "awaiting_integration"
+                    || record.state == "integrated"
+                {
+                    fail Error.StaleAttempt
+                }
+                let updated = tx.exec_params(
+                    "UPDATE blood_multi_slices
+                     SET state='queued',attempt_id=NULL,base_commit=NULL,error_code=NULL,
+                         diff_paths=NULL,diff_patch=NULL,updated_ms=?
+                     WHERE build_id=? AND slice_id=? AND attempt_id=? AND state IN ('failed','interrupted')",
+                    [
+                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                        bsqlite.OwnedVal.text(build_id),
+                        bsqlite.OwnedVal.text(slice_id),
+                        bsqlite.OwnedVal.text(attempt_id.clone()),
+                    ],
+                )?
+                if updated != 1 {
+                    fail Error.StaleAttempt
+                }
+                clear_control_intent(mut tx, attempt_id.clone(), ts_ms)?
+            },
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO blood_multi_worker_commands(mission_id,request_id,attempt_id,command,created_ms)
+             VALUES(?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.text(request.request_id.clone()),
+                bsqlite.OwnedVal.text(attempt_id.clone()),
+                bsqlite.OwnedVal.text(label.clone()),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            ],
+        )?
+        true
+    }) catch {
+        Error.InvalidRequest => fail .InvalidRequest,
+        Error.UnknownMission => fail .UnknownMission,
+        Error.RequestIdConflict => fail .RequestIdConflict,
+        Error.StaleAttempt => fail .StaleAttempt,
+        Error.PinChanged => fail .PinChanged,
+        Error.Busy => fail .Busy,
+        Error.StoreUnavailable => fail .StoreUnavailable,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+/// True when a running Worker should stop cooperatively: a pending pause or
+/// cancel intent, a moved generation fence, or an attempt/slice mismatch.
+pub fn worker_stop_requested(
+    path: str,
+    claim: host_blood.missions.work_slices.Claim,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    store_require_existing(path)?
+    if claim.attempt_id.is_empty() {
+        fail .InvalidRequest
+    }
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let installed = db.query(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='blood_multi_worker_control'",
+    ) ?? fail Error.StoreUnavailable
+    if installed.is_empty() {
+        return claim.generation != 0
+    }
+    let rows = db.query_params(
+        "SELECT intent,generation,build_id,slice_id FROM blood_multi_worker_control WHERE attempt_id=?",
+        [bsqlite.OwnedVal.text(claim.attempt_id)],
+    ) ?? fail Error.StoreUnavailable
+    if rows.is_empty() {
+        return claim.generation != 0
+    }
+    let generation = u64_cell(rows, 0, 1)?
+    if generation != claim.generation {
+        return true
+    }
+    if text_cell(rows, 0, 2)? != claim.build.build_id
+        || text_cell(rows, 0, 3)? != claim.slice.slice_id
+    {
+        return true
+    }
+    match optional_text_cell(rows, 0, 0) {
+        .Some(value) => value == "pause" || value == "cancel",
+        .None => false,
+    }
 }
 
 // --- Projections and rows ---------------------------------------------------
@@ -1341,6 +1888,74 @@ priv fn table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sy
     let .Some(cell) = rows.cell(0, 0) else { return false }
     let .Some(value) = cell.as_i64() else { return false }
     value > 0
+}
+
+// --- Worker control ---------------------------------------------------------
+
+priv fn worker_command_label(command: WorkerCommand) -> str {
+    match command {
+        .Pause => "pause",
+        .Resume => "resume",
+        .Cancel => "cancel",
+        .Retry => "retry",
+    }
+}
+
+priv fn control_install(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !table_exists(mut db, "blood_multi_worker_control")? {
+        let _ = db.exec(MULTI_CONTROL_SCHEMA)?
+    }
+    ()
+}
+
+priv fn load_control(mut db: bsqlite.Database, attempt_id: str) -> Option<WorkerControl> needs { std.sys.Fs } fails { bsqlite.Error, Error } {
+    let rows = db.query_params(
+        "SELECT intent,generation,requeued FROM blood_multi_worker_control WHERE attempt_id=?",
+        [bsqlite.OwnedVal.text(attempt_id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let generation = u64_cell(rows, 0, 1)?
+    let requeued = u64_cell(rows, 0, 2)? != 0
+    .Some(WorkerControl {
+        intent: optional_text_cell(rows, 0, 0),
+        generation: generation,
+        requeued: requeued,
+    })
+}
+
+priv fn ensure_control(mut db: bsqlite.Database, attempt_id: str, record: SliceRecord, mission_id: str, ts_ms: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT 1 FROM blood_multi_worker_control WHERE attempt_id=?",
+        [bsqlite.OwnedVal.text(attempt_id)],
+    )?
+    if rows.is_empty() {
+        let _ = db.exec_params(
+            "INSERT INTO blood_multi_worker_control(
+                attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
+             VALUES(?,?,?,?,NULL,0,0,?)",
+            [
+                bsqlite.OwnedVal.text(attempt_id),
+                bsqlite.OwnedVal.text(record.build_id),
+                bsqlite.OwnedVal.text(record.slice_id),
+                bsqlite.OwnedVal.text(mission_id),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            ],
+        )?
+    }
+    ()
+}
+
+priv fn clear_control_intent(mut db: bsqlite.Database, attempt_id: str, ts_ms: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE blood_multi_worker_control SET intent=NULL,requeued=0,updated_ms=? WHERE attempt_id=?",
+        [
+            bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            bsqlite.OwnedVal.text(attempt_id),
+        ],
+    )?
+    ()
 }
 
 // --- Activity ---------------------------------------------------------------

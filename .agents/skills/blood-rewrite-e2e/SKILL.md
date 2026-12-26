@@ -52,6 +52,12 @@ effect when testing retries, such as a stable commit OID, one approval
 receipt, or one accepted turn. For failure paths that publish a review,
 assert the failed or interrupted turn leaves no review available.
 
+For Worker resume, drive the public command and let the background scheduler
+claim the work with its usual fresh candidate ID. Check the returned attempt
+ID and read an edit from the original worktree in the resumed provider turn.
+In scheduler tests, also submit an outcome from the earlier run generation
+after resuming and assert that it cannot publish.
+
 ## Isolate a failure before rebuilding
 
 - **Startup or missing tables** — check the startup output and the

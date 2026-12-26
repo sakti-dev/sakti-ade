@@ -1,0 +1,247 @@
+namespace host_blood.missions.delivery
+
+priv const PM_MISSION_A: str = "11111111-1111-4111-8111-111111111111"
+priv const PM_MISSION_B: str = "22222222-2222-4222-8222-222222222222"
+priv const PM_BUILD_A: str = "33333333-3333-4333-8333-333333333333"
+priv const PM_REQUEST_1: str = "55555555-5555-4555-8555-555555555555"
+priv const PM_REQUEST_2: str = "66666666-6666-4666-8666-666666666666"
+priv const PM_REQUEST_3: str = "77777777-7777-4777-8777-777777777777"
+priv const PM_REQUEST_4: str = "88888888-8888-4888-8888-888888888888"
+
+priv const PM_FIXTURE_SCHEMA: str = """
+CREATE TABLE mission_approvals (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT UNIQUE NOT NULL,
+    proposal_id TEXT UNIQUE NOT NULL,
+    revision INTEGER NOT NULL,
+    conversation_id TEXT UNIQUE NOT NULL,
+    brief_json TEXT NOT NULL,
+    selection_json TEXT NOT NULL
+);
+CREATE TABLE blood_multi_builds (
+    sequence INTEGER PRIMARY KEY,
+    build_id TEXT NOT NULL UNIQUE,
+    mission_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    request_id TEXT NOT NULL UNIQUE,
+    graph_json TEXT NOT NULL,
+    created_ms INTEGER NOT NULL
+);
+CREATE TABLE blood_multi_slices (
+    build_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    slice_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    requires_json TEXT NOT NULL,
+    reference_ids_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN
+        ('queued','running','awaiting_integration','integrated','failed','interrupted')),
+    attempt_id TEXT,
+    base_commit TEXT,
+    error_code TEXT,
+    diff_paths TEXT,
+    diff_patch TEXT,
+    created_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    PRIMARY KEY(build_id, slice_id),
+    UNIQUE(build_id, ordinal)
+);
+"""
+
+priv fn pm_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(PM_FIXTURE_SCHEMA)?
+}
+
+priv fn pm_seed_mission(path: str, mission_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO mission_approvals(
+            mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
+         VALUES(?,?,1,?,'{}','{}')",
+        [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.text("proposal-${mission_id}"),
+            bsqlite.OwnedVal.text("conversation-${mission_id}"),
+        ],
+    )?
+}
+
+priv fn pm_seed_running_slice(path: str, build_id: str, mission_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_builds(
+            build_id,mission_id,revision,request_id,graph_json,created_ms)
+         VALUES(?,?,1,?,'{}',1)",
+        [
+            bsqlite.OwnedVal.text(build_id),
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.text("build-request-${build_id}"),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_slices(
+            build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+            state,attempt_id,created_ms,updated_ms)
+         VALUES(?,0,'slice-1','project-1','Slice','[]','[]','running','attempt-1',1,1)",
+        [bsqlite.OwnedVal.text(build_id)],
+    )?
+}
+
+priv fn pm_finish_slice(path: str, build_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "UPDATE blood_multi_slices SET state='interrupted',error_code='host_interrupted',updated_ms=2
+         WHERE build_id=?",
+        [bsqlite.OwnedVal.text(build_id)],
+    )?
+}
+
+priv fn pm_request(request_id: str, mode: PermissionMode) -> PermissionModeRequest {
+    PermissionModeRequest { request_id: request_id.clone(), permission_mode: mode }
+}
+
+test "permission mode: defaults, restart persistence, exact replay, and conflicts" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("mission-permissions")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        pm_create_fixture(path)?
+        pm_seed_mission(path, PM_MISSION_A)?
+
+        // An old database has no permission table yet and inherits FullAccess.
+        assert host_blood.missions.delivery.permission_mode(path, PM_MISSION_A)? is .FullAccess
+
+        // The setter initializes the table and persists the mode across opens.
+        assert host_blood.missions.delivery.set_permission_mode(
+            path, PM_MISSION_A, pm_request(PM_REQUEST_1, .AcceptEdits),
+        )?
+        assert host_blood.missions.delivery.permission_mode(path, PM_MISSION_A)? is .AcceptEdits
+
+        // Exact replay is a read: false and no new row.
+        assert !host_blood.missions.delivery.set_permission_mode(
+            path, PM_MISSION_A, pm_request(PM_REQUEST_1, .AcceptEdits),
+        )?
+        assert host_blood.missions.delivery.permission_mode(path, PM_MISSION_A)? is .AcceptEdits
+
+        // Same request ID with a different mode conflicts.
+        let conflict = try {
+            let _ = host_blood.missions.delivery.set_permission_mode(
+                path, PM_MISSION_A, pm_request(PM_REQUEST_1, .AskForApproval),
+            )?
+            false
+        } catch {
+            Error.RequestIdConflict => true,
+            _ => ?,
+        }
+        assert conflict
+        assert host_blood.missions.delivery.permission_mode(path, PM_MISSION_A)? is .AcceptEdits
+
+        // Request IDs are unique per Mission: the same ID on another Mission
+        // is an independent command and its mode stays isolated.
+        pm_seed_mission(path, PM_MISSION_B)?
+        assert host_blood.missions.delivery.set_permission_mode(
+            path, PM_MISSION_B, pm_request(PM_REQUEST_1, .AcceptEdits),
+        )?
+        assert !host_blood.missions.delivery.set_permission_mode(
+            path, PM_MISSION_B, pm_request(PM_REQUEST_1, .AcceptEdits),
+        )?
+        assert host_blood.missions.delivery.permission_mode(path, PM_MISSION_B)? is .AcceptEdits
+
+        // A fresh request updates the Mission; an unconfigured Mission still
+        // inherits FullAccess and an unknown Mission cannot be configured.
+        assert host_blood.missions.delivery.set_permission_mode(
+            path, PM_MISSION_A, pm_request(PM_REQUEST_2, .AskForApproval),
+        )?
+        assert host_blood.missions.delivery.permission_mode(path, PM_MISSION_A)? is .AskForApproval
+        assert host_blood.missions.delivery.permission_mode(path, PM_MISSION_B)? is .AcceptEdits
+        let missing = try {
+            let _ = host_blood.missions.delivery.set_permission_mode(
+                path, "99999999-9999-4999-8999-999999999999",
+                pm_request(PM_REQUEST_3, .AcceptEdits),
+            )?
+            false
+        } catch {
+            Error.UnknownMission => true,
+            _ => ?,
+        }
+        assert missing
+        let invalid = try {
+            let _ = host_blood.missions.delivery.set_permission_mode(
+                path, "not-a-uuid", pm_request(PM_REQUEST_4, .AcceptEdits),
+            )?
+            false
+        } catch {
+            Error.InvalidRequest => true,
+            _ => ?,
+        }
+        assert invalid
+    }
+}
+
+test "permission mode: cross-Mission isolation and active-worker rejection" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("mission-permissions-active")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        pm_create_fixture(path)?
+        pm_seed_mission(path, PM_MISSION_A)?
+        pm_seed_mission(path, PM_MISSION_B)?
+
+        assert host_blood.missions.delivery.set_permission_mode(
+            path, PM_MISSION_A, pm_request(PM_REQUEST_1, .AcceptEdits),
+        )?
+        assert host_blood.missions.delivery.set_permission_mode(
+            path, PM_MISSION_B, pm_request(PM_REQUEST_2, .AskForApproval),
+        )?
+        assert host_blood.missions.delivery.permission_mode(path, PM_MISSION_A)? is .AcceptEdits
+        assert host_blood.missions.delivery.permission_mode(path, PM_MISSION_B)? is .AskForApproval
+
+        // A running slice blocks mode changes for its Mission only.
+        pm_seed_running_slice(path, PM_BUILD_A, PM_MISSION_A)?
+        let busy = try {
+            let _ = host_blood.missions.delivery.set_permission_mode(
+                path, PM_MISSION_A, pm_request(PM_REQUEST_3, .FullAccess),
+            )?
+            false
+        } catch {
+            Error.Busy => true,
+            _ => ?,
+        }
+        assert busy
+        assert host_blood.missions.delivery.permission_mode(path, PM_MISSION_A)? is .AcceptEdits
+        assert host_blood.missions.delivery.set_permission_mode(
+            path, PM_MISSION_B, pm_request(PM_REQUEST_4, .FullAccess),
+        )?
+        assert host_blood.missions.delivery.permission_mode(path, PM_MISSION_B)? is .FullAccess
+
+        // Once no slice for the Mission is running, a fresh request applies.
+        pm_finish_slice(path, PM_BUILD_A)?
+        assert host_blood.missions.delivery.set_permission_mode(
+            path, PM_MISSION_A, pm_request(PM_REQUEST_3, .FullAccess),
+        )?
+        assert host_blood.missions.delivery.permission_mode(path, PM_MISSION_A)? is .FullAccess
+    }
+}
+
+test "permission mode: replay of an accepted request still succeeds while a slice runs" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("mission-permissions-replay-run")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        pm_create_fixture(path)?
+        pm_seed_mission(path, PM_MISSION_A)?
+        assert host_blood.missions.delivery.set_permission_mode(
+            path, PM_MISSION_A, pm_request(PM_REQUEST_1, .AcceptEdits),
+        )?
+        pm_seed_running_slice(path, PM_BUILD_A, PM_MISSION_A)?
+        assert !host_blood.missions.delivery.set_permission_mode(
+            path, PM_MISSION_A, pm_request(PM_REQUEST_1, .AcceptEdits),
+        )?
+    }
+}

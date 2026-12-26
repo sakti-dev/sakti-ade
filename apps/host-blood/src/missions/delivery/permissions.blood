@@ -1,0 +1,145 @@
+namespace host_blood.missions.delivery
+
+/// Additive Mission permission mode table.
+///
+/// One row records each accepted permission-mode request so an exact replay
+/// can be recognized without mutating the Mission twice. Request IDs are
+/// unique per Mission, matching the Host `worker_commands` key, so the same
+/// request ID on two Missions is independent. The latest row for a Mission
+/// (highest `sequence`) is its effective mode; a Mission with no row inherits
+/// `FullAccess`. The table is created idempotently by the setter so a database
+/// created before this lane still works.
+pub const MULTI_PERMISSION_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS blood_multi_permission_modes (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK(mode IN ('ask_for_approval','accept_edits','full_access')),
+    created_ms INTEGER NOT NULL,
+    UNIQUE(mission_id, request_id)
+);
+CREATE INDEX IF NOT EXISTS blood_multi_permission_modes_by_mission
+    ON blood_multi_permission_modes(mission_id, sequence);
+"""
+
+priv fn permission_mode_label(mode: PermissionMode) -> str {
+    match mode {
+        .AskForApproval => "ask_for_approval",
+        .AcceptEdits => "accept_edits",
+        .FullAccess => "full_access",
+    }
+}
+
+priv fn permission_mode_from_label(label: str) -> Option<PermissionMode> {
+    match label {
+        "ask_for_approval" => .Some(.AskForApproval),
+        "accept_edits" => .Some(.AcceptEdits),
+        "full_access" => .Some(.FullAccess),
+        _ => .None,
+    }
+}
+
+priv fn permission_text(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
+    let cell = rows.cell(row, column) ?? return ""
+    let value = cell.as_str() ?? return ""
+    value.clone()
+}
+
+/// Set a Mission's effective permission mode.
+///
+/// Returns `true` for a fresh accepted request and `false` for an exact replay
+/// of an already accepted request ID within the same Mission. The same ID
+/// with a different mode conflicts; another Mission may use the same ID
+/// independently.
+pub fn set_permission_mode(path: str, mission_id: str, request: PermissionModeRequest) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !host_blood.missions.specify.valid_uuid(mission_id)
+        || !host_blood.missions.specify.valid_uuid(request.request_id)
+    {
+        fail .InvalidRequest
+    }
+    let mode = permission_mode_label(request.permission_mode)
+    let now = (std.sys.Clock.now() / 1000000).to_i64()
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let _ = tx.exec(MULTI_PERMISSION_SCHEMA)?
+        let replay = tx.query_params(
+            "SELECT mode FROM blood_multi_permission_modes WHERE mission_id=? AND request_id=?",
+            [
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.text(request.request_id.clone()),
+            ],
+        )?
+        if !replay.is_empty() {
+            if permission_text(replay, 0, 0) != mode {
+                fail Error.RequestIdConflict
+            }
+            return false
+        }
+        let mission = tx.query_params(
+            "SELECT 1 FROM mission_approvals WHERE mission_id=?",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        )?
+        if mission.is_empty() {
+            fail Error.UnknownMission
+        }
+        let running = tx.query_params(
+            "SELECT 1 FROM blood_multi_slices s
+             JOIN blood_multi_builds b ON b.build_id=s.build_id
+             WHERE b.mission_id=? AND s.state='running' LIMIT 1",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        )?
+        if !running.is_empty() {
+            fail Error.Busy
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO blood_multi_permission_modes(mission_id,request_id,mode,created_ms)
+             VALUES(?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.text(request.request_id.clone()),
+                bsqlite.OwnedVal.text(mode),
+                bsqlite.OwnedVal.Int(now),
+            ],
+        )?
+        true
+    }) catch {
+        Error.InvalidRequest => fail .InvalidRequest,
+        Error.RequestIdConflict => fail .RequestIdConflict,
+        Error.UnknownMission => fail .UnknownMission,
+        Error.Busy => fail .Busy,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+/// Effective permission mode for a Mission.
+///
+/// Existing and unconfigured Missions inherit `FullAccess`. An old database
+/// without the permission table also reads as `FullAccess` until the setter
+/// initializes it.
+pub fn permission_mode(path: str, mission_id: str) -> PermissionMode needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !host_blood.missions.specify.valid_uuid(mission_id) {
+        fail .InvalidRequest
+    }
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let installed = db.query(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='blood_multi_permission_modes'",
+    ) ?? fail Error.StoreUnavailable
+    if installed.is_empty() {
+        return .FullAccess
+    }
+    let rows = db.query_params(
+        "SELECT mode FROM blood_multi_permission_modes
+         WHERE mission_id=? ORDER BY sequence DESC LIMIT 1",
+        [bsqlite.OwnedVal.text(mission_id)],
+    ) ?? fail Error.StoreUnavailable
+    if rows.is_empty() {
+        return .FullAccess
+    }
+    let label = permission_text(rows, 0, 0)
+    let .Some(mode) = permission_mode_from_label(label) else {
+        fail .StoreUnavailable
+    }
+    mode
+}

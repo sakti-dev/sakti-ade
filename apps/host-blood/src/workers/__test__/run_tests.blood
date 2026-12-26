@@ -252,6 +252,7 @@ test "worker run returns a bounded diff from the attempt worktree" {
             EditingAdapter(notes),
             IgnoredReply,
             IdleCodeMode,
+            host_blood.toolkits.codemode.NoCancellation,
             Worker.Host(run_config()),
         } {
             let outcome = Worker.run(claim)
@@ -293,6 +294,7 @@ test "worker run reports an empty diff when the provider completes without edits
             IdleAdapter,
             IgnoredReply,
             IdleCodeMode,
+            host_blood.toolkits.codemode.NoCancellation,
             Worker.Host(run_config()),
         } {
             let outcome = Worker.run(claim)
@@ -330,6 +332,7 @@ test "worker run refuses an unknown project before provisioning" {
             RefusingAdapter(log),
             IgnoredReply,
             IdleCodeMode,
+            host_blood.toolkits.codemode.NoCancellation,
             Worker.Host(run_config()),
         } {
             let outcome = Worker.run(claim)
@@ -363,6 +366,7 @@ test "worker run refuses a stale durable attempt before provisioning" {
             RefusingAdapter(log),
             IgnoredReply,
             IdleCodeMode,
+            host_blood.toolkits.codemode.NoCancellation,
             Worker.Host(run_config()),
         } {
             let outcome = Worker.run(claim)
@@ -396,6 +400,7 @@ test "worker run preserves the worktree when the provider fails" {
             FailingAdapter(notes),
             IgnoredReply,
             IdleCodeMode,
+            host_blood.toolkits.codemode.NoCancellation,
             Worker.Host(run_config()),
         } {
             let outcome = Worker.run(claim)
@@ -443,6 +448,47 @@ test "the attempt mount binds writes to the durable attempt and Project" {
             let stale = try host_blood.toolkits.workspace.Files.write_text(scope, "project", "b.txt", .None, "b\n")
             assert stale is .Err(.StaleAttempt)
             assert !std.sys.Fs.exists(std.path.join(root, "b.txt"))?
+        }
+    }
+}
+
+priv layer StopAfterEdit(notes: str): host_blood.toolkits.codemode.Cancellation needs { std.sys.Fs } {
+    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+        std.sys.Fs.exists(notes) ?? true
+    }
+}
+
+test "worker interrupted after launch retains its draft" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-worker-stop")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        wk_repo(repo)?
+        let data = wk_data(tmp.path())?
+        let attempt = work_attempt()
+        let base = wk_head(repo)
+        let claim = claim_at(base, attempt)
+        let notes = std.path.join(wk_worktree_path(data, attempt), "NOTES.md")
+        let slices = slice_state(claim.slice)
+        defer std.sync.Shared.release_mutex(move slices)
+        provide {
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.onboarding.Review.Git,
+            host_blood.projects.onboarding.Worktree.Host,
+            WorkerDraftRoot(data.clone()),
+            ProjectFixture(run_projects(repo)),
+            SliceFixture(slices),
+            EditingAdapter(notes),
+            IgnoredReply,
+            IdleCodeMode,
+            StopAfterEdit(notes),
+            Worker.Host(run_config()),
+        } {
+            let outcome = Worker.run(claim)
+            assert outcome is .Interrupted
+            assert std.sys.Fs.read_text(notes)? == "written by the fake worker\n"
+            assert wk_status(repo) == ""
+            assert wk_head(repo) == base
         }
     }
 }

@@ -1,0 +1,54 @@
+namespace host_blood.missions.delivery
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum WorkerCommand {
+    Pause,
+    Resume,
+    Cancel,
+    Retry,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WorkerCommandRequest {
+    pub request_id: str,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PermissionMode {
+    AskForApproval,
+    AcceptEdits,
+    FullAccess,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PermissionModeRequest {
+    pub request_id: str,
+    pub permission_mode: PermissionMode,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RepairRequest {
+    pub request_id: str,
+    pub review_id: str,
+    pub slices: Vec<host_blood.missions.specify.Deliverable>,
+}
+
+@derive(std.Json)
+pub struct RecoveryAck {
+    pub request_id: str,
+}
+
+pub fn worker_command(operation: str) -> Option<WorkerCommand> {
+    match operation {
+        "pause" => .Some(.Pause),
+        "resume" => .Some(.Resume),
+        "cancel" => .Some(.Cancel),
+        "retry" => .Some(.Retry),
+        _ => .None,
+    }
+}

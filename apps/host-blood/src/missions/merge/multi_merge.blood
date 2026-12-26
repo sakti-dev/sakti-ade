@@ -77,7 +77,7 @@ pub layer host_blood.missions.delivery.Merger.Sqlite(path: str, strict_pins: boo
 } {
     fn approve(mission_id: str, request: host_blood.missions.delivery.MergeRequest, review: host_blood.missions.delivery.Review) -> bool fails { host_blood.missions.delivery.Error } {
         try {
-            mm_approve(path, mission_id, request, review)?
+            mm_approve(path, mission_id, request, review, strict_pins)?
         } catch {
             error => fail error,
         }
@@ -110,7 +110,7 @@ pub layer host_blood.missions.delivery.Merger.Sqlite(path: str, strict_pins: boo
 
 // --- Approval and exact replay ---------------------------------------------
 
-priv fn mm_approve(path: str, mission_id: str, request: host_blood.missions.delivery.MergeRequest, review: host_blood.missions.delivery.Review) -> bool needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+priv fn mm_approve(path: str, mission_id: str, request: host_blood.missions.delivery.MergeRequest, review: host_blood.missions.delivery.Review, require_saved_review: bool) -> bool needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
     if !host_blood.missions.specify.valid_uuid(mission_id)
         || !host_blood.missions.specify.valid_uuid(request.request_id)
         || !host_blood.missions.specify.valid_uuid(request.review_id)
@@ -162,6 +162,23 @@ priv fn mm_approve(path: str, mission_id: str, request: host_blood.missions.deli
         )?
         if !active.is_empty() {
             fail host_blood.missions.delivery.Error.Busy
+        }
+        // Repair and Verify retry clear the current review in their write
+        // transactions. Fence approval against that change in this one.
+        if require_saved_review {
+            let ready = tx.query_params(
+                "SELECT 1 FROM blood_multi_reviews r
+                 WHERE r.build_id=? AND r.phase='in_review'
+                   AND json_extract(r.review_json,'$.review_id')=?
+                   AND NOT EXISTS (
+                     SELECT 1 FROM blood_multi_merge_operations m
+                     WHERE m.build_id=r.build_id
+                       AND (m.phase='done' OR (m.review_id=? AND m.phase='stale'))
+                   )",
+                [bsqlite.OwnedVal.text(build_id.clone()), bsqlite.OwnedVal.text(review_id.clone()),
+                 bsqlite.OwnedVal.text(review_id.clone())],
+            )?
+            if ready.is_empty() { fail host_blood.missions.delivery.Error.StaleRevision }
         }
         let _ = mm_receipts_in(mut tx, build_id.clone(), review_id.clone(), pins.clone())?
         let empty_merged: Vec<host_blood.missions.delivery.MergedProject> = []

@@ -86,6 +86,7 @@ priv fn iroh_dispatch(request: [u8]) -> str needs { std.sys.Env, std.sys.Fs, std
         || route.path.ends_with("/specification") || route.path.ends_with("/specification/approval")
     ) { return specify_request(route, text) }
     if route.path.ends_with("/onboarding") { return onboarding_request(route, text) }
+    if recovery_route(route, text) is .Some(reply) { return reply }
     if multi_route(route, text) is .Some(reply) { return reply }
     if route.path.starts_with("/v1/missions/") && (
         route.path.ends_with("/build") || route.path.ends_with("/work-slices")

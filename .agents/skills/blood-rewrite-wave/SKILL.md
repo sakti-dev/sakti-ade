@@ -51,6 +51,12 @@ Forge, and test layout.
    the brief. Follow the user's concurrency limit and the provider's
    retry delay. Dispatch when authorized.
 
+When several lanes add functions used by one entry point, keep the entry
+point wiring out of the shared package until those functions bind. This
+lets workers run focused checks while the other lanes are in progress.
+If a lane needs an early integration check, wire its functions in a
+scratch package and keep the temporary bindings there.
+
 ## Prepare differential checks for narrow slices
 
 Use [agnogad/blood-anything](https://github.com/agnogad/blood-anything) when a

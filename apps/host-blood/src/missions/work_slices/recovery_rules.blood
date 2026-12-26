@@ -1,0 +1,9 @@
+namespace host_blood.missions.delivery
+
+priv fn can_resume(paused: bool, interrupted: bool, has_intent: bool) -> bool {
+    ((paused || interrupted) && (!has_intent))
+}
+
+priv fn can_retry(cancelled: bool, failed: bool, needs_attention: bool, has_intent: bool) -> bool {
+    (((cancelled || failed) || needs_attention) && (!has_intent))
+}

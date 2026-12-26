@@ -1,0 +1,384 @@
+namespace host_blood.missions.delivery
+
+/// Additive command journal for operator repair admission.
+///
+/// One row records each accepted repair request so an exact replay returns
+/// `false` without touching the graph or Review twice. The table is created
+/// idempotently by [[queue_repair]] so a database created before this lane
+/// still accepts repairs.
+pub const REPAIR_SQLITE_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS blood_multi_repair_commands (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    mission_id TEXT NOT NULL,
+    build_id TEXT NOT NULL,
+    review_id TEXT NOT NULL,
+    request_json TEXT NOT NULL,
+    created_ms INTEGER NOT NULL
+);
+"""
+
+/// Append explicit operator repair slices to one approved multi-Project Build.
+///
+/// Returns `true` for a fresh admission and `false` for an exact replay of an
+/// already accepted request ID. All review, approval, slice, receipt and replay
+/// checks run in one immediate transaction so a rejected repair leaves no
+/// partial append or phase change behind. The approved specification, original
+/// graph, earlier slices and all merge receipts stay untouched; the current
+/// Review moves back to the existing `retry` phase with its review payload
+/// cleared, so an old approval cannot start Merge and Verify waits for the new
+/// slices to integrate.
+pub fn queue_repair(path: str, graph: Graph, request: RepairRequest, ts_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !host_blood.missions.specify.valid_uuid(graph.mission_id)
+        || !host_blood.missions.specify.valid_uuid(graph.build_id)
+        || graph.revision == 0
+        || !host_blood.missions.specify.valid_uuid(request.request_id)
+        || !host_blood.missions.specify.valid_uuid(request.review_id)
+    {
+        fail .InvalidRequest
+    }
+    if request.slices.is_empty() || request.slices.len() > host_blood.missions.specify.DELIVERABLE_LIMIT {
+        fail .InvalidRequest
+    }
+    let request_json = std.json.encode(request.clone())
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let _ = tx.exec(REPAIR_SQLITE_SCHEMA)?
+
+        let replay = tx.query_params(
+            "SELECT mission_id,build_id,review_id,request_json
+             FROM blood_multi_repair_commands WHERE request_id=?",
+            [bsqlite.OwnedVal.text(request.request_id.clone())],
+        )?
+        if !replay.is_empty() {
+            if repair_text(replay, 0, 0)? != graph.mission_id
+                || repair_text(replay, 0, 1)? != graph.build_id
+                || repair_text(replay, 0, 2)? != request.review_id
+                || repair_text(replay, 0, 3)? != request_json
+            {
+                fail Error.RequestIdConflict
+            }
+            return false
+        }
+
+        let saved_build = tx.query_params(
+            "SELECT mission_id,revision FROM blood_multi_builds WHERE build_id=?",
+            [bsqlite.OwnedVal.text(graph.build_id.clone())],
+        )?
+        if saved_build.is_empty() {
+            fail Error.UnknownMission
+        }
+        if repair_text(saved_build, 0, 0)? != graph.mission_id {
+            fail Error.UnknownMission
+        }
+        if repair_int(saved_build, 0, 1)? != graph.revision.to_i64() {
+            fail Error.StaleRevision
+        }
+
+        let authorization = tx.query_params(
+            "SELECT mission_id,revision FROM build_authorizations WHERE build_id=?",
+            [bsqlite.OwnedVal.text(graph.build_id.clone())],
+        )?
+        if authorization.is_empty() {
+            fail Error.StaleRevision
+        }
+        if repair_text(authorization, 0, 0)? != graph.mission_id {
+            fail Error.UnknownMission
+        }
+        if repair_int(authorization, 0, 1)? != graph.revision.to_i64() {
+            fail Error.StaleRevision
+        }
+
+        let gate_table = tx.query(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mission_delivery_gate'",
+        )?
+        if !gate_table.is_empty() {
+            let gate = tx.query_params(
+                "SELECT spec_revision,approved_revision,build_id
+                 FROM mission_delivery_gate WHERE mission_id=?",
+                [bsqlite.OwnedVal.text(graph.mission_id.clone())],
+            )?
+            if !gate.is_empty() {
+                if repair_int(gate, 0, 0)? != graph.revision.to_i64()
+                    || repair_optional_int(gate, 0, 1) != .Some(graph.revision.to_i64())
+                {
+                    fail Error.StaleRevision
+                }
+                if repair_optional_text(gate, 0, 2) is .Some(gate_build) {
+                    if gate_build != graph.build_id {
+                        fail Error.StaleRevision
+                    }
+                }
+            }
+        }
+
+        if graph.projects.is_empty() {
+            fail Error.InvalidRequest
+        }
+        let pins = tx.query_params(
+            "SELECT project_id,target_branch,base_commit FROM blood_multi_pins
+             WHERE build_id=? ORDER BY ordinal",
+            [bsqlite.OwnedVal.text(graph.build_id.clone())],
+        )?
+        if pins.len() != graph.projects.len() {
+            fail Error.StaleRevision
+        }
+        for index in 0..graph.projects.len() {
+            let expected = graph.projects[index]
+            if repair_text(pins, index, 0)? != expected.project_id
+                || repair_text(pins, index, 1)? != expected.target_branch
+                || repair_text(pins, index, 2)? != expected.base_commit
+            {
+                fail Error.StaleRevision
+            }
+        }
+
+        let reviews = tx.query_params(
+            "SELECT phase,review_json FROM blood_multi_reviews WHERE build_id=?",
+            [bsqlite.OwnedVal.text(graph.build_id.clone())],
+        )?
+        if reviews.is_empty() {
+            fail Error.StaleRevision
+        }
+        let raw_review = repair_optional_text(reviews, 0, 1) ?? fail Error.StaleRevision
+        let review = std.json.decode<Review>(raw_review) ?? fail Error.StoreUnavailable
+        if review.review_id != request.review_id
+            || review.build_id != graph.build_id
+            || review.revision != graph.revision
+        {
+            fail Error.StaleRevision
+        }
+        let changes_requested = review.verdict is .ChangesRequested { .. }
+
+        let operations = tx.query_params(
+            "SELECT phase,review_id FROM blood_multi_merge_operations WHERE build_id=?",
+            [bsqlite.OwnedVal.text(graph.build_id.clone())],
+        )?
+        let tied_blocked = false
+        for index in 0..operations.len() {
+            let phase = repair_text(operations, index, 0)?
+            let review_id = repair_text(operations, index, 1)?
+            if phase == "queued" || phase == "running" {
+                fail Error.Busy
+            }
+            if phase == "done" {
+                fail Error.StaleRevision
+            }
+            if (phase == "blocked" || phase == "stale") && review_id == request.review_id {
+                tied_blocked = true
+            }
+        }
+        if !changes_requested && !tied_blocked {
+            fail Error.StaleRevision
+        }
+
+        let existing = tx.query_params(
+            "SELECT slice_id,state FROM blood_multi_slices WHERE build_id=? ORDER BY ordinal",
+            [bsqlite.OwnedVal.text(graph.build_id.clone())],
+        )?
+        let existing_ids = Set.new<str>()
+        let allowed_dependencies: Vec<str> = []
+        for index in 0..existing.len() {
+            let id = repair_text(existing, index, 0)?
+            let state = repair_text(existing, index, 1)?
+            let _ = existing_ids.insert(id.clone())
+            if state == "integrated" {
+                allowed_dependencies.push(id)
+            }
+        }
+        let project_ids: Vec<str> = []
+        for project in graph.projects.view_of() {
+            project_ids.push(project.project_id.clone())
+        }
+        let receipt_projects = Set.new<str>()
+        let receipts = tx.query_params(
+            "SELECT project_id FROM blood_multi_merge_receipts WHERE build_id=?",
+            [bsqlite.OwnedVal.text(graph.build_id.clone())],
+        )?
+        for index in 0..receipts.len() {
+            let _ = receipt_projects.insert(repair_text(receipts, index, 0)?)
+        }
+
+        let new_ids = Set.new<str>()
+        for slice in request.slices.view_of() {
+            if !host_blood.missions.specify.valid_deliverable_id(slice.id)
+                || existing_ids.contains(slice.id.clone())
+                || !new_ids.insert(slice.id.clone())
+            {
+                fail Error.InvalidRequest
+            }
+            if slice.title.trim().is_empty()
+                || slice.title.len() > host_blood.missions.specify.TITLE_LIMIT
+                || !host_blood.missions.specify.valid_uuid(slice.project_id)
+                || !project_ids.contains(slice.project_id.clone())
+                || receipt_projects.contains(slice.project_id.clone())
+                || slice.reference_ids.len() != 0
+                || slice.r#requires.len() > host_blood.missions.specify.REQUIRES_LIMIT
+            {
+                fail Error.InvalidRequest
+            }
+            let local = Set.new<str>()
+            for required in slice.r#requires.view_of() {
+                if required.clone() == slice.id || !local.insert(required.clone()) {
+                    fail Error.InvalidRequest
+                }
+            }
+        }
+        for slice in request.slices.view_of() {
+            allowed_dependencies.push(slice.id.clone())
+        }
+        for slice in request.slices.view_of() {
+            if !prerequisites_integrated(slice.clone(), allowed_dependencies) {
+                fail Error.InvalidRequest
+            }
+        }
+        if repair_cycle(request.slices.clone()) {
+            fail Error.InvalidRequest
+        }
+
+        let max_rows = tx.query_params(
+            "SELECT coalesce(max(ordinal), -1) FROM blood_multi_slices WHERE build_id=?",
+            [bsqlite.OwnedVal.text(graph.build_id.clone())],
+        )?
+        let next_ordinal = repair_int(max_rows, 0, 0)? + 1
+        for slice in request.slices.view_of() {
+            let _ = tx.exec_params(
+                "INSERT INTO blood_multi_slices(
+                    build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+                    state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+                 VALUES(?,?,?,?,?,?,?,'queued',NULL,NULL,NULL,NULL,NULL,?,?)",
+                [
+                    bsqlite.OwnedVal.text(graph.build_id.clone()),
+                    bsqlite.OwnedVal.Int(next_ordinal),
+                    bsqlite.OwnedVal.text(slice.id.clone()),
+                    bsqlite.OwnedVal.text(slice.project_id.clone()),
+                    bsqlite.OwnedVal.text(slice.title.clone()),
+                    bsqlite.OwnedVal.text(std.json.encode(slice.r#requires.clone())),
+                    bsqlite.OwnedVal.text(std.json.encode(slice.reference_ids.clone())),
+                    bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                    bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                ],
+            )?
+            next_ordinal += 1
+        }
+
+        let changed = tx.exec_params(
+            "UPDATE blood_multi_reviews SET phase='retry',review_json=NULL
+             WHERE build_id=?
+               AND phase IN ('changes_requested','in_review','verify_blocked')
+               AND json_extract(review_json,'$.review_id')=?",
+            [
+                bsqlite.OwnedVal.text(graph.build_id.clone()),
+                bsqlite.OwnedVal.text(request.review_id.clone()),
+            ],
+        )?
+        if changed != 1 {
+            fail Error.StaleRevision
+        }
+
+        let _ = tx.exec_params(
+            "INSERT INTO blood_multi_repair_commands(
+                request_id,mission_id,build_id,review_id,request_json,created_ms)
+             VALUES(?,?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(request.request_id.clone()),
+                bsqlite.OwnedVal.text(graph.mission_id.clone()),
+                bsqlite.OwnedVal.text(graph.build_id.clone()),
+                bsqlite.OwnedVal.text(request.review_id.clone()),
+                bsqlite.OwnedVal.text(request_json),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            ],
+        )?
+        true
+    }) catch {
+        Error.InvalidRequest => fail .InvalidRequest,
+        Error.UnknownMission => fail .UnknownMission,
+        Error.StaleRevision => fail .StaleRevision,
+        Error.RequestIdConflict => fail .RequestIdConflict,
+        Error.Busy => fail .Busy,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+priv fn repair_text(rows: bsqlite.RowSet, row: u64, column: u64) -> str fails { Error } {
+    repair_optional_text(rows, row, column) ?? fail Error.StoreUnavailable
+}
+
+priv fn repair_optional_text(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(row, column) else { return .None }
+    let value = cell.as_str() ?? return .None
+    .Some(value.clone())
+}
+
+priv fn repair_int(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 fails { Error } {
+    repair_optional_int(rows, row, column) ?? fail Error.StoreUnavailable
+}
+
+priv fn repair_optional_int(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<i64> {
+    let .Some(cell) = rows.cell(row, column) else { return .None }
+    let value = cell.as_i64() ?? return .None
+    .Some(value)
+}
+
+/// Kahn's algorithm over the new slices only; dependencies on already
+/// integrated slices can never participate in a cycle with the new graph.
+priv fn repair_cycle(slices: Vec<host_blood.missions.specify.Deliverable>) -> bool {
+    let degree = Map.new<str, u64>()
+    let dependents = Map.new<str, Vec<str>>()
+    for slice in slices.view_of() {
+        degree.insert(slice.id.clone(), 0)
+        dependents.insert(slice.id.clone(), [])
+    }
+    for slice in slices.view_of() {
+        for required in slice.r#requires.view_of() {
+            if degree.contains(required) {
+                let current = match degree.lookup(slice.id) {
+                    .Some(value) => value,
+                    .None => 0,
+                }
+                degree.insert(slice.id.clone(), current + 1)
+                let next = match dependents.lookup(required) {
+                    .Some(value) => value,
+                    .None => [],
+                }
+                let grown = next
+                grown.push(slice.id.clone())
+                dependents.insert(required.clone(), grown)
+            }
+        }
+    }
+    let ready: Vec<str> = []
+    for slice in slices.view_of() {
+        let current = match degree.lookup(slice.id) {
+            .Some(value) => value,
+            .None => 0,
+        }
+        if current == 0 {
+            ready.push(slice.id.clone())
+        }
+    }
+    let visited: u64 = 0
+    let cursor: u64 = 0
+    while cursor < ready.len() {
+        let .Some(id) = ready.get_cloned(cursor) else { break }
+        cursor += 1
+        visited += 1
+        let next = match dependents.lookup(id.clone()) {
+            .Some(value) => value,
+            .None => [],
+        }
+        for dependent in next.view_of() {
+            let current = match degree.lookup(dependent.clone()) {
+                .Some(value) => value,
+                .None => 0,
+            }
+            if current > 0 {
+                degree.insert(dependent.clone(), current - 1)
+                if current == 1 {
+                    ready.push(dependent.clone())
+                }
+            }
+        }
+    }
+    visited < slices.len()
+}

@@ -469,3 +469,32 @@ zero lint findings, a rebuilt Blood shared library, and Iroh smoke. The
 Plan-to-delivery, multi-Project partial Merge, and original parity harnesses
 all passed. Mission approval uses the existing Reylo schema. The Rust Host,
 Iroh probe, and Psychoscript helper were reused.
+
+## Mission Recovery & Control
+
+- The [wave briefs](briefs/mission-recovery/README.md) freeze the shared
+  Iroh request types, attempt generation, and test boundaries.
+- The typed translation emitted two Worker admission predicates. Blood
+  package check passed for the starter. The differential verifier matched
+  all 32 flag combinations on the projected Rust predicates and passed the
+  canary and gate. SQLite, process cleanup, and restart are outside this
+  comparison.
+- The multi-Project Iroh runtime accepts Pause, Resume, Cancel, and Retry.
+  Resume keeps the attempt and draft at their original base and increments
+  the run generation. Retry allocates a new attempt. Permission modes are
+  persisted per Mission. The current Worker adapter blocks unsupported
+  restricted modes before launching ACP.
+- Repair accepts new slices against the current review after Verify requests
+  changes or Merge blocks. Earlier integrations and per-Project Merge
+  receipts stay available. Merge admission checks the current review inside
+  its write transaction, so a superseded review cannot authorize delivery.
+- The separate-process recovery scenario reaches Done with two disposable
+  repositories, real Psychoscript calls, and fake ACP. It covers a restart
+  between Pause/Cancel and Resume/Retry, retained edits, exact command
+  replay, restricted-mode dispatch, and fresh Verify after repair.
+- Verification passed with 321 Blood tests. After the final lint cleanup,
+  the four repair tests, Blood shared-library build, Iroh smoke, and the
+  recovery scenario passed again. Blood lint reported zero findings.
+- The ordinary Plan-to-delivery scenario remains intermittent during Plan
+  and Specify, before Build starts. A build from `f9674794` also returned
+  a Plan subscription frame without the expected event on a repeat run.

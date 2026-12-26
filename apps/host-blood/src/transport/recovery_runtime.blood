@@ -1,0 +1,68 @@
+namespace host_blood
+
+@derive(std.Json)
+priv struct WorkerCommandEnvelope {
+    pub body: host_blood.missions.delivery.WorkerCommandRequest,
+}
+
+@derive(std.Json)
+priv struct PermissionModeEnvelope {
+    pub body: host_blood.missions.delivery.PermissionModeRequest,
+}
+
+@derive(std.Json)
+priv struct RepairEnvelope {
+    pub body: host_blood.missions.delivery.RepairRequest,
+}
+
+priv fn recovery_route(route: IrohRoute, text: str) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    if !multi_enabled() { return .None }
+    let parts = route.path.split("/")
+    if parts.len() < 6 || parts[1] != "v1" || parts[2] != "missions" { return .None }
+    let path = build_db() ?? return .None
+    let mission = parts[3]
+    if parts.len() == 6 && parts[4] == "workers" && parts[5] == "permission-mode" {
+        if route.method != "PUT" { return .Some(iroh_error(405, "method_not_allowed")) }
+        let input = std.json.decode<PermissionModeEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
+        let ack = host_blood.missions.delivery.RecoveryAck { request_id: input.body.request_id.clone() }
+        let fresh = host_blood.missions.delivery.set_permission_mode(path, mission, input.body) catch {
+            error => return .Some(multi_error(error)),
+        }
+        return .Some(iroh_reply(if fresh { 202 } else { 200 }, ack))
+    }
+    if parts.len() == 7 && parts[4] == "workers" {
+        if route.method != "POST" { return .Some(iroh_error(405, "method_not_allowed")) }
+        let command = host_blood.missions.delivery.worker_command(parts[6]) ?? return .Some(iroh_error(400, "invalid_request"))
+        let input = std.json.decode<WorkerCommandEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
+        let ack = host_blood.missions.delivery.RecoveryAck { request_id: input.body.request_id.clone() }
+        let fresh = host_blood.missions.delivery.control_worker(
+            path, mission, parts[5], command, input.body, host_blood.projects.onboarding.now_ms(),
+        ) catch { error => return .Some(multi_error(error)) }
+        return .Some(iroh_reply(if fresh { 202 } else { 200 }, ack))
+    }
+    if parts.len() == 6 && parts[4] == "verify" && parts[5] == "repair" {
+        if route.method != "POST" { return .Some(iroh_error(405, "method_not_allowed")) }
+        let input = std.json.decode<RepairEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
+        provide { host_blood.missions.delivery.Scheduler.Sqlite(path) } {
+            let current = host_blood.missions.delivery.Scheduler.current(mission) catch {
+                error => return .Some(multi_error(error)),
+            }
+            let .Some(graph) = current else { return .Some(iroh_error(404, "unknown_mission")) }
+            let ack = host_blood.missions.delivery.RecoveryAck { request_id: input.body.request_id.clone() }
+            let fresh = host_blood.missions.delivery.queue_repair(
+                path, graph, input.body, host_blood.projects.onboarding.now_ms(),
+            ) catch { error => return .Some(multi_error(error)) }
+            return .Some(iroh_reply(if fresh { 202 } else { 200 }, ack))
+        }
+    }
+    .None
+}
+
+priv layer MultiWorkerCancellation(path: str, claim: host_blood.missions.work_slices.Claim): host_blood.toolkits.codemode.Cancellation needs { std.sys.Fs, std.sys.Clock } {
+    fn requested(scope: host_blood.toolkits.codemode.RunScope) -> bool {
+        if scope.mission_id != claim.build.mission_id || scope.attempt_id != claim.attempt_id { return true }
+        host_blood.missions.delivery.worker_stop_requested(path, claim) ?? true
+    }
+}

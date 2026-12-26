@@ -37,6 +37,7 @@ pub enum RunError {
     WorktreeUnavailable,
     HarnessFailed,
     HarnessTimeout,
+    Interrupted,
     DiffUnavailable,
 }
 
@@ -51,6 +52,7 @@ pub fn RunError.code(e: RunError) -> str {
         .WorktreeUnavailable => "worktree_unavailable",
         .HarnessFailed => "harness_failed",
         .HarnessTimeout => "harness_timeout",
+        .Interrupted => "interrupted",
         .DiffUnavailable => "diff_unavailable",
     }
 }
@@ -79,13 +81,15 @@ pub layer Worker.Host(config: RunConfig): Worker needs {
     host_blood.agents.Adapter,
     host_blood.agents.AcpReply,
     host_blood.toolkits.codemode.ProviderCodeMode,
+    host_blood.toolkits.codemode.Cancellation,
     std.sys.Env,
     std.sys.Process,
     std.sys.Clock,
 } {
     fn run(claim: host_blood.missions.work_slices.Claim) -> host_blood.missions.work_slices.Outcome {
         match worker_run(config, claim) {
-            .Ok(diff) => .Finished(diff),
+            .Ok(diff) => .Finished(diff.clone()),
+            .Err(.Interrupted) => .Interrupted,
             .Err(error) => .Failed { code: RunError.code(error) },
         }
     }
@@ -107,6 +111,7 @@ priv fn worker_run(config: RunConfig, claim: host_blood.missions.work_slices.Cla
     host_blood.agents.Adapter,
     host_blood.agents.AcpReply,
     host_blood.toolkits.codemode.ProviderCodeMode,
+    host_blood.toolkits.codemode.Cancellation,
     std.sys.Process,
     std.sys.Clock,
 } {
@@ -201,6 +206,7 @@ priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim
     host_blood.agents.Adapter,
     host_blood.agents.AcpReply,
     host_blood.toolkits.codemode.ProviderCodeMode,
+    host_blood.toolkits.codemode.Cancellation,
     std.sys.Clock,
 } {
     let scope = host_blood.toolkits.codemode.RunScope {
@@ -212,6 +218,7 @@ priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim
         tools: worker_tools(),
         timeout_ms: GRANT_TIMEOUT_MS,
     }
+    if host_blood.toolkits.codemode.Cancellation.requested(scope) { return .Err(.Interrupted) }
     let launched = try host_blood.agents.Adapter.start(host_blood.agents.RunRequest {
         request_id: claim.attempt_id.clone(),
         effective_selection: config.selection.clone(),
@@ -227,6 +234,7 @@ priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim
     let ledger = host_blood.agents.empty_ledger()
     let start = std.sys.Clock.now()
     loop {
+        if host_blood.toolkits.codemode.Cancellation.requested(scope) { return .Err(.Interrupted) }
         if std.sys.Clock.now() - start >= TURN_BUDGET_NS {
             return .Err(.HarnessTimeout)
         }
@@ -265,7 +273,11 @@ priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim
 
 /// The only instruction a Worker gets: the approved deliverable and its base.
 priv fn worker_prompt(claim: host_blood.missions.work_slices.Claim) -> str {
-    "Implement the approved deliverable '${claim.build.deliverable.title}' (${claim.build.deliverable.id}) in the assigned worktree. Start from commit ${claim.build.base_commit}."
+    let task = "Implement the approved deliverable '${claim.build.deliverable.title}' (${claim.build.deliverable.id}) in the assigned worktree."
+    if claim.generation > 0 {
+        return "$task Resume from the retained draft over commit ${claim.build.base_commit}. Inspect the existing edits before continuing."
+    }
+    "$task Start from commit ${claim.build.base_commit}."
 }
 
 // --- The result --------------------------------------------------------------

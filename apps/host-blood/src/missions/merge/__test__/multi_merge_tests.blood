@@ -502,3 +502,40 @@ test "multi merge: a fresh Review must carry prior receipts and only dispatches 
         assert calls[0].request_id == MM_REQUEST_3
     }
 }
+
+test "multi merge refuses an approval whose review was cleared by repair" {
+    provide { std.sys.Host } {
+        let store = mm_store_state()
+        defer std.sync.Shared.release_mutex(move store)
+        let git_state = mm_git_state()
+        defer std.sync.Shared.release_mutex(move git_state)
+        let tmp = std.test.TempDir.with_prefix("sakti-multi-merge-review")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "host.sqlite3")
+        mm_create_fixture(path)?
+        mm_seed_build(path)?
+
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE blood_multi_reviews(build_id TEXT PRIMARY KEY,phase TEXT,review_json TEXT)")?
+        let saved = mm_review(MM_REVIEW, mm_pins())
+        let _ = db.exec_params(
+            "INSERT INTO blood_multi_reviews VALUES(?,'in_review',?)",
+            [bsqlite.OwnedVal.text(MM_BUILD), bsqlite.OwnedVal.text(std.json.encode(saved.clone()))],
+        )?
+        let _ = db.exec("UPDATE blood_multi_reviews SET phase='retry',review_json=NULL")?
+
+        provide {
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.Store.MultiMergeFixture(store),
+            FakeGit(git_state),
+            host_blood.missions.delivery.Merger.Sqlite(path, true),
+        } {
+            let result = try host_blood.missions.delivery.Merger.approve(
+                MM_MISSION, mm_request(MM_REQUEST_1, MM_REVIEW), saved,
+            )
+            assert result is .Err(.StaleRevision)
+            assert host_blood.missions.delivery.Merger.current(MM_BUILD)? is .None
+        }
+    }
+}
