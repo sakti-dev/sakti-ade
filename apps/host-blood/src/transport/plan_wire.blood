@@ -180,6 +180,12 @@ pub fn iroh_plan_tick(recover: u8) -> i32 {
         let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return 0
         if recover == 1 {
             host_blood.toolkits.codemode.recover_approval_leases(path) ?? return -17
+            match host_blood.toolkits.codemode.artifacts_data_root() {
+                .Some(root) => provide { host_blood.toolkits.codemode.BashOutputStore.Sqlite(path, root) } {
+                    host_blood.toolkits.codemode.BashOutputStore.recover() ?? return -18
+                },
+                .None => (),
+            }
         }
         if recover == 2 { return multi_worker_tick(path) }
         let multi = multi_tick(path, recover != 0)

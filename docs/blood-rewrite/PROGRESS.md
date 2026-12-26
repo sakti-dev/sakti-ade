@@ -1043,3 +1043,93 @@ in-place starter. The parent owns the integrated E2E.
   Approval decisions preserved an inherited Rust receipt. Overflow
   publication rechecks Worker cancellation and generation under the
   write lock, and the Toolkit scenario verified the artifact after restart.
+
+## Live Toolkit bindings
+
+- The [wave briefs](briefs/toolkit-live/README.md) start from
+  `48424b07` and prepare Bash confinement, saved Bash output, live
+  approval admission and the scoped CodeDB scanner. The parent owns
+  Worker grants, Iroh wiring and fake ACP acceptance.
+- Forge-backed `ba.py --rustc` translated the Bash output ID validator
+  with one generated body, zero blocked functions and no diagnostics.
+  The generated package, in-place validator and shared service contracts
+  passed `blood check`.
+- Four Pi DeepSeek lanes were dispatched. The Full Access Worker CodeDB
+  grant adapter checks the active attempt and authorized Project before
+  resolving the Worktree. It passed `blood check` and awaits the scanner
+  backend before the tool is advertised. The pinned bubblewrap launcher
+  ran a local smoke command with a separate namespace.
+- The wave skill and shared handoff now require a visible implementation
+  draft in the target module before dispatch. The generator comparison
+  covered 226 Bash ID inputs and all nine permission-mode pairs, and the
+  proposed drafts may retain TODOs. Raw packages and reports stay in scratch.
+- The CodeDB worker delivered the projection and bounded scanner protocol.
+  The parent wired Full Access Worker dispatch and a packaged Bubblewrap
+  launch with a read-only projection and private index directory. The real
+  scanner smoke reached MCP startup inside the namespace, and all four
+  focused backend tests passed in an isolated copy. Rust's separate
+  seccomp syscall policy and the remaining pinned-role bindings are open.
+- `plan_to_delivery.py --toolkits` passed over Iroh against the isolated
+  library. Fake ACP queried a real symbol in the assigned Worktree and
+  was refused a query against the other Project. The runtime returns
+  scanner text in the Rust-compatible `text` field, and the scenario
+  reached Merge and restart with the existing Toolkit checks.
+- Live approval admission now stages the durable card, waits through an
+  injected lifecycle, and checks cancellation and current generation before
+  returning. Action identity includes Project and target, session grants are
+  scoped to Mission/scope/session/mode/Project/target/action and cleared on
+  mode change or recovery, and a switched mode is reported only after the
+  Host authority persisted it. The decision now passes its SQLite
+  transaction to `ApprovalAuthority.persist_mode`. A refusal rolls back
+  both the authority write and the receipt. The receipt-only entry point
+  refuses mode switches. All nine focused approval, admission and wire
+  tests passed, including a refused authority that attempts a write and
+  an invalid session action that leaves the ticket pending. The public
+  route still needs the production mode authority and live waiters.
+- Bash now verifies Worktree and cwd identities, rejects hard-linked
+  files and mounts a sanitized read-only Git view. A launcher subprocess
+  reopens only the selected descriptors for Bubblewrap while the Host's
+  originals stay close-on-exec. All eight Bash tests passed, including
+  real launches, isolated writes, Git status, timeout and cancellation.
+  Worker dispatch still needs saved output and approval integration.
+- The shared package passed `blood check` and all 569 Blood tests. The
+  rebuilt shared library also passed `toolkit_approvals.py` and
+  `plan_to_delivery.py --toolkits` over Iroh.
+- The parent took over the saved Bash output lane. The Blood store now
+  reserves a receipt in the shared schema, appends at the committed offset,
+  caps the private spool at 2 MiB, and settles or recovers interrupted output.
+  Replay requires the Host-issued scope and directory identities plus the
+  original spool inode. `blood check` and the focused store test passed.
+  The test covers reopen, changed cwd identity, interrupted output, and
+  spool replacement refusal. Iroh startup now recovers pending Bash
+  receipts before serving requests. The restart fixture verified that a
+  valid receipt becomes interrupted, an uncommitted tail is removed, and
+  committed output survives. The same restart discards a writing receipt
+  whose spool is missing. The focused store test, Forge build, and full
+  Toolkit Iroh scenario passed. Handling replaced spools during startup
+  remains open.
+- The Bash runner now streams command output to the saved receipt and
+  keeps a separate bounded head-and-tail preview. All ten focused Bash
+  launcher and spool tests passed. A real Bubblewrap command produced
+  50,005 bytes across stdout and stderr, and the store returned the full
+  stream while the preview retained its ending. The same test now feeds
+  the saved stream into a second confined Bash command as read-only stdin,
+  verifies the filter can see all 50,005 bytes, and rereads the original
+  output ID afterward.
+- Full Access Workers now dispatch scoped Bash commands and optional
+  filters. The Host gives each script a run ID and assigns call ordinals
+  independently of the helper's reused wire ID. The Toolkit Iroh E2E
+  exercised two Bash calls in one fake ACP script, distinct output IDs,
+  and filtering the first command. All 571 Blood tests passed at that point.
+- Full Access Worker replay now accepts an output ID with an optional
+  filter. The Host resolves the saved cwd under the current Worktree and
+  matches receipt and directory identities before reading. The rebuilt
+  library passed ten focused Bash tests and the Toolkit Iroh E2E. Fake ACP
+  replayed from a later script in the same attempt, filtered the same
+  output ID, and saw a refusal for both a cwd override and a different
+  attempt. The other Bash roles and Restricted Worker approval remain open.
+- The integrated milestone passed all 571 Blood tests. The rebuilt library
+  passed both the approval and Bash recovery scenario and the full Toolkit
+  Plan-to-Merge scenario over Iroh. Restricted Worker admission, production
+  mode changes, Bash bindings for the remaining roles, and pinned-role
+  CodeDB acceptance stay on the port map.

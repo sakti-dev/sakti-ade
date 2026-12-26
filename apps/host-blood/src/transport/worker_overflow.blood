@@ -9,11 +9,16 @@ priv struct WorkerOverflowResult {
 priv layer WorkerOverflowRuntime(program: str, path: str, root: str): host_blood.toolkits.codemode.Runtime needs {
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.Cancellation,
     std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc,
+    std.sys.Env, host_blood.toolkits.workspace.Access, host_blood.toolkits.codemode.ToolkitAuthority,
 } {
     fn execute(script: host_blood.toolkits.codemode.Script) -> host_blood.toolkits.codemode.Outcome fails {
         host_blood.toolkits.codemode.RuntimeError,
     } {
-        let result = host_blood.toolkits.codemode.execute_process(program, script)?
+        let script_id = std.Uuid.v4() ?? fail .Unavailable
+        let result = provide {
+            host_blood.toolkits.codemode.BashOutputStore.Sqlite(path, root),
+            WorkerBashDispatcher(std.Uuid.text(script_id), host_blood.toolkits.codemode.deadline_in(script.timeout_ms)),
+        } { host_blood.toolkits.codemode.execute_process(program, script)? }
         if !result.ok || result.result_json.len() <= host_blood.toolkits.codemode.MAX_ARTIFACT_SLICE_BYTES {
             return result
         }

@@ -1,14 +1,22 @@
 namespace host_blood.toolkits.codemode
 
-/// Additive Host-schema tables for live Code Mode approval leases and their
-/// exact action bindings.
+/// Additive Host-schema tables for live Code Mode approval leases, exact
+/// action bindings and session grants.
 ///
 /// The shared Rust `codemode_pending_approvals` row stays the durable approval
 /// receipt. These tables add what the receipt does not store: the Host-issued
-/// lease/scope that owns a live ticket and the normalized action identity the
-/// live turn must reproduce when it reads its decision. The Host migration
-/// owns the final DDL; every write repeats it idempotently so a narrow fixture
-/// and an upgraded database converge on the same shape.
+/// lease/scope that owns a live ticket, the normalized action identity the
+/// live turn must reproduce when it reads its decision, and the bounded
+/// session grants keyed by scope, conversation, Mission, native session, mode,
+/// Project, target and exact action.
+///
+/// `blood_codemode_approval_tickets.action_json` stores the JSON encoding of
+/// the full `ApprovalAction` (tool, normalized_json, Project and target).
+/// Pending tickets written with the older raw `normalized_json` layout fail
+/// action matching conservatively; an upgrade should interrupt them during
+/// lease recovery rather than auto-admit them. The Host migration owns the
+/// final DDL; every write repeats it idempotently so a narrow fixture and an
+/// upgraded database converge on the same shape.
 pub const APPROVAL_LEASE_SCHEMA: str = """
 CREATE TABLE IF NOT EXISTS blood_codemode_approval_leases (
     lease_id TEXT PRIMARY KEY,
@@ -45,6 +53,20 @@ CREATE TABLE IF NOT EXISTS blood_codemode_approval_tickets (
 );
 CREATE INDEX IF NOT EXISTS blood_codemode_approval_tickets_by_lease
     ON blood_codemode_approval_tickets(lease_id, decision_claimed);
+CREATE TABLE IF NOT EXISTS blood_codemode_approval_session_grants (
+    sequence INTEGER PRIMARY KEY,
+    scope TEXT NOT NULL CHECK(scope IN ('plan','onboarding','specify','worker','verify','subagent')),
+    conversation_id TEXT NOT NULL,
+    mission_id TEXT NOT NULL,
+    native_session TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK(mode IN ('ask_for_approval','accept_edits','full_access')),
+    project TEXT,
+    target TEXT,
+    action_key TEXT NOT NULL,
+    created_ms INTEGER NOT NULL CHECK(created_ms >= 0)
+);
+CREATE INDEX IF NOT EXISTS blood_codemode_approval_session_grants_by_scope
+    ON blood_codemode_approval_session_grants(scope, conversation_id, mission_id, native_session, mode);
 """
 
 priv const APPROVAL_ID_LIMIT: u64 = 128
@@ -159,12 +181,20 @@ pub struct ApprovalLease {
 }
 
 /// The exact normalized action a live ticket offers. The Host normalizes the
-/// tool arguments before staging; the same tool and exact string must be
-/// presented when the live turn resolves its decision.
+/// tool arguments before staging; the same tool, exact string, Project and
+/// target identity must be presented when the live turn resolves its decision.
+///
+/// The dispatcher supplies `project` from the Host-validated Project and
+/// `target` from the canonical action target (or the lease's session target)
+/// before admission. Both fields join the approval and session-grant binding.
 @derive(std.Json)
 pub struct ApprovalAction {
     pub tool: str,
     pub normalized_json: str,
+    @std.Json(omit_empty)
+    pub project: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub target: Option<str> = .None,
 }
 
 pub struct ApprovalTicket {
@@ -206,6 +236,8 @@ pub service Approvals {
     fn resolution(lease_id: str, approval_id: str, action: ApprovalAction) -> ApprovalResolution fails { ApprovalError }
     fn close_lease(lease_id: str) -> u64 fails { ApprovalError }
     fn close_turn(scope: ConversationScope, conversation_id: str, turn_id: str) -> u64 fails { ApprovalError }
+    fn interrupt(approval_id: str) -> bool fails { ApprovalError }
+    fn session_granted(lease: ApprovalLease, ticket: ApprovalTicket) -> bool fails { ApprovalError }
 }
 
 pub fn approval_mode_key(mode: host_blood.missions.delivery.PermissionMode) -> str {
@@ -376,6 +408,181 @@ priv fn approval_optional_text(value: Option<str>, limit: u64) -> bool {
     }
 }
 
+priv fn approval_opt_equal(left: Option<str>, right: Option<str>) -> bool {
+    match (left, right) {
+        (.Some(a), .Some(b)) => a == b,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+pub fn approval_action_key(action: ApprovalAction) -> str {
+    std.json.encode(action)
+}
+
+/// Canonical action identity filled from the Host-issued Project and lease
+/// session target when the caller left them implicit.
+pub fn approval_canonical_action(
+    action: ApprovalAction,
+    project: Option<str>,
+    target: Option<str>,
+) -> ApprovalAction {
+    let resolved_project = match action.project.clone() {
+        Option.Some(value) => Option.Some(value),
+        Option.None => project,
+    }
+    let resolved_target = match action.target.clone() {
+        Option.Some(value) => Option.Some(value),
+        Option.None => target,
+    }
+    ApprovalAction {
+        tool: action.tool.clone(),
+        normalized_json: action.normalized_json.clone(),
+        project: resolved_project,
+        target: resolved_target,
+    }
+}
+
+priv fn approval_canonical_ticket(session_target: Option<str>, ticket: ApprovalTicket) -> Option<ApprovalTicket> {
+    let ticket_project: Option<str> = match (ticket.action.project.clone(), ticket.project.clone()) {
+        (Option.Some(action_project), Option.Some(card_project)) => {
+            if action_project != card_project {
+                return Option.None
+            }
+            Option.Some(card_project)
+        },
+        (Option.Some(action_project), Option.None) => Option.Some(action_project),
+        (Option.None, Option.Some(card_project)) => Option.Some(card_project),
+        (Option.None, Option.None) => Option.None,
+    }
+    let action = approval_canonical_action(ticket.action.clone(), ticket_project.clone(), session_target)
+    Option.Some(ApprovalTicket {
+        lease_id: ticket.lease_id.clone(),
+        action: action,
+        ordinal: ticket.ordinal,
+        title: ticket.title.clone(),
+        summary: ticket.summary.clone(),
+        project: ticket_project,
+        command: ticket.command.clone(),
+        cwd: ticket.cwd.clone(),
+        path: ticket.path.clone(),
+        diff_preview: ticket.diff_preview.clone(),
+        paused_line: ticket.paused_line,
+    })
+}
+
+priv fn approval_lease_from_row(move row: LeaseRow) -> Option<ApprovalLease> {
+    let .Some(scope) = parse_approval_scope(row.scope.clone()) else { return Option.None }
+    let .Some(mode) = parse_approval_mode(row.mode.clone()) else { return Option.None }
+    Option.Some(ApprovalLease {
+        lease_id: row.lease_id,
+        scope: scope,
+        conversation_id: row.conversation_id,
+        turn_id: row.turn_id,
+        script_id: row.script_id,
+        mission_id: row.mission_id,
+        mode: mode,
+        can_switch_mode: row.can_switch_mode,
+        session_id: row.session_id,
+        session_target: row.session_target,
+    })
+}
+
+priv fn approval_insert_session_grant_tx(
+    mut tx: bsqlite.Database,
+    lease: LeaseRow,
+    action: ApprovalAction,
+    receipt: StoredReceipt,
+    now: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(session) = lease.session_id.clone() else { return }
+    let .Some(target) = match action.target.clone() {
+        Option.Some(value) => Option.Some(value),
+        Option.None => lease.session_target.clone(),
+    } else {
+        return
+    }
+    let project = match action.project.clone() {
+        Option.Some(value) => Option.Some(value),
+        Option.None => receipt.project.clone(),
+    }
+    let action_key = approval_action_key(ApprovalAction {
+        tool: action.tool.clone(),
+        normalized_json: action.normalized_json.clone(),
+        project: project.clone(),
+        target: Option.Some(target.clone()),
+    })
+    let count_rows = tx.query("SELECT count(*) FROM blood_codemode_approval_session_grants")?
+    if approval_cell_u64(count_rows, 0, 0) >= 256u64 {
+        let _ = tx.exec(
+            "DELETE FROM blood_codemode_approval_session_grants
+             WHERE sequence = (SELECT MIN(sequence) FROM blood_codemode_approval_session_grants)",
+        )?
+    }
+    let _ = tx.exec_params(
+        "INSERT INTO blood_codemode_approval_session_grants(
+            scope,conversation_id,mission_id,native_session,mode,project,target,action_key,created_ms)
+         VALUES(?,?,?,?,?,?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(lease.scope),
+            bsqlite.OwnedVal.text(lease.conversation_id),
+            bsqlite.OwnedVal.text(lease.mission_id),
+            bsqlite.OwnedVal.text(session),
+            bsqlite.OwnedVal.text(lease.mode),
+            approval_opt_val(project),
+            approval_opt_val(.Some(target)),
+            bsqlite.OwnedVal.text(action_key),
+            bsqlite.OwnedVal.Int(now),
+        ],
+    )?
+}
+
+/// Whether a still-live session grant covers the exact scoped action.
+pub fn approval_session_granted(
+    path: str,
+    lease: ApprovalLease,
+    ticket: ApprovalTicket,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
+    if !approval_lease_valid(lease) || !approval_ticket_valid(ticket) {
+        fail .InvalidRequest
+    }
+    let .Some(canonical) = approval_canonical_ticket(lease.session_target, ticket) else {
+        fail .InvalidRequest
+    }
+    let scope = approval_scope_key(lease.scope)
+    let mode = approval_mode_key(lease.mode)
+    let .Some(session) = lease.session_id else { return false }
+    let action_key = approval_action_key(canonical.action)
+    let db = approval_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT project,target,action_key FROM blood_codemode_approval_session_grants
+         WHERE scope=? AND conversation_id=? AND mission_id=? AND native_session=? AND mode=?",
+        [
+            bsqlite.OwnedVal.text(scope),
+            bsqlite.OwnedVal.text(lease.conversation_id),
+            bsqlite.OwnedVal.text(lease.mission_id),
+            bsqlite.OwnedVal.text(session),
+            bsqlite.OwnedVal.text(mode),
+        ],
+    ) catch {
+        // A narrow fixture may not have created the additive table yet.
+        _ => return false,
+    }
+    for index in 0..rows.len() {
+        let project = approval_opt_cell_text(rows, index, 0)
+        let target = approval_opt_cell_text(rows, index, 1)
+        let saved_key = approval_cell_text(rows, index, 2)
+        if approval_opt_equal(project, canonical.action.project)
+            && approval_opt_equal(target, canonical.action.target)
+            && saved_key == action_key
+        {
+            return true
+        }
+    }
+    false
+}
+
 priv fn approval_request_valid(request: ApprovalDecisionRequest) -> bool {
     match request.decision {
         .ApproveOnce | .ApproveForSession => request.note.is_none() && request.mode.is_none(),
@@ -406,6 +613,8 @@ priv fn approval_ticket_valid(ticket: ApprovalTicket) -> bool {
     if !approval_valid_text(ticket.lease_id, APPROVAL_ID_LIMIT)
         || !approval_valid_text(ticket.action.tool, APPROVAL_TOOL_LIMIT)
         || !approval_valid_text(ticket.action.normalized_json, APPROVAL_ACTION_LIMIT)
+        || !approval_optional_text(ticket.action.project, APPROVAL_ID_LIMIT)
+        || !approval_optional_text(ticket.action.target, APPROVAL_TEXT_LIMIT)
         || ticket.ordinal == 0u32
         || ticket.ordinal.to_u64() > APPROVAL_ORDINAL_LIMIT
         || !approval_valid_text(ticket.title, APPROVAL_TITLE_LIMIT)
@@ -459,6 +668,7 @@ priv struct StoredReceipt {
     pub conversation_id: str,
     pub turn_id: str,
     pub script_id: str,
+    pub project: Option<str>,
     pub can_switch_mode: bool,
     pub status: str,
     pub decision_note: Option<str>,
@@ -519,7 +729,7 @@ priv fn approval_load_binding(mut db: bsqlite.Database, approval_id: str) -> Opt
 
 priv fn approval_load_receipt(mut db: bsqlite.Database, approval_id: str) -> Option<StoredReceipt> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = db.query_params(
-        "SELECT scope,conversation_id,turn_id,script_id,can_switch_mode,status,
+        "SELECT scope,conversation_id,turn_id,script_id,project,can_switch_mode,status,
                 decision_note,switched_mode
          FROM codemode_pending_approvals WHERE approval_id=?",
         [bsqlite.OwnedVal.text(approval_id)],
@@ -532,10 +742,11 @@ priv fn approval_load_receipt(mut db: bsqlite.Database, approval_id: str) -> Opt
         conversation_id: approval_cell_text(rows, 0, 1),
         turn_id: approval_cell_text(rows, 0, 2),
         script_id: approval_cell_text(rows, 0, 3),
-        can_switch_mode: approval_cell_bool(rows, 0, 4),
-        status: approval_cell_text(rows, 0, 5),
-        decision_note: approval_opt_cell_text(rows, 0, 6),
-        switched_mode: approval_opt_cell_text(rows, 0, 7),
+        project: approval_opt_cell_text(rows, 0, 4),
+        can_switch_mode: approval_cell_bool(rows, 0, 5),
+        status: approval_cell_text(rows, 0, 6),
+        decision_note: approval_opt_cell_text(rows, 0, 7),
+        switched_mode: approval_opt_cell_text(rows, 0, 8),
     })
 }
 
@@ -782,11 +993,15 @@ pub fn stage_approval(
     defer bsqlite.Database.close(move db)
     let card = db.transaction_immediate(|mut tx: bsqlite.Database| -> ApprovalCard {
         let _ = tx.exec(APPROVAL_LEASE_SCHEMA)?
-        let .Some(lease) = approval_load_lease(mut tx, ticket.lease_id.clone())? else {
+        let lease_id = ticket.lease_id.clone()
+        let .Some(lease) = approval_load_lease(mut tx, lease_id.clone())? else {
             fail ApprovalError.Conflict
         }
-        if !lease.active || !approval_lease_live(mut tx, ticket.lease_id.clone())? {
+        if !lease.active || !approval_lease_live(mut tx, lease_id.clone())? {
             fail ApprovalError.Conflict
+        }
+        let .Some(ticket) = approval_canonical_ticket(lease.session_target.clone(), ticket) else {
+            fail ApprovalError.InvalidRequest
         }
         let can_session = match lease.session_id {
             .Some(session) => session.len() > 0u64 && match lease.session_target {
@@ -864,7 +1079,7 @@ pub fn stage_approval(
                 bsqlite.OwnedVal.text(lease.turn_id),
                 bsqlite.OwnedVal.text(lease.script_id),
                 bsqlite.OwnedVal.text(ticket.action.tool.clone()),
-                bsqlite.OwnedVal.text(ticket.action.normalized_json.clone()),
+                bsqlite.OwnedVal.text(approval_action_key(ticket.action.clone())),
                 bsqlite.OwnedVal.text(lease.mode),
                 bsqlite.OwnedVal.Int(if can_session { 1 } else { 0 }),
                 bsqlite.OwnedVal.Int(ticket.ordinal.to_i64()),
@@ -914,6 +1129,15 @@ pub fn decide_approval(
     approval_id: str,
     request: ApprovalDecisionRequest,
 ) -> ApprovalDecisionResponse needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
+    provide { ReceiptOnlyApprovalAuthority } { decide_live_approval(path, approval_id, request)? }
+}
+
+/// Apply the receipt and permission mode change under one writer lock.
+pub fn decide_live_approval(
+    path: str,
+    approval_id: str,
+    request: ApprovalDecisionRequest,
+) -> ApprovalDecisionResponse needs { ApprovalAuthority, std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
     if !approval_uuid(approval_id) || !approval_request_valid(request) {
         fail .InvalidRequest
     }
@@ -950,6 +1174,9 @@ pub fn decide_approval(
             )?
             return .Refused(.Conflict)
         }
+        let .Some(lease) = approval_load_lease(mut tx, binding.lease_id.clone())? else {
+            return .Refused(.Conflict)
+        }
         match request.decision {
             .ApproveForSession => {
                 if !binding.can_approve_for_session {
@@ -976,6 +1203,10 @@ pub fn decide_approval(
                 }
                 let .Some(issued) = parse_approval_mode(binding.issued_mode) else {
                     return .Refused(.Conflict)
+                }
+                let owner = approval_lease_from_row(lease.clone()) ?? fail ApprovalError.Conflict
+                if !ApprovalAuthority.persist_mode(mut tx, owner, approval_mode_key(next))? {
+                    fail ApprovalError.Conflict
                 }
                 if approval_mode_narrows(issued, next) {
                     ApprovalStatus.Interrupted
@@ -1019,6 +1250,25 @@ pub fn decide_approval(
         )?
         if updated != 1i64 {
             fail ApprovalError.Conflict
+        }
+        if request.decision is .ApproveForSession {
+            let stored_action = match try std.json.decode<ApprovalAction>(binding.action_json.clone()) {
+                .Ok(action) => action,
+                .Err(_) => fail ApprovalError.Conflict,
+            }
+            approval_insert_session_grant_tx(
+                mut tx,
+                lease,
+                stored_action,
+                receipt,
+                now,
+            )?
+        } else if request.decision is .SwitchMode {
+            // Changing a Mission's mode invalidates every earlier grant.
+            let _ = tx.exec_params(
+                "DELETE FROM blood_codemode_approval_session_grants WHERE mission_id=?",
+                [bsqlite.OwnedVal.text(lease.mission_id.clone())],
+            )?
         }
         let _ = tx.exec_params(
             "UPDATE codemode_runs SET paused_line=NULL WHERE script_id=?",
@@ -1084,14 +1334,18 @@ pub fn resolve_approval(
         let .Some(binding) = approval_load_binding(mut tx, approval_id.clone())? else {
             fail ApprovalError.NotFound
         }
-        if binding.lease_id != lease_id
-            || binding.tool_name != action.tool
-            || binding.action_json != action.normalized_json
-        {
-            fail ApprovalError.Conflict
-        }
         let .Some(receipt) = approval_load_receipt(mut tx, approval_id.clone())? else {
             fail ApprovalError.NotFound
+        }
+        let .Some(lease) = approval_load_lease(mut tx, binding.lease_id.clone())? else {
+            fail ApprovalError.NotFound
+        }
+        let resolved_action = approval_canonical_action(action, receipt.project.clone(), lease.session_target)
+        if binding.lease_id != lease_id
+            || binding.tool_name != resolved_action.tool
+            || binding.action_json != approval_action_key(resolved_action)
+        {
+            fail ApprovalError.Conflict
         }
         if !binding_matches_receipt(binding, receipt) {
             fail ApprovalError.Conflict
@@ -1135,6 +1389,89 @@ pub fn resolve_approval(
     resolution
 }
 
+/// Whether the shared receipt for `approval_id` has left `pending`, or is
+/// missing. Used by a wait lifecycle that polls the durable decision row.
+pub fn approval_receipt_resolved(path: str, approval_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
+    if !approval_uuid(approval_id) {
+        fail .InvalidRequest
+    }
+    let db = approval_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT status FROM codemode_pending_approvals WHERE approval_id=?",
+        [bsqlite.OwnedVal.text(approval_id)],
+    ) catch {
+        _ => fail .StoreUnavailable,
+    }
+    if rows.is_empty() {
+        return true
+    }
+    approval_cell_text(rows, 0, 0) != "pending"
+}
+
+/// Retire one still-pending staged ticket without granting admission.
+pub fn interrupt_approval(path: str, approval_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
+    if !approval_uuid(approval_id) {
+        fail .InvalidRequest
+    }
+    let now = approval_now_ms().to_i64()
+    let db = approval_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    let interrupted = db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let _ = tx.exec(APPROVAL_LEASE_SCHEMA)?
+        let .Some(receipt) = approval_load_receipt(mut tx, approval_id.clone())? else {
+            fail ApprovalError.NotFound
+        }
+        if receipt.status != "pending" {
+            return false
+        }
+        let .Some(binding) = approval_load_binding(mut tx, approval_id.clone())? else {
+            return false
+        }
+        if !binding_matches_receipt(binding, receipt) || binding.decision_claimed {
+            return false
+        }
+        approval_retire_tx(
+            mut tx,
+            approval_id.clone(),
+            receipt.scope,
+            .Some(binding.ordinal),
+            receipt.turn_id,
+            receipt.script_id,
+            now,
+        )?
+        true
+    }) catch {
+        ApprovalError.NotFound => fail .NotFound,
+        ApprovalError.InvalidRequest => fail .InvalidRequest,
+        _ => fail .StoreUnavailable,
+    }
+    interrupted
+}
+
+/// Drop every session grant for one Mission when the existing Host authority
+/// changes or clears its permission mode.
+pub fn clear_approval_session_grants(
+    path: str,
+    mission_id: str,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
+    if !approval_valid_text(mission_id, APPROVAL_ID_LIMIT) {
+        fail .InvalidRequest
+    }
+    let db = approval_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    let cleared = db.transaction_immediate(|mut tx: bsqlite.Database| -> i64 {
+        let _ = tx.exec(APPROVAL_LEASE_SCHEMA)?
+        tx.exec_params(
+            "DELETE FROM blood_codemode_approval_session_grants WHERE mission_id=?",
+            [bsqlite.OwnedVal.text(mission_id)],
+        )?
+    }) catch {
+        _ => fail .StoreUnavailable,
+    }
+    cleared.to_u64()
+}
+
 /// Close one live lease, interrupt its pending receipts and clear their pause.
 pub fn close_approval_lease(path: str, lease_id: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
     if !approval_valid_text(lease_id, APPROVAL_ID_LIMIT) {
@@ -1162,6 +1499,9 @@ pub fn recover_approval_leases(path: str) -> () needs { std.sys.Fs, std.sys.Cloc
         let rows = tx.query("SELECT lease_id FROM blood_codemode_approval_leases WHERE active=1")?
         for index in 0..rows.len() {
             let _ = approval_close_lease_tx(mut tx, approval_cell_text(rows, index, 0), now)?
+        }
+        if approval_table_exists(mut tx, "blood_codemode_approval_session_grants")? {
+            let _ = tx.exec("DELETE FROM blood_codemode_approval_session_grants")?
         }
         true
     }) catch {
@@ -1233,5 +1573,13 @@ pub layer Approvals.Sqlite(path: str): Approvals needs {
 
     fn close_turn(scope: ConversationScope, conversation_id: str, turn_id: str) -> u64 fails { ApprovalError } {
         close_approval_turn(path, scope, conversation_id, turn_id)?
+    }
+
+    fn interrupt(approval_id: str) -> bool fails { ApprovalError } {
+        interrupt_approval(path, approval_id)?
+    }
+
+    fn session_granted(lease: ApprovalLease, ticket: ApprovalTicket) -> bool fails { ApprovalError } {
+        approval_session_granted(path, lease, ticket)?
     }
 }

@@ -130,6 +130,14 @@ priv fn codemode_approval_route(
         .Ok(value) => value,
         .Err(_) => return .Some(iroh_error(400, "invalid_request")),
     }
+    // A receipt alone cannot change the active Worker's permission mode.
+    if request.decision is .SwitchMode {
+        let .Some(mode) = request.mode else { return .Some(iroh_error(400, "invalid_request")) }
+        if request.note.is_some() || host_blood.toolkits.codemode.parse_approval_mode(mode).is_none() {
+            return .Some(iroh_error(400, "invalid_request"))
+        }
+        return .Some(iroh_error(503, "permission_mode_unavailable"))
+    }
     let .Some(path) = codemode_approval_db_path() else {
         return .Some(iroh_error(503, "store_unavailable"))
     }

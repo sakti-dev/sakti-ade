@@ -75,9 +75,10 @@ draft as unverified in the handoff.
 
 ## Use the brief's translation artifacts
 
-The integration owner runs `ba.py translate … --rustc` on suitable Rust
-inputs before dispatch, reviews the output, finalizes the shared Blood
-interfaces, and puts starter code in each target module. See the
+Before dispatch, the integration owner tries paint2blood on standalone
+helpers or `ba.py translate … --rustc` on typed Rust slices, reviews the
+output, and places a generated or handwritten implementation draft in
+each assigned target module. You should see it in Git changes. See the
 [wave preparation skill](../../../.agents/skills/blood-rewrite-wave/SKILL.md).
 
 Start with the paths and functions listed in your brief. Reuse helpers
@@ -87,9 +88,8 @@ for each assigned TODO. If an artifact is missing or unusable, report the
 path and continue from the Rust reference where possible. A fresh
 translation is optional when it answers a concrete question.
 
-Use `blood guide` and the pinned compiler for syntax checks. Use Blood
-Anything's `record`, `diff`, and `gate` for a deterministic adapter when
-they add coverage. Reuse the [Iroh parity harness](../../../apps/host-blood/tests/projects_parity.py)
+Use `blood guide` and the pinned compiler for syntax checks. Reuse the
+[Iroh parity harness](../../../apps/host-blood/tests/projects_parity.py)
 and Rust tests for behavior they already cover. Keep generated packages
 and temporary fixtures outside tracked source.
 

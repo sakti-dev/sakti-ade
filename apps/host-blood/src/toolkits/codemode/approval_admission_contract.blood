@@ -1,0 +1,17 @@
+namespace host_blood.toolkits.codemode
+
+/// Admission request constructed by the live dispatcher after validating the
+/// role, Project, generation and normalized tool arguments.
+pub struct ApprovalWait {
+    pub scope: RunScope,
+    pub generation: u64,
+    pub lease: ApprovalLease,
+    pub ticket: ApprovalTicket,
+    pub timeout_ms: u64,
+}
+
+/// The runtime checks its generation again before executing the action. The
+/// returned resolution carries only the permission decision.
+pub service ApprovalAdmission {
+    fn wait(request: ApprovalWait) -> ApprovalResolution fails { ApprovalError }
+}

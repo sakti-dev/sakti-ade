@@ -1,0 +1,180 @@
+namespace host_blood.toolkits.codemode
+
+/// Parent-supplied live Host authority for admission fencing and mode changes.
+///
+/// The live dispatcher owns role, Project and generation validation. This
+/// service is the narrow authority seam the admission service still needs:
+/// it must report the current generation, report the mode the existing Host
+/// authority actually persisted, and persist a requested mode through that
+/// same authority before admission may report `ModeSwitched`.
+///
+/// The parent provides a live layer backed by the active Worker claim and the
+/// existing Mission/Onboarding permission-mode transition code. Scopes without
+/// a Worker generation report `.Some(0)` and generation checks still apply.
+pub service ApprovalAuthority {
+    /// Current Host generation for the scope, or `.None` when it is no longer
+    /// live. A retired or unknown scope must never admit an action.
+    fn generation(scope: RunScope) -> Option<u64> fails { ApprovalError }
+
+    /// The permission mode currently persisted by the existing Host authority
+    /// for this lease's Mission and scope. `.None` means no mode was persisted
+    /// through a switch authority.
+    fn persisted_mode(lease: ApprovalLease) -> Option<str> fails { ApprovalError }
+
+    /// Apply the mode change through the supplied decision transaction.
+    /// Return false to roll back the decision and any attempted mode change.
+    fn persist_mode(mut tx: bsqlite.Database, lease: ApprovalLease, mode: str) -> bool fails { ApprovalError }
+}
+
+priv layer ReceiptOnlyApprovalAuthority: ApprovalAuthority {
+    fn generation(_scope: RunScope) -> Option<u64> fails { ApprovalError } { .None }
+    fn persisted_mode(_lease: ApprovalLease) -> Option<str> fails { ApprovalError } { .None }
+    fn persist_mode(mut _tx: bsqlite.Database, _lease: ApprovalLease, _mode: str) -> bool fails { ApprovalError } { false }
+}
+
+/// Parent-supplied wait lifecycle for the Iroh decision on one receipt.
+///
+/// The parent wires this to its live decision notification or durable poll.
+/// Tests substitute a scripted fake that records approval IDs and drives the
+/// decision, generation or cancellation state between stage and return.
+pub service ApprovalDecisionWait {
+    /// Wait until the receipt for `approval_id` is no longer pending or
+    /// `timeout_ms` elapses. Returns `true` when a decision is visible.
+    fn await_decision(approval_id: str, timeout_ms: u64) -> bool fails { ApprovalError }
+}
+
+/// Default polling wait over the shared durable receipt. The parent may use
+/// this layer or supply an Iroh-notified implementation with the same shape.
+pub layer ApprovalDecisionWait.Sqlite(path: str, poll_ms: u64): ApprovalDecisionWait needs {
+    std.sys.Fs, std.sys.Clock,
+} {
+    fn await_decision(approval_id: str, timeout_ms: u64) -> bool fails { ApprovalError } {
+        let start = std.sys.Clock.now()
+        let step = if poll_ms == 0u64 { 10u64 } else { poll_ms }
+        loop {
+            if approval_receipt_resolved(path, approval_id.clone())? {
+                return true
+            }
+            let elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000u64
+            if elapsed_ms >= timeout_ms {
+                return false
+            }
+            let remaining = timeout_ms - elapsed_ms
+            let wait_ms = if step < remaining { step } else { remaining }
+            std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+        }
+    }
+}
+
+priv fn admission_interrupted(
+    scope: RunScope,
+    generation: u64,
+) -> bool needs { Cancellation, ApprovalAuthority } fails { ApprovalError } {
+    if Cancellation.requested(scope.clone()) {
+        return true
+    }
+    let current = ApprovalAuthority.generation(scope)?
+    match current {
+        Option.Some(value) => value != generation,
+        Option.None => true,
+    }
+}
+
+/// Admit one exact staged action after its durable pending card is decided.
+///
+/// The caller executes the action only after this returns `Approved` or
+/// `ApprovedForSession`; `Denied`, `ModeSwitched`, `Pending` and `Interrupted`
+/// never authorize execution. Cancellation and the current Host generation
+/// are checked before staging and again before returning an admission, and a
+/// pending or stale card is interrupted rather than left waitable.
+pub fn admission_wait(
+    request: ApprovalWait,
+) -> ApprovalResolution needs {
+    Approvals, Cancellation, ApprovalAuthority, ApprovalDecisionWait,
+} fails { ApprovalError } {
+    if !approval_lease_valid(request.lease)
+        || !approval_ticket_valid(request.ticket)
+        || !approval_valid_text(request.scope.mission_id, APPROVAL_ID_LIMIT)
+        || !approval_valid_text(request.scope.attempt_id, APPROVAL_ID_LIMIT)
+        || request.lease.mission_id != request.scope.mission_id
+        || request.ticket.lease_id != request.lease.lease_id
+    {
+        fail .InvalidRequest
+    }
+    let lease = request.lease.clone()
+    let .Some(ticket) = approval_canonical_ticket(lease.session_target.clone(), request.ticket.clone()) else {
+        fail .InvalidRequest
+    }
+    if admission_interrupted(request.scope.clone(), request.generation)? {
+        return .Interrupted
+    }
+    let _ = Approvals.open_lease(lease.clone())?
+    if admission_interrupted(request.scope.clone(), request.generation)? {
+        return .Interrupted
+    }
+    if Approvals.session_granted(lease.clone(), ticket.clone())? {
+        if admission_interrupted(request.scope.clone(), request.generation)? {
+            return .Interrupted
+        }
+        return .ApprovedForSession
+    }
+    let card = Approvals.stage(ticket.clone())?
+    let decided = ApprovalDecisionWait.await_decision(card.approval_id.clone(), request.timeout_ms)?
+    if admission_interrupted(request.scope.clone(), request.generation)? {
+        let _ = Approvals.interrupt(card.approval_id.clone())?
+        return .Interrupted
+    }
+    if !decided {
+        let _ = Approvals.interrupt(card.approval_id.clone())?
+        return .Interrupted
+    }
+    let resolution = Approvals.resolution(
+        lease.lease_id.clone(),
+        card.approval_id.clone(),
+        ticket.action.clone(),
+    )?
+    match resolution {
+        .Pending => {
+            let _ = Approvals.interrupt(card.approval_id.clone())?
+            .Interrupted
+        },
+        .Approved => {
+            if admission_interrupted(request.scope.clone(), request.generation)? {
+                return .Interrupted
+            }
+            .Approved
+        },
+        .ApprovedForSession => {
+            if admission_interrupted(request.scope.clone(), request.generation)? {
+                return .Interrupted
+            }
+            if Approvals.session_granted(lease.clone(), ticket.clone())? {
+                .ApprovedForSession
+            } else {
+                .Approved
+            }
+        },
+        .Denied { note } => .Denied { note: note },
+        .ModeSwitched { mode } => {
+            if admission_interrupted(request.scope.clone(), request.generation)? {
+                return .Interrupted
+            }
+            if ApprovalAuthority.persisted_mode(lease)? == .Some(mode.clone()) {
+                .ModeSwitched { mode: mode }
+            } else {
+                .Interrupted
+            }
+        },
+        .Interrupted => .Interrupted,
+    }
+}
+
+/// Live admission layer supplied by the parent once its authority and wait
+/// lifecycle services are provided.
+pub layer ApprovalAdmission.Live: ApprovalAdmission needs {
+    Approvals, Cancellation, ApprovalAuthority, ApprovalDecisionWait,
+} {
+    fn wait(request: ApprovalWait) -> ApprovalResolution fails { ApprovalError } {
+        admission_wait(request)?
+    }
+}

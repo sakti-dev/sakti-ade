@@ -64,6 +64,10 @@ def check_plan_to_delivery(probe, library, database, home, *, packaged=None, ado
         if workspace_check is not None or toolkits:
             (checkout / "package.json").write_text('{"scripts":{"dev":"echo fixture"}}\n')
             git(home, "add", "package.json", cwd=checkout)
+        if toolkits:
+            symbol = "toolkit_api_marker" if checkout == api else "toolkit_desktop_marker"
+            (checkout / "toolkit_sample.rs").write_text(f"pub fn {symbol}() {{}}\n")
+            git(home, "add", "toolkit_sample.rs", cwd=checkout)
         git(home, "commit", "-qm", "add pinned check", cwd=checkout)
     api_base = git(home, "rev-parse", "HEAD", cwd=api)
     desktop_base = git(home, "rev-parse", "HEAD", cwd=desktop)
@@ -218,6 +222,58 @@ for line in sys.stdin:
                 reply = json.loads(sys.stdin.readline())
                 assert reply["id"] == 42 and not reply["result"]["isError"], reply
                 if deliverable == "api-slice" and toolkit_file.exists():
+                    send({"method": transport["call"], "id": 47, "params": {
+                        "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
+                        "name": "sakti_codemode", "arguments": {"code": (
+                            "const first = await bash({command:'printf hello',pipe:'wc -c'});"
+                            "const second = await bash({command:'printf second'});"
+                            "return {first,second};"
+                        )},
+                    }})
+                    bash_reply = json.loads(sys.stdin.readline())
+                    assert bash_reply["id"] == 47 and not bash_reply["result"]["isError"], bash_reply
+                    bash_results = json.loads(bash_reply["result"]["content"][0]["text"])
+                    first, second = bash_results["first"], bash_results["second"]
+                    assert first["pipe_status"] == "completed" and first["output"].strip() == "5", first
+                    assert second["output"] == "second" and second["command_status"] == "completed", second
+                    assert first["output_id"] != second["output_id"], bash_results
+                    (root / "toolkit-bash-id").write_text(first["output_id"])
+                    saved_id = json.dumps(first["output_id"])
+                    send({"method": transport["call"], "id": 48, "params": {
+                        "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
+                        "name": "sakti_codemode", "arguments": {"code": (
+                            "const original = await bash({id:" + saved_id + "});"
+                            "const filtered = await bash({id:" + saved_id + ",pipe:'wc -c'});"
+                            "let refused = false;"
+                            "try { await bash({id:" + saved_id + ",cwd:'other'}); } catch (_) { refused = true; }"
+                            "return {original,filtered,refused};"
+                        )},
+                    }})
+                    replay = json.loads(sys.stdin.readline())
+                    assert replay["id"] == 48 and not replay["result"]["isError"], replay
+                    output = json.loads(replay["result"]["content"][0]["text"])
+                    assert output["original"]["output"] == "hello", output
+                    assert output["filtered"]["output"].strip() == "5", output
+                    assert output["original"]["output_id"] == output["filtered"]["output_id"] == first["output_id"]
+                    assert output["refused"], output
+                    for call_id, selected, symbol, should_fail in (
+                        (45, project, "toolkit_api_marker", False),
+                        (46, projects[1], "toolkit_desktop_marker", True),
+                    ):
+                        args = json.dumps({"project": selected, "name": symbol})
+                        send({"method": transport["call"], "id": call_id, "params": {
+                            "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
+                            "name": "sakti_codemode", "arguments": {
+                                "code": "return await tool_call({name:'codedb.symbol', arguments:" + args + "});",
+                            },
+                        }})
+                        reply = json.loads(sys.stdin.readline())
+                        assert reply["id"] == call_id and reply["result"]["isError"] == should_fail, reply
+                        if should_fail:
+                            assert "unknown_project" in json.dumps(reply), reply
+                        else:
+                            text = json.loads(reply["result"]["content"][0]["text"])["text"]
+                            assert "toolkit_api_marker" in text and "toolkit_sample.rs" in text, text
                     send({"method": transport["call"], "id": 44, "params": {
                         "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
                         "name": "sakti_codemode", "arguments": {"code": "return 'x'.repeat(48000);"},
@@ -227,6 +283,17 @@ for line in sys.stdin:
                     overflow = json.loads(reply["result"]["content"][0]["text"])
                     assert overflow["total_bytes"] == 48002, overflow
                     (root / "toolkit-overflow-id").write_text(overflow["overflow_artifact_id"])
+                if deliverable == "acceptance-slice" and toolkit_file.exists():
+                    saved_id = json.dumps((root / "toolkit-bash-id").read_text())
+                    send({"method": transport["call"], "id": 49, "params": {
+                        "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
+                        "name": "sakti_codemode", "arguments": {
+                            "code": "return await bash({id:" + saved_id + "});",
+                        },
+                    }})
+                    refused = json.loads(sys.stdin.readline())
+                    assert refused["id"] == 49 and refused["result"]["isError"], refused
+                    assert "not_found" in json.dumps(refused), refused
             else:
                 log("specify")
                 scope = {"sessionId": "plan-to-delivery-fixture", "binding": transport["binding"]}

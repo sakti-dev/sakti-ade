@@ -110,8 +110,9 @@ entries record their results at the time of the wave.
     For Bash, verify descriptor-pinned Worktree admission, link
     preflight, the sanitized read-only Git view, persistent output
     and filtering before exposing the full shell surface.
-    CodeDB needs its real scoped scanner, index lifecycle, and role
-    dispatch in addition to the request and mount-proof service.
+    CodeDB has a scoped scanner and private index lifecycle. Full Access
+    Worker dispatch is verified over Iroh. Add the pinned-role bindings
+    and match the Rust scanner's syscall restrictions and ownership checks.
   - [ ] Code Mode approvals, artifacts, assessment and turn
     supervision. Verify allowed, refused, interrupted and replayed
     operations with fake ACP. Wire live approval waiters, session

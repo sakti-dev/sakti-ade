@@ -1,5 +1,15 @@
 namespace host_blood.toolkits.codemode
 
+priv layer ApprovalModeTestWriter: ApprovalAuthority needs { std.sys.Fs, std.sys.Clock } {
+    fn generation(_scope: RunScope) -> Option<u64> fails { ApprovalError } { .None }
+    fn persisted_mode(_lease: ApprovalLease) -> Option<str> fails { ApprovalError } { .None }
+    fn persist_mode(mut tx: bsqlite.Database, _lease: ApprovalLease, mode: str) -> bool fails { ApprovalError } {
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS test_permission_modes(mode TEXT NOT NULL)") catch { _ => fail .StoreUnavailable }
+        let _ = tx.exec_params("INSERT INTO test_permission_modes VALUES(?)", [bsqlite.OwnedVal.text(mode)]) catch { _ => fail .StoreUnavailable }
+        true
+    }
+}
+
 // Focused approval service tests over the shared Rust receipt tables plus the
 // additive lease/action-binding tables.
 
@@ -500,10 +510,9 @@ test "approval service binds session grants and narrows modes without executing 
             assert cmappr_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${no_session_card.approval_id}'")? == .Some("pending")
 
             // A broadening switch records mode_switched; a narrowing switch interrupts.
-            let broad = Approvals.decision(
-                no_session_card.approval_id,
-                cmappr_decision(.SwitchMode, .None, .Some("accept_edits")),
-            )?
+            let broad = provide { ApprovalModeTestWriter } {
+                decide_live_approval(path, no_session_card.approval_id, cmappr_decision(.SwitchMode, .None, .Some("accept_edits")))?
+            }
             assert broad.status is .ModeSwitched
             assert cmappr_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${no_session_card.approval_id}'")? == .Some("mode_switched")
             assert cmappr_opt_text(path, "SELECT switched_mode FROM codemode_pending_approvals WHERE approval_id='${no_session_card.approval_id}'")? == .Some("accept_edits")
@@ -521,10 +530,9 @@ test "approval service binds session grants and narrows modes without executing 
             let action7 = cmappr_action("bash", "{\"command\":\"echo narrow\"}")
             assert Approvals.open_lease(lease_full)?
             let narrow_card = Approvals.stage(cmappr_ticket("lease-7", action7, 1u32))?
-            let narrowed = Approvals.decision(
-                narrow_card.approval_id,
-                cmappr_decision(.SwitchMode, .None, .Some("accept_edits")),
-            )?
+            let narrowed = provide { ApprovalModeTestWriter } {
+                decide_live_approval(path, narrow_card.approval_id, cmappr_decision(.SwitchMode, .None, .Some("accept_edits")))?
+            }
             assert narrowed.status is .Interrupted
             assert cmappr_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${narrow_card.approval_id}'")? == .Some("interrupted")
             assert cmappr_opt_text(path, "SELECT switched_mode FROM codemode_pending_approvals WHERE approval_id='${narrow_card.approval_id}'")? == .Some("accept_edits")

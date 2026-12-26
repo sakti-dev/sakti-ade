@@ -113,17 +113,51 @@ priv layer WorkerGitAccess: host_blood.toolkits.workspace.GitAccess needs {
     }
 }
 
+priv layer WorkerCodeDbAccess: host_blood.toolkits.codemode.CodeDbAccess needs {
+    host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.codemode.ToolkitAuthority,
+} {
+    fn grant(
+        scope: host_blood.toolkits.codemode.RunScope,
+        project_id: str,
+    ) -> host_blood.toolkits.codemode.CodeDbGrant fails { host_blood.toolkits.codemode.CodeDbError } {
+        let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(scope) catch {
+            host_blood.toolkits.codemode.ToolkitError.WrongScope
+                | host_blood.toolkits.codemode.ToolkitError.StaleAttempt => fail .StaleAttempt,
+            host_blood.toolkits.codemode.ToolkitError.Unavailable => fail .Unavailable,
+            _ => fail .Forbidden,
+        }
+        let _ = host_blood.toolkits.codemode.authorize_project(binding, project_id, false) catch {
+            _ => fail .UnknownProject,
+        }
+        let mount = host_blood.toolkits.workspace.Access.mount(scope, project_id) catch {
+            host_blood.toolkits.workspace.Error.StaleAttempt => fail .StaleAttempt,
+            host_blood.toolkits.workspace.Error.UnknownProject => fail .UnknownProject,
+            host_blood.toolkits.workspace.Error.Unavailable => fail .Unavailable,
+            host_blood.toolkits.workspace.Error.NotFound => fail .NotFound,
+            _ => fail .Forbidden,
+        }
+        host_blood.toolkits.codemode.CodeDbGrant { mount }
+    }
+}
+
 priv layer WorkerToolkitDispatcher: host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.workspace.Files,
     host_blood.toolkits.workspace.GitEvidence,
     host_blood.toolkits.workspace.Scan,
     host_blood.toolkits.codemode.ToolkitAuthority,
+    host_blood.toolkits.codemode.CodeDbAccess,
+    host_blood.toolkits.codemode.CodeDbBackend,
     host_blood.toolkits.scripts.ScriptWorkspace,
     host_blood.toolkits.scripts.ScriptDiscovery,
     host_blood.toolkits.scripts.ScriptRuns,
     host_blood.skills.Delivery,
+    std.sys.Fs,
 } {
     fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
+        if host_blood.toolkits.codemode.model_tool_names().contains(call.name) {
+            return host_blood.toolkits.codemode.tool(scope, call)
+        }
         if worker_scan_tool_names().contains(call.name) {
             return worker_scan_tool(scope, call)
         }

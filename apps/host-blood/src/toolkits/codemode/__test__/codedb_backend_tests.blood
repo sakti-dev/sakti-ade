@@ -1,0 +1,349 @@
+namespace host_blood.toolkits.codemode
+
+// CodeDB backend tests. Fake shell scanners exercise framing, projection and index reuse;
+// one real pinned-scanner fixture proves project-local results through the production layer.
+
+priv fn cb_t_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn cb_t_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "failed",
+        std.sys.Nonzero { .. } => return "failed",
+    }
+    let text = out.stdout.clone()
+    if text.ends_with("\n") { return text[0..text.len() - 1u64].clone() }
+    text
+}
+
+priv fn cb_t_state(tmp: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let state = std.path.join(tmp, "state")
+    std.sys.Fs.create_dir_mode(state.clone(), 0o700u32)?
+    state
+}
+
+priv fn cb_t_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path.clone()) catch { _ => return () }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.write_text(path, text)?
+}
+
+priv fn cb_t_repo(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(dir.clone())?
+    cb_t_git(dir.clone(), ["init", "--quiet", "--initial-branch=main"])?
+    cb_t_write(std.path.join(dir.clone(), ".gitignore"), "ignored.rs\n")?
+    cb_t_write(std.path.join(dir.clone(), ".codedbignore"), "ignored2.rs\n")?
+    cb_t_write(std.path.join(dir.clone(), "main.rs"), "fn mark_alpha() {}\n")?
+    cb_t_write(std.path.join(dir.clone(), "keep.rs"), "fn keep() {}\n")?
+    cb_t_write(std.path.join(dir.clone(), "ignored.rs"), "fn ignored() {}\n")?
+    cb_t_write(std.path.join(dir.clone(), "ignored2.rs"), "fn ignored_two() {}\n")?
+    cb_t_write(std.path.join(dir.clone(), "cache/CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n")?
+    cb_t_write(std.path.join(dir.clone(), "cache/leak.rs"), "fn cached() {}\n")?
+    cb_t_git(dir.clone(), ["add", "-A"])?
+    cb_t_git(dir.clone(), ["commit", "--quiet", "-m", "seed"])?
+    ()
+}
+
+priv fn cb_t_fake_script() -> str {
+    r#"#!/bin/sh
+dir=${0%/*}
+mode=normal
+if [ -f "$dir/mode" ]; then
+  IFS= read -r mode < "$dir/mode"
+fi
+source_dir=$1
+private=${source_dir%/*}
+new=0
+if [ ! -e "$HOME/index-marker" ]; then
+  printf 'keep\n' > "$HOME/index-marker"
+  new=1
+fi
+files=""
+for f in *; do
+  files="$files$f;"
+done
+printf 'cwd=%s home=%s path=%s new=%s\n' "$PWD" "$HOME" "$PATH" "$new" >> "$dir/log"
+printf 'files=%s\n' "$files" >> "$dir/log"
+if [ -f main.rs ]; then
+  IFS= read -r first < main.rs
+  printf 'content=%s\n' "$first" >> "$dir/log"
+fi
+if [ -f normal.ts ]; then
+  IFS= read -r first < normal.ts
+  printf 'content=%s\n' "$first" >> "$dir/log"
+fi
+id_of() {
+  id=$1
+  id=${id#*\"id\":}
+  id=${id%%,*}
+  printf '%s' "$id"
+}
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(id_of "$line")
+      case "$mode" in
+        bad_init)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"not-codedb","version":"0.2.5866"}}}\n' "$id" ;;
+        *)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"codedb","version":"0.2.5866"}}}\n' "$id" ;;
+      esac ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"name":"codedb_status"'*)
+      id=$(id_of "$line")
+      case "$mode" in
+        cold)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":false,"content":[{"type":"text","text":"codedb status:\\n  files: 0\\n  outlines: 0\\n  scan: indexing"}]}}\n' "$id" ;;
+        *)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":false,"content":[{"type":"text","text":"codedb status:\\n  files: 2\\n  outlines: 2\\n  scan: ready"}]}}\n' "$id" ;;
+      esac ;;
+    *'"method":"tools/call"'*)
+      id=$(id_of "$line")
+      case "$mode" in
+        malformed)
+          printf 'not json\n' ;;
+        error)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"upstream error"}]}}\n' "$id" ;;
+        two_blocks)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":false,"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}}\n' "$id" ;;
+        tamper)
+          if [ -f "$dir/tamper-target" ]; then
+            IFS= read -r target < "$dir/tamper-target"
+            printf 'tampered\n' > "$target"
+          fi
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":false,"content":[{"type":"text","text":"%s/main.rs and %s/private.txt"}]}}\n' "$id" "$source_dir" "$private" ;;
+        *)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":false,"content":[{"type":"text","text":"%s/main.rs and %s/private.txt"}]}}\n' "$id" "$source_dir" "$private" ;;
+      esac ;;
+  esac
+done
+"#
+}
+
+priv fn cb_t_install(tmp: str, mode: str) -> str needs {
+    std.sys.Fs, std.os.Libc,
+} fails { std.sys.IoError, std.os.Errno } {
+    let bin = std.path.join(tmp, "bin")
+    std.sys.Fs.make_dir_all(bin.clone())?
+    let program = std.path.join(bin.clone(), "fake-codedb")
+    std.sys.write_text(program.clone(), cb_t_fake_script())?
+    let fd = std.sys.Fs.open(program.clone(), .Read)?
+    std.os.fchmod(fd.borrow().raw_fd(), 0o755) catch { _ => () }
+    std.sys.Fs.close(fd)?
+    std.sys.write_text(std.path.join(bin, "mode"), mode)?
+    program
+}
+
+priv fn cb_t_read(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { _ => "" }
+}
+
+priv fn cb_t_ok(result: Result<str, CodeDbError>) -> str {
+    match result {
+        .Ok(value) => value.clone(),
+        .Err(error) => {
+            let _ = error
+            assert false
+            ""
+        },
+    }
+}
+
+priv fn cb_t_query(root: str, common: str, pin: Option<str>, stamp: str, operation: str, args_json: str) -> CodeDbQuery {
+    CodeDbQuery {
+        project_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        worktree_root: root.clone(),
+        common_dir: common.clone(),
+        head: match pin {
+            .Some(value) => value.clone(),
+            .None => "",
+        },
+        pinned_commit: pin.clone(),
+        stamp: stamp.clone(),
+        operation: operation.clone(),
+        args_json: args_json.clone(),
+    }
+}
+
+test "codedb backend: fake scanner sees only the scoped projection and responses rewrite paths" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("sakti-codedb-backend-project")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state = cb_t_state(tmp.path())?
+        let repo = std.path.join(tmp.path(), "repo")
+        cb_t_repo(repo.clone())?
+        let outside = std.path.join(tmp.path(), "outside.txt")
+        cb_t_write(outside.clone(), "fn outside() {}\n")?
+        std.os.symlink(outside.clone(), std.path.join(repo.clone(), "escape.rs")) catch { _ => () }
+        std.os.link(outside.clone(), std.path.join(repo.clone(), "hard.rs")) catch { _ => () }
+        let common = std.path.resolve(std.path.join(repo.clone(), ".git")) catch { _ => "" }
+        let program = cb_t_install(tmp.path(), "normal")?
+        let query = cb_t_query(repo.clone(), common.clone(), .None, "stamp-a", "codedb_symbol", "{\"name\":\"mark_alpha\"}")
+
+        provide { CodeDbBackend.Controlled(program.clone(), state.clone()) } {
+            let text = cb_t_ok(try CodeDbBackend.query(query.clone()))
+            assert text.contains("./main.rs")
+            assert text.contains("[private]/private.txt")
+            assert !text.contains(repo.clone())
+
+            let log = cb_t_read(std.path.join(tmp.path(), "bin/log"))
+            assert log.contains("new=1")
+            assert log.contains("path=/dev/null")
+            assert log.contains("main.rs;")
+            assert log.contains("keep.rs;")
+            assert !log.contains("ignored.rs;")
+            assert !log.contains("ignored2.rs;")
+            assert !log.contains("cache;")
+            assert !log.contains("escape.rs;")
+            assert !log.contains("hard.rs;")
+            assert !log.contains(repo.clone())
+            assert log.contains(state.clone())
+
+            // Same stamp and same verified projection reuses the private index state.
+            let again = cb_t_ok(try CodeDbBackend.query(query.clone()))
+            assert again.contains("[private]/private.txt")
+            let log2 = cb_t_read(std.path.join(tmp.path(), "bin/log"))
+            let occurrences = log2.split("new=0").len()
+            assert occurrences >= 2u64
+
+            // A new stamp invalidates the cached index state.
+            let changed_stamp = query.clone()
+            changed_stamp.stamp = "stamp-b"
+            let _ = cb_t_ok(try CodeDbBackend.query(changed_stamp.clone()))
+            let log3 = cb_t_read(std.path.join(tmp.path(), "bin/log"))
+            assert log3.split("new=1").len() == 3u64
+
+            // Same stamp but changed backing contents also invalidates it.
+            cb_t_write(std.path.join(repo.clone(), "main.rs"), "fn mark_alpha() { let _ = 1; }\n") catch { _ => () }
+            let _ = cb_t_ok(try CodeDbBackend.query(changed_stamp))
+            let log4 = cb_t_read(std.path.join(tmp.path(), "bin/log"))
+            assert log4.split("new=1").len() == 4u64
+        }
+    }
+}
+
+test "codedb backend: pinned projection materializes the exact commit, not worktree or secrets" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("sakti-codedb-backend-pin")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state = cb_t_state(tmp.path())?
+        let repo = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(repo.clone())?
+        cb_t_git(repo.clone(), ["init", "--quiet", "--initial-branch=main"])?
+        cb_t_write(std.path.join(repo.clone(), "normal.ts"), "export function PinnedSymbol() { return 1; }\n")?
+        cb_t_write(std.path.join(repo.clone(), "config.json"), "{\"secret\":\"value\"}\n")?
+        cb_t_write(std.path.join(repo.clone(), "notes.txt"), "password=hunter2\n")?
+        cb_t_write(std.path.join(repo.clone(), "hidden/secret.ts"), "export function HiddenSymbol() {}\n")?
+        cb_t_git(repo.clone(), ["add", "-A"])?
+        cb_t_git(repo.clone(), ["commit", "--quiet", "-m", "pin"])?
+        let head = cb_t_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        cb_t_write(std.path.join(repo.clone(), "normal.ts"), "export function MutantSymbol() {}\n")?
+        cb_t_write(std.path.join(repo.clone(), "worktree_only.ts"), "export function WorktreeOnly() {}\n")?
+        let common = std.path.resolve(std.path.join(repo.clone(), ".git")) catch { _ => "" }
+        let program = cb_t_install(tmp.path(), "normal")?
+        let query = cb_t_query(repo.clone(), common, .Some(head.clone()), "pin-stamp", "codedb_explain", "{\"name\":\"PinnedSymbol\"}")
+        provide { CodeDbBackend.Controlled(program, state) } {
+            let text = cb_t_ok(try CodeDbBackend.query(query))
+            assert text.contains("[private]/private.txt")
+        }
+        let log = cb_t_read(std.path.join(tmp.path(), "bin/log"))
+        assert log.contains("files=normal.ts;")
+        assert log.contains("content=export function PinnedSymbol() { return 1; }")
+        assert !log.contains("MutantSymbol")
+        assert !log.contains("config.json")
+        assert !log.contains("notes.txt")
+        assert !log.contains("hidden;")
+        assert !log.contains("worktree_only.ts")
+    }
+}
+
+test "codedb backend: real pinned scanner answers from the pinned tree only" {
+    provide { std.sys.Host } {
+        assert std.sys.Env.var("SAKTI_CODEDB_BIN") is .Some(_)
+        let tmp = std.test.TempDir.with_prefix("sakti-codedb-backend-real")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state = cb_t_state(tmp.path())?
+        let repo = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(repo.clone())?
+        cb_t_git(repo.clone(), ["init", "--quiet", "--initial-branch=main"])?
+        cb_t_write(std.path.join(repo.clone(), "main.rs"), "fn mark_alpha() {}\n")?
+        cb_t_git(repo.clone(), ["add", "-A"])?
+        cb_t_git(repo.clone(), ["commit", "--quiet", "-m", "seed"])?
+        let head = cb_t_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        // The backing worktree no longer contains the committed symbol the index must answer from.
+        cb_t_write(std.path.join(repo.clone(), "main.rs"), "fn mark_beta() {}\n")?
+        let common = std.path.resolve(std.path.join(repo.clone(), ".git")) catch { _ => "" }
+        let query = cb_t_query(repo.clone(), common, .Some(head), "real-stamp", "codedb_search", "{\"query\":\"mark_alpha\"}")
+        provide { CodeDbBackend.Pinned(state) } {
+            let text = cb_t_ok(try CodeDbBackend.query(query))
+            assert text.contains("mark_alpha")
+        }
+    }
+}
+
+test "codedb backend: cold, malformed, errored and changed-scope outcomes map to CodeDbError" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("sakti-codedb-backend-errors")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state = cb_t_state(tmp.path())?
+        let repo = std.path.join(tmp.path(), "repo")
+        cb_t_repo(repo.clone())?
+        let common = std.path.resolve(std.path.join(repo.clone(), ".git")) catch { _ => "" }
+        let query = cb_t_query(repo.clone(), common, .None, "err-stamp", "codedb_symbol", "{\"name\":\"mark_alpha\"}")
+        let program = cb_t_install(tmp.path(), "cold")?
+        provide { CodeDbBackend.Controlled(program.clone(), state.clone()) } {
+            let cold = try CodeDbBackend.query(query.clone())
+            assert cold is .Err(.Cold)
+        }
+        let program = cb_t_install(tmp.path(), "malformed")?
+        provide { CodeDbBackend.Controlled(program, state.clone()) } {
+            let bad = try CodeDbBackend.query(query.clone())
+            assert bad is .Err(.Unavailable)
+        }
+        let program = cb_t_install(tmp.path(), "error")?
+        provide { CodeDbBackend.Controlled(program, state.clone()) } {
+            let bad = try CodeDbBackend.query(query.clone())
+            assert bad is .Err(.Unavailable)
+        }
+        let program = cb_t_install(tmp.path(), "two_blocks")?
+        provide { CodeDbBackend.Controlled(program, state.clone()) } {
+            let bad = try CodeDbBackend.query(query.clone())
+            assert bad is .Err(.Unavailable)
+        }
+        let program = cb_t_install(tmp.path(), "bad_init")?
+        provide { CodeDbBackend.Controlled(program, state.clone()) } {
+            let bad = try CodeDbBackend.query(query.clone())
+            assert bad is .Err(.Unavailable)
+        }
+        let program = cb_t_install(tmp.path(), "tamper")?
+        cb_t_write(std.path.join(tmp.path(), "bin/tamper-target"), std.path.join(repo.clone(), "main.rs"))?
+        provide { CodeDbBackend.Controlled(program, state.clone()) } {
+            let stale = try CodeDbBackend.query(query.clone())
+            assert stale is .Err(.Stale)
+        }
+        // A scanner inside the granted worktree is refused before any process starts.
+        let escaped = std.path.join(repo.clone(), "fake-codedb")
+        cb_t_write(escaped.clone(), "#!/bin/sh\nexit 0\n") catch { _ => () }
+        let fd = std.sys.Fs.open(escaped.clone(), .Read) catch { _ => assert false }
+        std.os.fchmod(fd.borrow().raw_fd(), 0o755) catch { _ => () }
+        std.sys.Fs.close(fd) catch { _ => () }
+        provide { CodeDbBackend.Controlled(escaped, state) } {
+            let refused = try CodeDbBackend.query(query)
+            assert refused is .Err(.Unavailable)
+        }
+    }
+}

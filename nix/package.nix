@@ -177,7 +177,8 @@ let
     install -Dm755 ${hostBloodLibrary}/lib/libhost_blood.so "$out/lib/libhost_blood.so"
     install -Dm755 ${psychoscriptHelper}/bin/sakti-psychoscript-helper "$out/lib/sakti-psychoscript-helper"
     makeWrapper ${irohHost}/bin/sakti-iroh-spike "$out/bin/sakti-host-blood" \
-      --suffix PATH : ${lib.makeBinPath [ pkgs.git pkgs.bubblewrap ]} \
+      --suffix PATH : ${lib.makeBinPath [ pkgs.git pkgs.bubblewrap pkgs.bash pkgs.coreutils ]} \
+      --set-default SAKTI_CODEDB_BIN ${codedb}/bin/codedb \
       --set-default SAKTI_BLOOD_CODEMODE_HELPER "$out/lib/sakti-psychoscript-helper" \
       --add-flags "${hostBloodLibrary}/lib/libhost_blood.so --serve"
   '';

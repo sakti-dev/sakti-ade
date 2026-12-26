@@ -1,0 +1,746 @@
+namespace host_blood.toolkits.codemode
+
+// Live admission tests use the real additive approval ledger, a fake wait
+// lifecycle and fake Host authority. They never execute a tool action: the
+// marker file only proves admission itself has no side effect.
+
+priv const AD_MISSION: str = "mission-1"
+priv const AD_ATTEMPT: str = "attempt-1"
+
+priv const AD_SHARED_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS codemode_runs (
+    script_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL CHECK(scope IN ('plan','onboarding','specify','worker','verify','subagent')),
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK(ordinal >= 1),
+    code TEXT NOT NULL,
+    line_count INTEGER NOT NULL CHECK(line_count >= 0),
+    status TEXT NOT NULL CHECK(status IN ('running','completed','failed','timed_out','stalled','aborted','interrupted')),
+    console_output TEXT,
+    return_preview TEXT,
+    error_message TEXT,
+    error_line INTEGER CHECK(error_line IS NULL OR error_line >= 1),
+    paused_line INTEGER CHECK(paused_line IS NULL OR paused_line >= 1),
+    overflow_artifact_id TEXT,
+    started_ms INTEGER NOT NULL CHECK(started_ms >= 0),
+    ended_ms INTEGER CHECK(ended_ms IS NULL OR ended_ms >= started_ms)
+) STRICT;
+CREATE TABLE IF NOT EXISTS codemode_pending_approvals (
+    approval_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL CHECK(scope IN ('plan','onboarding','specify','worker','verify','subagent')),
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    script_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    project TEXT,
+    command TEXT,
+    cwd TEXT,
+    path TEXT,
+    diff_preview TEXT,
+    paused_line INTEGER CHECK(paused_line IS NULL OR paused_line >= 1),
+    current_mode TEXT,
+    can_switch_mode INTEGER NOT NULL CHECK(can_switch_mode IN (0,1)),
+    status TEXT NOT NULL CHECK(status IN ('pending','approved','denied','mode_switched','interrupted')),
+    decision_note TEXT,
+    switched_mode TEXT,
+    created_ms INTEGER NOT NULL CHECK(created_ms >= 0),
+    resolved_ms INTEGER CHECK(resolved_ms IS NULL OR resolved_ms >= created_ms)
+) STRICT;
+CREATE TABLE IF NOT EXISTS conversation_tool_calls (
+    scope TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 1 AND 65),
+    name TEXT NOT NULL DEFAULT 'bash',
+    started_ms INTEGER NOT NULL DEFAULT 1,
+    ended_ms INTEGER,
+    failed INTEGER,
+    kind TEXT,
+    path TEXT,
+    parent_script_id TEXT,
+    project TEXT,
+    target_summary TEXT,
+    detail_preview TEXT,
+    duration_ms INTEGER,
+    parallel_group TEXT,
+    pending_approval INTEGER CHECK(pending_approval IS NULL OR pending_approval IN (0,1)),
+    PRIMARY KEY(scope,turn_id,ordinal)
+) STRICT;
+"""
+
+priv struct AdState {
+    pub generation: u64,
+    pub generation_live: bool,
+    pub persisted_mode: Option<str>,
+    pub persist_ok: bool,
+    pub cancelled: bool,
+    pub wait_outcome: str,
+    pub wait_note: Option<str>,
+    pub wait_mode: Option<str>,
+    pub cancel_during_wait: bool,
+    pub change_generation: Option<u64>,
+    pub wait_calls: u64,
+    pub wait_ids: Vec<str>,
+}
+
+priv struct AdWaitPlan {
+    pub outcome: str,
+    pub note: Option<str>,
+    pub mode: Option<str>,
+}
+
+priv fn ad_state() -> std.sync.Shared<std.sync.Mutex<AdState>> {
+    std.sync.Shared.new_mutex(AdState {
+        generation: 0u64,
+        generation_live: true,
+        persisted_mode: .None,
+        persist_ok: false,
+        cancelled: false,
+        wait_outcome: "timeout",
+        wait_note: .None,
+        wait_mode: .None,
+        cancel_during_wait: false,
+        change_generation: .None,
+        wait_calls: 0u64,
+        wait_ids: [],
+    })
+}
+
+priv fn ad_set_wait(
+    cell: std.sync.Shared<std.sync.Mutex<AdState>>,
+    outcome: str,
+    note: Option<str>,
+    mode: Option<str>,
+) {
+    std.sync.Shared.with_mutex(cell) { mut state =>
+        state.wait_outcome = outcome.clone()
+        state.wait_note = note.clone()
+        state.wait_mode = mode.clone()
+    }
+}
+
+priv fn ad_set_authority(
+    cell: std.sync.Shared<std.sync.Mutex<AdState>>,
+    generation: u64,
+    live: bool,
+    persisted: Option<str>,
+    persist_ok: bool,
+) {
+    std.sync.Shared.with_mutex(cell) { mut state =>
+        state.generation = generation
+        state.generation_live = live
+        state.persisted_mode = persisted.clone()
+        state.persist_ok = persist_ok
+    }
+}
+
+priv fn ad_set_wait_flags(
+    cell: std.sync.Shared<std.sync.Mutex<AdState>>,
+    cancel_during: bool,
+    change_generation: Option<u64>,
+) {
+    std.sync.Shared.with_mutex(cell) { mut state =>
+        state.cancel_during_wait = cancel_during
+        state.change_generation = change_generation
+    }
+}
+
+priv fn ad_set_cancelled(cell: std.sync.Shared<std.sync.Mutex<AdState>>, cancelled: bool) {
+    std.sync.Shared.with_mutex(cell) { mut state => state.cancelled = cancelled }
+}
+
+priv fn ad_wait_calls(cell: std.sync.Shared<std.sync.Mutex<AdState>>) -> u64 {
+    std.sync.Shared.with_mutex(cell) { state => state.wait_calls }
+}
+
+priv fn ad_wait_ids(cell: std.sync.Shared<std.sync.Mutex<AdState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(cell) { state => state.wait_ids.clone() }
+}
+
+priv layer FakeAuthority(cell: view std.sync.Shared<std.sync.Mutex<AdState>>): ApprovalAuthority needs { std.sys.Fs, std.sys.Clock } {
+    fn generation(_scope: RunScope) -> Option<u64> fails { ApprovalError } {
+        std.sync.Shared.with_mutex(cell) { state =>
+            if state.generation_live { Option.Some(state.generation) } else { Option.None }
+        }
+    }
+
+    fn persisted_mode(_lease: ApprovalLease) -> Option<str> fails { ApprovalError } {
+        std.sync.Shared.with_mutex(cell) { state => state.persisted_mode.clone() }
+    }
+
+    fn persist_mode(mut tx: bsqlite.Database, _lease: ApprovalLease, mode: str) -> bool fails { ApprovalError } {
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS ad_mode_commits(mode TEXT NOT NULL)") catch { _ => fail .StoreUnavailable }
+        let _ = tx.exec_params("INSERT INTO ad_mode_commits VALUES(?)", [bsqlite.OwnedVal.text(mode)]) catch { _ => fail .StoreUnavailable }
+        std.sync.Shared.with_mutex(cell) { state => state.persist_ok }
+    }
+}
+
+priv layer FakeCancellation(cell: view std.sync.Shared<std.sync.Mutex<AdState>>): Cancellation {
+    fn requested(_scope: RunScope) -> bool {
+        std.sync.Shared.with_mutex(cell) { state => state.cancelled }
+    }
+}
+
+priv layer FakeWait(
+    cell: view std.sync.Shared<std.sync.Mutex<AdState>>,
+    path: str,
+): ApprovalDecisionWait needs { Approvals, std.sys.Fs, std.sys.Clock } {
+    fn await_decision(approval_id: str, _timeout_ms: u64) -> bool fails { ApprovalError } {
+        let plan = std.sync.Shared.with_mutex(cell) { mut state =>
+            state.wait_calls += 1u64
+            state.wait_ids.push(approval_id.clone())
+            if state.cancel_during_wait {
+                state.cancelled = true
+            }
+            let generation = state.change_generation.clone()
+            if generation is .Some(value) {
+                state.generation = value
+            }
+            AdWaitPlan {
+                outcome: state.wait_outcome.clone(),
+                note: state.wait_note.clone(),
+                mode: state.wait_mode.clone(),
+            }
+        }
+        if plan.outcome == "timeout" {
+            return false
+        }
+        let decision = match plan.outcome {
+            "approve_once" => ApprovalDecision.ApproveOnce,
+            "approve_for_session" => ApprovalDecision.ApproveForSession,
+            "deny" => ApprovalDecision.Deny,
+            "switch_mode" => ApprovalDecision.SwitchMode,
+            _ => return false,
+        }
+        let request = ApprovalDecisionRequest {
+            decision: decision,
+            note: plan.note,
+            mode: plan.mode,
+        }
+        if decision is .SwitchMode {
+            let _ = provide { ApprovalModeTestWriter } { decide_live_approval(path, approval_id, request)? }
+        } else {
+            let _ = Approvals.decision(approval_id, request)?
+        }
+        true
+    }
+}
+
+priv fn ad_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn ad_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn ad_opt_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() {
+        return .None
+    }
+    let .Some(cell) = rows.cell(0, 0) else { return .None }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+priv fn ad_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() {
+        return -1
+    }
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn ad_fixture(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let root = std.path.join(base, "data")
+    std.sys.Fs.create_dir_mode(root, 0o700)?
+    let path = std.path.join(root, "host.sqlite3")
+    std.sys.write_text(path, "")?
+    ad_exec(path, AD_SHARED_SCHEMA)?
+    path
+}
+
+priv fn ad_seed_run(path: str, script_id: str, turn_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    ad_exec_params(
+        path,
+        "INSERT INTO codemode_runs(script_id,scope,conversation_id,turn_id,ordinal,code,line_count,status,started_ms)
+         VALUES(?,'worker','chat',?,1,'',0,'running',1)",
+        [
+            bsqlite.OwnedVal.text(script_id),
+            bsqlite.OwnedVal.text(turn_id),
+        ],
+    )?
+    ad_exec_params(
+        path,
+        "INSERT INTO conversation_tool_calls(scope,turn_id,ordinal,name,started_ms,parent_script_id,pending_approval)
+         VALUES('worker',?,1,'bash',1,?,NULL)",
+        [
+            bsqlite.OwnedVal.text(turn_id),
+            bsqlite.OwnedVal.text(script_id),
+        ],
+    )?
+}
+
+priv fn ad_lease(lease_id: str, script_id: str, turn_id: str) -> ApprovalLease {
+    ApprovalLease {
+        lease_id: lease_id.clone(),
+        scope: .Worker,
+        conversation_id: "chat",
+        turn_id: turn_id.clone(),
+        script_id: script_id.clone(),
+        mission_id: AD_MISSION.clone(),
+        mode: host_blood.missions.delivery.PermissionMode.AskForApproval,
+        can_switch_mode: true,
+        session_id: .Some("native-1"),
+        session_target: .Some("bash:echo ok"),
+    }
+}
+
+priv fn ad_action(project: Option<str>, target: Option<str>) -> ApprovalAction {
+    ApprovalAction {
+        tool: "bash",
+        normalized_json: "{\"command\":\"echo ok\"}",
+        project: project.clone(),
+        target: target.clone(),
+    }
+}
+
+priv fn ad_ticket(
+    lease_id: str,
+    action: ApprovalAction,
+    ordinal: u32,
+    project: Option<str>,
+) -> ApprovalTicket {
+    ApprovalTicket {
+        lease_id: lease_id.clone(),
+        action: action.clone(),
+        ordinal: ordinal,
+        title: "Allow bash?".clone(),
+        summary: "One bash call under ask_for_approval".clone(),
+        project: project.clone(),
+        command: .Some("echo ok".clone()),
+        cwd: .Some("/workspace/api".clone()),
+        path: .Some("README.md".clone()),
+        diff_preview: .None,
+        paused_line: .Some(1u32),
+    }
+}
+
+priv fn ad_request(
+    lease: ApprovalLease,
+    ticket: ApprovalTicket,
+    generation: u64,
+    timeout_ms: u64,
+) -> ApprovalWait {
+    ApprovalWait {
+        scope: RunScope {
+            mission_id: AD_MISSION.clone(),
+            attempt_id: AD_ATTEMPT.clone(),
+        },
+        generation: generation,
+        lease: lease.clone(),
+        ticket: ticket.clone(),
+        timeout_ms: timeout_ms,
+    }
+}
+
+priv fn ad_decision(
+    decision: ApprovalDecision,
+    note: Option<str>,
+    mode: Option<str>,
+) -> ApprovalDecisionRequest {
+    ApprovalDecisionRequest { decision: decision, note: note.clone(), mode: mode.clone() }
+}
+
+test "admission denies without executing and a replayed request needs a fresh decision" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let temp = std.test.TempDir.with_prefix("codemode-admission-deny")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = ad_fixture(temp.path())?
+        ad_seed_run(path, "script-1", "turn-1")?
+        let marker = std.path.join(temp.path(), "effect.txt")
+        std.sys.write_text(marker, "unchanged")?
+        let cell = ad_state()
+        defer std.sync.Shared.release_mutex(move cell)
+        ad_set_wait(cell, "deny", .Some("not this command"), .None)
+        let lease = ad_lease("lease-1", "script-1", "turn-1")
+        let action = ad_action(.None, .None)
+        let ticket = ad_ticket("lease-1", action, 1u32, .None)
+        let request = ad_request(lease, ticket, 0u64, 1000u64)
+        provide {
+            Approvals.Sqlite(path.clone()),
+            FakeCancellation(cell),
+            FakeAuthority(cell),
+            FakeWait(cell, path.clone()),
+            ApprovalAdmission.Live,
+        } {
+            match ApprovalAdmission.wait(request.clone())? {
+                .Denied { note } => assert note == .Some("not this command"),
+                _ => assert false,
+            }
+        }
+        assert ad_wait_calls(cell) == 1u64
+        let ids = ad_wait_ids(cell)
+        let first_id = ids[0].clone()
+        assert ad_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${first_id}'")? == .Some("denied")
+        assert ad_opt_text(path, "SELECT decision_note FROM codemode_pending_approvals WHERE approval_id='${first_id}'")? == .Some("not this command")
+        assert ad_opt_text(path, "SELECT paused_line FROM codemode_runs WHERE script_id='script-1'")? == .None
+        assert ad_int(path, "SELECT pending_approval FROM conversation_tool_calls WHERE scope='worker' AND turn_id='turn-1' AND ordinal=1")? == 0
+        assert std.sys.Fs.read_text(marker)? == "unchanged"
+
+        // The same decision cannot be replayed after denial.
+        provide { Approvals.Sqlite(path.clone()) } {
+            let replay_refused = try {
+                let _ = Approvals.decision(first_id.clone(), ad_decision(.ApproveOnce, .None, .None))?
+                false
+            } catch {
+                ApprovalError.Conflict => true,
+                ApprovalError.InvalidRequest => false,
+                ApprovalError.NotFound => false,
+                ApprovalError.StoreUnavailable => false,
+            }
+            assert replay_refused
+        }
+        assert ad_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${first_id}'")? == .Some("denied")
+
+        // Replaying the same Admission request stages a new receipt; it never
+        // reuses the prior denial or approval.
+        ad_set_wait(cell, "timeout", .None, .None)
+        provide {
+            Approvals.Sqlite(path.clone()),
+            FakeCancellation(cell),
+            FakeAuthority(cell),
+            FakeWait(cell, path.clone()),
+            ApprovalAdmission.Live,
+        } {
+            assert ApprovalAdmission.wait(request)? is .Interrupted
+        }
+        let after = ad_wait_ids(cell)
+        assert after.len() == 2u64
+        assert after[0] != after[1]
+        assert ad_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${after[1]}'")? == .Some("interrupted")
+        assert ad_opt_text(path, "SELECT paused_line FROM codemode_runs WHERE script_id='script-1'")? == .None
+        assert std.sys.Fs.read_text(marker)? == "unchanged"
+    }
+}
+
+test "admission interrupts on generation change and cancellation before returning" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let temp = std.test.TempDir.with_prefix("codemode-admission-stale")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = ad_fixture(temp.path())?
+        ad_seed_run(path, "script-g", "turn-g")?
+        ad_seed_run(path, "script-c", "turn-c")?
+        ad_seed_run(path, "script-p", "turn-p")?
+        let cell = ad_state()
+        defer std.sync.Shared.release_mutex(move cell)
+        ad_set_wait(cell, "approve_once", .None, .None)
+        ad_set_wait_flags(cell, false, .Some(1u64))
+
+        let generation_request = ad_request(
+            ad_lease("lease-g", "script-g", "turn-g"),
+            ad_ticket("lease-g", ad_action(.None, .None), 1u32, .None),
+            0u64,
+            1000u64,
+        )
+        provide {
+            Approvals.Sqlite(path.clone()),
+            FakeCancellation(cell),
+            FakeAuthority(cell),
+            FakeWait(cell, path.clone()),
+            ApprovalAdmission.Live,
+        } {
+            assert ApprovalAdmission.wait(generation_request)? is .Interrupted
+        }
+        // The decision was recorded, but the changed generation still refuses
+        // admission and the card no longer pauses the run.
+        let generation_ids = ad_wait_ids(cell)
+        let generated = generation_ids[0].clone()
+        assert ad_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${generated}'")? == .Some("approved")
+        assert ad_opt_text(path, "SELECT paused_line FROM codemode_runs WHERE script_id='script-g'")? == .None
+
+        ad_set_wait(cell, "timeout", .None, .None)
+        ad_set_wait_flags(cell, true, .None)
+        let cancel_request = ad_request(
+            ad_lease("lease-c", "script-c", "turn-c"),
+            ad_ticket("lease-c", ad_action(.None, .None), 1u32, .None),
+            1u64,
+            1000u64,
+        )
+        provide {
+            Approvals.Sqlite(path.clone()),
+            FakeCancellation(cell),
+            FakeAuthority(cell),
+            FakeWait(cell, path.clone()),
+            ApprovalAdmission.Live,
+        } {
+            assert ApprovalAdmission.wait(cancel_request)? is .Interrupted
+        }
+        let cancelled_ids = ad_wait_ids(cell)
+        let cancelled = cancelled_ids[1].clone()
+        assert ad_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${cancelled}'")? == .Some("interrupted")
+
+        // Cancellation before staging admits nothing and creates no card.
+        ad_set_cancelled(cell, true)
+        let before_calls = ad_wait_calls(cell)
+        let pre_cancel = ad_request(
+            ad_lease("lease-p", "script-p", "turn-p"),
+            ad_ticket("lease-p", ad_action(.None, .None), 1u32, .None),
+            1u64,
+            1000u64,
+        )
+        provide {
+            Approvals.Sqlite(path.clone()),
+            FakeCancellation(cell),
+            FakeAuthority(cell),
+            FakeWait(cell, path.clone()),
+            ApprovalAdmission.Live,
+        } {
+            assert ApprovalAdmission.wait(pre_cancel)? is .Interrupted
+        }
+        assert ad_wait_calls(cell) == before_calls
+        assert ad_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE script_id='script-p' ORDER BY created_ms DESC LIMIT 1")? == .None
+    }
+}
+
+test "admission session grants stay scoped by Project, target and action" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let temp = std.test.TempDir.with_prefix("codemode-admission-grant")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = ad_fixture(temp.path())?
+        ad_seed_run(path, "script-s", "turn-s")?
+        let cell = ad_state()
+        defer std.sync.Shared.release_mutex(move cell)
+        ad_set_wait(cell, "approve_for_session", .None, .None)
+        let lease = ad_lease("lease-s", "script-s", "turn-s")
+        let project_a = Option.Some("project-a".clone())
+        let project_b = Option.Some("project-b".clone())
+        let target_ok = Option.Some("bash:echo ok".clone())
+        let target_other = Option.Some("bash:echo other".clone())
+        let action_a = ad_action(project_a.clone(), target_ok.clone())
+        let first = ad_request(
+            lease.clone(),
+            ad_ticket("lease-s", action_a.clone(), 1u32, project_a.clone()),
+            0u64,
+            1000u64,
+        )
+        provide {
+            Approvals.Sqlite(path.clone()),
+            FakeCancellation(cell),
+            FakeAuthority(cell),
+            FakeWait(cell, path.clone()),
+            ApprovalAdmission.Live,
+        } {
+            assert ApprovalAdmission.wait(first)? is .ApprovedForSession
+        }
+        assert ad_wait_calls(cell) == 1u64
+        assert ad_int(path, "SELECT count(*) FROM blood_codemode_approval_session_grants")? == 1
+
+        // Exact same scoped action reuses the persisted grant without a wait.
+        let same = ad_request(
+            lease.clone(),
+            ad_ticket("lease-s", action_a.clone(), 2u32, project_a.clone()),
+            0u64,
+            1000u64,
+        )
+        provide {
+            Approvals.Sqlite(path.clone()),
+            FakeCancellation(cell),
+            FakeAuthority(cell),
+            FakeWait(cell, path.clone()),
+            ApprovalAdmission.Live,
+        } {
+            assert ApprovalAdmission.wait(same)? is .ApprovedForSession
+        }
+        assert ad_wait_calls(cell) == 1u64
+
+        // The same native session and target in another Project must ask again.
+        ad_set_wait(cell, "deny", .Some("other project"), .None)
+        let other_project = ad_request(
+            lease.clone(),
+            ad_ticket("lease-s", ad_action(project_b.clone(), target_ok.clone()), 3u32, project_b.clone()),
+            0u64,
+            1000u64,
+        )
+        provide {
+            Approvals.Sqlite(path.clone()),
+            FakeCancellation(cell),
+            FakeAuthority(cell),
+            FakeWait(cell, path.clone()),
+            ApprovalAdmission.Live,
+        } {
+            match ApprovalAdmission.wait(other_project)? {
+                .Denied { note } => assert note == .Some("other project"),
+                _ => assert false,
+            }
+        }
+        assert ad_wait_calls(cell) == 2u64
+        assert ad_int(path, "SELECT count(*) FROM blood_codemode_approval_session_grants")? == 1
+
+        // Another target in the same Project also needs its own decision.
+        ad_set_wait(cell, "deny", .Some("other target"), .None)
+        let other_target = ad_request(
+            lease.clone(),
+            ad_ticket(
+                "lease-s",
+                ad_action(project_a.clone(), target_other.clone()),
+                4u32,
+                project_a.clone(),
+            ),
+            0u64,
+            1000u64,
+        )
+        provide {
+            Approvals.Sqlite(path.clone()),
+            FakeCancellation(cell),
+            FakeAuthority(cell),
+            FakeWait(cell, path.clone()),
+            ApprovalAdmission.Live,
+        } {
+            match ApprovalAdmission.wait(other_target)? {
+                .Denied { note } => assert note == .Some("other target"),
+                _ => assert false,
+            }
+        }
+        assert ad_wait_calls(cell) == 3u64
+        assert ad_int(path, "SELECT count(*) FROM blood_codemode_approval_session_grants")? == 1
+
+        // Clearing the Mission's grants (a mode change or Host recovery)
+        // forces the previously granted action to ask again.
+        assert clear_approval_session_grants(path, AD_MISSION)? == 1u64
+        assert ad_int(path, "SELECT count(*) FROM blood_codemode_approval_session_grants")? == 0
+        ad_set_wait(cell, "deny", .Some("grant cleared"), .None)
+        let after_clear = ad_request(
+            lease.clone(),
+            ad_ticket("lease-s", action_a.clone(), 5u32, project_a.clone()),
+            0u64,
+            1000u64,
+        )
+        provide {
+            Approvals.Sqlite(path.clone()),
+            FakeCancellation(cell),
+            FakeAuthority(cell),
+            FakeWait(cell, path.clone()),
+            ApprovalAdmission.Live,
+        } {
+            match ApprovalAdmission.wait(after_clear)? {
+                .Denied { note } => assert note == .Some("grant cleared"),
+                _ => assert false,
+            }
+        }
+        assert ad_wait_calls(cell) == 4u64
+    }
+}
+
+test "admission reports a switched mode only after Host authority persisted it" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let temp = std.test.TempDir.with_prefix("codemode-admission-mode")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = ad_fixture(temp.path())?
+        ad_seed_run(path, "script-m1", "turn-m1")?
+        ad_seed_run(path, "script-m2", "turn-m2")?
+        ad_seed_run(path, "script-m3", "turn-m3")?
+        let cell = ad_state()
+        defer std.sync.Shared.release_mutex(move cell)
+        ad_set_wait(cell, "switch_mode", .None, .Some("accept_edits"))
+        ad_set_authority(cell, 0u64, true, .None, false)
+
+        // The receipt says mode_switched, but no Host authority persisted it.
+        let unpersisted = ad_request(
+            ad_lease("lease-m1", "script-m1", "turn-m1"),
+            ad_ticket("lease-m1", ad_action(.None, .None), 1u32, .None),
+            0u64,
+            1000u64,
+        )
+        provide {
+            Approvals.Sqlite(path.clone()),
+            FakeCancellation(cell),
+            FakeAuthority(cell),
+            FakeWait(cell, path.clone()),
+            ApprovalAdmission.Live,
+        } {
+            assert ApprovalAdmission.wait(unpersisted)? is .Interrupted
+        }
+
+        // With the Host authority persisted, admission can report the switch.
+        ad_set_authority(cell, 0u64, true, .Some("accept_edits"), false)
+        let persisted = ad_request(
+            ad_lease("lease-m2", "script-m2", "turn-m2"),
+            ad_ticket("lease-m2", ad_action(.None, .None), 1u32, .None),
+            0u64,
+            1000u64,
+        )
+        provide {
+            Approvals.Sqlite(path.clone()),
+            FakeCancellation(cell),
+            FakeAuthority(cell),
+            FakeWait(cell, path.clone()),
+            ApprovalAdmission.Live,
+        } {
+            match ApprovalAdmission.wait(persisted)? {
+                .ModeSwitched { mode } => assert mode == "accept_edits",
+                _ => assert false,
+            }
+        }
+
+        // decide_live_approval persists before recording a switch decision.
+        provide { Approvals.Sqlite(path.clone()) } {
+            assert Approvals.open_lease(ad_lease("lease-m3", "script-m3", "turn-m3"))?
+            let card = Approvals.stage(ad_ticket("lease-m3", ad_action(.None, .None), 1u32, .None))?
+            let persisted_before = ad_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${card.approval_id}'")?
+            assert persisted_before == .Some("pending")
+            ad_set_authority(cell, 0u64, true, .None, false)
+            provide { FakeAuthority(cell) } {
+                let refused = try {
+                    let _ = decide_live_approval(
+                        path,
+                        card.approval_id.clone(),
+                        ad_decision(.SwitchMode, .None, .Some("accept_edits")),
+                    )?
+                    false
+                } catch {
+                    ApprovalError.Conflict => true,
+                    ApprovalError.InvalidRequest => false,
+                    ApprovalError.NotFound => false,
+                    ApprovalError.StoreUnavailable => false,
+                }
+                assert refused
+            }
+            assert ad_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${card.approval_id}'")? == .Some("pending")
+            assert ad_opt_text(path, "SELECT name FROM sqlite_schema WHERE name='ad_mode_commits'")? is .None
+
+            ad_set_authority(cell, 0u64, true, .None, true)
+            provide { FakeAuthority(cell) } {
+                let switched = decide_live_approval(
+                    path,
+                    card.approval_id.clone(),
+                    ad_decision(.SwitchMode, .None, .Some("accept_edits")),
+                )?
+                assert switched.status is .ModeSwitched
+            }
+            assert ad_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${card.approval_id}'")? == .Some("mode_switched")
+            assert ad_opt_text(path, "SELECT switched_mode FROM codemode_pending_approvals WHERE approval_id='${card.approval_id}'")? == .Some("accept_edits")
+            assert ad_opt_text(path, "SELECT mode FROM ad_mode_commits")? == .Some("accept_edits")
+        }
+    }
+}

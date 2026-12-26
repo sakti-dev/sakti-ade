@@ -69,7 +69,7 @@ priv fn bt_request(command: str, cwd: Option<str>, timeout_ms: Option<u64>) -> R
 }
 
 test "bash: an authorized read command runs in the scoped worktree cwd" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.test.TempDir.with_prefix("sakti-bash-read")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = std.path.join(dir.path(), "worktree")
@@ -104,7 +104,7 @@ test "bash: an authorized read command runs in the scoped worktree cwd" {
 }
 
 test "bash: an approved write changes only the disposable worktree" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.test.TempDir.with_prefix("sakti-bash-write")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = std.path.join(dir.path(), "worktree")
@@ -180,7 +180,7 @@ test "bash: an approved write changes only the disposable worktree" {
 }
 
 test "bash: invalid requests, escapes, stale attempts and foreign Projects are refused" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.test.TempDir.with_prefix("sakti-bash-refuse")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = std.path.join(dir.path(), "worktree")
@@ -230,6 +230,8 @@ test "bash: invalid requests, escapes, stale attempts and foreign Projects are r
             cwd: auth.cwd.clone(),
             read_only: auth.read_only,
             timeout_ms: auth.timeout_ms,
+            root_identity: auth.root_identity.clone(),
+            cwd_identity: auth.cwd_identity.clone(),
         }
         let unknown: Result<Receipt, BashError> = provide {
             BT.Access(bt_scope(BT_ATTEMPT), root.clone(), true),
@@ -246,7 +248,7 @@ test "bash: invalid requests, escapes, stale attempts and foreign Projects are r
 }
 
 test "bash: timeout and cancellation reap the process group" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.test.TempDir.with_prefix("sakti-bash-reap")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = std.path.join(dir.path(), "worktree")
@@ -304,7 +306,7 @@ test "bash: timeout and cancellation reap the process group" {
 }
 
 test "bash: a missing sandbox fails closed without launching a host shell" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc } {
         let dir = std.test.TempDir.with_prefix("sakti-bash-closed")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = std.path.join(dir.path(), "worktree")
@@ -330,5 +332,248 @@ test "bash: a missing sandbox fails closed without launching a host shell" {
             .Ok(_) => assert false,
         }
         assert bt_read(root.clone(), "probe.txt") == "unchanged\n"
+    }
+}
+
+priv fn bt_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index].clone())
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "bash: preflight rejects a hard-linked file before launch" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("sakti-bash-hardlink")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.path.join(dir.path(), "worktree")
+        std.sys.Fs.make_dir_all(root.clone())?
+        bt_write(root.clone(), "note.txt", "unchanged\n")?
+        bt_write(dir.path(), "outside.txt", "outside\n")?
+        let linked = try {
+            let _ = std.os.link(
+                std.path.join(dir.path(), "outside.txt"),
+                std.path.join(root.clone(), "linked.txt"),
+            )?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        assert linked
+        let auth = authorize(
+            bt_scope(BT_ATTEMPT),
+            BT_PROJECT,
+            bt_mount(root.clone(), true),
+            bt_request("echo changed > linked.txt", .None, .Some(5_000u64)),
+            false,
+        )?
+        let result: Result<Receipt, BashError> = provide {
+            BT.Access(bt_scope(BT_ATTEMPT), root.clone(), true),
+            host_blood.toolkits.codemode.NoCancellation,
+            Bash.Host,
+        } {
+            try Bash.launch(auth)
+        }
+        match result {
+            .Err(error) => assert BashError.code(error) == "unavailable",
+            .Ok(_) => assert false,
+        }
+        assert bt_read(dir.path(), "outside.txt") == "outside\n"
+        assert bt_read(root.clone(), "note.txt") == "unchanged\n"
+        assert bt_read(root, "linked.txt") == "outside\n"
+    }
+}
+
+test "bash: swapped root or cwd directory identity fails closed" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("sakti-bash-swap")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.path.join(dir.path(), "worktree")
+        let sub = std.path.join(root.clone(), "sub")
+        std.sys.Fs.make_dir_all(sub.clone())?
+        bt_write(sub.clone(), "note.txt", "original\n")?
+
+        let auth = authorize(
+            bt_scope(BT_ATTEMPT),
+            BT_PROJECT,
+            bt_mount(root.clone(), true),
+            bt_request("cat note.txt", .Some("sub"), .Some(5_000u64)),
+            true,
+        )?
+        assert auth.root_identity.len() >= 16u64
+        assert auth.cwd_identity.len() >= 16u64
+
+        // Swap the root directory at the same path after authorization.
+        let old_root = std.path.join(dir.path(), "old-root")
+        std.sys.Fs.rename(root.clone(), old_root.clone())?
+        std.sys.Fs.make_dir_all(root.clone())?
+        std.sys.Fs.make_dir_all(sub.clone())?
+        bt_write(sub.clone(), "note.txt", "replaced\n")?
+        let root_swap: Result<Receipt, BashError> = provide {
+            BT.Access(bt_scope(BT_ATTEMPT), root.clone(), true),
+            host_blood.toolkits.codemode.NoCancellation,
+            Bash.Host,
+        } {
+            try Bash.launch(auth)
+        }
+        match root_swap {
+            .Err(error) => assert BashError.code(error) == "stale_attempt",
+            .Ok(_) => assert false,
+        }
+
+        // Swap only the authorized cwd below an unchanged root.
+        let auth_cwd = authorize(
+            bt_scope(BT_ATTEMPT),
+            BT_PROJECT,
+            bt_mount(root.clone(), true),
+            bt_request("cat note.txt", .Some("sub"), .Some(5_000u64)),
+            true,
+        )?
+        let old_sub = std.path.join(root.clone(), "old-sub")
+        std.sys.Fs.rename(sub.clone(), old_sub)?
+        std.sys.Fs.make_dir_all(sub.clone())?
+        bt_write(sub.clone(), "note.txt", "swapped\n")?
+        let cwd_swap: Result<Receipt, BashError> = provide {
+            BT.Access(bt_scope(BT_ATTEMPT), root.clone(), true),
+            host_blood.toolkits.codemode.NoCancellation,
+            Bash.Host,
+        } {
+            try Bash.launch(auth_cwd)
+        }
+        match cwd_swap {
+            .Err(error) => assert BashError.code(error) == "stale_attempt",
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "bash: read-only Git view runs status without importing config or hooks" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("sakti-bash-git")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let repo = std.path.join(dir.path(), "repo")
+        std.sys.Fs.make_dir_all(repo.clone())?
+        bt_git(repo.clone(), ["init", "-q", "-b", "main"])?
+        bt_write(repo.clone(), "README.md", "one\n")?
+        bt_git(repo.clone(), ["add", "README.md"])?
+        bt_git(repo.clone(), ["commit", "-qm", "initial commit"])?
+        bt_write(repo.clone(), "README.md", "one\ntwo\n")?
+        bt_git(repo.clone(), ["config", "remote.origin.url", "https://secret-token@example.com/private.git"])?
+        bt_git(repo.clone(), ["config", "core.fsmonitor", "/bin/false"])?
+        bt_write(std.path.join(repo.clone(), ".git"), "hooks/pre-commit", "#!/bin/sh\necho LEAK_HOOK\n")?
+
+        let inspect = r#"set -e
+printf 'BRANCH=%s\n' "$(git branch --show-current)"
+printf 'STATUS=%s\n' "$(git status --short)"
+if git config --get remote.origin.url >/dev/null 2>&1; then echo LEAK_REMOTE; exit 91; fi
+if git config --get core.fsmonitor >/dev/null 2>&1; then echo LEAK_FSMONITOR; exit 92; fi
+if [ -e .git/hooks/pre-commit ]; then echo LEAK_HOOK; exit 93; fi
+echo RO_VIEW_OK
+"#
+        let auth = authorize(
+            bt_scope(BT_ATTEMPT),
+            BT_PROJECT,
+            bt_mount(repo.clone(), true),
+            bt_request(inspect, .None, .Some(10_000u64)),
+            true,
+        )?
+        let result = match (provide {
+            BT.Access(bt_scope(BT_ATTEMPT), repo.clone(), true),
+            host_blood.toolkits.codemode.NoCancellation,
+            Bash.Host,
+        } {
+            try Bash.launch(auth)
+        }) {
+            .Ok(receipt) => receipt,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert result.status is .Completed
+        assert result.exit_code is .Some(0)
+        assert result.output.contains("BRANCH=main")
+        assert result.output.contains("STATUS= M README.md")
+        assert result.output.contains("RO_VIEW_OK")
+        assert !result.output.contains("LEAK_")
+
+        let mutate = r#"
+if git add README.md >/dev/null 2>&1; then echo ADD_SUCCEEDED; exit 81; fi
+if git -c user.name=X -c user.email=x@x commit -m nope >/dev/null 2>&1; then echo COMMIT_SUCCEEDED; exit 82; fi
+if git config user.name evil >/dev/null 2>&1; then echo CONFIG_SUCCEEDED; exit 83; fi
+if touch .git/pwned >/dev/null 2>&1; then echo TOUCH_SUCCEEDED; exit 84; fi
+echo RO_ENFORCED
+"#
+        let ro_auth = authorize(
+            bt_scope(BT_ATTEMPT),
+            BT_PROJECT,
+            bt_mount(repo.clone(), true),
+            bt_request(mutate, .None, .Some(10_000u64)),
+            true,
+        )?
+        let mutated = match (provide {
+            BT.Access(bt_scope(BT_ATTEMPT), repo.clone(), true),
+            host_blood.toolkits.codemode.NoCancellation,
+            Bash.Host,
+        } {
+            try Bash.launch(ro_auth)
+        }) {
+            .Ok(receipt) => receipt,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert mutated.status is .Completed
+        assert mutated.exit_code is .Some(0)
+        assert mutated.output.contains("RO_ENFORCED")
+        assert !mutated.output.contains("_SUCCEEDED")
+
+        // A linked worktree's gitdir/common-dir also exposes only the sanitized view.
+        let wt = std.path.join(dir.path(), "wt-feature")
+        bt_git(repo.clone(), ["worktree", "add", "-q", "-b", "feature/demo", wt.clone()])?
+        bt_write(wt.clone(), "README.md", "one\nworktree-edit\n")?
+        let wt_script = r#"set -e
+printf 'BRANCH=%s\n' "$(git branch --show-current)"
+printf 'STATUS=%s\n' "$(git status --short)"
+if git config --get remote.origin.url >/dev/null 2>&1; then echo LEAK_REMOTE; exit 91; fi
+if git config --get core.fsmonitor >/dev/null 2>&1; then echo LEAK_FSMONITOR; exit 92; fi
+if [ -e .git/hooks/pre-commit ]; then echo LEAK_HOOK; exit 93; fi
+echo RO_VIEW_OK
+"#
+        let wt_auth = authorize(
+            bt_scope(BT_ATTEMPT),
+            BT_PROJECT,
+            bt_mount(wt.clone(), true),
+            bt_request(wt_script, .None, .Some(10_000u64)),
+            true,
+        )?
+        let wt_result = match (provide {
+            BT.Access(bt_scope(BT_ATTEMPT), wt.clone(), true),
+            host_blood.toolkits.codemode.NoCancellation,
+            Bash.Host,
+        } {
+            try Bash.launch(wt_auth)
+        }) {
+            .Ok(receipt) => receipt,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert wt_result.status is .Completed
+        assert wt_result.exit_code is .Some(0)
+        assert wt_result.output.contains("BRANCH=feature/demo")
+        assert wt_result.output.contains("STATUS= M README.md")
+        assert wt_result.output.contains("RO_VIEW_OK")
+        assert !wt_result.output.contains("LEAK_")
     }
 }

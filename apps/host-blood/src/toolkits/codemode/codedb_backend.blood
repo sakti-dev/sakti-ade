@@ -1,0 +1,1332 @@
+namespace host_blood.toolkits.codemode
+
+// CodeDB backend over the pinned upstream scanner.
+//
+// Rust reference: `apps/host/src/toolkits/codedb/{backend,view,scope,isolation,protocol}.rs`.
+// The request service in `codedb.blood` owns mount validation and response fencing. This file
+// owns the private projection, the private scanner HOME/index lifetime, the bounded MCP session,
+// and response path rewriting. The scanner never receives the real worktree, Git metadata,
+// another Project, or the Host environment.
+//
+// The scanner path comes from Host configuration (`SAKTI_CODEDB_BIN`), never from a Worktree.
+// `CodeDbBackend.Pinned(state_root)` is the production binding. `CodeDbBackend.Controlled` is
+// for disposable fake-scanner fixtures and still validates an executable outside the worktree.
+
+pub const CODEDB_SCANNER_VERSION: str = "0.2.5866"
+pub const CODEDB_SCANNER_PROTOCOL: str = "2025-06-18"
+pub const CODEDB_QUERY_DEADLINE_NS: u64 = 12_000_000_000u64
+pub const CODEDB_SCANNER_RESPONSE_BYTES: u64 = 524_288u64
+pub const CODEDB_SCANNER_TOOL_BYTES: u64 = 131_072u64
+pub const CODEDB_INDEX_IDLE_NS: i64 = 120_000_000_000i64
+pub const CODEDB_PATH_LIST_BYTES: u64 = 2_097_152u64
+pub const CODEDB_GIT_INVENTORY_BYTES: u64 = 16_777_216u64
+pub const CODEDB_GIT_META_BYTES: u64 = 8_192u64
+pub const CODEDB_IGNORE_BYTES: u64 = 262_144u64
+
+pub fn scanner_from_env() -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var("SAKTI_CODEDB_BIN")
+}
+
+/// Production binding: resolve the pinned scanner from Host configuration and keep private
+/// index state beneath the Host data root. A missing or mistyped pin is `Unavailable`.
+pub layer CodeDbBackend.Pinned(state_root: str): CodeDbBackend needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env,
+} {
+    fn query(query: CodeDbQuery) -> str fails { CodeDbError } {
+        let .Some(program) = std.sys.Env.var("SAKTI_CODEDB_BIN") else { fail .Unavailable }
+        cb_query(query, program, state_root.clone(), true)?
+    }
+}
+
+/// Controlled binding for fake-scanner framing tests and pinned-scanner fixtures. The caller
+/// still cannot place the scanner inside the worktree or grant it the Host environment.
+pub layer CodeDbBackend.Controlled(program: str, state_root: str): CodeDbBackend needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env,
+} {
+    fn query(query: CodeDbQuery) -> str fails { CodeDbError } {
+        cb_query(query, program.clone(), state_root.clone(), false)?
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Query pipeline
+// ---------------------------------------------------------------------------------------------
+
+priv fn cb_query(
+    query: CodeDbQuery,
+    program: str,
+    state_root: str,
+    pinned: bool,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { CodeDbError } {
+    let started = std.sys.Clock.now()
+    let deadline = started + CODEDB_QUERY_DEADLINE_NS
+    let root = std.path.resolve(query.worktree_root.clone()) catch { _ => fail .Forbidden }
+    if root != query.worktree_root || query.worktree_root.is_empty() { fail .Forbidden }
+    let root_stat = std.sys.Fs.lstat(root.clone()) catch { _ => fail .Forbidden }
+    if root_stat.kind != .Dir { fail .Forbidden }
+    cb_validate_scanner(program.clone(), pinned, root.clone())?
+
+    let state = std.path.resolve(state_root.clone()) catch { _ => fail .Unavailable }
+    if state != state_root || state.is_empty() || !cb_safe_directory(state.clone()) {
+        fail .Unavailable
+    }
+    let tools = std.path.join(state.clone(), "tools")
+    cb_ensure_private_dir(tools.clone())?
+    let cache = std.path.join(tools, "codedb")
+    cb_ensure_private_dir(cache.clone())?
+
+    let key = cb_cache_key(query.worktree_root.clone(), query.pinned_commit.clone())
+    let key_dir = std.path.join(cache.clone(), key.clone())
+    let lock_path = std.path.join(cache.clone(), "${key}.lock")
+    let lock_fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(lock_path.clone()),
+        .ReadWriteCreateNoFollow,
+        0o600u32,
+    ) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail .Busy,
+        _ => fail .Unavailable,
+    }
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    let lock_stat = std.sys.Fs.stat_fd(lock_fd) catch { _ => fail .Unavailable }
+    if lock_stat.kind != .File || lock_stat.nlink != 1u64 || (lock_stat.mode & 0o077u16) != 0u16 {
+        fail .Forbidden
+    }
+    std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail .Busy,
+        _ => fail .Unavailable,
+    }
+
+    let now_wall = std.time.wall_ns()
+    cb_prune_cache(cache.clone(), key.clone(), now_wall)
+    let projection = cb_capture(query.clone(), cache.clone(), key.clone(), deadline)?
+    let reuse = cb_cached(key_dir.clone(), query.stamp.clone(), projection.digest.clone(), now_wall)
+    let source = std.path.join(key_dir.clone(), "source")
+    let home = std.path.join(key_dir.clone(), "home")
+    if !reuse {
+        std.sys.Fs.remove_tree(key_dir.clone()) catch { _ => fail .Unavailable }
+        cb_ensure_private_dir(key_dir.clone())?
+        cb_ensure_private_dir(source.clone())?
+        cb_ensure_private_dir(home.clone())?
+        std.sys.write_text(std.path.join(home.clone(), "config"), "max_versions = 1\n") catch {
+            _ => fail .Unavailable,
+        }
+        for file in projection.files.view_of() {
+            let target = std.path.join(source.clone(), file.path.clone())
+            let parent = std.path.parent(target.clone()) catch { _ => fail .Forbidden }
+            std.sys.Fs.make_dir_all(parent) catch { _ => fail .Unavailable }
+            std.sys.Fs.write_atomic(target, file.bytes.view_of()) catch { _ => fail .Unavailable }
+        }
+    }
+    cb_write_marker(key_dir.clone(), query.stamp.clone(), projection.digest.clone(), now_wall)?
+
+    let child = cb_spawn_scanner(program.clone(), source.clone(), home.clone(), pinned, deadline)?
+    defer std.sys.IoChild.abort(move child)
+    let wire = CbWire {
+        pending: std.bytes.Bytes.new(),
+        seq: 0u64,
+        deadline: deadline,
+    }
+    cb_initialize(mut child, mut wire, projection.empty)?
+    let text = cb_call_tool(
+        mut child,
+        mut wire,
+        query.operation.clone(),
+        query.args_json.clone(),
+    )?
+    let rewritten = if pinned {
+        cb_rewrite(text, "/projection", "/scanner-state")
+    } else {
+        cb_rewrite(text, source.clone(), key_dir.clone())
+    }
+    // Recheck the complete visible set before releasing even a non-path answer.
+    let after = cb_capture(query.clone(), cache.clone(), key.clone(), deadline)?
+    if after.digest != projection.digest { fail .Stale }
+    // MCP text can start with a count. Preserve it as text for Code Mode,
+    // whose value bridge expects one complete JSON value.
+    "{\"text\":${std.json.encode(rewritten)}}"
+}
+
+priv fn cb_cache_key(tree: str, commit: Option<str>) -> str {
+    let material = match commit {
+        .Some(value) => "${tree}|${value}",
+        .None => "${tree}|",
+    }
+    cb_blake3_hex(std.bytes.of_str(material).view_of())
+}
+
+priv fn cb_blake3_hex(bytes: [u8]) -> str {
+    cb_hex32(std.hash.blake3(bytes))
+}
+
+priv fn cb_hex32(bytes: [u8; 32]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for byte in bytes {
+        std.text.push_scalar(mut out, digits.byte((byte / 16u8).to_u64()).to_u32())
+        std.text.push_scalar(mut out, digits.byte((byte % 16u8).to_u64()).to_u32())
+    }
+    out
+}
+
+priv fn cb_rewrite(text: str, source: str, private: str) -> str {
+    let first = text.replace(source, ".")
+    first.replace(private, "[private]")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Private state and marker
+// ---------------------------------------------------------------------------------------------
+
+priv fn cb_split_path(path: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if !part.is_empty() { parts.push(part.clone()) }
+    }
+    parts
+}
+
+priv fn cb_under(root: str, path: str) -> bool {
+    if path.len() <= root.len() || !path.starts_with(root) { return false }
+    if root.ends_with("/") { return true }
+    path.byte(root.len()) == 47u8
+}
+
+priv fn cb_path_within(root: str, path: str) -> bool {
+    if path == root { return true }
+    cb_under(root, path)
+}
+
+priv fn cb_safe_directory(path: str) -> bool needs { std.sys.Fs } {
+    if !std.path.is_abs(path.clone()) { return false }
+    let resolved = std.path.resolve(path.clone()) catch { _ => return false }
+    if resolved != path { return false }
+    let parts = cb_split_path(path.clone())
+    if parts.is_empty() { return false }
+    let current = "/"
+    let count = parts.len()
+    for index in 0..count {
+        let part = parts[index]
+        if index == 0u64 {
+            current = "/${part}"
+        } else {
+            current = "${current}/${part}"
+        }
+        let stat = std.sys.Fs.lstat(current.clone()) catch { _ => return false }
+        if stat.kind != .Dir { return false }
+        let private = (stat.mode & 0o022u16) == 0u16
+        let sticky_ancestor = index + 1u64 < count && (stat.mode & 0o1000u16) != 0u16
+        if !private && !sticky_ancestor { return false }
+    }
+    true
+}
+
+priv fn cb_ensure_private_dir(path: str) -> () needs { std.sys.Fs } fails { CodeDbError } {
+    match try std.sys.Fs.lstat(path.clone()) {
+        .Ok(stat) => {
+            if stat.kind != .Dir || (stat.mode & 0o077u16) != 0u16
+                || !cb_safe_directory(path.clone())
+            {
+                fail .Forbidden
+            }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            let parent = std.path.parent(path.clone()) catch { _ => fail .Forbidden }
+            if !cb_safe_directory(parent.clone()) {
+                match try std.sys.Fs.lstat(parent.clone()) {
+                    .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+                        std.sys.Fs.make_dir_all(parent.clone()) catch { _ => fail .Unavailable }
+                    },
+                    _ => fail .Forbidden,
+                }
+            }
+            if !cb_safe_directory(parent) { fail .Forbidden }
+            std.sys.Fs.create_dir_mode(path.clone(), 0o700u32) catch { _ => fail .Unavailable }
+            let stat = std.sys.Fs.lstat(path.clone()) catch { _ => fail .Unavailable }
+            if stat.kind != .Dir || (stat.mode & 0o077u16) != 0u16 { fail .Forbidden }
+        },
+        .Err(_) => fail .Unavailable,
+    }
+    ()
+}
+
+priv fn cb_make_scratch(base: str, label: str) -> str needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock,
+} fails { CodeDbError } {
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    loop (attempt: u64 = 0) {
+        if attempt == 8u64 { fail .Unavailable }
+        let dir = std.path.join(base.clone(), "${label}-${pid}-${now}-${attempt}")
+        let made = try {
+            std.sys.Fs.create_dir_mode(dir.clone(), 0o700u32)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if made { return dir }
+        continue(attempt + 1u64)
+    }
+}
+
+priv fn cb_prune_cache(cache: str, current_key: str, now_wall: i64) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(cache.clone()) catch { _ => return }
+    for entry in entries.view_of() {
+        if entry.kind != .Dir || entry.name == current_key { continue }
+        let dir = std.path.join(cache.clone(), entry.name.clone())
+        let marker = std.path.join(dir.clone(), "marker")
+        let stale = match try std.sys.Fs.lstat(marker.clone()) {
+            .Ok(stat) => {
+                if stat.kind != .File || stat.nlink != 1u64 || stat.len > 4096u64 {
+                    true
+                } else {
+                    let bytes = std.sys.Fs.read_regular_bounded_nofollow(marker, 4097u64) catch {
+                        _ => continue,
+                    }
+                    if bytes.len() > 4096u64 {
+                        true
+                    } else {
+                        let text = std.text.from_utf8_slice(bytes.view_of()) catch { _ => "" }
+                        if text.is_empty() {
+                            true
+                        } else {
+                            let lines = text.split("\n")
+                            if lines.len() < 3u64 {
+                                true
+                            } else {
+                                let wall = std.num.parse_i64(lines[2u64].clone()) catch { _ => -1i64 }
+                                wall < 0i64 || now_wall < wall
+                                    || now_wall - wall > CODEDB_INDEX_IDLE_NS
+                            }
+                        }
+                    }
+                }
+            },
+            .Err(_) => true,
+        }
+        if stale {
+            std.sys.Fs.remove_tree(dir) catch { _ => () }
+        }
+    }
+}
+
+priv fn cb_cached(
+    key_dir: str,
+    stamp: str,
+    digest: str,
+    now_wall: i64,
+) -> bool needs { std.sys.Fs } {
+    let marker = std.path.join(key_dir.clone(), "marker")
+    let stat = match try std.sys.Fs.lstat(marker.clone()) {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    if stat.kind != .File || stat.nlink != 1u64 || stat.len > 4096u64 { return false }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(marker.clone(), 4097u64) catch {
+        _ => return false,
+    }
+    if bytes.len() > 4096u64 { return false }
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch { _ => return false }
+    let lines = text.split("\n")
+    if lines.len() < 3u64 { return false }
+    if lines[0u64] != stamp || lines[1u64] != digest { return false }
+    let cached_wall = std.num.parse_i64(lines[2u64].clone()) catch { _ => return false }
+    if now_wall < cached_wall || now_wall - cached_wall > CODEDB_INDEX_IDLE_NS { return false }
+    let source = std.path.join(key_dir.clone(), "source")
+    let home = std.path.join(key_dir.clone(), "home")
+    let source_stat = std.sys.Fs.lstat(source.clone()) catch { _ => return false }
+    let home_stat = std.sys.Fs.lstat(home.clone()) catch { _ => return false }
+    if source_stat.kind != .Dir || (source_stat.mode & 0o077u16) != 0u16 { return false }
+    if home_stat.kind != .Dir || (home_stat.mode & 0o077u16) != 0u16 { return false }
+    let config = std.path.join(home, "config")
+    let config_stat = std.sys.Fs.lstat(config) catch { _ => return false }
+    config_stat.kind == .File
+}
+
+priv fn cb_write_marker(
+    key_dir: str,
+    stamp: str,
+    digest: str,
+    now_wall: i64,
+) -> () needs { std.sys.Fs } fails { CodeDbError } {
+    let marker = std.path.join(key_dir, "marker")
+    let text = "${stamp}\n${digest}\n${now_wall}\n"
+    std.sys.Fs.write_atomic(marker, std.bytes.of_str(text).view_of()) catch { _ => fail .Unavailable }
+    ()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scanner executable validation
+// ---------------------------------------------------------------------------------------------
+
+priv fn cb_validate_scanner(
+    program: str,
+    pinned: bool,
+    tree: str,
+) -> () needs { std.sys.Fs } fails { CodeDbError } {
+    if program.is_empty() || !std.path.is_abs(program.clone()) { fail .Unavailable }
+    if cb_path_within(tree.clone(), program.clone()) { fail .Unavailable }
+    if pinned && !program.starts_with("/nix/store/") { fail .Unavailable }
+    let resolved = std.path.resolve(program.clone()) catch { _ => fail .Unavailable }
+    if resolved != program { fail .Unavailable }
+    let stat = std.sys.Fs.lstat(program.clone()) catch { _ => fail .Unavailable }
+    if stat.kind != .File || (stat.mode & 0o111u16) == 0u16 { fail .Unavailable }
+    if pinned {
+        if (stat.mode & 0o222u16) != 0u16 { fail .Unavailable }
+    } else {
+        if (stat.mode & 0o6022u16) != 0u16 { fail .Unavailable }
+        if stat.nlink != 1u64 { fail .Unavailable }
+    }
+    let parent = std.path.parent(program.clone()) catch { _ => fail .Unavailable }
+    if !cb_safe_directory(parent) { fail .Unavailable }
+    ()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Projection capture
+// ---------------------------------------------------------------------------------------------
+
+priv struct CbFile {
+    pub path: str,
+    pub bytes: Vec<u8>,
+}
+
+priv struct CbProjection {
+    pub digest: str,
+    pub files: Vec<CbFile>,
+    pub empty: bool,
+}
+
+priv struct CbEntry {
+    pub path: str,
+    pub oid: str,
+    pub size: u64,
+}
+
+priv fn cb_capture(
+    query: CodeDbQuery,
+    cache: str,
+    key: str,
+    deadline: u64,
+) -> CbProjection needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { CodeDbError } {
+    match query.pinned_commit.clone() {
+        .Some(commit) => cb_capture_pinned(query, commit, deadline)?,
+        .None => cb_capture_live(query, cache, key, deadline)?,
+    }
+}
+
+priv fn cb_capture_live(
+    query: CodeDbQuery,
+    cache: str,
+    key: str,
+    deadline: u64,
+) -> CbProjection needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { CodeDbError } {
+    let root = query.worktree_root.clone()
+    let work = cb_make_scratch(cache.clone(), "work-${key}")?
+    defer std.sys.Fs.remove_tree(work.clone()) catch { _ => () }
+    let git_dir = std.path.join(work.clone(), "git")
+    std.sys.Fs.make_dir_all(std.path.join(git_dir.clone(), "objects")) catch { _ => fail .Unavailable }
+    std.sys.Fs.make_dir_all(std.path.join(git_dir.clone(), "refs")) catch { _ => fail .Unavailable }
+    std.sys.Fs.make_dir_all(std.path.join(git_dir.clone(), "info")) catch { _ => fail .Unavailable }
+    std.sys.write_text(std.path.join(git_dir.clone(), "HEAD"), "ref: refs/heads/empty\n") catch {
+        _ => fail .Unavailable,
+    }
+    let excludes = cb_read_excludes(query.clone())?
+    std.sys.Fs.write_atomic(
+        std.path.join(git_dir.clone(), "info/exclude"),
+        excludes.view_of(),
+    ) catch { _ => fail .Unavailable }
+
+    let candidates = cb_git_paths(
+        root.clone(),
+        git_dir.clone(),
+        query.common_dir.clone(),
+        .None,
+        deadline,
+    )?
+    let visible = cb_apply_codedbignore(
+        query.clone(),
+        root.clone(),
+        git_dir.clone(),
+        work.clone(),
+        candidates,
+        deadline,
+    )?
+
+    let hash = std.hash.Blake3.new()
+    let files: Vec<CbFile> = []
+    let total = 0u64
+    let ordinal = 0u64
+    for raw in visible.view_of() {
+        if ordinal > CODEDB_MAX_FILES { fail .Unavailable }
+        ordinal += 1u64
+        let path = raw.clone()
+        if !cb_allowed_view_path(path.clone()) { continue }
+        if cb_is_cache(root.clone(), path.clone())? { continue }
+        let stat = match cb_stat_beneath(root.clone(), path.clone())? {
+            .Some(value) => value,
+            .None => continue,
+        }
+        if stat.kind != .File || stat.nlink != 1u64 || stat.len > CODEDB_MAX_FILE_BYTES {
+            continue
+        }
+        let total_next = total + stat.len
+        if total_next > CODEDB_TOTAL_BYTES { fail .Unavailable }
+        total = total_next
+        let bytes = cb_read_beneath(root.clone(), path.clone(), stat.clone())?
+        let data = bytes.view_of()
+        let binary = false
+        for byte in data {
+            if byte == 0u8 {
+                binary = true
+                break
+            }
+        }
+        if binary { continue }
+        let path_bytes = std.bytes.of_str(path.clone())
+        std.hash.Blake3.update(mut hash, path_bytes.view_of())
+        std.hash.Blake3.update(mut hash, [0u8])
+        let meta = "${stat.dev}:${stat.inode}:${stat.inode_hi}:${stat.len}\n"
+        let meta_bytes = std.bytes.of_str(meta)
+        std.hash.Blake3.update(mut hash, meta_bytes.view_of())
+        std.hash.Blake3.update(mut hash, data)
+        files.push(CbFile { path: path.clone(), bytes: bytes.into_vec() })
+    }
+    let digest = cb_hex32(std.hash.Blake3.finish(hash))
+    let empty = files.is_empty()
+    CbProjection { digest: digest, files: files, empty: empty }
+}
+
+priv fn cb_read_excludes(query: CodeDbQuery) -> Vec<u8> needs { std.sys.Fs } fails { CodeDbError } {
+    let info = std.path.join(query.common_dir.clone(), "info")
+    match try std.sys.Fs.lstat(info.clone()) {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return [],
+        .Err(_) => fail .Forbidden,
+        .Ok(stat) => {
+            if stat.kind != .Dir || !cb_safe_directory(info.clone()) { fail .Forbidden }
+        },
+    }
+    let file = std.path.join(info, "exclude")
+    match try std.sys.Fs.lstat(file.clone()) {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return [],
+        .Err(_) => fail .Forbidden,
+        .Ok(stat) => {
+            if stat.kind != .File || stat.nlink != 1u64 || stat.len > CODEDB_IGNORE_BYTES {
+                fail .Forbidden
+            }
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, CODEDB_IGNORE_BYTES + 1u64) catch {
+                _ => fail .Forbidden,
+            }
+            if bytes.len() > CODEDB_IGNORE_BYTES { fail .Forbidden }
+            return bytes.into_vec()
+        },
+    }
+    []
+}
+
+priv fn cb_git_paths(
+    root: str,
+    git_dir: str,
+    common_dir: str,
+    extra: Option<str>,
+    deadline: u64,
+) -> Vec<str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { CodeDbError } {
+    let _ = common_dir
+    let .Some(program) = cb_git_program() else { fail .Unavailable }
+    let args: Vec<str> = ["ls-files", "--full-name", "--others", "-z"]
+    match extra {
+        .Some(path) => {
+            args.push("--exclude-from")
+            args.push(path.clone())
+        },
+        .None => args.push("--exclude-standard"),
+    }
+    args.push("--")
+    let env = cb_git_env()
+    env.push("GIT_DIR=${git_dir}")
+    env.push("GIT_WORK_TREE=${root}")
+    let out = cb_run_git_raw(program, root, args, env, CODEDB_PATH_LIST_BYTES + 1u64, deadline)?
+    if !out.stderr.is_empty() { fail .Forbidden }
+    if out.truncated || out.stdout.len() > CODEDB_PATH_LIST_BYTES { fail .Unavailable }
+    let ok = match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    if !ok { fail .Cold }
+    let raw = out.stdout.view_of()
+    if !raw.is_empty() && raw[raw.len() - 1u64] != 0u8 { fail .Cold }
+    let paths: Vec<str> = []
+    let offset = 0u64
+    while offset < raw.len() {
+        let end = match cb_find_byte(raw[offset..raw.len()], 0u8) {
+            .Some(index) => offset + index,
+            .None => raw.len(),
+        }
+        if end > offset {
+            let text = std.text.from_utf8_slice(raw[offset..end]) catch { _ => "" }
+            if !text.is_empty() { paths.push(text) }
+        }
+        offset = end + 1u64
+    }
+    paths
+}
+
+priv fn cb_apply_codedbignore(
+    query: CodeDbQuery,
+    root: str,
+    git_dir: str,
+    work: str,
+    candidates: Vec<str>,
+    deadline: u64,
+) -> Vec<str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { CodeDbError } {
+    let _ = query
+    let ignore = std.path.join(root.clone(), ".codedbignore")
+    let stat = match try std.sys.Fs.lstat(ignore.clone()) {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return candidates.clone(),
+        .Err(_) => fail .Forbidden,
+        .Ok(value) => value,
+    }
+    if stat.kind == .Symlink { return candidates.clone() }
+    if stat.kind != .File || stat.nlink != 1u64 || stat.len > CODEDB_IGNORE_BYTES {
+        fail .Forbidden
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(ignore, CODEDB_IGNORE_BYTES + 1u64) catch {
+        _ => fail .Forbidden,
+    }
+    if bytes.len() > CODEDB_IGNORE_BYTES { fail .Forbidden }
+    for byte in bytes.view_of() {
+        if byte == 0u8 { fail .Forbidden }
+    }
+    let extra = std.path.join(work, "excludes")
+    std.sys.Fs.write_atomic(extra.clone(), bytes.view_of()) catch { _ => fail .Unavailable }
+    let filtered = cb_git_paths(root, git_dir, query.common_dir, .Some(extra), deadline)?
+    let keep: Map<str, bool> = Map.new()
+    for path in filtered.view_of() {
+        keep.insert(path.clone(), true)
+    }
+    let out: Vec<str> = []
+    for path in candidates.view_of() {
+        if keep.contains(path.clone()) { out.push(path.clone()) }
+    }
+    out
+}
+
+priv fn cb_capture_pinned(
+    query: CodeDbQuery,
+    commit: str,
+    deadline: u64,
+) -> CbProjection needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { CodeDbError } {
+    if !cb_full_oid(commit.clone()) { fail .Forbidden }
+    let .Some(program) = cb_git_program() else { fail .Unavailable }
+    let root = query.worktree_root.clone()
+    let args: Vec<str> = ["ls-tree", "-l", "-z", "-r", commit.clone(), "--"]
+    let env = cb_git_env()
+    let out = cb_run_git_raw(program.clone(), root.clone(), args, env.clone(), CODEDB_GIT_INVENTORY_BYTES, deadline)?
+    if out.truncated || out.stdout.len() > CODEDB_GIT_INVENTORY_BYTES { fail .Unavailable }
+    let ok = match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    if !ok { fail .Unavailable }
+
+    let entries: Vec<CbEntry> = []
+    let raw_entries = 0u64
+    let raw = out.stdout.view_of()
+    let offset = 0u64
+    while offset < raw.len() {
+        let end = match cb_find_byte(raw[offset..raw.len()], 0u8) {
+            .Some(index) => offset + index,
+            .None => raw.len(),
+        }
+        let row = raw[offset..end]
+        offset = end + 1u64
+        if row.is_empty() { continue }
+        raw_entries += 1u64
+        if raw_entries > CODEDB_MAX_FILES { fail .Unavailable }
+        let tab = match cb_find_byte(row, 9u8) {
+            .Some(index) => index,
+            .None => fail .Unavailable,
+        }
+        let meta = std.text.from_utf8_slice(row[0..tab]) catch { _ => fail .Unavailable }
+        let fields = cb_whitespace_fields(meta.clone())
+        if fields.len() < 3u64 { fail .Unavailable }
+        let mode = fields[0u64].clone()
+        let oid = fields[2u64].clone()
+        if !cb_full_oid(oid.clone()) { fail .Unavailable }
+        let name = std.text.from_utf8_slice(row[tab + 1u64..row.len()]) catch { _ => fail .Unavailable }
+        if !cb_relative_name_ok(name.clone()) { fail .Unavailable }
+        let kind_file = mode == "100644" || mode == "100755"
+        if !kind_file { continue }
+        let size = if fields.len() >= 4u64 {
+            std.num.parse_u64(fields[3u64].clone()) catch { _ => fail .Unavailable }
+        } else {
+            fail .Unavailable
+        }
+        entries.push(CbEntry { path: name.clone(), oid: oid.clone(), size: size })
+    }
+    let hash = std.hash.Blake3.new()
+    let files: Vec<CbFile> = []
+    let total = 0u64
+    for entry in entries.view_of() {
+        if !cb_allowed_view_path(entry.path.clone()) { continue }
+        if !cb_evidence_path(entry.path.clone()) { continue }
+        if entry.size > CODEDB_MAX_FILE_BYTES { continue }
+        let total_next = total + entry.size
+        if total_next > CODEDB_TOTAL_BYTES { fail .Unavailable }
+        total = total_next
+        let blob_args: Vec<str> = ["cat-file", "blob", entry.oid.clone()]
+        let blob = cb_run_git_raw(
+            program.clone(),
+            root.clone(),
+            blob_args,
+            env.clone(),
+            entry.size + 1u64,
+            deadline,
+        )?
+        if blob.truncated || blob.stdout.len() != entry.size { fail .Unavailable }
+        let bok = match blob.status {
+            .Code { code } => code == 0u8,
+            _ => false,
+        }
+        if !bok { fail .Unavailable }
+        let data = blob.stdout.view_of()
+        let text = std.text.from_utf8_slice(data) catch { _ => continue }
+        if !cb_safe_text(text.clone()) { continue }
+        let path_bytes = std.bytes.of_str(entry.path.clone())
+        std.hash.Blake3.update(mut hash, path_bytes.view_of())
+        std.hash.Blake3.update(mut hash, [0u8])
+        let meta = "${entry.oid}:${entry.size}\n"
+        let meta_bytes = std.bytes.of_str(meta)
+        std.hash.Blake3.update(mut hash, meta_bytes.view_of())
+        std.hash.Blake3.update(mut hash, data)
+        files.push(CbFile { path: entry.path.clone(), bytes: blob.stdout.clone() })
+    }
+    let digest = cb_hex32(std.hash.Blake3.finish(hash))
+    let empty = files.is_empty()
+    CbProjection { digest: digest, files: files, empty: empty }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Projection rules and safe reads
+// ---------------------------------------------------------------------------------------------
+
+priv fn cb_find_byte(bytes: [u8], value: u8) -> Option<u64> {
+    let index = 0u64
+    while index < bytes.len() {
+        if bytes[index] == value { return .Some(index) }
+        index += 1u64
+    }
+    .None
+}
+
+priv fn cb_whitespace_fields(text: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    let current = ""
+    for byte in std.bytes.of_str(text).view_of() {
+        let space = byte == 32u8 || (byte >= 9u8 && byte <= 13u8)
+        if space {
+            if !current.is_empty() {
+                fields.push(current.clone())
+                current = ""
+            }
+        } else {
+            std.text.push_scalar(mut current, byte.to_u32())
+        }
+    }
+    if !current.is_empty() { fields.push(current) }
+    fields
+}
+
+priv fn cb_full_oid(value: str) -> bool {
+    let n = value.len()
+    if n != 40u64 && n != 64u64 { return false }
+    for index in 0..n {
+        let byte = value.byte(index)
+        let digit = byte >= 48u8 && byte <= 57u8
+        let lower = byte >= 97u8 && byte <= 102u8
+        let upper = byte >= 65u8 && byte <= 70u8
+        if !digit && !lower && !upper { return false }
+    }
+    true
+}
+
+priv fn cb_relative_name_ok(name: str) -> bool {
+    if name.is_empty() || name.starts_with("/") || name.contains("\\") || name.contains(":") {
+        return false
+    }
+    if name.contains("\0") { return false }
+    for byte in std.bytes.of_str(name.clone()).view_of() {
+        if byte < 32u8 || byte == 127u8 { return false }
+    }
+    for part in name.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn cb_allowed_view_path(path: str) -> bool {
+    if path.is_empty() || path.len() > CODEDB_MAX_PATH_BYTES { return false }
+    if path.contains("\\") || path.contains(":") || path.contains("\0") { return false }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." || part == ".git"
+            || part == ".gitattributes" || part == ".gitignore" || part == ".gitmodules"
+            || part == "codedb.snapshot" || part == ".sakti" || part == "CACHEDIR.TAG"
+            || part.starts_with(".codedb") || part.starts_with(".env")
+        {
+            return false
+        }
+    }
+    let parts = path.split("/")
+    if parts.len() > 64u64 { return false }
+    for byte in std.bytes.of_str(path.clone()).view_of() {
+        if byte < 32u8 || byte == 127u8 { return false }
+    }
+    true
+}
+
+priv fn cb_ascii_lower(text: str) -> str {
+    let out = ""
+    for byte in std.bytes.of_str(text).view_of() {
+        let lowered = if byte >= 65u8 && byte <= 90u8 { byte + 32u8 } else { byte }
+        std.text.push_scalar(mut out, lowered.to_u32())
+    }
+    out
+}
+
+priv fn cb_safe_text(text: str) -> bool {
+    let lower = cb_ascii_lower(text)
+    if lower.contains("\0") { return false }
+    let banned: Vec<str> = [
+        "-----begin ",
+        "authorization:",
+        "bearer ",
+        "api_key=",
+        "api_key:",
+        "password=",
+        "token=",
+        "sk-proj-",
+        "ghp_",
+        "file://",
+        "private_key=",
+    ]
+    for marker in banned.view_of() {
+        if lower.contains(marker.clone()) { return false }
+    }
+    let token = ""
+    for byte in std.bytes.of_str(lower).view_of() {
+        let space = byte == 32u8 || (byte >= 9u8 && byte <= 13u8)
+        if space {
+            if token.contains("://") && token.contains("@") { return false }
+            token = ""
+        } else {
+            std.text.push_scalar(mut token, byte.to_u32())
+        }
+    }
+    if token.contains("://") && token.contains("@") { return false }
+    true
+}
+
+priv fn cb_ext_of(part: str) -> str {
+    let last = -1i64
+    let index = 0u64
+    for byte in std.bytes.of_str(part.clone()).view_of() {
+        if byte == 46u8 { last = index.to_i64() }
+        index += 1u64
+    }
+    if last < 0i64 { return "" }
+    let start = last.to_u64() + 1u64
+    if start >= part.len() { return "" }
+    part[start..part.len()].clone()
+}
+
+priv fn cb_evidence_path(path: str) -> bool {
+    if path.len() > 512u64 || path.contains("\\") || path.contains(":") || path.contains("\0") {
+        return false
+    }
+    for byte in std.bytes.of_str(path.clone()).view_of() {
+        if byte < 32u8 || byte == 127u8 { return false }
+    }
+    if !cb_safe_text(path.clone()) { return false }
+    let lower = cb_ascii_lower(path)
+    for part in lower.split("/") {
+        if part.is_empty() || part.trim() != part || part.starts_with(".")
+            || part.starts_with("~") || part.starts_with("id_") || part.starts_with("auth.")
+        {
+            return false
+        }
+        let ext = cb_ext_of(part.clone())
+        let config = (ext == "ini" || ext == "cfg" || ext == "conf" || ext == "json"
+            || ext == "jsonc" || ext == "toml" || ext == "yaml" || ext == "yml"
+            || ext == "properties")
+            && (part.starts_with("config.") || part.starts_with("settings.")
+                || part.starts_with("appsettings.") || part.contains(".local."))
+        if config { return false }
+        let markers: Vec<str> = [
+            "secret", "credential", "password", "token", "api_key", "api-key", "apikey",
+            "private_key",
+        ]
+        for marker in markers.view_of() {
+            if part.contains(marker.clone()) { return false }
+        }
+        if part == "config" || part == "passwd" || part == "kubeconfig" { return false }
+        let banned_ext: Vec<str> = [
+            "env", "tfstate", "pem", "der", "key", "p8", "p12", "pfx", "kdbx", "jks",
+            "crt", "cer", "sqlite", "sqlite3", "db",
+        ]
+        for bad in banned_ext.view_of() {
+            if ext == bad { return false }
+        }
+    }
+    true
+}
+
+priv fn cb_stat_beneath(root: str, rel: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { CodeDbError } {
+    let parts = rel.split("/")
+    if parts.is_empty() { return .None }
+    let current = root.clone()
+    let count = parts.len()
+    for index in 0..count {
+        current = std.path.join(current, parts[index].clone())
+        let stat = match try std.sys.Fs.lstat(current.clone()) {
+            .Ok(value) => value,
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => return .None,
+            .Err(std.sys.IoError { kind: .Invalid, .. }) => return .None,
+            .Err(_) => fail .Stale,
+        }
+        if index + 1u64 < count {
+            if stat.kind != .Dir { return .None }
+        } else {
+            return .Some(stat)
+        }
+    }
+    .None
+}
+
+priv fn cb_read_beneath(
+    root: str,
+    rel: str,
+    before: std.sys.Stat,
+) -> std.bytes.Bytes needs { std.sys.Fs } fails { CodeDbError } {
+    let full = std.path.join(root, rel)
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(full.clone(), before.len + 1u64) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail .Stale,
+        std.sys.IoError { kind: .Invalid, .. } => fail .Stale,
+        _ => fail .Unavailable,
+    }
+    if bytes.len() != before.len { fail .Stale }
+    let after = match try std.sys.Fs.lstat(full) {
+        .Ok(value) => value,
+        .Err(_) => fail .Stale,
+    }
+    if after.kind != .File || after.dev != before.dev || after.inode != before.inode
+        || after.inode_hi != before.inode_hi || after.len != before.len
+    {
+        fail .Stale
+    }
+    bytes
+}
+
+priv fn cb_is_cache(root: str, rel: str) -> bool needs { std.sys.Fs } fails { CodeDbError } {
+    let parts = rel.split("/")
+    if parts.is_empty() { return false }
+    let n = parts.len()
+    let k = n - 1u64
+    loop {
+        let prefix = ""
+        let i = 0u64
+        while i < k {
+            if i > 0u64 { prefix = "${prefix}/" }
+            prefix = "${prefix}${parts[i].clone()}"
+            i += 1u64
+        }
+        let tag = if prefix.is_empty() {
+            std.path.join(root.clone(), "CACHEDIR.TAG")
+        } else {
+            std.path.join(std.path.join(root.clone(), prefix.clone()), "CACHEDIR.TAG")
+        }
+        match try std.sys.Fs.lstat(tag) {
+            .Ok(stat) => {
+                if stat.kind != .Symlink { return true }
+            },
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+            .Err(_) => fail .Stale,
+        }
+        if k == 0u64 { break }
+        k -= 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Git plumbing for projection and pin materialization
+// ---------------------------------------------------------------------------------------------
+
+priv fn cb_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? return .None
+    for dir in std.path.split_paths(path) {
+        if std.path.is_abs(dir) {
+            let candidate = std.path.join(dir, "git")
+            let resolved = std.path.resolve(candidate) ?? continue
+            let stat = std.sys.Fs.lstat(resolved.clone()) ?? continue
+            if stat.kind is .File { return .Some(resolved) }
+        }
+    }
+    .None
+}
+
+priv fn cb_git_env() -> Vec<str> {
+    let env: Vec<str> = []
+    env.push("LC_ALL=C")
+    env.push("PATH=/dev/null")
+    env.push("GIT_EXEC_PATH=/dev/null")
+    env.push("GIT_CONFIG_NOSYSTEM=1")
+    env.push("GIT_CONFIG_GLOBAL=/dev/null")
+    env.push("GIT_ATTR_NOSYSTEM=1")
+    env.push("GIT_OPTIONAL_LOCKS=0")
+    env.push("GIT_ALLOW_PROTOCOL=")
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("GIT_NO_LAZY_FETCH=1")
+    env.push("GIT_NO_REPLACE_OBJECTS=1")
+    env
+}
+
+priv fn cb_git_guards(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "--no-lazy-fetch")
+    std.sys.arg(mut cmd, "--no-replace-objects")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.excludesFile=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.quotePath=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.allow=never")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "maintenance.auto=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "gc.auto=0")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "submodule.recurse=false")
+    std.sys.arg(mut cmd, "--literal-pathspecs")
+}
+
+priv fn cb_run_git_raw(
+    program: str,
+    where: str,
+    args: Vec<str>,
+    env: Vec<str>,
+    limit: u64,
+    deadline: u64,
+) -> std.sys.BytesOutput needs { std.sys.Process, std.sys.Clock } fails { CodeDbError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail .Timeout }
+    let cmd = std.sys.command(program)
+    cb_git_guards(mut cmd)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, where)
+    for arg in args.view_of() { std.sys.arg(mut cmd, arg.clone()) }
+    cmd.env = .Some(env.clone())
+    std.sys.timeout(mut cmd, deadline - now)
+    let out = std.sys.run_bytes(cmd, limit) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail .Timeout,
+        _ => fail .Unavailable,
+    }
+    if out.timed_out { fail .Timeout }
+    if out.spawn is .Some(_) { fail .Unavailable }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// MCP session
+// ---------------------------------------------------------------------------------------------
+
+priv struct CbWire {
+    pub pending: std.bytes.Bytes,
+    pub seq: u64,
+    pub deadline: u64,
+}
+
+priv fn cb_remaining(deadline: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { return 0u64 }
+    deadline - now
+}
+
+priv fn cb_spawn_scanner(
+    program: str,
+    source: str,
+    home: str,
+    pinned: bool,
+    deadline: u64,
+) -> std.sys.IoChild needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { CodeDbError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail .Timeout }
+    let cmd = if pinned {
+        let bwrap = cb_sandbox_program()?
+        std.sys.command(bwrap)
+    } else {
+        std.sys.command(program.clone())
+    }
+    cmd.cwd = source.clone()
+    let scanner_source = if pinned { "/projection" } else { source.clone() }
+    let scanner_home = if pinned { "/scanner-state" } else { home.clone() }
+    let env: Vec<str> = []
+    env.push("HOME=${scanner_home}")
+    env.push("PATH=/dev/null")
+    env.push("CODEDB_NO_TELEMETRY=1")
+    env.push("CODEDB_NO_CLI_DAEMON=1")
+    env.push("CODEDB_ALLOW_TEMP=1")
+    env.push("CODEDB_TOOLS_PROFILE=full")
+    env.push("CODEDB_MCP_LEAN=1")
+    cmd.env = .Some(env)
+    std.sys.timeout(mut cmd, deadline - now)
+    if pinned {
+        for arg in [
+            "--unshare-all", "--unshare-user", "--die-with-parent", "--disable-userns", "--cap-drop", "ALL",
+            "--ro-bind", program.clone(), "/codedb", "--ro-bind", source.clone(), scanner_source.clone(),
+            "--bind", home.clone(), scanner_home.clone(), "--dev", "/dev", "--proc", "/proc",
+            "--chdir", scanner_source.clone(), "--", "/codedb",
+        ] { std.sys.arg(mut cmd, arg.clone()) }
+    }
+    std.sys.arg(mut cmd, scanner_source)
+    std.sys.arg(mut cmd, "mcp")
+    std.sys.arg(mut cmd, "--no-telemetry")
+    std.sys.arg(mut cmd, "--config-file")
+    std.sys.arg(mut cmd, std.path.join(scanner_home, "config"))
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail .Timeout,
+        _ => fail .Unavailable,
+    }
+}
+
+/// Only a packaged Bubblewrap executable may launch the production scanner.
+priv fn cb_sandbox_program() -> str needs { std.sys.Env, std.sys.Fs } fails { CodeDbError } {
+    let path = std.sys.Env.var("PATH") ?? fail .Unavailable
+    for directory in std.path.split_paths(path) {
+        if !std.path.is_abs(directory.clone()) { continue }
+        let candidate = std.path.resolve(std.path.join(directory, "bwrap")) ?? continue
+        if !candidate.starts_with("/nix/store/") { continue }
+        let stat = std.sys.Fs.lstat(candidate.clone()) ?? continue
+        if stat.kind is .File && (stat.mode & 0o022u16) == 0u16 {
+            return candidate
+        }
+    }
+    fail .Unavailable
+}
+
+priv fn cb_write_frame(mut child: std.sys.IoChild, frame: str) -> () needs { std.sys.Process } fails { CodeDbError } {
+    let bytes = std.bytes.Bytes.with_capacity(frame.len() + 1u64)
+    bytes.push_str(frame)
+    bytes.push_byte(10u8)
+    std.sys.IoChild.write_all(mut child, bytes.view_of()) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail .Timeout,
+        _ => fail .Unavailable,
+    }
+    ()
+}
+
+priv fn cb_read_line(
+    mut child: std.sys.IoChild,
+    mut wire: CbWire,
+) -> str needs { std.sys.Process, std.sys.Clock } fails { CodeDbError } {
+    loop {
+        let view = wire.pending.view_of()
+        match cb_find_byte(view, 10u8) {
+            .Some(index) => {
+                if index + 1u64 > CODEDB_SCANNER_RESPONSE_BYTES { fail .Unavailable }
+                let line = std.text.from_utf8_slice(view[0..index + 1u64]) catch { _ => fail .Unavailable }
+                wire.pending.consume(index + 1u64)
+                return line
+            },
+            .None => (),
+        }
+        if view.len() > CODEDB_SCANNER_RESPONSE_BYTES { fail .Unavailable }
+        let remaining = cb_remaining(wire.deadline)
+        if remaining == 0u64 { fail .Timeout }
+        let read = std.sys.IoChild.read_stdout_within(mut child, mut wire.pending, remaining) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                if std.sys.Clock.now() >= wire.deadline { fail .Timeout }
+                continue
+            },
+            _ => fail .Unavailable,
+        }
+        if read == 0u64 { fail .Unavailable }
+    }
+}
+
+priv fn cb_request(
+    mut child: std.sys.IoChild,
+    mut wire: CbWire,
+    method: str,
+    params_json: str,
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { CodeDbError } {
+    if cb_remaining(wire.deadline) == 0u64 { fail .Timeout }
+    wire.seq += 1u64
+    let id = wire.seq
+    let frame = "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":${std.json.encode(method)},\"params\":${params_json}}"
+    cb_write_frame(mut child, frame)?
+    loop {
+        let line = cb_read_line(mut child, mut wire)?
+        let c = std.json.Cursor.new(std.bytes.of_str(line.clone()))
+        let kind = c.kind() catch { std.json.Bad { .. } => fail .Unavailable }
+        if kind != .Object { fail .Unavailable }
+        let jsonrpc = cb_opt_str(c, "jsonrpc") ?? fail .Unavailable
+        if jsonrpc != "2.0" { fail .Unavailable }
+        let reply_id = cb_opt_u64(c, "id") ?? fail .Unavailable
+        if reply_id != id { fail .Unavailable }
+        if cb_has_field(c, "error") || cb_has_field(c, "method") { fail .Unavailable }
+        if !cb_has_field(c, "result") { fail .Unavailable }
+        let .Some(result) = cb_opt_field(c, "result") else { fail .Unavailable }
+        let rkind = result.kind() catch { std.json.Bad { .. } => fail .Unavailable }
+        if rkind != .Object { fail .Unavailable }
+        return line
+    }
+}
+
+priv fn cb_initialize(
+    mut child: std.sys.IoChild,
+    mut wire: CbWire,
+    empty: bool,
+) -> () needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { CodeDbError } {
+    let init_params = "{\"protocolVersion\":\"${CODEDB_SCANNER_PROTOCOL}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"sakti-worker\",\"version\":\"1\"}}"
+    let line = cb_request(mut child, mut wire, "initialize", init_params)?
+    let c = std.json.Cursor.new(std.bytes.of_str(line))
+    let .Some(result) = cb_opt_field(c, "result") else { fail .Unavailable }
+    let protocol = cb_opt_str(result, "protocolVersion") ?? fail .Unavailable
+    if protocol != CODEDB_SCANNER_PROTOCOL { fail .Unavailable }
+    let .Some(server) = cb_opt_field(result, "serverInfo") else { fail .Unavailable }
+    if (cb_opt_str(server, "name") ?? "") != "codedb" { fail .Unavailable }
+    if (cb_opt_str(server, "version") ?? "") != CODEDB_SCANNER_VERSION { fail .Unavailable }
+    let .Some(caps) = cb_opt_field(result, "capabilities") else { fail .Unavailable }
+    let .Some(tools) = cb_opt_field(caps, "tools") else { fail .Unavailable }
+    let tkind = tools.kind() catch { std.json.Bad { .. } => fail .Unavailable }
+    if tkind != .Object { fail .Unavailable }
+    let notification = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    cb_write_frame(mut child, notification)?
+
+    let ready_started = std.sys.Clock.now()
+    loop (attempt: u64 = 0) {
+        if attempt == 60u64 { fail .Cold }
+        if cb_remaining(wire.deadline) == 0u64 { fail .Timeout }
+        let ready = cb_ready(mut child, mut wire, empty)?
+        if ready { return () }
+        let elapsed = std.sys.Clock.now() - ready_started
+        if elapsed >= 6_000_000_000u64 { fail .Cold }
+        let remaining = cb_remaining(wire.deadline)
+        if remaining == 0u64 { fail .Timeout }
+        let nap = if remaining < 100_000_000u64 { remaining } else { 100_000_000u64 }
+        std.sys.Clock.sleep(std.time.nanos(nap))
+        continue(attempt + 1u64)
+    }
+}
+
+priv fn cb_ready(
+    mut child: std.sys.IoChild,
+    mut wire: CbWire,
+    empty: bool,
+) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { CodeDbError } {
+    let text = cb_tool(mut child, mut wire, "codedb_status", "{}")?
+    let ready_scan = false
+    let ready_count = false
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line == "scan: ready" { ready_scan = true }
+        let count_text: Option<str> = if line.starts_with("files:") {
+            .Some(line[6u64..line.len()].clone())
+        } else if line.starts_with("outlines:") {
+            .Some(line[9u64..line.len()].clone())
+        } else {
+            .None
+        }
+        if count_text is .Some(value) {
+            let n = std.num.parse_u64(value.trim()) catch { _ => 0u64 }
+            if n > 0u64 { ready_count = true }
+        }
+    }
+    if !ready_scan { return false }
+    ready_count || empty
+}
+
+priv fn cb_tool(
+    mut child: std.sys.IoChild,
+    mut wire: CbWire,
+    name: str,
+    args_json: str,
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { CodeDbError } {
+    let params = "{\"name\":${std.json.encode(name)},\"arguments\":${args_json}}"
+    let line = cb_request(mut child, mut wire, "tools/call", params)?
+    let c = std.json.Cursor.new(std.bytes.of_str(line))
+    let .Some(result) = cb_opt_field(c, "result") else { fail .Unavailable }
+    if cb_has_field(result, "isError") {
+        let failed = match cb_opt_bool(result, "isError") {
+            .Some(value) => if value { true } else { false },
+            .None => true,
+        }
+        if failed { fail .Unavailable }
+    }
+    let .Some(content) = cb_opt_field(result, "content") else { fail .Unavailable }
+    let ckind = content.kind() catch { std.json.Bad { .. } => fail .Unavailable }
+    if ckind != .Array { fail .Unavailable }
+    let it: std.json.Cursor = content
+    let first = try { it.next_elem()? } catch { std.json.Bad { .. } => fail .Unavailable }
+    let .Some(block) = first else { fail .Unavailable }
+    let bkind = block.kind() catch { std.json.Bad { .. } => fail .Unavailable }
+    if bkind != .Object { fail .Unavailable }
+    if (cb_opt_str(block, "type") ?? "") != "text" { fail .Unavailable }
+    let text = cb_opt_str(block, "text") ?? fail .Unavailable
+    if text.len() > CODEDB_SCANNER_TOOL_BYTES { fail .Unavailable }
+    let extra = try { it.next_elem()? } catch { std.json.Bad { .. } => fail .Unavailable }
+    if extra is .Some(_) { fail .Unavailable }
+    text
+}
+
+priv fn cb_call_tool(
+    mut child: std.sys.IoChild,
+    mut wire: CbWire,
+    operation: str,
+    args_json: str,
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { CodeDbError } {
+    cb_tool(mut child, mut wire, operation, args_json)?
+}
+
+priv fn cb_opt_field(cursor: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { cursor.get_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cb_has_field(cursor: std.json.Cursor, key: str) -> bool {
+    match cb_opt_field(cursor, key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn cb_opt_str(cursor: std.json.Cursor, key: str) -> Option<str> {
+    try { cursor.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cb_opt_u64(cursor: std.json.Cursor, key: str) -> Option<u64> {
+    try { cursor.opt_u64(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cb_opt_bool(cursor: std.json.Cursor, key: str) -> Option<bool> {
+    try { cursor.opt_bool(key)? } catch { std.json.Bad { .. } => .None }
+}

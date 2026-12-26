@@ -5,13 +5,16 @@ namespace host_blood.toolkits.workspace
 // The Rust reference is `apps/host/src/toolkits/workspace/bash.rs` with output persistence in
 // `apps/host/src/toolkits/codemode/store/bash_output.rs`. Permission and approval decisions happen
 // before launch: the Host issues an [[Authorization]] naming the exact scope, Project, worktree,
-// command, cwd, read-only bit and timeout that were admitted. [[Bash.launch]] never decides
-// whether bash is allowed; it rechecks the live [[Access]] grant, requires the confined bubblewrap
-// launcher to exist, runs the command with a minimal environment, and reaps the process group on
-// timeout or cancellation.
+// cwd, read-only bit, timeout and verified directory identities that were admitted.
+// [[Bash.launch]] never decides whether bash is allowed; it rechecks the live [[Access]] grant,
+// reopens the root and cwd through pinned directory descriptors, verifies both identities, runs
+// the tree preflight, stages the sanitized read-only Git view and requires the confined bubblewrap
+// launcher to exist. The command runs with a minimal environment and the process group is reaped
+// on timeout or cancellation.
 //
-// There is deliberately no fallback launcher. If `bwrap` or `sh` is missing from the immutable
-// store PATH, or the sandbox cannot be spawned, the operation fails `unavailable` (fail closed).
+// There is deliberately no fallback launcher. If `bwrap`, `sh` or `stat` is missing from the
+// immutable store PATH, or the sandbox cannot be spawned, the operation fails `unavailable`
+// (fail closed).
 
 /// Large command limit mirrored from the Rust bash input schema.
 pub const MAX_BASH_COMMAND_BYTES: u64 = 16_384u64
@@ -25,13 +28,45 @@ pub const MIN_BASH_TIMEOUT_MS: u64 = 1_000u64
 /// Largest accepted explicit command budget, in milliseconds.
 pub const MAX_BASH_TIMEOUT_MS: u64 = 600_000u64
 
-/// Largest retained output preview body, in bytes. The Rust receipt previews at most 40 KiB
-/// while draining the rest; this port retains the head of that preview and drains the remainder.
+/// Largest rendered output preview, including its clipping marker, in bytes.
 pub const MAX_BASH_OUTPUT_BYTES: u64 = 40_960u64
 
-priv const BASH_PREVIEW_BODY: u64 = 40_832u64
+priv const BASH_PREVIEW_HALF: u64 = MAX_BASH_OUTPUT_BYTES / 2u64 - 128u64
 priv const BASH_CLIPPED_MARKER: str = "\n[... excerpt clipped ...]\n"
 priv const BASH_POLL_NS: u64 = 25_000_000u64
+priv const LAB_MAX_TREE_ENTRIES: u64 = 150_000u64
+priv const LAB_STATX_BTIME: u32 = 0x800u32
+priv const LAB_STATX_MNT_ID: u32 = 0x1000u32
+priv const LAB_GATE_SCRIPT: str = r#"[ "$("$2" -Lc '%d:%i' .)" = "$3" ] || exit 125; printf '%s:ready\n' "$1"; IFS= read -r gate && [ "$gate" = go ] || exit 125; printf '%s\n' "$1"; shift 3; exec "$@""#
+
+// Reopen only the pinned descriptors named by the Host's Bubblewrap options.
+// The Host keeps its originals close-on-exec throughout concurrent spawns.
+priv const LAB_DESCRIPTOR_LAUNCH: str = r#"
+parent=$1
+sandbox=$2
+shift 2
+args=()
+while (($#)); do
+    option=$1
+    shift
+    args+=("$option")
+    case $option in
+        --bind-fd|--ro-bind-fd|--ro-bind-data)
+            [[ $1 =~ ^[0-9]+$ ]] || exit 125
+            exec {fd}<"/proc/$parent/fd/$1"
+            args+=("$fd" "$2")
+            shift 2
+            ;;
+        --ro-bind|--symlink|--setenv) args+=("$1" "$2"); shift 2 ;;
+        --cap-drop|--chdir|--dev|--dir|--remount-ro|--size|--tmpfs) args+=("$1"); shift ;;
+        --unshare-all|--unshare-user|--die-with-parent|--disable-userns|--clearenv) ;;
+        --) break ;;
+        *) exit 125 ;;
+    esac
+done
+exec "$sandbox" "${args[@]}" "$@"
+"#
+priv const LAB_GIT_CONFIG: str = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[safe]\n\tdirectory = /workspace\n"
 
 @derive(Copy)
 pub enum BashError {
@@ -87,7 +122,10 @@ pub struct Request {
 ///
 /// `worktree_root` is canonical and `cwd` is canonical worktree-relative (`""` is the root), so
 /// the permission layer and the launcher name the same directory even if a path spelling changes
-/// between them.
+/// between them. `root_identity` and `cwd_identity` are the verified directory identity bytes
+/// from the pinned descriptors at authorization time, in the Rust `bash_output.rs` layout
+/// (`dev` little-endian u64, `ino` little-endian u64, then birth seconds u64 and nanoseconds u32
+/// when the filesystem reports a birth time). They can be passed directly to `BashOutputOwner`.
 pub struct Authorization {
     pub scope: host_blood.toolkits.codemode.RunScope,
     pub project_id: str,
@@ -96,6 +134,8 @@ pub struct Authorization {
     pub cwd: str,
     pub read_only: bool,
     pub timeout_ms: u64,
+    pub root_identity: Vec<u8>,
+    pub cwd_identity: Vec<u8>,
 }
 
 @derive(Copy)
@@ -133,14 +173,56 @@ pub service Bash {
 /// Validate and normalize one request against the current grant without launching anything.
 ///
 /// The Host calls this before its permission decision and passes the returned `Authorization` to
-/// [[Bash.launch]] only after the action is admitted.
-pub fn authorize(scope: host_blood.toolkits.codemode.RunScope, project_id: str, mount: Mount, request: Request, read_only: bool) -> Authorization needs { std.sys.Fs } fails { BashError } {
+/// [[Bash.launch]] only after the action is admitted. Both directory identities and the root/cwd
+/// pin are established here so a later path swap fails closed at launch.
+pub fn authorize(scope: host_blood.toolkits.codemode.RunScope, project_id: str, mount: Mount, request: Request, read_only: bool) -> Authorization needs { std.sys.Fs, std.os.Libc } fails { BashError } {
     let timeout_ms = lab_validate_command(request.command, request.timeout_ms)?
     let root = mount_root(mount) catch { error => fail lab_error(error) }
     if !read_only && !mount.can_write {
         fail .Forbidden
     }
     let cwd = lab_cwd(mount, request.cwd)?
+    let root_dir = lab_open_root(root.clone()) ?? fail .Unavailable
+    let root_identity: Vec<u8> = match lab_dir_identity(root_dir) {
+        .Some(value) => value,
+        .None => {
+            std.os.DirFd.close_quiet(move root_dir)
+            fail .Unavailable
+        },
+    }
+    let root_mnt = match lab_dir_mnt_id(root_dir) {
+        .Some(value) => value,
+        .None => {
+            std.os.DirFd.close_quiet(move root_dir)
+            fail .Unavailable
+        },
+    }
+    let cwd_dir = match lab_open_rel(root_dir, cwd.clone()) {
+        .Some(value) => value,
+        .None => {
+            std.os.DirFd.close_quiet(move root_dir)
+            fail .NotFound
+        },
+    }
+    let cwd_mnt = lab_dir_mnt_id(cwd_dir)
+    let cwd_identity: Vec<u8> = match lab_dir_identity(cwd_dir) {
+        .Some(value) => value,
+        .None => {
+            std.os.DirFd.close_quiet(move cwd_dir)
+            std.os.DirFd.close_quiet(move root_dir)
+            fail .Unavailable
+        },
+    }
+    std.os.DirFd.close_quiet(move cwd_dir)
+    std.os.DirFd.close_quiet(move root_dir)
+    match cwd_mnt {
+        .Some(mnt) => {
+            if mnt != root_mnt {
+                fail .Forbidden
+            }
+        },
+        .None => fail .Unavailable,
+    }
     Authorization {
         scope: scope.clone(),
         project_id: project_id.clone(),
@@ -149,6 +231,8 @@ pub fn authorize(scope: host_blood.toolkits.codemode.RunScope, project_id: str, 
         cwd: cwd,
         read_only: read_only,
         timeout_ms: timeout_ms,
+        root_identity: root_identity,
+        cwd_identity: cwd_identity,
     }
 }
 
@@ -159,10 +243,100 @@ pub layer Bash.Host: Bash needs {
     std.sys.Fs,
     std.sys.Env,
     std.sys.Clock,
+    std.os.Libc,
 } {
     fn launch(authorization: Authorization) -> Receipt fails { BashError } {
-        lab_launch(authorization)?
+        provide { BashCapture.PreviewOnly } { lab_launch(authorization, .None)? }
     }
+}
+
+priv service BashCapture {
+    fn append(bytes: [u8]) -> () fails { BashError }
+}
+
+priv layer BashCapture.PreviewOnly: BashCapture {
+    fn append(_bytes: [u8]) -> () fails { BashError } { () }
+}
+
+priv layer BashCapture.Saved(id: str): BashCapture needs { host_blood.toolkits.codemode.BashOutputStore } {
+    fn append(bytes: [u8]) -> () fails { BashError } {
+        host_blood.toolkits.codemode.BashOutputStore.append(id, bytes) catch { _ => fail .Unavailable }
+    }
+}
+
+/// The Host supplies the durable script call identity. Paths and directory
+/// identities are derived from the authorization used to launch the command.
+pub struct SavedBashCall {
+    pub scope: host_blood.toolkits.codemode.ConversationScope,
+    pub conversation_id: str,
+    pub turn_id: str,
+    pub script_id: str,
+    pub ordinal: u64,
+}
+
+priv fn saved_bash_owner(authorization: Authorization, call: SavedBashCall) -> host_blood.toolkits.codemode.BashOutputOwner {
+    let root = authorization.worktree_root.clone()
+    let cwd = if authorization.cwd.is_empty() { root.clone() } else { std.path.join(root.clone(), authorization.cwd) }
+    host_blood.toolkits.codemode.BashOutputOwner {
+        scope: call.scope, conversation_id: call.conversation_id.clone(), turn_id: call.turn_id.clone(),
+        script_id: call.script_id.clone(), ordinal: call.ordinal, project_id: authorization.project_id.clone(),
+        root_path: std.bytes.of_str(root), cwd_path: std.bytes.of_str(cwd),
+        root_identity: authorization.root_identity.clone(), cwd_identity: authorization.cwd_identity.clone(),
+    }
+}
+
+pub fn launch_saved_bash(authorization: Authorization, call: SavedBashCall) -> (str, Receipt) needs {
+    Access, host_blood.toolkits.codemode.BashOutputStore, host_blood.toolkits.codemode.Cancellation,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+} fails { BashError } {
+    let owner = saved_bash_owner(authorization, call)
+    let id = host_blood.toolkits.codemode.BashOutputStore.begin(owner, authorization.command) catch { _ => fail .Unavailable }
+    let settled = false
+    defer {
+        if !settled {
+            let _ = try host_blood.toolkits.codemode.BashOutputStore.finish(id, host_blood.toolkits.codemode.BashOutputEnd {
+                status: .Interrupted, exit_code: .None,
+            })
+        }
+    }
+    let receipt = provide { BashCapture.Saved(id.clone()) } { lab_launch(authorization, .None)? }
+    host_blood.toolkits.codemode.BashOutputStore.finish(id, host_blood.toolkits.codemode.BashOutputEnd {
+        status: receipt.status, exit_code: receipt.exit_code,
+    }) catch { _ => fail .Unavailable }
+    settled = true
+    (id.clone(), receipt)
+}
+
+/// The caller admits the filter command through the same authority as a new
+/// Bash call. The saved spool is copied into the sandbox as read-only stdin.
+pub fn filter_saved_bash(authorization: Authorization, call: SavedBashCall, id: str) -> Receipt needs {
+    Access, host_blood.toolkits.codemode.BashOutputStore, host_blood.toolkits.codemode.Cancellation,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+} fails { BashError } {
+    let input = saved_bash_bytes(authorization, call, id)?
+    provide { BashCapture.PreviewOnly } { lab_launch(authorization, .Some(input))? }
+}
+
+priv fn saved_bash_bytes(authorization: Authorization, call: SavedBashCall, id: str) -> Vec<u8> needs {
+    host_blood.toolkits.codemode.BashOutputStore,
+} fails { BashError } {
+    host_blood.toolkits.codemode.BashOutputStore.read(saved_bash_owner(authorization, call), id) catch {
+        host_blood.toolkits.codemode.BashOutputError.Invalid => fail .InvalidRequest,
+        host_blood.toolkits.codemode.BashOutputError.NotFound => fail .NotFound,
+        host_blood.toolkits.codemode.BashOutputError.Refused => fail .Forbidden,
+        _ => fail .Unavailable,
+    }
+}
+
+pub fn preview_saved_bash(authorization: Authorization, call: SavedBashCall, id: str) -> (str, bool) needs {
+    host_blood.toolkits.codemode.BashOutputStore,
+} fails { BashError } {
+    let input = saved_bash_bytes(authorization, call, id)?
+    let head = std.bytes.Bytes.with_capacity(BASH_PREVIEW_HALF)
+    let tail = std.bytes.Bytes.with_capacity(BASH_PREVIEW_HALF)
+    let truncated = false
+    lab_append_preview(mut head, mut tail, input.view_of(), mut truncated)
+    lab_render_preview(mut head, tail.view_of(), truncated)
 }
 
 priv fn lab_error(e: host_blood.toolkits.workspace.Error) -> BashError {
@@ -220,9 +394,10 @@ priv fn lab_cwd(mount: Mount, raw: Option<str>) -> str needs { std.sys.Fs } fail
     target.relative
 }
 
-/// Find one executable in PATH only when its resolved path is in the immutable Nix store. The
-/// Rust contract only copies `/nix/store` paths and refuses host-state aliases.
-priv fn lab_program(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+/// Find one executable in PATH only when its located name and resolved target are in the
+/// immutable Nix store. The located path keeps its basename for multicall commands such as
+/// `stat`; the symlink target is validated before using it.
+priv fn lab_program(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     let path = std.sys.Env.var("PATH") ?? return .None
     for dir in std.path.split_paths(path) {
         if !std.path.is_abs(dir) {
@@ -237,10 +412,18 @@ priv fn lab_program(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } 
         if !resolved.starts_with("/nix/store/") {
             continue
         }
-        let info = std.sys.Fs.lstat(resolved) ?? continue
-        if info.kind is .File {
-            return .Some(resolved)
+        let info = std.os.lstat(resolved) catch { std.os.Errno { .. } => continue }
+        if std.sys.stat_meta(info).kind != .File {
+            continue
         }
+        if std.sys.stat_uid(info) != 0u32 {
+            continue
+        }
+        let mode = std.sys.stat_mode(info)
+        if (mode & 0o022u16) != 0u16 || (mode & 0o111u16) == 0u16 {
+            continue
+        }
+        return .Some(candidate)
     }
     .None
 }
@@ -268,7 +451,7 @@ priv fn lab_sandbox_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     .Some(std.text.join(dirs, ":"))
 }
 
-priv fn lab_add_toolchain_env(mut cmd: std.sys.Command) needs { std.sys.Env, std.sys.Fs } {
+priv fn lab_add_toolchain_env(mut args: Vec<str>) needs { std.sys.Env, std.sys.Fs } {
     for key in [
         "CC",
         "CXX",
@@ -284,26 +467,783 @@ priv fn lab_add_toolchain_env(mut cmd: std.sys.Command) needs { std.sys.Env, std
         let value = std.sys.Env.var(key) ?? continue
         let resolved = std.path.resolve(value) ?? continue
         if resolved.starts_with("/nix/store/") {
-            std.sys.arg(mut cmd, "--setenv")
-            std.sys.arg(mut cmd, key)
-            std.sys.arg(mut cmd, resolved)
+            args.push("--setenv")
+            args.push(key.clone())
+            args.push(resolved)
         }
     }
 }
 
-priv fn lab_build_command(
-    root: str,
-    cwd: str,
-    command: str,
-    read_only: bool,
-    sandbox: str,
-    shell: str,
-    path_env: str,
-) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
-    let cmd = std.sys.command(sandbox)
-    std.sys.in_dir(mut cmd, "/")
-    cmd.env = .Some([])
-    for value in [
+/// Split a canonical absolute path into ordinary components. Anything unusual is refused so the
+/// descriptor walk never follows a parent or a spelling trick.
+priv fn lab_abs_parts(path: str) -> Option<Vec<str>> {
+    if !std.path.is_abs(path) || path.len() <= 1u64 || path.contains("\0") {
+        return .None
+    }
+    let rest = path[1..path.len()].clone()
+    if rest.ends_with("/") {
+        return .None
+    }
+    let parts: Vec<str> = []
+    for part in rest.split("/") {
+        if part.is_empty() || part == "." || part == ".." {
+            return .None
+        }
+        parts.push(part.clone())
+    }
+    if parts.is_empty() {
+        return .None
+    }
+    .Some(parts)
+}
+
+priv fn lab_rel_parts(rel: str) -> Option<Vec<str>> {
+    if rel.is_empty() {
+        let empty: Vec<str> = []
+        return .Some(empty)
+    }
+    if std.path.is_abs(rel) || rel.contains("\0") || rel.ends_with("/") {
+        return .None
+    }
+    let parts: Vec<str> = []
+    for part in rel.split("/") {
+        if part.is_empty() || part == "." || part == ".." {
+            return .None
+        }
+        parts.push(part.clone())
+    }
+    .Some(parts)
+}
+
+/// Open the directory named by `parts[at..]` beneath `base` with O_NOFOLLOW at every step. The
+/// returned descriptor is independent of every intermediate one.
+priv fn lab_chain_at(
+    base: std.os.DirFd,
+    parts: Vec<str>,
+    at: u64,
+) -> Option<std.os.DirFd> needs { std.os.Libc } {
+    if at >= parts.len() {
+        let copy = std.os.DirFd.open_dir_at_nofollow(base, ".") catch { std.os.Errno { .. } => return .None }
+        return .Some(copy)
+    }
+    let child = std.os.DirFd.open_dir_at_nofollow(base, parts[at].clone()) catch {
+        std.os.Errno { .. } => return .None
+    }
+    let result = lab_chain_at(child, parts, at + 1u64)
+    std.os.DirFd.close_quiet(move child)
+    result
+}
+
+priv fn lab_open_root(root: str) -> Option<std.os.DirFd> needs { std.os.Libc } {
+    let parts = lab_abs_parts(root) ?? return .None
+    let slash = std.os.DirFd.open_dir("/") catch { std.os.Errno { .. } => return .None }
+    let result = lab_chain_at(slash, parts, 0u64)
+    std.os.DirFd.close_quiet(move slash)
+    result
+}
+
+priv fn lab_open_rel(base: std.os.DirFd, rel: str) -> Option<std.os.DirFd> needs { std.os.Libc } {
+    let parts = lab_rel_parts(rel) ?? return .None
+    lab_chain_at(base, parts, 0u64)
+}
+
+priv fn lab_dir_mnt_id(dir: std.os.DirFd) -> Option<u64> needs { std.os.Libc } {
+    if !std.os.linux() {
+        return .None
+    }
+    let stx = std.os.zero_statx()
+    std.os.DirFd.statx_self(dir, std.os.STATX_LITE | LAB_STATX_MNT_ID, mut stx) catch {
+        std.os.Errno { .. } => return .None
+    }
+    if (stx.mask & LAB_STATX_MNT_ID) == 0u32 {
+        return .None
+    }
+    .Some(stx.spare[0])
+}
+
+/// Rust `bash_output.rs` identity bytes: `dev` LE, `ino` LE, then birth seconds LE and nanos LE
+/// when statx reports a birth time, matching `File::metadata().created()`.
+priv fn lab_dir_identity(dir: std.os.DirFd) -> Option<Vec<u8>> needs { std.os.Libc } {
+    if std.os.linux() {
+        let stx = std.os.zero_statx()
+        let mask = std.os.STATX_LITE | LAB_STATX_BTIME | LAB_STATX_MNT_ID
+        let ok = try {
+            std.os.DirFd.statx_self(dir, mask, mut stx)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        if ok {
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_u64_le(std.os.StatxBuf.dev(stx))
+            bytes.push_u64_le(stx.ino)
+            if (stx.mask & LAB_STATX_BTIME) != 0u32 && stx.btime_sec >= 0i64 {
+                bytes.push_u64_le(stx.btime_sec.to_u64())
+                bytes.push_u32_le(stx.btime_nsec)
+            }
+            return .Some(std.bytes.Bytes.into_vec(move bytes))
+        }
+    }
+    let stat = std.os.DirFd.fstatat(dir, ".", std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { .. } => return .None
+    }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(std.sys.stat_dev(stat))
+    bytes.push_u64_le(std.sys.stat_ino(stat))
+    .Some(std.bytes.Bytes.into_vec(move bytes))
+}
+
+priv fn lab_same_file(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    std.sys.stat_dev(a) == std.sys.stat_dev(b)
+        && std.sys.stat_ino(a) == std.sys.stat_ino(b)
+}
+
+priv fn lab_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn lab_opened_dir_matches(dir: std.os.DirFd, cstat: std.sys.CStat, root_mnt: u64) -> bool needs { std.os.Libc } {
+    let inner = std.os.DirFd.fstatat(dir, ".", std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { .. } => return false
+    }
+    if !lab_same_file(cstat, inner) || std.sys.stat_meta(inner).kind != .Dir {
+        return false
+    }
+    match lab_dir_mnt_id(dir) {
+        .Some(mnt) => mnt == root_mnt,
+        .None => false,
+    }
+}
+
+/// Preflight the entire worktree through pinned descriptors, rejecting hard links, nested
+/// checkout metadata, invalid names, submounts and entries whose opened identity moved.
+priv fn lab_tree_ok(
+    dir: std.os.DirFd,
+    is_root: bool,
+    root_mnt: u64,
+    mut count: u64,
+) -> Option<()> needs { std.os.Libc } {
+    let listing = std.os.list_dir_lossless("/proc/self/fd/${std.os.DirFd.raw_fd(dir)}") catch {
+        std.os.Errno { .. } => return .None
+    }
+    if !listing.invalid.is_empty() {
+        return .None
+    }
+    for entry in listing.entries.view_of() {
+        count += 1u64
+        if count > LAB_MAX_TREE_ENTRIES {
+            return .None
+        }
+        let name = entry.name.clone()
+        if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\0") {
+            return .None
+        }
+        let cstat = std.os.DirFd.fstatat(dir, name.clone(), std.os.AT_SYMLINK_NOFOLLOW) catch {
+            std.os.Errno { .. } => return .None
+        }
+        let meta = std.sys.stat_meta(cstat)
+        if name == ".git" {
+            let allowed = is_root
+                && (meta.kind is .Dir || (meta.kind is .File && std.sys.stat_nlink(cstat) == 1u64))
+            if !allowed {
+                return .None
+            }
+            if meta.kind is .Dir {
+                let gitdir = std.os.DirFd.open_dir_at_nofollow(dir, ".git") catch {
+                    std.os.Errno { .. } => return .None
+                }
+                let valid = lab_opened_dir_matches(gitdir, cstat, root_mnt)
+                std.os.DirFd.close_quiet(move gitdir)
+                if !valid {
+                    return .None
+                }
+            }
+            continue
+        }
+        match meta.kind {
+            .Symlink => continue,
+            .Dir => {
+                let child = std.os.DirFd.open_dir_at_nofollow(dir, name.clone()) catch {
+                    std.os.Errno { .. } => return .None
+                }
+                let valid = lab_opened_dir_matches(child, cstat, root_mnt)
+                if !valid {
+                    std.os.DirFd.close_quiet(move child)
+                    return .None
+                }
+                let deeper = lab_tree_ok(child, false, root_mnt, mut count)
+                std.os.DirFd.close_quiet(move child)
+                if deeper is .None {
+                    return .None
+                }
+            },
+            .File => {
+                if std.sys.stat_nlink(cstat) != 1u64 {
+                    return .None
+                }
+                let os_name = std.path.OsPath.from_str(name.clone())
+                let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+                let fd = std.os.DirFd.open_at_bytes(dir, os_name.view_of(), flags, 0u32) catch {
+                    std.os.Errno { .. } => return .None
+                }
+                let opened = std.os.Fd.fstat(fd) catch {
+                    std.os.Errno { .. } => {
+                        std.os.close_quiet(move fd)
+                        return .None
+                    },
+                }
+                std.os.close_quiet(move fd)
+                if !lab_same_file(cstat, opened)
+                    || std.sys.stat_meta(opened).kind != .File
+                    || std.sys.stat_nlink(opened) != 1u64 {
+                    return .None
+                }
+            },
+            .Other => return .None,
+        }
+    }
+    .Some(())
+}
+
+priv fn lab_stage_regular(
+    dir: std.os.DirFd,
+    name: str,
+    dest: str,
+    allow_missing: bool,
+    mut args: Vec<str>,
+    mut kept: Vec<i32>,
+) -> bool needs { std.os.Libc } {
+    let cstat = std.os.DirFd.fstatat(dir, name.clone(), std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => {
+            if allow_missing && code == std.os.ENOENT {
+                return true
+            }
+            return false
+        },
+    }
+    let meta = std.sys.stat_meta(cstat)
+    if meta.kind != .File || std.sys.stat_nlink(cstat) != 1u64 {
+        return false
+    }
+    let os_name = std.path.OsPath.from_str(name.clone())
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = std.os.DirFd.open_at_bytes(dir, os_name.view_of(), flags, 0u32) catch {
+        std.os.Errno { .. } => return false
+    }
+    let opened = std.os.Fd.fstat(fd) catch {
+        std.os.Errno { .. } => {
+            std.os.close_quiet(move fd)
+            return false
+        },
+    }
+    let raw = std.os.into_raw(move fd)
+    if !lab_same_file(cstat, opened)
+        || std.sys.stat_meta(opened).kind != .File
+        || std.sys.stat_nlink(opened) != 1u64 {
+        std.os.close_quiet(std.os.from_raw(raw))
+        return false
+    }
+    kept.push(raw)
+    args.push("--ro-bind-fd")
+    args.push("${raw}")
+    args.push(dest.clone())
+    true
+}
+
+priv fn lab_stage_dir(
+    dir: std.os.DirFd,
+    name: str,
+    dest: str,
+    root_mnt: u64,
+    allow_missing: bool,
+    mut args: Vec<str>,
+    mut kept: Vec<i32>,
+) -> bool needs { std.os.Libc } {
+    let cstat = std.os.DirFd.fstatat(dir, name.clone(), std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => {
+            if allow_missing && code == std.os.ENOENT {
+                return true
+            }
+            return false
+        },
+    }
+    if std.sys.stat_meta(cstat).kind != .Dir {
+        return false
+    }
+    let child = std.os.DirFd.open_dir_at_nofollow(dir, name.clone()) catch {
+        std.os.Errno { .. } => return false
+    }
+    if !lab_opened_dir_matches(child, cstat, root_mnt) {
+        std.os.DirFd.close_quiet(move child)
+        return false
+    }
+    let raw = std.os.DirFd.into_raw(move child)
+    kept.push(raw)
+    args.push("--ro-bind-fd")
+    args.push("${raw}")
+    args.push(dest.clone())
+    true
+}
+
+priv fn lab_stage_data(
+    bytes: [u8],
+    dest: str,
+    mut args: Vec<str>,
+    mut kept: Vec<i32>,
+) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = loop (attempt: u64 = 0) {
+        if attempt >= 32u64 {
+            return false
+        }
+        let path = std.path.join(base, ".sakti-bash-${pid}-${now}-${attempt}")
+        let opened = std.os.open(path, flags, 0o600u32) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EEXIST {
+                    continue(attempt + 1u64)
+                }
+                return false
+            },
+        }
+        std.os.Libc.unlink(path) catch {
+            std.os.Errno { .. } => {
+                std.os.close_quiet(move opened)
+                return false
+            },
+        }
+        break opened
+    }
+    std.os.write_all(fd, bytes) catch {
+        std.os.Errno { .. } => {
+            std.os.close_quiet(move fd)
+            return false
+        },
+    }
+    std.os.Fd.lseek(fd, 0i64, std.os.SEEK_SET) catch {
+        std.os.Errno { .. } => {
+            std.os.close_quiet(move fd)
+            return false
+        },
+    }
+    let raw = std.os.into_raw(move fd)
+    kept.push(raw)
+    args.push("--ro-bind-data")
+    args.push("${raw}")
+    args.push(dest.clone())
+    true
+}
+
+/// Read one bounded regular file relative to a pinned directory, refusing links, hard links and
+/// non-regular entries.
+priv fn lab_read_bounded_text(
+    dir: std.os.DirFd,
+    name: str,
+    limit: u64,
+) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
+    let cstat = std.os.DirFd.fstatat(dir, name.clone(), std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { .. } => return .None
+    }
+    let meta = std.sys.stat_meta(cstat)
+    if meta.kind != .File || std.sys.stat_nlink(cstat) != 1u64 || meta.len > limit {
+        return .None
+    }
+    let os_name = std.path.OsPath.from_str(name.clone())
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = std.os.DirFd.open_at_bytes(dir, os_name.view_of(), flags, 0u32) catch {
+        std.os.Errno { .. } => return .None
+    }
+    let opened = std.os.Fd.fstat(fd) catch {
+        std.os.Errno { .. } => {
+            std.os.close_quiet(move fd)
+            return .None
+        },
+    }
+    if !lab_same_file(cstat, opened)
+        || std.sys.stat_meta(opened).kind != .File
+        || std.sys.stat_nlink(opened) != 1u64 {
+        std.os.close_quiet(move fd)
+        return .None
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, limit + 1u64) catch {
+        std.sys.IoError { .. } => {
+            std.os.close_quiet(move fd)
+            return .None
+        },
+    }
+    std.os.close_quiet(move fd)
+    if bytes.len() > limit {
+        return .None
+    }
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => return .None }
+    .Some(text.clone())
+}
+
+/// Stage the sanitized read-only Git view over `/workspace/.git` or the worktree git pointer.
+/// Only HEAD, index, objects, refs, packed-refs and a fixed config are exposed; common-dir
+/// config and hooks are never imported.
+priv fn lab_stage_git_view(
+    root_dir: std.os.DirFd,
+    root_path: str,
+    root_mnt: u64,
+    mut args: Vec<str>,
+    mut kept: Vec<i32>,
+) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let dot_git = std.os.DirFd.fstatat(root_dir, ".git", std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT {
+                return true
+            }
+            return false
+        },
+    }
+    let meta = std.sys.stat_meta(dot_git)
+    if meta.kind is .Dir {
+        let git_dir = std.os.DirFd.open_dir_at_nofollow(root_dir, ".git") catch {
+            std.os.Errno { .. } => return false
+        }
+        defer std.os.DirFd.close_quiet(move git_dir)
+        if !lab_opened_dir_matches(git_dir, dot_git, root_mnt) {
+            return false
+        }
+        args.push("--tmpfs")
+        args.push("/workspace/.git")
+        if !lab_stage_regular(git_dir, "HEAD", "/workspace/.git/HEAD", true, mut args, mut kept) {
+            return false
+        }
+        if !lab_stage_regular(git_dir, "index", "/workspace/.git/index", true, mut args, mut kept) {
+            return false
+        }
+        if !lab_stage_dir(git_dir, "objects", "/workspace/.git/objects", root_mnt, true, mut args, mut kept) {
+            return false
+        }
+        if !lab_stage_dir(git_dir, "refs", "/workspace/.git/refs", root_mnt, true, mut args, mut kept) {
+            return false
+        }
+        if !lab_stage_regular(git_dir, "packed-refs", "/workspace/.git/packed-refs", true, mut args, mut kept) {
+            return false
+        }
+        let config = std.bytes.of_str(LAB_GIT_CONFIG)
+        if !lab_stage_data(config.view_of(), "/workspace/.git/config", mut args, mut kept) {
+            return false
+        }
+        args.push("--remount-ro")
+        args.push("/workspace/.git")
+        return true
+    }
+    if meta.kind is .File && std.sys.stat_nlink(dot_git) == 1u64 {
+        let raw = match lab_read_bounded_text(root_dir, ".git", 4_096u64) {
+            .Some(value) => value,
+            .None => return false,
+        }
+        let target = lab_gitdir_target(raw)
+        let .Some(target_rel) = target else {
+            args.push("--ro-bind")
+            args.push("/dev/null")
+            args.push("/workspace/.git")
+            return true
+        }
+        let joined = if std.path.is_abs(target_rel.clone()) {
+            target_rel
+        } else {
+            std.path.join(root_path.clone(), target_rel)
+        }
+        let worktree_git_path = std.path.resolve(joined) catch { std.sys.IoError { .. } => return false }
+        let worktree_git = lab_open_root(worktree_git_path.clone()) ?? return false
+        defer std.os.DirFd.close_quiet(move worktree_git)
+        let worktree_stat = std.os.DirFd.fstatat(worktree_git, ".", std.os.AT_SYMLINK_NOFOLLOW) catch {
+            std.os.Errno { .. } => return false
+        }
+        if std.sys.stat_meta(worktree_stat).kind != .Dir {
+            return false
+        }
+        let common_git = match lab_stage_common_dir(worktree_git, worktree_git_path.clone()) {
+            .Some(value) => value,
+            .None => return false,
+        }
+        defer std.os.DirFd.close_quiet(move common_git)
+        let common_stat = std.os.DirFd.fstatat(common_git, ".", std.os.AT_SYMLINK_NOFOLLOW) catch {
+            std.os.Errno { .. } => return false
+        }
+        if std.sys.stat_meta(common_stat).kind != .Dir {
+            return false
+        }
+        let common_mnt = match lab_dir_mnt_id(common_git) {
+            .Some(value) => value,
+            .None => return false,
+        }
+        args.push("--tmpfs")
+        args.push("/run/sakti-git")
+        args.push("--dir")
+        args.push("/run/sakti-git/worktree")
+        args.push("--dir")
+        args.push("/run/sakti-git/common")
+        if !lab_stage_regular(worktree_git, "HEAD", "/run/sakti-git/worktree/HEAD", true, mut args, mut kept) {
+            return false
+        }
+        if !lab_stage_regular(worktree_git, "index", "/run/sakti-git/worktree/index", true, mut args, mut kept) {
+            return false
+        }
+        let commondir = std.bytes.of_str("../common\n")
+        if !lab_stage_data(commondir.view_of(), "/run/sakti-git/worktree/commondir", mut args, mut kept) {
+            return false
+        }
+        let gitdir = std.bytes.of_str("/workspace/.git\n")
+        if !lab_stage_data(gitdir.view_of(), "/run/sakti-git/worktree/gitdir", mut args, mut kept) {
+            return false
+        }
+        let config = std.bytes.of_str(LAB_GIT_CONFIG)
+        if !lab_stage_data(config.view_of(), "/run/sakti-git/common/config", mut args, mut kept) {
+            return false
+        }
+        if !lab_stage_dir(common_git, "objects", "/run/sakti-git/common/objects", common_mnt, true, mut args, mut kept) {
+            return false
+        }
+        if !lab_stage_dir(common_git, "refs", "/run/sakti-git/common/refs", common_mnt, true, mut args, mut kept) {
+            return false
+        }
+        if !lab_stage_regular(common_git, "packed-refs", "/run/sakti-git/common/packed-refs", true, mut args, mut kept) {
+            return false
+        }
+        args.push("--remount-ro")
+        args.push("/run/sakti-git")
+        let dotgit = std.bytes.of_str("gitdir: /run/sakti-git/worktree\n")
+        if !lab_stage_data(dotgit.view_of(), "/workspace/.git", mut args, mut kept) {
+            return false
+        }
+        return true
+    }
+    false
+}
+
+priv fn lab_gitdir_target(raw: str) -> Option<str> {
+    let lines = raw.lines()
+    if lines.is_empty() {
+        return .None
+    }
+    let first = lines[0u64].trim()
+    if !first.starts_with("gitdir:") {
+        return .None
+    }
+    let target = first[7u64..first.len()].trim()
+    if target.is_empty() {
+        return .None
+    }
+    .Some(target.clone())
+}
+
+priv fn lab_stage_common_dir(worktree_git: std.os.DirFd, worktree_git_path: str) -> Option<std.os.DirFd> needs { std.os.Libc, std.sys.Fs } {
+    let present = std.os.DirFd.fstatat(worktree_git, "commondir", std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT {
+                let copy = std.os.DirFd.open_dir_at_nofollow(worktree_git, ".") catch { std.os.Errno { .. } => return .None }
+                return .Some(copy)
+            }
+            return .None
+        },
+    }
+    if std.sys.stat_meta(present).kind != .File {
+        return .None
+    }
+    let raw = lab_read_bounded_text(worktree_git, "commondir", 4_096u64) ?? return .None
+    let rel = raw.trim()
+    if rel.is_empty() {
+        return .None
+    }
+    let joined = if std.path.is_abs(rel.clone()) {
+        rel
+    } else {
+        std.path.join(worktree_git_path.clone(), rel)
+    }
+    let resolved = std.path.resolve(joined) catch { std.sys.IoError { .. } => return .None }
+    lab_open_root(resolved)
+}
+
+priv fn lab_append_preview(
+    mut head: std.bytes.Bytes,
+    mut tail: std.bytes.Bytes,
+    bytes: [u8],
+    mut truncated: bool,
+) -> () {
+    let take = std.num.min(bytes.len(), BASH_PREVIEW_HALF - head.len())
+    head.push_bytes(bytes[0u64..take])
+    let rest = bytes[take..bytes.len()]
+    if rest.len() >= BASH_PREVIEW_HALF {
+        if tail.len() + rest.len() > BASH_PREVIEW_HALF { truncated = true }
+        tail.clear()
+        tail.push_bytes(rest[rest.len()-BASH_PREVIEW_HALF..rest.len()])
+        return ()
+    }
+    let total = tail.len() + rest.len()
+    if total > BASH_PREVIEW_HALF {
+        truncated = true
+        let keep = std.bytes.Bytes.with_capacity(BASH_PREVIEW_HALF)
+        keep.push_bytes(tail.view_of()[total-BASH_PREVIEW_HALF..tail.len()])
+        tail = keep
+    }
+    tail.push_bytes(rest)
+}
+
+priv fn lab_render_preview(mut head: std.bytes.Bytes, tail: [u8], clipped: bool) -> (str, bool) {
+    if clipped { head.push_str(BASH_CLIPPED_MARKER) }
+    head.push_bytes(tail)
+    let text = std.text.from_utf8_lossy(head.view_of())
+    if text.len() > MAX_BASH_OUTPUT_BYTES {
+        let end = text.floor_char_boundary(MAX_BASH_OUTPUT_BYTES - 8u64)
+        return ("${text[0u64..end]} […]", true)
+    }
+    (text, clipped)
+}
+
+/// Read until `expected` is at the head of `pending`, consuming exactly those bytes. `pending`
+/// keeps any bytes that arrived after the marker for the command preview.
+priv fn lab_await_prefix(
+    mut child: std.sys.IoChild,
+    mut pending: std.bytes.Bytes,
+    expected: str,
+    deadline: u64,
+) -> bool needs { std.os.Libc, std.sys.Clock } {
+    loop {
+        if pending.len() >= expected.len() {
+            let bytes = pending.view_of()
+            let text = std.text.from_utf8_slice(bytes[0..expected.len()]) catch {
+                std.Malformed { .. } => return false
+            }
+            if text != expected {
+                return false
+            }
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(bytes[expected.len()..bytes.len()])
+            pending = rest
+            return true
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return false
+        }
+        let wait_ns = std.num.min(deadline - now, BASH_POLL_NS)
+        let count = std.sys.IoChild.read_stdout_within(mut child, mut pending, wait_ns) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            std.sys.IoError { .. } => return false,
+        }
+        if count == 0 {
+            return false
+        }
+        if pending.len() > expected.len() + 65_536u64 {
+            return false
+        }
+    }
+}
+
+priv fn lab_launch(authorization: Authorization, input: Option<Vec<u8>>) -> Receipt needs {
+    Access,
+    BashCapture,
+    host_blood.toolkits.codemode.Cancellation,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.os.Libc,
+} fails { BashError } {
+    let timeout_ms = lab_validate_command(authorization.command, .Some(authorization.timeout_ms))?
+    let mount = Access.mount(authorization.scope, authorization.project_id) catch {
+        error => fail lab_error(error),
+    }
+    let root = mount_root(mount) catch { error => fail lab_error(error) }
+    if root != authorization.worktree_root {
+        fail .StaleAttempt
+    }
+    if !authorization.read_only && !mount.can_write {
+        fail .Forbidden
+    }
+    let cwd = lab_cwd(mount, .Some(authorization.cwd.clone()))?
+    if authorization.cwd != "" && cwd != authorization.cwd {
+        fail .InvalidRequest
+    }
+
+    let root_dir = lab_open_root(root.clone()) ?? fail .Unavailable
+    defer std.os.DirFd.close_quiet(move root_dir)
+    let root_identity: Vec<u8> = match lab_dir_identity(root_dir) {
+        .Some(value) => value,
+        .None => fail .Unavailable,
+    }
+    if !lab_bytes_eq(root_identity.view_of(), authorization.root_identity.view_of()) {
+        fail .StaleAttempt
+    }
+    let root_mnt = match lab_dir_mnt_id(root_dir) {
+        .Some(value) => value,
+        .None => fail .Unavailable,
+    }
+    let cwd_dir = lab_open_rel(root_dir, cwd.clone()) ?? fail .StaleAttempt
+    let cwd_mnt = lab_dir_mnt_id(cwd_dir)
+    let cwd_identity: Vec<u8> = match lab_dir_identity(cwd_dir) {
+        .Some(value) => value,
+        .None => {
+            std.os.DirFd.close_quiet(move cwd_dir)
+            fail .Unavailable
+        },
+    }
+    let cwd_stat = std.os.DirFd.fstatat(cwd_dir, ".", std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { .. } => {
+            std.os.DirFd.close_quiet(move cwd_dir)
+            fail .Unavailable
+        },
+    }
+    let cwd_dev = std.sys.stat_dev(cwd_stat)
+    let cwd_ino = std.sys.stat_ino(cwd_stat)
+    std.os.DirFd.close_quiet(move cwd_dir)
+    if !lab_bytes_eq(cwd_identity.view_of(), authorization.cwd_identity.view_of()) {
+        fail .StaleAttempt
+    }
+    match cwd_mnt {
+        .Some(mnt) => {
+            if mnt != root_mnt {
+                fail .Forbidden
+            }
+        },
+        .None => fail .Unavailable,
+    }
+
+    let count: u64 = 0u64
+    match lab_tree_ok(root_dir, true, root_mnt, mut count) {
+        .Some(_) => (),
+        .None => fail .Unavailable,
+    }
+    let verified = lab_open_root(root.clone()) ?? fail .Unavailable
+    let verified_identity: Vec<u8> = match lab_dir_identity(verified) {
+        .Some(value) => value,
+        .None => {
+            std.os.DirFd.close_quiet(move verified)
+            fail .Unavailable
+        },
+    }
+    std.os.DirFd.close_quiet(move verified)
+    if !lab_bytes_eq(verified_identity.view_of(), root_identity.view_of()) {
+        fail .StaleAttempt
+    }
+
+    if host_blood.toolkits.codemode.Cancellation.requested(authorization.scope) {
+        fail .Cancelled
+    }
+    let .Some(sandbox) = lab_program("bwrap") else { fail .Unavailable }
+    let .Some(launcher) = lab_program("bash") else { fail .Unavailable }
+    let .Some(shell) = lab_program("sh") else { fail .Unavailable }
+    let .Some(stat_bin) = lab_program("stat") else { fail .Unavailable }
+    let .Some(path_env) = lab_sandbox_path() else { fail .Unavailable }
+
+    let args: Vec<str> = [
         "--unshare-all",
         "--unshare-user",
         "--disable-userns",
@@ -349,71 +1289,91 @@ priv fn lab_build_command(
         "--setenv",
         "GIT_TERMINAL_PROMPT",
         "0",
-    ] {
-        std.sys.arg(mut cmd, value)
-    }
-    lab_add_toolchain_env(mut cmd)
-    if read_only {
-        std.sys.arg(mut cmd, "--ro-bind")
+    ]
+    lab_add_toolchain_env(mut args)
+    let root_raw = std.os.DirFd.raw_fd(root_dir)
+    if authorization.read_only {
+        args.push("--ro-bind-fd")
     } else {
-        std.sys.arg(mut cmd, "--bind")
+        args.push("--bind-fd")
     }
-    std.sys.arg(mut cmd, root)
-    std.sys.arg(mut cmd, "/workspace")
-    std.sys.arg(mut cmd, "--chdir")
-    if cwd.is_empty() {
-        std.sys.arg(mut cmd, "/workspace")
-    } else {
-        std.sys.arg(mut cmd, std.path.join("/workspace", cwd))
-    }
-    std.sys.arg(mut cmd, "--")
-    std.sys.arg(mut cmd, shell)
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, command)
-    cmd
-}
+    args.push("${root_raw}")
+    args.push("/workspace")
 
-priv fn lab_launch(authorization: Authorization) -> Receipt needs {
-    Access,
-    host_blood.toolkits.codemode.Cancellation,
-    std.sys.Process,
-    std.sys.Fs,
-    std.sys.Env,
-    std.sys.Clock,
-} fails { BashError } {
-    let timeout_ms = lab_validate_command(authorization.command, .Some(authorization.timeout_ms))?
-    let mount = Access.mount(authorization.scope, authorization.project_id) catch {
-        error => fail lab_error(error),
+    let kept: Vec<i32> = []
+    if !lab_stage_git_view(root_dir, root.clone(), root_mnt, mut args, mut kept) {
+        for raw in kept.clone().view_of() {
+            std.os.close_quiet(std.os.from_raw(raw))
+        }
+        fail .Unavailable
     }
-    let root = mount_root(mount) catch { error => fail lab_error(error) }
-    if root != authorization.worktree_root {
+    defer {
+        for raw in kept.clone().view_of() {
+            std.os.close_quiet(std.os.from_raw(raw))
+        }
+    }
+    let has_input = match input {
+        .Some(bytes) => {
+            if !lab_stage_data(bytes.view_of(), "/sakti-output-input", mut args, mut kept) { fail .Unavailable }
+            true
+        },
+        .None => false,
+    }
+    let after_stage = lab_open_root(root.clone()) ?? fail .Unavailable
+    let after_identity: Vec<u8> = match lab_dir_identity(after_stage) {
+        .Some(value) => value,
+        .None => {
+            std.os.DirFd.close_quiet(move after_stage)
+            fail .Unavailable
+        },
+    }
+    std.os.DirFd.close_quiet(move after_stage)
+    if !lab_bytes_eq(after_identity.view_of(), root_identity.view_of()) {
         fail .StaleAttempt
     }
-    if !authorization.read_only && !mount.can_write {
-        fail .Forbidden
+
+    args.push("--chdir")
+    if cwd.is_empty() {
+        args.push("/workspace")
+    } else {
+        args.push(std.path.join("/workspace", cwd.clone()))
     }
-    let cwd = lab_cwd(mount, .Some(authorization.cwd.clone()))?
-    if authorization.cwd != "" && cwd != authorization.cwd {
-        fail .InvalidRequest
-    }
-    if host_blood.toolkits.codemode.Cancellation.requested(authorization.scope) {
-        fail .Cancelled
-    }
-    let .Some(sandbox) = lab_program("bwrap") else { fail .Unavailable }
-    let .Some(shell) = lab_program("sh") else { fail .Unavailable }
-    let .Some(path_env) = lab_sandbox_path() else { fail .Unavailable }
-    let cmd = lab_build_command(
-        root,
-        cwd,
-        authorization.command,
-        authorization.read_only,
-        sandbox,
-        shell,
-        path_env,
-    )
+
     let started = std.sys.Clock.now()
+    let marker = "sakti-${std.sys.Process.pid()}-${started}"
+    let ready = "${marker}:ready\n"
+    let id_line = "${marker}\n"
+    let expected_identity = "${cwd_dev}:${cwd_ino}"
+    args.push("--")
+    args.push(shell.clone())
+    args.push("-c")
+    args.push(LAB_GATE_SCRIPT.clone())
+    args.push("sakti-shell")
+    args.push(marker.clone())
+    args.push(stat_bin)
+    args.push(expected_identity)
+    if has_input {
+        args.push(shell.clone())
+        args.push("-c")
+        args.push(r#"exec "$@" < /sakti-output-input"#)
+        args.push("sakti-output-filter")
+    }
+    args.push(shell.clone())
+    args.push("-c")
+    args.push(authorization.command.clone())
+
+    let cmd = std.sys.command(launcher)
+    std.sys.in_dir(mut cmd, "/")
+    cmd.env = .Some([])
+    for value in ["-euc", LAB_DESCRIPTOR_LAUNCH.clone(), "sakti-descriptor-launch", "${std.sys.Process.pid()}", sandbox] {
+        std.sys.arg(mut cmd, value.clone())
+    }
+    for value in args.view_of() {
+        std.sys.arg(mut cmd, value.clone())
+    }
+
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-        stdin: .Null,
+        stdin: .Pipe,
         stdout: .Capture,
         stderr: .MergeStdout,
         own_group: true,
@@ -425,9 +1385,54 @@ priv fn lab_launch(authorization: Authorization) -> Receipt needs {
     defer std.sys.IoChild.abort(move child)
 
     let deadline = started + timeout_ms * 1_000_000u64
-    let output = std.bytes.Bytes.with_capacity(BASH_PREVIEW_BODY)
-    let chunk = std.bytes.Bytes.with_capacity(8_192u64)
+    let pending = std.bytes.Bytes.with_capacity(256u64)
+    if !lab_await_prefix(mut child, mut pending, ready.clone(), deadline) {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return Receipt {
+                command: authorization.command.clone(),
+                cwd: cwd,
+                status: .TimedOut,
+                exit_code: .None,
+                output: "",
+                truncated: false,
+                wall_time_ms: (now - started) / 1_000_000u64,
+            }
+        }
+        fail .Unavailable
+    }
+    if host_blood.toolkits.codemode.Cancellation.requested(authorization.scope) {
+        fail .Cancelled
+    }
+    let go = std.bytes.of_str("go\n")
+    std.sys.IoChild.write_all(mut child, go.view_of()) catch {
+        std.sys.IoError { .. } => fail .Unavailable,
+    }
+    std.sys.IoChild.close_stdin(mut child)
+    if !lab_await_prefix(mut child, mut pending, id_line.clone(), deadline) {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return Receipt {
+                command: authorization.command.clone(),
+                cwd: cwd,
+                status: .TimedOut,
+                exit_code: .None,
+                output: "",
+                truncated: false,
+                wall_time_ms: (now - started) / 1_000_000u64,
+            }
+        }
+        fail .Unavailable
+    }
+
+    let head = std.bytes.Bytes.with_capacity(BASH_PREVIEW_HALF)
+    let tail = std.bytes.Bytes.with_capacity(BASH_PREVIEW_HALF)
     let truncated = false
+    if !pending.is_empty() {
+        BashCapture.append(pending.view_of())?
+        lab_append_preview(mut head, mut tail, pending.view_of(), mut truncated)
+    }
+    let chunk = std.bytes.Bytes.with_capacity(8_192u64)
     let status = Status.Completed
     let exit_code: Option<i64> = .None
 
@@ -450,17 +1455,8 @@ priv fn lab_launch(authorization: Authorization) -> Receipt needs {
         if read == 0 {
             break
         }
-        let piece = chunk.view_of()
-        let room = if BASH_PREVIEW_BODY > output.len() { BASH_PREVIEW_BODY - output.len() } else { 0u64 }
-        if piece.len() > room {
-            truncated = true
-        }
-        let take = std.num.min(piece.len(), room)
-        let i: u64 = 0u64
-        while i < take {
-            output.push_byte(piece[i])
-            i += 1u64
-        }
+        BashCapture.append(chunk.view_of())?
+        lab_append_preview(mut head, mut tail, chunk.view_of(), mut truncated)
     }
 
     if status is .Completed {
@@ -490,20 +1486,14 @@ priv fn lab_launch(authorization: Authorization) -> Receipt needs {
     }
 
     let elapsed = std.sys.Clock.now() - started
-    if truncated {
-        let marker: Vec<u8> = std.bytes.of_str(BASH_CLIPPED_MARKER)
-        for byte in marker.view_of() {
-            output.push_byte(byte)
-        }
-    }
-    let text = std.text.from_utf8_lossy(output.view_of())
+    let (text, clipped) = lab_render_preview(mut head, tail.view_of(), truncated)
     Receipt {
         command: authorization.command.clone(),
         cwd: cwd,
         status: status,
         exit_code: exit_code,
         output: text,
-        truncated: truncated,
+        truncated: clipped,
         wall_time_ms: elapsed / 1_000_000u64,
     }
 }

@@ -222,6 +222,7 @@ test "approval route persists approve and deny decisions with strict input" {
             path, cw_ticket("lease-w3", cw_action("echo long")),
         )?
         let path3 = "/v1/codemode/approvals/${card3.approval_id}"
+        assert cw_reply("POST", path3, "{\"decision\":\"switch_mode\",\"mode\":\"full_access\"}") == iroh_error(503, "permission_mode_unavailable")
         let long_note = ""
         for _ in 0..4097u64 {
             long_note.push("a")
@@ -231,6 +232,21 @@ test "approval route persists approve and deny decisions with strict input" {
         assert cw_reply("POST", path3, "{\"decision\":\"approve_for_session\"}") == iroh_reply(200, host_blood.toolkits.codemode.ApprovalDecisionResponse {
             approval_id: card3.approval_id.clone(),
             status: host_blood.toolkits.codemode.ApprovalStatus.ApprovedForSession,
+        })
+
+        cw_seed_run(path, "script-w-legacy", "turn-w-legacy")?
+        assert host_blood.toolkits.codemode.open_approval_lease(
+            path, cw_lease("lease-w-legacy", "script-w-legacy", "turn-w-legacy"),
+        )?
+        let legacy = host_blood.toolkits.codemode.stage_approval(
+            path, cw_ticket("lease-w-legacy", cw_action("echo legacy")),
+        )?
+        let legacy_route = "/v1/codemode/approvals/${legacy.approval_id}"
+        cw_exec(path, "UPDATE blood_codemode_approval_tickets SET action_json='{}' WHERE approval_id='${legacy.approval_id}'")?
+        assert cw_reply("POST", legacy_route, "{\"decision\":\"approve_for_session\"}") == iroh_error(409, "conflict")
+        assert cw_reply("POST", legacy_route, "{\"decision\":\"deny\"}") == iroh_reply(200, host_blood.toolkits.codemode.ApprovalDecisionResponse {
+            approval_id: legacy.approval_id.clone(),
+            status: host_blood.toolkits.codemode.ApprovalStatus.Denied,
         })
 
         let bad_id = cw_dispatch("POST", "/v1/codemode/approvals/not-a-uuid", "{\"decision\":\"deny\"}") ?? assert false

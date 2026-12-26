@@ -1,0 +1,47 @@
+namespace host_blood.toolkits.codemode
+
+/// Owner and directory identities established by the Host before Bash starts.
+pub struct BashOutputOwner {
+    pub scope: ConversationScope,
+    pub conversation_id: str,
+    pub turn_id: str,
+    pub script_id: str,
+    pub ordinal: u64,
+    pub project_id: str,
+    pub root_path: Vec<u8>,
+    pub cwd_path: Vec<u8>,
+    pub root_identity: Vec<u8>,
+    pub cwd_identity: Vec<u8>,
+}
+
+pub enum BashOutputError {
+    Invalid,
+    Refused,
+    NotFound,
+    Conflict,
+    Unavailable,
+}
+
+pub struct BashOutputEnd {
+    pub status: host_blood.toolkits.workspace.Status,
+    pub exit_code: Option<i64>,
+}
+
+pub struct SavedBashOutput {
+    pub cwd: str,
+    pub command: str,
+    pub status: str,
+    pub exit_code: Option<i64>,
+    pub truncated: bool,
+}
+
+/// This is the Host-side spool seam. The runtime supplies a fresh owner proof
+/// for an output replay and validates the returned bytes before presentation.
+pub service BashOutputStore {
+    fn begin(owner: BashOutputOwner, command: str) -> str fails { BashOutputError }
+    fn append(id: str, bytes: [u8]) -> () fails { BashOutputError }
+    fn finish(id: str, result: BashOutputEnd) -> () fails { BashOutputError }
+    fn describe(call: host_blood.toolkits.workspace.SavedBashCall, mount: host_blood.toolkits.workspace.Mount, id: str) -> SavedBashOutput fails { BashOutputError }
+    fn read(owner: BashOutputOwner, id: str) -> Vec<u8> fails { BashOutputError }
+    fn recover() -> () fails { BashOutputError }
+}

@@ -1,0 +1,199 @@
+namespace host_blood
+
+@derive(std.Json)
+priv struct WorkerBashInput {
+    pub command: Option<str> = .None,
+    pub id: Option<str> = .None,
+    pub cwd: Option<str> = .None,
+    pub timeout_ms: Option<u64> = .None,
+    pub pipe: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct WorkerBashReply {
+    pub output_id: str,
+    pub command: str,
+    pub command_status: str,
+    pub exit_code: Option<i64>,
+    pub output: str,
+    pub truncated: bool,
+    pub wall_time_ms: u64,
+    @std.Json(omit_empty)
+    pub pipe_status: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub pipe_exit_code: Option<i64> = .None,
+}
+
+priv layer WorkerBashDispatcher(script_id: str, deadline: host_blood.toolkits.codemode.Deadline): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.ToolkitAuthority,
+    host_blood.toolkits.workspace.Access, host_blood.toolkits.codemode.BashOutputStore,
+    host_blood.toolkits.codemode.Cancellation, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+} {
+    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
+        if call.name != "bash" { return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call) }
+        match try worker_bash(scope, call, script_id, deadline) {
+            .Ok(result) => host_blood.toolkits.codemode.ToolReply { ok: true, result_json: std.json.encode(result) },
+            .Err(error) => host_blood.toolkits.codemode.ToolReply {
+                ok: false, result_json: "{\"code\":${std.json.encode(host_blood.toolkits.workspace.BashError.code(error))}}",
+            },
+        }
+    }
+}
+
+priv fn worker_bash_parse(raw: str) -> WorkerBashInput fails { host_blood.toolkits.workspace.BashError } {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(raw))
+    if (cursor.kind() catch { _ => fail .InvalidRequest }) != .Object { fail .InvalidRequest }
+    let seen: Set<str> = Set.new()
+    loop {
+        let field = cursor.next_field() catch { _ => fail .InvalidRequest }
+        let .Some(item) = field else { break }
+        let name = item.key_str() catch { _ => fail .InvalidRequest }
+        match name {
+            "command" | "id" | "cwd" | "timeout_ms" | "pipe" => (),
+            _ => fail .InvalidRequest,
+        }
+        let kind = item.value.kind() catch { _ => fail .InvalidRequest }
+        if kind != (if name == "timeout_ms" { .Number } else { .Str }) { fail .InvalidRequest }
+        if !seen.insert(name) { fail .InvalidRequest }
+    }
+    let input = std.json.decode<WorkerBashInput>(raw) catch { _ => fail .InvalidRequest }
+    if input.command.is_some() == input.id.is_some() { fail .InvalidRequest }
+    if input.id.is_some() && (input.cwd.is_some() || input.timeout_ms.is_some()) { fail .InvalidRequest }
+    input
+}
+
+priv fn worker_bash_remaining(deadline: host_blood.toolkits.codemode.Deadline, limit: u64) -> u64 needs {
+    std.sys.Clock,
+} fails { host_blood.toolkits.workspace.BashError } {
+    let elapsed = (std.sys.Clock.now() - deadline.started_ns) / 1_000_000u64
+    let budget = deadline.budget_ns / 1_000_000u64
+    if elapsed + 1_000u64 > budget { fail .TimedOut }
+    std.num.min(budget - elapsed, limit)
+}
+
+priv fn worker_bash(
+    scope: host_blood.toolkits.codemode.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+    script_id: str,
+    deadline: host_blood.toolkits.codemode.Deadline,
+) -> WorkerBashReply needs {
+    host_blood.toolkits.codemode.ToolkitAuthority, host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.codemode.BashOutputStore, host_blood.toolkits.codemode.Cancellation,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+} fails { host_blood.toolkits.workspace.BashError } {
+    let input = worker_bash_parse(call.args_json)?
+    let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(scope) catch { _ => fail .Forbidden }
+    if binding.project_ids.len() != 1u64 { fail .Forbidden }
+    let project = binding.project_ids[0].clone()
+    let mount = host_blood.toolkits.workspace.Access.mount(scope, project) catch { _ => fail .Forbidden }
+    let run = host_blood.toolkits.workspace.SavedBashCall {
+        scope: .Worker, conversation_id: scope.mission_id.clone(), turn_id: scope.attempt_id.clone(),
+        script_id: script_id.clone(), ordinal: call.call_id,
+    }
+    if host_blood.toolkits.codemode.Cancellation.requested(scope) { fail .Cancelled }
+    let response = match input.id {
+        .Some(id) => worker_bash_replay(scope, mount, run, input.pipe, id, deadline)?,
+        .None => worker_bash_command(scope, mount, run, input, deadline)?,
+    }
+    if host_blood.toolkits.codemode.Cancellation.requested(scope) { fail .Cancelled }
+    response
+}
+
+priv fn worker_bash_command(
+    scope: host_blood.toolkits.codemode.RunScope, mount: host_blood.toolkits.workspace.Mount,
+    run: host_blood.toolkits.workspace.SavedBashCall, input: WorkerBashInput,
+    deadline: host_blood.toolkits.codemode.Deadline,
+) -> WorkerBashReply needs {
+    host_blood.toolkits.workspace.Access, host_blood.toolkits.codemode.BashOutputStore,
+    host_blood.toolkits.codemode.Cancellation, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+} fails { host_blood.toolkits.workspace.BashError } {
+    let .Some(command) = input.command else { fail .InvalidRequest }
+    let project = mount.project_id.clone()
+    let authorization = host_blood.toolkits.workspace.authorize(scope, project, mount, host_blood.toolkits.workspace.Request {
+        command: command.clone(), cwd: input.cwd.clone(), timeout_ms: input.timeout_ms,
+    }, false)?
+    let limit = authorization.timeout_ms
+    let command_deadline = host_blood.toolkits.codemode.deadline_in(limit)
+    authorization.timeout_ms = worker_bash_remaining(deadline, limit)?
+    let filter: Option<host_blood.toolkits.workspace.Authorization> = match input.pipe {
+        .Some(command) => .Some(host_blood.toolkits.workspace.authorize(scope, project, mount, host_blood.toolkits.workspace.Request {
+            command: command.clone(), cwd: input.cwd.clone(), timeout_ms: .Some(limit),
+        }, false)?),
+        .None => .None,
+    }
+    let (id, receipt) = host_blood.toolkits.workspace.launch_saved_bash(authorization, run)?
+    let response = WorkerBashReply {
+        output_id: id.clone(), command: receipt.command.clone(),
+        command_status: host_blood.toolkits.workspace.Status.key(receipt.status), exit_code: receipt.exit_code,
+        output: receipt.output.clone(), truncated: receipt.truncated, wall_time_ms: receipt.wall_time_ms,
+    }
+    if receipt.status is .Completed {
+        match filter {
+            .Some(authorization) => {
+                match try {
+                    authorization.timeout_ms = worker_bash_remaining(deadline, worker_bash_remaining(command_deadline, limit)?)?
+                    host_blood.toolkits.workspace.filter_saved_bash(authorization, run, id)?
+                } {
+                    .Ok(filtered) => {
+                        response.output = filtered.output.clone()
+                        response.truncated = response.truncated || filtered.truncated
+                        response.pipe_status = .Some(if (filtered.exit_code ?? 0) > 1 { "failed" } else {
+                            host_blood.toolkits.workspace.Status.key(filtered.status)
+                        })
+                        response.pipe_exit_code = filtered.exit_code
+                        response.wall_time_ms += filtered.wall_time_ms
+                    },
+                    .Err(error) => {
+                        response.pipe_status = .Some(match error {
+                            .TimedOut => "timed_out",
+                            .Cancelled => "interrupted",
+                            _ => "failed",
+                        })
+                    },
+                }
+            },
+            .None => (),
+        }
+    }
+    response
+}
+
+priv fn worker_bash_replay(
+    scope: host_blood.toolkits.codemode.RunScope, mount: host_blood.toolkits.workspace.Mount,
+    run: host_blood.toolkits.workspace.SavedBashCall, pipe: Option<str>, id: str,
+    deadline: host_blood.toolkits.codemode.Deadline,
+) -> WorkerBashReply needs {
+    host_blood.toolkits.workspace.Access, host_blood.toolkits.codemode.BashOutputStore,
+    host_blood.toolkits.codemode.Cancellation, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+} fails { host_blood.toolkits.workspace.BashError } {
+    let started = std.sys.Clock.now()
+    let saved = host_blood.toolkits.codemode.BashOutputStore.describe(run, mount, id) catch {
+        host_blood.toolkits.codemode.BashOutputError.Invalid => fail .InvalidRequest,
+        host_blood.toolkits.codemode.BashOutputError.NotFound => fail .NotFound,
+        host_blood.toolkits.codemode.BashOutputError.Refused => fail .Forbidden,
+        _ => fail .Unavailable,
+    }
+    let authorization = host_blood.toolkits.workspace.authorize(scope, mount.project_id, mount, host_blood.toolkits.workspace.Request {
+        command: pipe.clone() ?? ":", cwd: .Some(saved.cwd.clone()),
+    }, pipe.is_none())?
+    let response = WorkerBashReply {
+        output_id: id.clone(), command: saved.command.clone(), command_status: saved.status.clone(),
+        exit_code: saved.exit_code, output: "", truncated: saved.truncated, wall_time_ms: 0u64,
+    }
+    if pipe.is_some() {
+        authorization.timeout_ms = worker_bash_remaining(deadline, authorization.timeout_ms)?
+        let filtered = host_blood.toolkits.workspace.filter_saved_bash(authorization, run, id)?
+        response.output = filtered.output.clone()
+        response.truncated = saved.truncated || filtered.truncated
+        response.pipe_status = .Some(if (filtered.exit_code ?? 0) > 1 { "failed" } else {
+            host_blood.toolkits.workspace.Status.key(filtered.status)
+        })
+        response.pipe_exit_code = filtered.exit_code
+    } else {
+        let (output, truncated) = host_blood.toolkits.workspace.preview_saved_bash(authorization, run, id)?
+        response.output = output.clone()
+        response.truncated = saved.truncated || truncated
+    }
+    response.wall_time_ms = (std.sys.Clock.now() - started) / 1_000_000u64
+    response
+}

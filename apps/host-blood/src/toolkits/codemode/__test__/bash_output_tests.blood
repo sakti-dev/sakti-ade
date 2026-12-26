@@ -1,0 +1,131 @@
+namespace host_blood.toolkits.codemode
+
+priv const BO_TEST_SCHEMA: str = """
+-- Bodies live only in private, descriptor-anchored files. No model-supplied filename.
+CREATE TABLE IF NOT EXISTS codemode_bash_output (
+    id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL CHECK(scope IN ('plan','onboarding','specify','worker','verify','subagent')),
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    script_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK(ordinal > 0),
+    project_id TEXT NOT NULL,
+    root_path BLOB NOT NULL,
+    cwd_path BLOB NOT NULL,
+    root_identity BLOB NOT NULL,
+    cwd_identity BLOB NOT NULL,
+    file_identity BLOB NOT NULL,
+    command TEXT NOT NULL CHECK(length(CAST(command AS BLOB)) BETWEEN 1 AND 16384),
+    state TEXT NOT NULL CHECK(state IN ('writing','completed','timed_out','interrupted')),
+    exit_code INTEGER,
+    total_bytes INTEGER NOT NULL DEFAULT 0 CHECK(total_bytes BETWEEN 0 AND 2097152),
+    truncated INTEGER NOT NULL DEFAULT 0 CHECK(truncated IN (0,1)),
+    started_ms INTEGER NOT NULL,
+    ended_ms INTEGER,
+    CHECK ((state='writing')=(ended_ms IS NULL)),
+    CHECK (ended_ms IS NULL OR ended_ms >= started_ms),
+    UNIQUE(scope,conversation_id,turn_id,script_id,ordinal)
+) STRICT;
+"""
+
+test "saved Bash output survives reopening and refuses a different Worktree identity" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("sakti-bash-output")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let path = std.path.join(root.clone(), "host.sqlite3")
+        std.sys.write_text(path, "")?
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec(BO_TEST_SCHEMA)?
+        let owner = BashOutputOwner {
+            scope: .Worker, conversation_id: "mission", turn_id: "turn", script_id: "script",
+            ordinal: 1u64, project_id: "project", root_path: std.bytes.of_str("/disposable-worktree"),
+            cwd_path: std.bytes.of_str("/disposable-worktree"), root_identity: [1u8], cwd_identity: [1u8],
+        }
+        let id = provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
+            let id = BashOutputStore.begin(owner.clone(), "printf fixture")?
+            BashOutputStore.append(id.clone(), std.bytes.of_str("first ").view_of())?
+            BashOutputStore.append(id.clone(), std.bytes.of_str("second").view_of())?
+            BashOutputStore.finish(id.clone(), BashOutputEnd { status: .Completed, exit_code: .Some(0) })?
+            id
+        }
+        provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
+            let body = BashOutputStore.read(owner.clone(), id.clone())?
+            assert std.text.from_utf8(body)? == "first second"
+            let foreign = owner.clone()
+            foreign.cwd_identity = [2u8]
+            assert (try BashOutputStore.read(foreign, id.clone())) is .Err(.NotFound)
+            let pending = owner.clone()
+            pending.ordinal = 2u64
+            let interrupted = BashOutputStore.begin(pending, "printf partial")?
+            BashOutputStore.append(interrupted.clone(), std.bytes.of_str("partial").view_of())?
+            BashOutputStore.recover()?
+            let partial = BashOutputStore.read(owner.clone(), interrupted)?
+            assert std.text.from_utf8(partial)? == "partial"
+            let spool = std.path.join(root.clone(), "codemode-artifacts/${id}.bashlog")
+            std.sys.Fs.write_atomic(spool, std.bytes.of_str("first second"))?
+            assert (try BashOutputStore.read(owner.clone(), id.clone())) is .Err(.Refused)
+        }
+    }
+}
+
+priv layer SavedBashFixture(root: str): host_blood.toolkits.workspace.Access {
+    fn mount(scope: RunScope, project_id: str) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
+        if scope.mission_id != "mission" || scope.attempt_id != "attempt" { fail .StaleAttempt }
+        if project_id != "project" { fail .UnknownProject }
+        host_blood.toolkits.workspace.Mount { project_id: project_id.clone(), worktree_root: root.clone(), can_write: true }
+    }
+}
+
+test "saved Bash capture keeps the full stream beyond the preview" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("sakti-bash-capture")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let state = std.path.join(temp.path(), "host")
+        let root = std.path.join(temp.path(), "worktree")
+        std.sys.Fs.create_dir_mode(state.clone(), 0o700)?
+        std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+        let path = std.path.join(state.clone(), "host.sqlite3")
+        std.sys.write_text(path, "")?
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec(BO_TEST_SCHEMA)?
+        provide { BashOutputStore.Sqlite(path, state), SavedBashFixture(root.clone()), NoCancellation } {
+            let scope = RunScope { mission_id: "mission", attempt_id: "attempt" }
+            let mount = host_blood.toolkits.workspace.Access.mount(scope, "project")?
+            let auth = host_blood.toolkits.workspace.authorize(
+                scope, "project", mount,
+                host_blood.toolkits.workspace.Request { command: "printf '%050000d' 0; printf '\\nend\\n' >&2" },
+                true,
+            )?
+            let owner = BashOutputOwner {
+                scope: .Worker, conversation_id: "mission", turn_id: "attempt", script_id: "script",
+                ordinal: 1u64, project_id: "project", root_path: std.bytes.of_str(root), cwd_path: std.bytes.of_str(root),
+                root_identity: auth.root_identity.clone(), cwd_identity: auth.cwd_identity.clone(),
+            }
+            let (id, receipt) = host_blood.toolkits.workspace.launch_saved_bash(auth, host_blood.toolkits.workspace.SavedBashCall {
+                scope: .Worker, conversation_id: "mission", turn_id: "attempt", script_id: "script", ordinal: 1u64,
+            })?
+            assert receipt.status is .Completed
+            assert receipt.truncated
+            assert receipt.output.ends_with("\nend\n")
+            let saved = BashOutputStore.read(owner.clone(), id.clone())?
+            assert saved.len() == 50_005u64
+            assert std.text.from_utf8(saved)?.ends_with("\nend\n")
+            let filter = host_blood.toolkits.workspace.authorize(
+                scope, "project", mount,
+                host_blood.toolkits.workspace.Request { command: "wc -c" },
+                true,
+            )?
+            let filtered = host_blood.toolkits.workspace.filter_saved_bash(
+                filter, host_blood.toolkits.workspace.SavedBashCall {
+                    scope: .Worker, conversation_id: "mission", turn_id: "attempt", script_id: "filter", ordinal: 1u64,
+                }, id.clone(),
+            )?
+            assert filtered.exit_code == .Some(0)
+            assert filtered.output.trim() == "50005"
+            assert BashOutputStore.read(owner, id)?.len() == 50_005u64
+        }
+    }
+}
