@@ -48,7 +48,7 @@ def delivery_activity(probe, startup, cursor=0, **scope):
 
 def check_plan_to_delivery(probe, library, database, home, *, packaged=None, adopted_project=None,
                            agent_configuration=False, workspace_check=None, toolkits=False,
-                           inspection=None):
+                           inspection=None, before_build=None):
     plan_request = "d1111111-1111-4111-8111-111111111111"
     proposal_request = "d2222222-2222-4222-8222-222222222222"
     approval_request = "d3333333-3333-4333-8333-333333333333"
@@ -528,6 +528,9 @@ return {{verified: true}};
         assert expect(call(confirm), 200) == approved
         assert expect(call(payload("GET", f"{prefix}/specification")), 200)["approved_revision"] == 1
 
+        if before_build is not None:
+            before_build(call, mission, approved, bases)
+
         # Existing multi-Project Build, Verify and Merge routes through Done.
         build_body = {"request_id": build_request, "revision": 1}
         if agent_configuration or toolkits:
@@ -611,8 +614,6 @@ return {{verified: true}};
         assert expect(call(payload("GET", f"{prefix}/verify")), 200)["phase"] == "done"
         assert expect(call(payload("GET", f"{prefix}/merge")), 200) == done
         assert expect(call(payload("GET", f"{prefix}/work-slices")), 200) == slices
-        if inspection is not None:
-            inspection(call, mission, proposal, graph, slices)
         assert expect(call(payload("POST", "/v1/mission-proposals", proposal_body)), 200) == proposal
         assert expect(call(payload("POST", approve_route, approval_body)), 200) == mission
         assert expect(call(payload("POST", approval_route, {"revision": 1})), 200) == approved
@@ -664,6 +665,8 @@ return {{verified: true}};
             print("Toolkits Iroh passed: scoped script control, cleanup, and pinned skill receipt after restart")
         if workspace_check is not None:
             workspace_check(call, prefix, ids, (api, desktop))
+        if inspection is not None:
+            inspection(call, mission, proposal, graph, slices)
 
     print("Plan-to-delivery Iroh passed: Plan, Mission approval, Specify DAG, Build, Verify, Merge, replay and restart")
 

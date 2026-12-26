@@ -57,6 +57,10 @@ entries record their results at the time of the wave.
 - [ ] Complete proposal evidence, Git pins and Leader attempt
   provenance with the proposal/approval write contracts. Verify
   collection reads retain all fields accepted by the write contract.
+  Port structured `POST /v1/mission-proposals/{id}/approval` with
+  reviewed pins, effective selection and permission mode. Verify
+  that approval creates the Leader attempt and preserves the full
+  proposal in Mission detail without losing existing narrow-route behavior.
 - [x] Worker attempt history, details, blockers and integration
   receipts. Verify real Build history and persisted receipts after
   restarting the Host.
@@ -69,6 +73,10 @@ entries record their results at the time of the wave.
   and revision routes, Build preview/retry and Verify/Integration/
   Merge repair. Audit state transitions and idempotent replay
   against the Rust routes before scheduling these implementation lanes.
+- [ ] Retry a failed integration inherited directly from a
+  Rust-written `wi_current` row. The current retry command operates
+  on Blood-owned single- and multi-Project integration state.
+  Verify adoption and retry with the original attempt and Git pins.
 - [ ] Plan and Mission composer permission settings and Code Mode
   approval decisions outside Worker tool dispatch. Verify mode
   persistence, role scope, stale approval refusal and exact replay.
@@ -81,9 +89,39 @@ entries record their results at the time of the wave.
   startup and persistence before requiring any external credentials.
 - [ ] Skills catalog and live Project skill inventory. Verify public
   list/search and installation with an injected disposable source.
-- [ ] Tool capability parity by role. Audit Code Mode discovery,
-  Git and workspace tools, Plan evidence and scripts against the
-  Rust toolkit registry and verify scoped grants through real sessions.
+- [ ] Full Toolkit parity is the next wave after Mission Commands.
+  Use the Rust role declarations and dispatch paths as the inventory.
+  Track each tool through discovery, role grant, execution, persisted
+  result and restart where applicable.
+  The [Rust role matrix](../../apps/host/src/toolkits/codemode/roles.rs)
+  distinguishes ten roles. The current [Blood grant matrix](../../apps/host-blood/src/toolkits/codemode/role_grants.blood)
+  has Plan, Specify, Worker and Verify. Compare Onboarding and the
+  remaining Leader and subagent phases against their real dispatch
+  paths, including special-case bindings outside the common matrix.
+  - [ ] Workspace and evidence tools, including scan, Git, Bash,
+    web fetch and CodeDB. Compare available operations and verify
+    Project/Worktree scope and permission handling.
+  - [ ] Code Mode approvals, artifacts, assessment and turn
+    supervision. Verify allowed, refused, interrupted and replayed
+    operations with fake ACP.
+  - [ ] Leader and subagent tools, Worker observation, activity and
+    snapshots. Include `list_missions`, `get_mission`,
+    `orchestration_status`, `message_worker`, `manage_work_slice`,
+    `message_leader`, `complete_task`, `update_todos`,
+    `get_verify_findings`, `propose_repair_slices`, `explore` and
+    `delegate_subagent` where the Rust role grants them. Verify role
+    routing and durable continuity.
+  - [ ] Existing Blood workspace, scripts and skill-reader tools.
+    Compare advertised and callable tools for each role, including
+    the Restricted Worker policy, then verify them through normal
+    headless sessions.
+  - [ ] Code Mode tool search and discovery. Verify namespaces,
+    declarations and schemas, including `tool_search` and `tool_call`,
+    under the active role. Check that a tool omitted from the grant
+    cannot be invoked by name.
+    Cover alias collisions when distinct names such as
+    `workspace.read_text` and `workspace_read_text` map to one
+    Psychoscript global.
 - [ ] Remaining inherited active Rust Worker states. Verify a Rust
   Work Slice and Worker attempt written before handoff, including
   generation fencing and idempotent Git replay.
@@ -95,5 +133,8 @@ entries record their results at the time of the wave.
   needs a second reachable machine.
 
 The [Host inspection API briefs](briefs/host-visibility/README.md)
-cover the first three entries. Release acceptance uses the headless
-Host over Iroh. UI is outside this checklist.
+cover the inspection entries. The
+[Mission commands and revision evidence briefs](briefs/mission-commands/README.md)
+cover proposal revision, Specification references, Build preview and
+Worker integration retry. Release acceptance uses the headless Host
+over Iroh. UI is outside this checklist.

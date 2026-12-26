@@ -47,6 +47,13 @@ CREATE TABLE IF NOT EXISTS mission_operations (
     payload TEXT NOT NULL,
     result_id TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS proposal_explore_reports (
+    proposal_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    worker_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    PRIMARY KEY(proposal_id, revision, worker_id)
+);
 """
 
 priv const PROPOSE_KIND: str = "propose"
@@ -623,4 +630,1027 @@ priv fn approval_u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> u6
         fail Error.StoreUnavailable
     }
     value.to_u64()
+}
+
+// --- Full proposal create and revision -------------------------------------
+
+priv const PF_INPUT_LIMIT: u64 = 64 * 1024
+priv const PF_BRIEF_LIMIT: u64 = 32 * 1024
+priv const PF_TITLE_LIMIT: u64 = 128
+priv const PF_OBJECTIVE_LIMIT: u64 = 8192
+priv const PF_LINE_LIMIT: u64 = 2048
+priv const PF_LIST_LIMIT: u64 = 32
+priv const PF_WORKER_LIMIT: u64 = 8
+priv const PF_PROJECT_LIMIT: u64 = 8
+priv const PF_REVISION_LIMIT: u64 = 4294967295
+priv const PF_CREATE_KIND: str = "create"
+priv const PF_REVISE_KIND: str = "revise"
+
+@derive(std.Json)
+priv struct PfFullDraft {
+    pub proposal_id: str,
+    pub origin_request_id: str,
+    pub revision: u64,
+    pub status: str,
+    pub brief: MissionBrief,
+    pub projects: Vec<ProposalProject>,
+    pub leader_selection: Option<host_blood.agents.Selection> = .None,
+    pub mission_id: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct PfNarrowDraft {
+    pub request_id: str,
+    pub plan_request_id: str,
+    pub title: str,
+    pub markdown: str,
+    pub project_ids: Vec<str>,
+}
+
+priv struct PfGitOut {
+    pub ok: bool,
+    pub code: u8,
+    pub stdout: str,
+}
+
+/// Full-input proposal writes over the existing proposal tables.
+///
+/// Create validates the structured brief, completed Plan origin, scoped
+/// Exploration evidence, agent selection and immutable Git branch tips, then
+/// stores one revision row and one request receipt in an immediate
+/// transaction. Revision replays exact requests, fences the current open
+/// proposal, and appends the next revision without rewriting old evidence.
+pub layer ProposalDrafts.Sqlite(path: str): ProposalDrafts needs {
+    host_blood.plan.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.agents.Catalog,
+    host_blood.agents.Profiles,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+} {
+    fn create(request: CreateMissionProposal) -> AcceptedFullProposal fails { ProposalWriteError } {
+        pf_create(path, request) catch {
+            ProposalWriteError.InvalidRequest => fail .InvalidRequest,
+            ProposalWriteError.RequestTooLarge => fail .RequestTooLarge,
+            ProposalWriteError.OriginTurnNotFound => fail .OriginTurnNotFound,
+            ProposalWriteError.OriginTurnNotCompleted => fail .OriginTurnNotCompleted,
+            ProposalWriteError.ExplorationUnavailable => fail .ExplorationUnavailable,
+            ProposalWriteError.ExploreReportUnavailable => fail .ExploreReportUnavailable,
+            ProposalWriteError.UnknownProject => fail .UnknownProject,
+            ProposalWriteError.ProjectUnavailable => fail .ProjectUnavailable,
+            ProposalWriteError.BaseUnavailable => fail .BaseUnavailable,
+            ProposalWriteError.UnknownAgent => fail .UnknownAgent,
+            ProposalWriteError.AgentUnavailable => fail .AgentUnavailable,
+            ProposalWriteError.UnsupportedConfiguration => fail .UnsupportedConfiguration,
+            ProposalWriteError.ProfileMismatch => fail .ProfileMismatch,
+            ProposalWriteError.RequestIdConflict => fail .RequestIdConflict,
+            ProposalWriteError.RevisionExhausted => fail .RevisionExhausted,
+            ProposalWriteError.ProposalNotFound => fail .ProposalNotFound,
+            ProposalWriteError.Conflict { conflict } => fail .Conflict { conflict: conflict },
+            _ => fail .StoreUnavailable,
+        }
+    }
+
+    fn revise(proposal_id: str, request: ReviseMissionProposal) -> MissionProposal fails { ProposalWriteError } {
+        pf_revise(path, proposal_id, request) catch {
+            ProposalWriteError.InvalidRequest => fail .InvalidRequest,
+            ProposalWriteError.RequestTooLarge => fail .RequestTooLarge,
+            ProposalWriteError.OriginTurnNotFound => fail .OriginTurnNotFound,
+            ProposalWriteError.OriginTurnNotCompleted => fail .OriginTurnNotCompleted,
+            ProposalWriteError.ExplorationUnavailable => fail .ExplorationUnavailable,
+            ProposalWriteError.ExploreReportUnavailable => fail .ExploreReportUnavailable,
+            ProposalWriteError.UnknownProject => fail .UnknownProject,
+            ProposalWriteError.ProjectUnavailable => fail .ProjectUnavailable,
+            ProposalWriteError.BaseUnavailable => fail .BaseUnavailable,
+            ProposalWriteError.UnknownAgent => fail .UnknownAgent,
+            ProposalWriteError.AgentUnavailable => fail .AgentUnavailable,
+            ProposalWriteError.UnsupportedConfiguration => fail .UnsupportedConfiguration,
+            ProposalWriteError.ProfileMismatch => fail .ProfileMismatch,
+            ProposalWriteError.RequestIdConflict => fail .RequestIdConflict,
+            ProposalWriteError.RevisionExhausted => fail .RevisionExhausted,
+            ProposalWriteError.ProposalNotFound => fail .ProposalNotFound,
+            ProposalWriteError.Conflict { conflict } => fail .Conflict { conflict: conflict },
+            _ => fail .StoreUnavailable,
+        }
+    }
+
+    fn read_full(proposal_id: str) -> Option<MissionProposal> fails { ProposalWriteError } {
+        pf_read_full(path, proposal_id) catch {
+            ProposalWriteError.InvalidRequest => fail .InvalidRequest,
+            ProposalWriteError.StoreUnavailable => fail .StoreUnavailable,
+            _ => fail .StoreUnavailable,
+        }
+    }
+}
+
+priv fn pf_create(path: str, request: CreateMissionProposal) -> AcceptedFullProposal needs {
+    host_blood.plan.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.agents.Catalog,
+    host_blood.agents.Profiles,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+} fails { bsqlite.Error, ProposalWriteError } {
+    if !canonical_uuid(request.request_id.clone()) || !canonical_uuid(request.origin_request_id.clone()) {
+        fail ProposalWriteError.InvalidRequest
+    }
+    let payload = std.json.encode(request.clone())
+    let replayed = pf_replay_at(
+        path,
+        PfReplayKey {
+            request_id: request.request_id.clone(),
+            kind: PF_CREATE_KIND.clone(),
+            target: request.origin_request_id.clone(),
+            payload: payload.clone(),
+        },
+    )?
+    if replayed is .Some(saved) {
+        return AcceptedFullProposal { proposal: saved, created: false }
+    }
+    let (draft, evidence) = pf_draft(path, request.origin_request_id.clone(), request.input.clone())?
+    let request_id = request.request_id.clone()
+    let origin_request_id = request.origin_request_id.clone()
+    pf_require_existing(path)?
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail ProposalWriteError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> AcceptedFullProposal {
+        let saved = pf_receipt_tx(mut tx, request_id.clone())?
+        if saved is .Some(receipt) {
+            if receipt.operation != PF_CREATE_KIND
+                || receipt.target != origin_request_id
+                || receipt.payload != payload {
+                fail ProposalWriteError.RequestIdConflict
+            }
+            let .Some(loaded) = pf_load_tx(mut tx, receipt.result_id)? else {
+                fail ProposalWriteError.StoreUnavailable
+            }
+            return AcceptedFullProposal { proposal: loaded.0, created: false }
+        }
+        let existing = pf_by_origin_tx(mut tx, origin_request_id.clone())?
+        if existing is .Some(current) {
+            let _ = tx.exec_params(
+                "INSERT INTO mission_operations(request_id,operation,target,payload,result_id) VALUES(?,?,?,?,?)",
+                [
+                    bsqlite.OwnedVal.text(request_id.clone()),
+                    bsqlite.OwnedVal.text(PF_CREATE_KIND.clone()),
+                    bsqlite.OwnedVal.text(origin_request_id.clone()),
+                    bsqlite.OwnedVal.text(payload.clone()),
+                    bsqlite.OwnedVal.text(current.proposal_id.clone()),
+                ],
+            )?
+            return AcceptedFullProposal { proposal: current, created: false }
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO mission_proposals(proposal_id,origin_id,current_revision) VALUES(?,?,1)",
+            [
+                bsqlite.OwnedVal.text(draft.proposal_id.clone()),
+                bsqlite.OwnedVal.text(origin_request_id.clone()),
+            ],
+        )?
+        pf_snapshot_tx(mut tx, draft.clone(), evidence.clone())?
+        let _ = tx.exec_params(
+            "INSERT INTO mission_operations(request_id,operation,target,payload,result_id) VALUES(?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(request_id.clone()),
+                bsqlite.OwnedVal.text(PF_CREATE_KIND.clone()),
+                bsqlite.OwnedVal.text(origin_request_id.clone()),
+                bsqlite.OwnedVal.text(payload.clone()),
+                bsqlite.OwnedVal.text(draft.proposal_id.clone()),
+            ],
+        )?
+        AcceptedFullProposal { proposal: draft.clone(), created: true }
+    })?
+}
+
+priv fn pf_revise(path: str, proposal_id: str, request: ReviseMissionProposal) -> MissionProposal needs {
+    host_blood.plan.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.agents.Catalog,
+    host_blood.agents.Profiles,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+} fails { bsqlite.Error, ProposalWriteError } {
+    if !canonical_uuid(proposal_id.clone())
+        || !canonical_uuid(request.request_id.clone())
+        || request.expected_revision == 0
+        || request.expected_revision > PF_REVISION_LIMIT {
+        fail ProposalWriteError.InvalidRequest
+    }
+    let payload = std.json.encode(request.clone())
+    let known = pf_replay_at(
+        path,
+        PfReplayKey {
+            request_id: request.request_id.clone(),
+            kind: PF_REVISE_KIND.clone(),
+            target: proposal_id.clone(),
+            payload: payload.clone(),
+        },
+    )?
+    if known is .Some(saved) {
+        return saved
+    }
+    let .Some(current) = pf_load_at(path, proposal_id.clone())? else {
+        fail ProposalWriteError.ProposalNotFound
+    }
+    pf_editable(current.0.clone(), request.expected_revision)?
+    let (replacement, evidence) = pf_draft(
+        path,
+        current.0.origin_request_id.clone(),
+        request.input.clone(),
+    )?
+    let request_id = request.request_id.clone()
+    let expected_revision = request.expected_revision
+    pf_require_existing(path)?
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail ProposalWriteError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> MissionProposal {
+        let saved = pf_receipt_tx(mut tx, request_id.clone())?
+        if saved is .Some(receipt) {
+            if receipt.operation != PF_REVISE_KIND
+                || receipt.target != proposal_id
+                || receipt.payload != payload {
+                fail ProposalWriteError.RequestIdConflict
+            }
+            let .Some(loaded) = pf_load_tx(mut tx, receipt.result_id)? else {
+                fail ProposalWriteError.StoreUnavailable
+            }
+            return loaded.0
+        }
+        let .Some(latest) = pf_load_tx(mut tx, proposal_id.clone())? else {
+            fail ProposalWriteError.ProposalNotFound
+        }
+        pf_editable(latest.0.clone(), expected_revision)?
+        if latest.0.revision >= PF_REVISION_LIMIT {
+            fail ProposalWriteError.RevisionExhausted
+        }
+        let revised = MissionProposal {
+            proposal_id: proposal_id.clone(),
+            origin_request_id: replacement.origin_request_id.clone(),
+            revision: latest.0.revision + 1,
+            status: "draft",
+            brief: replacement.brief.clone(),
+            projects: replacement.projects.clone(),
+            leader_selection: replacement.leader_selection.clone(),
+            mission_id: .None,
+        }
+        pf_snapshot_tx(mut tx, revised.clone(), evidence.clone())?
+        let updated = tx.exec_params(
+            "UPDATE mission_proposals SET current_revision=? WHERE proposal_id=?",
+            [
+                bsqlite.OwnedVal.Int(revised.revision.to_i64()),
+                bsqlite.OwnedVal.text(proposal_id.clone()),
+            ],
+        )?
+        if updated != 1 {
+            fail ProposalWriteError.StoreUnavailable
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO mission_operations(request_id,operation,target,payload,result_id) VALUES(?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(request_id.clone()),
+                bsqlite.OwnedVal.text(PF_REVISE_KIND.clone()),
+                bsqlite.OwnedVal.text(proposal_id.clone()),
+                bsqlite.OwnedVal.text(payload.clone()),
+                bsqlite.OwnedVal.text(proposal_id.clone()),
+            ],
+        )?
+        revised
+    })?
+}
+
+priv fn pf_read_full(path: str, proposal_id: str) -> Option<MissionProposal> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, ProposalWriteError } {
+    if !canonical_uuid(proposal_id.clone()) {
+        fail ProposalWriteError.InvalidRequest
+    }
+    let loaded = pf_load_at(path, proposal_id)?
+    let .Some(entry) = loaded else { return .None }
+    if !entry.1 {
+        return .None
+    }
+    .Some(entry.0)
+}
+
+priv fn pf_draft(path: str, origin: str, input: ProposalInput) -> (MissionProposal, Vec<host_blood.plan.Exploration>) needs {
+    host_blood.plan.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.agents.Catalog,
+    host_blood.agents.Profiles,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+} fails { bsqlite.Error, ProposalWriteError } {
+    pf_input(input.clone())?
+    let found_turn = host_blood.plan.Store.find(origin.clone()) catch {
+        _ => fail ProposalWriteError.StoreUnavailable,
+    }
+    let .Some(turn) = found_turn else {
+        fail ProposalWriteError.OriginTurnNotFound
+    }
+    match turn.terminal {
+        .Some(.Completed) => (),
+        _ => fail ProposalWriteError.OriginTurnNotCompleted,
+    }
+    let evidence: Vec<host_blood.plan.Exploration> = []
+    for index in 0..input.brief.exploration_ids.len() {
+        let .Some(exploration_id) = input.brief.exploration_ids.get_cloned(index) else {
+            fail ProposalWriteError.InvalidRequest
+        }
+        let found = host_blood.plan.read_exploration(path, exploration_id.clone()) catch {
+            _ => fail ProposalWriteError.StoreUnavailable,
+        }
+        let .Some(record) = found else {
+            fail ProposalWriteError.ExplorationUnavailable
+        }
+        if record.exploration_id != exploration_id.clone() || record.status != "completed" {
+            fail ProposalWriteError.ExplorationUnavailable
+        }
+        evidence.push(record)
+    }
+    if input.leader_selection is .Some(selection) {
+        pf_validate_selection(selection.clone())?
+    }
+    let projects: Vec<ProposalProject> = []
+    for index in 0..input.projects.len() {
+        let .Some(project) = input.projects.get_cloned(index) else {
+            fail ProposalWriteError.InvalidRequest
+        }
+        let root = pf_project_root(path, project.project_id.clone())?
+        let name = pf_basename(root.clone())
+        let tip = pf_tip(root.clone(), project.base_branch.clone())?
+        let .Some(commit) = tip else {
+            fail ProposalWriteError.BaseUnavailable
+        }
+        projects.push(ProposalProject {
+            project_id: project.project_id.clone(),
+            name: name,
+            base_branch: project.base_branch.clone(),
+            base_commit: commit,
+        })
+    }
+    projects.sort_by { left, right => pf_text_order(left.project_id.clone(), right.project_id.clone()) }
+    let source = input.brief.clone()
+    let brief = MissionBrief {
+        title: source.title.clone(),
+        objective: source.objective.clone(),
+        constraints: source.constraints.clone(),
+        acceptance_criteria: source.acceptance_criteria.clone(),
+        exploration_ids: source.exploration_ids.clone(),
+        explore_worker_ids: source.explore_worker_ids.clone(),
+    }
+    let uuid = std.Uuid.v4() ?? fail ProposalWriteError.StoreUnavailable
+    let proposal_id = std.Uuid.text(uuid)
+    let draft = MissionProposal {
+        proposal_id: proposal_id.clone(),
+        origin_request_id: origin.clone(),
+        revision: 1,
+        status: "draft",
+        brief: brief,
+        projects: projects,
+        leader_selection: input.leader_selection.clone(),
+        mission_id: .None,
+    }
+    (draft, evidence)
+}
+
+priv fn pf_snapshot_tx(mut tx: bsqlite.Database, proposal: MissionProposal, evidence: Vec<host_blood.plan.Exploration>) -> () needs { std.sys.Fs } fails { bsqlite.Error, ProposalWriteError } {
+    let draft_text = std.json.encode(proposal.clone())
+    let evidence_text = std.json.encode(evidence)
+    let _ = tx.exec_params(
+        "INSERT INTO mission_revisions(proposal_id,revision,draft_json,evidence_json) VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(proposal.proposal_id.clone()),
+            bsqlite.OwnedVal.Int(proposal.revision.to_i64()),
+            bsqlite.OwnedVal.text(draft_text),
+            bsqlite.OwnedVal.text(evidence_text),
+        ],
+    )?
+    if !proposal.brief.explore_worker_ids.is_empty() {
+        let project_ids: Vec<str> = []
+        for index in 0..proposal.projects.len() {
+            let .Some(project) = proposal.projects.get_cloned(index) else {
+                fail ProposalWriteError.StoreUnavailable
+            }
+            project_ids.push(project.project_id.clone())
+        }
+        let projects_json = std.json.encode(project_ids)
+        for index in 0..proposal.brief.explore_worker_ids.len() {
+            let .Some(worker) = proposal.brief.explore_worker_ids.get_cloned(index) else {
+                fail ProposalWriteError.StoreUnavailable
+            }
+            let rows = tx.query_params(
+                "SELECT t.attempt_id FROM subagent_runs r
+                 JOIN subagent_assignments a ON a.child_id=r.id
+                 JOIN subagent_attempts t ON t.attempt_id=a.current_attempt AND t.child_id=r.id
+                 WHERE r.id=? AND r.parent_scope='plan' AND a.parent_conversation='captain'
+                   AND r.preset='explore' AND r.status='completed' AND t.state='completed'
+                   AND a.cancelled=0
+                   AND (length(trim(t.final_report))>0 OR length(trim(t.reply))>0)
+                   AND json_type(a.mounts)='array' AND json_array_length(a.mounts)>0
+                   AND NOT EXISTS (
+                       SELECT 1 FROM json_each(a.mounts) mount
+                       WHERE NOT EXISTS (
+                           SELECT 1 FROM json_each(?) project
+                           WHERE project.value=json_extract(mount.value,'$.project_id')
+                       )
+                   )
+                   AND coalesce(json_array_length(r.arguments,'$.paths'),0)=0",
+                [
+                    pf_owned_text(worker),
+                    pf_owned_text(projects_json),
+                ],
+            )?
+            if rows.is_empty() {
+                fail ProposalWriteError.ExploreReportUnavailable
+            }
+            let attempt_id = pf_text_cell(rows, 0, 0)?
+            let _ = tx.exec_params(
+                "INSERT INTO proposal_explore_reports(proposal_id,revision,worker_id,attempt_id) VALUES(?,?,?,?)",
+                [
+                    pf_owned_text(proposal.proposal_id),
+                    bsqlite.OwnedVal.Int(proposal.revision.to_i64()),
+                    pf_owned_text(worker),
+                    bsqlite.OwnedVal.text(attempt_id),
+                ],
+            )?
+        }
+    }
+}
+
+priv fn pf_editable(proposal: MissionProposal, expected_revision: u64) fails { ProposalWriteError } {
+    if proposal.status == "approved" {
+        fail ProposalWriteError.Conflict {
+            conflict: ProposalConflict {
+                code: "proposal_approved",
+                proposal: proposal.clone(),
+                changed_projects: [],
+            },
+        }
+    }
+    if proposal.revision != expected_revision {
+        fail ProposalWriteError.Conflict {
+            conflict: ProposalConflict {
+                code: "stale_revision",
+                proposal: proposal.clone(),
+                changed_projects: [],
+            },
+        }
+    }
+}
+
+// --- Full input validation ---------------------------------------------------
+
+priv fn pf_control(scalar: u32) -> bool {
+    scalar < 0x20 || scalar == 0x7f || (scalar >= 0x80 && scalar <= 0x9f)
+}
+
+priv fn pf_text(value: str, limit: u64, single_line: bool) fails { ProposalWriteError } {
+    if value.len() > limit {
+        fail ProposalWriteError.RequestTooLarge
+    }
+    if value.trim().is_empty() {
+        fail ProposalWriteError.InvalidRequest
+    }
+    if single_line {
+        for scalar in value.chars() {
+            if pf_control(scalar) {
+                fail ProposalWriteError.InvalidRequest
+            }
+        }
+    }
+}
+
+priv fn pf_selection_shape(selection: host_blood.agents.Selection) fails { ProposalWriteError } {
+    let configuration = selection.configuration.clone()
+    if configuration.options.len() > 32 {
+        fail ProposalWriteError.InvalidRequest
+    }
+    if configuration.agent_id.len() > 64 {
+        fail ProposalWriteError.RequestTooLarge
+    }
+    if configuration.agent_id.is_empty() {
+        fail ProposalWriteError.InvalidRequest
+    }
+    let first = configuration.agent_id.byte(0)
+    if first < 97u8 || first > 122u8 {
+        fail ProposalWriteError.InvalidRequest
+    }
+    for index in 0..configuration.agent_id.len() {
+        let byte = configuration.agent_id.byte(index)
+        let lower = byte >= 97u8 && byte <= 122u8
+        let digit = byte >= 48u8 && byte <= 57u8
+        if !lower && !digit && byte != 45u8 {
+            fail ProposalWriteError.InvalidRequest
+        }
+    }
+    if selection.profile_id is .Some(profile_id) {
+        if !canonical_uuid(profile_id.clone()) {
+            fail ProposalWriteError.InvalidRequest
+        }
+    }
+    if configuration.model is .Some(model) {
+        pf_text(model.clone(), 256, true)?
+    }
+    for key in configuration.options.keys_view() {
+        pf_text(key.clone(), 64, true)?
+        let .Some(value) = configuration.options.get_view(key) else {
+            fail ProposalWriteError.InvalidRequest
+        }
+        if value.len() > 256 {
+            fail ProposalWriteError.RequestTooLarge
+        }
+    }
+}
+
+priv fn pf_input(input: ProposalInput) fails { ProposalWriteError } {
+    let encoded = std.json.encode(input.clone())
+    if encoded.len() > PF_INPUT_LIMIT {
+        fail ProposalWriteError.RequestTooLarge
+    }
+    let brief_encoded = std.json.encode(input.brief.clone())
+    if brief_encoded.len() > PF_BRIEF_LIMIT {
+        fail ProposalWriteError.RequestTooLarge
+    }
+    let brief = input.brief.clone()
+    pf_text(brief.title.clone(), PF_TITLE_LIMIT, true)?
+    pf_text(brief.objective.clone(), PF_OBJECTIVE_LIMIT, false)?
+    if brief.constraints.len() > PF_LIST_LIMIT
+        || brief.acceptance_criteria.len() > PF_LIST_LIMIT
+        || brief.exploration_ids.len() > PF_LIST_LIMIT
+        || brief.explore_worker_ids.len() > PF_WORKER_LIMIT
+        || input.projects.len() > PF_PROJECT_LIMIT {
+        fail ProposalWriteError.InvalidRequest
+    }
+    if brief.acceptance_criteria.is_empty() || input.projects.is_empty() {
+        fail ProposalWriteError.InvalidRequest
+    }
+    for index in 0..brief.constraints.len() {
+        let .Some(line) = brief.constraints.get_cloned(index) else {
+            fail ProposalWriteError.InvalidRequest
+        }
+        pf_text(line.clone(), PF_LINE_LIMIT, false)?
+    }
+    for index in 0..brief.acceptance_criteria.len() {
+        let .Some(line) = brief.acceptance_criteria.get_cloned(index) else {
+            fail ProposalWriteError.InvalidRequest
+        }
+        pf_text(line.clone(), PF_LINE_LIMIT, false)?
+    }
+    let seen = Set.new<str>()
+    for index in 0..brief.exploration_ids.len() {
+        let .Some(id) = brief.exploration_ids.get_cloned(index) else {
+            fail ProposalWriteError.InvalidRequest
+        }
+        if !canonical_uuid(id.clone()) || !seen.insert(id.clone()) {
+            fail ProposalWriteError.InvalidRequest
+        }
+    }
+    seen.clear()
+    for index in 0..brief.explore_worker_ids.len() {
+        let .Some(id) = brief.explore_worker_ids.get_cloned(index) else {
+            fail ProposalWriteError.InvalidRequest
+        }
+        if !canonical_uuid(id.clone()) || !seen.insert(id.clone()) {
+            fail ProposalWriteError.InvalidRequest
+        }
+    }
+    seen.clear()
+    for index in 0..input.projects.len() {
+        let .Some(project) = input.projects.get_cloned(index) else {
+            fail ProposalWriteError.InvalidRequest
+        }
+        if !canonical_uuid(project.project_id.clone()) || !seen.insert(project.project_id.clone()) {
+            fail ProposalWriteError.InvalidRequest
+        }
+        let branch = project.base_branch.clone()
+        if !branch.starts_with("refs/heads/") || branch.len() <= 11 {
+            fail ProposalWriteError.InvalidRequest
+        }
+        for byte in std.bytes.of_str(branch).view_of() {
+            if byte == 0u8 {
+                fail ProposalWriteError.InvalidRequest
+            }
+        }
+    }
+    if input.leader_selection is .Some(selection) {
+        pf_selection_shape(selection.clone())?
+    }
+}
+
+priv fn pf_config_error(error: host_blood.agents.ConfigError) -> ProposalWriteError {
+    match error {
+        .InvalidRequest => .InvalidRequest,
+        .RequestTooLarge => .RequestTooLarge,
+        .UnknownAgent => .UnknownAgent,
+        .AgentUnavailable => .AgentUnavailable,
+        .UnsupportedConfiguration => .UnsupportedConfiguration,
+        .ProfileMismatch => .ProfileMismatch,
+        .StoreUnavailable => .StoreUnavailable,
+        _ => .StoreUnavailable,
+    }
+}
+
+priv fn pf_validate_selection(selection: host_blood.agents.Selection) needs {
+    host_blood.agents.Catalog,
+    host_blood.agents.Profiles,
+} fails { ProposalWriteError } {
+    pf_selection_shape(selection.clone())?
+    let custom: Vec<str> = []
+    if selection.configuration.model is .Some(_) {
+        let preferences = host_blood.agents.Profiles.model_preferences(
+            selection.configuration.agent_id.clone(),
+        ) catch {
+            error => fail pf_config_error(error),
+        }
+        custom = preferences.custom.clone()
+    }
+    host_blood.agents.Catalog.validate(
+        selection.configuration.clone(),
+        custom,
+        false,
+    ) catch {
+        error => fail pf_config_error(error),
+    }
+    if selection.profile_id is .Some(profile_id) {
+        let found = host_blood.agents.Profiles.find(profile_id.clone()) catch {
+            error => fail pf_config_error(error),
+        }
+        let .Some(profile) = found else {
+            fail ProposalWriteError.ProfileMismatch
+        }
+        if profile.selection != selection.configuration {
+            fail ProposalWriteError.ProfileMismatch
+        }
+    }
+}
+
+// --- Storage and Git helpers -------------------------------------------------
+
+priv fn pf_require_existing(path: str) needs { std.sys.Fs } fails { ProposalWriteError } {
+    let exists = match try std.sys.Fs.exists(path) {
+        .Ok(value) => value,
+        .Err(_) => fail ProposalWriteError.StoreUnavailable,
+    }
+    if !exists {
+        fail ProposalWriteError.StoreUnavailable
+    }
+}
+
+priv fn pf_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> str fails { ProposalWriteError } {
+    let .Some(cell) = rows.cell(ordinal, column) else {
+        fail ProposalWriteError.StoreUnavailable
+    }
+    let .Some(value) = cell.as_str() else {
+        fail ProposalWriteError.StoreUnavailable
+    }
+    value.clone()
+}
+
+priv fn pf_owned_text(value: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.text(value.clone())
+}
+
+priv fn pf_optional_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let value = cell.as_str() ?? return .None
+    .Some(value.clone())
+}
+
+priv fn pf_u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> u64 fails { ProposalWriteError } {
+    let .Some(cell) = rows.cell(ordinal, column) else {
+        fail ProposalWriteError.StoreUnavailable
+    }
+    let .Some(value) = cell.as_i64() else {
+        fail ProposalWriteError.StoreUnavailable
+    }
+    if value < 0 {
+        fail ProposalWriteError.StoreUnavailable
+    }
+    value.to_u64()
+}
+
+priv fn pf_receipt_tx(mut db: bsqlite.Database, request_id: str) -> Option<Receipt> needs { std.sys.Fs } fails { bsqlite.Error, ProposalWriteError } {
+    let rows = db.query_params(
+        "SELECT operation,target,payload,result_id FROM mission_operations WHERE request_id=?",
+        [bsqlite.OwnedVal.text(request_id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(Receipt {
+        operation: pf_text_cell(rows, 0, 0)?,
+        target: pf_text_cell(rows, 0, 1)?,
+        payload: pf_text_cell(rows, 0, 2)?,
+        result_id: pf_text_cell(rows, 0, 3)?,
+    })
+}
+
+priv struct PfReplayKey {
+    pub request_id: str,
+    pub kind: str,
+    pub target: str,
+    pub payload: str,
+}
+
+priv fn pf_replay_at(
+    path: str,
+    key: PfReplayKey,
+) -> Option<MissionProposal> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, ProposalWriteError } {
+    pf_require_existing(path)?
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail ProposalWriteError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let saved = pf_receipt_tx(mut db, key.request_id.clone())?
+    let .Some(receipt) = saved else { return .None }
+    if receipt.operation != key.kind || receipt.target != key.target || receipt.payload != key.payload {
+        fail ProposalWriteError.RequestIdConflict
+    }
+    let .Some(loaded) = pf_load_tx(mut db, receipt.result_id)? else {
+        fail ProposalWriteError.StoreUnavailable
+    }
+    .Some(loaded.0)
+}
+
+priv fn pf_by_origin_tx(mut db: bsqlite.Database, origin_id: str) -> Option<MissionProposal> needs { std.sys.Fs } fails { bsqlite.Error, ProposalWriteError } {
+    let rows = db.query_params(
+        "SELECT proposal_id FROM mission_proposals WHERE origin_id=?",
+        [bsqlite.OwnedVal.text(origin_id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let proposal_id = pf_text_cell(rows, 0, 0)?
+    let loaded = pf_load_tx(mut db, proposal_id)?
+    let .Some(entry) = loaded else { return .None }
+    .Some(entry.0)
+}
+
+priv fn pf_load_at(path: str, proposal_id: str) -> Option<(MissionProposal, bool)> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, ProposalWriteError } {
+    pf_require_existing(path)?
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail ProposalWriteError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    pf_load_tx(mut db, proposal_id)?
+}
+
+priv fn pf_load_tx(mut db: bsqlite.Database, proposal_id: str) -> Option<(MissionProposal, bool)> needs { std.sys.Fs } fails { bsqlite.Error, ProposalWriteError } {
+    let rows = db.query_params(
+        "SELECT p.proposal_id,p.origin_id,p.current_revision,r.draft_json,a.mission_id
+         FROM mission_proposals p
+         JOIN mission_revisions r
+           ON r.proposal_id=p.proposal_id AND r.revision=p.current_revision
+         LEFT JOIN mission_approvals a ON a.proposal_id=p.proposal_id
+         WHERE p.proposal_id=?",
+        [bsqlite.OwnedVal.text(proposal_id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let row_id = pf_text_cell(rows, 0, 0)?
+    let origin_id = pf_text_cell(rows, 0, 1)?
+    let revision = pf_u64_cell(rows, 0, 2)?
+    let draft_text = pf_text_cell(rows, 0, 3)?
+    let mission_id = pf_optional_text(rows, 0, 4)
+    match try std.json.decode<PfFullDraft>(draft_text.clone()) {
+        .Ok(draft) => {
+            let status = if mission_id.is_some() { "approved" } else { draft.status.clone() }
+            let saved_mission = if mission_id.is_some() { mission_id.clone() } else { draft.mission_id.clone() }
+            .Some((
+                MissionProposal {
+                    proposal_id: draft.proposal_id,
+                    origin_request_id: draft.origin_request_id,
+                    revision: draft.revision,
+                    status: status,
+                    brief: draft.brief,
+                    projects: draft.projects,
+                    leader_selection: draft.leader_selection,
+                    mission_id: saved_mission,
+                },
+                true,
+            ))
+        },
+        .Err(_) => match try std.json.decode<PfNarrowDraft>(draft_text) {
+            .Ok(draft) => {
+                let status = if mission_id.is_some() { "approved" } else { "draft" }
+                let projects: Vec<ProposalProject> = []
+                for index in 0..draft.project_ids.len() {
+                    let .Some(project_id) = draft.project_ids.get_cloned(index) else {
+                        fail ProposalWriteError.StoreUnavailable
+                    }
+                    projects.push(ProposalProject {
+                        project_id: project_id.clone(),
+                        name: project_id.clone(),
+                        base_branch: "",
+                        base_commit: "",
+                    })
+                }
+                .Some((
+                    MissionProposal {
+                        proposal_id: row_id,
+                        origin_request_id: origin_id,
+                        revision: revision,
+                        status: status,
+                        brief: MissionBrief {
+                            title: draft.title.clone(),
+                            objective: draft.markdown.clone(),
+                            constraints: [],
+                            acceptance_criteria: [],
+                            exploration_ids: [],
+                            explore_worker_ids: [],
+                        },
+                        projects: projects,
+                        leader_selection: .None,
+                        mission_id: mission_id,
+                    },
+                    false,
+                ))
+            },
+            .Err(_) => fail ProposalWriteError.StoreUnavailable,
+        },
+    }
+}
+
+priv fn pf_project_root(path: str, project_id: str) -> str needs {
+    host_blood.projects.CheckoutResolver,
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { bsqlite.Error, ProposalWriteError } {
+    pf_require_existing(path)?
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail ProposalWriteError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT root_path,common_dir FROM projects WHERE project_id=?",
+        [bsqlite.OwnedVal.text(project_id)],
+    )?
+    if rows.is_empty() {
+        fail ProposalWriteError.UnknownProject
+    }
+    let root_path = pf_text_cell(rows, 0, 0)?
+    let common_dir = pf_text_cell(rows, 0, 1)?
+    let checkout = host_blood.projects.CheckoutResolver.resolve(root_path.clone()) catch {
+        _ => fail ProposalWriteError.ProjectUnavailable,
+    }
+    if checkout.root_path != root_path || checkout.common_dir != common_dir {
+        fail ProposalWriteError.ProjectUnavailable
+    }
+    checkout.root_path
+}
+
+priv fn pf_text_order(left: str, right: str) -> Ordering {
+    if left < right { return .Less }
+    if left > right { return .Greater }
+    .Equal
+}
+
+priv fn pf_basename(path: str) -> str {
+    let parts = path.split("/")
+    loop (i: u64 = parts.len()) {
+        if i == 0 {
+            break path.clone()
+        }
+        let part = parts[i - 1]
+        if !part.is_empty() {
+            break part.clone()
+        }
+        continue(i - 1)
+    }
+}
+
+priv fn pf_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? return .None
+    for dir in std.path.split_paths(path) {
+        if std.path.is_abs(dir) {
+            let candidate = std.path.join(dir, "git")
+            let target = std.path.resolve(candidate) ?? continue
+            let stat = std.sys.Fs.lstat(target) ?? continue
+            if stat.kind is .File {
+                return .Some(candidate)
+            }
+        }
+    }
+    .None
+}
+
+priv fn pf_git_guard(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "--no-lazy-fetch")
+    std.sys.arg(mut cmd, "--no-replace-objects")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+}
+
+priv fn pf_git_environment() -> Vec<str> {
+    let entries: Vec<str> = []
+    entries.push("LC_ALL=C")
+    entries.push("PATH=/dev/null")
+    entries.push("GIT_EXEC_PATH=/dev/null")
+    entries.push("GIT_CONFIG_NOSYSTEM=1")
+    entries.push("GIT_CONFIG_GLOBAL=/dev/null")
+    entries.push("GIT_ATTR_NOSYSTEM=1")
+    entries.push("GIT_OPTIONAL_LOCKS=0")
+    entries.push("GIT_ALLOW_PROTOCOL=")
+    entries.push("GIT_TERMINAL_PROMPT=0")
+    entries.push("GIT_NO_LAZY_FETCH=1")
+    entries.push("GIT_NO_REPLACE_OBJECTS=1")
+    entries
+}
+
+priv fn pf_git(program: str, root: str, args: [str]) -> Option<PfGitOut> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    pf_git_guard(mut cmd)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, root)
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index])
+    }
+    cmd.env = .Some(pf_git_environment())
+    std.sys.timeout(mut cmd, 8_000_000_000)
+    let out = std.sys.run_bytes(cmd, 65536) ?? return .None
+    if out.timed_out || out.truncated || out.spawn.is_some() {
+        return .None
+    }
+    let code = match out.status {
+        .Code { code } => code,
+        _ => 255,
+    }
+    let stdout = std.text.from_utf8_slice(out.stdout.view_of()) ?? return .None
+    .Some(PfGitOut { ok: code == 0, code: code, stdout: stdout })
+}
+
+priv fn pf_without_newline(value: str) -> Option<str> {
+    if !value.ends_with("\n") {
+        return .None
+    }
+    let end = value.len() - 1
+    .Some(value[0..end].clone())
+}
+
+priv fn pf_valid_oid(value: str) -> bool {
+    let n = value.len()
+    if n != 40 && n != 64 {
+        return false
+    }
+    for index in 0..n {
+        let byte = value.byte(index)
+        let digit = byte >= 48u8 && byte <= 57u8
+        let lower = byte >= 97u8 && byte <= 102u8
+        if !digit && !lower {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pf_tip(root: str, branch: str) -> Option<str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} fails { ProposalWriteError } {
+    if !std.path.is_abs(root) {
+        fail ProposalWriteError.ProjectUnavailable
+    }
+    let .Some(program) = pf_git_program() else {
+        fail ProposalWriteError.ProjectUnavailable
+    }
+    let format = pf_git(program, root.clone(), ["check-ref-format", branch.clone()]) ?? {
+        fail ProposalWriteError.ProjectUnavailable
+    }
+    if !format.ok {
+        fail ProposalWriteError.InvalidRequest
+    }
+    let verify = pf_git(program, root.clone(), ["show-ref", "--verify", "--hash", branch.clone()]) ?? {
+        fail ProposalWriteError.ProjectUnavailable
+    }
+    if !verify.ok {
+        let exists = pf_git(program, root.clone(), ["show-ref", "--exists", branch.clone()]) ?? {
+            fail ProposalWriteError.ProjectUnavailable
+        }
+        if exists.code == 2 {
+            return .None
+        }
+        fail ProposalWriteError.BaseUnavailable
+    }
+    let .Some(sha) = pf_without_newline(verify.stdout) else {
+        fail ProposalWriteError.BaseUnavailable
+    }
+    if !pf_valid_oid(sha.clone()) {
+        fail ProposalWriteError.BaseUnavailable
+    }
+    let kind = pf_git(program, root.clone(), ["cat-file", "-t", sha.clone()]) ?? {
+        fail ProposalWriteError.ProjectUnavailable
+    }
+    if !kind.ok || kind.stdout != "commit\n" {
+        fail ProposalWriteError.BaseUnavailable
+    }
+    .Some(sha)
 }

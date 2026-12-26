@@ -1,0 +1,69 @@
+namespace host_blood
+
+priv fn build_preview_error(error: host_blood.missions.build.PreviewError) -> str {
+    match error {
+        .InvalidRequest => iroh_error(400, "invalid_request"),
+        .UnknownMission => iroh_error(404, "unknown_mission"),
+        .UnapprovedRevision => iroh_error(422, "specification_not_approved"),
+        .BuildInProgress => iroh_error(409, "build_in_progress"),
+        .ProjectUnavailable => iroh_error(422, "project_unavailable"),
+        .BaseUnavailable => iroh_error(422, "base_unavailable"),
+        .StoreUnavailable => iroh_error(503, "store_unavailable"),
+        .WorktreeConflict => iroh_error(409, "worktree_conflict"),
+        .CheckUnavailable => iroh_error(422, "contract_freeze_check_unavailable"),
+        .CheckSnapshotMissing => iroh_error(422, "contract_freeze_check_snapshot_missing"),
+        .CheckSnapshotStale => iroh_error(422, "contract_freeze_check_snapshot_stale"),
+        .SingleProjectRequired => iroh_error(422, "contract_freeze_single_project_required"),
+    }
+}
+
+priv fn build_preview_data_dir(db_path: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") {
+        .Some(value) => {
+            if !value.is_empty() { return value }
+        },
+        .None => (),
+    }
+    match try std.path.parent(db_path) {
+        .Ok(parent) => parent,
+        .Err(_) => db_path.clone(),
+    }
+}
+
+/// `GET /v1/missions/{id}/build-preview` and
+/// `GET /v1/missions/{id}/specification/changes`.
+///
+/// Unowned paths answer `None` so the integration dispatch keeps its existing
+/// route order. Owned paths are read-only: no Build authorization or Git ref,
+/// index, or working-tree change follows.
+priv fn build_preview_route(route: IrohRoute, text: str) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+} {
+    let _ = text
+    let parts = route.path.split("/")
+    let preview = parts.len() == 5
+        && parts[1] == "v1" && parts[2] == "missions" && parts[4] == "build-preview"
+    let changes = parts.len() == 6
+        && parts[1] == "v1" && parts[2] == "missions"
+        && parts[4] == "specification" && parts[5] == "changes"
+    if !preview && !changes { return .None }
+    if route.method != "GET" {
+        return .Some(iroh_error(405, "method_not_allowed"))
+    }
+    let mission_id = parts[3]
+    if !host_blood.missions.specify.valid_uuid(mission_id) {
+        return .Some(iroh_error(400, "invalid_request"))
+    }
+    let path = build_db() ?? return .Some(iroh_error(503, "store_unavailable"))
+    let data_dir = build_preview_data_dir(path.clone())
+    if preview {
+        let result = host_blood.missions.build.build_preview(path, data_dir, mission_id.clone()) catch {
+            error => return .Some(build_preview_error(error)),
+        }
+        return .Some(iroh_reply(200, result))
+    }
+    let result = host_blood.missions.build.specification_changes(path, data_dir, mission_id.clone()) catch {
+        error => return .Some(build_preview_error(error)),
+    }
+    .Some(iroh_reply(200, result))
+}

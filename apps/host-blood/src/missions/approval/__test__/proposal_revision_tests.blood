@@ -1,0 +1,507 @@
+namespace host_blood.missions.approval
+
+// Full-input proposal create and revision checks over a disposable completed
+// Plan turn and real Git checkouts. The fixture applies the Host proposal/Plan
+// tables directly and never asks the adapter to migrate schema.
+
+priv const PR_PLAN_TURN: str = "11111111-1111-4111-8111-111111111111"
+priv const PR_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const PR_CREATE_REQUEST: str = "22222222-2222-4222-8222-222222222222"
+priv const PR_REVISE_REQUEST: str = "33333333-3333-4333-8333-333333333333"
+priv const PR_OTHER_REQUEST: str = "44444444-4444-4444-8444-444444444444"
+priv const PR_MISSION: str = "55555555-5555-4555-8555-555555555555"
+priv const PR_CONVERSATION: str = "66666666-6666-4666-8666-666666666666"
+priv const PR_EXPLORATION: str = "77777777-7777-4777-8777-777777777777"
+
+priv const PR_HOST_SCHEMA: str = """
+CREATE TABLE projects (
+    project_id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    common_dir TEXT UNIQUE NOT NULL
+);
+CREATE TABLE plan_turns (
+    sequence INTEGER PRIMARY KEY,
+    request_id TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL,
+    user_text TEXT NOT NULL,
+    assistant_text TEXT NOT NULL DEFAULT '',
+    error_code TEXT,
+    error_project_id TEXT REFERENCES projects(project_id)
+);
+CREATE TABLE plan_index_failures(
+    request_id TEXT PRIMARY KEY NOT NULL REFERENCES plan_turns(request_id)
+);
+CREATE TABLE explorations (
+    exploration_id TEXT PRIMARY KEY NOT NULL,
+    request_id TEXT NOT NULL UNIQUE REFERENCES plan_turns(request_id),
+    status TEXT NOT NULL,
+    findings_text TEXT NOT NULL DEFAULT '',
+    error_code TEXT,
+    error_project_id TEXT REFERENCES projects(project_id)
+);
+CREATE TABLE exploration_projects (
+    exploration_id TEXT NOT NULL REFERENCES explorations(exploration_id),
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    name TEXT NOT NULL,
+    commit_id TEXT,
+    PRIMARY KEY (exploration_id, project_id)
+);
+CREATE TABLE plan_answer_selections (
+    request_id TEXT PRIMARY KEY NOT NULL REFERENCES plan_turns(request_id),
+    selection_json TEXT NOT NULL CHECK(json_valid(selection_json) AND json_type(selection_json)='object'),
+    configured INTEGER NOT NULL CHECK(configured IN (0,1)),
+    explicit INTEGER NOT NULL DEFAULT 0 CHECK(explicit IN (0,1))
+);
+CREATE TABLE chat_stream_events(
+    scope TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    turn TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    envelope TEXT NOT NULL,
+    PRIMARY KEY(scope,conversation,seq)
+);
+CREATE TABLE specify_revisions (
+    mission_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    origin TEXT NOT NULL,
+    content TEXT NOT NULL,
+    PRIMARY KEY(mission_id, revision)
+);
+CREATE TABLE build_authorizations (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    mission_id TEXT NOT NULL UNIQUE,
+    revision INTEGER NOT NULL,
+    specification TEXT NOT NULL,
+    state TEXT NOT NULL,
+    error TEXT
+);
+"""
+
+priv fn pr_open(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    bsqlite.Database.open_rw(path)?
+}
+
+priv fn pr_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = pr_open(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn pr_exec_params(path: str, sql: str, args: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = pr_open(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, args)?
+}
+
+priv fn pr_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn pr_query_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return "" }
+    let .Some(value) = cell.as_str() else { return "" }
+    value.clone()
+}
+
+priv fn pr_identity(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+}
+
+priv fn pr_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    pr_identity(mut cmd)
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index])
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn pr_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    pr_identity(mut cmd)
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index])
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "failed",
+        std.sys.Nonzero { .. } => return "failed",
+    }
+    let text = out.stdout.clone()
+    if text.ends_with("\n") {
+        let end = text.len() - 1
+        return text[0..end].clone()
+    }
+    text
+}
+
+priv fn pr_repo(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(dir)?
+    pr_git(dir, ["init", "--quiet", "--initial-branch=main"])?
+    pr_git(dir, ["config", "user.name", "Sakti Fixture"])?
+    pr_git(dir, ["config", "user.email", "sakti@example.invalid"])?
+    pr_git(dir, ["config", "commit.gpgsign", "false"])?
+    std.sys.write_text(std.path.join(dir, "README.md"), "fixture\n")?
+    pr_git(dir, ["add", "-A"])?
+    pr_git(dir, ["commit", "--quiet", "-m", "fixture"])?
+}
+
+priv fn pr_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error, std.sys.IoError, std.sys.Nonzero, host_blood.plan.StoreError } {
+    pr_exec(path, PR_HOST_SCHEMA)?
+    pr_exec(path, host_blood.plan.PLAN_SQLITE_SCHEMA)?
+    pr_exec(path, MISSION_APPROVAL_SQLITE_SCHEMA)?
+    pr_repo(repo)?
+    let root = std.path.resolve(repo.clone()) ?? repo.clone()
+    let common = std.path.join(root.clone(), ".git")
+    pr_exec_params(
+        path,
+        "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(PR_PROJECT),
+            bsqlite.OwnedVal.text("Fixture Repo"),
+            bsqlite.OwnedVal.text(root),
+            bsqlite.OwnedVal.text(common),
+        ],
+    )?
+    provide { host_blood.plan.Store.Sqlite(path) } {
+        let submission = host_blood.plan.Submission {
+            request_id: PR_PLAN_TURN,
+            text: "Plan the fixture",
+            project_ids: [PR_PROJECT],
+            agent_selection: .Some(host_blood.agents.managed_default()),
+        }
+        let scope: Vec<host_blood.plan.ProjectScope> = [
+            host_blood.plan.ProjectScope { project_id: PR_PROJECT, name: "Fixture Repo", commit: .None },
+        ]
+        let _ = host_blood.plan.Store.accept(
+            submission,
+            scope,
+            host_blood.agents.managed_default(),
+            100,
+        )?
+        host_blood.plan.Store.finish(PR_PLAN_TURN, .Completed, 200)?
+    }
+}
+
+priv fn pr_input(title: str, exploration_ids: Vec<str>) -> ProposalInput {
+    ProposalInput {
+        brief: ProposalBriefInput {
+            title: title.clone(),
+            objective: "Deliver the reviewed fixture change.",
+            constraints: ["Stay inside the fixture."],
+            acceptance_criteria: ["The fixture check passes."],
+            exploration_ids: exploration_ids.clone(),
+            explore_worker_ids: [],
+        },
+        projects: [
+            ProposalProjectInput {
+                project_id: PR_PROJECT,
+                base_branch: "refs/heads/main",
+            },
+        ],
+        leader_selection: .None,
+    }
+}
+
+test "full proposal create pins evidence and revision replays before revalidation" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("proposal-full")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let repo = dir.join("repo")?
+        let _ = pr_fixture(path, repo.clone())?
+        let base1 = pr_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        pr_exec_params(
+            path,
+            "UPDATE explorations SET exploration_id=?, status='completed', findings_text=? WHERE request_id=?",
+            [
+                bsqlite.OwnedVal.text(PR_EXPLORATION),
+                bsqlite.OwnedVal.text("Pinned finding one"),
+                bsqlite.OwnedVal.text(PR_PLAN_TURN),
+            ],
+        )?
+        pr_exec_params(
+            path,
+            "UPDATE exploration_projects SET exploration_id=?, commit_id=? WHERE project_id=?",
+            [
+                bsqlite.OwnedVal.text(PR_EXPLORATION),
+                bsqlite.OwnedVal.text(base1.clone()),
+                bsqlite.OwnedVal.text(PR_PROJECT),
+            ],
+        )?
+
+        let created = provide {
+            host_blood.plan.Store.Sqlite(path),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.agents.Catalog.ManagedVibe("", ""),
+            host_blood.agents.Profiles.Sqlite(path),
+            ProposalDrafts.Sqlite(path),
+        } {
+            ProposalDrafts.create(CreateMissionProposal {
+                request_id: PR_CREATE_REQUEST,
+                origin_request_id: PR_PLAN_TURN,
+                input: pr_input("Initial proposal", [PR_EXPLORATION]),
+            })?
+        }
+        assert created.created
+        let proposal_id = created.proposal.proposal_id.clone()
+        assert created.proposal.revision == 1
+        assert created.proposal.status == "draft"
+        assert created.proposal.projects[0].name == "repo"
+        assert created.proposal.projects[0].base_commit == base1
+        assert created.proposal.brief.exploration_ids[0] == PR_EXPLORATION
+        assert pr_query_int(path, "SELECT count(*) FROM mission_revisions")? == 1
+
+        // Moving the branch does not rewrite the reviewed pin in collection reads.
+        pr_git(repo.clone(), ["commit", "--allow-empty", "-qm", "second"])?
+        let base2 = pr_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        let listed = inventory_proposals(path, .None, 50, .None)?
+        assert listed.proposals.len() == 1
+        assert listed.proposals[0].projects[0].base_commit == base1
+        assert listed.proposals[0].brief.exploration_ids[0] == PR_EXPLORATION
+
+        // The old evidence snapshot stays immutable when the source row changes.
+        pr_exec(path, "UPDATE explorations SET findings_text='Changed finding'")?
+        assert pr_query_text(
+            path,
+            "SELECT json_extract(evidence_json,'$[0].findings_text') FROM mission_revisions WHERE revision=1",
+        )? == "Pinned finding one"
+
+        let revision = ReviseMissionProposal {
+            request_id: PR_REVISE_REQUEST,
+            expected_revision: 1,
+            input: pr_input("Revised proposal", [PR_EXPLORATION]),
+        }
+        let revised = provide {
+            host_blood.plan.Store.Sqlite(path),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.agents.Catalog.ManagedVibe("", ""),
+            host_blood.agents.Profiles.Sqlite(path),
+            ProposalDrafts.Sqlite(path),
+        } {
+            ProposalDrafts.revise(proposal_id.clone(), revision.clone())?
+        }
+        assert revised.revision == 2
+        assert revised.projects[0].base_commit == base2
+        assert revised.brief.title == "Revised proposal"
+        assert pr_query_int(path, "SELECT count(*) FROM mission_revisions")? == 2
+        assert pr_query_text(
+            path,
+            "SELECT json_extract(evidence_json,'$[0].findings_text') FROM mission_revisions WHERE revision=2",
+        )? == "Changed finding"
+
+        // Moving the branch again does not disturb an exact replay.
+        pr_git(repo, ["commit", "--allow-empty", "-qm", "third"])?
+        let replayed = provide {
+            host_blood.plan.Store.Sqlite(path),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.agents.Catalog.ManagedVibe("", ""),
+            host_blood.agents.Profiles.Sqlite(path),
+            ProposalDrafts.Sqlite(path),
+        } {
+            ProposalDrafts.revise(proposal_id.clone(), revision.clone())?
+        }
+        assert replayed.revision == 2
+        assert replayed.projects[0].base_commit == base2
+        assert pr_query_int(path, "SELECT count(*) FROM mission_revisions")? == 2
+
+        let changed = provide {
+            host_blood.plan.Store.Sqlite(path),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.agents.Catalog.ManagedVibe("", ""),
+            host_blood.agents.Profiles.Sqlite(path),
+            ProposalDrafts.Sqlite(path),
+        } {
+            try {
+                let _ = ProposalDrafts.revise(
+                    proposal_id.clone(),
+                    ReviseMissionProposal {
+                        request_id: PR_REVISE_REQUEST,
+                        expected_revision: 1,
+                        input: pr_input("Changed payload", [PR_EXPLORATION]),
+                    },
+                )?
+                false
+            } catch {
+                ProposalWriteError.RequestIdConflict => true,
+                _ => ?,
+            }
+        }
+        assert changed
+
+        let stale = provide {
+            host_blood.plan.Store.Sqlite(path),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.agents.Catalog.ManagedVibe("", ""),
+            host_blood.agents.Profiles.Sqlite(path),
+            ProposalDrafts.Sqlite(path),
+        } {
+            let outcome: Option<ProposalConflict> = try {
+                let _ = ProposalDrafts.revise(
+                    proposal_id.clone(),
+                    ReviseMissionProposal {
+                        request_id: PR_OTHER_REQUEST,
+                        expected_revision: 1,
+                        input: pr_input("Stale update", [PR_EXPLORATION]),
+                    },
+                )?
+                .None
+            } catch {
+                ProposalWriteError.Conflict { conflict } => .Some(conflict.clone()),
+                _ => ?,
+            }
+            outcome
+        } ?? assert false
+        assert stale.code == "stale_revision"
+        assert stale.proposal.revision == 2
+        assert stale.changed_projects.is_empty()
+        assert pr_query_int(path, "SELECT count(*) FROM mission_revisions")? == 2
+
+        pr_exec_params(
+            path,
+            "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?,?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(PR_MISSION),
+                bsqlite.OwnedVal.text(proposal_id.clone()),
+                bsqlite.OwnedVal.Int(2),
+                bsqlite.OwnedVal.text(PR_CONVERSATION),
+                bsqlite.OwnedVal.text("{}"),
+                bsqlite.OwnedVal.text("{}"),
+            ],
+        )?
+        let approved = provide {
+            host_blood.plan.Store.Sqlite(path),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.agents.Catalog.ManagedVibe("", ""),
+            host_blood.agents.Profiles.Sqlite(path),
+            ProposalDrafts.Sqlite(path),
+        } {
+            let outcome: Option<ProposalConflict> = try {
+                let _ = ProposalDrafts.revise(
+                    proposal_id.clone(),
+                    ReviseMissionProposal {
+                        request_id: "88888888-8888-4888-8888-888888888888",
+                        expected_revision: 2,
+                        input: pr_input("After approval", [PR_EXPLORATION]),
+                    },
+                )?
+                .None
+            } catch {
+                ProposalWriteError.Conflict { conflict } => .Some(conflict.clone()),
+                _ => ?,
+            }
+            outcome
+        } ?? assert false
+        assert approved.code == "proposal_approved"
+        assert approved.proposal.mission_id == .Some(PR_MISSION)
+        assert pr_query_int(path, "SELECT count(*) FROM mission_revisions")? == 2
+    }
+}
+
+test "full proposal create refuses unknown and incomplete evidence and invalid pins" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("proposal-invalid")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let repo = dir.join("repo")?
+        let _ = pr_fixture(path, repo)?
+
+        let missing_evidence = provide {
+            host_blood.plan.Store.Sqlite(path),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.agents.Catalog.ManagedVibe("", ""),
+            host_blood.agents.Profiles.Sqlite(path),
+            ProposalDrafts.Sqlite(path),
+        } {
+            try {
+                let _ = ProposalDrafts.create(CreateMissionProposal {
+                    request_id: PR_CREATE_REQUEST,
+                    origin_request_id: PR_PLAN_TURN,
+                    input: pr_input("Missing evidence", [PR_EXPLORATION]),
+                })?
+                false
+            } catch {
+                ProposalWriteError.ExplorationUnavailable => true,
+                _ => ?,
+            }
+        }
+        assert missing_evidence
+
+        let missing_branch = provide {
+            host_blood.plan.Store.Sqlite(path),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.agents.Catalog.ManagedVibe("", ""),
+            host_blood.agents.Profiles.Sqlite(path),
+            ProposalDrafts.Sqlite(path),
+        } {
+            let input = pr_input("Missing branch", [])
+            input.projects = [
+                ProposalProjectInput {
+                    project_id: PR_PROJECT,
+                    base_branch: "refs/heads/absent",
+                },
+            ]
+            try {
+                let _ = ProposalDrafts.create(CreateMissionProposal {
+                    request_id: PR_CREATE_REQUEST,
+                    origin_request_id: PR_PLAN_TURN,
+                    input: input,
+                })?
+                false
+            } catch {
+                ProposalWriteError.BaseUnavailable => true,
+                _ => ?,
+            }
+        }
+        assert missing_branch
+
+        let unknown_origin = provide {
+            host_blood.plan.Store.Sqlite(path),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.agents.Catalog.ManagedVibe("", ""),
+            host_blood.agents.Profiles.Sqlite(path),
+            ProposalDrafts.Sqlite(path),
+        } {
+            try {
+                let _ = ProposalDrafts.create(CreateMissionProposal {
+                    request_id: PR_CREATE_REQUEST,
+                    origin_request_id: PR_OTHER_REQUEST,
+                    input: pr_input("Unknown origin", []),
+                })?
+                false
+            } catch {
+                ProposalWriteError.OriginTurnNotFound => true,
+                _ => ?,
+            }
+        }
+        assert unknown_origin
+        assert pr_query_int(path, "SELECT count(*) FROM mission_proposals")? == 0
+    }
+}

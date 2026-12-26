@@ -1,0 +1,1285 @@
+namespace host_blood.missions.build
+
+// Read-only Build preview and reviewed Specification changes.
+//
+// Rust references: apps/host/src/missions/build/approval.rs (`preview`,
+// `reviewed_check_digest`), early.rs (`reviewed_changes`), documents.rs
+// (`approved`, `current`, `commit`), and git.rs (`reviewed_check_snapshot`,
+// `location`, `tip`). Neither route writes a Build authorization, operation
+// receipt, ref, index, or working-tree file.
+
+@derive(std.Json)
+pub struct PreviewProject {
+    pub project_id: str,
+    pub name: str,
+    pub base_branch: str,
+    pub base_commit: str,
+}
+
+@derive(std.Json)
+pub struct PreviewSpecification {
+    pub mission_id: str,
+    pub revision: u64,
+    pub origin: str,
+    pub source_turn_id: Option<str>,
+    pub content: host_blood.missions.specify.RevisionContent,
+}
+
+@derive(std.Json)
+pub struct BuildPreview {
+    pub mission_id: str,
+    pub specification: PreviewSpecification,
+    pub projects: Vec<PreviewProject>,
+    @std.Json(omit_empty)
+    pub specify_commits: Option<Map<str, str>> = .None,
+}
+
+@derive(std.Json)
+pub struct SpecificationChange {
+    pub project_id: str,
+    pub base_commit: str,
+    pub commit: str,
+    pub diff: str,
+}
+
+@derive(std.Json)
+pub struct SpecificationChanges {
+    pub changes: Vec<SpecificationChange>,
+    pub specify_commits: Map<str, str>,
+}
+
+@derive(Copy)
+pub enum PreviewError {
+    InvalidRequest,
+    UnknownMission,
+    UnapprovedRevision,
+    BuildInProgress,
+    ProjectUnavailable,
+    BaseUnavailable,
+    StoreUnavailable,
+    WorktreeConflict,
+    CheckUnavailable,
+    CheckSnapshotMissing,
+    CheckSnapshotStale,
+    SingleProjectRequired,
+}
+
+/// `GET /v1/missions/{id}/build-preview`: the approved revision and its
+/// validated Project pins. This is a read; no Build or Git effect follows.
+pub fn build_preview(db_path: str, data_dir: str, mission_id: str) -> BuildPreview needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { PreviewError } {
+    build_preview_inner(db_path, data_dir, mission_id) catch {
+        PreviewError.InvalidRequest => fail .InvalidRequest,
+        PreviewError.UnknownMission => fail .UnknownMission,
+        PreviewError.UnapprovedRevision => fail .UnapprovedRevision,
+        PreviewError.BuildInProgress => fail .BuildInProgress,
+        PreviewError.ProjectUnavailable => fail .ProjectUnavailable,
+        PreviewError.BaseUnavailable => fail .BaseUnavailable,
+        PreviewError.StoreUnavailable => fail .StoreUnavailable,
+        PreviewError.WorktreeConflict => fail .WorktreeConflict,
+        PreviewError.CheckUnavailable => fail .CheckUnavailable,
+        PreviewError.CheckSnapshotMissing => fail .CheckSnapshotMissing,
+        PreviewError.CheckSnapshotStale => fail .CheckSnapshotStale,
+        PreviewError.SingleProjectRequired => fail .SingleProjectRequired,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+/// `GET /v1/missions/{id}/specification/changes`: the reviewed Mission-branch
+/// commits and diffs. A started Build refuses the read before Git work.
+pub fn specification_changes(db_path: str, data_dir: str, mission_id: str) -> SpecificationChanges needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { PreviewError } {
+    specification_changes_inner(db_path, data_dir, mission_id) catch {
+        PreviewError.InvalidRequest => fail .InvalidRequest,
+        PreviewError.UnknownMission => fail .UnknownMission,
+        PreviewError.UnapprovedRevision => fail .UnapprovedRevision,
+        PreviewError.BuildInProgress => fail .BuildInProgress,
+        PreviewError.ProjectUnavailable => fail .ProjectUnavailable,
+        PreviewError.BaseUnavailable => fail .BaseUnavailable,
+        PreviewError.StoreUnavailable => fail .StoreUnavailable,
+        PreviewError.WorktreeConflict => fail .WorktreeConflict,
+        PreviewError.CheckUnavailable => fail .CheckUnavailable,
+        PreviewError.CheckSnapshotMissing => fail .CheckSnapshotMissing,
+        PreviewError.CheckSnapshotStale => fail .CheckSnapshotStale,
+        PreviewError.SingleProjectRequired => fail .SingleProjectRequired,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+priv struct PreviewGate {
+    pub current: u64,
+    pub approved: Option<u64>,
+    pub build: Option<str>,
+}
+
+@derive(std.Json)
+priv struct SavedProject {
+    pub project_id: str,
+    pub name: str = "",
+    pub base_branch: str = "",
+    pub base_commit: str = "",
+}
+
+@derive(std.Json)
+priv struct Location {
+    pub root: str,
+    pub common: str,
+    pub root_id: str,
+    pub common_id: str,
+}
+
+@derive(std.Json)
+priv struct Reservation {
+    pub mission: str,
+    pub project: str,
+    pub branch: str,
+    pub base: str,
+    pub directory: str,
+    pub location: Location,
+}
+
+priv struct Document {
+    pub path: str,
+    pub sha256: str,
+    pub content: str,
+    pub executable: bool,
+}
+
+priv struct CheckSnapshot {
+    pub project_id: str,
+    pub path: str,
+    pub sha256: str,
+    pub text: str,
+}
+
+priv struct GitAnswer {
+    pub code: i64,
+    pub out: Vec<u8>,
+}
+
+const BRANCH_PREFIX: str = "refs/heads/"
+const GIT_TIMEOUT_NS: u64 = 25000000000u64
+const GIT_OUTPUT_LIMIT: u64 = 1048576u64
+const DOCUMENT_LIMIT: u64 = 64 * 1024
+const CHECK_LIMIT: u64 = 16 * 1024
+
+pub fn build_preview_inner(db_path: str, data_dir: str, mission_id: str) -> BuildPreview needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { bsqlite.Error, PreviewError } {
+    if !host_blood.missions.specify.valid_uuid(mission_id) {
+        fail PreviewError.InvalidRequest
+    }
+    store_exists(db_path)?
+    let projects = read_mission_projects(db_path, mission_id)?
+    let gate = pv_read_gate(db_path, mission_id)? ?? fail PreviewError.UnapprovedRevision
+    let revision = gate.current
+    let pending = orchestration_pending(db_path, mission_id, revision)?
+    if gate.approved != .Some(revision) && !pending {
+        fail PreviewError.UnapprovedRevision
+    }
+    if gate.build.is_some() || build_started(db_path, mission_id)? {
+        fail PreviewError.BuildInProgress
+    }
+    let specification = read_specification(db_path, mission_id, revision, projects)?
+    let locations = resolve_locations(db_path, projects.clone())?
+    let digest = reviewed_check_digest(db_path, data_dir, mission_id, specification.clone(), projects, locations.clone())?
+    let _ = digest
+    let (pins, _changes) = reviewed_changes(db_path, data_dir, mission_id, projects, .Some(revision)) catch {
+        PreviewError.StoreUnavailable => fail PreviewError.StoreUnavailable,
+        PreviewError.ProjectUnavailable => fail PreviewError.WorktreeConflict,
+        PreviewError.WorktreeConflict => fail PreviewError.WorktreeConflict,
+        PreviewError.CheckUnavailable => fail PreviewError.CheckUnavailable,
+        PreviewError.CheckSnapshotMissing => fail PreviewError.CheckSnapshotMissing,
+        PreviewError.CheckSnapshotStale => fail PreviewError.CheckSnapshotStale,
+        _ => fail PreviewError.WorktreeConflict,
+    }
+    let commits: Option<Map<str, str>> = if pins.len() == 0 { .None } else { .Some(pins) }
+    BuildPreview {
+        mission_id: mission_id.clone(),
+        specification: specification,
+        projects: projects,
+        specify_commits: commits,
+    }
+}
+
+pub fn specification_changes_inner(db_path: str, data_dir: str, mission_id: str) -> SpecificationChanges needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { bsqlite.Error, PreviewError } {
+    if !host_blood.missions.specify.valid_uuid(mission_id) {
+        fail PreviewError.InvalidRequest
+    }
+    store_exists(db_path)?
+    if build_started(db_path, mission_id)? {
+        fail PreviewError.BuildInProgress
+    }
+    let projects = read_mission_projects(db_path, mission_id)?
+    let (pins, changes) = reviewed_changes(db_path, data_dir, mission_id, projects, .None) catch {
+        PreviewError.StoreUnavailable => fail PreviewError.StoreUnavailable,
+        PreviewError.ProjectUnavailable => fail PreviewError.WorktreeConflict,
+        PreviewError.WorktreeConflict => fail PreviewError.WorktreeConflict,
+        PreviewError.CheckUnavailable => fail PreviewError.CheckUnavailable,
+        PreviewError.CheckSnapshotMissing => fail PreviewError.CheckSnapshotMissing,
+        PreviewError.CheckSnapshotStale => fail PreviewError.CheckSnapshotStale,
+        _ => fail PreviewError.WorktreeConflict,
+    }
+    SpecificationChanges { changes: changes, specify_commits: pins }
+}
+
+// --- Storage reads ----------------------------------------------------------
+
+priv fn store_exists(path: str) -> () needs { std.sys.Fs } fails { PreviewError } {
+    let exists = match try std.sys.Fs.exists(path) {
+        .Ok(value) => value,
+        .Err(_) => fail .StoreUnavailable,
+    }
+    if !exists {
+        fail .StoreUnavailable
+    }
+}
+
+priv fn pv_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> str fails { PreviewError } {
+    let .Some(cell) = rows.cell(ordinal, column) else { fail .StoreUnavailable }
+    let .Some(text) = cell.as_str() else { fail .StoreUnavailable }
+    text.clone()
+}
+
+priv fn optional_pv_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    match cell.as_str() {
+        .Some(text) => .Some(text.clone()),
+        .None => .None,
+    }
+}
+
+priv fn pv_u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> u64 fails { PreviewError } {
+    let .Some(cell) = rows.cell(ordinal, column) else { fail .StoreUnavailable }
+    let .Some(value) = cell.as_i64() else { fail .StoreUnavailable }
+    if value < 0 { fail .StoreUnavailable }
+    value.to_u64()
+}
+
+priv fn optional_pv_u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<u64> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_i64() else { return .None }
+    if value < 0 { return .None }
+    .Some(value.to_u64())
+}
+
+priv fn table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
+        [bsqlite.OwnedVal.text(name)],
+    )?
+    !rows.is_empty() && (optional_pv_u64_cell(rows, 0, 0) ?? 0) > 0
+}
+
+priv fn pv_read_gate(path: str, mission_id: str) -> Option<PreviewGate> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, PreviewError } {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail PreviewError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT spec_revision,approved_revision,build_id FROM mission_delivery_gate WHERE mission_id=?",
+        [bsqlite.OwnedVal.text(mission_id)],
+    )?
+    if rows.is_empty() { return .None }
+    .Some(PreviewGate {
+        current: pv_u64_cell(rows, 0, 0)?,
+        approved: optional_pv_u64_cell(rows, 0, 1),
+        build: optional_pv_text_cell(rows, 0, 2),
+    })
+}
+
+priv fn build_started(path: str, mission_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, PreviewError } {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail PreviewError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let gate = db.query_params(
+        "SELECT build_id FROM mission_delivery_gate WHERE mission_id=?",
+        [bsqlite.OwnedVal.text(mission_id.clone())],
+    )?
+    if !gate.is_empty() && optional_pv_text_cell(gate, 0, 0).is_some() {
+        return true
+    }
+    if !table_exists(mut db, "build_authorizations")? {
+        return false
+    }
+    let rows = db.query_params(
+        "SELECT 1 FROM build_authorizations WHERE mission_id=? LIMIT 1",
+        [bsqlite.OwnedVal.text(mission_id)],
+    )?
+    !rows.is_empty()
+}
+
+priv fn orchestration_pending(path: str, mission_id: str, revision: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, PreviewError } {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail PreviewError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    if !table_exists(mut db, "orchestration_submissions")? { return false }
+    let rows = db.query_params(
+        "SELECT 1 FROM orchestration_submissions WHERE mission_id=? AND revision=? LIMIT 1",
+        [bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.Int(revision.to_i64())],
+    )?
+    !rows.is_empty()
+}
+
+priv fn read_mission_projects(path: str, mission_id: str) -> Vec<PreviewProject> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { bsqlite.Error, PreviewError } {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail PreviewError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let mission = db.query_params(
+        "SELECT 1 FROM mission_approvals WHERE mission_id=? LIMIT 1",
+        [bsqlite.OwnedVal.text(mission_id)],
+    )?
+    if mission.is_empty() { fail PreviewError.UnknownMission }
+    let rows = db.query_params(
+        "SELECT project_id,project_json FROM mission_members WHERE mission_id=? ORDER BY ordinal",
+        [bsqlite.OwnedVal.text(mission_id)],
+    )?
+    if rows.is_empty() || rows.len() > 8 { fail PreviewError.StoreUnavailable }
+    let projects: Vec<PreviewProject> = []
+    let seen = Set.new<str>()
+    let seen_common = Set.new<str>()
+    for ordinal in 0..rows.len() {
+        let pid = pv_text_cell(rows, ordinal, 0)?
+        let raw = pv_text_cell(rows, ordinal, 1)?
+        if !host_blood.missions.specify.valid_uuid(pid.clone()) || !seen.insert(pid.clone()) {
+            fail PreviewError.StoreUnavailable
+        }
+        let saved = match try std.json.decode<SavedProject>(raw) {
+            .Ok(value) => value,
+            .Err(_) => fail PreviewError.StoreUnavailable,
+        }
+        if saved.project_id != pid { fail PreviewError.StoreUnavailable }
+        let project_rows = db.query_params(
+            "SELECT name,root_path FROM projects WHERE project_id=? LIMIT 1",
+            [bsqlite.OwnedVal.text(pid.clone())],
+        )?
+        if project_rows.is_empty() { fail PreviewError.ProjectUnavailable }
+        let table_name = pv_text_cell(project_rows, 0, 0)?
+        let root_path = pv_text_cell(project_rows, 0, 1)?
+        let name = if !saved.name.is_empty() { saved.name.clone() } else { table_name }
+        let branch = ""
+        let commit = ""
+        if !saved.base_branch.is_empty() && !saved.base_commit.is_empty() {
+            branch = saved.base_branch.clone()
+            commit = saved.base_commit.clone()
+        } else {
+            let resolved = resolve_registered_head(root_path.clone())?
+            branch = resolved.0
+            commit = resolved.1
+        }
+        if !valid_branch(branch.clone()) || !pv_valid_oid(commit.clone()) {
+            fail PreviewError.ProjectUnavailable
+        }
+        let loc = location_of(root_path)?
+        if !seen_common.insert(loc.common.clone()) {
+            fail PreviewError.ProjectUnavailable
+        }
+        if !branch_tip_exists(loc.root.clone(), branch.clone())? {
+            fail PreviewError.BaseUnavailable
+        }
+        if !object_is_commit(loc.root.clone(), commit.clone())? {
+            fail PreviewError.BaseUnavailable
+        }
+        projects.push(PreviewProject {
+            project_id: pid.clone(),
+            name: name,
+            base_branch: branch,
+            base_commit: commit,
+        })
+    }
+    projects.sort_by { left, right => text_order(left.project_id.clone(), right.project_id.clone()) }
+    projects
+}
+
+priv fn resolve_locations(db_path: str, projects: Vec<PreviewProject>) -> Vec<Location> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { bsqlite.Error, PreviewError } {
+    let locations: Vec<Location> = []
+    for project in projects.view_of() {
+        let loc = location_of_for_project(db_path, project.project_id.clone())?
+        locations.push(loc)
+    }
+    locations
+}
+
+priv fn resolve_registered_head(root_path: str) -> (str, str) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { PreviewError } {
+    let loc = location_of(root_path)?
+    let branch = git_line(loc.root.clone(), ["symbolic-ref", "HEAD"]) ?? fail PreviewError.ProjectUnavailable
+    if !valid_branch(branch.clone()) || branch.is_empty() {
+        fail PreviewError.ProjectUnavailable
+    }
+    let commit = git_line(loc.root.clone(), ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]) ?? fail PreviewError.ProjectUnavailable
+    if !pv_valid_oid(commit.clone()) { fail PreviewError.ProjectUnavailable }
+    (branch, commit)
+}
+
+priv fn read_specification(
+    path: str,
+    mission_id: str,
+    revision: u64,
+    projects: Vec<PreviewProject>,
+ ) -> PreviewSpecification needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, PreviewError } {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail PreviewError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT origin,source_turn_id,content FROM specify_revisions WHERE mission_id=? AND revision=?",
+        [bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.Int(revision.to_i64())],
+    )?
+    if rows.is_empty() { fail PreviewError.UnapprovedRevision }
+    let origin = pv_text_cell(rows, 0, 0)?
+    let source_turn = optional_pv_text_cell(rows, 0, 1)
+    let raw = pv_text_cell(rows, 0, 2)?
+    let content = match try std.json.decode<host_blood.missions.specify.RevisionContent>(raw) {
+        .Ok(value) => value,
+        .Err(_) => fail PreviewError.StoreUnavailable,
+    }
+    validate_specification(mission_id, revision, origin.clone(), source_turn.clone(), content.clone(), projects)?
+    PreviewSpecification {
+        mission_id: mission_id.clone(),
+        revision: revision,
+        origin: origin,
+        source_turn_id: source_turn,
+        content: content,
+    }
+}
+
+priv fn validate_specification(
+    mission_id: str,
+    revision: u64,
+    origin: str,
+    source_turn: Option<str>,
+    content: host_blood.missions.specify.RevisionContent,
+    projects: Vec<PreviewProject>,
+) -> () fails { PreviewError } {
+    if content.markdown.trim().is_empty() || content.markdown.len() > host_blood.missions.specify.MARKDOWN_LIMIT {
+        fail PreviewError.StoreUnavailable
+    }
+    if std.json.encode(content.clone()).len() > host_blood.missions.specify.REVISION_LIMIT {
+        fail PreviewError.StoreUnavailable
+    }
+    if content.projects.len() > host_blood.missions.specify.PROJECT_LIMIT {
+        fail PreviewError.StoreUnavailable
+    }
+    match origin {
+        "user" => match source_turn {
+            .None => (),
+            .Some(_) => fail PreviewError.StoreUnavailable,
+        },
+        "leader" => match source_turn {
+            .Some(turn) => {
+                if !host_blood.missions.specify.valid_uuid(turn) { fail PreviewError.StoreUnavailable }
+            },
+            .None => fail PreviewError.StoreUnavailable,
+        },
+        _ => fail PreviewError.StoreUnavailable,
+    }
+    let _ = mission_id
+    let _ = revision
+    let seen = Set.new<str>()
+    for spec in content.projects.view_of() {
+        if !seen.insert(spec.project_id.clone()) || spec.markdown.len() > 16 * 1024 {
+            fail PreviewError.StoreUnavailable
+        }
+        let found = false
+        for project in projects.view_of() {
+            if project.project_id == spec.project_id { found = true }
+        }
+        if !found { fail PreviewError.StoreUnavailable }
+    }
+}
+
+// --- Git and worktree identity ---------------------------------------------
+
+priv fn text_order(left: str, right: str) -> Ordering {
+    if left < right { return .Less }
+    if left > right { return .Greater }
+    .Equal
+}
+
+priv fn pv_valid_oid(value: str) -> bool {
+    host_blood.missions.specify.valid_reference_commit(value)
+}
+
+priv fn valid_branch(value: str) -> bool {
+    if value.len() > 255 || !value.starts_with(BRANCH_PREFIX) || value.ends_with(".") {
+        return false
+    }
+    if value.contains("..") || value.contains("@{") { return false }
+    for part in value.split("/") {
+        if part.is_empty() || part.starts_with(".") || part.ends_with(".lock") { return false }
+    }
+    for index in 0..value.len() {
+        let b = value.byte(index)
+        if b <= 32 || b == 127 { return false }
+        let forbidden = b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == '\\'
+        if forbidden { return false }
+    }
+    true
+}
+
+priv fn git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? return .None
+    for dir in std.path.split_paths(path) {
+        if !std.path.is_abs(dir) { continue }
+        let candidate = std.path.join(dir, "git")
+        let resolved = std.path.resolve(candidate) ?? continue
+        let stat = std.sys.Fs.lstat(resolved) ?? continue
+        if stat.kind is .File { return .Some(resolved) }
+    }
+    .None
+}
+
+priv fn git_args(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "--no-lazy-fetch")
+    std.sys.arg(mut cmd, "--no-replace-objects")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.allow=never")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "maintenance.auto=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "gc.auto=0")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "submodule.recurse=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.untrackedCache=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.attributesFile=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.excludesFile=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.splitIndex=false")
+}
+
+priv fn git_environment(extra: Vec<str>) -> Vec<str> {
+    let env: Vec<str> = []
+    env.push("PATH=/dev/null")
+    env.push("LC_ALL=C")
+    env.push("GIT_CONFIG_NOSYSTEM=1")
+    env.push("GIT_CONFIG_GLOBAL=/dev/null")
+    env.push("GIT_ATTR_NOSYSTEM=1")
+    env.push("GIT_OPTIONAL_LOCKS=0")
+    env.push("GIT_ALLOW_PROTOCOL=")
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("GIT_NO_LAZY_FETCH=1")
+    env.push("GIT_NO_REPLACE_OBJECTS=1")
+    env.push("GIT_AUTHOR_NAME=Sakti")
+    env.push("GIT_COMMITTER_NAME=Sakti")
+    env.push("GIT_AUTHOR_EMAIL=sakti@localhost")
+    env.push("GIT_COMMITTER_EMAIL=sakti@localhost")
+    env.push("GIT_AUTHOR_DATE=@1000000000 +0000")
+    env.push("GIT_COMMITTER_DATE=@1000000000 +0000")
+    for item in extra.view_of() { env.push(item.clone()) }
+    env
+}
+
+priv fn git_run(where: str, args: Vec<str>, extra_env: Vec<str>, limit: u64) -> Option<GitAnswer> needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    let .Some(program) = git_program() else { return .None }
+    let cmd = std.sys.command(program)
+    git_args(mut cmd)
+    std.sys.in_dir(mut cmd, where)
+    for index in 0..args.len() { std.sys.arg(mut cmd, args[index]) }
+    cmd.env = .Some(git_environment(extra_env))
+    std.sys.timeout(mut cmd, GIT_TIMEOUT_NS)
+    let out = std.sys.run_bytes(cmd, limit) ?? return .None
+    if out.timed_out || out.truncated || out.spawn.is_some() { return .None }
+    let code = match out.status {
+        .Code { code } => code.to_i64(),
+        _ => -1,
+    }
+    .Some(GitAnswer { code: code, out: out.stdout.clone() })
+}
+
+priv fn git_line(where: str, args: Vec<str>) -> Option<str> needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    let answer = git_run(where, args, [], GIT_OUTPUT_LIMIT) ?? return .None
+    if answer.code != 0 { return .None }
+    line_of(answer.out)
+}
+
+priv fn line_of(raw: Vec<u8>) -> Option<str> {
+    if raw.len() == 0 || raw[raw.len() - 1] != 10 { return .None }
+    for index in 0..raw.len() - 1 {
+        if raw[index] == 10 || raw[index] == 0 { return .None }
+    }
+    let text = std.text.from_utf8(raw) ?? return .None
+    if text.len() == 0 { return .None }
+    .Some(text[0..text.len() - 1].clone())
+}
+
+priv fn location_of(root_path: str) -> Location needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { PreviewError } {
+    if !std.path.is_abs(root_path) { fail PreviewError.ProjectUnavailable }
+    let root = std.path.resolve(root_path) ?? fail PreviewError.ProjectUnavailable
+    let root_stat = std.sys.Fs.lstat(root.clone()) ?? fail PreviewError.ProjectUnavailable
+    if root_stat.kind != .Dir { fail PreviewError.ProjectUnavailable }
+    let top = git_line(root.clone(), ["rev-parse", "--show-toplevel"]) ?? fail PreviewError.ProjectUnavailable
+    let top_resolved = std.path.resolve(top) ?? fail PreviewError.ProjectUnavailable
+    if top_resolved != root { fail PreviewError.ProjectUnavailable }
+    let common_raw = git_line(root.clone(), ["rev-parse", "--path-format=absolute", "--git-common-dir"]) ?? fail PreviewError.ProjectUnavailable
+    if !std.path.is_abs(common_raw) { fail PreviewError.ProjectUnavailable }
+    let common = std.path.resolve(common_raw) ?? fail PreviewError.ProjectUnavailable
+    let common_stat = std.sys.Fs.lstat(common.clone()) ?? fail PreviewError.ProjectUnavailable
+    if common_stat.kind != .Dir { fail PreviewError.ProjectUnavailable }
+    Location {
+        root: root,
+        common: common,
+        root_id: "${root_stat.dev}:${root_stat.inode}",
+        common_id: "${common_stat.dev}:${common_stat.inode}",
+    }
+}
+
+priv fn branch_tip_exists(root: str, branch: str) -> bool needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} fails { PreviewError } {
+    if !valid_branch(branch.clone()) { fail PreviewError.BaseUnavailable }
+    let target = "${branch}^{commit}"
+    let answer = git_run(root, ["rev-parse", "--verify", "--end-of-options", target], [], GIT_OUTPUT_LIMIT) ?? fail PreviewError.BaseUnavailable
+    if answer.code != 0 { fail PreviewError.BaseUnavailable }
+    let oid = line_of(answer.out) ?? fail PreviewError.BaseUnavailable
+    if !pv_valid_oid(oid) { fail PreviewError.BaseUnavailable }
+    true
+}
+
+priv fn object_is_commit(root: str, commit: str) -> bool needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} fails { PreviewError } {
+    let answer = git_run(root, ["cat-file", "-t", commit.clone()], [], GIT_OUTPUT_LIMIT) ?? fail PreviewError.BaseUnavailable
+    if answer.code != 0 { fail PreviewError.BaseUnavailable }
+    let kind = line_of(answer.out) ?? fail PreviewError.BaseUnavailable
+    kind == "commit"
+}
+
+// --- Reviewed check and worktree admission ----------------------------------
+
+priv fn receipt_dir(data_dir: str, mission_id: str) -> str {
+    std.path.join(std.path.join(std.path.join(data_dir, "missions"), mission_id), "specify-reservations")
+}
+
+priv fn worktree_path(data_dir: str, mission_id: str, project_id: str) -> str {
+    std.path.join(std.path.join(std.path.join(std.path.join(data_dir, "missions"), mission_id), "worktrees"), project_id)
+}
+
+priv fn read_reservation(data_dir: str, mission_id: str, project_id: str) -> Option<Reservation> needs { std.sys.Fs } {
+    let directory = receipt_dir(data_dir, mission_id)
+    let exists = std.sys.Fs.lstat(directory.clone()) ?? return .None
+    if exists.kind != .Dir { return .None }
+    let path = std.path.join(directory, project_id)
+    let stat = std.sys.Fs.lstat(path.clone()) ?? return .None
+    if stat.kind != .File || stat.len > 16384 || stat.nlink != 1 { return .None }
+    if stat.mode & 0o077 != 0 { return .None }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 16385) catch { _ => return .None }
+    let text = std.text.from_utf8_slice(raw.view_of()) ?? return .None
+    match try std.json.decode<Reservation>(text) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+priv fn reservation_matches(
+    reservation: Reservation,
+    mission_id: str,
+    project: PreviewProject,
+    loc: Location,
+) -> bool {
+    let expected_branch = "sakti/m/${mission_id}/${project.project_id}"
+    reservation.mission == mission_id
+        && reservation.project == project.project_id
+        && reservation.branch == expected_branch
+        && reservation.base == project.base_commit
+        && reservation.location.root == loc.root
+        && reservation.location.common == loc.common
+        && reservation.location.root_id == loc.root_id
+        && reservation.location.common_id == loc.common_id
+}
+
+priv fn verify_worktree(
+    data_dir: str,
+    mission_id: str,
+    project: PreviewProject,
+    loc: Location,
+    reservation: Reservation,
+) -> bool needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { PreviewError } {
+    if !reservation_matches(reservation.clone(), mission_id, project.clone(), loc.clone()) {
+        fail PreviewError.WorktreeConflict
+    }
+    let tree = worktree_path(data_dir, mission_id, project.project_id.clone())
+    let resolved = std.path.resolve(tree.clone()) ?? fail PreviewError.WorktreeConflict
+    if resolved != tree { fail PreviewError.WorktreeConflict }
+    let stat = std.sys.Fs.lstat(tree.clone()) ?? fail PreviewError.WorktreeConflict
+    if stat.kind != .Dir { fail PreviewError.WorktreeConflict }
+    if "${stat.dev}:${stat.inode}" != reservation.directory {
+        fail PreviewError.WorktreeConflict
+    }
+    let tree_loc = location_of(tree.clone()) catch { _ => fail PreviewError.WorktreeConflict }
+    if tree_loc.common != loc.common { fail PreviewError.WorktreeConflict }
+    let admin = git_line(tree.clone(), ["rev-parse", "--path-format=absolute", "--git-dir"]) ?? fail PreviewError.WorktreeConflict
+    let admin_resolved = std.path.resolve(admin) ?? fail PreviewError.WorktreeConflict
+    if admin_resolved != admin { fail PreviewError.WorktreeConflict }
+    let admin_parent = std.path.parent(admin.clone()) catch { _ => fail PreviewError.WorktreeConflict }
+    let worktrees_root = std.path.join(loc.common.clone(), "worktrees")
+    if admin_parent != worktrees_root { fail PreviewError.WorktreeConflict }
+    let expected_git = std.path.join(tree.clone(), ".git")
+    let expected_stat = std.sys.Fs.lstat(expected_git.clone()) ?? fail PreviewError.WorktreeConflict
+    if expected_stat.kind != .File { fail PreviewError.WorktreeConflict }
+    let admin_gitdir = std.path.join(admin.clone(), "gitdir")
+    let backlink = std.sys.Fs.lstat(admin_gitdir.clone()) ?? fail PreviewError.WorktreeConflict
+    if backlink.kind != .File || backlink.len > 8192 { fail PreviewError.WorktreeConflict }
+    let actual_raw = std.sys.Fs.read_regular_bounded_nofollow(admin_gitdir, 8193) catch { _ => fail PreviewError.WorktreeConflict }
+    let actual_text = std.text.from_utf8_slice(actual_raw.view_of()) ?? fail PreviewError.WorktreeConflict
+    let actual_line = if actual_text.ends_with("\n") { actual_text[0..actual_text.len() - 1].clone() } else { actual_text }
+    let actual_path = if std.path.is_abs(actual_line.clone()) { actual_line } else { std.path.join(admin, actual_line) }
+    let actual_resolved = std.path.resolve(actual_path) ?? fail PreviewError.WorktreeConflict
+    if actual_resolved != expected_git { fail PreviewError.WorktreeConflict }
+    let expected_branch = "refs/heads/sakti/m/${mission_id}/${project.project_id}"
+    let head_ref = git_line(tree.clone(), ["symbolic-ref", "--quiet", "HEAD"]) ?? fail PreviewError.WorktreeConflict
+    if head_ref != expected_branch { fail PreviewError.WorktreeConflict }
+    let head_commit = git_line(tree.clone(), ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]) ?? fail PreviewError.WorktreeConflict
+    if head_commit != project.base_commit { fail PreviewError.WorktreeConflict }
+    let _ = loc
+    let _ = reservation.directory
+    true
+}
+
+priv fn reviewed_check_snapshot(
+    path: str,
+    mission_id: str,
+    revision: u64,
+    project_id: str,
+    check: host_blood.missions.specify.VerificationCheck,
+) -> CheckSnapshot needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { bsqlite.Error, PreviewError } {
+    if !valid_check_path(check.script.clone()) { fail PreviewError.CheckUnavailable }
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail PreviewError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT sha256,content FROM specify_verification_check_snapshots
+         WHERE mission_id=? AND revision=? AND project_id=? AND path=?",
+        [
+            bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.Int(revision.to_i64()),
+            bsqlite.OwnedVal.text(project_id.clone()), bsqlite.OwnedVal.text(check.script.clone()),
+        ],
+    )?
+    if rows.is_empty() { fail PreviewError.CheckSnapshotMissing }
+    let sha = pv_text_cell(rows, 0, 0)?
+    let .Some(cell) = rows.cell(0, 1) else { fail PreviewError.CheckUnavailable }
+    let bytes = match cell.as_blob() {
+        .Some(value) => value,
+        .None => fail PreviewError.CheckUnavailable,
+    }
+    if bytes.len() == 0 || bytes.len() > 16 * 1024 { fail PreviewError.CheckUnavailable }
+    if sha.len() != 64 || !valid_sha(sha.clone()) { fail PreviewError.CheckUnavailable }
+    let text = std.text.from_utf8_slice(bytes) ?? fail PreviewError.CheckUnavailable
+    if !valid_check_text(text.clone()) { fail PreviewError.CheckUnavailable }
+    let actual = sha256_of_text(text.clone()) ?? fail PreviewError.CheckUnavailable
+    if actual != sha { fail PreviewError.CheckUnavailable }
+    CheckSnapshot {
+        project_id: project_id.clone(),
+        path: check.script.clone(),
+        sha256: sha,
+        text: text,
+    }
+}
+
+pub fn reviewed_check_digest(
+    db_path: str,
+    data_dir: str,
+    mission_id: str,
+    spec: PreviewSpecification,
+    projects: Vec<PreviewProject>,
+    locations: Vec<Location>,
+) -> Option<str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { bsqlite.Error, PreviewError } {
+    let .Some(check) = spec.content.verification_check.clone() else { return .None }
+    if check.source == "pinned_base" || check.source.is_empty() {
+        return .None
+    }
+    if projects.len() != 1 {
+        fail PreviewError.SingleProjectRequired
+    }
+    let project = projects[0].clone()
+    let snapshot = reviewed_check_snapshot(db_path, mission_id, spec.revision, project.project_id.clone(), check.clone())?
+    let .Some(loc) = locations.get_view(0) else { fail PreviewError.CheckSnapshotStale }
+    confirm_verification_worktree(data_dir, mission_id, project, loc.clone(), check, snapshot.sha256.clone())?
+    .Some(snapshot.sha256)
+}
+
+priv fn confirm_verification_worktree(
+    data_dir: str,
+    mission_id: str,
+    project: PreviewProject,
+    loc: Location,
+    check: host_blood.missions.specify.VerificationCheck,
+    digest: str,
+) -> () needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { PreviewError } {
+    let .Some(reservation) = read_reservation(data_dir, mission_id.clone(), project.project_id.clone()) else {
+        fail PreviewError.CheckSnapshotStale
+    }
+    let _ = verify_worktree(data_dir, mission_id.clone(), project.clone(), loc, reservation.clone())?
+    let tree = worktree_path(data_dir, mission_id, project.project_id.clone())
+    let stat = std.sys.Fs.lstat(tree.clone()) catch { _ => fail PreviewError.CheckSnapshotStale }
+    if stat.kind != .Dir || "${stat.dev}:${stat.inode}" != reservation.directory {
+        fail PreviewError.CheckSnapshotStale
+    }
+    if !valid_check_path(check.script.clone()) { fail PreviewError.CheckSnapshotStale }
+    let file = std.path.join(tree, check.script.clone())
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(file, 16385) catch { _ => fail PreviewError.CheckSnapshotStale }
+    if raw.len() == 0 || raw.len() > 16384 { fail PreviewError.CheckSnapshotStale }
+    let text = std.text.from_utf8_slice(raw.view_of()) ?? fail PreviewError.CheckSnapshotStale
+    let actual = sha256_of_text(text) ?? fail PreviewError.CheckSnapshotStale
+    if actual != digest { fail PreviewError.CheckSnapshotStale }
+    ()
+}
+
+// --- Reviewed changes -------------------------------------------------------
+
+priv fn reviewed_changes(
+    db_path: str,
+    data_dir: str,
+    mission_id: str,
+    projects: Vec<PreviewProject>,
+    reviewed_revision: Option<u64>,
+) -> (Map<str, str>, Vec<SpecificationChange>) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { bsqlite.Error, PreviewError } {
+    let pins: Map<str, str> = Map.new()
+    let changes: Vec<SpecificationChange> = []
+    let revision: Option<u64> = match reviewed_revision {
+        .Some(value) => Option.Some(value),
+        .None => approved_revision(db_path, mission_id.clone())?,
+    }
+    let approved = match revision {
+        .Some(value) => approved_documents(db_path, mission_id.clone(), value)?,
+        .None => Map.new<str, Vec<Document>>(),
+    }
+    for project in projects.view_of() {
+        let docs = match approved.lookup(project.project_id.clone()) {
+            .Some(value) => value,
+            .None => [],
+        }
+        if !docs.is_empty() {
+            let loc = location_of_for_project(db_path, project.project_id.clone())?
+            documents_current_at(loc.root, docs)?
+        }
+    }
+    let dir = receipt_dir(data_dir, mission_id.clone())
+    let dir_stat = std.sys.Fs.lstat(dir.clone()) catch { _ => return (pins, changes) }
+    if dir_stat.kind != .Dir { fail PreviewError.WorktreeConflict }
+    for project in projects.view_of() {
+        let .Some(reservation) = read_reservation(data_dir, mission_id.clone(), project.project_id.clone()) else {
+            continue
+        }
+        let loc = location_of_for_project(db_path, project.project_id.clone())?
+        let _ = verify_worktree(data_dir, mission_id.clone(), project.clone(), loc, reservation.clone())?
+        let tree = worktree_path(data_dir, mission_id.clone(), project.project_id.clone())
+        let mine: Vec<Document> = match approved.lookup(project.project_id.clone()) {
+            .Some(value) => value,
+            .None => [],
+        }
+        if revision is .Some(rev) {
+            include_verification_check(db_path, mission_id.clone(), rev, project.project_id.clone(), tree.clone(), reservation.directory.clone(), mut mine)?
+        }
+        let commit = if mine.is_empty() {
+            snapshot_tree(data_dir, tree.clone(), project.base_commit.clone())?
+        } else {
+            commit_documents(data_dir, tree.clone(), project.base_commit.clone(), mine.clone())?
+        }
+        if commit != project.base_commit {
+            let answer = git_run(tree, [
+                "diff", "--no-ext-diff", "--no-textconv", "--binary",
+                project.base_commit.clone(), commit.clone(), "--",
+            ], [], GIT_OUTPUT_LIMIT) ?? fail PreviewError.WorktreeConflict
+            if answer.code != 0 { fail PreviewError.WorktreeConflict }
+            let diff = std.text.from_utf8(answer.out) ?? fail PreviewError.WorktreeConflict
+            changes.push(SpecificationChange {
+                project_id: project.project_id.clone(),
+                base_commit: project.base_commit.clone(),
+                commit: commit.clone(),
+                diff: diff,
+            })
+            let _ = pins.insert(project.project_id.clone(), commit)
+        }
+    }
+    (pins, changes)
+}
+
+priv fn location_of_for_project(db_path: str, project_id: str) -> Location needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { bsqlite.Error, PreviewError } {
+    let db = host_blood.missions.integration.open_delivery(db_path, false) ?? fail PreviewError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT root_path FROM projects WHERE project_id=? LIMIT 1",
+        [bsqlite.OwnedVal.text(project_id)],
+    )?
+    if rows.is_empty() { fail PreviewError.ProjectUnavailable }
+    let root_path = pv_text_cell(rows, 0, 0)?
+    location_of(root_path)?
+}
+
+priv fn approved_revision(path: str, mission_id: str) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, PreviewError } {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail PreviewError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT approved_revision FROM mission_delivery_gate WHERE mission_id=?",
+        [bsqlite.OwnedVal.text(mission_id)],
+    )?
+    if rows.is_empty() { return .None }
+    optional_pv_u64_cell(rows, 0, 0)
+}
+
+priv fn approved_documents(path: str, mission_id: str, revision: u64) -> Map<str, Vec<Document>> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { bsqlite.Error, PreviewError } {
+    let projects = Map.new<str, Vec<Document>>()
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail PreviewError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    if !table_exists(mut db, "specify_revision_references")? { return projects }
+    let rows = db.query_params(
+        "SELECT json_extract(metadata_json,'$.source.project_id'),
+                json_extract(metadata_json,'$.source.path'),
+                sha256, content
+           FROM specify_revision_references
+          WHERE mission_id=? AND revision=?
+            AND json_extract(metadata_json,'$.source.kind')='project'
+            AND json_extract(metadata_json,'$.version.kind')='snapshot'
+          ORDER BY ordinal",
+        [bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.Int(revision.to_i64())],
+    )?
+    for ordinal in 0..rows.len() {
+        let project = optional_pv_text_cell(rows, ordinal, 0) ?? fail PreviewError.StoreUnavailable
+        let doc_path = optional_pv_text_cell(rows, ordinal, 1) ?? fail PreviewError.StoreUnavailable
+        let sha = pv_text_cell(rows, ordinal, 2)?
+        let content = pv_text_cell(rows, ordinal, 3)?
+        let document = Document {
+            path: doc_path,
+            sha256: sha,
+            content: content,
+            executable: false,
+        }
+        if !document_valid(document.clone()) { fail PreviewError.StoreUnavailable }
+        let existing = projects.lookup(project.clone())
+        match existing {
+            .Some(list) => {
+                let found = false
+                for item in list.view_of() {
+                    if item.path == document.path {
+                        found = true
+                        if item.sha256 != document.sha256 || item.content != document.content {
+                            fail PreviewError.StoreUnavailable
+                        }
+                    }
+                }
+                if !found {
+                    let grown = list
+                    grown.push(document.clone())
+                    let _ = projects.insert(project.clone(), grown)
+                }
+            },
+            .None => {
+                let list: Vec<Document> = []
+                list.push(document.clone())
+                let _ = projects.insert(project.clone(), list)
+            },
+        }
+    }
+    projects
+}
+
+priv fn document_valid(document: Document) -> bool needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} {
+    if document.sha256.len() != 64 || !valid_sha(document.sha256.clone()) { return false }
+    if document.content.len() > DOCUMENT_LIMIT || has_nul(document.content.clone()) { return false }
+    if document.path.len() == 0 || document.path.len() > 512 { return false }
+    for part in document.path.split("/") {
+        if part.is_empty() || part.starts_with(".") { return false }
+        for index in 0..part.len() {
+            let b = part.byte(index)
+            let alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            let digit = b >= 48 && b <= 57
+            if !alpha && !digit && b != '.' && b != '-' && b != '_' { return false }
+        }
+    }
+    let actual = sha256_of_text(document.content.clone()) ?? return false
+    actual == document.sha256
+}
+
+priv fn documents_current_at(root: str, documents: Vec<Document>) -> () needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { PreviewError } {
+    for document in documents.view_of() {
+        if !document_valid(document.clone()) { fail PreviewError.WorktreeConflict }
+        let target = std.path.join(root.clone(), document.path.clone())
+        let stat = std.sys.Fs.lstat(target.clone()) catch { _ => fail PreviewError.ProjectUnavailable }
+        if stat.kind != .File { fail PreviewError.WorktreeConflict }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(target, DOCUMENT_LIMIT + 1) catch { _ => fail PreviewError.WorktreeConflict }
+        if bytes.len() > DOCUMENT_LIMIT { fail PreviewError.WorktreeConflict }
+        let text = std.text.from_utf8_slice(bytes.view_of()) ?? fail PreviewError.WorktreeConflict
+        let actual = sha256_of_text(text) ?? fail PreviewError.WorktreeConflict
+        if actual != document.sha256 { fail PreviewError.WorktreeConflict }
+    }
+}
+
+priv fn include_verification_check(
+    db_path: str,
+    mission_id: str,
+    revision: u64,
+    project_id: str,
+    tree: str,
+    directory: str,
+    mut documents: Vec<Document>,
+) -> () needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { bsqlite.Error, PreviewError } {
+    if documents.is_empty() { return () }
+    let db = host_blood.missions.integration.open_delivery(db_path, false) ?? fail PreviewError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT content FROM specify_revisions WHERE mission_id=? AND revision=?",
+        [bsqlite.OwnedVal.text(mission_id.clone()), bsqlite.OwnedVal.Int(revision.to_i64())],
+    )?
+    if rows.is_empty() { fail PreviewError.WorktreeConflict }
+    let content = match try std.json.decode<host_blood.missions.specify.RevisionContent>(pv_text_cell(rows, 0, 0)?) {
+        .Ok(value) => value,
+        .Err(_) => fail PreviewError.WorktreeConflict,
+    }
+    let .Some(check) = content.verification_check.clone() else { return () }
+    if check.source == "pinned_base" || check.source.is_empty() { return () }
+    let snapshot = reviewed_check_snapshot(db_path, mission_id.clone(), revision, project_id.clone(), check.clone()) catch {
+        _ => fail PreviewError.WorktreeConflict,
+    }
+    confirm_verification_worktree_at(tree.clone(), directory.clone(), check.clone(), snapshot.sha256.clone()) catch {
+        _ => fail PreviewError.WorktreeConflict,
+    }
+    let executable = false
+    let target = std.path.join(tree, check.script.clone())
+    let stat = std.sys.Fs.lstat(target) catch { _ => fail PreviewError.WorktreeConflict }
+    if stat.mode & 0o100 != 0 { executable = true }
+    let found = false
+    for index in 0..documents.len() {
+        if documents[index].path == snapshot.path {
+            found = true
+            if documents[index].sha256 != snapshot.sha256 { fail PreviewError.WorktreeConflict }
+            documents[index].executable = executable
+        }
+    }
+    if !found {
+        documents.push(Document {
+            path: snapshot.path,
+            sha256: snapshot.sha256,
+            content: snapshot.text,
+            executable: executable,
+        })
+    }
+}
+
+priv fn confirm_verification_worktree_at(
+    tree: str,
+    directory: str,
+    check: host_blood.missions.specify.VerificationCheck,
+    digest: str,
+) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { PreviewError } {
+    let stat = std.sys.Fs.lstat(tree.clone()) catch { _ => fail PreviewError.WorktreeConflict }
+    if stat.kind != .Dir || "${stat.dev}:${stat.inode}" != directory { fail PreviewError.WorktreeConflict }
+    if !valid_check_path(check.script.clone()) { fail PreviewError.WorktreeConflict }
+    let file = std.path.join(tree, check.script)
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(file, 16385) catch { _ => fail PreviewError.WorktreeConflict }
+    if raw.len() == 0 || raw.len() > 16384 { fail PreviewError.WorktreeConflict }
+    let text = std.text.from_utf8_slice(raw.view_of()) ?? fail PreviewError.WorktreeConflict
+    let actual = sha256_of_text(text) ?? fail PreviewError.WorktreeConflict
+    if actual != digest { fail PreviewError.WorktreeConflict }
+    ()
+}
+
+// --- Alternate-index snapshots and commits ---------------------------------
+
+priv fn no_filters(root: str) -> bool needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    let args: Vec<str> = [
+        "config", "--name-only", "--get-regexp",
+        "^(filter\\.|core\\.alternaterefscommand$|extensions\\.partialclone$|remote\\..*\\.promisor$)",
+    ]
+    let answer = git_run(root, args, [], GIT_OUTPUT_LIMIT) ?? return false
+    answer.code == 1
+}
+
+priv fn snapshot_tree(data_dir: str, tree: str, base: str) -> str needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { PreviewError } {
+    if !no_filters(tree.clone()) { fail PreviewError.WorktreeConflict }
+    let scratch = scratch_dir("preview-index") ?? fail PreviewError.WorktreeConflict
+    defer std.sys.Fs.remove_tree(scratch.clone()) catch { _ => () }
+    let index = std.path.join(scratch, "index")
+    let env: Vec<str> = ["GIT_INDEX_FILE=${index}"]
+    let read_tree = git_run(tree.clone(), ["read-tree", base.clone()], env.clone(), GIT_OUTPUT_LIMIT) ?? fail PreviewError.WorktreeConflict
+    if read_tree.code != 0 { fail PreviewError.WorktreeConflict }
+    let added = git_run(tree.clone(), ["add", "-A", "--", "."], env.clone(), GIT_OUTPUT_LIMIT) ?? fail PreviewError.WorktreeConflict
+    if added.code != 0 { fail PreviewError.WorktreeConflict }
+    let written = git_run(tree.clone(), ["write-tree"], env.clone(), GIT_OUTPUT_LIMIT) ?? fail PreviewError.WorktreeConflict
+    if written.code != 0 { fail PreviewError.WorktreeConflict }
+    let tree_oid = line_of(written.out) ?? fail PreviewError.WorktreeConflict
+    if !pv_valid_oid(tree_oid.clone()) { fail PreviewError.WorktreeConflict }
+    let base_tree_answer = git_run(tree.clone(), ["rev-parse", "--verify", "${base}^{tree}"], [], GIT_OUTPUT_LIMIT) ?? fail PreviewError.WorktreeConflict
+    if base_tree_answer.code != 0 { fail PreviewError.WorktreeConflict }
+    let base_tree = line_of(base_tree_answer.out) ?? fail PreviewError.WorktreeConflict
+    if tree_oid == base_tree { return base.clone() }
+    let commit = git_run(tree.clone(), [
+        "-c", "commit.gpgSign=false", "commit-tree", tree_oid,
+        "-p", base.clone(), "-m", "Approved Specify worktree",
+    ], env, GIT_OUTPUT_LIMIT) ?? fail PreviewError.WorktreeConflict
+    if commit.code != 0 { fail PreviewError.WorktreeConflict }
+    let oid = line_of(commit.out) ?? fail PreviewError.WorktreeConflict
+    if !pv_valid_oid(oid.clone()) { fail PreviewError.WorktreeConflict }
+    oid
+}
+
+priv fn commit_documents(data_dir: str, tree: str, base: str, documents: Vec<Document>) -> str needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { PreviewError } {
+    if documents.is_empty() || !pv_valid_oid(base.clone()) {
+        if documents.is_empty() { return base.clone() }
+        fail PreviewError.WorktreeConflict
+    }
+    if !no_filters(tree.clone()) { fail PreviewError.WorktreeConflict }
+    let scratch = scratch_dir("preview-docs") ?? fail PreviewError.WorktreeConflict
+    defer std.sys.Fs.remove_tree(scratch.clone()) catch { _ => () }
+    let index = std.path.join(scratch.clone(), "index")
+    let env: Vec<str> = ["GIT_INDEX_FILE=${index}"]
+    let read_tree = git_run(tree.clone(), ["read-tree", base.clone()], env.clone(), GIT_OUTPUT_LIMIT) ?? fail PreviewError.WorktreeConflict
+    if read_tree.code != 0 { fail PreviewError.WorktreeConflict }
+    let blob_ordinal: u64 = 0
+    for document in documents.view_of() {
+        if !document_valid(document.clone()) { fail PreviewError.WorktreeConflict }
+        let file = std.path.join(scratch.clone(), "doc-${blob_ordinal}")
+        std.sys.write_text(file.clone(), document.content.clone()) catch { _ => fail PreviewError.WorktreeConflict }
+        let hashed = git_run(tree.clone(), ["hash-object", "-w", "--", file], env.clone(), GIT_OUTPUT_LIMIT) ?? fail PreviewError.WorktreeConflict
+        if hashed.code != 0 { fail PreviewError.WorktreeConflict }
+        let blob = line_of(hashed.out) ?? fail PreviewError.WorktreeConflict
+        if !pv_valid_oid(blob.clone()) { fail PreviewError.WorktreeConflict }
+        let mode = if document.executable { "100755" } else { "100644" }
+        let cacheinfo = "${mode},${blob},${document.path}"
+        let updated = git_run(tree.clone(), ["update-index", "--add", "--cacheinfo", cacheinfo], env.clone(), GIT_OUTPUT_LIMIT) ?? fail PreviewError.WorktreeConflict
+        if updated.code != 0 { fail PreviewError.WorktreeConflict }
+        blob_ordinal += 1
+    }
+    let written = git_run(tree.clone(), ["write-tree"], env.clone(), GIT_OUTPUT_LIMIT) ?? fail PreviewError.WorktreeConflict
+    if written.code != 0 { fail PreviewError.WorktreeConflict }
+    let staged = line_of(written.out) ?? fail PreviewError.WorktreeConflict
+    if !pv_valid_oid(staged.clone()) { fail PreviewError.WorktreeConflict }
+    let base_tree_answer = git_run(tree.clone(), ["rev-parse", "--verify", "${base}^{tree}"], [], GIT_OUTPUT_LIMIT) ?? fail PreviewError.WorktreeConflict
+    if base_tree_answer.code != 0 { fail PreviewError.WorktreeConflict }
+    let base_tree = line_of(base_tree_answer.out) ?? fail PreviewError.WorktreeConflict
+    if staged == base_tree { return base.clone() }
+    let commit = git_run(tree.clone(), [
+        "-c", "commit.gpgSign=false", "commit-tree", staged,
+        "-p", base.clone(), "-m", "Approved specification documents",
+    ], env, GIT_OUTPUT_LIMIT) ?? fail PreviewError.WorktreeConflict
+    if commit.code != 0 { fail PreviewError.WorktreeConflict }
+    let oid = line_of(commit.out) ?? fail PreviewError.WorktreeConflict
+    if !pv_valid_oid(oid.clone()) { fail PreviewError.WorktreeConflict }
+    oid
+}
+
+// --- Small helpers ----------------------------------------------------------
+
+priv fn scratch_dir(prefix: str) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    loop (attempt: u64 = 0) {
+        if attempt == 8 { return .None }
+        let dir = std.path.join(base, "${prefix}-${pid}-${now}-${attempt}")
+        let made = try {
+            std.sys.Fs.create_dir_mode(dir.clone(), 0o700)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if made { return .Some(dir) }
+        continue(attempt + 1)
+    }
+}
+
+priv fn sha256_of_text(text: str) -> Option<str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} {
+    let bytes = std.bytes.of_str(text)
+    sha256_of_bytes(bytes.view_of())
+}
+
+priv fn sha256_of_bytes(bytes: [u8]) -> Option<str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} {
+    let scratch = scratch_dir("preview-sha") ?? return .None
+    defer std.sys.Fs.remove_tree(scratch.clone()) catch { _ => () }
+    let file = std.path.join(scratch, "input")
+    let wrote = try {
+        std.sys.Fs.write_atomic(file.clone(), bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote { return .None }
+    let cmd = std.sys.command("sha256sum")
+    std.sys.arg(mut cmd, file)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .None,
+        std.sys.Nonzero { .. } => return .None,
+    }
+    let text = out.stdout.clone()
+    if text.len() < 64 { return .None }
+    let hex = text[0..64].clone()
+    if !valid_sha(hex.clone()) { return .None }
+    .Some(hex)
+}
+
+priv fn valid_sha(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for index in 0..64 {
+        let b = value.byte(index)
+        let digit = b >= '0' && b <= '9'
+        let lower = b >= 'a' && b <= 'f'
+        if !digit && !lower { return false }
+    }
+    true
+}
+
+priv fn has_nul(text: str) -> bool {
+    for index in 0..text.len() {
+        if text.byte(index) == 0 { return true }
+    }
+    false
+}
+
+priv fn valid_check_path(path: str) -> bool {
+    host_blood.missions.specify.valid_check_script(path)
+}
+
+priv fn valid_check_text(text: str) -> bool {
+    if text.len() > 16 * 1024 || text.trim().is_empty() { return false }
+    for index in 0..text.len() {
+        let b = text.byte(index)
+        let allowed_control = b == 10 || b == 13 || b == 9
+        if (b < 32 || b == 127) && !allowed_control { return false }
+    }
+    true
+}

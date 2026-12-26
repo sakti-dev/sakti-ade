@@ -57,3 +57,100 @@ pub service Missions {
     fn proposal(proposal_id: str) -> Proposal fails { Error }
     fn approve(proposal_id: str, request: ApproveRequest) -> AcceptedMission fails { Error }
 }
+
+/// Structured input brief for a full Mission proposal.
+///
+/// The input type rejects unknown fields and requires every field except the
+/// optional Explore worker list, matching the Rust Host's strict body decode.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ProposalBriefInput {
+    pub title: str,
+    pub objective: str,
+    pub constraints: Vec<str>,
+    pub acceptance_criteria: Vec<str>,
+    pub exploration_ids: Vec<str>,
+    @std.Json(omit_empty)
+    pub explore_worker_ids: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ProposalProjectInput {
+    pub project_id: str,
+    pub base_branch: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ProposalInput {
+    pub brief: ProposalBriefInput,
+    pub projects: Vec<ProposalProjectInput>,
+    pub leader_selection: Option<host_blood.agents.Selection>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CreateMissionProposal {
+    pub request_id: str,
+    pub origin_request_id: str,
+    pub input: ProposalInput,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReviseMissionProposal {
+    pub request_id: str,
+    pub expected_revision: u64,
+    pub input: ProposalInput,
+}
+
+@derive(std.Json)
+pub struct ChangedProposalProject {
+    pub project_id: str,
+    pub expected_commit: str,
+    pub current_commit: Option<str>,
+}
+
+@derive(std.Json)
+pub struct ProposalConflict {
+    pub code: str,
+    pub proposal: MissionProposal,
+    pub changed_projects: Vec<ChangedProposalProject>,
+}
+
+pub struct AcceptedFullProposal {
+    pub proposal: MissionProposal,
+    pub created: bool,
+}
+
+/// Rejections from the full-input proposal create and revision routes.
+///
+/// Names carry the Rust Host's stable error codes. `Conflict` carries the
+/// current proposal for stale and already-approved edits.
+pub enum ProposalWriteError {
+    InvalidRequest,
+    RequestTooLarge,
+    OriginTurnNotFound,
+    OriginTurnNotCompleted,
+    ExplorationUnavailable,
+    ExploreReportUnavailable,
+    UnknownProject,
+    ProjectUnavailable,
+    BaseUnavailable,
+    UnknownAgent,
+    AgentUnavailable,
+    UnsupportedConfiguration,
+    ProfileMismatch,
+    RequestIdConflict,
+    RevisionExhausted,
+    ProposalNotFound,
+    StoreUnavailable,
+    Conflict { conflict: ProposalConflict }
+}
+
+pub service ProposalDrafts {
+    fn create(request: CreateMissionProposal) -> AcceptedFullProposal fails { ProposalWriteError }
+    fn revise(proposal_id: str, request: ReviseMissionProposal) -> MissionProposal fails { ProposalWriteError }
+    fn read_full(proposal_id: str) -> Option<MissionProposal> fails { ProposalWriteError }
+}

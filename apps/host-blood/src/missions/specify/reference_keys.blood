@@ -1,0 +1,15 @@
+namespace host_blood.missions.specify
+
+/// References require a nonzero, lowercase Git object ID in SHA-1 or SHA-256 form.
+pub fn valid_reference_commit(commit: str) -> bool {
+    if commit.len() != 40 && commit.len() != 64 { return false }
+    let nonzero = false
+    let bytes = std.bytes.of_str(commit)
+    for byte in bytes.view_of() {
+        let digit = byte >= '0' && byte <= '9'
+        let hex = byte >= 'a' && byte <= 'f'
+        if !digit && !hex { return false }
+        if byte != '0' { nonzero = true }
+    }
+    nonzero
+}

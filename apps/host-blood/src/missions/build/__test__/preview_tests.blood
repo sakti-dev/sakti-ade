@@ -1,0 +1,476 @@
+namespace host_blood.missions.build
+
+// Reviewed preview and Specification-change fixtures over real disposable Git
+// repositories and a Host-shaped SQLite file.
+
+priv const PV_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const PV_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const PV_BUILD: str = "22222222-2222-4222-8222-222222222222"
+
+priv const PV_SCHEMA: str = """
+CREATE TABLE projects (
+    project_id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    common_dir TEXT UNIQUE NOT NULL
+);
+CREATE TABLE mission_approvals (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT UNIQUE NOT NULL,
+    proposal_id TEXT UNIQUE NOT NULL,
+    revision INTEGER NOT NULL,
+    conversation_id TEXT UNIQUE NOT NULL,
+    brief_json TEXT NOT NULL,
+    selection_json TEXT NOT NULL
+);
+CREATE TABLE mission_members (
+    mission_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    project_json TEXT NOT NULL,
+    PRIMARY KEY(mission_id, ordinal),
+    UNIQUE(mission_id, project_id)
+);
+CREATE TABLE mission_delivery_gate (
+    mission_id TEXT PRIMARY KEY NOT NULL,
+    spec_revision INTEGER NOT NULL,
+    approved_revision INTEGER,
+    build_id TEXT UNIQUE
+);
+CREATE TABLE specify_revisions (
+    mission_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    origin TEXT NOT NULL,
+    source_turn_id TEXT,
+    content TEXT NOT NULL,
+    PRIMARY KEY(mission_id, revision)
+);
+CREATE TABLE specify_verification_check_snapshots (
+    mission_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    content BLOB NOT NULL,
+    PRIMARY KEY(mission_id, revision)
+);
+CREATE TABLE specify_revision_references (
+    mission_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    ordinal INTEGER NOT NULL,
+    reference_id TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    content TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    PRIMARY KEY(mission_id, revision, reference_id)
+);
+CREATE TABLE build_authorizations (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    mission_id TEXT NOT NULL UNIQUE,
+    revision INTEGER NOT NULL,
+    specification TEXT NOT NULL,
+    state TEXT NOT NULL,
+    error TEXT,
+    verification_check_sha256 TEXT
+);
+CREATE TABLE build_operations (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    build_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+"""
+
+priv fn pv_git(where: str, args: Vec<str>) needs { std.sys.Process } fails {
+    std.sys.IoError, std.sys.Nonzero,
+} {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn pv_git_text(where: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "",
+        std.sys.Nonzero { .. } => return "",
+    }
+    let text = out.stdout.clone()
+    if text.ends_with("\n") {
+        return text[0..text.len() - 1].clone()
+    }
+    text
+}
+
+priv fn pv_repo(root: str) needs { std.sys.Process, std.sys.Fs } fails {
+    std.sys.IoError, std.sys.Nonzero,
+} {
+    std.sys.Fs.make_dir_all(root.clone())?
+    pv_git(root.clone(), ["init", "--quiet", "--initial-branch=main"])?
+    pv_git(root.clone(), ["config", "user.name", "Sakti Fixture"])?
+    pv_git(root.clone(), ["config", "user.email", "sakti@example.invalid"])?
+    pv_git(root.clone(), ["config", "commit.gpgsign", "false"])?
+    std.sys.write_text(std.path.join(root.clone(), "note.txt"), "base\n")?
+    std.sys.write_text(std.path.join(root.clone(), "check.sh"), "true\n")?
+    pv_git(root.clone(), ["add", "-A"])?
+    pv_git(root.clone(), ["commit", "--quiet", "-m", "baseline"])?
+}
+
+priv fn pv_schema(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(PV_SCHEMA)?
+}
+
+priv fn pv_revision(check: Option<host_blood.missions.specify.VerificationCheck>) -> host_blood.missions.specify.RevisionContent {
+    host_blood.missions.specify.RevisionContent {
+        markdown: "Spec body",
+        projects: [host_blood.missions.specify.ProjectSpecification {
+            project_id: PV_PROJECT,
+            markdown: "Project body",
+        }],
+        deliverables: [],
+        verification_check: check.clone(),
+    }
+}
+
+priv fn pv_seed(
+    path: str,
+    root: str,
+    base: str,
+    approved: Option<u64>,
+    build: Option<str>,
+    check: Option<host_blood.missions.specify.VerificationCheck>,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let common = std.path.resolve(std.path.join(root.clone(), ".git")) ?? std.path.join(root.clone(), ".git")
+    let _ = db.exec_params(
+        "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(PV_PROJECT), bsqlite.OwnedVal.text("API"),
+            bsqlite.OwnedVal.text(root.clone()), bsqlite.OwnedVal.text(common),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
+         VALUES(?,'p-1',1,'c-1','{}','{}')",
+        [bsqlite.OwnedVal.text(PV_MISSION)],
+    )?
+    let member = "{\"project_id\":\"${PV_PROJECT}\",\"name\":\"API\",\"base_branch\":\"refs/heads/main\",\"base_commit\":\"${base}\"}"
+    let _ = db.exec_params(
+        "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,0,?,?)",
+        [
+            bsqlite.OwnedVal.text(PV_MISSION), bsqlite.OwnedVal.text(PV_PROJECT),
+            bsqlite.OwnedVal.text(member),
+        ],
+    )?
+    let approved_val = match approved {
+        .Some(value) => bsqlite.OwnedVal.Int(value.to_i64()),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let build_val = match build {
+        .Some(value) => bsqlite.OwnedVal.text(value),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let _ = db.exec_params(
+        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES(?,1,?,?)",
+        [bsqlite.OwnedVal.text(PV_MISSION), approved_val, build_val],
+    )?
+    let content = pv_revision(check.clone())
+    let _ = db.exec_params(
+        "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES(?,1,'user',NULL,?)",
+        [bsqlite.OwnedVal.text(PV_MISSION), bsqlite.OwnedVal.text(std.json.encode(content))],
+    )?
+}
+
+priv fn pv_count(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn pv_worktree_fixture(
+    data: str,
+    root: str,
+    base: str,
+    check_source: str,
+) -> str needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { std.sys.IoError, std.sys.Nonzero, bsqlite.Error, PreviewError } {
+    let branch = "sakti/m/${PV_MISSION}/${PV_PROJECT}"
+    let tree = worktree_path(data.clone(), PV_MISSION, PV_PROJECT)
+    let tree_parent = std.path.join(std.path.join(std.path.join(data.clone(), "missions"), PV_MISSION), "worktrees")
+    std.sys.Fs.make_dir_all(tree_parent)?
+    pv_git(root.clone(), ["worktree", "add", "--quiet", "--no-track", "-b", branch.clone(), tree.clone(), base.clone()])?
+    let loc = location_of(root.clone())?
+    let stat = std.sys.Fs.lstat(tree.clone())?
+    let directory = "${stat.dev}:${stat.inode}"
+    let receipts = receipt_dir(data.clone(), PV_MISSION)
+    std.sys.Fs.make_dir_all(receipts.clone())?
+    let reservation = Reservation {
+        mission: PV_MISSION,
+        project: PV_PROJECT,
+        branch: branch,
+        base: base.clone(),
+        directory: directory,
+        location: loc,
+    }
+    std.sys.write_text(std.path.join(receipts, PV_PROJECT), std.json.encode(reservation))?
+    let check = host_blood.missions.specify.VerificationCheck {
+        script: "check.sh",
+        source: check_source.clone(),
+    }
+    let text = "true\n"
+    let digest = sha256_of_text(text) ?? ""
+    let db = bsqlite.Database.open_rw(std.path.join(data.clone(), "host.sqlite3"))?
+    defer bsqlite.Database.close(move db)
+    let blob: Vec<u8> = std.bytes.of_str(text)
+    let _ = db.exec_params(
+        "INSERT INTO specify_verification_check_snapshots(mission_id,revision,project_id,path,sha256,content)
+         VALUES(?,1,?,'check.sh',?,?)",
+        [
+            bsqlite.OwnedVal.text(PV_MISSION), bsqlite.OwnedVal.text(PV_PROJECT),
+            bsqlite.OwnedVal.text(digest), bsqlite.OwnedVal.blob(blob.view_of()),
+        ],
+    )?
+    tree
+}
+
+test "approved preview pins the commit and check without authorizing a Build or mutating Git" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("build-preview-approved")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let data = std.path.resolve(dir.path()) ?? dir.path()
+        let repo = std.path.join(data.clone(), "repo")
+        pv_repo(repo.clone())?
+        let root = std.path.resolve(repo.clone())?
+        let base = pv_git_text(root.clone(), ["rev-parse", "HEAD"])
+        let db = std.path.join(data.clone(), "host.sqlite3")
+        pv_schema(db.clone())?
+        let check = host_blood.missions.specify.VerificationCheck {
+            script: "check.sh",
+            source: "pinned_base",
+        }
+        pv_seed(db.clone(), root.clone(), base.clone(), .Some(1), .None, .Some(check))?
+        let head_before = pv_git_text(root.clone(), ["rev-parse", "HEAD"])
+        let refs_before = pv_git_text(root.clone(), ["for-each-ref", "--format=%(refname) %(objectname)"])
+        let status_before = pv_git_text(root.clone(), ["status", "--porcelain=v1", "--untracked-files=all"])
+
+        let preview = build_preview(db.clone(), data.clone(), PV_MISSION)?
+        assert preview.mission_id == PV_MISSION
+        assert preview.specification.revision == 1
+        assert preview.specification.origin == "user"
+        assert preview.specification.source_turn_id is .None
+        assert preview.projects.len() == 1
+        assert preview.projects[0].base_commit == base
+        assert preview.projects[0].base_branch == "refs/heads/main"
+        let .Some(saved_check) = preview.specification.content.verification_check else {
+            assert false
+            return
+        }
+        assert saved_check.script == "check.sh"
+        assert saved_check.source == "pinned_base"
+        assert preview.specify_commits is .None
+
+        let changes = specification_changes(db.clone(), data.clone(), PV_MISSION)?
+        assert changes.changes.len() == 0
+        assert changes.specify_commits.len() == 0
+
+        assert pv_count(db.clone(), "SELECT count(*) FROM build_authorizations")? == 0
+        assert pv_count(db.clone(), "SELECT count(*) FROM build_operations")? == 0
+        assert pv_count(db.clone(), "SELECT count(*) FROM mission_delivery_gate WHERE build_id IS NOT NULL")? == 0
+        assert pv_git_text(root.clone(), ["rev-parse", "HEAD"]) == head_before
+        assert pv_git_text(root.clone(), ["for-each-ref", "--format=%(refname) %(objectname)"]) == refs_before
+        assert pv_git_text(root.clone(), ["status", "--porcelain=v1", "--untracked-files=all"]) == status_before
+    }
+}
+
+test "unapproved revision is refused without authorizing anything" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("build-preview-unapproved")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let data = std.path.resolve(dir.path()) ?? dir.path()
+        let repo = std.path.join(data.clone(), "repo")
+        pv_repo(repo.clone())?
+        let root = std.path.resolve(repo.clone())?
+        let base = pv_git_text(root.clone(), ["rev-parse", "HEAD"])
+        let db = std.path.join(data.clone(), "host.sqlite3")
+        pv_schema(db.clone())?
+        pv_seed(db.clone(), root.clone(), base.clone(), .None, .None, .None)?
+        let refused = try {
+            let _ = build_preview(db.clone(), data.clone(), PV_MISSION)?
+            false
+        } catch {
+            PreviewError.UnapprovedRevision => true,
+            _ => ?,
+        }
+        assert refused
+        assert pv_count(db.clone(), "SELECT count(*) FROM build_authorizations")? == 0
+        assert pv_count(db, "SELECT count(*) FROM mission_delivery_gate WHERE build_id IS NOT NULL")? == 0
+    }
+}
+
+test "reviewed changes include the check snapshot and pinned commit without moving refs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("build-preview-changes")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let data = std.path.resolve(dir.path()) ?? dir.path()
+        let repo = std.path.join(data.clone(), "repo")
+        pv_repo(repo.clone())?
+        let root = std.path.resolve(repo.clone())?
+        let base = pv_git_text(root.clone(), ["rev-parse", "HEAD"])
+        let db = std.path.join(data.clone(), "host.sqlite3")
+        pv_schema(db.clone())?
+        let check = host_blood.missions.specify.VerificationCheck {
+            script: "check.sh",
+            source: "mission_worktree",
+        }
+        pv_seed(db.clone(), root.clone(), base.clone(), .Some(1), .None, .Some(check))?
+        let tree = pv_worktree_fixture(data.clone(), root.clone(), base.clone(), "mission_worktree")?
+        std.sys.write_text(std.path.join(tree.clone(), "REVIEW.md"), "reviewed change\n")?
+        let branch = "refs/heads/sakti/m/${PV_MISSION}/${PV_PROJECT}"
+        let branch_before = pv_git_text(root.clone(), ["rev-parse", branch.clone()])
+        let tree_head_before = pv_git_text(tree.clone(), ["rev-parse", "HEAD"])
+        let status_before = pv_git_text(tree.clone(), ["status", "--porcelain=v1", "--untracked-files=all"])
+
+        let preview = build_preview(db.clone(), data.clone(), PV_MISSION)?
+        assert preview.projects[0].base_commit == base.clone()
+        let .Some(saved_check) = preview.specification.content.verification_check else {
+            assert false
+            return
+        }
+        assert saved_check.source == "mission_worktree"
+        let .Some(pins) = preview.specify_commits else {
+            assert false
+            return
+        }
+        let .Some(pinned) = pins.lookup(PV_PROJECT) else {
+            assert false
+            return
+        }
+        assert pinned != base
+
+        let changes = specification_changes(db.clone(), data.clone(), PV_MISSION)?
+        assert changes.changes.len() == 1
+        let change = changes.changes[0]
+        assert change.project_id == PV_PROJECT
+        assert change.base_commit == base
+        assert change.commit == pinned
+        assert change.diff.contains("REVIEW.md")
+        assert changes.specify_commits.lookup(PV_PROJECT) == .Some(pinned.clone())
+        assert pv_git_text(root.clone(), ["rev-parse", branch.clone()]) == branch_before
+        assert pv_git_text(tree.clone(), ["rev-parse", "HEAD"]) == tree_head_before
+        assert pv_git_text(tree.clone(), ["status", "--porcelain=v1", "--untracked-files=all"]) == status_before
+        assert pv_count(db.clone(), "SELECT count(*) FROM build_authorizations")? == 0
+        assert pv_count(db, "SELECT count(*) FROM build_operations")? == 0
+    }
+}
+
+test "moved worktree is a conflict and a started Build refuses Specification changes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("build-preview-moved")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let data = std.path.resolve(dir.path()) ?? dir.path()
+        let repo = std.path.join(data.clone(), "repo")
+        pv_repo(repo.clone())?
+        let root = std.path.resolve(repo.clone())?
+        let base = pv_git_text(root.clone(), ["rev-parse", "HEAD"])
+        let db = std.path.join(data.clone(), "host.sqlite3")
+        pv_schema(db.clone())?
+        let check = host_blood.missions.specify.VerificationCheck {
+            script: "check.sh",
+            source: "mission_worktree",
+        }
+        pv_seed(db.clone(), root.clone(), base.clone(), .Some(1), .None, .Some(check))?
+        let tree = pv_worktree_fixture(data.clone(), root.clone(), base.clone(), "mission_worktree")?
+        let moved = std.path.join(data.clone(), "moved-worktree")
+        pv_git(root.clone(), ["worktree", "move", tree.clone(), moved])?
+        let conflict = try {
+            let _ = specification_changes(db.clone(), data.clone(), PV_MISSION)?
+            false
+        } catch {
+            PreviewError.WorktreeConflict => true,
+            _ => ?,
+        }
+        assert conflict
+
+        let db2 = bsqlite.Database.open_rw(db.clone())?
+        defer bsqlite.Database.close(move db2)
+        let _ = db2.exec_params(
+            "UPDATE mission_delivery_gate SET build_id=? WHERE mission_id=?",
+            [bsqlite.OwnedVal.text(PV_BUILD), bsqlite.OwnedVal.text(PV_MISSION)],
+        )?
+        let started = try {
+            let _ = specification_changes(db.clone(), data.clone(), PV_MISSION)?
+            false
+        } catch {
+            PreviewError.BuildInProgress => true,
+            _ => ?,
+        }
+        assert started
+    }
+}
+
+test "reviewed documents commit their snapshot and reject a live edit after review" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("build-preview-documents")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let data = std.path.resolve(dir.path()) ?? dir.path()
+        let repo = std.path.join(data.clone(), "repo")
+        pv_repo(repo.clone())?
+        let root = std.path.resolve(repo.clone())?
+        let base = pv_git_text(root.clone(), ["rev-parse", "HEAD"])
+        let db = std.path.join(data.clone(), "host.sqlite3")
+        pv_schema(db.clone())?
+        pv_seed(db.clone(), root.clone(), base.clone(), .Some(1), .None, .None)?
+        let _ = pv_worktree_fixture(data.clone(), root.clone(), base.clone(), "mission_worktree")?
+        let doc_path = std.path.join(std.path.join(root.clone(), "docs"), "plan.md")
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "docs"))?
+        std.sys.write_text(doc_path.clone(), "Reviewed\n")?
+        let digest = sha256_of_text("Reviewed\n") ?? ""
+        let metadata = "{\"source\":{\"kind\":\"project\",\"project_id\":\"${PV_PROJECT}\",\"path\":\"docs/plan.md\"},\"version\":{\"kind\":\"snapshot\",\"sha256\":\"${digest}\"}}"
+        let seed_db = bsqlite.Database.open_rw(db.clone())?
+        defer bsqlite.Database.close(move seed_db)
+        let _ = seed_db.exec_params(
+            "INSERT INTO specify_revision_references(mission_id,revision,ordinal,reference_id,metadata_json,content,sha256)
+             VALUES(?,1,0,'plan',?,?,?)",
+            [
+                bsqlite.OwnedVal.text(PV_MISSION), bsqlite.OwnedVal.text(metadata),
+                bsqlite.OwnedVal.text("Reviewed\n"), bsqlite.OwnedVal.text(digest),
+            ],
+        )?
+
+        let changes = specification_changes(db.clone(), data.clone(), PV_MISSION)?
+        assert changes.changes.len() == 1
+        assert changes.changes[0].diff.contains("docs/plan.md")
+        assert changes.specify_commits.lookup(PV_PROJECT) == .Some(changes.changes[0].commit.clone())
+
+        std.sys.write_text(doc_path, "Edited after review\n")?
+        let conflict = try {
+            let _ = specification_changes(db.clone(), data.clone(), PV_MISSION)?
+            false
+        } catch {
+            PreviewError.WorktreeConflict => true,
+            _ => ?,
+        }
+        assert conflict
+    }
+}

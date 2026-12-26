@@ -1,0 +1,44 @@
+namespace host_blood.missions.specify
+
+// Focused rules checks for the reference module: digest, sensitive-name
+// filtering, bounded text, and the generated nonzero-commit predicate.
+
+test "reference digest is lowercase SHA-256 of the exact text" {
+    assert reference_digest("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert reference_digest("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "reference component rules allow explicit docs and refuse sensitive paths" {
+    assert valid_reference_component(".agents")
+    assert valid_reference_component("plan [v1].md")
+    assert !valid_reference_component("..")
+    assert !valid_reference_component("")
+    assert !valid_reference_component("a/b")
+    assert !valid_reference_component("a\\b")
+    assert !valid_reference_component("a:b")
+    assert !valid_reference_component(".git")
+    assert !valid_reference_component(".env.local")
+    assert !valid_reference_component("docs/credentials.json")
+    assert !valid_reference_component("KEY.PEM")
+    assert !valid_reference_component("config.yml")
+    assert !valid_reference_component("config.json")
+    assert !valid_reference_component("settings.prod.yaml")
+    assert !valid_reference_component("appsettings.json")
+}
+
+test "reference text bounds and private-key rejection match the Host" {
+    assert try { check_reference_text("ok\tline\r\n")?; true } catch { _ => false }
+    assert !try { check_reference_text("nul\0byte")?; true } catch { _ => false }
+    assert !try { check_reference_text("-----BEGIN PRIVATE KEY-----\n")?; true } catch { _ => false }
+    let large = "x".repeat(16385)
+    assert !try { check_reference_text(large)?; true } catch { _ => false }
+}
+
+test "valid_reference_commit keeps lowercase 40/64 and nonzero rules" {
+    assert valid_reference_commit("1111111111111111111111111111111111111111")
+    assert valid_reference_commit("abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd")
+    assert !valid_reference_commit("0000000000000000000000000000000000000000")
+    assert !valid_reference_commit("111111111111111111111111111111111111111")
+    assert !valid_reference_commit("ABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD")
+    assert !valid_reference_commit("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+}

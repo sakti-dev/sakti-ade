@@ -1,0 +1,1748 @@
+namespace host_blood.missions.specify
+
+/// Explicit, revision-scoped evidence. Only capture touches a checkout. Replays,
+/// previews, approvals and subsequent drafts read the same immutable SQLite rows.
+/// Blood port of Rust `apps/host/src/missions/specify/references.rs`. The
+/// Specify store and strict approval gate stay where they already live; this
+/// module owns reference capture, validation, storage, and revision-by-number
+/// reads. Route dispatch lives in `transport/specification_references_wire.blood`.
+pub const REFERENCE_COUNT_LIMIT: u64 = 8
+pub const REFERENCE_TEXT_BYTES: u64 = 16384
+pub const REFERENCE_ARRAY_BYTES: u64 = 32768
+pub const REFERENCE_MARKDOWN_LIMIT: u64 = 48 * 1024
+pub const REFERENCE_PROJECT_MARKDOWN_LIMIT: u64 = 16 * 1024
+pub const REFERENCE_REVISION_LIMIT: u64 = 64 * 1024
+pub const REFERENCE_PROJECT_LIMIT: u64 = 8
+pub const REFERENCE_PATH_LIMIT: u64 = 512
+pub const REFERENCE_NAME_LIMIT: u64 = 128
+
+/// Why a Specification reference request was refused.
+///
+/// `InvalidRequest`/`RequestTooLarge` are shape and budget failures outside
+/// capture. `ReferenceInvalid`/`ReferenceTooLarge` come from reference capture
+/// so the wire layer can attach the reason and safe singleton reference id.
+pub enum ReferenceError {
+    InvalidRequest,
+    RequestTooLarge,
+    ReferenceInvalid,
+    ReferenceTooLarge,
+    ReferenceCaptureUnavailable,
+    ReferenceStoreUnavailable,
+    StoreUnavailable,
+    RequestIdConflict,
+    MissionNotFound,
+    SpecificationNotFound,
+    MissionNotInSpecify,
+    CheckSnapshotMissing,
+    CheckUnavailable,
+    Database,
+    Stale { specification: ReferenceSpecification },
+    DeliverablesRequired,
+    DeliverablesLimit,
+    DeliverableInvalidId,
+    DeliverableDuplicateId,
+    DeliverableInvalidTitle,
+    DeliverableWrongProject,
+    DeliverableInvalidRequires,
+    DeliverableUnknownRequires,
+    DeliverableInvalidReference,
+    DeliverableUnknownReference,
+    DeliverableCycle,
+}
+
+pub fn ReferenceError.code(error: ReferenceError) -> str {
+    match error {
+        .InvalidRequest => "invalid_request",
+        .RequestTooLarge => "request_too_large",
+        .ReferenceInvalid => "invalid_request",
+        .ReferenceTooLarge => "request_too_large",
+        .ReferenceCaptureUnavailable => "store_unavailable",
+        .ReferenceStoreUnavailable => "store_unavailable",
+        .StoreUnavailable => "store_unavailable",
+        .RequestIdConflict => "request_id_conflict",
+        .MissionNotFound => "mission_not_found",
+        .SpecificationNotFound => "specification_not_found",
+        .MissionNotInSpecify => "mission_not_in_specify",
+        .CheckSnapshotMissing => "contract_freeze_check_snapshot_missing",
+        .CheckUnavailable => "contract_freeze_check_unavailable",
+        .Database => "store_unavailable",
+        .Stale { specification: _ } => "specification_conflict",
+        .DeliverablesRequired => "deliverables_required",
+        .DeliverablesLimit => "deliverables_limit",
+        .DeliverableInvalidId => "deliverable_invalid_id",
+        .DeliverableDuplicateId => "deliverable_duplicate_id",
+        .DeliverableInvalidTitle => "deliverable_invalid_title",
+        .DeliverableWrongProject => "deliverable_wrong_project",
+        .DeliverableInvalidRequires => "deliverable_invalid_requires",
+        .DeliverableUnknownRequires => "deliverable_unknown_requires",
+        .DeliverableInvalidReference => "deliverable_invalid_reference",
+        .DeliverableUnknownReference => "deliverable_unknown_reference",
+        .DeliverableCycle => "deliverable_cycle",
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ReferencePurpose {
+    AcceptanceCriteria,
+    ImplementationPlan,
+    Context,
+}
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+pub enum ReferenceSource {
+    Project { project_id: str, path: str },
+    Mission { name: str },
+}
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+pub enum ReferenceInput {
+    Git { commit: str },
+    Worktree,
+    Text { text: str },
+}
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+pub enum ReferenceVersion {
+    Git { commit: str },
+    Snapshot { sha256: str },
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReferenceSelection {
+    pub id: str,
+    pub source: ReferenceSource,
+    pub purpose: ReferencePurpose,
+    pub audience_project_ids: Vec<str>,
+    pub input: ReferenceInput,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReferenceMetadata {
+    pub id: str,
+    pub source: ReferenceSource,
+    pub purpose: ReferencePurpose,
+    pub audience_project_ids: Vec<str>,
+    pub version: ReferenceVersion,
+}
+
+@derive(std.Json)
+pub struct ResolvedReference {
+    pub id: str,
+    pub source: ReferenceSource,
+    pub purpose: ReferencePurpose,
+    pub audience_project_ids: Vec<str>,
+    pub version: ReferenceVersion,
+    pub text: str,
+}
+
+/// The exact JSON body stored in `specify_revisions.content`.
+///
+/// Mirrors Rust `SpecificationContent`: deliverables are absent on legacy
+/// revisions and present as an array otherwise; projects carry their appendix.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReferenceContent {
+    pub markdown: str,
+    pub projects: Vec<ProjectSpecification>,
+    @std.Json(omit_empty)
+    pub verification_check: Option<VerificationCheck> = .None,
+    @std.Json(omit_empty)
+    pub deliverables: Option<Vec<Deliverable>> = .None,
+}
+
+@derive(std.Json)
+pub struct ReferenceRevision {
+    pub mission_id: str,
+    pub revision: u64,
+    pub origin: str,
+    pub source_turn_id: Option<str>,
+    pub content: ReferenceContent,
+}
+
+@derive(std.Json)
+pub struct ReferenceSpecification {
+    pub mission_id: str,
+    pub current: Option<ReferenceRevision>,
+    pub approved_revision: Option<u64>,
+}
+
+@derive(std.Json)
+pub struct VerificationCheckSnapshot {
+    pub project_id: str,
+    pub path: str,
+    pub sha256: str,
+    pub text: str,
+}
+
+@derive(std.Json)
+pub struct ReferencePreview {
+    pub references: Vec<ResolvedReference>,
+    @std.Json(omit_empty)
+    pub verification_check_snapshot: Option<VerificationCheckSnapshot> = .None,
+}
+
+@derive(std.Json)
+pub struct ReferencedSave {
+    pub specification: ReferenceRevision,
+    pub references: Vec<ResolvedReference>,
+    @std.Json(omit_empty)
+    pub verification_check_snapshot: Option<VerificationCheckSnapshot> = .None,
+}
+
+pub struct ReferenceSaveOutcome {
+    pub saved: ReferencedSave,
+    pub replayed: bool,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReferenceDraft {
+    pub request_id: str,
+    pub expected_revision: u64,
+    pub content: ReferenceContent,
+    pub references: Vec<ReferenceSelection>,
+}
+
+// --- Validation -------------------------------------------------------------
+
+pub fn valid_reference_check(check: VerificationCheck) -> bool {
+    if !valid_check_script(check.script.clone()) {
+        return false
+    }
+    check.source == "pinned_base" || check.source == "mission_worktree"
+}
+
+fn ref_is_control(scalar: u32) -> bool {
+    scalar < 32u32 || (scalar >= 127u32 && scalar <= 159u32)
+}
+
+pub fn check_reference_text(text: str) -> () fails { ReferenceError } {
+    if text.len() > REFERENCE_TEXT_BYTES {
+        fail .ReferenceTooLarge
+    }
+    for scalar in text.chars() {
+        if ref_is_control(scalar) && scalar != 10u32 && scalar != 13u32 && scalar != 9u32 {
+            fail .ReferenceInvalid
+        }
+    }
+    for line in text.lines() {
+        if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----") {
+            fail .ReferenceInvalid
+        }
+    }
+}
+
+/// Match the sensitive-name checks in projects/git.rs and Verify without applying
+/// discovery exclusions to explicitly selected docs such as `.agents/`.
+pub fn valid_reference_component(name: str) -> bool {
+    if name.trim().is_empty() {
+        return false
+    }
+    for index in 0..name.len() {
+        let byte = name.byte(index)
+        if byte == '/' || byte == '\\' || byte == ':' {
+            return false
+        }
+    }
+    for scalar in name.chars() {
+        if ref_is_control(scalar) {
+            return false
+        }
+    }
+    let name = std.text.ascii_lower_str(name)
+    let ext = match try std.text.rsplit_once(name.clone(), ".") {
+        .Ok(pair) => pair.after.clone(),
+        .Err(_) => "",
+    }
+    let config_ext = match ext {
+        "ini" | "cfg" | "conf" | "json" | "jsonc" | "toml" | "yaml" | "yml" | "properties" => true,
+        _ => false,
+    }
+    let local_extension = config_ext
+        && (name.starts_with("config.")
+            || name.starts_with("settings.")
+            || name.starts_with("appsettings.")
+            || name.contains(".local."))
+    if local_extension {
+        return false
+    }
+    let forbidden = match name {
+        "." | ".."
+            | ".git"
+            | ".gitignore"
+            | ".gitattributes"
+            | ".gitmodules"
+            | ".sakti"
+            | ".ssh"
+            | ".aws"
+            | ".npmrc"
+            | ".netrc"
+            | ".gnupg"
+            | ".git-credentials"
+            | ".gitconfig"
+            | ".docker"
+            | ".pypirc"
+            | ".kube"
+            | ".azure"
+            | "config"
+            | "auth.json" => true,
+        _ => false,
+    }
+    if forbidden {
+        return false
+    }
+    if name.starts_with(".env")
+        || name.starts_with("id_")
+        || name.contains("credential")
+        || name.contains("secret")
+        || match ext {
+            "env" | "tfstate" | "pem" | "der" | "key" | "p8" | "p12" | "pfx"
+                | "kdbx" | "jks" | "crt" | "cer" => true,
+            _ => false,
+        }
+    {
+        return false
+    }
+    true
+}
+
+priv fn ref_valid_selection(
+    id: str,
+    source: ReferenceSource,
+    purpose: ReferencePurpose,
+    audience: Vec<str>,
+    members: Vec<str>,
+) -> () fails { ReferenceError } {
+    if id.is_empty() || id.len() > 64 {
+        fail .ReferenceInvalid
+    }
+    for byte in std.bytes.of_str(id).view_of() {
+        let alnum = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+        if !alnum && byte != 95 && byte != 45 {
+            fail .ReferenceInvalid
+        }
+    }
+    let criteria = match purpose {
+        .AcceptanceCriteria => true,
+        .ImplementationPlan => false,
+        .Context => false,
+    }
+    if criteria && !audience.is_empty() {
+        fail .ReferenceInvalid
+    }
+    if audience.len() > members.len() {
+        fail .ReferenceInvalid
+    }
+    let seen = Set.new<str>()
+    for project_id in audience.view_of() {
+        if !members.contains(project_id.clone()) || !seen.insert(project_id.clone()) {
+            fail .ReferenceInvalid
+        }
+    }
+    let source_ok = match source {
+        .Project { project_id, path } => {
+            if !members.contains(project_id) || path.len() > REFERENCE_PATH_LIMIT {
+                false
+            } else {
+                let components_ok = true
+                for part in path.split("/") {
+                    if !valid_reference_component(part) {
+                        components_ok = false
+                        break
+                    }
+                }
+                components_ok
+            }
+        },
+        .Mission { name } => name.len() <= REFERENCE_NAME_LIMIT && valid_reference_component(name),
+    }
+    if !source_ok {
+        fail .ReferenceInvalid
+    }
+}
+
+pub fn validate_reference_items(items: Vec<ReferenceSelection>, members: Vec<str>) -> () fails { ReferenceError } {
+    if items.len() > REFERENCE_COUNT_LIMIT {
+        fail .ReferenceTooLarge
+    }
+    let ids = Set.new<str>()
+    for item in items.view_of() {
+        if !ids.insert(item.id.clone()) {
+            fail .ReferenceInvalid
+        }
+        ref_valid_selection(
+            item.id.clone(),
+            item.source.clone(),
+            item.purpose.clone(),
+            item.audience_project_ids.clone(),
+            members.clone(),
+        )?
+        match item.source {
+            .Mission { .. } => match item.input {
+                .Text { text } => check_reference_text(text.clone())?,
+                _ => fail .ReferenceInvalid,
+            },
+            .Project { .. } => match item.input {
+                .Git { commit } => {
+                    if !valid_reference_commit(commit) {
+                        fail .ReferenceInvalid
+                    }
+                },
+                .Worktree => (),
+                _ => fail .ReferenceInvalid,
+            },
+        }
+    }
+}
+
+pub fn validate_reference_content(content: ReferenceContent) -> ReferenceContent fails { ReferenceError } {
+    if content.markdown.len() > REFERENCE_MARKDOWN_LIMIT {
+        fail .RequestTooLarge
+    }
+    for project in content.projects.view_of() {
+        if project.markdown.len() > REFERENCE_PROJECT_MARKDOWN_LIMIT {
+            fail .RequestTooLarge
+        }
+    }
+    if content.markdown.trim().is_empty() || content.projects.len() > REFERENCE_PROJECT_LIMIT {
+        fail .InvalidRequest
+    }
+    match content.verification_check {
+        .Some(check) => {
+            if !valid_reference_check(check) {
+                fail .InvalidRequest
+            }
+        },
+        .None => (),
+    }
+    let project_ids: Vec<str> = []
+    for project in content.projects.view_of() {
+        if !valid_uuid(project.project_id.clone()) {
+            fail .InvalidRequest
+        }
+        project_ids.push(project.project_id.clone())
+    }
+    project_ids.sort()
+    for index in 1..project_ids.len() {
+        if project_ids[index] == project_ids[index - 1] {
+            fail .InvalidRequest
+        }
+    }
+    let projects: Vec<ProjectSpecification> = []
+    for project_id in project_ids.view_of() {
+        let markdown = ""
+        for project in content.projects.view_of() {
+            if project.project_id == project_id.clone() {
+                markdown = project.markdown.clone()
+                break
+            }
+        }
+        projects.push(ProjectSpecification {
+            project_id: project_id.clone(),
+            markdown: markdown,
+        })
+    }
+    let validated = ReferenceContent {
+        markdown: content.markdown.clone(),
+        projects: projects,
+        verification_check: content.verification_check.clone(),
+        deliverables: content.deliverables.clone(),
+    }
+    if std.json.encode(validated.clone()).len() > REFERENCE_REVISION_LIMIT {
+        fail .RequestTooLarge
+    }
+    validated
+}
+
+fn ref_scope(content: ReferenceContent, members: Vec<str>) -> () fails { ReferenceError } {
+    if content.verification_check.is_some() && members.len() != 1 {
+        fail .InvalidRequest
+    }
+    for project in content.projects.view_of() {
+        if !members.contains(project.project_id.clone()) {
+            fail .InvalidRequest
+        }
+    }
+}
+
+fn ref_budget(items: Vec<ResolvedReference>) -> () fails { ReferenceError } {
+    if std.json.encode(items).len() > REFERENCE_ARRAY_BYTES {
+        fail .ReferenceTooLarge
+    }
+}
+
+fn ref_hex_lower(bytes: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..32 {
+        let byte = bytes[i]
+        let high = byte >> 4u8
+        let low = byte & 15u8
+        out.push_byte(if high < 10u8 { 48u8 + high } else { 87u8 + high })
+        out.push_byte(if low < 10u8 { 48u8 + low } else { 87u8 + low })
+    }
+    out.to_str() ?? ""
+}
+
+pub fn reference_digest(text: str) -> str {
+    let bytes = std.bytes.of_str(text.clone())
+    ref_hex_lower(std.crypto.sha256(bytes.view_of()))
+}
+
+fn ref_valid_members(ids: Vec<str>) -> bool {
+    if ids.len() == 0 || ids.len() > REFERENCE_PROJECT_LIMIT {
+        return false
+    }
+    let seen = Set.new<str>()
+    for id in ids.view_of() {
+        if !valid_uuid(id.clone()) || !seen.insert(id.clone()) {
+            return false
+        }
+    }
+    true
+}
+
+fn ref_from_proposal(error: ProposalError) -> ReferenceError {
+    match error {
+        .InvalidRequest => .InvalidRequest,
+        .ContentTooLarge => .RequestTooLarge,
+        .DeliverablesRequired => .DeliverablesRequired,
+        .DeliverablesLimit => .DeliverablesLimit,
+        .DeliverableInvalidId => .DeliverableInvalidId,
+        .DeliverableDuplicateId => .DeliverableDuplicateId,
+        .DeliverableInvalidTitle => .DeliverableInvalidTitle,
+        .DeliverableWrongProject => .DeliverableWrongProject,
+        .DeliverableInvalidRequires => .DeliverableInvalidRequires,
+        .DeliverableUnknownRequires => .DeliverableUnknownRequires,
+        .DeliverableInvalidReference => .DeliverableInvalidReference,
+        .DeliverableCycle => .DeliverableCycle,
+    }
+}
+
+// --- SQLite helpers ---------------------------------------------------------
+
+priv fn ref_open_read(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { ReferenceError } {
+    let exists = std.sys.Fs.lstat(path) ?? fail ReferenceError.Database
+    if exists.kind != .File {
+        fail .Database
+    }
+    let db = bsqlite.Database.open(path) ?? fail ReferenceError.Database
+    db
+}
+
+priv fn ref_open_write(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { ReferenceError } {
+    let exists = std.sys.Fs.lstat(path) ?? fail ReferenceError.Database
+    if exists.kind != .File {
+        fail .Database
+    }
+    let db = bsqlite.Database.open_rw(path) ?? fail ReferenceError.Database
+    db
+}
+
+priv fn ref_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> str fails { ReferenceError } {
+    let .Some(cell) = rows.cell(ordinal, column) else { fail .Database }
+    let .Some(text) = cell.as_str() else { fail .Database }
+    text.clone()
+}
+
+priv fn ref_optional_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    match cell.as_str() {
+        .Some(text) => .Some(text.clone()),
+        .None => .None,
+    }
+}
+
+priv fn ref_u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> u64 fails { ReferenceError } {
+    let .Some(cell) = rows.cell(ordinal, column) else { fail .Database }
+    let .Some(value) = cell.as_i64() else { fail .Database }
+    if value < 0 {
+        fail .Database
+    }
+    value.to_u64()
+}
+
+priv fn ref_optional_u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<u64> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_i64() else { return .None }
+    if value < 0 { return .None }
+    .Some(value.to_u64())
+}
+
+priv fn ref_optional_blob_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<Vec<u8>> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    match cell.as_blob() {
+        .Some(bytes) => {
+            let out: Vec<u8> = []
+            for byte in bytes {
+                out.push(byte)
+            }
+            .Some(out)
+        },
+        .None => .None,
+    }
+}
+
+priv fn ref_optional_param(value: Option<str>) -> bsqlite.OwnedVal {
+    match value {
+        .Some(text) => bsqlite.OwnedVal.text(text),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn ref_query(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { ReferenceError } {
+    db.query_params(sql, params) catch {
+        _ => fail ReferenceError.Database,
+    }
+}
+
+priv fn ref_exec(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { ReferenceError } {
+    db.exec_params(sql, params) catch {
+        _ => fail ReferenceError.Database,
+    }
+}
+
+priv fn ref_mission_exists(mut db: bsqlite.Database, mission_id: str) -> bool needs { std.sys.Fs } fails { ReferenceError } {
+    let rows = ref_query(mut db, "SELECT 1 FROM mission_approvals WHERE mission_id=? LIMIT 1", [
+        bsqlite.OwnedVal.text(mission_id),
+    ])?
+    !rows.is_empty()
+}
+
+priv fn ref_mission_members(mut db: bsqlite.Database, mission_id: str) -> Vec<str> needs { std.sys.Fs } fails { ReferenceError } {
+    let rows = ref_query(mut db, "SELECT project_id FROM mission_members WHERE mission_id=? ORDER BY ordinal LIMIT 9", [
+        bsqlite.OwnedVal.text(mission_id),
+    ])?
+    let members: Vec<str> = []
+    for ordinal in 0..rows.len() {
+        members.push(ref_text_cell(rows, ordinal, 0)?)
+    }
+    members
+}
+
+priv struct RefGate {
+    pub present: bool,
+    pub current: u64,
+    pub approved: Option<u64>,
+    pub build: Option<str>,
+}
+
+priv fn ref_gate(mut db: bsqlite.Database, mission_id: str) -> RefGate needs { std.sys.Fs } fails { ReferenceError } {
+    let rows = ref_query(mut db, "SELECT spec_revision,approved_revision,build_id FROM mission_delivery_gate WHERE mission_id=?", [
+        bsqlite.OwnedVal.text(mission_id),
+    ])?
+    if rows.is_empty() {
+        return RefGate { present: false, current: 0, approved: .None, build: .None }
+    }
+    RefGate {
+        present: true,
+        current: ref_u64_cell(rows, 0, 0)?,
+        approved: ref_optional_u64_cell(rows, 0, 1),
+        build: ref_optional_text_cell(rows, 0, 2),
+    }
+}
+
+priv fn ref_revision_tx(mut db: bsqlite.Database, mission_id: str, number: u64) -> ReferenceRevision needs { std.sys.Fs } fails { ReferenceError } {
+    let rows = ref_query(mut db,
+        "SELECT origin,source_turn_id,content FROM specify_revisions WHERE mission_id=? AND revision=?", [
+            bsqlite.OwnedVal.text(mission_id.clone()),
+            bsqlite.OwnedVal.Int(number.to_i64()),
+        ])?
+    if rows.is_empty() {
+        fail .SpecificationNotFound
+    }
+    let origin = ref_text_cell(rows, 0, 0)?
+    if origin != "user" && origin != "leader" {
+        fail .Database
+    }
+    let source_turn_id = ref_optional_text_cell(rows, 0, 1)
+    let raw = ref_text_cell(rows, 0, 2)?
+    let content = std.json.decode<ReferenceContent>(raw) ?? fail ReferenceError.Database
+    ReferenceRevision {
+        mission_id: mission_id.clone(),
+        revision: number,
+        origin: origin,
+        source_turn_id: source_turn_id,
+        content: content,
+    }
+}
+
+priv fn ref_specification_tx(mut db: bsqlite.Database, mission_id: str) -> ReferenceSpecification needs { std.sys.Fs } fails { ReferenceError } {
+    let gate = ref_gate(mut db, mission_id.clone())?
+    let current: Option<ReferenceRevision> = if gate.present && gate.current != 0 {
+        .Some(ref_revision_tx(mut db, mission_id.clone(), gate.current)?)
+    } else {
+        .None
+    }
+    let approved: Option<u64> = if gate.present { gate.approved } else { Option.None }
+    ReferenceSpecification {
+        mission_id: mission_id.clone(),
+        current: current,
+        approved_revision: approved,
+    }
+}
+
+priv fn ref_replay_receipt(
+    mut db: bsqlite.Database,
+    mission_id: str,
+    request_id: str,
+    kind: str,
+    payload: str,
+) -> Option<str> needs { std.sys.Fs } fails { ReferenceError } {
+    let rows = ref_query(mut db,
+        "SELECT mission_id,kind,payload,result_key FROM specify_operations WHERE request_id=?", [
+            bsqlite.OwnedVal.text(request_id),
+        ])?
+    if rows.is_empty() {
+        return .None
+    }
+    let saved_mission = ref_text_cell(rows, 0, 0)?
+    let saved_kind = ref_text_cell(rows, 0, 1)?
+    let saved_payload = ref_text_cell(rows, 0, 2)?
+    if saved_mission != mission_id || saved_kind != kind || saved_payload != payload {
+        fail .RequestIdConflict
+    }
+    .Some(ref_text_cell(rows, 0, 3)?)
+}
+
+priv fn ref_check_expected(mut db: bsqlite.Database, mission_id: str, expected: u64) -> () needs { std.sys.Fs } fails { ReferenceError } {
+    let gate = ref_gate(mut db, mission_id.clone())?
+    if gate.present && gate.build is .Some(_) {
+        fail .MissionNotInSpecify
+    }
+    let current = if gate.present { gate.current } else { 0 }
+    if current != expected {
+        let specification = ref_specification_tx(mut db, mission_id)?
+        fail ReferenceError.Stale { specification: specification }
+    }
+}
+
+priv fn ref_writable_hint(mut db: bsqlite.Database, mission_id: str) -> () needs { std.sys.Fs } fails { ReferenceError } {
+    let gate = ref_gate(mut db, mission_id)?
+    if gate.present && gate.build is .Some(_) {
+        fail .MissionNotInSpecify
+    }
+}
+
+priv fn ref_load_references_tx(mut db: bsqlite.Database, mission_id: str, revision: u64) -> Vec<ResolvedReference> needs { std.sys.Fs } fails { ReferenceError } {
+    let rows = ref_query(mut db,
+        "SELECT ordinal,
+                CASE WHEN typeof(reference_id)='text' AND length(CAST(reference_id AS BLOB))<=64 THEN reference_id END,
+                CASE WHEN typeof(metadata_json)='text' AND length(CAST(metadata_json AS BLOB))<=?3 THEN metadata_json END,
+                CASE WHEN typeof(content)='text' AND length(CAST(content AS BLOB))<=?4 THEN content END,
+                CASE WHEN typeof(sha256)='text' AND length(CAST(sha256 AS BLOB))<=64 THEN sha256 END
+         FROM specify_revision_references WHERE mission_id=?1 AND revision=?2
+         ORDER BY ordinal LIMIT 9", [
+            bsqlite.OwnedVal.text(mission_id.clone()),
+            bsqlite.OwnedVal.Int(revision.to_i64()),
+            bsqlite.OwnedVal.Int(REFERENCE_ARRAY_BYTES.to_i64()),
+            bsqlite.OwnedVal.Int(REFERENCE_TEXT_BYTES.to_i64()),
+        ])?
+    if rows.is_empty() {
+        return []
+    }
+    let approved = ref_mission_members(mut db, mission_id)?
+    if !ref_valid_members(approved.clone()) {
+        fail .Database
+    }
+    let references: Vec<ResolvedReference> = []
+    for ordinal in 0..rows.len() {
+        let row_ordinal = ref_u64_cell(rows, ordinal, 0)?
+        let id = ref_text_cell(rows, ordinal, 1)?
+        let raw = ref_text_cell(rows, ordinal, 2)?
+        let text = ref_text_cell(rows, ordinal, 3)?
+        let stored_hash = ref_text_cell(rows, ordinal, 4)?
+        if references.len() >= REFERENCE_COUNT_LIMIT || row_ordinal != references.len() || raw.len() > REFERENCE_ARRAY_BYTES {
+            fail .Database
+        }
+        match try check_reference_text(text.clone()) {
+            .Ok(_) => (),
+            .Err(_) => fail .Database,
+        }
+        let metadata = std.json.decode<ReferenceMetadata>(raw) ?? fail ReferenceError.Database
+        let hash = reference_digest(text.clone())
+        if metadata.id != id || hash != stored_hash {
+            fail .Database
+        }
+        let duplicate = false
+        for prior in references.view_of() {
+            if prior.id == id {
+                duplicate = true
+                break
+            }
+        }
+        if duplicate {
+            fail .Database
+        }
+        ref_valid_selection(
+            metadata.id.clone(),
+            metadata.source.clone(),
+            metadata.purpose.clone(),
+            metadata.audience_project_ids.clone(),
+            approved.clone(),
+        ) catch {
+            _ => fail ReferenceError.Database,
+        }
+        let version_ok = match metadata.version {
+            .Snapshot { sha256 } => sha256 == hash,
+            .Git { commit } => match metadata.source {
+                .Project { .. } => valid_reference_commit(commit),
+                _ => false,
+            },
+        }
+        if !version_ok {
+            fail .Database
+        }
+        references.push(ResolvedReference {
+            id: metadata.id.clone(),
+            source: metadata.source.clone(),
+            purpose: metadata.purpose.clone(),
+            audience_project_ids: metadata.audience_project_ids.clone(),
+            version: metadata.version.clone(),
+            text: text,
+        })
+    }
+    ref_budget(references.clone()) catch {
+        _ => fail ReferenceError.Database,
+    }
+    references
+}
+
+priv fn ref_load_check_tx(mut db: bsqlite.Database, revision: ReferenceRevision) -> Option<VerificationCheckSnapshot> needs { std.sys.Fs } fails { ReferenceError } {
+    let .Some(check) = revision.content.verification_check else {
+        return .None
+    }
+    if check.source == "pinned_base" {
+        return .None
+    }
+    if !valid_reference_check(check.clone()) {
+        fail .CheckUnavailable
+    }
+    let member_rows = ref_query(mut db, "SELECT project_id FROM mission_members WHERE mission_id=? LIMIT 1", [
+        bsqlite.OwnedVal.text(revision.mission_id.clone()),
+    ])?
+    let project = if member_rows.is_empty() { "" } else { ref_text_cell(member_rows, 0, 0)? }
+    let rows = ref_query(mut db,
+        "SELECT sha256,content FROM specify_verification_check_snapshots
+         WHERE mission_id=? AND revision=? AND project_id=? AND path=?", [
+            bsqlite.OwnedVal.text(revision.mission_id.clone()),
+            bsqlite.OwnedVal.Int(revision.revision.to_i64()),
+            bsqlite.OwnedVal.text(project.clone()),
+            bsqlite.OwnedVal.text(check.script.clone()),
+        ])?
+    if rows.is_empty() {
+        fail .CheckSnapshotMissing
+    }
+    let sha256 = ref_text_cell(rows, 0, 0)?
+    let .Some(content) = ref_optional_blob_cell(rows, 0, 1) else {
+        fail .CheckUnavailable
+    }
+    if content.len() == 0 || content.len() > REFERENCE_TEXT_BYTES || reference_digest_bytes(content.clone()) != sha256 {
+        fail .CheckUnavailable
+    }
+    let text = std.text.from_utf8_slice(content.view_of()) ?? fail ReferenceError.CheckUnavailable
+    if text.len() > REFERENCE_TEXT_BYTES || text.trim().is_empty() {
+        fail .CheckUnavailable
+    }
+    for scalar in text.chars() {
+        if ref_is_control(scalar) && scalar != 10u32 && scalar != 13u32 && scalar != 9u32 {
+            fail .CheckUnavailable
+        }
+    }
+    .Some(VerificationCheckSnapshot {
+        project_id: project,
+        path: check.script.clone(),
+        sha256: sha256,
+        text: text,
+    })
+}
+
+pub fn reference_digest_bytes(bytes: Vec<u8>) -> str {
+    ref_hex_lower(std.crypto.sha256(bytes.view_of()))
+}
+
+// --- Public reads -----------------------------------------------------------
+
+/// `GET /v1/missions/{id}/specification/revisions/{n}`: one immutable revision.
+pub fn reference_revision(path: str, mission_id: str, number: u64) -> ReferenceRevision needs { std.sys.Fs } fails { ReferenceError } {
+    if number == 0 {
+        fail .InvalidRequest
+    }
+    let db = ref_open_read(path) catch {
+        error => fail error,
+    }
+    defer bsqlite.Database.close(move db)
+    let value = db.transaction(|mut tx: bsqlite.Database| -> ReferenceRevision {
+        if !ref_mission_exists(mut tx, mission_id.clone())? {
+            fail ReferenceError.MissionNotFound
+        }
+        ref_revision_tx(mut tx, mission_id.clone(), number)?
+    }) catch {
+        ReferenceError.MissionNotFound => fail ReferenceError.MissionNotFound,
+        ReferenceError.SpecificationNotFound => fail ReferenceError.SpecificationNotFound,
+        ReferenceError.InvalidRequest => fail ReferenceError.InvalidRequest,
+        _ => fail ReferenceError.StoreUnavailable,
+    }
+    value
+}
+
+/// `GET /v1/missions/{id}/specification/revisions/{n}/references`: pinned evidence.
+pub fn reference_preview(path: str, mission_id: str, number: u64) -> ReferencePreview needs { std.sys.Fs } fails { ReferenceError } {
+    if number == 0 {
+        fail .InvalidRequest
+    }
+    let db = ref_open_read(path) catch {
+        _ => fail ReferenceError.StoreUnavailable,
+    }
+    defer bsqlite.Database.close(move db)
+    let value = db.transaction(|mut tx: bsqlite.Database| -> ReferencePreview {
+        if !ref_mission_exists(mut tx, mission_id.clone())? {
+            fail ReferenceError.MissionNotFound
+        }
+        let revision = ref_revision_tx(mut tx, mission_id.clone(), number)?
+        let references = ref_load_references_tx(mut tx, mission_id.clone(), number)?
+        let snapshot = ref_load_check_tx(mut tx, revision)?
+        ReferencePreview {
+            references: references,
+            verification_check_snapshot: snapshot,
+        }
+    }) catch {
+        ReferenceError.MissionNotFound => fail ReferenceError.MissionNotFound,
+        ReferenceError.SpecificationNotFound => fail ReferenceError.SpecificationNotFound,
+        ReferenceError.CheckSnapshotMissing => fail ReferenceError.CheckSnapshotMissing,
+        ReferenceError.CheckUnavailable => fail ReferenceError.CheckUnavailable,
+        ReferenceError.InvalidRequest => fail ReferenceError.InvalidRequest,
+        _ => fail ReferenceError.StoreUnavailable,
+    }
+    value
+}
+
+// --- Git capture ------------------------------------------------------------
+
+priv const REF_GIT_TIMEOUT_NS: u64 = 15000000000
+priv const REF_GIT_META_LIMIT: u64 = 131072
+
+priv struct RefGitOutput {
+    pub ok: bool,
+    pub out: Vec<u8>,
+    pub truncated: bool,
+}
+
+priv fn ref_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? return .None
+    for dir in std.path.split_paths(path) {
+        if !std.path.is_abs(dir) { continue }
+        let candidate = std.path.join(dir, "git")
+        let resolved = std.path.resolve(candidate) ?? continue
+        let stat = std.sys.Fs.lstat(resolved) ?? continue
+        if stat.kind is .File { return .Some(resolved) }
+    }
+    .None
+}
+
+priv fn ref_git_guard(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "--no-lazy-fetch")
+    std.sys.arg(mut cmd, "--no-replace-objects")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.allow=never")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "maintenance.auto=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "gc.auto=0")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "submodule.recurse=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.quotePath=false")
+    std.sys.arg(mut cmd, "--literal-pathspecs")
+}
+
+priv fn ref_git_environment() -> Vec<str> {
+    let entries: Vec<str> = []
+    entries.push("LC_ALL=C")
+    entries.push("PATH=/dev/null")
+    entries.push("GIT_EXEC_PATH=/dev/null")
+    entries.push("GIT_CONFIG_NOSYSTEM=1")
+    entries.push("GIT_CONFIG_GLOBAL=/dev/null")
+    entries.push("GIT_ATTR_NOSYSTEM=1")
+    entries.push("GIT_OPTIONAL_LOCKS=0")
+    entries.push("GIT_ALLOW_PROTOCOL=")
+    entries.push("GIT_TERMINAL_PROMPT=0")
+    entries.push("GIT_NO_LAZY_FETCH=1")
+    entries.push("GIT_NO_REPLACE_OBJECTS=1")
+    entries
+}
+
+priv fn ref_git_run(program: str, where: str, args: Vec<str>, limit: u64, allow_truncated: bool) -> Option<RefGitOutput> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    ref_git_guard(mut cmd)
+    std.sys.in_dir(mut cmd, where)
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index].clone())
+    }
+    cmd.env = .Some(ref_git_environment())
+    std.sys.timeout(mut cmd, REF_GIT_TIMEOUT_NS)
+    let out = std.sys.run_bytes(cmd, limit) ?? return .None
+    if out.timed_out || out.spawn.is_some() {
+        return .None
+    }
+    if out.truncated && !allow_truncated {
+        return .None
+    }
+    let ok = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    .Some(RefGitOutput { ok: ok, out: out.stdout.clone(), truncated: out.truncated })
+}
+
+priv fn ref_git_text(program: str, where: str, args: Vec<str>, limit: u64) -> Option<str> needs { std.sys.Process } {
+    let answer = ref_git_run(program, where, args, limit, false) ?? return .None
+    if !answer.ok || answer.truncated {
+        return .None
+    }
+    if answer.out.len() == 0 || answer.out[answer.out.len() - 1] != 10u8 {
+        return .None
+    }
+    for index in 0..answer.out.len() - 1 {
+        if answer.out[index] == 10u8 || answer.out[index] == 0u8 {
+            return .None
+        }
+    }
+    let text = std.text.from_utf8_slice(answer.out[0..answer.out.len() - 1]) ?? return .None
+    .Some(text)
+}
+
+priv fn ref_full_oid(value: str) -> bool {
+    if value.len() != 40 && value.len() != 64 {
+        return false
+    }
+    for index in 0..value.len() {
+        let byte = value.byte(index)
+        let digit = byte >= 48u8 && byte <= 57u8
+        let lower = byte >= 97u8 && byte <= 102u8
+        if !digit && !lower {
+            return false
+        }
+    }
+    true
+}
+
+priv struct RefRegistration {
+    pub root: str,
+    pub common: str,
+}
+
+priv struct RefCheckout {
+    pub root: str,
+    pub common: str,
+    pub width: u64,
+    pub root_dev: u64,
+    pub root_ino: u64,
+    pub root_hi: u64,
+    pub common_dev: u64,
+    pub common_ino: u64,
+    pub common_hi: u64,
+}
+
+priv fn ref_open_checkout(location: RefRegistration) -> RefCheckout needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { ReferenceError } {
+    let .Some(program) = ref_git_program() else { fail .ReferenceInvalid }
+    if !std.path.is_abs(location.root.clone()) || !std.path.is_abs(location.common.clone()) {
+        fail .ReferenceInvalid
+    }
+    let resolved_root = std.path.resolve(location.root.clone()) ?? fail ReferenceError.ReferenceInvalid
+    let resolved_common = std.path.resolve(location.common.clone()) ?? fail ReferenceError.ReferenceInvalid
+    if resolved_root != location.root || resolved_common != location.common {
+        fail .ReferenceInvalid
+    }
+    let root_stat = std.sys.Fs.lstat(location.root.clone()) ?? fail ReferenceError.ReferenceInvalid
+    let common_stat = std.sys.Fs.lstat(location.common.clone()) ?? fail ReferenceError.ReferenceInvalid
+    if root_stat.kind != .Dir || common_stat.kind != .Dir {
+        fail .ReferenceInvalid
+    }
+    let marker = std.sys.Fs.lstat(std.path.join(location.root.clone(), ".git")) ?? fail ReferenceError.ReferenceInvalid
+    if marker.kind != .Dir && marker.kind != .File {
+        fail .ReferenceInvalid
+    }
+    let top = ref_git_text(program.clone(), location.root.clone(), ["rev-parse", "--path-format=absolute", "--show-toplevel"], 4096u64) ?? fail ReferenceError.ReferenceInvalid
+    let top_resolved = std.path.resolve(top) ?? fail ReferenceError.ReferenceInvalid
+    if top_resolved != location.root {
+        fail .ReferenceInvalid
+    }
+    let common_text = ref_git_text(program.clone(), location.root.clone(), ["rev-parse", "--path-format=absolute", "--git-common-dir"], 4096u64) ?? fail ReferenceError.ReferenceInvalid
+    let current_common = std.path.resolve(common_text) ?? fail ReferenceError.ReferenceInvalid
+    if current_common != location.common {
+        fail .ReferenceInvalid
+    }
+    let head = ref_git_text(program, location.root.clone(), ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], 4096u64) ?? fail ReferenceError.ReferenceInvalid
+    if !ref_full_oid(head.clone()) {
+        fail .ReferenceInvalid
+    }
+    RefCheckout {
+        root: location.root.clone(),
+        common: location.common.clone(),
+        width: head.len(),
+        root_dev: root_stat.dev,
+        root_ino: root_stat.inode,
+        root_hi: root_stat.inode_hi,
+        common_dev: common_stat.dev,
+        common_ino: common_stat.inode,
+        common_hi: common_stat.inode_hi,
+    }
+}
+
+priv fn ref_verify_checkout(checkout: RefCheckout) -> bool needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env,
+} {
+    let .Some(program) = ref_git_program() else { return false }
+    let root_stat = std.sys.Fs.lstat(checkout.root.clone()) ?? return false
+    let common_stat = std.sys.Fs.lstat(checkout.common.clone()) ?? return false
+    if root_stat.kind != .Dir || common_stat.kind != .Dir {
+        return false
+    }
+    if root_stat.dev != checkout.root_dev || root_stat.inode != checkout.root_ino || root_stat.inode_hi != checkout.root_hi {
+        return false
+    }
+    if common_stat.dev != checkout.common_dev || common_stat.inode != checkout.common_ino || common_stat.inode_hi != checkout.common_hi {
+        return false
+    }
+    let resolved_root = std.path.resolve(checkout.root.clone()) ?? return false
+    let resolved_common = std.path.resolve(checkout.common.clone()) ?? return false
+    if resolved_root != checkout.root || resolved_common != checkout.common {
+        return false
+    }
+    let top = ref_git_text(program.clone(), checkout.root.clone(), ["rev-parse", "--path-format=absolute", "--show-toplevel"], 4096u64) ?? return false
+    let top_resolved = std.path.resolve(top) ?? return false
+    if top_resolved != checkout.root {
+        return false
+    }
+    let common_text = ref_git_text(program.clone(), checkout.root.clone(), ["rev-parse", "--path-format=absolute", "--git-common-dir"], 4096u64) ?? return false
+    let current_common = std.path.resolve(common_text) ?? return false
+    if current_common != checkout.common {
+        return false
+    }
+    let head = ref_git_text(program, checkout.root.clone(), ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], 4096u64) ?? return false
+    ref_full_oid(head.clone()) && head.len() == checkout.width
+}
+
+priv fn ref_blob_text(checkout: RefCheckout, commit: str, path: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { ReferenceError } {
+    if commit.len() != checkout.width {
+        fail .ReferenceInvalid
+    }
+    let .Some(program) = ref_git_program() else { fail .ReferenceInvalid }
+    let kind = ref_git_text(program.clone(), checkout.common.clone(), ["--git-dir=.", "cat-file", "-t", commit.clone()], 4096u64) ?? fail ReferenceError.ReferenceInvalid
+    if kind != "commit" {
+        fail .ReferenceInvalid
+    }
+    let record = ref_git_run(program.clone(), checkout.common.clone(), [
+        "--git-dir=.", "ls-tree", "--full-tree", "-z", "-l", commit.clone(), "--", path.clone(),
+    ], REF_GIT_META_LIMIT, false) ?? fail ReferenceError.ReferenceInvalid
+    if !record.ok || record.truncated || record.out.len() < 2 || record.out[record.out.len() - 1] != 0u8 {
+        fail .ReferenceInvalid
+    }
+    for index in 0..record.out.len() - 1 {
+        if record.out[index] == 0u8 {
+            fail .ReferenceInvalid
+        }
+    }
+    let body = record.out[0..record.out.len() - 1]
+    let text = std.text.from_utf8_slice(body) ?? fail ReferenceError.ReferenceInvalid
+    let pair = std.text.split_once(text, "\t") catch {
+        _ => fail ReferenceError.ReferenceInvalid,
+    }
+    if pair.before.len() == 0 {
+        fail .ReferenceInvalid
+    }
+    let found = pair.after.clone()
+    if found != path {
+        fail .ReferenceInvalid
+    }
+    let fields = std.text.split_whitespace(pair.before.clone())
+    if fields.len() != 4 {
+        fail .ReferenceInvalid
+    }
+    let mode = fields[0].clone()
+    let object_kind = fields[1].clone()
+    let oid = fields[2].clone()
+    if mode != "100644" && mode != "100755" {
+        fail .ReferenceInvalid
+    }
+    if object_kind != "blob" {
+        fail .ReferenceInvalid
+    }
+    let size = std.text.parse_u64(fields[3].clone()) catch {
+        std.Malformed { .. } => fail ReferenceError.ReferenceInvalid,
+        std.Overflow { .. } => fail ReferenceError.ReferenceInvalid,
+    }
+    if !ref_full_oid(oid.clone()) || oid.len() != checkout.width {
+        fail .ReferenceInvalid
+    }
+    if size > REFERENCE_TEXT_BYTES {
+        fail .ReferenceTooLarge
+    }
+    let blob = ref_git_run(program, checkout.common.clone(), [
+        "--git-dir=.", "cat-file", "blob", oid,
+    ], REF_GIT_META_LIMIT, false) ?? fail ReferenceError.ReferenceInvalid
+    if !blob.ok || blob.truncated || blob.out.len() != size {
+        fail .ReferenceInvalid
+    }
+    std.text.from_utf8_slice(blob.out.view_of()) ?? fail ReferenceError.ReferenceInvalid
+}
+
+priv fn ref_lstat_beneath(root: str, path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let parts = path.split("/")
+    if parts.len() == 0 {
+        return .None
+    }
+    let current = root.clone()
+    for index in 0..parts.len() {
+        current = std.path.join(current, parts[index].clone())
+        let stat = std.sys.Fs.lstat(current.clone()) ?? return .None
+        if stat.kind is .Symlink {
+            return .None
+        }
+        if index + 1u64 < parts.len() && stat.kind != .Dir {
+            return .None
+        }
+        if index + 1u64 == parts.len() {
+            return .Some(stat)
+        }
+    }
+    .None
+}
+
+priv fn ref_same_stamp(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.kind == b.kind
+        && a.len == b.len
+        && a.dev == b.dev
+        && a.inode == b.inode
+        && a.inode_hi == b.inode_hi
+        && a.mode == b.mode
+        && a.modified == b.modified
+        && a.changed == b.changed
+}
+
+priv fn ref_worktree_text(root: str, path: str) -> str needs { std.sys.Fs } fails { ReferenceError } {
+    let .Some(before) = ref_lstat_beneath(root.clone(), path.clone()) else {
+        fail .ReferenceInvalid
+    }
+    if before.kind != .File || before.nlink != 1 || (before.mode & 0o444) == 0 {
+        fail .ReferenceInvalid
+    }
+    if before.len > REFERENCE_TEXT_BYTES {
+        fail .ReferenceTooLarge
+    }
+    let full = std.path.join(root.clone(), path.clone())
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(full, REFERENCE_TEXT_BYTES) catch {
+        _ => fail ReferenceError.ReferenceInvalid,
+    }
+    if bytes.len() > REFERENCE_TEXT_BYTES {
+        fail .ReferenceTooLarge
+    }
+    let .Some(after) = ref_lstat_beneath(root, path) else {
+        fail .ReferenceInvalid
+    }
+    if !ref_same_stamp(before, after) {
+        fail .ReferenceInvalid
+    }
+    std.text.from_utf8_slice(bytes.view_of()) ?? fail ReferenceError.ReferenceInvalid
+}
+
+priv struct RefCaptured {
+    pub expected: u64,
+    pub content: ReferenceContent,
+    pub references: Option<Vec<ResolvedReference>>,
+    pub check_snapshot: Option<VerificationCheckSnapshot>,
+    pub locations: Map<str, RefRegistration>,
+}
+
+priv fn ref_preflight(
+    mut db: bsqlite.Database,
+    mission_id: str,
+    expected: u64,
+    references: Option<Vec<ReferenceSelection>>,
+) -> Map<str, RefRegistration> needs { std.sys.Fs } fails { ReferenceError } {
+    ref_check_expected(mut db, mission_id.clone(), expected)?
+    let members = ref_mission_members(mut db, mission_id.clone())?
+    if !ref_valid_members(members.clone()) {
+        fail .ReferenceCaptureUnavailable
+    }
+    let locations: Map<str, RefRegistration> = Map.new()
+    let .Some(items) = references else {
+        return locations
+    }
+    if items.len() > REFERENCE_COUNT_LIMIT {
+        fail .ReferenceTooLarge
+    }
+    validate_reference_items(items.clone(), members.clone()) catch {
+        error => fail error,
+    }
+    for item in items.view_of() {
+        match item.source {
+            .Project { project_id, .. } => {
+                if locations.contains(project_id.clone()) {
+                    continue
+                }
+                let rows = ref_query(mut db, "SELECT root_path,common_dir FROM projects WHERE project_id=?", [
+                    bsqlite.OwnedVal.text(project_id.clone()),
+                ])?
+                if rows.is_empty() {
+                    fail .ReferenceInvalid
+                }
+                let root = ref_text_cell(rows, 0, 0)?
+                let common = ref_text_cell(rows, 0, 1)?
+                locations.insert(project_id.clone(), RefRegistration { root: root, common: common })
+            },
+            .Mission { .. } => (),
+        }
+    }
+    locations
+}
+
+priv fn ref_capture(
+    expected: u64,
+    content: ReferenceContent,
+    references: Option<Vec<ReferenceSelection>>,
+    locations: Map<str, RefRegistration>,
+) -> RefCaptured needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env,
+} fails { ReferenceError } {
+    let checkouts: Map<str, RefCheckout> = Map.new()
+    let keys = locations.keys()
+    for project_id in keys.view_of() {
+        let .Some(registration) = locations.lookup(project_id.clone()) else {
+            fail .ReferenceCaptureUnavailable
+        }
+        let checkout = ref_open_checkout(registration) catch {
+            error => fail error,
+        }
+        checkouts.insert(project_id.clone(), checkout)
+    }
+    let resolved: Option<Vec<ResolvedReference>> = match references {
+        .None => Option.None,
+        .Some(items) => {
+            let out: Vec<ResolvedReference> = []
+            for item in items.view_of() {
+                let text = ""
+                let commit: Option<str> = .None
+                match item.source {
+                    .Mission { .. } => match item.input {
+                        .Text { text: value } => {
+                            text = value.clone()
+                        },
+                        _ => fail .ReferenceInvalid,
+                    },
+                    .Project { project_id, path } => {
+                        let .Some(checkout) = checkouts.lookup(project_id.clone()) else {
+                            fail .ReferenceCaptureUnavailable
+                        }
+                        match item.input {
+                            .Worktree => {
+                                text = ref_worktree_text(checkout.root.clone(), path.clone())?
+                            },
+                            .Git { commit: wanted } => {
+                                text = ref_blob_text(checkout, wanted.clone(), path.clone())?
+                                commit = .Some(wanted.clone())
+                            },
+                            _ => fail .ReferenceInvalid,
+                        }
+                    },
+                }
+                check_reference_text(text.clone()) catch {
+                    error => fail error,
+                }
+                let version = match commit {
+                    .Some(oid) => ReferenceVersion.Git { commit: oid },
+                    .None => ReferenceVersion.Snapshot { sha256: reference_digest(text.clone()) },
+                }
+                out.push(ResolvedReference {
+                    id: item.id.clone(),
+                    source: item.source.clone(),
+                    purpose: item.purpose.clone(),
+                    audience_project_ids: item.audience_project_ids.clone(),
+                    version: version,
+                    text: text,
+                })
+            }
+            ref_budget(out.clone()) catch {
+                error => fail error,
+            }
+            .Some(out)
+        },
+    }
+    let all_checkouts = checkouts.values()
+    for checkout in all_checkouts.view_of() {
+        if !ref_verify_checkout(checkout.clone()) {
+            fail .ReferenceInvalid
+        }
+    }
+    RefCaptured {
+        expected: expected,
+        content: content.clone(),
+        references: resolved,
+        check_snapshot: .None,
+        locations: locations.clone(),
+    }
+}
+
+// --- Save -------------------------------------------------------------------
+
+priv fn ref_persist_check(
+    mut db: bsqlite.Database,
+    specification: ReferenceRevision,
+    prior: u64,
+    snapshot: Option<VerificationCheckSnapshot>,
+) -> () needs { std.sys.Fs } fails { ReferenceError } {
+    let .Some(check) = specification.content.verification_check else {
+        return ()
+    }
+    if check.source == "pinned_base" {
+        return ()
+    }
+    let selected = match snapshot {
+        .Some(value) => value,
+        .None => {
+            if prior == 0 {
+                fail .CheckSnapshotMissing
+            }
+            let previous = ref_revision_tx(mut db, specification.mission_id.clone(), prior)?
+            let same = match previous.content.verification_check {
+                .Some(value) => value.script == check.script && value.source == check.source,
+                .None => false,
+            }
+            if !same {
+                fail .CheckSnapshotMissing
+            }
+            let loaded = ref_load_check_tx(mut db, previous)?
+            let .Some(value) = loaded else {
+                fail .CheckSnapshotMissing
+            }
+            value
+        },
+    }
+    let content_bytes = std.bytes.of_str(selected.text.clone())
+    let _ = ref_exec(mut db,
+        "INSERT INTO specify_verification_check_snapshots(mission_id,revision,project_id,path,sha256,content) VALUES(?,?,?,?,?,?)", [
+            bsqlite.OwnedVal.text(specification.mission_id.clone()),
+            bsqlite.OwnedVal.Int(specification.revision.to_i64()),
+            bsqlite.OwnedVal.text(selected.project_id.clone()),
+            bsqlite.OwnedVal.text(selected.path.clone()),
+            bsqlite.OwnedVal.text(selected.sha256.clone()),
+            bsqlite.OwnedVal.blob(content_bytes.view_of()),
+        ])?
+    ()
+}
+
+pub fn inherit_reference_rows(mut db: bsqlite.Database, mission_id: str, prior: u64, next: u64) -> () needs { std.sys.Fs } fails { ReferenceError } {
+    let references = ref_load_references_tx(mut db, mission_id.clone(), prior)?
+    if references.len() == 0 {
+        return ()
+    }
+    let changed = ref_exec(mut db,
+        "INSERT INTO specify_revision_references
+         (mission_id,revision,ordinal,reference_id,metadata_json,content,sha256)
+         SELECT mission_id,?3,ordinal,reference_id,metadata_json,content,sha256
+         FROM specify_revision_references WHERE mission_id=?1 AND revision=?2 ORDER BY ordinal", [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.Int(prior.to_i64()),
+            bsqlite.OwnedVal.Int(next.to_i64()),
+        ])?
+    if changed != references.len().to_i64() {
+        fail .ReferenceStoreUnavailable
+    }
+    ()
+}
+
+priv fn ref_replay_preview(
+    mut db: bsqlite.Database,
+    mission_id: str,
+    request_id: str,
+    payload: str,
+) -> Option<ReferencedSave> needs { std.sys.Fs } fails { ReferenceError } {
+    let key = ref_replay_receipt(mut db, mission_id.clone(), request_id, "save", payload)?
+    let .Some(result_key) = key else {
+        return .None
+    }
+    let number = std.text.parse_u64(result_key) catch {
+        _ => fail ReferenceError.Database,
+    }
+    let specification = ref_revision_tx(mut db, mission_id.clone(), number)?
+    let references = ref_load_references_tx(mut db, mission_id.clone(), number)?
+    let snapshot = ref_load_check_tx(mut db, specification.clone())?
+    .Some(ReferencedSave {
+        specification: specification,
+        references: references,
+        verification_check_snapshot: snapshot,
+    })
+}
+
+/// `PUT /v1/missions/{id}/specification/referenced-revision`: capture, persist and replay.
+pub fn save_referenced(path: str, mission_id: str, draft: ReferenceDraft) -> ReferenceSaveOutcome needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env,
+} fails { ReferenceError } {
+    if !valid_uuid(draft.request_id.clone()) || draft.expected_revision > 4294967295u64 {
+        fail .InvalidRequest
+    }
+    let validated = validate_reference_content(draft.content.clone()) catch {
+        error => fail error,
+    }
+    let payload = std.json.encode(ReferenceDraft {
+        request_id: draft.request_id.clone(),
+        expected_revision: draft.expected_revision,
+        content: validated.clone(),
+        references: draft.references.clone(),
+    })
+    let request_id = draft.request_id.clone()
+    let expected = draft.expected_revision
+
+    // Replay, mission ownership, scope, strict gate and reference preflight.
+    let preflight: RefPreflight = {
+        let db = ref_open_read(path.clone()) catch {
+            _ => fail ReferenceError.ReferenceStoreUnavailable,
+        }
+        defer bsqlite.Database.close(move db)
+        let outcome = db.transaction(|mut tx: bsqlite.Database| -> RefPreflight {
+            let replay = ref_replay_preview(mut tx, mission_id.clone(), request_id.clone(), payload.clone()) catch {
+                ReferenceError.Database => fail ReferenceError.ReferenceStoreUnavailable,
+                error => fail error,
+            }
+            if replay is .Some(saved) {
+                return RefPreflight { replay: .Some(saved), content: validated.clone(), locations: Map.new() }
+            }
+            if !ref_mission_exists(mut tx, mission_id.clone())? {
+                fail ReferenceError.MissionNotFound
+            }
+            let members = ref_mission_members(mut tx, mission_id.clone())?
+            if !ref_valid_members(members.clone()) {
+                fail .ReferenceCaptureUnavailable
+            }
+            let _ = ref_scope(validated.clone(), members.clone()) catch {
+                error => fail error,
+            }
+            ref_writable_hint(mut tx, mission_id.clone())?
+            let locations = ref_preflight(mut tx, mission_id.clone(), expected, .Some(draft.references.clone()))?
+            let content = validated.clone()
+            if expected != 0 && content.deliverables is .None {
+                let prior = ref_revision_tx(mut tx, mission_id.clone(), expected)?
+                content.deliverables = prior.content.deliverables
+            }
+            if content.deliverables is .Some(deliverables) {
+                let reference_ids = Set.new<str>()
+                for item in draft.references.view_of() {
+                    let _ = reference_ids.insert(item.id.clone())
+                }
+                let checked = try validate_deliverables(deliverables.clone(), members.clone(), members.clone())
+                match checked {
+                    .Ok(_) => (),
+                    .Err(error) => fail ref_from_proposal(error),
+                }
+                for deliverable in deliverables.view_of() {
+                    for reference in deliverable.reference_ids.view_of() {
+                        if !reference_ids.contains(reference.clone()) {
+                            fail .DeliverableUnknownReference
+                        }
+                    }
+                }
+            }
+            RefPreflight { replay: .None, content: content, locations: locations }
+        }) catch {
+            ReferenceError.Database => fail ReferenceError.ReferenceCaptureUnavailable,
+            ReferenceError.MissionNotFound => fail ReferenceError.MissionNotFound,
+            ReferenceError.ReferenceCaptureUnavailable => fail ReferenceError.ReferenceCaptureUnavailable,
+            ReferenceError.ReferenceStoreUnavailable => fail ReferenceError.ReferenceStoreUnavailable,
+            ReferenceError.RequestIdConflict => fail ReferenceError.RequestIdConflict,
+            ReferenceError.CheckSnapshotMissing => fail ReferenceError.CheckSnapshotMissing,
+            ReferenceError.CheckUnavailable => fail ReferenceError.CheckUnavailable,
+            ReferenceError.InvalidRequest => fail ReferenceError.InvalidRequest,
+            ReferenceError.ReferenceInvalid => fail ReferenceError.ReferenceInvalid,
+            ReferenceError.ReferenceTooLarge => fail ReferenceError.ReferenceTooLarge,
+            ReferenceError.MissionNotInSpecify => fail ReferenceError.MissionNotInSpecify,
+            ReferenceError.DeliverablesRequired => fail ReferenceError.DeliverablesRequired,
+            ReferenceError.DeliverablesLimit => fail ReferenceError.DeliverablesLimit,
+            ReferenceError.DeliverableInvalidId => fail ReferenceError.DeliverableInvalidId,
+            ReferenceError.DeliverableDuplicateId => fail ReferenceError.DeliverableDuplicateId,
+            ReferenceError.DeliverableInvalidTitle => fail ReferenceError.DeliverableInvalidTitle,
+            ReferenceError.DeliverableWrongProject => fail ReferenceError.DeliverableWrongProject,
+            ReferenceError.DeliverableInvalidRequires => fail ReferenceError.DeliverableInvalidRequires,
+            ReferenceError.DeliverableUnknownRequires => fail ReferenceError.DeliverableUnknownRequires,
+            ReferenceError.DeliverableInvalidReference => fail ReferenceError.DeliverableInvalidReference,
+            ReferenceError.DeliverableUnknownReference => fail ReferenceError.DeliverableUnknownReference,
+            ReferenceError.DeliverableCycle => fail ReferenceError.DeliverableCycle,
+            ReferenceError.Stale { specification } => fail ReferenceError.Stale { specification: specification },
+            _ => fail ReferenceError.ReferenceCaptureUnavailable,
+        }
+        outcome
+    }
+    if preflight.replay is .Some(saved) {
+        return ReferenceSaveOutcome { saved: saved, replayed: true }
+    }
+    let captured = ref_capture(
+        expected,
+        preflight.content.clone(),
+        .Some(draft.references.clone()),
+        preflight.locations.clone(),
+    ) catch {
+        error => fail error,
+    }
+    let db = ref_open_write(path.clone()) catch {
+        _ => fail ReferenceError.ReferenceStoreUnavailable,
+    }
+    defer bsqlite.Database.close(move db)
+    let created = db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let again = ref_replay_preview(mut tx, mission_id.clone(), request_id.clone(), payload.clone()) catch {
+            ReferenceError.Database => fail ReferenceError.ReferenceStoreUnavailable,
+            error => fail error,
+        }
+        if again is .Some(_) {
+            return false
+        }
+        ref_check_expected(mut tx, mission_id.clone(), expected) catch {
+            error => fail error,
+        }
+        let number = expected + 1
+        let _ = ref_exec(mut tx,
+            "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES(?,?,'user',NULL,?)", [
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.Int(number.to_i64()),
+                bsqlite.OwnedVal.text(std.json.encode(captured.content.clone())),
+            ])?
+        if expected == 0 {
+            let _ = ref_exec(mut tx,
+                "INSERT INTO mission_delivery_gate(mission_id,spec_revision) VALUES(?,?)", [
+                    bsqlite.OwnedVal.text(mission_id.clone()),
+                    bsqlite.OwnedVal.Int(number.to_i64()),
+                ])?
+        } else {
+            let changed = ref_exec(mut tx,
+                "UPDATE mission_delivery_gate SET spec_revision=?
+                 WHERE mission_id=? AND spec_revision=? AND build_id IS NULL", [
+                    bsqlite.OwnedVal.Int(number.to_i64()),
+                    bsqlite.OwnedVal.text(mission_id.clone()),
+                    bsqlite.OwnedVal.Int(expected.to_i64()),
+                ])?
+            if changed != 1 {
+                fail .ReferenceStoreUnavailable
+            }
+        }
+        let _ = ref_exec(mut tx,
+            "INSERT INTO specify_operations(request_id,mission_id,kind,payload,result_key) VALUES(?,?,'save',?,?)", [
+                bsqlite.OwnedVal.text(request_id.clone()),
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.text(payload.clone()),
+                bsqlite.OwnedVal.text("${number}"),
+            ])?
+        let location_ids = captured.locations.keys()
+        for project_id in location_ids.view_of() {
+            let .Some(location) = captured.locations.lookup(project_id.clone()) else {
+                fail ReferenceError.ReferenceStoreUnavailable
+            }
+            let rows = ref_query(mut tx, "SELECT root_path,common_dir FROM projects WHERE project_id=?", [
+                bsqlite.OwnedVal.text(project_id.clone()),
+            ])?
+            if rows.is_empty() {
+                fail .ReferenceStoreUnavailable
+            }
+            if ref_text_cell(rows, 0, 0)? != location.root || ref_text_cell(rows, 0, 1)? != location.common {
+                fail .ReferenceStoreUnavailable
+            }
+        }
+        match captured.references {
+            .Some(items) => {
+                for ordinal in 0..items.len() {
+                    let item = items[ordinal].clone()
+                    let changed = ref_exec(mut tx,
+                        "INSERT INTO specify_revision_references
+                         (mission_id,revision,ordinal,reference_id,metadata_json,content,sha256) VALUES(?,?,?,?,?,?,?)", [
+                            bsqlite.OwnedVal.text(mission_id.clone()),
+                            bsqlite.OwnedVal.Int(number.to_i64()),
+                            bsqlite.OwnedVal.Int(ordinal.to_i64()),
+                            bsqlite.OwnedVal.text(item.id.clone()),
+                            bsqlite.OwnedVal.text(std.json.encode(ReferenceMetadata { id: item.id.clone(), source: item.source.clone(), purpose: item.purpose.clone(), audience_project_ids: item.audience_project_ids.clone(), version: item.version.clone() })),
+                            bsqlite.OwnedVal.text(item.text.clone()),
+                            bsqlite.OwnedVal.text(reference_digest(item.text.clone())),
+                        ])?
+                    if changed != 1 {
+                        fail .ReferenceStoreUnavailable
+                    }
+                }
+            },
+            .None => {
+                if expected != 0 {
+                    inherit_reference_rows(mut tx, mission_id.clone(), expected, number) catch {
+                        error => fail error,
+                    }
+                }
+            },
+        }
+        let specification = ref_revision_tx(mut tx, mission_id.clone(), number)?
+        ref_persist_check(mut tx, specification.clone(), expected, captured.check_snapshot.clone()) catch {
+            error => fail error,
+        }
+        let loaded = ref_load_references_tx(mut tx, mission_id.clone(), number)?
+        if captured.references is .Some(items) {
+            if std.json.encode(items) != std.json.encode(loaded) {
+                fail .ReferenceStoreUnavailable
+            }
+        }
+        true
+    }) catch {
+        ReferenceError.Database => fail ReferenceError.ReferenceStoreUnavailable,
+        ReferenceError.Stale { specification } => fail ReferenceError.Stale { specification: specification },
+        ReferenceError.CheckSnapshotMissing => fail ReferenceError.CheckSnapshotMissing,
+        ReferenceError.CheckUnavailable => fail ReferenceError.CheckUnavailable,
+        ReferenceError.RequestIdConflict => fail ReferenceError.RequestIdConflict,
+        ReferenceError.MissionNotInSpecify => fail ReferenceError.MissionNotInSpecify,
+        ReferenceError.DeliverablesRequired => fail ReferenceError.DeliverablesRequired,
+        ReferenceError.DeliverablesLimit => fail ReferenceError.DeliverablesLimit,
+        ReferenceError.DeliverableInvalidId => fail ReferenceError.DeliverableInvalidId,
+        ReferenceError.DeliverableDuplicateId => fail ReferenceError.DeliverableDuplicateId,
+        ReferenceError.DeliverableInvalidTitle => fail ReferenceError.DeliverableInvalidTitle,
+        ReferenceError.DeliverableWrongProject => fail ReferenceError.DeliverableWrongProject,
+        ReferenceError.DeliverableInvalidRequires => fail ReferenceError.DeliverableInvalidRequires,
+        ReferenceError.DeliverableUnknownRequires => fail ReferenceError.DeliverableUnknownRequires,
+        ReferenceError.DeliverableInvalidReference => fail ReferenceError.DeliverableInvalidReference,
+        ReferenceError.DeliverableUnknownReference => fail ReferenceError.DeliverableUnknownReference,
+        ReferenceError.DeliverableCycle => fail ReferenceError.DeliverableCycle,
+        ReferenceError.ReferenceStoreUnavailable => fail ReferenceError.ReferenceStoreUnavailable,
+        _ => fail ReferenceError.ReferenceStoreUnavailable,
+    }
+    // Reload the committed preview from SQLite so the reply matches replay byte for byte.
+    let db2 = ref_open_read(path) catch {
+        _ => fail ReferenceError.ReferenceStoreUnavailable,
+    }
+    defer bsqlite.Database.close(move db2)
+    let saved = db2.transaction(|mut tx: bsqlite.Database| -> ReferencedSave {
+        let specification = ref_revision_tx(mut tx, mission_id.clone(), expected + 1)?
+        let references = ref_load_references_tx(mut tx, mission_id.clone(), expected + 1)?
+        let snapshot = ref_load_check_tx(mut tx, specification.clone())?
+        ReferencedSave {
+            specification: specification,
+            references: references,
+            verification_check_snapshot: snapshot,
+        }
+    }) catch {
+        ReferenceError.CheckSnapshotMissing => fail ReferenceError.CheckSnapshotMissing,
+        ReferenceError.CheckUnavailable => fail ReferenceError.CheckUnavailable,
+        _ => fail ReferenceError.ReferenceStoreUnavailable,
+    }
+    ReferenceSaveOutcome { saved: saved, replayed: !created }
+}
+
+// The internal preflight result carries an already-loaded replay or the inputs
+// for capture. Kept separate from the public reply so replay never re-captures.
+struct RefPreflight {
+    pub replay: Option<ReferencedSave>,
+    pub content: ReferenceContent,
+    pub locations: Map<str, RefRegistration>,
+}

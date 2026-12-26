@@ -899,6 +899,64 @@ in-place starter. The parent owns the integrated E2E.
   the persisted Blood lifecycle for Blood-managed deliveries.
 - The shared package passed `blood check` and all 505 tests in
   `blood test`. `git diff --check` passed.
+- The Worker attempt handoff confirmed three focused route tests
+  and a clean lane lint. Its files and the parent Iroh dispatch
+  are present in `fceb3b99`.
 - Remaining parity includes the Pi profile's same-user ownership
   check and proposal/Leader fields that the existing Blood write
   contracts do not store. These have explicit checklist entries.
+
+## Mission commands and revision evidence
+
+- The [wave briefs](briefs/mission-commands/README.md) start from
+  inspection commit `fceb3b99`. The four lanes cover structured
+  proposal input and revision, Specification references, Build
+  preview, and Worker integration retry.
+- The Forge-backed `ba.py --rustc` run translated two Git reference
+  predicates with zero blocked bodies and zero diagnostics. The
+  generated package and the adapted, in-place starter passed
+  `blood check`.
+- Four Pi DeepSeek lanes were dispatched. The parent added a
+  headless Mission delivery harness with a pre-Build checkpoint
+  and a restart checkpoint for revision history and preview reads.
+  Against the inspection-wave binary it reached approved
+  Specification and reproduced the missing revision endpoint
+  (`404 unknown_request`).
+- The four handlers are connected to Iroh. Reylo generated and
+  applied the integration-retry receipt migration on a disposable
+  upgrade database. All 14 Forge Host migration tests passed and
+  the Iroh probe rebuilt with the new migration.
+- Both focused integration-retry tests passed with parent dispatch
+  in an isolated package. A fresh failure can be retried on the
+  same attempt using a new request ID, while an older request ID
+  replays its own receipt. Tests cover a changed ref and stale
+  attempt without repeated Git effects.
+- The first shared focused run passed 12 of 13 tests. The
+  Specification reference wire test returned a JSON decode error
+  and was sent back to its lane owner.
+- The parent rebuilt the Blood library and ran the headless Mission
+  Commands scenario. It passed on rerun, including reviewed Build
+  preview, Specification revision reads after restart, stale retry
+  refusal and structured proposal create/revise/replay. An earlier
+  run returned `store_unavailable` on the Build preview read. The
+  preview lane is checking its SQLite busy handling before commit.
+- The proposal handoff reported four focused tests and nine
+  approval/inventory regression tests in an isolated checkout.
+  Structured create/revise preserves evidence and reviewed Project
+  pins. Structured approval is a separate open port item, including
+  effective Leader selection, permission mode and attempt creation.
+- After the preview read started using the shared SQLite opener,
+  the shared package passed `blood check` and a ten-test focused
+  run including the previously failing Specification reference
+  test. Headless Mission Commands also passed with an exact
+  origin-filtered proposal collection assertion. Earlier runs
+  observed intermittent Merge and Plan storage errors. The new
+  Plan completion poll has a deadline and retries only the known
+  transient read response.
+- The integrated package passed all 521 Blood tests. The Mission
+  Commands wave is verified for the new routes, with structured
+  approval and retry of Rust-owned integrations still tracked.
+- Full Toolkit parity takes priority for the next wave. The
+  [Toolkit checklist](MAP.md#open-acceptance-checklist) now names
+  the Rust tool families and the role, dispatch and recovery
+  acceptance needed to close them.

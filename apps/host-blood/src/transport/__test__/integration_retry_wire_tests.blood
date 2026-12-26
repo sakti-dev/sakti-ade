@@ -1,0 +1,375 @@
+namespace host_blood
+
+@derive(std.Json)
+priv struct IR_Ack {
+    pub request_id: str,
+}
+
+@derive(std.Json)
+priv struct IR_Reply {
+    pub status: u16,
+    pub body: IR_Ack,
+}
+
+@derive(std.Json)
+priv struct IR_ErrorBody {
+    pub code: str,
+}
+
+@derive(std.Json)
+priv struct IR_Error {
+    pub status: u16,
+    pub body: IR_ErrorBody,
+}
+
+priv const IR_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const IR_MISSION_MISSING: str = "22222222-2222-4222-8222-222222222222"
+priv const IR_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const IR_BUILD: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const IR_ATTEMPT: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const IR_ATTEMPT_OTHER: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+priv const IR_REQUEST: str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+priv const IR_REQUEST_NEXT: str = "ffffffff-ffff-4fff-8fff-ffffffffffff"
+priv const IR_REQUEST_THIRD: str = "12121212-1212-4212-8212-121212121212"
+priv const IR_ATTEMPT_MISSING: str = "33333333-3333-4333-8333-333333333333"
+
+priv fn ir_identity(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+}
+
+priv fn ir_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    ir_identity(mut cmd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn ir_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    ir_identity(mut cmd)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return ""
+        std.sys.Nonzero { .. } => return ""
+    }
+    let text = out.stdout.clone()
+    if text.ends_with("\n") {
+        let end = text.len() - 1
+        return text[0..end].clone()
+    }
+    text
+}
+
+priv fn ir_init(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(dir)?
+    ir_git(dir, ["init", "--quiet", "--initial-branch=main"])?
+    ir_git(dir, ["config", "user.name", "Sakti Fixture"])?
+    ir_git(dir, ["config", "user.email", "sakti@example.invalid"])?
+    ir_git(dir, ["config", "commit.gpgsign", "false"])?
+    std.sys.write_text(std.path.join(dir, "README.md"), "fixture\n")?
+    ir_git(dir, ["add", "-A"])?
+    ir_git(dir, ["commit", "--quiet", "-m", "fixture"])?
+}
+
+priv fn ir_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn ir_exec_project(path: str, root: str, base: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(IR_PROJECT.clone()),
+            bsqlite.OwnedVal.text("repo"),
+            bsqlite.OwnedVal.text(root.clone()),
+            bsqlite.OwnedVal.text("${root}/.git"),
+        ],
+    )?
+}
+
+priv fn ir_count(path: str, sql: str) -> i64 needs { std.sys.Fs } {
+    let opened = try { bsqlite.Database.open(path)? }
+    catch { _ => return -1 }
+    defer bsqlite.Database.close(move opened)
+    let rows = opened.query(sql) catch { _ => return -1 }
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn ir_text(path: str, sql: str) -> str needs { std.sys.Fs } {
+    let opened = try { bsqlite.Database.open(path)? }
+    catch { _ => return "" }
+    defer bsqlite.Database.close(move opened)
+    let rows = opened.query(sql) catch { _ => return "" }
+    let .Some(cell) = rows.cell(0, 0) else { return "" }
+    let .Some(text) = cell.as_str() else { return "" }
+    text.clone()
+}
+
+priv fn ir_enable(path: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("SAKTI_BLOOD_PLAN_DB", path)
+}
+
+priv fn ir_disable() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.unset("SAKTI_BLOOD_PLAN_DB")
+}
+
+priv fn ir_path(mission: str, attempt: str) -> str {
+    "/v1/missions/${mission}/worker-integrations/${attempt}/retry"
+}
+
+priv fn ir_envelope(method: str, path: str, body: str) -> str {
+    "{\"method\":\"${method}\",\"path\":\"${path}\",\"body\":${body}}"
+}
+
+priv fn ir_call(method: str, path: str, text: str) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+} {
+    let .Some(reply) = integration_retry_route(IrohRoute {
+        method: method.clone(),
+        path: path.clone(),
+    }, text) else {
+        return "null"
+    }
+    reply
+}
+
+test "integration retry admits one durable request, replays, and refuses stale or moved state" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live,
+        std.sys.SystemProcess, std.sys.Random.Live,
+    } {
+        let shell_path = provide { std.sys.Env.Snapshot } { std.sys.Env.var("PATH") ?? "" }
+        std.sys.Env.Test.set("PATH", shell_path)
+        let dir = std.test.TempDir.with_prefix("integration-retry-multi")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let repo = dir.join("repo")?
+        ir_init(repo)?
+        let base = ir_git_text(repo, ["rev-parse", "HEAD"])
+        let root = std.path.resolve(repo)?
+        let path = dir.join("host.sqlite3")?
+        ir_exec(path, "CREATE TABLE mission_approvals(mission_id TEXT PRIMARY KEY)")?
+        ir_exec(path, "CREATE TABLE projects(
+            project_id TEXT PRIMARY KEY, name TEXT NOT NULL,
+            root_path TEXT NOT NULL, common_dir TEXT UNIQUE NOT NULL)")?
+        ir_exec(path, host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+        ir_exec_project(path, root, base)?
+        ir_exec(path, "INSERT INTO mission_approvals VALUES('${IR_MISSION}');
+            INSERT INTO blood_multi_builds VALUES(1,'${IR_BUILD}','${IR_MISSION}',1,'req-build','{}',1);
+            INSERT INTO blood_multi_pins VALUES('${IR_BUILD}',0,'${IR_PROJECT}','main','${base}','${base}');
+            INSERT INTO blood_multi_slices VALUES(
+              '${IR_BUILD}',0,'api','${IR_PROJECT}','API','[]','[]','awaiting_integration',
+              '${IR_ATTEMPT}','${base}','integration_conflict','[]','patch',1,1);
+            INSERT INTO blood_multi_attempts VALUES(
+              '${IR_ATTEMPT}','${IR_BUILD}','api','finished',1,2);")?
+        ir_enable(path)
+        defer ir_disable()
+        let route = ir_path(IR_MISSION, IR_ATTEMPT)
+        let branch = "refs/heads/sakti/blood-missions/${IR_BUILD}"
+
+        // Invalid envelopes and strict bodies fail before any storage or Git effect.
+        for body in [
+            "[\"${IR_REQUEST}\"]",
+            "{\"request_id\":\"${IR_REQUEST}\",\"branch\":\"main\"}",
+            "{\"request_id\":\"bad\"}",
+            "{\"request_id\":5}",
+        ] {
+            let reply = std.json.decode<IR_Error>(ir_call(
+                "POST", route.clone(), ir_envelope("POST", route.clone(), body),
+            ))?
+            assert reply.status == 400
+            assert reply.body.code == "invalid_request"
+        }
+        assert ir_call("POST", route.clone(), "{}") == iroh_error(400, "invalid_request")
+        let wrong_method = std.json.decode<IR_Error>(ir_call(
+            "GET", route.clone(), ir_envelope("GET", route.clone(), "{\"request_id\":\"${IR_REQUEST}\"}"),
+        ))?
+        assert wrong_method.status == 405
+        assert wrong_method.body.code == "invalid_request"
+        let bad_path = ir_path("not-a-uuid", IR_ATTEMPT)
+        let bad_reply = std.json.decode<IR_Error>(ir_call(
+            "POST", bad_path.clone(), ir_envelope("POST", bad_path, "{\"request_id\":\"${IR_REQUEST}\"}"),
+        ))?
+        assert bad_reply.status == 400
+        assert integration_retry_route(IrohRoute {
+            method: "POST".clone(),
+            path: "/v1/missions/${IR_MISSION}/worker-integrations".clone(),
+        }, "{\"method\":\"POST\",\"path\":\"/v1/missions/${IR_MISSION}/worker-integrations\"}").is_none()
+        assert ir_count(path, "SELECT count(*) FROM sqlite_schema WHERE name='blood_integration_retries'") == 0
+        assert ir_count(path, "SELECT count(*) FROM blood_multi_slices WHERE error_code='integration_conflict'") == 1
+
+        // Missing mission and attempt are explicit not-found replies.
+        let missing_path = ir_path(IR_MISSION_MISSING, IR_ATTEMPT)
+        let missing = std.json.decode<IR_Error>(ir_call(
+            "POST", missing_path.clone(),
+            ir_envelope("POST", missing_path.clone(), "{\"request_id\":\"${IR_REQUEST}\"}"),
+        ))?
+        assert missing.status == 404
+        assert missing.body.code == "mission_not_found"
+        let missing_attempt_path = ir_path(IR_MISSION, IR_ATTEMPT_MISSING)
+        let missing_attempt = std.json.decode<IR_Error>(ir_call(
+            "POST", missing_attempt_path.clone(),
+            ir_envelope("POST", missing_attempt_path.clone(), "{\"request_id\":\"${IR_REQUEST}\"}"),
+        ))?
+        assert missing_attempt.status == 404
+        assert missing_attempt.body.code == "attempt_not_found"
+
+        let request = ir_envelope("POST", route.clone(), "{\"request_id\":\"${IR_REQUEST}\"}")
+        let fresh = std.json.decode<IR_Reply>(iroh_dispatch(std.bytes.of_str(request)))?
+        assert fresh.status == 202
+        assert fresh.body.request_id == IR_REQUEST
+        assert ir_count(path, "SELECT count(*) FROM blood_integration_retries") == 1
+        assert ir_count(path, "SELECT count(*) FROM blood_multi_slices WHERE error_code IS NULL") == 1
+        assert ir_text(path, "SELECT expected_tip FROM blood_integration_retries") == base
+        assert ir_git_text(repo, ["rev-parse", "--verify", "--quiet", branch.clone()]) == ""
+
+        let replay = std.json.decode<IR_Reply>(ir_call(
+            "POST", route.clone(),
+            ir_envelope("POST", route.clone(), "{\"request_id\":\"${IR_REQUEST}\"}"),
+        ))?
+        assert replay.status == 200
+        assert replay.body.request_id == IR_REQUEST
+        assert ir_count(path, "SELECT count(*) FROM blood_integration_retries") == 1
+
+        let other_route = ir_path(IR_MISSION, IR_ATTEMPT_OTHER)
+        let conflict = std.json.decode<IR_Error>(ir_call(
+            "POST", other_route.clone(),
+            ir_envelope("POST", other_route.clone(), "{\"request_id\":\"${IR_REQUEST}\"}"),
+        ))?
+        assert conflict.status == 409
+        assert conflict.body.code == "idempotency_conflict"
+        let stale = std.json.decode<IR_Error>(ir_call(
+            "POST", route.clone(),
+            ir_envelope("POST", route.clone(), "{\"request_id\":\"${IR_REQUEST_NEXT}\"}"),
+        ))?
+        assert stale.status == 409
+        assert stale.body.code == "stale_state"
+        assert ir_count(path, "SELECT count(*) FROM blood_integration_retries") == 1
+
+        // A moved Mission ref refuses admission without touching the ref or row.
+        ir_exec(path, "UPDATE blood_multi_slices SET error_code='integration_conflict' WHERE slice_id='api'")?
+        ir_git(repo, ["update-ref", branch.clone(), base.clone()])?
+        let moved = std.json.decode<IR_Error>(ir_call(
+            "POST", route.clone(),
+            ir_envelope("POST", route.clone(), "{\"request_id\":\"${IR_REQUEST_THIRD}\"}"),
+        ))?
+        assert moved.status == 409
+        assert moved.body.code == "stale_state"
+        assert ir_count(path, "SELECT count(*) FROM blood_integration_retries") == 1
+        assert ir_count(path, "SELECT count(*) FROM blood_multi_slices WHERE error_code='integration_conflict'") == 1
+        assert ir_git_text(repo, ["rev-parse", branch.clone()]) == base
+
+        // A slice whose attempt moved on is stale even though the old attempt exists.
+        ir_git(repo, ["update-ref", "-d", branch.clone()])?
+        ir_exec(path, "UPDATE blood_multi_slices SET attempt_id='${IR_ATTEMPT_OTHER}' WHERE slice_id='api'")?
+        let stale_attempt = std.json.decode<IR_Error>(ir_call(
+            "POST", route.clone(),
+            ir_envelope("POST", route.clone(), "{\"request_id\":\"${IR_REQUEST_THIRD}\"}"),
+        ))?
+        assert stale_attempt.status == 409
+        assert stale_attempt.body.code == "stale_state"
+        assert ir_count(path, "SELECT count(*) FROM blood_integration_retries") == 1
+        assert ir_git_text(repo, ["rev-parse", "--verify", "--quiet", branch.clone()]) == ""
+
+        // Once the scheduler records a new failure, a new operation can retry
+        // the same attempt. The old request ID still replays its own receipt.
+        ir_exec(path, "UPDATE blood_multi_slices SET attempt_id='${IR_ATTEMPT}' WHERE slice_id='api'")?
+        let second_retry = std.json.decode<IR_Reply>(ir_call(
+            "POST", route.clone(),
+            ir_envelope("POST", route.clone(), "{\"request_id\":\"${IR_REQUEST_THIRD}\"}"),
+        ))?
+        assert second_retry.status == 202
+        assert ir_count(path, "SELECT count(*) FROM blood_integration_retries") == 2
+        assert ir_count(path, "SELECT count(*) FROM blood_multi_slices WHERE error_code IS NULL") == 1
+        let old_retry = std.json.decode<IR_Reply>(ir_call(
+            "POST", route.clone(),
+            ir_envelope("POST", route.clone(), "{\"request_id\":\"${IR_REQUEST}\"}"),
+        ))?
+        assert old_retry.status == 200
+
+        ir_disable()
+        let unavailable = std.json.decode<IR_Error>(ir_call(
+            "POST", route.clone(),
+            ir_envelope("POST", route.clone(), "{\"request_id\":\"${IR_REQUEST_THIRD}\"}"),
+        ))?
+        assert unavailable.status == 503
+        assert unavailable.body.code == "store_unavailable"
+    }
+}
+
+test "integration retry reopens a blocked single-Project delivery" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live,
+        std.sys.SystemProcess, std.sys.Random.Live,
+    } {
+        let shell_path = provide { std.sys.Env.Snapshot } { std.sys.Env.var("PATH") ?? "" }
+        std.sys.Env.Test.set("PATH", shell_path)
+        let dir = std.test.TempDir.with_prefix("integration-retry-single")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let repo = dir.join("repo")?
+        ir_init(repo)?
+        let base = ir_git_text(repo, ["rev-parse", "HEAD"])
+        let root = std.path.resolve(repo)?
+        let path = dir.join("host.sqlite3")?
+        ir_exec(path, "CREATE TABLE mission_approvals(mission_id TEXT PRIMARY KEY);
+            CREATE TABLE projects(
+                project_id TEXT PRIMARY KEY, name TEXT NOT NULL,
+                root_path TEXT NOT NULL, common_dir TEXT UNIQUE NOT NULL);
+            CREATE TABLE build_authorizations (
+                build_id TEXT PRIMARY KEY, mission_id TEXT UNIQUE NOT NULL, revision INTEGER NOT NULL,
+                specification TEXT NOT NULL, state TEXT NOT NULL, error TEXT
+            );
+            CREATE TABLE build_admissions (
+                build_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, deliverable TEXT NOT NULL, base_commit TEXT NOT NULL
+            );
+            CREATE TABLE work_slices (
+                sequence INTEGER PRIMARY KEY, build_id TEXT UNIQUE NOT NULL, slice_id TEXT NOT NULL,
+                project_id TEXT NOT NULL, state TEXT NOT NULL, attempt_id TEXT, error_code TEXT,
+                diff_paths TEXT, diff_patch TEXT, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL
+            );
+            CREATE TABLE blood_delivery_results (
+                build_id TEXT PRIMARY KEY NOT NULL, attempt_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                phase TEXT NOT NULL, mission_commit TEXT, result TEXT
+            );")?
+        ir_exec_project(path, root, base)?
+        ir_exec(path, "INSERT INTO mission_approvals VALUES('${IR_MISSION}');
+            INSERT INTO build_authorizations VALUES('${IR_BUILD}','${IR_MISSION}',1,'{}','ready',NULL);
+            INSERT INTO build_admissions VALUES('${IR_BUILD}','${IR_PROJECT}','{}','${base}');
+            INSERT INTO work_slices VALUES(
+              1,'${IR_BUILD}','single','${IR_PROJECT}','awaiting_integration','${IR_ATTEMPT}',NULL,'[]','patch',1,1);
+            INSERT INTO blood_delivery_results VALUES(
+              '${IR_BUILD}','${IR_ATTEMPT}',1,'integration_blocked',NULL,'\"integration_conflict\"');")?
+        ir_enable(path)
+        defer ir_disable()
+        let route = ir_path(IR_MISSION, IR_ATTEMPT)
+        let fresh = std.json.decode<IR_Reply>(ir_call(
+            "POST", route.clone(),
+            ir_envelope("POST", route.clone(), "{\"request_id\":\"${IR_REQUEST}\"}"),
+        ))?
+        assert fresh.status == 202
+        assert fresh.body.request_id == IR_REQUEST
+        assert ir_count(path, "SELECT count(*) FROM blood_integration_retries") == 1
+        assert ir_count(path, "SELECT count(*) FROM blood_delivery_results WHERE phase='integrating' AND result IS NULL") == 1
+        let replay = std.json.decode<IR_Reply>(ir_call(
+            "POST", route.clone(),
+            ir_envelope("POST", route.clone(), "{\"request_id\":\"${IR_REQUEST}\"}"),
+        ))?
+        assert replay.status == 200
+        assert ir_count(path, "SELECT count(*) FROM blood_integration_retries") == 1
+    }
+}

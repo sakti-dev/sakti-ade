@@ -404,3 +404,501 @@ priv fn inv_blocked_code(raw: Option<str>) -> str {
         },
     }
 }
+
+// --- Worker integration retry ------------------------------------------------
+
+/// Durable admission record for a failed Worker integration retry.
+///
+/// The table is additive: older Host databases gain it idempotently on the
+/// first admitted retry. The parent owns the matching migration.
+pub const INTEGRATION_RETRY_SQLITE_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS blood_integration_retries (
+    mission_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    build_id TEXT NOT NULL,
+    slice_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    layout TEXT NOT NULL CHECK(layout IN ('multi','single')),
+    expected_tip TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    PRIMARY KEY(mission_id, request_id)
+);
+"""
+
+@derive(Copy)
+pub enum IntegrationRetryError {
+    InvalidRequest,
+    MissingMission,
+    MissingAttempt,
+    RequestConflict,
+    Stale,
+    StoreUnavailable,
+}
+
+priv struct IntegrationRetryCheck {
+    pub layout: str,
+    pub mission_id: str,
+    pub build_id: str,
+    pub slice_id: str,
+    pub attempt_id: str,
+    pub project_id: str,
+    pub base_commit: str,
+    pub pin_base: str,
+    pub pin_tip: str,
+    pub failure: str,
+    pub revision: i64,
+}
+
+priv enum IntegrationRetryLookup {
+    Replay,
+    Fresh(IntegrationRetryCheck),
+}
+
+/// Admit a retry of one failed Worker integration.
+///
+/// The check reads the attempt-scoped slice state and the pinned Mission ref,
+/// verifies the registered Project checkout still matches that pin, then
+/// re-reads the same state under an immediate transaction before recording the
+/// durable request and re-opening the failed integration for the scheduler.
+/// An exact request replay returns `false`; a changed attempt, scope or ref
+/// fails with `.Stale` or `.RequestConflict` and leaves Git and SQLite alone.
+pub fn retry_integration(
+    path: str,
+    mission: str,
+    attempt: str,
+    request_id: str,
+    ts_ms: u64,
+) -> bool needs {
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+} fails { IntegrationRetryError } {
+    if !host_blood.missions.specify.valid_uuid(mission)
+        || !host_blood.missions.specify.valid_uuid(attempt)
+        || !host_blood.missions.specify.valid_uuid(request_id)
+    {
+        fail .InvalidRequest
+    }
+    let lookup = retry_read(path.clone(), mission.clone(), attempt.clone(), request_id.clone()) catch {
+        IntegrationRetryError.InvalidRequest => fail .InvalidRequest,
+        IntegrationRetryError.MissingMission => fail .MissingMission,
+        IntegrationRetryError.MissingAttempt => fail .MissingAttempt,
+        IntegrationRetryError.RequestConflict => fail .RequestConflict,
+        IntegrationRetryError.Stale => fail .Stale,
+        _ => fail .StoreUnavailable,
+    }
+    let check = match lookup {
+        .Replay => return false,
+        .Fresh(value) => value,
+    }
+    retry_verify_git(check.clone())?
+    retry_accept(
+        path, mission, attempt, request_id, check, ts_ms,
+    ) catch {
+        IntegrationRetryError.InvalidRequest => fail .InvalidRequest,
+        IntegrationRetryError.MissingMission => fail .MissingMission,
+        IntegrationRetryError.MissingAttempt => fail .MissingAttempt,
+        IntegrationRetryError.RequestConflict => fail .RequestConflict,
+        IntegrationRetryError.Stale => fail .Stale,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+priv fn retry_read(path: str, mission: str, attempt: str, request_id: str) -> IntegrationRetryLookup needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { bsqlite.Error, IntegrationRetryError } {
+    let db = open_delivery(path, false) ?? fail IntegrationRetryError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction(|mut tx: bsqlite.Database| -> IntegrationRetryLookup {
+        retry_lookup_tx(mut tx, mission.clone(), attempt.clone(), request_id.clone())?
+    })?
+}
+
+priv fn retry_lookup_tx(
+    mut tx: bsqlite.Database,
+    mission: str,
+    attempt: str,
+    request_id: str,
+) -> IntegrationRetryLookup needs { std.sys.Fs } fails { bsqlite.Error, IntegrationRetryError } {
+    if !inv_mission_exists(mut tx, mission.clone())? {
+        fail IntegrationRetryError.MissingMission
+    }
+    if inv_exists(mut tx, "blood_integration_retries")? {
+        let saved = tx.query_params(
+            "SELECT attempt_id FROM blood_integration_retries
+             WHERE mission_id=? AND request_id=?",
+            [
+                bsqlite.OwnedVal.text(mission.clone()),
+                bsqlite.OwnedVal.text(request_id.clone()),
+            ],
+        )?
+        if !saved.is_empty() {
+            let saved_attempt = retry_text(saved, 0, 0)?
+            if saved_attempt == attempt {
+                return .Replay
+            }
+            fail IntegrationRetryError.RequestConflict
+        }
+    }
+    let multi_mission = if inv_exists(mut tx, "blood_multi_builds")? {
+        let builds = tx.query_params(
+            "SELECT 1 FROM blood_multi_builds WHERE mission_id=? LIMIT 1",
+            [bsqlite.OwnedVal.text(mission.clone())],
+        )?
+        !builds.is_empty()
+    } else {
+        false
+    }
+    if multi_mission {
+        return retry_check_multi(mut tx, mission, attempt)?
+    }
+    if inv_exists(mut tx, "blood_delivery_results")?
+        && inv_exists(mut tx, "work_slices")?
+        && inv_exists(mut tx, "build_authorizations")?
+    {
+        return retry_check_single(mut tx, mission, attempt)?
+    }
+    fail IntegrationRetryError.MissingAttempt
+}
+
+priv fn retry_check_multi(
+    mut tx: bsqlite.Database,
+    mission: str,
+    attempt: str,
+) -> IntegrationRetryLookup needs { std.sys.Fs } fails { bsqlite.Error, IntegrationRetryError } {
+    if !inv_exists(mut tx, "blood_multi_slices")? || !inv_exists(mut tx, "blood_multi_pins")? {
+        fail IntegrationRetryError.Stale
+    }
+    let rows = tx.query_params(
+        "SELECT s.build_id,s.slice_id,s.project_id,b.mission_id,
+                s.state,s.attempt_id,s.base_commit,s.error_code,s.updated_ms
+         FROM blood_multi_slices s JOIN blood_multi_builds b ON b.build_id=s.build_id
+         WHERE s.attempt_id=? AND b.mission_id=?",
+        [
+            bsqlite.OwnedVal.text(attempt.clone()),
+            bsqlite.OwnedVal.text(mission.clone()),
+        ],
+    )?
+    if rows.is_empty() {
+        if inv_exists(mut tx, "blood_multi_attempts")? {
+            let attempts = tx.query_params(
+                "SELECT a.build_id FROM blood_multi_attempts a
+                 JOIN blood_multi_builds b ON b.build_id=a.build_id
+                 WHERE a.attempt_id=? AND b.mission_id=?",
+                [
+                    bsqlite.OwnedVal.text(attempt.clone()),
+                    bsqlite.OwnedVal.text(mission.clone()),
+                ],
+            )?
+            if !attempts.is_empty() {
+                fail IntegrationRetryError.Stale
+            }
+        }
+        fail IntegrationRetryError.MissingAttempt
+    }
+    if inv_exists(mut tx, "blood_multi_attempts")? {
+        let attempts = tx.query_params(
+            "SELECT build_id,slice_id FROM blood_multi_attempts WHERE attempt_id=?",
+            [bsqlite.OwnedVal.text(attempt.clone())],
+        )?
+        if !attempts.is_empty() {
+            if retry_text(attempts, 0, 0)? != retry_text(rows, 0, 0)?
+                || retry_text(attempts, 0, 1)? != retry_text(rows, 0, 1)?
+            {
+                fail IntegrationRetryError.Stale
+            }
+        }
+    }
+    let build_id = retry_text(rows, 0, 0)?
+    let slice_id = retry_text(rows, 0, 1)?
+    let project_id = retry_text(rows, 0, 2)?
+    let saved_attempt = retry_optional_text(rows, 0, 5)
+    if saved_attempt != .Some(attempt.clone()) {
+        fail IntegrationRetryError.Stale
+    }
+    let state = retry_text(rows, 0, 4)?
+    if state != "awaiting_integration" {
+        fail IntegrationRetryError.Stale
+    }
+    let .Some(failure) = retry_optional_text(rows, 0, 7) else {
+        fail IntegrationRetryError.Stale
+    }
+    if failure.is_empty() || failure == "slice_retired" {
+        fail IntegrationRetryError.Stale
+    }
+    if inv_exists(mut tx, "blood_multi_integrations")? {
+        let receipts = tx.query_params(
+            "SELECT 1 FROM blood_multi_integrations WHERE build_id=? AND slice_id=?",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(slice_id.clone()),
+            ],
+        )?
+        if !receipts.is_empty() {
+            fail IntegrationRetryError.Stale
+        }
+    }
+    let .Some(base_commit) = retry_optional_text(rows, 0, 6) else {
+        fail IntegrationRetryError.Stale
+    }
+    let .Some(updated_ms) = retry_optional_i64(rows, 0, 8) else {
+        fail IntegrationRetryError.StoreUnavailable
+    }
+    let pins = tx.query_params(
+        "SELECT base_commit,tip_commit FROM blood_multi_pins
+         WHERE build_id=? AND project_id=?",
+        [
+            bsqlite.OwnedVal.text(build_id.clone()),
+            bsqlite.OwnedVal.text(project_id.clone()),
+        ],
+    )?
+    if pins.is_empty() {
+        fail IntegrationRetryError.Stale
+    }
+    let pin_base = retry_text(pins, 0, 0)?
+    let pin_tip = retry_text(pins, 0, 1)?
+    if base_commit != pin_tip {
+        fail IntegrationRetryError.Stale
+    }
+    .Fresh(IntegrationRetryCheck {
+        layout: "multi",
+        mission_id: mission.clone(),
+        build_id: build_id,
+        slice_id: slice_id,
+        attempt_id: attempt.clone(),
+        project_id: project_id,
+        base_commit: base_commit,
+        pin_base: pin_base,
+        pin_tip: pin_tip,
+        failure: failure,
+        revision: updated_ms,
+    })
+}
+
+priv fn retry_check_single(
+    mut tx: bsqlite.Database,
+    mission: str,
+    attempt: str,
+) -> IntegrationRetryLookup needs { std.sys.Fs } fails { bsqlite.Error, IntegrationRetryError } {
+    let rows = tx.query_params(
+        "SELECT s.build_id,s.slice_id,s.project_id,b.mission_id,b.revision,
+                s.state,s.attempt_id,
+                d.attempt_id AS delivery_attempt,d.revision AS delivery_revision,d.phase,d.mission_commit,d.result
+         FROM work_slices s JOIN build_authorizations b ON b.build_id=s.build_id
+         LEFT JOIN blood_delivery_results d ON d.build_id=s.build_id
+         WHERE s.attempt_id=? AND b.mission_id=?",
+        [
+            bsqlite.OwnedVal.text(attempt.clone()),
+            bsqlite.OwnedVal.text(mission.clone()),
+        ],
+    )?
+    if rows.is_empty() {
+        fail IntegrationRetryError.MissingAttempt
+    }
+    let build_id = retry_text(rows, 0, 0)?
+    let slice_id = retry_text(rows, 0, 1)?
+    let project_id = retry_text(rows, 0, 2)?
+    let state = retry_text(rows, 0, 5)?
+    if state != "awaiting_integration" {
+        fail IntegrationRetryError.Stale
+    }
+    if retry_optional_text(rows, 0, 6) != .Some(attempt.clone())
+        || retry_optional_text(rows, 0, 7) != .Some(attempt.clone())
+        || retry_optional_text(rows, 0, 9) != .Some("integration_blocked")
+        || retry_optional_text(rows, 0, 10).is_some()
+    {
+        fail IntegrationRetryError.Stale
+    }
+    let .Some(build_revision) = retry_optional_i64(rows, 0, 4) else {
+        fail IntegrationRetryError.StoreUnavailable
+    }
+    let .Some(result_revision) = retry_optional_i64(rows, 0, 8) else {
+        fail IntegrationRetryError.Stale
+    }
+    if build_revision != result_revision {
+        fail IntegrationRetryError.Stale
+    }
+    let .Some(failure) = retry_optional_text(rows, 0, 11) else {
+        fail IntegrationRetryError.StoreUnavailable
+    }
+    if !inv_exists(mut tx, "build_admissions")? {
+        fail IntegrationRetryError.Stale
+    }
+    let admissions = tx.query_params(
+        "SELECT base_commit,project_id FROM build_admissions WHERE build_id=?",
+        [bsqlite.OwnedVal.text(build_id.clone())],
+    )?
+    if admissions.is_empty() {
+        fail IntegrationRetryError.Stale
+    }
+    let base_commit = retry_text(admissions, 0, 0)?
+    if retry_text(admissions, 0, 1)? != project_id {
+        fail IntegrationRetryError.Stale
+    }
+    .Fresh(IntegrationRetryCheck {
+        layout: "single",
+        mission_id: mission.clone(),
+        build_id: build_id,
+        slice_id: slice_id,
+        attempt_id: attempt.clone(),
+        project_id: project_id,
+        base_commit: base_commit.clone(),
+        pin_base: base_commit.clone(),
+        pin_tip: base_commit,
+        failure: failure,
+        revision: result_revision,
+    })
+}
+
+priv fn retry_verify_git(check: IntegrationRetryCheck) -> () needs {
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+} fails { IntegrationRetryError } {
+    let snapshot = try {
+        host_blood.projects.Store.list()?
+    } catch {
+        _ => fail IntegrationRetryError.StoreUnavailable,
+    }
+    let saved_root: Option<str> = .None
+    for index in 0..snapshot.projects.len() {
+        if snapshot.projects[index].project_id == check.project_id {
+            saved_root = .Some(snapshot.projects[index].root_path.clone())
+        }
+    }
+    let .Some(root_path) = saved_root else {
+        fail IntegrationRetryError.Stale
+    }
+    let checkout = try {
+        host_blood.projects.CheckoutResolver.resolve(root_path)?
+    } catch {
+        _ => fail IntegrationRetryError.Stale,
+    }
+    let root = checkout.root_path.clone()
+    let .Some(git) = git_tool() else { fail IntegrationRetryError.Stale }
+    if !full_oid(check.pin_base) || !full_oid(check.pin_tip) {
+        fail IntegrationRetryError.Stale
+    }
+    let .Some(_) = commit_base(git, root.clone(), check.pin_base) else {
+        fail IntegrationRetryError.Stale
+    }
+    let branch = "refs/heads/sakti/blood-missions/${check.build_id}"
+    let expected: Option<str> = if check.pin_tip == check.pin_base {
+        .None
+    } else {
+        .Some(check.pin_tip.clone())
+    }
+    let .Some(current) = ref_tip(git, root, branch) else {
+        fail IntegrationRetryError.Stale
+    }
+    if current != expected {
+        fail IntegrationRetryError.Stale
+    }
+}
+
+priv fn retry_accept(
+    path: str,
+    mission: str,
+    attempt: str,
+    request_id: str,
+    expected: IntegrationRetryCheck,
+    ts_ms: u64,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, IntegrationRetryError } {
+    let db = open_delivery(path, true) ?? fail IntegrationRetryError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let _ = tx.exec(INTEGRATION_RETRY_SQLITE_SCHEMA)?
+        let lookup = retry_lookup_tx(mut tx, mission.clone(), attempt.clone(), request_id.clone())?
+        let check = match lookup {
+            .Replay => return false,
+            .Fresh(value) => value,
+        }
+        if !retry_check_same(check.clone(), expected.clone()) {
+            fail IntegrationRetryError.Stale
+        }
+        if check.layout == "multi" {
+            let updated = tx.exec_params(
+                "UPDATE blood_multi_slices
+                 SET error_code=NULL,updated_ms=?
+                 WHERE build_id=? AND slice_id=? AND attempt_id=?
+                   AND state='awaiting_integration' AND error_code=?",
+                [
+                    bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                    bsqlite.OwnedVal.text(check.build_id.clone()),
+                    bsqlite.OwnedVal.text(check.slice_id.clone()),
+                    bsqlite.OwnedVal.text(check.attempt_id.clone()),
+                    bsqlite.OwnedVal.text(check.failure.clone()),
+                ],
+            )?
+            if updated != 1 {
+                fail IntegrationRetryError.Stale
+            }
+        } else {
+            let updated = tx.exec_params(
+                "UPDATE blood_delivery_results
+                 SET phase='integrating',result=NULL
+                 WHERE build_id=? AND attempt_id=?
+                   AND phase='integration_blocked' AND mission_commit IS NULL",
+                [
+                    bsqlite.OwnedVal.text(check.build_id.clone()),
+                    bsqlite.OwnedVal.text(check.attempt_id.clone()),
+                ],
+            )?
+            if updated != 1 {
+                fail IntegrationRetryError.Stale
+            }
+        }
+        let inserted = tx.exec_params(
+            "INSERT INTO blood_integration_retries(
+                mission_id,request_id,build_id,slice_id,attempt_id,
+                project_id,layout,expected_tip,created_ms)
+             VALUES(?,?,?,?,?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(mission.clone()),
+                bsqlite.OwnedVal.text(request_id.clone()),
+                bsqlite.OwnedVal.text(check.build_id.clone()),
+                bsqlite.OwnedVal.text(check.slice_id.clone()),
+                bsqlite.OwnedVal.text(check.attempt_id.clone()),
+                bsqlite.OwnedVal.text(check.project_id.clone()),
+                bsqlite.OwnedVal.text(check.layout.clone()),
+                bsqlite.OwnedVal.text(check.pin_tip.clone()),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            ],
+        )?
+        if inserted != 1 {
+            fail IntegrationRetryError.Stale
+        }
+        true
+    })?
+}
+
+priv fn retry_check_same(left: IntegrationRetryCheck, right: IntegrationRetryCheck) -> bool {
+    left.layout == right.layout
+        && left.mission_id == right.mission_id
+        && left.build_id == right.build_id
+        && left.slice_id == right.slice_id
+        && left.attempt_id == right.attempt_id
+        && left.project_id == right.project_id
+        && left.base_commit == right.base_commit
+        && left.pin_base == right.pin_base
+        && left.pin_tip == right.pin_tip
+        && left.failure == right.failure
+        && left.revision == right.revision
+}
+
+priv fn retry_text(rows: bsqlite.RowSet, index: u64, column: u64) -> str fails { IntegrationRetryError } {
+    retry_optional_text(rows, index, column) ?? fail IntegrationRetryError.StoreUnavailable
+}
+
+priv fn retry_optional_text(rows: bsqlite.RowSet, index: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(index, column) else { return .None }
+    let .Some(text) = cell.as_str() else { return .None }
+    .Some(text.clone())
+}
+
+priv fn retry_optional_i64(rows: bsqlite.RowSet, index: u64, column: u64) -> Option<i64> {
+    let .Some(cell) = rows.cell(index, column) else { return .None }
+    let .Some(value) = cell.as_i64() else { return .None }
+    .Some(value)
+}

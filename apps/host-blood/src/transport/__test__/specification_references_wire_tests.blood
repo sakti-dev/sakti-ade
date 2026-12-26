@@ -1,0 +1,471 @@
+namespace host_blood
+
+// Reference wire verification over a disposable real Git fixture and SQLite
+// database prepared with the Host schema. Exercises revision-by-number,
+// immutable capture (Git pin and live worktree), preview, strict replay after
+// restart, cross-Project refusal and worktree containment.
+
+priv const RW_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const RW_PROJECT_A: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const RW_PROJECT_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const RW_PROJECT_C: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const RW_REQUEST_1: str = "22222222-2222-4222-8222-222222222222"
+priv const RW_REQUEST_2: str = "33333333-3333-4333-8333-333333333333"
+priv const RW_REQUEST_3: str = "44444444-4444-4444-8444-444444444444"
+priv const RW_REQUEST_4: str = "55555555-5555-4555-8555-555555555555"
+
+priv const RW_SCHEMA: str = """
+CREATE TABLE projects (
+    project_id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    common_dir TEXT UNIQUE NOT NULL
+);
+CREATE TABLE mission_approvals (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT UNIQUE NOT NULL,
+    proposal_id TEXT UNIQUE NOT NULL,
+    revision INTEGER NOT NULL,
+    conversation_id TEXT UNIQUE NOT NULL,
+    brief_json TEXT NOT NULL,
+    selection_json TEXT NOT NULL
+);
+CREATE TABLE mission_members (
+    mission_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    project_json TEXT NOT NULL,
+    PRIMARY KEY(mission_id, ordinal),
+    UNIQUE(mission_id, project_id)
+);
+CREATE TABLE mission_delivery_gate (
+    mission_id TEXT PRIMARY KEY NOT NULL,
+    spec_revision INTEGER NOT NULL,
+    approved_revision INTEGER,
+    build_id TEXT UNIQUE
+);
+CREATE TABLE specify_revisions(
+    mission_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    origin TEXT NOT NULL,
+    source_turn_id TEXT,
+    content TEXT NOT NULL,
+    PRIMARY KEY(mission_id, revision)
+);
+CREATE TABLE specify_revision_references (
+    mission_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    ordinal INTEGER NOT NULL,
+    reference_id TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    content TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    PRIMARY KEY (mission_id, revision, reference_id),
+    UNIQUE (mission_id, revision, ordinal)
+);
+CREATE TABLE specify_verification_check_snapshots(
+    mission_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    content BLOB NOT NULL,
+    PRIMARY KEY(mission_id,revision)
+);
+CREATE TABLE specify_operations(
+    request_id TEXT PRIMARY KEY NOT NULL,
+    mission_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    result_key TEXT NOT NULL
+);
+"""
+
+@derive(std.Json)
+priv struct RwErrorBody {
+    pub code: str,
+    pub reason: Option<str> = .None,
+    pub reference_id: Option<str> = .None,
+    pub specification: Option<host_blood.missions.specify.ReferenceSpecification> = .None,
+}
+
+@derive(std.Json)
+priv struct RwErrorReply {
+    pub status: u16,
+    pub body: RwErrorBody,
+}
+
+@derive(std.Json)
+priv struct RwRevisionReply {
+    pub status: u16,
+    pub body: host_blood.missions.specify.ReferenceRevision,
+}
+
+@derive(std.Json)
+priv struct RwPreviewReply {
+    pub status: u16,
+    pub body: host_blood.missions.specify.ReferencePreview,
+}
+
+@derive(std.Json)
+priv struct RwSaveReply {
+    pub status: u16,
+    pub body: host_blood.missions.specify.ReferencedSave,
+}
+
+priv fn rw_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index].clone())
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn rw_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index].clone())
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        _ => return "",
+    }
+    let text = out.stdout.clone()
+    if text.ends_with("\n") {
+        let end = text.len() - 1
+        return text[0..end].clone()
+    }
+    text
+}
+
+priv fn rw_init(root: str, doc: str, work: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(std.path.join(root.clone(), "docs"))?
+    rw_git(root.clone(), ["init", "--quiet", "--initial-branch=main"])?
+    rw_git(root.clone(), ["config", "user.name", "Sakti Fixture"])?
+    rw_git(root.clone(), ["config", "user.email", "sakti@example.invalid"])?
+    rw_git(root.clone(), ["config", "commit.gpgsign", "false"])?
+    std.sys.write_text(std.path.join(root.clone(), "docs/plan [v1].md"), doc)?
+    std.sys.write_text(std.path.join(root.clone(), "docs/work.md"), work)?
+    rw_git(root.clone(), ["add", "-A"])?
+    rw_git(root.clone(), ["commit", "--quiet", "-m", "first"])?
+    std.path.resolve(root) ?? root
+}
+
+priv fn rw_exec(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn rw_exec_plain(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn rw_count(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn rw_gate_approved(path: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT approved_revision FROM mission_delivery_gate WHERE mission_id='${RW_MISSION}'")?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    match cell.as_i64() {
+        .Some(value) => value,
+        .None => -1,
+    }
+}
+
+priv fn rw_seed(path: str, repo_a: str, repo_b: str, repo_c: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    rw_exec_plain(path, RW_SCHEMA)?
+    rw_exec(path, "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,'A',?,?)", [
+        bsqlite.OwnedVal.text(RW_PROJECT_A),
+        bsqlite.OwnedVal.text(repo_a.clone()),
+        bsqlite.OwnedVal.text(std.path.join(repo_a, ".git")),
+    ])?
+    rw_exec(path, "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,'B',?,?)", [
+        bsqlite.OwnedVal.text(RW_PROJECT_B),
+        bsqlite.OwnedVal.text(repo_b.clone()),
+        bsqlite.OwnedVal.text(std.path.join(repo_b, ".git")),
+    ])?
+    rw_exec(path, "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,'C',?,?)", [
+        bsqlite.OwnedVal.text(RW_PROJECT_C),
+        bsqlite.OwnedVal.text(repo_c.clone()),
+        bsqlite.OwnedVal.text(std.path.join(repo_c, ".git")),
+    ])?
+    rw_exec(path, "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?,'p-1',1,'conv-1','{}','{}')", [
+        bsqlite.OwnedVal.text(RW_MISSION),
+    ])?
+    rw_exec(path, "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,0,?,'{}')", [
+        bsqlite.OwnedVal.text(RW_MISSION),
+        bsqlite.OwnedVal.text(RW_PROJECT_A),
+    ])?
+    rw_exec(path, "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,1,?,'{}')", [
+        bsqlite.OwnedVal.text(RW_MISSION),
+        bsqlite.OwnedVal.text(RW_PROJECT_B),
+    ])?
+    let content = "{\"markdown\":\"Approved body\",\"projects\":[{\"project_id\":\"${RW_PROJECT_A}\",\"markdown\":\"Appendix\"}]}"
+    rw_exec(path, "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES(?,1,'user',NULL,?)", [
+        bsqlite.OwnedVal.text(RW_MISSION),
+        bsqlite.OwnedVal.text(content),
+    ])?
+    rw_exec(path, "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision) VALUES(?,1,1)", [
+        bsqlite.OwnedVal.text(RW_MISSION),
+    ])?
+}
+
+priv fn rw_ref_path_revision(n: str) -> str {
+    "/v1/missions/${RW_MISSION}/specification/revisions/${n}"
+}
+
+priv fn rw_ref_path_preview(n: str) -> str {
+    "/v1/missions/${RW_MISSION}/specification/revisions/${n}/references"
+}
+
+priv fn rw_ref_path_save() -> str {
+    "/v1/missions/${RW_MISSION}/specification/referenced-revision"
+}
+
+priv fn rw_draft(
+    request_id: str,
+    expected: u64,
+    references: Vec<host_blood.missions.specify.ReferenceSelection>,
+) -> host_blood.missions.specify.ReferenceDraft {
+    host_blood.missions.specify.ReferenceDraft {
+        request_id: request_id.clone(),
+        expected_revision: expected,
+        content: host_blood.missions.specify.ReferenceContent {
+            markdown: "Short summary.",
+            projects: [],
+            verification_check: .None,
+            deliverables: .None,
+        },
+        references: references.clone(),
+    }
+}
+
+priv fn rw_selection(
+    id: str,
+    source: host_blood.missions.specify.ReferenceSource,
+    purpose: host_blood.missions.specify.ReferencePurpose,
+    audience: Vec<str>,
+    input: host_blood.missions.specify.ReferenceInput,
+) -> host_blood.missions.specify.ReferenceSelection {
+    host_blood.missions.specify.ReferenceSelection {
+        id: id.clone(),
+        source: source.clone(),
+        purpose: purpose.clone(),
+        audience_project_ids: audience.clone(),
+        input: input.clone(),
+    }
+}
+
+test "reference wire: revision, preview, capture, replay after restart, and containment" {
+    provide { std.sys.SystemEnv } {
+        let host_path = std.sys.Env.var("PATH") ?? ""
+        provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+        std.sys.Env.Test.set("PATH", host_path.clone())
+        let dir = std.test.TempDir.with_prefix("specify-references-wire")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = dir.join("host.sqlite3")?
+        let repo_a = rw_init(dir.join("api")?, "Exact criteria.\r\nKeep tabs:\t✓\r\n", "Untracked desktop design.\n\n")?
+        let repo_b = rw_init(dir.join("desktop")?, "not selected\n", "desktop initial\n")?
+        let repo_c = rw_init(dir.join("foreign")?, "foreign\n", "foreign work\n")?
+        let pin_a = rw_git_text(repo_a.clone(), ["rev-parse", "HEAD"])
+        let pin_c = rw_git_text(repo_c.clone(), ["rev-parse", "HEAD"])
+        // Escape fixture: a symlinked directory and file under the Project root.
+        let outside = dir.join("outside")?
+        std.sys.Fs.make_dir_all(outside.clone())?
+        std.sys.write_text(std.path.join(outside.clone(), "outside.md"), "must not be read\n")?
+        std.sys.Fs.symlink(outside.clone(), std.path.join(repo_a.clone(), "escape"))?
+        std.sys.write_text(std.path.join(repo_a.clone(), ".env.local"), "SECRET=1\n")?
+        rw_seed(db.clone(), repo_a.clone(), repo_b.clone(), repo_c.clone())?
+        std.sys.Env.Test.set("SAKTI_BLOOD_PLAN_DB", db.clone())
+
+        // Revision-by-number starts from an approved disposable revision.
+        let revision_reply = specification_references_wire("GET", rw_ref_path_revision("1"), "") ?? assert false
+        let revision = std.json.decode<RwRevisionReply>(revision_reply)?
+        assert revision.status == 200
+        assert revision.body.mission_id == RW_MISSION
+        assert revision.body.revision == 1
+        assert revision.body.origin == "user"
+        assert revision.body.content.markdown == "Approved body"
+        assert revision.body.content.projects.len() == 1
+        assert revision.body.content.projects[0].markdown == "Appendix"
+
+        // Invalid revision spellings and missing revisions are refused.
+        let zero = std.json.decode<RwErrorReply>(specification_references_wire("GET", rw_ref_path_revision("0"), "") ?? assert false)?
+        assert zero.status == 400 && zero.body.code == "invalid_request"
+        let leading = std.json.decode<RwErrorReply>(specification_references_wire("GET", rw_ref_path_revision("01"), "") ?? assert false)?
+        assert leading.status == 400 && leading.body.code == "invalid_request"
+        let missing = std.json.decode<RwErrorReply>(specification_references_wire("GET", rw_ref_path_revision("2"), "") ?? assert false)?
+        assert missing.status == 404 && missing.body.code == "specification_not_found"
+        assert (specification_references_wire("POST", rw_ref_path_revision("1"), "") ?? assert false) == iroh_error(405, "method_not_allowed")
+
+        let empty_preview = std.json.decode<RwPreviewReply>(specification_references_wire("GET", rw_ref_path_preview("1"), "") ?? assert false)?
+        assert empty_preview.status == 200
+        assert empty_preview.body.references.len() == 0
+        assert empty_preview.body.verification_check_snapshot is .None
+
+        let criteria = rw_selection(
+            "z-api",
+            host_blood.missions.specify.ReferenceSource.Project { project_id: RW_PROJECT_A, path: "docs/plan [v1].md" },
+            host_blood.missions.specify.ReferencePurpose.AcceptanceCriteria,
+            [],
+            host_blood.missions.specify.ReferenceInput.Git { commit: pin_a.clone() },
+        )
+        let plan = rw_selection(
+            "a-plan",
+            host_blood.missions.specify.ReferenceSource.Project { project_id: RW_PROJECT_A, path: "docs/work.md" },
+            host_blood.missions.specify.ReferencePurpose.ImplementationPlan,
+            [RW_PROJECT_B],
+            host_blood.missions.specify.ReferenceInput.Worktree,
+        )
+        let shared = rw_selection(
+            "shared_1",
+            host_blood.missions.specify.ReferenceSource.Mission { name: "shared.md" },
+            host_blood.missions.specify.ReferencePurpose.Context,
+            [],
+            host_blood.missions.specify.ReferenceInput.Text { text: "  Shared context, no final newline" },
+        )
+        let draft = rw_draft(RW_REQUEST_1, 1, [criteria, plan, shared])
+        let save_reply = specification_references_wire("PUT", rw_ref_path_save(), std.json.encode(draft.clone())) ?? assert false
+        let saved = std.json.decode<RwSaveReply>(save_reply)?
+        assert saved.status == 201
+        assert saved.body.specification.revision == 2
+        assert saved.body.specification.content.markdown == "Short summary."
+        assert saved.body.references.len() == 3
+        assert saved.body.references[0].id == "z-api"
+        assert saved.body.references[0].text == "Exact criteria.\r\nKeep tabs:\t✓\r\n"
+        let git_pin = match saved.body.references[0].version { .Git { commit } => commit == pin_a, _ => false }
+        assert git_pin
+        assert saved.body.references[1].text == "Untracked desktop design.\n\n"
+        let work_hash = host_blood.missions.specify.reference_digest("Untracked desktop design.\n\n")
+        let snapshot_hash = match saved.body.references[1].version { .Snapshot { sha256 } => sha256 == work_hash, _ => false }
+        assert snapshot_hash
+        assert saved.body.references[2].text == "  Shared context, no final newline"
+        assert rw_gate_approved(db.clone())? == 1
+        assert rw_count(db.clone(), "SELECT count(*) FROM specify_revisions")? == 2
+        assert rw_count(db.clone(), "SELECT count(*) FROM specify_revision_references")? == 3
+
+        let preview_after = std.json.decode<RwPreviewReply>(specification_references_wire("GET", rw_ref_path_preview("2"), "") ?? assert false)?
+        assert preview_after.status == 200
+        assert std.json.encode(preview_after.body.references) == std.json.encode(saved.body.references)
+
+        // Later working-tree and commit edits do not change captured evidence.
+        std.sys.write_text(std.path.join(repo_a.clone(), "docs/work.md"), "dirty checkout after capture\n")?
+        rw_git(repo_a.clone(), ["add", "-A"])?
+        rw_git(repo_a.clone(), ["commit", "--quiet", "-m", "later commit"])?
+        assert rw_git_text(repo_a.clone(), ["rev-parse", "HEAD"]) != pin_a
+        let immutable_preview = std.json.decode<RwPreviewReply>(specification_references_wire("GET", rw_ref_path_preview("2"), "") ?? assert false)?
+        assert std.json.encode(immutable_preview.body.references) == std.json.encode(saved.body.references)
+        let immutable_revision = std.json.decode<RwRevisionReply>(specification_references_wire("GET", rw_ref_path_revision("2"), "") ?? assert false)?
+        assert immutable_revision.body.content.markdown == "Short summary."
+        let replay = std.json.decode<RwSaveReply>(specification_references_wire("PUT", rw_ref_path_save(), std.json.encode(draft.clone())) ?? assert false)?
+        assert replay.status == 200
+        assert std.json.encode(replay.body) == std.json.encode(saved.body)
+        assert rw_count(db.clone(), "SELECT count(*) FROM specify_revisions")? == 2
+
+        // Exact request id conflict and stale expected revision.
+        let changed = draft.clone()
+        changed.references[2].input = host_blood.missions.specify.ReferenceInput.Text { text: "changed" }
+        let conflict = std.json.decode<RwErrorReply>(specification_references_wire("PUT", rw_ref_path_save(), std.json.encode(changed.clone())) ?? assert false)?
+        assert conflict.status == 409 && conflict.body.code == "request_id_conflict"
+        let stale_draft = rw_draft(RW_REQUEST_2, 1, [])
+        let stale = std.json.decode<RwErrorReply>(specification_references_wire("PUT", rw_ref_path_save(), std.json.encode(stale_draft)) ?? assert false)?
+        assert stale.status == 409 && stale.body.code == "specification_conflict"
+        let .Some(spec) = stale.body.specification else { assert false; return }
+        assert spec.current is .Some(_)
+        let .Some(current) = spec.current else { assert false; return }
+        assert current.revision == 2
+        assert spec.approved_revision == .Some(1)
+
+        // Cross-Project source, foreign commit, and worktree escape are refused.
+        let foreign = rw_draft(RW_REQUEST_3, 2, [rw_selection(
+            "foreign",
+            host_blood.missions.specify.ReferenceSource.Project { project_id: RW_PROJECT_C, path: "docs/work.md" },
+            host_blood.missions.specify.ReferencePurpose.Context,
+            [],
+            host_blood.missions.specify.ReferenceInput.Worktree,
+        )])
+        let foreign_reply = std.json.decode<RwErrorReply>(specification_references_wire("PUT", rw_ref_path_save(), std.json.encode(foreign)) ?? assert false)?
+        assert foreign_reply.status == 400
+        assert foreign_reply.body.code == "invalid_request"
+        assert foreign_reply.body.reason == .Some("reference_invalid_or_unreadable")
+        assert foreign_reply.body.reference_id == .Some("foreign")
+
+        let foreign_commit = rw_draft(RW_REQUEST_4, 2, [rw_selection(
+            "foreign-commit",
+            host_blood.missions.specify.ReferenceSource.Project { project_id: RW_PROJECT_A, path: "docs/plan [v1].md" },
+            host_blood.missions.specify.ReferencePurpose.Context,
+            [],
+            host_blood.missions.specify.ReferenceInput.Git { commit: pin_c.clone() },
+        )])
+        let foreign_commit_reply = std.json.decode<RwErrorReply>(specification_references_wire("PUT", rw_ref_path_save(), std.json.encode(foreign_commit)) ?? assert false)?
+        assert foreign_commit_reply.status == 400
+        assert foreign_commit_reply.body.reference_id == .Some("foreign-commit")
+
+        let escape = rw_draft(RW_REQUEST_4, 2, [rw_selection(
+            "escape",
+            host_blood.missions.specify.ReferenceSource.Project { project_id: RW_PROJECT_A, path: "escape/outside.md" },
+            host_blood.missions.specify.ReferencePurpose.Context,
+            [],
+            host_blood.missions.specify.ReferenceInput.Worktree,
+        )])
+        let escape_reply = std.json.decode<RwErrorReply>(specification_references_wire("PUT", rw_ref_path_save(), std.json.encode(escape)) ?? assert false)?
+        assert escape_reply.status == 400
+        assert escape_reply.body.reference_id == .Some("escape")
+
+        let sensitive = rw_draft(RW_REQUEST_4, 2, [rw_selection(
+            "sensitive",
+            host_blood.missions.specify.ReferenceSource.Project { project_id: RW_PROJECT_A, path: ".env.local" },
+            host_blood.missions.specify.ReferencePurpose.Context,
+            [],
+            host_blood.missions.specify.ReferenceInput.Worktree,
+        )])
+        let sensitive_reply = std.json.decode<RwErrorReply>(specification_references_wire("PUT", rw_ref_path_save(), std.json.encode(sensitive)) ?? assert false)?
+        assert sensitive_reply.status == 400
+        assert sensitive_reply.body.reason == .Some("reference_invalid_or_unreadable")
+
+        // A later referenced save clears its own revision only; old revisions stay.
+        let cleared = std.json.decode<RwSaveReply>(specification_references_wire("PUT", rw_ref_path_save(), std.json.encode(rw_draft(RW_REQUEST_2, 2, []))) ?? assert false)?
+        assert cleared.status == 201
+        assert cleared.body.specification.revision == 3
+        assert cleared.body.references.len() == 0
+        let cleared_preview = std.json.decode<RwPreviewReply>(specification_references_wire("GET", rw_ref_path_preview("3"), "") ?? assert false)?
+        assert cleared_preview.body.references.len() == 0
+        let old_preview = std.json.decode<RwPreviewReply>(specification_references_wire("GET", rw_ref_path_preview("2"), "") ?? assert false)?
+        assert std.json.encode(old_preview.body.references) == std.json.encode(saved.body.references)
+
+        // Replay and preview after restart read only SQLite, even without the repos.
+        std.sys.Fs.remove_tree(repo_a.clone())?
+        std.sys.Fs.remove_tree(repo_b.clone())?
+        std.sys.Fs.remove_tree(repo_c.clone())?
+        let after_restart = std.json.decode<RwPreviewReply>(specification_references_wire("GET", rw_ref_path_preview("2"), "") ?? assert false)?
+        assert std.json.encode(after_restart.body.references) == std.json.encode(saved.body.references)
+        let replay_after_restart = std.json.decode<RwSaveReply>(specification_references_wire("PUT", rw_ref_path_save(), std.json.encode(draft.clone())) ?? assert false)?
+        assert replay_after_restart.status == 200
+        assert std.json.encode(replay_after_restart.body) == std.json.encode(saved.body)
+        assert rw_count(db.clone(), "SELECT count(*) FROM specify_revisions")? == 3
+
+        std.sys.Env.Test.unset("SAKTI_BLOOD_PLAN_DB")
+        }
+    }
+}

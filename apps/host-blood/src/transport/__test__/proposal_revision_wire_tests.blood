@@ -1,0 +1,437 @@
+namespace host_blood
+
+// Full proposal create and revision at the Iroh route seam. The revision
+// checks start with PUT on a durable proposal and cover the current proposal,
+// exact replay, changed-payload replay, and stale revision. The create check
+// also verifies the narrow create route remains unowned here.
+
+priv const WR_PLAN_TURN: str = "11111111-1111-4111-8111-111111111111"
+priv const WR_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const WR_PROPOSAL: str = "55555555-5555-4555-8555-555555555555"
+priv const WR_REVISE_REQUEST: str = "33333333-3333-4333-8333-333333333333"
+priv const WR_OTHER_REQUEST: str = "44444444-4444-4444-8444-444444444444"
+priv const WR_CREATE_REQUEST: str = "22222222-2222-4222-8222-222222222222"
+
+priv const WR_HOST_SCHEMA: str = """
+CREATE TABLE projects (
+    project_id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    common_dir TEXT UNIQUE NOT NULL
+);
+CREATE TABLE plan_turns (
+    sequence INTEGER PRIMARY KEY,
+    request_id TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL,
+    user_text TEXT NOT NULL,
+    assistant_text TEXT NOT NULL DEFAULT '',
+    error_code TEXT,
+    error_project_id TEXT REFERENCES projects(project_id)
+);
+CREATE TABLE plan_index_failures(
+    request_id TEXT PRIMARY KEY NOT NULL REFERENCES plan_turns(request_id)
+);
+CREATE TABLE explorations (
+    exploration_id TEXT PRIMARY KEY NOT NULL,
+    request_id TEXT NOT NULL UNIQUE REFERENCES plan_turns(request_id),
+    status TEXT NOT NULL,
+    findings_text TEXT NOT NULL DEFAULT '',
+    error_code TEXT,
+    error_project_id TEXT REFERENCES projects(project_id)
+);
+CREATE TABLE exploration_projects (
+    exploration_id TEXT NOT NULL REFERENCES explorations(exploration_id),
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    name TEXT NOT NULL,
+    commit_id TEXT,
+    PRIMARY KEY (exploration_id, project_id)
+);
+CREATE TABLE plan_answer_selections (
+    request_id TEXT PRIMARY KEY NOT NULL REFERENCES plan_turns(request_id),
+    selection_json TEXT NOT NULL CHECK(json_valid(selection_json) AND json_type(selection_json)='object'),
+    configured INTEGER NOT NULL CHECK(configured IN (0,1)),
+    explicit INTEGER NOT NULL DEFAULT 0 CHECK(explicit IN (0,1))
+);
+CREATE TABLE chat_stream_events(
+    scope TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    turn TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    envelope TEXT NOT NULL,
+    PRIMARY KEY(scope,conversation,seq)
+);
+"""
+
+@derive(std.Json)
+priv struct WrReviseEnvelope {
+    pub method: str,
+    pub path: str,
+    pub body: host_blood.missions.approval.ReviseMissionProposal,
+}
+
+@derive(std.Json)
+priv struct WrCreateEnvelope {
+    pub method: str,
+    pub path: str,
+    pub body: host_blood.missions.approval.CreateMissionProposal,
+}
+
+@derive(std.Json)
+priv struct WrNarrowEnvelope {
+    pub method: str,
+    pub path: str,
+    pub body: WrNarrowBody,
+}
+
+@derive(std.Json)
+priv struct WrNarrowBody {
+    pub request_id: str,
+    pub plan_request_id: str,
+    pub title: str,
+    pub markdown: str,
+    pub project_ids: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct WrErrorBody {
+    pub code: str,
+}
+
+@derive(std.Json)
+priv struct WrErrorReply {
+    pub status: u16,
+    pub body: WrErrorBody,
+}
+
+@derive(std.Json)
+priv struct WrProposalReply {
+    pub status: u16,
+    pub body: host_blood.missions.approval.MissionProposal,
+}
+
+@derive(std.Json)
+priv struct WrConflictReply {
+    pub status: u16,
+    pub body: host_blood.missions.approval.ProposalConflict,
+}
+
+priv fn wr_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn wr_exec_params(path: str, sql: str, args: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, args)?
+}
+
+priv fn wr_count(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn wr_identity(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+}
+
+priv fn wr_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    wr_identity(mut cmd)
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index])
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn wr_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    wr_identity(mut cmd)
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index])
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "failed",
+        std.sys.Nonzero { .. } => return "failed",
+    }
+    let text = out.stdout.clone()
+    if text.ends_with("\n") {
+        let end = text.len() - 1
+        return text[0..end].clone()
+    }
+    text
+}
+
+priv fn wr_fixture(path: str, repo: str) needs {
+    std.sys.Fs, std.sys.Process,
+} fails {
+    bsqlite.Error, std.sys.IoError, std.sys.Nonzero, host_blood.plan.StoreError,
+} {
+    wr_exec(path, WR_HOST_SCHEMA)?
+    wr_exec(path, host_blood.plan.PLAN_SQLITE_SCHEMA)?
+    wr_exec(path, host_blood.missions.approval.MISSION_APPROVAL_SQLITE_SCHEMA)?
+    std.sys.Fs.make_dir_all(repo)?
+    wr_git(repo, ["init", "--quiet", "--initial-branch=main"])?
+    wr_git(repo, ["config", "user.name", "Sakti Fixture"])?
+    wr_git(repo, ["config", "user.email", "sakti@example.invalid"])?
+    wr_git(repo, ["config", "commit.gpgsign", "false"])?
+    std.sys.write_text(std.path.join(repo, "README.md"), "fixture\n")?
+    wr_git(repo, ["add", "-A"])?
+    wr_git(repo, ["commit", "--quiet", "-m", "fixture"])?
+    let root = std.path.resolve(repo) ?? repo.clone()
+    let common = std.path.join(root.clone(), ".git")
+    wr_exec_params(
+        path,
+        "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(WR_PROJECT),
+            bsqlite.OwnedVal.text("Fixture Repo"),
+            bsqlite.OwnedVal.text(root),
+            bsqlite.OwnedVal.text(common),
+        ],
+    )?
+    provide { host_blood.plan.Store.Sqlite(path) } {
+        let submission = host_blood.plan.Submission {
+            request_id: WR_PLAN_TURN,
+            text: "Plan the fixture",
+            project_ids: [WR_PROJECT],
+            agent_selection: .Some(host_blood.agents.managed_default()),
+        }
+        let scope: Vec<host_blood.plan.ProjectScope> = [
+            host_blood.plan.ProjectScope { project_id: WR_PROJECT, name: "Fixture Repo", commit: .None },
+        ]
+        let _ = host_blood.plan.Store.accept(
+            submission,
+            scope,
+            host_blood.agents.managed_default(),
+            100,
+        )?
+        host_blood.plan.Store.finish(WR_PLAN_TURN, .Completed, 200)?
+    }
+}
+
+priv fn wr_input(title: str) -> host_blood.missions.approval.ProposalInput {
+    host_blood.missions.approval.ProposalInput {
+        brief: host_blood.missions.approval.ProposalBriefInput {
+            title: title.clone(),
+            objective: "Deliver the reviewed fixture change.",
+            constraints: ["Stay inside the fixture."],
+            acceptance_criteria: ["The fixture check passes."],
+            exploration_ids: [],
+            explore_worker_ids: [],
+        },
+        projects: [
+            host_blood.missions.approval.ProposalProjectInput {
+                project_id: WR_PROJECT,
+                base_branch: "refs/heads/main",
+            },
+        ],
+        leader_selection: .None,
+    }
+}
+
+priv fn wr_enable(path: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("SAKTI_BLOOD_PLAN_DB", path)
+    std.sys.Env.Test.unset("SAKTI_BLOOD_VIBE_BIN")
+    std.sys.Env.Test.unset("SAKTI_BLOOD_VIBE_CWD")
+}
+
+priv fn wr_disable() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.unset("SAKTI_BLOOD_PLAN_DB")
+    std.sys.Env.Test.unset("SAKTI_BLOOD_VIBE_BIN")
+    std.sys.Env.Test.unset("SAKTI_BLOOD_VIBE_CWD")
+}
+
+test "proposal revision route serves PUT body replay conflict and stale against one durable proposal" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live,
+        std.sys.SystemProcess, std.sys.Random.Live,
+    } {
+        let shell_path = provide { std.sys.Env.Snapshot } { std.sys.Env.var("PATH") ?? "" }
+        std.sys.Env.Test.set("PATH", shell_path)
+        let dir = std.test.TempDir.with_prefix("proposal-revision-wire")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let repo = dir.join("repo")?
+        let _ = wr_fixture(path, repo.clone())?
+        let base1 = wr_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        wr_git(repo.clone(), ["commit", "--allow-empty", "-qm", "second"])?
+        let base2 = wr_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        let draft = host_blood.missions.approval.MissionProposal {
+            proposal_id: WR_PROPOSAL,
+            origin_request_id: WR_PLAN_TURN,
+            revision: 1,
+            status: "draft",
+            brief: host_blood.missions.approval.MissionBrief {
+                title: "Before",
+                objective: "Objective",
+                constraints: ["Constraint"],
+                acceptance_criteria: ["Check"],
+                exploration_ids: [],
+                explore_worker_ids: [],
+            },
+            projects: [
+                host_blood.missions.approval.ProposalProject {
+                    project_id: WR_PROJECT,
+                    name: "repo",
+                    base_branch: "refs/heads/main",
+                    base_commit: base1.clone(),
+                },
+            ],
+            leader_selection: .None,
+            mission_id: .None,
+        }
+        wr_exec_params(
+            path,
+            "INSERT INTO mission_proposals(proposal_id,origin_id,current_revision) VALUES(?,?,1)",
+            [bsqlite.OwnedVal.text(WR_PROPOSAL), bsqlite.OwnedVal.text(WR_PLAN_TURN)],
+        )?
+        wr_exec_params(
+            path,
+            "INSERT INTO mission_revisions(proposal_id,revision,draft_json,evidence_json) VALUES(?,1,?,'[]')",
+            [
+                bsqlite.OwnedVal.text(WR_PROPOSAL),
+                bsqlite.OwnedVal.text(std.json.encode(draft)),
+            ],
+        )?
+        wr_enable(path)
+        let route = IrohRoute {
+            method: "PUT",
+            path: "/v1/mission-proposals/${WR_PROPOSAL}",
+        }
+        let revision = host_blood.missions.approval.ReviseMissionProposal {
+            request_id: WR_REVISE_REQUEST,
+            expected_revision: 1,
+            input: wr_input("After"),
+        }
+        let envelope = std.json.encode(WrReviseEnvelope {
+            method: "PUT",
+            path: "/v1/mission-proposals/${WR_PROPOSAL}",
+            body: revision.clone(),
+        })
+        let raw = proposal_revision_route(route.clone(), envelope.clone()) ?? assert false
+        let updated = std.json.decode<WrProposalReply>(raw) ?? assert false
+        assert updated.status == 200
+        assert updated.body.revision == 2
+        assert updated.body.brief.title == "After"
+        assert updated.body.projects[0].base_commit == base2
+        assert wr_count(path, "SELECT count(*) FROM mission_revisions")? == 2
+
+        let get_route = IrohRoute {
+            method: "GET",
+            path: "/v1/mission-proposals/${WR_PROPOSAL}",
+        }
+        let current_raw = proposal_revision_route(get_route, "{}") ?? assert false
+        let current = std.json.decode<WrProposalReply>(current_raw) ?? assert false
+        assert current.status == 200
+        assert std.json.encode(current.body) == std.json.encode(updated.body)
+
+        wr_git(repo.clone(), ["commit", "--allow-empty", "-qm", "third"])?
+        let replayed_raw = proposal_revision_route(route.clone(), envelope.clone()) ?? assert false
+        let replayed = std.json.decode<WrProposalReply>(replayed_raw) ?? assert false
+        assert replayed.status == 200
+        assert std.json.encode(replayed.body) == std.json.encode(updated.body)
+        assert wr_count(path, "SELECT count(*) FROM mission_revisions")? == 2
+
+        let changed_envelope = std.json.encode(WrReviseEnvelope {
+            method: "PUT",
+            path: "/v1/mission-proposals/${WR_PROPOSAL}",
+            body: host_blood.missions.approval.ReviseMissionProposal {
+                request_id: WR_REVISE_REQUEST,
+                expected_revision: 1,
+                input: wr_input("Changed payload"),
+            },
+        })
+        let changed_raw = proposal_revision_route(route.clone(), changed_envelope) ?? assert false
+        let changed = std.json.decode<WrErrorReply>(changed_raw) ?? assert false
+        assert changed.status == 409
+        assert changed.body.code == "request_id_conflict"
+        assert wr_count(path, "SELECT count(*) FROM mission_revisions")? == 2
+
+        let stale_envelope = std.json.encode(WrReviseEnvelope {
+            method: "PUT",
+            path: "/v1/mission-proposals/${WR_PROPOSAL}",
+            body: host_blood.missions.approval.ReviseMissionProposal {
+                request_id: WR_OTHER_REQUEST,
+                expected_revision: 1,
+                input: wr_input("Stale update"),
+            },
+        })
+        let stale_raw = proposal_revision_route(route, stale_envelope) ?? assert false
+        let stale = std.json.decode<WrConflictReply>(stale_raw) ?? assert false
+        assert stale.status == 409
+        assert stale.body.code == "stale_revision"
+        assert stale.body.proposal.revision == 2
+        assert stale.body.proposal.projects[0].base_commit == base2
+        assert stale.body.changed_projects.is_empty()
+        assert wr_count(path, "SELECT count(*) FROM mission_revisions")? == 2
+        wr_disable()
+    }
+}
+
+test "proposal create route accepts full input and leaves the narrow create route unowned" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live,
+        std.sys.SystemProcess, std.sys.Random.Live,
+    } {
+        let shell_path = provide { std.sys.Env.Snapshot } { std.sys.Env.var("PATH") ?? "" }
+        std.sys.Env.Test.set("PATH", shell_path)
+        let dir = std.test.TempDir.with_prefix("proposal-create-wire")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        let repo = dir.join("repo")?
+        let _ = wr_fixture(path, repo.clone())?
+        let base = wr_git_text(repo, ["rev-parse", "HEAD"])
+        wr_enable(path)
+        let route = IrohRoute {
+            method: "POST",
+            path: "/v1/mission-proposals",
+        }
+        let envelope = std.json.encode(WrCreateEnvelope {
+            method: "POST",
+            path: "/v1/mission-proposals",
+            body: host_blood.missions.approval.CreateMissionProposal {
+                request_id: WR_CREATE_REQUEST,
+                origin_request_id: WR_PLAN_TURN,
+                input: wr_input("Created"),
+            },
+        })
+        let created_raw = proposal_revision_route(route.clone(), envelope.clone()) ?? assert false
+        let created = std.json.decode<WrProposalReply>(created_raw) ?? assert false
+        assert created.status == 201
+        assert created.body.revision == 1
+        assert created.body.projects[0].base_commit == base
+        let replayed_raw = proposal_revision_route(route.clone(), envelope) ?? assert false
+        let replayed = std.json.decode<WrProposalReply>(replayed_raw) ?? assert false
+        assert replayed.status == 200
+        assert std.json.encode(replayed.body) == std.json.encode(created.body)
+        assert wr_count(path, "SELECT count(*) FROM mission_proposals")? == 1
+        assert wr_count(path, "SELECT count(*) FROM mission_revisions")? == 1
+
+        let narrow = std.json.encode(WrNarrowEnvelope {
+            method: "POST",
+            path: "/v1/mission-proposals",
+            body: WrNarrowBody {
+                request_id: WR_OTHER_REQUEST,
+                plan_request_id: WR_PLAN_TURN,
+                title: "Narrow",
+                markdown: "Narrow body",
+                project_ids: [WR_PROJECT],
+            },
+        })
+        assert proposal_revision_route(route, narrow) is .None
+        wr_disable()
+    }
+}
