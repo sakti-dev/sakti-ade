@@ -1,0 +1,715 @@
+namespace host_blood.toolkits.scripts
+
+priv const MT_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const MT_MISSION_B: str = "22222222-2222-4222-8222-222222222222"
+priv const MT_ATTEMPT: str = "33333333-3333-4333-8333-333333333333"
+priv const MT_ATTEMPT_B: str = "44444444-4444-4444-8444-444444444444"
+priv const MT_PROJECT_A: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const MT_PROJECT_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const MT_MANIFEST: str = r#"{"scripts":{"test":"echo test","build":"echo build"}}"#
+
+priv struct MtCalls {
+    pub auth_calls: u64,
+    pub workspace_calls: Vec<str>,
+    pub discovery_calls: Vec<str>,
+    pub starts: Vec<str>,
+    pub stops: Vec<str>,
+}
+
+priv fn mt_calls() -> std.sync.Shared<std.sync.Mutex<MtCalls>> {
+    std.sync.Shared.new_mutex(MtCalls {
+        auth_calls: 0u64,
+        workspace_calls: [],
+        discovery_calls: [],
+        starts: [],
+        stops: [],
+    })
+}
+
+priv fn mt_auth_calls(cell: std.sync.Shared<std.sync.Mutex<MtCalls>>) -> u64 {
+    std.sync.Shared.with_mutex(cell) { state => state.auth_calls }
+}
+
+priv fn mt_workspace_calls(cell: std.sync.Shared<std.sync.Mutex<MtCalls>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(cell) { state => state.workspace_calls.clone() }
+}
+
+priv fn mt_discovery_calls(cell: std.sync.Shared<std.sync.Mutex<MtCalls>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(cell) { state => state.discovery_calls.clone() }
+}
+
+priv fn mt_starts(cell: std.sync.Shared<std.sync.Mutex<MtCalls>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(cell) { state => state.starts.clone() }
+}
+
+priv struct AuthConfig {
+    pub mission_id: str,
+    pub attempt_id: str,
+    pub role: host_blood.toolkits.codemode.ToolkitRole,
+    pub project_ids: Vec<str>,
+    pub generation: Option<u64>,
+    pub allow_script_control: bool,
+    pub fail_first: Option<host_blood.toolkits.codemode.ToolkitError>,
+    pub fail_second: Option<host_blood.toolkits.codemode.ToolkitError>,
+    pub bump_after_first: bool,
+}
+
+priv fn mt_auth_scope(mission_id: str, attempt_id: str, project_id: str, generation: u64) -> AuthConfig {
+    AuthConfig {
+        mission_id: mission_id.clone(),
+        attempt_id: attempt_id.clone(),
+        role: .Worker,
+        project_ids: [project_id.clone()],
+        generation: .Some(generation),
+        allow_script_control: true,
+        fail_first: .None,
+        fail_second: .None,
+        bump_after_first: false,
+    }
+}
+
+priv fn mt_auth(project_id: str, generation: u64) -> AuthConfig {
+    mt_auth_scope(MT_MISSION, MT_ATTEMPT, project_id, generation)
+}
+
+priv fn mt_binding(
+    cfg: AuthConfig,
+    call_index: u64,
+) -> Result<host_blood.toolkits.codemode.ToolkitBinding, host_blood.toolkits.codemode.ToolkitError> {
+    let failure = if call_index == 0u64 { cfg.fail_first } else { cfg.fail_second }
+    match failure {
+        .Some(error) => return .Err(error),
+        .None => (),
+    }
+    let generation: Option<u64> = match cfg.generation {
+        .Some(value) => if call_index > 0u64 && cfg.bump_after_first {
+            .Some(value + 1u64)
+        } else {
+            .Some(value)
+        },
+        .None => .None,
+    }
+    .Ok(host_blood.toolkits.codemode.ToolkitBinding {
+        scope: host_blood.toolkits.codemode.RunScope {
+            mission_id: cfg.mission_id.clone(),
+            attempt_id: cfg.attempt_id.clone(),
+        },
+        role: cfg.role,
+        project_ids: cfg.project_ids.clone(),
+        generation: generation,
+        allow_script_control: cfg.allow_script_control,
+        allow_skills: false,
+    })
+}
+
+priv layer MtAuthority(
+    cfg: AuthConfig,
+    cell: view std.sync.Shared<std.sync.Mutex<MtCalls>>,
+): host_blood.toolkits.codemode.ToolkitAuthority {
+    fn binding(
+        scope: host_blood.toolkits.codemode.RunScope,
+    ) -> host_blood.toolkits.codemode.ToolkitBinding fails {
+        host_blood.toolkits.codemode.ToolkitError,
+    } {
+        let index = std.sync.Shared.with_mutex(cell) { mut state =>
+            let current = state.auth_calls
+            state.auth_calls = current + 1u64
+            current
+        }
+        let loaded = mt_binding(cfg, index)
+        match loaded {
+            .Ok(binding) => {
+                if binding.scope.mission_id != scope.mission_id
+                    || binding.scope.attempt_id != scope.attempt_id {
+                    fail host_blood.toolkits.codemode.ToolkitError.WrongScope
+                }
+                binding
+            },
+            .Err(error) => fail error,
+        }
+    }
+}
+
+priv struct WorkspaceConfig {
+    pub project_id: str,
+    pub member_project_id: str,
+    pub tree: Option<host_blood.toolkits.workspace.ViewRoot>,
+    pub fail: Option<ScriptError>,
+}
+
+priv fn mt_workspace(
+    project_id: str,
+    tree: Option<host_blood.toolkits.workspace.ViewRoot>,
+) -> WorkspaceConfig {
+    WorkspaceConfig {
+        project_id: project_id.clone(),
+        member_project_id: project_id.clone(),
+        tree: tree.clone(),
+        fail: .None,
+    }
+}
+
+priv layer MtWorkspace(
+    cfg: WorkspaceConfig,
+    cell: view std.sync.Shared<std.sync.Mutex<MtCalls>>,
+): ScriptWorkspace {
+    fn member(
+        scope: host_blood.toolkits.codemode.RunScope,
+        project_id: str,
+    ) -> host_blood.toolkits.workspace.WorkspaceMember fails { ScriptError } {
+        let _ = scope.mission_id
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.workspace_calls.push(project_id.clone())
+        }
+        match cfg.fail {
+            .Some(error) => fail error,
+            .None => (),
+        }
+        if project_id != cfg.project_id {
+            fail ScriptError.WorktreeNotReady
+        }
+        host_blood.toolkits.workspace.WorkspaceMember {
+            project_id: cfg.member_project_id.clone(),
+            name: "API",
+            status: "ready",
+            tree: cfg.tree.clone(),
+        }
+    }
+}
+
+priv struct DiscoveryConfig {
+    pub project_id: str,
+    pub script_names: Vec<str>,
+    pub tree: Option<host_blood.toolkits.workspace.ViewRoot>,
+    pub resolved_id: Option<str>,
+    pub fail_catalog: Option<ScriptError>,
+    pub fail_resolve: Option<ScriptError>,
+}
+
+priv fn mt_discovery(
+    project_id: str,
+    script_names: Vec<str>,
+    tree: Option<host_blood.toolkits.workspace.ViewRoot>,
+) -> DiscoveryConfig {
+    DiscoveryConfig {
+        project_id: project_id.clone(),
+        script_names: script_names.clone(),
+        tree: tree.clone(),
+        resolved_id: .None,
+        fail_catalog: .None,
+        fail_resolve: .None,
+    }
+}
+
+priv layer MtDiscovery(
+    cfg: DiscoveryConfig,
+    cell: view std.sync.Shared<std.sync.Mutex<MtCalls>>,
+): ScriptDiscovery {
+    fn catalog(
+        member: host_blood.toolkits.workspace.WorkspaceMember,
+    ) -> ScriptCatalog fails { ScriptError } {
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.discovery_calls.push("catalog")
+        }
+        match cfg.fail_catalog {
+            .Some(error) => fail error,
+            .None => (),
+        }
+        let scripts: Vec<Script> = []
+        for name in cfg.script_names.view_of() {
+            let id: str = "${cfg.project_id}:${name}"
+            let command: str = "npm run ${name}"
+            scripts.push(Script { id: id, name: name.clone(), command: command })
+        }
+        let catalog = ScriptCatalog {
+            id: cfg.project_id.clone(),
+            name: member.name.clone(),
+            notice: .None,
+            scripts: scripts,
+            splits: [],
+        }
+        if catalog.scripts.is_empty() {
+            catalog.notice = .Some("No package scripts in this Project.")
+        }
+        catalog
+    }
+
+    fn resolve(
+        member: host_blood.toolkits.workspace.WorkspaceMember,
+        script_id: str,
+    ) -> RunnableScript fails { ScriptError } {
+        let _ = member.project_id
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.discovery_calls.push("resolve:${script_id}")
+        }
+        match cfg.fail_resolve {
+            .Some(error) => fail error,
+            .None => (),
+        }
+        let .Some(tree) = cfg.tree.clone() else { fail ScriptError.WorktreeNotReady }
+        if tree.commit.is_some() {
+            fail ScriptError.WorktreeNotReady
+        }
+        let found_name: Option<str> = .None
+        for candidate in cfg.script_names.view_of() {
+            if script_id == "${cfg.project_id}:${candidate}" {
+                found_name = .Some(candidate.clone())
+            }
+        }
+        let .Some(name) = found_name else { fail ScriptError.UnknownScript }
+        let id: str = match cfg.resolved_id.clone() {
+            .Some(value) => value,
+            .None => script_id.clone(),
+        }
+        let command: str = "npm run ${name}"
+        RunnableScript {
+            manager: .Npm,
+            tree: tree,
+            script: Script { id: id, name: name.clone(), command: command },
+        }
+    }
+}
+
+priv layer MtRead(manifest: Option<str>): host_blood.toolkits.workspace.WorkspaceRead {
+    fn files(
+        tree: host_blood.toolkits.workspace.ViewRoot,
+    ) -> host_blood.toolkits.workspace.FileListing fails { host_blood.toolkits.workspace.ViewError } {
+        let _ = tree.root
+        let paths: Vec<str> = ["package.json"]
+        host_blood.toolkits.workspace.FileListing { paths: paths, incomplete: false }
+    }
+
+    fn preview(
+        tree: host_blood.toolkits.workspace.ViewRoot,
+        path: str,
+    ) -> host_blood.toolkits.workspace.FilePreview fails { host_blood.toolkits.workspace.ViewError } {
+        let _ = tree.root
+        if path != "package.json" {
+            fail host_blood.toolkits.workspace.ViewError.FileUnreadable
+        }
+        match manifest.clone() {
+            .Some(source) => host_blood.toolkits.workspace.FilePreview { source: source },
+            .None => fail host_blood.toolkits.workspace.ViewError.FileUnreadable,
+        }
+    }
+
+    fn changes(
+        tree: host_blood.toolkits.workspace.ViewRoot,
+    ) -> host_blood.toolkits.workspace.GitChanges fails { host_blood.toolkits.workspace.ViewError } {
+        let _ = tree.root
+        fail host_blood.toolkits.workspace.ViewError.CheckoutUnavailable
+    }
+}
+
+priv layer MtProcess(
+    cell: view std.sync.Shared<std.sync.Mutex<MtCalls>>,
+): ScriptProcess {
+    fn start(run_id: str, command: RunnableScript) -> ProcessSnapshot fails { ScriptError } {
+        let _ = command.script.id
+        std.sync.Shared.with_mutex(cell) { mut state => state.starts.push(run_id.clone()) }
+        ProcessSnapshot { state: .Running, exit_code: .None, output: "fake-launch" }
+    }
+
+    fn poll(run_id: str) -> Option<ProcessSnapshot> fails { ScriptError } {
+        let _ = run_id
+        .Some(ProcessSnapshot { state: .Running, exit_code: .None, output: "fake-launch" })
+    }
+
+    fn stop(run_id: str) -> ProcessSnapshot fails { ScriptError } {
+        std.sync.Shared.with_mutex(cell) { mut state => state.stops.push(run_id.clone()) }
+        ProcessSnapshot { state: .Stopped, exit_code: .None, output: "fake-stop" }
+    }
+}
+
+priv fn mt_tree() -> host_blood.toolkits.workspace.ViewRoot {
+    host_blood.toolkits.workspace.ViewRoot {
+        root: "/fixture/attempt",
+        common_dir: "/fixture/attempt/.git",
+    }
+}
+
+priv fn mt_scope(mission_id: str, attempt_id: str) -> host_blood.toolkits.codemode.RunScope {
+    host_blood.toolkits.codemode.RunScope {
+        mission_id: mission_id.clone(),
+        attempt_id: attempt_id.clone(),
+    }
+}
+
+priv fn mt_schema(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SCRIPT_RUN_SQLITE_SCHEMA)?
+}
+
+priv fn mt_invoke(
+    scope: host_blood.toolkits.codemode.RunScope,
+    auth: AuthConfig,
+    workspace: WorkspaceConfig,
+    manifest: Option<str>,
+    cell: std.sync.Shared<std.sync.Mutex<MtCalls>>,
+    path: str,
+    args_json: str,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    provide {
+        MtAuthority(auth.clone(), cell),
+        MtWorkspace(workspace.clone(), cell),
+        MtRead(manifest.clone()),
+        ScriptDiscovery.Manifest,
+        MtProcess(cell),
+        ScriptRuns.Sqlite(path.clone()),
+    } {
+        manage_script(scope, args_json)
+    }
+}
+
+priv fn mt_invoke_discovery(
+    scope: host_blood.toolkits.codemode.RunScope,
+    auth: AuthConfig,
+    workspace: WorkspaceConfig,
+    discovery: DiscoveryConfig,
+    cell: std.sync.Shared<std.sync.Mutex<MtCalls>>,
+    path: str,
+    args_json: str,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    provide {
+        MtAuthority(auth.clone(), cell),
+        MtWorkspace(workspace.clone(), cell),
+        MtDiscovery(discovery.clone(), cell),
+        MtProcess(cell),
+        ScriptRuns.Sqlite(path.clone()),
+    } {
+        manage_script(scope, args_json)
+    }
+}
+
+test "manage_script fake launch uses manifest rules and isolates UI run scopes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("manage-script-launch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        mt_schema(path)?
+        let cell = mt_calls()
+        defer std.sync.Shared.release_mutex(move cell)
+        let args = "{\"action\":\"run\",\"project_id\":\"${MT_PROJECT_A}\",\"script_id\":\"${MT_PROJECT_A}:test\"}"
+        let reply = mt_invoke(
+            mt_scope(MT_MISSION, MT_ATTEMPT),
+            mt_auth(MT_PROJECT_A, 3u64),
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            cell,
+            path,
+            args,
+        )
+        assert reply.ok
+        let result = std.json.decode<ManageScriptResult>(reply.result_json) ?? assert false
+        assert result.catalog is .None
+        assert result.runs.len() == 0u64
+        let .Some(run) = result.run else { fail ScriptError.StoreUnavailable }
+        assert run.script_id == "${MT_PROJECT_A}:test"
+        assert run.name == "test"
+        assert run.command == "npm run test"
+        assert run.state == .Running
+        assert run.output == "fake-launch"
+        assert run.run_id.len() > 0u64
+        let starts = mt_starts(cell)
+        assert starts.len() == 1u64
+        assert starts[0u64] == run.run_id
+        assert mt_auth_calls(cell) == 2u64
+
+        let ui_mission = provide { MtProcess(cell), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.list(MT_MISSION)?
+        }
+        assert ui_mission.len() == 0u64
+        let ui_project = provide { MtProcess(cell), ScriptRuns.Sqlite(path) } {
+            ScriptRuns.list("project:${MT_PROJECT_A}")?
+        }
+        assert ui_project.len() == 0u64
+    }
+}
+
+test "manage_script refuses a foreign Project before discovery or supervisor" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("manage-script-foreign")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        mt_schema(path)?
+        let cell = mt_calls()
+        defer std.sync.Shared.release_mutex(move cell)
+        let args = "{\"action\":\"run\",\"project_id\":\"${MT_PROJECT_B}\",\"script_id\":\"${MT_PROJECT_B}:test\"}"
+        let reply = mt_invoke(
+            mt_scope(MT_MISSION, MT_ATTEMPT),
+            mt_auth(MT_PROJECT_A, 3u64),
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            cell,
+            path,
+            args,
+        )
+        assert !reply.ok
+        assert reply.result_json.contains("forbidden")
+        assert mt_auth_calls(cell) == 1u64
+        assert mt_workspace_calls(cell).is_empty()
+        assert mt_discovery_calls(cell).is_empty()
+        assert mt_starts(cell).is_empty()
+    }
+}
+
+test "manage_script rechecks generation before a mutation and never starts a stale run" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("manage-script-generation")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        mt_schema(path)?
+        let cell = mt_calls()
+        defer std.sync.Shared.release_mutex(move cell)
+        let auth = mt_auth(MT_PROJECT_A, 3u64)
+        auth.bump_after_first = true
+        let args = "{\"action\":\"run\",\"project_id\":\"${MT_PROJECT_A}\",\"script_id\":\"${MT_PROJECT_A}:test\"}"
+        let reply = mt_invoke(
+            mt_scope(MT_MISSION, MT_ATTEMPT),
+            auth,
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            cell,
+            path,
+            args,
+        )
+        assert !reply.ok
+        assert reply.result_json.contains("stale_attempt")
+        assert mt_auth_calls(cell) == 2u64
+        assert mt_starts(cell).is_empty()
+    }
+}
+
+test "manage_script rejects malformed actions and ACP-supplied process fields" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("manage-script-malformed")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        mt_schema(path)?
+        let cell = mt_calls()
+        defer std.sync.Shared.release_mutex(move cell)
+        let bad: Vec<str> = [
+            "{\"action\":\"launch\",\"project_id\":\"${MT_PROJECT_A}\"}",
+            "{\"action\":\"run\",\"project_id\":\"${MT_PROJECT_A}\",\"script_id\":\"${MT_PROJECT_A}:test\",\"cwd\":\"/tmp\"}",
+            "{\"action\":\"run\",\"project_id\":\"${MT_PROJECT_A}\",\"script_id\":\"${MT_PROJECT_A}:test\",\"command\":\"rm -rf /\"}",
+            "{\"action\":\"run\",\"project_id\":\"${MT_PROJECT_A}\",\"script_id\":\"${MT_PROJECT_A}:test\",\"env\":{}}",
+            "{",
+        ]
+        for args in bad.view_of() {
+            let reply = mt_invoke(
+                mt_scope(MT_MISSION, MT_ATTEMPT),
+                mt_auth(MT_PROJECT_A, 3u64),
+                mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+                .Some(MT_MANIFEST.clone()),
+                cell,
+                path,
+                args,
+            )
+            assert !reply.ok
+            assert reply.result_json.contains("invalid_request")
+        }
+        assert mt_auth_calls(cell) == 0u64
+        assert mt_workspace_calls(cell).is_empty()
+        assert mt_discovery_calls(cell).is_empty()
+        assert mt_starts(cell).is_empty()
+    }
+}
+
+test "manage_script requires a scoped script ID and verifies resolved identity" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("manage-script-identity")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        mt_schema(path)?
+        let cell = mt_calls()
+        defer std.sync.Shared.release_mutex(move cell)
+
+        let missing = mt_invoke(
+            mt_scope(MT_MISSION, MT_ATTEMPT),
+            mt_auth(MT_PROJECT_A, 3u64),
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            cell,
+            path,
+            "{\"action\":\"run\",\"project_id\":\"${MT_PROJECT_A}\"}",
+        )
+        assert !missing.ok
+        assert missing.result_json.contains("invalid_request")
+
+        let wrong_prefix = mt_invoke(
+            mt_scope(MT_MISSION, MT_ATTEMPT),
+            mt_auth(MT_PROJECT_A, 3u64),
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            cell,
+            path,
+            "{\"action\":\"run\",\"project_id\":\"${MT_PROJECT_A}\",\"script_id\":\"${MT_PROJECT_B}:test\"}",
+        )
+        assert !wrong_prefix.ok
+        assert wrong_prefix.result_json.contains("invalid_request")
+        assert mt_discovery_calls(cell).is_empty()
+
+        let unknown = mt_invoke(
+            mt_scope(MT_MISSION, MT_ATTEMPT),
+            mt_auth(MT_PROJECT_A, 3u64),
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            cell,
+            path,
+            "{\"action\":\"run\",\"project_id\":\"${MT_PROJECT_A}\",\"script_id\":\"${MT_PROJECT_A}:missing\"}",
+        )
+        assert !unknown.ok
+        assert unknown.result_json.contains("unknown_script")
+
+        let mismatch_cell = mt_calls()
+        defer std.sync.Shared.release_mutex(move mismatch_cell)
+        let mismatch_scripts: Vec<str> = ["test", "build"]
+        let mismatch_discovery = DiscoveryConfig {
+            project_id: MT_PROJECT_A.clone(),
+            script_names: mismatch_scripts,
+            tree: .Some(mt_tree()),
+            resolved_id: .Some("${MT_PROJECT_A}:build"),
+            fail_catalog: .None,
+            fail_resolve: .None,
+        }
+        let mismatch = mt_invoke_discovery(
+            mt_scope(MT_MISSION, MT_ATTEMPT),
+            mt_auth(MT_PROJECT_A, 3u64),
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            mismatch_discovery,
+            mismatch_cell,
+            path,
+            "{\"action\":\"run\",\"project_id\":\"${MT_PROJECT_A}\",\"script_id\":\"${MT_PROJECT_A}:test\"}",
+        )
+        assert !mismatch.ok
+        assert mismatch.result_json.contains("unknown_script")
+        assert mt_starts(mismatch_cell).is_empty()
+        assert mt_starts(cell).is_empty()
+    }
+}
+
+test "manage_script status filters scripts and isolates Mission, attempt and generation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("manage-script-status")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        mt_schema(path)?
+        let cell = mt_calls()
+        defer std.sync.Shared.release_mutex(move cell)
+        let scope = mt_scope(MT_MISSION, MT_ATTEMPT)
+        let launched = mt_invoke(
+            scope,
+            mt_auth(MT_PROJECT_A, 3u64),
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            cell,
+            path,
+            "{\"action\":\"run\",\"project_id\":\"${MT_PROJECT_A}\",\"script_id\":\"${MT_PROJECT_A}:test\"}",
+        )
+        assert launched.ok
+
+        let status = mt_invoke(
+            scope,
+            mt_auth(MT_PROJECT_A, 3u64),
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            cell,
+            path,
+            "{\"action\":\"status\",\"project_id\":\"${MT_PROJECT_A}\"}",
+        )
+        assert status.ok
+        let status_result = std.json.decode<ManageScriptResult>(status.result_json) ?? assert false
+        let .Some(status_catalog) = status_result.catalog else { fail ScriptError.StoreUnavailable }
+        assert status_catalog.scripts.len() == 2u64
+        assert status_result.runs.len() == 1u64
+        assert status_result.runs[0u64].script_id == "${MT_PROJECT_A}:test"
+        assert status_result.run is .None
+
+        let selected = mt_invoke(
+            scope,
+            mt_auth(MT_PROJECT_A, 3u64),
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            cell,
+            path,
+            "{\"action\":\"status\",\"project_id\":\"${MT_PROJECT_A}\",\"script_id\":\"${MT_PROJECT_A}:test\"}",
+        )
+        assert selected.ok
+        let selected_result = std.json.decode<ManageScriptResult>(selected.result_json) ?? assert false
+        let .Some(selected_catalog) = selected_result.catalog else { fail ScriptError.StoreUnavailable }
+        assert selected_catalog.scripts.len() == 1u64
+        assert selected_catalog.scripts[0u64].id == "${MT_PROJECT_A}:test"
+        assert selected_catalog.splits.len() == 0u64
+        assert selected_result.runs.len() == 1u64
+
+        let build_status = mt_invoke(
+            scope,
+            mt_auth(MT_PROJECT_A, 3u64),
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            cell,
+            path,
+            "{\"action\":\"status\",\"project_id\":\"${MT_PROJECT_A}\",\"script_id\":\"${MT_PROJECT_A}:build\"}",
+        )
+        assert build_status.ok
+        let build_result = std.json.decode<ManageScriptResult>(build_status.result_json) ?? assert false
+        assert build_result.runs.len() == 0u64
+
+        let unknown = mt_invoke(
+            scope,
+            mt_auth(MT_PROJECT_A, 3u64),
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            cell,
+            path,
+            "{\"action\":\"status\",\"project_id\":\"${MT_PROJECT_A}\",\"script_id\":\"${MT_PROJECT_A}:missing\"}",
+        )
+        assert !unknown.ok
+        assert unknown.result_json.contains("unknown_script")
+
+        let status_args = "{\"action\":\"status\",\"project_id\":\"${MT_PROJECT_A}\"}"
+        let other_attempt = mt_invoke(
+            mt_scope(MT_MISSION, MT_ATTEMPT_B),
+            mt_auth_scope(MT_MISSION, MT_ATTEMPT_B, MT_PROJECT_A, 3u64),
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            cell,
+            path,
+            status_args,
+        )
+        assert other_attempt.ok
+        let other_attempt_result = std.json.decode<ManageScriptResult>(other_attempt.result_json) ?? assert false
+        assert other_attempt_result.runs.len() == 0u64
+
+        let other_generation = mt_invoke(
+            scope,
+            mt_auth(MT_PROJECT_A, 4u64),
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            cell,
+            path,
+            status_args,
+        )
+        assert other_generation.ok
+        let other_generation_result = std.json.decode<ManageScriptResult>(other_generation.result_json) ?? assert false
+        assert other_generation_result.runs.len() == 0u64
+
+        let other_mission = mt_invoke(
+            mt_scope(MT_MISSION_B, MT_ATTEMPT),
+            mt_auth_scope(MT_MISSION_B, MT_ATTEMPT, MT_PROJECT_A, 3u64),
+            mt_workspace(MT_PROJECT_A, .Some(mt_tree())),
+            .Some(MT_MANIFEST.clone()),
+            cell,
+            path,
+            status_args,
+        )
+        assert other_mission.ok
+        let other_mission_result = std.json.decode<ManageScriptResult>(other_mission.result_json) ?? assert false
+        assert other_mission_result.runs.len() == 0u64
+    }
+}

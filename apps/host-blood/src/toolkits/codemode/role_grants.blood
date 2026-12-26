@@ -1,0 +1,150 @@
+namespace host_blood.toolkits.codemode
+
+/// Keep the translated Project equality guard.
+priv fn same_worker_project(granted: str, requested: str) -> bool {
+    granted == requested
+}
+
+/// A structural binding check shared by grant creation and Project authorization.
+/// A malformed binding yields an empty grant and is refused before any tool runs.
+priv fn binding_shape_valid(
+    mission_id: str,
+    attempt_id: str,
+    role: ToolkitRole,
+    project_ids: [str],
+) -> bool {
+    if mission_id.is_empty() || attempt_id.is_empty() {
+        return false
+    }
+    if project_ids.is_empty() {
+        return false
+    }
+    let count = project_ids.len()
+    let seen: Vec<str> = []
+    for project_id in project_ids {
+        if project_id.is_empty() {
+            return false
+        }
+        if seen.contains(project_id.clone()) {
+            return false
+        }
+        seen.push(project_id.clone())
+    }
+    match role {
+        .Worker => {
+            if count != 1u64 {
+                return false
+            }
+        }
+        _ => (),
+    }
+    true
+}
+
+priv fn role_has_skills(role: ToolkitRole) -> bool {
+    match role {
+        .Verify => false,
+        _ => true,
+    }
+}
+
+/// The tools this active turn may reach. Scope and role come only from the
+/// Host-constructed binding; the role matrix and optional capabilities decide
+/// the catalog, and a malformed binding produces no tools at all.
+pub fn role_grant(binding: ToolkitBinding, timeout_ms: u64) -> TurnGrant {
+    let scope = RunScope {
+        mission_id: binding.scope.mission_id.clone(),
+        attempt_id: binding.scope.attempt_id.clone(),
+    }
+    let role = binding.role
+    let generation = binding.generation
+    let allow_script_control = binding.allow_script_control
+    let allow_skills = binding.allow_skills
+    let project_ids = binding.project_ids.clone()
+    if !binding_shape_valid(
+        scope.mission_id,
+        scope.attempt_id,
+        role,
+        project_ids.view_of(),
+    ) {
+        return TurnGrant { scope, tools: [], timeout_ms }
+    }
+    if role == .Worker && generation is .None {
+        return TurnGrant { scope, tools: [], timeout_ms }
+    }
+    let tools: Vec<str> = []
+    match role {
+        .Plan => {
+            tools.push("workspace.read_text")
+            tools.push("workspace.search_text")
+        }
+        .Specify => {
+            tools.push("workspace.read_text")
+            tools.push("workspace.search_text")
+            tools.push("workspace.write_text")
+            tools.push("specify.propose")
+        }
+        .Worker => {
+            tools.push("workspace.read_text")
+            tools.push("workspace.search_text")
+            tools.push("workspace.write_text")
+        }
+        .Verify => (),
+    }
+    if allow_skills && role_has_skills(role) {
+        tools.push("read_skill")
+    }
+    if allow_script_control && role == .Worker {
+        tools.push("manage_script")
+    }
+    TurnGrant { scope, tools, timeout_ms }
+}
+
+/// Refuse a Project the binding does not include and any script control that
+/// lacks a Worker scope, explicit script permission, or a generation fence.
+pub fn authorize_project(
+    binding: ToolkitBinding,
+    project_id: str,
+    control: bool,
+) -> () fails { ToolkitError } {
+    let role = binding.role
+    let generation = binding.generation
+    if !binding_shape_valid(
+        binding.scope.mission_id,
+        binding.scope.attempt_id,
+        role,
+        binding.project_ids.view_of(),
+    ) {
+        fail .InvalidRequest
+    }
+    if project_id.is_empty() {
+        fail .InvalidRequest
+    }
+    let allowed: bool = false
+    for granted in binding.project_ids.view_of() {
+        if same_worker_project(granted, project_id) {
+            allowed = true
+        }
+    }
+    if !allowed {
+        fail .Forbidden
+    }
+    if role == .Worker && generation is .None {
+        if control {
+            fail .StaleAttempt
+        }
+        fail .InvalidRequest
+    }
+    if control {
+        if role != .Worker {
+            fail .Forbidden
+        }
+        if !binding.allow_script_control {
+            fail .Forbidden
+        }
+        if generation is .None {
+            fail .StaleAttempt
+        }
+    }
+    ()
+}

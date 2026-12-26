@@ -1,0 +1,21 @@
+namespace host_blood.toolkits.scripts
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ManageScriptArgs {
+    pub action: Action,
+    pub project_id: str,
+    pub script_id: Option<str> = .None,
+}
+
+/// The integration owner binds this to the active attempt workspace.
+pub service ScriptWorkspace {
+    fn member(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> host_blood.toolkits.workspace.WorkspaceMember fails { ScriptError }
+}
+
+@derive(std.Json)
+pub struct ManageScriptResult {
+    pub catalog: Option<ScriptCatalog> = .None,
+    pub runs: Vec<ScriptRun> = [],
+    pub run: Option<ScriptRun> = .None,
+}

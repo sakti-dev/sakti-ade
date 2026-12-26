@@ -176,7 +176,7 @@ priv fn plan_run(request_id: str, context: str) -> i32 needs { host_blood.plan.S
 
 @export("sakti_iroh_plan_tick")
 pub fn iroh_plan_tick(recover: u8) -> i32 {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, host_blood.toolkits.scripts.ScriptBridge } {
         let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return 0
         if recover == 2 { return multi_worker_tick(path) }
         let multi = multi_tick(path, recover != 0)

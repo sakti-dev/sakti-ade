@@ -1,0 +1,50 @@
+namespace host_blood
+
+@derive(std.Json)
+priv struct SkillList {
+    pub skills: Vec<host_blood.skills.SkillItem>,
+}
+
+@derive(std.Json)
+priv struct SkillPublishEnvelope {
+    pub body: host_blood.skills.PublishSkill,
+}
+
+@derive(std.Json)
+priv struct SkillEnableEnvelope {
+    pub body: host_blood.skills.SetSkillEnabled,
+}
+
+priv fn skill_wire_error(error: host_blood.skills.SkillError) -> str {
+    match error {
+        .InvalidRequest => iroh_error(400, "invalid_request"),
+        .UnknownSkill => iroh_error(404, "unknown_skill"),
+        .RequestIdConflict => iroh_error(409, "request_id_conflict"),
+        .StaleRevision => iroh_error(409, "stale_revision"),
+        .Forbidden => iroh_error(403, "forbidden"),
+        .Unavailable => iroh_error(503, "store_unavailable"),
+    }
+}
+
+priv fn skill_registry_wire(route: IrohRoute, text: str) -> Option<str> needs { host_blood.skills.Registry } {
+    if route.path == "/v1/skills/managed" {
+        if route.method == "GET" {
+            let skills = host_blood.skills.Registry.list() catch { error => return .Some(skill_wire_error(error)) }
+            return .Some(iroh_reply(200, SkillList { skills }))
+        }
+        if route.method != "POST" { return .Some(iroh_error(405, "method_not_allowed")) }
+        let input = std.json.decode<SkillPublishEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
+        let saved = host_blood.skills.Registry.publish(input.body) catch { error => return .Some(skill_wire_error(error)) }
+        return .Some(iroh_reply(200, saved))
+    }
+    let parts = route.path.split("/")
+    if parts.len() != 5 || parts[1] != "v1" || parts[2] != "skills" || parts[3] != "managed" { return .None }
+    if route.method != "PUT" { return .Some(iroh_error(405, "method_not_allowed")) }
+    let id = host_blood.plan.request_uuid(parts[4]) ?? return .Some(iroh_error(400, "invalid_request"))
+    let input = std.json.decode<SkillEnableEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
+    if host_blood.plan.request_uuid(input.body.skill_id) != .Some(id) {
+        return .Some(iroh_error(400, "invalid_request"))
+    }
+    let saved = host_blood.skills.Registry.set_enabled(input.body) catch { error => return .Some(skill_wire_error(error)) }
+    .Some(iroh_reply(200, saved))
+}

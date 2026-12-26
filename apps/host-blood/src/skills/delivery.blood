@@ -1,0 +1,525 @@
+namespace host_blood.skills
+
+/// Additive delivery tables owned by [[Delivery.Sqlite]].
+///
+/// A selection pins the exact skill revisions a Mission attempt generation may
+/// read. Even an empty selection leaves a header row so a later preparation
+/// keeps returning the original manifest. Receipts record successful reads by
+/// skill and revision and carry no filesystem path. The Host migration applies
+/// this DDL before use; the adapter never creates schema.
+pub const SKILL_DELIVERY_SQLITE_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS blood_skill_deliveries (
+    mission_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    generation_key TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('plan','specify','worker','verify')),
+    project_ids TEXT NOT NULL CHECK(json_valid(project_ids)),
+    allow_script_control INTEGER NOT NULL CHECK(allow_script_control IN (0,1)),
+    allow_skills INTEGER NOT NULL CHECK(allow_skills IN (0,1)),
+    PRIMARY KEY (mission_id, attempt_id, generation_key)
+);
+CREATE TABLE IF NOT EXISTS blood_skill_delivery_items (
+    mission_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    generation_key TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    skill_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision > 0),
+    payload TEXT NOT NULL CHECK(json_valid(payload)),
+    PRIMARY KEY (mission_id, attempt_id, generation_key, position),
+    UNIQUE (mission_id, attempt_id, generation_key, skill_id),
+    FOREIGN KEY (mission_id, attempt_id, generation_key)
+        REFERENCES blood_skill_deliveries(mission_id, attempt_id, generation_key)
+);
+CREATE TABLE IF NOT EXISTS blood_skill_delivery_receipts (
+    mission_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    generation_key TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK(generation >= 0),
+    skill_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision > 0),
+    PRIMARY KEY (mission_id, attempt_id, generation_key, skill_id)
+);
+"""
+
+priv fn catalog_page_limit(requested: u64) -> u64 {
+    std.num.min(requested, 24)
+}
+
+priv struct DeliveryHeader {
+    pub role: str,
+    pub project_ids: str,
+    pub allow_script_control: bool,
+    pub allow_skills: bool,
+}
+
+/// One pinned selection for a Mission attempt generation.
+pub layer Delivery.Sqlite(path: str): Delivery needs {
+    Registry,
+    host_blood.toolkits.codemode.ToolkitAuthority,
+    std.sys.Fs,
+} {
+    fn prepare(binding: host_blood.toolkits.codemode.ToolkitBinding) -> Vec<SkillItem> fails { SkillError } {
+        delivery_prepare(path, binding)?
+    }
+
+    fn read(scope: host_blood.toolkits.codemode.RunScope, skill_id: str) -> SkillVersion fails { SkillError } {
+        delivery_read(path, scope, skill_id)?
+    }
+
+    fn receipts(binding: host_blood.toolkits.codemode.ToolkitBinding) -> Vec<SkillReceipt> fails { SkillError } {
+        delivery_receipts(path, binding)?
+    }
+}
+
+pub fn read_skill_tool(scope: host_blood.toolkits.codemode.RunScope, args_json: str) -> host_blood.toolkits.codemode.ToolReply needs { Delivery } {
+    let input = std.json.decode<ReadSkillToolArgs>(args_json) ?? return delivery_refused("invalid_request")
+    if input.skill_id.is_empty() || input.skill_id.trim() != input.skill_id {
+        return delivery_refused("invalid_request")
+    }
+    let version = Delivery.read(scope, input.skill_id) catch {
+        SkillError.InvalidRequest => return delivery_refused("invalid_request"),
+        SkillError.UnknownSkill => return delivery_refused("unknown_skill"),
+        SkillError.RequestIdConflict => return delivery_refused("request_id_conflict"),
+        SkillError.StaleRevision => return delivery_refused("stale_revision"),
+        SkillError.Forbidden => return delivery_refused("forbidden"),
+        SkillError.Unavailable => return delivery_refused("store_unavailable"),
+    }
+    host_blood.toolkits.codemode.ToolReply { ok: true, result_json: std.json.encode(version) }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReadSkillToolArgs {
+    pub skill_id: str,
+}
+
+priv fn delivery_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply {
+        ok: false,
+        result_json: "{\"code\":${std.json.encode(code)}}",
+    }
+}
+
+priv fn delivery_role_label(role: host_blood.toolkits.codemode.ToolkitRole) -> str {
+    match role {
+        .Plan => "plan",
+        .Specify => "specify",
+        .Worker => "worker",
+        .Verify => "verify",
+    }
+}
+
+priv fn delivery_generation_key(generation: Option<u64>) -> str {
+    match generation {
+        .Some(value) => "g${value}",
+        .None => "none",
+    }
+}
+
+priv fn delivery_generation_value(generation: Option<u64>) -> u64 {
+    match generation {
+        .Some(value) => value,
+        .None => 0u64,
+    }
+}
+
+priv fn delivery_same_generation(left: Option<u64>, right: Option<u64>) -> bool {
+    match left {
+        .Some(a) => match right {
+            .Some(b) => a == b,
+            .None => false,
+        },
+        .None => match right {
+            .Some(_) => false,
+            .None => true,
+        },
+    }
+}
+
+priv fn delivery_same_projects(left: Vec<str>, right: Vec<str>) -> bool {
+    if left.len() != right.len() { return false }
+    for project in left.view_of() {
+        if !right.contains(project.clone()) { return false }
+    }
+    for project in right.view_of() {
+        if !left.contains(project.clone()) { return false }
+    }
+    true
+}
+
+priv fn delivery_same_binding(
+    left: host_blood.toolkits.codemode.ToolkitBinding,
+    right: host_blood.toolkits.codemode.ToolkitBinding,
+) -> bool {
+    left.scope.mission_id == right.scope.mission_id
+        && left.scope.attempt_id == right.scope.attempt_id
+        && left.role == right.role
+        && delivery_same_projects(left.project_ids, right.project_ids)
+        && delivery_same_generation(left.generation, right.generation)
+        && left.allow_script_control == right.allow_script_control
+        && left.allow_skills == right.allow_skills
+}
+
+priv fn delivery_toolkit_error(error: host_blood.toolkits.codemode.ToolkitError) -> SkillError {
+    match error {
+        .InvalidRequest => .InvalidRequest,
+        .WrongScope => .Forbidden,
+        .Forbidden => .Forbidden,
+        .StaleAttempt => .StaleRevision,
+        .Unavailable => .Unavailable,
+    }
+}
+
+priv fn delivery_live_binding(scope: host_blood.toolkits.codemode.RunScope) -> host_blood.toolkits.codemode.ToolkitBinding needs {
+    host_blood.toolkits.codemode.ToolkitAuthority,
+} fails { SkillError } {
+    let live = host_blood.toolkits.codemode.ToolkitAuthority.binding(scope) catch {
+        error => fail delivery_toolkit_error(error),
+    }
+    if !live.allow_skills { fail .Forbidden }
+    live
+}
+
+priv fn delivery_require_binding(binding: host_blood.toolkits.codemode.ToolkitBinding) -> host_blood.toolkits.codemode.ToolkitBinding needs {
+    host_blood.toolkits.codemode.ToolkitAuthority,
+} fails { SkillError } {
+    let live = delivery_live_binding(binding.scope)?
+    if !delivery_same_generation(binding.generation, live.generation) { fail .StaleRevision }
+    if !delivery_same_binding(binding, live) { fail .Forbidden }
+    live
+}
+
+priv fn delivery_registry_error(error: SkillError) -> SkillError {
+    match error {
+        .InvalidRequest => .InvalidRequest,
+        .UnknownSkill => .UnknownSkill,
+        .RequestIdConflict => .RequestIdConflict,
+        .StaleRevision => .StaleRevision,
+        .Forbidden => .Forbidden,
+        .Unavailable => .Unavailable,
+    }
+}
+
+priv fn delivery_scope_allows(allowed: Vec<str>, bound: Vec<str>) -> bool {
+    if allowed.is_empty() { return true }
+    if bound.is_empty() { return false }
+    for project in bound.view_of() {
+        if !allowed.contains(project.clone()) { return false }
+    }
+    true
+}
+
+priv fn delivery_text_order(left: str, right: str) -> Ordering {
+    if left < right { return .Less }
+    if left > right { return .Greater }
+    .Equal
+}
+
+priv fn delivery_select(binding: host_blood.toolkits.codemode.ToolkitBinding) -> Vec<SkillItem> needs { Registry } fails { SkillError } {
+    let listed = Registry.list() catch { error => fail delivery_registry_error(error) }
+    let eligible: Vec<SkillItem> = []
+    for item in listed {
+        if !item.enabled || item.revision == 0u64 { continue }
+        if !item.roles.contains(binding.role) { continue }
+        if !delivery_scope_allows(item.project_ids, binding.project_ids) { continue }
+        eligible.push(item.clone())
+    }
+    eligible.sort_by { left, right => delivery_text_order(left.skill_id, right.skill_id) }
+    let limit = catalog_page_limit(eligible.len())
+    let selected: Vec<SkillItem> = []
+    for index in 0..eligible.len() {
+        if selected.len() >= limit { break }
+        selected.push(eligible[index].clone())
+    }
+    selected
+}
+
+priv fn delivery_exists(path: str) -> bool needs { std.sys.Fs } fails { SkillError } {
+    match try std.sys.Fs.exists(path) {
+        .Ok(value) => value,
+        .Err(_) => fail .Unavailable,
+    }
+}
+
+priv fn delivery_open(path: str, writable: bool) -> bsqlite.Database needs { std.sys.Fs } fails { SkillError } {
+    if !delivery_exists(path)? { fail .Unavailable }
+    let opened = try {
+        if writable { bsqlite.Database.open_rw(path)? } else { bsqlite.Database.open(path)? }
+    }
+    match opened {
+        .Ok(db) => db,
+        .Err(_) => fail .Unavailable,
+    }
+}
+
+priv fn delivery_cell_text(rows: bsqlite.RowSet, index: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(index, column) else { return .None }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+priv fn delivery_cell_i64(rows: bsqlite.RowSet, index: u64, column: u64) -> Option<i64> {
+    let .Some(cell) = rows.cell(index, column) else { return .None }
+    cell.as_i64()
+}
+
+priv fn delivery_header_tx(
+    mut db: bsqlite.Database,
+    mission_id: str,
+    attempt_id: str,
+    generation_key: str,
+) -> Option<DeliveryHeader> needs { std.sys.Fs } fails { bsqlite.Error, SkillError } {
+    let rows = db.query_params(
+        "SELECT role,project_ids,allow_script_control,allow_skills
+         FROM blood_skill_deliveries
+         WHERE mission_id=? AND attempt_id=? AND generation_key=?",
+        [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.text(attempt_id),
+            bsqlite.OwnedVal.text(generation_key),
+        ],
+    )?
+    if rows.is_empty() { return .None }
+    let role = delivery_cell_text(rows, 0, 0) ?? fail SkillError.Unavailable
+    let project_ids = delivery_cell_text(rows, 0, 1) ?? fail SkillError.Unavailable
+    let allow_script_control = delivery_cell_i64(rows, 0, 2) ?? fail SkillError.Unavailable
+    let allow_skills = delivery_cell_i64(rows, 0, 3) ?? fail SkillError.Unavailable
+    .Some(DeliveryHeader {
+        role: role,
+        project_ids: project_ids,
+        allow_script_control: allow_script_control != 0,
+        allow_skills: allow_skills != 0,
+    })
+}
+
+priv fn delivery_manifest_tx(
+    mut db: bsqlite.Database,
+    mission_id: str,
+    attempt_id: str,
+    generation_key: str,
+) -> Vec<SkillItem> needs { std.sys.Fs } fails { bsqlite.Error, SkillError } {
+    let rows = db.query_params(
+        "SELECT payload FROM blood_skill_delivery_items
+         WHERE mission_id=? AND attempt_id=? AND generation_key=?
+         ORDER BY position",
+        [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.text(attempt_id),
+            bsqlite.OwnedVal.text(generation_key),
+        ],
+    )?
+    let items: Vec<SkillItem> = Vec.with_capacity<SkillItem>(rows.len())
+    for index in 0..rows.len() {
+        let payload = delivery_cell_text(rows, index, 0) ?? fail SkillError.Unavailable
+        let item = std.json.decode<SkillItem>(payload) ?? fail SkillError.Unavailable
+        items.push(item)
+    }
+    items
+}
+
+priv fn delivery_pin_tx(
+    mut db: bsqlite.Database,
+    binding: host_blood.toolkits.codemode.ToolkitBinding,
+    selected: Vec<SkillItem>,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let mission_id = binding.scope.mission_id.clone()
+    let attempt_id = binding.scope.attempt_id.clone()
+    let generation_key = delivery_generation_key(binding.generation)
+    let _ = db.exec_params(
+        "INSERT INTO blood_skill_deliveries(
+            mission_id,attempt_id,generation_key,generation,role,project_ids,
+            allow_script_control,allow_skills)
+         VALUES(?,?,?,?,?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.text(attempt_id),
+            bsqlite.OwnedVal.text(generation_key),
+            bsqlite.OwnedVal.Int(delivery_generation_value(binding.generation).to_i64()),
+            bsqlite.OwnedVal.text(delivery_role_label(binding.role)),
+            bsqlite.OwnedVal.text(std.json.encode(binding.project_ids)),
+            bsqlite.OwnedVal.Int(if binding.allow_script_control { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(if binding.allow_skills { 1 } else { 0 }),
+        ],
+    )?
+    let position: u64 = 0u64
+    for item in selected {
+        let _ = db.exec_params(
+            "INSERT INTO blood_skill_delivery_items(
+                mission_id,attempt_id,generation_key,position,skill_id,revision,payload)
+             VALUES(?,?,?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(mission_id),
+                bsqlite.OwnedVal.text(attempt_id),
+                bsqlite.OwnedVal.text(generation_key),
+                bsqlite.OwnedVal.Int(position.to_i64()),
+                bsqlite.OwnedVal.text(item.skill_id),
+                bsqlite.OwnedVal.Int(item.revision.to_i64()),
+                bsqlite.OwnedVal.text(std.json.encode(item)),
+            ],
+        )?
+        position += 1u64
+    }
+}
+
+priv fn delivery_prepare(path: str, binding: host_blood.toolkits.codemode.ToolkitBinding) -> Vec<SkillItem> needs {
+    Registry,
+    host_blood.toolkits.codemode.ToolkitAuthority,
+    std.sys.Fs,
+} fails { SkillError } {
+    let live = delivery_require_binding(binding)?
+    let selected = delivery_select(live)?
+    let db = delivery_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    let pinned = try {
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> Vec<SkillItem> {
+            let mission_id = live.scope.mission_id.clone()
+            let attempt_id = live.scope.attempt_id.clone()
+            let key = delivery_generation_key(live.generation)
+            let header = delivery_header_tx(mut tx, mission_id, attempt_id, key)?
+            if header is .Some(_) {
+                return delivery_manifest_tx(mut tx, mission_id, attempt_id, key)?
+            }
+            delivery_pin_tx(mut tx, live, selected)?
+            selected.clone()
+        })?
+    } catch {
+        _ => fail .Unavailable,
+    }
+    pinned
+}
+
+priv fn delivery_read(path: str, scope: host_blood.toolkits.codemode.RunScope, skill_id: str) -> SkillVersion needs {
+    Registry,
+    host_blood.toolkits.codemode.ToolkitAuthority,
+    std.sys.Fs,
+} fails { SkillError } {
+    let live = delivery_live_binding(scope)?
+    let key = delivery_generation_key(live.generation)
+    let db = delivery_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    let loaded = try {
+        let header = delivery_header_tx(mut db, scope.mission_id, scope.attempt_id, key)?
+        let .Some(header) = header else {
+            let other = db.query_params(
+                "SELECT 1 FROM blood_skill_deliveries WHERE mission_id=? AND attempt_id=?",
+                [
+                    bsqlite.OwnedVal.text(scope.mission_id),
+                    bsqlite.OwnedVal.text(scope.attempt_id),
+                ],
+            )?
+            if !other.is_empty() { fail SkillError.StaleRevision }
+            fail SkillError.Forbidden
+        }
+        if header.role != delivery_role_label(live.role)
+            || !delivery_same_projects(
+                std.json.decode<Vec<str>>(header.project_ids) ?? fail SkillError.Unavailable,
+                live.project_ids,
+            )
+            || header.allow_script_control != live.allow_script_control
+            || header.allow_skills != live.allow_skills
+        {
+            fail SkillError.Forbidden
+        }
+        let rows = db.query_params(
+            "SELECT revision FROM blood_skill_delivery_items
+             WHERE mission_id=? AND attempt_id=? AND generation_key=? AND skill_id=?",
+            [
+                bsqlite.OwnedVal.text(scope.mission_id),
+                bsqlite.OwnedVal.text(scope.attempt_id),
+                bsqlite.OwnedVal.text(key),
+                bsqlite.OwnedVal.text(skill_id),
+            ],
+        )?
+        if rows.is_empty() { fail SkillError.Forbidden }
+        let revision = delivery_cell_i64(rows, 0, 0) ?? fail SkillError.Unavailable
+        if revision <= 0 { fail SkillError.Unavailable }
+        revision.to_u64()
+    } catch {
+        SkillError.InvalidRequest => fail .InvalidRequest,
+        SkillError.UnknownSkill => fail .UnknownSkill,
+        SkillError.RequestIdConflict => fail .RequestIdConflict,
+        SkillError.StaleRevision => fail .StaleRevision,
+        SkillError.Forbidden => fail .Forbidden,
+        SkillError.Unavailable => fail .Unavailable,
+        _ => fail .Unavailable,
+    }
+    let revision: u64 = loaded
+    let version = Registry.version(skill_id, revision) catch {
+        error => fail delivery_registry_error(error),
+    }
+    if version.skill_id != skill_id || version.revision != revision {
+        fail .Unavailable
+    }
+    delivery_record_receipt(path, scope, live, skill_id, revision)?
+    version
+}
+
+priv fn delivery_record_receipt(
+    path: str,
+    scope: host_blood.toolkits.codemode.RunScope,
+    live: host_blood.toolkits.codemode.ToolkitBinding,
+    skill_id: str,
+    revision: u64,
+) needs { std.sys.Fs } fails { SkillError } {
+    let db = delivery_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    try {
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO blood_skill_delivery_receipts(
+                    mission_id,attempt_id,generation_key,generation,skill_id,revision)
+                 VALUES(?,?,?,?,?,?)",
+                [
+                    bsqlite.OwnedVal.text(scope.mission_id),
+                    bsqlite.OwnedVal.text(scope.attempt_id),
+                    bsqlite.OwnedVal.text(delivery_generation_key(live.generation)),
+                    bsqlite.OwnedVal.Int(delivery_generation_value(live.generation).to_i64()),
+                    bsqlite.OwnedVal.text(skill_id),
+                    bsqlite.OwnedVal.Int(revision.to_i64()),
+                ],
+            )?
+            ()
+        })?
+    } catch {
+        _ => fail .Unavailable,
+    }
+}
+
+priv fn delivery_receipts(path: str, binding: host_blood.toolkits.codemode.ToolkitBinding) -> Vec<SkillReceipt> needs { std.sys.Fs } fails { SkillError } {
+    let db = delivery_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    let key = delivery_generation_key(binding.generation)
+    let rows = try {
+        db.query_params(
+            "SELECT generation,skill_id,revision
+             FROM blood_skill_delivery_receipts
+             WHERE mission_id=? AND attempt_id=? AND generation_key=?
+             ORDER BY skill_id",
+            [
+                bsqlite.OwnedVal.text(binding.scope.mission_id),
+                bsqlite.OwnedVal.text(binding.scope.attempt_id),
+                bsqlite.OwnedVal.text(key),
+            ],
+        )?
+    } catch {
+        _ => fail .Unavailable,
+    }
+    let receipts: Vec<SkillReceipt> = Vec.with_capacity<SkillReceipt>(rows.len())
+    for index in 0..rows.len() {
+        let generation = delivery_cell_i64(rows, index, 0) ?? fail .Unavailable
+        if generation < 0 { fail .Unavailable }
+        let skill_id = delivery_cell_text(rows, index, 1) ?? fail .Unavailable
+        let revision = delivery_cell_i64(rows, index, 2) ?? fail .Unavailable
+        if revision <= 0 { fail .Unavailable }
+        receipts.push(SkillReceipt {
+            mission_id: binding.scope.mission_id.clone(),
+            attempt_id: binding.scope.attempt_id.clone(),
+            generation: generation.to_u64(),
+            skill_id: skill_id,
+            revision: revision.to_u64(),
+        })
+    }
+    receipts
+}

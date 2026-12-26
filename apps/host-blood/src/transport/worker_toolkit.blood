@@ -1,0 +1,117 @@
+namespace host_blood
+
+priv fn worker_toolkit_scope(claim: host_blood.missions.work_slices.Claim) -> host_blood.toolkits.codemode.RunScope {
+    host_blood.toolkits.codemode.RunScope {
+        mission_id: claim.build.mission_id.clone(),
+        attempt_id: claim.attempt_id.clone(),
+    }
+}
+
+@derive(std.Json)
+priv struct WorkerSkillMetadata {
+    pub skill_id: str,
+    pub revision: u64,
+    pub name: str,
+    pub description: str,
+}
+
+priv fn worker_toolkit_context(items: Vec<host_blood.skills.SkillItem>) -> str {
+    if items.is_empty() { return "" }
+    let context = "\n\nPinned skill metadata. Use read_skill with the skill_id to read the saved revision.\n"
+    for item in items.view_of() {
+        let line = std.json.encode(WorkerSkillMetadata {
+            skill_id: item.skill_id.clone(), revision: item.revision,
+            name: item.name.clone(), description: item.description.clone(),
+        })
+        if context.len() + line.len() + 1 > 4096 { break }
+        context.push(line)
+        context.push("\n")
+    }
+    context
+}
+
+priv layer WorkerToolkitAuthority(path: str, claim: host_blood.missions.work_slices.Claim): host_blood.toolkits.codemode.ToolkitAuthority needs {
+    std.sys.Fs, std.sys.Clock,
+} {
+    fn binding(scope: host_blood.toolkits.codemode.RunScope) -> host_blood.toolkits.codemode.ToolkitBinding fails {
+        host_blood.toolkits.codemode.ToolkitError,
+    } {
+        if scope.mission_id != claim.build.mission_id || scope.attempt_id != claim.attempt_id {
+            fail .WrongScope
+        }
+        let db = host_blood.missions.integration.open_delivery(path, false) ?? fail host_blood.toolkits.codemode.ToolkitError.Unavailable
+        defer bsqlite.Database.close(move db)
+        let current = db.query_params(
+            "SELECT 1 FROM blood_multi_slices s
+             JOIN blood_multi_builds b USING(build_id)
+             JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
+             LEFT JOIN blood_multi_worker_control c ON c.attempt_id=s.attempt_id
+             WHERE b.mission_id=? AND s.build_id=? AND s.slice_id=? AND s.project_id=?
+               AND s.state='running' AND s.attempt_id=? AND coalesce(c.generation,0)=?
+               AND c.intent IS NULL",
+            [
+                bsqlite.OwnedVal.text(scope.mission_id),
+                bsqlite.OwnedVal.text(claim.build.build_id),
+                bsqlite.OwnedVal.text(claim.slice.slice_id),
+                bsqlite.OwnedVal.text(claim.slice.project_id),
+                bsqlite.OwnedVal.text(scope.attempt_id),
+                bsqlite.OwnedVal.Int(claim.generation.to_i64()),
+            ],
+        ) ?? fail host_blood.toolkits.codemode.ToolkitError.Unavailable
+        if current.is_empty() { fail .StaleAttempt }
+        let mode = host_blood.missions.delivery.permission_mode(path, scope.mission_id) ?? fail host_blood.toolkits.codemode.ToolkitError.Unavailable
+        if mode != .FullAccess { fail .Forbidden }
+        host_blood.toolkits.codemode.ToolkitBinding {
+            scope: worker_toolkit_scope(claim),
+            role: .Worker,
+            project_ids: [claim.slice.project_id.clone()],
+            generation: .Some(claim.generation),
+            allow_script_control: true,
+            allow_skills: true,
+        }
+    }
+}
+
+priv layer WorkerScriptWorkspace: host_blood.toolkits.scripts.ScriptWorkspace needs {
+    host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.workspace.RegisteredWorkspace,
+    host_blood.projects.CheckoutResolver,
+} {
+    fn member(scope: host_blood.toolkits.codemode.RunScope, project_id: str) -> host_blood.toolkits.workspace.WorkspaceMember fails {
+        host_blood.toolkits.scripts.ScriptError,
+    } {
+        let mount = host_blood.toolkits.workspace.Access.mount(scope, project_id) ?? fail host_blood.toolkits.scripts.ScriptError.WorktreeNotReady
+        if !mount.can_write { fail .WorktreeNotReady }
+        let saved = host_blood.toolkits.workspace.RegisteredWorkspace.find(project_id) ?? fail host_blood.toolkits.scripts.ScriptError.WorktreeNotReady
+        let .Some(original) = saved.tree else { fail .WorktreeNotReady }
+        let checkout = host_blood.projects.CheckoutResolver.resolve(mount.worktree_root) ?? fail host_blood.toolkits.scripts.ScriptError.WorktreeNotReady
+        if checkout.root_path != mount.worktree_root || checkout.common_dir != original.common_dir {
+            fail .WorktreeNotReady
+        }
+        host_blood.toolkits.workspace.WorkspaceMember {
+            project_id: saved.project_id.clone(),
+            name: saved.name.clone(),
+            status: "ready",
+            tree: .Some(host_blood.toolkits.workspace.ViewRoot {
+                root: checkout.root_path.clone(), common_dir: checkout.common_dir.clone(),
+            }),
+        }
+    }
+}
+
+priv layer WorkerToolkitDispatcher: host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.workspace.Files,
+    host_blood.toolkits.codemode.ToolkitAuthority,
+    host_blood.toolkits.scripts.ScriptWorkspace,
+    host_blood.toolkits.scripts.ScriptDiscovery,
+    host_blood.toolkits.scripts.ScriptRuns,
+    host_blood.skills.Delivery,
+} {
+    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
+        match call.name {
+            "manage_script" => host_blood.toolkits.scripts.manage_script(scope, call.args_json),
+            "read_skill" => host_blood.skills.read_skill_tool(scope, call.args_json),
+            _ => host_blood.workers.worker_workspace_tool(scope, call),
+        }
+    }
+}

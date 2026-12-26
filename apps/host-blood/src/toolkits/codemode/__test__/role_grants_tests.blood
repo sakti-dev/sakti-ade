@@ -1,0 +1,208 @@
+namespace host_blood.toolkits.codemode
+
+priv fn rg_scope() -> RunScope {
+    RunScope { mission_id: "mission-a", attempt_id: "attempt-a" }
+}
+
+priv fn rg_binding(
+    role: ToolkitRole,
+    project_ids: Vec<str>,
+    generation: Option<u64>,
+    allow_script_control: bool,
+    allow_skills: bool,
+) -> ToolkitBinding {
+    ToolkitBinding {
+        scope: rg_scope(),
+        role: role,
+        project_ids: project_ids.clone(),
+        generation: generation,
+        allow_script_control: allow_script_control,
+        allow_skills: allow_skills,
+    }
+}
+
+priv fn rg_unique_globals(tools: [str]) -> bool {
+    let seen: Vec<str> = []
+    for name in tools {
+        let binding = binding_of(name)
+        let .Some(identifier) = js_identifier(binding) else { return false }
+        if seen.contains(identifier.clone()) {
+            return false
+        }
+        seen.push(identifier)
+    }
+    true
+}
+
+test "grants: role matrix keeps exact ordinary tool names and drops unsupported capabilities" {
+    let plan = role_grant(
+        rg_binding(.Plan, ["project-a", "project-b"], .None, true, true),
+        4200u64,
+    )
+    assert plan.scope.mission_id == "mission-a"
+    assert plan.scope.attempt_id == "attempt-a"
+    assert plan.timeout_ms == 4200u64
+    assert plan.tools.len() == 3u64
+    assert plan.tools[0u64] == "workspace.read_text"
+    assert plan.tools[1u64] == "workspace.search_text"
+    assert plan.tools[2u64] == "read_skill"
+    assert !plan.tools.contains("workspace.write_text")
+    assert !plan.tools.contains("specify.propose")
+    assert !plan.tools.contains("manage_script")
+    assert rg_unique_globals(plan.tools.view_of())
+
+    let specify = role_grant(
+        rg_binding(.Specify, ["project-a", "project-b"], .Some(7u64), true, false),
+        3000u64,
+    )
+    assert specify.tools.len() == 4u64
+    assert specify.tools[0u64] == "workspace.read_text"
+    assert specify.tools[1u64] == "workspace.search_text"
+    assert specify.tools[2u64] == "workspace.write_text"
+    assert specify.tools[3u64] == "specify.propose"
+    assert !specify.tools.contains("read_skill")
+    assert !specify.tools.contains("manage_script")
+    assert rg_unique_globals(specify.tools.view_of())
+
+    let worker = role_grant(
+        rg_binding(.Worker, ["project-a"], .Some(1u64), true, true),
+        5000u64,
+    )
+    assert worker.tools.len() == 5u64
+    assert worker.tools[0u64] == "workspace.read_text"
+    assert worker.tools[1u64] == "workspace.search_text"
+    assert worker.tools[2u64] == "workspace.write_text"
+    assert worker.tools[3u64] == "read_skill"
+    assert worker.tools[4u64] == "manage_script"
+    assert !worker.tools.contains("specify.propose")
+    assert rg_unique_globals(worker.tools.view_of())
+
+    let verify = role_grant(
+        rg_binding(.Verify, ["project-a"], .None, true, true),
+        3000u64,
+    )
+    assert verify.scope.mission_id == "mission-a"
+    assert verify.timeout_ms == 3000u64
+    assert verify.tools.is_empty()
+    assert rg_unique_globals(verify.tools.view_of())
+}
+
+test "grants: optional skills and script control follow flags and role eligibility" {
+    for role in [host_blood.toolkits.codemode.ToolkitRole.Plan, host_blood.toolkits.codemode.ToolkitRole.Specify, host_blood.toolkits.codemode.ToolkitRole.Worker] {
+        let generation: Option<u64> = if role == .Worker { .Some(0u64) } else { .None }
+        let without = role_grant(rg_binding(role, ["project-a"], generation, false, false), 1u64)
+        assert !without.tools.contains("read_skill")
+        assert !without.tools.contains("manage_script")
+        let skills = role_grant(rg_binding(role, ["project-a"], generation, false, true), 1u64)
+        assert skills.tools.contains("read_skill")
+        assert !skills.tools.contains("manage_script")
+        assert rg_unique_globals(skills.tools.view_of())
+    }
+    let verify = role_grant(
+        rg_binding(.Verify, ["project-a"], .None, true, true),
+        1u64,
+    )
+    assert !verify.tools.contains("read_skill")
+    assert !verify.tools.contains("manage_script")
+
+    let worker_granted = role_grant(
+        rg_binding(.Worker, ["project-a"], .Some(2u64), true, false),
+        1u64,
+    )
+    assert worker_granted.tools.contains("manage_script")
+    assert !worker_granted.tools.contains("read_skill")
+    let worker_withheld = role_grant(
+        rg_binding(.Worker, ["project-a"], .Some(2u64), false, false),
+        1u64,
+    )
+    assert !worker_withheld.tools.contains("manage_script")
+}
+
+test "grants: malformed bindings yield an empty grant" {
+    let empty_mission = role_grant(
+        ToolkitBinding {
+            scope: RunScope { mission_id: "", attempt_id: "attempt-a" },
+            role: .Plan,
+            project_ids: ["project-a"],
+            generation: .None,
+            allow_script_control: true,
+            allow_skills: true,
+        },
+        1000u64,
+    )
+    assert empty_mission.tools.is_empty()
+    let empty_attempt = role_grant(
+        ToolkitBinding {
+            scope: RunScope { mission_id: "mission-a", attempt_id: "" },
+            role: .Specify,
+            project_ids: ["project-a"],
+            generation: .None,
+            allow_script_control: false,
+            allow_skills: true,
+        },
+        1000u64,
+    )
+    assert empty_attempt.tools.is_empty()
+    let no_projects = role_grant(
+        rg_binding(.Plan, [], .None, true, true),
+        1000u64,
+    )
+    assert no_projects.tools.is_empty()
+    let duplicate_projects = role_grant(
+        rg_binding(.Specify, ["project-a", "project-a"], .None, false, true),
+        1000u64,
+    )
+    assert duplicate_projects.tools.is_empty()
+    let blank_project = role_grant(
+        rg_binding(.Specify, ["project-a", ""], .None, false, true),
+        1000u64,
+    )
+    assert blank_project.tools.is_empty()
+    let worker_without_generation = role_grant(
+        rg_binding(.Worker, ["project-a"], .None, true, true),
+        1000u64,
+    )
+    assert worker_without_generation.tools.is_empty()
+    let worker_multiple_projects = role_grant(
+        rg_binding(.Worker, ["project-a", "project-b"], .Some(1u64), true, true),
+        1000u64,
+    )
+    assert worker_multiple_projects.tools.is_empty()
+}
+
+test "grants: Worker authorization rejects foreign Projects and unsafe control" {
+    let worker = rg_binding(.Worker, ["project-a"], .Some(3u64), true, true)
+    assert try { authorize_project(worker, "project-a", false)? } is .Ok
+    let worker = rg_binding(.Worker, ["project-a"], .Some(3u64), true, true)
+    assert try { authorize_project(worker, "project-a", true)? } is .Ok
+
+    let foreign = rg_binding(.Worker, ["project-a"], .Some(3u64), true, true)
+    assert try { authorize_project(foreign, "project-b", false)? } is .Err(.Forbidden)
+    let foreign_control = rg_binding(.Worker, ["project-a"], .Some(3u64), true, true)
+    assert try { authorize_project(foreign_control, "project-b", true)? } is .Err(.Forbidden)
+
+    let stale = rg_binding(.Worker, ["project-a"], .None, true, true)
+    assert try { authorize_project(stale, "project-a", true)? } is .Err(.StaleAttempt)
+    let no_script = rg_binding(.Worker, ["project-a"], .Some(3u64), false, true)
+    assert try { authorize_project(no_script, "project-a", true)? } is .Err(.Forbidden)
+
+    let plan = rg_binding(.Plan, ["project-a"], .None, true, true)
+    assert try { authorize_project(plan, "project-a", false)? } is .Ok
+    let plan_control = rg_binding(.Plan, ["project-a"], .Some(3u64), true, true)
+    assert try { authorize_project(plan_control, "project-a", true)? } is .Err(.Forbidden)
+    let specify_control = rg_binding(.Specify, ["project-a"], .None, true, true)
+    assert try { authorize_project(specify_control, "project-a", true)? } is .Err(.Forbidden)
+    let verify_control = rg_binding(.Verify, ["project-a"], .None, true, true)
+    assert try { authorize_project(verify_control, "project-a", true)? } is .Err(.Forbidden)
+}
+
+test "grants: malformed bindings are refused before Project authorization" {
+    let no_projects = rg_binding(.Specify, [], .None, false, false)
+    assert try { authorize_project(no_projects, "project-a", false)? } is .Err(.InvalidRequest)
+    let duplicate = rg_binding(.Specify, ["project-a", "project-a"], .None, false, false)
+    assert try { authorize_project(duplicate, "project-a", false)? } is .Err(.InvalidRequest)
+    let worker_multiple = rg_binding(.Worker, ["project-a", "project-b"], .Some(1u64), true, true)
+    assert try { authorize_project(worker_multiple, "project-a", false)? } is .Err(.InvalidRequest)
+    let legit = rg_binding(.Specify, ["project-a"], .None, false, false)
+    assert try { authorize_project(legit, "", false)? } is .Err(.InvalidRequest)
+}

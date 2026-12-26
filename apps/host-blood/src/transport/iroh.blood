@@ -75,6 +75,12 @@ priv fn iroh_dispatch(request: [u8]) -> str needs { std.sys.Env, std.sys.Fs, std
     if request == b"unknown" { return "{\"error\":\"unknown_request\"}" }
     let text = std.text.from_utf8_slice(request) ?? return iroh_error(400, "invalid_request")
     let route = std.json.decode<IrohRoute>(text) ?? return iroh_error(400, "invalid_request")
+    if route.path == "/v1/skills/managed" || route.path.starts_with("/v1/skills/managed/") {
+        let path = std.sys.Env.var("SAKTI_BLOOD_PROJECT_DB") ?? return iroh_error(503, "store_unavailable")
+        provide { host_blood.skills.Registry.Sqlite(path) } {
+            return skill_registry_wire(route, text) ?? iroh_error(404, "unknown_request")
+        }
+    }
     if agent_config_route_matches(route.path) { return agent_config_request(route, text) }
     if plan_exploration_route(route, text) is .Some(reply) { return reply }
     if route.path == "/v1/plan" || route.path == "/v1/plan/turns" { return plan_request(route, text) }

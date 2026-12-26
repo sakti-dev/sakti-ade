@@ -10,6 +10,8 @@ pub struct RunConfig {
     pub selection: host_blood.agents.Selection,
     pub use_claim_base: bool = false,
     pub restricted: bool = false,
+    pub toolkit_tools: Option<Vec<str>> = .None,
+    pub toolkit_context: str = "",
 }
 
 /// One Worker turn's hard deadline, matching the Specify turn budget.
@@ -216,14 +218,14 @@ priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim
     }
     let grant = host_blood.toolkits.codemode.TurnGrant {
         scope: scope.clone(),
-        tools: worker_tools(),
+        tools: config.toolkit_tools.clone() ?? worker_tools(),
         timeout_ms: GRANT_TIMEOUT_MS,
     }
     if host_blood.toolkits.codemode.Cancellation.requested(scope) { return .Err(.Interrupted) }
     let launched = try host_blood.agents.Adapter.start(host_blood.agents.RunRequest {
         request_id: claim.attempt_id.clone(),
         effective_selection: config.selection.clone(),
-        text: if config.restricted { "${worker_prompt(claim)} Project ID: ${claim.slice.project_id}. Use only Host workspace tools. If approval is pending, wait briefly and retry the exact tool arguments." } else { worker_prompt(claim) },
+        text: if config.restricted { "${worker_prompt(claim)} Project ID: ${claim.slice.project_id}. Use only Host workspace tools. If approval is pending, wait briefly and retry the exact tool arguments." } else { "${worker_prompt(claim)}${config.toolkit_context}" },
         history: [],
         tool_binding: .Some(scope.attempt_id.clone()),
     })
@@ -401,29 +403,35 @@ pub layer WorkerTools: host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.workspace.Files
 } {
     fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
-        match call.name {
-            "workspace.read_text" => {
-                let input = std.json.decode<FileArgs>(call.args_json) ?? return refused("invalid_request")
-                let value = host_blood.toolkits.workspace.Files.read_text(scope, input.project, input.path) catch {
-                    error => return refused(host_blood.toolkits.workspace.Error.code(error)),
-                }
-                ok("{\"path\":${std.json.encode(input.path)},\"bytes\":${value.len()},\"text\":${std.json.encode(value)}}")
-            },
-            "workspace.search_text" => {
-                let input = std.json.decode<SearchArgs>(call.args_json) ?? return refused("invalid_request")
-                let value = host_blood.toolkits.workspace.Files.search_text(scope, input.project, input.query) catch {
-                    error => return refused(host_blood.toolkits.workspace.Error.code(error)),
-                }
-                ok("{\"paths\":${std.json.encode(value)}}")
-            },
-            "workspace.write_text" => {
-                let input = std.json.decode<WriteArgs>(call.args_json) ?? return refused("invalid_request")
-                host_blood.toolkits.workspace.Files.write_text(scope, input.project, input.path, input.previous, input.text) catch {
-                    error => return refused(host_blood.toolkits.workspace.Error.code(error)),
-                }
-                ok("{\"path\":${std.json.encode(input.path)},\"bytes\":${input.text.len()}}")
-            },
-            _ => refused("unknown_tool"),
-        }
+        worker_workspace_tool(scope, call)
+    }
+}
+
+pub fn worker_workspace_tool(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply needs {
+    host_blood.toolkits.workspace.Files,
+} {
+    match call.name {
+        "workspace.read_text" => {
+            let input = std.json.decode<FileArgs>(call.args_json) ?? return refused("invalid_request")
+            let value = host_blood.toolkits.workspace.Files.read_text(scope, input.project, input.path) catch {
+                error => return refused(host_blood.toolkits.workspace.Error.code(error)),
+            }
+            ok("{\"path\":${std.json.encode(input.path)},\"bytes\":${value.len()},\"text\":${std.json.encode(value)}}")
+        },
+        "workspace.search_text" => {
+            let input = std.json.decode<SearchArgs>(call.args_json) ?? return refused("invalid_request")
+            let value = host_blood.toolkits.workspace.Files.search_text(scope, input.project, input.query) catch {
+                error => return refused(host_blood.toolkits.workspace.Error.code(error)),
+            }
+            ok("{\"paths\":${std.json.encode(value)}}")
+        },
+        "workspace.write_text" => {
+            let input = std.json.decode<WriteArgs>(call.args_json) ?? return refused("invalid_request")
+            host_blood.toolkits.workspace.Files.write_text(scope, input.project, input.path, input.previous, input.text) catch {
+                error => return refused(host_blood.toolkits.workspace.Error.code(error)),
+            }
+            ok("{\"path\":${std.json.encode(input.path)},\"bytes\":${input.text.len()}}")
+        },
+        _ => refused("unknown_tool"),
     }
 }

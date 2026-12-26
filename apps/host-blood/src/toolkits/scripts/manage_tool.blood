@@ -1,0 +1,240 @@
+namespace host_blood.toolkits.scripts
+
+priv const MANAGE_ARGS_LIMIT: u64 = 65_536u64
+priv const SCRIPT_ID_LIMIT: u64 = 133u64
+
+priv fn is_control_action(action: Action) -> bool {
+    match action {
+        .Run | .Restart | .Stop => true,
+        .Status => false,
+    }
+}
+
+priv fn ok(value: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply { ok: true, result_json: value.clone() }
+}
+
+priv fn refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply {
+        ok: false,
+        result_json: "{\"code\":${std.json.encode(code)}}",
+    }
+}
+
+priv fn toolkit_error_code(error: host_blood.toolkits.codemode.ToolkitError) -> str {
+    match error {
+        .InvalidRequest => "invalid_request",
+        .WrongScope => "wrong_scope",
+        .Forbidden => "forbidden",
+        .StaleAttempt => "stale_attempt",
+        .Unavailable => "unavailable",
+    }
+}
+
+priv fn script_error_code(error: ScriptError) -> str {
+    match error {
+        .InvalidRequest => "invalid_request",
+        .UnknownScript => "unknown_script",
+        .WorktreeNotReady => "worktree_not_ready",
+        .UnsupportedManager => "unsupported_manager",
+        .Busy => "operation_active",
+        .LaunchFailed => "launch_failed",
+        .CleanupFailed => "cleanup_failed",
+        .StoreUnavailable => "store_unavailable",
+    }
+}
+
+/// Load the Host-owned binding and require an active Worker script grant.
+priv fn live_binding(
+    scope: host_blood.toolkits.codemode.RunScope,
+) -> Result<host_blood.toolkits.codemode.ToolkitBinding, str> needs {
+    host_blood.toolkits.codemode.ToolkitAuthority,
+} {
+    let binding = match try host_blood.toolkits.codemode.ToolkitAuthority.binding(scope) {
+        .Ok(binding) => binding,
+        .Err(error) => return .Err(toolkit_error_code(error)),
+    }
+    if binding.scope.mission_id != scope.mission_id || binding.scope.attempt_id != scope.attempt_id {
+        return .Err("wrong_scope")
+    }
+    if binding.role != .Worker || !binding.allow_script_control {
+        return .Err("forbidden")
+    }
+    if binding.generation is .None {
+        return .Err("stale_attempt")
+    }
+    .Ok(binding)
+}
+
+priv fn assigned_project(binding: host_blood.toolkits.codemode.ToolkitBinding, project_id: str) -> bool {
+    for granted in binding.project_ids.view_of() {
+        if granted == project_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scoped_script_id(project_id: str, script_id: str) -> bool {
+    if project_id.is_empty() || script_id.is_empty() || script_id.len() > SCRIPT_ID_LIMIT {
+        return false
+    }
+    let prefix: str = "${project_id}:"
+    if !script_id.starts_with(prefix) || script_id.len() <= prefix.len() {
+        return false
+    }
+    true
+}
+
+/// Keep Code Mode lifecycle state out of the UI Project and Mission run keys.
+priv fn attempt_scope_key(
+    mission_id: str,
+    attempt_id: str,
+    generation: u64,
+    project_id: str,
+) -> str {
+    "codemode:${mission_id}:${attempt_id}:${generation}:${project_id}"
+}
+
+priv fn status_reply(
+    member: host_blood.toolkits.workspace.WorkspaceMember,
+    selected: Option<str>,
+    scope_key: str,
+) -> host_blood.toolkits.codemode.ToolReply needs { ScriptDiscovery, ScriptRuns } {
+    let catalog = match try ScriptDiscovery.catalog(member) {
+        .Ok(catalog) => catalog,
+        .Err(error) => return refused(script_error_code(error)),
+    }
+    let runs = match try ScriptRuns.list(scope_key) {
+        .Ok(runs) => runs,
+        .Err(error) => return refused(script_error_code(error)),
+    }
+    if selected is .Some(script_id) {
+        let filtered_scripts: Vec<Script> = []
+        for script in catalog.scripts.view_of() {
+            if script.id == script_id {
+                filtered_scripts.push(script.clone())
+            }
+        }
+        catalog.scripts = filtered_scripts
+        catalog.splits.clear()
+    }
+    let filtered_runs: Vec<ScriptRun> = []
+    for run in runs.view_of() {
+        if selected.is_none() || selected == .Some(run.script_id.clone()) {
+            filtered_runs.push(run.clone())
+        }
+    }
+    if selected is .Some(_) && catalog.scripts.is_empty() && filtered_runs.is_empty() {
+        return refused("unknown_script")
+    }
+    let result = ManageScriptResult {
+        catalog: .Some(catalog),
+        runs: filtered_runs,
+        run: .None,
+    }
+    ok(std.json.encode(result))
+}
+
+pub fn manage_script(
+    scope: host_blood.toolkits.codemode.RunScope,
+    args_json: str,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    host_blood.toolkits.codemode.ToolkitAuthority,
+    ScriptWorkspace,
+    ScriptDiscovery,
+    ScriptRuns,
+} {
+    if args_json.len() > MANAGE_ARGS_LIMIT {
+        return refused("invalid_request")
+    }
+    let input = std.json.decode<ManageScriptArgs>(args_json) ?? return refused("invalid_request")
+    if input.project_id.is_empty() {
+        return refused("invalid_request")
+    }
+    let binding = match live_binding(scope) {
+        .Ok(binding) => binding,
+        .Err(code) => return refused(code),
+    }
+    if !assigned_project(binding, input.project_id) {
+        return refused("forbidden")
+    }
+    let generation: u64 = match binding.generation {
+        .Some(generation) => generation,
+        .None => return refused("stale_attempt"),
+    }
+
+    let control = is_control_action(input.action)
+    let selected: Option<str> = input.script_id.clone()
+    if control {
+        let .Some(script_id) = selected.clone() else { return refused("invalid_request") }
+        if !scoped_script_id(input.project_id, script_id) {
+            return refused("invalid_request")
+        }
+    } else if selected is .Some(script_id) {
+        if !scoped_script_id(input.project_id, script_id) {
+            return refused("invalid_request")
+        }
+    }
+
+    let member = match try ScriptWorkspace.member(scope, input.project_id) {
+        .Ok(member) => member,
+        .Err(error) => return refused(script_error_code(error)),
+    }
+    if member.project_id != input.project_id {
+        return refused("worktree_not_ready")
+    }
+
+    let scope_key = attempt_scope_key(
+        binding.scope.mission_id,
+        binding.scope.attempt_id,
+        generation,
+        input.project_id,
+    )
+    if !control {
+        return status_reply(member, selected, scope_key)
+    }
+
+    let .Some(script_id) = selected else { return refused("invalid_request") }
+    if !scoped_script_id(input.project_id, script_id) {
+        return refused("invalid_request")
+    }
+    let command = match try ScriptDiscovery.resolve(member, script_id) {
+        .Ok(command) => command,
+        .Err(error) => return refused(script_error_code(error)),
+    }
+    if command.script.id != script_id {
+        return refused("unknown_script")
+    }
+    let .Some(member_tree) = member.tree.clone() else {
+        return refused("worktree_not_ready")
+    }
+    if command.tree.commit.is_some()
+        || command.tree.root != member_tree.root
+        || command.tree.common_dir != member_tree.common_dir {
+        return refused("worktree_not_ready")
+    }
+
+    let live = match live_binding(scope) {
+        .Ok(binding) => binding,
+        .Err(code) => return refused(code),
+    }
+    if live.generation != .Some(generation) {
+        return refused("stale_attempt")
+    }
+    if !assigned_project(live, input.project_id) {
+        return refused("forbidden")
+    }
+
+    let applied = match try ScriptRuns.apply(scope_key, input.action, command) {
+        .Ok(applied) => applied,
+        .Err(error) => return refused(script_error_code(error)),
+    }
+    let .Some(run) = applied else { return refused("unknown_script") }
+    let result = ManageScriptResult {
+        catalog: .None,
+        runs: [],
+        run: .Some(run),
+    }
+    ok(std.json.encode(result))
+}

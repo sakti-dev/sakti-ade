@@ -677,3 +677,32 @@ Iroh probe, and Psychoscript helper were reused.
 - The final Workspace Iroh run also reopened a Project-only database
   that predates the script journal. The script-run tests passed again
   after that compatibility fix.
+
+## Toolkits & Managed Skills
+
+- The [wave briefs](briefs/toolkits-skills/README.md) cover role grants,
+  scoped script control, a revisioned local skill registry, and pinned
+  skill delivery. Forge-backed typed translation generated three helpers,
+  and the shared contracts and generated package passed `blood check`.
+- Four Pi Wireloop DeepSeek workers implemented the lanes. The Iroh
+  registry routes publish local Markdown revisions, list metadata,
+  and set enablement. Active full-access Workers receive a Project-
+  and generation-scoped grant for `manage_script` and `read_skill`.
+  The Host stops scripts owned by the attempt after the turn settles.
+- The six additive registry and delivery tables passed all 14 Forge
+  Host migration tests. All 439 Blood tests passed, and the rebuilt
+  library passed Iroh health and unknown-request smoke.
+- The Toolkits Iroh scenario reached Done with fake ACP and real
+  Psychoscript. It verified Project-scoped skill metadata, pinned skill
+  content across publication of a newer revision, cross-Project script
+  refusal, process cleanup, and the exact attempt receipt after restart.
+  The first run returned `store_unavailable` at Merge. Two subsequent
+  runs reached Done.
+- The Restricted Worker and Workspace Iroh regressions passed.
+- The grants, scripts, and delivery workers each kept one of the three
+  translated helpers. Their focused suites reported 5, 6, and 5
+  passing tests respectively. Worker feedback identified ownership
+  adjustments and transient shared-package compilation failures
+  during parallel edits as sources of extra iteration.
+- Managed skill download and installation, live grants for other agent
+  roles, and Client work remain open.

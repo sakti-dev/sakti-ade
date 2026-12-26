@@ -1,0 +1,412 @@
+namespace host_blood.skills
+
+// Focused Delivery.Sqlite checks over a disposable schema and fake services.
+// No real skill files, provider process, or private worker table is involved.
+
+priv const D_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const D_ATTEMPT: str = "22222222-2222-4222-8222-222222222222"
+priv const D_ATTEMPT_FRESH: str = "33333333-3333-4333-8333-333333333333"
+priv const D_ATTEMPT_EMPTY: str = "44444444-4444-4444-8444-444444444444"
+priv const D_PROJECT_A: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const D_PROJECT_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const D_SKILL_MATCH: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const D_SKILL_FOREIGN: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+priv const D_SKILL_DISABLED: str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+priv const D_SKILL_PLAN: str = "ffffffff-ffff-4fff-8fff-ffffffffffff"
+priv const D_SKILL_UNVERSIONED: str = "99999999-9999-4999-8999-999999999999"
+
+priv fn d_error_code(error: SkillError) -> str {
+    match error {
+        .InvalidRequest => "invalid_request",
+        .UnknownSkill => "unknown_skill",
+        .RequestIdConflict => "request_id_conflict",
+        .StaleRevision => "stale_revision",
+        .Forbidden => "forbidden",
+        .Unavailable => "store_unavailable",
+    }
+}
+
+priv layer FakeRegistry(items: Vec<SkillItem>, versions: Vec<SkillVersion>): Registry {
+    fn list() -> Vec<SkillItem> {
+        items.clone()
+    }
+
+    fn publish(_request: PublishSkill) -> SkillItem fails { SkillError } {
+        fail .Unavailable
+    }
+
+    fn set_enabled(_request: SetSkillEnabled) -> SkillItem fails { SkillError } {
+        fail .Unavailable
+    }
+
+    fn version(skill_id: str, revision: u64) -> SkillVersion fails { SkillError } {
+        for version in versions.view_of() {
+            if version.skill_id == skill_id && version.revision == revision {
+                return version.clone()
+            }
+        }
+        fail .UnknownSkill
+    }
+}
+
+priv layer FakeAuthority(binding: host_blood.toolkits.codemode.ToolkitBinding): host_blood.toolkits.codemode.ToolkitAuthority {
+    fn binding(scope: host_blood.toolkits.codemode.RunScope) -> host_blood.toolkits.codemode.ToolkitBinding fails {
+        host_blood.toolkits.codemode.ToolkitError,
+    } {
+        if scope.mission_id != binding.scope.mission_id || scope.attempt_id != binding.scope.attempt_id {
+            fail .WrongScope
+        }
+        binding.clone()
+    }
+}
+
+priv layer BrokenAuthority: host_blood.toolkits.codemode.ToolkitAuthority {
+    fn binding(_scope: host_blood.toolkits.codemode.RunScope) -> host_blood.toolkits.codemode.ToolkitBinding fails {
+        host_blood.toolkits.codemode.ToolkitError,
+    } {
+        fail .Unavailable
+    }
+}
+
+priv fn d_scope(attempt: str) -> host_blood.toolkits.codemode.RunScope {
+    host_blood.toolkits.codemode.RunScope {
+        mission_id: D_MISSION,
+        attempt_id: attempt.clone(),
+    }
+}
+
+priv fn d_binding(
+    attempt: str,
+    generation: Option<u64>,
+    projects: Vec<str>,
+) -> host_blood.toolkits.codemode.ToolkitBinding {
+    host_blood.toolkits.codemode.ToolkitBinding {
+        scope: d_scope(attempt),
+        role: .Worker,
+        project_ids: projects.clone(),
+        generation: generation,
+        allow_script_control: true,
+        allow_skills: true,
+    }
+}
+
+priv fn d_item(
+    id: str,
+    revision: u64,
+    enabled: bool,
+    role: host_blood.toolkits.codemode.ToolkitRole,
+    name: str,
+    description: str,
+    projects: Vec<str>,
+) -> SkillItem {
+    SkillItem {
+        skill_id: id.clone(),
+        revision: revision,
+        name: name.clone(),
+        description: description.clone(),
+        enabled: enabled,
+        roles: [role],
+        project_ids: projects.clone(),
+    }
+}
+
+priv fn d_version(skill_id: str, revision: u64, markdown: str) -> SkillVersion {
+    SkillVersion {
+        skill_id: skill_id.clone(),
+        revision: revision,
+        name: "Fixture guidance",
+        description: "Local test guidance",
+        markdown: markdown.clone(),
+    }
+}
+
+priv fn d_catalog_v1() -> Vec<SkillItem> {
+    [
+        d_item(D_SKILL_MATCH, 1u64, true, .Worker, "Fixture guidance", "Original description", [D_PROJECT_A]),
+        d_item(D_SKILL_FOREIGN, 1u64, true, .Worker, "Foreign guidance", "Foreign description", [D_PROJECT_B]),
+        d_item(D_SKILL_DISABLED, 1u64, false, .Worker, "Disabled guidance", "Disabled description", [D_PROJECT_A]),
+        d_item(D_SKILL_PLAN, 1u64, true, .Plan, "Plan guidance", "Plan description", [D_PROJECT_A]),
+        d_item(D_SKILL_UNVERSIONED, 0u64, true, .Worker, "Legacy metadata", "Unversioned description", []),
+    ]
+}
+
+priv fn d_catalog_v2(enabled_match: bool) -> Vec<SkillItem> {
+    [
+        d_item(D_SKILL_MATCH, 2u64, enabled_match, .Worker, "Updated guidance", "Updated description", [D_PROJECT_A]),
+        d_item(D_SKILL_FOREIGN, 1u64, true, .Worker, "Foreign guidance", "Foreign description", [D_PROJECT_B]),
+    ]
+}
+
+priv fn d_versions() -> Vec<SkillVersion> {
+    [
+        d_version(D_SKILL_MATCH, 1u64, "original skill instructions"),
+        d_version(D_SKILL_MATCH, 2u64, "updated skill instructions"),
+    ]
+}
+
+priv fn d_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SKILL_DELIVERY_SQLITE_SCHEMA)?
+}
+
+test "delivery: prepare filters enabled versioned skills by role and bounded Project scope" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("skill-delivery-filter")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        d_fixture(path)?
+        let binding = d_binding(D_ATTEMPT, .Some(1u64), [D_PROJECT_A])
+        let selected = provide {
+            FakeRegistry(d_catalog_v1(), d_versions()),
+            FakeAuthority(binding.clone()),
+            Delivery.Sqlite(path),
+        } {
+            Delivery.prepare(binding)?
+        }
+        assert selected.len() == 1
+        assert selected[0].skill_id == D_SKILL_MATCH
+        assert selected[0].revision == 1u64
+        assert selected[0].name == "Fixture guidance"
+        assert selected[0].description == "Original description"
+    }
+}
+
+test "delivery: repeated prepare and read stay pinned after publish or disable" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("skill-delivery-pin")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        d_fixture(path)?
+        let binding = d_binding(D_ATTEMPT, .Some(1u64), [D_PROJECT_A])
+        let first = provide {
+            FakeRegistry(d_catalog_v1(), d_versions()),
+            FakeAuthority(binding.clone()),
+            Delivery.Sqlite(path),
+        } {
+            Delivery.prepare(binding)?
+        }
+        assert first.len() == 1
+        assert first[0].revision == 1u64
+
+        let pinned = provide {
+            FakeRegistry(d_catalog_v1(), d_versions()),
+            FakeAuthority(binding.clone()),
+            Delivery.Sqlite(path),
+        } {
+            let repeated = Delivery.prepare(binding)?
+            let read = Delivery.read(d_scope(D_ATTEMPT), D_SKILL_MATCH)?
+            (repeated, read)
+        }
+        assert pinned.0.len() == 1
+        assert pinned.0[0].revision == 1u64
+        assert pinned.0[0].name == "Fixture guidance"
+        assert pinned.1.revision == 1u64
+        assert pinned.1.markdown == "original skill instructions"
+
+        let new_head = provide {
+            FakeRegistry(d_catalog_v2(true), d_versions()),
+            FakeAuthority(binding.clone()),
+            Delivery.Sqlite(path),
+        } {
+            let repeated = Delivery.prepare(binding)?
+            let read = Delivery.read(d_scope(D_ATTEMPT), D_SKILL_MATCH)?
+            let fresh_binding = d_binding(D_ATTEMPT_FRESH, .Some(1u64), [D_PROJECT_A])
+            (repeated, read, fresh_binding)
+        }
+        assert new_head.0[0].revision == 1u64
+        assert new_head.0[0].name == "Fixture guidance"
+        assert new_head.1.revision == 1u64
+        assert new_head.1.markdown == "original skill instructions"
+        let fresh_binding = new_head.2.clone()
+        let fresh = provide {
+            FakeRegistry(d_catalog_v2(true), d_versions()),
+            FakeAuthority(fresh_binding.clone()),
+            Delivery.Sqlite(path),
+        } {
+            let selected = Delivery.prepare(fresh_binding)?
+            let read = Delivery.read(d_scope(D_ATTEMPT_FRESH), D_SKILL_MATCH)?
+            (selected, read)
+        }
+        assert fresh.0.len() == 1
+        assert fresh.0[0].revision == 2u64
+        assert fresh.1.revision == 2u64
+        assert fresh.1.markdown == "updated skill instructions"
+
+        let fresh_binding_disabled = d_binding(D_ATTEMPT_EMPTY, .Some(1u64), [D_PROJECT_A])
+        let disabled = provide {
+            FakeRegistry(d_catalog_v2(false), d_versions()),
+            FakeAuthority(fresh_binding_disabled.clone()),
+            Delivery.Sqlite(path),
+        } {
+            Delivery.prepare(fresh_binding_disabled)?
+        }
+        assert disabled.is_empty()
+        let old_still_reads = provide {
+            FakeRegistry(d_catalog_v2(false), d_versions()),
+            FakeAuthority(binding.clone()),
+            Delivery.Sqlite(path),
+        } {
+            Delivery.read(d_scope(D_ATTEMPT), D_SKILL_MATCH)?
+        }
+        assert old_still_reads.revision == 1u64
+        assert old_still_reads.markdown == "original skill instructions"
+    }
+}
+
+test "delivery: empty prepare stays pinned and ungranted reads are refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("skill-delivery-empty")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        d_fixture(path)?
+        let binding = d_binding(D_ATTEMPT_EMPTY, .Some(1u64), [D_PROJECT_A, D_PROJECT_B])
+        let empty = provide {
+            FakeRegistry(d_catalog_v1(), d_versions()),
+            FakeAuthority(binding.clone()),
+            Delivery.Sqlite(path),
+        } {
+            Delivery.prepare(binding)?
+        }
+        assert empty.is_empty()
+
+        let still_empty = provide {
+            FakeRegistry(d_catalog_v2(true), d_versions()),
+            FakeAuthority(binding.clone()),
+            Delivery.Sqlite(path),
+        } {
+            let repeated = Delivery.prepare(binding)?
+            let read_refused = try {
+                let _ = Delivery.read(d_scope(D_ATTEMPT_EMPTY), D_SKILL_MATCH)?
+                false
+            } catch {
+                error => d_error_code(error) == "forbidden",
+            }
+            (repeated, read_refused)
+        }
+        assert still_empty.0.is_empty()
+        assert still_empty.1
+
+        let foreign = provide {
+            FakeRegistry(d_catalog_v1(), d_versions()),
+            FakeAuthority(d_binding(D_ATTEMPT, .Some(1u64), [D_PROJECT_A]).clone()),
+            Delivery.Sqlite(path),
+        } {
+            let _ = Delivery.prepare(d_binding(D_ATTEMPT, .Some(1u64), [D_PROJECT_A]))?
+            try {
+                let _ = Delivery.read(d_scope(D_ATTEMPT), D_SKILL_FOREIGN)?
+                false
+            } catch {
+                error => d_error_code(error) == "forbidden",
+            }
+        }
+        assert foreign
+    }
+}
+
+test "delivery: stale generation is refused but historical receipt lookup still replays" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("skill-delivery-stale")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        d_fixture(path)?
+        let generation_one = d_binding(D_ATTEMPT, .Some(1u64), [D_PROJECT_A])
+        let generation_two = d_binding(D_ATTEMPT, .Some(2u64), [D_PROJECT_A])
+        let prepared = provide {
+            FakeRegistry(d_catalog_v1(), d_versions()),
+            FakeAuthority(generation_one.clone()),
+            Delivery.Sqlite(path),
+        } {
+            Delivery.prepare(generation_one)?
+        }
+        assert prepared.len() == 1
+
+        let recorded = provide {
+            FakeRegistry(d_catalog_v1(), d_versions()),
+            FakeAuthority(generation_one.clone()),
+            Delivery.Sqlite(path),
+        } {
+            let first = Delivery.read(d_scope(D_ATTEMPT), D_SKILL_MATCH)?
+            let second = Delivery.read(d_scope(D_ATTEMPT), D_SKILL_MATCH)?
+            let receipts = Delivery.receipts(generation_one)?
+            (first, second, receipts)
+        }
+        assert recorded.0.revision == 1u64
+        assert recorded.1.revision == 1u64
+        assert recorded.2.len() == 1
+        assert recorded.2[0].mission_id == D_MISSION
+        assert recorded.2[0].attempt_id == D_ATTEMPT
+        assert recorded.2[0].generation == 1u64
+        assert recorded.2[0].skill_id == D_SKILL_MATCH
+        assert recorded.2[0].revision == 1u64
+
+        let stale = provide {
+            FakeRegistry(d_catalog_v1(), d_versions()),
+            FakeAuthority(generation_two.clone()),
+            Delivery.Sqlite(path),
+        } {
+            let read_refused = try {
+                let _ = Delivery.read(d_scope(D_ATTEMPT), D_SKILL_MATCH)?
+                false
+            } catch {
+                error => d_error_code(error) == "stale_revision",
+            }
+            let prepare_refused = try {
+                let _ = Delivery.prepare(generation_one)?
+                false
+            } catch {
+                error => d_error_code(error) == "stale_revision",
+            }
+            let historical = Delivery.receipts(generation_one)?
+            (read_refused, prepare_refused, historical)
+        }
+        assert stale.0
+        assert stale.1
+        assert stale.2.len() == 1
+        assert stale.2[0].revision == 1u64
+
+        let trusted = provide {
+            FakeRegistry(d_catalog_v1(), d_versions()),
+            BrokenAuthority,
+            Delivery.Sqlite(path),
+        } {
+            Delivery.receipts(generation_one)?
+        }
+        assert trusted.len() == 1
+        assert trusted[0].skill_id == D_SKILL_MATCH
+    }
+}
+
+test "delivery: read_skill_tool strictly accepts only skill_id and returns the pinned body" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("skill-delivery-tool")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        d_fixture(path)?
+        let binding = d_binding(D_ATTEMPT, .Some(1u64), [D_PROJECT_A])
+        let replies = provide {
+            FakeRegistry(d_catalog_v1(), d_versions()),
+            FakeAuthority(binding.clone()),
+            Delivery.Sqlite(path),
+        } {
+            let _ = Delivery.prepare(binding)?
+            let ok = read_skill_tool(d_scope(D_ATTEMPT), "{\"skill_id\":\"${D_SKILL_MATCH}\"}")
+            let extra = read_skill_tool(
+                d_scope(D_ATTEMPT),
+                "{\"skill_id\":\"${D_SKILL_MATCH}\",\"path\":\"SKILL.md\"}",
+            )
+            let missing = read_skill_tool(d_scope(D_ATTEMPT), "{}")
+            let wrong_type = read_skill_tool(d_scope(D_ATTEMPT), "{\"skill_id\":7}")
+            (ok, extra, missing, wrong_type)
+        }
+        assert replies.0.ok
+        assert replies.0.result_json.contains("original skill instructions")
+        assert replies.0.result_json.contains("\"revision\":1")
+        assert !replies.1.ok
+        assert replies.1.result_json.contains("invalid_request")
+        assert !replies.2.ok
+        assert replies.2.result_json.contains("invalid_request")
+        assert !replies.3.ok
+        assert replies.3.result_json.contains("invalid_request")
+    }
+}

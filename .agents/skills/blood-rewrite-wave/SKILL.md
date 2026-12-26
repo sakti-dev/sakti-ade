@@ -46,6 +46,11 @@ Forge, and test layout.
 5. **Write the brief before dispatch.** For each starter function, name
    what to keep, what to change, and what first check proves it. For
    incomplete behavior, give the exact Rust source and expected result.
+   Link a compiling Blood example for any unfamiliar pattern the lane
+   needs. For ownership changes, show where a borrowed field becomes
+   an owned value. For stateful services, link a layered fake test or
+   the existing SQLite transaction and error mapping. Use distinct
+   names for test fakes that share a Blood namespace.
    Put the brief under
    `docs/blood-rewrite/briefs/<wave>/`. Send a short prompt that names
    the brief. Follow the user's concurrency limit and the provider's
@@ -56,6 +61,11 @@ point wiring out of the shared package until those functions bind. This
 lets workers run focused checks while the other lanes are in progress.
 If a lane needs an early integration check, wire its functions in a
 scratch package and keep the temporary bindings there.
+If a focused test cannot load because another lane is editing the
+shared package, send the diagnostic to that lane and continue with a
+disposable probe if useful. Include the native sources required to
+link the probe's tests. Rerun the focused check in the shared checkout
+once the blocking file compiles.
 
 ## Prepare differential checks for narrow slices
 

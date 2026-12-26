@@ -1,6 +1,8 @@
 """Exercise Plan, Mission approval, Specify, Build, Verify and Merge over Iroh."""
 import json
+import os
 import shutil
+import sqlite3
 import subprocess
 import uuid
 import sys
@@ -45,7 +47,7 @@ def delivery_activity(probe, startup, cursor=0, **scope):
 
 
 def check_plan_to_delivery(probe, library, database, home, *, packaged=None, adopted_project=None,
-                           agent_configuration=False, workspace_check=None):
+                           agent_configuration=False, workspace_check=None, toolkits=False):
     plan_request = "d1111111-1111-4111-8111-111111111111"
     proposal_request = "d2222222-2222-4222-8222-222222222222"
     approval_request = "d3333333-3333-4333-8333-333333333333"
@@ -58,7 +60,7 @@ def check_plan_to_delivery(probe, library, database, home, *, packaged=None, ado
     for checkout in (api, desktop):
         (checkout / "check.sh").write_text("test -f RESULT.md\n")
         git(home, "add", "check.sh", cwd=checkout)
-        if workspace_check is not None:
+        if workspace_check is not None or toolkits:
             (checkout / "package.json").write_text('{"scripts":{"dev":"echo fixture"}}\n')
             git(home, "add", "package.json", cwd=checkout)
         git(home, "commit", "-qm", "add pinned check", cwd=checkout)
@@ -112,6 +114,10 @@ for line in sys.stdin:
                 log("worker:" + deliverable)
                 projects = json.loads((root / "projects.json").read_text())
                 if (root / "hold-workers").exists():
+                    prompt_file = root / (deliverable + ".prompt")
+                    pending_prompt = prompt_file.with_suffix(".tmp")
+                    pending_prompt.write_text(prompt)
+                    pending_prompt.replace(prompt_file)
                     deadline = time.monotonic() + 12
                     while not (root / "release-workers").exists():
                         assert time.monotonic() < deadline, "Worker gate was not released"
@@ -123,6 +129,31 @@ for line in sys.stdin:
                         assert time.monotonic() < deadline, "Workers did not overlap"
                         time.sleep(0.025)
                 project = projects[1 if deliverable == "desktop-slice" else 0]
+                toolkit_file = root / "toolkit-skill.json"
+                if deliverable == "api-slice" and toolkit_file.exists():
+                    skill_id = json.loads(toolkit_file.read_text())
+                    denied = json.dumps({"action": "run", "project_id": projects[1],
+                                         "script_id": projects[1] + ":dev"})
+                    for number, source, denied_call in (
+                        (50, "return await manage_script(" + denied + ");", True),
+                        (51, "return await read_skill(" + json.dumps({"skill_id": skill_id}) + ");", False),
+                        (52, "return await manage_script(" + json.dumps({
+                            "action": "run", "project_id": project, "script_id": project + ":dev",
+                        }) + ");", False),
+                    ):
+                        send({"method": transport["call"], "id": number, "params": {
+                            "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
+                            "name": "sakti_codemode", "arguments": {"code": source},
+                        }})
+                        result = json.loads(sys.stdin.readline())
+                        assert result["id"] == number and result["result"]["isError"] == denied_call, result
+                        if number == 51:
+                            assert "original skill instructions" in json.dumps(result), result
+                    deadline = time.monotonic() + 5
+                    while not (root / "toolkit-script-ok").exists():
+                        assert time.monotonic() < deadline, "own Project script never ran"
+                        time.sleep(0.02)
+                    (root / "toolkit-worker-ok").touch()
                 args = json.dumps({"project": project, "path": "RESULT.md", "text": deliverable + "\n"})
                 code = ""
                 if deliverable == "acceptance-slice":
@@ -199,6 +230,20 @@ for line in sys.stdin:
         "SAKTI_BLOOD_CODEMODE_HELPER": str(library.with_name("sakti-psychoscript-helper")),
     }
 
+    if toolkits:
+        bin_dir = workspace / "fixture-bin"
+        bin_dir.mkdir()
+        manager = bin_dir / "npm"
+        manager.write_text(
+            f"#!{sys.executable}\n"
+            f"from pathlib import Path\nimport os, sys, time\n"
+            f"assert sys.argv[1:] == ['run', 'dev']\n"
+            f"Path({str(workspace / 'toolkit-script-ok')!r}).write_text(str(os.getpid()))\n"
+            f"time.sleep(120)\n"
+        )
+        manager.chmod(0o700)
+        env["PATH"] = str(bin_dir) + os.pathsep + os.environ["PATH"]
+
     def payload(method, path, body=None):
         return json.dumps(envelope(method, path, body)).encode()
 
@@ -241,6 +286,21 @@ for line in sys.stdin:
         ids = [project["project_id"] for project in projects]
         assert len(set(ids)) == 2, ids
         (workspace / "projects.json").write_text(json.dumps(ids))
+
+        if toolkits:
+            skill_id = str(uuid.uuid4())
+            skill_route = "/v1/skills/managed"
+            skill_publish = {
+                "request_id": str(uuid.uuid4()), "skill_id": skill_id, "expected_revision": 0,
+                "name": "Fixture guidance", "description": "Local test guidance",
+                "markdown": "original skill instructions", "roles": ["worker"], "project_ids": [ids[0]],
+            }
+            skill = expect(call(payload("POST", skill_route, skill_publish)), 200)
+            assert skill["revision"] == 1 and not skill["enabled"], skill
+            enable = {"request_id": str(uuid.uuid4()), "skill_id": skill_id,
+                      "expected_revision": 1, "enabled": True}
+            expect(call(payload("PUT", f"{skill_route}/{skill_id}", enable)), 200)
+            (workspace / "toolkit-skill.json").write_text(json.dumps(skill_id))
 
         if agent_configuration:
             catalog = expect(call(payload("GET", "/v1/agents")), 200)
@@ -415,7 +475,7 @@ return {{verified: true}};
 
         # Existing multi-Project Build, Verify and Merge routes through Done.
         build_body = {"request_id": build_request, "revision": 1}
-        if agent_configuration:
+        if agent_configuration or toolkits:
             (workspace / "hold-workers").touch()
         graph = expect(call(payload("POST", f"{prefix}/build", build_body)), 202)
         if agent_configuration:
@@ -424,6 +484,22 @@ return {{verified: true}};
                 "expected_revision": prefs["revision"],
                 "default_selection": reviewer, "plan_selection": reviewer, "verify_selection": primary,
             })), 200)
+            (workspace / "release-workers").touch()
+        if toolkits:
+            deadline = time.monotonic() + 12
+            api_prompt = workspace / "api-slice.prompt"
+            desktop_prompt = workspace / "desktop-slice.prompt"
+            while not (api_prompt.exists() and desktop_prompt.exists()):
+                assert time.monotonic() < deadline, "Workers never received their prompts"
+                time.sleep(0.03)
+            assert skill_id in api_prompt.read_text()
+            assert "original skill instructions" not in api_prompt.read_text()
+            assert skill_id not in desktop_prompt.read_text()
+            updated = expect(call(payload("POST", skill_route, {
+                **skill_publish, "request_id": str(uuid.uuid4()), "expected_revision": 1,
+                "markdown": "updated skill instructions",
+            })), 200)
+            assert updated["revision"] == 2, updated
             (workspace / "release-workers").touch()
         assert graph["mission_id"] == mission["mission_id"] and graph["revision"] == 1, graph
         assert [project["project_id"] for project in graph["projects"]] == canonical_ids, graph
@@ -510,6 +586,24 @@ return {{verified: true}};
             assert (workspace / "models.log").read_text().splitlines()[-1] == "plan:fixture-review"
             print("Agent configuration Iroh passed: profile replay, role snapshots, restart, and delivered Mission")
 
+        if toolkits:
+            assert (workspace / "toolkit-worker-ok").exists()
+            assert (workspace / "toolkit-script-ok").exists()
+            pid = int((workspace / "toolkit-script-ok").read_text())
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                raise AssertionError(f"Worker script process {pid} survived its turn")
+            skills = expect(call(payload("GET", skill_route)), 200)["skills"]
+            assert next(skill for skill in skills if skill["skill_id"] == skill_id)["revision"] == 2
+            with sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True) as db:
+                receipts = db.execute(
+                    "SELECT mission_id, attempt_id, generation, skill_id, revision FROM blood_skill_delivery_receipts"
+                ).fetchall()
+            assert receipts == [(mission["mission_id"], slices[0]["slice"]["attempt_id"], 0, skill_id, 1)], receipts
+            print("Toolkits Iroh passed: scoped script control, cleanup, and pinned skill receipt after restart")
         if workspace_check is not None:
             workspace_check(call, prefix, ids, (api, desktop))
 
@@ -1402,14 +1496,14 @@ def uuid_text(value):
     )
 
 
-def run_plan_to_delivery(host, probe, library, root, *, agent_configuration=False):
+def run_plan_to_delivery(host, probe, library, root, *, agent_configuration=False, toolkits=False):
     home = root / "plan-delivery-home"
     home.mkdir()
     baseline = root / "plan-delivery-baseline"
     with RustHost(host, baseline):
         pass
     database = copy_store(baseline, root / "blood-plan-delivery") / DB_FILE
-    check_plan_to_delivery(probe, library, database, home, agent_configuration=agent_configuration)
+    check_plan_to_delivery(probe, library, database, home, agent_configuration=agent_configuration, toolkits=toolkits)
 
 
 if __name__ == "__main__":
@@ -1418,11 +1512,12 @@ if __name__ == "__main__":
     lifecycle = bool(arguments and arguments[0] == "--lifecycle")
     recovery = restricted or lifecycle or bool(arguments and arguments[0] == "--recovery")
     agent_configuration = bool(arguments and arguments[0] == "--agent-configuration")
-    if recovery or agent_configuration:
+    toolkits = bool(arguments and arguments[0] == "--toolkits")
+    if recovery or agent_configuration or toolkits:
         arguments = arguments[1:]
     if len(arguments) != 3:
         raise SystemExit(
-            "usage: plan_to_delivery.py [--recovery|--restricted|--lifecycle|--agent-configuration] HOST_BINARY PROBE_BINARY LIBHOST_BLOOD_SO"
+            "usage: plan_to_delivery.py [--recovery|--restricted|--lifecycle|--agent-configuration|--toolkits] HOST_BINARY PROBE_BINARY LIBHOST_BLOOD_SO"
         )
     host, probe, library = (Path(value).resolve() for value in arguments)
     prefix = "sakti-mission-recovery-e2e-" if recovery else "sakti-plan-delivery-e2e-"
@@ -1430,4 +1525,4 @@ if __name__ == "__main__":
         if recovery:
             run_mission_recovery(host, probe, library, Path(root), restricted=restricted, lifecycle=lifecycle)
         else:
-            run_plan_to_delivery(host, probe, library, Path(root), agent_configuration=agent_configuration)
+            run_plan_to_delivery(host, probe, library, Path(root), agent_configuration=agent_configuration, toolkits=toolkits)

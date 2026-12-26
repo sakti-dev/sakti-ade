@@ -210,6 +210,7 @@ priv fn multi_review(path: str, job: host_blood.missions.delivery.ReviewJob) -> 
 
 priv fn multi_worker_tick(path: str) -> i32 needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+    host_blood.toolkits.scripts.ScriptBridge,
 } {
     if !multi_enabled() { return 0 }
     if !multi_worker_ready(path) { return 0 }
@@ -233,13 +234,28 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
             host_blood.projects.onboarding.Worktree.ForBuild(claim.build.build_id),
             host_blood.agents.Vibe(program, ["acp"], cwd),
             host_blood.workers.WorkerAccess(claim), host_blood.toolkits.workspace.Files.Host,
-            host_blood.workers.WorkerTools, MultiWorkerCancellation(path, claim),
+            WorkerToolkitAuthority(path, claim), WorkerScriptWorkspace,
+            host_blood.toolkits.workspace.RegisteredWorkspace.Sqlite(path),
+            host_blood.toolkits.workspace.WorkspaceRead.Git,
+            host_blood.toolkits.scripts.ScriptDiscovery.Manifest,
+            host_blood.toolkits.scripts.ScriptProcess.Native,
+            host_blood.toolkits.scripts.ScriptRuns.Sqlite(path),
+            host_blood.skills.Registry.Sqlite(path), host_blood.skills.Delivery.Sqlite(path),
+            WorkerToolkitDispatcher, MultiWorkerCancellation(path, claim),
             host_blood.toolkits.codemode.ProcessRuntime(helper), host_blood.agents.Granted,
-            host_blood.workers.Worker.Host(host_blood.workers.RunConfig {
-                selection: selections.worker, use_claim_base: true,
-            }),
         } {
-            let outcome = host_blood.workers.Worker.run(claim)
+            let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(worker_toolkit_scope(claim)) ?? return multi_finish_worker(claim, .Failed { code: "toolkit_unavailable" })
+            let skills = host_blood.skills.Delivery.prepare(binding) ?? return multi_finish_worker(claim, .Failed { code: "skill_store_unavailable" })
+            let grant = host_blood.toolkits.codemode.role_grant(binding, 3000)
+            let outcome = provide {
+                host_blood.workers.Worker.Host(host_blood.workers.RunConfig {
+                    selection: selections.worker, use_claim_base: true,
+                    toolkit_tools: .Some(grant.tools.clone()), toolkit_context: worker_toolkit_context(skills),
+                }),
+            } {
+                host_blood.workers.Worker.run(claim)
+            }
+            host_blood.toolkits.scripts.close_attempt_scripts(path, binding) ?? return multi_finish_worker(claim, .Failed { code: "script_cleanup_failed" })
             multi_finish_worker(claim, outcome)
         }
     }

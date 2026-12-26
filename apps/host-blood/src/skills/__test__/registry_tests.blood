@@ -1,0 +1,727 @@
+namespace host_blood.skills
+
+// Focused Registry.Sqlite checks over a migrated-shape fixture. No provider
+// process, credential, or shared schema edit is involved.
+
+priv const R_LEGACY_SCHEMA: str = """
+CREATE TABLE managed_skills (
+    id TEXT PRIMARY KEY NOT NULL,
+    source TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    UNIQUE (source, slug)
+);
+"""
+
+priv const R_FIXTURE_SCHEMA: str = "${R_LEGACY_SCHEMA}${SKILL_REGISTRY_SQLITE_SCHEMA}"
+
+priv const R_REQ_A: str = "11111111-1111-4111-8111-111111111111"
+priv const R_REQ_B: str = "22222222-2222-4222-8222-222222222222"
+priv const R_REQ_C: str = "33333333-3333-4333-8333-333333333333"
+priv const R_REQ_D: str = "44444444-4444-4444-8444-444444444444"
+priv const R_REQ_E: str = "55555555-5555-4555-8555-555555555555"
+priv const R_SKILL_1: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const R_SKILL_2: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const R_SKILL_3: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const R_LEGACY: str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+priv const R_PROJECT_1: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+priv const R_PROJECT_2: str = "ffffffff-ffff-4fff-8fff-ffffffffffff"
+
+priv fn r_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(R_FIXTURE_SCHEMA)?
+}
+
+priv fn r_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn r_count(path: str, table: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT count(*) FROM ${table}")?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn r_legacy_enabled(path: str, id: str) -> i64 needs { std.sys.Fs } {
+    let opened = try bsqlite.Database.open(path)
+    match opened {
+        .Ok(db) => {
+            defer bsqlite.Database.close(move db)
+            let rows = db.query_params(
+                "SELECT enabled FROM managed_skills WHERE id = ?",
+                [bsqlite.OwnedVal.text(id)],
+            ) ?? return -1
+            let .Some(cell) = rows.cell(0, 0) else { return -1 }
+            cell.as_i64() ?? -1
+        },
+        .Err(_) => -1,
+    }
+}
+
+priv fn r_roles_plan_worker() -> Vec<host_blood.toolkits.codemode.ToolkitRole> {
+    [
+        host_blood.toolkits.codemode.ToolkitRole.Plan,
+        host_blood.toolkits.codemode.ToolkitRole.Worker,
+    ]
+}
+
+priv fn r_roles_verify() -> Vec<host_blood.toolkits.codemode.ToolkitRole> {
+    [host_blood.toolkits.codemode.ToolkitRole.Verify]
+}
+
+priv fn r_publish(request_id: str, skill_id: str, expected_revision: u64, name: str, description: str, markdown: str, roles: Vec<host_blood.toolkits.codemode.ToolkitRole>, project_ids: Vec<str>) -> PublishSkill {
+    PublishSkill {
+        request_id: request_id.clone(),
+        skill_id: skill_id.clone(),
+        expected_revision: expected_revision,
+        name: name.clone(),
+        description: description.clone(),
+        markdown: markdown.clone(),
+        roles: roles.clone(),
+        project_ids: project_ids.clone(),
+    }
+}
+
+priv fn r_set_enabled(request_id: str, skill_id: str, expected_revision: u64, enabled: bool) -> SetSkillEnabled {
+    SetSkillEnabled {
+        request_id: request_id.clone(),
+        skill_id: skill_id.clone(),
+        expected_revision: expected_revision,
+        enabled: enabled,
+    }
+}
+
+test "registry publishes, replays exact receipts, rejects stale revisions and keeps older versions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("skill-registry")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        r_fixture(path)?
+
+        let first_request = r_publish(
+            R_REQ_A,
+            "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA",
+            0,
+            "First Skill",
+            "Useful workflow.",
+            "# First\nBody one.\n",
+            r_roles_plan_worker(),
+            ["DDDDDDDD-DDDD-4DDD-8DDD-DDDDDDDDDDDD"],
+        )
+        let first = provide { Registry.Sqlite(path) } {
+            Registry.publish(first_request)?
+        }
+        assert first.skill_id == R_SKILL_1
+        assert first.revision == 1
+        assert first.enabled == false
+        assert first.name == "First Skill"
+        assert first.description == "Useful workflow."
+        assert first.roles.len() == 2
+        assert first.project_ids.len() == 1
+        assert first.project_ids[0] == R_PROJECT_1
+
+        // A fresh adapter replays the exact canonical payload without writing
+        // another version or receipt, even when UUID spellings differ in case.
+        let replay_request = r_publish(
+            R_REQ_A,
+            R_SKILL_1,
+            0,
+            "First Skill",
+            "Useful workflow.",
+            "# First\nBody one.\n",
+            r_roles_plan_worker(),
+            [R_PROJECT_1],
+        )
+        let replayed = provide { Registry.Sqlite(path) } {
+            Registry.publish(replay_request)?
+        }
+        assert replayed.skill_id == first.skill_id
+        assert replayed.revision == 1
+        assert replayed.enabled == false
+        assert r_count(path, "blood_skill_versions")? == 1
+        assert r_count(path, "blood_skill_operations")? == 1
+
+        // Same request ID, changed payload conflicts before any write.
+        let conflict = false
+        try {
+            let _ = provide { Registry.Sqlite(path) } {
+                Registry.publish(r_publish(
+                    R_REQ_A,
+                    R_SKILL_1,
+                    0,
+                    "First Skill",
+                    "Useful workflow.",
+                    "# Changed\n",
+                    r_roles_plan_worker(),
+                    [R_PROJECT_1],
+                ))?
+            }
+        } catch {
+            SkillError.RequestIdConflict => conflict = true,
+            error => fail error,
+        }
+        assert conflict
+        assert r_count(path, "blood_skill_versions")? == 1
+        assert r_count(path, "blood_skill_operations")? == 1
+
+        // A new skill must start at expected revision zero, and an existing
+        // skill refuses a publish whose expected revision is behind the head.
+        let wrong_new = false
+        try {
+            let _ = provide { Registry.Sqlite(path) } {
+                Registry.publish(r_publish(
+                    R_REQ_E,
+                    R_SKILL_3,
+                    1,
+                    "Wrong",
+                    "",
+                    "body",
+                    r_roles_plan_worker(),
+                    [],
+                ))?
+            }
+        } catch {
+            SkillError.StaleRevision => wrong_new = true,
+            error => fail error,
+        }
+        assert wrong_new
+        let stale_publish = false
+        try {
+            let _ = provide { Registry.Sqlite(path) } {
+                Registry.publish(r_publish(
+                    R_REQ_B,
+                    R_SKILL_1,
+                    0,
+                    "Wrong",
+                    "",
+                    "body",
+                    r_roles_plan_worker(),
+                    [],
+                ))?
+            }
+        } catch {
+            SkillError.StaleRevision => stale_publish = true,
+            error => fail error,
+        }
+        assert stale_publish
+        assert r_count(path, "blood_skill_versions")? == 1
+
+        let enabled = provide { Registry.Sqlite(path) } {
+            Registry.set_enabled(r_set_enabled(R_REQ_C, R_SKILL_1, 1, true))?
+        }
+        assert enabled.revision == 1
+        assert enabled.enabled
+        assert enabled.skill_id == R_SKILL_1
+
+        // The enablement receipt replays exactly and rejects a changed flag.
+        let enabled_replay = provide { Registry.Sqlite(path) } {
+            Registry.set_enabled(r_set_enabled(R_REQ_C, R_SKILL_1, 1, true))?
+        }
+        assert enabled_replay.revision == 1
+        assert enabled_replay.enabled
+        let flag_conflict = false
+        try {
+            let _ = provide { Registry.Sqlite(path) } {
+                Registry.set_enabled(r_set_enabled(R_REQ_C, R_SKILL_1, 1, false))?
+            }
+        } catch {
+            SkillError.RequestIdConflict => flag_conflict = true,
+            error => fail error,
+        }
+        assert flag_conflict
+
+        // A request ID cannot be reused across publish and enablement.
+        let cross_conflict = false
+        try {
+            let _ = provide { Registry.Sqlite(path) } {
+                Registry.set_enabled(r_set_enabled(R_REQ_A, R_SKILL_1, 1, false))?
+            }
+        } catch {
+            SkillError.RequestIdConflict => cross_conflict = true,
+            error => fail error,
+        }
+        assert cross_conflict
+
+        // Publishing the next revision requires the current head and preserves
+        // local enablement while appending immutable content.
+        let second = provide { Registry.Sqlite(path) } {
+            Registry.publish(r_publish(
+                R_REQ_B,
+                R_SKILL_1,
+                1,
+                "Second Skill",
+                "Updated workflow.",
+                "# Second\nBody two.\n",
+                r_roles_verify(),
+                [R_PROJECT_1, R_PROJECT_2],
+            ))?
+        }
+        assert second.revision == 2
+        assert second.enabled
+        assert second.name == "Second Skill"
+        assert second.description == "Updated workflow."
+        assert second.roles.len() == 1
+        assert second.project_ids.len() == 2
+
+        let second_replay = provide { Registry.Sqlite(path) } {
+            Registry.publish(r_publish(
+                R_REQ_B,
+                R_SKILL_1,
+                1,
+                "Second Skill",
+                "Updated workflow.",
+                "# Second\nBody two.\n",
+                r_roles_verify(),
+                [R_PROJECT_1, R_PROJECT_2],
+            ))?
+        }
+        assert second_replay.revision == 2
+        assert second_replay.enabled
+
+        let old_replay = provide { Registry.Sqlite(path) } {
+            Registry.publish(r_publish(
+                R_REQ_A,
+                R_SKILL_1,
+                0,
+                "First Skill",
+                "Useful workflow.",
+                "# First\nBody one.\n",
+                r_roles_plan_worker(),
+                [R_PROJECT_1],
+            ))?
+        }
+        assert old_replay.revision == 1
+        assert old_replay.enabled == false
+        assert old_replay.name == "First Skill"
+        assert r_count(path, "blood_skill_versions")? == 2
+        assert r_count(path, "blood_skill_operations")? == 3
+
+        let old_version = provide { Registry.Sqlite(path) } {
+            Registry.version(R_SKILL_1, 1)?
+        }
+        assert old_version.revision == 1
+        assert old_version.name == "First Skill"
+        assert old_version.markdown == "# First\nBody one.\n"
+        let new_version = provide { Registry.Sqlite(path) } {
+            Registry.version(R_SKILL_1, 2)?
+        }
+        assert new_version.name == "Second Skill"
+        assert new_version.description == "Updated workflow."
+        assert new_version.markdown == "# Second\nBody two.\n"
+        let missing_version = false
+        try {
+            let _ = provide { Registry.Sqlite(path) } { Registry.version(R_SKILL_1, 3)? }
+        } catch {
+            SkillError.UnknownSkill => missing_version = true,
+            error => fail error,
+        }
+        assert missing_version
+
+        // Old revision cannot enable the newer head, while the current revision
+        // can disable it and older content remains readable after reopening.
+        let stale_enable = false
+        try {
+            let _ = provide { Registry.Sqlite(path) } {
+                Registry.set_enabled(r_set_enabled(R_REQ_D, R_SKILL_1, 1, false))?
+            }
+        } catch {
+            SkillError.StaleRevision => stale_enable = true,
+            error => fail error,
+        }
+        assert stale_enable
+        let disabled = provide { Registry.Sqlite(path) } {
+            Registry.set_enabled(r_set_enabled(R_REQ_D, R_SKILL_1, 2, false))?
+        }
+        assert disabled.revision == 2
+        assert disabled.enabled == false
+
+        let listed = provide { Registry.Sqlite(path) } { Registry.list()? }
+        assert listed.len() == 1
+        assert listed[0].skill_id == R_SKILL_1
+        assert listed[0].revision == 2
+        assert listed[0].enabled == false
+        let older_after_reopen = provide { Registry.Sqlite(path) } {
+            Registry.version(R_SKILL_1, 1)?
+        }
+        assert older_after_reopen.name == "First Skill"
+        assert older_after_reopen.markdown == "# First\nBody one.\n"
+    }
+}
+
+test "registry validates bounds, UUIDs, roles and scope shape" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("skill-registry-validation")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        r_fixture(path)?
+
+        let bad_request_id = false
+        try {
+            let _ = provide { Registry.Sqlite(path) } {
+                Registry.publish(r_publish(
+                    "not-a-uuid",
+                    R_SKILL_1,
+                    0,
+                    "Name",
+                    "",
+                    "body",
+                    r_roles_plan_worker(),
+                    [],
+                ))?
+            }
+        } catch {
+            SkillError.InvalidRequest => bad_request_id = true,
+            error => fail error,
+        }
+        assert bad_request_id
+
+        let bad_skill_id = false
+        try {
+            let _ = provide { Registry.Sqlite(path) } {
+                Registry.publish(r_publish(
+                    R_REQ_A,
+                    "not-a-uuid",
+                    0,
+                    "Name",
+                    "",
+                    "body",
+                    r_roles_plan_worker(),
+                    [],
+                ))?
+            }
+        } catch {
+            SkillError.InvalidRequest => bad_skill_id = true,
+            error => fail error,
+        }
+        assert bad_skill_id
+
+        let bad_project_id = false
+        try {
+            let _ = provide { Registry.Sqlite(path) } {
+                Registry.publish(r_publish(
+                    R_REQ_A,
+                    R_SKILL_1,
+                    0,
+                    "Name",
+                    "",
+                    "body",
+                    r_roles_plan_worker(),
+                    ["not-a-uuid"],
+                ))?
+            }
+        } catch {
+            SkillError.InvalidRequest => bad_project_id = true,
+            error => fail error,
+        }
+        assert bad_project_id
+
+        let duplicate_projects = false
+        try {
+            let _ = provide { Registry.Sqlite(path) } {
+                Registry.publish(r_publish(
+                    R_REQ_A,
+                    R_SKILL_1,
+                    0,
+                    "Name",
+                    "",
+                    "body",
+                    r_roles_plan_worker(),
+                    [R_PROJECT_1, "DDDDDDDD-DDDD-4DDD-8DDD-DDDDDDDDDDDD"],
+                ))?
+            }
+        } catch {
+            SkillError.InvalidRequest => duplicate_projects = true,
+            error => fail error,
+        }
+        assert duplicate_projects
+
+        let no_roles = false
+        try {
+            let _ = provide { Registry.Sqlite(path) } {
+                Registry.publish(r_publish(
+                    R_REQ_A,
+                    R_SKILL_1,
+                    0,
+                    "Name",
+                    "",
+                    "body",
+                    [],
+                    [],
+                ))?
+            }
+        } catch {
+            SkillError.InvalidRequest => no_roles = true,
+            error => fail error,
+        }
+        assert no_roles
+
+        let repeated_role = false
+        try {
+            let _ = provide { Registry.Sqlite(path) } {
+                Registry.publish(r_publish(
+                    R_REQ_A,
+                    R_SKILL_1,
+                    0,
+                    "Name",
+                    "",
+                    "body",
+                    [
+                        host_blood.toolkits.codemode.ToolkitRole.Plan,
+                        host_blood.toolkits.codemode.ToolkitRole.Plan,
+                    ],
+                    [],
+                ))?
+            }
+        } catch {
+            SkillError.InvalidRequest => repeated_role = true,
+            error => fail error,
+        }
+        assert repeated_role
+
+        let blank_name = false
+        try {
+            let _ = provide { Registry.Sqlite(path) } {
+                Registry.publish(r_publish(
+                    R_REQ_A,
+                    R_SKILL_1,
+                    0,
+                    "   ",
+                    "",
+                    "body",
+                    r_roles_plan_worker(),
+                    [],
+                ))?
+            }
+        } catch {
+            SkillError.InvalidRequest => blank_name = true,
+            error => fail error,
+        }
+        assert blank_name
+
+        let long_name = false
+        try {
+            let _ = provide { Registry.Sqlite(path) } {
+                Registry.publish(r_publish(
+                    R_REQ_A,
+                    R_SKILL_1,
+                    0,
+                    "x".repeat(129),
+                    "",
+                    "body",
+                    r_roles_plan_worker(),
+                    [],
+                ))?
+            }
+        } catch {
+            SkillError.InvalidRequest => long_name = true,
+            error => fail error,
+        }
+        assert long_name
+
+        let control_name = false
+        try {
+            let _ = provide { Registry.Sqlite(path) } {
+                Registry.publish(r_publish(
+                    R_REQ_A,
+                    R_SKILL_1,
+                    0,
+                    "bad\nname",
+                    "",
+                    "body",
+                    r_roles_plan_worker(),
+                    [],
+                ))?
+            }
+        } catch {
+            SkillError.InvalidRequest => control_name = true,
+            error => fail error,
+        }
+        assert control_name
+
+        let long_description = false
+        try {
+            let _ = provide { Registry.Sqlite(path) } {
+                Registry.publish(r_publish(
+                    R_REQ_A,
+                    R_SKILL_1,
+                    0,
+                    "Name",
+                    "x".repeat(1025),
+                    "body",
+                    r_roles_plan_worker(),
+                    [],
+                ))?
+            }
+        } catch {
+            SkillError.InvalidRequest => long_description = true,
+            error => fail error,
+        }
+        assert long_description
+
+        let long_markdown = false
+        try {
+            let _ = provide { Registry.Sqlite(path) } {
+                Registry.publish(r_publish(
+                    R_REQ_A,
+                    R_SKILL_1,
+                    0,
+                    "Name",
+                    "",
+                    "x".repeat(32769),
+                    r_roles_plan_worker(),
+                    [],
+                ))?
+            }
+        } catch {
+            SkillError.InvalidRequest => long_markdown = true,
+            error => fail error,
+        }
+        assert long_markdown
+        assert r_count(path, "blood_skill_registry")? == 0
+        assert r_count(path, "blood_skill_versions")? == 0
+        assert r_count(path, "blood_skill_operations")? == 0
+
+        // Empty Project scope is global, empty description is allowed, and the
+        // exact 32 KiB body boundary is accepted.
+        let boundary = provide { Registry.Sqlite(path) } {
+            Registry.publish(r_publish(
+                R_REQ_E,
+                R_SKILL_2,
+                0,
+                "Boundary",
+                "",
+                "x".repeat(32768),
+                r_roles_verify(),
+                [],
+            ))?
+        }
+        assert boundary.revision == 1
+        assert boundary.project_ids.len() == 0
+        assert boundary.description == ""
+        let body = provide { Registry.Sqlite(path) } {
+            Registry.version(R_SKILL_2, 1)?
+        }
+        assert body.markdown.len() == 32768
+
+        let unknown_skill = false
+        try {
+            let _ = provide { Registry.Sqlite(path) } {
+                Registry.set_enabled(r_set_enabled(R_REQ_C, R_SKILL_3, 1, true))?
+            }
+        } catch {
+            SkillError.UnknownSkill => unknown_skill = true,
+            error => fail error,
+        }
+        assert unknown_skill
+        let bad_enable_id = false
+        try {
+            let _ = provide { Registry.Sqlite(path) } {
+                Registry.set_enabled(r_set_enabled("not-a-uuid", R_SKILL_2, 1, true))?
+            }
+        } catch {
+            SkillError.InvalidRequest => bad_enable_id = true,
+            error => fail error,
+        }
+        assert bad_enable_id
+        let bad_version_id = false
+        try {
+            let _ = provide { Registry.Sqlite(path) } { Registry.version("not-a-uuid", 1)? }
+        } catch {
+            SkillError.InvalidRequest => bad_version_id = true,
+            error => fail error,
+        }
+        assert bad_version_id
+    }
+}
+
+test "registry lists legacy managed skills as read-only metadata and never edits them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("skill-registry-legacy")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        r_fixture(path)?
+        let _ = r_exec(
+            path,
+            "INSERT INTO managed_skills(id, source, slug, name, enabled)
+             VALUES ('${R_LEGACY}', 'owner/repo', 'legacy-skill', 'Legacy Skill', 1);
+             INSERT INTO managed_skills(id, source, slug, name, enabled)
+             VALUES ('not-a-uuid', 'owner/repo', 'malformed', 'Malformed', 0)",
+        )?
+
+        let published = provide { Registry.Sqlite(path) } {
+            Registry.publish(r_publish(
+                R_REQ_A,
+                R_SKILL_1,
+                0,
+                "Versioned",
+                "Versioned skill.",
+                "body",
+                r_roles_plan_worker(),
+                [],
+            ))?
+        }
+        assert published.revision == 1
+
+        let listed = provide { Registry.Sqlite(path) } { Registry.list()? }
+        assert listed.len() == 2
+        assert listed[0].skill_id == R_SKILL_1
+        assert listed[0].revision == 1
+        assert listed[1].skill_id == R_LEGACY
+        assert listed[1].revision == 0
+        assert listed[1].name == "Legacy Skill"
+        assert listed[1].description == ""
+        assert listed[1].enabled
+        assert listed[1].roles.len() == 0
+        assert listed[1].project_ids.len() == 0
+
+        // Enablement and publication never enter the legacy table.
+        let _ = provide { Registry.Sqlite(path) } {
+            Registry.set_enabled(r_set_enabled(R_REQ_C, R_SKILL_1, 1, true))?
+        }
+        let _ = provide { Registry.Sqlite(path) } {
+            Registry.publish(r_publish(
+                R_REQ_B,
+                R_SKILL_1,
+                1,
+                "Versioned Two",
+                "Versioned skill.",
+                "body two",
+                r_roles_verify(),
+                [],
+            ))?
+        }
+        let legacy = false
+        try {
+            let _ = provide { Registry.Sqlite(path) } {
+                Registry.set_enabled(r_set_enabled(R_REQ_D, R_LEGACY, 0, false))?
+            }
+        } catch {
+            SkillError.UnknownSkill => legacy = true,
+            error => fail error,
+        }
+        assert legacy
+        assert r_legacy_enabled(path, R_LEGACY) == 1
+    }
+}
+
+test "registry reports an unavailable store when schema or database is missing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("skill-registry-missing")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let missing = dir.join("missing.sqlite3")?
+        let unavailable = false
+        try {
+            let _ = provide { Registry.Sqlite(missing) } { Registry.list()? }
+        } catch {
+            SkillError.Unavailable => unavailable = true,
+            error => fail error,
+        }
+        assert unavailable
+    }
+}

@@ -1,0 +1,75 @@
+namespace host_blood.skills
+
+@derive(Copy, Eq)
+pub enum SkillError {
+    InvalidRequest,
+    UnknownSkill,
+    RequestIdConflict,
+    StaleRevision,
+    Forbidden,
+    Unavailable,
+}
+
+@derive(std.Json)
+pub struct SkillVersion {
+    pub skill_id: str,
+    pub revision: u64,
+    pub name: str,
+    pub description: str,
+    pub markdown: str,
+}
+
+@derive(std.Json)
+pub struct SkillItem {
+    pub skill_id: str,
+    pub revision: u64,
+    pub name: str,
+    pub description: str,
+    pub enabled: bool,
+    pub roles: Vec<host_blood.toolkits.codemode.ToolkitRole>,
+    pub project_ids: Vec<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PublishSkill {
+    pub request_id: str,
+    pub skill_id: str,
+    pub expected_revision: u64,
+    pub name: str,
+    pub description: str,
+    pub markdown: str,
+    pub roles: Vec<host_blood.toolkits.codemode.ToolkitRole>,
+    pub project_ids: Vec<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SetSkillEnabled {
+    pub request_id: str,
+    pub skill_id: str,
+    pub expected_revision: u64,
+    pub enabled: bool,
+}
+
+pub service Registry {
+    fn list() -> Vec<SkillItem> fails { SkillError }
+    fn publish(request: PublishSkill) -> SkillItem fails { SkillError }
+    fn set_enabled(request: SetSkillEnabled) -> SkillItem fails { SkillError }
+    fn version(skill_id: str, revision: u64) -> SkillVersion fails { SkillError }
+}
+
+@derive(std.Json)
+pub struct SkillReceipt {
+    pub mission_id: str,
+    pub attempt_id: str,
+    pub generation: u64,
+    pub skill_id: str,
+    pub revision: u64,
+}
+
+pub service Delivery {
+    fn prepare(binding: host_blood.toolkits.codemode.ToolkitBinding) -> Vec<SkillItem> fails { SkillError }
+    fn read(scope: host_blood.toolkits.codemode.RunScope, skill_id: str) -> SkillVersion fails { SkillError }
+    fn receipts(binding: host_blood.toolkits.codemode.ToolkitBinding) -> Vec<SkillReceipt> fails { SkillError }
+}

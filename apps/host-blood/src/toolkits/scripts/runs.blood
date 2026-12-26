@@ -570,3 +570,24 @@ priv fn runs_recover(path: str) needs { std.sys.Fs, std.sys.Clock } fails { Scri
         ()
     }) ?? fail .StoreUnavailable
 }
+
+/// Close only the runs owned by a settled tool turn. Called after its ACP
+/// process has stopped, so the turn can no longer enqueue script actions.
+pub fn close_attempt_scripts(path: str, binding: host_blood.toolkits.codemode.ToolkitBinding) needs {
+    ScriptProcess, std.sys.Fs, std.sys.Clock,
+} fails { ScriptError } {
+    let .Some(generation) = binding.generation else { fail .InvalidRequest }
+    if binding.role != .Worker || binding.project_ids.len() != 1 { fail .InvalidRequest }
+    let scope = attempt_scope_key(binding.scope.mission_id, binding.scope.attempt_id, generation, binding.project_ids[0])
+    let rows = runs_rows_for_scope(path, scope)?
+    let failed = false
+    for row in rows.view_of() {
+        if row.state == .CleanupFailed {
+            failed = true
+        } else if row.state == .Running {
+            let result = try runs_stop_row(path, scope, row)
+            if result.is_err() { failed = true }
+        }
+    }
+    if failed { fail .CleanupFailed }
+}
