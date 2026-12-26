@@ -68,6 +68,7 @@ priv fn prepare_review(input: host_blood.missions.verify.Input) -> (ReviewTarget
         published: input.published.clone(),
         merge_candidate: .Some(combined.clone()),
         target_commit: .Some(checkout.checkout.head_oid.clone()),
+        target_branch: .Some(checkout.checkout.target_ref.clone()),
         specification: input.specification.clone(),
         diff,
     }

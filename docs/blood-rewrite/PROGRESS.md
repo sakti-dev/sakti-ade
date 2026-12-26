@@ -1218,3 +1218,12 @@ in-place starter. The parent owns the integrated E2E.
   commands. This covered enrollment, rate limits, restart and token refresh.
   The packaged wrapper includes curl and libsecret. Live upstream acceptance
   and the Project skill inventory remain open.
+- Single-Project Verify now grants read-only CodeDB against the combined
+  candidate selected by delivery. `blood check`, 15 focused Verify tests,
+  and the focused Specify-to-Merge Iroh scenario passed. Fake ACP found a
+  symbol added by the Worker while the registered checkout stayed at its
+  earlier commit. The workspace diff dispatcher now falls through to the
+  single-Project delivery snapshot when the workspace Build lookup misses.
+- Code Mode deadline parity has a checked in-place policy draft and a
+  [worker brief](briefs/parallel-host-parity/codemode-timeouts.md). It is
+  in progress alongside canonical Specification and Integration adoption.

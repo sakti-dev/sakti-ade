@@ -18,6 +18,7 @@ pub struct Input {
     pub published: host_blood.missions.integration.Published,
     pub merge_candidate: Option<str> = .None,
     pub target_commit: Option<str> = .None,
+    pub target_branch: Option<str> = .None,
     pub specification: str,
     pub diff: host_blood.missions.work_slices.ResultDiff,
 }

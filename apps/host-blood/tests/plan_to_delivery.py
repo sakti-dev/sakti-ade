@@ -8,7 +8,7 @@ import uuid
 import sys
 import time
 from collections import Counter
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -16,34 +16,13 @@ from projects_parity import (
     DB_FILE,
     RustHost,
     copy_store,
+    delivery_activity,
     envelope,
     git,
     iroh_host,
-    iroh_subscription,
     make_checkout,
     sqlite_snapshot,
 )
-
-
-@contextmanager
-def delivery_activity(probe, startup, cursor=0, **scope):
-    with ExitStack() as streams:
-        receive = streams.enter_context(iroh_subscription(probe, startup, cursor, **scope))
-
-        def next_event():
-            nonlocal receive, cursor
-            frame = receive()
-            for _ in range(5):
-                if frame != {"error": "stream_unavailable"}:
-                    break
-                streams.close()
-                receive = streams.enter_context(iroh_subscription(probe, startup, cursor, **scope))
-                frame = receive()
-            assert "event" in frame and frame["seq"] > cursor, frame
-            cursor = frame["seq"]
-            return frame
-
-        yield next_event
 
 
 def check_plan_to_delivery(probe, library, database, home, *, packaged=None, adopted_project=None,

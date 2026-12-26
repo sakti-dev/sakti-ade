@@ -27,7 +27,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -399,6 +399,27 @@ def iroh_subscription(probe, startup, cursor, *, scope="plan", conversation="cap
             thread.join(timeout=STOP_TIMEOUT)
 
 
+@contextmanager
+def delivery_activity(probe, startup, cursor=0, **scope):
+    with ExitStack() as streams:
+        receive = streams.enter_context(iroh_subscription(probe, startup, cursor, **scope))
+
+        def next_event():
+            nonlocal receive, cursor
+            frame = receive()
+            for _ in range(5):
+                if frame != {"error": "stream_unavailable"}:
+                    break
+                streams.close()
+                receive = streams.enter_context(iroh_subscription(probe, startup, cursor, **scope))
+                frame = receive()
+            assert "event" in frame and frame["seq"] > cursor, frame
+            cursor = frame["seq"]
+            return frame
+
+        yield next_event
+
+
 def check_subscription(probe, library, database, fixture):
     def activity(seq):
         return {
@@ -660,7 +681,9 @@ return first;
         assert review["paths"] == ["README.md"] and not review["confirmed"], review
         assert review["summary"] == "Setup README", review
         git_view = expect(call(payload("GET", f"{mission_path}/git")), 200)
-        assert "+reviewed setup" in git_view["projects"][0]["changes"]["staged"]["diff"]
+        staged = git_view["projects"][0]["changes"]["staged"]
+        [readme] = [entry for entry in staged["entries"] if entry["path"] == "README.md"]
+        assert "+reviewed setup" in readme["content"]["patch"], staged
         activity = expect(call(payload("GET", f"/v1/chat-stream/onboarding/{mission}")), 200)
         assert activity["cursor"] == last["seq"]
         expect(post("complete", attempt=second_id), 409)
@@ -823,7 +846,7 @@ const proposal = await specify_propose({{markdown, projects: [project], delivera
 if (proposal.revision !== 1) throw Error("unexpected revision");
 return {{verified: true}};
 """)
-        with iroh_subscription(probe, startup, 0, scope="specify", conversation=mission) as receive:
+        with delivery_activity(probe, startup, scope="specify", conversation=mission) as receive:
             expect(call(turn), 202)
             assert receive()["event"]["type"] == "turn_started"
             assert receive()["event"] == {"type": "text_delta", "delta": "Spec proposed"}
@@ -843,7 +866,7 @@ return {{verified: true}};
     with iroh_host(probe, library, database, plan_env=env) as (call, startup):
         assert expect(call(spec), 200)["current"] == review
         expect(call(turn), 200)
-        with iroh_subscription(probe, startup, terminal["seq"] - 1, scope="specify", conversation=mission) as receive:
+        with delivery_activity(probe, startup, terminal["seq"] - 1, scope="specify", conversation=mission) as receive:
             assert receive() == terminal
         approval = f"{prefix}/specification/approval"
         expect(call(payload("POST", approval, {"revision": 2})), 409)
@@ -871,6 +894,7 @@ const project = {json.dumps(project_id)};
 const source = await workspace_read_text({{project, path: "README.md"}});
 if (!source.text.includes("repository evidence")) throw Error("wrong Build base");
 await workspace_write_text({{project, path: "IMPLEMENTED.md", text: "Worker implemented the change.\\n"}});
+await workspace_write_text({{project, path: "verify_sample.rs", text: "pub fn single_candidate_marker() {{}}\\n"}});
 return {{verified: true}};
 """)
     build = f"{prefix}/build"
@@ -892,7 +916,7 @@ return {{verified: true}};
         while expect(call(slices), 200)["slice"] is None:
             assert time.monotonic() < deadline, "Build runner did not materialize a slice"
             time.sleep(0.05)
-        with iroh_subscription(probe, startup, 0, scope="worker", conversation=build_id) as receive:
+        with delivery_activity(probe, startup, scope="worker", conversation=build_id) as receive:
             started = receive()
             assert started["event"]["type"] == "turn_started", started
             finished = receive()
@@ -902,19 +926,22 @@ return {{verified: true}};
         assert result["slice"]["state"] == "awaiting_integration", result
         assert result["slice"]["attempt_id"] == finished["turn_id"]
         assert result["cursor"] == finished["seq"]
-        assert result["diff"]["paths"] == ["IMPLEMENTED.md"], result
+        assert result["diff"]["paths"] == ["IMPLEMENTED.md", "verify_sample.rs"], result
         assert "+Worker implemented the change." in result["diff"]["patch"], result
         assert not (checkout / "IMPLEMENTED.md").exists()
 
     with iroh_host(probe, library, database, plan_env=env) as (call, startup):
         assert expect(call(authorize), 200) == authorization
         assert expect(call(slices), 200) == result
-        with iroh_subscription(probe, startup, started["seq"], scope="worker", conversation=build_id) as receive:
+        with delivery_activity(probe, startup, started["seq"], scope="worker", conversation=build_id) as receive:
             assert receive() == finished
         assert build_provider.with_suffix(".prompts").read_text().splitlines() == ["prompt"]
     print("Build Iroh passed: approved Specify revision, real Worker diff, and restart replay")
 
     reviewer = database.parent / "verify-acp"
+    code_db_enabled = bool(os.environ.get("SAKTI_CODEDB_BIN"))
+    if code_db_enabled:
+        reviewer.with_name("verify-project-id").write_text(project_id)
     reviewer.write_text(f"#!{sys.executable}\n" + r'''
 import json, sys
 from pathlib import Path
@@ -926,13 +953,30 @@ for line in sys.stdin:
     msg = json.loads(line)
     if msg["method"] == "session/prompt":
         params = msg["params"]
-        assert "saktiTools" not in (params.get("_meta") or {}), params
+        transport = (params.get("_meta") or {}).get("saktiTools")
         prompt = json.dumps(params)
         assert "IMPLEMENTED.md" in prompt and "Implement the reviewed change." in prompt, params
         with Path(__file__).with_suffix(".prompts").open("a") as prompts:
             prompts.write(prompt + "\n")
         if Path(__file__).with_suffix(".hold").exists():
             continue
+        project_file = Path(__file__).with_name("verify-project-id")
+        if project_file.exists():
+            assert transport, params
+            args = json.dumps({"project": project_file.read_text(), "name": "single_candidate_marker"})
+            send({"method": transport["call"], "id": 51, "params": {
+                "sessionId": "verify-fixture", "binding": transport["binding"],
+                "name": "sakti_codemode", "arguments": {
+                    "code": "return await tool_call({name:'codedb.symbol', arguments:" + args + "});",
+                },
+            }})
+            reply = json.loads(sys.stdin.readline())
+            assert reply["id"] == 51 and not reply["result"]["isError"], reply
+            text = json.loads(reply["result"]["content"][0]["text"])["text"]
+            assert "single_candidate_marker" in text and "verify_sample.rs" in text, text
+            Path(__file__).with_suffix(".codedb").touch()
+        else:
+            assert transport is None, params
         send({"method": "session/update", "params": {
             "sessionId": "verify-fixture", "update": {
                 "sessionUpdate": "agent_message_chunk",
@@ -989,6 +1033,8 @@ for line in sys.stdin:
         assert git(home, "show", f"{commit}:IMPLEMENTED.md", cwd=checkout).strip() == "Worker implemented the change."
         assert git(home, "rev-parse", "HEAD", cwd=checkout).strip() == authorization["base_commit"]
         assert not (checkout / "IMPLEMENTED.md").exists()
+        assert not (checkout / "verify_sample.rs").exists()
+        assert reviewer.with_suffix(".codedb").exists() == code_db_enabled
     with iroh_host(probe, library, database, plan_env=env) as (call, _):
         assert expect(call(authorize), 200) == authorization
         assert expect(call(verify_request), 200) == verified
