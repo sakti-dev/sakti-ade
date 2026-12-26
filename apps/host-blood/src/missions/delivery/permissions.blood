@@ -139,6 +139,18 @@ pub fn permission_mode(path: str, mission_id: str) -> PermissionMode needs { std
     }
     let db = host_blood.missions.integration.open_delivery(path, false) ?? fail Error.StoreUnavailable
     defer bsqlite.Database.close(move db)
+    // Canonical Rust composer/initial/Build rows take precedence over the
+    // Blood-only recovery history, while existing Blood records still read.
+    let canonical = host_blood.missions.approval.effective_mode_in_db(mut db, mission_id.clone()) catch {
+        _ => fail Error.StoreUnavailable,
+    }
+    if canonical is .Some(saved) {
+        match saved {
+            .AskForApproval => return .AskForApproval,
+            .AcceptEdits => return .AcceptEdits,
+            .FullAccess => return .FullAccess,
+        }
+    }
     let installed = db.query(
         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='blood_multi_permission_modes'",
     ) ?? fail Error.StoreUnavailable

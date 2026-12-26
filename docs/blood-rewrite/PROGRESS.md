@@ -1275,3 +1275,10 @@ in-place starter. The parent owns the integrated E2E.
   and `specification_save.py` passed, including editor replay, exact snapshot
   bytes after restart and refusal of a missing Leader check. Build preview
   and freeze still need to consume checks captured in a Blood-native draft.
+- Mission composer permission writes now update the Mission override and
+  the existing Build's mode atomically, and retire saved session grants.
+  Mission detail and Worker admission read the effective mode. `blood check`,
+  13 parent-run focused tests, and `permission_preferences.py` passed over
+  Iroh. Live mode changes for pending approvals and active leases remain open.
+- Build preview and Verify for checks captured in Blood-native drafts are
+  assigned in the [check freeze brief](briefs/parallel-host-parity/build-check-freeze.md).

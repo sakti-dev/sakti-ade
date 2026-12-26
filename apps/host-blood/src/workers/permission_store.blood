@@ -119,6 +119,12 @@ priv fn table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sy
 }
 
 priv fn effective_mode_label(mut db: bsqlite.Database, mission_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let canonical = host_blood.missions.approval.effective_mode_in_db(mut db, mission_id.clone()) catch {
+        _ => return "",
+    }
+    if canonical is .Some(mode) {
+        return host_blood.missions.approval.permission_mode_label(mode)
+    }
     if !table_exists(mut db, "blood_multi_permission_modes")? {
         return "full_access"
     }

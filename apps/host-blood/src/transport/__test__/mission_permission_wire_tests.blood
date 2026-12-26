@@ -1,0 +1,281 @@
+namespace host_blood
+
+priv const MPW_MISSION_A: str = "11111111-1111-4111-8111-111111111111"
+priv const MPW_MISSION_B: str = "22222222-2222-4222-8222-222222222222"
+priv const MPW_BUILD_A: str = "33333333-3333-4333-8333-333333333333"
+priv const MPW_BUILD_B: str = "44444444-4444-4444-8444-444444444444"
+
+priv const MPW_SCHEMA: str = """
+CREATE TABLE mission_approvals (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT UNIQUE NOT NULL,
+    proposal_id TEXT UNIQUE NOT NULL,
+    revision INTEGER NOT NULL,
+    conversation_id TEXT UNIQUE NOT NULL,
+    brief_json TEXT NOT NULL,
+    selection_json TEXT NOT NULL
+);
+CREATE TABLE mission_permission_modes (
+    mission_id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL CHECK(mode IN ('ask_for_approval','accept_edits','full_access'))
+);
+CREATE TABLE mission_permission_overrides (
+    mission_id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL CHECK(mode IN ('ask_for_approval','accept_edits','full_access'))
+);
+CREATE TABLE mission_delivery_gate (
+    mission_id TEXT PRIMARY KEY NOT NULL,
+    spec_revision INTEGER NOT NULL,
+    approved_revision INTEGER,
+    build_id TEXT UNIQUE
+);
+CREATE TABLE lifecycle_state (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    phase TEXT NOT NULL,
+    round INTEGER NOT NULL DEFAULT 1,
+    version INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE worker_modes (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    mode TEXT NOT NULL CHECK(mode IN ('ask_for_approval','accept_edits','full_access'))
+);
+CREATE TABLE blood_codemode_approval_session_grants (
+    sequence INTEGER PRIMARY KEY,
+    scope TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    mission_id TEXT NOT NULL,
+    native_session TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    project TEXT,
+    target TEXT,
+    action_key TEXT NOT NULL,
+    created_ms INTEGER NOT NULL
+);
+"""
+
+@derive(std.Json)
+priv struct MpwErrorBody {
+    pub code: str,
+}
+
+@derive(std.Json)
+priv struct MpwErrorReply {
+    pub status: u16,
+    pub body: MpwErrorBody,
+}
+
+@derive(std.Json)
+priv struct MpwPickReply {
+    pub status: u16,
+    pub body: host_blood.missions.approval.MissionPermissionPick,
+}
+
+priv fn mpw_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn mpw_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn mpw_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    let .Some(value) = cell.as_i64() else { return -1 }
+    value
+}
+
+priv fn mpw_query_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return "" }
+    let .Some(value) = cell.as_str() else { return "" }
+    value.clone()
+}
+
+priv fn mpw_seed_mission(path: str, mission_id: str, mode: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO mission_approvals(
+            mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
+         VALUES(?,?,1,?,'{}','{}')",
+        [
+            bsqlite.OwnedVal.text(mission_id.clone()),
+            bsqlite.OwnedVal.text("proposal-${mission_id}"),
+            bsqlite.OwnedVal.text("conversation-${mission_id}"),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_permission_modes(mission_id,mode) VALUES(?,?)",
+        [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.text(mode),
+        ],
+    )?
+}
+
+priv fn mpw_seed_build(path: str, mission_id: str, build_id: str, mode: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
+         VALUES(?,1,1,?)",
+        [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.text(build_id.clone()),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO lifecycle_state(build_id,phase) VALUES(?,'build')",
+        [bsqlite.OwnedVal.text(build_id.clone())],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO worker_modes(build_id,mode) VALUES(?,?)",
+        [
+            bsqlite.OwnedVal.text(build_id),
+            bsqlite.OwnedVal.text(mode),
+        ],
+    )?
+}
+
+priv fn mpw_seed_grant(path: str, sequence: i64, mission_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO blood_codemode_approval_session_grants(
+            sequence,scope,conversation_id,mission_id,native_session,mode,action_key,created_ms)
+         VALUES(?,?,?,?,?,'accept_edits','key',1)",
+        [
+            bsqlite.OwnedVal.Int(sequence),
+            bsqlite.OwnedVal.text("specify"),
+            bsqlite.OwnedVal.text("conversation-${mission_id}"),
+            bsqlite.OwnedVal.text(mission_id.clone()),
+            bsqlite.OwnedVal.text("native-${mission_id}"),
+        ],
+    )?
+}
+
+priv fn mpw_path(mission_id: str) -> str {
+    "/v1/missions/${mission_id}/permission-mode"
+}
+
+priv fn mpw_envelope(mission_id: str, method: str, body: str) -> str {
+    let path = mpw_path(mission_id)
+    "{\"method\":${std.json.encode(method)},\"path\":${std.json.encode(path)},\"body\":${body}}"
+}
+
+priv fn mpw_call(method: str, path: str, text: str) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock,
+} {
+    mission_permission_route(IrohRoute { method: method.clone(), path: path.clone() }, text)
+}
+
+priv fn mpw_pick(reply: str) -> (u16, host_blood.workers.CapabilityMode) fails { std.json.Bad } {
+    let decoded = std.json.decode<MpwPickReply>(reply)?
+    (decoded.status, decoded.body.permission_mode)
+}
+
+priv fn mpw_error(reply: str) -> (u16, str) fails { std.json.Bad } {
+    let decoded = std.json.decode<MpwErrorReply>(reply)?
+    (decoded.status, decoded.body.code)
+}
+
+test "mission permission wire updates before and during Build, scopes Mission, and retires grants" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("mission-permission-wire")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        mpw_exec(path, MPW_SCHEMA)?
+        mpw_seed_mission(path, MPW_MISSION_A, "accept_edits")?
+        mpw_seed_mission(path, MPW_MISSION_B, "full_access")?
+        mpw_seed_grant(path, 1, MPW_MISSION_A)?
+        mpw_seed_grant(path, 2, MPW_MISSION_B)?
+        std.sys.Env.Test.set("SAKTI_BLOOD_PLAN_DB", path)
+        defer std.sys.Env.Test.unset("SAKTI_BLOOD_PLAN_DB")
+
+        // Before Build writes only the canonical override and clears old grants.
+        let route_a = mpw_path(MPW_MISSION_A)
+        let before = mpw_call("PUT", route_a, mpw_envelope(MPW_MISSION_A, "PUT", "{\"permission_mode\":\"ask_for_approval\"}")) ?? "null"
+        assert mpw_pick(before)? == (200u16, .AskForApproval)
+        assert mpw_query_text(path, "SELECT mode FROM mission_permission_overrides WHERE mission_id='${MPW_MISSION_A}'")? == "ask_for_approval"
+        assert mpw_query_text(path, "SELECT mode FROM mission_permission_modes WHERE mission_id='${MPW_MISSION_A}'")? == "accept_edits"
+        assert mpw_query_int(path, "SELECT count(*) FROM worker_modes")? == 0
+        assert mpw_query_int(path, "SELECT count(*) FROM mission_permission_overrides WHERE mission_id='${MPW_MISSION_B}'")? == 0
+        assert mpw_query_int(path, "SELECT count(*) FROM blood_codemode_approval_session_grants WHERE mission_id='${MPW_MISSION_A}'")? == 0
+        assert mpw_query_int(path, "SELECT count(*) FROM blood_codemode_approval_session_grants WHERE mission_id='${MPW_MISSION_B}'")? == 1
+
+        // During Build also updates that Build's worker_modes and only that Mission.
+        mpw_seed_build(path, MPW_MISSION_A, MPW_BUILD_A, "ask_for_approval")?
+        mpw_seed_build(path, MPW_MISSION_B, MPW_BUILD_B, "full_access")?
+        let during = mpw_call("PUT", route_a, mpw_envelope(MPW_MISSION_A, "PUT", "{\"permission_mode\":\"accept_edits\"}")) ?? "null"
+        assert mpw_pick(during)? == (200u16, .AcceptEdits)
+        assert mpw_query_text(path, "SELECT mode FROM worker_modes WHERE build_id='${MPW_BUILD_A}'")? == "accept_edits"
+        assert mpw_query_text(path, "SELECT mode FROM worker_modes WHERE build_id='${MPW_BUILD_B}'")? == "full_access"
+        assert mpw_query_text(path, "SELECT mode FROM mission_permission_overrides WHERE mission_id='${MPW_MISSION_A}'")? == "accept_edits"
+        assert host_blood.missions.approval.effective_permission_mode(path, MPW_MISSION_A)? is .Some(.AcceptEdits)
+        assert host_blood.missions.approval.effective_permission_mode(path, MPW_MISSION_B)? is .Some(.FullAccess)
+    }
+}
+
+test "mission permission wire rejects strict payloads, wrong methods, missing Missions, and absent stores" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("mission-permission-wire-strict")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        mpw_exec(path, MPW_SCHEMA)?
+        mpw_seed_mission(path, MPW_MISSION_A, "accept_edits")?
+        std.sys.Env.Test.set("SAKTI_BLOOD_PLAN_DB", path)
+        defer std.sys.Env.Test.unset("SAKTI_BLOOD_PLAN_DB")
+        let route = mpw_path(MPW_MISSION_A)
+
+        let invalid_bodies: Vec<str> = [
+            "{}",
+            "{\"permission_mode\":null}",
+            "{\"permission_mode\":1}",
+            "{\"permission_mode\":\"always\"}",
+            "{\"permission_mode\":\"accept_edits\",\"extra\":true}",
+            "{\"permission_mode\":\"accept_edits\",\"permission_mode\":\"full_access\"}",
+            "null",
+            "[]",
+        ]
+        for body in invalid_bodies.view_of() {
+            let reply = mpw_call("PUT", route, mpw_envelope(MPW_MISSION_A, "PUT", body.clone())) ?? "null"
+            assert mpw_error(reply)? == (400u16, "invalid_request")
+        }
+        let invalid_json = mpw_call("PUT", route, "{\"method\":\"PUT\",\"path\":\"${route}\",\"body\":{") ?? "null"
+        assert mpw_error(invalid_json)? == (400u16, "invalid_request")
+        let extra_outer = "{\"method\":\"PUT\",\"path\":\"${route}\",\"body\":{\"permission_mode\":\"accept_edits\"},\"extra\":true}"
+        assert mpw_error(mpw_call("PUT", route, extra_outer) ?? "null")? == (400u16, "invalid_request")
+        let missing_body = "{\"method\":\"PUT\",\"path\":\"${route}\"}"
+        assert mpw_error(mpw_call("PUT", route, missing_body) ?? "null")? == (400u16, "invalid_request")
+        assert mpw_query_int(path, "SELECT count(*) FROM mission_permission_overrides")? == 0
+
+        let wrong_method = mpw_call("GET", route, mpw_envelope(MPW_MISSION_A, "GET", "{}")) ?? "null"
+        assert mpw_error(wrong_method)? == (405u16, "invalid_request")
+        let wrong_post = mpw_call("POST", route, mpw_envelope(MPW_MISSION_A, "POST", "{\"permission_mode\":\"accept_edits\"}")) ?? "null"
+        assert mpw_error(wrong_post)? == (405u16, "invalid_request")
+
+        let invalid_id = "/v1/missions/not-a-uuid/permission-mode"
+        let bad_id = mpw_call("PUT", invalid_id, "{\"method\":\"PUT\",\"path\":\"${invalid_id}\",\"body\":{\"permission_mode\":\"accept_edits\"}}") ?? "null"
+        assert mpw_error(bad_id)? == (400u16, "invalid_request")
+
+        let missing_route = mpw_path("99999999-9999-4999-8999-999999999999")
+        let missing = mpw_call("PUT", missing_route, mpw_envelope("99999999-9999-4999-8999-999999999999", "PUT", "{\"permission_mode\":\"accept_edits\"}")) ?? "null"
+        assert mpw_error(missing)? == (404u16, "mission_not_found")
+
+        assert mpw_call("PUT", "/v1/missions/${MPW_MISSION_A}/other", mpw_envelope(MPW_MISSION_A, "PUT", "{\"permission_mode\":\"accept_edits\"}")) is .None
+        assert mpw_call("PUT", "/v1/missions", "{}") is .None
+
+        std.sys.Env.Test.unset("SAKTI_BLOOD_PLAN_DB")
+        let unavailable = mpw_call("PUT", route, mpw_envelope(MPW_MISSION_A, "PUT", "{\"permission_mode\":\"accept_edits\"}")) ?? "null"
+        assert mpw_error(unavailable)? == (503u16, "store_unavailable")
+    }
+}

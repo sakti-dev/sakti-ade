@@ -94,6 +94,8 @@ pub struct DeliveryMission {
     pub projects: Vec<ProposalProject>,
     pub leader_selection: host_blood.agents.Selection,
     pub leader_attempt: LeaderAttempt,
+    @std.Json(omit_empty)
+    pub permission_mode: Option<host_blood.workers.CapabilityMode> = .None,
 }
 
 @derive(std.Json)
@@ -662,6 +664,7 @@ priv fn inv_mission_tx(
     } else {
         "build".clone()
     }
+    let permission_mode = inv_permission_mode(mut db, mission_id.clone())?
     DeliveryMission {
         mission_id: mission_id.clone(),
         conversation_id: conversation_id,
@@ -677,7 +680,18 @@ priv fn inv_mission_tx(
             assistant_text: assistant_text,
             error_code: error_code,
         },
+        permission_mode: permission_mode,
     }
+}
+
+priv fn inv_permission_mode(
+    mut db: bsqlite.Database,
+    mission_id: str,
+) -> Option<host_blood.workers.CapabilityMode> needs { std.sys.Fs } fails { bsqlite.Error, InventoryError } {
+    let mode = host_blood.missions.approval.effective_mode_in_db(mut db, mission_id) catch {
+        _ => fail InventoryError.StoreUnavailable,
+    }
+    mode
 }
 
 priv fn inv_managed_lifecycle(

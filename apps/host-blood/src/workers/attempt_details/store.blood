@@ -1627,7 +1627,12 @@ priv fn ad_multi_live_permission(
         return false
     }
     let effective = "full_access"
-    if ad_table_exists(mut tx, "blood_multi_permission_modes")? {
+    let canonical = host_blood.missions.approval.effective_mode_in_db(mut tx, mission.clone()) catch {
+        _ => fail Error.StoreUnavailable,
+    }
+    if canonical is .Some(saved) {
+        effective = host_blood.missions.approval.permission_mode_label(saved)
+    } else if ad_table_exists(mut tx, "blood_multi_permission_modes")? {
         let rows = tx.query_params(
             "SELECT mode FROM blood_multi_permission_modes
              WHERE mission_id=? ORDER BY sequence DESC LIMIT 1",

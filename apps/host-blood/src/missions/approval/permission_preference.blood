@@ -1,0 +1,212 @@
+namespace host_blood.missions.approval
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MissionPermissionPick {
+    pub permission_mode: host_blood.workers.CapabilityMode,
+}
+
+/// Write the canonical composer preference within the caller's transaction.
+pub const MISSION_PERMISSION_OVERRIDE_SQL: str = """
+INSERT INTO mission_permission_overrides(mission_id,mode) VALUES (?,?)
+ON CONFLICT(mission_id) DO UPDATE SET mode=excluded.mode
+"""
+
+/// The canonical Host permission spellings shared with Rust.
+pub fn permission_mode_label(mode: host_blood.workers.CapabilityMode) -> str {
+    match mode {
+        .AskForApproval => "ask_for_approval",
+        .AcceptEdits => "accept_edits",
+        .FullAccess => "full_access",
+    }
+}
+
+/// Decode a stored canonical permission label. Unknown text is refused.
+pub fn permission_mode_from_label(label: str) -> Option<host_blood.workers.CapabilityMode> {
+    match label {
+        "ask_for_approval" => .Some(.AskForApproval),
+        "accept_edits" => .Some(.AcceptEdits),
+        "full_access" => .Some(.FullAccess),
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+pub enum PermissionPreferenceError {
+    InvalidRequest,
+    UnknownMission,
+    StoreUnavailable,
+}
+
+priv fn pp_canonical_uuid(value: str) -> bool {
+    if value.len() != 36 {
+        return false
+    }
+    let parsed = std.Uuid.parse(value) ?? return false
+    if std.Uuid.version(parsed) != 4 {
+        return false
+    }
+    let variant = value.byte(19)
+    if variant != 56 && variant != 57 && variant != 97 && variant != 98 {
+        return false
+    }
+    std.Uuid.text(parsed) == value
+}
+
+priv fn table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
+        [bsqlite.OwnedVal.text(name)],
+    )?
+    !rows.is_empty()
+}
+
+priv fn mode_from_first_cell(rows: bsqlite.RowSet) -> Result<Option<host_blood.workers.CapabilityMode>, PermissionPreferenceError> {
+    if rows.is_empty() {
+        return .Ok(.None)
+    }
+    let .Some(cell) = rows.cell(0, 0) else { return .Err(.StoreUnavailable) }
+    let .Some(label) = cell.as_str() else { return .Err(.StoreUnavailable) }
+    let .Some(mode) = permission_mode_from_label(label.clone()) else {
+        return .Err(.StoreUnavailable)
+    }
+    .Ok(.Some(mode))
+}
+
+/// Effective mode over an already-open connection, matching the canonical
+/// Rust readback: an existing Build's `worker_modes` row, then the composer
+/// override, then the approved initial mode. `.None` means no row exists.
+///
+/// The lookup tolerates partial fixtures by checking for each optional table;
+/// malformed stored labels surface as `PermissionPreferenceError.StoreUnavailable`.
+pub fn effective_mode_in_db(
+    mut db: bsqlite.Database,
+    mission_id: str,
+) -> Option<host_blood.workers.CapabilityMode> needs {
+    std.sys.Fs,
+} fails { bsqlite.Error, PermissionPreferenceError } {
+    if table_exists(mut db, "mission_delivery_gate")?
+        && table_exists(mut db, "worker_modes")?
+    {
+        let rows = db.query_params(
+            "SELECT w.mode FROM mission_delivery_gate g
+             JOIN worker_modes w USING(build_id) WHERE g.mission_id=?",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        )?
+        let saved = mode_from_first_cell(rows)?
+        if saved is .Some(mode) { return .Some(mode) }
+    }
+    if table_exists(mut db, "mission_permission_overrides")? {
+        let rows = db.query_params(
+            "SELECT mode FROM mission_permission_overrides WHERE mission_id=?",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        )?
+        let saved = mode_from_first_cell(rows)?
+        if saved is .Some(mode) { return .Some(mode) }
+    }
+    if table_exists(mut db, "mission_permission_modes")? {
+        let rows = db.query_params(
+            "SELECT mode FROM mission_permission_modes WHERE mission_id=?",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        )?
+        let saved = mode_from_first_cell(rows)?
+        if saved is .Some(mode) { return .Some(mode) }
+    }
+    .None
+}
+
+/// Effective mode for one Mission, or `.None` when no canonical preference
+/// or initial approval mode exists. Existing Records keep their initial mode.
+pub fn effective_permission_mode(
+    path: str,
+    mission_id: str,
+) -> Option<host_blood.workers.CapabilityMode> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { PermissionPreferenceError } {
+    if !pp_canonical_uuid(mission_id) {
+        fail .InvalidRequest
+    }
+    let exists = match try std.sys.Fs.exists(path) {
+        .Ok(value) => value,
+        .Err(_) => fail .StoreUnavailable,
+    }
+    if !exists { fail .StoreUnavailable }
+    let db = host_blood.missions.integration.open_delivery(path, false)
+        ?? fail .StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let saved = effective_mode_in_db(mut db, mission_id) catch {
+        PermissionPreferenceError.InvalidRequest => fail .InvalidRequest,
+        PermissionPreferenceError.UnknownMission => fail .UnknownMission,
+        PermissionPreferenceError.StoreUnavailable => fail .StoreUnavailable,
+        _ => fail .StoreUnavailable,
+    }
+    saved
+}
+
+/// Save the canonical composer preference for one Mission.
+///
+/// Verifies the Mission exists, upserts `mission_permission_overrides`, updates
+/// an existing Build's `worker_modes` row in the same transaction, and retires
+/// stale Code Mode approval session grants for that Mission. Other Missions
+/// and the initial `mission_permission_modes` row are preserved.
+pub fn set_permission_mode(
+    path: str,
+    mission_id: str,
+    mode: host_blood.workers.CapabilityMode,
+) needs { std.sys.Fs, std.sys.Clock } fails { PermissionPreferenceError } {
+    if !pp_canonical_uuid(mission_id) {
+        fail .InvalidRequest
+    }
+    let exists = match try std.sys.Fs.exists(path) {
+        .Ok(value) => value,
+        .Err(_) => fail .StoreUnavailable,
+    }
+    if !exists { fail .StoreUnavailable }
+    let label = permission_mode_label(mode)
+    let db = host_blood.missions.integration.open_delivery(path, true)
+        ?? fail .StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let changed = db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let mission = tx.query_params(
+            "SELECT 1 FROM mission_approvals WHERE mission_id=?",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        )?
+        if mission.is_empty() {
+            fail PermissionPreferenceError.UnknownMission
+        }
+        let _ = tx.exec_params(MISSION_PERMISSION_OVERRIDE_SQL, [
+            bsqlite.OwnedVal.text(mission_id.clone()),
+            bsqlite.OwnedVal.text(label.clone()),
+        ])?
+        if table_exists(mut tx, "mission_delivery_gate")?
+            && table_exists(mut tx, "lifecycle_state")?
+            && table_exists(mut tx, "worker_modes")?
+        {
+            let _ = tx.exec_params(
+                "INSERT INTO worker_modes (build_id,mode)
+                 SELECT build_id,?2 FROM mission_delivery_gate
+                 JOIN lifecycle_state USING(build_id)
+                 WHERE mission_id=?1
+                 ON CONFLICT(build_id) DO UPDATE SET mode=excluded.mode",
+                [
+                    bsqlite.OwnedVal.text(mission_id.clone()),
+                    bsqlite.OwnedVal.text(label.clone()),
+                ],
+            )?
+        }
+        if table_exists(mut tx, "blood_codemode_approval_session_grants")? {
+            let _ = tx.exec_params(
+                "DELETE FROM blood_codemode_approval_session_grants WHERE mission_id=?",
+                [bsqlite.OwnedVal.text(mission_id.clone())],
+            )?
+        }
+        true
+    }) catch {
+        PermissionPreferenceError.InvalidRequest => fail .InvalidRequest,
+        PermissionPreferenceError.UnknownMission => fail .UnknownMission,
+        PermissionPreferenceError.StoreUnavailable => fail .StoreUnavailable,
+        _ => fail .StoreUnavailable,
+    }
+    let _ = changed
+}

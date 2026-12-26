@@ -1,0 +1,248 @@
+namespace host_blood.missions.approval
+
+priv const PP_MISSION_A: str = "11111111-1111-4111-8111-111111111111"
+priv const PP_MISSION_B: str = "22222222-2222-4222-8222-222222222222"
+priv const PP_BUILD_A: str = "33333333-3333-4333-8333-333333333333"
+priv const PP_BUILD_B: str = "44444444-4444-4444-8444-444444444444"
+
+priv const PP_SCHEMA: str = """
+CREATE TABLE mission_approvals (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT UNIQUE NOT NULL,
+    proposal_id TEXT UNIQUE NOT NULL,
+    revision INTEGER NOT NULL,
+    conversation_id TEXT UNIQUE NOT NULL,
+    brief_json TEXT NOT NULL,
+    selection_json TEXT NOT NULL
+);
+CREATE TABLE mission_permission_modes (
+    mission_id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL CHECK(mode IN ('ask_for_approval','accept_edits','full_access'))
+);
+CREATE TABLE mission_permission_overrides (
+    mission_id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL CHECK(mode IN ('ask_for_approval','accept_edits','full_access'))
+);
+CREATE TABLE mission_delivery_gate (
+    mission_id TEXT PRIMARY KEY NOT NULL,
+    spec_revision INTEGER NOT NULL,
+    approved_revision INTEGER,
+    build_id TEXT UNIQUE
+);
+CREATE TABLE lifecycle_state (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    phase TEXT NOT NULL,
+    round INTEGER NOT NULL DEFAULT 1,
+    version INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE worker_modes (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    mode TEXT NOT NULL CHECK(mode IN ('ask_for_approval','accept_edits','full_access'))
+);
+CREATE TABLE blood_codemode_approval_session_grants (
+    sequence INTEGER PRIMARY KEY,
+    scope TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    mission_id TEXT NOT NULL,
+    native_session TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    project TEXT,
+    target TEXT,
+    action_key TEXT NOT NULL,
+    created_ms INTEGER NOT NULL
+);
+"""
+
+priv fn pp_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn pp_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn pp_query_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    let .Some(value) = cell.as_i64() else { return -1 }
+    value
+}
+
+priv fn pp_query_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return "" }
+    let .Some(value) = cell.as_str() else { return "" }
+    value.clone()
+}
+
+priv fn pp_seed_mission(path: str, mission_id: str, mode: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO mission_approvals(
+            mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
+         VALUES(?,?,1,?,'{}','{}')",
+        [
+            bsqlite.OwnedVal.text(mission_id.clone()),
+            bsqlite.OwnedVal.text("proposal-${mission_id}"),
+            bsqlite.OwnedVal.text("conversation-${mission_id}"),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_permission_modes(mission_id,mode) VALUES(?,?)",
+        [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.text(mode),
+        ],
+    )?
+}
+
+priv fn pp_seed_build(path: str, mission_id: str, build_id: str, mode: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
+         VALUES(?,1,1,?)",
+        [
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.text(build_id.clone()),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO lifecycle_state(build_id,phase) VALUES(?,'build')",
+        [bsqlite.OwnedVal.text(build_id.clone())],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO worker_modes(build_id,mode) VALUES(?,?)",
+        [
+            bsqlite.OwnedVal.text(build_id),
+            bsqlite.OwnedVal.text(mode),
+        ],
+    )?
+}
+
+priv fn pp_seed_grant(path: str, sequence: i64, mission_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO blood_codemode_approval_session_grants(
+            sequence,scope,conversation_id,mission_id,native_session,mode,action_key,created_ms)
+         VALUES(?,?,?,?,?,'accept_edits','key',1)",
+        [
+            bsqlite.OwnedVal.Int(sequence),
+            bsqlite.OwnedVal.text("specify"),
+            bsqlite.OwnedVal.text("conversation-${mission_id}"),
+            bsqlite.OwnedVal.text(mission_id.clone()),
+            bsqlite.OwnedVal.text("native-${mission_id}"),
+        ],
+    )?
+}
+
+test "mission permission: before Build preserves initial mode, scopes Mission, and retires grants" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("mission-permission-pref")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        pp_exec(path, PP_SCHEMA)?
+        pp_seed_mission(path, PP_MISSION_A, "accept_edits")?
+        pp_seed_mission(path, PP_MISSION_B, "full_access")?
+        pp_seed_grant(path, 1, PP_MISSION_A)?
+        pp_seed_grant(path, 2, PP_MISSION_A)?
+        pp_seed_grant(path, 3, PP_MISSION_B)?
+
+        // Existing approved rows read through until overwritten.
+        assert effective_permission_mode(path, PP_MISSION_A)? is .Some(.AcceptEdits)
+        assert effective_permission_mode(path, PP_MISSION_B)? is .Some(.FullAccess)
+
+        set_permission_mode(path, PP_MISSION_A, .AskForApproval)?
+        assert effective_permission_mode(path, PP_MISSION_A)? is .Some(.AskForApproval)
+        assert effective_permission_mode(path, PP_MISSION_B)? is .Some(.FullAccess)
+        assert pp_query_text(path, "SELECT mode FROM mission_permission_overrides WHERE mission_id='${PP_MISSION_A}'")? == "ask_for_approval"
+        assert pp_query_text(path, "SELECT mode FROM mission_permission_modes WHERE mission_id='${PP_MISSION_A}'")? == "accept_edits"
+        assert pp_query_int(path, "SELECT count(*) FROM mission_permission_overrides WHERE mission_id='${PP_MISSION_B}'")? == 0
+        assert pp_query_int(path, "SELECT count(*) FROM blood_codemode_approval_session_grants WHERE mission_id='${PP_MISSION_A}'")? == 0
+        assert pp_query_int(path, "SELECT count(*) FROM blood_codemode_approval_session_grants WHERE mission_id='${PP_MISSION_B}'")? == 1
+
+        // A later same-mode write still clears grants and persists with no new grants.
+        pp_seed_grant(path, 4, PP_MISSION_A)?
+        set_permission_mode(path, PP_MISSION_A, .AskForApproval)?
+        assert pp_query_int(path, "SELECT count(*) FROM blood_codemode_approval_session_grants WHERE mission_id='${PP_MISSION_A}'")? == 0
+        assert effective_permission_mode(path, PP_MISSION_A)? is .Some(.AskForApproval)
+
+        // Missing Mission and malformed path IDs are refused without data.
+        let missing = try {
+            set_permission_mode(path, "99999999-9999-4999-8999-999999999999", .FullAccess)?
+            false
+        } catch { PermissionPreferenceError.UnknownMission => true, _ => ? }
+        assert missing
+        let invalid = try {
+            set_permission_mode(path, "not-a-uuid", .FullAccess)?
+            false
+        } catch { PermissionPreferenceError.InvalidRequest => true, _ => ? }
+        assert invalid
+        let absent = dir.join("missing.sqlite3")?
+        let unavailable = try {
+            let _ = effective_permission_mode(absent, PP_MISSION_A)?
+            false
+        } catch { PermissionPreferenceError.StoreUnavailable => true, _ => ? }
+        assert unavailable
+    }
+}
+
+test "mission permission: during Build updates worker_modes in one write and keeps fixtures without grants working" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("mission-permission-build")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        pp_exec(path, PP_SCHEMA)?
+        pp_seed_mission(path, PP_MISSION_A, "accept_edits")?
+        pp_seed_mission(path, PP_MISSION_B, "full_access")?
+        pp_seed_build(path, PP_MISSION_A, PP_BUILD_A, "accept_edits")?
+        pp_seed_build(path, PP_MISSION_B, PP_BUILD_B, "full_access")?
+
+        set_permission_mode(path, PP_MISSION_A, .AskForApproval)?
+        assert pp_query_text(path, "SELECT mode FROM mission_permission_overrides WHERE mission_id='${PP_MISSION_A}'")? == "ask_for_approval"
+        assert pp_query_text(path, "SELECT mode FROM mission_permission_modes WHERE mission_id='${PP_MISSION_A}'")? == "accept_edits"
+        assert pp_query_text(path, "SELECT mode FROM worker_modes WHERE build_id='${PP_BUILD_A}'")? == "ask_for_approval"
+        assert pp_query_text(path, "SELECT mode FROM worker_modes WHERE build_id='${PP_BUILD_B}'")? == "full_access"
+        assert effective_permission_mode(path, PP_MISSION_A)? is .Some(.AskForApproval)
+
+        // Build's worker_modes row is the most specific effective readback.
+        pp_exec(path, "UPDATE worker_modes SET mode='accept_edits' WHERE build_id='${PP_BUILD_A}'")?
+        assert effective_permission_mode(path, PP_MISSION_A)? is .Some(.AcceptEdits)
+
+        // Older stores without the optional grant table still write cleanly.
+        let legacy = dir.join("legacy.sqlite3")?
+        pp_exec(legacy, """
+            CREATE TABLE mission_approvals (
+                sequence INTEGER PRIMARY KEY, mission_id TEXT UNIQUE NOT NULL,
+                proposal_id TEXT UNIQUE NOT NULL, revision INTEGER NOT NULL,
+                conversation_id TEXT UNIQUE NOT NULL, brief_json TEXT NOT NULL,
+                selection_json TEXT NOT NULL);
+            CREATE TABLE mission_permission_overrides (mission_id TEXT PRIMARY KEY, mode TEXT NOT NULL);
+        """)?
+        pp_exec_params(legacy, "INSERT INTO mission_approvals VALUES(1,?,?,1,?,'{}','{}')", [
+            bsqlite.OwnedVal.text(PP_MISSION_A),
+            bsqlite.OwnedVal.text("proposal-a"),
+            bsqlite.OwnedVal.text("conversation-a"),
+        ])?
+        set_permission_mode(legacy, PP_MISSION_A, .FullAccess)?
+        assert effective_permission_mode(legacy, PP_MISSION_A)? is .Some(.FullAccess)
+
+        // Undecodable stored labels are refused instead of silently defaulting.
+        pp_exec(legacy, "UPDATE mission_permission_overrides SET mode='bogus' WHERE mission_id='${PP_MISSION_A}'")?
+        let corrupt = try {
+            let _ = effective_permission_mode(legacy, PP_MISSION_A)?
+            false
+        } catch { PermissionPreferenceError.StoreUnavailable => true, _ => ? }
+        assert corrupt
+    }
+}
