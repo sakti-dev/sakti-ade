@@ -1,0 +1,164 @@
+namespace host_blood
+
+@derive(std.Json)
+priv struct CapabilityWireReply {
+    pub status: u16,
+    pub body: host_blood.workers.CapabilityCatalog,
+}
+
+@derive(std.Json)
+priv struct PiModelsWireReply {
+    pub status: u16,
+    pub body: Vec<host_blood.agents.AgentModel>,
+}
+
+priv fn _wc_none() -> std.json.Bad {
+    std.json.Bad { at: 0, field: .None, expected: "reply", found: std.json.Token.Null }
+}
+
+priv fn wc_request(method: str, path: str) -> IrohRoute {
+    let text = "{\"method\":${std.json.encode(method)},\"path\":${std.json.encode(path)}}"
+    std.json.decode<IrohRoute>(text) ?? IrohRoute { method: "".clone(), path: "".clone() }
+}
+
+priv fn wc_mode(
+    mode: host_blood.workers.CapabilityMode,
+    enforcement: host_blood.workers.Enforcement,
+    resume: host_blood.workers.Resume,
+) -> host_blood.workers.ModeCapability {
+    host_blood.workers.ModeCapability {
+        mode: mode,
+        enforcement: enforcement,
+        restart_on_change: true,
+        pending_action_resume: resume,
+    }
+}
+
+priv fn wc_provider(agent_id: str, ready: bool) -> host_blood.workers.ProviderCapability {
+    host_blood.workers.ProviderCapability {
+        agent_id: agent_id.clone(),
+        ready: ready,
+        modes: [wc_mode(.FullAccess, .Native, .NoPendingAction)],
+        blocker: .None,
+    }
+}
+
+test "capability wire serves injected available and unavailable providers in sorted envelope" {
+    let unavailable = host_blood.workers.ProviderCapability {
+        agent_id: "pi",
+        ready: false,
+        modes: [wc_mode(.AskForApproval, .HostBridge, .RequiresFreshApproval)],
+        blocker: .Some("/private/provider/secret"),
+    }
+    let available = wc_provider("antigravity", true)
+    let reply = worker_capabilities_wire(
+        wc_request("GET", "/v1/worker-runtime-capabilities"),
+        [unavailable, available],
+        .Some(host_blood.workers.built_in_vibe(true)),
+        [],
+    ) ?? fail _wc_none()
+    let decoded = std.json.decode<CapabilityWireReply>(reply)?
+    assert decoded.status == 200
+    assert decoded.body.providers.len() == 3
+    assert decoded.body.providers[0].agent_id == "antigravity"
+    assert decoded.body.providers[0].ready
+    assert decoded.body.providers[1].agent_id == "mistral-vibe"
+    assert decoded.body.providers[1].ready
+    assert decoded.body.providers[1].modes[0].mode is .FullAccess
+    assert decoded.body.providers[2].agent_id == "pi"
+    assert !decoded.body.providers[2].ready
+    assert decoded.body.providers[2].blocker == .Some("runtime_unavailable")
+    assert !reply.contains("/private/provider/secret")
+}
+
+test "capability wire refuses duplicate and invalid providers as storage unavailable" {
+    let duplicate = worker_capabilities_wire(
+        wc_request("GET", "/v1/worker-runtime-capabilities"),
+        [wc_provider("pi", true), wc_provider("pi", false)],
+        .None,
+        [],
+    ) ?? fail _wc_none()
+    assert duplicate == iroh_error(503, "store_unavailable")
+
+    let invalid = worker_capabilities_wire(
+        wc_request("GET", "/v1/worker-runtime-capabilities"),
+        [wc_provider("/private/provider/secret", true)],
+        .None,
+        [],
+    ) ?? fail _wc_none()
+    assert invalid == iroh_error(503, "store_unavailable")
+}
+
+test "capability wire reports method errors and leaves foreign paths to other routes" {
+    assert worker_capabilities_wire(
+        wc_request("POST", "/v1/worker-runtime-capabilities"),
+        [],
+        .Some(host_blood.workers.built_in_vibe(true)),
+        [],
+    ) == .Some(iroh_error(405, "method_not_allowed"))
+    assert worker_capabilities_wire(
+        wc_request("POST", "/v1/worker-runtime-capabilities/pi/models"),
+        [],
+        .None,
+        [],
+    ) == .Some(iroh_error(405, "method_not_allowed"))
+    assert worker_capabilities_wire(
+        wc_request("GET", "/v1/projects"),
+        [],
+        .None,
+        [],
+    ) is .None
+}
+
+test "capability route reads production Vibe readiness without launching a provider" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.SystemProcess } {
+        let tmp = std.test.TempDir.with_prefix("sakti-vibe-wire")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let bin = std.path.join(tmp.path(), "bin")
+        let cwd = std.path.join(tmp.path(), "cwd")
+        std.sys.Fs.make_dir_all(bin.clone())?
+        std.sys.Fs.make_dir_all(cwd.clone())?
+        let program = std.path.join(bin, "fake-vibe")
+        std.sys.Fs.symlink("/bin/sh", program.clone())?
+        std.sys.Env.Test.set("SAKTI_BLOOD_VIBE_BIN", program.clone())
+        std.sys.Env.Test.set("SAKTI_BLOOD_VIBE_CWD", cwd.clone())
+        std.sys.Env.Test.unset("SAKTI_BLOOD_RESTRICTED_PROVIDER")
+        defer std.sys.Env.Test.unset("SAKTI_BLOOD_VIBE_BIN")
+        defer std.sys.Env.Test.unset("SAKTI_BLOOD_VIBE_CWD")
+        let route = wc_request("GET", "/v1/worker-runtime-capabilities")
+        let reply = worker_capabilities_route(route) ?? fail _wc_none()
+        let decoded = std.json.decode<CapabilityWireReply>(reply)?
+        assert decoded.status == 200
+        assert decoded.body.providers.len() == 1
+        assert decoded.body.providers[0].agent_id == "mistral-vibe"
+        assert decoded.body.providers[0].ready
+        assert decoded.body.providers[0].modes.len() == 1
+        assert decoded.body.providers[0].modes[0].mode is .FullAccess
+        std.sys.Env.Test.set("SAKTI_BLOOD_VIBE_BIN", std.path.join(tmp.path(), "missing"))
+        let absent = worker_capabilities_route(route) ?? fail _wc_none()
+        let missing = std.json.decode<CapabilityWireReply>(absent)?
+        assert !missing.body.providers[0].ready
+        assert missing.body.providers[0].blocker == .Some("runtime_unavailable")
+    }
+}
+
+test "pi models wire endpoint returns only configured model metadata" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.SystemProcess } {
+        let tmp = std.test.TempDir.with_prefix("sakti-pi-wire")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let config = r#"{"providers":{"fixture":{"api":"openai-completions","baseUrl":"https://example.test/v1","apiKey":"disposable-example-key","models":[{"id":"simulated","name":"Disposable model"}]}}}"#
+        std.sys.write_text(std.path.join(tmp.path(), "models.json"), config)?
+        std.sys.Env.Test.set("PI_CODING_AGENT_DIR", tmp.path())
+        defer std.sys.Env.Test.unset("PI_CODING_AGENT_DIR")
+        let reply = worker_capabilities_route(wc_request("GET", "/v1/worker-runtime-capabilities/pi/models"))
+            ?? fail _wc_none()
+        let decoded = std.json.decode<PiModelsWireReply>(reply)?
+        assert decoded.status == 200
+        assert decoded.body.len() == 1
+        assert decoded.body[0].model_id == "fixture/simulated"
+        assert decoded.body[0].name == "Disposable model"
+        assert !reply.contains("disposable-example-key")
+        assert !reply.contains("example.test")
+        assert !reply.contains(tmp.path().clone())
+    }
+}

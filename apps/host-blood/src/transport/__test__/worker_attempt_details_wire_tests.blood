@@ -1,0 +1,411 @@
+namespace host_blood
+
+priv const WAD_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const WAD_MISSION_EMPTY: str = "22222222-2222-4222-8222-222222222222"
+priv const WAD_MISSION_QUEUED: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const WAD_BUILD: str = "33333333-3333-4333-8333-333333333333"
+priv const WAD_BUILD_Q: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const WAD_PROJECT: str = "66666666-6666-4666-8666-666666666666"
+priv const WAD_ATTEMPT_A: str = "44444444-4444-4444-8444-444444444444"
+priv const WAD_ATTEMPT_C: str = "55555555-5555-4555-8555-555555555555"
+priv const WAD_ATTEMPT_E: str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+priv const WAD_ATTEMPT_X: str = "77777777-7777-4777-8777-777777777777"
+priv const WAD_ATTEMPT_D: str = "88888888-8888-4888-8888-888888888888"
+priv const WAD_SELECTION: str = "{\"configuration\":{\"agent_id\":\"vibe\",\"model\":\"fixture/model\",\"options\":{}},\"profile_id\":null}"
+
+priv const WAD_MULTI_SCHEMA: str = """
+CREATE TABLE mission_approvals (
+    mission_id TEXT PRIMARY KEY NOT NULL
+);
+CREATE TABLE blood_multi_builds (
+    sequence INTEGER PRIMARY KEY,
+    build_id TEXT NOT NULL UNIQUE,
+    mission_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    request_id TEXT NOT NULL,
+    graph_json TEXT NOT NULL,
+    created_ms INTEGER NOT NULL
+);
+CREATE TABLE blood_multi_slices (
+    build_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    slice_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    requires_json TEXT NOT NULL,
+    reference_ids_json TEXT NOT NULL,
+    state TEXT NOT NULL,
+    attempt_id TEXT,
+    base_commit TEXT,
+    error_code TEXT,
+    diff_paths TEXT,
+    diff_patch TEXT,
+    created_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
+CREATE TABLE blood_multi_attempts (
+    attempt_id TEXT PRIMARY KEY NOT NULL,
+    build_id TEXT NOT NULL,
+    slice_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    started_ms INTEGER NOT NULL,
+    ended_ms INTEGER
+);
+CREATE TABLE blood_multi_integrations (
+    build_id TEXT NOT NULL,
+    slice_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    previous_tip TEXT NOT NULL,
+    commit_oid TEXT NOT NULL,
+    created_ms INTEGER NOT NULL
+);
+CREATE TABLE blood_build_agent_selections (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    worker_selection TEXT NOT NULL,
+    verify_selection TEXT NOT NULL
+);
+CREATE TABLE blood_multi_worker_control (
+    attempt_id TEXT PRIMARY KEY NOT NULL,
+    build_id TEXT NOT NULL,
+    slice_id TEXT NOT NULL,
+    mission_id TEXT NOT NULL,
+    intent TEXT,
+    generation INTEGER NOT NULL,
+    requeued INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
+CREATE TABLE blood_worker_permissions (
+    sequence INTEGER PRIMARY KEY,
+    permission_id TEXT NOT NULL,
+    mission_id TEXT NOT NULL,
+    build_id TEXT NOT NULL,
+    slice_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    path TEXT NOT NULL,
+    args_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
+CREATE TABLE blood_multi_permission_modes (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    created_ms INTEGER NOT NULL
+);
+"""
+
+priv fn wad_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn wad_enable(path: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("SAKTI_BLOOD_PLAN_DB", path)
+}
+
+priv fn wad_disable() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.unset("SAKTI_BLOOD_PLAN_DB")
+    std.sys.Env.Test.unset("SAKTI_BLOOD_BUILD_DB")
+}
+
+priv fn wad_dispatch(
+    method: str,
+    path: str,
+) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+} {
+    let .Some(reply) = worker_attempt_details_route(IrohRoute {
+        method: method.clone(),
+        path: path.clone(),
+    }) else {
+        return "null"
+    }
+    reply
+}
+
+priv fn wad_multi_enable(path: str) needs {
+    std.sys.Env.TestControl,
+} {
+    wad_enable(path)
+}
+
+test "multi layout serves two persisted attempts, detail, blockers and strict queries" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("worker-attempts-multi")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        std.sys.write_text(path, "")?
+        wad_exec(path, WAD_MULTI_SCHEMA)?
+        wad_exec(path, "INSERT INTO mission_approvals VALUES('${WAD_MISSION}');
+            INSERT INTO mission_approvals VALUES('${WAD_MISSION_EMPTY}');
+            INSERT INTO mission_approvals VALUES('${WAD_MISSION_QUEUED}');
+            INSERT INTO blood_multi_builds VALUES(1,'${WAD_BUILD}','${WAD_MISSION}',1,'r1','{}',1);
+            INSERT INTO blood_multi_builds VALUES(2,'${WAD_BUILD_Q}','${WAD_MISSION_QUEUED}',1,'r2','{}',1);
+            INSERT INTO blood_multi_slices VALUES
+              ('${WAD_BUILD}',0,'api','${WAD_PROJECT}','API','[]','[]','integrated','${WAD_ATTEMPT_C}','base',NULL,NULL,NULL,1,1),
+              ('${WAD_BUILD}',1,'broken','${WAD_PROJECT}','Broken','[]','[]','failed','${WAD_ATTEMPT_D}','base','worker_boom',NULL,NULL,1,1),
+              ('${WAD_BUILD_Q}',0,'pending','${WAD_PROJECT}','Pending','[]','[]','queued',NULL,NULL,NULL,NULL,NULL,1,1);
+            INSERT INTO blood_multi_attempts VALUES
+              ('${WAD_ATTEMPT_A}','${WAD_BUILD}','api','failed',1,2),
+              ('${WAD_ATTEMPT_C}','${WAD_BUILD}','api','finished',3,4),
+              ('${WAD_ATTEMPT_D}','${WAD_BUILD}','broken','failed',5,6),
+              ('${WAD_ATTEMPT_X}','${WAD_BUILD}','other','failed',7,8);
+            INSERT INTO blood_multi_integrations VALUES
+              ('${WAD_BUILD}','api','${WAD_ATTEMPT_C}','${WAD_PROJECT}','prev','commit',1);
+            INSERT INTO blood_build_agent_selections VALUES('${WAD_BUILD}','${WAD_SELECTION}','${WAD_SELECTION}');
+            INSERT INTO blood_multi_worker_control VALUES
+              ('${WAD_ATTEMPT_C}','${WAD_BUILD}','api','${WAD_MISSION}',NULL,0,0,1);
+        ")?
+        wad_multi_enable(path)
+
+        let blockers = wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/worker-blockers")
+        let blocker_reply = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.MissionBlockers>>(blockers)?
+        assert blocker_reply.status == 200
+        assert blocker_reply.body.build_id == .Some(WAD_BUILD.clone())
+        assert blocker_reply.body.blockers.len() == 1
+        assert blocker_reply.body.blockers[0].slice_id == "broken"
+        assert blocker_reply.body.blockers[0].source == host_blood.workers.attempt_details.Source.Worker
+        assert blocker_reply.body.blockers[0].code == "needs_attention"
+
+        let history = wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/api/attempts?limit=1")
+        let page = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.SliceAttempts>>(history)?
+        assert page.status == 200
+        let current = page.body.current ?? assert false
+        assert current.attempt_id == WAD_ATTEMPT_C
+        assert current.worker_state == .Some(host_blood.workers.attempt_details.WorkerState.Completed)
+        assert current.integrated
+        assert page.body.previous.len() == 1
+        assert page.body.previous[0].attempt_id == WAD_ATTEMPT_A
+        assert page.body.next_cursor is .None
+
+        wad_exec(path, "INSERT INTO blood_multi_attempts VALUES('${WAD_ATTEMPT_E}','${WAD_BUILD}','api','failed',9,10);")?
+        let first = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.SliceAttempts>>(
+            wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/api/attempts?limit=1")
+        )?
+        assert first.body.previous[0].attempt_id == WAD_ATTEMPT_A
+        assert first.body.next_cursor == .Some(WAD_ATTEMPT_A.clone())
+        let second = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.SliceAttempts>>(
+            wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/api/attempts?cursor=${WAD_ATTEMPT_A}&limit=1")
+        )?
+        assert second.body.previous[0].attempt_id == WAD_ATTEMPT_E
+        assert second.body.next_cursor is .None
+        let at_current = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.SliceAttempts>>(
+            wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/api/attempts?cursor=${WAD_ATTEMPT_E}")
+        )?
+        assert at_current.body.previous.len() == 0
+
+        let detail = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.AttemptDetail>>(
+            wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/api/attempts/${WAD_ATTEMPT_C}")
+        )?
+        assert detail.status == 200
+        assert detail.body.attempt == current
+        assert detail.body.agent_id == .Some("vibe")
+        assert detail.body.model == .Some("fixture/model")
+        assert detail.body.latest_run is .None
+        assert detail.body.latest_permission is .None
+
+        let broken = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.AttemptDetail>>(
+            wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/broken/attempts/${WAD_ATTEMPT_D}")
+        )?
+        assert broken.body.attempt.worker_state == .Some(host_blood.workers.attempt_details.WorkerState.Failed)
+        assert broken.body.attempt.error_code == .Some("needs_attention")
+
+        // Ownership, missing resources, and a known Mission with no attempts.
+        assert wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/api/attempts/${WAD_ATTEMPT_D}")
+            == iroh_error(404, "attempt_not_found")
+        assert wad_dispatch("GET", "/v1/missions/${WAD_MISSION_EMPTY}/worker-blockers")
+            == iroh_reply(200, host_blood.workers.attempt_details.MissionBlockers {
+                mission_id: WAD_MISSION_EMPTY, build_id: .None, blockers: [],
+            })
+        assert wad_dispatch("GET", "/v1/missions/${WAD_MISSION_EMPTY}/work-slices/api/attempts")
+            == iroh_error(404, "work_slice_not_found")
+        let queued = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.SliceAttempts>>(
+            wad_dispatch("GET", "/v1/missions/${WAD_MISSION_QUEUED}/work-slices/pending/attempts")
+        )?
+        assert queued.body.current is .None
+        assert queued.body.previous.len() == 0
+        assert wad_dispatch("GET", "/v1/missions/${WAD_MISSION_QUEUED}/work-slices/pending/attempts/${WAD_ATTEMPT_A}")
+            == iroh_error(404, "attempt_not_found")
+
+        // Malformed routes and queries fail before a read.
+        let bad_queries: Vec<str> = [
+            "limit=0",
+            "limit=-1",
+            "limit=101",
+            "limit=2.0",
+            "limit=1&limit=2",
+            "page=1",
+            "cursor=bad",
+            "cursor=",
+            "limit=1&",
+            "limit=2&&cursor=x",
+            "cursor=${WAD_ATTEMPT_X}",
+        ]
+        for tail in bad_queries {
+            assert wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/api/attempts?${tail.clone()}")
+                == iroh_error(400, "invalid_request")
+        }
+        assert wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/worker-blockers?limit=1")
+            == iroh_error(400, "invalid_request")
+        assert wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/api/attempts/${WAD_ATTEMPT_C}?x=1")
+            == iroh_error(400, "invalid_request")
+        assert wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/a%2Fb/attempts")
+            == iroh_error(400, "invalid_request")
+        assert wad_dispatch("GET", "/v1/missions/not-a-uuid/worker-blockers")
+            == iroh_error(400, "invalid_request")
+        assert wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/api/attempts/ABCDEF01-1234-4000-ABCD-123456789ABC")
+            == iroh_error(400, "invalid_request")
+        assert wad_dispatch("HEAD", "/v1/missions/${WAD_MISSION}/worker-blockers")
+            == iroh_error(405, "method_not_allowed")
+        assert wad_dispatch("POST", "/v1/missions/${WAD_MISSION}/worker-blockers")
+            == iroh_error(405, "method_not_allowed")
+        assert wad_dispatch("GET", "/v1/missions/${WAD_MISSION_EMPTY}/worker-blockers")
+            == iroh_reply(200, host_blood.workers.attempt_details.MissionBlockers {
+                mission_id: WAD_MISSION_EMPTY, build_id: .None, blockers: [],
+            })
+
+        wad_disable()
+        std.sys.Env.Test.set("SAKTI_BLOOD_PLAN_DB", dir.join("missing.sqlite3")?)
+        assert wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/worker-blockers")
+            == iroh_error(503, "store_unavailable")
+        wad_disable()
+        assert !std.sys.Fs.exists(dir.join("missing.sqlite3")?)?
+    }
+}
+
+@derive(std.Json)
+priv struct WadEnvelope<T: std.Json> {
+    pub status: u16,
+    pub body: T,
+}
+
+test "Rust graph layout keeps selection evidence, normalized errors and blockers" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("worker-attempts-rust")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        std.sys.write_text(path, "")?
+        wad_exec(path, WAD_MULTI_SCHEMA)?
+        wad_exec(path, "
+            CREATE TABLE mission_delivery_gate (mission_id TEXT PRIMARY KEY NOT NULL, spec_revision INTEGER, approved_revision INTEGER, build_id TEXT);
+            CREATE TABLE build_authorizations (build_id TEXT PRIMARY KEY NOT NULL, mission_id TEXT NOT NULL, revision INTEGER, specification TEXT, state TEXT, error TEXT);
+            CREATE TABLE slice_generations (build_id TEXT PRIMARY KEY NOT NULL, operation_id TEXT, state TEXT, error_code TEXT, graph TEXT);
+            CREATE TABLE lifecycle_state (build_id TEXT PRIMARY KEY NOT NULL, phase TEXT, round INTEGER, version INTEGER, review_id TEXT, resume_required INTEGER, blocker TEXT);
+            CREATE TABLE slice_attempts (build_id TEXT, slice_id TEXT, project_id TEXT, attempt_id TEXT PRIMARY KEY, base_commit TEXT, branch TEXT, path TEXT, directory_id TEXT, state TEXT, error_code TEXT);
+            CREATE TABLE lifecycle_worker_attempts (attempt_id TEXT PRIMARY KEY, build_id TEXT, slice_id TEXT, project_id TEXT, base_commit TEXT, branch TEXT, path TEXT, directory_id TEXT, state TEXT, version INTEGER, permission_mode TEXT, error_code TEXT);
+            CREATE TABLE lifecycle_current_workers (build_id TEXT, slice_id TEXT, project_id TEXT, attempt_id TEXT);
+            CREATE TABLE lifecycle_integrations (build_id TEXT, slice_id TEXT, project_id TEXT, attempt_id TEXT, previous_mission_commit TEXT, mission_commit TEXT);
+            CREATE TABLE worker_control (attempt_id TEXT PRIMARY KEY, selection_json TEXT NOT NULL, intent TEXT);
+            CREATE TABLE worker_runs (operation_id TEXT PRIMARY KEY, attempt_id TEXT, generation INTEGER, dispatch TEXT, error_code TEXT);
+            INSERT INTO mission_approvals VALUES('${WAD_MISSION}');
+            INSERT INTO mission_delivery_gate VALUES('${WAD_MISSION}',1,1,'${WAD_BUILD}');
+            INSERT INTO build_authorizations VALUES('${WAD_BUILD}','${WAD_MISSION}',1,'{}','ready',NULL);
+            INSERT INTO slice_generations VALUES('${WAD_BUILD}','op-1','ready',NULL,
+              '{\"slices\":[{\"id\":\"desktop\",\"project_id\":\"${WAD_PROJECT}\",\"title\":\"Desktop Worker\"}]}');
+            INSERT INTO lifecycle_state VALUES('${WAD_BUILD}','build',1,1,NULL,0,NULL);
+            INSERT INTO slice_attempts VALUES('${WAD_BUILD}','desktop','${WAD_PROJECT}','${WAD_ATTEMPT_A}',
+              'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','sakti/w/${WAD_MISSION}/${WAD_ATTEMPT_A}','/tree','dir','prepared',NULL);
+            INSERT INTO lifecycle_worker_attempts VALUES('${WAD_ATTEMPT_A}','${WAD_BUILD}','desktop','${WAD_PROJECT}',
+              'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','sakti/w/${WAD_MISSION}/${WAD_ATTEMPT_A}','/tree','dir','failed',1,'ask_for_approval','auth_required');
+            INSERT INTO lifecycle_current_workers VALUES('${WAD_BUILD}','desktop','${WAD_PROJECT}','${WAD_ATTEMPT_A}');
+            INSERT INTO worker_control VALUES('${WAD_ATTEMPT_A}',
+              '{\"profile_id\":null,\"configuration\":{\"agent_id\":\"pi\",\"model\":null,\"options\":{}}}',NULL);
+            INSERT INTO worker_runs VALUES('op-run','${WAD_ATTEMPT_A}',1,'not_dispatched','auth_required');
+        ")?
+        wad_multi_enable(path)
+        let blockers = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.MissionBlockers>>(
+            wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/worker-blockers")
+        )?
+        assert blockers.body.blockers.len() == 1
+        assert blockers.body.blockers[0].attempt_id == .Some(WAD_ATTEMPT_A.clone())
+        assert blockers.body.blockers[0].source == host_blood.workers.attempt_details.Source.Worker
+        assert blockers.body.blockers[0].code == "auth_required"
+        let detail = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.AttemptDetail>>(
+            wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/desktop/attempts/${WAD_ATTEMPT_A}")
+        )?
+        assert detail.body.attempt.preparation_state == .Some(host_blood.workers.attempt_details.Preparation.Prepared)
+        assert detail.body.attempt.worker_state == .Some(host_blood.workers.attempt_details.WorkerState.Failed)
+        assert detail.body.agent_id == .Some("pi")
+        assert detail.body.model is .None
+        let run = detail.body.latest_run ?? assert false
+        assert run.generation == 1
+        assert run.dispatch == host_blood.workers.attempt_details.Dispatch.NotDispatched
+        assert run.error_code == .Some("auth_required")
+        let history = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.SliceAttempts>>(
+            wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/desktop/attempts")
+        )?
+        let current_history = history.body.current ?? assert false
+        assert current_history == detail.body.attempt
+        assert history.body.previous.len() == 0
+
+        // Corrupt selection evidence is unavailable, not reflected.
+        wad_exec(path, "UPDATE worker_control SET selection_json='PRIVATE_FIXTURE_ONLY'")?
+        assert wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/desktop/attempts/${WAD_ATTEMPT_A}")
+            == iroh_error(503, "store_unavailable")
+        wad_exec(path, "UPDATE worker_control SET selection_json='{\"profile_id\":null,\"configuration\":{\"agent_id\":\"/private/path\",\"model\":null,\"options\":{}}}'")?
+        assert wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/desktop/attempts/${WAD_ATTEMPT_A}")
+            == iroh_error(503, "store_unavailable")
+        wad_disable()
+    }
+}
+
+test "multi active permission and interrupted blockers use durable attempt identity" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let active = "99999999-9999-4999-8999-999999999999"
+        let stopped = "12121212-1212-4212-8212-121212121212"
+        let dir = std.test.TempDir.with_prefix("worker-attempts-active")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        std.sys.write_text(path, "")?
+        wad_exec(path, WAD_MULTI_SCHEMA)?
+        wad_exec(path, "INSERT INTO mission_approvals VALUES('${WAD_MISSION}');
+            INSERT INTO blood_multi_builds VALUES(1,'${WAD_BUILD}','${WAD_MISSION}',1,'r1','{}',1);
+            INSERT INTO blood_multi_slices VALUES
+              ('${WAD_BUILD}',0,'active','${WAD_PROJECT}','Active','[]','[]','running','${active}','base',NULL,NULL,NULL,1,1),
+              ('${WAD_BUILD}',1,'stopped','${WAD_PROJECT}','Stopped','[]','[]','interrupted','${stopped}','base','host_interrupted',NULL,NULL,1,1);
+            INSERT INTO blood_multi_attempts VALUES
+              ('${active}','${WAD_BUILD}','active','active',1,NULL),
+              ('${stopped}','${WAD_BUILD}','stopped','interrupted',2,3);
+            INSERT INTO blood_multi_worker_control VALUES
+              ('${active}','${WAD_BUILD}','active','${WAD_MISSION}',NULL,1,0,1);
+            INSERT INTO blood_worker_permissions VALUES
+              (1,'perm-1','${WAD_MISSION}','${WAD_BUILD}','active','${active}',1,'${WAD_PROJECT}','full_access','bash','/tmp','{}','pending',1,1);
+        ")?
+        wad_multi_enable(path)
+        let blockers = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.MissionBlockers>>(
+            wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/worker-blockers")
+        )?
+        assert blockers.body.blockers.len() == 2
+        assert blockers.body.blockers[0].slice_id == "active"
+        assert blockers.body.blockers[0].source == host_blood.workers.attempt_details.Source.Permission
+        assert blockers.body.blockers[0].code == "permission_required"
+        assert blockers.body.blockers[1].slice_id == "stopped"
+        assert blockers.body.blockers[1].source == host_blood.workers.attempt_details.Source.Worker
+        assert blockers.body.blockers[1].code == "host_interrupted"
+        let detail = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.AttemptDetail>>(
+            wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/active/attempts/${active}")
+        )?
+        assert detail.body.attempt.worker_state == .Some(host_blood.workers.attempt_details.WorkerState.Running)
+        let permission = detail.body.latest_permission ?? assert false
+        assert permission.decision is .None
+        wad_exec(path, "UPDATE blood_worker_permissions SET status='denied'")?
+        let after = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.MissionBlockers>>(
+            wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/worker-blockers")
+        )?
+        assert after.body.blockers.len() == 1
+        assert after.body.blockers[0].slice_id == "stopped"
+        let answered = std.json.decode<WadEnvelope<host_blood.workers.attempt_details.AttemptDetail>>(
+            wad_dispatch("GET", "/v1/missions/${WAD_MISSION}/work-slices/active/attempts/${active}")
+        )?
+        assert (answered.body.latest_permission ?? assert false).decision == .Some(host_blood.workers.attempt_details.Decision.Deny)
+        wad_disable()
+    }
+}

@@ -1,0 +1,246 @@
+namespace host_blood.missions.integration
+
+priv const INV_MISSION_A: str = "11111111-1111-4111-8111-111111111111"
+priv const INV_MISSION_B: str = "22222222-2222-4222-8222-222222222222"
+priv const INV_MISSION_C: str = "33333333-3333-4333-8333-333333333333"
+priv const INV_MISSION_D: str = "44444444-4444-4444-8444-444444444444"
+priv const INV_MISSION_MISSING: str = "55555555-5555-4555-8555-555555555555"
+priv const INV_BUILD_OLD: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const INV_BUILD_NEW: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const INV_BUILD_C: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const INV_BUILD_D: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+
+priv fn inv_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn inv_mission_schema() -> str {
+    "CREATE TABLE mission_approvals (
+        sequence INTEGER PRIMARY KEY,
+        mission_id TEXT UNIQUE NOT NULL,
+        proposal_id TEXT UNIQUE NOT NULL,
+        revision INTEGER NOT NULL,
+        conversation_id TEXT UNIQUE NOT NULL,
+        brief_json TEXT NOT NULL,
+        selection_json TEXT NOT NULL
+    );"
+}
+
+test "legacy Rust wi_current rows match state, receipt and slice order" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("worker-integrations-legacy")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        inv_exec(path, inv_mission_schema())?
+        inv_exec(path, "INSERT INTO mission_approvals VALUES(1,'${INV_MISSION_A}','p-a',1,'c-a','{}','{}');
+            INSERT INTO mission_approvals VALUES(2,'${INV_MISSION_B}','p-b',1,'c-b','{}','{}');")?
+        inv_exec(path, "CREATE TABLE wi_current (
+            build_id TEXT, slice_id TEXT, attempt_id TEXT, project_id TEXT,
+            winner TEXT, previous_mission_commit TEXT, mission_commit TEXT,
+            status TEXT, expected_tip TEXT, failure TEXT, mission_id TEXT
+        );")?
+        inv_exec(path, "INSERT INTO wi_current VALUES(
+            '${INV_BUILD_OLD}','c','attempt-c','project-a',NULL,NULL,NULL,'conflict',NULL,'integration_conflict','${INV_MISSION_A}');
+            INSERT INTO wi_current VALUES(
+            '${INV_BUILD_OLD}','a','attempt-a','project-a','attempt-a','prev-a','commit-a','integrated',NULL,NULL,'${INV_MISSION_A}');
+            INSERT INTO wi_current VALUES(
+            '${INV_BUILD_OLD}','b','attempt-b','project-a',NULL,NULL,NULL,NULL,'tip-b',NULL,'${INV_MISSION_A}');
+            INSERT INTO wi_current VALUES(
+            '${INV_BUILD_OLD}','foreign','attempt-f','project-b',NULL,NULL,NULL,NULL,NULL,NULL,'${INV_MISSION_B}');
+        ")?
+        let result = snapshot(path, INV_MISSION_A)?
+        assert result.integrations.len() == 3
+        assert result.integrations[0].attempt.slice_id == "a"
+        assert result.integrations[0].state == "integrated"
+        let .Some(receipt) = result.integrations[0].receipt else {
+            assert false
+            return
+        }
+        assert receipt.key.attempt_id == "attempt-a"
+        assert receipt.previous_mission_commit == "prev-a"
+        assert receipt.mission_commit == "commit-a"
+        assert result.integrations[0].error_code.is_none()
+        assert result.integrations[1].attempt.slice_id == "b"
+        assert result.integrations[1].state == "pending"
+        assert result.integrations[1].receipt.is_none()
+        assert result.integrations[1].error_code.is_none()
+        assert result.integrations[2].attempt.slice_id == "c"
+        assert result.integrations[2].state == "conflict"
+        assert result.integrations[2].error_code == .Some("integration_conflict")
+        assert result.integrations[2].receipt.is_none()
+        let other = snapshot(path, INV_MISSION_B)?
+        assert other.integrations.len() == 1
+        assert other.integrations[0].attempt.slice_id == "foreign"
+    }
+}
+
+test "Blood multi state exposes pending, integrated, failures and latest build ownership" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("worker-integrations-multi")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        inv_exec(path, inv_mission_schema())?
+        inv_exec(path, "INSERT INTO mission_approvals VALUES(1,'${INV_MISSION_C}','p-c',1,'c-c','{}','{}');
+            INSERT INTO mission_approvals VALUES(2,'${INV_MISSION_D}','p-d',1,'c-d','{}','{}');")?
+        inv_exec(path, "CREATE TABLE blood_multi_builds (
+            sequence INTEGER PRIMARY KEY, build_id TEXT UNIQUE NOT NULL, mission_id TEXT NOT NULL,
+            revision INTEGER NOT NULL, request_id TEXT UNIQUE NOT NULL, graph_json TEXT NOT NULL, created_ms INTEGER NOT NULL
+        );
+        CREATE TABLE blood_multi_slices (
+            build_id TEXT NOT NULL, ordinal INTEGER NOT NULL, slice_id TEXT NOT NULL, project_id TEXT NOT NULL,
+            title TEXT NOT NULL, requires_json TEXT NOT NULL, reference_ids_json TEXT NOT NULL, state TEXT NOT NULL,
+            attempt_id TEXT, base_commit TEXT, error_code TEXT, diff_paths TEXT, diff_patch TEXT,
+            created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL, PRIMARY KEY(build_id, slice_id)
+        );
+        CREATE TABLE blood_multi_integrations (
+            build_id TEXT NOT NULL, slice_id TEXT NOT NULL, attempt_id TEXT NOT NULL, project_id TEXT NOT NULL,
+            previous_tip TEXT NOT NULL, commit_oid TEXT NOT NULL, created_ms INTEGER NOT NULL,
+            PRIMARY KEY(build_id, slice_id)
+        );")?
+        inv_exec(path, "INSERT INTO blood_multi_builds VALUES(1,'${INV_BUILD_OLD}','${INV_MISSION_C}',1,'r-old','{}',1);
+            INSERT INTO blood_multi_builds VALUES(2,'${INV_BUILD_NEW}','${INV_MISSION_C}',1,'r-new','{}',2);
+            INSERT INTO blood_multi_builds VALUES(3,'${INV_BUILD_C}','${INV_MISSION_D}',1,'r-other','{}',3);
+            INSERT INTO blood_multi_slices VALUES('${INV_BUILD_OLD}',0,'old-slice','project-a','Old','[]','[]','awaiting_integration','attempt-old',NULL,NULL,NULL,NULL,1,1);
+            INSERT INTO blood_multi_slices VALUES('${INV_BUILD_NEW}',0,'c-failed','project-a','Failed','[]','[]','failed','attempt-c','base', 'worker_boom',NULL,NULL,1,1);
+            INSERT INTO blood_multi_slices VALUES('${INV_BUILD_NEW}',1,'a-blocked','project-a','Blocked','[]','[]','awaiting_integration','attempt-a','base','integration_conflict',NULL,NULL,1,1);
+            INSERT INTO blood_multi_slices VALUES('${INV_BUILD_NEW}',2,'b-pending','project-a','Pending','[]','[]','awaiting_integration','attempt-b','base',NULL,'[]','patch',1,1);
+            INSERT INTO blood_multi_slices VALUES('${INV_BUILD_NEW}',3,'d-integrated','project-a','Integrated','[]','[]','integrated','attempt-d','base',NULL,'[]','patch',1,1);
+            INSERT INTO blood_multi_slices VALUES('${INV_BUILD_NEW}',4,'e-queued','project-a','Queued','[]','[]','queued',NULL,NULL,NULL,NULL,NULL,1,1);
+            INSERT INTO blood_multi_slices VALUES('${INV_BUILD_C}',1,'foreign','project-b','Foreign','[]','[]','awaiting_integration','attempt-f','base',NULL,'[]','patch',1,1);
+            INSERT INTO blood_multi_integrations VALUES('${INV_BUILD_NEW}','d-integrated','attempt-d','project-a','prev-d','commit-d',1);
+        ")?
+        let result = snapshot(path, INV_MISSION_C)?
+        assert result.integrations.len() == 3
+        assert result.integrations[0].attempt.slice_id == "a-blocked"
+        assert result.integrations[0].state == "conflict"
+        assert result.integrations[0].error_code == .Some("integration_conflict")
+        assert result.integrations[0].receipt.is_none()
+        assert result.integrations[1].attempt.slice_id == "b-pending"
+        assert result.integrations[1].state == "pending"
+        assert result.integrations[1].error_code.is_none()
+        assert result.integrations[2].attempt.slice_id == "d-integrated"
+        assert result.integrations[2].state == "integrated"
+        assert result.integrations[2].error_code.is_none()
+        let .Some(receipt) = result.integrations[2].receipt else {
+            assert false
+            return
+        }
+        assert receipt.key.build_id == INV_BUILD_NEW
+        assert receipt.key.attempt_id == "attempt-d"
+        assert receipt.previous_mission_commit == "prev-d"
+        assert receipt.mission_commit == "commit-d"
+    }
+}
+
+test "Blood single-Project state exposes pending, receipt and blocked failure" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("worker-integrations-single")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        inv_exec(path, inv_mission_schema())?
+        inv_exec(path, "INSERT INTO mission_approvals VALUES(1,'${INV_MISSION_A}','p-a',1,'c-a','{}','{}');
+            INSERT INTO mission_approvals VALUES(2,'${INV_MISSION_B}','p-b',1,'c-b','{}','{}');
+            INSERT INTO mission_approvals VALUES(3,'${INV_MISSION_C}','p-c',1,'c-c','{}','{}');
+            INSERT INTO mission_approvals VALUES(4,'${INV_MISSION_D}','p-d',1,'c-d','{}','{}');")?
+        inv_exec(path, "CREATE TABLE build_authorizations (
+            build_id TEXT PRIMARY KEY, mission_id TEXT UNIQUE NOT NULL, revision INTEGER NOT NULL,
+            specification TEXT NOT NULL, state TEXT NOT NULL, error TEXT
+        );
+        CREATE TABLE build_admissions (
+            build_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, deliverable TEXT NOT NULL, base_commit TEXT NOT NULL
+        );
+        CREATE TABLE work_slices (
+            sequence INTEGER PRIMARY KEY, build_id TEXT UNIQUE NOT NULL, slice_id TEXT NOT NULL,
+            project_id TEXT NOT NULL, state TEXT NOT NULL, attempt_id TEXT, error_code TEXT,
+            diff_paths TEXT, diff_patch TEXT, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL
+        );
+        CREATE TABLE blood_delivery_results (
+            build_id TEXT PRIMARY KEY NOT NULL, attempt_id TEXT NOT NULL, revision INTEGER NOT NULL,
+            phase TEXT NOT NULL, mission_commit TEXT, result TEXT
+        );")?
+        let blocked_verdict: host_blood.missions.verify.Verdict = .Blocked { code: "integration_conflict" }
+        let blocked_json = std.json.encode(blocked_verdict)
+        inv_exec(path, "INSERT INTO build_authorizations VALUES('${INV_BUILD_OLD}','${INV_MISSION_A}',1,'{}','ready',NULL);
+            INSERT INTO build_authorizations VALUES('${INV_BUILD_NEW}','${INV_MISSION_B}',1,'{}','ready',NULL);
+            INSERT INTO build_authorizations VALUES('${INV_BUILD_C}','${INV_MISSION_C}',1,'{}','ready',NULL);
+            INSERT INTO build_authorizations VALUES('${INV_BUILD_D}','${INV_MISSION_D}',1,'{}','ready',NULL);
+            INSERT INTO build_admissions VALUES('${INV_BUILD_OLD}','project-a','{}','base-a');
+            INSERT INTO build_admissions VALUES('${INV_BUILD_NEW}','project-b','{}','base-b');
+            INSERT INTO build_admissions VALUES('${INV_BUILD_C}','project-c','{}','base-c');
+            INSERT INTO build_admissions VALUES('${INV_BUILD_D}','project-d','{}','base-d');
+            INSERT INTO work_slices VALUES(1,'${INV_BUILD_OLD}','single','project-a','awaiting_integration','attempt-a',NULL,'[]','patch',1,1);
+            INSERT INTO work_slices VALUES(2,'${INV_BUILD_NEW}','single','project-b','awaiting_integration','attempt-b',NULL,'[]','patch',1,1);
+            INSERT INTO blood_delivery_results VALUES('${INV_BUILD_NEW}','attempt-b',1,'verifying','commit-b',NULL);
+            INSERT INTO work_slices VALUES(3,'${INV_BUILD_C}','single','project-c','awaiting_integration','attempt-c',NULL,'[]','patch',1,1);
+            INSERT INTO blood_delivery_results VALUES('${INV_BUILD_C}','attempt-c',1,'integration_blocked',NULL,'${blocked_json}');
+            INSERT INTO work_slices VALUES(4,'${INV_BUILD_D}','single','project-d','failed','attempt-d','worker_boom',NULL,NULL,1,1);
+        ")?
+        let pending = snapshot(path, INV_MISSION_A)?
+        assert pending.integrations.len() == 1
+        assert pending.integrations[0].state == "pending"
+        assert pending.integrations[0].receipt.is_none()
+        let integrated = snapshot(path, INV_MISSION_B)?
+        assert integrated.integrations.len() == 1
+        assert integrated.integrations[0].state == "integrated"
+        let .Some(receipt) = integrated.integrations[0].receipt else {
+            assert false
+            return
+        }
+        assert receipt.previous_mission_commit == "base-b"
+        assert receipt.mission_commit == "commit-b"
+        let blocked = snapshot(path, INV_MISSION_C)?
+        assert blocked.integrations.len() == 1
+        assert blocked.integrations[0].state == "conflict"
+        assert blocked.integrations[0].error_code == .Some("integration_conflict")
+        assert blocked.integrations[0].receipt.is_none()
+        let failed = snapshot(path, INV_MISSION_D)?
+        assert failed.integrations.is_empty()
+        assert inv_blocked_code(.Some("{\"verdict\":\"blocked\",\"code\":\"integration_conflict\"}")) == "integration_conflict"
+    }
+}
+
+test "known empty missions, missing optional layouts and malformed ids are explicit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("worker-integrations-empty")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        inv_exec(path, inv_mission_schema())?
+        inv_exec(path, "INSERT INTO mission_approvals VALUES(1,'${INV_MISSION_A}','p-a',1,'c-a','{}','{}');")?
+        let empty = snapshot(path, INV_MISSION_A)?
+        assert empty.integrations.len() == 0
+
+        let missing = try {
+            snapshot(path, INV_MISSION_MISSING)?
+            false
+        } catch {
+            InventoryError.MissingMission => true,
+            _ => false,
+        }
+        assert missing
+        let malformed = try {
+            snapshot(path, "not-a-uuid")?
+            false
+        } catch {
+            InventoryError.InvalidRequest => true,
+            _ => false,
+        }
+        assert malformed
+
+        inv_exec(path, "CREATE TABLE blood_multi_builds (
+            sequence INTEGER PRIMARY KEY, build_id TEXT UNIQUE NOT NULL, mission_id TEXT NOT NULL,
+            revision INTEGER NOT NULL, request_id TEXT UNIQUE NOT NULL, graph_json TEXT NOT NULL, created_ms INTEGER NOT NULL
+        );
+        INSERT INTO blood_multi_builds VALUES(1,'${INV_BUILD_OLD}','${INV_MISSION_A}',1,'r-1','{}',1);
+        CREATE TABLE blood_multi_slices (broken_column TEXT);")?
+        let storage = try {
+            snapshot(path, INV_MISSION_A)?
+            false
+        } catch {
+            InventoryError.StoreUnavailable => true,
+            _ => false,
+        }
+        assert storage
+    }
+}

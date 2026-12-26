@@ -128,24 +128,28 @@ priv fn lc_snapshot(path: str, mission_id: str) -> Snapshot needs { std.sys.Fs, 
     let db = host_blood.missions.integration.open_delivery(path, false) ?? fail host_blood.missions.delivery.Error.StoreUnavailable
     defer bsqlite.Database.close(move db)
     db.transaction(|mut tx: bsqlite.Database| -> Snapshot {
-        let state = lc_mission_state(mut tx, mission_id.clone())?
-        let .Some(build) = state.build else {
-            return Snapshot {
-                mission_id: mission_id.clone(),
-                build_id: .None,
-                spec_revision: state.gate_revision,
-                phase: .Specify,
-                review_id: .None,
-                blocker: .None,
-                resume_required: false,
-            }
-        }
-        if build.multi {
-            lc_snapshot_multi(mut tx, mission_id.clone(), build)?
-        } else {
-            lc_snapshot_legacy(mut tx, mission_id.clone(), build)?
-        }
+        snapshot_in_transaction(mut tx, mission_id.clone())?
     })?
+}
+
+pub fn snapshot_in_transaction(mut tx: bsqlite.Database, mission_id: str) -> Snapshot needs { std.sys.Fs } fails { bsqlite.Error, host_blood.missions.delivery.Error } {
+    let state = lc_mission_state(mut tx, mission_id.clone())?
+    let .Some(build) = state.build else {
+        return Snapshot {
+            mission_id: mission_id.clone(),
+            build_id: .None,
+            spec_revision: state.gate_revision,
+            phase: .Specify,
+            review_id: .None,
+            blocker: .None,
+            resume_required: false,
+        }
+    }
+    if build.multi {
+        lc_snapshot_multi(mut tx, mission_id, build)?
+    } else {
+        lc_snapshot_legacy(mut tx, mission_id, build)?
+    }
 }
 
 priv fn lc_snapshot_multi(

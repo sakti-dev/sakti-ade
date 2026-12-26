@@ -1,0 +1,114 @@
+namespace host_blood
+
+@derive(std.Json)
+priv struct WorkerIntegrationsWireReply {
+    pub status: u16,
+    pub body: host_blood.missions.integration.WorkerIntegrationSnapshot,
+}
+
+@derive(std.Json)
+priv struct WorkerIntegrationsErrorBody {
+    pub code: str,
+}
+
+@derive(std.Json)
+priv struct WorkerIntegrationsWireError {
+    pub status: u16,
+    pub body: WorkerIntegrationsErrorBody,
+}
+
+priv const WIR_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const WIR_MISSING: str = "22222222-2222-4222-8222-222222222222"
+priv const WIR_PATH: str = "/v1/missions/11111111-1111-4111-8111-111111111111/worker-integrations"
+
+priv fn wir_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn wir_enable(path: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("SAKTI_BLOOD_PLAN_DB", path)
+}
+
+priv fn wir_disable() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.unset("SAKTI_BLOOD_PLAN_DB")
+}
+
+test "worker integrations wire returns empty, populated and protocol errors" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("worker-integrations-wire")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        wir_exec(path, "CREATE TABLE mission_approvals (
+            sequence INTEGER PRIMARY KEY,
+            mission_id TEXT UNIQUE NOT NULL,
+            proposal_id TEXT UNIQUE NOT NULL,
+            revision INTEGER NOT NULL,
+            conversation_id TEXT UNIQUE NOT NULL,
+            brief_json TEXT NOT NULL,
+            selection_json TEXT NOT NULL
+        );
+        INSERT INTO mission_approvals VALUES(1,'${WIR_MISSION}','p',1,'c','{}','{}');")?
+        wir_enable(path)
+        defer wir_disable()
+
+        let empty = std.json.decode<WorkerIntegrationsWireReply>(
+            worker_integrations_route(IrohRoute { method: "GET", path: WIR_PATH }) ?? "",
+        )?
+        assert empty.status == 200
+        assert empty.body.integrations.len() == 0
+
+        let missing_path = "/v1/missions/${WIR_MISSING}/worker-integrations"
+        let missing = std.json.decode<WorkerIntegrationsWireError>(
+            worker_integrations_route(IrohRoute { method: "GET", path: missing_path }) ?? "",
+        )?
+        assert missing.status == 404
+        assert missing.body.code == "mission_not_found"
+
+        let malformed_path = "/v1/missions/not-a-uuid/worker-integrations"
+        let malformed = std.json.decode<WorkerIntegrationsWireError>(
+            worker_integrations_route(IrohRoute { method: "GET", path: malformed_path }) ?? "",
+        )?
+        assert malformed.status == 400
+        assert malformed.body.code == "invalid_request"
+
+        let wrong_method = std.json.decode<WorkerIntegrationsWireError>(
+            worker_integrations_route(IrohRoute { method: "POST", path: WIR_PATH }) ?? "",
+        )?
+        assert wrong_method.status == 405
+        assert wrong_method.body.code == "invalid_request"
+
+        assert worker_integrations_route(IrohRoute {
+            method: "POST",
+            path: "/v1/missions/${WIR_MISSION}/worker-integrations/attempt/retry",
+        }).is_none()
+        assert worker_integrations_route(IrohRoute {
+            method: "GET",
+            path: "/v1/missions/${WIR_MISSION}/work-slices",
+        }).is_none()
+
+        wir_exec(path, "CREATE TABLE wi_current (
+            build_id TEXT, slice_id TEXT, attempt_id TEXT, project_id TEXT,
+            winner TEXT, previous_mission_commit TEXT, mission_commit TEXT,
+            status TEXT, expected_tip TEXT, failure TEXT, mission_id TEXT
+        );
+        INSERT INTO wi_current VALUES(
+            'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','api','attempt-a','project-a',
+            NULL,NULL,NULL,NULL,'tip-a',NULL,'${WIR_MISSION}');")?
+        let populated = std.json.decode<WorkerIntegrationsWireReply>(
+            worker_integrations_route(IrohRoute { method: "GET", path: WIR_PATH }) ?? "",
+        )?
+        assert populated.status == 200
+        assert populated.body.integrations.len() == 1
+        assert populated.body.integrations[0].attempt.slice_id == "api"
+        assert populated.body.integrations[0].state == "pending"
+
+        wir_disable()
+        let unavailable = std.json.decode<WorkerIntegrationsWireError>(
+            worker_integrations_route(IrohRoute { method: "GET", path: WIR_PATH }) ?? "",
+        )?
+        assert unavailable.status == 503
+        assert unavailable.body.code == "store_unavailable"
+    }
+}

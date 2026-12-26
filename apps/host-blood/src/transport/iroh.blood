@@ -86,8 +86,10 @@ priv fn iroh_dispatch(request: [u8]) -> str needs { std.sys.Env, std.sys.Fs, std
         }
     }
     if agent_config_route_matches(route.path) { return agent_config_request(route, text) }
+    if worker_capabilities_route(route) is .Some(reply) { return reply }
     if plan_exploration_route(route, text) is .Some(reply) { return reply }
     if route.path == "/v1/plan" || route.path == "/v1/plan/turns" { return plan_request(route, text) }
+    if mission_inventory_route(route) is .Some(reply) { return reply }
     if route.path == "/v1/mission-proposals" || route.path.starts_with("/v1/mission-proposals/") {
         return mission_approval_request(route, text)
     }
@@ -99,6 +101,8 @@ priv fn iroh_dispatch(request: [u8]) -> str needs { std.sys.Env, std.sys.Fs, std
         || route.path.ends_with("/specification") || route.path.ends_with("/specification/approval")
     ) { return specify_request(route, text) }
     if route.path.ends_with("/onboarding") { return onboarding_request(route, text) }
+    if worker_integrations_route(route) is .Some(reply) { return reply }
+    if worker_attempt_details_route(route) is .Some(reply) { return reply }
     if recovery_route(route, text) is .Some(reply) { return reply }
     if multi_route(route, text) is .Some(reply) { return reply }
     if route.path.starts_with("/v1/missions/") && (

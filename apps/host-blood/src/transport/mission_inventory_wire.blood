@@ -1,0 +1,262 @@
+namespace host_blood
+
+priv struct InvQuery {
+    pub origin_request_id: Option<str>,
+    pub limit: u64,
+    pub after: Option<str>,
+    pub board: bool,
+}
+
+priv fn inv_hex(byte: u8) -> Option<u8> {
+    if byte >= 48u8 && byte <= 57u8 { return .Some(byte - 48u8) }
+    if byte >= 65u8 && byte <= 70u8 { return .Some(byte - 55u8) }
+    if byte >= 97u8 && byte <= 102u8 { return .Some(byte - 87u8) }
+    .None
+}
+
+priv fn inv_percent_decode(value: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let index: u64 = 0
+    while index < value.len() {
+        let byte = value.byte(index)
+        if byte == 43u8 {
+            out.push_byte(32u8)
+            index += 1
+        } else if byte == 37u8 {
+            if index + 2 >= value.len() {
+                return .None
+            }
+            let high = inv_hex(value.byte(index + 1)) ?? return .None
+            let low = inv_hex(value.byte(index + 2)) ?? return .None
+            out.push_byte(high * 16u8 + low)
+            index += 3
+        } else {
+            out.push_byte(byte)
+            index += 1
+        }
+    }
+    match try out.to_str() {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}
+
+priv fn inv_canonical_uuid(value: str) -> bool {
+    if value.len() != 36 {
+        return false
+    }
+    let parsed = std.Uuid.parse(value) ?? return false
+    if std.Uuid.version(parsed) != 4 {
+        return false
+    }
+    let variant = value.byte(19)
+    if variant != 56 && variant != 57 && variant != 97 && variant != 98 {
+        return false
+    }
+    std.Uuid.text(parsed) == value
+}
+
+priv fn inv_parse_limit(value: str) -> Option<u64> {
+    if value.is_empty() {
+        return .None
+    }
+    for index in 0..value.len() {
+        let byte = value.byte(index)
+        if byte < 48u8 || byte > 57u8 {
+            return .None
+        }
+    }
+    let parsed = std.num.parse_u64(value) ?? return .None
+    if parsed < 1 || parsed > 100 {
+        return .None
+    }
+    .Some(parsed)
+}
+
+priv fn inv_query_text(path: str) -> str {
+    let parts = path.split("?")
+    if parts.len() < 2 {
+        return "".clone()
+    }
+    let joined = parts[1].clone()
+    if parts.len() > 2 {
+        for index in 2..parts.len() {
+            joined.push("?")
+            joined.push(parts[index])
+        }
+    }
+    joined
+}
+
+priv fn inv_parse_query(raw: str, proposals: bool) -> Option<InvQuery> {
+    let origin: Option<str> = .None
+    let limit_text: Option<str> = .None
+    let after: Option<str> = .None
+    let view: Option<str> = .None
+    let seen_origin = false
+    let seen_limit = false
+    let seen_after = false
+    let seen_view = false
+    if !raw.is_empty() {
+        for pair in raw.split("&") {
+            if pair.is_empty() {
+                return .None
+            }
+            let kv = pair.split("=")
+            if kv.len() < 2 {
+                return .None
+            }
+            let key = inv_percent_decode(kv[0]) ?? return .None
+            let raw_value = kv[1].clone()
+            if kv.len() > 2 {
+                for index in 2..kv.len() {
+                    raw_value.push("=")
+                    raw_value.push(kv[index])
+                }
+            }
+            let value = inv_percent_decode(raw_value) ?? return .None
+            if key == "origin_request_id" {
+                if seen_origin { return .None }
+                seen_origin = true
+                origin = .Some(value)
+            } else if key == "limit" {
+                if seen_limit { return .None }
+                seen_limit = true
+                limit_text = .Some(value)
+            } else if key == "after" {
+                if seen_after { return .None }
+                seen_after = true
+                if value.is_empty() { return .None }
+                after = .Some(value)
+            } else if key == "view" {
+                if seen_view { return .None }
+                seen_view = true
+                view = .Some(value)
+            } else {
+                return .None
+            }
+        }
+    }
+    if proposals {
+        if view.is_some() {
+            return .None
+        }
+        if origin is .Some(id) {
+            if !inv_canonical_uuid(id) {
+                return .None
+            }
+        }
+    } else {
+        if origin.is_some() {
+            return .None
+        }
+    }
+    let limit = 50u64
+    if limit_text is .Some(text) {
+        let parsed = inv_parse_limit(text) ?? return .None
+        limit = parsed
+    }
+    let board = if proposals {
+        false
+    } else if view is .Some(value) {
+        if value != "board" {
+            return .None
+        }
+        true
+    } else {
+        false
+    }
+    .Some(InvQuery {
+        origin_request_id: origin,
+        limit: limit,
+        after: after,
+        board: board,
+    })
+}
+
+priv fn inv_reply_raw(status: u16, body: str) -> str {
+    "{\"status\":$status,\"body\":$body}"
+}
+
+priv fn inv_missions_body(page: host_blood.missions.approval.MissionListPage) -> str {
+    let body = "{\"missions\":["
+    let index: u64 = 0
+    for item in page.items {
+        if index > 0 { body.push(",") }
+        match item {
+            .Delivery(mission) => body.push(std.json.encode(mission)),
+            .Onboarding(mission) => body.push(std.json.encode(mission)),
+        }
+        index += 1
+    }
+    body.push("],\"next_cursor\":")
+    match page.next_cursor {
+        .Some(cursor) => body.push(std.json.encode(cursor)),
+        .None => body.push("null"),
+    }
+    body.push("}")
+    body
+}
+
+/// `GET /v1/mission-proposals` and `GET /v1/missions` (including `view=board`).
+///
+/// Returns `.None` for every other path and for non-GET proposal requests so
+/// the existing proposal write handler keeps ownership of commands.
+priv fn mission_inventory_route(route: IrohRoute) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+} {
+    let path_parts = route.path.split("?")
+    let base = path_parts[0]
+    if base == "/v1/mission-proposals" {
+        if route.method != "GET" { return .None }
+        let .Some(query) = inv_parse_query(inv_query_text(route.path.clone()), true) else {
+            return .Some(iroh_error(400, "invalid_request"))
+        }
+        let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return .Some(iroh_error(503, "store_unavailable"))
+        let page = host_blood.missions.approval.inventory_proposals(
+            path,
+            query.origin_request_id.clone(),
+            query.limit,
+            query.after.clone(),
+        ) catch {
+            host_blood.missions.approval.InventoryError.InvalidRequest => return .Some(iroh_error(400, "invalid_request")),
+            _ => return .Some(iroh_error(503, "store_unavailable")),
+        }
+        return .Some(iroh_reply(200, page))
+    }
+    if base == "/v1/missions" {
+        if route.method != "GET" { return .Some(iroh_error(405, "method_not_allowed")) }
+        let .Some(query) = inv_parse_query(inv_query_text(route.path.clone()), false) else {
+            return .Some(iroh_error(400, "invalid_request"))
+        }
+        let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return .Some(iroh_error(503, "store_unavailable"))
+        if query.board {
+            let page = host_blood.missions.approval.inventory_board(
+                path,
+                query.limit,
+                query.after.clone(),
+            ) catch {
+                host_blood.missions.approval.InventoryError.InvalidRequest => return .Some(iroh_error(400, "invalid_request")),
+                _ => return .Some(iroh_error(503, "store_unavailable")),
+            }
+            return .Some(iroh_reply(200, page))
+        }
+        let page = host_blood.missions.approval.inventory_missions(
+            path,
+            query.limit,
+            query.after.clone(),
+        ) catch {
+            host_blood.missions.approval.InventoryError.InvalidRequest => return .Some(iroh_error(400, "invalid_request")),
+            _ => return .Some(iroh_error(503, "store_unavailable")),
+        }
+        return .Some(inv_reply_raw(200, inv_missions_body(page)))
+    }
+    .None
+}
+
+/// Test and dispatch seam for the collection routes.
+pub fn mission_inventory_read(method: str, path: str) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+} {
+    mission_inventory_route(IrohRoute { method: method.clone(), path: path.clone() })
+}

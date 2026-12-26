@@ -1,0 +1,406 @@
+namespace host_blood.missions.integration
+
+/// Public read projection for `GET /v1/missions/{id}/worker-integrations`.
+///
+/// The shape matches the Rust `Entry` and `IntegrationReceipt` contract. The
+/// projection reads the current Blood multi-Project scheduler layout first,
+/// then the historical Rust `wi_current` rows, then the Blood single-Project
+/// delivery layout so older and current databases stay inspectable.
+@derive(std.Json)
+pub struct WorkerIntegrationKey {
+    pub build_id: str,
+    pub slice_id: str,
+    pub attempt_id: str,
+    pub project_id: str,
+}
+
+@derive(std.Json)
+pub struct WorkerIntegrationReceipt {
+    pub key: WorkerIntegrationKey,
+    pub previous_mission_commit: str,
+    pub mission_commit: str,
+}
+
+@derive(std.Json)
+pub struct WorkerIntegrationEntry {
+    pub attempt: WorkerIntegrationKey,
+    pub state: str,
+    pub receipt: Option<WorkerIntegrationReceipt>,
+    pub error_code: Option<str>,
+}
+
+@derive(std.Json)
+pub struct WorkerIntegrationSnapshot {
+    pub integrations: Vec<WorkerIntegrationEntry>,
+}
+
+@derive(Copy)
+pub enum InventoryError {
+    InvalidRequest,
+    MissingMission,
+    StoreUnavailable,
+}
+
+pub fn snapshot(path: str, mission: str) -> WorkerIntegrationSnapshot needs { std.sys.Fs, std.sys.Clock } fails { InventoryError } {
+    if !host_blood.missions.specify.valid_uuid(mission) {
+        fail .InvalidRequest
+    }
+    inv_snapshot(path, mission) catch {
+        InventoryError.InvalidRequest => fail .InvalidRequest,
+        InventoryError.MissingMission => fail .MissingMission,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+priv fn inv_snapshot(path: str, mission: str) -> WorkerIntegrationSnapshot needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, InventoryError } {
+    let db = open_delivery(path, false) ?? fail InventoryError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction(|mut tx: bsqlite.Database| -> WorkerIntegrationSnapshot {
+        if !inv_mission_exists(mut tx, mission.clone())? {
+            fail InventoryError.MissingMission
+        }
+        if inv_exists(mut tx, "blood_multi_builds")? {
+            let builds = tx.query_params(
+                "SELECT build_id FROM blood_multi_builds WHERE mission_id=? ORDER BY sequence DESC LIMIT 1",
+                [bsqlite.OwnedVal.text(mission.clone())],
+            )?
+            if !builds.is_empty() {
+                let build_id = inv_text(builds, 0, 0)?
+                return inv_multi(mut tx, build_id)?
+            }
+        }
+        if inv_exists(mut tx, "wi_current")? {
+            let rows = tx.query_params(
+                "SELECT build_id,slice_id,attempt_id,project_id,winner,
+                        previous_mission_commit,mission_commit,status,expected_tip,failure
+                 FROM wi_current WHERE mission_id=? ORDER BY slice_id",
+                [bsqlite.OwnedVal.text(mission.clone())],
+            )?
+            if !rows.is_empty() {
+                return inv_legacy(rows)?
+            }
+        }
+        if inv_exists(mut tx, "work_slices")? && inv_exists(mut tx, "build_authorizations")? {
+            return inv_single(mut tx, mission.clone())?
+        }
+        WorkerIntegrationSnapshot { integrations: [] }
+    })?
+}
+
+priv fn inv_mission_exists(mut db: bsqlite.Database, mission: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if inv_exists(mut db, "mission_approvals")? {
+        let rows = db.query_params(
+            "SELECT 1 FROM mission_approvals WHERE mission_id=?",
+            [bsqlite.OwnedVal.text(mission.clone())],
+        )?
+        return !rows.is_empty()
+    }
+    if inv_exists(mut db, "blood_multi_builds")? {
+        let rows = db.query_params(
+            "SELECT 1 FROM blood_multi_builds WHERE mission_id=? LIMIT 1",
+            [bsqlite.OwnedVal.text(mission.clone())],
+        )?
+        if !rows.is_empty() { return true }
+    }
+    if inv_exists(mut db, "build_authorizations")? {
+        let rows = db.query_params(
+            "SELECT 1 FROM build_authorizations WHERE mission_id=? LIMIT 1",
+            [bsqlite.OwnedVal.text(mission.clone())],
+        )?
+        if !rows.is_empty() { return true }
+    }
+    false
+}
+
+priv fn inv_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT count(*) FROM sqlite_schema WHERE name=? AND type IN ('table','view')",
+        [bsqlite.OwnedVal.text(name.clone())],
+    )?
+    if rows.is_empty() { return false }
+    let .Some(cell) = rows.cell(0, 0) else { return false }
+    let .Some(value) = cell.as_i64() else { return false }
+    value > 0
+}
+
+priv fn inv_text(rows: bsqlite.RowSet, index: u64, column: u64) -> str fails { InventoryError } {
+    inv_optional_text(rows, index, column) ?? fail InventoryError.StoreUnavailable
+}
+
+priv fn inv_optional_text(rows: bsqlite.RowSet, index: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(index, column) else { return .None }
+    let .Some(text) = cell.as_str() else { return .None }
+    .Some(text.clone())
+}
+
+priv fn inv_failure_state(code: str) -> str {
+    if code == "integration_conflict" || code == "conflict" {
+        "conflict"
+    } else {
+        "needs_attention"
+    }
+}
+
+priv fn inv_legacy(rows: bsqlite.RowSet) -> WorkerIntegrationSnapshot fails { InventoryError } {
+    let entries: Vec<WorkerIntegrationEntry> = []
+    for index in 0..rows.len() {
+        let key = WorkerIntegrationKey {
+            build_id: inv_text(rows, index, 0)?,
+            slice_id: inv_text(rows, index, 1)?,
+            attempt_id: inv_text(rows, index, 2)?,
+            project_id: inv_text(rows, index, 3)?,
+        }
+        let winner = inv_optional_text(rows, index, 4)
+        let receipt: Option<WorkerIntegrationReceipt> = if winner == .Some(key.attempt_id.clone()) {
+            .Some(WorkerIntegrationReceipt {
+                key: key.clone(),
+                previous_mission_commit: inv_text(rows, index, 5)?,
+                mission_commit: inv_text(rows, index, 6)?,
+            })
+        } else {
+            .None
+        }
+        let status = inv_optional_text(rows, index, 7)
+        let expected_tip = inv_optional_text(rows, index, 8)
+        let failure = inv_optional_text(rows, index, 9)
+        let state = if receipt.is_some() {
+            "integrated"
+        } else if winner.is_some() {
+            "needs_attention"
+        } else if expected_tip.is_some() {
+            "pending"
+        } else {
+            match status {
+                .None => "pending",
+                .Some(value) => match value {
+                    "checking" | "applying" | "recovering" => "applying",
+                    "conflict" => "conflict",
+                    _ => "needs_attention",
+                },
+            }
+        }
+        let error_code: Option<str> = if state == "conflict" || state == "needs_attention" {
+            .Some(failure ?? "stale_state")
+        } else {
+            .None
+        }
+        entries.push(WorkerIntegrationEntry {
+            attempt: key,
+            state: state,
+            receipt: receipt,
+            error_code: error_code,
+        })
+    }
+    WorkerIntegrationSnapshot { integrations: entries }
+}
+
+priv fn inv_multi(mut tx: bsqlite.Database, build_id: str) -> WorkerIntegrationSnapshot needs { std.sys.Fs } fails { bsqlite.Error, InventoryError } {
+    if !inv_exists(mut tx, "blood_multi_slices")? {
+        return WorkerIntegrationSnapshot { integrations: [] }
+    }
+    let has_receipts = inv_exists(mut tx, "blood_multi_integrations")?
+    let rows = if has_receipts {
+        tx.query_params(
+            "SELECT s.slice_id,s.attempt_id,s.project_id,s.state,s.error_code,
+                    i.attempt_id,i.previous_tip,i.commit_oid
+             FROM blood_multi_slices s
+             LEFT JOIN blood_multi_integrations i
+               ON i.build_id=s.build_id AND i.slice_id=s.slice_id
+             WHERE s.build_id=? AND s.attempt_id IS NOT NULL
+             ORDER BY s.slice_id",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+    } else {
+        tx.query_params(
+            "SELECT s.slice_id,s.attempt_id,s.project_id,s.state,s.error_code,
+                    NULL,NULL,NULL
+             FROM blood_multi_slices s
+             WHERE s.build_id=? AND s.attempt_id IS NOT NULL
+             ORDER BY s.slice_id",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+    }
+    let entries: Vec<WorkerIntegrationEntry> = []
+    for index in 0..rows.len() {
+        let attempt_id = inv_text(rows, index, 1)?
+        let slice_state = inv_text(rows, index, 3)?
+        if slice_state != "awaiting_integration" && slice_state != "integrated" {
+            continue
+        }
+        let key = WorkerIntegrationKey {
+            build_id: build_id.clone(),
+            slice_id: inv_text(rows, index, 0)?,
+            attempt_id: attempt_id.clone(),
+            project_id: inv_text(rows, index, 2)?,
+        }
+        let slice_error = inv_optional_text(rows, index, 4)
+        let winner = inv_optional_text(rows, index, 5)
+        let previous = inv_optional_text(rows, index, 6)
+        let commit = inv_optional_text(rows, index, 7)
+        let receipt: Option<WorkerIntegrationReceipt> = if winner == .Some(attempt_id.clone()) && previous.is_some() && commit.is_some() {
+            .Some(WorkerIntegrationReceipt {
+                key: key.clone(),
+                previous_mission_commit: previous ?? "",
+                mission_commit: commit ?? "",
+            })
+        } else {
+            .None
+        }
+        let state = if receipt.is_some() {
+            "integrated"
+        } else if winner is .Some(saved) && saved != attempt_id {
+            "needs_attention"
+        } else if slice_state == "integrated" {
+            "integrated"
+        } else if slice_state == "awaiting_integration" {
+            match slice_error {
+                .Some(code) => inv_failure_state(code),
+                .None => "pending",
+            }
+        } else {
+            match slice_error {
+                .Some(code) => inv_failure_state(code),
+                .None => "needs_attention",
+            }
+        }
+        let error_code: Option<str> = if state == "conflict" || state == "needs_attention" {
+            match slice_error {
+                .Some(code) => .Some(code),
+                .None => .Some("stale_state"),
+            }
+        } else {
+            .None
+        }
+        entries.push(WorkerIntegrationEntry {
+            attempt: key,
+            state: state,
+            receipt: receipt,
+            error_code: error_code,
+        })
+    }
+    WorkerIntegrationSnapshot { integrations: entries }
+}
+
+priv fn inv_single(mut tx: bsqlite.Database, mission: str) -> WorkerIntegrationSnapshot needs { std.sys.Fs } fails { bsqlite.Error, InventoryError } {
+    let has_results = inv_exists(mut tx, "blood_delivery_results")?
+    let has_admissions = inv_exists(mut tx, "build_admissions")?
+    let rows = tx.query_params(
+        "SELECT a.build_id,s.slice_id,s.project_id,s.state,s.attempt_id,s.error_code
+         FROM build_authorizations a JOIN work_slices s ON s.build_id=a.build_id
+         WHERE a.mission_id=? ORDER BY s.slice_id",
+        [bsqlite.OwnedVal.text(mission.clone())],
+    )?
+    let entries: Vec<WorkerIntegrationEntry> = []
+    for index in 0..rows.len() {
+        let build_id = inv_text(rows, index, 0)?
+        let slice_state = inv_text(rows, index, 3)?
+        if slice_state != "awaiting_integration" && slice_state != "integrated" {
+            continue
+        }
+        let .Some(attempt_id) = inv_optional_text(rows, index, 4) else {
+            continue
+        }
+        let key = WorkerIntegrationKey {
+            build_id: build_id.clone(),
+            slice_id: inv_text(rows, index, 1)?,
+            attempt_id: attempt_id.clone(),
+            project_id: inv_text(rows, index, 2)?,
+        }
+        let slice_error = inv_optional_text(rows, index, 5)
+        let state = "pending"
+        let error_code: Option<str> = .None
+        let receipt: Option<WorkerIntegrationReceipt> = .None
+        let resolved = false
+        if has_results {
+            let results = tx.query_params(
+                "SELECT attempt_id,phase,mission_commit,result
+                 FROM blood_delivery_results WHERE build_id=?",
+                [bsqlite.OwnedVal.text(build_id.clone())],
+            )?
+            if !results.is_empty() {
+                let result_attempt = inv_optional_text(results, 0, 0) ?? attempt_id.clone()
+                let phase = inv_text(results, 0, 1)?
+                let commit = inv_optional_text(results, 0, 2)
+                let raw_result = inv_optional_text(results, 0, 3)
+                if result_attempt != attempt_id {
+                    state = "needs_attention"
+                    error_code = .Some("stale_state")
+                    resolved = true
+                } else if commit is .Some(mission_commit) {
+                    let base: Option<str> = if has_admissions {
+                        let committed = tx.query_params(
+                            "SELECT base_commit FROM build_admissions WHERE build_id=?",
+                            [bsqlite.OwnedVal.text(build_id.clone())],
+                        )?
+                        if committed.is_empty() {
+                            .None
+                        } else {
+                            inv_optional_text(committed, 0, 0)
+                        }
+                    } else {
+                        .None
+                    }
+                    if base is .Some(previous) {
+                        receipt = .Some(WorkerIntegrationReceipt {
+                            key: key.clone(),
+                            previous_mission_commit: previous.clone(),
+                            mission_commit: mission_commit.clone(),
+                        })
+                    }
+                    state = "integrated"
+                    resolved = true
+                } else if phase == "integrating" {
+                    state = "applying"
+                    resolved = true
+                } else if phase == "integration_blocked" {
+                    let code = inv_blocked_code(raw_result)
+                    state = inv_failure_state(code)
+                    error_code = .Some(code)
+                    resolved = true
+                }
+            }
+        }
+        if !resolved {
+            if slice_state == "awaiting_integration" {
+                match slice_error {
+                    .Some(code) => {
+                        state = inv_failure_state(code)
+                        error_code = .Some(code)
+                    },
+                    .None => state = "pending",
+                }
+            } else {
+                state = "needs_attention"
+                error_code = .Some(slice_error ?? "stale_state")
+            }
+        }
+        entries.push(WorkerIntegrationEntry {
+            attempt: key,
+            state: state,
+            receipt: receipt,
+            error_code: error_code,
+        })
+    }
+    WorkerIntegrationSnapshot { integrations: entries }
+}
+
+@derive(std.Json)
+priv struct TaggedBlocked {
+    pub verdict: Option<str> = .None
+    pub code: Option<str> = .None
+}
+
+priv fn inv_blocked_code(raw: Option<str>) -> str {
+    let .Some(text) = raw else { return "stale_state" }
+    match try std.json.decode<host_blood.missions.verify.Verdict>(text.clone()) {
+        .Ok(.Blocked { code }) => code,
+        .Ok(_) => "stale_state",
+        .Err(_) => {
+            let tagged = std.json.decode<TaggedBlocked>(text) ?? return "stale_state"
+            if tagged.verdict == .Some("blocked") {
+                return tagged.code ?? "stale_state"
+            }
+            "stale_state"
+        },
+    }
+}

@@ -27,7 +27,7 @@ The [Host capabilities briefs](briefs/host-capabilities/README.md) cover skill i
 The [Host Release Candidate briefs](briefs/host-release-candidate/README.md) cover approved skill and toolkit parity, Restricted Worker recovery, Iroh relay, and packaged cutover and restore.
 The [Host handoff briefs](briefs/host-handoff/README.md) cover resuming an inherited Build, Restricted workspace mutations, pinned skill files, and HTTPS relay.
 
-The target is a Blood Host with Rust handling Iroh connections and stream I/O through a C ABI. The rewritten UI will use Iroh. Compare request outcomes, events, and persisted state with the Rust Host over its existing transport.
+The target is a Blood Host with Rust handling Iroh connections and stream I/O through a C ABI. Compare request outcomes, events, and persisted state with the Rust Host over its existing transport.
 
 | Area | What to port or replace | Reference |
 | --- | --- | --- |
@@ -43,4 +43,57 @@ The target is a Blood Host with Rust handling Iroh connections and stream I/O th
 | Mission lifecycle | Proposal and approval, Specify, Build, Verify, Merge, and lifecycle transitions | [Missions](../../apps/host/src/missions/), [product model](../architecture/product-model.md) |
 | Work Slices and Workers | Scheduling, worktree assignment, attempt tracking, handoff, cancellation, and restart recovery | [Work Slices](../../apps/host/src/missions/work_slices/), [workers](../../apps/host/src/workers/), [Host end-to-end test](../../apps/host/tests/work_slice_host_e2e.rs) |
 | Code Mode and managed skills | Tool bindings, permissions, approvals, receipts, sandbox execution, and skill installation and delivery | [Toolkits](../../apps/host/src/toolkits/), [skills](../../apps/host/src/skills/) |
-| Release and cutover | Build and package the Host with the Iroh adapter, connect the rewritten UI, and verify data migration and rollback | [Current Nix packaging](../../nix/package.nix), [Blood Host build](../../apps/host-blood/README.md) |
+| Release and cutover | Build and package the Host with the Iroh adapter and verify headless startup, data migration, and rollback | [Current Nix packaging](../../nix/package.nix), [Blood Host build](../../apps/host-blood/README.md) |
+
+## Open acceptance checklist
+
+The original Rust route or service is the reference for each item.
+Close an item when its supported behavior works over the normal Blood
+Host entry point and the named headless check passes. Older progress
+entries record their results at the time of the wave.
+
+- [x] Mission and proposal inventory, including pagination and board
+  projection. Verify empty and populated Iroh pages and cursor scope.
+- [ ] Complete proposal evidence, Git pins and Leader attempt
+  provenance with the proposal/approval write contracts. Verify
+  collection reads retain all fields accepted by the write contract.
+- [x] Worker attempt history, details, blockers and integration
+  receipts. Verify real Build history and persisted receipts after
+  restarting the Host.
+- [x] Worker runtime capability and Pi model inventory. Verify fake
+  provider readiness and model projection from disposable config.
+- [ ] Match Rust's same-user ownership check for the Pi config file.
+  The Blood filesystem metadata currently omits the owner UID.
+- [ ] Remaining Mission commands, including proposal revision,
+  Explore Report attachment, Leader retry, Specification reference
+  and revision routes, Build preview/retry and Verify/Integration/
+  Merge repair. Audit state transitions and idempotent replay
+  against the Rust routes before scheduling these implementation lanes.
+- [ ] Plan and Mission composer permission settings and Code Mode
+  approval decisions outside Worker tool dispatch. Verify mode
+  persistence, role scope, stale approval refusal and exact replay.
+- [ ] Worker chat/handoff and Verify reviewer follow-ups, context
+  snapshots and workspace recovery. Audit the Rust command and event
+  contracts and distinguish them from existing subscription/lifecycle
+  coverage.
+- [ ] Production provider adapters, installation/probe, managed
+  credentials and native session recovery. Verify fake-provider
+  startup and persistence before requiring any external credentials.
+- [ ] Skills catalog and live Project skill inventory. Verify public
+  list/search and installation with an injected disposable source.
+- [ ] Tool capability parity by role. Audit Code Mode discovery,
+  Git and workspace tools, Plan evidence and scripts against the
+  Rust toolkit registry and verify scoped grants through real sessions.
+- [ ] Remaining inherited active Rust Worker states. Verify a Rust
+  Work Slice and Worker attempt written before handoff, including
+  generation fencing and idempotent Git replay.
+- [ ] Headless operational configuration. Audit default data and
+  logging paths, environment overrides and packaged startup/shutdown
+  diagnostics against the Rust process contract.
+- [ ] Direct and HTTPS relay between physical machines. Docker covers
+  the isolated network topology locally. Physical-machine verification
+  needs a second reachable machine.
+
+The [Host inspection API briefs](briefs/host-visibility/README.md)
+cover the first three entries. Release acceptance uses the headless
+Host over Iroh. UI is outside this checklist.

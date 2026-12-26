@@ -1,0 +1,668 @@
+namespace host_blood
+
+// Mission and proposal collection verification at the wire seam. Read paths
+// exercise both Rust-written full drafts and Blood-written narrow drafts, mixed
+// Onboarding/Delivery order, board status projection, cursor scope, empty
+// stores, and store refusal.
+
+priv const MI_PROJECT_A: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const MI_PROJECT_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const MI_ORIGIN_A: str = "11111111-1111-4111-8111-111111111111"
+priv const MI_ORIGIN_B: str = "22222222-2222-4222-8222-222222222222"
+priv const MI_ORIGIN_C: str = "33333333-3333-4333-8333-333333333333"
+priv const MI_ORIGIN_EMPTY: str = "44444444-4444-4444-8444-444444444444"
+priv const MI_PROPOSAL_A: str = "55555555-5555-4555-8555-555555555555"
+priv const MI_PROPOSAL_B: str = "66666666-6666-4666-8666-666666666666"
+priv const MI_PROPOSAL_C: str = "77777777-7777-4777-8777-777777777777"
+priv const MI_MISSION_D1: str = "88888888-8888-4888-8888-888888888888"
+priv const MI_MISSION_D2: str = "99999999-9999-4999-8999-999999999999"
+priv const MI_MISSION_O1: str = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa"
+priv const MI_MISSION_O2: str = "bbbbbbbb-1111-4111-8111-bbbbbbbbbbbb"
+priv const MI_CONVERSATION: str = "cccccccc-1111-4111-8111-cccccccccccc"
+priv const MI_ATTEMPT: str = "dddddddd-1111-4111-8111-dddddddddddd"
+priv const MI_BUILD: str = "eeeeeeee-1111-4111-8111-eeeeeeeeeeee"
+priv const MI_COMMIT: str = "1111111111111111111111111111111111111111"
+
+priv const MI_SCHEMA: str = """
+CREATE TABLE projects (
+    project_id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    common_dir TEXT UNIQUE NOT NULL
+);
+CREATE TABLE mission_proposals (
+    sequence INTEGER PRIMARY KEY,
+    proposal_id TEXT UNIQUE NOT NULL,
+    origin_id TEXT UNIQUE NOT NULL,
+    current_revision INTEGER NOT NULL
+);
+CREATE TABLE mission_revisions (
+    proposal_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    draft_json TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    PRIMARY KEY(proposal_id, revision)
+);
+CREATE TABLE mission_approvals (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT UNIQUE NOT NULL,
+    proposal_id TEXT UNIQUE NOT NULL,
+    revision INTEGER NOT NULL,
+    conversation_id TEXT UNIQUE NOT NULL,
+    brief_json TEXT NOT NULL,
+    selection_json TEXT NOT NULL
+);
+CREATE TABLE mission_members (
+    mission_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    project_json TEXT NOT NULL,
+    PRIMARY KEY(mission_id, ordinal),
+    UNIQUE(mission_id, project_id)
+);
+CREATE TABLE mission_attempts (
+    sequence INTEGER PRIMARY KEY,
+    attempt_id TEXT UNIQUE NOT NULL,
+    mission_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    reply TEXT NOT NULL DEFAULT '',
+    error_code TEXT
+);
+CREATE TABLE mission_delivery_gate (
+    mission_id TEXT PRIMARY KEY NOT NULL,
+    spec_revision INTEGER NOT NULL,
+    approved_revision INTEGER,
+    build_id TEXT UNIQUE
+);
+CREATE TABLE build_authorizations (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    mission_id TEXT NOT NULL UNIQUE,
+    revision INTEGER NOT NULL,
+    specification TEXT NOT NULL,
+    state TEXT NOT NULL,
+    error TEXT
+);
+CREATE TABLE lifecycle_state (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    phase TEXT NOT NULL,
+    round INTEGER NOT NULL,
+    version INTEGER NOT NULL,
+    review_id TEXT,
+    resume_required INTEGER NOT NULL DEFAULT 0,
+    blocker TEXT
+);
+CREATE TABLE onboarding_missions (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT NOT NULL UNIQUE,
+    project_id TEXT NOT NULL UNIQUE
+);
+CREATE TABLE project_onboarding (
+    project_id TEXT PRIMARY KEY NOT NULL,
+    document TEXT NOT NULL
+);
+CREATE TABLE blood_onboarding_managed (
+    mission_id TEXT PRIMARY KEY NOT NULL,
+    draft_json TEXT,
+    completion_json TEXT,
+    phase TEXT NOT NULL DEFAULT 'discussing'
+);
+"""
+
+priv const MI_MINIMAL_SCHEMA: str = """
+CREATE TABLE projects (
+    project_id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    common_dir TEXT UNIQUE NOT NULL
+);
+CREATE TABLE mission_proposals (
+    sequence INTEGER PRIMARY KEY,
+    proposal_id TEXT UNIQUE NOT NULL,
+    origin_id TEXT UNIQUE NOT NULL,
+    current_revision INTEGER NOT NULL
+);
+CREATE TABLE mission_revisions (
+    proposal_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    draft_json TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    PRIMARY KEY(proposal_id, revision)
+);
+CREATE TABLE mission_approvals (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT UNIQUE NOT NULL,
+    proposal_id TEXT UNIQUE NOT NULL,
+    revision INTEGER NOT NULL,
+    conversation_id TEXT UNIQUE NOT NULL,
+    brief_json TEXT NOT NULL,
+    selection_json TEXT NOT NULL
+);
+CREATE TABLE mission_members (
+    mission_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    project_json TEXT NOT NULL,
+    PRIMARY KEY(mission_id, ordinal),
+    UNIQUE(mission_id, project_id)
+);
+CREATE TABLE mission_attempts (
+    sequence INTEGER PRIMARY KEY,
+    attempt_id TEXT UNIQUE NOT NULL,
+    mission_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    reply TEXT NOT NULL DEFAULT '',
+    error_code TEXT
+);
+"""
+
+@derive(std.Json)
+priv struct MiBrief {
+    pub title: str,
+    pub objective: str,
+    pub constraints: Vec<str>,
+    pub acceptance_criteria: Vec<str>,
+    pub exploration_ids: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct MiProject {
+    pub project_id: str,
+    pub name: str,
+    pub base_branch: str,
+    pub base_commit: str,
+}
+
+@derive(std.Json)
+priv struct MiProposalDraft {
+    pub proposal_id: str,
+    pub origin_request_id: str,
+    pub revision: u64,
+    pub status: str,
+    pub brief: MiBrief,
+    pub projects: Vec<MiProject>,
+    pub leader_selection: Option<host_blood.agents.Selection>,
+    pub mission_id: Option<str>,
+}
+
+@derive(std.Json)
+priv struct MiBloodDraft {
+    pub request_id: str,
+    pub plan_request_id: str,
+    pub title: str,
+    pub markdown: str,
+    pub project_ids: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct MiBloodMember {
+    pub project_id: str,
+    pub name: str,
+    pub root_path: str,
+}
+
+@derive(std.Json)
+priv struct MiErrorBody {
+    pub code: str,
+}
+
+@derive(std.Json)
+priv struct MiErrorReply {
+    pub status: u16,
+    pub body: MiErrorBody,
+}
+
+@derive(std.Json)
+priv struct MiProposalsReply {
+    pub status: u16,
+    pub body: host_blood.missions.approval.ProposalsPage,
+}
+
+@derive(std.Json)
+priv struct MiBoardReply {
+    pub status: u16,
+    pub body: host_blood.missions.approval.BoardPage,
+}
+
+@derive(std.Json)
+priv struct MiAttempt {
+    pub attempt_id: str,
+    pub status: str,
+    pub assistant_text: str,
+    pub error_code: Option<str>,
+}
+
+@derive(std.Json)
+priv struct MiMission {
+    pub mission_id: str,
+    pub workflow: Option<str> = .None,
+    pub phase: str,
+    pub title: Option<str> = .None,
+    pub project: Option<host_blood.missions.approval.MissionCardProject> = .None,
+    pub conversation_id: Option<str> = .None,
+    pub proposal_id: Option<str> = .None,
+    pub proposal_revision: Option<u64> = .None,
+    pub brief: Option<host_blood.missions.approval.MissionBrief> = .None,
+    pub projects: Option<Vec<host_blood.missions.approval.ProposalProject>> = .None,
+    pub leader_selection: Option<host_blood.agents.Selection> = .None,
+    pub leader_attempt: Option<MiAttempt> = .None,
+}
+
+@derive(std.Json)
+priv struct MiMissionsBody {
+    pub missions: Vec<MiMission>,
+    pub next_cursor: Option<str>,
+}
+
+@derive(std.Json)
+priv struct MiMissionsReply {
+    pub status: u16,
+    pub body: MiMissionsBody,
+}
+
+priv fn mi_brief(title: str) -> MiBrief {
+    MiBrief {
+        title: title.clone(),
+        objective: "Deliver a reviewed change",
+        constraints: ["Stay local"],
+        acceptance_criteria: ["Tests pass"],
+        exploration_ids: [],
+    }
+}
+
+priv fn mi_project() -> MiProject {
+    MiProject {
+        project_id: MI_PROJECT_A,
+        name: "Alpha",
+        base_branch: "refs/heads/main",
+        base_commit: MI_COMMIT,
+    }
+}
+
+priv fn mi_open(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    bsqlite.Database.open_rw(path)?
+}
+
+priv fn mi_create(path: str, schema: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = mi_open(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(schema)?
+}
+
+priv fn mi_exec(path: str, sql: str, args: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = mi_open(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, args)?
+}
+
+priv fn mi_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    mi_exec(
+        path,
+        "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(project_id),
+            bsqlite.OwnedVal.text(name),
+            bsqlite.OwnedVal.text("/tmp/${name}"),
+            bsqlite.OwnedVal.text("/tmp/${name}/.git"),
+        ],
+    )?
+}
+
+priv fn mi_seed_rust_proposal(path: str, proposal_id: str, origin: str, title: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let draft = MiProposalDraft {
+        proposal_id: proposal_id.clone(),
+        origin_request_id: origin.clone(),
+        revision: 1,
+        status: "draft".clone(),
+        brief: mi_brief(title),
+        projects: [mi_project()],
+        leader_selection: .None,
+        mission_id: .None,
+    }
+    mi_exec(
+        path,
+        "INSERT INTO mission_proposals(proposal_id,origin_id,current_revision) VALUES(?,?,1)",
+        [bsqlite.OwnedVal.text(proposal_id.clone()), bsqlite.OwnedVal.text(origin.clone())],
+    )?
+    mi_exec(
+        path,
+        "INSERT INTO mission_revisions(proposal_id,revision,draft_json,evidence_json) VALUES(?,1,?,?)",
+        [
+            bsqlite.OwnedVal.text(proposal_id),
+            bsqlite.OwnedVal.text(std.json.encode(draft)),
+            bsqlite.OwnedVal.text("[]"),
+        ],
+    )?
+}
+
+priv fn mi_seed_blood_proposal(path: str, proposal_id: str, origin: str, title: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let draft = MiBloodDraft {
+        request_id: MI_ORIGIN_B,
+        plan_request_id: origin.clone(),
+        title: title.clone(),
+        markdown: "# Blood plan\n\nKeep the persisted fields.",
+        project_ids: [MI_PROJECT_A],
+    }
+    mi_exec(
+        path,
+        "INSERT INTO mission_proposals(proposal_id,origin_id,current_revision) VALUES(?,?,1)",
+        [bsqlite.OwnedVal.text(proposal_id.clone()), bsqlite.OwnedVal.text(origin.clone())],
+    )?
+    mi_exec(
+        path,
+        "INSERT INTO mission_revisions(proposal_id,revision,draft_json,evidence_json) VALUES(?,1,?,?)",
+        [
+            bsqlite.OwnedVal.text(proposal_id),
+            bsqlite.OwnedVal.text(std.json.encode(draft)),
+            bsqlite.OwnedVal.text("[]"),
+        ],
+    )?
+}
+
+priv fn mi_seed_delivery(
+    path: str,
+    mission_id: str,
+    title: str,
+    brief_kind: u64,
+    gate_revision: Option<u64>,
+    build_id: Option<str>,
+    lifecycle_phase: Option<str>,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let brief = mi_brief(title)
+    let brief_json = if brief_kind == 0 {
+        std.json.encode(brief)
+    } else {
+        std.json.encode(MiBloodDraft {
+            request_id: MI_ORIGIN_B,
+            plan_request_id: MI_ORIGIN_C,
+            title: title.clone(),
+            markdown: "Blood-authored brief",
+            project_ids: [MI_PROJECT_A],
+        })
+    }
+    mi_exec(
+        path,
+        "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
+         VALUES(?,?,1,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(mission_id.clone()),
+            bsqlite.OwnedVal.text("proposal-${mission_id}"),
+            bsqlite.OwnedVal.text("conversation-${mission_id}"),
+            bsqlite.OwnedVal.text(brief_json),
+            bsqlite.OwnedVal.text(std.json.encode(host_blood.agents.managed_default())),
+        ],
+    )?
+    let project_json = if brief_kind == 0 {
+        std.json.encode(mi_project())
+    } else {
+        std.json.encode(MiBloodMember {
+            project_id: MI_PROJECT_A,
+            name: "Alpha",
+            root_path: "/tmp/Alpha",
+        })
+    }
+    mi_exec(
+        path,
+        "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,0,?,?)",
+        [
+            bsqlite.OwnedVal.text(mission_id.clone()),
+            bsqlite.OwnedVal.text(MI_PROJECT_A),
+            bsqlite.OwnedVal.text(project_json),
+        ],
+    )?
+    mi_exec(
+        path,
+        "INSERT INTO mission_attempts(attempt_id,mission_id,state,reply,error_code) VALUES(?,?,'completed','',NULL)",
+        [bsqlite.OwnedVal.text("attempt-${mission_id}"), bsqlite.OwnedVal.text(mission_id.clone())],
+    )?
+    let .Some(spec_revision) = gate_revision else {
+        return
+    }
+    mi_exec(
+        path,
+        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(mission_id.clone()),
+            bsqlite.OwnedVal.Int(spec_revision.to_i64()),
+            bsqlite.OwnedVal.Int(1),
+            match build_id.clone() {
+                .Some(value) => bsqlite.OwnedVal.text(value),
+                .None => bsqlite.OwnedVal.Null,
+            },
+        ],
+    )?
+    let .Some(build) = build_id else {
+        return
+    }
+    mi_exec(
+        path,
+        "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,error)
+         VALUES(?,?,1,'{}','ready',NULL)",
+        [bsqlite.OwnedVal.text(build.clone()), bsqlite.OwnedVal.text(mission_id.clone())],
+    )?
+    let .Some(phase) = lifecycle_phase else {
+        return
+    }
+    mi_exec(
+        path,
+        "INSERT INTO lifecycle_state(build_id,phase,round,version) VALUES(?,?,1,1)",
+        [bsqlite.OwnedVal.text(build), bsqlite.OwnedVal.text(phase)],
+    )?
+}
+
+priv fn mi_seed_onboarding(path: str, mission_id: str, project_id: str, state: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    mi_exec(
+        path,
+        "INSERT INTO onboarding_missions(mission_id,project_id) VALUES(?,?)",
+        [bsqlite.OwnedVal.text(mission_id), bsqlite.OwnedVal.text(project_id.clone())],
+    )?
+    mi_exec(
+        path,
+        "INSERT INTO project_onboarding(project_id,document) VALUES(?,?)",
+        [
+            bsqlite.OwnedVal.text(project_id),
+            bsqlite.OwnedVal.text("{\"state\":\"${state}\"}"),
+        ],
+    )?
+}
+
+priv fn mi_call(method: str, path: str) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+} {
+    mission_inventory_read(method, path)
+}
+
+test "proposal inventory paginates Rust and Blood layouts and validates cursor scope" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("mission-inventory-proposals")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        mi_create(path, MI_SCHEMA)?
+        mi_seed_project(path, MI_PROJECT_A, "Alpha")?
+        mi_seed_rust_proposal(path, MI_PROPOSAL_A, MI_ORIGIN_A, "Rust proposal")?
+        mi_seed_blood_proposal(path, MI_PROPOSAL_B, MI_ORIGIN_B, "Blood proposal")?
+        mi_seed_rust_proposal(path, MI_PROPOSAL_C, MI_ORIGIN_C, "Later proposal")?
+        std.sys.Env.Test.set("SAKTI_BLOOD_PLAN_DB", path)
+
+        let first = std.json.decode<MiProposalsReply>(mi_call("GET", "/v1/mission-proposals?limit=1") ?? assert false)?
+        assert first.status == 200
+        assert first.body.proposals.len() == 1
+        assert first.body.proposals[0].proposal_id == MI_PROPOSAL_A
+        assert first.body.proposals[0].brief.title == "Rust proposal"
+        assert first.body.next_cursor == .Some("p:all:1".clone())
+
+        let second = std.json.decode<MiProposalsReply>(mi_call("GET", "/v1/mission-proposals?limit=1&after=p%3Aall%3A1") ?? assert false)?
+        assert second.status == 200
+        assert second.body.proposals.len() == 1
+        let blood = second.body.proposals[0]
+        assert blood.proposal_id == MI_PROPOSAL_B
+        assert blood.origin_request_id == MI_ORIGIN_B
+        assert blood.status == "draft"
+        assert blood.brief.title == "Blood proposal"
+        assert blood.brief.objective == "# Blood plan\n\nKeep the persisted fields."
+        assert blood.projects.len() == 1
+        assert blood.projects[0].project_id == MI_PROJECT_A
+        assert blood.projects[0].name == "Alpha"
+        assert blood.projects[0].base_branch == ""
+        assert blood.projects[0].base_commit == ""
+        assert second.body.next_cursor == .Some("p:all:2".clone())
+
+        let third = std.json.decode<MiProposalsReply>(mi_call("GET", "/v1/mission-proposals?limit=1&after=p%3Aall%3A2") ?? assert false)?
+        assert third.status == 200
+        assert third.body.proposals.len() == 1
+        assert third.body.proposals[0].proposal_id == MI_PROPOSAL_C
+        assert third.body.next_cursor is .None
+
+        let scoped = std.json.decode<MiProposalsReply>(mi_call("GET", "/v1/mission-proposals?origin_request_id=${MI_ORIGIN_A}&limit=10") ?? assert false)?
+        assert scoped.status == 200
+        assert scoped.body.proposals.len() == 1
+        assert scoped.body.proposals[0].proposal_id == MI_PROPOSAL_A
+        assert scoped.body.next_cursor is .None
+
+        let empty = std.json.decode<MiProposalsReply>(mi_call("GET", "/v1/mission-proposals?origin_request_id=${MI_ORIGIN_EMPTY}&limit=10") ?? assert false)?
+        assert empty.status == 200
+        assert empty.body.proposals.is_empty()
+        assert empty.body.next_cursor is .None
+
+        // Unknown cursor, wrong scope prefix, sequence outside the scope, malformed
+        // values, unknown fields, and view on proposals are invalid requests.
+        assert mi_call("GET", "/v1/mission-proposals?after=p%3Aall%3A999") == .Some(iroh_error(400, "invalid_request"))
+        assert mi_call("GET", "/v1/mission-proposals?origin_request_id=${MI_ORIGIN_A}&after=p%3Aall%3A1") == .Some(iroh_error(400, "invalid_request"))
+        assert mi_call("GET", "/v1/mission-proposals?origin_request_id=${MI_ORIGIN_A}&after=p%3A${MI_ORIGIN_A}%3A2") == .Some(iroh_error(400, "invalid_request"))
+        assert mi_call("GET", "/v1/mission-proposals?after=p%3Aall%3A0") == .Some(iroh_error(400, "invalid_request"))
+        assert mi_call("GET", "/v1/mission-proposals?limit=0") == .Some(iroh_error(400, "invalid_request"))
+        assert mi_call("GET", "/v1/mission-proposals?limit=101") == .Some(iroh_error(400, "invalid_request"))
+        assert mi_call("GET", "/v1/mission-proposals?origin_request_id=bad") == .Some(iroh_error(400, "invalid_request"))
+        assert mi_call("GET", "/v1/mission-proposals?view=board") == .Some(iroh_error(400, "invalid_request"))
+        assert mi_call("GET", "/v1/mission-proposals?extra=1") == .Some(iroh_error(400, "invalid_request"))
+        assert mi_call("POST", "/v1/mission-proposals") is .None
+        assert mi_call("GET", "/v1/mission-proposals/${MI_PROPOSAL_A}") is .None
+
+        std.sys.Env.Test.unset("SAKTI_BLOOD_PLAN_DB")
+    }
+}
+
+test "mission inventory mixes Delivery and Onboarding and projects the board" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("mission-inventory-missions")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        mi_create(path, MI_SCHEMA)?
+        mi_seed_project(path, MI_PROJECT_A, "Alpha")?
+        mi_seed_project(path, MI_PROJECT_B, "Beta")?
+        mi_seed_delivery(path, MI_MISSION_D1, "Awaiting spec", 0, .Some(2), .None, .None)?
+        mi_seed_delivery(path, MI_MISSION_D2, "Verifying build", 0, .Some(1), .Some(MI_BUILD.clone()), .Some("verify".clone()))?
+        mi_seed_onboarding(path, MI_MISSION_O1, MI_PROJECT_A, "ready")?
+        mi_seed_onboarding(path, MI_MISSION_O2, MI_PROJECT_B, "done")?
+        std.sys.Env.Test.set("SAKTI_BLOOD_PLAN_DB", path)
+
+        let first = std.json.decode<MiMissionsReply>(mi_call("GET", "/v1/missions?limit=2") ?? assert false)?
+        assert first.status == 200
+        assert first.body.missions.len() == 2
+        assert first.body.missions[0].mission_id == MI_MISSION_D1
+        assert first.body.missions[0].phase == "specify"
+        let d1_brief = first.body.missions[0].brief ?? assert false
+        assert d1_brief.title == "Awaiting spec"
+        assert first.body.missions[1].mission_id == MI_MISSION_D2
+        assert first.body.missions[1].phase == "verify"
+        assert first.body.next_cursor == .Some("m:2".clone())
+
+        let follow = std.json.decode<MiMissionsReply>(mi_call("GET", "/v1/missions?limit=2&after=m%3A2") ?? assert false)?
+        assert follow.status == 200
+        assert follow.body.missions.len() == 2
+        assert follow.body.missions[0].mission_id == MI_MISSION_O1
+        assert follow.body.missions[0].workflow == .Some("onboarding".clone())
+        assert follow.body.missions[0].phase == "onboarding"
+        assert follow.body.missions[0].title == .Some("Project Onboarding".clone())
+        let o1_project = follow.body.missions[0].project ?? assert false
+        assert o1_project.name == "Alpha"
+        assert follow.body.missions[1].mission_id == MI_MISSION_O2
+        assert follow.body.missions[1].phase == "done"
+        assert follow.body.next_cursor is .None
+
+        let board = std.json.decode<MiBoardReply>(mi_call("GET", "/v1/missions?view=board&limit=3") ?? assert false)?
+        assert board.status == 200
+        assert board.body.cards.len() == 3
+        assert board.body.cards[0].mission_id == MI_MISSION_D1
+        assert board.body.cards[0].column == "todo"
+        assert board.body.cards[0].status == "awaiting_spec_approval"
+        assert board.body.cards[0].needs_attention
+        assert board.body.cards[1].mission_id == MI_MISSION_D2
+        assert board.body.cards[1].phase == "verify"
+        assert board.body.cards[1].column == "in_progress"
+        assert board.body.cards[1].status == "verifying"
+        assert !board.body.cards[1].needs_attention
+        assert board.body.cards[2].mission_id == MI_MISSION_O1
+        assert board.body.cards[2].phase == "onboarding"
+        assert board.body.cards[2].status == "awaiting_onboarding_approval"
+        assert board.body.cards[2].needs_attention
+        assert board.body.next_cursor == .Some("o:1".clone())
+
+        let board_tail = std.json.decode<MiBoardReply>(mi_call("GET", "/v1/missions?view=board&limit=3&after=o%3A1") ?? assert false)?
+        assert board_tail.status == 200
+        assert board_tail.body.cards.len() == 1
+        assert board_tail.body.cards[0].mission_id == MI_MISSION_O2
+        assert board_tail.body.cards[0].phase == "done"
+        assert board_tail.body.cards[0].column == "done"
+        assert board_tail.body.cards[0].status == "done"
+        assert !board_tail.body.cards[0].needs_attention
+        assert board_tail.body.next_cursor is .None
+
+        assert mi_call("GET", "/v1/missions?after=m%3A999") == .Some(iroh_error(400, "invalid_request"))
+        assert mi_call("GET", "/v1/missions?after=o%3A999") == .Some(iroh_error(400, "invalid_request"))
+        assert mi_call("GET", "/v1/missions?after=m%3A01") == .Some(iroh_error(400, "invalid_request"))
+        assert mi_call("GET", "/v1/missions?view=other") == .Some(iroh_error(400, "invalid_request"))
+        assert mi_call("GET", "/v1/missions?origin_request_id=${MI_ORIGIN_A}") == .Some(iroh_error(400, "invalid_request"))
+        assert mi_call("POST", "/v1/missions") == .Some(iroh_error(405, "method_not_allowed"))
+        assert mi_call("GET", "/v1/missions/${MI_MISSION_D1}") is .None
+        assert mi_call("GET", "/v1/plans") is .None
+
+        std.sys.Env.Test.unset("SAKTI_BLOOD_PLAN_DB")
+    }
+}
+
+test "mission and proposal inventory handle empty stores, missing tables, and missing databases" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("mission-inventory-empty")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("empty.sqlite3")?
+        mi_create(path, MI_SCHEMA)?
+        std.sys.Env.Test.set("SAKTI_BLOOD_PLAN_DB", path)
+
+        let proposals = std.json.decode<MiProposalsReply>(mi_call("GET", "/v1/mission-proposals?limit=1") ?? assert false)?
+        assert proposals.status == 200
+        assert proposals.body.proposals.is_empty()
+        assert proposals.body.next_cursor is .None
+
+        let missions = std.json.decode<MiMissionsReply>(mi_call("GET", "/v1/missions") ?? assert false)?
+        assert missions.status == 200
+        assert missions.body.missions.is_empty()
+        assert missions.body.next_cursor is .None
+
+        let board = std.json.decode<MiBoardReply>(mi_call("GET", "/v1/missions?view=board") ?? assert false)?
+        assert board.status == 200
+        assert board.body.cards.is_empty()
+        assert board.body.next_cursor is .None
+
+        // Without the optional onboarding table, Mission order falls back to
+        // delivery rows and uses the existing `m:` cursor form.
+        let minimal = dir.join("minimal.sqlite3")?
+        mi_create(minimal, MI_MINIMAL_SCHEMA)?
+        mi_seed_project(minimal, MI_PROJECT_A, "Alpha")?
+        mi_seed_delivery(minimal, MI_MISSION_D1, "Legacy delivery", 1, .None, .None, .None)?
+        std.sys.Env.Test.set("SAKTI_BLOOD_PLAN_DB", minimal)
+        let legacy = std.json.decode<MiMissionsReply>(mi_call("GET", "/v1/missions?limit=1") ?? assert false)?
+        assert legacy.status == 200
+        assert legacy.body.missions.len() == 1
+        assert legacy.body.missions[0].mission_id == MI_MISSION_D1
+        assert legacy.body.missions[0].phase == "specify"
+        let blood_brief = legacy.body.missions[0].brief ?? assert false
+        assert blood_brief.objective == "Blood-authored brief"
+
+        std.sys.Env.Test.set("SAKTI_BLOOD_PLAN_DB", dir.join("missing.sqlite3")?)
+        assert mi_call("GET", "/v1/mission-proposals?limit=1") == .Some(iroh_error(503, "store_unavailable"))
+        assert mi_call("GET", "/v1/missions") == .Some(iroh_error(503, "store_unavailable"))
+        assert mi_call("GET", "/v1/missions?view=board") == .Some(iroh_error(503, "store_unavailable"))
+
+        std.sys.Env.Test.unset("SAKTI_BLOOD_PLAN_DB")
+    }
+}

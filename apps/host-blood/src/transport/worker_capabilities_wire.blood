@@ -1,0 +1,48 @@
+namespace host_blood
+
+priv const CAPABILITIES_PATH: str = "/v1/worker-runtime-capabilities"
+priv const PI_MODELS_PATH: str = "/v1/worker-runtime-capabilities/pi/models"
+
+/// Route-independent wire projection for focused tests with injected provider
+/// rows and model metadata.
+pub fn worker_capabilities_wire(
+    route: IrohRoute,
+    extra: Vec<host_blood.workers.ProviderCapability>,
+    built_in: Option<host_blood.workers.ProviderCapability>,
+    models: Vec<host_blood.agents.AgentModel>,
+) -> Option<str> {
+    if route.path == PI_MODELS_PATH {
+        if route.method != "GET" {
+            return .Some(iroh_error(405, "method_not_allowed"))
+        }
+        return .Some(iroh_reply(200, models))
+    }
+    if route.path != CAPABILITIES_PATH {
+        return .None
+    }
+    if route.method != "GET" {
+        return .Some(iroh_error(405, "method_not_allowed"))
+    }
+    let catalog = host_blood.workers.capability_catalog(extra, built_in) catch {
+        _ => return .Some(iroh_error(503, "store_unavailable")),
+    }
+    .Some(iroh_reply(200, catalog))
+}
+
+// The parent attaches this dispatcher to Iroh after the domain implementation binds.
+priv fn worker_capabilities_route(route: IrohRoute) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+} {
+    if route.path != CAPABILITIES_PATH && route.path != PI_MODELS_PATH {
+        return .None
+    }
+    if route.method != "GET" {
+        return .Some(iroh_error(405, "method_not_allowed"))
+    }
+    if route.path == CAPABILITIES_PATH {
+        let vibe = host_blood.workers.production_vibe()
+        return worker_capabilities_wire(route, [], .Some(vibe), [])
+    }
+    let models = host_blood.workers.pi_model_inventory()
+    worker_capabilities_wire(route, [], .None, models)
+}

@@ -1,0 +1,1152 @@
+namespace host_blood.missions.approval
+
+/// Read-only Mission and proposal collection projections.
+///
+/// The Rust Host writes full `MissionProposal` and `MissionBrief` JSON into
+/// `mission_revisions.draft_json` and `mission_approvals.brief_json`. The Blood
+/// approval adapter writes its narrower `ProposeRequest` draft in the same
+/// columns and `projects.Project` rows into `mission_members`. These readers
+/// decode either persisted layout and never write or migrate schema. Missing
+/// optional tables project as empty values; a query failure in a present table
+/// surfaces as `StoreUnavailable`.
+@derive(Copy)
+pub enum InventoryError {
+    InvalidRequest,
+    StoreUnavailable,
+}
+
+@derive(std.Json)
+pub struct MissionBrief {
+    pub title: str,
+    pub objective: str,
+    pub constraints: Vec<str>,
+    pub acceptance_criteria: Vec<str>,
+    pub exploration_ids: Vec<str>,
+    @std.Json(omit_empty)
+    pub explore_worker_ids: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct ProposalProject {
+    pub project_id: str,
+    pub name: str,
+    pub base_branch: str,
+    pub base_commit: str,
+}
+
+@derive(std.Json)
+pub struct MissionProposal {
+    pub proposal_id: str,
+    pub origin_request_id: str,
+    pub revision: u64,
+    pub status: str,
+    pub brief: MissionBrief,
+    pub projects: Vec<ProposalProject>,
+    pub leader_selection: Option<host_blood.agents.Selection>,
+    pub mission_id: Option<str>,
+}
+
+@derive(std.Json)
+pub struct ProposalsPage {
+    pub proposals: Vec<MissionProposal>,
+    pub next_cursor: Option<str>,
+}
+
+@derive(std.Json)
+pub struct MissionCardProject {
+    pub project_id: str,
+    pub name: str,
+}
+
+@derive(std.Json)
+pub struct MissionCard {
+    pub mission_id: str,
+    pub title: str,
+    pub projects: Vec<MissionCardProject>,
+    pub phase: str,
+    pub column: str,
+    pub status: str,
+    pub needs_attention: bool,
+}
+
+@derive(std.Json)
+pub struct BoardPage {
+    pub cards: Vec<MissionCard>,
+    pub next_cursor: Option<str>,
+}
+
+@derive(std.Json)
+pub struct LeaderAttempt {
+    pub attempt_id: str,
+    pub status: str,
+    pub assistant_text: str,
+    pub error_code: Option<str>,
+}
+
+@derive(std.Json)
+pub struct DeliveryMission {
+    pub mission_id: str,
+    pub conversation_id: str,
+    pub proposal_id: str,
+    pub proposal_revision: u64,
+    pub phase: str,
+    pub brief: MissionBrief,
+    pub projects: Vec<ProposalProject>,
+    pub leader_selection: host_blood.agents.Selection,
+    pub leader_attempt: LeaderAttempt,
+}
+
+@derive(std.Json)
+pub struct OnboardingMission {
+    pub mission_id: str,
+    pub workflow: str,
+    pub phase: str,
+    pub title: str,
+    pub project: MissionCardProject,
+}
+
+pub enum MissionListItem {
+    Delivery(DeliveryMission),
+    Onboarding(OnboardingMission),
+}
+
+pub struct MissionListPage {
+    pub items: Vec<MissionListItem>,
+    pub next_cursor: Option<str>,
+}
+
+@derive(std.Json)
+priv struct RustProposalDraft {
+    pub proposal_id: str,
+    pub origin_request_id: str,
+    pub revision: u64,
+    pub status: str,
+    pub brief: MissionBrief,
+    pub projects: Vec<ProposalProject>,
+    pub leader_selection: Option<host_blood.agents.Selection> = .None,
+    pub mission_id: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct BloodProposalDraft {
+    pub request_id: str,
+    pub plan_request_id: str,
+    pub title: str,
+    pub markdown: str,
+    pub project_ids: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct BloodMemberProject {
+    pub project_id: str,
+    pub name: str,
+    pub root_path: str = "",
+}
+
+/// Proposal collection ordered by stable insertion sequence, optionally scoped
+/// to one origin request and paginated with the Rust `p:<scope>:<seq>` cursor.
+pub fn inventory_proposals(
+    path: str,
+    origin: Option<str>,
+    limit: u64,
+    after: Option<str>,
+) -> ProposalsPage needs { std.sys.Fs, std.sys.Clock } fails { InventoryError } {
+    if limit == 0 || limit > 100 {
+        fail .InvalidRequest
+    }
+    inv_proposals_at(path, origin, limit, after) catch {
+        InventoryError.InvalidRequest => fail .InvalidRequest,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+/// Mixed Delivery and Project Onboarding Mission collection in stable order:
+/// Delivery rows first by `mission_approvals.sequence`, then setup rows by
+/// `onboarding_missions.sequence`.
+pub fn inventory_missions(
+    path: str,
+    limit: u64,
+    after: Option<str>,
+) -> MissionListPage needs { std.sys.Fs, std.sys.Clock } fails { InventoryError } {
+    if limit == 0 || limit > 100 {
+        fail .InvalidRequest
+    }
+    inv_missions_at(path, false, limit, after) catch {
+        InventoryError.InvalidRequest => fail .InvalidRequest,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+/// Compact board projection over the same Mission keys and cursor rules.
+pub fn inventory_board(
+    path: str,
+    limit: u64,
+    after: Option<str>,
+) -> BoardPage needs { std.sys.Fs, std.sys.Clock } fails { InventoryError } {
+    if limit == 0 || limit > 100 {
+        fail .InvalidRequest
+    }
+    inv_board_at(path, limit, after) catch {
+        InventoryError.InvalidRequest => fail .InvalidRequest,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+priv fn inv_store_exists(path: str) -> bool needs { std.sys.Fs } fails { InventoryError } {
+    match try std.sys.Fs.exists(path) {
+        .Ok(value) => value,
+        .Err(_) => fail InventoryError.StoreUnavailable,
+    }
+}
+
+priv fn inv_proposals_at(
+    path: str,
+    origin: Option<str>,
+    limit: u64,
+    after: Option<str>,
+) -> ProposalsPage needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, InventoryError } {
+    if !inv_store_exists(path)? {
+        fail InventoryError.StoreUnavailable
+    }
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail InventoryError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction(|mut tx: bsqlite.Database| -> ProposalsPage {
+        let scope = match origin.clone() {
+            .Some(value) => value,
+            .None => "all".clone(),
+        }
+        let prefix = "p:${scope}:"
+        let after_seq: u64 = 0
+        let after_cursor = after.clone()
+        if after_cursor is .Some(cursor) {
+            if !cursor.starts_with(prefix.clone()) {
+                fail InventoryError.InvalidRequest
+            }
+            let tail = cursor[prefix.len()..]
+            let .Some(seq) = inv_canonical_seq(tail) else {
+                fail InventoryError.InvalidRequest
+            }
+            after_seq = seq
+        }
+        if after_seq != 0 {
+            let exists = match origin.clone() {
+                .Some(id) => tx.query_params(
+                    "SELECT 1 FROM mission_proposals WHERE sequence=? AND origin_id=?",
+                    [bsqlite.OwnedVal.Int(after_seq.to_i64()), bsqlite.OwnedVal.text(id)],
+                )?,
+                .None => tx.query_params(
+                    "SELECT 1 FROM mission_proposals WHERE sequence=?",
+                    [bsqlite.OwnedVal.Int(after_seq.to_i64())],
+                )?,
+            }
+            if exists.is_empty() {
+                fail InventoryError.InvalidRequest
+            }
+        }
+        let rows = match origin.clone() {
+            .Some(id) => tx.query_params(
+                "SELECT sequence,proposal_id FROM mission_proposals
+                 WHERE sequence>? AND origin_id=? ORDER BY sequence LIMIT ?",
+                [
+                    bsqlite.OwnedVal.Int(after_seq.to_i64()),
+                    bsqlite.OwnedVal.text(id),
+                    bsqlite.OwnedVal.Int((limit + 1).to_i64()),
+                ],
+            )?,
+            .None => tx.query_params(
+                "SELECT sequence,proposal_id FROM mission_proposals
+                 WHERE sequence>? ORDER BY sequence LIMIT ?",
+                [
+                    bsqlite.OwnedVal.Int(after_seq.to_i64()),
+                    bsqlite.OwnedVal.Int((limit + 1).to_i64()),
+                ],
+            )?,
+        }
+        let take = if rows.len() > limit { limit } else { rows.len() }
+        let ids: Vec<str> = []
+        for ordinal in 0..take {
+            ids.push(inv_text_cell(rows, ordinal, 1)?)
+        }
+        let next_cursor: Option<str> = if rows.len() > limit {
+            let seq = inv_u64_cell(rows, take - 1, 0)?
+            .Some(inv_cursor(prefix.clone(), seq))
+        } else {
+            .None
+        }
+        let proposals: Vec<MissionProposal> = []
+        for id in ids {
+            proposals.push(inv_proposal_tx(mut tx, id)?)
+        }
+        ProposalsPage { proposals: proposals, next_cursor: next_cursor }
+    })?
+}
+
+priv fn inv_proposal_tx(
+    mut db: bsqlite.Database,
+    id: str,
+) -> MissionProposal needs { std.sys.Fs } fails { bsqlite.Error, InventoryError } {
+    let rows = db.query_params(
+        "SELECT p.proposal_id,p.origin_id,p.current_revision,r.draft_json,a.mission_id
+         FROM mission_proposals p
+         JOIN mission_revisions r
+           ON r.proposal_id=p.proposal_id AND r.revision=p.current_revision
+         LEFT JOIN mission_approvals a ON a.proposal_id=p.proposal_id
+         WHERE p.proposal_id=?",
+        [bsqlite.OwnedVal.text(id)],
+    )?
+    if rows.is_empty() {
+        fail InventoryError.StoreUnavailable
+    }
+    let row_id = inv_text_cell(rows, 0, 0)?
+    let origin_id = inv_text_cell(rows, 0, 1)?
+    let revision = inv_u64_cell(rows, 0, 2)?
+    let draft_text = inv_text_cell(rows, 0, 3)?
+    let mission_id = inv_optional_text(rows, 0, 4)
+    match try std.json.decode<RustProposalDraft>(draft_text.clone()) {
+        .Ok(draft) => {
+            let status = if mission_id.is_some() { "approved".clone() } else { draft.status.clone() }
+            let saved_mission = if mission_id.is_some() { mission_id.clone() } else { draft.mission_id.clone() }
+            MissionProposal {
+                proposal_id: draft.proposal_id,
+                origin_request_id: draft.origin_request_id,
+                revision: draft.revision,
+                status: status,
+                brief: draft.brief,
+                projects: draft.projects,
+                leader_selection: draft.leader_selection,
+                mission_id: saved_mission,
+            }
+        },
+        .Err(_) => match try std.json.decode<BloodProposalDraft>(draft_text) {
+            .Ok(draft) => {
+                let status = if mission_id.is_some() { "approved".clone() } else { "draft".clone() }
+                MissionProposal {
+                    proposal_id: row_id,
+                    origin_request_id: origin_id,
+                    revision: revision,
+                    status: status,
+                    brief: inv_blood_brief(draft.title.clone(), draft.markdown.clone()),
+                    projects: inv_blood_projects(mut db, draft.project_ids)?,
+                    leader_selection: .None,
+                    mission_id: mission_id,
+                }
+            },
+            .Err(_) => fail InventoryError.StoreUnavailable,
+        },
+    }
+}
+
+priv fn inv_blood_brief(title: str, markdown: str) -> MissionBrief {
+    MissionBrief {
+        title: title.clone(),
+        objective: markdown.clone(),
+        constraints: [],
+        acceptance_criteria: [],
+        exploration_ids: [],
+        explore_worker_ids: [],
+    }
+}
+
+priv fn inv_blood_projects(
+    mut db: bsqlite.Database,
+    ids: Vec<str>,
+) -> Vec<ProposalProject> needs { std.sys.Fs } fails { bsqlite.Error, InventoryError } {
+    let has_projects = inv_table_exists(mut db, "projects")?
+    let projects: Vec<ProposalProject> = []
+    for project_id in ids {
+        let name = if has_projects {
+            let rows = db.query_params(
+                "SELECT name FROM projects WHERE project_id=?",
+                [bsqlite.OwnedVal.text(project_id.clone())],
+            )?
+            if rows.is_empty() {
+                project_id.clone()
+            } else {
+                inv_text_cell(rows, 0, 0)?
+            }
+        } else {
+            project_id.clone()
+        }
+        projects.push(ProposalProject {
+            project_id: project_id.clone(),
+            name: name,
+            base_branch: "",
+            base_commit: "",
+        })
+    }
+    projects
+}
+
+priv fn inv_missions_at(
+    path: str,
+    board: bool,
+    limit: u64,
+    after: Option<str>,
+) -> MissionListPage needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, InventoryError } {
+    let _ = board
+    if !inv_store_exists(path)? {
+        fail InventoryError.StoreUnavailable
+    }
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail InventoryError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction(|mut tx: bsqlite.Database| -> MissionListPage {
+        let installed = inv_onboarding_installed(mut tx)?
+        let (keys, next_cursor) = inv_mission_keys(mut tx, installed, limit, after)?
+        let items: Vec<MissionListItem> = []
+        for entry in keys {
+            let mission_id = entry.0.clone()
+            let setup = entry.1
+            if setup {
+                match inv_onboarding_detail(mut tx, mission_id.clone())? {
+                    .Some(onboarding) => items.push(MissionListItem.Onboarding(onboarding)),
+                    .None => items.push(MissionListItem.Delivery(inv_mission_tx(mut tx, mission_id)?)),
+                }
+            } else {
+                items.push(MissionListItem.Delivery(inv_mission_tx(mut tx, mission_id)?))
+            }
+        }
+        MissionListPage { items: items, next_cursor: next_cursor }
+    })?
+}
+
+priv fn inv_board_at(
+    path: str,
+    limit: u64,
+    after: Option<str>,
+) -> BoardPage needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, InventoryError } {
+    if !inv_store_exists(path)? {
+        fail InventoryError.StoreUnavailable
+    }
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail InventoryError.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    db.transaction(|mut tx: bsqlite.Database| -> BoardPage {
+        let installed = inv_onboarding_installed(mut tx)?
+        let (keys, next_cursor) = inv_mission_keys(mut tx, installed, limit, after)?
+        let cards: Vec<MissionCard> = []
+        for entry in keys {
+            let mission_id = entry.0.clone()
+            let setup = entry.1
+            if setup {
+                cards.push(inv_onboarding_card(mut tx, mission_id)?)
+            } else {
+                cards.push(inv_card_tx(mut tx, mission_id)?)
+            }
+        }
+        BoardPage { cards: cards, next_cursor: next_cursor }
+    })?
+}
+
+priv fn inv_mission_keys(
+    mut db: bsqlite.Database,
+    installed: bool,
+    limit: u64,
+    after: Option<str>,
+) -> (Vec<(str, bool)>, Option<str>) needs { std.sys.Fs } fails { bsqlite.Error, InventoryError } {
+    let keys: Vec<(str, bool)> = []
+    let after_cursor = after.clone()
+    if !installed {
+        let prefix = "m:"
+        let after_seq: u64 = 0
+        if after_cursor is .Some(cursor) {
+            if !cursor.starts_with(prefix) {
+                fail InventoryError.InvalidRequest
+            }
+            let tail = cursor[prefix.len()..]
+            let .Some(seq) = inv_canonical_seq(tail) else {
+                fail InventoryError.InvalidRequest
+            }
+            after_seq = seq
+        }
+        if after_seq != 0 {
+            let exists = db.query_params(
+                "SELECT 1 FROM mission_approvals WHERE sequence=?",
+                [bsqlite.OwnedVal.Int(after_seq.to_i64())],
+            )?
+            if exists.is_empty() {
+                fail InventoryError.InvalidRequest
+            }
+        }
+        let rows = db.query_params(
+            "SELECT sequence,mission_id FROM mission_approvals
+             WHERE sequence>? ORDER BY sequence LIMIT ?",
+            [
+                bsqlite.OwnedVal.Int(after_seq.to_i64()),
+                bsqlite.OwnedVal.Int((limit + 1).to_i64()),
+            ],
+        )?
+        let take = if rows.len() > limit { limit } else { rows.len() }
+        for ordinal in 0..take {
+            keys.push((inv_text_cell(rows, ordinal, 1)?, false))
+        }
+        let next_cursor: Option<str> = if rows.len() > limit {
+            let seq = inv_u64_cell(rows, take - 1, 0)?
+            .Some(inv_cursor(prefix.clone(), seq))
+        } else {
+            .None
+        }
+        return (keys, next_cursor)
+    }
+    let after_kind: u64 = 0
+    let after_seq: u64 = 0
+    if after_cursor is .Some(cursor) {
+        let parts = cursor.split(":")
+        if parts.len() != 2 {
+            fail InventoryError.InvalidRequest
+        }
+        let kind = if parts[0] == "m" {
+            0u64
+        } else if parts[0] == "o" {
+            1u64
+        } else {
+            fail InventoryError.InvalidRequest
+        }
+        let .Some(seq) = inv_canonical_seq(parts[1]) else {
+            fail InventoryError.InvalidRequest
+        }
+        let exists = if kind == 0 {
+            db.query_params(
+                "SELECT 1 FROM mission_approvals WHERE sequence=?",
+                [bsqlite.OwnedVal.Int(seq.to_i64())],
+            )?
+        } else {
+            db.query_params(
+                "SELECT 1 FROM onboarding_missions WHERE sequence=?",
+                [bsqlite.OwnedVal.Int(seq.to_i64())],
+            )?
+        }
+        if exists.is_empty() {
+            fail InventoryError.InvalidRequest
+        }
+        after_kind = kind
+        after_seq = seq
+    }
+    let rows = db.query_params(
+        "SELECT kind,sequence,mission_id FROM (
+           SELECT 0 AS kind,sequence,mission_id FROM mission_approvals
+           UNION ALL SELECT 1,sequence,mission_id FROM onboarding_missions
+         )
+         WHERE kind>? OR (kind=? AND sequence>?)
+         ORDER BY kind,sequence LIMIT ?",
+        [
+            bsqlite.OwnedVal.Int(after_kind.to_i64()),
+            bsqlite.OwnedVal.Int(after_kind.to_i64()),
+            bsqlite.OwnedVal.Int(after_seq.to_i64()),
+            bsqlite.OwnedVal.Int((limit + 1).to_i64()),
+        ],
+    )?
+    let take = if rows.len() > limit { limit } else { rows.len() }
+    for ordinal in 0..take {
+        let kind = inv_u64_cell(rows, ordinal, 0)?
+        let id = inv_text_cell(rows, ordinal, 2)?
+        keys.push((id, kind == 1))
+    }
+    let next_cursor: Option<str> = if rows.len() > limit {
+        let kind = inv_u64_cell(rows, take - 1, 0)?
+        let seq = inv_u64_cell(rows, take - 1, 1)?
+        let prefix = if kind == 1 { "o:" } else { "m:" }
+        .Some(inv_cursor(prefix.clone(), seq))
+    } else {
+        .None
+    }
+    (keys, next_cursor)
+}
+
+priv fn inv_mission_tx(
+    mut db: bsqlite.Database,
+    mission_id: str,
+) -> DeliveryMission needs { std.sys.Fs } fails { bsqlite.Error, InventoryError } {
+    let rows = db.query_params(
+        "SELECT proposal_id,revision,conversation_id,brief_json,selection_json
+         FROM mission_approvals WHERE mission_id=?",
+        [bsqlite.OwnedVal.text(mission_id.clone())],
+    )?
+    if rows.is_empty() {
+        fail InventoryError.StoreUnavailable
+    }
+    let proposal_id = inv_text_cell(rows, 0, 0)?
+    let proposal_revision = inv_u64_cell(rows, 0, 1)?
+    let conversation_id = inv_text_cell(rows, 0, 2)?
+    let brief_text = inv_text_cell(rows, 0, 3)?
+    let selection_text = inv_text_cell(rows, 0, 4)?
+    let brief = match try std.json.decode<MissionBrief>(brief_text.clone()) {
+        .Ok(value) => value,
+        .Err(_) => match try std.json.decode<BloodProposalDraft>(brief_text) {
+            .Ok(draft) => inv_blood_brief(draft.title.clone(), draft.markdown.clone()),
+            .Err(_) => fail InventoryError.StoreUnavailable,
+        },
+    }
+    let leader_selection = match try std.json.decode<host_blood.agents.Selection>(selection_text) {
+        .Ok(value) => value,
+        .Err(_) => fail InventoryError.StoreUnavailable,
+    }
+    let member_rows = db.query_params(
+        "SELECT project_json FROM mission_members WHERE mission_id=? ORDER BY ordinal",
+        [bsqlite.OwnedVal.text(mission_id.clone())],
+    )?
+    let projects: Vec<ProposalProject> = []
+    for ordinal in 0..member_rows.len() {
+        let raw = inv_text_cell(member_rows, ordinal, 0)?
+        match try std.json.decode<ProposalProject>(raw.clone()) {
+            .Ok(project) => projects.push(project),
+            .Err(_) => match try std.json.decode<BloodMemberProject>(raw) {
+                .Ok(project) => projects.push(ProposalProject {
+                    project_id: project.project_id,
+                    name: project.name,
+                    base_branch: "",
+                    base_commit: "",
+                }),
+                .Err(_) => fail InventoryError.StoreUnavailable,
+            },
+        }
+    }
+    let has_attempts = inv_table_exists(mut db, "mission_attempts")?
+    let attempt_id = mission_id.clone()
+    let attempt_status = "queued".clone()
+    let assistant_text = "".clone()
+    let error_code: Option<str> = .None
+    if has_attempts {
+        let attempt_rows = db.query_params(
+            "SELECT attempt_id,state,reply,error_code FROM mission_attempts
+             WHERE mission_id=? ORDER BY sequence DESC LIMIT 1",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        )?
+        if !attempt_rows.is_empty() {
+            attempt_id = inv_text_cell(attempt_rows, 0, 0)?
+            attempt_status = inv_text_cell(attempt_rows, 0, 1)?
+            assistant_text = inv_text_cell(attempt_rows, 0, 2)?
+            error_code = inv_optional_text(attempt_rows, 0, 3)
+        }
+    }
+    let authorized = if inv_table_exists(mut db, "mission_delivery_gate")? {
+        let gate_rows = db.query_params(
+            "SELECT build_id FROM mission_delivery_gate WHERE mission_id=?",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        )?
+        if gate_rows.is_empty() {
+            false
+        } else {
+            inv_optional_text(gate_rows, 0, 0).is_some()
+        }
+    } else {
+        false
+    }
+    let lifecycle = inv_managed_lifecycle(mut db, mission_id.clone())?
+    let phase = if lifecycle is .Some(snapshot) {
+        match snapshot.phase {
+            .Specify => "specify",
+            .Build => "build",
+            .Verify => "verify",
+            .InReview | .Merge => "in_review",
+            .Done => "done",
+        }
+    } else if !authorized {
+        "specify".clone()
+    } else if inv_table_exists(mut db, "lifecycle_state")? {
+        let state_rows = db.query_params(
+            "SELECT s.phase FROM mission_delivery_gate g
+             JOIN lifecycle_state s USING(build_id) WHERE g.mission_id=?",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        )?
+        if state_rows.is_empty() {
+            "build".clone()
+        } else {
+            let label = inv_text_cell(state_rows, 0, 0)?
+            match label.clone() {
+                "build" => label.clone(),
+                "verify" => label.clone(),
+                "in_review" => label.clone(),
+                "done" => label.clone(),
+                _ => fail InventoryError.StoreUnavailable,
+            }
+        }
+    } else {
+        "build".clone()
+    }
+    DeliveryMission {
+        mission_id: mission_id.clone(),
+        conversation_id: conversation_id,
+        proposal_id: proposal_id,
+        proposal_revision: proposal_revision,
+        phase: phase,
+        brief: brief,
+        projects: projects,
+        leader_selection: leader_selection,
+        leader_attempt: LeaderAttempt {
+            attempt_id: attempt_id,
+            status: attempt_status,
+            assistant_text: assistant_text,
+            error_code: error_code,
+        },
+    }
+}
+
+priv fn inv_managed_lifecycle(
+    mut db: bsqlite.Database,
+    mission_id: str,
+) -> Option<host_blood.missions.lifecycle.Snapshot> needs { std.sys.Fs } fails { bsqlite.Error, InventoryError } {
+    if !inv_table_exists(mut db, "blood_multi_builds")? {
+        return .None
+    }
+    let rows = db.query_params(
+        "SELECT 1 FROM blood_multi_builds WHERE mission_id=? LIMIT 1",
+        [bsqlite.OwnedVal.text(mission_id.clone())],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let snapshot = host_blood.missions.lifecycle.snapshot_in_transaction(mut db, mission_id) catch {
+        _ => fail InventoryError.StoreUnavailable,
+    }
+    .Some(snapshot)
+}
+
+priv fn inv_card_tx(
+    mut db: bsqlite.Database,
+    mission_id: str,
+) -> MissionCard needs { std.sys.Fs } fails { bsqlite.Error, InventoryError } {
+    let mission = inv_mission_tx(mut db, mission_id.clone())?
+    let column = ""
+    let status = ""
+    match mission.phase.clone() {
+        "onboarding" => fail InventoryError.StoreUnavailable,
+        "specify" => {
+            column = "todo".clone()
+            if mission.leader_attempt.status == "failed" || mission.leader_attempt.status == "interrupted" {
+                status = "blocked".clone()
+            } else {
+                status = inv_specify_status(mut db, mission_id.clone())?
+            }
+        },
+        "build" => {
+            column = "in_progress".clone()
+            status = inv_progress_status(mut db, mission_id.clone(), mission.phase.clone())?
+        },
+        "verify" => {
+            column = "in_progress".clone()
+            status = inv_progress_status(mut db, mission_id.clone(), mission.phase.clone())?
+        },
+        "in_review" => {
+            column = "in_review".clone()
+            status = inv_merge_status(mut db, mission_id.clone())?
+        },
+        "done" => {
+            column = "done".clone()
+            status = "done".clone()
+        },
+        _ => fail InventoryError.StoreUnavailable,
+    }
+    let card_projects: Vec<MissionCardProject> = []
+    for project in mission.projects.view_of() {
+        card_projects.push(MissionCardProject {
+            project_id: project.project_id.clone(),
+            name: project.name.clone(),
+        })
+    }
+    if inv_managed_lifecycle(mut db, mission_id.clone())? is .Some(snapshot) {
+        if snapshot.resume_required {
+            status = "resume_required"
+        } else if snapshot.phase is .InReview {
+            status = "ready_to_merge"
+        } else if snapshot.phase is .Merge {
+            status = if snapshot.blocker.is_some() { "merge_conflict" } else { "merging" }
+        } else if snapshot.blocker.is_some() {
+            status = "blocked"
+        }
+    }
+    let needs = status == "awaiting_spec_approval"
+        || status == "ready_to_build"
+        || status == "awaiting_permission"
+        || status == "resume_required"
+        || status == "ready_to_merge"
+        || status == "merge_conflict"
+        || status == "blocked"
+    MissionCard {
+        mission_id: mission.mission_id.clone(),
+        title: mission.brief.title.clone(),
+        projects: card_projects,
+        phase: mission.phase.clone(),
+        column: column,
+        status: status,
+        needs_attention: needs,
+    }
+}
+
+priv fn inv_specify_status(
+    mut db: bsqlite.Database,
+    mission_id: str,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error, InventoryError } {
+    if !inv_table_exists(mut db, "mission_delivery_gate")? {
+        return "specifying".clone()
+    }
+    let rows = db.query_params(
+        "SELECT g.spec_revision,g.approved_revision FROM mission_approvals a
+         LEFT JOIN mission_delivery_gate g USING(mission_id) WHERE a.mission_id=?",
+        [bsqlite.OwnedVal.text(mission_id)],
+    )?
+    if rows.is_empty() {
+        fail InventoryError.StoreUnavailable
+    }
+    let revision: Option<u64> = .None
+    let approved: Option<u64> = .None
+    let .Some(cell) = rows.cell(0, 0) else { return "specifying".clone() }
+    if cell.as_i64() is .Some(value) {
+        if value >= 0 {
+            revision = .Some(value.to_u64())
+        }
+    }
+    let .Some(cell2) = rows.cell(0, 1) else { return "specifying".clone() }
+    if cell2.as_i64() is .Some(value2) {
+        if value2 >= 0 {
+            approved = .Some(value2.to_u64())
+        }
+    }
+    let .Some(spec) = revision else {
+        return "specifying".clone()
+    }
+    if approved == .Some(spec) {
+        return "ready_to_build".clone()
+    }
+    "awaiting_spec_approval".clone()
+}
+
+priv fn inv_progress_status(
+    mut db: bsqlite.Database,
+    mission_id: str,
+    phase: str,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error, InventoryError } {
+    let has_lifecycle = inv_table_exists(mut db, "lifecycle_state")?
+    let base_rows = if has_lifecycle {
+        db.query_params(
+            "SELECT coalesce(s.resume_required,0),s.blocker,b.state,g.build_id,s.review_id
+             FROM mission_delivery_gate g
+             JOIN build_authorizations b USING(build_id,mission_id)
+             LEFT JOIN lifecycle_state s USING(build_id)
+             WHERE g.mission_id=?",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        )?
+    } else {
+        db.query_params(
+            "SELECT 0,NULL,b.state,g.build_id,NULL
+             FROM mission_delivery_gate g
+             JOIN build_authorizations b USING(build_id,mission_id)
+             WHERE g.mission_id=?",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        )?
+    }
+    if base_rows.is_empty() {
+        fail InventoryError.StoreUnavailable
+    }
+    let parked = inv_i64_cell(base_rows, 0, 0)? != 0
+    let blocker = inv_optional_text(base_rows, 0, 1)
+    let preparation = inv_text_cell(base_rows, 0, 2)?
+    let build_id = inv_text_cell(base_rows, 0, 3)?
+    let review_id = inv_optional_text(base_rows, 0, 4)
+    let verify_failed = false
+    if review_id is .Some(review) && inv_table_exists(mut db, "verify_runs")? {
+        let rows = db.query_params(
+            "SELECT state FROM verify_runs WHERE review_id=? ORDER BY seq DESC LIMIT 1",
+            [bsqlite.OwnedVal.text(review)],
+        )?
+        if !rows.is_empty() {
+            let state = inv_text_cell(rows, 0, 0)?
+            verify_failed = state == "failed" || state == "interrupted"
+        }
+    }
+    let active = if inv_table_exists(mut db, "lifecycle_current_workers")? {
+        let rows = db.query_params(
+            "SELECT 1 FROM lifecycle_current_workers WHERE build_id=? LIMIT 1",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+        !rows.is_empty()
+    } else {
+        false
+    }
+    let permission = false
+    if active && inv_table_exists(mut db, "worker_live_actions")? {
+        let rows = db.query_params(
+            "SELECT EXISTS(SELECT 1 FROM worker_live_actions p
+              JOIN lifecycle_current_workers w USING(attempt_id)
+              WHERE w.build_id=(SELECT build_id FROM mission_delivery_gate WHERE mission_id=?)
+                AND p.decision IS NULL AND p.automatic=0)",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        )?
+        if !rows.is_empty() {
+            if inv_i64_cell(rows, 0, 0)? != 0 { permission = true }
+        }
+    }
+    if active && !permission
+        && inv_table_exists(mut db, "lifecycle_worker_attempts")?
+        && inv_table_exists(mut db, "worker_control")?
+        && inv_table_exists(mut db, "worker_permissions")? {
+        let rows = db.query_params(
+            "SELECT EXISTS(SELECT 1 FROM lifecycle_current_workers x
+              JOIN lifecycle_worker_attempts w USING(attempt_id,build_id,slice_id,project_id)
+              JOIN worker_control k USING(attempt_id)
+              JOIN worker_permissions p USING(attempt_id,permission_id)
+              WHERE w.build_id=(SELECT build_id FROM mission_delivery_gate WHERE mission_id=?)
+                AND w.state='waiting_permission' AND p.decision IS NULL)",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        )?
+        if !rows.is_empty() {
+            if inv_i64_cell(rows, 0, 0)? != 0 { permission = true }
+        }
+    }
+    let worker_blocked = false
+    if active
+        && inv_table_exists(mut db, "lifecycle_worker_attempts")? {
+        let rows = db.query_params(
+            "SELECT EXISTS(SELECT 1 FROM lifecycle_current_workers x
+              JOIN lifecycle_worker_attempts w USING(attempt_id,build_id,slice_id,project_id)
+              WHERE w.build_id=(SELECT build_id FROM mission_delivery_gate WHERE mission_id=?)
+                AND w.state IN ('paused','interrupted','failed','needs_attention'))",
+            [bsqlite.OwnedVal.text(mission_id.clone())],
+        )?
+        if !rows.is_empty() {
+            if inv_i64_cell(rows, 0, 0)? != 0 { worker_blocked = true }
+        }
+    }
+    if parked { return "resume_required".clone() }
+    if permission { return "awaiting_permission".clone() }
+    if verify_failed || worker_blocked
+        || preparation == "failed" || preparation == "interrupted" {
+        return "blocked".clone()
+    }
+    let blocked_by_reason = match blocker {
+        .Some(reason) => reason != "verify_rework",
+        .None => false,
+    }
+    if blocked_by_reason {
+        return "blocked".clone()
+    }
+    if phase == "verify" { return "verifying".clone() }
+    "building".clone()
+}
+
+priv fn inv_merge_status(
+    mut db: bsqlite.Database,
+    mission_id: str,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error, InventoryError } {
+    let has_ops = inv_table_exists(mut db, "mission_merge_operations")?
+    let rows = if has_ops {
+        db.query_params(
+            "SELECT s.blocker,o.state,o.reason FROM mission_delivery_gate g
+             JOIN lifecycle_state s USING(build_id)
+             LEFT JOIN mission_merge_operations o ON o.seq=(
+               SELECT max(seq) FROM mission_merge_operations
+               WHERE build_id=s.build_id AND review_id=s.review_id)
+             WHERE g.mission_id=?",
+            [bsqlite.OwnedVal.text(mission_id)],
+        )?
+    } else {
+        db.query_params(
+            "SELECT s.blocker,NULL,NULL FROM mission_delivery_gate g
+             JOIN lifecycle_state s USING(build_id) WHERE g.mission_id=?",
+            [bsqlite.OwnedVal.text(mission_id)],
+        )?
+    }
+    if rows.is_empty() {
+        fail InventoryError.StoreUnavailable
+    }
+    let blocker = inv_optional_text(rows, 0, 0)
+    let state = inv_optional_text(rows, 0, 1)
+    let reason = inv_optional_text(rows, 0, 2)
+    let blocker_active = match blocker {
+        .Some(value) => value == "merge_active",
+        .None => false,
+    }
+    let merging_state = match state.clone() {
+        .Some(value) => value == "queued" || value == "running" || value == "recovering",
+        .None => false,
+    }
+    if blocker_active || merging_state {
+        return "merging".clone()
+    }
+    let needs_attention = match state.clone() {
+        .Some(value) => value == "needs_attention",
+        .None => false,
+    }
+    let conflict = match reason {
+        .Some(value) => value == "merge_conflict",
+        .None => false,
+    }
+    if needs_attention && conflict {
+        return "merge_conflict".clone()
+    }
+    if blocker.is_some() || needs_attention {
+        return "blocked".clone()
+    }
+    "ready_to_merge".clone()
+}
+
+priv fn inv_onboarding_installed(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    inv_table_exists(mut db, "onboarding_missions")?
+}
+
+priv fn inv_onboarding_detail(
+    mut db: bsqlite.Database,
+    mission_id: str,
+) -> Option<OnboardingMission> needs { std.sys.Fs } fails { bsqlite.Error, InventoryError } {
+    let .Some((project, state)) = inv_onboarding_projection(mut db, mission_id.clone())? else {
+        return .None
+    }
+    let phase = if inv_opt_is(state, "done") { "done".clone() } else { "onboarding".clone() }
+    .Some(OnboardingMission {
+        mission_id: mission_id.clone(),
+        workflow: "onboarding".clone(),
+        phase: phase,
+        title: "Project Onboarding".clone(),
+        project: project,
+    })
+}
+
+priv fn inv_onboarding_card(
+    mut db: bsqlite.Database,
+    mission_id: str,
+) -> MissionCard needs { std.sys.Fs } fails { bsqlite.Error, InventoryError } {
+    let .Some((project, state)) = inv_onboarding_projection(mut db, mission_id.clone())? else {
+        fail InventoryError.StoreUnavailable
+    }
+    let phase = "onboarding".clone()
+    let column = "in_progress".clone()
+    let status = "onboarding".clone()
+    let needs = true
+    if inv_opt_is(state.clone(), "done") {
+        phase = "done".clone()
+        column = "done".clone()
+        status = "done".clone()
+        needs = false
+    } else if inv_opt_is(state.clone(), "ready") {
+        status = "awaiting_onboarding_approval".clone()
+    } else if inv_opt_is(state.clone(), "failed") {
+        status = "blocked".clone()
+    } else if inv_opt_is(state, "running") {
+        needs = false
+    }
+    MissionCard {
+        mission_id: mission_id.clone(),
+        title: "Project Onboarding".clone(),
+        projects: [project],
+        phase: phase,
+        column: column,
+        status: status,
+        needs_attention: needs,
+    }
+}
+
+priv fn inv_onboarding_projection(
+    mut db: bsqlite.Database,
+    mission_id: str,
+) -> Option<(MissionCardProject, Option<str>)> needs { std.sys.Fs } fails { bsqlite.Error, InventoryError } {
+    if !inv_table_exists(mut db, "onboarding_missions")? {
+        return .None
+    }
+    let rows = db.query_params(
+        "SELECT p.project_id,p.name FROM onboarding_missions m
+         JOIN projects p USING(project_id) WHERE m.mission_id=?",
+        [bsqlite.OwnedVal.text(mission_id.clone())],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let project = MissionCardProject {
+        project_id: inv_text_cell(rows, 0, 0)?,
+        name: inv_text_cell(rows, 0, 1)?,
+    }
+    let state: Option<str> = .None
+    if inv_table_exists(mut db, "project_onboarding")? {
+        let state_rows = db.query_params(
+            "SELECT json_extract(document,'$.state') FROM project_onboarding WHERE project_id=?",
+            [bsqlite.OwnedVal.text(project.project_id.clone())],
+        )?
+        if !state_rows.is_empty() {
+            state = inv_optional_text(state_rows, 0, 0)
+        }
+    }
+    if state.is_none() && inv_table_exists(mut db, "blood_onboarding_managed")? {
+        let phase_rows = db.query_params(
+            "SELECT phase FROM blood_onboarding_managed WHERE mission_id=?",
+            [bsqlite.OwnedVal.text(mission_id)],
+        )?
+        if !phase_rows.is_empty() {
+            state = inv_optional_text(phase_rows, 0, 0)
+        }
+    }
+    .Some((project, state))
+}
+
+priv fn inv_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT 1 FROM sqlite_schema WHERE type IN ('table','view') AND name=?",
+        [bsqlite.OwnedVal.text(name)],
+    ) ?? return false
+    !rows.is_empty()
+}
+
+priv fn inv_opt_is(value: Option<str>, expected: str) -> bool {
+    match value {
+        .Some(actual) => actual == expected,
+        .None => false,
+    }
+}
+
+priv fn inv_canonical_seq(value: str) -> Option<u64> {
+    if value.is_empty() {
+        return .None
+    }
+    for index in 0..value.len() {
+        let byte = value.byte(index)
+        if byte < 48u8 || byte > 57u8 {
+            return .None
+        }
+    }
+    let parsed = std.num.parse_u64(value) ?? return .None
+    if parsed == 0 || parsed > 9223372036854775807u64 {
+        return .None
+    }
+    let canon = ""
+    std.text.push_u64(mut canon, parsed)
+    if canon != value {
+        return .None
+    }
+    .Some(parsed)
+}
+
+priv fn inv_cursor(prefix: str, sequence: u64) -> str {
+    let cursor = prefix.clone()
+    std.text.push_u64(mut cursor, sequence)
+    cursor
+}
+
+priv fn inv_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> str fails { InventoryError } {
+    let .Some(cell) = rows.cell(ordinal, column) else {
+        fail InventoryError.StoreUnavailable
+    }
+    let .Some(value) = cell.as_str() else {
+        fail InventoryError.StoreUnavailable
+    }
+    value.clone()
+}
+
+priv fn inv_optional_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let value = cell.as_str() ?? return .None
+    .Some(value.clone())
+}
+
+priv fn inv_i64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> i64 fails { InventoryError } {
+    let .Some(cell) = rows.cell(ordinal, column) else {
+        fail InventoryError.StoreUnavailable
+    }
+    let .Some(value) = cell.as_i64() else {
+        fail InventoryError.StoreUnavailable
+    }
+    value
+}
+
+priv fn inv_u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> u64 fails { InventoryError } {
+    let value = inv_i64_cell(rows, ordinal, column)?
+    if value < 0 {
+        fail InventoryError.StoreUnavailable
+    }
+    value.to_u64()
+}

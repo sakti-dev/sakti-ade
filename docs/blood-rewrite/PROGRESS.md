@@ -11,8 +11,14 @@ See [MAP.md](MAP.md) for the inventory of Host capabilities to port.
 
 ## Open constraints
 
-- The Iroh Host binds to loopback with relays disabled and announces a fresh endpoint identity at startup. Remote connectivity, application authorization, and rewritten UI integration still need verification.
-- Blood can list Projects from a full Rust Host database and register into it. The Blood 0.0.23 SQLite writer rejected the released Host schema because the Worker permission trigger used an UPSERT; the [guarded trigger](SQLITE.md) and the additive Blood Plan tables now ship in one Host migration, so a fresh Host and an upgraded database reach the same schema. The full Mission flow on that migration is still open.
+- The local Iroh Host has a persisted identity. Peer admission and direct
+  and HTTPS relay connectivity passed over isolated Docker networks.
+  Physical-machine verification remains open.
+- Blood and Rust share Reylo migrations, including the
+  [guarded Worker permission trigger](SQLITE.md). Packaged verification
+  covers fresh bootstrap, Rust Project adoption and supported active
+  Build cutover. See the [open checklist](MAP.md#open-acceptance-checklist)
+  for remaining inherited Worker states and other coverage gaps.
 - The Rust Host remains runnable as the reference and fallback.
 
 ## Standalone Iroh Host
@@ -855,3 +861,44 @@ in-place starter. The parent owns the integrated E2E.
 - Physical-machine Iroh connectivity remains unverified. The Docker
   and network namespace runs cover direct and HTTPS relay-only
   admission and replay on the local machine.
+
+## Host inspection APIs
+
+- The [open acceptance checklist](MAP.md#open-acceptance-checklist)
+  records gaps found by comparing the mounted Rust routes with Blood
+  dispatch and previous E2E verification. The
+  [wave briefs](briefs/host-visibility/README.md) cover Mission/proposal inventory,
+  Worker attempt history and blockers, Worker integration receipts,
+  and runtime/model capability inventory.
+- Typed translation ran via Forge using the extracted Rust Work Slice
+  ID predicate in `.scratch/blood-rewrite/host-visibility/rules.rs`.
+  `ba.py translate ... --rustc` emitted one body with zero blocked
+  functions or diagnostics. The generated package passed `blood check`.
+  The in-place predicate uses the same length and ASCII rules. No
+  standalone runtime comparisons were run by the translator.
+- The in-place starter passed `blood check`. The parent prepared
+  `tests/host_inspection.py` to compare empty collection/model replies
+  with Rust and inspect real Worker attempts and receipts after
+  restarting a completed Blood Mission. The baseline test reached
+  the expected gap, HTTP-style 404 for the Blood Mission collection
+  carried over Iroh.
+- The Worker integration receipt handler is connected to Iroh. It reads
+  current Blood integration receipts and the Rust `wi_current` view.
+  The projection excludes failed or interrupted Worker attempts that
+  never reached integration, matching the Rust view's completed-attempt
+  requirement. The isolated package passed `blood check` after wiring,
+  and all five focused inventory and route tests passed after the
+  projection correction.
+- The headless `tests/host_inspection.py` run passed against a rebuilt
+  Blood library. It compared empty collections and a disposable Pi
+  model profile against Rust, completed a three-slice Blood delivery
+  with fake ACP, then read its board card, attempts, blockers and
+  exact integration receipts after restart. It also compared full
+  board, proposal, blocker and integration collections from matching
+  disposable copies of a Rust-written snapshot. The board now uses
+  the persisted Blood lifecycle for Blood-managed deliveries.
+- The shared package passed `blood check` and all 505 tests in
+  `blood test`. `git diff --check` passed.
+- Remaining parity includes the Pi profile's same-user ownership
+  check and proposal/Leader fields that the existing Blood write
+  contracts do not store. These have explicit checklist entries.

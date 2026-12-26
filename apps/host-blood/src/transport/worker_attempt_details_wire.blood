@@ -1,0 +1,143 @@
+namespace host_blood
+
+priv fn wad_error(error: host_blood.workers.attempt_details.Error) -> str {
+    match error {
+        host_blood.workers.attempt_details.Error.InvalidRequest => iroh_error(400, "invalid_request"),
+        host_blood.workers.attempt_details.Error.MissingMission => iroh_error(404, "mission_not_found"),
+        host_blood.workers.attempt_details.Error.MissingSlice => iroh_error(404, "work_slice_not_found"),
+        host_blood.workers.attempt_details.Error.MissingAttempt => iroh_error(404, "attempt_not_found"),
+        host_blood.workers.attempt_details.Error.StoreUnavailable => iroh_error(503, "store_unavailable"),
+    }
+}
+
+priv fn wad_db_path() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("SAKTI_BLOOD_BUILD_DB") {
+        .Some(path) => return .Some(path),
+        .None => (),
+    }
+    match std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") {
+        .Some(path) => return .Some(path),
+        .None => (),
+    }
+    std.sys.Env.var("SAKTI_BLOOD_PROJECT_DB")
+}
+
+priv fn wad_page(query: Option<str>) -> Option<(Option<str>, u64)> {
+    let cursor: Option<str> = .None
+    let limit: Option<u64> = .None
+    let .Some(raw) = query else {
+        return .Some((.None, 25))
+    }
+    for field in raw.split("&") {
+        let parts = field.split("=")
+        if parts.len() != 2 {
+            return .None
+        }
+        let key = parts[0]
+        let value = parts[1]
+        if key == "cursor" && cursor.is_none() {
+            if !host_blood.workers.attempt_details.canonical_uuid(value.clone()) {
+                return .None
+            }
+            cursor = .Some(value.clone())
+        } else if key == "limit" && limit.is_none() {
+            if value.is_empty() {
+                return .None
+            }
+            for index in 0..value.len() {
+                let byte = value.byte(index)
+                if byte < 48 || byte > 57 {
+                    return .None
+                }
+            }
+            let parsed = std.num.parse_u64(value) catch {
+                std.Malformed => return .None,
+                std.Overflow => return .None,
+            }
+            if parsed < 1 || parsed > 100 {
+                return .None
+            }
+            limit = .Some(parsed)
+        } else {
+            return .None
+        }
+    }
+    .Some((cursor, limit ?? 25))
+}
+
+// The parent attaches this dispatcher to Iroh after the domain implementation binds.
+priv fn worker_attempt_details_route(route: IrohRoute) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+} {
+    let query_parts = route.path.split("?")
+    let base = query_parts[0]
+    let query: Option<str> = if query_parts.len() == 2 {
+        .Some(query_parts[1].clone())
+    } else {
+        .None
+    }
+    let parts = base.split("/")
+    if parts.len() < 5 || parts[1] != "v1" || parts[2] != "missions" {
+        return .None
+    }
+    let blockers = parts.len() == 5 && parts[4] == "worker-blockers"
+    let history = parts.len() == 7
+        && parts[4] == "work-slices"
+        && parts[6] == "attempts"
+    let detail_route = parts.len() == 8
+        && parts[4] == "work-slices"
+        && parts[6] == "attempts"
+    if !blockers && !history && !detail_route {
+        return .None
+    }
+    if route.method != "GET" {
+        return .Some(iroh_error(405, "method_not_allowed"))
+    }
+    if query_parts.len() > 2 {
+        return .Some(iroh_error(400, "invalid_request"))
+    }
+    if blockers {
+        if query is .Some(_) {
+            return .Some(iroh_error(400, "invalid_request"))
+        }
+        let mission = parts[3]
+        if !host_blood.workers.attempt_details.canonical_uuid(mission.clone()) {
+            return .Some(iroh_error(400, "invalid_request"))
+        }
+        let path = wad_db_path() ?? return .Some(iroh_error(503, "store_unavailable"))
+        let reply = host_blood.workers.attempt_details.blockers(path, mission.clone()) catch {
+            error => return .Some(wad_error(error)),
+        }
+        return .Some(iroh_reply(200, reply))
+    }
+    if history {
+        let mission = parts[3]
+        let slice_id = parts[5]
+        if !host_blood.workers.attempt_details.canonical_uuid(mission.clone())
+            || !host_blood.workers.attempt_details.valid_slice_id(slice_id.clone()) {
+            return .Some(iroh_error(400, "invalid_request"))
+        }
+        let .Some(page) = wad_page(query) else {
+            return .Some(iroh_error(400, "invalid_request"))
+        }
+        let path = wad_db_path() ?? return .Some(iroh_error(503, "store_unavailable"))
+        let reply = host_blood.workers.attempt_details.history(path, mission.clone(), slice_id.clone(), page.0, page.1) catch {
+            error => return .Some(wad_error(error)),
+        }
+        return .Some(iroh_reply(200, reply))
+    }
+    let mission = parts[3]
+    let slice_id = parts[5]
+    let attempt_id = parts[7]
+    if query is .Some(_)
+        || !host_blood.workers.attempt_details.canonical_uuid(mission.clone())
+        || !host_blood.workers.attempt_details.valid_slice_id(slice_id.clone())
+        || !host_blood.workers.attempt_details.canonical_uuid(attempt_id.clone()) {
+        return .Some(iroh_error(400, "invalid_request"))
+    }
+    let path = wad_db_path() ?? return .Some(iroh_error(503, "store_unavailable"))
+    let reply = host_blood.workers.attempt_details.detail(path, mission.clone(), slice_id.clone(), attempt_id.clone()) catch {
+        error => return .Some(wad_error(error)),
+    }
+    .Some(iroh_reply(200, reply))
+}
