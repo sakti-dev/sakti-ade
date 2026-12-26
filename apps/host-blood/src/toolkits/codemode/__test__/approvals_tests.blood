@@ -1,0 +1,534 @@
+namespace host_blood.toolkits.codemode
+
+// Focused approval service tests over the shared Rust receipt tables plus the
+// additive lease/action-binding tables.
+
+priv const CMAPPR_SHARED_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS codemode_runs (
+    script_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL CHECK(scope IN ('plan','onboarding','specify','worker','verify','subagent')),
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK(ordinal >= 1),
+    code TEXT NOT NULL,
+    line_count INTEGER NOT NULL CHECK(line_count >= 0),
+    status TEXT NOT NULL CHECK(status IN ('running','completed','failed','timed_out','stalled','aborted','interrupted')),
+    console_output TEXT,
+    return_preview TEXT,
+    error_message TEXT,
+    error_line INTEGER CHECK(error_line IS NULL OR error_line >= 1),
+    paused_line INTEGER CHECK(paused_line IS NULL OR paused_line >= 1),
+    overflow_artifact_id TEXT,
+    started_ms INTEGER NOT NULL CHECK(started_ms >= 0),
+    ended_ms INTEGER CHECK(ended_ms IS NULL OR ended_ms >= started_ms)
+) STRICT;
+CREATE TABLE IF NOT EXISTS codemode_pending_approvals (
+    approval_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL CHECK(scope IN ('plan','onboarding','specify','worker','verify','subagent')),
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    script_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    project TEXT,
+    command TEXT,
+    cwd TEXT,
+    path TEXT,
+    diff_preview TEXT,
+    paused_line INTEGER CHECK(paused_line IS NULL OR paused_line >= 1),
+    current_mode TEXT,
+    can_switch_mode INTEGER NOT NULL CHECK(can_switch_mode IN (0,1)),
+    status TEXT NOT NULL CHECK(status IN ('pending','approved','denied','mode_switched','interrupted')),
+    decision_note TEXT,
+    switched_mode TEXT,
+    created_ms INTEGER NOT NULL CHECK(created_ms >= 0),
+    resolved_ms INTEGER CHECK(resolved_ms IS NULL OR resolved_ms >= created_ms)
+) STRICT;
+CREATE TABLE IF NOT EXISTS conversation_tool_calls (
+    scope TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 1 AND 65),
+    name TEXT NOT NULL DEFAULT 'bash',
+    started_ms INTEGER NOT NULL DEFAULT 1,
+    ended_ms INTEGER,
+    failed INTEGER,
+    kind TEXT,
+    path TEXT,
+    parent_script_id TEXT,
+    project TEXT,
+    target_summary TEXT,
+    detail_preview TEXT,
+    duration_ms INTEGER,
+    parallel_group TEXT,
+    pending_approval INTEGER CHECK(pending_approval IS NULL OR pending_approval IN (0,1)),
+    PRIMARY KEY(scope,turn_id,ordinal)
+) STRICT;
+"""
+
+priv fn cmappr_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn cmappr_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn cmappr_opt_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() {
+        return .None
+    }
+    let .Some(cell) = rows.cell(0, 0) else { return .None }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+priv fn cmappr_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() {
+        return -1
+    }
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn cmappr_seed_run(
+    path: str,
+    script_id: str,
+    scope: str,
+    conversation_id: str,
+    turn_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    cmappr_exec_params(
+        path,
+        "INSERT INTO codemode_runs(script_id,scope,conversation_id,turn_id,ordinal,code,line_count,status,started_ms)
+         VALUES(?,?,?,?,1,'',0,'running',1)",
+        [
+            bsqlite.OwnedVal.text(script_id),
+            bsqlite.OwnedVal.text(scope),
+            bsqlite.OwnedVal.text(conversation_id),
+            bsqlite.OwnedVal.text(turn_id),
+        ],
+    )?
+}
+
+priv fn cmappr_seed_call(
+    path: str,
+    scope: str,
+    turn_id: str,
+    ordinal: i64,
+    parent_script_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    cmappr_exec_params(
+        path,
+        "INSERT INTO conversation_tool_calls(scope,turn_id,ordinal,name,started_ms,parent_script_id,pending_approval)
+         VALUES(?,?,?,'bash',1,?,NULL)",
+        [
+            bsqlite.OwnedVal.text(scope),
+            bsqlite.OwnedVal.text(turn_id),
+            bsqlite.OwnedVal.Int(ordinal),
+            bsqlite.OwnedVal.text(parent_script_id),
+        ],
+    )?
+}
+
+priv fn cmappr_fixture(base: str) -> str needs {
+    std.sys.Fs,
+} fails { std.sys.IoError, bsqlite.Error } {
+    let root = std.path.join(base, "data")
+    std.sys.Fs.create_dir_mode(root, 0o700)?
+    let path = std.path.join(root, "host.sqlite3")
+    std.sys.write_text(path, "")?
+    cmappr_exec(path, CMAPPR_SHARED_SCHEMA)?
+    path
+}
+
+priv fn cmappr_lease(
+    lease_id: str,
+    script_id: str,
+    turn_id: str,
+    mode: host_blood.missions.delivery.PermissionMode,
+    session: Option<str>,
+) -> ApprovalLease {
+    ApprovalLease {
+        lease_id: lease_id.clone(),
+        scope: .Worker,
+        conversation_id: "chat",
+        turn_id: turn_id.clone(),
+        script_id: script_id.clone(),
+        mission_id: "mission-1",
+        mode: mode,
+        can_switch_mode: true,
+        session_id: session.clone(),
+        session_target: match session {
+            .Some(value) => .Some("bash:${value}".clone()),
+            .None => .None,
+        },
+    }
+}
+
+priv fn cmappr_action(tool: str, normalized: str) -> ApprovalAction {
+    ApprovalAction { tool: tool.clone(), normalized_json: normalized.clone() }
+}
+
+priv fn cmappr_ticket(lease_id: str, action: ApprovalAction, ordinal: u32) -> ApprovalTicket {
+    ApprovalTicket {
+        lease_id: lease_id.clone(),
+        action: action.clone(),
+        ordinal: ordinal,
+        title: "Allow bash?",
+        summary: "One bash call under ask_for_approval",
+        project: .None,
+        command: .Some("echo ok"),
+        cwd: .Some("/workspace/api"),
+        path: .Some("README.md"),
+        diff_preview: .None,
+        paused_line: .Some(4u32),
+    }
+}
+
+priv fn cmappr_decision(
+    decision: ApprovalDecision,
+    note: Option<str>,
+    mode: Option<str>,
+) -> ApprovalDecisionRequest {
+    ApprovalDecisionRequest { decision: decision, note: note.clone(), mode: mode.clone() }
+}
+
+test "approval service stages a ticket, persists strict decisions and resolves once" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let temp = std.test.TempDir.with_prefix("codemode-approvals")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = cmappr_fixture(temp.path())?
+        cmappr_seed_run(path, "script-1", "worker", "chat", "turn-1")?
+        cmappr_seed_call(path, "worker", "turn-1", 1, "script-1")?
+
+        let lease = cmappr_lease(
+            "lease-1", "script-1", "turn-1",
+            host_blood.missions.delivery.PermissionMode.AskForApproval,
+            .Some("native-1"),
+        )
+        let action = cmappr_action("bash", "{\"command\":\"echo ok\",\"cwd\":\"/workspace/api\"}")
+        let ticket = cmappr_ticket("lease-1", action, 1u32)
+        provide { Approvals.Sqlite(path.clone()) } {
+            assert Approvals.open_lease(lease)?
+            assert !Approvals.open_lease(lease)?
+            let changed = try {
+                let other = lease.clone()
+                other.turn_id = "turn-other"
+                Approvals.open_lease(other)?
+                false
+            } catch {
+                ApprovalError.Conflict => true,
+                ApprovalError.InvalidRequest => false,
+                ApprovalError.NotFound => false,
+                ApprovalError.StoreUnavailable => false,
+            }
+            assert changed
+
+            let card = Approvals.stage(ticket)?
+            assert card.status is .Pending
+            assert card.scope is .Worker
+            assert card.current_mode == .Some("ask_for_approval")
+            assert card.can_switch_mode
+            assert card.can_approve_for_session
+            assert card.paused_line == .Some(4u32)
+            let id = card.approval_id.clone()
+            assert cmappr_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${id}'")? == .Some("pending")
+            assert cmappr_opt_text(path, "SELECT CAST(paused_line AS TEXT) FROM codemode_runs WHERE script_id='script-1'")? == .Some("4")
+            assert cmappr_int(path, "SELECT pending_approval FROM conversation_tool_calls WHERE scope='worker' AND turn_id='turn-1' AND ordinal=1")? == 1
+
+            assert Approvals.resolution("lease-1", id, action)? is .Pending
+            let wrong_action = try {
+                let _ = Approvals.resolution("lease-1", id, cmappr_action("bash", "{\"command\":\"rm -rf\"}"))?
+                false
+            } catch {
+                ApprovalError.Conflict => true,
+                ApprovalError.InvalidRequest => false,
+                ApprovalError.NotFound => false,
+                ApprovalError.StoreUnavailable => false,
+            }
+            assert wrong_action
+            let wrong_lease = try {
+                let _ = Approvals.resolution("lease-other", id, action)?
+                false
+            } catch {
+                ApprovalError.Conflict => true,
+                ApprovalError.InvalidRequest => false,
+                ApprovalError.NotFound => false,
+                ApprovalError.StoreUnavailable => false,
+            }
+            assert wrong_lease
+
+            let bad_note = try {
+                let _ = Approvals.decision(id, cmappr_decision(.ApproveOnce, .Some("note"), .None))?
+                false
+            } catch {
+                ApprovalError.InvalidRequest => true,
+                ApprovalError.Conflict => false,
+                ApprovalError.NotFound => false,
+                ApprovalError.StoreUnavailable => false,
+            }
+            assert bad_note
+            assert cmappr_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${id}'")? == .Some("pending")
+
+            let decided = Approvals.decision(id, cmappr_decision(.ApproveOnce, .None, .None))?
+            assert decided.approval_id == id
+            assert decided.status is .Approved
+            let duplicate = try {
+                let _ = Approvals.decision(id, cmappr_decision(.Deny, .None, .None))?
+                false
+            } catch {
+                ApprovalError.Conflict => true,
+                ApprovalError.InvalidRequest => false,
+                ApprovalError.NotFound => false,
+                ApprovalError.StoreUnavailable => false,
+            }
+            assert duplicate
+            assert Approvals.resolution("lease-1", id, action)? is .Approved
+            assert cmappr_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${id}'")? == .Some("approved")
+            assert cmappr_opt_text(path, "SELECT paused_line FROM codemode_runs WHERE script_id='script-1'")? == .None
+            assert cmappr_int(path, "SELECT pending_approval FROM conversation_tool_calls WHERE scope='worker' AND turn_id='turn-1' AND ordinal=1")? == 0
+
+            // The same still-active lease can stage a second ticket and deny it with a note.
+            let second_action = cmappr_action("write", "{\"path\":\"a\",\"content\":\"first\"}")
+            let second = Approvals.stage(cma_ticket_with_path("lease-1", second_action, 1u32))?
+            let denied = Approvals.decision(
+                second.approval_id,
+                cmappr_decision(.Deny, .Some("not this file"), .None),
+            )?
+            assert denied.status is .Denied
+            match Approvals.resolution("lease-1", second.approval_id, second_action)? {
+                .Denied { note } => assert note == .Some("not this file"),
+                _ => assert false,
+            }
+            assert cmappr_opt_text(path, "SELECT decision_note FROM codemode_pending_approvals WHERE approval_id='${second.approval_id}'")? == .Some("not this file")
+        }
+    }
+}
+
+priv fn cma_ticket_with_path(lease_id: str, action: ApprovalAction, ordinal: u32) -> ApprovalTicket {
+    ApprovalTicket {
+        lease_id: lease_id.clone(),
+        action: action.clone(),
+        ordinal: ordinal,
+        title: "Allow write?",
+        summary: "One write call under ask_for_approval",
+        project: .None,
+        command: .None,
+        cwd: .None,
+        path: .Some("a"),
+        diff_preview: .Some("\"first\""),
+        paused_line: .Some(1u32),
+    }
+}
+
+test "approval service refuses stale leases and interrupts tickets on lease or turn closure" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let temp = std.test.TempDir.with_prefix("codemode-approvals")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = cmappr_fixture(temp.path())?
+
+        // A shared Rust run that is no longer running makes the lease stale.
+        cmappr_seed_run(path, "script-2", "worker", "chat", "turn-2")?
+        cmappr_seed_call(path, "worker", "turn-2", 1, "script-2")?
+        let lease2 = cmappr_lease(
+            "lease-2", "script-2", "turn-2",
+            host_blood.missions.delivery.PermissionMode.AskForApproval, .None,
+        )
+        let action2 = cmappr_action("bash", "{\"command\":\"echo stale\"}")
+        provide { Approvals.Sqlite(path.clone()) } {
+            assert Approvals.open_lease(lease2)?
+            let card2 = Approvals.stage(cmappr_ticket("lease-2", action2, 1u32))?
+            cmappr_exec_params(
+                path,
+                "UPDATE codemode_runs SET status='completed',ended_ms=started_ms+1 WHERE script_id='script-2'",
+                [],
+            )?
+            let stale = try {
+                let _ = Approvals.decision(card2.approval_id, cmappr_decision(.ApproveOnce, .None, .None))?
+                false
+            } catch {
+                ApprovalError.Conflict => true,
+                ApprovalError.InvalidRequest => false,
+                ApprovalError.NotFound => false,
+                ApprovalError.StoreUnavailable => false,
+            }
+            assert stale
+            assert cmappr_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${card2.approval_id}'")? == .Some("interrupted")
+            assert cmappr_opt_text(path, "SELECT paused_line FROM codemode_runs WHERE script_id='script-2'")? == .None
+            assert Approvals.resolution("lease-2", card2.approval_id, action2)? is .Interrupted
+
+            // Closing one lease interrupts its pending ticket and clears its pause.
+            cmappr_seed_run(path, "script-3", "worker", "chat", "turn-3")?
+            cmappr_seed_call(path, "worker", "turn-3", 1, "script-3")?
+            let lease3 = cmappr_lease(
+                "lease-3", "script-3", "turn-3",
+                host_blood.missions.delivery.PermissionMode.AcceptEdits, .None,
+            )
+            let action3 = cmappr_action("bash", "{\"command\":\"echo close\"}")
+            assert Approvals.open_lease(lease3)?
+            let card3 = Approvals.stage(cmappr_ticket("lease-3", action3, 1u32))?
+            assert Approvals.close_lease("lease-3")? == 1u64
+            assert cmappr_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${card3.approval_id}'")? == .Some("interrupted")
+            assert Approvals.resolution("lease-3", card3.approval_id, action3)? is .Interrupted
+            let after_close = try {
+                let _ = Approvals.decision(card3.approval_id, cmappr_decision(.ApproveOnce, .None, .None))?
+                false
+            } catch {
+                ApprovalError.Conflict => true,
+                ApprovalError.InvalidRequest => false,
+                ApprovalError.NotFound => false,
+                ApprovalError.StoreUnavailable => false,
+            }
+            assert after_close
+
+            // Closing the turn retires every active lease and pending receipt on it.
+            cmappr_seed_run(path, "script-4a", "worker", "chat", "turn-4")?
+            cmappr_seed_run(path, "script-4b", "worker", "chat", "turn-4")?
+            cmappr_seed_call(path, "worker", "turn-4", 1, "script-4a")?
+            cmappr_seed_call(path, "worker", "turn-4", 2, "script-4b")?
+            let lease4a = cmappr_lease(
+                "lease-4a", "script-4a", "turn-4",
+                host_blood.missions.delivery.PermissionMode.AskForApproval, .None,
+            )
+            let lease4b = cmappr_lease(
+                "lease-4b", "script-4b", "turn-4",
+                host_blood.missions.delivery.PermissionMode.AskForApproval, .None,
+            )
+            let action4a = cmappr_action("write", "{\"path\":\"a\"}")
+            let action4b = cmappr_action("write", "{\"path\":\"b\"}")
+            assert Approvals.open_lease(lease4a)?
+            assert Approvals.open_lease(lease4b)?
+            let card4a = Approvals.stage(cmappr_ticket("lease-4a", action4a, 1u32))?
+            let card4b = Approvals.stage(cmappr_ticket("lease-4b", action4b, 2u32))?
+            assert Approvals.close_turn(.Worker, "chat", "turn-4")? == 2u64
+            assert cmappr_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${card4a.approval_id}'")? == .Some("interrupted")
+            assert cmappr_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${card4b.approval_id}'")? == .Some("interrupted")
+            assert cmappr_int(path, "SELECT count(*) FROM codemode_pending_approvals WHERE turn_id='turn-4' AND status='pending'")? == 0
+            assert Approvals.resolution("lease-4a", card4a.approval_id, action4a)? is .Interrupted
+            assert Approvals.resolution("lease-4b", card4b.approval_id, action4b)? is .Interrupted
+            let closed_turn = try {
+                let _ = Approvals.decision(card4a.approval_id, cmappr_decision(.ApproveOnce, .None, .None))?
+                false
+            } catch {
+                ApprovalError.Conflict => true,
+                ApprovalError.InvalidRequest => false,
+                ApprovalError.NotFound => false,
+                ApprovalError.StoreUnavailable => false,
+            }
+            assert closed_turn
+        }
+    }
+}
+
+test "approval service binds session grants and narrows modes without executing actions" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let temp = std.test.TempDir.with_prefix("codemode-approvals")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = cmappr_fixture(temp.path())?
+        let marker = std.path.join(temp.path(), "marker.txt")
+        std.sys.write_text(marker, "unchanged")?
+        cmappr_seed_run(path, "script-5", "worker", "chat", "turn-5")?
+        cmappr_seed_call(path, "worker", "turn-5", 1, "script-5")?
+        let lease_session = cmappr_lease(
+            "lease-5", "script-5", "turn-5",
+            host_blood.missions.delivery.PermissionMode.AskForApproval,
+            .Some("native-5"),
+        )
+        let action5 = cmappr_action("bash", "{\"command\":\"echo ok\"}")
+        provide { Approvals.Sqlite(path.clone()) } {
+            assert Approvals.open_lease(lease_session)?
+            let card = Approvals.stage(cmappr_ticket("lease-5", action5, 1u32))?
+            let session_decision = Approvals.decision(
+                card.approval_id,
+                cmappr_decision(.ApproveForSession, .None, .None),
+            )?
+            assert session_decision.status is .ApprovedForSession
+            assert cmappr_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${card.approval_id}'")? == .Some("approved")
+            assert Approvals.resolution("lease-5", card.approval_id, action5)? is .ApprovedForSession
+            let duplicate = try {
+                let _ = Approvals.decision(card.approval_id, cmappr_decision(.ApproveOnce, .None, .None))?
+                false
+            } catch {
+                ApprovalError.Conflict => true,
+                ApprovalError.InvalidRequest => false,
+                ApprovalError.NotFound => false,
+                ApprovalError.StoreUnavailable => false,
+            }
+            assert duplicate
+            assert std.sys.Fs.read_text(marker)? == "unchanged"
+
+            // A lease without a native session cannot approve for session.
+            cmappr_seed_run(path, "script-6", "worker", "chat", "turn-6")?
+            cmappr_seed_call(path, "worker", "turn-6", 1, "script-6")?
+            let lease_no_session = cmappr_lease(
+                "lease-6", "script-6", "turn-6",
+                host_blood.missions.delivery.PermissionMode.AskForApproval, .None,
+            )
+            let action6 = cmappr_action("bash", "{\"command\":\"echo no-session\"}")
+            assert Approvals.open_lease(lease_no_session)?
+            let no_session_card = Approvals.stage(cmappr_ticket("lease-6", action6, 1u32))?
+            let refused_session = try {
+                let _ = Approvals.decision(
+                    no_session_card.approval_id,
+                    cmappr_decision(.ApproveForSession, .None, .None),
+                )?
+                false
+            } catch {
+                ApprovalError.InvalidRequest => true,
+                ApprovalError.Conflict => false,
+                ApprovalError.NotFound => false,
+                ApprovalError.StoreUnavailable => false,
+            }
+            assert refused_session
+            assert cmappr_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${no_session_card.approval_id}'")? == .Some("pending")
+
+            // A broadening switch records mode_switched; a narrowing switch interrupts.
+            let broad = Approvals.decision(
+                no_session_card.approval_id,
+                cmappr_decision(.SwitchMode, .None, .Some("accept_edits")),
+            )?
+            assert broad.status is .ModeSwitched
+            assert cmappr_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${no_session_card.approval_id}'")? == .Some("mode_switched")
+            assert cmappr_opt_text(path, "SELECT switched_mode FROM codemode_pending_approvals WHERE approval_id='${no_session_card.approval_id}'")? == .Some("accept_edits")
+            match Approvals.resolution("lease-6", no_session_card.approval_id, action6)? {
+                .ModeSwitched { mode } => assert mode == "accept_edits",
+                _ => assert false,
+            }
+
+            cmappr_seed_run(path, "script-7", "worker", "chat", "turn-7")?
+            cmappr_seed_call(path, "worker", "turn-7", 1, "script-7")?
+            let lease_full = cmappr_lease(
+                "lease-7", "script-7", "turn-7",
+                host_blood.missions.delivery.PermissionMode.FullAccess, .None,
+            )
+            let action7 = cmappr_action("bash", "{\"command\":\"echo narrow\"}")
+            assert Approvals.open_lease(lease_full)?
+            let narrow_card = Approvals.stage(cmappr_ticket("lease-7", action7, 1u32))?
+            let narrowed = Approvals.decision(
+                narrow_card.approval_id,
+                cmappr_decision(.SwitchMode, .None, .Some("accept_edits")),
+            )?
+            assert narrowed.status is .Interrupted
+            assert cmappr_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${narrow_card.approval_id}'")? == .Some("interrupted")
+            assert cmappr_opt_text(path, "SELECT switched_mode FROM codemode_pending_approvals WHERE approval_id='${narrow_card.approval_id}'")? == .Some("accept_edits")
+            assert Approvals.resolution("lease-7", narrow_card.approval_id, action7)? is .Interrupted
+        }
+    }
+}

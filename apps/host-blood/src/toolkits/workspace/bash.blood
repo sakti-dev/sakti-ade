@@ -1,0 +1,516 @@
+namespace host_blood.toolkits.workspace
+
+// Scoped Bash: one bounded local shell operation inside the Rust Host's confinement contract.
+//
+// The Rust reference is `apps/host/src/toolkits/workspace/bash.rs` with output persistence in
+// `apps/host/src/toolkits/codemode/store/bash_output.rs`. Permission and approval decisions happen
+// before launch: the Host issues an [[Authorization]] naming the exact scope, Project, worktree,
+// command, cwd, read-only bit and timeout that were admitted. [[Bash.launch]] never decides
+// whether bash is allowed; it rechecks the live [[Access]] grant, requires the confined bubblewrap
+// launcher to exist, runs the command with a minimal environment, and reaps the process group on
+// timeout or cancellation.
+//
+// There is deliberately no fallback launcher. If `bwrap` or `sh` is missing from the immutable
+// store PATH, or the sandbox cannot be spawned, the operation fails `unavailable` (fail closed).
+
+/// Large command limit mirrored from the Rust bash input schema.
+pub const MAX_BASH_COMMAND_BYTES: u64 = 16_384u64
+
+/// Default command budget in milliseconds when a request omits `timeout_ms`.
+pub const DEFAULT_BASH_TIMEOUT_MS: u64 = 120_000u64
+
+/// Smallest accepted explicit command budget, in milliseconds.
+pub const MIN_BASH_TIMEOUT_MS: u64 = 1_000u64
+
+/// Largest accepted explicit command budget, in milliseconds.
+pub const MAX_BASH_TIMEOUT_MS: u64 = 600_000u64
+
+/// Largest retained output preview body, in bytes. The Rust receipt previews at most 40 KiB
+/// while draining the rest; this port retains the head of that preview and drains the remainder.
+pub const MAX_BASH_OUTPUT_BYTES: u64 = 40_960u64
+
+priv const BASH_PREVIEW_BODY: u64 = 40_832u64
+priv const BASH_CLIPPED_MARKER: str = "\n[... excerpt clipped ...]\n"
+priv const BASH_POLL_NS: u64 = 25_000_000u64
+
+@derive(Copy)
+pub enum BashError {
+    StaleAttempt,
+    UnknownProject,
+    InvalidRequest,
+    NotFound,
+    Forbidden,
+    LimitExceeded,
+    Unavailable,
+    TimedOut,
+    Cancelled,
+}
+
+/// The stable code a dispatcher puts in a failed tool result.
+pub fn BashError.code(e: BashError) -> str {
+    match e {
+        .StaleAttempt => "stale_attempt",
+        .UnknownProject => "unknown_project",
+        .InvalidRequest => "invalid_request",
+        .NotFound => "not_found",
+        .Forbidden => "forbidden",
+        .LimitExceeded => "limit_exceeded",
+        .Unavailable => "unavailable",
+        .TimedOut => "timed_out",
+        .Cancelled => "cancelled",
+    }
+}
+
+/// One actionable sentence for a refusal; no Host path is exposed.
+pub fn BashError.message(e: BashError) -> str {
+    match e {
+        .StaleAttempt => "This turn is not the active Mission attempt. Request bash again from the current turn.",
+        .UnknownProject => "The Mission does not grant this Project. Use the Project the turn was started for.",
+        .InvalidRequest => "Use a nonempty shell command of at most 16 KiB, no control characters other than tab or newline, a relative cwd inside the worktree, and a timeout from 1000 to 600000 ms.",
+        .NotFound => "The requested working directory does not exist inside the granted worktree.",
+        .Forbidden => "The grant does not allow this: the worktree is read-only or the authorization does not match it.",
+        .LimitExceeded => "The request exceeds the tool's bound.",
+        .Unavailable => "The confined command sandbox could not be started right now.",
+        .TimedOut => "The command exceeded its time budget and was stopped.",
+        .Cancelled => "The command was stopped because the turn was cancelled.",
+    }
+}
+
+/// One normalized shell request before the Host issues an [[Authorization]].
+pub struct Request {
+    pub command: str,
+    pub cwd: Option<str> = .None,
+    pub timeout_ms: Option<u64> = .None,
+}
+
+/// The Host's explicit decision that one exact bash action may run.
+///
+/// `worktree_root` is canonical and `cwd` is canonical worktree-relative (`""` is the root), so
+/// the permission layer and the launcher name the same directory even if a path spelling changes
+/// between them.
+pub struct Authorization {
+    pub scope: host_blood.toolkits.codemode.RunScope,
+    pub project_id: str,
+    pub worktree_root: str,
+    pub command: str,
+    pub cwd: str,
+    pub read_only: bool,
+    pub timeout_ms: u64,
+}
+
+@derive(Copy)
+pub enum Status {
+    Completed,
+    Interrupted,
+    TimedOut,
+}
+
+/// The status key the dispatcher reports for a finished shell operation.
+pub fn Status.key(s: Status) -> str {
+    match s {
+        .Completed => "completed",
+        .Interrupted => "interrupted",
+        .TimedOut => "timed_out",
+    }
+}
+
+/// The bounded outcome of one launched command. Persisted output IDs and saved-output replay
+/// are owned by the Host output store; this receipt carries the bounded preview only.
+pub struct Receipt {
+    pub command: str,
+    pub cwd: str,
+    pub status: Status,
+    pub exit_code: Option<i64>,
+    pub output: str,
+    pub truncated: bool,
+    pub wall_time_ms: u64,
+}
+
+pub service Bash {
+    fn launch(authorization: Authorization) -> Receipt fails { BashError }
+}
+
+/// Validate and normalize one request against the current grant without launching anything.
+///
+/// The Host calls this before its permission decision and passes the returned `Authorization` to
+/// [[Bash.launch]] only after the action is admitted.
+pub fn authorize(scope: host_blood.toolkits.codemode.RunScope, project_id: str, mount: Mount, request: Request, read_only: bool) -> Authorization needs { std.sys.Fs } fails { BashError } {
+    let timeout_ms = lab_validate_command(request.command, request.timeout_ms)?
+    let root = mount_root(mount) catch { error => fail lab_error(error) }
+    if !read_only && !mount.can_write {
+        fail .Forbidden
+    }
+    let cwd = lab_cwd(mount, request.cwd)?
+    Authorization {
+        scope: scope.clone(),
+        project_id: project_id.clone(),
+        worktree_root: root,
+        command: request.command.clone(),
+        cwd: cwd,
+        read_only: read_only,
+        timeout_ms: timeout_ms,
+    }
+}
+
+pub layer Bash.Host: Bash needs {
+    Access,
+    host_blood.toolkits.codemode.Cancellation,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+} {
+    fn launch(authorization: Authorization) -> Receipt fails { BashError } {
+        lab_launch(authorization)?
+    }
+}
+
+priv fn lab_error(e: host_blood.toolkits.workspace.Error) -> BashError {
+    match e {
+        .StaleAttempt => .StaleAttempt,
+        .UnknownProject => .UnknownProject,
+        .InvalidPath => .InvalidRequest,
+        .NotFound => .NotFound,
+        .Forbidden => .Forbidden,
+        .LimitExceeded => .LimitExceeded,
+        .Conflict => .InvalidRequest,
+        .Unavailable => .Unavailable,
+    }
+}
+
+/// A command is a bounded script string: nonempty, at most 16 KiB, and no control characters
+/// other than tab or newline. `timeout_ms` defaults to 120 s and accepts 1000..=600000.
+priv fn lab_validate_command(command: str, timeout_ms: Option<u64>) -> u64 fails { BashError } {
+    if command.is_empty() || command.len() > MAX_BASH_COMMAND_BYTES || command.trim().is_empty() {
+        fail .InvalidRequest
+    }
+    for c in command.chars() {
+        if (c < 32u32 || (c >= 127u32 && c <= 159u32)) && c != 9u32 && c != 10u32 {
+            fail .InvalidRequest
+        }
+    }
+    let timeout = timeout_ms ?? DEFAULT_BASH_TIMEOUT_MS
+    if timeout < MIN_BASH_TIMEOUT_MS || timeout > MAX_BASH_TIMEOUT_MS {
+        fail .InvalidRequest
+    }
+    timeout
+}
+
+/// Resolve one optional request cwd to a canonical worktree-relative directory. Empty and `.`
+/// name the worktree root; every other spelling goes through the shared path policy and must
+/// resolve to an existing directory inside the mount.
+priv fn lab_cwd(mount: Mount, raw: Option<str>) -> str needs { std.sys.Fs } fails { BashError } {
+    let value = match raw {
+        .Some(value) => value,
+        .None => return "",
+    }
+    if value.is_empty() || value == "." {
+        return ""
+    }
+    let target = resolve_target(mount, value) catch { error => fail lab_error(error) }
+    let stat = std.sys.Fs.lstat(target.path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail .NotFound,
+        std.sys.IoError { kind: .NotDir, .. } => fail .NotFound,
+        std.sys.IoError { .. } => fail .Unavailable,
+    }
+    match stat.kind {
+        .Dir => (),
+        _ => fail .NotFound,
+    }
+    target.relative
+}
+
+/// Find one executable in PATH only when its resolved path is in the immutable Nix store. The
+/// Rust contract only copies `/nix/store` paths and refuses host-state aliases.
+priv fn lab_program(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? return .None
+    for dir in std.path.split_paths(path) {
+        if !std.path.is_abs(dir) {
+            continue
+        }
+        let absolute = std.path.resolve(dir) ?? continue
+        if !absolute.starts_with("/nix/store/") {
+            continue
+        }
+        let candidate = std.path.join(absolute, name)
+        let resolved = std.path.resolve(candidate) ?? continue
+        if !resolved.starts_with("/nix/store/") {
+            continue
+        }
+        let info = std.sys.Fs.lstat(resolved) ?? continue
+        if info.kind is .File {
+            return .Some(resolved)
+        }
+    }
+    .None
+}
+
+/// The minimal PATH placed inside the sandbox: canonical directories from the Host PATH that lie
+/// in `/nix/store`, matching the Rust `checked_path` contract without leaking host state.
+priv fn lab_sandbox_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? return .None
+    let dirs: Vec<str> = []
+    for dir in std.path.split_paths(path) {
+        if !std.path.is_abs(dir) {
+            continue
+        }
+        let absolute = std.path.resolve(dir) ?? continue
+        if !absolute.starts_with("/nix/store/") {
+            continue
+        }
+        if !dirs.contains(absolute.clone()) {
+            dirs.push(absolute)
+        }
+    }
+    if dirs.is_empty() {
+        return .None
+    }
+    .Some(std.text.join(dirs, ":"))
+}
+
+priv fn lab_add_toolchain_env(mut cmd: std.sys.Command) needs { std.sys.Env, std.sys.Fs } {
+    for key in [
+        "CC",
+        "CXX",
+        "GOROOT",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "RUSTC",
+        "RUSTDOC",
+        "CARGO",
+        "PKG_CONFIG",
+        "PYTHON",
+    ] {
+        let value = std.sys.Env.var(key) ?? continue
+        let resolved = std.path.resolve(value) ?? continue
+        if resolved.starts_with("/nix/store/") {
+            std.sys.arg(mut cmd, "--setenv")
+            std.sys.arg(mut cmd, key)
+            std.sys.arg(mut cmd, resolved)
+        }
+    }
+}
+
+priv fn lab_build_command(
+    root: str,
+    cwd: str,
+    command: str,
+    read_only: bool,
+    sandbox: str,
+    shell: str,
+    path_env: str,
+) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+    let cmd = std.sys.command(sandbox)
+    std.sys.in_dir(mut cmd, "/")
+    cmd.env = .Some([])
+    for value in [
+        "--unshare-all",
+        "--unshare-user",
+        "--disable-userns",
+        "--die-with-parent",
+        "--cap-drop",
+        "ALL",
+        "--clearenv",
+        "--ro-bind",
+        "/nix/store",
+        "/nix/store",
+        "--dev",
+        "/dev",
+        "--size",
+        "67108864",
+        "--tmpfs",
+        "/tmp",
+        "--dir",
+        "/bin",
+        "--symlink",
+        shell.clone(),
+        "/bin/sh",
+        "--setenv",
+        "HOME",
+        "/tmp",
+        "--setenv",
+        "TMPDIR",
+        "/tmp",
+        "--setenv",
+        "PATH",
+        path_env.clone(),
+        "--setenv",
+        "LANG",
+        "C.UTF-8",
+        "--setenv",
+        "TERM",
+        "dumb",
+        "--setenv",
+        "GIT_CONFIG_NOSYSTEM",
+        "1",
+        "--setenv",
+        "GIT_CONFIG_GLOBAL",
+        "/dev/null",
+        "--setenv",
+        "GIT_TERMINAL_PROMPT",
+        "0",
+    ] {
+        std.sys.arg(mut cmd, value)
+    }
+    lab_add_toolchain_env(mut cmd)
+    if read_only {
+        std.sys.arg(mut cmd, "--ro-bind")
+    } else {
+        std.sys.arg(mut cmd, "--bind")
+    }
+    std.sys.arg(mut cmd, root)
+    std.sys.arg(mut cmd, "/workspace")
+    std.sys.arg(mut cmd, "--chdir")
+    if cwd.is_empty() {
+        std.sys.arg(mut cmd, "/workspace")
+    } else {
+        std.sys.arg(mut cmd, std.path.join("/workspace", cwd))
+    }
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, shell)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, command)
+    cmd
+}
+
+priv fn lab_launch(authorization: Authorization) -> Receipt needs {
+    Access,
+    host_blood.toolkits.codemode.Cancellation,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+} fails { BashError } {
+    let timeout_ms = lab_validate_command(authorization.command, .Some(authorization.timeout_ms))?
+    let mount = Access.mount(authorization.scope, authorization.project_id) catch {
+        error => fail lab_error(error),
+    }
+    let root = mount_root(mount) catch { error => fail lab_error(error) }
+    if root != authorization.worktree_root {
+        fail .StaleAttempt
+    }
+    if !authorization.read_only && !mount.can_write {
+        fail .Forbidden
+    }
+    let cwd = lab_cwd(mount, .Some(authorization.cwd.clone()))?
+    if authorization.cwd != "" && cwd != authorization.cwd {
+        fail .InvalidRequest
+    }
+    if host_blood.toolkits.codemode.Cancellation.requested(authorization.scope) {
+        fail .Cancelled
+    }
+    let .Some(sandbox) = lab_program("bwrap") else { fail .Unavailable }
+    let .Some(shell) = lab_program("sh") else { fail .Unavailable }
+    let .Some(path_env) = lab_sandbox_path() else { fail .Unavailable }
+    let cmd = lab_build_command(
+        root,
+        cwd,
+        authorization.command,
+        authorization.read_only,
+        sandbox,
+        shell,
+        path_env,
+    )
+    let started = std.sys.Clock.now()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .MergeStdout,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }) catch {
+        std.sys.IoError { .. } => fail .Unavailable,
+    }
+    defer std.sys.IoChild.abort(move child)
+
+    let deadline = started + timeout_ms * 1_000_000u64
+    let output = std.bytes.Bytes.with_capacity(BASH_PREVIEW_BODY)
+    let chunk = std.bytes.Bytes.with_capacity(8_192u64)
+    let truncated = false
+    let status = Status.Completed
+    let exit_code: Option<i64> = .None
+
+    loop {
+        if host_blood.toolkits.codemode.Cancellation.requested(authorization.scope) {
+            status = .Interrupted
+            break
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            status = .TimedOut
+            break
+        }
+        let wait_ns = std.num.min(deadline - now, BASH_POLL_NS)
+        chunk.clear()
+        let read = std.sys.IoChild.read_stdout_within(mut child, mut chunk, wait_ns) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            std.sys.IoError { .. } => fail .Unavailable,
+        }
+        if read == 0 {
+            break
+        }
+        let piece = chunk.view_of()
+        let room = if BASH_PREVIEW_BODY > output.len() { BASH_PREVIEW_BODY - output.len() } else { 0u64 }
+        if piece.len() > room {
+            truncated = true
+        }
+        let take = std.num.min(piece.len(), room)
+        let i: u64 = 0u64
+        while i < take {
+            output.push_byte(piece[i])
+            i += 1u64
+        }
+    }
+
+    if status is .Completed {
+        loop {
+            if host_blood.toolkits.codemode.Cancellation.requested(authorization.scope) {
+                status = .Interrupted
+                break
+            }
+            let now = std.sys.Clock.now()
+            if now >= deadline {
+                status = .TimedOut
+                break
+            }
+            let wait_ns = std.num.min(deadline - now, BASH_POLL_NS)
+            let waited = std.sys.IoChild.wait_within(mut child, wait_ns) catch {
+                std.sys.IoError { kind: .TimedOut, .. } => continue,
+                std.sys.IoError { .. } => fail .Unavailable,
+            }
+            match waited {
+                .Some(exit) => {
+                    exit_code = lab_exit_code(exit)
+                    break
+                },
+                .None => continue,
+            }
+        }
+    }
+
+    let elapsed = std.sys.Clock.now() - started
+    if truncated {
+        let marker: Vec<u8> = std.bytes.of_str(BASH_CLIPPED_MARKER)
+        for byte in marker.view_of() {
+            output.push_byte(byte)
+        }
+    }
+    let text = std.text.from_utf8_lossy(output.view_of())
+    Receipt {
+        command: authorization.command.clone(),
+        cwd: cwd,
+        status: status,
+        exit_code: exit_code,
+        output: text,
+        truncated: truncated,
+        wall_time_ms: elapsed / 1_000_000u64,
+    }
+}
+
+priv fn lab_exit_code(exit: std.sys.Exit) -> Option<i64> {
+    match exit {
+        .Code { code } => .Some(code.to_i64()),
+        _ => .None,
+    }
+}

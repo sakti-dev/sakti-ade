@@ -1,0 +1,254 @@
+namespace host_blood.toolkits.codemode
+
+/// The conversation scope an overflow artifact belongs to, matching
+/// `ConversationScope` in `crates/protocol`.
+@derive(Copy)
+pub enum OverflowScope {
+    Plan,
+    Onboarding,
+    Specify,
+    Worker,
+    Verify,
+    Subagent,
+}
+
+/// The stored scope key for an artifact receipt.
+pub fn scope_key(scope: OverflowScope) -> str {
+    match scope {
+        .Plan => "plan",
+        .Onboarding => "onboarding",
+        .Specify => "specify",
+        .Worker => "worker",
+        .Verify => "verify",
+        .Subagent => "subagent",
+    }
+}
+
+@derive(Copy)
+pub enum OverflowPublishError {
+    /// The artifact ID or content is malformed.
+    InvalidRequest,
+    /// A receipt or file already owns this artifact ID.
+    Conflict,
+    /// The private artifact directory or its storage refused publication.
+    Unavailable,
+}
+
+/// The Host-issued owner recorded with one overflow artifact receipt.
+pub struct OverflowOwner {
+    pub scope: OverflowScope,
+    pub conversation_id: str,
+    pub turn_id: str,
+    pub script_id: Option<str>,
+}
+
+/// One staged overflow file. Keep it after the receipt transaction commits;
+/// discard it when that transaction rolls back or fails.
+pub struct OverflowArtifact {
+    pub artifact_id: str,
+    pub relative_path: str,
+    priv data_root: str,
+    priv kept: bool,
+}
+
+/// Stage bounded overflow output for one Host-issued scope: reserve its
+/// receipt in the caller's transaction, then publish the UTF-8 file under the
+/// private `codemode-artifacts/` directory without overwriting an existing
+/// name. The caller keeps the handle after commit and discards it on rollback.
+pub fn stage_overflow(
+    mut db: bsqlite.Database,
+    data_root: str,
+    owner: OverflowOwner,
+    artifact_id: str,
+    content: [u8],
+    ended_ms: u64,
+) -> OverflowArtifact needs {
+    std.sys.Fs, std.os.Libc,
+} fails { OverflowPublishError } {
+    let .Some(name) = artifact_name(artifact_id.clone()) else {
+        fail .InvalidRequest
+    }
+    std.bytes.validate_utf8(content) catch { _ => fail .InvalidRequest }
+    let total_bytes = content.len()
+    if total_bytes > 9_223_372_036_854_775_807u64 || ended_ms > 9_223_372_036_854_775_807u64 {
+        fail .Unavailable
+    }
+    let script_id = match owner.script_id.clone() {
+        .Some(value) => bsqlite.OwnedVal.text(value),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    // Reserve the receipt before publishing so an existing receipt cannot be overwritten.
+    let _ = db.exec_params(
+        "INSERT INTO codemode_overflow_artifacts(artifact_id, scope, conversation_id, turn_id, script_id, relative_path, total_bytes, created_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(artifact_id.clone()),
+            bsqlite.OwnedVal.text(scope_key(owner.scope)),
+            bsqlite.OwnedVal.text(owner.conversation_id.clone()),
+            bsqlite.OwnedVal.text(owner.turn_id.clone()),
+            script_id,
+            bsqlite.OwnedVal.text(name.clone()),
+            bsqlite.OwnedVal.Int(total_bytes.to_i64()),
+            bsqlite.OwnedVal.Int(ended_ms.to_i64()),
+        ],
+    ) catch {
+        error => {
+            if error is .Constraint { fail .Conflict }
+            fail .Unavailable
+        },
+    }
+    publish_file(data_root.clone(), name.clone(), content)?
+    OverflowArtifact {
+        artifact_id: artifact_id.clone(),
+        relative_path: name,
+        data_root: data_root.clone(),
+        kept: false,
+    }
+}
+
+/// Retain the staged artifact after its receipt transaction commits.
+pub fn OverflowArtifact.keep(mut artifact: OverflowArtifact) {
+    artifact.kept = true
+}
+
+/// Remove a staged artifact whose receipt transaction did not commit.
+pub fn OverflowArtifact.discard(move artifact: OverflowArtifact) needs {
+    std.sys.Fs, std.os.Libc,
+} {
+    if artifact.kept { return }
+    let root = std.os.DirFd.open_dir_nofollow(artifact.data_root.clone()) catch {
+        _ => return,
+    }
+    defer std.os.DirFd.close_quiet(move root)
+    let directory = open_artifact_dir(root, false) catch { _ => return }
+    defer std.os.DirFd.close_quiet(move directory)
+    unlink_quiet(directory, artifact.relative_path.clone())
+}
+
+priv fn publish_file(
+    data_root: str,
+    name: str,
+    content: [u8],
+) -> () needs {
+    std.sys.Fs, std.os.Libc,
+} fails { OverflowPublishError } {
+    let root = std.os.DirFd.open_dir_nofollow(data_root) catch { _ => fail .Unavailable }
+    defer std.os.DirFd.close_quiet(move root)
+    let directory = open_artifact_dir(root, true)?
+    defer std.os.DirFd.close_quiet(move directory)
+    // Temp filenames are exclusive siblings inside the pinned directory; the
+    // receipt primary key serializes callers for one artifact ID.
+    let (temp_name, fd) = create_temp(directory, name.clone(), content.len())?
+    let filled = try {
+        write_all(fd, content)?
+        true
+    } catch {
+        _ => false,
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !filled {
+        unlink_quiet(directory, temp_name.clone())
+        fail .Unavailable
+    }
+    let old_name = std.path.OsPath.from_str(temp_name.clone())
+    let new_name = std.path.OsPath.from_str(name.clone())
+    // Link without replacing: an existing receipted or stray target refuses publication.
+    let linked = try {
+        std.os.DirFd.link_at_bytes(directory, old_name.view_of(), directory, new_name.view_of(), 0)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !linked {
+        unlink_quiet(directory, temp_name.clone())
+        let exists = try {
+            let _ = std.os.DirFd.fstatat(directory, name.clone(), std.os.AT_SYMLINK_NOFOLLOW)?
+            true
+        } catch {
+            _ => false,
+        }
+        if exists { fail .Conflict }
+        fail .Unavailable
+    }
+    unlink_quiet(directory, temp_name.clone())
+    let synced = try {
+        std.os.DirFd.sync(directory)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !synced {
+        // The directory flush failed after publication; never leave a file
+        // whose receipt publication reports as failed.
+        unlink_quiet(directory, name.clone())
+        fail .Unavailable
+    }
+}
+
+priv fn open_artifact_dir(
+    root: std.os.DirFd,
+    create: bool,
+) -> std.os.DirFd needs { std.os.Libc } fails { OverflowPublishError } {
+    if create {
+        let dir_name = std.path.OsPath.from_str("codemode-artifacts")
+        let _ = std.os.DirFd.mkdir_at_bytes(root, dir_name.view_of(), 0o700) catch { _ => () }
+    }
+    let root_stat = std.os.DirFd.fstatat(root, ".", std.os.AT_SYMLINK_NOFOLLOW) catch {
+        _ => fail .Unavailable,
+    }
+    let directory = std.os.DirFd.open_dir_at_nofollow(root, "codemode-artifacts") catch {
+        _ => fail .Unavailable,
+    }
+    let valid = try {
+        let directory_stat = std.os.DirFd.fstatat(directory, ".", std.os.AT_SYMLINK_NOFOLLOW)?
+        let mode_ok = (std.sys.stat_mode(directory_stat) & 0o077) == 0
+        let owner_ok = std.sys.stat_uid(directory_stat) == std.sys.stat_uid(root_stat)
+        mode_ok && owner_ok
+    } catch {
+        _ => false,
+    }
+    if !valid {
+        std.os.DirFd.close_quiet(move directory)
+        fail .Unavailable
+    }
+    directory
+}
+
+priv fn create_temp(
+    directory: std.os.DirFd,
+    artifact_id: str,
+    total_bytes: u64,
+) -> (str, std.os.Fd) needs { std.os.Libc } fails { OverflowPublishError } {
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
+    loop (attempt: u64 = 0) {
+        if attempt >= 32u64 { fail .Unavailable }
+        let candidate = ".${artifact_id}.${total_bytes}.${attempt}.tmp"
+        let os_name = std.path.OsPath.from_str(candidate.clone())
+        let fd = std.os.DirFd.open_at_bytes(directory, os_name.view_of(), flags, 0o600) catch {
+            _ => continue(attempt + 1u64),
+        }
+        return (candidate, fd)
+    }
+}
+
+priv fn write_all(
+    fd: std.os.Fd,
+    content: [u8],
+) -> () needs { std.os.Libc } fails { OverflowPublishError } {
+    let written: u64 = 0u64
+    let total = content.len()
+    while written < total {
+        let chunk = std.num.min(total - written, 65_536u64)
+        let end = written + chunk
+        let count = std.os.Fd.pwrite(fd, content[written..end], written) catch {
+            _ => fail .Unavailable,
+        }
+        if count == 0u64 { fail .Unavailable }
+        written += count
+    }
+    std.os.sync(fd) catch { _ => fail .Unavailable }
+}
+
+priv fn unlink_quiet(directory: std.os.DirFd, name: str) needs { std.os.Libc } {
+    std.os.DirFd.unlink_at(directory, name.clone(), 0) catch { _ => () }
+}

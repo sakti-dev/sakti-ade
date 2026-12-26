@@ -217,6 +217,16 @@ for line in sys.stdin:
                 }})
                 reply = json.loads(sys.stdin.readline())
                 assert reply["id"] == 42 and not reply["result"]["isError"], reply
+                if deliverable == "api-slice" and toolkit_file.exists():
+                    send({"method": transport["call"], "id": 44, "params": {
+                        "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
+                        "name": "sakti_codemode", "arguments": {"code": "return 'x'.repeat(48000);"},
+                    }})
+                    reply = json.loads(sys.stdin.readline())
+                    assert reply["id"] == 44 and not reply["result"]["isError"], reply
+                    overflow = json.loads(reply["result"]["content"][0]["text"])
+                    assert overflow["total_bytes"] == 48002, overflow
+                    (root / "toolkit-overflow-id").write_text(overflow["overflow_artifact_id"])
             else:
                 log("specify")
                 scope = {"sessionId": "plan-to-delivery-fixture", "binding": transport["binding"]}
@@ -673,6 +683,9 @@ return {{verified: true}};
 
         if toolkits:
             assert (workspace / "toolkit-worker-ok").exists()
+            artifact_id = (workspace / "toolkit-overflow-id").read_text()
+            artifact = expect(call(payload("GET", f"/v1/codemode/artifacts/{artifact_id}?offset=48000")), 200)
+            assert artifact["content"] == 'x"' and artifact["total_bytes"] == 48002, artifact
             assert (api / "TOOLKIT.md").read_text() == "after\n"
             assert (workspace / "toolkit-script-ok").exists()
             pid = int((workspace / "toolkit-script-ok").read_text())
@@ -685,9 +698,14 @@ return {{verified: true}};
             skills = expect(call(payload("GET", skill_route)), 200)["skills"]
             assert next(skill for skill in skills if skill["skill_id"] == skill_id)["revision"] == 2
             with sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True) as db:
+                owner = db.execute(
+                    "SELECT scope, conversation_id, turn_id FROM codemode_overflow_artifacts WHERE artifact_id=?",
+                    (artifact_id,),
+                ).fetchone()
                 receipts = db.execute(
                     "SELECT mission_id, attempt_id, generation, skill_id, revision FROM blood_skill_delivery_receipts"
                 ).fetchall()
+            assert owner == ("worker", mission["mission_id"], slices[0]["slice"]["attempt_id"]), owner
             assert receipts == [(mission["mission_id"], slices[0]["slice"]["attempt_id"], 0, skill_id, 1)], receipts
             print("Toolkits Iroh passed: scoped script control, cleanup, and pinned skill receipt after restart")
         if workspace_check is not None:

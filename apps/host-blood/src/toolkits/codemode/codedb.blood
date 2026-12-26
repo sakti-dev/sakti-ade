@@ -1,0 +1,935 @@
+namespace host_blood.toolkits.codemode
+
+// Scoped CodeDB read requests for Code Mode.
+//
+// Rust reference: `apps/host/src/toolkits/codedb/{binding,scope,view,protocol,backend}.rs`.
+// This port owns the closed request registry, model discovery metadata, path checks, and the
+// worktree/pinned-checkout proof a backend needs. It never starts the upstream scanner itself:
+// external process startup, MCP framing, leases and index projection stay behind
+// [[CodeDbBackend]], which the Host can bind to the pinned environment. When no index is bound,
+// [[CodeDbBackend.Unindexed]] preserves the Rust unindexed response instead of silently
+// answering from another Project or working tree.
+
+pub const CODEDB_MAX_ARGS_BYTES: u64 = 65_536u64
+pub const CODEDB_MAX_PATH_BYTES: u64 = 2_048u64
+pub const CODEDB_MAX_FILES: u64 = 16_384u64
+pub const CODEDB_MAX_FILE_BYTES: u64 = 2_097_152u64
+pub const CODEDB_TOTAL_BYTES: u64 = 67_108_864u64
+
+pub const CODEDB_LOCAL_INDEX_RULE: str = "Uses the selected Project's local index. If indexed is false or empty, verify with grep, find and read."
+pub const CODEDB_NAMESPACE_DESCRIPTION: str = "Project-local semantic index."
+pub const CODEDB_NAMESPACE_GUIDE: str = "Use codedb.context for one focused question without a known entry point, codedb.explain for a known symbol, and codedb.callpath between two known points. Verify matches in source. Read known files directly and use granted file tools when the index cannot answer."
+
+priv const CD_CONTEXT_SUMMARY: str = "Find relevant definitions, snippets and neighboring symbols for a task. Local only."
+priv const CD_EXPLAIN_SUMMARY: str = "Explain a symbol's definition and call sites by exact name."
+priv const CD_CALLPATH_SUMMARY: str = "Find the shortest resolved call chain from one symbol to another."
+priv const CD_SYMBOL_SUMMARY: str = "Find definitions of a named symbol in this worktree."
+priv const CD_CALLERS_SUMMARY: str = "Find call sites of an exact symbol name."
+priv const CD_OUTLINE_SUMMARY: str = "Inspect the symbols in one worktree-relative file."
+
+/// Stable refusals and backend classifications. They never carry a Host path.
+@derive(Copy, Eq)
+pub enum CodeDbError {
+    InvalidRequest,
+    StaleAttempt,
+    UnknownProject,
+    Forbidden,
+    NotFound,
+    Unavailable,
+    Busy,
+    Cold,
+    Stale,
+    Timeout,
+}
+
+pub fn error_code(e: CodeDbError) -> str {
+    match e {
+        .InvalidRequest => "invalid_request",
+        .StaleAttempt => "stale_attempt",
+        .UnknownProject => "unknown_project",
+        .Forbidden => "forbidden",
+        .NotFound => "not_found",
+        .Unavailable => "unavailable",
+        .Busy => "busy",
+        .Cold => "index_not_ready",
+        .Stale => "scope_changed",
+        .Timeout => "timeout",
+    }
+}
+
+pub fn error_message(e: CodeDbError) -> str {
+    match e {
+        .InvalidRequest => "Use a known CodeDB operation with its exact bounded arguments.",
+        .StaleAttempt => "This turn is not the active Mission attempt. Request the CodeDB tools again from the current turn.",
+        .UnknownProject => "The Mission does not grant this Project. Use the Project the turn was started for.",
+        .Forbidden => "The request is outside the granted Project worktree or its verified mount.",
+        .NotFound => "The requested CodeDB entry does not exist in the granted worktree.",
+        .Unavailable => "CodeDB is not available for this Project right now.",
+        .Busy => "Another CodeDB scan is already running for this worktree. Retry after it finishes.",
+        .Cold => "The local CodeDB index is not ready yet. Use granted direct reads or search.",
+        .Stale => "The Project mount or worktree binding changed while CodeDB was answering. Retry from the current mount.",
+        .Timeout => "The CodeDB request timed out. Narrow it and retry.",
+    }
+}
+
+/// The Host-issued mount for one active turn and Project. `pinned_commit` is an immutable full
+/// commit OID for a pinned checkout, or `.None` for a live worktree.
+pub struct CodeDbGrant {
+    pub mount: host_blood.toolkits.workspace.Mount,
+    pub pinned_commit: Option<str> = .None,
+}
+
+/// Resolve the active turn's CodeDB grant for one Project. The Host checks attempt identity,
+/// Project membership and role pinning before returning anything.
+pub service CodeDbAccess {
+    fn grant(scope: RunScope, project_id: str) -> CodeDbGrant fails { CodeDbError }
+}
+
+/// The verified identity of one Project mount. The backend may only read this exact binding.
+pub struct CodeDbProof {
+    pub project_id: str,
+    pub worktree_root: str,
+    pub common_dir: str,
+    pub head: str,
+    pub pinned_commit: Option<str> = .None,
+    pub stamp: str,
+    pub worker: bool,
+}
+
+/// The closed handoff to the external CodeDB backend. The parent binds this service to the
+/// pinned scanner process; tests bind a fake backend. `args_json` is already validated, contains
+/// no Project selector, and has CodeDB's local-only semantic policy forced.
+pub struct CodeDbQuery {
+    pub project_id: str,
+    pub worktree_root: str,
+    pub common_dir: str,
+    pub head: str,
+    pub pinned_commit: Option<str> = .None,
+    pub stamp: str,
+    pub operation: str,
+    pub args_json: str,
+}
+
+pub service CodeDbBackend {
+    fn query(query: CodeDbQuery) -> str fails { CodeDbError }
+}
+
+pub fn unindexed_response() -> str {
+    "{\"indexed\":false,\"hint\":\"Not indexed yet; use grep, find, and read.\"}"
+}
+
+/// The safe fallback when no local index is available. It never invokes a backend, reads a
+/// worktree or answers from a different Project.
+pub layer CodeDbBackend.Unindexed: CodeDbBackend {
+    fn query(query: CodeDbQuery) -> str fails { CodeDbError } {
+        let _ = query.project_id
+        let _ = query.worktree_root
+        let _ = query.operation
+        unindexed_response()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Discovery metadata
+// ---------------------------------------------------------------------------------------------
+
+/// The CodeDB namespace declaration for Code Mode discovery.
+pub fn namespace_declaration() -> NamespaceDeclaration {
+    NamespaceDeclaration {
+        name: "codedb",
+        summary: CODEDB_NAMESPACE_DESCRIPTION.clone(),
+        guide: .Some(CODEDB_NAMESPACE_GUIDE.clone()),
+        is_mcp: false,
+    }
+}
+
+/// The model-facing CodeDB tools, matching Rust `binding::documents()`.
+pub fn documents() -> Vec<ToolDeclaration> {
+    let out: Vec<ToolDeclaration> = []
+    out.push(cd_doc(
+        "codedb.context",
+        CD_CONTEXT_SUMMARY.clone(),
+        ["task"],
+        ["max_tokens", "semantic"],
+        "{\"task\":\"trace request handling\"}",
+    ))
+    out.push(cd_doc(
+        "codedb.explain",
+        CD_EXPLAIN_SUMMARY.clone(),
+        ["name"],
+        [],
+        "{\"name\":\"Handler\"}",
+    ))
+    out.push(cd_doc(
+        "codedb.callpath",
+        CD_CALLPATH_SUMMARY.clone(),
+        ["from", "to"],
+        ["from_path", "to_path", "max_hops"],
+        "{\"from\":\"dispatch\",\"to\":\"handle\"}",
+    ))
+    out.push(cd_doc(
+        "codedb.symbol",
+        CD_SYMBOL_SUMMARY.clone(),
+        ["name"],
+        ["max_results", "body"],
+        "{\"name\":\"Handler\"}",
+    ))
+    out.push(cd_doc(
+        "codedb.callers",
+        CD_CALLERS_SUMMARY.clone(),
+        ["name"],
+        ["max_results"],
+        "{\"name\":\"Handler\"}",
+    ))
+    out.push(cd_doc(
+        "codedb.outline",
+        CD_OUTLINE_SUMMARY.clone(),
+        ["path"],
+        ["compact", "skeleton"],
+        "{\"path\":\"src/main.rs\"}",
+    ))
+    out
+}
+
+/// The model-facing tool names in discovery order.
+pub fn model_tool_names() -> Vec<str> {
+    ["codedb.context", "codedb.explain", "codedb.callpath", "codedb.symbol", "codedb.callers", "codedb.outline"]
+}
+
+/// The closed wire operation names accepted by the backend handoff.
+pub fn operation_names() -> Vec<str> {
+    [
+        "codedb_context",
+        "codedb_explain",
+        "codedb_callpath",
+        "codedb_list_dir",
+        "codedb_status",
+        "codedb_search",
+        "codedb_symbol",
+        "codedb_callers",
+        "codedb_outline",
+        "codedb_read",
+    ]
+}
+
+/// Map an accepted dotted model name or wire operation name to the closed wire name.
+pub fn wire_name(name: str) -> Option<str> {
+    match name {
+        "codedb.context" | "codedb_context" => .Some("codedb_context"),
+        "codedb.explain" | "codedb_explain" => .Some("codedb_explain"),
+        "codedb.callpath" | "codedb_callpath" => .Some("codedb_callpath"),
+        "codedb_list_dir" => .Some("codedb_list_dir"),
+        "codedb_status" => .Some("codedb_status"),
+        "codedb_search" => .Some("codedb_search"),
+        "codedb.symbol" | "codedb_symbol" => .Some("codedb_symbol"),
+        "codedb.callers" | "codedb_callers" => .Some("codedb_callers"),
+        "codedb.outline" | "codedb_outline" => .Some("codedb_outline"),
+        "codedb_read" => .Some("codedb_read"),
+        _ => .None,
+    }
+}
+
+priv fn cd_field_schema(key: str) -> str {
+    match key {
+        "path" | "from_path" | "to_path" => "{\"type\":\"string\",\"minLength\":1,\"maxLength\":2048}",
+        "semantic" => "{\"type\":\"string\",\"enum\":[\"local\"]}",
+        "task" => "{\"type\":\"string\",\"minLength\":3,\"maxLength\":1024}",
+        "query" => "{\"type\":\"string\",\"minLength\":1,\"maxLength\":512}",
+        "from" | "to" | "name" => "{\"type\":\"string\",\"minLength\":1,\"maxLength\":256}",
+        "max_tokens" => "{\"type\":\"integer\",\"minimum\":256,\"maximum\":8192}",
+        "max_results" => "{\"type\":\"integer\",\"minimum\":1,\"maximum\":50}",
+        "max_hops" => "{\"type\":\"integer\",\"minimum\":1,\"maximum\":24}",
+        "offset" => "{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000}",
+        "line_start" | "line_end" => "{\"type\":\"integer\",\"minimum\":1,\"maximum\":2000000}",
+        "compact" | "skeleton" | "body" | "paths_only" => "{\"type\":\"boolean\"}",
+        _ => "{\"type\":\"boolean\"}",
+    }
+}
+
+priv fn cd_schema(required: [str], optional: [str]) -> str {
+    let props = "{\"project\":{\"type\":\"string\"}"
+    for key in required {
+        props.push(",\"${key}\":${cd_field_schema(key.clone())}")
+    }
+    for key in optional {
+        props.push(",\"${key}\":${cd_field_schema(key.clone())}")
+    }
+    let req = "["
+    let first = true
+    for key in required {
+        if !first { req.push(",") }
+        first = false
+        req.push(std.json.encode(key.clone()))
+    }
+    req.push("]")
+    "{\"type\":\"object\",\"properties\":${props},\"required\":${req},\"additionalProperties\":false}"
+}
+
+priv fn cd_doc(
+    name: str,
+    summary: str,
+    required: [str],
+    optional: [str],
+    example: str,
+) -> ToolDeclaration {
+    let guidelines: Vec<str> = []
+    guidelines.push(CODEDB_LOCAL_INDEX_RULE.clone())
+    let examples: Vec<str> = []
+    examples.push("text(await ${name}(${example}));")
+    ToolDeclaration {
+        name: name.clone(),
+        r#namespace: .Some("codedb"),
+        summary: summary.clone(),
+        guidelines: guidelines,
+        examples: examples,
+        input_schema: cd_schema(required, optional),
+        output_schema: "{\"type\":\"object\",\"additionalProperties\":true}",
+        mcp_annotations: .None,
+        is_mcp: false,
+        inline_eligible: false,
+        omit_project_for_single_project: true,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Request validation
+// ---------------------------------------------------------------------------------------------
+
+priv struct CdParsed {
+    pub project: Option<str>,
+    pub wire_name: str,
+    pub args_json: str,
+    pub paths: Vec<str>,
+}
+
+priv fn cd_char_count(text: str) -> u64 {
+    let count: u64 = 0u64
+    for _ in text.chars() {
+        count += 1u64
+    }
+    count
+}
+
+priv fn cd_text_ok(text: str, min_chars: u64, max_chars: u64) -> bool {
+    let count = cd_char_count(text.clone())
+    if count < min_chars || count > max_chars { return false }
+    if text.trim().is_empty() { return false }
+    if text.contains("\0") { return false }
+    true
+}
+
+priv fn cd_allowed_path(path: str, directory: bool) -> bool {
+    if directory && path == "." { return true }
+    if path.is_empty() || path.len() > CODEDB_MAX_PATH_BYTES { return false }
+    if path.contains("\\") || path.contains(":") || path.contains("\0") { return false }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." || part == ".git"
+            || part == ".gitattributes" || part == ".gitignore" || part == ".gitmodules"
+            || part == "codedb.snapshot" || part == ".sakti" || part == "CACHEDIR.TAG"
+            || part.starts_with(".codedb") || part.starts_with(".env")
+        {
+            return false
+        }
+    }
+    let parts = path.split("/")
+    if parts.len() > 64u64 { return false }
+    for byte in std.bytes.of_str(path.clone()).view_of() {
+        if byte < 32u8 || byte == 127u8 { return false }
+    }
+    true
+}
+
+priv fn cd_field_allowed(wire: str, key: str) -> bool {
+    match wire {
+        "codedb_context" => key == "task" || key == "max_tokens" || key == "semantic",
+        "codedb_explain" => key == "name",
+        "codedb_callpath" => key == "from" || key == "to" || key == "from_path" || key == "to_path" || key == "max_hops",
+        "codedb_list_dir" => key == "path",
+        "codedb_status" => false,
+        "codedb_search" => key == "query" || key == "max_results" || key == "offset" || key == "paths_only",
+        "codedb_symbol" => key == "name" || key == "max_results" || key == "body",
+        "codedb_callers" => key == "name" || key == "max_results",
+        "codedb_outline" => key == "path" || key == "compact" || key == "skeleton",
+        "codedb_read" => key == "path" || key == "line_start" || key == "line_end" || key == "compact",
+        _ => false,
+    }
+}
+
+priv fn cd_value_str(cursor: std.json.Cursor) -> str fails { CodeDbError } {
+    cursor.as_str() catch { std.json.Bad { .. } => fail .InvalidRequest }
+}
+
+priv fn cd_value_u64(cursor: std.json.Cursor) -> u64 fails { CodeDbError } {
+    cursor.as_u64() catch { std.json.Bad { .. } => fail .InvalidRequest }
+}
+
+priv fn cd_value_bool(cursor: std.json.Cursor) -> bool fails { CodeDbError } {
+    cursor.as_bool() catch { std.json.Bad { .. } => fail .InvalidRequest }
+}
+
+priv fn cd_range(value: u64, lo: u64, hi: u64) -> bool {
+    value >= lo && value <= hi
+}
+
+priv fn cd_parse(
+    name: str,
+    args_json: str,
+    allow_project: bool,
+    require_project: bool,
+) -> CdParsed fails { CodeDbError } {
+    let wire = wire_name(name.clone()) ?? fail .InvalidRequest
+    if args_json.len() > CODEDB_MAX_ARGS_BYTES { fail .InvalidRequest }
+    let cursor: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(args_json.clone()))
+    let kind = cursor.kind() catch { std.json.Bad { .. } => fail .InvalidRequest }
+    if kind != .Object { fail .InvalidRequest }
+    let seen: Vec<str> = []
+    let paths: Vec<str> = []
+    let project: Option<str> = .None
+    let line_start: Option<u64> = .None
+    let line_end: Option<u64> = .None
+    let args_text = "{"
+    let first = true
+    let it: std.json.Cursor = cursor
+    loop {
+        let next = it.next_field() catch { std.json.Bad { .. } => fail .InvalidRequest }
+        let field = match next {
+            .Some(value) => value,
+            .None => break,
+        }
+        let key = std.text.from_utf8_slice(field.key_raw) catch { std.Malformed { .. } => fail .InvalidRequest }
+        if key.contains("\\") || key.contains("\0") { fail .InvalidRequest }
+        if seen.contains(key.clone()) { fail .InvalidRequest }
+        if key == "project" {
+            if !allow_project { fail .InvalidRequest }
+            let value = cd_value_str(field.value)?
+            if value.is_empty() || value.len() > 1024u64 || value.contains("\0") { fail .InvalidRequest }
+            project = .Some(value)
+            seen.push(key)
+            continue
+        }
+        if !cd_field_allowed(wire, key) { fail .InvalidRequest }
+        seen.push(key.clone())
+        if key == "path" || key == "from_path" || key == "to_path" {
+            let value = cd_value_str(field.value)?
+            let directory = wire == "codedb_list_dir" && key == "path"
+            if !cd_allowed_path(value.clone(), directory) { fail .InvalidRequest }
+            paths.push(value)
+        } else if key == "semantic" {
+            let value = cd_value_str(field.value)?
+            if value != "local" { fail .InvalidRequest }
+            continue
+        } else if key == "task" {
+            let value = cd_value_str(field.value)?
+            if !cd_text_ok(value, 3u64, 1024u64) { fail .InvalidRequest }
+        } else if key == "query" {
+            let value = cd_value_str(field.value)?
+            if !cd_text_ok(value, 1u64, 512u64) { fail .InvalidRequest }
+        } else if key == "from" || key == "to" || key == "name" {
+            let value = cd_value_str(field.value)?
+            if !cd_text_ok(value, 1u64, 256u64) { fail .InvalidRequest }
+        } else if key == "max_tokens" {
+            let value = cd_value_u64(field.value)?
+            if !cd_range(value, 256u64, 8192u64) { fail .InvalidRequest }
+        } else if key == "max_results" {
+            let value = cd_value_u64(field.value)?
+            if !cd_range(value, 1u64, 50u64) { fail .InvalidRequest }
+        } else if key == "max_hops" {
+            let value = cd_value_u64(field.value)?
+            if !cd_range(value, 1u64, 24u64) { fail .InvalidRequest }
+        } else if key == "offset" {
+            let value = cd_value_u64(field.value)?
+            if !cd_range(value, 0u64, 10000u64) { fail .InvalidRequest }
+        } else if key == "line_start" || key == "line_end" {
+            let value = cd_value_u64(field.value)?
+            if !cd_range(value, 1u64, 2_000_000u64) { fail .InvalidRequest }
+            if key == "line_start" { line_start = .Some(value) } else { line_end = .Some(value) }
+        } else if key == "compact" || key == "skeleton" || key == "body" || key == "paths_only" {
+            let _ = cd_value_bool(field.value)?
+        } else {
+            fail .InvalidRequest
+        }
+        if !first { args_text.push(",") }
+        first = false
+        let raw = field.value.raw() catch { std.json.Bad { .. } => fail .InvalidRequest }
+        let raw_text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail .InvalidRequest }
+        args_text.push("\"${key}\":${raw_text}")
+    }
+    match wire {
+        "codedb_context" => {
+            if !seen.contains("task") { fail .InvalidRequest }
+            if seen.contains("semantic") {
+                // The field was validated as local above and is forced below.
+            }
+            if !first { args_text.push(",") }
+            args_text.push("\"semantic\":\"local\"")
+        },
+        "codedb_explain" | "codedb_symbol" | "codedb_callers" => {
+            if !seen.contains("name") { fail .InvalidRequest }
+        },
+        "codedb_callpath" => {
+            if !seen.contains("from") || !seen.contains("to") { fail .InvalidRequest }
+        },
+        "codedb_outline" | "codedb_read" => {
+            if !seen.contains("path") { fail .InvalidRequest }
+        },
+        "codedb_search" => {
+            if !seen.contains("query") { fail .InvalidRequest }
+        },
+        "codedb_list_dir" | "codedb_status" => (),
+        _ => fail .InvalidRequest,
+    }
+    if wire == "codedb_read" {
+        let start = match line_start { .Some(value) => value, .None => 1u64 }
+        match line_end {
+            .Some(end) => if end < start { fail .InvalidRequest },
+            .None => (),
+        }
+    }
+    if require_project && project is .None { fail .InvalidRequest }
+    args_text.push("}")
+    CdParsed {
+        project: project,
+        wire_name: wire,
+        args_json: args_text,
+        paths: paths,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mount, worktree and pin proof
+// ---------------------------------------------------------------------------------------------
+
+priv struct CdBinding {
+    pub common: str,
+    pub head: str,
+    pub stamp: str,
+    pub worker: bool,
+}
+
+priv fn cd_hex_lower(bytes: [u8; 32]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for byte in bytes {
+        std.text.push_scalar(mut out, digits.byte((byte / 16u8).to_u64()).to_u32())
+        std.text.push_scalar(mut out, digits.byte((byte % 16u8).to_u64()).to_u32())
+    }
+    out
+}
+
+priv fn cd_digest(material: str) -> str {
+    cd_hex_lower(std.hash.blake3(std.bytes.of_str(material)))
+}
+
+priv fn cd_split_path(path: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if !part.is_empty() { parts.push(part.clone()) }
+    }
+    parts
+}
+
+priv fn cd_basename(path: str) -> str {
+    let parts = cd_split_path(path)
+    if parts.is_empty() { return path.clone() }
+    parts[parts.len() - 1u64].clone()
+}
+
+priv fn cd_under(root: str, path: str) -> bool {
+    if path.len() <= root.len() || !path.starts_with(root) { return false }
+    if root.ends_with("/") { return true }
+    path.byte(root.len()) == '/'
+}
+
+priv fn cd_starts(path: str, base: str) -> bool {
+    if path == base { return true }
+    cd_under(base, path)
+}
+
+priv fn cd_safe_directory(path: str) -> bool needs { std.sys.Fs } {
+    if !std.path.is_abs(path.clone()) { return false }
+    let resolved = std.path.resolve(path.clone()) catch { std.sys.IoError { .. } => return false }
+    if resolved != path { return false }
+    let parts = cd_split_path(path.clone())
+    if parts.is_empty() { return false }
+    let current = "/"
+    let count = parts.len()
+    for index in 0..count {
+        let part = parts[index]
+        if index == 0u64 {
+            current = "/${part}"
+        } else {
+            current = "${current}/${part}"
+        }
+        let stat = std.sys.Fs.lstat(current.clone()) catch { std.sys.IoError { .. } => return false }
+        if stat.kind != .Dir { return false }
+        let private = (stat.mode & 0o022) == 0
+        let sticky_ancestor = index + 1u64 < count && (stat.mode & 0o1000) != 0
+        if !private && !sticky_ancestor { return false }
+    }
+    true
+}
+
+priv fn cd_optional_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { CodeDbError } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(stat) => .Some(stat),
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => .None,
+        .Err(_) => fail .Forbidden,
+    }
+}
+
+priv fn cd_required_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { CodeDbError } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(stat) => stat,
+        .Err(_) => fail .Forbidden,
+    }
+}
+
+priv fn cd_read_line(path: str) -> Option<str> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path.clone()) catch { std.sys.IoError { .. } => return .None }
+    if stat.kind != .File || stat.nlink != 1u64 || stat.len > 8192u64 { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 8192u64) catch { std.sys.IoError { .. } => return .None }
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch { std.Malformed { .. } => return .None }
+    let line = text.clone()
+    if line.ends_with("\n") {
+        line = line[0..line.len() - 1u64].clone()
+    }
+    if line.is_empty() || line.contains("\n") || line.contains("\r") || line.contains("\0") {
+        return .None
+    }
+    .Some(line)
+}
+
+priv fn cd_stat_key(stat: std.sys.Stat) -> str {
+    "${stat.dev}:${stat.inode}:${stat.inode_hi}:${stat.mode}:${stat.len}"
+}
+
+priv fn cd_join_raw(tree: str, raw: str) -> str {
+    if std.path.is_abs(raw.clone()) {
+        raw
+    } else {
+        std.path.join(tree, raw)
+    }
+}
+
+priv fn cd_full_oid(value: str) -> bool {
+    let n = value.len()
+    if n != 40u64 && n != 64u64 { return false }
+    for index in 0..n {
+        let byte = value.byte(index)
+        let digit = byte >= 48u8 && byte <= 57u8
+        let lower = byte >= 97u8 && byte <= 102u8
+        let upper = byte >= 65u8 && byte <= 70u8
+        if !digit && !lower && !upper { return false }
+    }
+    true
+}
+
+priv fn cd_uuid4(text: str) -> bool {
+    if text.len() != 36u64 { return false }
+    let parsed = std.Uuid.parse(text.clone()) ?? return false
+    if std.Uuid.version(parsed) != 4 { return false }
+    let variant = text.byte(19u64)
+    if variant != 56u8 && variant != 57u8 && variant != 65u8 && variant != 66u8 && variant != 97u8 && variant != 98u8 { return false }
+    std.Uuid.text(parsed) == text
+}
+
+priv fn cd_worker_parts(path: str) -> Option<(str, str)> {
+    let parts = cd_split_path(path)
+    let n = parts.len()
+    if n < 4u64 { return .None }
+    if parts[n - 4u64] != "missions" || parts[n - 2u64] != "workers" { return .None }
+    .Some((parts[n - 3u64].clone(), parts[n - 1u64].clone()))
+}
+
+priv fn cd_worker_binding(
+    project_id: str,
+    tree: str,
+    mission_id: str,
+    attempt_id: str,
+) -> CdBinding needs { std.sys.Fs } fails { CodeDbError } {
+    if !cd_uuid4(mission_id.clone()) || !cd_uuid4(attempt_id.clone())
+    {
+        fail .Forbidden
+    }
+    let marker = std.path.join(tree.clone(), ".git")
+    let marker_stat = cd_required_stat(marker.clone())?
+    if marker_stat.kind != .File || marker_stat.nlink != 1u64 || marker_stat.len > 8192u64 {
+        fail .Forbidden
+    }
+    let link = cd_read_line(marker.clone()) ?? fail .Forbidden
+    if !link.starts_with("gitdir: ") { fail .Forbidden }
+    let raw = link[8u64..link.len()].clone()
+    if raw.is_empty() { fail .Forbidden }
+    let declared = cd_join_raw(tree.clone(), raw.clone())
+    let admin = std.path.resolve(declared.clone()) catch { _ => fail .Forbidden }
+    if std.path.is_abs(raw.clone()) && declared != admin { fail .Forbidden }
+    if !cd_safe_directory(admin.clone()) || !cd_safe_directory(tree.clone()) { fail .Forbidden }
+    let worktrees = std.path.parent(admin.clone()) catch { _ => fail .Forbidden }
+    let common = std.path.parent(worktrees.clone()) catch { _ => fail .Forbidden }
+    if cd_basename(worktrees.clone()) != "worktrees" { fail .Forbidden }
+    if !cd_safe_directory(common.clone()) { fail .Forbidden }
+    if cd_starts(common.clone(), tree.clone()) || cd_starts(tree.clone(), common.clone()) {
+        fail .Forbidden
+    }
+    let back_line = cd_read_line(std.path.join(admin.clone(), "gitdir")) ?? fail .Forbidden
+    let back_target = std.path.resolve(cd_join_raw(admin.clone(), back_line)) catch { _ => fail .Forbidden }
+    if back_target != marker { fail .Forbidden }
+    let common_line = cd_read_line(std.path.join(admin.clone(), "commondir")) ?? fail .Forbidden
+    let common_target = std.path.resolve(cd_join_raw(admin.clone(), common_line)) catch { _ => fail .Forbidden }
+    if common_target != common { fail .Forbidden }
+    let head = cd_read_line(std.path.join(admin.clone(), "HEAD")) ?? fail .Forbidden
+    let expected = "ref: refs/heads/sakti/w/${mission_id}/${attempt_id}"
+    if head != expected { fail .Forbidden }
+    let marker_key = match cd_optional_stat(marker.clone())? {
+        .Some(stat) => cd_stat_key(stat),
+        .None => fail .Forbidden,
+    }
+    let back_key = match cd_optional_stat(std.path.join(admin.clone(), "gitdir"))? {
+        .Some(stat) => cd_stat_key(stat),
+        .None => fail .Forbidden,
+    }
+    let tree_stat = cd_required_stat(tree.clone())?
+    let admin_stat = cd_required_stat(admin.clone())?
+    let common_stat = cd_required_stat(common.clone())?
+    let material = "worker|${project_id}|${mission_id}|${attempt_id}|${tree}|${admin}|${common}|${cd_stat_key(tree_stat)}|${cd_stat_key(admin_stat)}|${cd_stat_key(common_stat)}|${marker_key}|${back_key}|${head}"
+    CdBinding {
+        common: common,
+        head: head,
+        stamp: cd_digest(material),
+        worker: true,
+    }
+}
+
+priv fn cd_checkout_binding(
+    project_id: str,
+    tree: str,
+    pin: Option<str>,
+) -> CdBinding needs { std.sys.Fs } fails { CodeDbError } {
+    match pin {
+        .Some(commit) => if !cd_full_oid(commit) { fail .Forbidden },
+        .None => (),
+    }
+    if !cd_safe_directory(tree.clone()) { fail .Forbidden }
+    let marker = std.path.join(tree.clone(), ".git")
+    let objects = std.path.join(tree.clone(), "objects")
+    let bare_pin = match pin { .Some(_) => cd_safe_directory(objects.clone()), .None => false }
+    let marker_path = marker.clone()
+    let admin: str = tree.clone()
+    let common: str = tree.clone()
+    if bare_pin {
+        marker_path = objects
+        admin = tree.clone()
+        common = tree.clone()
+    } else if cd_safe_directory(marker.clone()) {
+        admin = marker.clone()
+        common = marker.clone()
+    } else {
+        let link = cd_read_line(marker.clone()) ?? fail .Forbidden
+        if !link.starts_with("gitdir: ") { fail .Forbidden }
+        let raw = link[8u64..link.len()].clone()
+        if raw.is_empty() { fail .Forbidden }
+        let declared = cd_join_raw(tree.clone(), raw.clone())
+        let resolved_admin = std.path.resolve(declared.clone()) catch { _ => fail .Forbidden }
+        if std.path.is_abs(raw.clone()) && declared != resolved_admin { fail .Forbidden }
+        if !cd_safe_directory(resolved_admin.clone()) { fail .Forbidden }
+        admin = resolved_admin
+        let commondir_path = std.path.join(admin.clone(), "commondir")
+        let commondir_stat = cd_optional_stat(commondir_path.clone())?
+        match commondir_stat {
+            .Some(_) => {
+                let line = cd_read_line(commondir_path) ?? fail .Forbidden
+                common = std.path.resolve(cd_join_raw(admin.clone(), line)) catch { _ => fail .Forbidden }
+            },
+            .None => common = admin.clone(),
+        }
+    }
+    if !cd_safe_directory(common.clone()) { fail .Forbidden }
+    let pinned = match pin { .Some(commit) => commit.clone(), .None => "" }
+    if pin is .Some(_) {
+        match cd_optional_stat(std.path.join(common.clone(), "objects/info/alternates"))? {
+            .Some(_) => fail .Forbidden,
+            .None => (),
+        }
+    }
+    let tree_stat = cd_required_stat(tree.clone())?
+    let marker_stat = cd_required_stat(marker_path.clone())?
+    let admin_stat = cd_required_stat(admin.clone())?
+    let common_stat = cd_required_stat(common.clone())?
+    let material = "checkout|${project_id}|${pinned}|${tree}|${marker_path}|${admin}|${common}|${cd_stat_key(tree_stat)}|${cd_stat_key(marker_stat)}|${cd_stat_key(admin_stat)}|${cd_stat_key(common_stat)}"
+    CdBinding {
+        common: common,
+        head: pinned,
+        stamp: cd_digest(material),
+        worker: false,
+    }
+}
+
+priv fn cd_current_binding(
+    project_id: str,
+    tree: str,
+    pin: Option<str>,
+) -> CdBinding needs { std.sys.Fs } fails { CodeDbError } {
+    if !cd_safe_directory(tree.clone()) { fail .Forbidden }
+    match cd_worker_parts(tree.clone()) {
+        .Some(parts) => {
+            let (mission_id, attempt_id) = parts
+            match pin {
+                .Some(_) => fail .Forbidden,
+                .None => (),
+            }
+            cd_worker_binding(project_id, tree, mission_id, attempt_id)?
+        },
+        .None => cd_checkout_binding(project_id, tree, pin)?,
+    }
+}
+
+/// Verify the Host-issued grant and derive the exact worktree/pin binding the backend may use.
+pub fn prove(
+    scope: RunScope,
+    project_id: str,
+    grant: CodeDbGrant,
+) -> CodeDbProof needs { std.sys.Fs } fails { CodeDbError } {
+    if project_id.is_empty() || grant.mount.project_id.is_empty() || grant.mount.project_id != project_id {
+        fail .UnknownProject
+    }
+    if grant.mount.worktree_root.is_empty() { fail .Forbidden }
+    let root = std.path.resolve(grant.mount.worktree_root.clone()) catch { _ => fail .Forbidden }
+    if root != grant.mount.worktree_root { fail .Forbidden }
+    match cd_worker_parts(root.clone()) {
+        .Some(parts) => {
+            let (mission_id, attempt_id) = parts
+            if mission_id != scope.mission_id || attempt_id != scope.attempt_id { fail .Forbidden }
+        },
+        .None => (),
+    }
+    let binding = cd_current_binding(project_id.clone(), root.clone(), grant.pinned_commit.clone())?
+    CodeDbProof {
+        project_id: project_id.clone(),
+        worktree_root: root,
+        common_dir: binding.common,
+        head: binding.head,
+        pinned_commit: grant.pinned_commit.clone(),
+        stamp: binding.stamp,
+        worker: binding.worker,
+    }
+}
+
+/// Recheck the mount/pin binding after a backend call. A changed checkout, marker, HEAD,
+/// shared Git directory or Project pin is stale and its answer must not be released.
+pub fn verify_proof(proof: CodeDbProof) -> () needs { std.sys.Fs } fails { CodeDbError } {
+    let current = cd_current_binding(proof.project_id.clone(), proof.worktree_root.clone(), proof.pinned_commit.clone()) catch {
+        _ => fail .Stale,
+    }
+    if current.common != proof.common_dir
+        || current.head != proof.head
+        || current.stamp != proof.stamp
+        || current.worker != proof.worker
+    {
+        fail .Stale
+    }
+    match cd_worker_parts(proof.worktree_root.clone()) {
+        .Some(parts) => {
+            let (mission_id, attempt_id) = parts
+            if !cd_uuid4(mission_id.clone()) || !cd_uuid4(attempt_id.clone())
+            {
+                fail .Stale
+            }
+        },
+        .None => (),
+    }
+    ()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scoped execution
+// ---------------------------------------------------------------------------------------------
+
+priv fn cd_check_path(root: str, raw: str, directory: bool) -> () needs { std.sys.Fs } fails { CodeDbError } {
+    if raw == "." {
+        if directory { return () }
+        fail .Forbidden
+    }
+    if !cd_allowed_path(raw.clone(), directory) { fail .InvalidRequest }
+    let parts = raw.split("/")
+    let current = root.clone()
+    let count = parts.len()
+    for index in 0..count {
+        current = std.path.join(current, parts[index].clone())
+        let stat = std.sys.Fs.lstat(current.clone()) catch { _ => fail .Forbidden }
+        if stat.kind == .Symlink { fail .Forbidden }
+        if index + 1u64 < count && stat.kind != .Dir { fail .Forbidden }
+        if index + 1u64 == count {
+            if directory {
+                if stat.kind != .Dir { fail .Forbidden }
+            } else if stat.kind != .File {
+                fail .Forbidden
+            }
+        }
+    }
+    ()
+}
+
+priv fn cd_invoke(
+    scope: RunScope,
+    project_id: str,
+    parsed: CdParsed,
+) -> str needs { CodeDbAccess, CodeDbBackend, std.sys.Fs } fails { CodeDbError } {
+    let grant = CodeDbAccess.grant(scope, project_id.clone())?
+    let proof = prove(scope, project_id, grant)?
+    let directory = parsed.wire_name == "codedb_list_dir"
+    for path in parsed.paths.view_of() {
+        cd_check_path(proof.worktree_root, path, directory)?
+    }
+    let query = CodeDbQuery {
+        project_id: proof.project_id.clone(),
+        worktree_root: proof.worktree_root.clone(),
+        common_dir: proof.common_dir.clone(),
+        head: proof.head.clone(),
+        pinned_commit: proof.pinned_commit.clone(),
+        stamp: proof.stamp.clone(),
+        operation: parsed.wire_name.clone(),
+        args_json: parsed.args_json.clone(),
+    }
+    let result = CodeDbBackend.query(query)?
+    verify_proof(proof)?
+    result
+}
+
+/// Execute one validated CodeDB request for an explicit granted Project. `args_json` contains
+/// only operation arguments; a `project` member is refused here and accepted only by [[tool]].
+pub fn execute(
+    scope: RunScope,
+    project_id: str,
+    name: str,
+    args_json: str,
+) -> str needs { CodeDbAccess, CodeDbBackend, std.sys.Fs } fails { CodeDbError } {
+    let parsed = cd_parse(name, args_json, false, false)?
+    cd_invoke(scope, project_id, parsed)?
+}
+
+priv fn cd_tool_result(
+    scope: RunScope,
+    call: ToolCall,
+) -> str needs { CodeDbAccess, CodeDbBackend, std.sys.Fs } fails { CodeDbError } {
+    let parsed = cd_parse(call.name.clone(), call.args_json.clone(), true, true)?
+    let project_id = match parsed.project.clone() {
+        .Some(value) => value,
+        .None => fail .InvalidRequest,
+    }
+    cd_invoke(scope, project_id, parsed)?
+}
+
+/// Dispatch one Code Mode `codedb.*` tool call. The Project selector is read from the call
+/// arguments and removed before the backend sees the request.
+pub fn tool(
+    scope: RunScope,
+    call: ToolCall,
+) -> ToolReply needs { CodeDbAccess, CodeDbBackend, std.sys.Fs } {
+    match try cd_tool_result(scope, call) {
+        .Ok(text) => ToolReply { ok: true, result_json: text },
+        .Err(error) => ToolReply {
+            ok: false,
+            result_json: "{\"code\":${std.json.encode(error_code(error))}}",
+        },
+    }
+}

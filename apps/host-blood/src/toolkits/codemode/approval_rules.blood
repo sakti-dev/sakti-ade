@@ -1,0 +1,12 @@
+namespace host_blood.toolkits.codemode
+
+/// Indicates whether a mode change reduces the active turn's authority.
+pub fn approval_mode_narrows(
+    previous: host_blood.missions.delivery.PermissionMode,
+    next: host_blood.missions.delivery.PermissionMode,
+) -> bool {
+    match (previous, next) {
+        (.FullAccess, .AskForApproval) | (.FullAccess, .AcceptEdits) | (.AcceptEdits, .AskForApproval) => true,
+        _ => false,
+    }
+}

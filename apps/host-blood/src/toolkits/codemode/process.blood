@@ -2,14 +2,20 @@ namespace host_blood.toolkits.codemode
 
 pub layer ProcessRuntime(program: str): Runtime needs { ToolDispatcher, Cancellation, std.sys.Process, std.sys.Clock } {
     fn execute(script: Script) -> Outcome fails { RuntimeError } {
-        if script.code.len() > 65536 || script.timeout_ms == 0 || script.timeout_ms > DEFAULT_TIMEOUT_MS { fail .InvalidFrame }
-        let child = std.sys.spawn_io(std.sys.command(program), std.sys.SpawnOptions {
-            stdin: .Pipe, stdout: .Capture, stderr: .Null,
-            own_group: true, reset_sigpipe: true, detached: false,
-        }) ?? fail RuntimeError.Unavailable
-        defer std.sys.IoChild.abort(move child)
-        exchange(mut child, script)?
+        execute_process(program, script)?
     }
+}
+
+pub fn execute_process(program: str, script: Script) -> Outcome needs {
+    ToolDispatcher, Cancellation, std.sys.Process, std.sys.Clock,
+} fails { RuntimeError } {
+    if script.code.len() > 65536 || script.timeout_ms == 0 || script.timeout_ms > DEFAULT_TIMEOUT_MS { fail .InvalidFrame }
+    let child = std.sys.spawn_io(std.sys.command(program), std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null,
+        own_group: true, reset_sigpipe: true, detached: false,
+    }) ?? fail RuntimeError.Unavailable
+    defer std.sys.IoChild.abort(move child)
+    exchange(mut child, script)?
 }
 
 priv fn send_frame(mut child: std.sys.IoChild, frame: str) fails { RuntimeError } {

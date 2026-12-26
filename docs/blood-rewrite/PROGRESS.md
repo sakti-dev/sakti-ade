@@ -1003,3 +1003,43 @@ in-place starter. The parent owns the integrated E2E.
   and the rebuilt shared library passed both Toolkit Iroh and
   Code Mode artifact acceptance. Hashline reads, full Rust regex
   behavior and the remaining role bindings stay in the port map.
+
+## Toolkit runtime and persistence
+
+- The [wave briefs](briefs/toolkit-runtime/README.md) start from
+  Toolkit commit `f3c59d10`. Four Pi DeepSeek lanes are dispatched
+  for approvals, overflow publication, scoped Bash and CodeDB.
+- Forge-backed `ba.py --rustc` emitted one approval mode predicate
+  with zero blocked functions and diagnostics. The generated
+  package and in-place predicate passed `blood check`.
+- The scoped Bash lane reports five focused tests in an isolated
+  package. Live launch remains open pending descriptor-pinned mounts,
+  link preflight and approval integration. The current implementation
+  uses path binds and does not yet implement saved Bash output.
+- The overflow lane reports four focused publication tests. Full Access
+  Worker Code Mode now stages successful oversized results in a
+  receipt transaction and returns the artifact ID. The isolated Toolkit
+  E2E passed. A fake ACP Worker published a 48,002-byte JSON result,
+  and the Iroh reader returned its exact tail after restart. The
+  persisted receipt matched the Worker Mission and attempt.
+- The combined Bash and overflow tests passed all nine cases. At that
+  point the shared native build was blocked by an in-progress CodeDB
+  syntax error, so overflow E2E ran against an isolated build.
+- The Code Mode decision route and lease retirement are wired into
+  Iroh. Forge passed all 14 Host migration tests, and Blood passed
+  `blood check` and all five focused approval service tests. The
+  `toolkit_approvals.py` scenario used the migrated Rust schema with
+  disposable seeded receipts and verified approval, conflicting replay,
+  and pending lease retirement after restart. Live ticket creation,
+  session grants and permission mode changes still need runtime wiring.
+- CodeDB now has a closed operation registry, discovery metadata,
+  bounded local-only arguments, grant and Git pin checks, and a backend
+  interface. Its eight focused tests cover dispatch with a fake backend,
+  pinned and live Worktrees, stale scope, foreign Projects and the
+  unindexed response. The real scanner and its role bindings remain open.
+- The integrated revision passed `fmt-check`, `build-host`, `blood check`
+  and all 558 Blood tests. The rebuilt library passed `toolkit_approvals.py`,
+  `toolkit_artifacts.py` and `plan_to_delivery.py --toolkits` over Iroh.
+  Approval decisions preserved an inherited Rust receipt. Overflow
+  publication rechecks Worker cancellation and generation under the
+  write lock, and the Toolkit scenario verified the artifact after restart.

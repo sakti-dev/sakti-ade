@@ -1,0 +1,307 @@
+namespace host_blood
+
+// Wire tests for POST /v1/codemode/approvals/{approval_id} over a disposable
+// migrated database carrying the shared Rust receipt tables.
+
+priv const CW_SHARED_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS codemode_runs (
+    script_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL CHECK(scope IN ('plan','onboarding','specify','worker','verify','subagent')),
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK(ordinal >= 1),
+    code TEXT NOT NULL,
+    line_count INTEGER NOT NULL CHECK(line_count >= 0),
+    status TEXT NOT NULL CHECK(status IN ('running','completed','failed','timed_out','stalled','aborted','interrupted')),
+    console_output TEXT,
+    return_preview TEXT,
+    error_message TEXT,
+    error_line INTEGER CHECK(error_line IS NULL OR error_line >= 1),
+    paused_line INTEGER CHECK(paused_line IS NULL OR paused_line >= 1),
+    overflow_artifact_id TEXT,
+    started_ms INTEGER NOT NULL CHECK(started_ms >= 0),
+    ended_ms INTEGER CHECK(ended_ms IS NULL OR ended_ms >= started_ms)
+) STRICT;
+CREATE TABLE IF NOT EXISTS codemode_pending_approvals (
+    approval_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL CHECK(scope IN ('plan','onboarding','specify','worker','verify','subagent')),
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    script_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    project TEXT,
+    command TEXT,
+    cwd TEXT,
+    path TEXT,
+    diff_preview TEXT,
+    paused_line INTEGER CHECK(paused_line IS NULL OR paused_line >= 1),
+    current_mode TEXT,
+    can_switch_mode INTEGER NOT NULL CHECK(can_switch_mode IN (0,1)),
+    status TEXT NOT NULL CHECK(status IN ('pending','approved','denied','mode_switched','interrupted')),
+    decision_note TEXT,
+    switched_mode TEXT,
+    created_ms INTEGER NOT NULL CHECK(created_ms >= 0),
+    resolved_ms INTEGER CHECK(resolved_ms IS NULL OR resolved_ms >= created_ms)
+) STRICT;
+CREATE TABLE IF NOT EXISTS conversation_tool_calls (
+    scope TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 1 AND 65),
+    name TEXT NOT NULL DEFAULT 'bash',
+    started_ms INTEGER NOT NULL DEFAULT 1,
+    ended_ms INTEGER,
+    failed INTEGER,
+    kind TEXT,
+    path TEXT,
+    parent_script_id TEXT,
+    project TEXT,
+    target_summary TEXT,
+    detail_preview TEXT,
+    duration_ms INTEGER,
+    parallel_group TEXT,
+    pending_approval INTEGER CHECK(pending_approval IS NULL OR pending_approval IN (0,1)),
+    PRIMARY KEY(scope,turn_id,ordinal)
+) STRICT;
+"""
+
+priv fn cw_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn cw_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn cw_seed_run(
+    path: str,
+    script_id: str,
+    turn_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    cw_exec_params(
+        path,
+        "INSERT INTO codemode_runs(script_id,scope,conversation_id,turn_id,ordinal,code,line_count,status,started_ms)
+         VALUES(?,'worker','chat',?,1,'',0,'running',1)",
+        [
+            bsqlite.OwnedVal.text(script_id),
+            bsqlite.OwnedVal.text(turn_id),
+        ],
+    )?
+    cw_exec_params(
+        path,
+        "INSERT INTO conversation_tool_calls(scope,turn_id,ordinal,name,started_ms,parent_script_id,pending_approval)
+         VALUES('worker',?,1,'bash',1,?,NULL)",
+        [
+            bsqlite.OwnedVal.text(turn_id),
+            bsqlite.OwnedVal.text(script_id),
+        ],
+    )?
+}
+
+priv fn cw_request(method: str, path: str, body_json: str) -> Vec<u8> {
+    let quoted_method = std.json.encode(method)
+    let quoted_path = std.json.encode(path)
+    let text = "{\"method\":${quoted_method},\"path\":${quoted_path},\"body\":${body_json}}"
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    bytes
+}
+
+priv fn cw_lease(lease_id: str, script_id: str, turn_id: str) -> host_blood.toolkits.codemode.ApprovalLease {
+    host_blood.toolkits.codemode.ApprovalLease {
+        lease_id: lease_id.clone(),
+        scope: host_blood.toolkits.codemode.ConversationScope.Worker,
+        conversation_id: "chat",
+        turn_id: turn_id.clone(),
+        script_id: script_id.clone(),
+        mission_id: "mission-1",
+        mode: host_blood.missions.delivery.PermissionMode.AskForApproval,
+        can_switch_mode: true,
+        session_id: .Some("native-wire"),
+        session_target: .Some("bash:echo ok"),
+    }
+}
+
+priv fn cw_action(command: str) -> host_blood.toolkits.codemode.ApprovalAction {
+    host_blood.toolkits.codemode.ApprovalAction {
+        tool: "bash",
+        normalized_json: "{\"command\":\"${command}\"}",
+    }
+}
+
+priv fn cw_ticket(lease_id: str, action: host_blood.toolkits.codemode.ApprovalAction) -> host_blood.toolkits.codemode.ApprovalTicket {
+    host_blood.toolkits.codemode.ApprovalTicket {
+        lease_id: lease_id.clone(),
+        action: action.clone(),
+        ordinal: 1u32,
+        title: "Allow bash?",
+        summary: "One bash call under ask_for_approval",
+        project: .None,
+        command: .Some("echo ok"),
+        cwd: .Some("/workspace/api"),
+        path: .None,
+        diff_preview: .None,
+        paused_line: .Some(1u32),
+    }
+}
+
+priv fn cw_dispatch(method: str, path: str, body_json: str) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock,
+} {
+    let bytes = cw_request(method, path, body_json)
+    codemode_approval_dispatch(bytes.view_of())
+}
+
+priv fn cw_reply(method: str, path: str, body_json: str) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock,
+} {
+    cw_dispatch(method, path, body_json) ?? assert false
+}
+
+test "approval route persists approve and deny decisions with strict input" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let temp = std.test.TempDir.with_prefix("codemode-approval-wire")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = std.path.join(temp.path(), "data")
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        let path = std.path.join(root, "host.sqlite3")
+        std.sys.write_text(path, "")?
+        cw_exec(path, CW_SHARED_SCHEMA)?
+        let marker = std.path.join(root, "marker.txt")
+        std.sys.write_text(marker, "unchanged")?
+        std.sys.Env.Test.set("SAKTI_BLOOD_DATA_DIR", root)
+        defer std.sys.Env.Test.unset("SAKTI_BLOOD_DATA_DIR")
+
+        cw_seed_run(path, "script-w1", "turn-w1")?
+        let lease1 = cw_lease("lease-w1", "script-w1", "turn-w1")
+        assert host_blood.toolkits.codemode.open_approval_lease(path, lease1)?
+        let action1 = cw_action("echo ok")
+        let card1 = host_blood.toolkits.codemode.stage_approval(
+            path,
+            cw_ticket("lease-w1", action1),
+        )?
+        let path1 = "/v1/codemode/approvals/${card1.approval_id}"
+        let expected_ok = iroh_reply(200, host_blood.toolkits.codemode.ApprovalDecisionResponse {
+            approval_id: card1.approval_id.clone(),
+            status: host_blood.toolkits.codemode.ApprovalStatus.Approved,
+        })
+        assert cw_reply("POST", path1, "{\"decision\":\"approve_once\"}") == expected_ok
+        assert cw_reply("POST", path1, "{\"decision\":\"deny\"}") == iroh_error(409, "conflict")
+        assert std.sys.Fs.read_text(marker)? == "unchanged"
+
+        // Strict allow/deny input.
+        cw_seed_run(path, "script-w2", "turn-w2")?
+        assert host_blood.toolkits.codemode.open_approval_lease(
+            path, cw_lease("lease-w2", "script-w2", "turn-w2"),
+        )?
+        let card2 = host_blood.toolkits.codemode.stage_approval(
+            path, cw_ticket("lease-w2", cw_action("echo deny")),
+        )?
+        let path2 = "/v1/codemode/approvals/${card2.approval_id}"
+        assert cw_reply("POST", path2, "{\"decision\":\"deny\",\"note\":\"not this file\"}") == iroh_reply(200, host_blood.toolkits.codemode.ApprovalDecisionResponse {
+            approval_id: card2.approval_id.clone(),
+            status: host_blood.toolkits.codemode.ApprovalStatus.Denied,
+        })
+        assert cw_reply("POST", path2, "{\"decision\":\"deny\",\"extra\":true}") == iroh_error(400, "invalid_request")
+        assert cw_reply("POST", path2, "{\"decision\":\"approve_once\",\"note\":\"no\"}") == iroh_error(400, "invalid_request")
+        assert cw_reply("POST", path2, "{\"decision\":\"deny\",\"mode\":\"full_access\"}") == iroh_error(400, "invalid_request")
+        assert cw_reply("POST", path2, "{\"decision\":\"maybe\"}") == iroh_error(400, "invalid_request")
+        assert cw_reply("POST", path2, "{\"decision\":\"deny\",\"decision\":\"deny\"}") == iroh_error(400, "invalid_request")
+
+        cw_seed_run(path, "script-w3", "turn-w3")?
+        assert host_blood.toolkits.codemode.open_approval_lease(
+            path, cw_lease("lease-w3", "script-w3", "turn-w3"),
+        )?
+        let card3 = host_blood.toolkits.codemode.stage_approval(
+            path, cw_ticket("lease-w3", cw_action("echo long")),
+        )?
+        let path3 = "/v1/codemode/approvals/${card3.approval_id}"
+        let long_note = ""
+        for _ in 0..4097u64 {
+            long_note.push("a")
+        }
+        let long_body = "{\"decision\":\"deny\",\"note\":\"${long_note}\"}"
+        assert cw_reply("POST", path3, long_body) == iroh_error(400, "invalid_request")
+        assert cw_reply("POST", path3, "{\"decision\":\"approve_for_session\"}") == iroh_reply(200, host_blood.toolkits.codemode.ApprovalDecisionResponse {
+            approval_id: card3.approval_id.clone(),
+            status: host_blood.toolkits.codemode.ApprovalStatus.ApprovedForSession,
+        })
+
+        let bad_id = cw_dispatch("POST", "/v1/codemode/approvals/not-a-uuid", "{\"decision\":\"deny\"}") ?? assert false
+        assert bad_id == iroh_error(400, "invalid_request")
+        let missing_id = cw_dispatch("POST", "/v1/codemode/approvals/99999999-9999-4999-8999-999999999999", "{\"decision\":\"deny\"}") ?? assert false
+        assert missing_id == iroh_error(404, "approval_not_found")
+        assert cw_reply("GET", path1, "{\"decision\":\"deny\"}") == iroh_error(405, "method_not_allowed")
+        assert cw_dispatch("POST", "/v1/codemode/approvals", "{\"decision\":\"deny\"}") is .None
+    }
+}
+
+test "approval route refuses stale leases and closed turns, and reports unavailable storage" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let temp = std.test.TempDir.with_prefix("codemode-approval-wire-stale")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = std.path.join(temp.path(), "data")
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        let path = std.path.join(root, "host.sqlite3")
+        std.sys.write_text(path, "")?
+        cw_exec(path, CW_SHARED_SCHEMA)?
+        std.sys.Env.Test.set("SAKTI_BLOOD_DATA_DIR", root)
+        defer std.sys.Env.Test.unset("SAKTI_BLOOD_DATA_DIR")
+
+        cw_seed_run(path, "script-w4", "turn-w4")?
+        assert host_blood.toolkits.codemode.open_approval_lease(
+            path, cw_lease("lease-w4", "script-w4", "turn-w4"),
+        )?
+        let card4 = host_blood.toolkits.codemode.stage_approval(
+            path, cw_ticket("lease-w4", cw_action("echo stale")),
+        )?
+        cw_exec_params(
+            path,
+            "UPDATE codemode_runs SET status='completed',ended_ms=started_ms+1 WHERE script_id='script-w4'",
+            [],
+        )?
+        let path4 = "/v1/codemode/approvals/${card4.approval_id}"
+        assert cw_reply("POST", path4, "{\"decision\":\"approve_once\"}") == iroh_error(409, "conflict")
+        let db = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        let rows = db.query("SELECT status FROM codemode_pending_approvals WHERE approval_id='${card4.approval_id}'")?
+        let .Some(cell) = rows.cell(0, 0) else { assert false }
+        let .Some(status) = cell.as_str() else { assert false }
+        assert status.clone() == "interrupted"
+
+        cw_seed_run(path, "script-w5", "turn-w5")?
+        assert host_blood.toolkits.codemode.open_approval_lease(
+            path, cw_lease("lease-w5", "script-w5", "turn-w5"),
+        )?
+        let card5 = host_blood.toolkits.codemode.stage_approval(
+            path, cw_ticket("lease-w5", cw_action("echo closed")),
+        )?
+        assert host_blood.toolkits.codemode.close_approval_turn(
+            path,
+            host_blood.toolkits.codemode.ConversationScope.Worker,
+            "chat",
+            "turn-w5",
+        )? == 1u64
+        let path5 = "/v1/codemode/approvals/${card5.approval_id}"
+        assert cw_reply("POST", path5, "{\"decision\":\"approve_once\"}") == iroh_error(409, "conflict")
+
+        cw_seed_run(path, "script-w6", "turn-w6")?
+        assert host_blood.toolkits.codemode.open_approval_lease(
+            path, cw_lease("lease-w6", "script-w6", "turn-w6"),
+        )?
+        let card6 = host_blood.toolkits.codemode.stage_approval(
+            path, cw_ticket("lease-w6", cw_action("echo no-store")),
+        )?
+        let path6 = "/v1/codemode/approvals/${card6.approval_id}"
+        std.sys.Env.Test.unset("SAKTI_BLOOD_DATA_DIR")
+        assert cw_reply("POST", path6, "{\"decision\":\"approve_once\"}") == iroh_error(503, "store_unavailable")
+    }
+}

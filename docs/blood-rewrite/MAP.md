@@ -107,9 +107,16 @@ entries record their results at the time of the wave.
     Project/Worktree scope and permission handling.
     Extend scan coverage to hashline reads and Rust-compatible regex,
     and wire pinned Git and scan evidence for the applicable roles.
+    For Bash, verify descriptor-pinned Worktree admission, link
+    preflight, the sanitized read-only Git view, persistent output
+    and filtering before exposing the full shell surface.
+    CodeDB needs its real scoped scanner, index lifecycle, and role
+    dispatch in addition to the request and mount-proof service.
   - [ ] Code Mode approvals, artifacts, assessment and turn
     supervision. Verify allowed, refused, interrupted and replayed
-    operations with fake ACP.
+    operations with fake ACP. Wire live approval waiters, session
+    consent and durable mode changes. Extend overflow publication
+    beyond Full Access Worker results and verify crash cleanup.
   - [ ] Leader and subagent tools, Worker observation, activity and
     snapshots. Include `list_missions`, `get_mission`,
     `orchestration_status`, `message_worker`, `manage_work_slice`,

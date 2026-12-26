@@ -1,0 +1,499 @@
+namespace host_blood.toolkits.codemode
+
+// Scoped CodeDB is verified at the seam a Code Mode tool call reaches: real disposable
+// Projects built with real Git, a fake Host access grant, and a fake backend that records the
+// exact proof it was handed. No fixture stands in for the filesystem or Git linkage.
+
+priv const CD_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const CD_ATTEMPT_A: str = "33333333-3333-4333-8333-333333333333"
+priv const CD_ATTEMPT_B: str = "44444444-4444-4444-8444-444444444444"
+priv const CD_PROJECT_A: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const CD_PROJECT_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const CD_PROJECT_C: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+
+priv fn cd_scope(attempt: str) -> RunScope {
+    RunScope {
+        mission_id: CD_MISSION.clone(),
+        attempt_id: attempt.clone(),
+    }
+}
+
+priv struct CdGrantRow {
+    pub project_id: str,
+    pub mount_project_id: str,
+    pub root: str,
+    pub pin: Option<str>,
+}
+
+priv layer CdAccess.Grants(active: RunScope, rows: Vec<CdGrantRow>): CodeDbAccess {
+    fn grant(scope: RunScope, project_id: str) -> CodeDbGrant fails { CodeDbError } {
+        if scope.mission_id != active.mission_id || scope.attempt_id != active.attempt_id {
+            fail .StaleAttempt
+        }
+        for row in rows.view_of() {
+            if row.project_id == project_id {
+                return CodeDbGrant {
+                    mount: host_blood.toolkits.workspace.Mount {
+                        project_id: row.mount_project_id.clone(),
+                        worktree_root: row.root.clone(),
+                        can_write: false,
+                    },
+                    pinned_commit: row.pin.clone(),
+                }
+            }
+        }
+        fail .UnknownProject
+    }
+}
+
+priv struct CdCall {
+    pub project_id: str,
+    pub worktree_root: str,
+    pub common_dir: str,
+    pub head: str,
+    pub pinned_commit: Option<str>,
+    pub stamp: str,
+    pub operation: str,
+    pub args_json: str,
+}
+
+priv struct CdState {
+    pub calls: Vec<CdCall>,
+    pub tamper_root: str,
+}
+
+priv fn cd_state(tamper_root: str) -> std.sync.Shared<std.sync.Mutex<CdState>> {
+    std.sync.Shared.new_mutex(CdState {
+        calls: [],
+        tamper_root: tamper_root.clone(),
+    })
+}
+
+priv fn cd_calls(cell: std.sync.Shared<std.sync.Mutex<CdState>>) -> Vec<CdCall> {
+    std.sync.Shared.with_mutex(cell) { state => state.calls.clone() }
+}
+
+priv fn cd_clear(cell: std.sync.Shared<std.sync.Mutex<CdState>>) {
+    std.sync.Shared.with_mutex(cell) { mut state => state.calls.clear() }
+}
+
+priv layer CdBackend.Recording(
+    cell: view std.sync.Shared<std.sync.Mutex<CdState>>,
+): CodeDbBackend needs { std.sys.Fs } {
+    fn query(query: CodeDbQuery) -> str fails { CodeDbError } {
+        let project_id = query.project_id.clone()
+        let worktree_root = query.worktree_root.clone()
+        let common_dir = query.common_dir.clone()
+        let head = query.head.clone()
+        let pinned_commit = query.pinned_commit.clone()
+        let stamp = query.stamp.clone()
+        let operation = query.operation.clone()
+        let args_json = query.args_json.clone()
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.calls.push(CdCall {
+                project_id: project_id.clone(),
+                worktree_root: worktree_root.clone(),
+                common_dir: common_dir.clone(),
+                head: head.clone(),
+                pinned_commit: pinned_commit.clone(),
+                stamp: stamp.clone(),
+                operation: operation.clone(),
+                args_json: args_json.clone(),
+            })
+        }
+        let tamper = std.sync.Shared.with_mutex(cell) { state => state.tamper_root.clone() }
+        if !tamper.is_empty() {
+            std.sys.write_text(std.path.join(tamper, ".git"), "tampered binding\n") catch { std.sys.IoError { .. } => fail .Unavailable }
+        }
+        let encoded_project = std.json.encode(project_id.clone())
+        let encoded_root = std.json.encode(worktree_root.clone())
+        let encoded_operation = std.json.encode(operation.clone())
+        "{\"indexed\":true,\"project_id\":${encoded_project},\"worktree_root\":${encoded_root},\"operation\":${encoded_operation},\"args\":${args_json}}"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Disposable Project fixture
+// ---------------------------------------------------------------------------------------------
+
+priv struct CdFixture {
+    pub root: str,
+    pub repo: str,
+    pub data: str,
+    pub work_a: str,
+    pub work_b: str,
+    pub head: str,
+}
+
+priv fn cd_git_identity(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+}
+
+priv fn cd_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    cd_git_identity(mut cmd)
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index].clone())
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn cd_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    cd_git_identity(mut cmd)
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index].clone())
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "failed",
+        std.sys.Nonzero { .. } => return "failed",
+    }
+    let text = out.stdout
+    if text.ends_with("\n") {
+        return text[0..text.len() - 1u64].clone()
+    }
+    text
+}
+
+priv fn cd_write(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, name), text)?
+}
+
+priv fn cd_fixture(tmp: str) -> CdFixture needs { std.sys.Fs, std.sys.Process } fails {
+    std.sys.IoError, std.sys.Nonzero,
+} {
+    let root = std.path.resolve(tmp)?
+    let data = std.path.join(root.clone(), "data")
+    let repo = std.path.join(root.clone(), "repo")
+    std.sys.Fs.make_dir_all(data.clone())?
+    std.sys.Fs.make_dir_all(repo.clone())?
+    cd_git(repo.clone(), ["init", "--quiet", "--initial-branch=main"])?
+    cd_write(repo.clone(), "main.rs", "fn shared() {}\n")?
+    cd_git(repo.clone(), ["add", "-A"])?
+    cd_git(repo.clone(), ["commit", "--quiet", "-m", "seed"])?
+    let head = cd_git_text(repo.clone(), ["rev-parse", "HEAD"])
+    let workers = std.path.join(data.clone(), "missions/${CD_MISSION}/workers")
+    std.sys.Fs.make_dir_all(workers)?
+    let work_a = std.path.join(data.clone(), "missions/${CD_MISSION}/workers/${CD_ATTEMPT_A}")
+    let work_b = std.path.join(data.clone(), "missions/${CD_MISSION}/workers/${CD_ATTEMPT_B}")
+    let branch_a = "sakti/w/${CD_MISSION}/${CD_ATTEMPT_A}"
+    let branch_b = "sakti/w/${CD_MISSION}/${CD_ATTEMPT_B}"
+    cd_git(repo.clone(), ["worktree", "add", "--quiet", "-b", branch_a, work_a.clone()])?
+    cd_write(work_a.clone(), "main.rs", "fn mark_alpha() {}\n")?
+    cd_git(repo.clone(), ["worktree", "add", "--quiet", "-b", branch_b, work_b.clone()])?
+    cd_write(work_b.clone(), "main.rs", "fn mark_beta() {}\n")?
+    CdFixture {
+        root: root,
+        repo: repo,
+        data: data,
+        work_a: work_a,
+        work_b: work_b,
+        head: head,
+    }
+}
+
+priv fn cd_row(project_id: str, root: str, pin: Option<str>) -> CdGrantRow {
+    CdGrantRow {
+        project_id: project_id.clone(),
+        mount_project_id: project_id.clone(),
+        root: root.clone(),
+        pin: pin.clone(),
+    }
+}
+
+priv fn cd_mislabeled(project_id: str, mount_project_id: str, root: str, pin: Option<str>) -> CdGrantRow {
+    CdGrantRow {
+        project_id: project_id.clone(),
+        mount_project_id: mount_project_id.clone(),
+        root: root.clone(),
+        pin: pin.clone(),
+    }
+}
+
+priv fn cd_test_ok(result: Result<str, CodeDbError>) -> str {
+    match result {
+        .Ok(value) => value.clone(),
+        .Err(error) => {
+            let _ = error
+            assert false
+            ""
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+test "codedb: discovery exposes the closed model tools and wire registry" {
+    let docs = documents()
+    assert docs.len() == 6u64
+    assert docs[0u64].name == "codedb.context"
+    assert docs[1u64].name == "codedb.explain"
+    assert docs[2u64].name == "codedb.callpath"
+    assert docs[3u64].name == "codedb.symbol"
+    assert docs[4u64].name == "codedb.callers"
+    assert docs[5u64].name == "codedb.outline"
+    assert docs[0u64].r#namespace == .Some("codedb")
+    assert docs[0u64].summary == "Find relevant definitions, snippets and neighboring symbols for a task. Local only."
+    assert docs[0u64].guidelines.len() == 1u64
+    assert docs[0u64].guidelines[0u64] == CODEDB_LOCAL_INDEX_RULE
+    assert docs[0u64].examples[0u64] == "text(await codedb.context({\"task\":\"trace request handling\"}));"
+    assert docs[0u64].input_schema.contains("\"project\":{\"type\":\"string\"}")
+    assert docs[0u64].input_schema.contains("\"task\":{\"type\":\"string\",\"minLength\":3,\"maxLength\":1024}")
+    assert docs[0u64].input_schema.contains("\"semantic\":{\"type\":\"string\",\"enum\":[\"local\"]}")
+    assert docs[0u64].input_schema.contains("\"required\":[\"task\"]")
+    assert docs[0u64].input_schema.contains("\"additionalProperties\":false")
+    assert docs[0u64].output_schema == "{\"type\":\"object\",\"additionalProperties\":true}"
+    assert !docs[0u64].inline_eligible
+    assert docs[0u64].omit_project_for_single_project
+
+    let ns = namespace_declaration()
+    assert ns.name == "codedb"
+    assert ns.summary == "Project-local semantic index."
+    assert ns.guide == .Some(CODEDB_NAMESPACE_GUIDE.clone())
+    assert !ns.is_mcp
+
+    assert model_tool_names().len() == 6u64
+    assert operation_names().len() == 10u64
+    assert wire_name("codedb.context") == .Some("codedb_context")
+    assert wire_name("codedb_read") == .Some("codedb_read")
+    assert wire_name("codedb.read") is .None
+    assert wire_name("codedb_index") is .None
+    assert unindexed_response() == "{\"indexed\":false,\"hint\":\"Not indexed yet; use grep, find, and read.\"}"
+}
+
+test "codedb: a granted Project query reaches the fake backend with local-only args and proof" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-codedb-query")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let fixture = cd_fixture(tmp.path())?
+        let scope = cd_scope(CD_ATTEMPT_A.clone())
+        let cell = cd_state("")
+        defer std.sync.Shared.release_mutex(move cell)
+        let rows: Vec<CdGrantRow> = [cd_row(CD_PROJECT_A.clone(), fixture.work_a.clone(), .None)]
+        let work_common = std.path.resolve(std.path.join(fixture.repo.clone(), ".git")) catch { std.sys.IoError { .. } => "failed" }
+
+        provide {
+            CdAccess.Grants(scope.clone(), rows),
+            CdBackend.Recording(cell),
+        } {
+            let reply = tool(scope.clone(), ToolCall {
+                call_id: 1u64,
+                name: "codedb.context",
+                args_json: "{\"project\":\"${CD_PROJECT_A}\",\"task\":\"find mark_alpha\",\"max_tokens\":512}",
+            })
+            assert reply.ok
+            assert reply.result_json.contains("\"indexed\":true")
+            assert reply.result_json.contains(fixture.work_a.clone())
+            let outline = cd_test_ok(try execute(scope.clone(), CD_PROJECT_A.clone(), "codedb_outline", "{\"path\":\"main.rs\"}"))
+            assert outline.contains("\"operation\":\"codedb_outline\"")
+            let read = cd_test_ok(try execute(scope.clone(), CD_PROJECT_A.clone(), "codedb_read", "{\"path\":\"main.rs\",\"line_start\":1,\"line_end\":2}"))
+            assert read.contains("\"operation\":\"codedb_read\"")
+        }
+
+        let calls = cd_calls(cell)
+        assert calls.len() == 3u64
+        assert calls[0u64].project_id == CD_PROJECT_A
+        assert calls[0u64].worktree_root == fixture.work_a
+        assert calls[0u64].common_dir == work_common
+        assert calls[0u64].operation == "codedb_context"
+        assert calls[0u64].pinned_commit is .None
+        assert !calls[0u64].stamp.is_empty()
+        assert calls[0u64].args_json == "{\"task\":\"find mark_alpha\",\"max_tokens\":512,\"semantic\":\"local\"}"
+        assert !calls[0u64].args_json.contains("project")
+        assert calls[1u64].operation == "codedb_outline"
+        assert calls[1u64].args_json == "{\"path\":\"main.rs\"}"
+    }
+}
+
+test "codedb: pinned checkout proof carries the exact commit and rejects an invalid pin" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-codedb-pin")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let fixture = cd_fixture(tmp.path())?
+        let scope = cd_scope(CD_ATTEMPT_A.clone())
+        let cell = cd_state("")
+        defer std.sync.Shared.release_mutex(move cell)
+        let work_common = std.path.resolve(std.path.join(fixture.repo.clone(), ".git")) catch { std.sys.IoError { .. } => "failed" }
+        let rows: Vec<CdGrantRow> = [cd_row(CD_PROJECT_B.clone(), fixture.repo.clone(), .Some(fixture.head.clone()))]
+        provide {
+            CdAccess.Grants(scope.clone(), rows),
+            CdBackend.Recording(cell),
+        } {
+            let result = cd_test_ok(try execute(scope.clone(), CD_PROJECT_B.clone(), "codedb_symbol", "{\"name\":\"Handler\"}"))
+            assert result.contains("\"indexed\":true")
+        }
+        let calls = cd_calls(cell)
+        assert calls.len() == 1u64
+        assert calls[0u64].project_id == CD_PROJECT_B
+        assert calls[0u64].worktree_root == fixture.repo
+        assert calls[0u64].pinned_commit == .Some(fixture.head.clone())
+        assert calls[0u64].head == fixture.head
+        assert calls[0u64].common_dir == work_common
+
+        cd_clear(cell)
+        let bad_rows: Vec<CdGrantRow> = [cd_row(CD_PROJECT_B.clone(), fixture.repo.clone(), .Some("not-an-oid"))]
+        provide {
+            CdAccess.Grants(scope.clone(), bad_rows),
+            CdBackend.Recording(cell),
+        } {
+            let refused = try execute(scope.clone(), CD_PROJECT_B.clone(), "codedb_symbol", "{\"name\":\"Handler\"}")
+            assert refused is .Err(.Forbidden)
+        }
+        assert cd_calls(cell).is_empty()
+    }
+}
+
+test "codedb: unknown operations and malformed arguments are refused before backend access" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-codedb-invalid")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let fixture = cd_fixture(tmp.path())?
+        let scope = cd_scope(CD_ATTEMPT_A.clone())
+        let cell = cd_state("")
+        defer std.sync.Shared.release_mutex(move cell)
+        let rows: Vec<CdGrantRow> = [cd_row(CD_PROJECT_A.clone(), fixture.work_a.clone(), .None)]
+        provide {
+            CdAccess.Grants(scope.clone(), rows),
+            CdBackend.Recording(cell),
+        } {
+            let unknown1 = try execute(scope.clone(), CD_PROJECT_A.clone(), "codedb_index", "{}")
+            assert unknown1 is .Err(.InvalidRequest)
+            let unknown2 = try execute(scope.clone(), CD_PROJECT_A.clone(), "codedb.bundle", "{}")
+            assert unknown2 is .Err(.InvalidRequest)
+            let unknown3 = try execute(scope.clone(), CD_PROJECT_A.clone(), "codedb.read", "{\"path\":\"main.rs\"}")
+            assert unknown3 is .Err(.InvalidRequest)
+            let missing = try execute(scope.clone(), CD_PROJECT_A.clone(), "codedb_context", "{\"max_tokens\":512}")
+            assert missing is .Err(.InvalidRequest)
+            let extra = try execute(scope.clone(), CD_PROJECT_A.clone(), "codedb_context", "{\"task\":\"trace\",\"document_hops\":1}")
+            assert extra is .Err(.InvalidRequest)
+            let hybrid = try execute(scope.clone(), CD_PROJECT_A.clone(), "codedb_context", "{\"task\":\"trace\",\"semantic\":\"hybrid\"}")
+            assert hybrid is .Err(.InvalidRequest)
+            let traversal = try execute(scope.clone(), CD_PROJECT_A.clone(), "codedb_outline", "{\"path\":\"../main.rs\"}")
+            assert traversal is .Err(.InvalidRequest)
+            let absolute = try execute(scope.clone(), CD_PROJECT_A.clone(), "codedb_outline", "{\"path\":\"/etc/passwd\"}")
+            assert absolute is .Err(.InvalidRequest)
+            let range = try execute(scope.clone(), CD_PROJECT_A.clone(), "codedb_read", "{\"path\":\"main.rs\",\"line_start\":5,\"line_end\":2}")
+            assert range is .Err(.InvalidRequest)
+            let embedded = try execute(scope.clone(), CD_PROJECT_A.clone(), "codedb_context", "{\"project\":\"${CD_PROJECT_A}\",\"task\":\"trace\"}")
+            assert embedded is .Err(.InvalidRequest)
+            let no_project = tool(scope.clone(), ToolCall {
+                call_id: 1u64,
+                name: "codedb.context",
+                args_json: "{\"task\":\"trace\"}",
+            })
+            assert !no_project.ok
+            assert no_project.result_json.contains("invalid_request")
+        }
+        assert cd_calls(cell).is_empty()
+    }
+}
+
+test "codedb: a foreign Project, other worktree or escaping path is rejected without fallback" {
+    provide { std.os.Libc, std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-codedb-scope")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let fixture = cd_fixture(tmp.path())?
+        let scope = cd_scope(CD_ATTEMPT_A.clone())
+        let cell = cd_state("")
+        defer std.sync.Shared.release_mutex(move cell)
+        let rows: Vec<CdGrantRow> = [
+            cd_row(CD_PROJECT_A.clone(), fixture.work_a.clone(), .None),
+            cd_row(CD_PROJECT_B.clone(), fixture.work_b.clone(), .None),
+            cd_mislabeled(CD_PROJECT_C.clone(), CD_PROJECT_A.clone(), fixture.work_a.clone(), .None),
+        ]
+        std.os.symlink(
+            std.path.join(fixture.repo.clone(), "main.rs"),
+            std.path.join(fixture.work_a.clone(), "escape.rs"),
+        )?
+        provide {
+            CdAccess.Grants(scope.clone(), rows),
+            CdBackend.Recording(cell),
+        } {
+            let ok = cd_test_ok(try execute(scope.clone(), CD_PROJECT_A.clone(), "codedb_outline", "{\"path\":\"main.rs\"}"))
+            assert ok.contains(fixture.work_a.clone())
+            let other_worktree = try execute(scope.clone(), CD_PROJECT_B.clone(), "codedb_outline", "{\"path\":\"main.rs\"}")
+            assert other_worktree is .Err(.Forbidden)
+            let mislabeled = try execute(scope.clone(), CD_PROJECT_C.clone(), "codedb_outline", "{\"path\":\"main.rs\"}")
+            assert mislabeled is .Err(.UnknownProject)
+            let foreign = try execute(scope.clone(), "dddddddd-dddd-4ddd-8ddd-dddddddddddd", "codedb_outline", "{\"path\":\"main.rs\"}")
+            assert foreign is .Err(.UnknownProject)
+            let escaped = try execute(scope.clone(), CD_PROJECT_A.clone(), "codedb_outline", "{\"path\":\"escape.rs\"}")
+            assert escaped is .Err(.Forbidden)
+        }
+        let calls = cd_calls(cell)
+        assert calls.len() == 1u64
+        assert calls[0u64].project_id == CD_PROJECT_A
+        assert calls[0u64].worktree_root == fixture.work_a
+    }
+}
+
+test "codedb: a grant that changes during the backend call is stale and its answer is withheld" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-codedb-stale")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let fixture = cd_fixture(tmp.path())?
+        let scope = cd_scope(CD_ATTEMPT_A.clone())
+        let cell = cd_state(fixture.work_a.clone())
+        defer std.sync.Shared.release_mutex(move cell)
+        let rows: Vec<CdGrantRow> = [cd_row(CD_PROJECT_A.clone(), fixture.work_a.clone(), .None)]
+        provide {
+            CdAccess.Grants(scope.clone(), rows),
+            CdBackend.Recording(cell),
+        } {
+            let reply = try execute(scope.clone(), CD_PROJECT_A.clone(), "codedb_context", "{\"task\":\"find mark_alpha\"}")
+            assert reply is .Err(.Stale)
+        }
+        assert cd_calls(cell).len() == 1u64
+    }
+}
+
+test "codedb: the unindexed fallback keeps grant and operation checks before answering" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-codedb-fallback")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let fixture = cd_fixture(tmp.path())?
+        let scope = cd_scope(CD_ATTEMPT_A.clone())
+        let rows: Vec<CdGrantRow> = [cd_row(CD_PROJECT_A.clone(), fixture.work_a.clone(), .None)]
+        provide {
+            CdAccess.Grants(scope.clone(), rows),
+            CodeDbBackend.Unindexed,
+        } {
+            let answer = cd_test_ok(try execute(scope.clone(), CD_PROJECT_A.clone(), "codedb_context", "{\"task\":\"find mark_alpha\"}"))
+            assert answer == unindexed_response()
+            let foreign = try execute(scope.clone(), CD_PROJECT_B.clone(), "codedb_context", "{\"task\":\"find mark_alpha\"}")
+            assert foreign is .Err(.UnknownProject)
+            let unknown = try execute(scope.clone(), CD_PROJECT_A.clone(), "codedb_index", "{}")
+            assert unknown is .Err(.InvalidRequest)
+        }
+    }
+}
+
+test "codedb: a stale Mission attempt is rejected before any proof or backend work" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-codedb-attempt")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let fixture = cd_fixture(tmp.path())?
+        let active = cd_scope(CD_ATTEMPT_A.clone())
+        let stale = cd_scope(CD_ATTEMPT_B.clone())
+        let cell = cd_state("")
+        defer std.sync.Shared.release_mutex(move cell)
+        let rows: Vec<CdGrantRow> = [cd_row(CD_PROJECT_A.clone(), fixture.work_a.clone(), .None)]
+        provide {
+            CdAccess.Grants(active.clone(), rows),
+            CdBackend.Recording(cell),
+        } {
+            let refused = try execute(stale.clone(), CD_PROJECT_A.clone(), "codedb_context", "{\"task\":\"find mark_alpha\"}")
+            assert refused is .Err(.StaleAttempt)
+        }
+        assert cd_calls(cell).is_empty()
+    }
+}

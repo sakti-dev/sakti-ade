@@ -215,7 +215,7 @@ priv fn multi_review(path: str, job: host_blood.missions.delivery.ReviewJob) -> 
 
 priv fn multi_worker_tick(path: str) -> i32 needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
-    host_blood.toolkits.scripts.ScriptBridge,
+    host_blood.toolkits.scripts.ScriptBridge, std.os.Libc,
 } {
     if !multi_enabled() { return 0 }
     if !multi_worker_ready(path) { return 0 }
@@ -250,7 +250,7 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
             host_blood.toolkits.scripts.ScriptRuns.Sqlite(path),
             host_blood.skills.Registry.Sqlite(path), host_blood.skills.Delivery.Sqlite(path),
             WorkerToolkitDispatcher, MultiWorkerCancellation(path, claim),
-            host_blood.toolkits.codemode.ProcessRuntime(helper), host_blood.agents.Granted,
+            WorkerOverflowRuntime(helper, path, data_dir), host_blood.agents.Granted,
         } {
             let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(worker_toolkit_scope(claim)) ?? return multi_finish_worker(claim, .Failed { code: "toolkit_unavailable" })
             let skills = host_blood.skills.Delivery.prepare(binding) ?? return multi_finish_worker(claim, .Failed { code: "skill_store_unavailable" })
