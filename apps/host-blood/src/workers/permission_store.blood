@@ -43,6 +43,10 @@ priv const PATH_LIMIT: u64 = 4096
 priv const ARGS_LIMIT: u64 = 32768
 priv const MAX_I64: u64 = 9223372036854775807
 
+/// Maximum number of permission records returned by `mission_permission_history`.
+/// The page is the newest records for one Mission in reverse creation order.
+pub const MISSION_PERMISSION_HISTORY_LIMIT: u64 = 100
+
 priv struct PermissionRow {
     pub permission_id: str,
     pub mission_id: str,
@@ -449,6 +453,68 @@ pub fn list_permissions(db_path: str, mission_id: str, attempt_id: str) -> Vec<P
         views.push(view)
     }
     views
+}
+
+priv fn history_path(raw: str) -> str {
+    match host_blood.toolkits.workspace.relative_path(raw) {
+        .Some(path) => path,
+        .None => "",
+    }
+}
+
+/// Safe newest-first permission history for one Mission across all attempts
+/// and generations. Returns at most `MISSION_PERMISSION_HISTORY_LIMIT` entries
+/// from one read snapshot, projecting live status against current durable
+/// state without exposing action arguments or file contents.
+pub fn mission_permission_history(
+    db_path: str,
+    mission_id: str,
+) -> MissionPermissionHistory needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+    if !valid_text(mission_id, ID_LIMIT) {
+        fail host_blood.missions.delivery.Error.InvalidRequest
+    }
+    let db = host_blood.missions.integration.open_delivery(db_path, false)
+        ?? fail host_blood.missions.delivery.Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let installed = table_exists(mut db, "blood_worker_permissions")
+        ?? fail host_blood.missions.delivery.Error.StoreUnavailable
+    if !installed {
+        return MissionPermissionHistory { entries: Vec.new() }
+    }
+    db.transaction(|mut tx: bsqlite.Database| -> MissionPermissionHistory {
+        let rows = tx.query_params(
+            "SELECT permission_id,mission_id,build_id,slice_id,attempt_id,generation,
+                    project_id,mode,tool,path,args_json,status
+             FROM blood_worker_permissions
+             WHERE mission_id=? ORDER BY sequence DESC LIMIT ?",
+            [
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.Int(MISSION_PERMISSION_HISTORY_LIMIT.to_i64()),
+            ],
+        )?
+        let entries: Vec<PermissionView> = Vec.with_capacity<PermissionView>(rows.len())
+        for ordinal in 0..rows.len() {
+            let Some(id) = cell_text(rows, ordinal, 0) else {
+                fail host_blood.missions.delivery.Error.StoreUnavailable
+            }
+            let Some(saved) = load_permission(mut tx, id)? else {
+                fail host_blood.missions.delivery.Error.StoreUnavailable
+            }
+            let view = permission_view(mut tx, move saved)?
+            entries.push(PermissionView {
+                permission_id: view.permission_id,
+                attempt_id: view.attempt_id,
+                generation: view.generation,
+                project_id: view.project_id,
+                tool: view.tool,
+                path: history_path(view.path),
+                status: view.status,
+            })
+        }
+        MissionPermissionHistory { entries }
+    }) catch {
+        _ => fail host_blood.missions.delivery.Error.StoreUnavailable,
+    }
 }
 
 /// Accept a fresh decision (`true`) or exact replay (`false`). Reusing the same

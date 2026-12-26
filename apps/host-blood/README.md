@@ -238,3 +238,32 @@ nix develop -c env PYTHONDONTWRITEBYTECODE=1 python3 apps/host-blood/tests/plan_
   --recovery target/debug/sakti-host target/debug/sakti-iroh-spike \
   apps/host-blood/target/libhost_blood.so
 ```
+
+### Confined Worker runtime
+
+Multi-Project Build can use a separately configured ACP executable for
+`ask_for_approval` and `accept_edits`. The Host operator sets
+`SAKTI_BLOOD_RESTRICTED_PROVIDER` to a JSON object with `launcher` (trusted
+Bubblewrap executable), `executable`, `arguments`, and `runtime_roots`
+(the explicit read-only runtime closure). Use dedicated runtime roots
+without Host data or credentials. Restricted dispatch uses the Host
+workspace tool bridge. The sandbox has a private session directory and
+no worktree mount or network access. The current native Vibe command
+continues to support Full Access. Single-Project Build continues to block
+restricted modes before provider launch.
+
+A pending tool call returns `approval_required`. During the live Worker
+turn, the provider can submit the exact action again after the operator
+answers. The Host selects the permission ID and consumes Allow once.
+After restart, Resume retains the draft and requires fresh approval.
+`GET /v1/missions/{id}/workers/permissions` returns the latest 100 public
+permission records across attempts and generations.
+
+Run the confined fake ACP acceptance scenario with Bubblewrap and the
+pinned Nix shell:
+
+```sh
+nix develop -c env PYTHONDONTWRITEBYTECODE=1 python3 apps/host-blood/tests/plan_to_delivery.py \
+  --restricted target/debug/sakti-host target/debug/sakti-iroh-spike \
+  apps/host-blood/target/libhost_blood.so
+```

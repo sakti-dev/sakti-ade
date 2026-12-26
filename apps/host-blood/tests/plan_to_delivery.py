@@ -1,8 +1,12 @@
 """Exercise Plan, Mission approval, Specify, Build, Verify and Merge over Iroh."""
 import json
+import shutil
+import subprocess
+import uuid
 import sys
 import time
 from collections import Counter
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -380,7 +384,7 @@ return {{verified: true}};
     print("Plan-to-delivery Iroh passed: Plan, Mission approval, Specify DAG, Build, Verify, Merge, replay and restart")
 
 
-def check_mission_recovery(probe, library, database, home):
+def check_mission_recovery(probe, library, database, home, *, restricted=False):
     """Recovery, permission guard, repair and fresh review over public Iroh."""
     plan_request = "a1111111-1111-4111-8111-111111111111"
     proposal_request = "a2222222-2222-4222-8222-222222222222"
@@ -408,7 +412,7 @@ def check_mission_recovery(probe, library, database, home):
     api = make_checkout(home, workspace / "api", "api baseline")
     desktop = make_checkout(home, workspace / "desktop", "desktop baseline")
     for checkout in (api, desktop):
-        (checkout / "check.sh").write_text("test -f RESULT.md\n")
+        (checkout / "check.sh").write_text("true\n" if restricted else "test -f RESULT.md\n")
         git(home, "add", "check.sh", cwd=checkout)
         git(home, "commit", "-qm", "add pinned check", cwd=checkout)
     api_base = git(home, "rev-parse", "HEAD", cwd=api)
@@ -577,6 +581,19 @@ for line in sys.stdin:
         "SAKTI_BLOOD_CODEMODE_HELPER": str(library.with_name("sakti-psychoscript-helper")),
     }
 
+    if restricted:
+        python = Path(sys.executable).resolve()
+        root = Path(*python.parts[:4])
+        closure = subprocess.check_output(["nix-store", "-qR", root], text=True).splitlines()
+        fixture = Path(__file__).with_name("restricted_worker_acp.py").read_text()
+        env["SAKTI_BLOOD_RESTRICTED_PROVIDER"] = json.dumps({
+            "launcher": shutil.which("bwrap"),
+            "executable": str(python),
+            "runtime_roots": closure,
+            "arguments": ["-I", "-c", fixture, str(api)],
+        })
+        provider.write_text(provider.read_text().replace("if count == 1\n                else", "if False\n                else"))
+
     def payload(method, path, body=None):
         return json.dumps(envelope(method, path, body)).encode()
 
@@ -601,7 +618,14 @@ for line in sys.stdin:
             time.sleep(0.05)
 
     document = "# Mission recovery\n\nImplement the reviewed change and repair.\n"
-    with iroh_host(probe, library, database, plan_env=env) as (call, startup):
+    with ExitStack() as host_stack:
+        call, startup = host_stack.enter_context(
+            iroh_host(probe, library, database, plan_env=env, crash=restricted)
+        )
+
+        def restart_restricted():
+            host_stack.close()
+            return host_stack.enter_context(iroh_host(probe, library, database, plan_env=env))[0]
         projects = [
             expect(call(payload("POST", "/v1/projects", {"path": str(path)})), 201)
             for path in (api, desktop)
@@ -724,6 +748,10 @@ return {{verified: true}};
             bases[pid] for pid in canonical_ids
         ], graph
         assert expect(call(payload("POST", f"{prefix}/build", build_body)), 200) == graph
+
+        if restricted:
+            check_restricted_delivery(call, restart_restricted, payload, expect, prefix, api, desktop, workspace)
+            return
 
         def restricted_done(items):
             return all(
@@ -1019,14 +1047,99 @@ return {{verified: true}};
     )
 
 
-def run_mission_recovery(host, probe, library, root):
+def check_restricted_delivery(call, restart_restricted, payload, expect, prefix, api, desktop, workspace):
+    def get(route):
+        return expect(call(payload("GET", f"{prefix}/{route}")), 200)
+
+    def wait(read, ready):
+        deadline = time.monotonic() + 20
+        while True:
+            value = read()
+            if ready(value):
+                return value
+            assert time.monotonic() < deadline, value
+            time.sleep(0.08)
+
+    def history():
+        return get("workers/permissions")["entries"]
+
+    def answer(row, decision):
+        path = f"{prefix}/workers/{row['attempt_id']}/permissions/{row['permission_id']}"
+        body = {"request_id": str(uuid.uuid4()), "decision": decision}
+        assert expect(call(payload("POST", path, body)), 202) == {"request_id": body["request_id"]}
+        assert expect(call(payload("POST", path, body)), 200) == {"request_id": body["request_id"]}
+
+    def pending(path, attempt=None):
+        def find(rows):
+            return next((row for row in rows if row["path"] == path
+                         and row["status"] == "pending"
+                         and (attempt is None or row["attempt_id"] == attempt)), None)
+
+        return find(wait(history, find))
+
+    def control(row, command):
+        path = f"{prefix}/workers/{row['attempt_id']}/{command}"
+        body = {"request_id": str(uuid.uuid4())}
+        expect(call(payload("POST", path, body)), 202)
+
+    def check_absent(row):
+        assert not (workspace / "worker-worktrees" / row["attempt_id"] / row["path"]).exists()
+
+    old = pending("RESULT.md")
+    check_absent(old)
+    desktop_old = pending("DENIED.md")
+    check_absent(desktop_old)
+    call = restart_restricted()
+    assert {row["status"] for row in history()} == {"expired"}
+    stale_path = f"{prefix}/workers/{old['attempt_id']}/permissions/{old['permission_id']}"
+    assert expect(call(payload("POST", stale_path, {
+        "request_id": str(uuid.uuid4()), "decision": "allow",
+    })), 409) == {"code": "stale_state"}
+    control(old, "resume")
+    control(desktop_old, "cancel")
+    control(desktop_old, "retry")
+
+    denied = pending("DENIED.md")
+    assert denied["attempt_id"] != desktop_old["attempt_id"]
+    retired_path = f"{prefix}/workers/{desktop_old['attempt_id']}/permissions/{desktop_old['permission_id']}"
+    assert expect(call(payload("POST", retired_path, {
+        "request_id": str(uuid.uuid4()), "decision": "allow",
+    })), 409) == {"code": "stale_state"}
+    check_absent(denied)
+    answer(denied, "deny")
+    resumed = pending("RESULT.md", old["attempt_id"])
+    assert resumed["attempt_id"] == old["attempt_id"]
+    assert resumed["generation"] == old["generation"] + 1
+    assert resumed["permission_id"] != old["permission_id"]
+    answer(resumed, "allow")
+
+    answer(pending("RESULT.md", denied["attempt_id"]), "allow")
+    answer(pending("ACCEPTANCE.md"), "allow")
+    wait(lambda: get("work-slices"), lambda items: all(
+        entry["slice"]["state"] == "integrated" for entry in items
+    ))
+    verified = wait(lambda: get("verify"), lambda item: item and item["phase"] == "in_review")
+    body = {"request_id": str(uuid.uuid4()), "review_id": verified["review"]["review_id"]}
+    expect(call(payload("POST", f"{prefix}/merge", body)), 202)
+    wait(lambda: get("merge"), lambda item: item and item["phase"] == "done")
+    entries = history()
+    assert {row["status"] for row in entries} == {"expired", "denied", "consumed"}, entries
+    assert all("args_json" not in row for row in entries)
+    assert (api / "RESULT.md").read_text() == "guarded\n"
+    assert (api / "ACCEPTANCE.md").read_text() == "guarded\n"
+    assert (desktop / "RESULT.md").read_text() == "guarded\n"
+    assert not (desktop / "DENIED.md").exists()
+    print("Restricted Worker Iroh passed: confinement, public Allow/Deny, fresh generation, history, and Merge to Done")
+
+
+def run_mission_recovery(host, probe, library, root, *, restricted=False):
     home = root / "mission-recovery-home"
     home.mkdir()
     baseline = root / "mission-recovery-baseline"
     with RustHost(host, baseline):
         pass
     database = copy_store(baseline, root / "blood-mission-recovery") / DB_FILE
-    check_mission_recovery(probe, library, database, home)
+    check_mission_recovery(probe, library, database, home, restricted=restricted)
 
 def uuid_text(value):
     return (
@@ -1052,17 +1165,18 @@ def run_plan_to_delivery(host, probe, library, root):
 
 if __name__ == "__main__":
     arguments = sys.argv[1:]
-    recovery = bool(arguments and arguments[0] == "--recovery")
+    restricted = bool(arguments and arguments[0] == "--restricted")
+    recovery = restricted or bool(arguments and arguments[0] == "--recovery")
     if recovery:
         arguments = arguments[1:]
     if len(arguments) != 3:
         raise SystemExit(
-            "usage: plan_to_delivery.py [--recovery] HOST_BINARY PROBE_BINARY LIBHOST_BLOOD_SO"
+            "usage: plan_to_delivery.py [--recovery|--restricted] HOST_BINARY PROBE_BINARY LIBHOST_BLOOD_SO"
         )
     host, probe, library = (Path(value).resolve() for value in arguments)
     prefix = "sakti-mission-recovery-e2e-" if recovery else "sakti-plan-delivery-e2e-"
     with TemporaryDirectory(prefix=prefix) as root:
         if recovery:
-            run_mission_recovery(host, probe, library, Path(root))
+            run_mission_recovery(host, probe, library, Path(root), restricted=restricted)
         else:
             run_plan_to_delivery(host, probe, library, Path(root))

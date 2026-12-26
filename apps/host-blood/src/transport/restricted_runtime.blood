@@ -1,0 +1,54 @@
+namespace host_blood
+
+/// Local operator configuration. This is separate from the native Vibe command
+/// and never supplied by an Iroh request.
+priv fn restricted_provider_config() -> Option<host_blood.workers.RestrictedProvider> needs { std.sys.Env } {
+    let raw = std.sys.Env.var("SAKTI_BLOOD_RESTRICTED_PROVIDER") ?? return .None
+    .Some(std.json.decode<host_blood.workers.RestrictedProvider>(raw) ?? return .None)
+}
+
+priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slices.Claim, data_dir: str, helper: str, mode: host_blood.missions.delivery.PermissionMode) -> host_blood.missions.work_slices.Outcome needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+    host_blood.missions.delivery.Scheduler,
+} {
+    let .Some(provider) = restricted_provider_config() else { return .Failed { code: "unsupported_permission_mode" } }
+    let launch = host_blood.workers.restricted_launch(provider) ?? return .Failed { code: "runtime_unavailable" }
+    let capability = host_blood.workers.RestrictedCapability {
+        restart_on_change: true, host_bridge: true, requires_fresh_approval: true,
+    }
+    if !(host_blood.workers.select_worker_dispatch(mode, .Some(capability), true) is .RestrictedHostBridge) {
+        return .Failed { code: "unsupported_permission_mode" }
+    }
+    let run = host_blood.workers.PermissionRun {
+        mission_id: claim.build.mission_id.clone(), build_id: claim.build.build_id.clone(),
+        slice_id: claim.slice.slice_id.clone(), attempt_id: claim.attempt_id.clone(),
+        generation: claim.generation, project_id: claim.slice.project_id.clone(), mode,
+    }
+    let outcome = provide {
+        host_blood.missions.work_slices.Slices.ForClaim(claim.slice.slice_id),
+        host_blood.projects.SqliteStore(db_path), host_blood.projects.GitCheckoutResolver,
+        host_blood.projects.onboarding.Review.Git, host_blood.workers.WorkerDraftRoot(data_dir),
+        host_blood.projects.onboarding.Worktree.ForBuild(claim.build.build_id),
+        host_blood.agents.Vibe(launch.program, launch.arguments, launch.session_cwd),
+        host_blood.workers.WorkerAccess(claim), host_blood.toolkits.workspace.Files.Host,
+        host_blood.workers.WorkerTools, host_blood.workers.RestrictedWorkerTools(db_path, run),
+        MultiWorkerCancellation(db_path, claim), host_blood.toolkits.codemode.ProcessRuntime(helper),
+        host_blood.agents.Granted,
+        host_blood.workers.Worker.Host(host_blood.workers.RunConfig {
+            selection: host_blood.agents.managed_default(), use_claim_base: true, restricted: true,
+        }),
+    } {
+        host_blood.workers.Worker.run(claim)
+    }
+    if outcome is .Finished(_) {
+        let permissions = host_blood.workers.list_permissions(db_path, claim.build.mission_id, claim.attempt_id)
+            ?? return .Failed { code: "permission_mode_unavailable" }
+        for permission in permissions.view_of() {
+            if permission.generation == claim.generation
+                && (permission.status is .Pending || permission.status is .Allowed) {
+                return .Failed { code: "permission_incomplete" }
+            }
+        }
+    }
+    outcome
+}

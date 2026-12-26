@@ -1,0 +1,71 @@
+"""Standalone fake ACP script passed to Python inside the restricted sandbox."""
+
+import itertools
+import json
+import os
+import re
+import sys
+import time
+
+
+SESSION = "restricted-worker-fixture"
+CALL_IDS = itertools.count(100)
+
+
+def send(frame):
+    print(json.dumps({"jsonrpc": "2.0", **frame}), flush=True)
+
+
+def prompt(params):
+    transport = params["_meta"]["saktiTools"]
+    text = json.dumps(params)
+    project = re.search(r"Project ID: ([a-f0-9-]+)", text)[1]
+    desktop = "(desktop-slice)" in text
+    if desktop:
+        assert write(transport, project, "DENIED.md") == "denied"
+    path = "ACCEPTANCE.md" if "(acceptance-slice)" in text else "RESULT.md"
+    assert write(transport, project, path) == "written"
+
+
+def write(transport, project, path):
+    args = json.dumps({"project": project, "path": path, "text": "guarded\n"})
+    code = (
+        "try { await workspace_write_text(" + args + "); return 'written'; } "
+        "catch (error) { return String(error); }"
+    )
+    assert os.getcwd() == "/tmp/session"
+    assert not os.path.exists(sys.argv[1]), "Host checkout leaked into sandbox"
+    assert not os.path.exists("/etc/passwd")
+    deadline = time.monotonic() + 22
+    while time.monotonic() < deadline:
+        call_id = next(CALL_IDS)
+        send({"method": transport["call"], "id": call_id, "params": {
+            "sessionId": SESSION, "binding": transport["binding"],
+            "name": "sakti_codemode", "arguments": {"code": code},
+        }})
+        reply = json.loads(sys.stdin.readline())
+        assert reply["id"] == call_id, reply
+        result = reply["result"]["content"][0]["text"]
+        if "permission_denied" in result:
+            return "denied"
+        if "written" in result:
+            return "written"
+        assert "approval_required" in result, reply
+        time.sleep(0.25)
+    raise RuntimeError("permission response timed out")
+
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg["method"]
+    if method == "session/cancel":
+        break
+    if method == "session/prompt":
+        prompt(msg["params"])
+    result = {
+        "initialize": {"protocolVersion": 1},
+        "_auth/status": {"authenticated": True, "configError": None},
+        "session/new": {"sessionId": SESSION},
+        "session/prompt": {"stopReason": "end_turn"},
+    }[method]
+    send({"id": msg["id"], "result": result})

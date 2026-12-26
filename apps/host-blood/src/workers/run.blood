@@ -9,6 +9,7 @@ namespace host_blood.workers
 pub struct RunConfig {
     pub selection: host_blood.agents.Selection,
     pub use_claim_base: bool = false,
+    pub restricted: bool = false,
 }
 
 /// One Worker turn's hard deadline, matching the Specify turn budget.
@@ -222,7 +223,7 @@ priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim
     let launched = try host_blood.agents.Adapter.start(host_blood.agents.RunRequest {
         request_id: claim.attempt_id.clone(),
         effective_selection: config.selection.clone(),
-        text: worker_prompt(claim),
+        text: if config.restricted { "${worker_prompt(claim)} Project ID: ${claim.slice.project_id}. Use only Host workspace tools. If approval is pending, wait briefly and retry the exact tool arguments." } else { worker_prompt(claim) },
         history: [],
         tool_binding: .Some(scope.attempt_id.clone()),
     })

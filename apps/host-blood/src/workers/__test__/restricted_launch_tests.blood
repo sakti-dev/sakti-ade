@@ -1,0 +1,353 @@
+namespace host_blood.workers
+
+// The confined launch plan is checked at its public boundary: real disposable
+// paths for canonicalization and validation, then one actual bubblewrap child
+// over an explicitly supplied runtime closure to prove the namespace, file,
+// environment, and writable-tmp boundary.
+
+priv fn find_tool(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = std.sys.Env.var("PATH") else { return .None }
+    for dir in std.path.split_paths(path) {
+        if !std.path.is_abs(dir) {
+            continue
+        }
+        let candidate = std.path.join(dir, name)
+        let present = std.sys.Fs.exists(candidate) ?? continue
+        if present {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+priv fn has_arg(args: Vec<str>, needle: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn count_arg(args: Vec<str>, needle: str) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..args.len() {
+        if args[i] == needle {
+            total += 1u64
+        }
+    }
+    total
+}
+
+priv fn index_after_arg(args: Vec<str>, needle: str) -> u64 {
+    for i in 0..args.len() {
+        if args[i] == needle {
+            return i + 1u64
+        }
+    }
+    args.len()
+}
+
+/// The local runtime closure `nix-store` resolves for one test executable.
+/// Fixture only: production runtime roots come from Host configuration.
+priv fn closure_roots(program: str) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { host_blood.missions.delivery.Error } {
+    let .Some(nix_store) = find_tool("nix-store") else { fail .InvalidRequest }
+    let cmd = std.sys.command(nix_store)
+    std.sys.arg(mut cmd, "-qR")
+    std.sys.arg(mut cmd, program)
+    std.sys.timeout(mut cmd, 15000000000u64)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail .InvalidRequest,
+        std.sys.Nonzero { .. } => fail .InvalidRequest,
+    }
+    let roots: Vec<str> = []
+    for line in out.stdout.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let path = std.path.resolve(trimmed) ?? continue
+        let stat = std.sys.Fs.lstat(path) ?? continue
+        if stat.kind == .Dir {
+            roots.push(path.clone())
+        }
+    }
+    roots
+}
+
+priv fn fixture_provider(
+    launcher: str,
+    executable: str,
+    arguments: Vec<str>,
+    runtime_roots: Vec<str>,
+) -> RestrictedProvider {
+    RestrictedProvider {
+        launcher: launcher.clone(),
+        executable: executable.clone(),
+        arguments: arguments.clone(),
+        runtime_roots: runtime_roots.clone(),
+    }
+}
+
+test "restricted launch excludes worktree and ambient host directories" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-restricted-spec")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let .Some(bwrap) = find_tool("bwrap") else {
+            assert false
+            return
+        }
+        let root = std.path.join(tmp.path(), "runtime")
+        let bin = std.path.join(root, "bin")
+        std.sys.Fs.make_dir_all(bin)?
+        let executable = std.path.join(root, "bin/fake-acp")
+        std.sys.write_text(executable, "#!/bin/sh\nexit 0\n")?
+        let worktree = std.path.join(tmp.path(), "worktree")
+        let host_data = std.path.join(tmp.path(), "host-data")
+        std.sys.Fs.make_dir_all(worktree)?
+        std.sys.Fs.make_dir_all(host_data)?
+        let canonical_root = std.path.resolve(root)?
+        let launch = restricted_launch(fixture_provider(
+            bwrap,
+            executable,
+            ["acp", "--stdio"],
+            [canonical_root.clone()],
+        ))?
+
+        assert launch.program == std.path.resolve(bwrap)?
+        assert launch.session_cwd == "/tmp/session"
+        assert has_arg(launch.arguments, "--unshare-all")
+        assert has_arg(launch.arguments, "--unshare-user")
+        assert has_arg(launch.arguments, "--disable-userns")
+        assert has_arg(launch.arguments, "--die-with-parent")
+        assert has_arg(launch.arguments, "--cap-drop")
+        assert has_arg(launch.arguments, "--clearenv")
+        assert has_arg(launch.arguments, "--dev")
+        assert has_arg(launch.arguments, "--tmpfs")
+        assert has_arg(launch.arguments, "--dir")
+        assert has_arg(launch.arguments, "--size")
+        assert has_arg(launch.arguments, "/tmp/session")
+        assert has_arg(launch.arguments, "--chdir")
+        assert has_arg(launch.arguments, executable)
+        assert has_arg(launch.arguments, "--stdio")
+        assert !has_arg(launch.arguments, "--bind")
+        assert !has_arg(launch.arguments, "--dev-bind")
+        assert !has_arg(launch.arguments, "--share-net")
+        assert !has_arg(launch.arguments, worktree)
+        assert !has_arg(launch.arguments, host_data)
+
+        // Every read-only bind is exactly one canonical runtime root at its
+        // canonical path, and no broad host location is mounted.
+        assert count_arg(launch.arguments, "--ro-bind") == 1u64
+        let source = index_after_arg(launch.arguments, "--ro-bind")
+        assert source + 1u64 < launch.arguments.len()
+        assert launch.arguments[source] == canonical_root
+        assert launch.arguments[source + 1u64] == canonical_root
+        for broad in [
+            "/",
+            "/home",
+            "/root",
+            "/etc",
+            "/usr",
+            "/var",
+            "/run",
+            "/proc",
+            "/sys",
+            "/nix/store",
+        ] {
+            assert !has_arg(launch.arguments, broad)
+        }
+
+        // Clean environment: only HOME, TMPDIR, PATH, and LC_ALL are set.
+        assert count_arg(launch.arguments, "--setenv") == 4u64
+        let env_at = index_after_arg(launch.arguments, "--setenv") - 1u64
+        let keys: Vec<str> = []
+        loop (at: u64 = env_at) {
+            if at + 1u64 >= launch.arguments.len() {
+                break
+            }
+            if launch.arguments[at] == "--setenv" {
+                keys.push(launch.arguments[at + 1u64].clone())
+                continue(at + 2u64)
+            }
+            continue(at + 1u64)
+        }
+        assert keys.len() == 4u64
+        assert keys.contains("HOME")
+        assert keys.contains("TMPDIR")
+        assert keys.contains("PATH")
+        assert keys.contains("LC_ALL")
+    }
+}
+
+test "restricted launch rejects unsafe provider configurations" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-restricted-invalid")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let .Some(bwrap) = find_tool("bwrap") else {
+            assert false
+            return
+        }
+        let root = std.path.join(tmp.path(), "runtime")
+        let bin = std.path.join(root, "bin")
+        std.sys.Fs.make_dir_all(bin)?
+        let executable = std.path.join(root, "bin/fake-acp")
+        std.sys.write_text(executable, "#!/bin/sh\nexit 0\n")?
+        let canonical_root = std.path.resolve(root)?
+        let missing = std.path.join(root, "bin/missing")
+
+        // Relative and missing launcher/executable paths are refused.
+        assert try { restricted_launch(fixture_provider(
+            "bwrap",
+            executable,
+            [],
+            [canonical_root.clone()],
+        ))? } is .Err(.InvalidRequest)
+        assert try { restricted_launch(fixture_provider(
+            "/nonexistent/bwrap",
+            executable,
+            [],
+            [canonical_root.clone()],
+        ))? } is .Err(.InvalidRequest)
+        assert try { restricted_launch(fixture_provider(
+            bwrap,
+            "bin/fake-acp",
+            [],
+            [canonical_root.clone()],
+        ))? } is .Err(.InvalidRequest)
+        assert try { restricted_launch(fixture_provider(
+            bwrap,
+            missing,
+            [],
+            [canonical_root.clone()],
+        ))? } is .Err(.InvalidRequest)
+        assert try { restricted_launch(fixture_provider(
+            bwrap,
+            bin,
+            [],
+            [canonical_root.clone()],
+        ))? } is .Err(.InvalidRequest)
+
+        // No runtime roots, bad roots, and broad host mounts are refused.
+        assert try { restricted_launch(fixture_provider(
+            bwrap,
+            executable,
+            [],
+            [],
+        ))? } is .Err(.InvalidRequest)
+        assert try { restricted_launch(fixture_provider(
+            bwrap,
+            executable,
+            [],
+            ["runtime"],
+        ))? } is .Err(.InvalidRequest)
+        for broad in [
+            "/",
+            "/nix/store",
+            "/etc",
+            "/home",
+            "/root",
+            "/tmp",
+            "/proc",
+        ] {
+            assert try { restricted_launch(fixture_provider(
+                bwrap,
+                executable,
+                [],
+                [broad.clone()],
+            ))? } is .Err(.InvalidRequest)
+        }
+
+        // A NUL in a provider argument cannot become one argv entry.
+        assert try { restricted_launch(fixture_provider(
+            bwrap,
+            executable,
+            ["bad\0arg"],
+            [canonical_root.clone()],
+        ))? } is .Err(.InvalidRequest)
+    }
+}
+
+test "restricted launch rejects a symlink executable escaping its runtime roots" {
+    provide { std.os.Libc, std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-restricted-link")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let .Some(bwrap) = find_tool("bwrap") else {
+            assert false
+            return
+        }
+        let root = std.path.join(tmp.path(), "runtime")
+        let bin = std.path.join(root, "bin")
+        std.sys.Fs.make_dir_all(bin)?
+        let outside = std.path.join(tmp.path(), "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        let outside_program = std.path.join(outside, "escape")
+        std.sys.write_text(outside_program, "#!/bin/sh\nexit 0\n")?
+        let escaped = std.path.join(bin, "escape")
+        std.os.symlink(outside_program, escaped)?
+        let canonical_root = std.path.resolve(root)?
+        assert try { restricted_launch(fixture_provider(
+            bwrap,
+            escaped,
+            [],
+            [canonical_root],
+        ))? } is .Err(.InvalidRequest)
+    }
+}
+
+test "restricted launch fixture isolates namespaces, files, environment and tmp" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-restricted-live")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let .Some(bwrap) = find_tool("bwrap") else {
+            assert false
+            return
+        }
+        let .Some(shell_raw) = find_tool("sh") else {
+            assert false
+            return
+        }
+        let shell = std.path.resolve(shell_raw)?
+        let roots = closure_roots(shell)?
+
+        let secret_dir = std.path.join(tmp.path(), "host-secret")
+        std.sys.Fs.make_dir_all(secret_dir)?
+        let secret = std.path.join(secret_dir, "token")
+        std.sys.write_text(secret, "HOST_SECRET\n")?
+
+        let script = "printf 'cwd=%s\\n' \"$$PWD\"; printf 'home=%s\\n' \"$$HOME\"; printf 'tmpdir=%s\\n' \"$$TMPDIR\"; printf 'probe=%s\\n' \"$$SAKTI_RESTRICTED_PROBE\"; if [ -e '$$secret' ]; then printf 'host_path=visible\\n'; else printf 'host_path=hidden\\n'; fi; if [ -e /proc/self ]; then printf 'proc=visible\\n'; else printf 'proc=hidden\\n'; fi; if [ -e /etc/passwd ]; then printf 'etc=visible\\n'; else printf 'etc=hidden\\n'; fi; if [ -w \"$$PWD\" ]; then printf 'cwd_write=yes\\n'; else printf 'cwd_write=no\\n'; fi; printf 'proof\\n' > \"$$PWD/marker\"; if [ -f \"$$PWD/marker\" ]; then printf 'tmp_write=yes\\n'; else printf 'tmp_write=no\\n'; fi"
+        let launch = restricted_launch(fixture_provider(
+            bwrap,
+            shell,
+            ["-c", script],
+            roots,
+        ))?
+
+        let cmd = std.sys.command(launch.program)
+        for i in 0..launch.arguments.len() {
+            std.sys.arg(mut cmd, launch.arguments[i])
+        }
+        cmd.env = .Some(["SAKTI_RESTRICTED_PROBE=leaked"])
+        std.sys.timeout(mut cmd, 15000000000u64)
+        let out = std.sys.Process.run(cmd) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            },
+            std.sys.Nonzero { .. } => {
+                assert false
+                return
+            },
+        }
+        let text = out.stdout.clone()
+        assert text.contains("cwd=/tmp/session")
+        assert text.contains("home=/tmp")
+        assert text.contains("tmpdir=/tmp")
+        assert !text.contains("probe=leaked")
+        assert text.contains("host_path=hidden")
+        assert text.contains("proc=hidden")
+        assert text.contains("etc=hidden")
+        assert text.contains("cwd_write=yes")
+        assert text.contains("tmp_write=yes")
+    }
+}

@@ -1,0 +1,40 @@
+namespace host_blood.workers
+
+/// Host configuration for a local ACP test provider with a known runtime closure.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RestrictedProvider {
+    pub launcher: str,
+    pub executable: str,
+    pub arguments: Vec<str>,
+    pub runtime_roots: Vec<str>,
+}
+
+/// A launch plan built by the Host. The cwd is inside the confined process.
+pub struct RestrictedLaunch {
+    pub program: str,
+    pub arguments: Vec<str>,
+    pub session_cwd: str,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum WorkerDispatch {
+    NativeFullAccess,
+    RestrictedHostBridge,
+    PolicyUnsupported,
+    RuntimeUnavailable,
+}
+
+@derive(Copy, std.Json)
+pub struct RestrictedCapability {
+    pub restart_on_change: bool,
+    pub host_bridge: bool,
+    pub requires_fresh_approval: bool,
+}
+
+/// Safe history across all generations and attempts for one Mission.
+@derive(std.Json)
+pub struct MissionPermissionHistory {
+    pub entries: Vec<PermissionView>,
+}

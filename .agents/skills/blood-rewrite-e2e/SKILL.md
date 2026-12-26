@@ -58,6 +58,11 @@ ID and read an edit from the original worktree in the resumed provider turn.
 In scheduler tests, also submit an outcome from the earlier run generation
 after resuming and assert that it cannot publish.
 
+For permission continuation, keep ACP request IDs unique across the entire
+provider session, including repeated calls with identical tool arguments.
+The Host binds consent to the action and run generation, while the ACP
+bridge tracks the transport request IDs independently.
+
 ## Isolate a failure before rebuilding
 
 - **Startup or missing tables** — check the startup output and the

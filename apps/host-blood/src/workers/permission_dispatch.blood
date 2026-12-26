@@ -57,7 +57,7 @@ priv struct GuardWriteArgs {
 }
 
 /// A call whose arguments, scope, and action identity have already been proved.
-priv struct ValidatedCall {
+pub struct ValidatedCall {
     pub call: host_blood.toolkits.codemode.ToolCall,
     pub action: PermissionAction,
     pub write: bool,
@@ -85,7 +85,7 @@ pub fn invoke_guarded(
     if policy is .Unsupported {
         return guard_refused("policy_unsupported")
     }
-    let validated = match validate_call(run, scope, call) {
+    let validated = match validate_guarded_call(run, scope, call) {
         .Ok(validated) => validated,
         .Err(code) => return guard_refused(code),
     }
@@ -95,7 +95,7 @@ pub fn invoke_guarded(
                 if permission_id.is_empty() {
                     return guard_refused("invalid_permission")
                 }
-                match check_scope(run, scope, true) {
+                match check_guarded_scope(run, scope, true) {
                     .Ok(()) => (),
                     .Err(code) => return guard_refused(code),
                 }
@@ -105,7 +105,7 @@ pub fn invoke_guarded(
                 if permission_id.is_empty() {
                     return guard_refused("invalid_permission")
                 }
-                match check_scope(run, scope, true) {
+                match check_guarded_scope(run, scope, true) {
                     .Ok(()) => (),
                     .Err(code) => return guard_refused(code),
                 }
@@ -129,7 +129,7 @@ pub fn invoke_guarded(
     // Check the generation and mode even for actions that need no consent.
     let live = PermissionGate.live(run) ?? return guard_refused("permission_unavailable")
     if !live { return guard_refused("stale_attempt") }
-    match check_scope(run, scope, validated.write) {
+    match check_guarded_scope(run, scope, validated.write) {
         .Ok(()) => (),
         .Err(code) => return guard_refused(code),
     }
@@ -170,7 +170,10 @@ priv fn open_pending(
 
 /// Decode strict arguments, bind them to the Host-issued run, and produce the
 /// canonical action identity that a later exact call must reproduce.
-priv fn validate_call(
+///
+/// Exposed so the continuation dispatcher derives its Host-selected permission
+/// ID from the same canonical action without accepting one from the script.
+pub fn validate_guarded_call(
     run: PermissionRun,
     scope: host_blood.toolkits.codemode.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
@@ -280,7 +283,7 @@ priv fn validate_call(
 }
 
 /// Recheck the existing Worker workspace scope before a decision or effect.
-priv fn check_scope(
+pub fn check_guarded_scope(
     run: PermissionRun,
     scope: host_blood.toolkits.codemode.RunScope,
     write: bool,

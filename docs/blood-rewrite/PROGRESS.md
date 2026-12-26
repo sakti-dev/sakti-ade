@@ -518,3 +518,27 @@ Iroh probe, and Psychoscript helper were reused.
 - `blood check`, all 338 Blood tests, the shared-library rebuild, and
   Iroh smoke passed. Recovery over separate processes passed on rerun
   after one Specify fixture run ended with `harness_failed`.
+
+## Restricted Worker Runtime
+
+- Multi-Project Build can dispatch an explicitly configured local ACP
+  runtime through Bubblewrap and the Host-mediated workspace dispatcher.
+  Native Vibe remains Full Access only. Single-Project restricted dispatch
+  is still blocked.
+- The guard derives the permission ID from the validated action and live
+  run. Pending consent releases the helper. The provider can retry the
+  exact action while the turn is active. Allow is consumed once, Deny
+  produces no effect, and unresolved permissions prevent a successful
+  Worker handoff. Resume and Retry require fresh consent.
+- The public Mission history lists the latest 100 permission records
+  across attempts and generations. Public responses exclude raw tool
+  arguments and workspace file contents.
+- The `--restricted` acceptance scenario uses two disposable Git
+  repositories, real Psychoscript, a confined fake ACP, and a restarted
+  Iroh Host. It drives Allow and Deny through the public routes and verifies
+  which edits land at Merge. No real provider account was exercised.
+- Verification passed with `blood check`, 354 Blood tests, the shared
+  library rebuild, Iroh smoke, and both `--restricted` and `--recovery`
+  separate-process scenarios. The final restricted run includes a crash,
+  Resume and Retry, expired and stale consent, public Allow and Deny,
+  and the expected durable Git effects.

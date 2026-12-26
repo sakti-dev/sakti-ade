@@ -28,6 +28,13 @@ priv fn recovery_route(route: IrohRoute, text: str) -> Option<str> needs {
     if parts.len() < 6 || parts[1] != "v1" || parts[2] != "missions" { return .None }
     let path = build_db() ?? return .None
     let mission = parts[3]
+    if parts.len() == 6 && parts[4] == "workers" && parts[5] == "permissions" {
+        if route.method != "GET" { return .Some(iroh_error(405, "method_not_allowed")) }
+        let history = host_blood.workers.mission_permission_history(path, mission) catch {
+            error => return .Some(multi_error(error)),
+        }
+        return .Some(iroh_reply(200, history))
+    }
     if (parts.len() == 7 || parts.len() == 8) && parts[4] == "workers" && parts[6] == "permissions" {
         let permission: Option<str> = if parts.len() == 8 { .Some(parts[7].clone()) } else { .None }
         return .Some(worker_permission_wire(path, route.method, mission, parts[5], permission, text))
