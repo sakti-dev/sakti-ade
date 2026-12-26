@@ -59,10 +59,18 @@ pub struct SetSkillEnabled {
     pub enabled: bool,
 }
 
+pub struct ManagedSkillView {
+    pub item: SkillItem,
+    pub source: str,
+    pub slug: str,
+}
+
 pub service Registry {
     fn list() -> Vec<SkillItem> fails { SkillError }
+    fn list_managed() -> Vec<ManagedSkillView> fails { SkillError }
     fn publish(request: PublishSkill) -> SkillItem fails { SkillError }
     fn set_enabled(request: SetSkillEnabled) -> SkillItem fails { SkillError }
+    fn set_enabled_current(skill_id: str, enabled: bool) -> ManagedSkillView fails { SkillError }
     fn version(skill_id: str, revision: u64) -> SkillVersion fails { SkillError }
 }
 

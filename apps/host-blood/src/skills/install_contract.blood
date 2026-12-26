@@ -118,10 +118,17 @@ pub struct LocalSkillList {
     pub skills: Vec<LocalSkillItem>,
 }
 
+pub struct InstallOutcome {
+    pub item: SkillItem,
+    pub created: bool,
+}
+
 /// Installation, adoption, and pinned file reads over Registry revisions.
 pub service SkillInstall {
     fn installed(source: str, slug: str) -> bool fails { InstallError }
     fn install(request: InstallSkillSource) -> SkillItem fails { InstallError }
+    fn install_outcome(request: InstallSkillSource) -> InstallOutcome fails { InstallError }
+    fn install_source(source: str, slug: str) -> InstallOutcome fails { InstallError }
     fn read_pinned(request: ReadPinnedSkill) -> PinnedSkillDocument fails { InstallError }
     fn read_workflow(
         projects: Vec<str>,

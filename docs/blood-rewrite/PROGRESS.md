@@ -1247,3 +1247,14 @@ in-place starter. The parent owns the integrated E2E.
   The headless Worker exercised a valid timeout and a negative timeout
   refusal. One earlier run stopped on a skill read `store_unavailable`.
   The retry passed with the same binary. Additional roles remain on the map.
+- Managed Skills now accepts the Rust install and enablement request shapes,
+  with one atomic install outcome deciding creation versus replay. The
+  existing publish, revision-aware enablement and install alias remain
+  supported. `blood check`, 17 focused tests, and both Catalog and Managed
+  Skills Iroh scenarios passed with disposable sources. `plan_exploration.py`
+  also passed with the existing install alias and legacy adoption. The list includes
+  Blood revision and role fields alongside the Rust fields. Legacy records
+  without readable skill files stay read-only, and live Project skill
+  inventory remains open.
+- Mission Explore Report attachment is assigned in the
+  [attachment brief](briefs/parallel-host-parity/explore-attachment.md).

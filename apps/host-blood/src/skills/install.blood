@@ -619,7 +619,7 @@ priv fn sync_enabled(skill_id: str, revision: u64, enabled: bool, seed: str) nee
 
 // --- Installation ------------------------------------------------------------
 
-priv fn install_skill(path: str, request: InstallSkillSource) -> SkillItem needs {
+priv fn install_skill_outcome(path: str, request: InstallSkillSource) -> InstallOutcome needs {
     Registry, SkillFs, PackageSource, std.sys.Fs, std.sys.Clock,
 } fails { InstallError } {
     let .Some(request_id) = canonical_uuid_text(request.request_id) else { fail .InvalidRequest }
@@ -642,7 +642,7 @@ priv fn install_skill(path: str, request: InstallSkillSource) -> SkillItem needs
             && origin.expected_revision == request.expected_revision
         bsqlite.Database.close(move db)
         if !matches { fail .RequestIdConflict }
-        return registry_item(origin.skill_id)?
+        return InstallOutcome { item: registry_item(origin.skill_id)?, created: false }
     }
     let existing_origin = origin_by_source(mut db, "managed", source.clone(), slug.clone()) catch {
         error => {
@@ -655,7 +655,7 @@ priv fn install_skill(path: str, request: InstallSkillSource) -> SkillItem needs
         if request.expected_revision != 0u64 && request.expected_revision != origin.revision {
             fail .StaleRevision
         }
-        return registry_item(origin.skill_id)?
+        return InstallOutcome { item: registry_item(origin.skill_id)?, created: false }
     }
     let package = PackageSource.acquire(source.clone(), slug.clone()) catch { error => fail error }
     let collected = acquire_collected(slug.clone(), package.clone()) catch {
@@ -680,7 +680,30 @@ priv fn install_skill(path: str, request: InstallSkillSource) -> SkillItem needs
     let external_id = "${source}/${slug}"
     save_origin(path, "managed", external_id.clone(), request_id.clone(), source.clone(), slug.clone(), request.expected_revision, skill_id.clone(), published.revision, collected.fingerprint.clone())?
     save_install_request(path, request_id, payload, "managed", external_id, skill_id, published.revision)?
-    published
+    InstallOutcome { item: published, created: true }
+}
+
+priv fn install_skill(path: str, request: InstallSkillSource) -> SkillItem needs {
+    Registry, SkillFs, PackageSource, std.sys.Fs, std.sys.Clock,
+} fails { InstallError } {
+    install_skill_outcome(path, request)?.item
+}
+
+/// Canonical source installation without a caller-supplied request ID. The
+/// deterministic receipt identity keeps repeated installs on one skill while
+/// the existing origin check returns the current stable skills ID.
+priv fn install_source_skill(path: str, source: str, slug: str) -> InstallOutcome needs {
+    Registry, SkillFs, PackageSource, std.sys.Fs, std.sys.Clock,
+} fails { InstallError } {
+    let .Some(canonical) = canonical_repository(source) else { fail .InvalidRequest }
+    if !valid_skill_slug(slug.clone()) { fail .InvalidRequest }
+    let request_id = deterministic_uuid("managed-source:${canonical}:${slug}")
+    install_skill_outcome(path, InstallSkillSource {
+        request_id: request_id,
+        source: canonical,
+        slug: slug.clone(),
+        expected_revision: 0u64,
+    })?
 }
 
 // --- Adoption of existing Rust managed skills --------------------------------
@@ -1125,6 +1148,14 @@ pub layer SkillInstall.Sqlite(path: str): SkillInstall needs {
 
     fn install(request: InstallSkillSource) -> SkillItem fails { InstallError } {
         install_skill(path, request)?
+    }
+
+    fn install_outcome(request: InstallSkillSource) -> InstallOutcome fails { InstallError } {
+        install_skill_outcome(path, request)?
+    }
+
+    fn install_source(source: str, slug: str) -> InstallOutcome fails { InstallError } {
+        install_source_skill(path, source, slug)?
     }
 
     fn read_pinned(request: ReadPinnedSkill) -> PinnedSkillDocument fails { InstallError } {

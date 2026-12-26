@@ -32,11 +32,23 @@ priv layer FakeRegistry(items: Vec<SkillItem>, versions: Vec<SkillVersion>): Reg
         items.clone()
     }
 
+    fn list_managed() -> Vec<ManagedSkillView> {
+        let views: Vec<ManagedSkillView> = []
+        for item in items.view_of() {
+            views.push(ManagedSkillView { item: item.clone(), source: "".clone(), slug: "".clone() })
+        }
+        views
+    }
+
     fn publish(_request: PublishSkill) -> SkillItem fails { SkillError } {
         fail .Unavailable
     }
 
     fn set_enabled(_request: SetSkillEnabled) -> SkillItem fails { SkillError } {
+        fail .Unavailable
+    }
+
+    fn set_enabled_current(_skill_id: str, _enabled: bool) -> ManagedSkillView fails { SkillError } {
         fail .Unavailable
     }
 

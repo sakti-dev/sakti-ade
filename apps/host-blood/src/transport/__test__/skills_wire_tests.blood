@@ -1,0 +1,265 @@
+namespace host_blood
+
+// Focused managed skill wire checks with injected services. They pin the Rust
+// canonical install/enable bodies, status codes, and installed projection while
+// keeping the richer Blood publish and revision-aware enable routes.
+
+priv const SM_SKILL: str = "11111111-1111-4111-8111-111111111111"
+priv const SM_UNKNOWN: str = "22222222-2222-4222-8222-222222222222"
+
+priv layer SmRegistry: host_blood.skills.Registry {
+    fn list() -> Vec<host_blood.skills.SkillItem> {
+        []
+    }
+
+    fn list_managed() -> Vec<host_blood.skills.ManagedSkillView> {
+        [host_blood.skills.ManagedSkillView {
+            item: host_blood.skills.SkillItem {
+                skill_id: SM_SKILL.clone(),
+                revision: 1u64,
+                name: "Demo".clone(),
+                description: "Fixture".clone(),
+                enabled: false,
+                roles: [host_blood.toolkits.codemode.ToolkitRole.Worker],
+                project_ids: [],
+            },
+            source: "owner/repo".clone(),
+            slug: "demo".clone(),
+        }]
+    }
+
+    fn publish(request: host_blood.skills.PublishSkill) -> host_blood.skills.SkillItem fails { host_blood.skills.SkillError } {
+        host_blood.skills.SkillItem {
+            skill_id: request.skill_id.clone(),
+            revision: 1u64,
+            name: request.name.clone(),
+            description: request.description.clone(),
+            enabled: false,
+            roles: request.roles.clone(),
+            project_ids: request.project_ids.clone(),
+        }
+    }
+
+    fn set_enabled(request: host_blood.skills.SetSkillEnabled) -> host_blood.skills.SkillItem fails { host_blood.skills.SkillError } {
+        host_blood.skills.SkillItem {
+            skill_id: request.skill_id.clone(),
+            revision: request.expected_revision,
+            name: "Demo".clone(),
+            description: "Fixture".clone(),
+            enabled: request.enabled,
+            roles: [host_blood.toolkits.codemode.ToolkitRole.Worker],
+            project_ids: [],
+        }
+    }
+
+    fn set_enabled_current(skill_id: str, enabled: bool) -> host_blood.skills.ManagedSkillView fails { host_blood.skills.SkillError } {
+        if skill_id != SM_SKILL { fail .UnknownSkill }
+        host_blood.skills.ManagedSkillView {
+            item: host_blood.skills.SkillItem {
+                skill_id: skill_id.clone(),
+                revision: 1u64,
+                name: "Demo".clone(),
+                description: "Fixture".clone(),
+                enabled: enabled,
+                roles: [host_blood.toolkits.codemode.ToolkitRole.Worker],
+                project_ids: [],
+            },
+            source: "owner/repo".clone(),
+            slug: "demo".clone(),
+        }
+    }
+
+    fn version(_skill_id: str, _revision: u64) -> host_blood.skills.SkillVersion fails { host_blood.skills.SkillError } {
+        fail .UnknownSkill
+    }
+}
+
+priv layer SmInstall: host_blood.skills.SkillInstall {
+    fn installed(_source: str, _slug: str) -> bool {
+        false
+    }
+
+    fn install(_request: host_blood.skills.InstallSkillSource) -> host_blood.skills.SkillItem fails { host_blood.skills.InstallError } {
+        fail .Unavailable
+    }
+
+    fn install_outcome(request: host_blood.skills.InstallSkillSource) -> host_blood.skills.InstallOutcome fails { host_blood.skills.InstallError } {
+        host_blood.skills.InstallOutcome {
+            item: host_blood.skills.SkillItem {
+                skill_id: request.request_id.clone(),
+                revision: 1u64,
+                name: "Demo".clone(),
+                description: "Fixture".clone(),
+                enabled: false,
+                roles: [host_blood.toolkits.codemode.ToolkitRole.Worker],
+                project_ids: [],
+            },
+            created: true,
+        }
+    }
+
+    fn install_source(source: str, slug: str) -> host_blood.skills.InstallOutcome fails { host_blood.skills.InstallError } {
+        if source != "Owner/Repo" || slug != "demo" { fail .InvalidRequest }
+        host_blood.skills.InstallOutcome {
+            item: host_blood.skills.SkillItem {
+                skill_id: SM_SKILL.clone(),
+                revision: 1u64,
+                name: "Demo".clone(),
+                description: "Fixture".clone(),
+                enabled: false,
+                roles: [host_blood.toolkits.codemode.ToolkitRole.Worker],
+                project_ids: [],
+            },
+            created: true,
+        }
+    }
+
+    fn read_pinned(_request: host_blood.skills.ReadPinnedSkill) -> host_blood.skills.PinnedSkillDocument fails { host_blood.skills.InstallError } {
+        fail .Unavailable
+    }
+
+    fn read_workflow(
+        _projects: Vec<str>,
+        _role: host_blood.toolkits.codemode.ToolkitRole,
+        _identity: host_blood.skills.SkillIdentity,
+        _project_selector: Option<str>,
+        _relative_path: Option<str>,
+    ) -> Option<host_blood.skills.PinnedSkillDocument> fails { host_blood.skills.InstallError } {
+        .None
+    }
+
+    fn adopt(_data_dir: str) -> () fails { host_blood.skills.InstallError } {
+        fail .Unavailable
+    }
+
+    fn publish_local(_roots: Vec<str>, _data_dir: str) -> Vec<host_blood.skills.LocalSkillItem> fails { host_blood.skills.InstallError } {
+        []
+    }
+
+    fn set_local_enabled(_id: str, _enabled: bool, _roots: Vec<str>) -> host_blood.skills.LocalSkillItem fails { host_blood.skills.InstallError } {
+        fail .NotFound
+    }
+
+    fn publish_project(_approval_key: str, _project_id: str, _workflow_json: str, _data_dir: str) -> () fails { host_blood.skills.InstallError } {
+        fail .Unavailable
+    }
+}
+
+@derive(std.Json)
+priv struct SmErrorReply {
+    pub status: u16,
+    pub body: SmErrorBody,
+}
+
+@derive(std.Json)
+priv struct SmErrorBody {
+    pub code: str,
+}
+
+@derive(std.Json)
+priv struct SmSkillReply {
+    pub status: u16,
+    pub body: SmSkill,
+}
+
+@derive(std.Json)
+priv struct SmSkill {
+    pub id: str,
+    pub source: str,
+    pub slug: str,
+    pub name: str,
+    pub enabled: bool,
+}
+
+@derive(std.Json)
+priv struct SmListReply {
+    pub status: u16,
+    pub body: SmList,
+}
+
+@derive(std.Json)
+priv struct SmList {
+    pub skills: Vec<SmListRow>,
+}
+
+@derive(std.Json)
+priv struct SmListRow {
+    pub skill_id: str,
+    pub revision: u64,
+    pub id: str,
+    pub source: str,
+    pub slug: str,
+    pub name: str,
+    pub enabled: bool,
+}
+
+priv fn sm_route(method: str, path: str, body: str) -> str {
+    "{\"method\":${std.json.encode(method)},\"path\":${std.json.encode(path)},\"body\":${body}}"
+}
+
+test "managed wire installs canonical collection source and preserves richer publish" {
+    provide { SmInstall, SmRegistry } {
+        let installed = skill_install_wire(
+            IrohRoute { method: "POST".clone(), path: "/v1/skills/managed".clone() },
+            sm_route("POST", "/v1/skills/managed", "{\"source\":\"Owner/Repo\",\"slug\":\"demo\"}"),
+        ) ?? ""
+        let reply = std.json.decode<SmSkillReply>(installed) ?? fail std.json.Bad { at: 0, field: .None, expected: "install", found: std.json.Token.Null }
+        assert reply.status == 201u16
+        assert reply.body.id == SM_SKILL
+        assert reply.body.source == "owner/repo"
+        assert reply.body.slug == "demo"
+        assert reply.body.name == "Demo"
+        assert !reply.body.enabled
+
+        assert skill_collection_install_body(sm_route("POST", "/v1/skills/managed", "{\"source\":\"Owner/Repo\",\"slug\":\"demo\"}"))
+        assert !skill_collection_install_body(sm_route("POST", "/v1/skills/managed", "{\"request_id\":\"11111111-1111-4111-8111-111111111111\",\"skill_id\":\"22222222-2222-4222-8222-222222222222\",\"expected_revision\":0,\"name\":\"Demo\",\"description\":\"\",\"markdown\":\"body\",\"roles\":[\"worker\"],\"project_ids\":[]}"))
+        let publish = skill_registry_wire(
+            IrohRoute { method: "POST".clone(), path: "/v1/skills/managed".clone() },
+            sm_route("POST", "/v1/skills/managed", "{\"request_id\":\"11111111-1111-4111-8111-111111111111\",\"skill_id\":\"22222222-2222-4222-8222-222222222222\",\"expected_revision\":0,\"name\":\"Demo\",\"description\":\"\",\"markdown\":\"body\",\"roles\":[\"worker\"],\"project_ids\":[]}"),
+        ) ?? ""
+        assert publish.contains("\"revision\":1")
+        let invalid = skill_install_wire(
+            IrohRoute { method: "POST".clone(), path: "/v1/skills/managed/install".clone() },
+            sm_route("POST", "/v1/skills/managed/install", "{\"source\":\"Owner/Repo\",\"slug\":\"demo\",\"extra\":true}"),
+        ) ?? ""
+        let error = std.json.decode<SmErrorReply>(invalid) ?? fail std.json.Bad { at: 0, field: .None, expected: "error", found: std.json.Token.Null }
+        assert error.status == 400u16
+        assert error.body.code == "invalid_request"
+    }
+}
+
+test "managed wire enables canonical PUT and lists installed projection fields" {
+    provide { SmInstall, SmRegistry } {
+        let enabled = skill_registry_wire(
+            IrohRoute { method: "PUT".clone(), path: "/v1/skills/managed/${SM_SKILL}".clone() },
+            sm_route("PUT", "/v1/skills/managed/${SM_SKILL}", "{\"enabled\":true}"),
+        ) ?? ""
+        let reply = std.json.decode<SmSkillReply>(enabled) ?? fail std.json.Bad { at: 0, field: .None, expected: "enable", found: std.json.Token.Null }
+        assert reply.status == 200u16
+        assert reply.body.id == SM_SKILL
+        assert reply.body.source == "owner/repo"
+        assert reply.body.slug == "demo"
+        assert reply.body.enabled
+
+        let missing = skill_registry_wire(
+            IrohRoute { method: "PUT".clone(), path: "/v1/skills/managed/${SM_UNKNOWN}".clone() },
+            sm_route("PUT", "/v1/skills/managed/${SM_UNKNOWN}", "{\"enabled\":true}"),
+        ) ?? ""
+        let error = std.json.decode<SmErrorReply>(missing) ?? fail std.json.Bad { at: 0, field: .None, expected: "error", found: std.json.Token.Null }
+        assert error.status == 404u16
+        assert error.body.code == "skill_not_found"
+
+        let listed = skill_registry_wire(
+            IrohRoute { method: "GET".clone(), path: "/v1/skills/managed".clone() },
+            sm_route("GET", "/v1/skills/managed", "null"),
+        ) ?? ""
+        let rows = std.json.decode<SmListReply>(listed) ?? fail std.json.Bad { at: 0, field: .None, expected: "list", found: std.json.Token.Null }
+        assert rows.status == 200u16
+        assert rows.body.skills.len() == 1u64
+        assert rows.body.skills[0].skill_id == SM_SKILL
+        assert rows.body.skills[0].id == SM_SKILL
+        assert rows.body.skills[0].source == "owner/repo"
+        assert rows.body.skills[0].slug == "demo"
+        assert rows.body.skills[0].revision == 1u64
+    }
+}

@@ -318,3 +318,36 @@ test "role glue: Plan and Specify list and read enabled skills by name" {
         assert replies.4.result_json.contains("skill_unavailable")
     }
 }
+
+test "canonical source install is idempotent and shares registry enablement" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("skill-source")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        i_fixture(path)?
+        let checkout = dir.join("checkout")?
+        i_package(checkout.clone(), "demo", "Demo body.", "Demo notes.")?
+        let results = provide {
+            Registry.Sqlite(path), SkillFs.Host,
+            PackageSource.Fixture(checkout.clone()), SkillInstall.Sqlite(path),
+        } {
+            let first = SkillInstall.install_source("Owner/Repo", "demo")?
+            let repeat = SkillInstall.install_source("owner/repo", "demo")?
+            let listed = Registry.list_managed()?
+            let current = Registry.set_enabled_current(first.item.skill_id.clone(), true)?
+            (first, repeat, listed, current)
+        }
+        assert results.0.created
+        assert !results.1.created
+        assert results.0.item.skill_id == results.1.item.skill_id
+        assert results.0.item.revision == 1u64
+        assert i_count(path, "blood_skill_registry")? == 1
+        assert i_count(path, "blood_skill_versions")? == 1
+        assert results.2.len() == 1u64
+        assert results.2[0].source == "owner/repo"
+        assert results.2[0].slug == "demo"
+        assert results.3.item.enabled
+        assert results.3.source == "owner/repo"
+        assert results.3.slug == "demo"
+    }
+}

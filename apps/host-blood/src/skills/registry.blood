@@ -53,12 +53,20 @@ pub layer Registry.Sqlite(path: str): Registry needs { std.sys.Fs, std.sys.Clock
         registry_list(path)?
     }
 
+    fn list_managed() -> Vec<ManagedSkillView> fails { SkillError } {
+        registry_list_managed(path)?
+    }
+
     fn publish(request: PublishSkill) -> SkillItem fails { SkillError } {
         registry_publish(path, request)?
     }
 
     fn set_enabled(request: SetSkillEnabled) -> SkillItem fails { SkillError } {
         registry_set_enabled(path, request)?
+    }
+
+    fn set_enabled_current(skill_id: str, enabled: bool) -> ManagedSkillView fails { SkillError } {
+        registry_set_enabled_current(path, skill_id, enabled)?
     }
 
     fn version(skill_id: str, revision: u64) -> SkillVersion fails { SkillError } {
@@ -331,11 +339,11 @@ priv fn registry_replay_item_tx(mut db: bsqlite.Database, receipt: RegistryRecei
 
 // --- Registry operations -----------------------------------------------------
 
-priv fn registry_list(path: str) -> Vec<SkillItem> needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+priv fn registry_views(path: str) -> Vec<ManagedSkillView> needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
     let db = registry_open(path, false)?
     defer bsqlite.Database.close(move db)
     try {
-        registry_list_db(mut db)?
+        registry_list_views_db(mut db)?
     } catch {
         SkillError.InvalidRequest => fail .InvalidRequest,
         SkillError.UnknownSkill => fail .UnknownSkill,
@@ -348,14 +356,59 @@ priv fn registry_list(path: str) -> Vec<SkillItem> needs { std.sys.Fs, std.sys.C
     }
 }
 
-priv fn registry_list_db(mut db: bsqlite.Database) -> Vec<SkillItem> needs { std.sys.Fs } fails { bsqlite.Error, SkillError } {
+priv fn registry_list(path: str) -> Vec<SkillItem> needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+    let views = registry_views(path)?
+    let items: Vec<SkillItem> = []
+    for view in views.view_of() {
+        items.push(view.item.clone())
+    }
+    items
+}
+
+priv fn registry_list_managed(path: str) -> Vec<ManagedSkillView> needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+    let views = registry_views(path)?
+    views.sort_by { left, right => registry_view_order(left, right) }
+    views
+}
+
+priv fn registry_view_order(left: ManagedSkillView, right: ManagedSkillView) -> Ordering {
+    if left.source < right.source { return .Less }
+    if left.source > right.source { return .Greater }
+    if left.slug < right.slug { return .Less }
+    if left.slug > right.slug { return .Greater }
+    if left.item.skill_id < right.item.skill_id { return .Less }
+    if left.item.skill_id > right.item.skill_id { return .Greater }
+    .Equal
+}
+
+priv fn registry_origin_source(mut db: bsqlite.Database, skill_id: str) -> (str, str) needs { std.sys.Fs } fails { bsqlite.Error, SkillError } {
+    let table_rows = db.query(
+        "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'blood_skill_origins'",
+    )?
+    let table_count = registry_cell_i64(table_rows, 0, 0)?
+    if table_count != 0 {
+        let rows = db.query_params(
+            "SELECT source, slug FROM blood_skill_origins WHERE skill_id = ?
+             ORDER BY CASE kind WHEN 'managed' THEN 0 WHEN 'local' THEN 1 ELSE 2 END, external_id LIMIT 1",
+            [bsqlite.OwnedVal.text(skill_id)],
+        )?
+        if !rows.is_empty() {
+            let source = registry_cell_text(rows, 0, 0)?
+            let slug = registry_cell_text(rows, 0, 1)?
+            return (source, slug)
+        }
+    }
+    ("", "")
+}
+
+priv fn registry_list_views_db(mut db: bsqlite.Database) -> Vec<ManagedSkillView> needs { std.sys.Fs } fails { bsqlite.Error, SkillError } {
     let rows = db.query(
         "SELECT r.skill_id, r.revision, r.enabled, v.name, v.description, v.roles_json, v.project_ids_json
          FROM blood_skill_registry r
          JOIN blood_skill_versions v ON v.skill_id = r.skill_id AND v.revision = r.revision
          ORDER BY r.skill_id",
     )?
-    let items: Vec<SkillItem> = []
+    let items: Vec<ManagedSkillView> = []
     let versioned: Set<str> = Set.new()
     for index in 0..rows.len() {
         let skill_id = registry_cell_text(rows, index, 0)?
@@ -368,15 +421,20 @@ priv fn registry_list_db(mut db: bsqlite.Database) -> Vec<SkillItem> needs { std
         let description = registry_cell_text(rows, index, 4)?
         let roles_json = registry_cell_text(rows, index, 5)?
         let projects_json = registry_cell_text(rows, index, 6)?
+        let (source, slug) = registry_origin_source(mut db, skill_id)?
         let _ = versioned.insert(skill_id.clone())
-        items.push(SkillItem {
-            skill_id: skill_id,
-            revision: revision_value.to_u64(),
-            name: name,
-            description: description,
-            enabled: enabled_value != 0,
-            roles: registry_decode_roles(roles_json)?,
-            project_ids: registry_decode_projects(projects_json)?,
+        items.push(ManagedSkillView {
+            item: SkillItem {
+                skill_id: skill_id,
+                revision: revision_value.to_u64(),
+                name: name,
+                description: description,
+                enabled: enabled_value != 0,
+                roles: registry_decode_roles(roles_json)?,
+                project_ids: registry_decode_projects(projects_json)?,
+            },
+            source: source,
+            slug: slug,
         })
     }
     let legacy_table = db.query(
@@ -385,7 +443,7 @@ priv fn registry_list_db(mut db: bsqlite.Database) -> Vec<SkillItem> needs { std
     let legacy_count = registry_cell_i64(legacy_table, 0, 0)?
     if legacy_count != 0 {
         let legacy = db.query(
-            "SELECT id, name, enabled FROM managed_skills ORDER BY source, slug, id",
+            "SELECT id, source, slug, name, enabled FROM managed_skills ORDER BY source, slug, id",
         )?
         for index in 0..legacy.len() {
             let raw_id = registry_cell_text(legacy, index, 0)?
@@ -394,16 +452,22 @@ priv fn registry_list_db(mut db: bsqlite.Database) -> Vec<SkillItem> needs { std
                 continue
             }
             let _ = versioned.insert(skill_id.clone())
-            let name = registry_cell_text(legacy, index, 1)?
-            let enabled_value = registry_cell_i64(legacy, index, 2)?
-            items.push(SkillItem {
-                skill_id: skill_id,
-                revision: 0,
-                name: name,
-                description: "",
-                enabled: enabled_value != 0,
-                roles: [],
-                project_ids: [],
+            let source = registry_cell_text(legacy, index, 1)?
+            let slug = registry_cell_text(legacy, index, 2)?
+            let name = registry_cell_text(legacy, index, 3)?
+            let enabled_value = registry_cell_i64(legacy, index, 4)?
+            items.push(ManagedSkillView {
+                item: SkillItem {
+                    skill_id: skill_id,
+                    revision: 0,
+                    name: name,
+                    description: "",
+                    enabled: enabled_value != 0,
+                    roles: [],
+                    project_ids: [],
+                },
+                source: source,
+                slug: slug,
             })
         }
     }
@@ -565,6 +629,45 @@ priv fn registry_set_enabled(path: str, request: SetSkillEnabled) -> SkillItem n
                 fail .Unavailable
             }
             registry_item_tx(mut tx, skill_id, head.revision, request.enabled)?
+        })?
+    } catch {
+        SkillError.InvalidRequest => fail .InvalidRequest,
+        SkillError.UnknownSkill => fail .UnknownSkill,
+        SkillError.RequestIdConflict => fail .RequestIdConflict,
+        SkillError.StaleRevision => fail .StaleRevision,
+        SkillError.Forbidden => fail .Forbidden,
+        SkillError.Ambiguous => fail .Ambiguous,
+        SkillError.Unavailable => fail .Unavailable,
+        _ => fail .Unavailable,
+    }
+    saved
+}
+
+/// Canonical enablement path without a caller revision or request receipt.
+/// The current head is read and updated inside one immediate transaction so
+/// concurrent publishes cannot make the write land on a stale revision.
+priv fn registry_set_enabled_current(path: str, skill_id: str, enabled: bool) -> ManagedSkillView needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+    let .Some(canonical_id) = registry_uuid(skill_id) else { fail .InvalidRequest }
+    let db = registry_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    let saved = try {
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> ManagedSkillView {
+            let .Some(head) = registry_head_tx(mut tx, canonical_id.clone())? else { fail .UnknownSkill }
+            let enabled_flag: i64 = if enabled { 1 } else { 0 }
+            let changed = tx.exec_params(
+                "UPDATE blood_skill_registry SET enabled = ? WHERE skill_id = ? AND revision = ?",
+                [
+                    bsqlite.OwnedVal.Int(enabled_flag),
+                    bsqlite.OwnedVal.text(canonical_id.clone()),
+                    bsqlite.OwnedVal.Int(head.revision.to_i64()),
+                ],
+            )?
+            if changed != 1 {
+                fail .Unavailable
+            }
+            let item = registry_item_tx(mut tx, canonical_id.clone(), head.revision, enabled)?
+            let (source, slug) = registry_origin_source(mut tx, canonical_id)?
+            ManagedSkillView { item: item, source: source, slug: slug }
         })?
     } catch {
         SkillError.InvalidRequest => fail .InvalidRequest,

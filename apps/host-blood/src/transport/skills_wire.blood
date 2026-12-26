@@ -1,8 +1,31 @@
 namespace host_blood
 
 @derive(std.Json)
-priv struct SkillList {
-    pub skills: Vec<host_blood.skills.SkillItem>,
+priv struct ManagedSkillResponse {
+    pub id: str,
+    pub source: str,
+    pub slug: str,
+    pub name: str,
+    pub enabled: bool,
+}
+
+@derive(std.Json)
+priv struct ManagedSkillRow {
+    pub skill_id: str,
+    pub revision: u64,
+    pub id: str,
+    pub source: str,
+    pub slug: str,
+    pub name: str,
+    pub description: str,
+    pub enabled: bool,
+    pub roles: Vec<host_blood.toolkits.codemode.ToolkitRole>,
+    pub project_ids: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct ManagedSkillList {
+    pub skills: Vec<ManagedSkillRow>,
 }
 
 @derive(std.Json)
@@ -13,6 +36,29 @@ priv struct SkillPublishEnvelope {
 @derive(std.Json)
 priv struct SkillEnableEnvelope {
     pub body: host_blood.skills.SetSkillEnabled,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CanonicalInstallBody {
+    pub source: str,
+    pub slug: str,
+}
+
+@derive(std.Json)
+priv struct CanonicalInstallEnvelope {
+    pub body: CanonicalInstallBody,
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CanonicalEnableBody {
+    pub enabled: bool,
+}
+
+@derive(std.Json)
+priv struct CanonicalEnableEnvelope {
+    pub body: CanonicalEnableBody,
 }
 
 priv fn skill_wire_error(error: host_blood.skills.SkillError) -> str {
@@ -27,11 +73,70 @@ priv fn skill_wire_error(error: host_blood.skills.SkillError) -> str {
     }
 }
 
-priv fn skill_registry_wire(route: IrohRoute, text: str) -> Option<str> needs { host_blood.skills.Registry } {
+priv fn skill_canonical_error(error: host_blood.skills.SkillError) -> str {
+    match error {
+        .InvalidRequest => iroh_error(400, "invalid_request"),
+        .UnknownSkill => iroh_error(404, "skill_not_found"),
+        .RequestIdConflict => iroh_error(409, "request_id_conflict"),
+        .StaleRevision => iroh_error(409, "stale_revision"),
+        .Forbidden => iroh_error(403, "forbidden"),
+        .Ambiguous => iroh_error(409, "skill_ambiguous"),
+        .Unavailable => iroh_error(503, "store_unavailable"),
+    }
+}
+
+@derive(std.Json)
+priv struct SkillInstallEnvelope {
+    pub body: host_blood.skills.InstallSkillSource,
+}
+
+priv fn skill_is_canonical_install(text: str) -> bool {
+    let decoded = try std.json.decode<CanonicalInstallEnvelope>(text)
+    return decoded is .Ok(_)
+}
+
+priv fn skill_is_rich_install(text: str) -> bool {
+    let decoded = try std.json.decode<SkillInstallEnvelope>(text)
+    return decoded is .Ok(_)
+}
+
+priv fn skill_is_canonical_enable(text: str) -> bool {
+    let decoded = try std.json.decode<CanonicalEnableEnvelope>(text)
+    return decoded is .Ok(_)
+}
+
+priv fn skill_managed_response(view: host_blood.skills.ManagedSkillView) -> ManagedSkillResponse {
+    ManagedSkillResponse {
+        id: view.item.skill_id.clone(),
+        source: view.source.clone(),
+        slug: view.slug.clone(),
+        name: view.item.name.clone(),
+        enabled: view.item.enabled,
+    }
+}
+
+pub fn skill_registry_wire(route: IrohRoute, text: str) -> Option<str> needs { host_blood.skills.Registry } {
     if route.path == "/v1/skills/managed" {
         if route.method == "GET" {
-            let skills = host_blood.skills.Registry.list() catch { error => return .Some(skill_wire_error(error)) }
-            return .Some(iroh_reply(200, SkillList { skills }))
+            let views = host_blood.skills.Registry.list_managed() catch {
+                error => return .Some(skill_wire_error(error)),
+            }
+            let skills: Vec<ManagedSkillRow> = []
+            for view in views.view_of() {
+                skills.push(ManagedSkillRow {
+                    skill_id: view.item.skill_id.clone(),
+                    revision: view.item.revision,
+                    id: view.item.skill_id.clone(),
+                    source: view.source.clone(),
+                    slug: view.slug.clone(),
+                    name: view.item.name.clone(),
+                    description: view.item.description.clone(),
+                    enabled: view.item.enabled,
+                    roles: view.item.roles.clone(),
+                    project_ids: view.item.project_ids.clone(),
+                })
+            }
+            return .Some(iroh_reply(200, ManagedSkillList { skills }))
         }
         if route.method != "POST" { return .Some(iroh_error(405, "method_not_allowed")) }
         let input = std.json.decode<SkillPublishEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
@@ -42,6 +147,13 @@ priv fn skill_registry_wire(route: IrohRoute, text: str) -> Option<str> needs { 
     if parts.len() != 5 || parts[1] != "v1" || parts[2] != "skills" || parts[3] != "managed" { return .None }
     if route.method != "PUT" { return .Some(iroh_error(405, "method_not_allowed")) }
     let id = host_blood.plan.request_uuid(parts[4]) ?? return .Some(iroh_error(400, "invalid_request"))
+    if skill_is_canonical_enable(text) {
+        let input = std.json.decode<CanonicalEnableEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
+        let view = host_blood.skills.Registry.set_enabled_current(id, input.body.enabled) catch {
+            error => return .Some(skill_canonical_error(error)),
+        }
+        return .Some(iroh_reply(200, skill_managed_response(view)))
+    }
     let input = std.json.decode<SkillEnableEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
     if host_blood.plan.request_uuid(input.body.skill_id) != .Some(id) {
         return .Some(iroh_error(400, "invalid_request"))
@@ -50,9 +162,11 @@ priv fn skill_registry_wire(route: IrohRoute, text: str) -> Option<str> needs { 
     .Some(iroh_reply(200, saved))
 }
 
-@derive(std.Json)
-priv struct SkillInstallEnvelope {
-    pub body: host_blood.skills.InstallSkillSource,
+/// Both the Rust collection route and the earlier Blood alias can carry one
+/// source installation body. Other collection POSTs stay on publish.
+pub fn skill_collection_install_body(text: str) -> bool {
+    if skill_is_canonical_install(text) { return true }
+    return skill_is_rich_install(text)
 }
 
 @derive(std.Json)
@@ -82,20 +196,48 @@ priv fn install_wire_error(error: host_blood.skills.InstallError) -> str {
     iroh_error(status, code)
 }
 
-/// POST /v1/skills/managed/install with the shared source DTO.
-pub fn skill_install_wire(route: IrohRoute, text: str) -> Option<str> needs { host_blood.skills.SkillInstall } {
-    if route.path != "/v1/skills/managed/install" { return .None }
-    if route.method != "POST" { return .Some(iroh_error(405, "method_not_allowed")) }
-    let input = std.json.decode<SkillInstallEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
-    let existing = host_blood.skills.SkillInstall.installed(
-        input.body.source.clone(), input.body.slug.clone(),
+priv fn canonical_skill_install_wire(text: str) -> str needs { host_blood.skills.SkillInstall } {
+    let input = std.json.decode<CanonicalInstallEnvelope>(text) ?? return iroh_error(400, "invalid_request")
+    let outcome = host_blood.skills.SkillInstall.install_source(
+        input.body.source, input.body.slug,
     ) catch {
+        error => return install_wire_error(error),
+    }
+    let .Some(source) = host_blood.skills.canonical_repository(input.body.source) else {
+        return iroh_error(400, "invalid_request")
+    }
+    let saved = ManagedSkillResponse {
+        id: outcome.item.skill_id.clone(),
+        source: source,
+        slug: input.body.slug.clone(),
+        name: outcome.item.name.clone(),
+        enabled: outcome.item.enabled,
+    }
+    iroh_reply(if outcome.created { 201u16 } else { 200u16 }, saved)
+}
+
+/// POST /v1/skills/managed and the earlier /install alias with source DTOs.
+pub fn skill_install_wire(route: IrohRoute, text: str) -> Option<str> needs { host_blood.skills.SkillInstall } {
+    let alias = route.path == "/v1/skills/managed/install"
+    let collection = route.path == "/v1/skills/managed"
+    if !alias && !collection { return .None }
+    if collection {
+        if route.method != "POST" { return .None }
+        if skill_is_canonical_install(text) {
+            return .Some(canonical_skill_install_wire(text))
+        }
+        if !skill_is_rich_install(text) { return .None }
+    } else {
+        if route.method != "POST" { return .Some(iroh_error(405, "method_not_allowed")) }
+        if skill_is_canonical_install(text) {
+            return .Some(canonical_skill_install_wire(text))
+        }
+    }
+    let input = std.json.decode<SkillInstallEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
+    let outcome = host_blood.skills.SkillInstall.install_outcome(input.body) catch {
         error => return .Some(install_wire_error(error)),
     }
-    let saved = host_blood.skills.SkillInstall.install(input.body) catch {
-        error => return .Some(install_wire_error(error)),
-    }
-    .Some(iroh_reply(if existing { 200u16 } else { 201u16 }, saved))
+    .Some(iroh_reply(if outcome.created { 201u16 } else { 200u16 }, outcome.item))
 }
 
 priv fn local_skill_roots() -> Vec<str> needs { std.sys.Env } {
@@ -165,7 +307,7 @@ priv fn skill_source_request(route: IrohRoute, text: str) -> str needs {
                 return skill_source_wire(route, text)
             }
         }
-        if route.path != "/v1/skills/managed/install" {
+        if route.path != "/v1/skills/managed/install" && route.path != "/v1/skills/managed" {
             provide { host_blood.skills.PackageSource.Fixture(""), host_blood.skills.SkillInstall.Sqlite(path) } {
                 return skill_source_wire(route, text)
             }
@@ -178,9 +320,9 @@ priv fn skill_source_request(route: IrohRoute, text: str) -> str needs {
 }
 
 priv fn skill_source_wire(route: IrohRoute, text: str) -> str needs {
-    host_blood.skills.SkillInstall, std.sys.Env,
+    host_blood.skills.Registry, host_blood.skills.SkillInstall, std.sys.Env,
 } {
-    skill_install_wire(route, text) ?? skill_local_wire(route, text) ?? iroh_error(404, "unknown_request")
+    skill_install_wire(route, text) ?? skill_registry_wire(route, text) ?? skill_local_wire(route, text) ?? iroh_error(404, "unknown_request")
 }
 
 @export("sakti_iroh_adopt_skills")

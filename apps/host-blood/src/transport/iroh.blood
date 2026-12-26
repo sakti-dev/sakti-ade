@@ -76,7 +76,7 @@ priv fn iroh_dispatch(request: [u8]) -> str needs { std.sys.Env, std.sys.Fs, std
     let text = std.text.from_utf8_slice(request) ?? return iroh_error(400, "invalid_request")
     let route = std.json.decode<IrohRoute>(text) ?? return iroh_error(400, "invalid_request")
     if route.path == "/v1/projects/clone" { return project_clone_request(route, text) }
-    if route.path == "/v1/skills/managed/install" || route.path == "/v1/skills/local" || route.path.starts_with("/v1/skills/local/") {
+    if route.path == "/v1/skills/managed/install" || route.path == "/v1/skills/local" || route.path.starts_with("/v1/skills/local/") || (route.path == "/v1/skills/managed" && route.method == "POST" && skill_collection_install_body(text)) {
         return skill_source_request(route, text)
     }
     if route.path == "/v1/skills/managed" || route.path.starts_with("/v1/skills/managed/") {
