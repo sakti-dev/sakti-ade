@@ -75,6 +75,11 @@ For permission continuation, keep ACP request IDs unique across the entire
 provider session, including repeated calls with identical tool arguments.
 The Host binds consent to the action and run generation, while the ACP
 bridge tracks the transport request IDs independently.
+Classify fake ACP prompts by their role before checking `saktiTools`
+metadata. A Verify turn with pinned CodeDB has the same transport metadata
+as a Worker or Specify turn. Exercise the expected tool on that turn and
+assert a marker in the outer Iroh harness so a tool-free fallback cannot
+silently satisfy the test.
 
 ## Isolate a failure before rebuilding
 
@@ -96,7 +101,9 @@ bridge tracks the transport request IDs independently.
   strictly increasing sequences and the expected terminal event.
 - **ACP or helper** — check the provider reply ID, session, turn grant,
   and helper path. Distinguish provider exit, script refusal, and Host
-  timeout. A timeout test should assert the child was reaped.
+  timeout. When a script runs multiple Bash calls, inspect the shared
+  script deadline and the enclosing turn before changing the outer E2E
+  wait. A timeout test should assert the child was reaped.
 - **Replay or approval** — compare the persisted turn or revision with
   the response and subscription cursor. Check that retries preserve the
   original identity and do not repeat side effects.

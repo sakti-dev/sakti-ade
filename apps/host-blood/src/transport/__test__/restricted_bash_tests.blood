@@ -1,0 +1,449 @@
+namespace host_blood
+
+// Restricted Worker Bash admission over the durable permission store and a
+// real sandboxed shell in a disposable worktree. No provider or Iroh involved.
+
+priv const RB_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const RB_BUILD: str = "22222222-2222-4222-8222-222222222222"
+priv const RB_SLICE: str = "slice-1"
+priv const RB_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const RB_ATTEMPT: str = "33333333-3333-4333-8333-333333333333"
+
+priv const RB_OUTPUT_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS codemode_bash_output (
+    id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL CHECK(scope IN ('plan','onboarding','specify','worker','verify','subagent')),
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    script_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK(ordinal > 0),
+    project_id TEXT NOT NULL,
+    root_path BLOB NOT NULL,
+    cwd_path BLOB NOT NULL,
+    root_identity BLOB NOT NULL,
+    cwd_identity BLOB NOT NULL,
+    file_identity BLOB NOT NULL,
+    command TEXT NOT NULL CHECK(length(CAST(command AS BLOB)) BETWEEN 1 AND 16384),
+    state TEXT NOT NULL CHECK(state IN ('writing','completed','timed_out','interrupted')),
+    exit_code INTEGER,
+    total_bytes INTEGER NOT NULL DEFAULT 0 CHECK(total_bytes BETWEEN 0 AND 2097152),
+    truncated INTEGER NOT NULL DEFAULT 0 CHECK(truncated IN (0,1)),
+    started_ms INTEGER NOT NULL,
+    ended_ms INTEGER,
+    CHECK ((state='writing')=(ended_ms IS NULL)),
+    CHECK (ended_ms IS NULL OR ended_ms >= started_ms),
+    UNIQUE(scope,conversation_id,turn_id,script_id,ordinal)
+) STRICT;
+"""
+
+@derive(std.Json)
+priv struct RbPending {
+    pub code: str,
+    pub permission_id: str,
+}
+
+@derive(std.Json)
+priv struct RbResult {
+    pub output_id: str,
+    pub output: str,
+    pub command_status: str,
+}
+
+priv layer RbAccess(root: str): host_blood.toolkits.workspace.Access {
+    fn mount(
+        scope: host_blood.toolkits.codemode.RunScope,
+        project_id: str,
+    ) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
+        if scope.mission_id != RB_MISSION || scope.attempt_id != RB_ATTEMPT { fail .StaleAttempt }
+        if project_id != RB_PROJECT { fail .UnknownProject }
+        host_blood.toolkits.workspace.Mount {
+            project_id: project_id.clone(), worktree_root: root.clone(), can_write: true,
+        }
+    }
+}
+
+priv layer RbNoTools: host_blood.toolkits.codemode.ToolDispatcher {
+    fn invoke(
+        _scope: host_blood.toolkits.codemode.RunScope,
+        _call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"unknown_tool\"}" }
+    }
+}
+
+priv fn rb_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+    let _ = db.exec(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
+    let _ = db.exec(host_blood.missions.delivery.MULTI_PERMISSION_SCHEMA)?
+    let _ = db.exec(RB_OUTPUT_SCHEMA)?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_builds(
+            build_id,mission_id,revision,request_id,graph_json,created_ms)
+         VALUES(?,?,1,?,'{}',1)",
+        [
+            bsqlite.OwnedVal.text(RB_BUILD),
+            bsqlite.OwnedVal.text(RB_MISSION),
+            bsqlite.OwnedVal.text("rb-build-request"),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_slices(
+            build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+            state,attempt_id,created_ms,updated_ms)
+         VALUES(?,0,?,?,'Slice','[]','[]','running',?,1,1)",
+        [
+            bsqlite.OwnedVal.text(RB_BUILD),
+            bsqlite.OwnedVal.text(RB_SLICE),
+            bsqlite.OwnedVal.text(RB_PROJECT),
+            bsqlite.OwnedVal.text(RB_ATTEMPT),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms)
+         VALUES(?,?,?,'active',1)",
+        [
+            bsqlite.OwnedVal.text(RB_ATTEMPT),
+            bsqlite.OwnedVal.text(RB_BUILD),
+            bsqlite.OwnedVal.text(RB_SLICE),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_worker_control(
+            attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
+         VALUES(?,?,?,?,NULL,0,0,1)",
+        [
+            bsqlite.OwnedVal.text(RB_ATTEMPT),
+            bsqlite.OwnedVal.text(RB_BUILD),
+            bsqlite.OwnedVal.text(RB_SLICE),
+            bsqlite.OwnedVal.text(RB_MISSION),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_permission_modes(mission_id,request_id,mode,created_ms)
+         VALUES(?,?,?,1)",
+        [
+            bsqlite.OwnedVal.text(RB_MISSION),
+            bsqlite.OwnedVal.text("rb-mode-request"),
+            bsqlite.OwnedVal.text("ask_for_approval"),
+        ],
+    )?
+}
+
+priv fn rb_set_generation(path: str, generation: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "UPDATE blood_multi_worker_control SET generation=? WHERE attempt_id=?",
+        [
+            bsqlite.OwnedVal.Int(generation.to_i64()),
+            bsqlite.OwnedVal.text(RB_ATTEMPT),
+        ],
+    )?
+}
+
+priv fn rb_run(generation: u64) -> host_blood.workers.PermissionRun {
+    host_blood.workers.PermissionRun {
+        mission_id: RB_MISSION, build_id: RB_BUILD, slice_id: RB_SLICE,
+        attempt_id: RB_ATTEMPT, generation: generation, project_id: RB_PROJECT,
+        mode: .AskForApproval,
+    }
+}
+
+priv fn rb_scope() -> host_blood.toolkits.codemode.RunScope {
+    host_blood.toolkits.codemode.RunScope { mission_id: RB_MISSION, attempt_id: RB_ATTEMPT }
+}
+
+priv fn rb_command(command: str) -> host_blood.toolkits.codemode.ToolCall {
+    host_blood.toolkits.codemode.ToolCall {
+        call_id: 1u64, name: "bash",
+        args_json: "{\"command\":${std.json.encode(command)}}",
+    }
+}
+
+priv fn rb_command_cwd(command: str, cwd: str) -> host_blood.toolkits.codemode.ToolCall {
+    host_blood.toolkits.codemode.ToolCall {
+        call_id: 1u64, name: "bash",
+        args_json: "{\"command\":${std.json.encode(command)},\"cwd\":${std.json.encode(cwd)}}",
+    }
+}
+
+priv fn rb_replay(id: str, pipe: Option<str>) -> host_blood.toolkits.codemode.ToolCall {
+    let args = match pipe {
+        .Some(command) => "{\"id\":${std.json.encode(id)},\"pipe\":${std.json.encode(command)}}",
+        .None => "{\"id\":${std.json.encode(id)}}",
+    }
+    host_blood.toolkits.codemode.ToolCall { call_id: 1u64, name: "bash", args_json: args }
+}
+
+priv fn rb_invoke(
+    scope: host_blood.toolkits.codemode.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+    run: host_blood.workers.PermissionRun,
+    db_path: str,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    host_blood.toolkits.codemode.ToolDispatcher,
+    host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.codemode.BashOutputStore,
+    host_blood.toolkits.codemode.Cancellation,
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
+} {
+    let script_id = std.Uuid.v4() ?? return host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"unavailable\"}" }
+    provide {
+        RestrictedBashTools(db_path, run, std.Uuid.text(script_id), host_blood.toolkits.codemode.deadline_in(30_000u64)),
+    } {
+        host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+    }
+}
+
+priv fn rb_decision(request_id: str, decision: host_blood.workers.PermissionDecision) -> host_blood.workers.PermissionDecisionRequest {
+    host_blood.workers.PermissionDecisionRequest { request_id: request_id.clone(), decision: decision }
+}
+
+priv fn rb_pending_id(reply: host_blood.toolkits.codemode.ToolReply) -> str {
+    let decoded = std.json.decode<RbPending>(reply.result_json) ?? return ""
+    decoded.permission_id
+}
+
+priv fn rb_result(reply: host_blood.toolkits.codemode.ToolReply) -> RbResult {
+    std.json.decode<RbResult>(reply.result_json) ?? RbResult { output_id: "", output: "", command_status: "" }
+}
+
+priv fn rb_file(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => "missing",
+        std.Malformed { .. } => "malformed",
+    }
+}
+
+test "restricted bash: pending and denied never launch, allow consumes exactly once" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("sakti-rb-pending")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let data = std.path.join(tmp.path(), "data")
+        let root = std.path.join(tmp.path(), "worktree")
+        std.sys.Fs.create_dir_mode(data.clone(), 0o700)?
+        std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+        let db_path = std.path.join(data.clone(), "host.sqlite3")
+        std.sys.write_text(db_path.clone(), "")?
+        rb_seed(db_path.clone())?
+        let run = rb_run(0u64)
+        let scope = rb_scope()
+        provide { RbAccess(root.clone()), host_blood.toolkits.codemode.NoCancellation, host_blood.toolkits.codemode.BashOutputStore.Sqlite(db_path.clone(), data.clone()), RbNoTools } {
+            let denied_call = rb_command("printf 'denied\\n' >> denied.txt")
+            let pending = rb_invoke(scope, denied_call, run, db_path.clone())
+            assert !pending.ok
+            assert pending.result_json.contains("approval_required")
+            assert rb_file(std.path.join(root.clone(), "denied.txt")) == "missing"
+            let denied_id = rb_pending_id(pending)
+            assert denied_id.len() > 3u64
+            assert host_blood.workers.list_permissions(db_path.clone(), RB_MISSION, RB_ATTEMPT)?[0].status is .Pending
+            assert host_blood.workers.answer_permission(
+                db_path.clone(), RB_MISSION, RB_ATTEMPT, denied_id, rb_decision("rb-deny", .Deny),
+            )?
+            let denied = rb_invoke(scope, denied_call, run, db_path.clone())
+            assert !denied.ok
+            assert denied.result_json.contains("permission_denied")
+            assert rb_file(std.path.join(root.clone(), "denied.txt")) == "missing"
+            assert host_blood.workers.list_permissions(db_path.clone(), RB_MISSION, RB_ATTEMPT)?[0].status is .Denied
+
+            let allowed_call = rb_command("printf 'one\\n' >> count.txt")
+            let pending_allow = rb_invoke(scope, allowed_call, run, db_path.clone())
+            assert !pending_allow.ok
+            let allowed_id = rb_pending_id(pending_allow)
+            assert allowed_id != denied_id
+            assert rb_file(std.path.join(root.clone(), "count.txt")) == "missing"
+            assert host_blood.workers.answer_permission(
+                db_path.clone(), RB_MISSION, RB_ATTEMPT, allowed_id, rb_decision("rb-allow", .Allow),
+            )?
+            assert rb_file(std.path.join(root.clone(), "count.txt")) == "missing"
+            let applied = rb_invoke(scope, allowed_call, run, db_path.clone())
+            assert applied.ok
+            assert rb_result(applied).command_status == "completed"
+            assert rb_file(std.path.join(root.clone(), "count.txt")) == "one\n"
+            let replay = rb_invoke(scope, allowed_call, run, db_path.clone())
+            assert !replay.ok
+            assert replay.result_json.contains("permission_consumed")
+            assert rb_file(std.path.join(root.clone(), "count.txt")) == "one\n"
+        }
+    }
+}
+
+test "restricted bash: changed command or cwd needs its own consent" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("sakti-rb-change")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let data = std.path.join(tmp.path(), "data")
+        let root = std.path.join(tmp.path(), "worktree")
+        std.sys.Fs.create_dir_mode(data.clone(), 0o700)?
+        std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+        std.sys.Fs.create_dir_mode(std.path.join(root.clone(), "sub"), 0o700)?
+        let db_path = std.path.join(data.clone(), "host.sqlite3")
+        std.sys.write_text(db_path.clone(), "")?
+        rb_seed(db_path.clone())?
+        let run = rb_run(0u64)
+        let scope = rb_scope()
+        provide { RbAccess(root.clone()), host_blood.toolkits.codemode.NoCancellation, host_blood.toolkits.codemode.BashOutputStore.Sqlite(db_path.clone(), data.clone()), RbNoTools } {
+            let original = rb_command("printf 'a' > arg.txt")
+            let pending = rb_invoke(scope, original, run, db_path.clone())
+            assert !pending.ok
+            let original_id = rb_pending_id(pending)
+            assert host_blood.workers.answer_permission(
+                db_path.clone(), RB_MISSION, RB_ATTEMPT, original_id, rb_decision("rb-arg-allow", .Allow),
+            )?
+            let changed = rb_invoke(scope, rb_command("printf 'b' > arg.txt"), run, db_path.clone())
+            assert !changed.ok
+            assert changed.result_json.contains("approval_required")
+            let changed_id = rb_pending_id(changed)
+            assert changed_id != original_id
+            assert rb_file(std.path.join(root.clone(), "arg.txt")) == "missing"
+            assert host_blood.workers.list_permissions(db_path.clone(), RB_MISSION, RB_ATTEMPT)?.len() == 2
+            let exact = rb_invoke(scope, original, run, db_path.clone())
+            assert exact.ok
+            assert rb_file(std.path.join(root.clone(), "arg.txt")) == "a"
+            assert host_blood.workers.list_permissions(db_path.clone(), RB_MISSION, RB_ATTEMPT)?[0].status is .Consumed
+
+            let sub_call = rb_command_cwd("printf 'sub' > nested.txt", "sub")
+            let sub_pending = rb_invoke(scope, sub_call, run, db_path.clone())
+            assert !sub_pending.ok
+            assert sub_pending.result_json.contains("approval_required")
+            let sub_id = rb_pending_id(sub_pending)
+            assert host_blood.workers.answer_permission(
+                db_path.clone(), RB_MISSION, RB_ATTEMPT, sub_id, rb_decision("rb-sub-allow", .Allow),
+            )?
+            let moved = rb_invoke(scope, rb_command("printf 'sub' > nested.txt"), run, db_path.clone())
+            assert !moved.ok
+            assert moved.result_json.contains("approval_required")
+            let moved_id = rb_pending_id(moved)
+            assert moved_id != sub_id
+            assert rb_file(std.path.join(root.clone(), "nested.txt")) == "missing"
+            let sub_exact = rb_invoke(scope, sub_call, run, db_path.clone())
+            assert sub_exact.ok
+            assert rb_file(std.path.join(root.clone(), "sub/nested.txt")) == "sub"
+        }
+    }
+}
+
+test "restricted bash: changed target identity or generation requires fresh consent" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("sakti-rb-identity")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let data = std.path.join(tmp.path(), "data")
+        let root = std.path.join(tmp.path(), "worktree")
+        std.sys.Fs.create_dir_mode(data.clone(), 0o700)?
+        std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+        let db_path = std.path.join(data.clone(), "host.sqlite3")
+        std.sys.write_text(db_path.clone(), "")?
+        rb_seed(db_path.clone())?
+        let run0 = rb_run(0u64)
+        let scope = rb_scope()
+        let call = rb_command("printf 'x' > target.txt")
+        let first_id = {
+            provide { RbAccess(root.clone()), host_blood.toolkits.codemode.NoCancellation, host_blood.toolkits.codemode.BashOutputStore.Sqlite(db_path.clone(), data.clone()), RbNoTools } {
+                let pending = rb_invoke(scope, call, run0.clone(), db_path.clone())
+                assert !pending.ok
+                rb_pending_id(pending)
+            }
+        }
+        assert host_blood.workers.answer_permission(
+            db_path.clone(), RB_MISSION, RB_ATTEMPT, first_id, rb_decision("rb-id-allow", .Allow),
+        )?
+        let old_root = std.path.join(tmp.path(), "old-worktree")
+        std.sys.Fs.rename(root.clone(), old_root)?
+        std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+        provide { RbAccess(root.clone()), host_blood.toolkits.codemode.NoCancellation, host_blood.toolkits.codemode.BashOutputStore.Sqlite(db_path.clone(), data.clone()), RbNoTools } {
+            let swapped = rb_invoke(scope, call, run0.clone(), db_path.clone())
+            assert !swapped.ok
+            assert swapped.result_json.contains("approval_required")
+            let swapped_id = rb_pending_id(swapped)
+            assert swapped_id != first_id
+            assert rb_file(std.path.join(root.clone(), "target.txt")) == "missing"
+            assert host_blood.workers.list_permissions(db_path.clone(), RB_MISSION, RB_ATTEMPT)?[1].status is .Pending
+        }
+        rb_set_generation(db_path.clone(), 1u64)?
+        provide { RbAccess(root.clone()), host_blood.toolkits.codemode.NoCancellation, host_blood.toolkits.codemode.BashOutputStore.Sqlite(db_path.clone(), data.clone()), RbNoTools } {
+            let stale = rb_invoke(scope, call, run0.clone(), db_path.clone())
+            assert !stale.ok
+            assert stale.result_json.contains("stale_attempt") || stale.result_json.contains("permission_expired")
+            assert rb_file(std.path.join(root.clone(), "target.txt")) == "missing"
+        }
+        let run1 = rb_run(1u64)
+        provide { RbAccess(root.clone()), host_blood.toolkits.codemode.NoCancellation, host_blood.toolkits.codemode.BashOutputStore.Sqlite(db_path.clone(), data.clone()), RbNoTools } {
+            let fresh = rb_invoke(scope, call, run1, db_path.clone())
+            assert !fresh.ok
+            assert fresh.result_json.contains("approval_required")
+            let fresh_id = rb_pending_id(fresh)
+            assert fresh_id != first_id
+            assert host_blood.workers.answer_permission(
+                db_path.clone(), RB_MISSION, RB_ATTEMPT, fresh_id, rb_decision("rb-gen-allow", .Allow),
+            )?
+            let applied = rb_invoke(scope, call, run1, db_path.clone())
+            assert applied.ok
+            assert rb_file(std.path.join(root.clone(), "target.txt")) == "x"
+        }
+    }
+}
+
+test "restricted bash: plain saved replay is read-only owner-checked and filter needs consent" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("sakti-rb-replay")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let data = std.path.join(tmp.path(), "data")
+        let root = std.path.join(tmp.path(), "worktree")
+        std.sys.Fs.create_dir_mode(data.clone(), 0o700)?
+        std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+        let db_path = std.path.join(data.clone(), "host.sqlite3")
+        std.sys.write_text(db_path.clone(), "")?
+        rb_seed(db_path.clone())?
+        let run = rb_run(0u64)
+        let scope = rb_scope()
+        let output_id = {
+            provide { RbAccess(root.clone()), host_blood.toolkits.codemode.NoCancellation, host_blood.toolkits.codemode.BashOutputStore.Sqlite(db_path.clone(), data.clone()), RbNoTools } {
+                let call = rb_command("printf 'replay-body'")
+                let pending = rb_invoke(scope, call, run, db_path.clone())
+                assert !pending.ok
+                let permission_id = rb_pending_id(pending)
+                assert host_blood.workers.answer_permission(
+                    db_path.clone(), RB_MISSION, RB_ATTEMPT, permission_id, rb_decision("rb-replay-allow", .Allow),
+                )?
+                let applied = rb_invoke(scope, call, run, db_path.clone())
+                assert applied.ok
+                let result = rb_result(applied)
+                assert result.output == "replay-body"
+                let output_id = result.output_id
+                assert output_id.starts_with("run-")
+
+                let plain = rb_invoke(scope, rb_replay(output_id.clone(), .None), run, db_path.clone())
+                assert plain.ok
+                assert rb_result(plain).output == "replay-body"
+                assert host_blood.workers.list_permissions(db_path.clone(), RB_MISSION, RB_ATTEMPT)?.len() == 1
+
+                let filter_call = rb_replay(output_id.clone(), .Some("tr a-z A-Z"))
+                let filtered_pending = rb_invoke(scope, filter_call, run, db_path.clone())
+                assert !filtered_pending.ok
+                assert filtered_pending.result_json.contains("approval_required")
+                let filter_id = rb_pending_id(filtered_pending)
+                assert filter_id != permission_id
+                assert host_blood.workers.list_permissions(db_path.clone(), RB_MISSION, RB_ATTEMPT)?.len() == 2
+                assert host_blood.workers.answer_permission(
+                    db_path.clone(), RB_MISSION, RB_ATTEMPT, filter_id, rb_decision("rb-filter-allow", .Allow),
+                )?
+                let filtered = rb_invoke(scope, filter_call, run, db_path.clone())
+                assert filtered.ok
+                assert rb_result(filtered).output.contains("REPLAY-BODY")
+                let plain_again = rb_invoke(scope, rb_replay(output_id.clone(), .None), run, db_path.clone())
+                assert plain_again.ok
+                output_id
+            }
+        }
+        let old_root = std.path.join(tmp.path(), "old-worktree")
+        std.sys.Fs.rename(root.clone(), old_root)?
+        std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+        provide { RbAccess(root.clone()), host_blood.toolkits.codemode.NoCancellation, host_blood.toolkits.codemode.BashOutputStore.Sqlite(db_path.clone(), data.clone()), RbNoTools } {
+            let foreign = rb_invoke(scope, rb_replay(output_id, .None), run, db_path.clone())
+            assert !foreign.ok
+            assert !foreign.result_json.contains("replay-body")
+        }
+    }
+}

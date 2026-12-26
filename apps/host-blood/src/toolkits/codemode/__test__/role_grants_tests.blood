@@ -83,7 +83,17 @@ test "grants: role matrix keeps exact ordinary tool names and drops unsupported 
     )
     assert verify.scope.mission_id == "mission-a"
     assert verify.timeout_ms == 3000u64
-    assert verify.tools.is_empty()
+    assert verify.tools.len() == 6u64
+    assert verify.tools[0u64] == "codedb.context"
+    assert verify.tools[1u64] == "codedb.explain"
+    assert verify.tools[2u64] == "codedb.callpath"
+    assert verify.tools[3u64] == "codedb.symbol"
+    assert verify.tools[4u64] == "codedb.callers"
+    assert verify.tools[5u64] == "codedb.outline"
+    assert !verify.tools.contains("bash")
+    assert !verify.tools.contains("workspace.write_text")
+    assert !verify.tools.contains("read_skill")
+    assert !verify.tools.contains("manage_script")
     assert rg_unique_globals(verify.tools.view_of())
 }
 

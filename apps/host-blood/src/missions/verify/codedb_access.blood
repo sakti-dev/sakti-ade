@@ -1,0 +1,86 @@
+namespace host_blood.missions.verify
+
+/// Verify reads the combined candidate from the delivery pin, even when the
+/// repository's current branch contains newer or uncommitted work.
+pub layer VerifyCodeDbAccess(scope: host_blood.toolkits.codemode.RunScope, pins: Vec<host_blood.missions.delivery.ProjectPin>): host_blood.toolkits.codemode.CodeDbAccess needs {
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+} {
+    fn grant(request: host_blood.toolkits.codemode.RunScope, project_id: str) -> host_blood.toolkits.codemode.CodeDbGrant fails {
+        host_blood.toolkits.codemode.CodeDbError,
+    } {
+        if request.mission_id != scope.mission_id || request.attempt_id != scope.attempt_id { fail .StaleAttempt }
+        for pin in pins.view_of() {
+            if pin.project.project_id != project_id { continue }
+            if project_id.is_empty() || !mv_full_oid(pin.candidate.clone()) { fail .Forbidden }
+            let root = match mv_lookup(project_id) {
+                .Found(path) => path.clone(),
+                .Missing => fail .UnknownProject,
+                .Unavailable => fail .Unavailable,
+            }
+            let checkout = host_blood.projects.CheckoutResolver.resolve(root) catch {
+                host_blood.projects.ProjectError.StoreUnavailable => fail .Unavailable,
+                _ => fail .Stale,
+            }
+            // Verify's mount is read-only and always named by the delivery
+            // candidate, not the branch tip or working tree.
+            return host_blood.toolkits.codemode.CodeDbGrant {
+                mount: host_blood.toolkits.workspace.Mount {
+                    project_id: project_id.clone(), worktree_root: checkout.root_path.clone(), can_write: false,
+                },
+                pinned_commit: .Some(pin.candidate.clone()),
+            }
+        }
+        fail .UnknownProject
+    }
+}
+
+/// The read-only reviewer tool binding. These are the Code Mode tools the Rust
+/// Verify role exposes against a pinned index; no write, shell, web or Git
+/// operation is reachable from a Verify reviewer script.
+pub layer VerifyToolkitDispatcher: host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.CodeDbAccess,
+    host_blood.toolkits.codemode.CodeDbBackend,
+    std.sys.Fs,
+} {
+    fn invoke(
+        scope: host_blood.toolkits.codemode.RunScope,
+        call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        let allowed = host_blood.toolkits.codemode.role_tool_names(
+            host_blood.toolkits.codemode.ToolkitRole.Verify,
+        )
+        if allowed.contains(call.name.clone()) {
+            return host_blood.toolkits.codemode.tool(scope, call)
+        }
+        host_blood.toolkits.codemode.ToolReply {
+            ok: false,
+            result_json: "{\"code\":\"unknown_tool\"}",
+        }
+    }
+}
+
+/// Bind Code Mode execution for one Verify reviewer turn to its Host-issued
+/// scope and delivery pins. Every script gets a fresh dispatcher over the same
+/// pinned candidate; the provider cannot widen either the scope or Project set.
+pub layer VerifyCodeModeRuntime(
+    helper: str,
+    scope: host_blood.toolkits.codemode.RunScope,
+    pins: Vec<host_blood.missions.delivery.ProjectPin>,
+): host_blood.toolkits.codemode.Runtime needs {
+    host_blood.toolkits.codemode.CodeDbBackend,
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.toolkits.codemode.Cancellation,
+    std.sys.Fs, std.sys.Process, std.sys.Clock,
+} {
+    fn execute(
+        script: host_blood.toolkits.codemode.Script,
+    ) -> host_blood.toolkits.codemode.Outcome fails { host_blood.toolkits.codemode.RuntimeError } {
+        provide {
+            VerifyCodeDbAccess(scope.clone(), pins.clone()),
+            VerifyToolkitDispatcher,
+        } {
+            host_blood.toolkits.codemode.execute_process(helper.clone(), script)?
+        }
+    }
+}

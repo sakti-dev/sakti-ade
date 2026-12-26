@@ -101,6 +101,77 @@ priv fn view_matches(
     .None
 }
 
+/// Admit one already-validated action through the durable permission gate.
+///
+/// Returns `Some(reply)` when the call must stop (pending, denied, consumed,
+/// stale, unavailable, or outside the Worker scope), and `None` only after
+/// consent is consumed and the current generation may apply the action.
+/// Callers bind their own proven Authorization to the action and execute it
+/// only after this seam returns `None`.
+pub fn admit_validated(
+    run: PermissionRun,
+    scope: host_blood.toolkits.codemode.RunScope,
+    action: PermissionAction,
+    policy: WorkerToolPolicy,
+    write: bool,
+) -> Option<host_blood.toolkits.codemode.ToolReply> needs {
+    PermissionGate,
+    host_blood.toolkits.workspace.Access,
+} {
+    if policy is .Unsupported {
+        return .Some(continuation_refused("policy_unsupported"))
+    }
+    if policy is .ApprovalRequired {
+        match check_guarded_scope(run, scope, true) {
+            .Ok(()) => (),
+            .Err(code) => return .Some(continuation_refused(code)),
+        }
+        let permission_id = host_permission_id(run, action)
+        let view = try {
+            PermissionGate.open_permission(run, permission_id.clone(), action.clone())?
+        } catch {
+            host_blood.missions.delivery.Error.Conflict => return .Some(continuation_refused("mismatched_action")),
+            host_blood.missions.delivery.Error.StaleAttempt => return .Some(continuation_refused("stale_attempt")),
+            host_blood.missions.delivery.Error.InvalidRequest => return .Some(continuation_refused("invalid_request")),
+            _ => return .Some(continuation_refused("permission_unavailable")),
+        }
+        match view_matches(run, permission_id.clone(), action.clone(), view) {
+            .Some(code) => return .Some(continuation_refused(code)),
+            .None => (),
+        }
+        match view.status {
+            .Pending => return .Some(continuation_pending(permission_id)),
+            .Denied => return .Some(continuation_refused("permission_denied")),
+            .Consumed => return .Some(continuation_refused("permission_consumed")),
+            .Expired => return .Some(continuation_refused("permission_expired")),
+            .Allowed => (),
+        }
+        let status = try {
+            PermissionGate.consume_permission(run, permission_id.clone(), action.clone())?
+        } catch {
+            host_blood.missions.delivery.Error.StaleAttempt => return .Some(continuation_refused("stale_attempt")),
+            host_blood.missions.delivery.Error.InvalidRequest => return .Some(continuation_refused("invalid_request")),
+            _ => return .Some(continuation_refused("permission_unavailable")),
+        }
+        match status {
+            .Allowed => (),
+            .Pending => return .Some(continuation_pending(permission_id)),
+            .Denied => return .Some(continuation_refused("permission_denied")),
+            .Consumed => return .Some(continuation_refused("permission_consumed")),
+            .Expired => return .Some(continuation_refused("permission_expired")),
+        }
+    }
+    let live = PermissionGate.live(run) ?? return .Some(continuation_refused("permission_unavailable"))
+    if !live {
+        return .Some(continuation_refused("stale_attempt"))
+    }
+    match check_guarded_scope(run, scope, write) {
+        .Ok(()) => (),
+        .Err(code) => return .Some(continuation_refused(code)),
+    }
+    .None
+}
+
 /// Continue one exact approved call without holding a helper or database lock
 /// while a human decides.
 ///
@@ -126,53 +197,8 @@ priv fn invoke_continued(
         .Ok(validated) => validated,
         .Err(code) => return continuation_refused(code),
     }
-    if policy is .ApprovalRequired {
-        match check_guarded_scope(run, scope, true) {
-            .Ok(()) => (),
-            .Err(code) => return continuation_refused(code),
-        }
-        let permission_id = host_permission_id(run, validated.action)
-        let view = try {
-            PermissionGate.open_permission(run, permission_id.clone(), validated.action.clone())?
-        } catch {
-            host_blood.missions.delivery.Error.Conflict => return continuation_refused("mismatched_action"),
-            host_blood.missions.delivery.Error.StaleAttempt => return continuation_refused("stale_attempt"),
-            host_blood.missions.delivery.Error.InvalidRequest => return continuation_refused("invalid_request"),
-            _ => return continuation_refused("permission_unavailable"),
-        }
-        match view_matches(run, permission_id.clone(), validated.action.clone(), view) {
-            .Some(code) => return continuation_refused(code),
-            .None => (),
-        }
-        match view.status {
-            .Pending => return continuation_pending(permission_id),
-            .Denied => return continuation_refused("permission_denied"),
-            .Consumed => return continuation_refused("permission_consumed"),
-            .Expired => return continuation_refused("permission_expired"),
-            .Allowed => (),
-        }
-        let status = try {
-            PermissionGate.consume_permission(run, permission_id.clone(), validated.action.clone())?
-        } catch {
-            host_blood.missions.delivery.Error.StaleAttempt => return continuation_refused("stale_attempt"),
-            host_blood.missions.delivery.Error.InvalidRequest => return continuation_refused("invalid_request"),
-            _ => return continuation_refused("permission_unavailable"),
-        }
-        match status {
-            .Allowed => (),
-            .Pending => return continuation_pending(permission_id),
-            .Denied => return continuation_refused("permission_denied"),
-            .Consumed => return continuation_refused("permission_consumed"),
-            .Expired => return continuation_refused("permission_expired"),
-        }
-    }
-    let live = PermissionGate.live(run) ?? return continuation_refused("permission_unavailable")
-    if !live {
-        return continuation_refused("stale_attempt")
-    }
-    match check_guarded_scope(run, scope, validated.write) {
-        .Ok(()) => (),
-        .Err(code) => return continuation_refused(code),
+    if admit_validated(run, scope, validated.action, policy, validated.write) is .Some(reply) {
+        return reply
     }
     host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, validated.call)
 }

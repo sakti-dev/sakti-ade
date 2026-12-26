@@ -48,6 +48,35 @@ priv fn role_has_skills(role: ToolkitRole) -> bool {
     }
 }
 
+/// The ordinary tools a role may reach from the shared matrix. Optional
+/// capabilities such as skills and script control are added by [[role_grant]].
+pub fn role_tool_names(role: ToolkitRole) -> Vec<str> {
+    let tools: Vec<str> = []
+    match role {
+        .Plan => {
+            tools.push("workspace.read_text")
+            tools.push("workspace.search_text")
+        }
+        .Specify => {
+            tools.push("workspace.read_text")
+            tools.push("workspace.search_text")
+            tools.push("workspace.write_text")
+            tools.push("specify.propose")
+        }
+        .Worker => {
+            tools.push("workspace.read_text")
+            tools.push("workspace.search_text")
+            tools.push("workspace.write_text")
+        }
+        .Verify => {
+            for name in model_tool_names() {
+                tools.push(name.clone())
+            }
+        }
+    }
+    tools
+}
+
 /// The tools this active turn may reach. Scope and role come only from the
 /// Host-constructed binding; the role matrix and optional capabilities decide
 /// the catalog, and a malformed binding produces no tools at all.
@@ -72,25 +101,7 @@ pub fn role_grant(binding: ToolkitBinding, timeout_ms: u64) -> TurnGrant {
     if role == .Worker && generation is .None {
         return TurnGrant { scope, tools: [], timeout_ms }
     }
-    let tools: Vec<str> = []
-    match role {
-        .Plan => {
-            tools.push("workspace.read_text")
-            tools.push("workspace.search_text")
-        }
-        .Specify => {
-            tools.push("workspace.read_text")
-            tools.push("workspace.search_text")
-            tools.push("workspace.write_text")
-            tools.push("specify.propose")
-        }
-        .Worker => {
-            tools.push("workspace.read_text")
-            tools.push("workspace.search_text")
-            tools.push("workspace.write_text")
-        }
-        .Verify => (),
-    }
+    let tools = role_tool_names(role)
     if allow_skills && role_has_skills(role) {
         tools.push("read_skill")
     }

@@ -1,0 +1,169 @@
+namespace host_blood
+
+@derive(std.Json)
+priv struct RestrictedBashTarget {
+    pub project_id: str,
+    pub worktree_root: str,
+    pub cwd: str,
+    pub root_identity: Vec<u8>,
+    pub cwd_identity: Vec<u8>,
+    pub command: str,
+    pub pipe: Option<str>,
+    pub output_id: Option<str>,
+    pub timeout_ms: u64,
+}
+
+/// Bind consent to the pinned target and exact caller intent. Recompute this
+/// proof on retry before consuming the permission, and execute using the
+/// same authorization so a later path replacement fails closed.
+priv fn restricted_bash_action(
+    authorization: host_blood.toolkits.workspace.Authorization,
+    input: WorkerBashInput,
+) -> host_blood.workers.PermissionAction {
+    let target = RestrictedBashTarget {
+        project_id: authorization.project_id.clone(),
+        worktree_root: authorization.worktree_root.clone(),
+        cwd: authorization.cwd.clone(),
+        root_identity: authorization.root_identity.clone(),
+        cwd_identity: authorization.cwd_identity.clone(),
+        command: authorization.command.clone(),
+        pipe: input.pipe.clone(),
+        output_id: input.id.clone(),
+        timeout_ms: authorization.timeout_ms,
+    }
+    host_blood.workers.PermissionAction {
+        tool: "bash",
+        path: if authorization.cwd.is_empty() { "." } else { authorization.cwd.clone() },
+        args_json: std.json.encode(target),
+    }
+}
+
+priv fn restricted_bash_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply {
+        ok: false,
+        result_json: "{\"code\":${std.json.encode(code)}}",
+    }
+}
+
+/// Validate the exact Bash call against the current Worker run and pin its
+/// target Authorization before any permission decision or effect.
+priv fn restricted_bash_prepare(
+    run: host_blood.workers.PermissionRun,
+    scope: host_blood.toolkits.codemode.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+    script_id: str,
+) -> Result<PreparedWorkerBash, str> needs {
+    host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.codemode.BashOutputStore,
+    std.sys.Fs,
+    std.os.Libc,
+} {
+    if scope.mission_id != run.mission_id || scope.attempt_id != run.attempt_id {
+        return .Err("stale_attempt")
+    }
+    let input = worker_bash_parse(call.args_json.clone()) catch { _ => return .Err("invalid_request") }
+    let mount = host_blood.toolkits.workspace.Access.mount(scope, run.project_id.clone()) catch {
+        error => return .Err(host_blood.toolkits.workspace.Error.code(error)),
+    }
+    if mount.project_id != run.project_id {
+        return .Err("invalid_request")
+    }
+    let saved_call = worker_bash_saved_call(scope, script_id, call)
+    let prepared = worker_bash_prepare(scope, mount, saved_call, input) catch {
+        error => return .Err(host_blood.toolkits.workspace.BashError.code(error)),
+    }
+    return .Ok(prepared)
+}
+
+/// Admit and execute one restricted Worker Bash call using the exact pinned
+/// Authorization proved before consent. A pending decision returns immediately
+/// with no launch; changed target identity, arguments, cwd, or generation
+/// derives a different permission ID and requires new consent.
+pub fn restricted_bash_tool(
+    run: host_blood.workers.PermissionRun,
+    scope: host_blood.toolkits.codemode.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+    script_id: str,
+    deadline: host_blood.toolkits.codemode.Deadline,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.codemode.BashOutputStore,
+    host_blood.toolkits.codemode.Cancellation,
+    host_blood.workers.PermissionGate,
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc,
+} {
+    let prepared = match restricted_bash_prepare(run, scope, call, script_id) {
+        .Ok(value) => value,
+        .Err(code) => return restricted_bash_refused(code),
+    }
+    let action = restricted_bash_action(prepared.command, prepared.input)
+    let policy: host_blood.workers.WorkerToolPolicy = if prepared.read_only {
+        .Allowed
+    } else {
+        host_blood.workers.worker_tool_policy(run.mode, "bash")
+    }
+    if policy is .Unsupported { return restricted_bash_refused("policy_unsupported") }
+    if host_blood.workers.admit_validated(run, scope, action, policy, !prepared.read_only) is .Some(reply) {
+        return reply
+    }
+    let saved_call = worker_bash_saved_call(scope, script_id, call)
+    match try worker_bash_execute(prepared, saved_call, deadline) {
+        .Ok(result) => host_blood.toolkits.codemode.ToolReply { ok: true, result_json: std.json.encode(result) },
+        .Err(error) => restricted_bash_refused(host_blood.toolkits.workspace.BashError.code(error)),
+    }
+}
+
+/// Per-script restricted Bash gate layered over the Worker tool dispatcher.
+/// Non-Bash calls pass through untouched.
+pub layer RestrictedBashTools(
+    db_path: str,
+    run: host_blood.workers.PermissionRun,
+    script_id: str,
+    deadline: host_blood.toolkits.codemode.Deadline,
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher,
+    host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.codemode.BashOutputStore,
+    host_blood.toolkits.codemode.Cancellation,
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc,
+} {
+    fn invoke(
+        scope: host_blood.toolkits.codemode.RunScope,
+        call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        if call.name != "bash" {
+            return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+        }
+        provide { host_blood.workers.PermissionGate.Sqlite(db_path.clone()) } {
+            restricted_bash_tool(run, scope, call, script_id, deadline)
+        }
+    }
+}
+
+/// Code Mode runtime for a restricted Worker turn. Each helper script gets a
+/// fresh script ID and deadline, and Bash shares the same durable spool as the
+/// Full Access path.
+pub layer RestrictedCodeModeRuntime(
+    program: str,
+    db_path: str,
+    root: str,
+    run: host_blood.workers.PermissionRun,
+): host_blood.toolkits.codemode.Runtime needs {
+    host_blood.toolkits.codemode.ToolDispatcher,
+    host_blood.toolkits.codemode.Cancellation,
+    host_blood.toolkits.workspace.Access,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
+} {
+    fn execute(
+        script: host_blood.toolkits.codemode.Script,
+    ) -> host_blood.toolkits.codemode.Outcome fails { host_blood.toolkits.codemode.RuntimeError } {
+        let script_id = std.Uuid.v4() ?? fail .Unavailable
+        let deadline = host_blood.toolkits.codemode.deadline_in(script.timeout_ms)
+        provide {
+            host_blood.toolkits.codemode.BashOutputStore.Sqlite(db_path.clone(), root.clone()),
+            RestrictedBashTools(db_path.clone(), run.clone(), std.Uuid.text(script_id), deadline),
+        } {
+            host_blood.toolkits.codemode.execute_process(program.clone(), script)?
+        }
+    }
+}

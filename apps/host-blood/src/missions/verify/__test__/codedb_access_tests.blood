@@ -1,0 +1,393 @@
+namespace host_blood.missions.verify
+
+// Verify's CodeDB pin and reviewer hooks over real disposable Git repositories
+// and the pinned local scanner. No fixture stands in for Git linkage or the
+// delivery candidate: the worktree deliberately moves ahead of the reviewed pin.
+
+priv const VC_MISSION: str = "a1111111-1111-4111-8111-111111111111"
+priv const VC_BUILD: str = "b2222222-2222-4222-8222-222222222222"
+priv const VC_ATTEMPT: str = "c3333333-3333-4333-8333-333333333333"
+priv const VC_STALE: str = "d4444444-4444-4444-8444-444444444444"
+priv const VC_PROJECT_A: str = "e5555555-5555-4555-8555-555555555555"
+priv const VC_PROJECT_B: str = "f6666666-6666-4666-8666-666666666666"
+priv const VC_PASS: str = "{\"verdict\":\"passed\",\"summary\":\"The pinned candidate satisfies the approved specification.\"}"
+
+priv layer host_blood.projects.Store.VcStore(
+    project_id: str,
+    root: str,
+): host_blood.projects.Store {
+    fn list() -> host_blood.projects.Snapshot fails { host_blood.projects.ProjectError } {
+        host_blood.projects.Snapshot {
+            projects: [host_blood.projects.Project {
+                project_id: project_id.clone(),
+                name: "verify-fixture",
+                root_path: root.clone(),
+            }],
+        }
+    }
+
+    fn register(
+        _checkout: host_blood.projects.Checkout,
+        _project_id: str,
+    ) -> host_blood.projects.Registration fails { host_blood.projects.ProjectError } {
+        fail .StoreUnavailable
+    }
+}
+
+priv fn vc_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index].clone())
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn vc_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index].clone())
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "failed",
+        std.sys.Nonzero { .. } => return "failed",
+    }
+    let text = out.stdout.clone()
+    if text.ends_with("\n") {
+        return text[0..text.len() - 1u64].clone()
+    }
+    text
+}
+
+priv fn vc_write(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, name), text)?
+}
+
+priv fn vc_init(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(dir.clone())?
+    vc_git(dir, ["init", "--quiet", "--initial-branch=main"])?
+}
+
+priv fn vc_pin(
+    project_id: str,
+    base: str,
+    mission: str,
+    candidate: str,
+    target: str,
+) -> host_blood.missions.delivery.ProjectPin {
+    host_blood.missions.delivery.ProjectPin {
+        project: host_blood.missions.delivery.ProjectBase {
+            project_id: project_id.clone(),
+            target_branch: "refs/heads/main",
+            base_commit: base.clone(),
+        },
+        mission_commit: mission.clone(),
+        target_commit: target.clone(),
+        candidate: candidate.clone(),
+        merged_commit: .None,
+    }
+}
+
+priv fn vc_scope(attempt: str) -> host_blood.toolkits.codemode.RunScope {
+    host_blood.toolkits.codemode.RunScope {
+        mission_id: VC_MISSION.clone(),
+        attempt_id: attempt.clone(),
+    }
+}
+
+priv layer VcAdapter(cell: view std.sync.Shared<std.sync.Mutex<VcTurn>>): host_blood.agents.Adapter, host_blood.agents.AcpReply {
+    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+        selection.clone()
+    }
+
+    fn start(request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.requests.push(request.clone())
+        }
+        "run-vc"
+    }
+
+    fn next(run_id: str, _wait_ms: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+        if run_id != "run-vc" { fail .Failed }
+        let outcome = std.sync.Shared.with_mutex(cell) { mut state =>
+            let step = state.step
+            state.step += 1u64
+            if step == 0u64 {
+                let .Some(request) = state.requests.get_cloned(0) else {
+                    return VcStep.Done
+                }
+                let binding = request.tool_binding ?? ""
+                let frame = "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"_sakti/tools/call\",\"params\":{\"sessionId\":\"session-vc\",\"binding\":${std.json.encode(binding)},\"name\":\"sakti_codemode\",\"arguments\":{\"code\":\"return 1\"}}}"
+                return VcStep.Call(frame)
+            }
+            if step == 1u64 { return VcStep.Text(VC_PASS.clone()) }
+            VcStep.Done
+        }
+        match outcome {
+            .Done => .Completed,
+            .Text(value) => .TextDelta(value.clone()),
+            .Call(frame) => .ProviderCall { session_id: "session-vc", frame: frame.clone() },
+        }
+    }
+
+    fn reply(run_id: str, frame: str) fails { host_blood.agents.AdapterError } {
+        if run_id != "run-vc" { fail .Failed }
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.replies.push(frame.clone())
+        }
+    }
+
+    fn close(run_id: str) {
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.closed.push(run_id.clone())
+        }
+    }
+}
+
+priv enum VcStep {
+    Done
+    Text(str)
+    Call(str)
+}
+
+priv struct VcTurn {
+    pub step: u64,
+    pub requests: Vec<host_blood.agents.RunRequest>,
+    pub replies: Vec<str>,
+    pub closed: Vec<str>,
+}
+
+priv fn vc_turn() -> std.sync.Shared<std.sync.Mutex<VcTurn>> {
+    std.sync.Shared.new_mutex(VcTurn { step: 0u64, requests: [], replies: [], closed: [] })
+}
+
+@derive(std.Json)
+priv struct VcSeen {
+    pub mission_id: str,
+    pub attempt_id: str,
+    pub tools: Vec<str>,
+    pub timeout_ms: u64,
+    pub code: str,
+}
+
+priv layer VcRuntime: host_blood.toolkits.codemode.Runtime {
+    fn execute(
+        script: host_blood.toolkits.codemode.Script,
+    ) -> host_blood.toolkits.codemode.Outcome fails { host_blood.toolkits.codemode.RuntimeError } {
+        let seen = std.json.encode(VcSeen {
+            mission_id: script.scope.mission_id.clone(),
+            attempt_id: script.scope.attempt_id.clone(),
+            tools: script.tools.clone(),
+            timeout_ms: script.timeout_ms,
+            code: script.code.clone(),
+        })
+        host_blood.toolkits.codemode.Outcome { ok: true, result_json: seen }
+    }
+}
+
+test "verify codedb: grant pins the delivery candidate and refuses stale scope and foreign Project" {
+    provide { std.sys.Host, host_blood.projects.GitCheckoutResolver } {
+        let tmp = std.test.TempDir.with_prefix("sakti-verify-codedb-grant")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        vc_init(repo.clone())?
+        vc_write(repo.clone(), "sample.rs", "pub fn verify_base_marker() {}\n")?
+        vc_git(repo.clone(), ["add", "-A"])?
+        vc_git(repo.clone(), ["commit", "--quiet", "-m", "base"])?
+        let base = vc_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        vc_git(repo.clone(), ["checkout", "--quiet", "-b", "mission", base.clone()])?
+        vc_write(repo.clone(), "sample.rs", "pub fn verify_pinned_marker() {}\n")?
+        vc_git(repo.clone(), ["add", "-A"])?
+        vc_git(repo.clone(), ["commit", "--quiet", "-m", "mission"])?
+        let mission = vc_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        vc_git(repo.clone(), ["checkout", "--quiet", "main"])?
+        let root = std.path.resolve(repo)?
+        let candidate = host_blood.missions.integration.combine(root.clone(), base.clone(), mission.clone()) catch {
+            host_blood.missions.integration.CombineError.Conflict => "conflict",
+            host_blood.missions.integration.CombineError.Unavailable => "unavailable",
+        }
+        let pins: Vec<host_blood.missions.delivery.ProjectPin> = [
+            vc_pin(VC_PROJECT_A.clone(), base.clone(), mission.clone(), candidate.clone(), base.clone()),
+        ]
+        let active = vc_scope(VC_ATTEMPT.clone())
+        let stale = vc_scope(VC_STALE.clone())
+        provide {
+            host_blood.projects.Store.VcStore(VC_PROJECT_A.clone(), root.clone()),
+            VerifyCodeDbAccess(active.clone(), pins.clone()),
+        } {
+            let grant = host_blood.toolkits.codemode.CodeDbAccess.grant(active.clone(), VC_PROJECT_A.clone())?
+            assert grant.mount.project_id == VC_PROJECT_A
+            assert !grant.mount.can_write
+            assert grant.mount.worktree_root == root
+            assert grant.pinned_commit == .Some(candidate.clone())
+            let refused_stale = try host_blood.toolkits.codemode.CodeDbAccess.grant(stale.clone(), VC_PROJECT_A.clone())
+            assert refused_stale is .Err(.StaleAttempt)
+            let refused_foreign = try host_blood.toolkits.codemode.CodeDbAccess.grant(active.clone(), VC_PROJECT_B.clone())
+            assert refused_foreign is .Err(.UnknownProject)
+        }
+        let bad_pins: Vec<host_blood.missions.delivery.ProjectPin> = [
+            vc_pin(VC_PROJECT_A.clone(), base.clone(), mission.clone(), "not-an-oid".clone(), base.clone()),
+        ]
+        provide {
+            host_blood.projects.Store.VcStore(VC_PROJECT_A.clone(), root),
+            VerifyCodeDbAccess(active.clone(), bad_pins),
+        } {
+            let bad = try host_blood.toolkits.codemode.CodeDbAccess.grant(active, VC_PROJECT_A.clone())
+            assert bad is .Err(.Forbidden)
+        }
+    }
+}
+
+test "verify codedb: pinned scanner serves the candidate symbol and hides newer worktree symbols" {
+    provide { std.sys.Host } {
+        assert std.sys.Env.var("SAKTI_CODEDB_BIN") is .Some(_)
+        let tmp = std.test.TempDir.with_prefix("sakti-verify-codedb-pin")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        vc_init(repo.clone())?
+        vc_write(repo.clone(), "sample.rs", "pub fn verify_base_marker() {}\n")?
+        vc_git(repo.clone(), ["add", "-A"])?
+        vc_git(repo.clone(), ["commit", "--quiet", "-m", "base"])?
+        let base = vc_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        vc_git(repo.clone(), ["checkout", "--quiet", "-b", "mission", base.clone()])?
+        vc_write(repo.clone(), "sample.rs", "pub fn verify_pinned_marker() {}\n")?
+        vc_git(repo.clone(), ["add", "-A"])?
+        vc_git(repo.clone(), ["commit", "--quiet", "-m", "mission"])?
+        let mission = vc_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        vc_git(repo.clone(), ["checkout", "--quiet", "main"])?
+        let root = std.path.resolve(repo.clone())?
+        let candidate = host_blood.missions.integration.combine(root.clone(), base.clone(), mission.clone()) catch {
+            host_blood.missions.integration.CombineError.Conflict => "conflict",
+            host_blood.missions.integration.CombineError.Unavailable => "unavailable",
+        }
+        // Move the branch and working tree ahead of the delivery candidate.
+        vc_write(repo.clone(), "sample.rs", "pub fn verify_newer_branch_marker() {}\n")?
+        vc_git(repo.clone(), ["add", "-A"])?
+        vc_git(repo.clone(), ["commit", "--quiet", "-m", "newer"])?
+        vc_write(repo.clone(), "untracked.rs", "pub fn verify_newer_worktree_marker() {}\n")?
+        let state = std.path.join(tmp.path(), "state")
+        std.sys.Fs.create_dir_mode(state.clone(), 0o700u32)?
+        let pins: Vec<host_blood.missions.delivery.ProjectPin> = [
+            vc_pin(VC_PROJECT_A.clone(), base.clone(), mission.clone(), candidate.clone(), base.clone()),
+        ]
+        let scope = vc_scope(VC_ATTEMPT.clone())
+        let stale = vc_scope(VC_STALE.clone())
+        provide {
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.Store.VcStore(VC_PROJECT_A.clone(), root.clone()),
+            VerifyCodeDbAccess(scope.clone(), pins.clone()),
+            VerifyToolkitDispatcher,
+            host_blood.toolkits.codemode.CodeDbBackend.Pinned(state),
+        } {
+            let found = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 1u64,
+                name: "codedb.symbol",
+                args_json: "{\"project\":\"${VC_PROJECT_A}\",\"name\":\"verify_pinned_marker\"}",
+            })
+            assert found.ok
+            assert found.result_json.contains("verify_pinned_marker")
+            for hidden in ["verify_newer_branch_marker", "verify_newer_worktree_marker", "verify_base_marker"] {
+                let reply = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                    call_id: 2u64,
+                    name: "codedb.symbol",
+                    args_json: "{\"project\":\"${VC_PROJECT_A}\",\"name\":\"${hidden}\"}",
+                })
+                assert reply.result_json.contains("no results")
+            }
+            let refused_stale = host_blood.toolkits.codemode.ToolDispatcher.invoke(stale, host_blood.toolkits.codemode.ToolCall {
+                call_id: 3u64,
+                name: "codedb.symbol",
+                args_json: "{\"project\":\"${VC_PROJECT_A}\",\"name\":\"verify_pinned_marker\"}",
+            })
+            assert !refused_stale.ok
+            assert refused_stale.result_json.contains("stale_attempt")
+            let refused_foreign = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), host_blood.toolkits.codemode.ToolCall {
+                call_id: 4u64,
+                name: "codedb.symbol",
+                args_json: "{\"project\":\"${VC_PROJECT_B}\",\"name\":\"verify_pinned_marker\"}",
+            })
+            assert !refused_foreign.ok
+            assert refused_foreign.result_json.contains("unknown_project")
+            let refused_tool = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, host_blood.toolkits.codemode.ToolCall {
+                call_id: 5u64,
+                name: "bash",
+                args_json: "{}",
+            })
+            assert !refused_tool.ok
+            assert refused_tool.result_json.contains("unknown_tool")
+        }
+    }
+}
+
+test "verify codedb: reviewer provider binding grants only the Verify role tools under the Host scope" {
+    let cell = vc_turn()
+    defer std.sync.Shared.release_mutex(move cell)
+    let project = host_blood.missions.delivery.ProjectBase {
+        project_id: VC_PROJECT_A.clone(),
+        target_branch: "refs/heads/main",
+        base_commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+    }
+    let pin = vc_pin(
+        VC_PROJECT_A.clone(),
+        project.base_commit.clone(),
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(),
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(),
+        project.base_commit.clone(),
+    )
+    let input = host_blood.missions.delivery.VerifyInput {
+        graph: host_blood.missions.delivery.Graph {
+            mission_id: VC_MISSION.clone(),
+            build_id: VC_BUILD.clone(),
+            revision: 1u64,
+            projects: [project],
+            slices: [],
+        },
+        specification: "{\"markdown\":\"Check the candidate.\"}",
+        projects: [pin],
+        selection: .None,
+        workflow_context: "",
+    }
+    let diffs: Vec<host_blood.missions.work_slices.ResultDiff> = [
+        host_blood.missions.work_slices.ResultDiff {
+            paths: ["sample.rs".clone()],
+            patch: "--- a/sample.rs\n+++ b/sample.rs\n".clone(),
+        },
+    ]
+    let roots: Vec<str> = ["/private/verify/root".clone()]
+    let scope = vc_scope(VC_BUILD.clone())
+    let verdict = provide {
+        std.sys.Clock.Fixed,
+        VcAdapter(cell),
+        host_blood.agents.Granted,
+        VcRuntime,
+        host_blood.toolkits.codemode.NoCancellation,
+    } {
+        mv_review_turn_tools(input, diffs, roots, scope)
+    }
+    assert verdict is .Passed
+    let requests = std.sync.Shared.with_mutex(cell) { state => state.requests.clone() }
+    let replies = std.sync.Shared.with_mutex(cell) { state => state.replies.clone() }
+    assert requests.len() == 1u64
+    assert requests[0u64].tool_binding == .Some(VC_BUILD.clone())
+    assert requests[0u64].text.contains("Read-only CodeDB tools")
+    assert replies.len() == 1u64
+    let body = replies[0u64]
+    assert body.contains(VC_MISSION)
+    assert body.contains(VC_BUILD)
+    assert body.contains("codedb.context")
+    assert body.contains("codedb.symbol")
+    assert body.contains("timeout_ms")
+    assert body.contains("30000")
+    assert !body.contains("workspace.write_text")
+    assert !body.contains("manage_script")
+    assert !body.contains("bash")
+    // The provider cannot widen the grant with its own script arguments.
+    assert body.contains("return 1")
+}

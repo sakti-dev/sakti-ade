@@ -1153,3 +1153,51 @@ in-place starter. The parent owns the integrated E2E.
   failures remain recovery errors and preserve the receipt. `blood check`,
   both focused spool tests and the Iroh restart scenario passed, including
   the same-path replacement case. Orphan spool cleanup remains open.
+- The Restricted Bash wave has an in-place action identity draft and a
+  [worker brief](briefs/restricted-bash/README.md). `blood check` passed
+  before dispatch. The headless fixture now expects one denied shell
+  command and one explicitly approved command, and checks the Worktree
+  before each decision. Runtime implementation and Iroh acceptance are
+  pending.
+
+## Parallel Host parity
+
+- Specification reference inheritance, Verify CodeDB pinned to the delivery
+  candidate, and retry of a failed Integration inherited from Rust have
+  in-place implementation drafts. The three drafts passed `blood check`
+  before dispatch. Pi DeepSeek is working on these lanes in parallel with
+  Restricted Bash. Parent integration and headless acceptance are pending.
+- The [Pi config ownership lane](briefs/parallel-host-parity/pi-config.md)
+  now enforces Rust's effective owner, type, mode and size checks on the
+  same descriptor used for reading. The parent integrated the Libc effect,
+  ran `blood check` and the combined 20 focused tests, and passed
+  `host_inspection.py` over Iroh. The latter checked public inventory for
+  an owned profile, a group-writable profile and a symlinked profile.
+- Restricted Bash now binds approvals to the Worktree and cwd identities,
+  command, filter, output ID and timeout. It executes with the same pinned
+  authorization used for admission. The parent repeated `blood check` and all
+  17 focused tests on the isolated lane, rebuilt its library, and passed
+  `plan_to_delivery.py --restricted-single` with fake ACP and disposable Git
+  repositories. The first Full Access run timed out in the setup tool script
+  before reaching Bash. A later run reached Bash and its second call ran
+  out of the shared three-second script budget. Bash-enabled Worker grants
+  now use the Rust shell default bounded by the remaining Worker turn.
+  After rebuilding, `plan_to_delivery.py --restricted-single` and
+  `plan_to_delivery.py --toolkits` both passed over Iroh. Full role timeout
+  parity remains on the map.
+- The [Skills catalog lane](briefs/parallel-host-parity/skills-catalog.md)
+  has a checked in-place request validation draft for the public routes and
+  has been dispatched.
+- Specification inheritance passed 23 worker tests. Delivery validation
+  against inherited IDs and exact snapshot error responses remain open and
+  are assigned in the [plain-save parity brief](briefs/parallel-host-parity/specification-save-parity.md).
+- The multi-Project Verify reviewer now has a read-only CodeDB grant for
+  the exact combined candidates. The worker passed 16 checks. The integrated
+  fake ACP Toolkit scenario passed with the reviewer resolving a pinned
+  symbol in both Projects. Single-Project reviewer binding is in progress
+  separately.
+- Legacy Integration retry passed a single-slice adoption test, including
+  `legacy_integration_retry.py` over Iroh with the original attempt, one Git
+  publication and exact replay after restart. A Build with additional deliverables
+  requires preserving all siblings, so the current draft refuses it before
+  adoption. The graph adoption worker owns the remaining behavior.

@@ -24,6 +24,14 @@ priv struct WorkerBashReply {
     pub pipe_exit_code: Option<i64> = .None,
 }
 
+priv struct PreparedWorkerBash {
+    pub input: WorkerBashInput,
+    pub command: host_blood.toolkits.workspace.Authorization,
+    pub filter: Option<host_blood.toolkits.workspace.Authorization>,
+    pub saved: Option<host_blood.toolkits.codemode.SavedBashOutput>,
+    pub read_only: bool,
+}
+
 priv layer WorkerBashDispatcher(script_id: str, deadline: host_blood.toolkits.codemode.Deadline): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.ToolkitAuthority,
     host_blood.toolkits.workspace.Access, host_blood.toolkits.codemode.BashOutputStore,
@@ -71,6 +79,90 @@ priv fn worker_bash_remaining(deadline: host_blood.toolkits.codemode.Deadline, l
     std.num.min(budget - elapsed, limit)
 }
 
+priv fn worker_bash_saved_call(
+    scope: host_blood.toolkits.codemode.RunScope,
+    script_id: str,
+    call: host_blood.toolkits.codemode.ToolCall,
+) -> host_blood.toolkits.workspace.SavedBashCall {
+    host_blood.toolkits.workspace.SavedBashCall {
+        scope: .Worker, conversation_id: scope.mission_id.clone(), turn_id: scope.attempt_id.clone(),
+        script_id: script_id.clone(), ordinal: call.call_id,
+    }
+}
+
+/// Resolve the pinned target and authorize the exact command or replay without
+/// launching anything. Permission decisions bind the resulting Authorization
+/// so execution uses the same directory identities.
+priv fn worker_bash_prepare(
+    scope: host_blood.toolkits.codemode.RunScope,
+    mount: host_blood.toolkits.workspace.Mount,
+    run: host_blood.toolkits.workspace.SavedBashCall,
+    input: WorkerBashInput,
+) -> PreparedWorkerBash needs {
+    host_blood.toolkits.codemode.BashOutputStore,
+    std.sys.Fs,
+    std.os.Libc,
+} fails { host_blood.toolkits.workspace.BashError } {
+    let project = mount.project_id.clone()
+    match input.id {
+        .Some(id) => {
+            let saved = host_blood.toolkits.codemode.BashOutputStore.describe(run, mount, id) catch {
+                host_blood.toolkits.codemode.BashOutputError.Invalid => fail .InvalidRequest,
+                host_blood.toolkits.codemode.BashOutputError.NotFound => fail .NotFound,
+                host_blood.toolkits.codemode.BashOutputError.Refused => fail .Forbidden,
+                _ => fail .Unavailable,
+            }
+            let authorization = host_blood.toolkits.workspace.authorize(scope, project, mount, host_blood.toolkits.workspace.Request {
+                command: input.pipe.clone() ?? ":", cwd: .Some(saved.cwd.clone()),
+            }, input.pipe.is_none())?
+            PreparedWorkerBash {
+                input: input.clone(),
+                command: authorization,
+                filter: .None,
+                saved: .Some(saved),
+                read_only: input.pipe.is_none(),
+            }
+        },
+        .None => {
+            let .Some(command) = input.command else { fail .InvalidRequest }
+            let authorization = host_blood.toolkits.workspace.authorize(scope, project.clone(), mount, host_blood.toolkits.workspace.Request {
+                command: command.clone(), cwd: input.cwd.clone(), timeout_ms: input.timeout_ms,
+            }, false)?
+            let limit = authorization.timeout_ms
+            let filter: Option<host_blood.toolkits.workspace.Authorization> = match input.pipe.clone() {
+                .Some(pipe) => .Some(host_blood.toolkits.workspace.authorize(scope, project, mount, host_blood.toolkits.workspace.Request {
+                    command: pipe, cwd: input.cwd.clone(), timeout_ms: .Some(limit),
+                }, false)?),
+                .None => .None,
+            }
+            PreparedWorkerBash {
+                input: input.clone(),
+                command: authorization,
+                filter: filter,
+                saved: .None,
+                read_only: false,
+            }
+        },
+    }
+}
+
+priv fn worker_bash_execute(
+    prepared: PreparedWorkerBash,
+    run: host_blood.toolkits.workspace.SavedBashCall,
+    deadline: host_blood.toolkits.codemode.Deadline,
+) -> WorkerBashReply needs {
+    host_blood.toolkits.workspace.Access, host_blood.toolkits.codemode.BashOutputStore,
+    host_blood.toolkits.codemode.Cancellation, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+} fails { host_blood.toolkits.workspace.BashError } {
+    match prepared.input.id.clone() {
+        .Some(id) => {
+            let .Some(saved) = prepared.saved.clone() else { fail .InvalidRequest }
+            worker_bash_replay(prepared.command.clone(), saved, run, prepared.input.pipe.clone(), id, deadline)?
+        },
+        .None => worker_bash_command(prepared.command.clone(), prepared.filter.clone(), run, deadline)?,
+    }
+}
+
 priv fn worker_bash(
     scope: host_blood.toolkits.codemode.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
@@ -86,41 +178,28 @@ priv fn worker_bash(
     if binding.project_ids.len() != 1u64 { fail .Forbidden }
     let project = binding.project_ids[0].clone()
     let mount = host_blood.toolkits.workspace.Access.mount(scope, project) catch { _ => fail .Forbidden }
-    let run = host_blood.toolkits.workspace.SavedBashCall {
-        scope: .Worker, conversation_id: scope.mission_id.clone(), turn_id: scope.attempt_id.clone(),
-        script_id: script_id.clone(), ordinal: call.call_id,
-    }
+    let run = worker_bash_saved_call(scope, script_id, call)
     if host_blood.toolkits.codemode.Cancellation.requested(scope) { fail .Cancelled }
-    let response = match input.id {
-        .Some(id) => worker_bash_replay(scope, mount, run, input.pipe, id, deadline)?,
-        .None => worker_bash_command(scope, mount, run, input, deadline)?,
-    }
+    let prepared = worker_bash_prepare(scope, mount, run, input)?
+    let response = worker_bash_execute(prepared, run, deadline)?
     if host_blood.toolkits.codemode.Cancellation.requested(scope) { fail .Cancelled }
     response
 }
 
 priv fn worker_bash_command(
-    scope: host_blood.toolkits.codemode.RunScope, mount: host_blood.toolkits.workspace.Mount,
-    run: host_blood.toolkits.workspace.SavedBashCall, input: WorkerBashInput,
+    authorization: host_blood.toolkits.workspace.Authorization,
+    filter: Option<host_blood.toolkits.workspace.Authorization>,
+    run: host_blood.toolkits.workspace.SavedBashCall,
     deadline: host_blood.toolkits.codemode.Deadline,
 ) -> WorkerBashReply needs {
     host_blood.toolkits.workspace.Access, host_blood.toolkits.codemode.BashOutputStore,
     host_blood.toolkits.codemode.Cancellation, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
 } fails { host_blood.toolkits.workspace.BashError } {
-    let .Some(command) = input.command else { fail .InvalidRequest }
-    let project = mount.project_id.clone()
-    let authorization = host_blood.toolkits.workspace.authorize(scope, project, mount, host_blood.toolkits.workspace.Request {
-        command: command.clone(), cwd: input.cwd.clone(), timeout_ms: input.timeout_ms,
-    }, false)?
+    let authorization = authorization.clone()
+    let filter = filter.clone()
     let limit = authorization.timeout_ms
     let command_deadline = host_blood.toolkits.codemode.deadline_in(limit)
     authorization.timeout_ms = worker_bash_remaining(deadline, limit)?
-    let filter: Option<host_blood.toolkits.workspace.Authorization> = match input.pipe {
-        .Some(command) => .Some(host_blood.toolkits.workspace.authorize(scope, project, mount, host_blood.toolkits.workspace.Request {
-            command: command.clone(), cwd: input.cwd.clone(), timeout_ms: .Some(limit),
-        }, false)?),
-        .None => .None,
-    }
     let (id, receipt) = host_blood.toolkits.workspace.launch_saved_bash(authorization, run)?
     let response = WorkerBashReply {
         output_id: id.clone(), command: receipt.command.clone(),
@@ -159,27 +238,21 @@ priv fn worker_bash_command(
 }
 
 priv fn worker_bash_replay(
-    scope: host_blood.toolkits.codemode.RunScope, mount: host_blood.toolkits.workspace.Mount,
-    run: host_blood.toolkits.workspace.SavedBashCall, pipe: Option<str>, id: str,
+    authorization: host_blood.toolkits.workspace.Authorization,
+    saved: host_blood.toolkits.codemode.SavedBashOutput,
+    run: host_blood.toolkits.workspace.SavedBashCall,
+    pipe: Option<str>, id: str,
     deadline: host_blood.toolkits.codemode.Deadline,
 ) -> WorkerBashReply needs {
     host_blood.toolkits.workspace.Access, host_blood.toolkits.codemode.BashOutputStore,
     host_blood.toolkits.codemode.Cancellation, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
 } fails { host_blood.toolkits.workspace.BashError } {
     let started = std.sys.Clock.now()
-    let saved = host_blood.toolkits.codemode.BashOutputStore.describe(run, mount, id) catch {
-        host_blood.toolkits.codemode.BashOutputError.Invalid => fail .InvalidRequest,
-        host_blood.toolkits.codemode.BashOutputError.NotFound => fail .NotFound,
-        host_blood.toolkits.codemode.BashOutputError.Refused => fail .Forbidden,
-        _ => fail .Unavailable,
-    }
-    let authorization = host_blood.toolkits.workspace.authorize(scope, mount.project_id, mount, host_blood.toolkits.workspace.Request {
-        command: pipe.clone() ?? ":", cwd: .Some(saved.cwd.clone()),
-    }, pipe.is_none())?
     let response = WorkerBashReply {
         output_id: id.clone(), command: saved.command.clone(), command_status: saved.status.clone(),
         exit_code: saved.exit_code, output: "", truncated: saved.truncated, wall_time_ms: 0u64,
     }
+    let authorization = authorization.clone()
     if pipe.is_some() {
         authorization.timeout_ms = worker_bash_remaining(deadline, authorization.timeout_ms)?
         let filtered = host_blood.toolkits.workspace.filter_saved_bash(authorization, run, id)?

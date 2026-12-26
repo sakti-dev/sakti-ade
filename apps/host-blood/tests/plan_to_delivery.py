@@ -72,8 +72,8 @@ def check_plan_to_delivery(probe, library, database, home, *, packaged=None, ado
     api_base = git(home, "rev-parse", "HEAD", cwd=api)
     desktop_base = git(home, "rev-parse", "HEAD", cwd=desktop)
 
-    # One fake ACP serves every stage. Plan and Verify are tool-free; Specify
-    # and Worker turns carry the managed tool transport.
+    # One fake ACP serves every stage. Specify and Worker turns carry the
+    # managed tool transport. Verify can also have a read-only CodeDB binding.
     provider = workspace / "plan-to-delivery-acp"
     provider.write_text(
         f"#!{sys.executable}\n"
@@ -109,14 +109,15 @@ for line in sys.stdin:
     if msg["method"] == "session/prompt":
         params = msg["params"]
         prompt = json.dumps(params)
+        verifying = "Verify reviewer" in prompt
         transport = (params.get("_meta") or {}).get("saktiTools")
         if "Plan both Projects" in prompt or "Plan after changing default" in prompt:
             transport = None
         if model is not None:
             with (root / "models.log").open("a") as handle:
-                stage = "delivery" if transport else ("verify" if "Verify reviewer" in prompt else "plan")
+                stage = "verify" if verifying else ("delivery" if transport else "plan")
                 handle.write(f"{stage}:{model}\n")
-        if transport:
+        if transport and not verifying:
             deliverable = next(
                 (name for name in ("api-slice", "desktop-slice", "acceptance-slice")
                  if f"({name})" in prompt),
@@ -315,10 +316,29 @@ for line in sys.stdin:
                         "content": {"type": "text", "text": "Spec proposed"},
                     },
                 }})
-        elif "Verify reviewer" in prompt:
+        elif verifying:
             if (root / "toolkit-skill.json").exists():
                 assert "approved workflow revision one" in prompt, prompt
                 assert "updated workflow revision" not in prompt, prompt
+                # This marker is only set by the pinned CodeDB Verify path.
+                if transport:
+                    projects = json.loads((root / "projects.json").read_text())
+                    for call_id, project, symbol in (
+                        (61, projects[0], "toolkit_api_marker"),
+                        (62, projects[1], "toolkit_desktop_marker"),
+                    ):
+                        args = json.dumps({"project": project, "name": symbol})
+                        send({"method": transport["call"], "id": call_id, "params": {
+                            "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
+                            "name": "sakti_codemode", "arguments": {
+                                "code": "return await tool_call({name:'codedb.symbol', arguments:" + args + "});",
+                            },
+                        }})
+                        reply = json.loads(sys.stdin.readline())
+                        assert reply["id"] == call_id and not reply["result"]["isError"], reply
+                        result = json.loads(reply["result"]["content"][0]["text"])
+                        assert symbol in result["text"], result
+                    (root / "toolkit-verify-codedb-ok").touch()
             log("verify")
             with (root / "review-prompt").open("a") as handle:
                 handle.write(prompt + "\n")
@@ -750,6 +770,7 @@ return {{verified: true}};
 
         if toolkits:
             assert (workspace / "toolkit-worker-ok").exists()
+            assert (workspace / "toolkit-verify-codedb-ok").exists()
             artifact_id = (workspace / "toolkit-overflow-id").read_text()
             artifact = expect(call(payload("GET", f"/v1/codemode/artifacts/{artifact_id}?offset=48000")), 200)
             assert artifact["content"] == 'x"' and artifact["total_bytes"] == 48002, artifact
@@ -874,9 +895,10 @@ for line in sys.stdin:
         params = msg["params"]
         prompt = json.dumps(params)
         transport = (params.get("_meta") or {}).get("saktiTools")
+        verifying = "Verify reviewer" in prompt
         if "Plan both Projects" in prompt:
             transport = None
-        if transport:
+        if transport and not verifying:
             deliverable = next(
                 (name for name in (
                     "api-slice", "desktop-slice", "acceptance-slice", "repair-slice", "replacement-slice",
@@ -957,7 +979,7 @@ for line in sys.stdin:
                     "content": {"type": "text", "text": "Two blocked Work Slices need attention."},
                 },
             }})
-        elif "Verify reviewer" in prompt:
+        elif verifying:
             log("verify")
             count = bump("verify")
             with (root / "review-prompt").open("a") as handle:
@@ -1664,6 +1686,13 @@ def check_restricted_delivery(call, restart_restricted, payload, expect, prefix,
         assert (worktree_file.parent / "DELETE-ME.md").exists()
         assert not (worktree_file.parent / "MOVED.md").exists()
         answer(patch, "allow")
+        denied_bash = pending(None, resumed["attempt_id"], tool="bash")
+        assert not (worktree_file.parent / "BASH-DENIED.md").exists()
+        answer(denied_bash, "deny")
+        allowed_bash = pending(None, resumed["attempt_id"], tool="bash")
+        assert allowed_bash["permission_id"] != denied_bash["permission_id"]
+        assert not (worktree_file.parent / "BASH-APPROVED.md").exists()
+        answer(allowed_bash, "allow")
     answer(pending("ACCEPTANCE.md"), "allow")
     wait(lambda: get("work-slices"), lambda items: all(
         entry["slice"]["state"] == "integrated" for entry in items
@@ -1673,7 +1702,7 @@ def check_restricted_delivery(call, restart_restricted, payload, expect, prefix,
     expect(call(payload("POST", f"{prefix}/merge", body)), 202)
     wait(lambda: get("merge"), lambda item: item and item["phase"] == "done")
     entries = history()
-    statuses = {"expired", "consumed"} if desktop is None else {"expired", "denied", "consumed"}
+    statuses = {"expired", "denied", "consumed"}
     assert {row["status"] for row in entries} == statuses, entries
     assert all("args_json" not in row for row in entries)
     expected = "approved structured edit\n" if desktop is None else "guarded\n"
@@ -1683,7 +1712,9 @@ def check_restricted_delivery(call, restart_restricted, payload, expect, prefix,
         assert (api / "MOVED.md").read_text() == "after move\n"
         assert not (api / "MOVE-ME.md").exists()
         assert not (api / "DELETE-ME.md").exists()
-        assert len(entries) == 5, entries
+        assert len(entries) == 7, entries
+        assert (api / "BASH-APPROVED.md").read_text() == "approved shell\n"
+        assert not (api / "BASH-DENIED.md").exists()
         print("Single-Project Restricted Worker Iroh passed: crash, Resume All, fresh consent, and Merge to Done")
     else:
         assert (desktop / "RESULT.md").read_text() == "guarded\n"

@@ -38,6 +38,8 @@ def prompt(params):
             "*** Delete File: DELETE-ME.md\n*** End Patch"
         )
         assert mutate(transport, "workspace_apply_patch", {"project": project, "patch": patch}) == "written"
+        assert mutate(transport, "bash", {"command": "printf denied > BASH-DENIED.md"}) == "denied"
+        assert mutate(transport, "bash", {"command": "printf 'approved shell\\n' > BASH-APPROVED.md"}) == "written"
 
 
 def write(transport, project, path):
