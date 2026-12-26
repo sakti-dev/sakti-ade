@@ -66,8 +66,9 @@ entries record their results at the time of the wave.
   restarting the Host.
 - [x] Worker runtime capability and Pi model inventory. Verify fake
   provider readiness and model projection from disposable config.
-- [ ] Match Rust's same-user ownership check for the Pi config file.
-  The Blood filesystem metadata currently omits the owner UID.
+- [x] Match Rust's same-user ownership check for the Pi config file. Verify
+  owner mismatch in the metadata policy and valid, writable and symlinked
+  profiles through the Iroh model inventory.
 - [ ] Remaining Mission commands, including proposal revision,
   Explore Report attachment, Leader retry, Specification reference
   and revision routes, Build preview/retry and Verify/Integration/

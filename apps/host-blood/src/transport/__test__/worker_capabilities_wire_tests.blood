@@ -111,7 +111,7 @@ test "capability wire reports method errors and leaves foreign paths to other ro
 }
 
 test "capability route reads production Vibe readiness without launching a provider" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.SystemProcess, std.os.Libc } {
         let tmp = std.test.TempDir.with_prefix("sakti-vibe-wire")?
         defer std.test.TempDir.close_quiet(move tmp)
         let bin = std.path.join(tmp.path(), "bin")
@@ -143,7 +143,7 @@ test "capability route reads production Vibe readiness without launching a provi
 }
 
 test "pi models wire endpoint returns only configured model metadata" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.SystemProcess, std.os.Libc } {
         let tmp = std.test.TempDir.with_prefix("sakti-pi-wire")?
         defer std.test.TempDir.close_quiet(move tmp)
         let config = r#"{"providers":{"fixture":{"api":"openai-completions","baseUrl":"https://example.test/v1","apiKey":"disposable-example-key","models":[{"id":"simulated","name":"Disposable model"}]}}}"#

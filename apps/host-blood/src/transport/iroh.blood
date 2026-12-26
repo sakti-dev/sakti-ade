@@ -70,7 +70,7 @@ priv fn project_request(req: IrohRequest) -> str needs { std.sys.Env, std.sys.Fs
     }
 }
 
-priv fn iroh_dispatch(request: [u8]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+priv fn iroh_dispatch(request: [u8]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc } {
     if request == b"health" { return std.json.encode(Health {}) }
     if request == b"unknown" { return "{\"error\":\"unknown_request\"}" }
     let text = std.text.from_utf8_slice(request) ?? return iroh_error(400, "invalid_request")

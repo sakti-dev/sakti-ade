@@ -152,7 +152,7 @@ priv fn ir_call(method: str, path: str, text: str) -> str needs {
 test "integration retry admits one durable request, replays, and refuses stale or moved state" {
     provide {
         std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live,
-        std.sys.SystemProcess, std.sys.Random.Live,
+        std.sys.SystemProcess, std.sys.Random.Live, std.os.Libc,
     } {
         let shell_path = provide { std.sys.Env.Snapshot } { std.sys.Env.var("PATH") ?? "" }
         std.sys.Env.Test.set("PATH", shell_path)

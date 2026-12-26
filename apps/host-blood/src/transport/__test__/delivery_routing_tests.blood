@@ -297,7 +297,7 @@ priv fn dr_disable() needs { std.sys.Env.TestControl } {
 }
 
 priv fn dr_dispatch(text: str) -> str needs {
-    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
 } {
     let bytes = std.bytes.of_str(text)
     iroh_dispatch(bytes.view_of())
@@ -316,7 +316,7 @@ priv fn dr_legacy_route(mission: str, request: str, deliverable: str) -> str {
 }
 
 test "canonical Build uses the delivery graph for one Project and fences a duplicate legacy approval" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live, std.os.Libc } {
         let dir = std.test.TempDir.with_prefix("delivery-routing-one")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -368,7 +368,7 @@ test "canonical Build uses the delivery graph for one Project and fences a dupli
 }
 
 test "legacy approval remains readable through Build and fences a canonical duplicate" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live, std.os.Libc } {
         let dir = std.test.TempDir.with_prefix("delivery-routing-legacy")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -424,7 +424,7 @@ test "legacy approval remains readable through Build and fences a canonical dupl
 }
 
 test "canonical Build uses the delivery graph for two Projects" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live, std.os.Libc } {
         let dir = std.test.TempDir.with_prefix("delivery-routing-two")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

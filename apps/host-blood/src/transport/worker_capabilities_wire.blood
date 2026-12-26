@@ -31,7 +31,7 @@ pub fn worker_capabilities_wire(
 
 // The parent attaches this dispatcher to Iroh after the domain implementation binds.
 priv fn worker_capabilities_route(route: IrohRoute) -> Option<str> needs {
-    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc,
 } {
     if route.path != CAPABILITIES_PATH && route.path != PI_MODELS_PATH {
         return .None

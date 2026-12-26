@@ -104,6 +104,16 @@ def run(host, probe, library, root):
         with iroh_host(probe, library, database, plan_env=env) as (call, _):
             for path, expected in baseline.items():
                 assert get(call, path) == expected, path
+            profile.chmod(0o664)
+            assert get(call, models_path) == []
+            profile.chmod(0o600)
+            moved_profile = config / "original-models.json"
+            profile.rename(moved_profile)
+            profile.symlink_to(moved_profile)
+            assert get(call, models_path) == []
+            profile.unlink()
+            moved_profile.rename(profile)
+            assert get(call, models_path) == baseline[models_path]
             capabilities_path = "/v1/worker-runtime-capabilities"
             providers = get(call, capabilities_path)["providers"]
             ids = [row["agent_id"] for row in providers]

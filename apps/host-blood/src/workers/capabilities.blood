@@ -367,17 +367,52 @@ priv fn pi_source() -> Option<str> needs { std.sys.Env } {
     .Some(std.path.join(agent, "models.json"))
 }
 
-priv fn pi_read_source() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+// The reader validates an opened descriptor against the caller's effective
+// UID before deriving this policy.
+priv fn pi_source_metadata_allowed(
+    regular: bool,
+    size: u64,
+    mode: u16,
+    uid: u32,
+    owner_uid: u32,
+) -> bool {
+    regular && size <= PI_LIMIT && (mode & 0o022) == 0 && uid == owner_uid
+}
+
+priv fn pi_read_source() -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.os.Libc,
+} {
     let .Some(path) = pi_source() else { return .None }
-    let stat = match try std.sys.Fs.lstat(path) {
-        .Ok(stat) => stat,
-        .Err(_) => return .None,
+    let .Some(owner_uid) = std.os.current_euid() else { return .None }
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => return .None,
     }
-    if stat.kind != .File || stat.len > PI_LIMIT || (stat.mode & 0o022) != 0 {
+    let stat = std.os.Fd.fstat(fd) catch {
+        std.os.Errno { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        },
+    }
+    let metadata = std.sys.stat_meta(stat)
+    if !pi_source_metadata_allowed(
+        metadata.kind == .File,
+        metadata.len,
+        std.sys.stat_mode(stat),
+        std.sys.stat_uid(stat),
+        owner_uid,
+    ) {
+        std.sys.Fs.close_quiet(move fd)
         return .None
     }
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, PI_LIMIT) catch {
-        _ => return .None,
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, PI_LIMIT + 1u64) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if bytes.len() > PI_LIMIT {
+        return .None
     }
     let text = std.text.from_utf8_slice(bytes.view_of()) ?? return .None
     .Some(text)
@@ -572,7 +607,7 @@ priv fn pi_selected_ok(
 /// Only model metadata (`model_id`, `name`) leaves this function; endpoints,
 /// credentials, environment values, and local paths never enter the result.
 pub fn pi_model_inventory() -> Vec<host_blood.agents.AgentModel> needs {
-    std.sys.Env, std.sys.Fs,
+    std.sys.Env, std.sys.Fs, std.os.Libc,
 } {
     let out: Vec<host_blood.agents.AgentModel> = []
     let .Some(text) = pi_read_source() else { return out }
