@@ -16,6 +16,8 @@ pub enum Verdict {
 pub struct Input {
     pub build: host_blood.missions.build.Authorization,
     pub published: host_blood.missions.integration.Published,
+    pub merge_candidate: Option<str> = .None,
+    pub target_commit: Option<str> = .None,
     pub specification: str,
     pub diff: host_blood.missions.work_slices.ResultDiff,
 }

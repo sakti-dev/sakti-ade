@@ -31,7 +31,7 @@ pub fn authorize(path: str, mission: str, request: Request) -> bool needs { std.
             return false
         }
         let rows = tx.query_params(
-            "SELECT a.build_id,d.project_id,r.review_id,r.phase,r.target_branch,r.target_commit,r.mission_commit
+            "SELECT a.build_id,d.project_id,r.review_id,r.phase,r.target_branch,r.target_commit,r.mission_commit,r.merge_candidate
              FROM build_authorizations a JOIN build_admissions d USING(build_id)
              LEFT JOIN blood_delivery_results r USING(build_id)
              WHERE a.mission_id=?",
@@ -47,15 +47,17 @@ pub fn authorize(path: str, mission: str, request: Request) -> bool needs { std.
             [bsqlite.OwnedVal.text(build)],
         )?
         if !pending.is_empty() { fail Error.MergeInProgress }
+        let mission_commit = merge_text(rows, 6)?
+        let candidate = merge_optional(rows, 7) ?? mission_commit.clone()
         let _ = tx.exec_params(
             "INSERT INTO blood_merge_operations(
-                request_id,build_id,review_id,project_id,target_branch,target_commit,mission_commit,phase)
-             VALUES(?,?,?,?,?,?,?,'queued')",
+                request_id,build_id,review_id,project_id,target_branch,target_commit,mission_commit,source_mission_commit,phase)
+             VALUES(?,?,?,?,?,?,?,?,'queued')",
             [
                 bsqlite.OwnedVal.text(request.request_id), bsqlite.OwnedVal.text(build),
                 bsqlite.OwnedVal.text(request.review_id), bsqlite.OwnedVal.text(merge_text(rows, 1)?),
                 bsqlite.OwnedVal.text(merge_text(rows, 4)?), bsqlite.OwnedVal.text(merge_text(rows, 5)?),
-                bsqlite.OwnedVal.text(merge_text(rows, 6)?),
+                bsqlite.OwnedVal.text(candidate), bsqlite.OwnedVal.text(mission_commit),
             ],
         )?
         true
@@ -93,7 +95,7 @@ pub fn next_pending(path: str) -> Option<Intent> needs { std.sys.Fs, std.sys.Clo
     let db = open_merge(path, false)?
     defer bsqlite.Database.close(move db)
     let rows = db.query(
-        "SELECT request_id,build_id,project_id,target_branch,target_commit,mission_commit
+        "SELECT request_id,build_id,project_id,target_branch,target_commit,coalesce(source_mission_commit,mission_commit),mission_commit
          FROM blood_merge_operations WHERE phase='queued' ORDER BY rowid LIMIT 1",
     ) ?? fail Error.StoreUnavailable
     if rows.is_empty() { return .None }
@@ -105,6 +107,7 @@ pub fn next_pending(path: str) -> Option<Intent> needs { std.sys.Fs, std.sys.Clo
             target_branch: merge_text(rows, 3)?,
             target_commit: merge_text(rows, 4)?,
             mission_commit: merge_text(rows, 5)?,
+            merge_candidate: .Some(merge_text(rows, 6)?),
         },
     })
 }

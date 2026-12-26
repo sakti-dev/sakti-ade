@@ -65,3 +65,16 @@ priv fn delivery_request(route: IrohRoute) -> str needs { std.sys.Env, std.sys.F
     let .Some(diff) = snapshot.diff else { return iroh_error(409, "integration_pending") }
     iroh_reply(200, diff)
 }
+
+priv fn retry_verify_request(route: IrohRoute) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if !delivery_enabled() { return iroh_error(503, "store_unavailable") }
+    if route.method != "POST" { return iroh_error(405, "method_not_allowed") }
+    let parts = route.path.split("/")
+    if parts.len() != 6 || !host_blood.missions.specify.valid_uuid(parts[3]) {
+        return iroh_error(400, "invalid_request")
+    }
+    let path = build_db() ?? return iroh_error(503, "store_unavailable")
+    let queued = host_blood.missions.integration.retry_review(path, parts[3]) ?? return iroh_error(503, "store_unavailable")
+    if !queued { return iroh_error(409, "stale_state") }
+    iroh_reply(202, true)
+}

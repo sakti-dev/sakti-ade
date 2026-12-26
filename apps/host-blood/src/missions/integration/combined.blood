@@ -1,0 +1,48 @@
+namespace host_blood.missions.integration
+
+@derive(Copy)
+pub enum CombineError {
+    Conflict,
+    Unavailable,
+}
+
+/// Compute from immutable pins with an isolated Git environment and fixed
+/// commit metadata, so Verify and Merge obtain the same object ID.
+pub fn combine(root: str, target: str, mission: str) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} fails { CombineError } {
+    if !full_oid(target) || !full_oid(mission) { fail .Unavailable }
+    let git = git_tool() ?? fail CombineError.Unavailable
+    let config = guarded_text(git, root, ["config", "--name-only", "--list"], GIT_META_LIMIT, .None) ?? fail CombineError.Unavailable
+    for key in config.split("\n") {
+        if key.starts_with("filter.") || key.starts_with("merge.")
+            || key == "core.attributesfile" || key == "core.alternaterefscommand"
+            || key == "extensions.partialclone" || key == "extensions.worktreeconfig"
+            || key.starts_with("remote.") && key.ends_with(".promisor") { fail .Unavailable }
+    }
+    if guarded_text(git, root, ["merge-base", "--is-ancestor", target.clone(), mission.clone()], GIT_META_LIMIT, .None).is_some() {
+        return mission.clone()
+    }
+    if guarded_text(git, root, ["merge-base", "--is-ancestor", mission.clone(), target.clone()], GIT_META_LIMIT, .None).is_some() {
+        return target.clone()
+    }
+    let merged = run_guarded(git, root, ["merge-tree", "--write-tree", "--no-messages", target.clone(), mission.clone()], GIT_META_LIMIT, .None) ?? fail CombineError.Unavailable
+    let output = text_of(merged.out.clone()) ?? fail CombineError.Unavailable
+    let tree = output.split("\n")[0].clone()
+    if !full_oid(tree) { fail .Unavailable }
+    if !merged.ok { fail .Conflict }
+    let commit = spawn(git, root, ["commit-tree", tree, "-p", target.clone(), "-p", mission.clone(), "-m", "Sakti reviewed Mission merge"], GIT_META_LIMIT, commit_env(git), .None) ?? fail CombineError.Unavailable
+    if !commit.ok { fail .Unavailable }
+    let oid = text_of(commit.out.clone()) ?? fail CombineError.Unavailable
+    without_final_newline(oid) ?? fail CombineError.Unavailable
+}
+
+priv fn combined_diff(root: str, target: str, candidate: str) -> host_blood.missions.work_slices.ResultDiff needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} fails { CombineError } {
+    let git = git_tool() ?? fail CombineError.Unavailable
+    let patch = guarded_text(git, root, ["diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color",
+        target.clone(), candidate.clone(), "--"], 131072, .None) ?? fail CombineError.Unavailable
+    let paths = changed_between(git, root, target, candidate) ?? fail CombineError.Unavailable
+    host_blood.missions.work_slices.ResultDiff { paths, patch }
+}

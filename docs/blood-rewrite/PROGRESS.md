@@ -402,3 +402,22 @@ Verified with `fmt-check`, `test-host --test host_db_migrations --no-fail-fast`
 (14 passed), `build-host`, `blood check --all-errors`, `blood lint` (zero
 findings), `blood test` (290 passed), the rebuilt shared library, Iroh smoke,
 and the full separate-process parity run.
+
+## Combined review of a diverged target
+
+Verify computes the candidate from immutable Mission and target commits.
+For divergence it builds a deterministic two-parent commit, runs the
+approved check against that tree, and gives the read-only reviewer its
+diff from the target. A passing verdict stores the candidate and a new
+review ID. Merge recomputes the candidate from the same pins before the
+existing Git transaction and records its commit in the receipt.
+
+`POST /v1/missions/{id}/verify/retry` queues a fresh review after a blocker
+without rerunning the Worker. An unresolved Git conflict records
+`merge_conflict`; the target checkout retains its content and tip.
+
+Verified with `fmt-check`, 14 Forge migration tests, `build-host`,
+`blood check --all-errors`, 290 Blood tests, zero lint findings, shared
+library build, Iroh smoke, and full separate-process parity. The parity run
+covers fresh approval for the two-parent candidate, replay after restart,
+and a conflicting candidate that leaves the target unchanged.

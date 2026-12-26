@@ -1048,6 +1048,7 @@ def check_merge(probe, library, context):
     other_review = "b7777777-7777-4777-8777-777777777777"
     moved_request = "b8888888-8888-4888-8888-888888888888"
     dirty_request = "b9999999-9999-4999-8999-999999999999"
+    combined_request = "baaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
     env = {**context["env"], "SAKTI_BLOOD_MERGE": "1"}
 
     def payload(method, path, body=None):
@@ -1160,6 +1161,7 @@ def check_merge(probe, library, context):
     # The backup keeps the before-move review while the disposable checkout
     # is rewound to the pinned tip and advanced to a new commit.
     moved_db = context["database_before_merge"]
+    conflict_db = sqlite_snapshot(moved_db, database.parent.with_name("blood-merge-conflict") / DB_FILE)
     git(home, "reset", "-q", "--hard", base_commit, cwd=checkout)
     assert not (checkout / "IMPLEMENTED.md").exists()
     (checkout / "MOVED.md").write_text("target moved after review\n", encoding="utf-8")
@@ -1193,7 +1195,55 @@ def check_merge(probe, library, context):
     with iroh_host(probe, library, moved_db, plan_env=moved_env) as (call, _):
         assert merge_state(call) == stale
         assert expect(call(stale_approve), 200) == stale_ack
-    print("Merge Iroh passed: pinned fast-forward, idempotent replay, and stale target receipt")
+        retry = payload("POST", f"{verify_route}/retry")
+        expect(call(retry), 202)
+        deadline = time.monotonic() + 15
+        while True:
+            combined = expect(call(payload("GET", verify_route)), 200)
+            if combined["phase"] == "in_review":
+                break
+            assert time.monotonic() < deadline, combined
+            time.sleep(0.05)
+        combined_oid = combined["merge_candidate"]
+        assert combined["target_commit"] == moved_tip and combined["mission_commit"] == mission_commit
+        assert combined["review_id"] != review_id
+        assert git(home, "show", "-s", "--format=%P", combined_oid, cwd=checkout) == f"{moved_tip} {mission_commit}"
+        assert git(home, "rev-parse", "HEAD", cwd=checkout) == moved_tip
+        assert expect(call(approve), 409)["code"] == "stale_state"
+        combined_approve = payload("POST", merge_route, {
+            "request_id": combined_request, "review_id": combined["review_id"],
+        })
+        combined_ack = expect(call(combined_approve), 202)
+        landed = wait_for_merge(call, combined_request)
+        assert landed["phase"] == "done" and landed["merged_commit"] == combined_oid, landed
+        assert git(home, "rev-parse", "HEAD", cwd=checkout) == combined_oid
+        assert (checkout / "MOVED.md").is_file() and (checkout / "IMPLEMENTED.md").is_file()
+    with iroh_host(probe, library, moved_db, plan_env=moved_env) as (call, _):
+        assert merge_state(call) == landed
+        assert expect(call(combined_approve), 200) == combined_ack
+
+    git(home, "reset", "-q", "--hard", base_commit, cwd=checkout)
+    (checkout / "IMPLEMENTED.md").write_text("conflicting target edit\n")
+    git(home, "add", "IMPLEMENTED.md", cwd=checkout)
+    git(home, "commit", "-qm", "conflicting target edit", cwd=checkout)
+    conflict_tip = git(home, "rev-parse", "HEAD", cwd=checkout)
+    conflict_env = {**env, "SAKTI_BLOOD_PLAN_DB": str(conflict_db)}
+    with iroh_host(probe, library, conflict_db, plan_env=conflict_env) as (call, _):
+        expect(call(stale_approve), 202)
+        assert wait_for_merge(call, moved_request)["phase"] == "stale"
+        expect(call(retry), 202)
+        deadline = time.monotonic() + 15
+        while True:
+            blocked = expect(call(payload("GET", verify_route)), 200)
+            if "merge_conflict" in json.dumps(blocked["verdict"]):
+                break
+            assert time.monotonic() < deadline, blocked
+            time.sleep(0.05)
+        assert blocked["phase"] == "verify_blocked" and blocked["review_id"] is None
+        assert expect(call(approve), 409)["code"] == "stale_state"
+        assert git(home, "rev-parse", "HEAD", cwd=checkout) == conflict_tip
+        assert (checkout / "IMPLEMENTED.md").read_text() == "conflicting target edit\n"
+    print("Merge Iroh passed: fast-forward, combined review, conflict, and restart replay")
 
 
 def project_store(source, destination):

@@ -52,7 +52,7 @@ priv const TEXT_LIMIT: u64 = 4096u64
 /// request JSON follows, so no field of the supplied input is ever presented as
 /// prose written by the Host.
 priv const REVIEW_INSTRUCTIONS: str = """
-You are the read-only Verify reviewer. Judge only the supplied approved specification and the supplied patch of the integrated commit. Do not edit files and do not call tools. Do not repeat secrets, credentials, or environment values.
+You are the read-only Verify reviewer. Judge the supplied patch against the approved specification. When present, merge_candidate is the exact commit to deliver and target_commit is the base of the patch. Do not edit files and do not call tools. Do not repeat secrets, credentials, or environment values.
 
 Reply with exactly one JSON object, no prose and no Markdown fence:
 {"verdict":"passed","summary":"why the patch satisfies the specification"}
@@ -86,6 +86,8 @@ priv enum Reply {
 priv struct ReviewRequest {
     pub mission_id: str,
     pub mission_commit: str,
+    pub merge_candidate: Option<str>,
+    pub target_commit: Option<str>,
     pub build_id: str,
     pub revision: u64,
     pub deliverable_id: str,
@@ -145,6 +147,8 @@ priv fn review_prompt(input: Input) -> str {
     let request = ReviewRequest {
         mission_id: input.build.mission_id.clone(),
         mission_commit: input.published.commit.clone(),
+        merge_candidate: input.merge_candidate.clone(),
+        target_commit: input.target_commit.clone(),
         build_id: input.build.build_id.clone(),
         revision: input.build.revision,
         deliverable_id: input.build.deliverable.id.clone(),

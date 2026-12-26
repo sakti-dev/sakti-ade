@@ -1,6 +1,6 @@
 namespace host_blood.missions.merge
 
-/// The Host's [[Git]] adapter for Merge: lands one reviewed fast-forward and its witness.
+/// The Host's [[Git]] adapter for Merge: lands one reviewed candidate and its witness.
 ///
 /// This is the Blood port of `apps/host/src/missions/merge/git.rs` for the ref-and-checkout
 /// effect. The Project path comes from the Host's Project registry and is resolved through the
@@ -13,8 +13,9 @@ namespace host_blood.missions.merge
 ///
 /// **Both pins must still hold.** The target branch must still name the reviewed target commit,
 /// the Mission ref `refs/heads/sakti/blood-missions/<build id>` must still name the reviewed
-/// Mission commit, and the target commit must be an ancestor of the Mission commit. A moved pin,
-/// a rewritten branch, or a non-fast-forward pair answers [[Error.ReviewPinChanged]].
+/// Mission commit. Recompute the candidate from both pins and require the reviewed object ID.
+/// The target commit must be an ancestor of that candidate. A moved pin or a changed
+/// candidate answers [[Error.ReviewPinChanged]].
 ///
 /// **The effect is one compare-and-set transaction.** `git update-ref --stdin` locks the target
 /// CAS and creates `refs/sakti/mission-merge/<request id>/<project id>` as the witness, both
@@ -23,7 +24,7 @@ namespace host_blood.missions.merge
 /// both refs, and the in-progress Git state are rechecked before `commit` is sent.
 ///
 /// **A replay is evidence, not trust.** When the witness already exists it must name the exact
-/// Mission commit and the target must already name it too; the checkout must be clean at that
+/// reviewed candidate and the target must already name it too; the checkout must be clean at that
 /// commit. A plausible-looking ref without this request's witness is never treated as applied.
 /// A failed transaction never resets the user's index, so an intermediate state stays visible.
 pub layer Git.Host: Git needs {
@@ -34,12 +35,13 @@ pub layer Git.Host: Git needs {
     fn apply(intent: Intent) -> str fails { Error } {
         let request_id = intent.request_id.clone()
         let pin = intent.pin
+        let candidate = pin.merge_candidate ?? pin.mission_commit.clone()
         if !host_blood.missions.specify.valid_uuid(request_id)
             || !host_blood.missions.specify.valid_uuid(pin.build_id)
             || !host_blood.missions.specify.valid_uuid(pin.project_id) {
             fail .InvalidRequest
         }
-        if !mg_full_oid(pin.target_commit) || !mg_full_oid(pin.mission_commit) {
+        if !mg_full_oid(pin.target_commit) || !mg_full_oid(pin.mission_commit) || !mg_full_oid(candidate) {
             fail .InvalidRequest
         }
         if !mg_heads_ref(pin.target_branch) {
@@ -68,15 +70,15 @@ pub layer Git.Host: Git needs {
         let saved = mg_ref_tip(git, root, witness) ?? fail .GitFailed
         match saved {
             .Some(existing) => {
-                if existing != pin.mission_commit {
+                if existing != candidate {
                     fail .CheckoutUnavailable
                 }
-                if !mg_direct(git, root, witness, pin.mission_commit) {
+                if !mg_direct(git, root, witness, candidate) {
                     fail .CheckoutUnavailable
                 }
                 if !mg_direct(git, root, mission_ref, pin.mission_commit)
-                    || !mg_direct(git, root, pin.target_branch, pin.mission_commit)
-                    || !mg_ancestor(git, root, pin.target_commit, pin.mission_commit) {
+                    || !mg_direct(git, root, pin.target_branch, candidate)
+                    || !mg_ancestor(git, root, pin.target_commit, candidate) {
                     fail .ReviewPinChanged
                 }
                 if !mg_live(project_path, root, common) {
@@ -86,10 +88,10 @@ pub layer Git.Host: Git needs {
                     fail .CheckoutUnavailable
                 }
                 let placement = mg_placement(git, root, pin.target_branch)?
-                if placement is .Here && !mg_clean(git, root, pin.mission_commit) {
+                if placement is .Here && !mg_clean(git, root, candidate) {
                     fail .DirtyTarget
                 }
-                return pin.mission_commit.clone()
+                return candidate.clone()
             },
             .None => (),
         }
@@ -97,7 +99,11 @@ pub layer Git.Host: Git needs {
             || !mg_direct(git, root, mission_ref, pin.mission_commit) {
             fail .ReviewPinChanged
         }
-        if !mg_ancestor(git, root, pin.target_commit, pin.mission_commit) {
+        let computed = host_blood.missions.integration.combine(root, pin.target_commit, pin.mission_commit) catch {
+            _ => fail .ReviewPinChanged,
+        }
+        if computed != candidate { fail .ReviewPinChanged }
+        if !mg_ancestor(git, root, pin.target_commit, candidate) {
             fail .ReviewPinChanged
         }
         if !mg_ordinary(git, root) {
@@ -131,7 +137,7 @@ pub layer Git.Host: Git needs {
             detached: false,
         }) ?? fail .GitFailed
         defer std.sys.IoChild.abort(move child)
-        let batch = "start\nverify ${mission_ref} ${pin.mission_commit}\nupdate ${pin.target_branch} ${pin.mission_commit} ${pin.target_commit}\ncreate ${witness} ${pin.mission_commit}\nprepare\n"
+        let batch = "start\nverify ${mission_ref} ${pin.mission_commit}\nupdate ${pin.target_branch} ${candidate} ${pin.target_commit}\ncreate ${witness} ${candidate}\nprepare\n"
         let pending = std.bytes.Bytes.new()
         std.sys.IoChild.write_all(mut child, std.bytes.of_str(batch)) ?? fail .GitFailed
         if !mg_reply(mut child, mut pending, "start: ok\n")
@@ -160,12 +166,12 @@ pub layer Git.Host: Git needs {
         if live is .Here && !mg_clean(git, root, pin.target_commit) {
             fail .DirtyTarget
         }
-        if live is .Here && pin.mission_commit != pin.target_commit {
-            if !mg_ok(git, root, ["read-tree", "-m", "-u", pin.target_commit.clone(), pin.mission_commit.clone()]) {
+        if live is .Here && candidate != pin.target_commit {
+            if !mg_ok(git, root, ["read-tree", "-m", "-u", pin.target_commit.clone(), candidate.clone()]) {
                 fail .GitFailed
             }
         }
-        if live is .Here && !mg_clean(git, root, pin.mission_commit) {
+        if live is .Here && !mg_clean(git, root, candidate) {
             fail .CheckoutUnavailable
         }
         if !mg_direct(git, root, mission_ref, pin.mission_commit) {
@@ -206,16 +212,16 @@ pub layer Git.Host: Git needs {
         }
         let saved = mg_ref_tip(git, root, witness) ?? fail .GitFailed
         let .Some(existing) = saved else { fail .GitFailed }
-        if existing != pin.mission_commit || !mg_direct(git, root, witness, pin.mission_commit) {
+        if existing != candidate || !mg_direct(git, root, witness, candidate) {
             fail .CheckoutUnavailable
         }
-        if !mg_direct(git, root, pin.target_branch, pin.mission_commit) {
+        if !mg_direct(git, root, pin.target_branch, candidate) {
             fail .GitFailed
         }
-        if live is .Here && !mg_clean(git, root, pin.mission_commit) {
+        if live is .Here && !mg_clean(git, root, candidate) {
             fail .GitFailed
         }
-        pin.mission_commit.clone()
+        candidate.clone()
     }
 }
 

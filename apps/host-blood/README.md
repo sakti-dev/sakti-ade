@@ -167,6 +167,9 @@ snapshot reports the `review_id`, target branch and reviewed target commit.
 Post `{"request_id":"<uuid>","review_id":"<uuid>"}` to
 `/v1/missions/{id}/merge` to authorize a fast-forward from that target tip.
 Read the queued or terminal receipt with GET on the same route. A successful
-fast-forward opens Done. A moved pin sends the Mission back to blocked
-Verify. This slice requires a clean registered target checkout and a review
-that captured the target pin.
+merge opens Done. A moved pin sends the Mission back to blocked Verify.
+Post to `/v1/missions/{id}/verify/retry` to review the new target. If the
+branches diverged, Verify checks a combined candidate and exposes its commit
+as `merge_candidate`. Approve the new review ID to deliver that candidate.
+A conflict returns `merge_conflict` in the Verify verdict. This path serves
+one Project and requires a clean registered target checkout.

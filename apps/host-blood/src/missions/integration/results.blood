@@ -13,17 +13,20 @@ pub struct ResultView {
     pub review_id: Option<str>,
     pub target_branch: Option<str>,
     pub target_commit: Option<str>,
+    pub merge_candidate: Option<str>,
 }
 
 pub struct ReviewTarget {
     pub branch: str,
     pub commit: str,
+    pub candidate: str,
 }
 
 pub struct Candidate {
     pub job: Job,
     pub specification: str,
     pub has_check: bool,
+    pub previous_commit: Option<str>,
 }
 
 @derive(std.Json)
@@ -47,11 +50,11 @@ pub fn next_candidate(path: str) -> Option<Candidate> needs { std.sys.Fs, std.sy
         "SELECT s.build_id,a.mission_id,s.attempt_id,a.specification,
                 json_type(a.specification,'$.verification_check') IS NOT NULL
                 AND json_type(a.specification,'$.verification_check') <> 'null',
-                a.revision,d.deliverable,d.base_commit,s.diff_paths,s.diff_patch
+                a.revision,d.deliverable,d.base_commit,s.diff_paths,s.diff_patch,r.mission_commit
          FROM work_slices s JOIN build_authorizations a USING(build_id)
          JOIN build_admissions d USING(build_id)
          LEFT JOIN blood_delivery_results r USING(build_id)
-         WHERE s.state='awaiting_integration' AND (r.phase IS NULL OR r.phase='integrating')
+         WHERE s.state='awaiting_integration' AND (r.phase IS NULL OR r.phase='integrating' OR r.reverify=1)
          ORDER BY s.sequence LIMIT 1",
     ) ?? fail Error.StoreUnavailable
     if rows.is_empty() { return .None }
@@ -75,6 +78,7 @@ pub fn next_candidate(path: str) -> Option<Candidate> needs { std.sys.Fs, std.sy
         },
         specification: delivery_text(rows, 3)?,
         has_check: has_check != 0,
+        previous_commit: delivery_optional_text(rows, 10),
     })
 }
 
@@ -110,19 +114,19 @@ pub fn finish_review(path: str, job: Job, commit: str, verdict: host_blood.missi
         .ChangesRequested { .. } => "changes_requested",
         .Blocked { .. } => "verify_blocked",
     }
-    let (review_id, branch, tip): (bsqlite.OwnedVal, bsqlite.OwnedVal, bsqlite.OwnedVal) = if verdict is .Passed {
+    let (review_id, branch, tip, merge_candidate): (bsqlite.OwnedVal, bsqlite.OwnedVal, bsqlite.OwnedVal, bsqlite.OwnedVal) = if verdict is .Passed {
         let .Some(pinned) = target else { fail .StoreUnavailable }
         let uid = std.Uuid.v4() ?? fail Error.StoreUnavailable
-        (bsqlite.OwnedVal.text(std.Uuid.text(uid)), bsqlite.OwnedVal.text(pinned.branch), bsqlite.OwnedVal.text(pinned.commit))
+        (bsqlite.OwnedVal.text(std.Uuid.text(uid)), bsqlite.OwnedVal.text(pinned.branch), bsqlite.OwnedVal.text(pinned.commit), bsqlite.OwnedVal.text(pinned.candidate))
     } else {
-        (bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null)
+        (bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null)
     }
     let db = open_delivery(path, true)?
     defer bsqlite.Database.close(move db)
     let changed = db.exec_params(
-        "UPDATE blood_delivery_results SET phase=?,result=?,review_id=?,target_branch=?,target_commit=?
+        "UPDATE blood_delivery_results SET phase=?,result=?,review_id=?,target_branch=?,target_commit=?,merge_candidate=?
          WHERE build_id=? AND attempt_id=? AND revision=? AND phase='verifying' AND mission_commit=?",
-        [bsqlite.OwnedVal.text(phase), bsqlite.OwnedVal.text(std.json.encode(verdict)), review_id, branch, tip,
+        [bsqlite.OwnedVal.text(phase), bsqlite.OwnedVal.text(std.json.encode(verdict)), review_id, branch, tip, merge_candidate,
          bsqlite.OwnedVal.text(job.build.build_id), bsqlite.OwnedVal.text(job.attempt_id),
          bsqlite.OwnedVal.Int(job.build.revision.to_i64()), bsqlite.OwnedVal.text(commit)],
     ) ?? fail Error.StoreUnavailable
@@ -143,7 +147,7 @@ pub fn read_result(path: str, build_id: str) -> Option<ResultView> needs { std.s
     let db = open_delivery(path, false)?
     defer bsqlite.Database.close(move db)
     let rows = db.query_params(
-        "SELECT attempt_id,revision,phase,mission_commit,result,review_id,target_branch,target_commit
+        "SELECT attempt_id,revision,phase,mission_commit,result,review_id,target_branch,target_commit,merge_candidate
          FROM blood_delivery_results WHERE build_id=?",
         [bsqlite.OwnedVal.text(build_id)],
     ) ?? fail Error.StoreUnavailable
@@ -156,7 +160,7 @@ pub fn read_snapshot(path: str, mission_id: str) -> Option<Snapshot> needs { std
     let rows = db.query_params(
         "SELECT r.attempt_id,r.revision,
                 CASE WHEN m.phase='done' THEN 'done' ELSE r.phase END,
-                r.mission_commit,r.result,r.review_id,r.target_branch,r.target_commit,
+                r.mission_commit,r.result,r.review_id,r.target_branch,r.target_commit,r.merge_candidate,
                 a.build_id,d.project_id,d.base_commit,s.diff_paths,s.diff_patch
          FROM build_authorizations a JOIN build_admissions d USING(build_id)
          LEFT JOIN work_slices s USING(build_id)
@@ -166,17 +170,17 @@ pub fn read_snapshot(path: str, mission_id: str) -> Option<Snapshot> needs { std
         [bsqlite.OwnedVal.text(mission_id)],
     ) ?? fail Error.StoreUnavailable
     if rows.is_empty() { return .None }
-    let result = receipt_row(rows, delivery_text(rows, 8)?)?
+    let result = receipt_row(rows, delivery_text(rows, 9)?)?
     let diff: Option<IntegratedDiff> = if delivery_optional_text(rows, 3) is .Some(commit) {
-        let paths = std.json.decode<Vec<str>>(delivery_text(rows, 11)?) ?? fail Error.StoreUnavailable
+        let paths = std.json.decode<Vec<str>>(delivery_text(rows, 12)?) ?? fail Error.StoreUnavailable
         .Some(IntegratedDiff {
-            base_commit: delivery_text(rows, 10)?,
+            base_commit: delivery_text(rows, 11)?,
             mission_commit: commit,
             paths,
-            patch: delivery_text(rows, 12)?,
+            patch: delivery_text(rows, 13)?,
         })
     } else { .None }
-    .Some(Snapshot { project_id: delivery_text(rows, 9)?, result, diff })
+    .Some(Snapshot { project_id: delivery_text(rows, 10)?, result, diff })
 }
 
 priv fn receipt_row(rows: bsqlite.RowSet, build_id: str) -> Option<ResultView> fails { Error } {
@@ -197,6 +201,7 @@ priv fn receipt_row(rows: bsqlite.RowSet, build_id: str) -> Option<ResultView> f
         review_id: delivery_optional_text(rows, 5),
         target_branch: delivery_optional_text(rows, 6),
         target_commit: delivery_optional_text(rows, 7),
+        merge_candidate: delivery_optional_text(rows, 8),
     })
 }
 
@@ -252,4 +257,31 @@ pub fn open_delivery(path: str, writable: bool) -> bsqlite.Database needs { std.
         }
         continue(attempt + 1)
     }
+}
+
+/// Queue a fresh review only after a prior review was blocked.
+pub fn retry_review(path: str, mission: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_delivery(path, true)?
+    defer bsqlite.Database.close(move db)
+    let changed = db.exec_params(
+        "UPDATE blood_delivery_results SET reverify=1
+         WHERE phase='verify_blocked' AND build_id IN
+           (SELECT build_id FROM build_authorizations WHERE mission_id=?)",
+        [bsqlite.OwnedVal.text(mission)],
+    ) ?? fail Error.StoreUnavailable
+    changed == 1
+}
+
+pub fn start_reverify(path: str, job: Job, commit: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = open_delivery(path, true)?
+    defer bsqlite.Database.close(move db)
+    let changed = db.exec_params(
+        "UPDATE blood_delivery_results SET reverify=0,phase='verifying',result=NULL,
+            review_id=NULL,target_branch=NULL,target_commit=NULL,merge_candidate=NULL
+         WHERE build_id=? AND attempt_id=? AND revision=? AND phase='verify_blocked'
+           AND mission_commit=? AND reverify=1",
+        [bsqlite.OwnedVal.text(job.build.build_id), bsqlite.OwnedVal.text(job.attempt_id),
+         bsqlite.OwnedVal.Int(job.build.revision.to_i64()), bsqlite.OwnedVal.text(commit)],
+    ) ?? fail Error.StoreUnavailable
+    if changed != 1 { fail .StoreUnavailable }
 }

@@ -11,6 +11,7 @@ The [Specify briefs](briefs/specify/README.md) scope Code Mode workspace tools a
 The [Build briefs](briefs/build/README.md) scope approval through the first Worker result.
 The [Integration and Verify briefs](briefs/integrate-verify/README.md) scope the first published Mission commit and review.
 The [Merge briefs](briefs/merge/README.md) scope the first verified fast-forward and its recovery receipt.
+The [combined Merge brief](briefs/combined-merge/README.md) covers re-reviewing a diverged target.
 
 The target is a Blood Host with Rust handling Iroh connections and stream I/O through a C ABI. The rewritten UI will use Iroh. Compare request outcomes, events, and persisted state with the Rust Host over its existing transport.
 

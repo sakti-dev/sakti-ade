@@ -40,7 +40,8 @@ pub fn check_approved(input: Input) -> Option<str> needs {
     }
     let .Some(shell_bin) = shell else { return .Some("verification_check_unavailable") }
     let .Some(sandbox) = bwrap else { return .Some("verification_check_unavailable") }
-    let format = if input.published.commit.len() == 64 { "sha256" } else { "sha1" }
+    let candidate = input.merge_candidate ?? input.published.commit.clone()
+    let format = if candidate.len() == 64 { "sha256" } else { "sha1" }
     let cmd = std.sys.command(sandbox)
     let args: Vec<str> = [
         "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent",
@@ -58,7 +59,7 @@ pub fn check_approved(input: Input) -> Option<str> needs {
         "--setenv", "GIT_ALLOW_PROTOCOL", "",
         "--setenv", "GIT_NO_REPLACE_OBJECTS", "1",
         "--chdir", "/workspace", "--", shell_bin.clone(), "-eu", "-c", CHECK_SCRIPT,
-        shell_bin, input.build.base_commit.clone(), input.published.commit.clone(), check.script.clone(), format,
+        shell_bin, input.build.base_commit.clone(), candidate.clone(), check.script.clone(), format,
     ]
     for arg in args { std.sys.arg(mut cmd, arg) }
     cmd.env = .Some([])
