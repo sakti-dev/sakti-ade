@@ -152,6 +152,7 @@ priv struct StartStrings {
     pub turn_id: str,
     pub text: str,
     pub selection_json: str,
+    pub requested_json: Option<str> = .None,
 }
 
 priv struct AppendDelta {
@@ -173,19 +174,7 @@ priv fn store_start(path: str, mission_id: str, request_id: str, strings: StartS
     defer bsqlite.Database.close(move db)
     db.transaction_immediate(|mut tx: bsqlite.Database| -> AcceptOutcome {
         let conversation_id = mission_conversation(mut tx, mission_id.clone())?
-        let existing = tx.query_params(
-            "SELECT turn_id,prompt,selection,mission_id FROM specify_turns WHERE request_id = ?",
-            [bsqlite.OwnedVal.text(request_id.clone())],
-        )?
-        if !existing.is_empty() {
-            let saved_id = text_cell(existing, 0, 0)?
-            let saved_text = text_cell(existing, 0, 1)?
-            let saved_selection = text_cell(existing, 0, 2)?
-            let saved_mission = text_cell(existing, 0, 3)?
-            if saved_text != text || saved_selection != selection_json || saved_mission != mission_id {
-                fail StoreError.RequestIdConflict
-            }
-            let .Some(turn) = read_turn(mut tx, mission_id.clone(), saved_id)? else { fail StoreError.Unavailable }
+        if replay_start(mut tx, mission_id, request_id, text, strings.requested_json, selection_json)? is .Some(turn) {
             return AcceptOutcome { turn: turn, replayed: true }
         }
         let busy = tx.query_params(
@@ -220,7 +209,7 @@ priv fn store_start(path: str, mission_id: str, request_id: str, strings: StartS
             [
                 bsqlite.OwnedVal.text(request_id.clone()),
                 bsqlite.OwnedVal.text(mission_id.clone()),
-                bsqlite.OwnedVal.text(text.clone()),
+                bsqlite.OwnedVal.text(strings.requested_json ?? text.clone()),
                 bsqlite.OwnedVal.text(turn_id.clone()),
             ],
         )?
@@ -228,6 +217,61 @@ priv fn store_start(path: str, mission_id: str, request_id: str, strings: StartS
         let .Some(turn) = read_turn(mut tx, mission_id.clone(), turn_id.clone())? else { fail StoreError.Unavailable }
         AcceptOutcome { turn: turn, replayed: false }
     })?
+}
+
+priv fn replay_start(mut db: bsqlite.Database, mission_id: str, request_id: str, prompt: str, requested: Option<str>, effective: str) -> Option<TurnRecord> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let rows = db.query_params(
+        "SELECT t.turn_id,t.prompt,t.selection,t.mission_id,o.payload
+         FROM specify_turns t JOIN specify_operations o ON o.request_id=t.request_id
+         WHERE t.request_id=?",
+        [bsqlite.OwnedVal.text(request_id)],
+    )?
+    if rows.is_empty() { return .None }
+    if text_cell(rows, 0, 1)? != prompt || text_cell(rows, 0, 3)? != mission_id {
+        fail StoreError.RequestIdConflict
+    }
+    let payload = text_cell(rows, 0, 4)?
+    let matches = if requested is .Some(intent) {
+        payload == intent || (payload == prompt && text_cell(rows, 0, 2)? == effective)
+    } else {
+        payload == prompt && text_cell(rows, 0, 2)? == effective
+    }
+    if !matches { fail StoreError.RequestIdConflict }
+    read_turn(mut db, mission_id, text_cell(rows, 0, 0)?)?
+}
+
+@derive(std.Json)
+priv struct RequestedSpecifySelection {
+    pub selection: Option<host_blood.agents.Selection>,
+}
+
+pub fn accept_configured(path: str, mission_id: str, request: TurnRequest, fallback: Option<host_blood.agents.Selection>) -> AcceptOutcome needs {
+    Store, host_blood.agents.Selections, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} fails { bsqlite.Error, StoreError, host_blood.agents.ConfigError } {
+    if !valid_uuid(mission_id) || !valid_uuid(request.request_id) || request.text.trim().is_empty()
+        || request.text.len() > TEXT_LIMIT {
+        fail StoreError.InvalidRequest
+    }
+    let raw = std.json.encode(RequestedSpecifySelection { selection: request.selection.clone() })
+    let legacy = std.json.encode(request.selection ?? host_blood.agents.managed_default())
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail StoreError.Unavailable
+    defer bsqlite.Database.close(move db)
+    let previous = db.transaction(|mut tx: bsqlite.Database| -> Option<TurnRecord> {
+        replay_start(mut tx, mission_id, request.request_id, request.text, .Some(raw.clone()), legacy)?
+    })?
+    if previous is .Some(turn) { return AcceptOutcome { turn: turn.clone(), replayed: true } }
+    let effective = host_blood.agents.Selections.resolve(.Specify, request.selection, fallback)?
+    let revision = match Store.review(mission_id)? {
+        .Some(review) => review.revision,
+        .None => 0u64,
+    }
+    let id = std.Uuid.v4() ?? fail StoreError.Unavailable
+    store_start(path, mission_id, request.request_id, StartStrings {
+        turn_id: std.Uuid.text(id),
+        text: request.text.clone(),
+        selection_json: std.json.encode(effective),
+        requested_json: .Some(raw),
+    }, revision, host_blood.projects.onboarding.now_ms())?
 }
 
 // --- Running a turn ---------------------------------------------------------

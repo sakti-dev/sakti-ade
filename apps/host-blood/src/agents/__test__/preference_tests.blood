@@ -1,0 +1,631 @@
+namespace host_blood.agents
+
+// Focused Preferences.Sqlite and Selections.Live checks. The resolution test
+// uses fake services; the storage tests use a migrated-shape SQLite fixture.
+
+priv const PF_SCHEMA: str = """
+CREATE TABLE agents_profiles (
+    sequence INTEGER PRIMARY KEY,
+    profile_id TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    configuration TEXT NOT NULL
+);
+CREATE TABLE agents_preferences (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    revision INTEGER NOT NULL CHECK (revision BETWEEN 0 AND 4294967295),
+    default_selection TEXT
+);
+CREATE TABLE agents_ranking (
+    agent_id TEXT PRIMARY KEY NOT NULL,
+    pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+    explicit_selections INTEGER NOT NULL DEFAULT 0 CHECK (explicit_selections BETWEEN 0 AND 4294967295)
+);
+CREATE TABLE agents_operations (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('profile', 'preferences', 'selection')),
+    payload TEXT NOT NULL,
+    profile_id TEXT REFERENCES agents_profiles(profile_id),
+    CHECK ((action = 'profile') = (profile_id IS NOT NULL))
+);
+CREATE TABLE agent_role_preferences (
+    role TEXT PRIMARY KEY NOT NULL CHECK(role IN ('plan','verify')),
+    selection_json TEXT NOT NULL CHECK(json_valid(selection_json) AND json_type(selection_json)='object')
+);
+CREATE TABLE agents_disabled (
+    agent_id TEXT NOT NULL PRIMARY KEY
+) STRICT;
+CREATE TABLE agent_model_preferences (
+    agent_id TEXT PRIMARY KEY,
+    document TEXT NOT NULL CHECK (json_valid(document))
+) STRICT;
+"""
+
+priv const PF_REQ_ONE: str = "11111111-1111-4111-8111-111111111111"
+priv const PF_REQ_TWO: str = "22222222-2222-4222-8222-222222222222"
+priv const PF_REQ_THREE: str = "33333333-3333-4333-8333-333333333333"
+priv const PF_REQ_FOUR: str = "44444444-4444-4444-8444-444444444444"
+priv const PF_REQ_FIVE: str = "55555555-5555-4555-8555-555555555555"
+priv const PF_REQ_SIX: str = "66666666-6666-4666-8666-666666666666"
+priv const PF_REQ_SEVEN: str = "77777777-7777-4777-8777-777777777777"
+priv const PF_PROFILE_A: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const PF_PROFILE_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+priv fn pf_model(id: str) -> AgentModel {
+    AgentModel { model_id: id.clone(), name: id.clone() }
+}
+
+priv fn pf_agent(id: str, availability: Availability, models: Vec<str>) -> AgentDescriptor {
+    let listed: Vec<AgentModel> = []
+    for model in models.view_of() {
+        listed.push(pf_model(model.clone()))
+    }
+    AgentDescriptor {
+        agent_id: id.clone(),
+        name: id.clone(),
+        availability: availability,
+        models: listed,
+        options: [],
+    }
+}
+
+priv fn pf_agents() -> Vec<AgentDescriptor> {
+    [
+        pf_agent("vibe", .Available, ["vibe-default", "vibe-pro"]),
+        pf_agent("pi", .Available, ["pi-default"]),
+        pf_agent("codex", .Available, ["codex-default"]),
+        pf_agent("closed", .Available, ["closed-default"]),
+        pf_agent("unsupported", .Unsupported, []),
+    ]
+}
+
+priv layer SelCatalog: Catalog {
+    fn list() -> AgentCatalog {
+        AgentCatalog { agents: pf_agents() }
+    }
+
+    fn capabilities() -> RoleCapabilities {
+        RoleCapabilities { agents: [] }
+    }
+
+    fn validate(configuration: Configuration, custom_models: Vec<str>, execution: bool) -> () fails { ConfigError } {
+        if !valid_agent_id(configuration.agent_id.clone()) {
+            fail .InvalidRequest
+        }
+        let found = false
+        let availability = Availability.Available
+        let models: Vec<str> = []
+        for agent in pf_agents().view_of() {
+            if agent.agent_id == configuration.agent_id {
+                found = true
+                availability = agent.availability
+                for model in agent.models.view_of() {
+                    models.push(model.model_id.clone())
+                }
+            }
+        }
+        if !found {
+            fail .UnknownAgent
+        }
+        if availability == Availability.Unsupported {
+            fail .UnsupportedConfiguration
+        }
+        if configuration.model is .Some(model) {
+            if model.trim().is_empty() {
+                fail .InvalidRequest
+            }
+            if model.len() > 256 {
+                fail .RequestTooLarge
+            }
+            if !models.contains(model.clone()) && !custom_models.contains(model.clone()) {
+                fail .UnsupportedConfiguration
+            }
+        }
+        if configuration.options.len() > 32 {
+            fail .InvalidRequest
+        }
+        if execution && availability != Availability.Available {
+            fail .AgentUnavailable
+        }
+    }
+}
+
+priv fn pf_selection(agent_id: str, model: Option<str>, profile_id: Option<str>) -> Selection {
+    Selection {
+        configuration: Configuration { agent_id: agent_id.clone(), model: model.clone() },
+        profile_id: profile_id.clone(),
+    }
+}
+
+priv fn pf_preferences(
+    default_selection: Option<Selection>,
+    plan_selection: Option<Selection>,
+    verify_selection: Option<Selection>,
+    disabled_agent_ids: Vec<str>,
+) -> AgentPreferences {
+    AgentPreferences {
+        revision: 1,
+        default_selection: default_selection.clone(),
+        plan_selection: plan_selection.clone(),
+        verify_selection: verify_selection.clone(),
+        agents: [],
+        disabled_agent_ids: disabled_agent_ids.clone(),
+    }
+}
+
+priv layer FixedPreferences(prefs: AgentPreferences): Preferences {
+    fn read() -> AgentPreferences {
+        prefs.clone()
+    }
+
+    fn update(_request: PreferenceUpdate) -> AgentPreferences fails { ConfigError } {
+        fail .StoreUnavailable
+    }
+
+    fn record(_request: RecordAgentSelection) -> AgentPreferences fails { ConfigError } {
+        fail .StoreUnavailable
+    }
+}
+
+priv layer FixedProfiles(profiles: Vec<AgentProfile>, custom: Vec<str>): Profiles {
+    fn list() -> AgentProfiles {
+        AgentProfiles { profiles: profiles.clone() }
+    }
+
+    fn find(profile_id: str) -> Option<AgentProfile> {
+        for profile in profiles.view_of() {
+            if profile.profile_id == profile_id {
+                return .Some(profile.clone())
+            }
+        }
+        .None
+    }
+
+    fn create(_request: CreateAgentProfile) -> ProfileAccepted fails { ConfigError } {
+        fail .StoreUnavailable
+    }
+
+    fn model_preferences(_agent_id: str) -> ModelPreferences {
+        ModelPreferences { custom: custom.clone() }
+    }
+
+    fn save_model_preferences(_agent_id: str, _request: ModelPreferences) -> ModelPreferences fails { ConfigError } {
+        fail .StoreUnavailable
+    }
+}
+
+priv fn pf_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(PF_SCHEMA)?
+}
+
+priv fn pf_count(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+test "selection precedence and policy validation with fakes" {
+    let default_selection = pf_selection("vibe", .Some("vibe-default"), .None)
+    let plan_selection = pf_selection("vibe", .Some("vibe-pro"), .None)
+    let verify_selection = pf_selection("codex", .Some("codex-default"), .None)
+    let explicit = pf_selection("pi", .Some("pi-default"), .None)
+    let fallback = pf_selection("vibe", .None, .None)
+
+    let prefs = pf_preferences(
+        .Some(default_selection.clone()),
+        .Some(plan_selection.clone()),
+        .Some(verify_selection.clone()),
+        [],
+    )
+    provide { SelCatalog, Selections.Live, FixedPreferences(prefs), FixedProfiles([], []) } {
+        let explicit_plan = Selections.resolve(AgentRole.Plan, .Some(explicit.clone()), .Some(fallback.clone()))?
+        assert explicit_plan == explicit
+
+        let plan = Selections.resolve(AgentRole.Plan, .None, .Some(fallback.clone()))?
+        assert plan == plan_selection
+
+        let verify = Selections.resolve(AgentRole.Verify, .None, .Some(fallback.clone()))?
+        assert verify == verify_selection
+
+        // Specify and Worker share the global default, ignoring Plan/Verify overrides.
+        let specify = Selections.resolve(AgentRole.Specify, .None, .Some(fallback.clone()))?
+        assert specify == default_selection
+        let worker = Selections.resolve(AgentRole.Worker, .None, .Some(fallback.clone()))?
+        assert worker == default_selection
+    }
+
+    // No saved candidate falls through to the supplied managed fallback.
+    let empty = pf_preferences(.None, .None, .None, [])
+    provide { SelCatalog, Selections.Live, FixedPreferences(empty), FixedProfiles([], []) } {
+        let chosen = Selections.resolve(AgentRole.Plan, .None, .Some(fallback.clone()))?
+        assert chosen == fallback
+        let missing = false
+        try {
+            let _ = Selections.resolve(AgentRole.Plan, .None, .None)?
+        } catch {
+            ConfigError.AgentUnavailable => missing = true,
+            _ => (),
+        }
+        assert missing
+    }
+
+    // A selected disabled runtime is a typed error, never a silent fallback.
+    let disabled = pf_preferences(.Some(default_selection.clone()), .None, .None, ["vibe"])
+    provide { SelCatalog, Selections.Live, FixedPreferences(disabled), FixedProfiles([], []) } {
+        let unavailable = false
+        try {
+            let _ = Selections.resolve(AgentRole.Specify, .None, .Some(fallback.clone()))?
+        } catch {
+            ConfigError.AgentUnavailable => unavailable = true,
+            _ => (),
+        }
+        assert unavailable
+    }
+
+    // Profile provenance must match the selected configuration exactly. A
+    // later profile edit must not replace the selected snapshot.
+    let stored_profile = AgentProfile {
+        profile_id: PF_PROFILE_A.clone(),
+        name: "Matching".clone(),
+        selection: Configuration { agent_id: "vibe", model: .Some("vibe-default") },
+    }
+    let matching = pf_selection("vibe", .Some("vibe-default"), .Some(PF_PROFILE_A))
+    provide { SelCatalog, Selections.Live, FixedPreferences(pf_preferences(.None, .None, .None, [])), FixedProfiles([stored_profile.clone()], []) } {
+        let resolved = Selections.resolve(AgentRole.Plan, .Some(matching.clone()), .None)?
+        assert resolved == matching
+    }
+
+    let changed_profile = AgentProfile {
+        profile_id: PF_PROFILE_A.clone(),
+        name: "Changed".clone(),
+        selection: Configuration { agent_id: "vibe", model: .Some("vibe-pro") },
+    }
+    let mismatched = pf_selection("vibe", .Some("vibe-default"), .Some(PF_PROFILE_A))
+    provide { SelCatalog, Selections.Live, FixedPreferences(pf_preferences(.Some(mismatched.clone()), .None, .None, [])), FixedProfiles([changed_profile], []) } {
+        let mismatch = false
+        try {
+            let _ = Selections.resolve(AgentRole.Verify, .None, .None)?
+        } catch {
+            ConfigError.ProfileMismatch => mismatch = true,
+            _ => (),
+        }
+        assert mismatch
+    }
+
+    // A dangling profile ID is also a mismatch.
+    let dangling = pf_selection("vibe", .Some("vibe-default"), .Some(PF_PROFILE_B))
+    provide { SelCatalog, Selections.Live, FixedPreferences(pf_preferences(.None, .None, .None, [])), FixedProfiles([], []) } {
+        let mismatch = false
+        try {
+            let _ = Selections.resolve(AgentRole.Worker, .Some(dangling.clone()), .None)?
+        } catch {
+            ConfigError.ProfileMismatch => mismatch = true,
+            _ => (),
+        }
+        assert mismatch
+    }
+}
+
+test "preferences update replay role preserve clear set and enablement" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("preferences-update")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        pf_fixture(path)?
+
+        // Empty fresh storage reads as revision zero with no saved candidates.
+        let fresh = provide { SelCatalog, Profiles.Sqlite(path), Preferences.Sqlite(path) } {
+            Preferences.read()?
+        }
+        assert fresh.revision == 0
+        assert fresh.default_selection is .None
+        assert fresh.plan_selection is .None
+        assert fresh.verify_selection is .None
+        assert fresh.agents.is_empty()
+        assert fresh.disabled_agent_ids.is_empty()
+
+        let created = provide { SelCatalog, Profiles.Sqlite(path) } {
+            Profiles.create(CreateAgentProfile {
+                request_id: PF_REQ_SEVEN,
+                name: "Saved".clone(),
+                selection: Configuration { agent_id: "vibe", model: .Some("vibe-default") },
+            })?
+        }
+        let profile_id = created.profile.profile_id.clone()
+
+        let default_selection = pf_selection("vibe", .Some("vibe-default"), .Some(profile_id.clone()))
+        let plan_selection = pf_selection("vibe", .Some("vibe-pro"), .None)
+        let verify_selection = pf_selection("codex", .Some("codex-default"), .None)
+        let first = PreferenceUpdate {
+            request_id: PF_REQ_ONE,
+            expected_revision: 0,
+            default_selection: .Some(default_selection.clone()),
+            pinned_agent_ids: ["vibe", "pi"],
+            runtime_enablement: .None,
+            plan_selection: .Set(plan_selection.clone()),
+            verify_selection: .Set(verify_selection.clone()),
+        }
+        let saved = provide { SelCatalog, Profiles.Sqlite(path), Preferences.Sqlite(path) } {
+            Preferences.update(first.clone())?
+        }
+        assert saved.revision == 1
+        assert saved.default_selection is .Some(_)
+        assert saved.plan_selection is .Some(_)
+        assert saved.verify_selection is .Some(_)
+        // Pinned ties order by agent ID deterministically.
+        assert saved.agents.len() == 2
+        assert saved.agents[0].agent_id == "pi"
+        assert saved.agents[1].agent_id == "vibe"
+        assert saved.agents[0].pinned && saved.agents[1].pinned
+
+        // Exact retry replays the CURRENT view without a second bump.
+        let replayed = provide { SelCatalog, Profiles.Sqlite(path), Preferences.Sqlite(path) } {
+            Preferences.update(first.clone())?
+        }
+        assert replayed.revision == 1
+        assert replayed.plan_selection is .Some(_)
+
+        // Same request id with a changed payload conflicts.
+        let conflict = false
+        let changed_first = PreferenceUpdate {
+            request_id: PF_REQ_ONE,
+            expected_revision: 0,
+            default_selection: .None,
+            pinned_agent_ids: [],
+            runtime_enablement: .None,
+            plan_selection: .Preserve,
+            verify_selection: .Preserve,
+        }
+        try {
+            let _ = provide { SelCatalog, Profiles.Sqlite(path), Preferences.Sqlite(path) } {
+                Preferences.update(changed_first)?
+            }
+        } catch {
+            ConfigError.RequestIdConflict => conflict = true,
+            _ => (),
+        }
+        assert conflict
+
+        // An old expected revision fails before any mutation.
+        let stale = false
+        let stale_update = PreferenceUpdate {
+            request_id: PF_REQ_TWO,
+            expected_revision: 0,
+            default_selection: .None,
+            pinned_agent_ids: [],
+            runtime_enablement: .None,
+            plan_selection: .Clear,
+            verify_selection: .Clear,
+        }
+        try {
+            let _ = provide { SelCatalog, Profiles.Sqlite(path), Preferences.Sqlite(path) } {
+                Preferences.update(stale_update)?
+            }
+        } catch {
+            ConfigError.StaleRevision => stale = true,
+            _ => (),
+        }
+        assert stale
+        let still_one = provide { SelCatalog, Profiles.Sqlite(path), Preferences.Sqlite(path) } {
+            Preferences.read()?
+        }
+        assert still_one.revision == 1
+        assert still_one.plan_selection is .Some(_)
+
+        // Preserve keeps Plan; Clear removes Verify; empty default clears it.
+        let second = PreferenceUpdate {
+            request_id: PF_REQ_TWO,
+            expected_revision: 1,
+            default_selection: .None,
+            pinned_agent_ids: [],
+            runtime_enablement: .None,
+            plan_selection: .Preserve,
+            verify_selection: .Clear,
+        }
+        let preserved = provide { SelCatalog, Profiles.Sqlite(path), Preferences.Sqlite(path) } {
+            Preferences.update(second)?
+        }
+        assert preserved.revision == 2
+        assert preserved.default_selection is .None
+        assert preserved.plan_selection is .Some(_)
+        assert preserved.verify_selection is .None
+
+        // Set replaces an existing override while Preserve keeps the other.
+        let third = PreferenceUpdate {
+            request_id: PF_REQ_THREE,
+            expected_revision: 2,
+            default_selection: .Some(default_selection.clone()),
+            pinned_agent_ids: ["vibe"],
+            runtime_enablement: .None,
+            plan_selection: .Set(pf_selection("vibe", .None, .None)),
+            verify_selection: .Set(verify_selection.clone()),
+        }
+        let replaced = provide { SelCatalog, Profiles.Sqlite(path), Preferences.Sqlite(path) } {
+            Preferences.update(third)?
+        }
+        assert replaced.revision == 3
+        assert replaced.plan_selection is .Some(_)
+        assert replaced.verify_selection is .Some(_)
+
+        // Runtime disablement bumps and updates only enablement, even when the
+        // rest of the update carries otherwise untouched fields.
+        let disable = PreferenceUpdate {
+            request_id: PF_REQ_FOUR,
+            expected_revision: 3,
+            default_selection: .None,
+            pinned_agent_ids: [],
+            runtime_enablement: .Some(RuntimeEnablement { agent_id: "vibe", enabled: false }),
+            plan_selection: .Preserve,
+            verify_selection: .Preserve,
+        }
+        let disabled = provide { SelCatalog, Profiles.Sqlite(path), Preferences.Sqlite(path) } {
+            Preferences.update(disable)?
+        }
+        assert disabled.revision == 4
+        assert disabled.disabled_agent_ids.len() == 1
+        assert disabled.disabled_agent_ids[0] == "vibe"
+        // Short-circuit leaves the default intact rather than clearing it.
+        assert disabled.default_selection is .Some(_)
+        assert disabled.plan_selection is .Some(_)
+
+        let enable = PreferenceUpdate {
+            request_id: PF_REQ_FIVE,
+            expected_revision: 4,
+            default_selection: .Some(default_selection.clone()),
+            pinned_agent_ids: ["vibe"],
+            runtime_enablement: .Some(RuntimeEnablement { agent_id: "vibe", enabled: true }),
+            plan_selection: .Preserve,
+            verify_selection: .Preserve,
+        }
+        let enabled = provide { SelCatalog, Profiles.Sqlite(path), Preferences.Sqlite(path) } {
+            Preferences.update(enable)?
+        }
+        assert enabled.revision == 5
+        assert enabled.disabled_agent_ids.is_empty()
+
+        // Update/record selection validation rejects a mismatched profile.
+        let mismatch = false
+        try {
+            let _ = provide { SelCatalog, Profiles.Sqlite(path), Preferences.Sqlite(path) } {
+                Preferences.record(RecordAgentSelection {
+                    request_id: PF_REQ_SIX,
+                    selection: pf_selection("vibe", .Some("vibe-pro"), .Some(profile_id.clone())),
+                })?
+            }
+        } catch {
+            ConfigError.ProfileMismatch => mismatch = true,
+            _ => (),
+        }
+        assert mismatch
+        assert pf_count(path, "SELECT revision FROM agents_preferences")? == 5
+    }
+}
+
+test "preferences decode old Rust JSON and reject exhausted revisions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("preferences-old-json")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        pf_fixture(path)?
+
+        let old_default = "{\"configuration\":{\"agent_id\":\"vibe\",\"model\":null,\"options\":{}},\"profile_id\":null}"
+        let old_plan = "{\"configuration\":{\"agent_id\":\"codex\",\"model\":\"codex-default\",\"options\":{}},\"profile_id\":null}"
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec_params(
+            "INSERT INTO agents_preferences(singleton, revision, default_selection) VALUES (1, 7, ?)",
+            [bsqlite.OwnedVal.text(old_default)],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO agent_role_preferences(role, selection_json) VALUES ('plan', ?)",
+            [bsqlite.OwnedVal.text(old_plan)],
+        )?
+
+        let read_back = provide { SelCatalog, Profiles.Sqlite(path), Preferences.Sqlite(path) } {
+            Preferences.read()?
+        }
+        assert read_back.revision == 7
+        let default_selection = match read_back.default_selection {
+            Option.Some(selection) => selection,
+            Option.None => pf_selection("none", .None, .None),
+        }
+        assert default_selection.configuration.agent_id == "vibe"
+        assert default_selection.configuration.model is .None
+        let plan_selection = match read_back.plan_selection {
+            Option.Some(selection) => selection,
+            Option.None => pf_selection("none", .None, .None),
+        }
+        assert plan_selection.configuration.model is .Some("codex-default")
+
+        // A ceiling revision cannot advance, and the failed update leaves state intact.
+        let db2 = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db2)
+        let _ = db2.exec("UPDATE agents_preferences SET revision = 4294967295 WHERE singleton = 1")?
+        let exhausted = false
+        try {
+            let _ = provide { SelCatalog, Profiles.Sqlite(path), Preferences.Sqlite(path) } {
+                Preferences.update(PreferenceUpdate {
+                    request_id: PF_REQ_ONE,
+                    expected_revision: 4294967295,
+                    default_selection: .None,
+                    pinned_agent_ids: [],
+                    runtime_enablement: .None,
+                    plan_selection: .Preserve,
+                    verify_selection: .Preserve,
+                })?
+            }
+        } catch {
+            ConfigError.RevisionExhausted => exhausted = true,
+            _ => (),
+        }
+        assert exhausted
+        assert pf_count(path, "SELECT revision FROM agents_preferences")? == 4294967295
+    }
+}
+
+test "manual selection deduplicates by journal and saturates ranking" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("preferences-record")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        pf_fixture(path)?
+
+        let selection = pf_selection("vibe", .Some("vibe-default"), .None)
+        let first = RecordAgentSelection { request_id: PF_REQ_ONE, selection: selection.clone() }
+        let recorded = provide { SelCatalog, Profiles.Sqlite(path), Preferences.Sqlite(path) } {
+            Preferences.record(first.clone())?
+        }
+        assert recorded.revision == 1
+        assert recorded.agents.len() == 1
+        assert recorded.agents[0].agent_id == "vibe"
+        assert recorded.agents[0].explicit_selections == 1
+
+        // Exact retry replays without bumping the revision or the counter.
+        let replay = provide { SelCatalog, Profiles.Sqlite(path), Preferences.Sqlite(path) } {
+            Preferences.record(first.clone())?
+        }
+        assert replay.revision == 1
+        assert replay.agents[0].explicit_selections == 1
+
+        // Same request id with another agent conflicts before any increment.
+        let conflict = false
+        try {
+            let _ = provide { SelCatalog, Profiles.Sqlite(path), Preferences.Sqlite(path) } {
+                Preferences.record(RecordAgentSelection {
+                    request_id: PF_REQ_ONE,
+                    selection: pf_selection("pi", .Some("pi-default"), .None),
+                })?
+            }
+        } catch {
+            ConfigError.RequestIdConflict => conflict = true,
+            _ => (),
+        }
+        assert conflict
+        assert pf_count(path, "SELECT SUM(explicit_selections) FROM agents_ranking")? == 1
+
+        let second = provide { SelCatalog, Profiles.Sqlite(path), Preferences.Sqlite(path) } {
+            Preferences.record(RecordAgentSelection {
+                request_id: PF_REQ_TWO,
+                selection: selection.clone(),
+            })?
+        }
+        assert second.revision == 2
+        assert second.agents[0].explicit_selections == 2
+
+        // A seeded ceiling counter stays saturated after another manual action.
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("UPDATE agents_ranking SET explicit_selections = 4294967295 WHERE agent_id = 'vibe'")?
+        let saturated = provide { SelCatalog, Profiles.Sqlite(path), Preferences.Sqlite(path) } {
+            Preferences.record(RecordAgentSelection {
+                request_id: PF_REQ_THREE,
+                selection: selection.clone(),
+            })?
+        }
+        assert saturated.revision == 3
+        assert saturated.agents[0].explicit_selections == 4294967295
+    }
+}

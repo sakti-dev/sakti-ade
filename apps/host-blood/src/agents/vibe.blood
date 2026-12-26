@@ -195,14 +195,16 @@ pub layer Vibe(program: str, args: std.Vec<str>, cwd: str): Adapter, AcpReply ne
 
 /// Validate an explicit selection or the configured default without spawning.
 ///
-/// Only the managed Vibe runtime is supported, the managed profile is the only
-/// profile in this slice, custom model ids are accepted when well formed (the
+/// The catalog resolver checks saved profile provenance before queueing work.
+/// Custom model ids are accepted when well formed (the
 /// provider settles them at `session/set_model`), and only the reasoning option
 /// names the managed runtime exposes are forwarded. Everything else is
 /// unavailable rather than silently ignored.
 priv fn resolve_selection(selection: Selection) -> Selection fails { AdapterError } {
     if selection.configuration.agent_id != VIBE_AGENT_ID { fail .Unavailable }
-    if selection.profile_id.is_some() { fail .Unavailable }
+    if selection.profile_id is .Some(id) {
+        if !host_blood.missions.specify.valid_uuid(id) { fail .Unavailable }
+    }
     if selection.configuration.options.len() > MAX_OPTIONS { fail .Unavailable }
     if selection.configuration.model is .Some(model) {
         if !valid_token(model, MAX_MODEL_BYTES) { fail .Unavailable }
@@ -218,7 +220,7 @@ priv fn resolve_selection(selection: Selection) -> Selection fails { AdapterErro
             model: selection.configuration.model.clone(),
             options: selection.configuration.options.clone(),
         },
-        profile_id: .None,
+        profile_id: selection.profile_id.clone(),
     }
 }
 

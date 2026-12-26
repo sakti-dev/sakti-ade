@@ -97,7 +97,7 @@ priv fn plan_route_error(error: host_blood.plan.SubmitError) -> str {
     }
 }
 
-priv fn plan_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn plan_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return iroh_error(503, "store_unavailable")
     if route.path == "/v1/plan" && route.method == "GET" {
         provide { host_blood.plan.Store.Sqlite(path) } {
@@ -114,9 +114,11 @@ priv fn plan_request(route: IrohRoute, text: str) -> str needs { std.sys.Env, st
     let default: Option<host_blood.agents.Selection> = if program.is_empty() || cwd.is_empty() { .None } else { .Some(host_blood.agents.managed_default()) }
     provide {
         host_blood.plan.Store.Sqlite(path), host_blood.projects.SqliteStore(path),
-        host_blood.agents.Vibe(program, ["acp"], cwd)
+        host_blood.agents.Catalog.ManagedVibe(program, cwd),
+        host_blood.agents.Profiles.Sqlite(path), host_blood.agents.Preferences.Sqlite(path),
+        host_blood.agents.Selections.Live,
     } {
-        let accepted = host_blood.plan.submit(default, input.body) catch {
+        let accepted = host_blood.plan.submit_configured(default, input.body) catch {
             error => return plan_route_error(error),
         }
         match accepted {

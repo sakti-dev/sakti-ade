@@ -1,0 +1,605 @@
+namespace host_blood.agents
+
+// Focused Profiles.Sqlite checks over a migrated-shape fixture. No provider
+// process, credential or shared schema edit is involved.
+
+priv const P_SCHEMA: str = """
+CREATE TABLE agents_profiles (
+    sequence INTEGER PRIMARY KEY,
+    profile_id TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    configuration TEXT NOT NULL
+);
+CREATE TABLE agents_operations (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('profile', 'preferences', 'selection')),
+    payload TEXT NOT NULL,
+    profile_id TEXT REFERENCES agents_profiles(profile_id),
+    CHECK ((action = 'profile') = (profile_id IS NOT NULL))
+);
+CREATE TABLE agent_model_preferences (
+    agent_id TEXT PRIMARY KEY,
+    document TEXT NOT NULL CHECK (json_valid(document))
+) STRICT;
+"""
+
+priv const P_REQ_A: str = "11111111-1111-4111-8111-111111111111"
+priv const P_REQ_B: str = "22222222-2222-4222-8222-222222222222"
+priv const P_REQ_C: str = "33333333-3333-4333-8333-333333333333"
+priv const P_REQ_BAD: str = "44444444-4444-4444-8444-444444444444"
+priv const P_REQ_UPPER: str = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
+priv const P_UNKNOWN: str = "99999999-9999-4999-8999-999999999999"
+
+priv fn p_fake_model(id: str) -> AgentModel {
+    AgentModel { model_id: id.clone(), name: id.clone() }
+}
+
+priv fn p_fake_agent(id: str, availability: Availability, models: Vec<str>) -> AgentDescriptor {
+    let listed: Vec<AgentModel> = []
+    for model in models.view_of() {
+        listed.push(p_fake_model(model.clone()))
+    }
+    AgentDescriptor {
+        agent_id: id.clone(),
+        name: id.clone(),
+        availability: availability,
+        models: listed,
+        options: [],
+    }
+}
+
+/// Deterministic catalog covering the managed runtime and the reference
+/// custom-model providers. Only validation semantics matter to Profiles.
+priv fn p_fake_agents() -> Vec<AgentDescriptor> {
+    [
+        p_fake_agent("vibe", .Available, ["vibe-default", "vibe-pro"]),
+        p_fake_agent("pi", .Available, ["pi-default"]),
+        p_fake_agent("codex", .Available, ["codex-default"]),
+        p_fake_agent("closed", .Available, ["closed-default"]),
+        p_fake_agent("unsupported", .Unsupported, []),
+    ]
+}
+
+priv layer FakeCatalog: Catalog {
+    fn list() -> AgentCatalog {
+        AgentCatalog { agents: p_fake_agents() }
+    }
+
+    fn capabilities() -> RoleCapabilities {
+        RoleCapabilities { agents: [] }
+    }
+
+    fn validate(configuration: Configuration, custom_models: Vec<str>, execution: bool) -> () fails { ConfigError } {
+        if !valid_agent_id(configuration.agent_id.clone()) {
+            fail .InvalidRequest
+        }
+        let catalog = p_fake_agents()
+        let found = false
+        let availability = Availability.Available
+        let models: Vec<str> = []
+        for agent in catalog.view_of() {
+            if agent.agent_id == configuration.agent_id {
+                found = true
+                availability = agent.availability
+                for model in agent.models.view_of() {
+                    models.push(model.model_id.clone())
+                }
+            }
+        }
+        if !found {
+            fail .UnknownAgent
+        }
+        if availability == Availability.Unsupported {
+            fail .UnsupportedConfiguration
+        }
+        if configuration.model is .Some(model) {
+            if model.trim().is_empty() {
+                fail .InvalidRequest
+            }
+            if model.len() > 256 {
+                fail .RequestTooLarge
+            }
+            if !models.contains(model.clone()) && !custom_models.contains(model.clone()) {
+                fail .UnsupportedConfiguration
+            }
+        }
+        if configuration.options.len() > 32 {
+            fail .InvalidRequest
+        }
+        if execution && availability != Availability.Available {
+            fail .AgentUnavailable
+        }
+    }
+}
+
+priv fn p_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(P_SCHEMA)?
+}
+
+priv fn p_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn p_count(path: str, table: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT count(*) FROM ${table}")?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn p_selection(agent_id: str, model: Option<str>) -> Configuration {
+    Configuration { agent_id: agent_id.clone(), model: model.clone(), options: Map.new() }
+}
+
+priv fn p_request(request_id: str, name: str, agent_id: str, model: Option<str>) -> CreateAgentProfile {
+    CreateAgentProfile {
+        request_id: request_id.clone(),
+        name: name.clone(),
+        selection: p_selection(agent_id, model),
+    }
+}
+
+priv fn p_prefs(revision: u64, order: Vec<str>, custom: Vec<str>) -> ModelPreferences {
+    ModelPreferences {
+        revision: revision,
+        hidden: [],
+        favorites: [],
+        order: order.clone(),
+        custom: custom.clone(),
+    }
+}
+
+test "profile exact replay after reopen, changed conflict, and creation order" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("profiles-sqlite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        p_fixture(path)?
+
+        let first = provide { FakeCatalog, Profiles.Sqlite(path) } {
+            Profiles.create(p_request(P_REQ_A, "First", "vibe", .Some("vibe-default")))?
+        }
+        assert !first.replayed
+        assert first.profile.name == "First"
+        assert first.profile.selection.agent_id == "vibe"
+        assert first.profile.selection.model is .Some("vibe-default")
+        let first_id = first.profile.profile_id.clone()
+
+        let second = provide { FakeCatalog, Profiles.Sqlite(path) } {
+            Profiles.create(p_request(P_REQ_B, "Second", "pi", .Some("pi-default")))?
+        }
+        assert !second.replayed
+        let second_id = second.profile.profile_id.clone()
+        assert first_id != second_id
+
+        // Reopen a fresh layer: exact replay returns the same profile without
+        // creating another row, and listing preserves creation order.
+        let replayed = provide { FakeCatalog, Profiles.Sqlite(path) } {
+            Profiles.create(p_request(P_REQ_A, "First", "vibe", .Some("vibe-default")))?
+        }
+        assert replayed.replayed
+        assert replayed.profile.profile_id == first_id
+        assert replayed.profile.name == "First"
+        assert p_count(path, "agents_profiles")? == 2
+
+        let listed = provide { FakeCatalog, Profiles.Sqlite(path) } {
+            Profiles.list()?
+        }
+        assert listed.profiles.len() == 2
+        assert listed.profiles[0].profile_id == first_id
+        assert listed.profiles[0].name == "First"
+        assert listed.profiles[1].profile_id == second_id
+        assert listed.profiles[1].name == "Second"
+
+        let found = provide { FakeCatalog, Profiles.Sqlite(path) } {
+            Profiles.find(first_id.clone())?
+        }
+        assert found is .Some(_)
+        let missing = provide { FakeCatalog, Profiles.Sqlite(path) } {
+            Profiles.find(P_UNKNOWN)?
+        }
+        assert missing is .None
+
+        // Same request ID with a changed payload conflicts before any insert.
+        let conflict = false
+        try {
+            let _ = provide { FakeCatalog, Profiles.Sqlite(path) } {
+                Profiles.create(p_request(P_REQ_A, "Renamed", "vibe", .Some("vibe-default")))?
+            }
+        } catch {
+            ConfigError.RequestIdConflict => conflict = true,
+            _ => (),
+        }
+        assert conflict
+        assert p_count(path, "agents_profiles")? == 2
+
+        // A request ID already used by another agent action also conflicts.
+        let _ = p_exec(path, "INSERT INTO agents_operations(request_id, action, payload, profile_id) VALUES ('${P_REQ_C}', 'selection', '{}', NULL)")?
+        let reused = false
+        try {
+            let _ = provide { FakeCatalog, Profiles.Sqlite(path) } {
+                Profiles.create(p_request(P_REQ_C, "Third", "vibe", .Some("vibe-default")))?
+            }
+        } catch {
+            ConfigError.RequestIdConflict => reused = true,
+            _ => (),
+        }
+        assert reused
+        assert p_count(path, "agents_profiles")? == 2
+    }
+}
+
+test "profile replay checks receipts before validation and preserves existing rows" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("profiles-replay-order")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        p_fixture(path)?
+
+        let created = provide { FakeCatalog, Profiles.Sqlite(path) } {
+            Profiles.create(p_request(P_REQ_A, "Saved", "vibe", .Some("vibe-default")))?
+        }
+        let saved_id = created.profile.profile_id.clone()
+
+        // An exact receipt whose request would fail every fresh validation
+        // still replays its stored profile: receipt check precedes validation.
+        let invalid = p_request(P_REQ_BAD, "", "missing-agent", .Some("never-known"))
+        let payload = std.json.encode(invalid.clone())
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec_params(
+            "INSERT INTO agents_operations(request_id, action, payload, profile_id) VALUES (?, 'profile', ?, ?)",
+            [
+                bsqlite.OwnedVal.text(P_REQ_BAD),
+                bsqlite.OwnedVal.text(payload),
+                bsqlite.OwnedVal.text(saved_id.clone()),
+            ],
+        )?
+
+        let replayed = provide { FakeCatalog, Profiles.Sqlite(path) } {
+            Profiles.create(invalid)?
+        }
+        assert replayed.replayed
+        assert replayed.profile.profile_id == saved_id
+        assert replayed.profile.name == "Saved"
+
+        // Existing Rust-shaped profile rows decode and keep their JSON payload
+        // unchanged; creation order follows sequence.
+        let rust_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        let rust_config = "{\"agent_id\":\"codex\",\"model\":\"codex-default\",\"options\":{\"a\":\"1\",\"b\":\"2\"}}"
+        let db2 = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db2)
+        let _ = db2.exec_params(
+            "INSERT INTO agents_profiles(profile_id, name, configuration) VALUES (?, 'Rust Row', ?)",
+            [
+                bsqlite.OwnedVal.text(rust_id),
+                bsqlite.OwnedVal.text(rust_config),
+            ],
+        )?
+
+        let listed = provide { FakeCatalog, Profiles.Sqlite(path) } {
+            Profiles.list()?
+        }
+        assert listed.profiles.len() == 2
+        assert listed.profiles[1].profile_id == rust_id
+        assert listed.profiles[1].selection.agent_id == "codex"
+        assert (listed.profiles[1].selection.options.get("a") ?? "") == "1"
+
+        // UUID spellings are validated and canonicalized for lookup, while
+        // request payload validation does not mutate configuration fields.
+        let upper = provide { FakeCatalog, Profiles.Sqlite(path) } {
+            Profiles.create(p_request(P_REQ_UPPER, "Upper", "vibe", .Some("vibe-default")))?
+        }
+        assert !upper.replayed
+        let lower_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        let lower_replay = provide { FakeCatalog, Profiles.Sqlite(path) } {
+            Profiles.create(p_request(lower_id, "Upper", "vibe", .Some("vibe-default")))?
+        }
+        assert lower_replay.replayed
+        assert lower_replay.profile.profile_id == upper.profile.profile_id
+        let found_upper = provide { FakeCatalog, Profiles.Sqlite(path) } {
+            Profiles.find(upper.profile.profile_id.clone())?
+        }
+        assert found_upper is .Some(_)
+
+        let bad_uuid = false
+        try {
+            let _ = provide { FakeCatalog, Profiles.Sqlite(path) } { Profiles.find("not-a-uuid")? }
+        } catch {
+            ConfigError.InvalidRequest => bad_uuid = true,
+            _ => (),
+        }
+        assert bad_uuid
+
+        let too_long = false
+        let long_name = "x".repeat(129)
+        try {
+            let _ = provide { FakeCatalog, Profiles.Sqlite(path) } {
+                Profiles.create(p_request(P_REQ_C, long_name, "vibe", .Some("vibe-default")))?
+            }
+        } catch {
+            ConfigError.RequestTooLarge => too_long = true,
+            _ => (),
+        }
+        assert too_long
+
+        let blank = false
+        try {
+            let _ = provide { FakeCatalog, Profiles.Sqlite(path) } {
+                Profiles.create(p_request(P_REQ_C, "   ", "vibe", .Some("vibe-default")))?
+            }
+        } catch {
+            ConfigError.InvalidRequest => blank = true,
+            _ => (),
+        }
+        assert blank
+
+        let unsupported = false
+        try {
+            let _ = provide { FakeCatalog, Profiles.Sqlite(path) } {
+                Profiles.create(p_request(P_REQ_C, "Custom", "vibe", .Some("not-saved")))?
+            }
+        } catch {
+            ConfigError.UnsupportedConfiguration => unsupported = true,
+            _ => (),
+        }
+        assert unsupported
+        assert p_count(path, "agents_profiles")? == 3
+    }
+}
+
+test "profile limit and custom-model support" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("profiles-limit")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        p_fixture(path)?
+
+        // Save a custom model for the managed Blood adapter ID `vibe`.
+        let saved = provide { FakeCatalog, Profiles.Sqlite(path) } {
+            Profiles.save_model_preferences("vibe", p_prefs(0, [], ["custom-one"]))?
+        }
+        assert saved.revision == 1
+        assert saved.custom[0] == "custom-one"
+
+        let custom = provide { FakeCatalog, Profiles.Sqlite(path) } {
+            Profiles.create(p_request(P_REQ_A, "Custom", "vibe", .Some("custom-one")))?
+        }
+        assert !custom.replayed
+        assert custom.profile.selection.model is .Some("custom-one")
+
+        // A stored custom list on a provider outside the supported set must
+        // not make an unadvertised model valid for creation.
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("INSERT INTO agent_model_preferences(agent_id, document) VALUES ('closed', '{\"revision\":1,\"hidden\":[],\"favorites\":[],\"order\":[],\"custom\":[\"secret-model\"]}')")?
+        let closed = false
+        try {
+            let _ = provide { FakeCatalog, Profiles.Sqlite(path) } {
+                Profiles.create(p_request(P_REQ_B, "Closed", "closed", .Some("secret-model")))?
+            }
+        } catch {
+            ConfigError.UnsupportedConfiguration => closed = true,
+            _ => (),
+        }
+        assert closed
+
+        let db2 = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db2)
+        for index in 1..128 {
+            let id = "cccccccc-cccc-4ccc-8ccc-${index}"
+            let raw = std.json.encode(Configuration { agent_id: "vibe" })
+            let _ = db2.exec_params(
+                "INSERT INTO agents_profiles(profile_id, name, configuration) VALUES (?, ?, ?)",
+                [
+                    bsqlite.OwnedVal.text(id),
+                    bsqlite.OwnedVal.text("Seed ${index}"),
+                    bsqlite.OwnedVal.text(raw),
+                ],
+            )?
+        }
+
+        let limited = false
+        try {
+            let _ = provide { FakeCatalog, Profiles.Sqlite(path) } {
+                Profiles.create(p_request(P_REQ_C, "Over", "vibe", .Some("vibe-default")))?
+            }
+        } catch {
+            ConfigError.ProfileLimitReached => limited = true,
+            _ => (),
+        }
+        assert limited
+    }
+}
+
+test "model preferences revision, order, stale writes and bounded ids" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.test.TempDir.with_prefix("profiles-prefs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        p_fixture(path)?
+
+        let fresh = provide { FakeCatalog, Profiles.Sqlite(path) } {
+            Profiles.model_preferences("vibe")?
+        }
+        assert fresh.revision == 0
+        assert fresh.order.is_empty()
+
+        let first = provide { FakeCatalog, Profiles.Sqlite(path) } {
+            Profiles.save_model_preferences("vibe", ModelPreferences {
+                revision: 0,
+                hidden: ["hidden-b", "hidden-a"],
+                favorites: ["fav-b", "fav-a"],
+                order: ["vibe-pro", "vibe-default"],
+                custom: ["custom-two", "custom-one"],
+            })?
+        }
+        assert first.revision == 1
+        assert first.order[0] == "vibe-pro"
+        assert first.order[1] == "vibe-default"
+        assert first.custom[0] == "custom-two"
+        assert first.custom[1] == "custom-one"
+
+        let reopened = provide { FakeCatalog, Profiles.Sqlite(path) } {
+            Profiles.model_preferences("vibe")?
+        }
+        assert reopened.revision == 1
+        assert reopened.hidden[0] == "hidden-b"
+        assert reopened.favorites[0] == "fav-b"
+        assert reopened.order[0] == "vibe-pro"
+        assert reopened.custom[1] == "custom-one"
+
+        // Last-writer compare-and-swap refuses an old revision.
+        let stale = false
+        try {
+            let _ = provide { FakeCatalog, Profiles.Sqlite(path) } {
+                Profiles.save_model_preferences("vibe", p_prefs(0, ["vibe-default"], []))?
+            }
+        } catch {
+            ConfigError.StaleRevision => stale = true,
+            _ => (),
+        }
+        assert stale
+        let after_stale = provide { FakeCatalog, Profiles.Sqlite(path) } {
+            Profiles.model_preferences("vibe")?
+        }
+        assert after_stale.revision == 1
+
+        // Duplicate and oversized IDs are refused before a revision bump.
+        let duplicate = false
+        try {
+            let _ = provide { FakeCatalog, Profiles.Sqlite(path) } {
+                Profiles.save_model_preferences("vibe", p_prefs(1, ["same", "same"], []))?
+            }
+        } catch {
+            ConfigError.InvalidRequest => duplicate = true,
+            _ => (),
+        }
+        assert duplicate
+
+        let oversized = false
+        let long_id = "i".repeat(257)
+        try {
+            let _ = provide { FakeCatalog, Profiles.Sqlite(path) } {
+                Profiles.save_model_preferences("vibe", p_prefs(1, [long_id], []))?
+            }
+        } catch {
+            ConfigError.InvalidRequest => oversized = true,
+            _ => (),
+        }
+        assert oversized
+
+        // A custom ID cannot be an advertised model unless it was already
+        // stored as custom before this write.
+        let advertised = false
+        try {
+            let _ = provide { FakeCatalog, Profiles.Sqlite(path) } {
+                Profiles.save_model_preferences("vibe", p_prefs(1, [], ["vibe-pro"]))?
+            }
+        } catch {
+            ConfigError.InvalidRequest => advertised = true,
+            _ => (),
+        }
+        assert advertised
+
+        // Unknown and malformed agent IDs are refused at the service boundary.
+        let unknown = false
+        try {
+            let _ = provide { FakeCatalog, Profiles.Sqlite(path) } {
+                Profiles.model_preferences("missing")?
+            }
+        } catch {
+            ConfigError.UnknownAgent => unknown = true,
+            _ => (),
+        }
+        assert unknown
+
+        let malformed = false
+        try {
+            let _ = provide { FakeCatalog, Profiles.Sqlite(path) } {
+                Profiles.model_preferences("Vibe")?
+            }
+        } catch {
+            ConfigError.InvalidRequest => malformed = true,
+            _ => (),
+        }
+        assert malformed
+
+        // Custom model support and the pi provider/model grammar.
+        let closed = false
+        try {
+            let _ = provide { FakeCatalog, Profiles.Sqlite(path) } {
+                Profiles.save_model_preferences("closed", p_prefs(0, [], ["custom"]))?
+            }
+        } catch {
+            ConfigError.UnsupportedConfiguration => closed = true,
+            _ => (),
+        }
+        assert closed
+
+        let pi_ok = provide { FakeCatalog, Profiles.Sqlite(path) } {
+            Profiles.save_model_preferences("pi", p_prefs(0, ["pi-default"], ["provider/model-1:2"]))?
+        }
+        assert pi_ok.revision == 1
+        assert pi_ok.custom[0] == "provider/model-1:2"
+
+        let pi_bad = false
+        try {
+            let _ = provide { FakeCatalog, Profiles.Sqlite(path) } {
+                Profiles.save_model_preferences("pi", p_prefs(1, [], ["no-slash"]))?
+            }
+        } catch {
+            ConfigError.InvalidRequest => pi_bad = true,
+            _ => (),
+        }
+        assert pi_bad
+
+        let pi_dash = false
+        try {
+            let _ = provide { FakeCatalog, Profiles.Sqlite(path) } {
+                Profiles.save_model_preferences("pi", p_prefs(1, [], ["-provider/model"]))?
+            }
+        } catch {
+            ConfigError.InvalidRequest => pi_dash = true,
+            _ => (),
+        }
+        assert pi_dash
+
+        // Existing Rust revision at the u32 ceiling cannot advance.
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("INSERT INTO agent_model_preferences(agent_id, document) VALUES ('codex', '{\"revision\":4294967295,\"hidden\":[\"old\"],\"favorites\":[],\"order\":[\"codex-default\"],\"custom\":[]}')")?
+        let ceiling_read = provide { FakeCatalog, Profiles.Sqlite(path) } {
+            Profiles.model_preferences("codex")?
+        }
+        assert ceiling_read.revision == 4294967295
+        assert ceiling_read.order[0] == "codex-default"
+
+        let exhausted = false
+        try {
+            let _ = provide { FakeCatalog, Profiles.Sqlite(path) } {
+                Profiles.save_model_preferences("codex", p_prefs(4294967295, [], []))?
+            }
+        } catch {
+            ConfigError.RevisionExhausted => exhausted = true,
+            _ => (),
+        }
+        assert exhausted
+
+        let over_limit = false
+        try {
+            let _ = provide { FakeCatalog, Profiles.Sqlite(path) } {
+                Profiles.save_model_preferences("codex", p_prefs(4294967296, [], []))?
+            }
+        } catch {
+            ConfigError.InvalidRequest => over_limit = true,
+            _ => (),
+        }
+        assert over_limit
+    }
+}

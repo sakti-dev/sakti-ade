@@ -1,0 +1,256 @@
+namespace host_blood.agents
+
+// The catalog is exercised through its public service with a configured fake
+// executable (a symlink to /bin/sh) and disposable directories. No provider
+// process is launched and no credentials are read.
+
+priv fn validate_error(result: Result<(), ConfigError>, expected: ConfigError) -> bool {
+    match result {
+        .Err(error) => error == expected,
+        .Ok(_) => false,
+    }
+}
+
+priv fn option_configuration(key: str, value: str) -> Configuration {
+    let options = Map.new()
+    options.insert(key.clone(), value.clone())
+    Configuration { agent_id: "vibe", options: options }
+}
+
+test "catalog reports managed vibe as available with stable reference order" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-catalog-available")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let bin = std.path.join(tmp.path(), "bin")
+        let cwd = std.path.join(tmp.path(), "cwd")
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.Fs.make_dir_all(cwd)?
+        let program = std.path.join(bin, "fake-vibe")
+        std.sys.Fs.symlink("/bin/sh", program)?
+
+        let listed = provide { Catalog.ManagedVibe(program.clone(), cwd.clone()) } {
+            Catalog.list()?
+        }
+        assert listed.agents.len() == 4
+        assert listed.agents[0].agent_id == "antigravity"
+        assert listed.agents[0].availability is .Unsupported
+        assert listed.agents[1].agent_id == "codex"
+        assert listed.agents[1].availability is .Unsupported
+        assert listed.agents[2].agent_id == "vibe"
+        assert listed.agents[2].name == "Mistral Vibe"
+        assert listed.agents[2].availability is .Available
+        assert listed.agents[2].models.len() == 0
+        assert listed.agents[2].options.len() == 0
+        assert listed.agents[3].agent_id == "pi"
+        assert listed.agents[3].availability is .Unsupported
+
+        let capabilities = provide { Catalog.ManagedVibe(program.clone(), cwd.clone()) } {
+            Catalog.capabilities()?
+        }
+        assert capabilities.agents.len() == 4
+        assert capabilities.agents[2].agent_id == "vibe"
+        assert capabilities.agents[2].plan is .AuthenticationUnverified
+        assert capabilities.agents[2].verify is .AuthenticationUnverified
+        assert capabilities.agents[0].plan is .PolicyUnsupported
+
+        provide { Catalog.ManagedVibe(program.clone(), cwd.clone()) } {
+            Catalog.validate(Configuration { agent_id: "vibe" }, [], true)?
+            Catalog.validate(
+                Configuration { agent_id: "vibe", model: .Some("custom-model") },
+                ["custom-model"],
+                true,
+            )?
+            Catalog.validate(
+                option_configuration("reasoning_effort", "high"),
+                [],
+                true,
+            )?
+        }
+    }
+}
+
+test "missing executable or working directory makes the runtime unavailable" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-catalog-missing")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let missing = std.path.join(tmp.path(), "no-such-vibe")
+        let missing_cwd = std.path.join(tmp.path(), "no-such-cwd")
+
+        let listed = provide { Catalog.ManagedVibe(missing.clone(), ".".clone()) } {
+            Catalog.list()?
+        }
+        assert listed.agents[2].availability is .Unavailable
+        let capabilities = provide { Catalog.ManagedVibe(missing.clone(), ".".clone()) } {
+            Catalog.capabilities()?
+        }
+        assert capabilities.agents[2].plan is .RuntimeUnavailable
+        assert capabilities.agents[2].verify is .RuntimeUnavailable
+
+        // Discovery-time validation ignores availability; execution refuses it.
+        provide { Catalog.ManagedVibe(missing.clone(), ".".clone()) } {
+            Catalog.validate(Configuration { agent_id: "vibe" }, [], false)?
+            assert validate_error(
+                try { Catalog.validate(Configuration { agent_id: "vibe" }, [], true)? },
+                ConfigError.AgentUnavailable,
+            )
+        }
+
+        provide { Catalog.ManagedVibe("/bin/sh", missing_cwd.clone()) } {
+            let unavailable = Catalog.list()?
+            assert unavailable.agents[2].availability is .Unavailable
+            assert validate_error(
+                try { Catalog.validate(Configuration { agent_id: "vibe" }, [], true)? },
+                ConfigError.AgentUnavailable,
+            )
+        }
+
+        let plain = std.path.join(tmp.path(), "plain-vibe")
+        std.sys.write_text(plain, "not executable\n")?
+        provide { Catalog.ManagedVibe(plain.clone(), ".") } {
+            let unavailable = Catalog.list()?
+            assert unavailable.agents[2].availability is .Unavailable
+        }
+    }
+}
+
+test "a bare command resolves through absolute PATH directories only" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let tmp = std.test.TempDir.with_prefix("sakti-catalog-path")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let bin = std.path.join(tmp.path(), "bin")
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.Fs.symlink("/bin/sh", std.path.join(bin, "fake-vibe"))?
+        std.sys.Env.Test.set("PATH", bin.clone())
+        let listed = provide { Catalog.ManagedVibe("fake-vibe", ".") } {
+            Catalog.list()?
+        }
+        assert listed.agents[2].availability is .Available
+
+        // Relative PATH entries must not make a cwd lookup succeed.
+        std.sys.Env.Test.set("PATH", "/nonexistent:relative-bin")
+        let missing = provide { Catalog.ManagedVibe("fake-vibe", ".") } {
+            Catalog.list()?
+        }
+        assert missing.agents[2].availability is .Unavailable
+    }
+}
+
+test "agent ID grammar and unknown or unsupported runtimes" {
+    assert valid_agent_id("vibe")
+    assert valid_agent_id("mistral-vibe-2")
+    assert !valid_agent_id("")
+    assert !valid_agent_id("Vibe")
+    assert !valid_agent_id("vibe_x")
+    assert !valid_agent_id("1vibe")
+    assert !valid_agent_id("vïbe")
+    assert !valid_agent_id("a012345678901234567890123456789012345678901234567890123456789012345")
+
+    provide { std.sys.Host } {
+        provide { Catalog.ManagedVibe("/bin/sh", ".") } {
+            assert validate_error(
+                try { Catalog.validate(Configuration { agent_id: "Vibe" }, [], false)? },
+                ConfigError.InvalidRequest,
+            )
+            assert validate_error(
+                try { Catalog.validate(Configuration { agent_id: "unknown-agent" }, [], false)? },
+                ConfigError.UnknownAgent,
+            )
+            assert validate_error(
+                try { Catalog.validate(Configuration { agent_id: "codex" }, [], false)? },
+                ConfigError.UnsupportedConfiguration,
+            )
+            assert validate_error(
+                try { Catalog.validate(Configuration { agent_id: "codex" }, [], true)? },
+                ConfigError.UnsupportedConfiguration,
+            )
+        }
+    }
+}
+
+test "configuration validation checks lengths, tokens, known options and custom models" {
+    provide { std.sys.Host, Catalog.ManagedVibe("/bin/sh", ".") } {
+        let long_model = "m".repeat(257)
+        assert validate_error(
+            try { Catalog.validate(Configuration { agent_id: "vibe", model: .Some(long_model) }, [], false)? },
+            ConfigError.RequestTooLarge,
+        )
+        let long_value = "v".repeat(257)
+        assert validate_error(
+            try { Catalog.validate(option_configuration("thinking", long_value), [], false)? },
+            ConfigError.RequestTooLarge,
+        )
+        let long_key = "k".repeat(65)
+        assert validate_error(
+            try { Catalog.validate(option_configuration(long_key, "high"), [], false)? },
+            ConfigError.RequestTooLarge,
+        )
+
+        assert validate_error(
+            try { Catalog.validate(Configuration { agent_id: "vibe", model: .Some("   ") }, [], false)? },
+            ConfigError.InvalidRequest,
+        )
+        assert validate_error(
+            try { Catalog.validate(option_configuration("thinking", "   "), [], false)? },
+            ConfigError.InvalidRequest,
+        )
+        assert validate_error(
+            try { Catalog.validate(Configuration { agent_id: "vibe", model: .Some("bad\nmodel") }, [], false)? },
+            ConfigError.InvalidRequest,
+        )
+
+        // Unknown option names and unknown models are unsupported configuration.
+        assert validate_error(
+            try { Catalog.validate(option_configuration("temperature", "1"), [], false)? },
+            ConfigError.UnsupportedConfiguration,
+        )
+        assert validate_error(
+            try { Catalog.validate(Configuration { agent_id: "vibe", model: .Some("unknown-model") }, [], false)? },
+            ConfigError.UnsupportedConfiguration,
+        )
+        // A custom model id from storage is accepted even with the empty static model list.
+        Catalog.validate(
+            Configuration { agent_id: "vibe", model: .Some("saved-custom") },
+            ["saved-custom"],
+            false,
+        )?
+
+        // All adapter reasoning option aliases are accepted; more than eight are not.
+        for key in [
+            "thinking",
+            "reasoning",
+            "reasoning_effort",
+            "reasoning-effort",
+            "thought_level",
+            "thought-level",
+            "thinking_level",
+            "thinkingLevel",
+        ] {
+            Catalog.validate(option_configuration(key, "high"), [], false)?
+        }
+        let nine = Map.new()
+        nine.insert("thinking", "high")
+        nine.insert("reasoning", "high")
+        nine.insert("reasoning_effort", "high")
+        nine.insert("reasoning-effort", "high")
+        nine.insert("thought_level", "high")
+        nine.insert("thought-level", "high")
+        nine.insert("thinking_level", "high")
+        nine.insert("thinkingLevel", "high")
+        nine.insert("thinking2", "high")
+        assert validate_error(
+            try { Catalog.validate(Configuration { agent_id: "vibe", options: nine }, [], false)? },
+            ConfigError.UnsupportedConfiguration,
+        )
+
+        // Rust's general bound is 32 options before any adapter-specific limit.
+        let huge = Map.new()
+        for index in 0..33 {
+            let key: str = "option-${index}"
+            huge.insert(key, "value")
+        }
+        assert validate_error(
+            try { Catalog.validate(Configuration { agent_id: "vibe", options: huge }, [], false)? },
+            ConfigError.InvalidRequest,
+        )
+    }
+}

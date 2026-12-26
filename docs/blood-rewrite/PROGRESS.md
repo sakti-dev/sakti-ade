@@ -598,3 +598,24 @@ Iroh probe, and Psychoscript helper were reused.
 - `blood check`, all 370 Blood tests, the shared-library build, and the
   Iroh health and unknown-request smoke passed. Both the `--lifecycle`
   and `--recovery` Iroh scenarios reached Done.
+
+## Agent Configuration & Selection
+
+- The [wave briefs](briefs/agent-configuration/README.md) record three
+  typed translation starters. The generated Blood package and shared
+  contract passed `blood check` before dispatch.
+- Catalog, profile/model preferences, role preferences and selection, and
+  Iroh settings wire passed 5, 4, 4 and 5 focused tests respectively.
+  The integrated Blood package passed `blood check`.
+- The additive Build selection migration passed all 14 Rust migration
+  tests with Forge. Canonical Build captures Worker and Verify
+  selections together. Already admitted Builds without a binding use
+  the managed default on recovery.
+- The separate-process `--agent-configuration` Iroh scenario ran a
+  Mission through Done. Two fake ACP profiles used distinct models.
+  Updating preferences while Workers were active left their Build
+  snapshots intact, including the downstream Verify selection. After
+  restart, Plan and Specify replayed their previous turns and a new
+  Plan turn used the new default.
+- `blood test` passed all 388 tests. Iroh passed the health and
+  unknown-request smoke checks and the `--lifecycle` regression.

@@ -44,7 +44,7 @@ def delivery_activity(probe, startup, cursor=0, **scope):
         yield next_event
 
 
-def check_plan_to_delivery(probe, library, database, home, *, packaged=None, adopted_project=None):
+def check_plan_to_delivery(probe, library, database, home, *, packaged=None, adopted_project=None, agent_configuration=False):
     plan_request = "d1111111-1111-4111-8111-111111111111"
     proposal_request = "d2222222-2222-4222-8222-222222222222"
     approval_request = "d3333333-3333-4333-8333-333333333333"
@@ -81,12 +81,21 @@ def log(stage):
     with (root / "prompts.log").open("a") as handle:
         handle.write(stage + "\n")
 
+model = None
 for line in sys.stdin:
     msg = json.loads(line)
+    if msg["method"] == "session/set_model":
+        model = msg["params"]["modelId"]
+        send({"id": msg["id"], "result": {"currentModelId": model}})
+        continue
     if msg["method"] == "session/prompt":
         params = msg["params"]
         prompt = json.dumps(params)
         transport = (params.get("_meta") or {}).get("saktiTools")
+        if model is not None:
+            with (root / "models.log").open("a") as handle:
+                stage = "delivery" if transport else ("verify" if "Verify reviewer" in prompt else "plan")
+                handle.write(f"{stage}:{model}\n")
         if transport:
             deliverable = next(
                 (name for name in ("api-slice", "desktop-slice", "acceptance-slice")
@@ -96,6 +105,11 @@ for line in sys.stdin:
             if deliverable is not None:
                 log("worker:" + deliverable)
                 projects = json.loads((root / "projects.json").read_text())
+                if (root / "hold-workers").exists():
+                    deadline = time.monotonic() + 12
+                    while not (root / "release-workers").exists():
+                        assert time.monotonic() < deadline, "Worker gate was not released"
+                        time.sleep(0.025)
                 if deliverable != "acceptance-slice":
                     (root / deliverable).touch()
                     deadline = time.monotonic() + 8
@@ -221,6 +235,39 @@ for line in sys.stdin:
         ids = [project["project_id"] for project in projects]
         assert len(set(ids)) == 2, ids
         (workspace / "projects.json").write_text(json.dumps(ids))
+
+        if agent_configuration:
+            catalog = expect(call(payload("GET", "/v1/agents")), 200)
+            assert any(agent["agent_id"] == "vibe" and agent["availability"] == "available"
+                       for agent in catalog["agents"]), catalog
+            profiles = []
+            for model in ("fixture-primary", "fixture-review"):
+                model_preferences = expect(call(payload("GET", "/v1/agents/vibe/model-preferences")), 200)
+                model_preferences["custom"].append(model)
+                expect(call(payload("PUT", "/v1/agents/vibe/model-preferences", model_preferences)), 200)
+                profile_request = {
+                    "request_id": str(uuid.uuid4()), "name": model,
+                    "selection": {"agent_id": "vibe", "model": model, "options": {}},
+                }
+                profile = expect(call(payload("POST", "/v1/agent-profiles", profile_request)), 201)
+                assert expect(call(payload("POST", "/v1/agent-profiles", profile_request)), 200) == profile
+                profiles.append({"configuration": profile["selection"], "profile_id": profile["profile_id"]})
+            primary, reviewer = profiles
+            prefs_route = "/v1/agent-preferences"
+            prefs = expect(call(payload("GET", prefs_route)), 200)
+            preference_update = {
+                "request_id": str(uuid.uuid4()), "expected_revision": prefs["revision"],
+                "default_selection": primary, "pinned_agent_ids": [],
+                "plan_selection": primary, "verify_selection": reviewer,
+            }
+            prefs = expect(call(payload("PUT", prefs_route, preference_update)), 200)
+            expect(call(payload("PUT", prefs_route, {
+                **preference_update, "request_id": str(uuid.uuid4()),
+            })), 409)
+            expect(call(payload("POST", "/v1/plan/turns", {
+                "request_id": str(uuid.uuid4()), "text": "Profile mismatch", "project_ids": ids,
+                "agent_selection": {**primary, "profile_id": reviewer["profile_id"]},
+            })), 422)
 
         # Plan turn scoped to both registered Projects.
         plan_body = {
@@ -362,7 +409,16 @@ return {{verified: true}};
 
         # Existing multi-Project Build, Verify and Merge routes through Done.
         build_body = {"request_id": build_request, "revision": 1}
+        if agent_configuration:
+            (workspace / "hold-workers").touch()
         graph = expect(call(payload("POST", f"{prefix}/build", build_body)), 202)
+        if agent_configuration:
+            prefs = expect(call(payload("PUT", prefs_route, {
+                **preference_update, "request_id": str(uuid.uuid4()),
+                "expected_revision": prefs["revision"],
+                "default_selection": reviewer, "plan_selection": reviewer, "verify_selection": primary,
+            })), 200)
+            (workspace / "release-workers").touch()
         assert graph["mission_id"] == mission["mission_id"] and graph["revision"] == 1, graph
         assert [project["project_id"] for project in graph["projects"]] == canonical_ids, graph
         assert [project["base_commit"] for project in graph["projects"]] == [bases[pid] for pid in canonical_ids], graph
@@ -400,6 +456,10 @@ return {{verified: true}};
             "plan": 1, "specify": 1, "verify": 1,
             "worker:api-slice": 1, "worker:desktop-slice": 1, "worker:acceptance-slice": 1,
         }), prompts_before_replay
+        if agent_configuration:
+            models = Counter((workspace / "models.log").read_text().splitlines())
+            assert models == {"plan:fixture-primary": 1, "delivery:fixture-primary": 4,
+                              "verify:fixture-review": 1}, models
         review_prompts = (workspace / "review-prompt").read_text().splitlines()
         assert len(review_prompts) == 1 and "api-slice" in review_prompts[0] and "desktop-slice" in review_prompts[0], review_prompts
 
@@ -428,6 +488,21 @@ return {{verified: true}};
             witness = f"refs/sakti/mission-merge/{merge_request}/{project_id}"
             assert git(home, "rev-parse", witness, cwd=checkout) == landing_by_project[project_id]
             assert git(home, "rev-parse", "HEAD", cwd=checkout) == landing_by_project[project_id]
+
+        if agent_configuration:
+            assert expect(call(payload("POST", f"{prefix}/turns", specify_turn)), 200) == durable_turn
+            replay = expect(call(payload("POST", "/v1/plan/turns", plan_body)), 200)
+            assert replay["request_id"] == plan_request and replay["status"] == "completed", replay
+            plan_cursor = expect(call(payload("GET", "/v1/plan")), 200)["cursor"]
+            with delivery_activity(probe, startup, plan_cursor) as receive:
+                expect(call(payload("POST", "/v1/plan/turns", {
+                    **plan_body, "request_id": str(uuid.uuid4()), "text": "Plan after changing default",
+                })), 202)
+                assert receive()["event"]["type"] == "turn_started"
+                assert receive()["event"]["type"] == "text_delta"
+                assert receive()["event"]["status"] == "completed"
+            assert (workspace / "models.log").read_text().splitlines()[-1] == "plan:fixture-review"
+            print("Agent configuration Iroh passed: profile replay, role snapshots, restart, and delivered Mission")
 
     print("Plan-to-delivery Iroh passed: Plan, Mission approval, Specify DAG, Build, Verify, Merge, replay and restart")
 
@@ -1316,14 +1391,14 @@ def uuid_text(value):
     )
 
 
-def run_plan_to_delivery(host, probe, library, root):
+def run_plan_to_delivery(host, probe, library, root, *, agent_configuration=False):
     home = root / "plan-delivery-home"
     home.mkdir()
     baseline = root / "plan-delivery-baseline"
     with RustHost(host, baseline):
         pass
     database = copy_store(baseline, root / "blood-plan-delivery") / DB_FILE
-    check_plan_to_delivery(probe, library, database, home)
+    check_plan_to_delivery(probe, library, database, home, agent_configuration=agent_configuration)
 
 
 if __name__ == "__main__":
@@ -1331,11 +1406,12 @@ if __name__ == "__main__":
     restricted = bool(arguments and arguments[0] == "--restricted")
     lifecycle = bool(arguments and arguments[0] == "--lifecycle")
     recovery = restricted or lifecycle or bool(arguments and arguments[0] == "--recovery")
-    if recovery:
+    agent_configuration = bool(arguments and arguments[0] == "--agent-configuration")
+    if recovery or agent_configuration:
         arguments = arguments[1:]
     if len(arguments) != 3:
         raise SystemExit(
-            "usage: plan_to_delivery.py [--recovery|--restricted|--lifecycle] HOST_BINARY PROBE_BINARY LIBHOST_BLOOD_SO"
+            "usage: plan_to_delivery.py [--recovery|--restricted|--lifecycle|--agent-configuration] HOST_BINARY PROBE_BINARY LIBHOST_BLOOD_SO"
         )
     host, probe, library = (Path(value).resolve() for value in arguments)
     prefix = "sakti-mission-recovery-e2e-" if recovery else "sakti-plan-delivery-e2e-"
@@ -1343,4 +1419,4 @@ if __name__ == "__main__":
         if recovery:
             run_mission_recovery(host, probe, library, Path(root), restricted=restricted, lifecycle=lifecycle)
         else:
-            run_plan_to_delivery(host, probe, library, Path(root))
+            run_plan_to_delivery(host, probe, library, Path(root), agent_configuration=agent_configuration)

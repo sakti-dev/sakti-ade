@@ -1,0 +1,386 @@
+namespace host_blood
+
+/// Route matcher kept separate so the worker can exercise Iroh dispatch with
+/// fake services before the production storage layers are wired.
+priv fn agent_config_route_matches(path: str) -> bool {
+    if path == "/v1/agents" || path == "/v1/agent-role-capabilities"
+        || path == "/v1/agent-profiles" || path == "/v1/agent-preferences"
+        || path == "/v1/agent-preferences/selections" {
+        return true
+    }
+    let segments = path.split("/")
+    segments.len() == 5 && segments[1] == "v1" && segments[2] == "agents"
+        && segments[4] == "model-preferences"
+}
+
+@derive(Copy)
+priv enum AgentWireDecodeError {
+    Invalid,
+}
+
+// --- Strict JSON boundary decoders -----------------------------------------
+//
+// The Rust route rejects unknown fields and requires the exact serialized wire
+// shape (including explicit null for optional fields that serde always emits).
+// Blood's derived Option<Option<T>> collapses omitted and null, so preference
+// role updates are decoded with Cursor before building the typed update.
+
+priv fn wire_kind(c: std.json.Cursor) -> std.json.Kind fails { AgentWireDecodeError } {
+    c.kind() ?? fail .Invalid
+}
+
+priv fn wire_field(c: std.json.Cursor, key: str) -> std.json.Cursor fails { AgentWireDecodeError } {
+    c.field(key) ?? fail .Invalid
+}
+
+priv fn agent_request_body(c: std.json.Cursor) -> std.json.Cursor fails { AgentWireDecodeError } {
+    wire_field(c, "body")?
+}
+
+priv fn wire_get_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { AgentWireDecodeError } {
+    c.get_field(key) ?? fail .Invalid
+}
+
+priv fn wire_str(c: std.json.Cursor) -> str fails { AgentWireDecodeError } {
+    if wire_kind(c)? != .Str { fail .Invalid }
+    c.as_str() ?? fail .Invalid
+}
+
+priv fn wire_u64(c: std.json.Cursor) -> u64 fails { AgentWireDecodeError } {
+    if wire_kind(c)? != .Number { fail .Invalid }
+    c.as_u64() ?? fail .Invalid
+}
+
+priv fn wire_bool(c: std.json.Cursor) -> bool fails { AgentWireDecodeError } {
+    if wire_kind(c)? != .Bool { fail .Invalid }
+    c.as_bool() ?? fail .Invalid
+}
+
+priv fn wire_check_object(
+    c: std.json.Cursor,
+    allowed: Vec<str>,
+    required: Vec<str>,
+) fails { AgentWireDecodeError } {
+    if wire_kind(c)? != .Object { fail .Invalid }
+    let seen: Set<str> = Set.new()
+    let it = c
+    loop {
+        match it.next_field() ?? fail .Invalid {
+            .Some(f) => {
+                let key = f.key_str() ?? fail .Invalid
+                if !allowed.contains(key.clone()) { fail .Invalid }
+                if seen.contains(key.clone()) { fail .Invalid }
+                let _ = seen.insert(key)
+                ()
+            },
+            .None => break,
+        }
+    }
+    for req in required.view_of() {
+        if !seen.contains(req.clone()) { fail .Invalid }
+    }
+}
+
+priv fn wire_string_map(c: std.json.Cursor) -> Map<str, str> fails { AgentWireDecodeError } {
+    if wire_kind(c)? != .Object { fail .Invalid }
+    let out: Map<str, str> = Map.new()
+    let it = c
+    loop {
+        match it.next_field() ?? fail .Invalid {
+            .Some(f) => {
+                let key = f.key_str() ?? fail .Invalid
+                if out.contains(key.clone()) { fail .Invalid }
+                let value = wire_str(wire_field(c, key.clone()))?
+                out.insert(key, value)
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn wire_str_list(c: std.json.Cursor) -> Vec<str> fails { AgentWireDecodeError } {
+    if wire_kind(c)? != .Array { fail .Invalid }
+    let out: Vec<str> = []
+    let it = c
+    loop {
+        match it.next_elem() ?? fail .Invalid {
+            .Some(elem) => out.push(wire_str(elem)?),
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn wire_configuration(c: std.json.Cursor) -> host_blood.agents.Configuration fails { AgentWireDecodeError } {
+    wire_check_object(c, ["agent_id", "model", "options"], ["agent_id", "model", "options"])?
+    let agent_id = wire_str(wire_field(c, "agent_id")?)?
+    let model_c = wire_field(c, "model")?
+    let model: Option<str> = if wire_kind(model_c)? == .Null {
+        .None
+    } else {
+        .Some(wire_str(model_c)?)
+    }
+    let options = wire_string_map(wire_field(c, "options")?)?
+    host_blood.agents.Configuration {
+        agent_id: agent_id,
+        model: model,
+        options: options,
+    }
+}
+
+priv fn wire_selection(c: std.json.Cursor) -> host_blood.agents.Selection fails { AgentWireDecodeError } {
+    wire_check_object(c, ["configuration", "profile_id"], ["configuration", "profile_id"])?
+    let configuration = wire_configuration(wire_field(c, "configuration")?)?
+    let profile_c = wire_field(c, "profile_id")?
+    let profile_id: Option<str> = if wire_kind(profile_c)? == .Null {
+        .None
+    } else {
+        .Some(wire_str(profile_c)?)
+    }
+    host_blood.agents.Selection {
+        configuration: configuration,
+        profile_id: profile_id,
+    }
+}
+
+priv fn wire_create_profile_inner(text: str) -> host_blood.agents.CreateAgentProfile fails { AgentWireDecodeError } {
+    let _ = std.json.decode<std.json.Value>(text) ?? fail .Invalid
+    let c = agent_request_body(std.json.Cursor.new(std.bytes.of_str(text)))?
+    wire_check_object(c, ["request_id", "name", "selection"], ["request_id", "name", "selection"])?
+    host_blood.agents.CreateAgentProfile {
+        request_id: wire_str(wire_field(c, "request_id")?)?,
+        name: wire_str(wire_field(c, "name")?)?,
+        selection: wire_configuration(wire_field(c, "selection")?)?,
+    }
+}
+
+priv fn wire_create_profile(text: str) -> Option<host_blood.agents.CreateAgentProfile> {
+    match try { wire_create_profile_inner(text)? } {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+priv fn wire_runtime_enablement(c: std.json.Cursor) -> host_blood.agents.RuntimeEnablement fails { AgentWireDecodeError } {
+    wire_check_object(c, ["agent_id", "enabled"], ["agent_id", "enabled"])?
+    host_blood.agents.RuntimeEnablement {
+        agent_id: wire_str(wire_field(c, "agent_id")?)?,
+        enabled: wire_bool(wire_field(c, "enabled")?)?,
+    }
+}
+
+priv fn wire_role_update(c: std.json.Cursor) -> host_blood.agents.RoleSelectionUpdate fails { AgentWireDecodeError } {
+    if wire_kind(c)? == .Null {
+        return .Clear
+    }
+    .Set(wire_selection(c)?)
+}
+
+priv fn wire_preference_update_inner(text: str) -> host_blood.agents.PreferenceUpdate fails { AgentWireDecodeError } {
+    let _ = std.json.decode<std.json.Value>(text) ?? fail .Invalid
+    let c = agent_request_body(std.json.Cursor.new(std.bytes.of_str(text)))?
+    wire_check_object(
+        c,
+        [
+            "request_id", "expected_revision", "default_selection",
+            "pinned_agent_ids", "runtime_enablement", "plan_selection",
+            "verify_selection",
+        ],
+        ["request_id", "expected_revision", "default_selection", "pinned_agent_ids"],
+    )?
+    let default_c = wire_field(c, "default_selection")?
+    let default_selection: Option<host_blood.agents.Selection> = if wire_kind(default_c)? == .Null {
+        .None
+    } else {
+        .Some(wire_selection(default_c)?)
+    }
+    let runtime_enablement: Option<host_blood.agents.RuntimeEnablement> = match wire_get_field(c, "runtime_enablement")? {
+        .None => .None,
+        .Some(rc) => {
+            if wire_kind(rc)? == .Null { fail .Invalid }
+            .Some(wire_runtime_enablement(rc)?)
+        },
+    }
+    let plan_selection = match wire_get_field(c, "plan_selection")? {
+        .None => host_blood.agents.RoleSelectionUpdate.Preserve,
+        .Some(pc) => wire_role_update(pc)?,
+    }
+    let verify_selection = match wire_get_field(c, "verify_selection")? {
+        .None => host_blood.agents.RoleSelectionUpdate.Preserve,
+        .Some(vc) => wire_role_update(vc)?,
+    }
+    host_blood.agents.PreferenceUpdate {
+        request_id: wire_str(wire_field(c, "request_id")?)?,
+        expected_revision: wire_u64(wire_field(c, "expected_revision")?)?,
+        default_selection: default_selection,
+        pinned_agent_ids: wire_str_list(wire_field(c, "pinned_agent_ids")?)?,
+        runtime_enablement: runtime_enablement,
+        plan_selection: plan_selection,
+        verify_selection: verify_selection,
+    }
+}
+
+priv fn wire_preference_update(text: str) -> Option<host_blood.agents.PreferenceUpdate> {
+    match try { wire_preference_update_inner(text)? } {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+priv fn wire_record_selection_inner(text: str) -> host_blood.agents.RecordAgentSelection fails { AgentWireDecodeError } {
+    let _ = std.json.decode<std.json.Value>(text) ?? fail .Invalid
+    let c = agent_request_body(std.json.Cursor.new(std.bytes.of_str(text)))?
+    wire_check_object(c, ["request_id", "selection"], ["request_id", "selection"])?
+    host_blood.agents.RecordAgentSelection {
+        request_id: wire_str(wire_field(c, "request_id")?)?,
+        selection: wire_selection(wire_field(c, "selection")?)?,
+    }
+}
+
+priv fn wire_record_selection(text: str) -> Option<host_blood.agents.RecordAgentSelection> {
+    match try { wire_record_selection_inner(text)? } {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+priv fn wire_model_preferences_inner(text: str) -> host_blood.agents.ModelPreferences fails { AgentWireDecodeError } {
+    let _ = std.json.decode<std.json.Value>(text) ?? fail .Invalid
+    let c = agent_request_body(std.json.Cursor.new(std.bytes.of_str(text)))?
+    wire_check_object(
+        c,
+        ["revision", "hidden", "favorites", "order", "custom"],
+        ["revision", "hidden", "favorites", "order", "custom"],
+    )?
+    host_blood.agents.ModelPreferences {
+        revision: wire_u64(wire_field(c, "revision")?)?,
+        hidden: wire_str_list(wire_field(c, "hidden")?)?,
+        favorites: wire_str_list(wire_field(c, "favorites")?)?,
+        order: wire_str_list(wire_field(c, "order")?)?,
+        custom: wire_str_list(wire_field(c, "custom")?)?,
+    }
+}
+
+priv fn wire_model_preferences(text: str) -> Option<host_blood.agents.ModelPreferences> {
+    match try { wire_model_preferences_inner(text)? } {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+// --- Reference HTTP mapping -------------------------------------------------
+
+priv const AGENT_BODY_LIMIT: u64 = 65_536
+
+priv fn agent_config_error(error: host_blood.agents.ConfigError) -> str {
+    match error {
+        .InvalidRequest => iroh_error(400, "invalid_request"),
+        .RequestTooLarge => iroh_error(413, "request_too_large"),
+        .RequestIdConflict => iroh_error(409, "request_id_conflict"),
+        .StaleRevision => iroh_error(409, "stale_revision"),
+        .UnknownAgent => iroh_error(422, "unknown_agent"),
+        .AgentUnavailable => iroh_error(422, "agent_unavailable"),
+        .UnsupportedConfiguration => iroh_error(422, "unsupported_configuration"),
+        .ProfileMismatch => iroh_error(422, "profile_mismatch"),
+        .ProfileLimitReached => iroh_error(409, "profile_limit_reached"),
+        .RevisionExhausted => iroh_error(409, "revision_exhausted"),
+        .StoreUnavailable => iroh_error(503, "store_unavailable"),    }
+}
+
+priv fn agent_config_wrong_method() -> str {
+    iroh_error(405, "invalid_request")
+}
+
+/// Agent catalog, profiles, preferences and model-preference wire routes.
+///
+/// Returns `None` for a path outside this slice so Iroh dispatch can continue.
+/// The live route hook supplies the method, path and full Iroh envelope.
+pub fn agent_config_wire(
+    method: str,
+    path: str,
+    text: str,
+) -> Option<str> needs {
+    host_blood.agents.Catalog,
+    host_blood.agents.Profiles,
+    host_blood.agents.Preferences,
+} {
+    if !agent_config_route_matches(path) { return .None }
+    if path == "/v1/agents" {
+        if method != "GET" { return .Some(agent_config_wrong_method()) }
+        let catalog = host_blood.agents.Catalog.list() catch {
+            error => return .Some(agent_config_error(error)),
+        }
+        return .Some(iroh_reply(200, catalog))
+    }
+    if path == "/v1/agent-role-capabilities" {
+        if method != "GET" { return .Some(agent_config_wrong_method()) }
+        let capabilities = host_blood.agents.Catalog.capabilities() catch {
+            error => return .Some(agent_config_error(error)),
+        }
+        return .Some(iroh_reply(200, capabilities))
+    }
+    if path == "/v1/agent-profiles" {
+        if method == "GET" {
+            let profiles = host_blood.agents.Profiles.list() catch {
+                error => return .Some(agent_config_error(error)),
+            }
+            return .Some(iroh_reply(200, profiles))
+        }
+        if method != "POST" { return .Some(agent_config_wrong_method()) }
+        if text.len() > AGENT_BODY_LIMIT { return .Some(iroh_error(413, "request_too_large")) }
+        let .Some(input) = wire_create_profile(text) else {
+            return .Some(iroh_error(400, "invalid_request"))
+        }
+        let accepted = host_blood.agents.Profiles.create(input) catch {
+            error => return .Some(agent_config_error(error)),
+        }
+        let status = if accepted.replayed { 200 } else { 201 }
+        return .Some(iroh_reply(status, accepted.profile))
+    }
+    if path == "/v1/agent-preferences" {
+        if method == "GET" {
+            let preferences = host_blood.agents.Preferences.read() catch {
+                error => return .Some(agent_config_error(error)),
+            }
+            return .Some(iroh_reply(200, preferences))
+        }
+        if method != "PUT" { return .Some(agent_config_wrong_method()) }
+        if text.len() > AGENT_BODY_LIMIT { return .Some(iroh_error(413, "request_too_large")) }
+        let .Some(input) = wire_preference_update(text) else {
+            return .Some(iroh_error(400, "invalid_request"))
+        }
+        let preferences = host_blood.agents.Preferences.update(input) catch {
+            error => return .Some(agent_config_error(error)),
+        }
+        return .Some(iroh_reply(200, preferences))
+    }
+    if path == "/v1/agent-preferences/selections" {
+        if method != "POST" { return .Some(agent_config_wrong_method()) }
+        if text.len() > AGENT_BODY_LIMIT { return .Some(iroh_error(413, "request_too_large")) }
+        let .Some(input) = wire_record_selection(text) else {
+            return .Some(iroh_error(400, "invalid_request"))
+        }
+        let preferences = host_blood.agents.Preferences.record(input) catch {
+            error => return .Some(agent_config_error(error)),
+        }
+        return .Some(iroh_reply(200, preferences))
+    }
+    let segments = path.split("/")
+    let agent_id = segments[3].clone()
+    if method == "GET" {
+        let preferences = host_blood.agents.Profiles.model_preferences(agent_id) catch {
+            error => return .Some(agent_config_error(error)),
+        }
+        return .Some(iroh_reply(200, preferences))
+    }
+    if method != "PUT" { return .Some(agent_config_wrong_method()) }
+    if text.len() > AGENT_BODY_LIMIT { return .Some(iroh_error(413, "request_too_large")) }
+    let .Some(input) = wire_model_preferences(text) else {
+        return .Some(iroh_error(400, "invalid_request"))
+    }
+    let preferences = host_blood.agents.Profiles.save_model_preferences(agent_id, input) catch {
+        error => return .Some(agent_config_error(error)),
+    }
+    .Some(iroh_reply(200, preferences))
+}

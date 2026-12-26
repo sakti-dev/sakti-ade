@@ -1,0 +1,458 @@
+namespace host_blood
+
+@derive(std.Json)
+priv struct AgentWireCatalogReply {
+    pub status: u16,
+    pub body: host_blood.agents.AgentCatalog,
+}
+
+@derive(std.Json)
+priv struct AgentWireCapabilitiesReply {
+    pub status: u16,
+    pub body: host_blood.agents.RoleCapabilities,
+}
+
+@derive(std.Json)
+priv struct AgentWireProfilesReply {
+    pub status: u16,
+    pub body: host_blood.agents.AgentProfiles,
+}
+
+@derive(std.Json)
+priv struct AgentWireProfileReply {
+    pub status: u16,
+    pub body: host_blood.agents.AgentProfile,
+}
+
+@derive(std.Json)
+priv struct AgentWirePreferencesReply {
+    pub status: u16,
+    pub body: host_blood.agents.AgentPreferences,
+}
+
+@derive(std.Json)
+priv struct AgentWireModelPreferencesReply {
+    pub status: u16,
+    pub body: host_blood.agents.ModelPreferences,
+}
+
+priv fn agent_wire_configuration(agent_id: str, model: str) -> host_blood.agents.Configuration {
+    host_blood.agents.Configuration {
+        agent_id: agent_id.clone(),
+        model: .Some(model.clone()),
+        options: Map.new(),
+    }
+}
+
+priv fn agent_wire_selection(agent_id: str, model: str, profile_id: Option<str>) -> host_blood.agents.Selection {
+    host_blood.agents.Selection {
+        configuration: agent_wire_configuration(agent_id, model),
+        profile_id: profile_id.clone(),
+    }
+}
+
+priv fn agent_wire_preferences(revision: u64) -> host_blood.agents.AgentPreferences {
+    host_blood.agents.AgentPreferences {
+        revision: revision,
+        default_selection: .None,
+        plan_selection: .None,
+        verify_selection: .None,
+        agents: [],
+        disabled_agent_ids: [],
+    }
+}
+
+priv layer AgentConfigFakeCatalog: host_blood.agents.Catalog {
+    fn list() -> host_blood.agents.AgentCatalog {
+        host_blood.agents.AgentCatalog {
+            agents: [
+                host_blood.agents.AgentDescriptor {
+                    agent_id: "vibe",
+                    name: "Mistral Vibe",
+                    availability: .Available,
+                    models: [
+                        host_blood.agents.AgentModel {
+                            model_id: "vibe-pro",
+                            name: "Vibe Pro",
+                        },
+                    ],
+                    options: [],
+                },
+            ],
+        }
+    }
+
+    fn capabilities() -> host_blood.agents.RoleCapabilities {
+        host_blood.agents.RoleCapabilities {
+            agents: [
+                host_blood.agents.RoleCapability {
+                    agent_id: "vibe",
+                    plan: .AuthenticationUnverified,
+                    verify: .AuthenticationUnverified,
+                },
+            ],
+        }
+    }
+
+    fn validate(
+        configuration: host_blood.agents.Configuration,
+        custom_models: Vec<str>,
+        execution: bool,
+    ) -> () fails { host_blood.agents.ConfigError } {
+        if configuration.agent_id != "vibe" { fail .UnknownAgent }
+        ()
+    }
+}
+
+priv layer AgentConfigFakeProfiles: host_blood.agents.Profiles {
+    fn list() -> host_blood.agents.AgentProfiles fails { host_blood.agents.ConfigError } {
+        host_blood.agents.AgentProfiles {
+            profiles: [
+                host_blood.agents.AgentProfile {
+                    profile_id: "profile-1",
+                    name: "Saved",
+                    selection: agent_wire_configuration("vibe", "vibe-pro"),
+                },
+            ],
+        }
+    }
+
+    fn find(profile_id: str) -> Option<host_blood.agents.AgentProfile> fails { host_blood.agents.ConfigError } {
+        if profile_id == "profile-1" {
+            return .Some(host_blood.agents.AgentProfile {
+                profile_id: "profile-1",
+                name: "Saved",
+                selection: agent_wire_configuration("vibe", "vibe-pro"),
+            })
+        }
+        .None
+    }
+
+    fn create(request: host_blood.agents.CreateAgentProfile) -> host_blood.agents.ProfileAccepted fails { host_blood.agents.ConfigError } {
+        if request.request_id == "reject-stale" { fail .StaleRevision }
+        host_blood.agents.ProfileAccepted {
+            profile: host_blood.agents.AgentProfile {
+                profile_id: "profile-new",
+                name: request.name.clone(),
+                selection: request.selection.clone(),
+            },
+            replayed: request.request_id == "replay",
+        }
+    }
+
+    fn model_preferences(agent_id: str) -> host_blood.agents.ModelPreferences fails { host_blood.agents.ConfigError } {
+        if agent_id != "vibe" { fail .UnknownAgent }
+        host_blood.agents.ModelPreferences {
+            revision: 7,
+            hidden: ["old"],
+            favorites: [],
+            order: [],
+            custom: [],
+        }
+    }
+
+    fn save_model_preferences(agent_id: str, request: host_blood.agents.ModelPreferences) -> host_blood.agents.ModelPreferences fails { host_blood.agents.ConfigError } {
+        if agent_id != "vibe" { fail .UnknownAgent }
+        if request.revision != 7 { fail .StaleRevision }
+        host_blood.agents.ModelPreferences {
+            revision: request.revision + 1,
+            hidden: request.hidden.clone(),
+            favorites: request.favorites.clone(),
+            order: request.order.clone(),
+            custom: request.custom.clone(),
+        }
+    }
+}
+
+priv fn agent_wire_role_preserve(update: host_blood.agents.RoleSelectionUpdate) -> bool {
+    match update {
+        .Preserve => true,
+        _ => false,
+    }
+}
+
+priv fn agent_wire_role_clear(update: host_blood.agents.RoleSelectionUpdate) -> bool {
+    match update {
+        .Clear => true,
+        _ => false,
+    }
+}
+
+priv fn agent_wire_role_set(
+    update: host_blood.agents.RoleSelectionUpdate,
+    agent_id: str,
+    model: str,
+    profile_id: Option<str>,
+) -> bool {
+    match update {
+        .Set(selection) => {
+            selection.configuration.agent_id == agent_id
+                && selection.configuration.model is .Some(found)
+                && found == model
+                && selection.profile_id == profile_id
+        },
+        _ => false,
+    }
+}
+
+priv layer AgentConfigFakePreferences: host_blood.agents.Preferences {
+    fn read() -> host_blood.agents.AgentPreferences fails { host_blood.agents.ConfigError } {
+        agent_wire_preferences(5)
+    }
+
+    fn update(request: host_blood.agents.PreferenceUpdate) -> host_blood.agents.AgentPreferences fails { host_blood.agents.ConfigError } {
+        if request.request_id == "reject-stale" { fail .StaleRevision }
+        if request.request_id == "preserve-both"
+            && agent_wire_role_preserve(request.plan_selection)
+            && agent_wire_role_preserve(request.verify_selection) {
+            return agent_wire_preferences(11)
+        }
+        if request.request_id == "clear-both"
+            && agent_wire_role_clear(request.plan_selection)
+            && agent_wire_role_clear(request.verify_selection) {
+            return agent_wire_preferences(12)
+        }
+        if request.request_id == "set-both"
+            && agent_wire_role_set(request.plan_selection, "vibe", "vibe-pro", .None)
+            && agent_wire_role_set(request.verify_selection, "vibe", "vibe-pro", .Some("profile-1")) {
+            return agent_wire_preferences(13)
+        }
+        if request.request_id == "mixed-one"
+            && agent_wire_role_preserve(request.plan_selection)
+            && agent_wire_role_clear(request.verify_selection) {
+            return agent_wire_preferences(14)
+        }
+        if request.request_id == "mixed-two"
+            && agent_wire_role_clear(request.plan_selection)
+            && agent_wire_role_set(request.verify_selection, "vibe", "vibe-pro", .None) {
+            return agent_wire_preferences(15)
+        }
+        if request.request_id == "runtime-enable"
+            && request.runtime_enablement is .Some(change)
+            && change.agent_id == "vibe"
+            && change.enabled {
+            return agent_wire_preferences(16)
+        }
+        fail .InvalidRequest
+    }
+
+    fn record(request: host_blood.agents.RecordAgentSelection) -> host_blood.agents.AgentPreferences fails { host_blood.agents.ConfigError } {
+        if request.request_id == "reject-conflict" { fail .RequestIdConflict }
+        if request.selection.configuration.agent_id != "vibe" { fail .UnknownAgent }
+        if request.selection.profile_id is .Some(id) && id != "profile-1" { fail .ProfileMismatch }
+        agent_wire_preferences(21)
+    }
+}
+
+priv fn agent_wire_call(method: str, path: str, text: str) -> Option<str> {
+    provide {
+        AgentConfigFakeCatalog,
+        AgentConfigFakeProfiles,
+        AgentConfigFakePreferences,
+    } {
+        let envelope = "{\"method\":${std.json.encode(method)},\"path\":${std.json.encode(path)},\"body\":${text}}"
+        agent_config_wire(method, path, envelope)
+    }
+}
+
+test "agent config wire serves catalog, profiles, preferences and model preferences" {
+    let catalog_reply = agent_wire_call("GET", "/v1/agents", "") ?? fail _agent_wire_none()
+    let catalog = std.json.decode<AgentWireCatalogReply>(catalog_reply)?
+    assert catalog.status == 200
+    assert catalog.body.agents.len() == 1
+    assert catalog.body.agents[0].agent_id == "vibe"
+
+    let roles_reply = agent_wire_call("GET", "/v1/agent-role-capabilities", "") ?? fail _agent_wire_none()
+    let roles = std.json.decode<AgentWireCapabilitiesReply>(roles_reply)?
+    assert roles.status == 200
+    assert roles.body.agents[0].plan is .AuthenticationUnverified
+
+    let profiles_reply = agent_wire_call("GET", "/v1/agent-profiles", "") ?? fail _agent_wire_none()
+    let profiles = std.json.decode<AgentWireProfilesReply>(profiles_reply)?
+    assert profiles.status == 200
+    assert profiles.body.profiles[0].profile_id == "profile-1"
+
+    let prefs_reply = agent_wire_call("GET", "/v1/agent-preferences", "") ?? fail _agent_wire_none()
+    let prefs = std.json.decode<AgentWirePreferencesReply>(prefs_reply)?
+    assert prefs.status == 200
+    assert prefs.body.revision == 5
+
+    let model_reply = agent_wire_call("GET", "/v1/agents/vibe/model-preferences", "") ?? fail _agent_wire_none()
+    let model = std.json.decode<AgentWireModelPreferencesReply>(model_reply)?
+    assert model.status == 200
+    assert model.body.revision == 7
+    assert model.body.hidden[0] == "old"
+
+    let saved_reply = agent_wire_call(
+        "PUT",
+        "/v1/agents/vibe/model-preferences",
+        "{\"revision\":7,\"hidden\":[\"next\"],\"favorites\":[],\"order\":[],\"custom\":[]}",
+    ) ?? fail _agent_wire_none()
+    let saved = std.json.decode<AgentWireModelPreferencesReply>(saved_reply)?
+    assert saved.status == 200
+    assert saved.body.revision == 8
+    assert saved.body.hidden[0] == "next"
+
+    assert agent_wire_call("GET", "/v1/projects", "") is .None
+    assert agent_wire_call("GET", "/v1/agents/vibe/other", "") is .None
+    assert agent_wire_call("GET", "/v1/agents/vibe", "") is .None
+}
+
+test "agent config wire rejects wrong methods and malformed bodies" {
+    assert (agent_wire_call("DELETE", "/v1/agents", "") ?? "") == iroh_error(405, "invalid_request")
+    assert (agent_wire_call("POST", "/v1/agent-preferences", "") ?? "") == iroh_error(405, "invalid_request")
+    assert (agent_wire_call("GET", "/v1/agent-preferences/selections", "") ?? "") == iroh_error(405, "invalid_request")
+    assert (agent_wire_call("PUT", "/v1/agent-profiles", "") ?? "") == iroh_error(405, "invalid_request")
+    assert (agent_wire_call("POST", "/v1/agents/vibe/model-preferences", "") ?? "") == iroh_error(405, "invalid_request")
+
+    assert (agent_wire_call("POST", "/v1/agent-profiles", "{") ?? "") == iroh_error(400, "invalid_request")
+    assert (agent_wire_call(
+        "POST",
+        "/v1/agent-profiles",
+        "{\"request_id\":\"new\",\"name\":\"N\",\"selection\":{\"agent_id\":\"vibe\",\"model\":null,\"options\":{}},\"extra\":1}",
+    ) ?? "") == iroh_error(400, "invalid_request")
+    assert (agent_wire_call(
+        "POST",
+        "/v1/agent-profiles",
+        "{\"request_id\":\"new\",\"name\":\"N\",\"selection\":{\"agent_id\":\"vibe\",\"options\":{}}}",
+    ) ?? "") == iroh_error(400, "invalid_request")
+    assert (agent_wire_call(
+        "PUT",
+        "/v1/agent-preferences",
+        "{\"request_id\":\"missing-default\",\"expected_revision\":0,\"pinned_agent_ids\":[]}",
+    ) ?? "") == iroh_error(400, "invalid_request")
+    assert (agent_wire_call(
+        "PUT",
+        "/v1/agent-preferences",
+        "{\"request_id\":\"bad-runtime\",\"expected_revision\":0,\"default_selection\":null,\"pinned_agent_ids\":[],\"runtime_enablement\":null}",
+    ) ?? "") == iroh_error(400, "invalid_request")
+    assert (agent_wire_call(
+        "PUT",
+        "/v1/agent-preferences",
+        "{\"request_id\":\"bad-role\",\"expected_revision\":0,\"default_selection\":null,\"pinned_agent_ids\":[],\"plan_selection\":\"vibe\"}",
+    ) ?? "") == iroh_error(400, "invalid_request")
+    assert (agent_wire_call(
+        "POST",
+        "/v1/agent-preferences/selections",
+        "{\"request_id\":\"s\",\"selection\":{\"configuration\":{\"agent_id\":\"vibe\",\"model\":null,\"options\":{}}}}",
+    ) ?? "") == iroh_error(400, "invalid_request")
+    assert (agent_wire_call(
+        "PUT",
+        "/v1/agents/vibe/model-preferences",
+        "{\"revision\":7,\"hidden\":[],\"favorites\":[],\"order\":[]}",
+    ) ?? "") == iroh_error(400, "invalid_request")
+    assert (agent_wire_call(
+        "PUT",
+        "/v1/agents/vibe/model-preferences",
+        "{\"revision\":7,\"hidden\":[],\"favorites\":[],\"order\":[],\"custom\":[]} trailing",
+    ) ?? "") == iroh_error(400, "invalid_request")
+
+    assert (agent_wire_call(
+        "POST",
+        "/v1/agent-profiles",
+        "{\"request_id\":\"reject-stale\",\"name\":\"N\",\"selection\":{\"agent_id\":\"vibe\",\"model\":null,\"options\":{}}}",
+    ) ?? "") == iroh_error(409, "stale_revision")
+    assert (agent_wire_call(
+        "PUT",
+        "/v1/agent-preferences",
+        "{\"request_id\":\"reject-stale\",\"expected_revision\":5,\"default_selection\":null,\"pinned_agent_ids\":[]}",
+    ) ?? "") == iroh_error(409, "stale_revision")
+    assert (agent_wire_call("GET", "/v1/agents/missing/model-preferences", "") ?? "") == iroh_error(422, "unknown_agent")
+    assert (agent_wire_call(
+        "POST",
+        "/v1/agent-preferences/selections",
+        "{\"request_id\":\"reject-conflict\",\"selection\":{\"configuration\":{\"agent_id\":\"vibe\",\"model\":null,\"options\":{}},\"profile_id\":null}}",
+    ) ?? "") == iroh_error(409, "request_id_conflict")
+}
+
+test "agent config wire translates all three role update states" {
+    let preserved = agent_wire_call(
+        "PUT",
+        "/v1/agent-preferences",
+        "{\"request_id\":\"preserve-both\",\"expected_revision\":5,\"default_selection\":null,\"pinned_agent_ids\":[]}",
+    ) ?? fail _agent_wire_none()
+    let preserve_reply = std.json.decode<AgentWirePreferencesReply>(preserved)?
+    assert preserve_reply.status == 200
+    assert preserve_reply.body.revision == 11
+
+    let cleared = agent_wire_call(
+        "PUT",
+        "/v1/agent-preferences",
+        "{\"request_id\":\"clear-both\",\"expected_revision\":5,\"default_selection\":null,\"pinned_agent_ids\":[],\"plan_selection\":null,\"verify_selection\":null}",
+    ) ?? fail _agent_wire_none()
+    let clear_reply = std.json.decode<AgentWirePreferencesReply>(cleared)?
+    assert clear_reply.status == 200
+    assert clear_reply.body.revision == 12
+
+    let set = agent_wire_call(
+        "PUT",
+        "/v1/agent-preferences",
+        "{\"request_id\":\"set-both\",\"expected_revision\":5,\"default_selection\":null,\"pinned_agent_ids\":[],\"plan_selection\":{\"configuration\":{\"agent_id\":\"vibe\",\"model\":\"vibe-pro\",\"options\":{}},\"profile_id\":null},\"verify_selection\":{\"configuration\":{\"agent_id\":\"vibe\",\"model\":\"vibe-pro\",\"options\":{}},\"profile_id\":\"profile-1\"}}",
+    ) ?? fail _agent_wire_none()
+    let set_reply = std.json.decode<AgentWirePreferencesReply>(set)?
+    assert set_reply.status == 200
+    assert set_reply.body.revision == 13
+
+    let mixed_one = agent_wire_call(
+        "PUT",
+        "/v1/agent-preferences",
+        "{\"request_id\":\"mixed-one\",\"expected_revision\":5,\"default_selection\":null,\"pinned_agent_ids\":[],\"verify_selection\":null}",
+    ) ?? fail _agent_wire_none()
+    assert std.json.decode<AgentWirePreferencesReply>(mixed_one)?.body.revision == 14
+
+    let mixed_two = agent_wire_call(
+        "PUT",
+        "/v1/agent-preferences",
+        "{\"request_id\":\"mixed-two\",\"expected_revision\":5,\"default_selection\":null,\"pinned_agent_ids\":[],\"plan_selection\":null,\"verify_selection\":{\"configuration\":{\"agent_id\":\"vibe\",\"model\":\"vibe-pro\",\"options\":{}},\"profile_id\":null}}",
+    ) ?? fail _agent_wire_none()
+    assert std.json.decode<AgentWirePreferencesReply>(mixed_two)?.body.revision == 15
+
+    let runtime = agent_wire_call(
+        "PUT",
+        "/v1/agent-preferences",
+        "{\"request_id\":\"runtime-enable\",\"expected_revision\":5,\"default_selection\":null,\"pinned_agent_ids\":[],\"runtime_enablement\":{\"agent_id\":\"vibe\",\"enabled\":true}}",
+    ) ?? fail _agent_wire_none()
+    assert std.json.decode<AgentWirePreferencesReply>(runtime)?.body.revision == 16
+}
+
+test "agent config wire returns 201 for a new profile and 200 for a replay" {
+    let created = agent_wire_call(
+        "POST",
+        "/v1/agent-profiles",
+        "{\"request_id\":\"new\",\"name\":\"Fresh\",\"selection\":{\"agent_id\":\"vibe\",\"model\":null,\"options\":{}}}",
+    ) ?? fail _agent_wire_none()
+    let created_reply = std.json.decode<AgentWireProfileReply>(created)?
+    assert created_reply.status == 201
+    assert created_reply.body.profile_id == "profile-new"
+    assert created_reply.body.name == "Fresh"
+
+    let replayed = agent_wire_call(
+        "POST",
+        "/v1/agent-profiles",
+        "{\"request_id\":\"replay\",\"name\":\"Fresh\",\"selection\":{\"agent_id\":\"vibe\",\"model\":null,\"options\":{}}}",
+    ) ?? fail _agent_wire_none()
+    let replayed_reply = std.json.decode<AgentWireProfileReply>(replayed)?
+    assert replayed_reply.status == 200
+    assert replayed_reply.body.profile_id == "profile-new"
+}
+
+test "agent config wire records selection and maps profile mismatch" {
+    let recorded = agent_wire_call(
+        "POST",
+        "/v1/agent-preferences/selections",
+        "{\"request_id\":\"record\",\"selection\":{\"configuration\":{\"agent_id\":\"vibe\",\"model\":\"vibe-pro\",\"options\":{}},\"profile_id\":\"profile-1\"}}",
+    ) ?? fail _agent_wire_none()
+    let recorded_reply = std.json.decode<AgentWirePreferencesReply>(recorded)?
+    assert recorded_reply.status == 200
+    assert recorded_reply.body.revision == 21
+
+    assert (agent_wire_call(
+        "POST",
+        "/v1/agent-preferences/selections",
+        "{\"request_id\":\"record\",\"selection\":{\"configuration\":{\"agent_id\":\"vibe\",\"model\":\"vibe-pro\",\"options\":{}},\"profile_id\":\"other\"}}",
+    ) ?? "") == iroh_error(422, "profile_mismatch")
+}
+
+priv fn _agent_wire_none() -> std.json.Bad {
+    std.json.Bad { at: 0, field: .None, expected: "reply", found: std.json.Token.Null }
+}

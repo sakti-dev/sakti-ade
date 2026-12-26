@@ -54,6 +54,17 @@ pub fn submit(configured: Option<host_blood.agents.Selection>, input: Submission
     existing
 }
 
+pub fn submit_configured(fallback: Option<host_blood.agents.Selection>, input: Submission) -> Acceptance needs { Store, host_blood.projects.Store, host_blood.agents.Selections, std.sys.Clock } fails { SubmitError } {
+    let canonical = normalize(input)?
+    if replay(canonical)? is .Some(existing) { return existing }
+    let scope = resolve_scope(canonical.project_ids)?
+    let effective = host_blood.agents.Selections.resolve(.Plan, canonical.agent_selection, fallback) catch {
+        host_blood.agents.ConfigError.StoreUnavailable => fail .StoreUnavailable,
+        _ => fail .AgentSelectionUnavailable,
+    }
+    accept_effective(canonical, scope, effective)?
+}
+
 /// Commits a submission whose ID is not yet known to the Store.
 ///
 /// `Store.accept` repeats the duplicate check atomically, so a concurrent writer that won the
@@ -66,6 +77,10 @@ pub fn submit(configured: Option<host_blood.agents.Selection>, input: Submission
 priv fn accept_new(configured: Option<host_blood.agents.Selection>, canonical: Submission) -> Acceptance needs { Store, host_blood.projects.Store, host_blood.agents.Adapter, std.sys.Clock } fails { SubmitError } {
     let scope = resolve_scope(canonical.project_ids)?
     let effective = resolve_selection(configured, canonical.agent_selection)?
+    accept_effective(canonical, scope, effective)?
+}
+
+priv fn accept_effective(canonical: Submission, scope: Vec<ProjectScope>, effective: host_blood.agents.Selection) -> Acceptance needs { Store, std.sys.Clock } fails { SubmitError } {
     Store.accept(canonical, scope, effective, now_ms()) catch {
         StoreError.RequestIdConflict => fail .RequestIdConflict,
         StoreError.TurnInProgress => fail .TurnInProgress,

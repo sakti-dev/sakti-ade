@@ -102,6 +102,7 @@ pub struct VerifyInput {
     pub graph: Graph,
     pub specification: str,
     pub projects: Vec<ProjectPin>,
+    pub selection: Option<host_blood.agents.Selection> = .None,
 }
 
 pub struct ProjectTip {

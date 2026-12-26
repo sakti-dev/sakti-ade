@@ -1,0 +1,25 @@
+namespace host_blood.missions.delivery
+
+pub struct BuildSelections {
+    pub worker: host_blood.agents.Selection,
+    pub verify: host_blood.agents.Selection,
+}
+
+/// Adopted builds without a binding keep their original managed defaults.
+pub fn build_selections(path: str, build_id: str) -> BuildSelections needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail Error.StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT worker_selection,verify_selection FROM blood_build_agent_selections WHERE build_id=?",
+        [bsqlite.OwnedVal.text(build_id)],
+    ) ?? fail Error.StoreUnavailable
+    if rows.is_empty() {
+        return BuildSelections {
+            worker: host_blood.agents.managed_default(),
+            verify: host_blood.agents.managed_default(),
+        }
+    }
+    let worker = std.json.decode<host_blood.agents.Selection>(text_cell(rows, 0, 0)?) ?? fail Error.StoreUnavailable
+    let verify = std.json.decode<host_blood.agents.Selection>(text_cell(rows, 0, 1)?) ?? fail Error.StoreUnavailable
+    BuildSelections { worker, verify }
+}

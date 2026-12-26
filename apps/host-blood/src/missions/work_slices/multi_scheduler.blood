@@ -171,7 +171,7 @@ priv struct FinishPlan {
 /// Durable [[Scheduler]] over the Host database.
 pub layer Scheduler.Sqlite(db_path: str): Scheduler needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     fn approve(mission_id: str, request: BuildRequest) -> Accepted fails { Error } {
-        store_approve(db_path, mission_id, request, .None) catch {
+        store_approve(db_path, mission_id, request, .None, .None) catch {
             Error.InvalidRequest => fail .InvalidRequest,
             Error.UnknownMission => fail .UnknownMission,
             Error.StaleRevision => fail .StaleRevision,
@@ -257,7 +257,7 @@ pub layer Scheduler.Sqlite(db_path: str): Scheduler needs { std.sys.Fs, std.sys.
 
 // --- Approval ---------------------------------------------------------------
 
-priv fn store_approve(path: str, mission_id: str, request: BuildRequest, supplied: Option<Vec<ProjectBase>>) -> Accepted needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, Error } {
+priv fn store_approve(path: str, mission_id: str, request: BuildRequest, supplied: Option<Vec<ProjectBase>>, selections: Option<BuildSelections>) -> Accepted needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, Error } {
     if mission_id.is_empty() || !host_blood.missions.specify.valid_uuid(request.request_id) || request.revision == 0 {
         fail Error.InvalidRequest
     }
@@ -423,6 +423,17 @@ priv fn store_approve(path: str, mission_id: str, request: BuildRequest, supplie
                 bsqlite.OwnedVal.text(payload),
             ],
         )?
+        if selections is .Some(binding) {
+            let _ = tx.exec_params(
+                "INSERT INTO blood_build_agent_selections(build_id,worker_selection,verify_selection)
+                 VALUES(?,?,?)",
+                [
+                    bsqlite.OwnedVal.text(candidate_id.clone()),
+                    bsqlite.OwnedVal.text(std.json.encode(binding.worker)),
+                    bsqlite.OwnedVal.text(std.json.encode(binding.verify)),
+                ],
+            )?
+        }
         Accepted { graph: graph, replayed: false }
     })?
 }
@@ -2075,13 +2086,34 @@ priv fn optional_param(value: Option<str>) -> bsqlite.OwnedVal {
 }
 
 /// Admit production Builds using registered Git state, with replay before Git I/O.
+pub fn replay_registered(path: str, mission_id: str, request: BuildRequest) -> Option<Accepted> needs {
+    std.sys.Fs, std.sys.Random,
+} fails { Error } {
+    let accepted = store_approve(path, mission_id, request, .Some([]), .None) catch {
+        Error.PinChanged => return .None,
+        Error.InvalidRequest => fail .InvalidRequest,
+        Error.UnknownMission => fail .UnknownMission,
+        Error.StaleRevision => fail .StaleRevision,
+        Error.RequestIdConflict => fail .RequestIdConflict,
+        Error.BuildExists => fail .BuildExists,
+        _ => fail .StoreUnavailable,
+    }
+    .Some(accepted)
+}
+
 pub fn approve_registered(path: str, mission_id: str, request: BuildRequest) -> Accepted needs {
     host_blood.projects.Store, host_blood.projects.onboarding.Review, std.sys.Fs, std.sys.Random,
 } fails { Error } {
-    return store_approve(path, mission_id, request, .Some([])) catch {
+    approve_registered_with_selections(path, mission_id, request, .None)?
+}
+
+pub fn approve_registered_with_selections(path: str, mission_id: str, request: BuildRequest, selections: Option<BuildSelections>) -> Accepted needs {
+    host_blood.projects.Store, host_blood.projects.onboarding.Review, std.sys.Fs, std.sys.Random,
+} fails { Error } {
+    return store_approve(path, mission_id, request, .Some([]), .None) catch {
         Error.PinChanged => {
             let pins = registered_pins(path, mission_id)?
-            store_approve(path, mission_id, request, .Some(pins)) catch {
+            store_approve(path, mission_id, request, .Some(pins), selections) catch {
                 Error.InvalidRequest => fail .InvalidRequest,
                 Error.PinChanged => fail .PinChanged,
                 Error.StaleRevision => fail .StaleRevision,

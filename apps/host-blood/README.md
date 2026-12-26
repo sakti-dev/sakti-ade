@@ -300,6 +300,26 @@ nix develop -c env PYTHONDONTWRITEBYTECODE=1 python3 apps/host-blood/tests/plan_
   apps/host-blood/target/libhost_blood.so
 ```
 
+## Agent configuration
+
+The Iroh agent settings routes expose the Host catalog, role readiness,
+saved profiles, and model and role preferences. Profile configuration is
+resolved when new work is accepted. Plan and Specify save their effective
+selection on the turn. The canonical Build saves the Worker and Verify
+selections with its approved graph, so retry and resume can use the same
+model after a settings change or Host restart.
+
+The managed Vibe ACP adapter is the executable provider for this flow.
+The agent catalog reports executable readiness without authenticating.
+Use the local fake ACP scenario to verify model selection and delivery
+without provider credentials:
+
+```sh
+nix develop -c env PYTHONDONTWRITEBYTECODE=1 python3 apps/host-blood/tests/plan_to_delivery.py \
+  --agent-configuration target/debug/sakti-host target/debug/sakti-iroh-spike \
+  apps/host-blood/target/libhost_blood.so
+```
+
 ## Packaged local Host
 
 `nix build .#sakti-host-blood` builds the launcher, Iroh probe, Blood

@@ -74,6 +74,10 @@ bridge tracks the transport request IDs independently.
 - **Iroh or FFI** — run the probe's health and unknown-request smoke.
   For manual requests, use the current endpoint ID and address from a
   standalone Host. See the README's separate-process example.
+- **Reads pass and writes return `invalid_request`** — compare a failing
+  request's full Iroh envelope with the input to the focused wire test.
+  The dispatcher receives `method`, `path`, and a nested `body`.
+  Test that framing as well as the domain body.
 - **Transient `stream_unavailable`** — reconnect from the last event
   sequence you consumed, with a bounded retry. Keep assertions for
   strictly increasing sequences and the expected terminal event.

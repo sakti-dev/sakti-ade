@@ -1,0 +1,192 @@
+namespace host_blood.agents
+
+@derive(Copy, Eq)
+pub enum ConfigError {
+    InvalidRequest,
+    RequestTooLarge,
+    RequestIdConflict,
+    StaleRevision,
+    UnknownAgent,
+    AgentUnavailable,
+    UnsupportedConfiguration,
+    ProfileMismatch,
+    ProfileLimitReached,
+    RevisionExhausted,
+    StoreUnavailable,
+}
+
+@derive(Copy, Eq)
+pub enum AgentRole {
+    Plan,
+    Specify,
+    Worker,
+    Verify,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Availability {
+    Available,
+    Unavailable,
+    Unsupported,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum RoleReadiness {
+    AuthenticationUnverified,
+    AuthenticationRequired,
+    RuntimeUnavailable,
+    AdapterIncompatible,
+    PolicyUnsupported,
+    SelectionUnavailable,
+}
+
+@derive(std.Json)
+pub struct AgentModel {
+    pub model_id: str,
+    pub name: str,
+}
+
+@derive(std.Json)
+pub struct AgentOption {
+    pub option_id: str,
+    pub name: str,
+    pub values: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct AgentDescriptor {
+    pub agent_id: str,
+    pub name: str,
+    pub availability: Availability,
+    pub models: Vec<AgentModel>,
+    pub options: Vec<AgentOption>,
+}
+
+@derive(std.Json)
+pub struct AgentCatalog {
+    pub agents: Vec<AgentDescriptor>,
+}
+
+@derive(std.Json)
+pub struct RoleCapability {
+    pub agent_id: str,
+    pub plan: RoleReadiness,
+    pub verify: RoleReadiness,
+}
+
+@derive(std.Json)
+pub struct RoleCapabilities {
+    pub agents: Vec<RoleCapability>,
+}
+
+@derive(std.Json)
+pub struct AgentProfile {
+    pub profile_id: str,
+    pub name: str,
+    pub selection: Configuration,
+}
+
+@derive(std.Json)
+pub struct AgentProfiles {
+    pub profiles: Vec<AgentProfile>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CreateAgentProfile {
+    pub request_id: str,
+    pub name: str,
+    pub selection: Configuration,
+}
+
+pub struct ProfileAccepted {
+    pub profile: AgentProfile,
+    pub replayed: bool,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ModelPreferences {
+    pub revision: u64 = 0,
+    pub hidden: Vec<str> = [],
+    pub favorites: Vec<str> = [],
+    pub order: Vec<str> = [],
+    pub custom: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct AgentPreference {
+    pub agent_id: str,
+    pub pinned: bool,
+    pub explicit_selections: u64,
+}
+
+@derive(std.Json)
+pub struct AgentPreferences {
+    pub revision: u64,
+    pub default_selection: Option<Selection> = .None,
+    pub plan_selection: Option<Selection> = .None,
+    pub verify_selection: Option<Selection> = .None,
+    pub agents: Vec<AgentPreference> = [],
+    @std.Json(omit_empty)
+    pub disabled_agent_ids: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RuntimeEnablement {
+    pub agent_id: str,
+    pub enabled: bool,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum RoleSelectionUpdate {
+    Preserve,
+    Clear,
+    Set(Selection),
+}
+
+@derive(std.Json)
+pub struct PreferenceUpdate {
+    pub request_id: str,
+    pub expected_revision: u64,
+    pub default_selection: Option<Selection>,
+    pub pinned_agent_ids: Vec<str>,
+    pub runtime_enablement: Option<RuntimeEnablement> = .None,
+    pub plan_selection: RoleSelectionUpdate = .Preserve,
+    pub verify_selection: RoleSelectionUpdate = .Preserve,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RecordAgentSelection {
+    pub request_id: str,
+    pub selection: Selection,
+}
+
+pub service Catalog {
+    fn list() -> AgentCatalog fails { ConfigError }
+    fn capabilities() -> RoleCapabilities fails { ConfigError }
+    fn validate(configuration: Configuration, custom_models: Vec<str>, execution: bool) -> () fails { ConfigError }
+}
+
+pub service Profiles {
+    fn list() -> AgentProfiles fails { ConfigError }
+    fn find(profile_id: str) -> Option<AgentProfile> fails { ConfigError }
+    fn create(request: CreateAgentProfile) -> ProfileAccepted fails { ConfigError }
+    fn model_preferences(agent_id: str) -> ModelPreferences fails { ConfigError }
+    fn save_model_preferences(agent_id: str, request: ModelPreferences) -> ModelPreferences fails { ConfigError }
+}
+
+pub service Preferences {
+    fn read() -> AgentPreferences fails { ConfigError }
+    fn update(request: PreferenceUpdate) -> AgentPreferences fails { ConfigError }
+    fn record(request: RecordAgentSelection) -> AgentPreferences fails { ConfigError }
+}
+
+pub service Selections {
+    fn resolve(role: AgentRole, requested: Option<Selection>, fallback: Option<Selection>) -> Selection fails { ConfigError }
+}

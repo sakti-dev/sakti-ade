@@ -1,0 +1,21 @@
+namespace host_blood
+
+priv fn agent_config_request(route: IrohRoute, text: str) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    let path = std.sys.Env.var("SAKTI_BLOOD_PROJECT_DB") ?? return iroh_error(503, "store_unavailable")
+    let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
+    let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
+    provide {
+        host_blood.agents.Catalog.ManagedVibe(program, cwd),
+        host_blood.agents.Profiles.Sqlite(path),
+        host_blood.agents.Preferences.Sqlite(path),
+    } {
+        agent_config_wire(route.method, route.path, text) ?? iroh_error(404, "unknown_request")
+    }
+}
+
+priv fn agent_admission_error(error: host_blood.agents.ConfigError) -> str {
+    if error is .StoreUnavailable { return iroh_error(503, "store_unavailable") }
+    iroh_error(422, "agent_selection_unavailable")
+}

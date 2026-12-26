@@ -1,0 +1,247 @@
+namespace host_blood.agents
+
+/// The managed runtime ID used by the Blood Vibe adapter.
+priv const MANAGED_VIBE_ID: str = "vibe"
+
+/// Bounds mirrored from the Blood Vibe adapter and the Rust Host validation.
+priv const CATALOG_MAX_MODEL_BYTES: u64 = 256
+priv const CATALOG_MAX_OPTION_KEY_BYTES: u64 = 64
+priv const CATALOG_MAX_OPTION_BYTES: u64 = 256
+priv const CATALOG_MAX_OPTIONS: u64 = 8
+priv const CATALOG_MAX_CONFIG_OPTIONS: u64 = 32
+
+/// The agent ID grammar from Rust validation, adapted from the typed starter.
+pub fn valid_agent_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    let first = true
+    for scalar in id.chars() {
+        let lowercase = scalar >= 97 && scalar <= 122
+        if first && !lowercase { return false }
+        if !(lowercase || (scalar >= 48 && scalar <= 57) || scalar == 45) { return false }
+        first = false
+    }
+    true
+}
+
+/// A bounded, control-character-free token: a model id or an option value.
+priv fn catalog_valid_token(text: str, limit: u64) -> bool {
+    if text.trim().is_empty() { return false }
+    if text.len() > limit { return false }
+    for c in text.chars() {
+        if c < 0x20 { return false }
+        if c == 0x7f { return false }
+    }
+    true
+}
+
+/// The option names the managed runtime exposes through ACP `configOptions`.
+/// Keep this list aligned with `vibe.blood` so discovery accepts exactly what
+/// the configured adapter forwards.
+priv fn catalog_allowed_option_key(key: str) -> bool {
+    if key == "thinking" { return true }
+    if key == "reasoning" { return true }
+    if key == "reasoning_effort" { return true }
+    if key == "reasoning-effort" { return true }
+    if key == "thought_level" { return true }
+    if key == "thought-level" { return true }
+    if key == "thinking_level" { return true }
+    if key == "thinkingLevel" { return true }
+    false
+}
+
+/// A regular executable after following symbolic links, matching the Rust
+/// executable observation without launching anything.
+priv fn executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = std.path.resolve(path) ?? return false
+    let stat = std.sys.Fs.lstat(resolved) ?? return false
+    stat.kind is .File && (stat.mode & 0o111) != 0
+}
+
+/// Resolve the configured command: an absolute executable path, or a bare name
+/// found in an absolute PATH directory. Relative paths with a separator are not
+/// resolved against the process cwd.
+priv fn program_usable(program: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if program.is_empty() { return false }
+    if program.starts_with("/") { return executable_file(program) }
+    if program.contains("/") { return false }
+    let .Some(path) = std.sys.Env.var("PATH") else { return false }
+    let dirs = std.path.split_paths(path)
+    for dir in dirs {
+        if std.path.is_abs(dir) && executable_file(std.path.join(dir, program)) {
+            return true
+        }
+    }
+    false
+}
+
+/// A configured working directory exists and names a directory.
+priv fn working_directory_usable(cwd: str) -> bool needs { std.sys.Fs } {
+    if cwd.trim().is_empty() { return false }
+    let resolved = std.path.resolve(cwd) ?? return false
+    let stat = std.sys.Fs.lstat(resolved) ?? return false
+    stat.kind is .Dir
+}
+
+priv fn runtime_available(program: str, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    program_usable(program) && working_directory_usable(cwd)
+}
+
+priv fn unsupported_descriptor(agent_id: str, name: str) -> AgentDescriptor {
+    AgentDescriptor {
+        agent_id: agent_id.clone(),
+        name: name.clone(),
+        availability: .Unsupported,
+        models: [],
+        options: [],
+    }
+}
+
+/// Stable catalog order follows the frozen Rust registry baseline, with the
+/// Blood managed Vibe entry in the position of its reference provider.
+priv fn catalog_descriptors(program: str, cwd: str) -> Vec<AgentDescriptor> needs {
+    std.sys.Fs, std.sys.Env
+} {
+    let availability = if runtime_available(program, cwd) { Availability.Available } else { Availability.Unavailable }
+    let agents: Vec<AgentDescriptor> = [
+        unsupported_descriptor("antigravity", "Google Antigravity"),
+        unsupported_descriptor("codex", "Codex"),
+        AgentDescriptor {
+            agent_id: MANAGED_VIBE_ID.clone(),
+            name: "Mistral Vibe".clone(),
+            availability,
+            models: [],
+            options: [],
+        },
+        unsupported_descriptor("pi", "pi ACP"),
+    ]
+    agents
+}
+
+priv fn descriptor_for(agents: Vec<AgentDescriptor>, agent_id: str) -> Option<AgentDescriptor> {
+    for agent in agents {
+        if agent.agent_id == agent_id {
+            return .Some(agent.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_custom_model(custom_models: Vec<str>, model: str) -> bool {
+    for candidate in custom_models {
+        if candidate == model { return true }
+    }
+    false
+}
+
+priv fn validate_configuration(
+    configuration: Configuration,
+    custom_models: Vec<str>,
+    execution: bool,
+    program: str,
+    cwd: str,
+) -> () needs { std.sys.Fs, std.sys.Env } fails { ConfigError } {
+    if !valid_agent_id(configuration.agent_id) { fail .InvalidRequest }
+
+    // Length checks precede semantic checks, matching Rust validation.
+    if configuration.model is .Some(model) {
+        if model.len() > CATALOG_MAX_MODEL_BYTES { fail .RequestTooLarge }
+    }
+    for key in configuration.options.keys_view() {
+        if key.len() > CATALOG_MAX_OPTION_KEY_BYTES { fail .RequestTooLarge }
+        let .Some(value) = configuration.options.get_view(key) else { fail .InvalidRequest }
+        if value.len() > CATALOG_MAX_OPTION_BYTES { fail .RequestTooLarge }
+    }
+
+    if configuration.options.len() > CATALOG_MAX_CONFIG_OPTIONS { fail .InvalidRequest }
+    if configuration.model is .Some(model) {
+        if !catalog_valid_token(model, CATALOG_MAX_MODEL_BYTES) { fail .InvalidRequest }
+    }
+    for key in configuration.options.keys_view() {
+        if !catalog_valid_token(key, CATALOG_MAX_OPTION_KEY_BYTES) { fail .InvalidRequest }
+        let .Some(value) = configuration.options.get_view(key) else { fail .InvalidRequest }
+        if !catalog_valid_token(value, CATALOG_MAX_OPTION_BYTES) { fail .InvalidRequest }
+    }
+
+    let agents = catalog_descriptors(program, cwd)
+    let .Some(agent) = descriptor_for(agents, configuration.agent_id) else {
+        fail .UnknownAgent
+    }
+    if agent.availability is .Unsupported { fail .UnsupportedConfiguration }
+
+    // The static Vibe descriptor has no model list, like an unobserved Rust
+    // descriptor. The adapter confirms a well-formed model over ACP; callers
+    // supply saved custom model IDs for membership checking.
+    if configuration.model is .Some(model) {
+        let advertised = false
+        for known in agent.models {
+            if known.model_id == model { advertised = true }
+        }
+        if !advertised && !is_custom_model(custom_models, model) {
+            fail .UnsupportedConfiguration
+        }
+    }
+
+    if agent.agent_id == MANAGED_VIBE_ID && configuration.options.len() > CATALOG_MAX_OPTIONS {
+        fail .UnsupportedConfiguration
+    }
+    for key in configuration.options.keys_view() {
+        if agent.agent_id == MANAGED_VIBE_ID {
+            if !catalog_allowed_option_key(key) { fail .UnsupportedConfiguration }
+        } else {
+            let known = false
+            for option in agent.options {
+                if option.option_id == key { known = true }
+            }
+            if !known { fail .UnsupportedConfiguration }
+        }
+    }
+
+    if execution && !runtime_available(program, cwd) { fail .AgentUnavailable }
+}
+
+/// Credential-free discovery for the configured managed Vibe runtime.
+///
+/// Known reference providers without a Blood adapter are reported as
+/// unsupported. Availability is decided only from the configured executable and
+/// working directory; authentication is checked when a run starts.
+pub layer Catalog.ManagedVibe(program: str, cwd: str): Catalog needs { std.sys.Fs, std.sys.Env } {
+    fn list() -> AgentCatalog fails { ConfigError } {
+        AgentCatalog { agents: catalog_descriptors(program, cwd) }
+    }
+
+    fn capabilities() -> RoleCapabilities fails { ConfigError } {
+        let available = runtime_available(program, cwd)
+        let managed = if available {
+            RoleReadiness.AuthenticationUnverified
+        } else {
+            RoleReadiness.RuntimeUnavailable
+        }
+        let capabilities: Vec<RoleCapability> = [
+            RoleCapability {
+                agent_id: "antigravity".clone(),
+                plan: .PolicyUnsupported,
+                verify: .PolicyUnsupported,
+            },
+            RoleCapability {
+                agent_id: "codex".clone(),
+                plan: .PolicyUnsupported,
+                verify: .PolicyUnsupported,
+            },
+            RoleCapability {
+                agent_id: MANAGED_VIBE_ID,
+                plan: managed,
+                verify: managed,
+            },
+            RoleCapability {
+                agent_id: "pi".clone(),
+                plan: .PolicyUnsupported,
+                verify: .PolicyUnsupported,
+            },
+        ]
+        RoleCapabilities { agents: capabilities }
+    }
+
+    fn validate(configuration: Configuration, custom_models: Vec<str>, execution: bool) -> () fails { ConfigError } {
+        validate_configuration(configuration, custom_models, execution, program, cwd)?
+    }
+}

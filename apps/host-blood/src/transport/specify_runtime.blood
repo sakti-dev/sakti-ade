@@ -31,7 +31,32 @@ priv fn specify_request(route: IrohRoute, text: str) -> str needs { std.sys.Env,
                     request_id: input.body.request_id.clone(), build_id: build_id.clone(), text: input.body.text.clone(),
                 })
             }
-            return specify_turn_wire(route.method, route.path, std.json.encode(input.body))
+            let mission = specify_mission_id(route.path, "turns") ?? return iroh_error(404, "unknown_request")
+            if input.body.text.len() > SPECIFY_TEXT_LIMIT { return iroh_error(413, "request_too_large") }
+            let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
+            let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
+            provide {
+                host_blood.agents.Catalog.ManagedVibe(program, cwd),
+                host_blood.agents.Profiles.Sqlite(path), host_blood.agents.Preferences.Sqlite(path),
+                host_blood.agents.Selections.Live,
+            } {
+                let accepted = host_blood.missions.specify.accept_configured(path, mission, host_blood.missions.specify.TurnRequest {
+                    request_id: input.body.request_id.clone(), text: input.body.text.clone(), selection: input.body.selection.clone(),
+                }, .Some(host_blood.agents.managed_default())) catch {
+                    host_blood.missions.specify.StoreError.InvalidRequest => return iroh_error(400, "invalid_request"),
+                    host_blood.missions.specify.StoreError.UnknownMission => return iroh_error(404, "unknown_mission"),
+                    host_blood.missions.specify.StoreError.RequestIdConflict => return iroh_error(409, "request_id_conflict"),
+                    host_blood.missions.specify.StoreError.StaleRevision => return iroh_error(409, "stale_revision"),
+                    host_blood.missions.specify.StoreError.WrongPhase => return iroh_error(409, "wrong_phase"),
+                    host_blood.missions.specify.StoreError.Busy => return iroh_error(409, "turn_in_progress"),
+                    host_blood.agents.ConfigError.AgentUnavailable | host_blood.agents.ConfigError.ProfileMismatch
+                    | host_blood.agents.ConfigError.UnknownAgent | host_blood.agents.ConfigError.InvalidRequest
+                    | host_blood.agents.ConfigError.UnsupportedConfiguration => return iroh_error(422, "agent_selection_unavailable"),
+                    _ => return iroh_error(503, "store_unavailable"),
+                }
+                let turn = specify_wire_turn(host_blood.missions.specify.public_turn(accepted.turn))
+                return iroh_reply(if accepted.replayed { 200 } else { 202 }, turn)
+            }
         }
         let input = std.json.decode<SpecifyApprovalEnvelope>(text) ?? return iroh_error(400, "invalid_request")
         specify_approval_wire(route.method, route.path, std.json.encode(input.body))
