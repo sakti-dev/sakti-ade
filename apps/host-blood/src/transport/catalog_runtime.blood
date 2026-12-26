@@ -1,0 +1,50 @@
+namespace host_blood
+
+extern service CatalogCacheBridge {
+    fn lock() -> () = "sakti_skill_catalog_cache_lock"
+    fn unlock() -> () = "sakti_skill_catalog_cache_unlock"
+    fn read(mut output: [u8]) -> u32 = "sakti_skill_catalog_cache_read"
+    fn write(input: [u8]) -> () = "sakti_skill_catalog_cache_write"
+}
+
+@derive(std.Json)
+priv struct CatalogCache {
+    pub loaded: bool = false,
+    pub token: Option<str> = .None,
+    pub retry_at: Option<u64> = .None,
+}
+
+priv fn catalog_cache_read() -> CatalogCache needs { CatalogCacheBridge } {
+    let bytes: Vec<u8> = Vec.filled(1024u64, 0u8)
+    let count = CatalogCacheBridge.read(mut bytes).to_u64()
+    if count == 0u64 || count > bytes.len() { return CatalogCache {} }
+    let text = std.text.from_utf8_slice(bytes[0..count]) ?? return CatalogCache {}
+    std.json.decode<CatalogCache>(text) ?? CatalogCache {}
+}
+
+/// Only catalog operations use this process-private serialized state.
+priv fn catalog_dispatch(request: [u8]) -> Option<str> needs {
+    CatalogCacheBridge, std.sys.Process, std.sys.Clock,
+} {
+    let text = std.text.from_utf8_slice(request) ?? return .None
+    let route = std.json.decode<IrohRoute>(text) ?? return .None
+    if !route.path.starts_with("/v1/skills/catalog") { return .None }
+
+    CatalogCacheBridge.lock()
+    defer CatalogCacheBridge.unlock()
+    let saved = catalog_cache_read()
+    let state = Shared.new_mutex(host_blood.skills.CatalogInstallation {
+        loaded: saved.loaded, token: saved.token.clone(), retry_at: saved.retry_at,
+    })
+    defer Shared.release_mutex(move state)
+    let response = provide {
+        host_blood.skills.Catalog.Live(state),
+        host_blood.skills.CatalogHttp.Curl,
+        host_blood.skills.CatalogSecrets.SecretTool,
+    } { catalog_route(route) }
+    let updated = Shared.with_mutex(state) { mut current =>
+        CatalogCache { loaded: current.loaded, token: current.token.clone(), retry_at: current.retry_at }
+    }
+    CatalogCacheBridge.write(std.bytes.of_str(std.json.encode(updated)))
+    response
+}

@@ -1211,3 +1211,10 @@ in-place starter. The parent owns the integrated E2E.
   over Iroh, covering exact replay, historical evidence and explicit clearing.
   The canonical Rust editor request and Leader worktree capture are assigned
   in the [editor contract brief](briefs/parallel-host-parity/specification-editor-contract.md).
+- Skills Catalog now serves list, query, source index and source detail over
+  Iroh. The transport uses curl for one HTTPS exchange and passes the bearer
+  header over stdin. `blood check`, all eight focused tests and
+  `skills_catalog.py` passed with disposable upstream and secret-store
+  commands. This covered enrollment, rate limits, restart and token refresh.
+  The packaged wrapper includes curl and libsecret. Live upstream acceptance
+  and the Project skill inventory remain open.

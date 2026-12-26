@@ -1,0 +1,383 @@
+namespace host_blood.skills
+
+/// The hosted catalog's response ceiling, matching the Rust Host's 512 KiB JSON bound.
+pub const CATALOG_MAX_BODY: u64 = 524_288
+
+pub enum CatalogTarget {
+    Skills,
+    Sources,
+    Repository { owner: str, repo: str },
+}
+
+pub struct CatalogRequest {
+    pub target: CatalogTarget,
+    pub page: u16,
+    pub query: Option<str>,
+}
+
+/// Validate and normalize the public request before the catalog does any I/O.
+pub fn catalog_request(move target: CatalogTarget, page: u16, query: Option<str>) -> Option<CatalogRequest> {
+    if page > 3999u16 { return .None }
+    match target {
+        .Skills => if page != 0u16 && query is .Some(_) { return .None },
+        .Sources => (),
+        .Repository { owner, repo } => {
+            if query is .Some(_) || !valid_repository(owner.clone(), repo.clone()) { return .None }
+        },
+    }
+    let normalized: Option<str> = match query {
+        .Some(value) => {
+            let cleaned = value.trim()
+            if cleaned.len() < 2u64 || cleaned.len() > 128u64 { return .None }
+            .Some(cleaned.clone())
+        },
+        .None => .None,
+    }
+    .Some(CatalogRequest { target: move target, page, query: normalized })
+}
+
+/// Backend errors that the wire layer maps to the Rust catalog's public replies.
+@derive(Copy, Eq)
+pub enum CatalogError {
+    Unavailable,
+    RateLimited { retry_after: u32 },
+}
+
+/// A successful upstream response body, kept as raw JSON so the wire can pass it through.
+pub struct CatalogReply {
+    pub body: str,
+}
+
+/// Catalog read seam. Requests are validated by [[catalog_request]] before this is called.
+pub service Catalog {
+    fn get(request: CatalogRequest) -> CatalogReply fails { CatalogError }
+}
+
+/// Process-private installation state mirroring the Rust Catalog cache: the secret-store token
+/// is loaded once, and failed enrollment delays another attempt for 60 seconds.
+pub struct CatalogInstallation {
+    pub loaded: bool = false,
+    pub token: Option<str> = .None,
+    pub retry_at: Option<u64> = .None,
+}
+
+pub fn catalog_installation_state() -> Shared<Mutex<CatalogInstallation>> {
+    Shared.new_mutex(CatalogInstallation {})
+}
+
+/// Credential storage seam for the catalog installation token. Origin and attributes remain
+/// internal to the production layer.
+pub service CatalogSecrets {
+    fn lookup() -> Option<str>
+    fn save(token: str) -> ()
+    fn clear() -> ()
+}
+
+/// One single-hop HTTPS exchange for the catalog backend. The established TLS transport owns
+/// socket, certificate, header, and Authorization serialization; it never follows redirects, so
+/// the bearer token cannot be forwarded to another hop. Response bodies are UTF-8 and are
+/// rechecked against [[CatalogHttpRequest.max_body]] by the catalog backend.
+pub struct CatalogHttpRequest {
+    pub method: str,
+    pub url: str,
+    pub bearer: Option<str>,
+    pub timeout_ms: u64,
+    pub max_body: u64,
+}
+
+pub struct CatalogHttpResponse {
+    pub status: u16,
+    pub retry_after: Option<str>,
+    pub body: str,
+}
+
+@derive(Copy, Eq)
+pub enum CatalogHttpError {
+    Unavailable,
+}
+
+/// Injected HTTP transport seam. Production wiring lives outside this package's Blood code.
+pub service CatalogHttp {
+    fn send(request: CatalogHttpRequest) -> CatalogHttpResponse fails { CatalogHttpError }
+}
+
+priv const CATALOG_ORIGIN: str = "https://sakti-skills-api.vercel.app"
+priv const CATALOG_ENROLLMENT_RETRY_NS: u64 = 60_000_000_000
+priv const CATALOG_TIMEOUT_MS: u64 = 18_000
+
+priv fn catalog_upstream_path(request: CatalogRequest) -> str {
+    match request.target {
+        .Skills => "/v1/skills",
+        .Sources => "/v1/skill-sources",
+        .Repository { owner, repo } => "/v1/skill-sources/${owner}/${repo}",
+    }
+}
+
+/// Build the fixed upstream URL for a validated request. Query values use form encoding,
+/// matching reqwest's query_pairs_mut.
+priv fn catalog_upstream_url(request: CatalogRequest) -> str {
+    let base = "${CATALOG_ORIGIN}${catalog_upstream_path(request.clone())}"
+    let url = ""
+    std.url.push_with_query(mut url, base, "page", "${request.page}")
+    match request.query {
+        .Some(query) => {
+            let with_query = ""
+            std.url.push_with_query(mut with_query, url, "q", query.clone())
+            url = with_query
+        },
+        .None => (),
+    }
+    url
+}
+
+priv fn catalog_token_valid(token: str) -> bool {
+    if !token.starts_with("sakti_install_") || token.len() != 57u64 {
+        return false
+    }
+    for index in 14..57u64 {
+        let byte = token.byte(index)
+        let alphanumeric = (byte >= 48u8 && byte <= 57u8)
+            || (byte >= 65u8 && byte <= 90u8)
+            || (byte >= 97u8 && byte <= 122u8)
+        if !alphanumeric && byte != 45u8 && byte != 95u8 {
+            return false
+        }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct CatalogEnrollment {
+    pub token: Option<str> = .None,
+}
+
+priv fn catalog_enrollment_token(text: str) -> Option<str> {
+    let parsed = std.json.decode<CatalogEnrollment>(text) ?? return .None
+    let .Some(token) = parsed.token else { return .None }
+    if !catalog_token_valid(token.clone()) { return .None }
+    .Some(token)
+}
+
+priv fn catalog_retry_after(raw: Option<str>) -> u32 {
+    match raw {
+        .Some(value) => {
+            std.num.parse_u32(value.clone()) catch {
+                std.Malformed { .. } => return 60u32,
+                std.Overflow { .. } => return 60u32,
+            }
+        },
+        .None => 60u32,
+    }
+}
+
+priv fn catalog_bounded_body(response: CatalogHttpResponse) -> Option<str> {
+    if response.body.len() > CATALOG_MAX_BODY {
+        return .None
+    }
+    .Some(response.body.clone())
+}
+
+/// Persist the catalog token in the Linux Secret Service when available; absence or failure
+/// leaves the token in memory for this Host lifetime.
+pub layer CatalogSecrets.SecretTool: CatalogSecrets needs { std.sys.Process } {
+    fn lookup() -> Option<str> {
+        let cmd = std.sys.command("secret-tool")
+        std.sys.arg(mut cmd, "lookup")
+        catalog_secret_attrs(mut cmd)
+        std.sys.timeout(mut cmd, 2_000_000_000)
+        let out = std.sys.run_bytes(cmd, 4096u64) ?? return .None
+        if out.timed_out || out.truncated || out.spawn.is_some() {
+            return .None
+        }
+        let ok = match out.status {
+            .Code { code } => code == 0u8,
+            _ => false,
+        }
+        if !ok {
+            return .None
+        }
+        let text = std.text.from_utf8_slice(out.stdout.view_of()) ?? return .None
+        let value = text.trim().clone()
+        if !catalog_token_valid(value.clone()) {
+            return .None
+        }
+        .Some(value)
+    }
+
+    fn save(token: str) -> () {
+        let cmd = std.sys.command("secret-tool")
+        std.sys.arg(mut cmd, "store")
+        std.sys.arg(mut cmd, "--label=Sakti Skills Catalog")
+        catalog_secret_attrs(mut cmd)
+        std.sys.timeout(mut cmd, 2_000_000_000)
+        let child = match try std.sys.spawn_stdin(cmd) {
+            .Ok(child) => child,
+            .Err(_) => return (),
+        }
+        let input = std.bytes.of_str(token.clone())
+        try {
+            std.sys.PipeChild.write_all(mut child, input.view_of())?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.PipeChild.abort(move child)
+                return ()
+            },
+        }
+        let output = try {
+            std.sys.PipeChild.close(move child)?
+        } catch {
+            std.sys.IoError { .. } => return (),
+        }
+        let _ = output
+        ()
+    }
+
+    fn clear() -> () {
+        let cmd = std.sys.command("secret-tool")
+        std.sys.arg(mut cmd, "clear")
+        catalog_secret_attrs(mut cmd)
+        std.sys.timeout(mut cmd, 2_000_000_000)
+        match try std.sys.run_bytes(cmd, 64u64) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        ()
+    }
+}
+
+priv fn catalog_secret_attrs(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "service")
+    std.sys.arg(mut cmd, "sakti-skills")
+    std.sys.arg(mut cmd, "origin")
+    std.sys.arg(mut cmd, CATALOG_ORIGIN)
+}
+
+priv enum CatalogTicket {
+    Ready { token: str },
+    Blocked,
+    Enroll,
+}
+
+/// Resolve the cached secret and retry reservation in one critical section so concurrent
+/// requests cannot both mint an installation token.
+priv fn catalog_ticket(state: view Shared<Mutex<CatalogInstallation>>) -> CatalogTicket needs {
+    CatalogSecrets, std.sys.Clock,
+} {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        if !st.loaded {
+            st.token = match CatalogSecrets.lookup() {
+                .Some(value) => if catalog_token_valid(value.clone()) { .Some(value) } else { .None },
+                .None => .None,
+            }
+            st.loaded = true
+        }
+        match st.token.clone() {
+            .Some(token) => CatalogTicket.Ready { token: token },
+            .None => {
+                let now = std.sys.Clock.now()
+                match st.retry_at {
+                    .Some(at) => if now < at {
+                        CatalogTicket.Blocked
+                    } else {
+                        st.retry_at = .Some(now + CATALOG_ENROLLMENT_RETRY_NS)
+                        CatalogTicket.Enroll
+                    },
+                    .None => {
+                        st.retry_at = .Some(now + CATALOG_ENROLLMENT_RETRY_NS)
+                        CatalogTicket.Enroll
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn catalog_token(state: view Shared<Mutex<CatalogInstallation>>) -> str needs {
+    CatalogHttp, CatalogSecrets, std.sys.Clock,
+} fails { CatalogError } {
+    match catalog_ticket(state) {
+        .Ready { token } => return token,
+        .Blocked => fail .Unavailable,
+        .Enroll => (),
+    }
+    let url = "${CATALOG_ORIGIN}/v1/installations"
+    let request = CatalogHttpRequest {
+        method: "POST",
+        url: url,
+        bearer: .None,
+        timeout_ms: CATALOG_TIMEOUT_MS,
+        max_body: CATALOG_MAX_BODY,
+    }
+    let response = match try CatalogHttp.send(request) {
+        .Ok(response) => response,
+        .Err(_) => fail .Unavailable,
+    }
+    if response.status == 429u16 {
+        fail .RateLimited { retry_after: catalog_retry_after(response.retry_after) }
+    }
+    if response.status != 201u16 {
+        fail .Unavailable
+    }
+    let .Some(text) = catalog_bounded_body(response) else {
+        fail .Unavailable
+    }
+    let token = catalog_enrollment_token(text) ?? fail .Unavailable
+    CatalogSecrets.save(token.clone())
+    std.sync.Shared.with_mutex(state) { mut st =>
+        st.token = .Some(token.clone())
+    }
+    token
+}
+
+/// Production catalog backend over the injected single-hop HTTPS transport, the secret store,
+/// and the Host's clock. The parent Host owns the process-lifetime installation state cell and
+/// the established TLS transport wiring; origin and credential handling stay internal here.
+pub layer Catalog.Live(state: view Shared<Mutex<CatalogInstallation>>): Catalog needs {
+    CatalogHttp, CatalogSecrets, std.sys.Clock,
+} {
+    fn get(request: CatalogRequest) -> CatalogReply fails { CatalogError } {
+        let url = catalog_upstream_url(request)
+        let token = catalog_token(state)?
+        let http_request = CatalogHttpRequest {
+            method: "GET",
+            url: url,
+            bearer: .Some(token.clone()),
+            timeout_ms: CATALOG_TIMEOUT_MS,
+            max_body: CATALOG_MAX_BODY,
+        }
+        let response = match try CatalogHttp.send(http_request) {
+            .Ok(response) => response,
+            .Err(_) => fail .Unavailable,
+        }
+        match response.status {
+            200u16 => {
+                let .Some(text) = catalog_bounded_body(response) else {
+                    fail .Unavailable
+                }
+                let _ = std.json.decode<std.json.Value>(text.clone()) ?? fail .Unavailable
+                CatalogReply { body: text }
+            },
+            429u16 => fail .RateLimited { retry_after: catalog_retry_after(response.retry_after) },
+            401u16 => {
+                let cleared = std.sync.Shared.with_mutex(state) { mut st =>
+                    let same = match st.token.clone() {
+                        .Some(current) => current == token,
+                        .None => false,
+                    }
+                    if same {
+                        st.token = .None
+                        st.retry_at = .None
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if cleared {
+                    CatalogSecrets.clear()
+                }
+                fail .Unavailable
+            },
+            _ => fail .Unavailable,
+        }
+    }
+}

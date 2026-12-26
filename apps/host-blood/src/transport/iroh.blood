@@ -130,10 +130,10 @@ priv fn iroh_dispatch(request: [u8]) -> str needs { std.sys.Env, std.sys.Fs, std
 pub fn iroh_request(request: [u8], mut output: [u8]) -> u32 {
     let response = provide {
         std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess,
-        std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc, host_blood.toolkits.scripts.ScriptBridge,
+        std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc, host_blood.toolkits.scripts.ScriptBridge, CatalogCacheBridge,
     } {
         codemode_approval_dispatch(request) ?? codemode_artifacts_dispatch(request)
-            ?? workspace_dispatch(request) ?? iroh_dispatch(request)
+            ?? workspace_dispatch(request) ?? catalog_dispatch(request) ?? iroh_dispatch(request)
     }
     write_response(response, mut output)
 }

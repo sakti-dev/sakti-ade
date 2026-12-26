@@ -1,0 +1,62 @@
+namespace host_blood.skills
+
+/// Use the Host's curl binary for a bounded, single-hop HTTPS exchange.
+/// Supply Authorization on stdin so it never appears in process arguments.
+pub layer CatalogHttp.Curl: CatalogHttp needs { std.sys.Process } {
+    fn send(request: CatalogHttpRequest) -> CatalogHttpResponse fails { CatalogHttpError } {
+        if !request.url.starts_with("${CATALOG_ORIGIN}/") { fail .Unavailable }
+        if request.method != "GET" && request.method != "POST" { fail .Unavailable }
+        if request.timeout_ms == 0u64 || request.timeout_ms > CATALOG_TIMEOUT_MS
+            || request.max_body > CATALOG_MAX_BODY { fail .Unavailable }
+        let input = match request.bearer {
+            .Some(token) => {
+                if !catalog_token_valid(token) { fail .Unavailable }
+                "Authorization: Bearer ${token}\n"
+            },
+            .None => "".clone(),
+        }
+        let cmd = std.sys.command("curl")
+        let seconds = (request.timeout_ms + 999u64) / 1_000u64
+        for arg in [
+            "--disable", "--silent", "--proto", "=https", "--max-time", "$seconds",
+            "--max-filesize", "${request.max_body}", "--request", request.method.clone(),
+            "--header", "@-", "--write-out", "\n%{response_code}\n%header{retry-after}\n.",
+            "--url", request.url.clone(),
+        ] {
+            std.sys.arg(mut cmd, arg)
+        }
+        std.sys.timeout(mut cmd, (seconds + 1u64) * 1_000_000_000u64)
+        let child = std.sys.spawn_stdin(cmd) catch { _ => fail .Unavailable }
+        let bytes = std.bytes.of_str(input)
+        std.sys.PipeChild.write_all(mut child, bytes.view_of()) catch {
+            _ => {
+                std.sys.PipeChild.abort(move child)
+                fail .Unavailable
+            },
+        }
+        let output = std.sys.PipeChild.close(move child) catch { _ => fail .Unavailable }
+        match output.status {
+            .Code { code } => if code != 0u8 { fail .Unavailable },
+            _ => fail .Unavailable,
+        }
+        catalog_curl_response(output.stdout, request.max_body)?
+    }
+}
+
+/// The three final lines are written by curl after the response body.
+priv fn catalog_curl_response(output: str, limit: u64) -> CatalogHttpResponse fails { CatalogHttpError } {
+    let lines = output.split("\n")
+    let count = lines.len()
+    if count < 4u64 || lines[count - 1u64] != "." { fail .Unavailable }
+    let code = lines[count - 3u64]
+    let value = lines[count - 2u64]
+    let status = std.num.parse_u16(code) catch { _ => fail .Unavailable }
+    if status < 100u16 || status > 599u16 { fail .Unavailable }
+    let body_end = output.len() - code.len() - value.len() - 4u64
+    if body_end > limit { fail .Unavailable }
+    CatalogHttpResponse {
+        status,
+        retry_after: if value.is_empty() { .None } else { .Some(value.clone()) },
+        body: output[0..body_end].clone(),
+    }
+}

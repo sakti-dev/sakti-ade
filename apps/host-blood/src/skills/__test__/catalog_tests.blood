@@ -1,0 +1,343 @@
+namespace host_blood.skills
+
+// Catalog validation and the production backend lifecycle over an injected fake HTTP transport
+// and fake secret store. No test makes an external request or touches the host keyring.
+
+priv const CAT_TOKEN_A: str = "sakti_install_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
+priv const CAT_TOKEN_B: str = "sakti_install_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFH"
+priv const CAT_ORIGIN: str = "https://sakti-skills-api.vercel.app"
+
+priv fn cat_none() -> std.json.Bad {
+    std.json.Bad { at: 0, field: .None, expected: "value", found: std.json.Token.Null }
+}
+
+priv struct CatSecretsState {
+    pub token: Option<str>,
+    pub lookups: u64,
+    pub saves: Vec<str>,
+    pub clears: u64,
+}
+
+priv fn cat_secrets(initial: Option<str>) -> std.sync.Shared<std.sync.Mutex<CatSecretsState>> {
+    std.sync.Shared.new_mutex(CatSecretsState {
+        token: initial.clone(),
+        lookups: 0u64,
+        saves: [],
+        clears: 0u64,
+    })
+}
+
+priv layer FakeCatalogSecrets(cell: view std.sync.Shared<std.sync.Mutex<CatSecretsState>>): CatalogSecrets {
+    fn lookup() -> Option<str> {
+        std.sync.Shared.with_mutex(cell) { mut st =>
+            st.lookups += 1
+            st.token.clone()
+        }
+    }
+
+    fn save(token: str) -> () {
+        std.sync.Shared.with_mutex(cell) { mut st =>
+            st.saves.push(token.clone())
+            st.token = .Some(token.clone())
+        }
+        ()
+    }
+
+    fn clear() -> () {
+        std.sync.Shared.with_mutex(cell) { mut st =>
+            st.clears += 1
+            st.token = .None
+        }
+        ()
+    }
+}
+
+priv struct CatHttpReply {
+    pub fail: bool,
+    pub status: u16,
+    pub retry_after: Option<str>,
+    pub body: str,
+}
+
+priv fn cat_reply(status: u16, body: str) -> CatHttpReply {
+    CatHttpReply { fail: false, status: status, retry_after: .None, body: body.clone() }
+}
+
+priv fn cat_reply_retry(status: u16, retry_after: str, body: str) -> CatHttpReply {
+    CatHttpReply { fail: false, status: status, retry_after: .Some(retry_after.clone()), body: body.clone() }
+}
+
+priv fn cat_reply_fail() -> CatHttpReply {
+    CatHttpReply { fail: true, status: 0u16, retry_after: .None, body: "" }
+}
+
+priv struct CatHttpCall {
+    pub method: str,
+    pub url: str,
+    pub bearer: Option<str>,
+    pub timeout_ms: u64,
+    pub max_body: u64,
+}
+
+priv struct CatHttpState {
+    pub replies: Vec<CatHttpReply>,
+    pub next: u64,
+    pub calls: u64,
+    pub requests: Vec<CatHttpCall>,
+}
+
+priv fn cat_http_state() -> std.sync.Shared<std.sync.Mutex<CatHttpState>> {
+    std.sync.Shared.new_mutex(CatHttpState {
+        replies: [],
+        next: 0u64,
+        calls: 0u64,
+        requests: [],
+    })
+}
+
+priv fn cat_http_script(cell: view std.sync.Shared<std.sync.Mutex<CatHttpState>>, replies: Vec<CatHttpReply>) {
+    std.sync.Shared.with_mutex(cell) { mut st =>
+        st.replies = replies.clone()
+        st.next = 0u64
+    }
+    ()
+}
+
+priv layer FakeCatalogHttp(cell: view std.sync.Shared<std.sync.Mutex<CatHttpState>>): CatalogHttp {
+    fn send(request: CatalogHttpRequest) -> CatalogHttpResponse fails { CatalogHttpError } {
+        let call = CatHttpCall {
+            method: request.method.clone(),
+            url: request.url.clone(),
+            bearer: request.bearer.clone(),
+            timeout_ms: request.timeout_ms,
+            max_body: request.max_body,
+        }
+        let reply = std.sync.Shared.with_mutex(cell) { mut st =>
+            st.calls += 1
+            st.requests.push(call)
+            if st.next >= st.replies.len() {
+                CatHttpReply { fail: true, status: 0u16, retry_after: .None, body: "" }
+            } else {
+                let chosen = st.replies[st.next].clone()
+                st.next += 1
+                chosen
+            }
+        }
+        if reply.fail {
+            fail .Unavailable
+        }
+        CatalogHttpResponse {
+            status: reply.status,
+            retry_after: reply.retry_after.clone(),
+            body: reply.body.clone(),
+        }
+    }
+}
+
+priv fn cat_failure(request: CatalogRequest) -> str needs { host_blood.skills.Catalog } {
+    match try Catalog.get(request) {
+        .Ok(_) => "ok",
+        .Err(.Unavailable) => "unavailable",
+        .Err(.RateLimited { retry_after }) => "limited:${retry_after}",
+    }
+}
+
+test "catalog request keeps Rust pagination, search and repository constraints" {
+    assert catalog_request(.Skills, 0, .None) is .Some(_)
+    assert catalog_request(.Skills, 3999, .None) is .Some(_)
+    assert catalog_request(.Skills, 4000, .None) is .None
+    assert catalog_request(.Skills, 1, .None) is .Some(_)
+    assert catalog_request(.Skills, 1, .Some("testing")) is .None
+    assert catalog_request(.Skills, 0, .Some("testing")) is .Some(_)
+    assert catalog_request(.Skills, 0, .Some(" a ")) is .None
+    assert catalog_request(.Skills, 0, .Some("a".repeat(129))) is .None
+    assert catalog_request(.Skills, 0, .Some("a".repeat(128))) is .Some(_)
+    let .Some(trimmed) = catalog_request(.Skills, 0, .Some("  testing  ")) else {
+        assert false
+        return
+    }
+    assert trimmed.query == .Some("testing")
+
+    assert catalog_request(.Sources, 3999, .Some("lint")) is .Some(_)
+    assert catalog_request(.Sources, 4000, .Some("lint")) is .None
+    assert catalog_request(.Sources, 2, .None) is .Some(_)
+
+    let .Some(repo) = catalog_request(.Repository { owner: "Owner", repo: "Repo" }, 3999, .None) else {
+        assert false
+        return
+    }
+    match repo.target {
+        .Repository { owner, repo: name } => {
+            assert owner == "Owner"
+            assert name == "Repo"
+        },
+        _ => assert false,
+    }
+    assert catalog_request(.Repository { owner: "bad_owner", repo: "repo" }, 0, .None) is .None
+    assert catalog_request(.Repository { owner: "owner", repo: ".git" }, 0, .None) is .None
+    assert catalog_request(.Repository { owner: "owner", repo: "repo" }, 0, .Some("q")) is .None
+}
+
+test "catalog backend uses the cached secret, fixed upstream routes, bearer auth and form query" {
+    let install = catalog_installation_state()
+    defer std.sync.Shared.release_mutex(move install)
+    let secrets = cat_secrets(.Some(CAT_TOKEN_A.clone()))
+    defer std.sync.Shared.release_mutex(move secrets)
+    let transport = cat_http_state()
+    defer std.sync.Shared.release_mutex(move transport)
+    provide { std.sys.Clock.Fixed, FakeCatalogSecrets(secrets), FakeCatalogHttp(transport), Catalog.Live(install) } {
+        cat_http_script(transport, [
+            cat_reply(200, "{\"skills\":[]}"),
+            cat_reply(200, "{\"sources\":[]}"),
+            cat_reply(200, "{\"source\":\"Owner/Repo\"}"),
+        ])
+        let .Some(skills_req) = catalog_request(.Skills, 0, .Some("testing skill")) else { assert false; return }
+        let first = Catalog.get(skills_req) ?? fail cat_none()
+        assert first.body == "{\"skills\":[]}"
+        let .Some(sources_req) = catalog_request(.Sources, 2, .None) else { assert false; return }
+        let second = Catalog.get(sources_req) ?? fail cat_none()
+        assert second.body == "{\"sources\":[]}"
+        let .Some(detail_req) = catalog_request(.Repository { owner: "Owner", repo: "Repo" }, 3999, .None) else { assert false; return }
+        let third = Catalog.get(detail_req) ?? fail cat_none()
+        assert third.body == "{\"source\":\"Owner/Repo\"}"
+
+        let calls = std.sync.Shared.with_mutex(transport) { state => state.requests.clone() }
+        assert calls.len() == 3u64
+        assert calls[0].method == "GET"
+        assert calls[0].url == "${CAT_ORIGIN}/v1/skills?page=0&q=testing+skill"
+        assert calls[0].bearer == .Some(CAT_TOKEN_A.clone())
+        assert calls[0].timeout_ms == 18_000u64
+        assert calls[0].max_body == CATALOG_MAX_BODY
+        assert calls[1].url == "${CAT_ORIGIN}/v1/skill-sources?page=2"
+        assert calls[2].url == "${CAT_ORIGIN}/v1/skill-sources/Owner/Repo?page=3999"
+    }
+    let lookups = std.sync.Shared.with_mutex(secrets) { state => state.lookups }
+    let saves = std.sync.Shared.with_mutex(secrets) { state => state.saves.len() }
+    assert lookups == 1u64
+    assert saves == 0u64
+}
+
+test "catalog backend enrolls once, saves the token and backs off for 60 seconds after failure" {
+    let install = catalog_installation_state()
+    defer std.sync.Shared.release_mutex(move install)
+    let secrets = cat_secrets(.None)
+    defer std.sync.Shared.release_mutex(move secrets)
+    let transport = cat_http_state()
+    defer std.sync.Shared.release_mutex(move transport)
+    provide { std.sys.Clock.Fixed, FakeCatalogSecrets(secrets), FakeCatalogHttp(transport), Catalog.Live(install) } {
+        cat_http_script(transport, [cat_reply_retry(429, "17", "")])
+        let .Some(request) = catalog_request(.Skills, 0, .None) else { assert false; return }
+        assert cat_failure(request.clone()) == "limited:17"
+        assert std.sync.Shared.with_mutex(install) { state => state.retry_at } == .Some(60_000_000_000u64)
+        assert std.sync.Shared.with_mutex(transport) { state => state.calls } == 1u64
+
+        // The reservation is already set, so another request during the window does not enroll.
+        assert cat_failure(request.clone()) == "unavailable"
+        assert std.sync.Shared.with_mutex(transport) { state => state.calls } == 1u64
+
+        // Simulate the retry deadline passing, then let enrollment and the catalog read succeed.
+        std.sync.Shared.with_mutex(install) { mut st =>
+            st.retry_at = .Some(0u64)
+        }
+        cat_http_script(transport, [
+            cat_reply(201, "{\"token\":\"${CAT_TOKEN_A}\"}".clone()),
+            cat_reply(200, "{\"skills\":[]}"),
+            cat_reply(200, "{\"skills\":[]}"),
+        ])
+        let reply = Catalog.get(request.clone()) ?? fail cat_none()
+        assert reply.body == "{\"skills\":[]}"
+        let calls = std.sync.Shared.with_mutex(transport) { state => state.requests.clone() }
+        assert calls.len() == 3u64
+        assert calls[0].method == "POST"
+        assert calls[0].url == "${CAT_ORIGIN}/v1/installations"
+        assert calls[0].bearer is .None
+        assert calls[1].method == "POST"
+        assert calls[1].url == "${CAT_ORIGIN}/v1/installations"
+        assert calls[2].method == "GET"
+        assert calls[2].url == "${CAT_ORIGIN}/v1/skills?page=0"
+        assert calls[2].bearer == .Some(CAT_TOKEN_A.clone())
+        let again = Catalog.get(request) ?? fail cat_none()
+        assert again.body == "{\"skills\":[]}"
+        assert std.sync.Shared.with_mutex(transport) { state => state.calls } == 4u64
+    }
+    let saves = std.sync.Shared.with_mutex(secrets) { state => state.saves.clone() }
+    assert saves.len() == 1u64
+    assert saves[0] == CAT_TOKEN_A
+    let final_token = std.sync.Shared.with_mutex(install) { state => state.token.clone() }
+    assert final_token == .Some(CAT_TOKEN_A.clone())
+}
+
+test "catalog backend clears unauthorized credentials, carries Retry-After and never follows redirects" {
+    let install = catalog_installation_state()
+    defer std.sync.Shared.release_mutex(move install)
+    let secrets = cat_secrets(.Some(CAT_TOKEN_A.clone()))
+    defer std.sync.Shared.release_mutex(move secrets)
+    let transport = cat_http_state()
+    defer std.sync.Shared.release_mutex(move transport)
+    provide { std.sys.Clock.Fixed, FakeCatalogSecrets(secrets), FakeCatalogHttp(transport), Catalog.Live(install) } {
+        cat_http_script(transport, [
+            cat_reply(401, "{\"code\":\"unauthorized\"}"),
+            cat_reply(201, "{\"token\":\"${CAT_TOKEN_B}\"}".clone()),
+            cat_reply(200, "{\"skills\":[{\"id\":\"one\"}]}"),
+        ])
+        let .Some(request) = catalog_request(.Skills, 0, .None) else { assert false; return }
+        assert cat_failure(request.clone()) == "unavailable"
+        assert std.sync.Shared.with_mutex(install) { state => state.token is .None }
+        assert std.sync.Shared.with_mutex(install) { state => state.retry_at is .None }
+        assert std.sync.Shared.with_mutex(secrets) { state => state.clears } == 1u64
+
+        let reply = Catalog.get(request.clone()) ?? fail cat_none()
+        assert reply.body == "{\"skills\":[{\"id\":\"one\"}]}"
+        let calls = std.sync.Shared.with_mutex(transport) { state => state.requests.clone() }
+        assert calls.len() == 3u64
+        assert calls[0].bearer == .Some(CAT_TOKEN_A.clone())
+        assert calls[1].method == "POST"
+        assert calls[1].bearer is .None
+        assert calls[2].bearer == .Some(CAT_TOKEN_B.clone())
+
+        // A 429 response and a missing Retry-After both map without clearing the token.
+        cat_http_script(transport, [cat_reply_retry(429, "9", "")])
+        assert cat_failure(request.clone()) == "limited:9"
+        cat_http_script(transport, [cat_reply(429, "")])
+        assert cat_failure(request.clone()) == "limited:60"
+        assert std.sync.Shared.with_mutex(secrets) { state => state.clears } == 1u64
+        assert std.sync.Shared.with_mutex(install) { state => state.token == .Some(CAT_TOKEN_B.clone()) }
+
+        // A redirect is returned as an ordinary status and is never followed by this backend.
+        cat_http_script(transport, [cat_reply(302, "")])
+        let before = std.sync.Shared.with_mutex(transport) { state => state.calls }
+        assert cat_failure(request) == "unavailable"
+        let after = std.sync.Shared.with_mutex(transport) { state => state.calls }
+        assert after == before + 1u64
+    }
+    let saves = std.sync.Shared.with_mutex(secrets) { state => state.saves.clone() }
+    assert saves.len() == 1u64
+    assert saves[0] == CAT_TOKEN_B
+    assert std.sync.Shared.with_mutex(secrets) { state => state.clears } == 1u64
+}
+
+test "catalog backend rejects transport failures, invalid JSON and oversized upstream bodies" {
+    let install = catalog_installation_state()
+    defer std.sync.Shared.release_mutex(move install)
+    let secrets = cat_secrets(.Some(CAT_TOKEN_A.clone()))
+    defer std.sync.Shared.release_mutex(move secrets)
+    let transport = cat_http_state()
+    defer std.sync.Shared.release_mutex(move transport)
+    provide { std.sys.Clock.Fixed, FakeCatalogSecrets(secrets), FakeCatalogHttp(transport), Catalog.Live(install) } {
+        let .Some(request) = catalog_request(.Skills, 0, .None) else { assert false; return }
+        cat_http_script(transport, [cat_reply_fail()])
+        assert cat_failure(request.clone()) == "unavailable"
+        cat_http_script(transport, [cat_reply(200, "not json")])
+        assert cat_failure(request.clone()) == "unavailable"
+
+        let oversized = "{\"x\":\""
+        oversized.push("a".repeat(524_288))
+        oversized.push("\"}")
+        cat_http_script(transport, [cat_reply(200, oversized)])
+        assert cat_failure(request) == "unavailable"
+    }
+    let saves = std.sync.Shared.with_mutex(secrets) { state => state.saves.len() }
+    let clears = std.sync.Shared.with_mutex(secrets) { state => state.clears }
+    assert saves == 0u64
+    assert clears == 0u64
+}

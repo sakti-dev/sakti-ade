@@ -1,0 +1,156 @@
+namespace host_blood
+
+// Catalog wire tests with an injected Catalog service: request validation happens before any
+// catalog call, successful JSON is passed through bounded and unchanged, and backend errors map to
+// the Rust Host's public status codes and bodies.
+
+@derive(Copy)
+priv enum CwMode {
+    Ok,
+    Unavailable,
+    Limited { retry_after: u32 },
+}
+
+priv struct CwState {
+    pub mode: CwMode,
+    pub body: str,
+    pub calls: u64,
+    pub last_target: str,
+    pub last_page: u16,
+    pub last_query: str,
+    pub last_query_set: bool,
+}
+
+priv fn cw_none() -> std.json.Bad {
+    std.json.Bad { at: 0, field: .None, expected: "reply", found: std.json.Token.Null }
+}
+
+priv fn cw_state(mode: CwMode, body: str) -> std.sync.Shared<std.sync.Mutex<CwState>> {
+    std.sync.Shared.new_mutex(CwState {
+        mode: mode,
+        body: body.clone(),
+        calls: 0u64,
+        last_target: "",
+        last_page: 0u16,
+        last_query: "",
+        last_query_set: false,
+    })
+}
+
+priv layer CwCatalog(cell: view std.sync.Shared<std.sync.Mutex<CwState>>): host_blood.skills.Catalog {
+    fn get(request: host_blood.skills.CatalogRequest) -> host_blood.skills.CatalogReply fails { host_blood.skills.CatalogError } {
+        let target = match request.target {
+            .Skills => "skills",
+            .Sources => "sources",
+            .Repository { owner, repo } => "repo:${owner}/${repo}",
+        }
+        let query_set = request.query is .Some(_)
+        let query = match request.query {
+            .Some(value) => value.clone(),
+            .None => "",
+        }
+        let (mode, body) = std.sync.Shared.with_mutex(cell) { mut st =>
+            st.calls += 1
+            st.last_target = target.clone()
+            st.last_page = request.page
+            st.last_query = query.clone()
+            st.last_query_set = query_set
+            (st.mode, st.body.clone())
+        }
+        match mode {
+            .Ok => host_blood.skills.CatalogReply { body: body },
+            .Unavailable => fail .Unavailable,
+            .Limited { retry_after } => fail .RateLimited { retry_after: retry_after },
+        }
+    }
+}
+
+test "catalog wire validates before calling the catalog and rejects malformed queries" {
+    let cell = cw_state(.Ok, "{\"skills\":[]}")
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { CwCatalog(cell) } {
+        let bad = [
+            "/v1/skills/catalog?page=4000",
+            "/v1/skills/catalog?page=-1",
+            "/v1/skills/catalog?page=65536",
+            "/v1/skills/catalog?page=1&q=testing",
+            "/v1/skills/catalog?page=0&q=a",
+            "/v1/skills/catalog?page=0&q=%20a%20",
+            "/v1/skills/catalog?page=0&q=%ZZ",
+            "/v1/skills/catalog?page=0&extra=1",
+            "/v1/skills/catalog?page=0&page=0",
+            "/v1/skills/catalog?page=0&q=a&q=bc",
+            "/v1/skills/catalog/sources?q=+a+",
+            "/v1/skills/catalog/sources?page=4000",
+            "/v1/skills/catalog/sources/owner/repo?q=hi",
+            "/v1/skills/catalog/sources/bad_owner/repo",
+            "/v1/skills/catalog/sources/owner/.git",
+            "/v1/skills/catalog/sources/owner/repo/extra",
+        ]
+        for path in bad {
+            if path == "/v1/skills/catalog/sources/owner/repo/extra" {
+                assert catalog_read("GET", path.clone()) is .None
+            } else {
+                assert catalog_read("GET", path.clone()) == .Some(iroh_error(400, "invalid_request"))
+            }
+        }
+        assert catalog_read("POST", "/v1/skills/catalog") == .Some(iroh_error(405, "method_not_allowed"))
+        assert catalog_read("POST", "/v1/skills/catalog/sources") == .Some(iroh_error(405, "method_not_allowed"))
+        assert catalog_read("POST", "/v1/skills/catalog/sources/owner/repo") == .Some(iroh_error(405, "method_not_allowed"))
+        assert catalog_read("GET", "/v1/projects") is .None
+        let calls = std.sync.Shared.with_mutex(cell) { state => state.calls }
+        assert calls == 0u64
+    }
+}
+
+test "catalog wire passes through bounded JSON and maps every route to its typed target" {
+    let body = "{ \"skills\" : [ ] }"
+    let cell = cw_state(.Ok, body.clone())
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { CwCatalog(cell) } {
+        let skills = catalog_read("GET", "/v1/skills/catalog?page=0&q=%20testing%20") ?? fail cw_none()
+        assert skills == "{\"status\":200,\"body\":${body}}"
+        assert std.sync.Shared.with_mutex(cell) { state => (state.last_target.clone(), state.last_page, state.last_query.clone(), state.last_query_set) } == ("skills", 0u16, "testing", true)
+
+        let sources = catalog_read("GET", "/v1/skills/catalog/sources?page=2&q=two+words") ?? fail cw_none()
+        assert sources == "{\"status\":200,\"body\":${body}}"
+        assert std.sync.Shared.with_mutex(cell) { state => (state.last_target.clone(), state.last_page, state.last_query.clone(), state.last_query_set) } == ("sources", 2u16, "two words", true)
+
+        let sources_plain = catalog_read("GET", "/v1/skills/catalog/sources?page=3") ?? fail cw_none()
+        assert sources_plain == "{\"status\":200,\"body\":${body}}"
+        assert std.sync.Shared.with_mutex(cell) { state => (state.last_target.clone(), state.last_page, state.last_query.clone(), state.last_query_set) } == ("sources", 3u16, "", false)
+
+        let detail = catalog_read("GET", "/v1/skills/catalog/sources/Owner/Repo?page=3999") ?? fail cw_none()
+        assert detail == "{\"status\":200,\"body\":${body}}"
+        assert std.sync.Shared.with_mutex(cell) { state => (state.last_target.clone(), state.last_page, state.last_query.clone(), state.last_query_set) } == ("repo:Owner/Repo", 3999u16, "", false)
+    }
+}
+
+test "catalog wire maps unavailable, rate-limited, invalid JSON and oversized replies" {
+    let unavailable_cell = cw_state(.Unavailable, "")
+    defer std.sync.Shared.release_mutex(move unavailable_cell)
+    provide { CwCatalog(unavailable_cell) } {
+        assert catalog_read("GET", "/v1/skills/catalog?page=0") == .Some(iroh_error(503, "catalog_unavailable"))
+    }
+
+    let limited_cell = cw_state(.Limited { retry_after: 17u32 }, "")
+    defer std.sync.Shared.release_mutex(move limited_cell)
+    provide { CwCatalog(limited_cell) } {
+        assert catalog_read("GET", "/v1/skills/catalog/sources?page=1") == .Some("{\"status\":429,\"body\":{\"code\":\"catalog_rate_limited\",\"retryAfterSeconds\":17}}")
+    }
+
+    let invalid_cell = cw_state(.Ok, "not json")
+    defer std.sync.Shared.release_mutex(move invalid_cell)
+    provide { CwCatalog(invalid_cell) } {
+        assert catalog_read("GET", "/v1/skills/catalog?page=0") == .Some(iroh_error(503, "catalog_unavailable"))
+    }
+
+    let oversized = "{\"x\":\""
+    oversized.push("a".repeat(524_288))
+    oversized.push("\"}")
+    let large_cell = cw_state(.Ok, oversized)
+    defer std.sync.Shared.release_mutex(move large_cell)
+    provide { CwCatalog(large_cell) } {
+        assert catalog_read("GET", "/v1/skills/catalog?page=0") == .Some(iroh_error(503, "catalog_unavailable"))
+    }
+}

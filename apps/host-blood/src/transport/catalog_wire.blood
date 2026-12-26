@@ -1,0 +1,153 @@
+namespace host_blood
+
+// Skills catalog wire: GET /v1/skills/catalog, /v1/skills/catalog/sources, and
+// /v1/skills/catalog/sources/{owner}/{repo}. Validation happens before the injected Catalog
+// service is called; successful JSON is passed through unchanged and bounded. Origin, headers,
+// and credentials stay inside the backend and never appear here.
+
+priv struct CatalogQuery {
+    pub page: u16,
+    pub query: Option<str>,
+}
+
+priv fn catalog_split_path(path: str) -> (str, str) {
+    let parts = path.split("?")
+    if parts.len() < 2 {
+        return (path.clone(), "")
+    }
+    let query = parts[1].clone()
+    if parts.len() > 2 {
+        for index in 2..parts.len() {
+            query.push("?")
+            query.push(parts[index])
+        }
+    }
+    (parts[0].clone(), query)
+}
+
+priv fn catalog_decode_component(value: str) -> Option<str> {
+    let out = ""
+    try {
+        std.url.decode_component(value.clone(), mut out)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(out)
+}
+
+priv fn catalog_decode_segment(value: str) -> Option<str> {
+    let out = ""
+    try {
+        std.url.decode_segment(value.clone(), mut out)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(out)
+}
+
+priv fn catalog_parse_query(raw: str) -> Option<CatalogQuery> {
+    let page: Option<u16> = .None
+    let query: Option<str> = .None
+    let seen_page = false
+    let seen_query = false
+    if !raw.is_empty() {
+        for pair in raw.split("&") {
+            if pair.is_empty() {
+                return .None
+            }
+            let parts = pair.split("=")
+            if parts.len() < 2 {
+                return .None
+            }
+            let raw_key = parts[0].clone()
+            let raw_value = parts[1].clone()
+            if parts.len() > 2 {
+                for index in 2..parts.len() {
+                    raw_value.push("=")
+                    raw_value.push(parts[index])
+                }
+            }
+            let key = catalog_decode_component(raw_key) ?? return .None
+            let value = catalog_decode_component(raw_value) ?? return .None
+            if key == "page" {
+                if seen_page { return .None }
+                seen_page = true
+                let parsed = std.num.parse_u16(value.clone()) catch {
+                    std.Malformed { .. } => return .None,
+                    std.Overflow { .. } => return .None,
+                }
+                page = .Some(parsed)
+            } else if key == "q" {
+                if seen_query { return .None }
+                seen_query = true
+                query = .Some(value.clone())
+            } else {
+                return .None
+            }
+        }
+    }
+    .Some(CatalogQuery { page: page ?? 0u16, query: query })
+}
+
+priv fn catalog_reply_raw(status: u16, body: str) -> str {
+    "{\"status\":$status,\"body\":$body}"
+}
+
+/// Route-independent catalog handler with the Catalog service injected for focused tests.
+///
+/// Returns `.None` for every path outside the three public catalog routes so the shared Iroh
+/// dispatch can keep its route order.
+pub fn catalog_read(method: str, path: str) -> Option<str> needs { host_blood.skills.Catalog } {
+    let split = catalog_split_path(path)
+    let base = split.0
+    let raw_query = split.1
+    let parts = base.split("/")
+    let is_skills = base == "/v1/skills/catalog"
+    let is_sources = base == "/v1/skills/catalog/sources"
+    let is_detail = parts.len() == 7u64
+        && parts[1] == "v1"
+        && parts[2] == "skills"
+        && parts[3] == "catalog"
+        && parts[4] == "sources"
+    if !is_skills && !is_sources && !is_detail {
+        return .None
+    }
+    if method != "GET" {
+        return .Some(iroh_error(405, "method_not_allowed"))
+    }
+    let .Some(parsed) = catalog_parse_query(raw_query) else {
+        return .Some(iroh_error(400, "invalid_request"))
+    }
+    let target = if is_skills {
+        host_blood.skills.CatalogTarget.Skills
+    } else if is_sources {
+        host_blood.skills.CatalogTarget.Sources
+    } else {
+        let owner = catalog_decode_segment(parts[5].clone()) ?? return .Some(iroh_error(400, "invalid_request"))
+        let repo = catalog_decode_segment(parts[6].clone()) ?? return .Some(iroh_error(400, "invalid_request"))
+        if !host_blood.skills.valid_repository(owner.clone(), repo.clone()) {
+            return .Some(iroh_error(400, "invalid_request"))
+        }
+        host_blood.skills.CatalogTarget.Repository { owner: owner, repo: repo }
+    }
+    let .Some(request) = host_blood.skills.catalog_request(target, parsed.page, parsed.query) else {
+        return .Some(iroh_error(400, "invalid_request"))
+    }
+    let reply = host_blood.skills.Catalog.get(request) catch {
+        host_blood.skills.CatalogError.Unavailable => return .Some(iroh_error(503, "catalog_unavailable")),
+        host_blood.skills.CatalogError.RateLimited { retry_after } => {
+            let body = "{\"code\":\"catalog_rate_limited\",\"retryAfterSeconds\":${retry_after}}"
+            return .Some(catalog_reply_raw(429, body))
+        },
+    }
+    if reply.body.len() > host_blood.skills.CATALOG_MAX_BODY {
+        return .Some(iroh_error(503, "catalog_unavailable"))
+    }
+    let _ = std.json.decode<std.json.Value>(reply.body.clone()) ?? return .Some(iroh_error(503, "catalog_unavailable"))
+    .Some(catalog_reply_raw(200, reply.body))
+}
+
+/// Shared dispatch entry for the three GET catalog routes.
+pub fn catalog_route(route: IrohRoute) -> Option<str> needs { host_blood.skills.Catalog } {
+    catalog_read(route.method, route.path)
+}
