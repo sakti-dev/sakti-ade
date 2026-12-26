@@ -7,7 +7,7 @@ priv fn restricted_provider_config() -> Option<host_blood.workers.RestrictedProv
     .Some(std.json.decode<host_blood.workers.RestrictedProvider>(raw) ?? return .None)
 }
 
-priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slices.Claim, data_dir: str, helper: str, mode: host_blood.missions.delivery.PermissionMode, selection: host_blood.agents.Selection) -> host_blood.missions.work_slices.Outcome needs {
+priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slices.Claim, data_dir: str, helper: str, mode: host_blood.missions.delivery.PermissionMode, selection: host_blood.agents.Selection, required: str) -> host_blood.missions.work_slices.Outcome needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
     host_blood.missions.delivery.Scheduler,
 } {
@@ -35,7 +35,7 @@ priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slic
         MultiWorkerCancellation(db_path, claim), host_blood.toolkits.codemode.ProcessRuntime(helper),
         host_blood.agents.Granted,
         host_blood.workers.Worker.Host(host_blood.workers.RunConfig {
-            selection: selection.clone(), use_claim_base: true, restricted: true,
+            selection: selection.clone(), use_claim_base: true, restricted: true, toolkit_context: required.clone(),
         }),
     } {
         host_blood.workers.Worker.run(claim)

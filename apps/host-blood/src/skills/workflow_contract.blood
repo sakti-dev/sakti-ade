@@ -1,0 +1,12 @@
+namespace host_blood.skills
+
+/// The same ASCII predicate Rust uses when selecting a plain workflow name.
+/// Validate presence and the caller's length bound separately.
+pub fn workflow_plain_name(name: str) -> bool {
+    let bytes: [u8] = name
+    for byte in bytes {
+        let alphanumeric = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+        if !alphanumeric && byte != 45 && byte != 95 { return false }
+    }
+    true
+}

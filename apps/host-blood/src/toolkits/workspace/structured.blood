@@ -1,0 +1,287 @@
+namespace host_blood.toolkits.workspace
+
+// Structured workspace edits for Plan, Specify and Worker grants.
+//
+// Every mutation routes through the existing [[Access]] mount and [[Files]]
+// compare-and-swap layer. Path confinement, symlink refusal, read-only grants,
+// and the Host's permission boundary stay in front of these helpers; this file
+// adds exact multi-span text replacement and a bounded Codex-format patch
+// reader without any shell or absolute-path authority.
+
+/// One exact replacement. `old_text` must occur exactly once in the original.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TextEdit {
+    pub old_text: str,
+    pub new_text: str,
+}
+
+@derive(std.Json)
+pub struct EditOutcome {
+    pub path: str,
+    pub edits_applied: u64,
+    pub bytes_written: u64,
+}
+
+@derive(std.Json)
+pub struct PatchOutcome {
+    pub added: Vec<str>,
+    pub updated: Vec<str>,
+    pub deleted: Vec<str>,
+}
+
+priv struct EditSpan {
+    pub start: u64,
+    pub end: u64,
+    pub replacement: str,
+}
+
+priv struct PatchOp {
+    pub kind: str,
+    pub path: str,
+    pub content: str,
+    pub edits: Vec<TextEdit>,
+}
+
+priv fn structured_span_order(left: EditSpan, right: EditSpan) -> Ordering {
+    if left.start < right.start { return .Less }
+    if left.start > right.start { return .Greater }
+    .Equal
+}
+
+/// Apply disjoint exact replacements atomically through the compare-and-swap
+/// write boundary. Any missing, duplicate or overlapping `old_text` leaves the
+/// file untouched.
+pub fn edit_text(
+    scope: host_blood.toolkits.codemode.RunScope,
+    project_id: str,
+    path: str,
+    edits: Vec<TextEdit>,
+) -> EditOutcome needs { Files } fails { Error } {
+    if edits.is_empty() {
+        fail .InvalidPath
+    }
+    let original = Files.read_text(scope.clone(), project_id.clone(), path.clone())?
+    let spans: Vec<EditSpan> = []
+    for edit in edits.view_of() {
+        if edit.old_text.is_empty() {
+            fail .InvalidPath
+        }
+        let start = match try original.find(edit.old_text.clone()) {
+            .Ok(value) => value,
+            .Err(_) => fail .Conflict,
+        }
+        match try original.find_from(edit.old_text.clone(), start + 1u64) {
+            .Ok(_) => fail .Conflict,
+            .Err(_) => (),
+        }
+        let end = start + edit.old_text.len()
+        for saved in spans.view_of() {
+            if start < saved.end && saved.start < end {
+                fail .Conflict
+            }
+        }
+        spans.push(EditSpan {
+            start: start,
+            end: end,
+            replacement: edit.new_text.clone(),
+        })
+    }
+    spans.sort_by { left, right => structured_span_order(left, right) }
+    let updated = ""
+    let cursor: u64 = 0u64
+    for span in spans.view_of() {
+        updated.push(original[cursor..span.start].clone())
+        updated.push(span.replacement.clone())
+        cursor = span.end
+    }
+    updated.push(original[cursor..original.len()].clone())
+    Files.write_text(
+        scope, project_id, path.clone(), .Some(original), updated.clone(),
+    )?
+    EditOutcome {
+        path: path.clone(),
+        edits_applied: spans.len(),
+        bytes_written: updated.len(),
+    }
+}
+
+/// Parse a Codex-format patch into add/update operations. Delete File and
+/// Move to are refused explicitly because the frozen workspace grant has no
+/// remove authority.
+priv fn structured_parse_patch(patch: str) -> Vec<PatchOp> fails { Error } {
+    let lines = patch.split("\n")
+    if lines.len() < 2u64 || lines[0].trim() != "*** Begin Patch" {
+        fail .InvalidPath
+    }
+    let ops: Vec<PatchOp> = []
+    let index: u64 = 1u64
+    while index < lines.len() {
+        let line = lines[index]
+        if line.trim() == "*** End Patch" {
+            return ops
+        }
+        if line == "" {
+            index += 1u64
+            continue
+        }
+        let add_prefix = "*** Add File: "
+        if line.starts_with(add_prefix) {
+            let path = line[add_prefix.len()..].trim().clone()
+            if path.is_empty() {
+                fail .InvalidPath
+            }
+            index += 1u64
+            let content = ""
+            while index < lines.len() && lines[index].starts_with("+") {
+                content.push(lines[index][1..].clone())
+                content.push("\n")
+                index += 1u64
+            }
+            ops.push(PatchOp {
+                kind: "add".clone(), path: path, content: content, edits: [],
+            })
+            continue
+        }
+        let update_prefix = "*** Update File: "
+        if line.starts_with(update_prefix) {
+            let path = line[update_prefix.len()..].trim().clone()
+            if path.is_empty() {
+                fail .InvalidPath
+            }
+            index += 1u64
+            let edits: Vec<TextEdit> = []
+            let old_lines: Vec<str> = []
+            let new_lines: Vec<str> = []
+            while index < lines.len() {
+                let current = lines[index]
+                if current.trim() == "*** End Patch" || current.starts_with("*** ") {
+                    break
+                }
+                if current.starts_with("@@") {
+                    if !old_lines.is_empty() || !new_lines.is_empty() {
+                        let old_text = std.text.join(old_lines.clone(), "\n")
+                        let new_text = std.text.join(new_lines.clone(), "\n")
+                        edits.push(TextEdit { old_text: old_text, new_text: new_text })
+                        old_lines.clear()
+                        new_lines.clear()
+                    }
+                    index += 1u64
+                    continue
+                }
+                if current.starts_with("\\ No newline") {
+                    index += 1u64
+                    continue
+                }
+                if current.is_empty() {
+                    old_lines.push("".clone())
+                    new_lines.push("".clone())
+                    index += 1u64
+                    continue
+                }
+                let prefix = current.byte(0)
+                if prefix == 32u8 {
+                    old_lines.push(current[1..].clone())
+                    new_lines.push(current[1..].clone())
+                } else if prefix == 45u8 {
+                    old_lines.push(current[1..].clone())
+                } else if prefix == 43u8 {
+                    new_lines.push(current[1..].clone())
+                } else {
+                    fail .InvalidPath
+                }
+                index += 1u64
+            }
+            if !old_lines.is_empty() || !new_lines.is_empty() {
+                let old_text = std.text.join(old_lines, "\n")
+                let new_text = std.text.join(new_lines, "\n")
+                edits.push(TextEdit { old_text: old_text, new_text: new_text })
+            }
+            if edits.is_empty() {
+                fail .InvalidPath
+            }
+            ops.push(PatchOp {
+                kind: "update".clone(), path: path, content: "", edits: edits,
+            })
+            continue
+        }
+        if line.starts_with("*** Delete File: ") || line.starts_with("*** Move to: ") {
+            fail .InvalidPath
+        }
+        fail .InvalidPath
+    }
+    fail .InvalidPath
+}
+
+/// Apply a bounded multi-file patch. Add and Update route through [[Files]];
+/// unsupported deletion or moves are refused before any write.
+pub fn apply_patch(
+    scope: host_blood.toolkits.codemode.RunScope,
+    project_id: str,
+    patch: str,
+) -> PatchOutcome needs { Files } fails { Error } {
+    if patch.is_empty() || patch.len() > 1_048_576u64 || patch.contains("\0") {
+        fail .InvalidPath
+    }
+    let ops = structured_parse_patch(patch)?
+    let added: Vec<str> = []
+    let updated: Vec<str> = []
+    for op in ops.view_of() {
+        if op.kind == "add" {
+            Files.write_text(
+                scope.clone(), project_id.clone(), op.path.clone(), .None, op.content.clone(),
+            )?
+            added.push(op.path.clone())
+        } else if op.kind == "update" {
+            let _ = edit_text(scope.clone(), project_id.clone(), op.path.clone(), op.edits.clone())?
+            updated.push(op.path.clone())
+        } else {
+            fail .InvalidPath
+        }
+    }
+    PatchOutcome { added: added, updated: updated, deleted: [] }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct StructuredEditArgs {
+    pub project: str,
+    pub path: str,
+    pub edits: Vec<TextEdit>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct StructuredPatchArgs {
+    pub project: str,
+    pub patch: str,
+}
+
+/// Dispatch tools for roles with a writable workspace grant.
+pub fn structured_tool(
+    scope: host_blood.toolkits.codemode.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+) -> host_blood.toolkits.codemode.ToolReply needs { Files } {
+    let result = match call.name {
+        "workspace.edit_text" => {
+            let input = std.json.decode<StructuredEditArgs>(call.args_json) ?? return structured_tool_error("invalid_request")
+            let outcome = edit_text(scope, input.project, input.path, input.edits) catch {
+                error => return structured_tool_error(Error.code(error)),
+            }
+            std.json.encode(outcome)
+        },
+        "workspace.apply_patch" => {
+            let input = std.json.decode<StructuredPatchArgs>(call.args_json) ?? return structured_tool_error("invalid_request")
+            let outcome = apply_patch(scope, input.project, input.patch) catch {
+                error => return structured_tool_error(Error.code(error)),
+            }
+            std.json.encode(outcome)
+        },
+        _ => return structured_tool_error("unknown_tool"),
+    }
+    host_blood.toolkits.codemode.ToolReply { ok: true, result_json: result }
+}
+
+priv fn structured_tool_error(code: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":${std.json.encode(code)}}" }
+}

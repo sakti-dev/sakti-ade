@@ -1,0 +1,204 @@
+namespace host_blood.skills
+
+priv const WF_PROJECT_A: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const WF_PROJECT_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const WF_SKILL: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+
+priv fn wf_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE blood_skill_registry (skill_id TEXT PRIMARY KEY NOT NULL CHECK(length(skill_id) = 36), revision INTEGER NOT NULL CHECK(revision >= 1), enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1))) STRICT; CREATE TABLE blood_skill_versions (skill_id TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision >= 1), name TEXT NOT NULL CHECK(length(name) > 0 AND length(CAST(name AS BLOB)) <= 128), description TEXT NOT NULL CHECK(length(CAST(description AS BLOB)) <= 1024), markdown TEXT NOT NULL CHECK(length(CAST(markdown AS BLOB)) <= 32768), roles_json TEXT NOT NULL CHECK(json_valid(roles_json)), project_ids_json TEXT NOT NULL CHECK(json_valid(project_ids_json)), PRIMARY KEY(skill_id, revision), FOREIGN KEY(skill_id) REFERENCES blood_skill_registry(skill_id)) STRICT;")?
+    let _ = db.exec(SKILL_WORKFLOW_SQLITE_SCHEMA)?
+    let _ = db.exec("CREATE TABLE project_onboarding (project_id TEXT PRIMARY KEY, document TEXT NOT NULL);")?
+}
+
+priv fn wf_seed_skill(
+    path: str,
+    skill_id: str,
+    revision: u64,
+    name: str,
+    markdown: str,
+    enabled: bool,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO blood_skill_registry(skill_id,revision,enabled) VALUES(?,?,?)
+         ON CONFLICT(skill_id) DO UPDATE SET revision=excluded.revision, enabled=excluded.enabled",
+        [
+            bsqlite.OwnedVal.text(skill_id.clone()),
+            bsqlite.OwnedVal.Int(revision.to_i64()),
+            bsqlite.OwnedVal.Int(if enabled { 1 } else { 0 }),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO blood_skill_versions(
+            skill_id,revision,name,description,markdown,roles_json,project_ids_json)
+         VALUES(?,?,?,?,?,'[]','[]')",
+        [
+            bsqlite.OwnedVal.text(skill_id),
+            bsqlite.OwnedVal.Int(revision.to_i64()),
+            bsqlite.OwnedVal.text(name),
+            bsqlite.OwnedVal.text("Fixture description"),
+            bsqlite.OwnedVal.text(markdown),
+        ],
+    )?
+}
+
+priv fn wf_groups(
+    plan: Vec<str>,
+    specify: Vec<str>,
+    worker: Vec<str>,
+    verify: Vec<str>,
+) -> str {
+    let p = std.json.encode(plan)
+    let s = std.json.encode(specify)
+    let w = std.json.encode(worker)
+    let v = std.json.encode(verify)
+    "[${p},${s},${w},${v}]"
+}
+
+priv fn wf_code(error: SkillError) -> str {
+    match error {
+        .InvalidRequest => "invalid_request",
+        .UnknownSkill => "unknown_skill",
+        .RequestIdConflict => "request_id_conflict",
+        .StaleRevision => "stale_revision",
+        .Forbidden => "forbidden",
+        .Unavailable => "store_unavailable",
+    }
+}
+
+test "workflow: two Projects keep independent role grants for one skill" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("skill-workflow-projects")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        wf_fixture(path)?
+        wf_seed_skill(path, WF_SKILL, 1u64, "same-skill", "version one", true)?
+
+        publish_workflow(
+            path, "approval-a1", WF_PROJECT_A,
+            wf_groups([], [], ["same-skill"], []),
+        )?
+        publish_workflow(
+            path, "approval-b1", WF_PROJECT_B,
+            wf_groups(["same-skill"], [], [], []),
+        )?
+        let a_worker = approved_pins(path, WF_PROJECT_A, .Worker)?
+        let a_plan = approved_pins(path, WF_PROJECT_A, .Plan)?
+        let b_plan = approved_pins(path, WF_PROJECT_B, .Plan)?
+        let b_worker = approved_pins(path, WF_PROJECT_B, .Worker)?
+        assert a_worker.len() == 1u64
+        assert a_worker[0].skill_id == WF_SKILL
+        assert a_worker[0].revision == 1u64
+        assert a_plan.is_empty()
+        assert b_plan.len() == 1u64
+        assert b_plan[0].skill_id == WF_SKILL
+        assert b_worker.is_empty()
+
+        // A new global revision does not move the frozen approval or its replay.
+        wf_seed_skill(path, WF_SKILL, 2u64, "same-skill", "version two", true)?
+        publish_workflow(
+            path, "approval-a1", WF_PROJECT_A,
+            wf_groups([], [], ["same-skill"], []),
+        )?
+        let still_one = approved_pins(path, WF_PROJECT_A, .Worker)?
+        assert still_one[0].revision == 1u64
+        // A new durable approval for Project B freezes the new head independently.
+        publish_workflow(
+            path, "approval-b2", WF_PROJECT_B,
+            wf_groups(["same-skill"], [], [], []),
+        )?
+        let b_two = approved_pins(path, WF_PROJECT_B, .Plan)?
+        assert b_two[0].revision == 2u64
+        let instructions = required_instructions(path, .Worker, [WF_PROJECT_A])?
+        assert instructions.len() == 1u64
+        assert instructions[0].revision == 1u64
+        assert instructions[0].instructions == "version one"
+    }
+}
+
+test "workflow: unapproved or stale revisions fail explicitly" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("skill-workflow-stale")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        wf_fixture(path)?
+        wf_seed_skill(path, WF_SKILL, 1u64, "same-skill", "version one", true)?
+        let unknown = try {
+            publish_workflow(
+                path, "approval-x", WF_PROJECT_A,
+                wf_groups([], [], ["not-installed"], []),
+            )?
+            false
+        } catch {
+            error => wf_code(error) == "unknown_skill",
+        }
+        assert unknown
+
+        publish_workflow(
+            path, "approval-a1", WF_PROJECT_A,
+            wf_groups([], [], ["same-skill"], []),
+        )?
+        // Remove the frozen revision behind the approval; reads fail explicitly.
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec_params(
+            "DELETE FROM blood_skill_versions WHERE skill_id=? AND revision=1",
+            [bsqlite.OwnedVal.text(WF_SKILL)],
+        )?
+        let missing = try {
+            let _ = required_instructions(path, .Worker, [WF_PROJECT_A])?
+            false
+        } catch {
+            error => wf_code(error) == "stale_revision",
+        }
+        assert missing
+
+        // A disabled skill cannot be newly approved.
+        wf_seed_skill(path, WF_SKILL, 2u64, "same-skill", "version two", false)?
+        let disabled = try {
+            publish_workflow(
+                path, "approval-a2", WF_PROJECT_A,
+                wf_groups([], [], ["same-skill"], []),
+            )?
+            false
+        } catch {
+            error => wf_code(error) == "unknown_skill",
+        }
+        assert disabled
+    }
+}
+
+test "workflow: Rust document approval adopts stable IDs and keeps the document" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("skill-workflow-legacy")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        wf_fixture(path)?
+        wf_seed_skill(path, WF_SKILL, 3u64, "same-skill", "legacy body", true)?
+        let rust_doc = "{\"permission_mode\":\"full_access\",\"state\":\"ready\",\"workflow\":[[],[],[{\"id\":\"${WF_SKILL}\",\"name\":\"same-skill\"}],[]]}"
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec_params(
+            "INSERT INTO project_onboarding(project_id,document) VALUES(?,?)",
+            [bsqlite.OwnedVal.text(WF_PROJECT_A), bsqlite.OwnedVal.text(rust_doc.clone())],
+        )?
+        let pins = approved_pins(path, WF_PROJECT_A, .Worker)?
+        assert pins.len() == 1u64
+        assert pins[0].skill_id == WF_SKILL
+        assert pins[0].revision == 3u64
+        let instructions = required_instructions(path, .Worker, [WF_PROJECT_A])?
+        assert instructions[0].instructions == "legacy body"
+        // Adoption writes only the new tables; the Rust document stays byte-identical.
+        let check = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move check)
+        let rows = check.query_params(
+            "SELECT document FROM project_onboarding WHERE project_id=?",
+            [bsqlite.OwnedVal.text(WF_PROJECT_A)],
+        )?
+        let saved = workflow_cell_text(rows, 0, 0) ?? ""
+        assert saved == rust_doc
+    }
+}

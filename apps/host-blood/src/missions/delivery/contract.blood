@@ -103,6 +103,7 @@ pub struct VerifyInput {
     pub specification: str,
     pub projects: Vec<ProjectPin>,
     pub selection: Option<host_blood.agents.Selection> = .None,
+    pub workflow_context: str = "",
 }
 
 pub struct ProjectTip {

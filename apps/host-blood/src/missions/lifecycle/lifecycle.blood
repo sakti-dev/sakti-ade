@@ -71,6 +71,27 @@ pub fn snapshot(path: str, mission_id: str) -> Snapshot needs { std.sys.Fs, std.
     }
 }
 
+/// Whether Resume All must refuse this Mission because its inherited legacy
+/// Build carries an interrupted Worker that this Host cannot safely resume.
+///
+/// Legacy `work_slices` has no generation column and requires `attempt_id` to
+/// be null while queued, so the recorded attempt and worktree cannot be
+/// re-dispatched without changing the shared schema. Callers answer
+/// `legacy_resume_unsupported` instead of silently completing the request.
+pub fn legacy_resume_blocked(path: str, mission_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !host_blood.missions.specify.valid_uuid(mission_id) {
+        return false
+    }
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? return false
+    defer bsqlite.Database.close(move db)
+    let state = lc_mission_state(mut db, mission_id) catch { _ => return false }
+    let .Some(build) = state.build else { return false }
+    if build.multi {
+        return false
+    }
+    lc_legacy_worker_unresumable(mut db, build.build_id) catch { _ => return false }
+}
+
 /// Explicitly resume Host-interrupted work for one Mission.
 ///
 /// Returns true for a fresh request and false for an exact replay of an
@@ -284,15 +305,77 @@ priv fn lc_snapshot_legacy(
         }
     }
 
+    if slice_state == "" && lc_table_exists(mut tx, "slice_generations")? {
+        let generations = tx.query_params(
+            "SELECT state,error_code FROM slice_generations WHERE build_id=?",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+        if !generations.is_empty() {
+            let generation_state = lc_text(generations, 0, 0)?
+            let generation_error = lc_text_at(generations, 0, 1)
+            if generation_state == "interrupted" || generation_state == "failed" {
+                let blocker: Option<str> = if generation_state == "interrupted"
+                    && generation_error == .Some("host_interrupted")
+                {
+                    .Some("legacy_resume_unsupported")
+                } else {
+                    generation_error
+                }
+                return Snapshot {
+                    mission_id: mission_id.clone(),
+                    build_id: .Some(build_id),
+                    spec_revision: build.revision,
+                    phase: .Build,
+                    review_id: .None,
+                    blocker: blocker,
+                    resume_required: false,
+                }
+            }
+        }
+    }
+
+    if slice_state == "" && lc_table_exists(mut tx, "build_authorizations")? {
+        let auth = tx.query_params(
+            "SELECT state,error FROM build_authorizations WHERE build_id=?",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+        if !auth.is_empty() {
+            let auth_state = lc_text(auth, 0, 0)?
+            let auth_error = lc_text_at(auth, 0, 1)
+            if auth_state == "interrupted" || auth_state == "failed" {
+                let blocker: Option<str> = if auth_state == "interrupted"
+                    && auth_error == .Some("host_interrupted")
+                {
+                    .Some("legacy_resume_unsupported")
+                } else {
+                    auth_error
+                }
+                return Snapshot {
+                    mission_id: mission_id.clone(),
+                    build_id: .Some(build_id),
+                    spec_revision: build.revision,
+                    phase: .Build,
+                    review_id: .None,
+                    blocker: blocker,
+                    resume_required: false,
+                }
+            }
+        }
+    }
+
     // An unfinished or failed Work Slice is the earliest actionable Build
     // state even when a later delivery row survived from a previous attempt.
     if slice_state != "" && slice_state != "awaiting_integration" {
-        let needs_resume = slice_state == "interrupted" && slice_error == .Some("host_interrupted")
-        let blocker: Option<str> = match slice_error.clone() {
-            .Some(code) => {
-                if code.is_empty() { .None } else { .Some(code) }
-            },
-            .None => .None,
+        let inherited_interrupted = slice_state == "interrupted" && slice_error == .Some("host_interrupted")
+        let blocker: Option<str> = if inherited_interrupted {
+            .Some("legacy_resume_unsupported")
+        } else {
+            match slice_error.clone() {
+                .Some(code) => {
+                    if code.is_empty() { .None } else { .Some(code) }
+                },
+                .None => .None,
+            }
         }
         return Snapshot {
             mission_id: mission_id.clone(),
@@ -301,7 +384,7 @@ priv fn lc_snapshot_legacy(
             phase: .Build,
             review_id: .None,
             blocker: blocker,
-            resume_required: needs_resume,
+            resume_required: false,
         }
     }
 
@@ -615,6 +698,17 @@ priv fn lc_resume_all(
 ) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, host_blood.missions.delivery.Error } {
     let db = host_blood.missions.integration.open_delivery(path, true) ?? fail host_blood.missions.delivery.Error.StoreUnavailable
     defer bsqlite.Database.close(move db)
+    let state = lc_mission_state(mut db, mission_id) catch {
+        _ => fail host_blood.missions.delivery.Error.StoreUnavailable,
+    }
+    let .Some(build) = state.build else {
+        fail host_blood.missions.delivery.Error.StaleRevision
+    }
+    if !build.multi && (lc_legacy_worker_unresumable(mut db, build.build_id) catch {
+        _ => fail host_blood.missions.delivery.Error.StoreUnavailable,
+    }) {
+        fail host_blood.missions.delivery.Error.StaleAttempt
+    }
     let prepared = lc_prepare_resume(mut db, mission_id, request_id, ts_ms)?
     let .Some(build_id) = prepared else { return false }
     let is_multi = lc_is_multi_build(mut db, build_id)?
@@ -675,6 +769,52 @@ priv fn lc_prepare_resume(
         )?
         .Some(build.build_id)
     })?
+}
+
+/// An inherited legacy Worker interruption has no safe same-attempt resume
+/// path: `work_slices` has no generation and rejects a queued row carrying an
+/// attempt id. A legacy Build interrupted before its Worker row exists is also
+/// refused rather than launched as a replacement.
+priv fn lc_legacy_worker_unresumable(mut db: bsqlite.Database, build_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if lc_table_exists(mut db, "work_slices")? {
+        let slices = db.query_params(
+            "SELECT 1 FROM work_slices
+             WHERE build_id=? AND state='interrupted' AND error_code='host_interrupted'
+               AND attempt_id IS NOT NULL LIMIT 1",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+        if !slices.is_empty() {
+            return true
+        }
+        let any = db.query_params(
+            "SELECT 1 FROM work_slices WHERE build_id=? LIMIT 1",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+        if !any.is_empty() {
+            return false
+        }
+    }
+    // A Rust-written current Build records its interrupted Worker in
+    // slice_generations before any legacy Work Slice exists.
+    if lc_table_exists(mut db, "slice_generations")? {
+        let generations = db.query_params(
+            "SELECT 1 FROM slice_generations
+             WHERE build_id=? AND state='interrupted' AND error_code='host_interrupted' LIMIT 1",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+        if !generations.is_empty() {
+            return true
+        }
+    }
+    if lc_table_exists(mut db, "build_authorizations")? {
+        let auth = db.query_params(
+            "SELECT 1 FROM build_authorizations
+             WHERE build_id=? AND state='interrupted' AND error='host_interrupted' LIMIT 1",
+            [bsqlite.OwnedVal.text(build_id)],
+        )?
+        return !auth.is_empty()
+    }
+    false
 }
 
 priv fn lc_is_multi_build(mut db: bsqlite.Database, build_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -829,7 +969,7 @@ priv fn lc_resume_worker_item(
             "SELECT intent,generation,requeued FROM blood_multi_worker_control WHERE attempt_id=?",
             [bsqlite.OwnedVal.text(attempt_id)],
         )?
-        let intent: Option<str> = if control_rows.is_empty() {
+        let (intent, generation): (Option<str>, u64) = if control_rows.is_empty() {
             let _ = tx.exec_params(
                 "INSERT INTO blood_multi_worker_control(
                     attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
@@ -842,9 +982,13 @@ priv fn lc_resume_worker_item(
                     bsqlite.OwnedVal.Int(ts_ms.to_i64()),
                 ],
             )?
-            .None
+            (.None, 0u64)
         } else {
-            lc_text_at(control_rows, 0, 0)
+            let saved_generation = match lc_u64_at(control_rows, 0, 1) {
+                .Some(value) => value,
+                .None => fail host_blood.missions.delivery.Error.StoreUnavailable,
+            }
+            (lc_text_at(control_rows, 0, 0), saved_generation)
         }
         // A pending explicit pause/cancel/resume/retry intent fences automatic
         // Resume All: only the explicit command path may clear or supersede it.
@@ -891,17 +1035,22 @@ priv fn lc_resume_worker_item(
         if updated != 1 {
             fail host_blood.missions.delivery.Error.StaleAttempt
         }
+        let .Some(next_generation) = host_blood.workers.next_persisted_generation(generation) else {
+            fail host_blood.missions.delivery.Error.StaleAttempt
+        }
         let bumped = tx.exec_params(
             "UPDATE blood_multi_worker_control
-             SET intent=NULL,requeued=1,generation=generation+1,updated_ms=?
-             WHERE attempt_id=?",
+             SET intent=NULL,requeued=1,generation=?,updated_ms=?
+             WHERE attempt_id=? AND generation=?",
             [
+                bsqlite.OwnedVal.Int(next_generation.to_i64()),
                 bsqlite.OwnedVal.Int(ts_ms.to_i64()),
                 bsqlite.OwnedVal.text(attempt_id),
+                bsqlite.OwnedVal.Int(generation.to_i64()),
             ],
         )?
         if bumped != 1 {
-            fail host_blood.missions.delivery.Error.StoreUnavailable
+            fail host_blood.missions.delivery.Error.StaleAttempt
         }
         let _ = tx.exec_params(
             "INSERT INTO blood_lifecycle_resume_items(

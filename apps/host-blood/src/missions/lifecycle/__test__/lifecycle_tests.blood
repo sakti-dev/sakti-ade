@@ -37,6 +37,11 @@ CREATE TABLE build_authorizations (
     state TEXT NOT NULL,
     error TEXT
 );
+CREATE TABLE slice_generations (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    state TEXT NOT NULL,
+    error_code TEXT
+);
 CREATE TABLE blood_multi_reviews (
     build_id TEXT PRIMARY KEY NOT NULL,
     phase TEXT NOT NULL,
@@ -118,6 +123,7 @@ priv fn lt_create_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error 
     let _ = db.exec(LC_FIXTURE_SCHEMA)?
     let _ = db.exec(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
     let _ = db.exec(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
+    let _ = db.exec(LIFECYCLE_RESUME_SCHEMA)?
 }
 
 priv fn lt_seed_mission(path: str, multi: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -517,6 +523,91 @@ test "snapshot reads review and Merge blockers, and Resume All never authorizes 
         assert done.phase == .Done
         assert done.blocker == .None
         assert !done.resume_required
+    }
+}
+
+test "legacy Worker interruption is refused explicitly and leaves no completed resume receipt" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("lifecycle-legacy-worker")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        lt_create_fixture(path)?
+        lt_seed_mission(path, false)?
+        lt_exec(path, "INSERT INTO work_slices(build_id,state,attempt_id,error_code,diff_patch,updated_ms)
+            VALUES('${LC_BUILD}','interrupted','${LC_ATTEMPT_A}','host_interrupted',NULL,0)")?
+
+        let before = snapshot(path, LC_MISSION)?
+        assert before.phase == .Build
+        assert before.blocker == .Some("legacy_resume_unsupported")
+        assert !before.resume_required
+        assert legacy_resume_blocked(path, LC_MISSION)
+
+        let refused = try {
+            let _ = resume_all(path, LC_MISSION, ResumeRequest { request_id: LC_REQUEST_1 }, 100)?
+            false
+        } catch {
+            host_blood.missions.delivery.Error.StaleAttempt => true,
+            _ => ?,
+        }
+        assert refused
+        assert lt_text(path, "SELECT state FROM work_slices WHERE build_id='${LC_BUILD}'")? == .Some("interrupted")
+        assert lt_text(path, "SELECT error_code FROM work_slices WHERE build_id='${LC_BUILD}'")? == .Some("host_interrupted")
+        assert lt_int(path, "SELECT count(*) FROM blood_lifecycle_resumes")? == 0
+    }
+}
+
+test "legacy Rust interrupted generation is explicitly refused before Resume All" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("lifecycle-legacy-rust-shape")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        lt_create_fixture(path)?
+        lt_seed_mission(path, false)?
+        lt_exec(path, "UPDATE build_authorizations SET state='ready',error=NULL WHERE build_id='${LC_BUILD}'")?
+        lt_exec(path, "INSERT INTO slice_generations(build_id,state,error_code) VALUES('${LC_BUILD}','interrupted','host_interrupted')")?
+
+        let before = snapshot(path, LC_MISSION)?
+        assert before.phase == .Build
+        assert before.blocker == .Some("legacy_resume_unsupported")
+        assert !before.resume_required
+        assert legacy_resume_blocked(path, LC_MISSION)
+        let refused = try {
+            let _ = resume_all(path, LC_MISSION, ResumeRequest { request_id: LC_REQUEST_1 }, 100)?
+            false
+        } catch {
+            host_blood.missions.delivery.Error.StaleAttempt => true,
+            _ => ?,
+        }
+        assert refused
+        assert lt_int(path, "SELECT count(*) FROM blood_lifecycle_resumes")? == 0
+    }
+}
+
+test "Resume All refuses an exhausted worker generation without wrapping" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("lifecycle-generation-bound")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        lt_create_fixture(path)?
+        lt_seed_mission(path, true)?
+        lt_seed_pin(path, 0, LC_PROJECT_A, LC_BASE_A, LC_BASE_A)?
+        lt_seed_slice(path, 0, "api", LC_PROJECT_A, "interrupted", .Some(LC_ATTEMPT_A), .Some(LC_BASE_A), .Some("host_interrupted"))?
+        lt_seed_attempt(path, LC_ATTEMPT_A, "api", "interrupted")?
+        lt_seed_control(path, LC_ATTEMPT_A, "api", .None, 9223372036854775807)?
+
+        let refused = try {
+            let _ = resume_all(path, LC_MISSION, ResumeRequest { request_id: LC_REQUEST_1 }, 100)?
+            false
+        } catch {
+            host_blood.missions.delivery.Error.StaleAttempt => true,
+            _ => ?,
+        }
+        assert refused
+        assert lt_text(path, "SELECT state FROM blood_multi_slices WHERE slice_id='api'")? == .Some("interrupted")
+        assert lt_int(path, "SELECT generation FROM blood_multi_worker_control WHERE attempt_id='${LC_ATTEMPT_A}'")? == 9223372036854775807
+        assert lt_int(path, "SELECT requeued FROM blood_multi_worker_control WHERE attempt_id='${LC_ATTEMPT_A}'")? == 0
+        assert lt_int(path, "SELECT count(*) FROM blood_lifecycle_resume_items")? == 0
+        assert lt_int(path, "SELECT count(*) FROM blood_lifecycle_resumes WHERE completed=1")? == 0
     }
 }
 

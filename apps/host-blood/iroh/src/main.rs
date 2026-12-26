@@ -32,7 +32,7 @@ mod subscription;
 
 use bootstrap_contract::{DATA_DIR_ARG, DATABASE_FILE};
 use bootstrap_root::DataRoot;
-use peer_policy::PeerPolicy;
+use peer_policy::{PeerPolicy, TransportReport};
 
 const ALPN: &[u8] = b"sakti/health/1";
 const SUBSCRIPTION_ALPN: &[u8] = b"sakti/conversation-fixture/1";
@@ -243,6 +243,11 @@ async fn standalone(library: Arc<Library>, root: Option<DataRoot>) -> Result<()>
     let endpoint = policy
         .bind_endpoint(identity, vec![ALPN.to_vec(), SUBSCRIPTION_ALPN.to_vec()])
         .await?;
+    if policy.is_relay_only() {
+        tokio::time::timeout(REQUEST_TIMEOUT, endpoint.online())
+            .await
+            .context("Iroh Host relay registration timed out")?;
+    }
     type RecoverScripts = unsafe extern "C" fn() -> i32;
     if let Ok(recover) = unsafe { library.get::<RecoverScripts>(b"sakti_iroh_recover_scripts") } {
         ensure!(
@@ -259,12 +264,14 @@ async fn standalone(library: Arc<Library>, root: Option<DataRoot>) -> Result<()>
     if plan_db.is_some() {
         plan_tick(&library, 1)?;
     }
-    let address = policy.address_report(&endpoint)?;
+    let address = policy.transport_report(&endpoint)?;
     let mut startup = serde_json::json!({
         "event": "host_started",
         "endpoint_id": address.endpoint_id.to_string(),
-        "address": address.socket.to_string(),
     });
+    if let Some(direct) = address.direct {
+        startup["address"] = serde_json::json!(direct.to_string());
+    }
     if let Some(relay) = address.relay_url {
         startup["relay_url"] = serde_json::json!(relay.to_string());
     }
@@ -383,7 +390,16 @@ fn plan_tick(library: &Library, mode: u8) -> Result<()> {
         // The dispatcher and Worker threads share a WAL. An idle coordinator
         // tick can race a short transaction from another lane.
         if mode != 0 || attempt == 25 {
-            anyhow::bail!("Blood Host tick {mode} failed");
+            let phase = match (mode, status) {
+                (1, -11) => "delivery scheduler recovery",
+                (1, -12) => "Plan recovery",
+                (1, -13) => "Onboarding recovery",
+                (1, -14) => "Specify recovery",
+                (1, -15) => "delivery and Verify recovery",
+                (1, -16) => "Build recovery",
+                _ => "background dispatch",
+            };
+            anyhow::bail!("Blood Host {phase} failed (tick {mode}, status {status})");
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -576,41 +592,58 @@ async fn run(
             .and_then(|value| value.into_string().ok())
             .context("expected endpoint ID")?
             .parse()?;
-        let socket: SocketAddr = args
+        let socket: Option<SocketAddr> = args
             .next()
-            .and_then(|value| value.into_string().ok())
-            .context("expected socket address")?
-            .parse()?;
+            .map(|value| {
+                let text = value.to_str().context("socket address must be UTF-8")?;
+                text.parse().context("invalid Iroh socket address")
+            })
+            .transpose()?;
         ensure!(args.next().is_none(), "unexpected extra argument");
         let identity_root = std::env::var_os("SAKTI_BLOOD_IROH_CLIENT_DIR")
             .map(|directory| DataRoot::acquire(Path::new(&directory)))
             .transpose()?;
-        let mut address = EndpointAddr::new(peer).with_ip_addr(socket);
+        let relay = peer_env("SAKTI_BLOOD_IROH_CLIENT_RELAY")?;
+        let mut address = TransportReport {
+            endpoint_id: peer,
+            direct: socket,
+            relay_url: None,
+        };
         let endpoint = if let Some(root) = identity_root {
             let identity = endpoint_identity::load_or_create(root.path())?;
             drop(root);
-            let bind = if socket.is_ipv4() {
-                "0.0.0.0:0"
-            } else {
-                "[::]:0"
+            let policy = match socket {
+                Some(socket) => {
+                    let bind = if socket.is_ipv4() {
+                        "0.0.0.0:0"
+                    } else {
+                        "[::]:0"
+                    };
+                    PeerPolicy::parse_remote(&peer.to_string(), bind, relay.as_deref())?
+                }
+                None => PeerPolicy::parse_relay_only(
+                    &peer.to_string(),
+                    relay
+                        .as_deref()
+                        .context("a relay-only dial requires SAKTI_BLOOD_IROH_CLIENT_RELAY")?,
+                )?,
             };
-            let policy = PeerPolicy::parse_remote(
-                &peer.to_string(),
-                bind,
-                peer_env("SAKTI_BLOOD_IROH_CLIENT_RELAY")?.as_deref(),
-            )?;
+            address.relay_url = policy.relay_url().cloned();
             let endpoint = policy.bind_endpoint(Some(identity), vec![]).await?;
-            if let Some(relay) = policy.address_report(&endpoint)?.relay_url {
-                address = address.with_relay_url(relay);
+            if policy.is_relay_only() {
+                tokio::time::timeout(REQUEST_TIMEOUT, endpoint.online())
+                    .await
+                    .context("Iroh client relay registration timed out")?;
             }
             endpoint
         } else {
             ensure!(
-                socket.ip().is_loopback(),
-                "a remote address requires SAKTI_BLOOD_IROH_CLIENT_DIR"
+                relay.is_none() && socket.is_some_and(|socket| socket.ip().is_loopback()),
+                "a remote or relay connection requires SAKTI_BLOOD_IROH_CLIENT_DIR"
             );
             bind().await?
         };
+        let address = address.endpoint_addr();
         let bytes = read_request()?;
         if path == "--subscribe" {
             return subscribe(endpoint, address, &bytes).await;

@@ -24,6 +24,7 @@ The [Global Plan & Exploration briefs](briefs/plan-exploration/README.md) cover 
 The [Project & Mission Workspace briefs](briefs/project-workspace/README.md) cover files, Git views, script discovery, and managed runs.
 The [Toolkits & Managed Skills briefs](briefs/toolkits-skills/README.md) cover role grants, scoped script controls, versioned skills, and delivery receipts.
 The [Host capabilities briefs](briefs/host-capabilities/README.md) cover skill installation and delivery, activity reconnect, Project Clone, and Iroh peer connectivity.
+The [Host Release Candidate briefs](briefs/host-release-candidate/README.md) cover approved skill and toolkit parity, Restricted Worker recovery, Iroh relay, and packaged cutover and restore.
 
 The target is a Blood Host with Rust handling Iroh connections and stream I/O through a C ABI. The rewritten UI will use Iroh. Compare request outcomes, events, and persisted state with the Rust Host over its existing transport.
 

@@ -1,0 +1,169 @@
+namespace host_blood.workers
+
+// Inherited legacy single-Project Build compatibility. The legacy stack has
+// no generation column and cannot safely resume its recorded attempt, so only
+// an unstarted/queued authorization is adopted once and interrupted rows stay
+// durably stopped.
+
+priv const LB_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const LB_BUILD: str = "22222222-2222-4222-8222-222222222222"
+priv const LB_SLICE: str = "change"
+priv const LB_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const LB_ATTEMPT: str = "33333333-3333-4333-8333-333333333333"
+priv const LB_BASE: str = "1111111111111111111111111111111111111111"
+
+priv fn lb_fixture(path: str, auth_state: str, auth_error: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(
+        "CREATE TABLE build_authorizations (
+            build_id TEXT PRIMARY KEY NOT NULL,
+            mission_id TEXT NOT NULL UNIQUE,
+            revision INTEGER NOT NULL,
+            specification TEXT NOT NULL,
+            state TEXT NOT NULL,
+            error TEXT
+        );
+        CREATE TABLE build_admissions (
+            build_id TEXT PRIMARY KEY NOT NULL,
+            project_id TEXT NOT NULL,
+            deliverable TEXT NOT NULL,
+            base_commit TEXT NOT NULL
+        );
+        CREATE TABLE slice_generations (
+            build_id TEXT PRIMARY KEY NOT NULL,
+            state TEXT NOT NULL,
+            error_code TEXT
+        );
+        CREATE TABLE chat_stream_events (
+            scope TEXT NOT NULL,
+            conversation TEXT NOT NULL,
+            turn TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            last_seq INTEGER NOT NULL,
+            envelope TEXT NOT NULL,
+            PRIMARY KEY(scope,conversation,seq)
+        );",
+    )?
+    let _ = db.exec(host_blood.missions.work_slices.SLICES_SQLITE_SCHEMA)?
+    let deliverable = std.json.encode(host_blood.missions.specify.Deliverable {
+        id: LB_SLICE,
+        title: "Result",
+        project_id: LB_PROJECT,
+        r#requires: [],
+        reference_ids: [],
+    })
+    let _ = db.exec_params(
+        "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state,error)
+         VALUES(?,?,1,'{}',?,?)",
+        [
+            bsqlite.OwnedVal.text(LB_BUILD),
+            bsqlite.OwnedVal.text(LB_MISSION),
+            bsqlite.OwnedVal.text(auth_state),
+            if auth_error.is_empty() { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(auth_error) },
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO build_admissions(build_id,project_id,deliverable,base_commit) VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(LB_BUILD),
+            bsqlite.OwnedVal.text(LB_PROJECT),
+            bsqlite.OwnedVal.text(deliverable),
+            bsqlite.OwnedVal.text(LB_BASE),
+        ],
+    )?
+}
+
+priv fn lb_auth() -> host_blood.missions.build.Authorization {
+    host_blood.missions.build.Authorization {
+        mission_id: LB_MISSION,
+        build_id: LB_BUILD,
+        revision: 1,
+        deliverable: host_blood.missions.specify.Deliverable {
+            id: LB_SLICE,
+            title: "Result",
+            project_id: LB_PROJECT,
+            r#requires: [],
+            reference_ids: [],
+        },
+        base_commit: LB_BASE,
+    }
+}
+
+test "legacy Build adopts a queued authorization once and never relaunches an active or interrupted attempt" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("legacy-build-adopt")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        lb_fixture(path, "preparing", "")?
+
+        // No slice yet: the next tick may materialize and claim it once.
+        let pending = host_blood.missions.build.next_pending(path)?
+        assert pending is .Some(_)
+        let auth = lb_auth()
+        let _ = provide { host_blood.missions.work_slices.Slices.Sqlite(path) } {
+            host_blood.missions.work_slices.Slices.materialize(auth.clone(), 10)?
+        }
+        assert host_blood.missions.build.next_pending(path)? is .Some(_)
+
+        let claim = provide { host_blood.missions.work_slices.Slices.Sqlite(path) } {
+            host_blood.missions.work_slices.Slices.claim(auth.clone(), LB_ATTEMPT, 20)?
+        }
+        let .Some(claimed) = claim else {
+            assert false
+            return
+        }
+        assert claimed.attempt_id == LB_ATTEMPT
+        assert claimed.generation == 0
+        // While running, the legacy Build is never selected for a second launch.
+        assert host_blood.missions.build.next_pending(path)? is .None
+
+        // Startup recovery records the interruption and keeps the worktree.
+        let recovered = provide { host_blood.missions.work_slices.Slices.Sqlite(path) } {
+            host_blood.missions.work_slices.Slices.recover(30)?
+        }
+        assert recovered == 1
+        let view = provide { host_blood.missions.work_slices.Slices.Sqlite(path) } {
+            host_blood.missions.work_slices.Slices.view(LB_BUILD, 0u64, 1u64)?
+        }
+        let .Some(saved) = view else {
+            assert false
+            return
+        }
+        assert saved.slice.state == host_blood.missions.work_slices.State.Interrupted
+        assert saved.slice.error_code == .Some("host_interrupted")
+        assert saved.slice.attempt_id == .Some(LB_ATTEMPT.clone())
+        assert host_blood.missions.build.next_pending(path)? is .None
+    }
+}
+
+test "legacy Build refuses the inherited Rust interrupted generation shape" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("legacy-build-rust-shape")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        lb_fixture(path, "ready", "")?
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec_params(
+            "INSERT INTO slice_generations(build_id,state,error_code) VALUES(?,'interrupted','host_interrupted')",
+            [bsqlite.OwnedVal.text(LB_BUILD)],
+        )?
+        // Even though the legacy authorization is ready and no Work Slice
+        // exists yet, the interrupted Rust generation fences adoption.
+        assert host_blood.missions.build.next_pending(path)? is .None
+    }
+}
+
+test "legacy Build refuses to adopt an already interrupted or failed authorization" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("legacy-build-refuse")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let interrupted = dir.join("interrupted.sqlite3")?
+        lb_fixture(interrupted, "interrupted", "host_interrupted")?
+        assert host_blood.missions.build.next_pending(interrupted)? is .None
+        let failed = dir.join("failed.sqlite3")?
+        lb_fixture(failed, "failed", "project_unavailable")?
+        assert host_blood.missions.build.next_pending(failed)? is .None
+    }
+}

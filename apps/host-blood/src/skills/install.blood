@@ -1057,41 +1057,21 @@ priv fn project_role(index: u64) -> Option<host_blood.toolkits.codemode.ToolkitR
     }
 }
 
+/// Publish one approved Project workflow inventory from durable approval.
+///
+/// Global skill eligibility stays in the Registry; this only freezes the
+/// Project/role selections against the selected revisions.
 priv fn publish_project_inventory(
-    path: str, project_id: str, workflow_json: str, _data_dir: str,
-) needs { Registry, std.sys.Fs, std.sys.Clock } fails { InstallError } {
-    let .Some(project) = canonical_uuid_text(project_id) else { fail .InvalidRequest }
-    let workflow = std.json.decode<Vec<Vec<ProjectSkillRef>>>(workflow_json) ?? return ()
-    for group_index in 0..workflow.len() {
-        let .Some(role) = project_role(group_index) else { continue }
-        let group = workflow[group_index]
-        for selection in group.view_of() {
-            let skill_id = match canonical_uuid_text(selection.id.clone()) {
-                .Some(uuid) => uuid,
-                .None => local_skill_uuid(selection.id.clone()),
-            }
-            let item = registry_item(skill_id.clone()) catch { _ => continue }
-            if item.roles.contains(role) && item.project_ids.contains(project.clone()) { continue }
-            let version = Registry.version(skill_id.clone(), item.revision) catch { _ => continue }
-            let roles = item.roles.clone()
-            if !roles.contains(role) { roles.push(role) }
-            let projects = item.project_ids.clone()
-            if !projects.contains(project.clone()) { projects.push(project.clone()) }
-            let request_id = deterministic_uuid("project:${project}:${skill_id}:${item.revision}:${lbl(role)}")
-            let published = Registry.publish(PublishSkill {
-                request_id: request_id,
-                skill_id: skill_id.clone(),
-                expected_revision: item.revision,
-                name: version.name.clone(),
-                description: version.description.clone(),
-                markdown: version.markdown.clone(),
-                roles: roles,
-                project_ids: projects,
-            }) catch { _ => continue }
-            copy_files(path, skill_id.clone(), item.revision, published.revision) catch { _ => () }
-        }
+    path: str, approval_key: str, project_id: str, workflow_json: str, _data_dir: str,
+) needs { std.sys.Fs } fails { InstallError } {
+    publish_workflow(path, approval_key, project_id, workflow_json) catch {
+        SkillError.InvalidRequest => fail .InvalidRequest,
+        SkillError.UnknownSkill => fail .NotFound,
+        SkillError.RequestIdConflict => fail .RequestIdConflict,
+        SkillError.StaleRevision => fail .StaleRevision,
+        SkillError.Forbidden => fail .Forbidden,
+        SkillError.Unavailable => fail .Unavailable,
     }
-    ()
 }
 
 /// Installation, adoption, local/Project inventory publication, and pinned reads
@@ -1133,8 +1113,8 @@ pub layer SkillInstall.Sqlite(path: str): SkillInstall needs {
         set_local_enabled_skill(path, id, enabled, roots)?
     }
 
-    fn publish_project(project_id: str, workflow_json: str, data_dir: str) -> () fails { InstallError } {
-        publish_project_inventory(path, project_id, workflow_json, data_dir)?
+    fn publish_project(approval_key: str, project_id: str, workflow_json: str, data_dir: str) -> () fails { InstallError } {
+        publish_project_inventory(path, approval_key, project_id, workflow_json, data_dir)?
     }
 }
 

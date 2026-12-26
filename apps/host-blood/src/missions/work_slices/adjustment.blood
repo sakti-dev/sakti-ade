@@ -434,16 +434,37 @@ pub fn adjust_slices(
             if !has_control.is_empty() {
                 match saved.attempt_id {
                     .Some(attempt_id) => {
-                        let _ = tx.exec_params(
-                            "UPDATE blood_multi_worker_control SET requeued=0,generation=generation+1,updated_ms=?
+                        let control = tx.query_params(
+                            "SELECT generation FROM blood_multi_worker_control
                              WHERE attempt_id=? AND build_id=? AND slice_id=?",
                             [
-                                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
-                                bsqlite.OwnedVal.text(attempt_id),
+                                bsqlite.OwnedVal.text(attempt_id.clone()),
                                 bsqlite.OwnedVal.text(request.build_id.clone()),
                                 bsqlite.OwnedVal.text(retired_id.clone()),
                             ],
                         )?
+                        if !control.is_empty() {
+                            let generation = adjust_u64(control, 0, 0)?
+                            let .Some(next_generation) = host_blood.workers.next_persisted_generation(generation) else {
+                                fail Error.StaleAttempt
+                            }
+                            let bumped = tx.exec_params(
+                                "UPDATE blood_multi_worker_control
+                                 SET requeued=0,generation=?,updated_ms=?
+                                 WHERE attempt_id=? AND build_id=? AND slice_id=? AND generation=?",
+                                [
+                                    bsqlite.OwnedVal.Int(next_generation.to_i64()),
+                                    bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                                    bsqlite.OwnedVal.text(attempt_id),
+                                    bsqlite.OwnedVal.text(request.build_id.clone()),
+                                    bsqlite.OwnedVal.text(retired_id.clone()),
+                                    bsqlite.OwnedVal.Int(generation.to_i64()),
+                                ],
+                            )?
+                            if bumped != 1 {
+                                fail Error.StaleAttempt
+                            }
+                        }
                     },
                     .None => (),
                 }

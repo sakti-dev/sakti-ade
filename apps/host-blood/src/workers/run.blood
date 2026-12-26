@@ -225,7 +225,7 @@ priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim
     let launched = try host_blood.agents.Adapter.start(host_blood.agents.RunRequest {
         request_id: claim.attempt_id.clone(),
         effective_selection: config.selection.clone(),
-        text: if config.restricted { "${worker_prompt(claim)} Project ID: ${claim.slice.project_id}. Use only Host workspace tools. If approval is pending, wait briefly and retry the exact tool arguments." } else { "${worker_prompt(claim)}${config.toolkit_context}" },
+        text: if config.restricted { "${worker_prompt(claim)} Project ID: ${claim.slice.project_id}. Use only Host workspace tools. If approval is pending, wait briefly and retry the exact tool arguments.${config.toolkit_context}" } else { "${worker_prompt(claim)}${config.toolkit_context}" },
         history: [],
         tool_binding: .Some(scope.attempt_id.clone()),
     })

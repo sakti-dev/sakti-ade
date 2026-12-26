@@ -176,12 +176,56 @@ priv fn stored_permission_mode(mut db: bsqlite.Database, project_id: str) -> Opt
     }
 }
 
+/// Approved Blood Project/role workflow notes, or `.None` when no Blood
+/// approval row exists for the Project.
+priv fn blood_workflow_notes(mut db: bsqlite.Database, project_id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let tables = db.query("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('blood_project_workflow_approvals','blood_project_workflow_items')")?
+    if onboarding_i64(tables, 0) != 2 { return .None }
+    let approvals = db.query_params("SELECT 1 FROM blood_project_workflow_approvals WHERE project_id=?", [bsqlite.OwnedVal.text(project_id.clone())])?
+    if approvals.is_empty() { return .None }
+    let text = ""
+    for index in 0..4u64 {
+        let role = match index {
+            0u64 => "plan",
+            1u64 => "specify",
+            2u64 => "worker",
+            _ => "verify",
+        }
+        let label = match index {
+            0u64 => "- Captain: ",
+            1u64 => "- Specify: ",
+            2u64 => "- Build: ",
+            _ => "- Verify: ",
+        }
+        let rows = db.query_params(
+            "SELECT name FROM blood_project_workflow_items WHERE project_id=? AND role=? ORDER BY position",
+            [bsqlite.OwnedVal.text(project_id.clone()), bsqlite.OwnedVal.text(role)],
+        )?
+        if rows.is_empty() { continue }
+        let names: Vec<str> = []
+        for row in 0..rows.len() {
+            if optional_text(rows, row, 0) is .Some(name) {
+                let _ = names.push(name)
+            }
+        }
+        text.push(label)
+        text.push(std.text.join(names, ", "))
+        text.push("\n")
+    }
+    .Some(text)
+}
+
 /// A Rust-created Mission's rendered workflow notes, or an empty description.
 priv fn workflow_notes(mut db: bsqlite.Database, project_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let approved = blood_workflow_notes(mut db, project_id.clone())?
+    if approved is .Some(notes) {
+        return notes
+    }
     let rows = db.query_params(WORKFLOW_NOTES, [bsqlite.OwnedVal.text(project_id)])?
     if rows.is_empty() { return "" }
     optional_text(rows, 0, 0) ?? ""
 }
+
 
 pub layer Store.Sqlite(path: str): Store needs { std.sys.Fs } {
     fn for_project(project_id: str) -> Option<Session> fails { Error } {
@@ -665,11 +709,25 @@ pub fn saved_review(path: str, mission_id: str, confirmed: bool) -> DraftReview 
 pub fn save_confirmation(path: str, approved: ApprovedReview) needs { std.sys.Fs } fails { Error } {
     let db = bsqlite.Database.open_rw(path) ?? fail Error.StoreUnavailable
     defer bsqlite.Database.close(move db)
-    let changed = db.exec_params("UPDATE blood_onboarding SET confirmed = 1 WHERE mission_id = ? AND review_json = ?", [
-        bsqlite.OwnedVal.text(approved.review.key.mission_id),
-        bsqlite.OwnedVal.text(std.json.encode(approved.review)),
-    ]) ?? fail Error.StoreUnavailable
-    if changed != 1 { fail .StaleProposal }
+    let approval_key = "${approved.review.key.mission_id}:${approved.review.key.attempt_id}:${approved.review.key.proposal_id}"
+    let workflow_json = if approved.review.workflow_skills.len() == 4u64 {
+        std.json.encode(approved.review.workflow_skills)
+    } else {
+        "[[],[],[],[]]".clone()
+    }
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        let changed = tx.exec_params("UPDATE blood_onboarding SET confirmed = 1 WHERE mission_id = ? AND review_json = ?", [
+            bsqlite.OwnedVal.text(approved.review.key.mission_id),
+            bsqlite.OwnedVal.text(std.json.encode(approved.review)),
+        ])?
+        if changed != 1 { fail Error.StaleProposal }
+        host_blood.skills.publish_workflow_in(
+            mut tx, approval_key.clone(), approved.review.key.project_id.clone(), workflow_json.clone(),
+        )?
+    }) catch {
+        Error.StaleProposal => fail .StaleProposal,
+        _ => fail .StoreUnavailable,
+    }
 }
 
 pub fn stage_running_review(path: str, review: DraftReview) -> SavedReview needs { std.sys.Fs } fails { Error } {

@@ -746,3 +746,82 @@ Iroh probe, and Psychoscript helper were reused.
   when polling the review times out.
 - The combined suite passed all 455 Blood tests, all 28 Forge Iroh
   tests, and Iroh health and unknown-request smoke.
+
+## Host Release Candidate
+
+- The [wave briefs](briefs/host-release-candidate/README.md) define
+  four lanes and one packaged acceptance flow. Typed translation
+  generated the workflow name and Worker generation helpers. Both the
+  generated package and Blood Host with the in-place starters passed
+  `blood check`.
+- Four Pi Wireloop DeepSeek workers own implementation. The parent
+  retains the combined Iroh E2E, shared runtime wiring, and migrations.
+- The parent verified `plan_to_delivery.py --restricted-single`
+  against the previous wave's artifacts. A one-Project common graph
+  reached Done after a hard Host stop, stale consent refusal, Resume All
+  with the same attempt, and new consent on the next generation.
+  Legacy Build compatibility remains in scope for the Worker lane.
+- Legacy Rust Build recovery now refuses an interrupted Build Leader
+  generation explicitly, and the scheduler leaves its existing Build
+  untouched. A legacy Restricted Worker cannot fall back to Full Access.
+  The focused recovery, legacy Build, scheduler and lifecycle suite
+  passed all 21 tests after aligning the fixture with the migrated
+  Resume All schema.
+- The existing probe passed direct Iroh admission across two isolated
+  Linux network namespaces joined by a veth pair. An allowlisted client
+  could use both ALPNs and an unlisted client was refused on both.
+  The rebuilt probe also passed direct and relay-only acceptance with
+  separate processes. In the relay-only run neither endpoint had a
+  direct IP transport. Both modes refused unlisted clients and replayed
+  from the last cursor after disconnect. The local relay used HTTP.
+  Connectivity between physical machines and HTTPS relay remain unverified.
+- The cutover fixture in `apps/host-blood/tests/cutover_fixture.py`
+  creates a disposable Rust-written single-Project snapshot through the
+  Rust Host API with a fake ACP provider: registered repository,
+  approved Specification revision 1, ready Build worktrees, an
+  interrupted Build Leader graph turn, and a manifest recording the
+  source release, IDs, and matching base/worktree/branch OIDs. Its
+  `create`, `adopt`, and `restore` steps are also exposed through
+  `packaged_bootstrap.py`. Fresh-root copies relocate SQLite/Git paths
+  and filesystem directory identities without mutating the snapshot.
+  `restore` reopened the saved Mission in Rust, read the same Build and
+  project diff, accepted Resume All, and refused a replacement Build
+  retry with `build_in_progress`.
+- The parent's `packaged_bootstrap.py active NIX_PACKAGE RUST_HOST_BINARY`
+  acceptance case checks the inherited Build ID, an explicit legacy
+  resume refusal, unchanged Git heads, and Rust restore. It passed
+  using the development launcher with rebuilt artifacts.
+- The Reylo workflow migration passed all 14 Forge migration tests.
+  Approved workflow instructions are loaded by exact revision for Plan,
+  Specify, Worker and Verify. The development Toolkits Iroh test reached
+  Done with those instructions, scoped script control and structured
+  Worker edits. It seeds an approved workflow and verifies that a newer
+  registry revision does not replace the required prompt instructions.
+- The post-integration Restricted single-Project Iroh test reached
+  Done after crash, Resume All and fresh approval. The combined Blood
+  suite passed 469 tests. A subsequent atomic Onboarding confirmation
+  change passed `blood check` and all 20 focused Workflow and Onboarding
+  tests.
+- The Nix package passed active Build cutover and Rust restore. Blood
+  retained the inherited Build and refused both resume and replacement.
+  The package independently reached Done on a fresh database with
+  approved workflow instructions and on an adopted Rust Project
+  snapshot. The packaged probe passed relay-only admission and cursor
+  replay against the local fixture. Its release artifacts also passed
+  the single-Project Restricted Worker crash and Resume All scenario.
+  All 30 native Iroh tests passed through Forge.
+
+## Next wave
+
+- **Active Build handoff.** Resume a supported Rust-written Build in
+  Blood with the same IDs, worktree, and Git history. Verify crash and
+  retry do not repeat Git effects. Keep the explicit refusal for
+  unsupported inherited states.
+- **Restricted workspace tooling.** Route structured edit and patch
+  through scoped approval, then cover Delete and Move with tests for
+  partial failure and replay.
+- **Pinned skill files.** Resolve supporting-file reads through the
+  approved Project and role pin. Verify that publishing a newer
+  revision leaves the approved Markdown and supporting files intact.
+- **Remote Iroh.** Verify HTTPS relay and direct connectivity between
+  physical machines, including peer admission and cursor replay.

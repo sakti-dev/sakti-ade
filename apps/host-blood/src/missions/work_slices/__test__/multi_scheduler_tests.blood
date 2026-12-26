@@ -272,6 +272,59 @@ priv fn ms_find(views: Vec<SliceView>, slice_id: str) -> Option<SliceView> {
     .None
 }
 
+test "worker resume refuses generation overflow at the SQLite bound" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("multi-scheduler-generation-bound")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        ms_create_fixture(path)?
+        let content = ms_content(
+            [ms_deliverable("a", MS_PROJECT_A, [])],
+            [MS_PROJECT_A],
+        )
+        ms_seed_mission(path, MS_MISSION, [ms_project_a()], content)?
+        let request = BuildRequest { request_id: MS_REQUEST, revision: 1 }
+        let graph = provide { Scheduler.Sqlite(path) } { Scheduler.approve(MS_MISSION, request)? }.graph
+        let claimed = provide { Scheduler.Sqlite(path) } { Scheduler.claim_next(MS_ATTEMPT_A, 10)? }
+        let .Some(claim) = claimed else {
+            assert false
+            return
+        }
+        assert control_worker(
+            path,
+            MS_MISSION,
+            MS_ATTEMPT_A,
+            WorkerCommand.Pause,
+            WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222281" },
+            20,
+        )?
+        let _ = provide { Scheduler.Sqlite(path) } {
+            Scheduler.finish_worker(claim, host_blood.missions.work_slices.Outcome.Interrupted, 30)?
+        }
+        ms_exec(path, "UPDATE blood_multi_worker_control SET generation=9223372036854775807 WHERE attempt_id='${MS_ATTEMPT_A}'")?
+        let refused = try {
+            control_worker(
+                path,
+                MS_MISSION,
+                MS_ATTEMPT_A,
+                WorkerCommand.Resume,
+                WorkerCommandRequest { request_id: "22222222-2222-4222-8222-222222222282" },
+                40,
+            )?
+            false
+        } catch {
+            Error.StaleAttempt => true,
+            _ => ?,
+        }
+        assert refused
+        assert ms_text(path, "SELECT state FROM blood_multi_slices WHERE slice_id='a'")? == .Some("interrupted")
+        assert ms_text(path, "SELECT error_code FROM blood_multi_slices WHERE slice_id='a'")? == .Some("user_paused")
+        assert ms_count(path, "SELECT generation FROM blood_multi_worker_control WHERE attempt_id='${MS_ATTEMPT_A}'")? == 9223372036854775807
+        assert ms_count(path, "SELECT count(*) FROM blood_multi_worker_commands")? == 1
+        assert graph.build_id.len() > 0
+    }
+}
+
 test "two independent workers finish, integration receipts unlock the acceptance slice" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
         let dir = std.test.TempDir.with_prefix("multi-scheduler-accept")?

@@ -156,7 +156,8 @@ priv fn run_pinned_plan(path: str, turn: host_blood.plan.Turn) -> i32 needs {
         host_blood.skills.SkillInstall.Sqlite(path),
     } {
         let evidence = host_blood.plan.ExplorationEvidence.excerpts() ?? return plan_pin_failure(request, .HarnessFailed, .None)
-        let context = plan_evidence_context(turn, evidence)
+        let required = host_blood.skills.required_prompt(path, .Plan, project_ids.clone()) ?? return plan_pin_failure(request, .HarnessFailed, .None)
+        let context = "${plan_evidence_context(turn, evidence)}${required}"
         let .Some(runtime) = helper else { return plan_run(request, context) }
         let binding = std.Uuid.v4() ?? return plan_pin_failure(request, .HarnessFailed, .None)
         provide {

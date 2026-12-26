@@ -387,7 +387,7 @@ priv fn mv_review_turn(
     let request = host_blood.agents.RunRequest {
         request_id: input.graph.build_id.clone(),
         effective_selection: input.selection.clone() ?? host_blood.agents.managed_default(),
-        text: mv_review_prompt(input, diffs),
+        text: "${input.workflow_context}${mv_review_prompt(input, diffs)}",
         history: [],
         tool_binding: .None,
     }

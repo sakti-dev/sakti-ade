@@ -48,6 +48,12 @@ Set `SAKTI_BLOOD_IROH_CLIENT_DIR` to that directory when running the probe
 with `--connect` or `--subscribe`. If using a relay, set
 `SAKTI_BLOOD_IROH_CLIENT_RELAY` to its URL.
 
+For a relay-only Host, use `SAKTI_BLOOD_IROH_MODE=relay-only`. Set the
+allowlist and relay URL and leave the bind address unset. Startup reports
+`endpoint_id` and `relay_url`. With the probe client identity directory
+and relay URL configured, omit the socket argument to `--connect` or
+`--subscribe` to dial through the relay.
+
 ### Project Clone
 
 Send `POST /v1/projects/clone` with `url` and `destination`. The URL

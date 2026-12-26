@@ -194,13 +194,30 @@ pub fn next_pending(path: str) -> Option<Authorization> needs { std.sys.Fs } fai
     store_require_existing(path)?
     let db = bsqlite.Database.open(path) ?? fail Error.StoreUnavailable
     defer bsqlite.Database.close(move db)
-    let rows = db.query(
+    let installed = db.query(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='slice_generations'",
+    ) ?? fail Error.StoreUnavailable
+    let has_generations = match installed.cell(0, 0) {
+        .Some(cell) => (cell.as_i64() ?? 0) > 0,
+        .None => false,
+    }
+    let sql = if has_generations {
         "SELECT a.build_id,a.mission_id,a.revision,d.deliverable,d.base_commit
          FROM build_authorizations a JOIN build_admissions d ON d.build_id=a.build_id
          LEFT JOIN work_slices s ON s.build_id=a.build_id
-         WHERE s.build_id IS NULL OR s.state='queued'
-         ORDER BY a.rowid LIMIT 1",
-    ) ?? fail Error.StoreUnavailable
+         WHERE (s.build_id IS NULL OR s.state='queued')
+           AND a.state IN ('preparing','ready')
+           AND NOT EXISTS (SELECT 1 FROM slice_generations g WHERE g.build_id=a.build_id)
+         ORDER BY a.rowid LIMIT 1"
+    } else {
+        "SELECT a.build_id,a.mission_id,a.revision,d.deliverable,d.base_commit
+         FROM build_authorizations a JOIN build_admissions d ON d.build_id=a.build_id
+         LEFT JOIN work_slices s ON s.build_id=a.build_id
+         WHERE (s.build_id IS NULL OR s.state='queued')
+           AND a.state IN ('preparing','ready')
+         ORDER BY a.rowid LIMIT 1"
+    }
+    let rows = db.query(sql) ?? fail Error.StoreUnavailable
     authorization_row(rows, 0)?
 }
 

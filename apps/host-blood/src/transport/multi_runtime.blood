@@ -191,10 +191,15 @@ priv fn multi_review(path: str, job: host_blood.missions.delivery.ReviewJob) -> 
     let prepared = try host_blood.missions.delivery.Verifier.prepare(job.tips)
     let (pins, verdict): (Vec<host_blood.missions.delivery.ProjectPin>, host_blood.missions.verify.Verdict) = match prepared {
         .Ok(projects) => {
-            let result = host_blood.missions.delivery.Verifier.verify(host_blood.missions.delivery.VerifyInput {
-                graph: job.graph.clone(), specification: job.specification.clone(), projects: projects.clone(),
-                selection: .Some(selections.verify),
-            })
+            let ids: Vec<str> = []
+            for project in projects.view_of() { ids.push(project.project.project_id.clone()) }
+            let result = match try host_blood.skills.required_prompt(path, .Verify, ids) {
+                .Err(_) => host_blood.missions.verify.Verdict.Blocked { code: "required_skill_unavailable" },
+                .Ok(required) => host_blood.missions.delivery.Verifier.verify(host_blood.missions.delivery.VerifyInput {
+                    graph: job.graph.clone(), specification: job.specification.clone(), projects: projects.clone(),
+                    selection: .Some(selections.verify), workflow_context: required,
+                }),
+            }
             (projects.clone(), result)
         },
         .Err(.Conflict) => ([], .Blocked { code: "merge_conflict" }),
@@ -224,8 +229,9 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
         let .Some(claim) = claimed else { return 0 }
         let mode = host_blood.missions.delivery.permission_mode(path, claim.build.mission_id) ?? return multi_finish_worker(claim, .Failed { code: "permission_mode_unavailable" })
         let selections = host_blood.missions.delivery.build_selections(path, claim.build.build_id) ?? return multi_finish_worker(claim, .Failed { code: "store_unavailable" })
+        let required = host_blood.skills.required_prompt(path, .Worker, [claim.slice.project_id.clone()]) ?? return multi_finish_worker(claim, .Failed { code: "required_skill_unavailable" })
         if !(host_blood.workers.select_worker_dispatch(mode, .None, true) is .NativeFullAccess) {
-            return multi_finish_worker(claim, restricted_worker_run(path, claim, data_dir, helper, mode, selections.worker))
+            return multi_finish_worker(claim, restricted_worker_run(path, claim, data_dir, helper, mode, selections.worker, required))
         }
         provide {
             host_blood.missions.work_slices.Slices.ForClaim(claim.slice.slice_id),
@@ -247,10 +253,13 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
             let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(worker_toolkit_scope(claim)) ?? return multi_finish_worker(claim, .Failed { code: "toolkit_unavailable" })
             let skills = host_blood.skills.Delivery.prepare(binding) ?? return multi_finish_worker(claim, .Failed { code: "skill_store_unavailable" })
             let grant = host_blood.toolkits.codemode.role_grant(binding, 3000)
+            let tools = grant.tools.clone()
+            tools.push("workspace.edit_text")
+            tools.push("workspace.apply_patch")
             let outcome = provide {
                 host_blood.workers.Worker.Host(host_blood.workers.RunConfig {
                     selection: selections.worker, use_claim_base: true,
-                    toolkit_tools: .Some(grant.tools.clone()), toolkit_context: worker_toolkit_context(skills),
+                    toolkit_tools: .Some(tools), toolkit_context: "${required}${worker_toolkit_context(skills)}",
                 }),
             } {
                 host_blood.workers.Worker.run(claim)

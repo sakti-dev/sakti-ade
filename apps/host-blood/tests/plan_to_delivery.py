@@ -117,6 +117,11 @@ for line in sys.stdin:
                  if f"({name})" in prompt),
                 None,
             )
+            if (root / "toolkit-skill.json").exists():
+                if deliverable == "desktop-slice":
+                    assert "approved workflow revision one" not in prompt, prompt
+                else:
+                    assert "approved workflow revision one" in prompt, prompt
             if deliverable is not None:
                 log("worker:" + deliverable)
                 projects = json.loads((root / "projects.json").read_text())
@@ -170,6 +175,14 @@ for line in sys.stdin:
                     )
                     args = json.dumps({"project": project, "path": "ACCEPTANCE.md", "text": "checked\n"})
                 code += "await workspace_write_text(" + args + "); return {ok:true};"
+                if deliverable == "api-slice" and toolkit_file.exists():
+                    patch = "*** Begin Patch\n*** Add File: TOOLKIT.md\n+before\n*** End Patch"
+                    edits = {"project": project, "path": "TOOLKIT.md",
+                             "edits": [{"old_text": "before", "new_text": "after"}]}
+                    code = (
+                        "await workspace_apply_patch(" + json.dumps({"project": project, "patch": patch}) + ");"
+                        "await workspace_edit_text(" + json.dumps(edits) + ");" + code
+                    )
                 send({"method": transport["call"], "id": 42, "params": {
                     "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
                     "name": "sakti_codemode", "arguments": {"code": code},
@@ -198,6 +211,9 @@ for line in sys.stdin:
                     },
                 }})
         elif "Verify reviewer" in prompt:
+            if (root / "toolkit-skill.json").exists():
+                assert "approved workflow revision one" in prompt, prompt
+                assert "updated workflow revision" not in prompt, prompt
             log("verify")
             with (root / "review-prompt").open("a") as handle:
                 handle.write(prompt + "\n")
@@ -209,6 +225,8 @@ for line in sys.stdin:
             }})
         else:
             log("plan")
+            if (root / "toolkit-skill.json").exists():
+                assert "approved workflow revision one" in prompt, prompt
             send({"method": "session/update", "params": {
                 "sessionId": "plan-to-delivery-fixture", "update": {
                     "sessionUpdate": "agent_message_chunk",
@@ -313,6 +331,29 @@ for line in sys.stdin:
             enable = {"request_id": str(uuid.uuid4()), "skill_id": skill_id,
                       "expected_revision": 1, "enabled": True}
             expect(call(payload("PUT", f"{skill_route}/{skill_id}", enable)), 200)
+            workflow_id = str(uuid.uuid4())
+            workflow = {
+                **skill_publish, "request_id": str(uuid.uuid4()), "skill_id": workflow_id,
+                "name": "Workflow fixture", "markdown": "approved workflow revision one",
+                "roles": ["plan"], "project_ids": [],
+            }
+            expect(call(payload("POST", skill_route, workflow)), 200)
+            # Seed the approval boundary independently of the onboarding E2E.
+            with sqlite3.connect(database) as db:
+                db.execute(
+                    "INSERT INTO blood_project_workflow_approvals(project_id, approval_key) VALUES (?, ?)",
+                    (ids[0], "workflow-fixture"),
+                )
+                db.executemany(
+                    "INSERT INTO blood_project_workflow_items "
+                    "(project_id, role, position, skill_id, revision, name) VALUES (?, ?, 0, ?, 1, ?)",
+                    [(ids[0], role, workflow_id, workflow["name"])
+                     for role in ("plan", "specify", "worker", "verify")],
+                )
+            expect(call(payload("POST", skill_route, {
+                **workflow, "request_id": str(uuid.uuid4()), "expected_revision": 1,
+                "markdown": "updated workflow revision",
+            })), 200)
             (workspace / "toolkit-skill.json").write_text(json.dumps(skill_id))
 
         if agent_configuration:
@@ -601,6 +642,7 @@ return {{verified: true}};
 
         if toolkits:
             assert (workspace / "toolkit-worker-ok").exists()
+            assert (api / "TOOLKIT.md").read_text() == "after\n"
             assert (workspace / "toolkit-script-ok").exists()
             pid = int((workspace / "toolkit-script-ok").read_text())
             try:
@@ -623,7 +665,8 @@ return {{verified: true}};
     print("Plan-to-delivery Iroh passed: Plan, Mission approval, Specify DAG, Build, Verify, Merge, replay and restart")
 
 
-def check_mission_recovery(probe, library, database, home, *, restricted=False, lifecycle=False):
+def check_mission_recovery(probe, library, database, home, *, restricted=False, lifecycle=False,
+                           single_project=False):
     """Recovery, permission guard, repair and fresh review over public Iroh."""
     plan_request = "a1111111-1111-4111-8111-111111111111"
     proposal_request = "a2222222-2222-4222-8222-222222222222"
@@ -649,13 +692,15 @@ def check_mission_recovery(probe, library, database, home, *, restricted=False, 
     missing_review = "c1111111-1111-4111-8111-111111111111"
     workspace = database.parent
     api = make_checkout(home, workspace / "api", "api baseline")
-    desktop = make_checkout(home, workspace / "desktop", "desktop baseline")
-    for checkout in (api, desktop):
+    desktop = None if single_project else make_checkout(home, workspace / "desktop", "desktop baseline")
+    checkouts = (api,) if desktop is None else (api, desktop)
+    for checkout in checkouts:
         (checkout / "check.sh").write_text("true\n" if restricted else "test -f RESULT.md\n")
         git(home, "add", "check.sh", cwd=checkout)
         git(home, "commit", "-qm", "add pinned check", cwd=checkout)
-    api_base = git(home, "rev-parse", "HEAD", cwd=api)
-    desktop_base = git(home, "rev-parse", "HEAD", cwd=desktop)
+    checkout_bases = [git(home, "rev-parse", "HEAD", cwd=checkout) for checkout in checkouts]
+    api_base = checkout_bases[0]
+    desktop_base = checkout_bases[-1]
 
     # Fake ACP fixture with bounded gates for pause and cancel, plus a review
     # fixture that requests changes first and passes after the appended repair.
@@ -883,12 +928,12 @@ for line in sys.stdin:
             return host_stack.enter_context(iroh_host(probe, library, database, plan_env=env))[0]
         projects = [
             expect(call(payload("POST", "/v1/projects", {"path": str(path)})), 201)
-            for path in (api, desktop)
+            for path in checkouts
         ]
         ids = [project["project_id"] for project in projects]
         canonical_ids = sorted(ids)
-        bases = dict(zip(ids, (api_base, desktop_base)))
-        assert len(set(ids)) == 2, ids
+        bases = dict(zip(ids, checkout_bases))
+        assert len(set(ids)) == len(checkouts), ids
         (workspace / "projects.json").write_text(json.dumps(ids))
 
         plan_body = {
@@ -942,25 +987,32 @@ for line in sys.stdin:
             (workspace / "release-specify").touch()
 
         # Specify turn proposes the baseline DAG and pinned check.
+        dependencies = ["api-slice"] if single_project else ["api-slice", "desktop-slice"]
+        deliverables = [
+            {"id": "api-slice", "title": "API", "project_id": ids[0], "requires": [], "reference_ids": []},
+            {"id": "acceptance-slice", "title": "Acceptance", "project_id": ids[0],
+             "requires": dependencies, "reference_ids": []},
+        ]
+        if not single_project:
+            deliverables.insert(1, {
+                "id": "desktop-slice", "title": "Desktop", "project_id": ids[1],
+                "requires": [], "reference_ids": [],
+            })
         provider.with_suffix(".js").write_text(
             f"""
 const api = {json.dumps(ids[0])};
-const desktop = {json.dumps(ids[1])};
 const a = await workspace_read_text({{project: api, path: "README.md"}});
 if (!a.text.includes("api baseline")) throw Error("wrong api base");
-const d = await workspace_read_text({{project: desktop, path: "README.md"}});
-if (!d.text.includes("desktop baseline")) throw Error("wrong desktop base");
+for (const project of {json.dumps(ids[1:])}) {{
+    const d = await workspace_read_text({{project, path: "README.md"}});
+    if (!d.text.includes("desktop baseline")) throw Error("wrong desktop base");
+}}
 const markdown = {json.dumps(document)};
 await workspace_write_text({{project: api, path: "SPEC.md", text: markdown}});
 const proposal = await specify_propose({{
     markdown,
-    projects: [api, desktop],
-    deliverables: [
-        {{id: "api-slice", title: "API", project_id: api, requires: [], reference_ids: []}},
-        {{id: "desktop-slice", title: "Desktop", project_id: desktop, requires: [], reference_ids: []}},
-        {{id: "acceptance-slice", title: "Acceptance", project_id: api,
-          requires: ["api-slice", "desktop-slice"], reference_ids: []}},
-    ],
+    projects: {json.dumps(ids)},
+    deliverables: {json.dumps(deliverables)},
     verification_check: {{script: "check.sh", source: "pinned_base"}},
 }});
 if (proposal.revision !== 1) throw Error("unexpected revision");
@@ -1443,33 +1495,39 @@ def check_restricted_delivery(call, restart_restricted, payload, expect, prefix,
 
     old = pending("RESULT.md")
     check_absent(old)
-    desktop_old = pending("DENIED.md")
-    check_absent(desktop_old)
+    desktop_old = pending("DENIED.md") if desktop is not None else None
+    if desktop_old is not None:
+        check_absent(desktop_old)
     call = restart_restricted()
     assert {row["status"] for row in history()} == {"expired"}
     stale_path = f"{prefix}/workers/{old['attempt_id']}/permissions/{old['permission_id']}"
     assert expect(call(payload("POST", stale_path, {
         "request_id": str(uuid.uuid4()), "decision": "allow",
     })), 409) == {"code": "stale_state"}
-    control(old, "resume")
-    control(desktop_old, "cancel")
-    control(desktop_old, "retry")
-
-    denied = pending("DENIED.md")
-    assert denied["attempt_id"] != desktop_old["attempt_id"]
-    retired_path = f"{prefix}/workers/{desktop_old['attempt_id']}/permissions/{desktop_old['permission_id']}"
-    assert expect(call(payload("POST", retired_path, {
-        "request_id": str(uuid.uuid4()), "decision": "allow",
-    })), 409) == {"code": "stale_state"}
-    check_absent(denied)
-    answer(denied, "deny")
+    if desktop_old is None:
+        resume = {"request_id": str(uuid.uuid4())}
+        expect(call(payload("POST", f"{prefix}/resume-all", resume)), 202)
+        expect(call(payload("POST", f"{prefix}/resume-all", resume)), 200)
+    else:
+        control(old, "resume")
+        control(desktop_old, "cancel")
+        control(desktop_old, "retry")
+        denied = pending("DENIED.md")
+        assert denied["attempt_id"] != desktop_old["attempt_id"]
+        retired_path = f"{prefix}/workers/{desktop_old['attempt_id']}/permissions/{desktop_old['permission_id']}"
+        assert expect(call(payload("POST", retired_path, {
+            "request_id": str(uuid.uuid4()), "decision": "allow",
+        })), 409) == {"code": "stale_state"}
+        check_absent(denied)
+        answer(denied, "deny")
     resumed = pending("RESULT.md", old["attempt_id"])
     assert resumed["attempt_id"] == old["attempt_id"]
     assert resumed["generation"] == old["generation"] + 1
     assert resumed["permission_id"] != old["permission_id"]
     answer(resumed, "allow")
 
-    answer(pending("RESULT.md", denied["attempt_id"]), "allow")
+    if desktop_old is not None:
+        answer(pending("RESULT.md", denied["attempt_id"]), "allow")
     answer(pending("ACCEPTANCE.md"), "allow")
     wait(lambda: get("work-slices"), lambda items: all(
         entry["slice"]["state"] == "integrated" for entry in items
@@ -1479,23 +1537,30 @@ def check_restricted_delivery(call, restart_restricted, payload, expect, prefix,
     expect(call(payload("POST", f"{prefix}/merge", body)), 202)
     wait(lambda: get("merge"), lambda item: item and item["phase"] == "done")
     entries = history()
-    assert {row["status"] for row in entries} == {"expired", "denied", "consumed"}, entries
+    statuses = {"expired", "consumed"} if desktop is None else {"expired", "denied", "consumed"}
+    assert {row["status"] for row in entries} == statuses, entries
     assert all("args_json" not in row for row in entries)
     assert (api / "RESULT.md").read_text() == "guarded\n"
     assert (api / "ACCEPTANCE.md").read_text() == "guarded\n"
-    assert (desktop / "RESULT.md").read_text() == "guarded\n"
-    assert not (desktop / "DENIED.md").exists()
-    print("Restricted Worker Iroh passed: confinement, public Allow/Deny, fresh generation, history, and Merge to Done")
+    if desktop is None:
+        assert len(entries) == 3, entries
+        print("Single-Project Restricted Worker Iroh passed: crash, Resume All, fresh consent, and Merge to Done")
+    else:
+        assert (desktop / "RESULT.md").read_text() == "guarded\n"
+        assert not (desktop / "DENIED.md").exists()
+        print("Restricted Worker Iroh passed: confinement, public Allow/Deny, fresh generation, history, and Merge to Done")
 
 
-def run_mission_recovery(host, probe, library, root, *, restricted=False, lifecycle=False):
+def run_mission_recovery(host, probe, library, root, *, restricted=False, lifecycle=False,
+                         single_project=False):
     home = root / "mission-recovery-home"
     home.mkdir()
     baseline = root / "mission-recovery-baseline"
     with RustHost(host, baseline):
         pass
     database = copy_store(baseline, root / "blood-mission-recovery") / DB_FILE
-    check_mission_recovery(probe, library, database, home, restricted=restricted, lifecycle=lifecycle)
+    check_mission_recovery(probe, library, database, home, restricted=restricted, lifecycle=lifecycle,
+                           single_project=single_project)
 
 def uuid_text(value):
     return (
@@ -1521,7 +1586,8 @@ def run_plan_to_delivery(host, probe, library, root, *, agent_configuration=Fals
 
 if __name__ == "__main__":
     arguments = sys.argv[1:]
-    restricted = bool(arguments and arguments[0] == "--restricted")
+    single_project = bool(arguments and arguments[0] == "--restricted-single")
+    restricted = single_project or bool(arguments and arguments[0] == "--restricted")
     lifecycle = bool(arguments and arguments[0] == "--lifecycle")
     recovery = restricted or lifecycle or bool(arguments and arguments[0] == "--recovery")
     agent_configuration = bool(arguments and arguments[0] == "--agent-configuration")
@@ -1530,12 +1596,13 @@ if __name__ == "__main__":
         arguments = arguments[1:]
     if len(arguments) != 3:
         raise SystemExit(
-            "usage: plan_to_delivery.py [--recovery|--restricted|--lifecycle|--agent-configuration|--toolkits] HOST_BINARY PROBE_BINARY LIBHOST_BLOOD_SO"
+            "usage: plan_to_delivery.py [--recovery|--restricted|--restricted-single|--lifecycle|--agent-configuration|--toolkits] HOST_BINARY PROBE_BINARY LIBHOST_BLOOD_SO"
         )
     host, probe, library = (Path(value).resolve() for value in arguments)
     prefix = "sakti-mission-recovery-e2e-" if recovery else "sakti-plan-delivery-e2e-"
     with TemporaryDirectory(prefix=prefix) as root:
         if recovery:
-            run_mission_recovery(host, probe, library, Path(root), restricted=restricted, lifecycle=lifecycle)
+            run_mission_recovery(host, probe, library, Path(root), restricted=restricted, lifecycle=lifecycle,
+                                 single_project=single_project)
         else:
             run_plan_to_delivery(host, probe, library, Path(root), agent_configuration=agent_configuration, toolkits=toolkits)

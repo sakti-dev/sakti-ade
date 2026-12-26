@@ -126,5 +126,5 @@ pub service SkillInstall {
     fn adopt(data_dir: str) -> () fails { InstallError }
     fn publish_local(roots: Vec<str>, data_dir: str) -> Vec<LocalSkillItem> fails { InstallError }
     fn set_local_enabled(id: str, enabled: bool, roots: Vec<str>) -> LocalSkillItem fails { InstallError }
-    fn publish_project(project_id: str, workflow_json: str, data_dir: str) -> () fails { InstallError }
+    fn publish_project(approval_key: str, project_id: str, workflow_json: str, data_dir: str) -> () fails { InstallError }
 }

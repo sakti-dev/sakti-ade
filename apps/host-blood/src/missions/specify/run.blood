@@ -103,6 +103,7 @@ priv layer SpecifySkillTools(projects: Vec<str>): host_blood.toolkits.codemode.T
 } {
     fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
         match call.name {
+            "workspace.edit_text" | "workspace.apply_patch" => host_blood.toolkits.workspace.structured_tool(scope, call),
             "workspace.read_text" => {
                 let input = std.json.decode<FileArgs>(call.args_json) ?? return refused("invalid_request")
                 let value = host_blood.toolkits.workspace.Files.read_text(scope, input.project, input.path) catch {
@@ -307,17 +308,18 @@ priv layer SpecifyCancellation: host_blood.toolkits.codemode.Cancellation needs 
     }
 }
 
-priv fn run_agent(job: QueuedJob, turn: TurnRecord, binding: str, context: Option<str>) -> Terminal needs {
+priv fn run_agent(job: QueuedJob, turn: TurnRecord, binding: str, context: Option<str>, required: str) -> Terminal needs {
     Store, host_blood.agents.Adapter, host_blood.agents.AcpReply, host_blood.toolkits.codemode.ProviderCodeMode, std.sys.Clock
 } {
     let scope = host_blood.toolkits.codemode.RunScope { mission_id: job.mission_id.clone(), attempt_id: job.turn_id.clone() }
     let tools: Vec<str> = if context.is_some() { [] } else {
-        ["workspace.read_text", "workspace.search_text", "workspace.write_text", "specify.propose", "read_skill"]
+        ["workspace.read_text", "workspace.search_text", "workspace.write_text", "specify.propose", "read_skill",
+         "workspace.edit_text", "workspace.apply_patch"]
     }
     let grant = host_blood.toolkits.codemode.TurnGrant { scope, tools, timeout_ms: 3000 }
     let text = match context {
         .Some(value) => "${value}\n\nUser request:\n${turn.text}",
-        .None => turn.text.clone(),
+        .None => "${turn.text}${required}",
     }
     let run_id = host_blood.agents.Adapter.start(host_blood.agents.RunRequest {
         request_id: turn.turn_id.clone(), effective_selection: job.selection.clone(),
@@ -391,6 +393,9 @@ priv fn run_job(config: RunConfig, job: QueuedJob, turn: TurnRecord) -> Terminal
     for grant in mount.mounts.view_of() {
         let _ = projects.push(grant.project_id.clone())
     }
+    let required = if context.is_some() { "".clone() } else {
+        host_blood.skills.required_prompt(config.db, .Specify, projects.clone()) ?? return .Failed { code: "required_skill_unavailable" }
+    }
     provide {
         host_blood.agents.Vibe(config.program, ["acp"], config.cwd),
         TurnAccess(mount), host_blood.toolkits.workspace.Files.Host, SpecifySkillTools(projects),
@@ -400,6 +405,6 @@ priv fn run_job(config: RunConfig, job: QueuedJob, turn: TurnRecord) -> Terminal
         host_blood.skills.SkillInstall.Sqlite(config.db),
         SpecifyCancellation, host_blood.toolkits.codemode.ProcessRuntime(config.helper), host_blood.agents.Granted
     } {
-        run_agent(job, turn, std.Uuid.text(id), context)
+        run_agent(job, turn, std.Uuid.text(id), context, required)
     }
 }

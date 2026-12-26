@@ -43,6 +43,9 @@ priv fn lifecycle_route(route: IrohRoute, text: str) -> Option<str> needs {
         if route.method != "POST" { return .Some(iroh_error(405, "method_not_allowed")) }
         let path = build_db() ?? return .Some(iroh_error(503, "store_unavailable"))
         let input = std.json.decode<ResumeAllEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
+        if host_blood.missions.lifecycle.legacy_resume_blocked(path, mission) {
+            return .Some(iroh_error(422, "legacy_resume_unsupported"))
+        }
         let ack = host_blood.missions.delivery.RecoveryAck { request_id: input.body.request_id.clone() }
         let fresh = host_blood.missions.lifecycle.resume_all(path, mission, input.body, host_blood.projects.onboarding.now_ms()) catch {
             error => return .Some(multi_error(error)),

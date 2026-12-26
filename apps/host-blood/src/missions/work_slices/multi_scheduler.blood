@@ -1714,12 +1714,23 @@ pub fn control_worker(
                 if updated != 1 {
                     fail Error.StaleAttempt
                 }
-                let _ = tx.exec_params(
+                let .Some(next_generation) = host_blood.workers.next_persisted_generation(control.generation) else {
+                    fail Error.StaleAttempt
+                }
+                let bumped = tx.exec_params(
                     "UPDATE blood_multi_worker_control
-                     SET intent=NULL,requeued=1,generation=generation+1,updated_ms=?
-                     WHERE attempt_id=?",
-                    [bsqlite.OwnedVal.Int(ts_ms.to_i64()), bsqlite.OwnedVal.text(attempt_id.clone())],
+                     SET intent=NULL,requeued=1,generation=?,updated_ms=?
+                     WHERE attempt_id=? AND generation=?",
+                    [
+                        bsqlite.OwnedVal.Int(next_generation.to_i64()),
+                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                        bsqlite.OwnedVal.text(attempt_id.clone()),
+                        bsqlite.OwnedVal.Int(control.generation.to_i64()),
+                    ],
                 )?
+                if bumped != 1 {
+                    fail Error.StaleAttempt
+                }
             },
             .Retry => {
                 let cancelled = record.state == "interrupted" && record.error_code == .Some("user_cancelled")

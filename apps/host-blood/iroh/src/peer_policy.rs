@@ -4,8 +4,10 @@
 //! relays are disabled, the endpoint binds `127.0.0.1:0`, and no peer allowlist
 //! is consulted. [`PeerPolicy::Remote`] requires an explicit socket bind address
 //! and a nonempty allowlist of Iroh [`EndpointId`]s, optionally with one custom
-//! relay URL. Admission checks the authenticated endpoint ID from the completed
-//! Iroh handshake before the caller reads application traffic, on every ALPN.
+//! relay URL. [`PeerPolicy::RelayOnly`] uses one configured relay URL with no
+//! direct IP transport, so clients dial only the relay address. Admission checks
+//! the authenticated endpoint ID from the completed Iroh handshake before the
+//! caller reads application traffic, on every ALPN.
 
 use std::{
     collections::HashSet,
@@ -14,9 +16,9 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 #[cfg(test)]
-use iroh::EndpointAddr;
+mod relay_fixture;
 use iroh::{
-    Endpoint, EndpointId, RelayMode, RelayUrl, SecretKey,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey,
     endpoint::{Builder, Connection, presets},
 };
 
@@ -29,6 +31,11 @@ pub enum PeerPolicy {
     LocalOnly,
     /// A remotely reachable endpoint restricted to an explicit peer allowlist.
     Remote(RemotePolicy),
+    /// A relay-only endpoint restricted to an explicit peer allowlist.
+    ///
+    /// No direct IP transport is configured, so the endpoint cannot advertise or
+    /// accept a direct address. The configured relay URL is the only transport.
+    RelayOnly(RelayPolicy),
 }
 
 impl Default for PeerPolicy {
@@ -65,22 +72,48 @@ impl RemotePolicy {
     }
 }
 
-/// Address information reported by a bound endpoint.
+/// Validated configuration for [`PeerPolicy::RelayOnly`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AddressReport {
+pub struct RelayPolicy {
+    allowed: HashSet<EndpointId>,
+    relay_url: RelayUrl,
+}
+
+impl RelayPolicy {
+    /// Returns the peer allowlist. Never empty.
+    #[allow(dead_code)]
+    pub fn allowed(&self) -> &HashSet<EndpointId> {
+        &self.allowed
+    }
+
+    /// Returns the configured relay URL used for every path.
+    #[allow(dead_code)]
+    pub fn relay_url(&self) -> &RelayUrl {
+        &self.relay_url
+    }
+}
+
+/// Transport addresses reported by a bound endpoint.
+///
+/// Reachable direct and configured relay addresses are reported separately.
+/// Relay-only policies report no direct address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransportReport {
     /// The local endpoint identity.
     pub endpoint_id: EndpointId,
-    /// The bound direct socket address.
-    pub socket: SocketAddr,
+    /// The bound direct socket address, if this policy binds a direct transport.
+    pub direct: Option<SocketAddr>,
     /// The configured relay URL, if this policy configures one.
     pub relay_url: Option<RelayUrl>,
 }
 
-#[cfg(test)]
-impl AddressReport {
-    /// Builds the dial address advertised to clients.
+impl TransportReport {
+    /// Builds the dial address for clients from the reported transports.
     pub fn endpoint_addr(&self) -> EndpointAddr {
-        let mut addr = EndpointAddr::new(self.endpoint_id).with_ip_addr(self.socket);
+        let mut addr = EndpointAddr::new(self.endpoint_id);
+        if let Some(direct) = self.direct {
+            addr = addr.with_ip_addr(direct);
+        }
         if let Some(relay_url) = self.relay_url.as_ref() {
             addr = addr.with_relay_url(relay_url.clone());
         }
@@ -113,13 +146,27 @@ impl PeerPolicy {
         }))
     }
 
+    /// Builds a validated relay-only policy from already parsed configuration.
+    pub fn relay_only(
+        allowed: impl IntoIterator<Item = EndpointId>,
+        relay_url: RelayUrl,
+    ) -> Result<Self> {
+        let allowed: HashSet<EndpointId> = allowed.into_iter().collect();
+        ensure!(
+            !allowed.is_empty(),
+            "relay-only Iroh policy requires a nonempty peer allowlist"
+        );
+        Ok(Self::RelayOnly(RelayPolicy { allowed, relay_url }))
+    }
+
     /// Parses policy configuration from optional mode, allowlist, bind, and relay
     /// strings.
     ///
     /// A missing or empty `mode` selects local-only mode. `local`, `local-only`,
     /// and `localonly` are accepted for local mode; `remote` requires both
-    /// `allowlist` and `bind`. Remote-only settings supplied to local mode are
-    /// rejected rather than silently ignored.
+    /// `allowlist` and `bind`; `relay`, `relay-only`, and `relayonly` require
+    /// `allowlist` and `relay_url` and reject `bind`. Mode-specific settings
+    /// supplied to another mode are rejected rather than silently ignored.
     pub fn parse(
         mode: Option<&str>,
         allowlist: Option<&str>,
@@ -152,8 +199,20 @@ impl PeerPolicy {
                 let bind = bind.context("remote Iroh policy requires an explicit bind address")?;
                 Self::parse_remote(allowlist, bind, relay_url)
             }
+            "relay" | "relay-only" | "relayonly" => {
+                ensure!(
+                    is_absent(bind),
+                    "relay-only Iroh policy does not accept a bind address"
+                );
+                let allowlist =
+                    allowlist.context("relay-only Iroh policy requires a peer allowlist")?;
+                let relay_url = relay_url.context("relay-only Iroh policy requires a relay URL")?;
+                Self::parse_relay_only(allowlist, relay_url)
+            }
             other => {
-                bail!("unknown Iroh peer policy mode {other:?}; expected local-only or remote")
+                bail!(
+                    "unknown Iroh peer policy mode {other:?}; expected local-only, remote, or relay-only"
+                )
             }
         }
     }
@@ -171,6 +230,14 @@ impl PeerPolicy {
             Some(value) => Some(parse_relay_url(value)?),
         };
         Self::remote(allowed, bind, relay_url)
+    }
+
+    /// Parses a relay-only policy from comma- or whitespace-separated endpoint
+    /// IDs and one relay URL. No direct bind address is accepted.
+    pub fn parse_relay_only(allowlist: &str, relay_url: &str) -> Result<Self> {
+        let allowed = parse_allowlist(allowlist)?;
+        let relay_url = parse_relay_url(relay_url)?;
+        Self::relay_only(allowed, relay_url)
     }
 
     /// Applies this policy's identity, transport, relay, and bind configuration
@@ -202,6 +269,10 @@ impl PeerPolicy {
                     .clear_ip_transports()
                     .bind_addr(remote.bind)?)
             }
+            Self::RelayOnly(relay) => Ok(builder
+                .clear_relay_transports()
+                .relay_mode(RelayMode::custom([relay.relay_url.clone()]))
+                .clear_ip_transports()),
         }
     }
 
@@ -219,15 +290,32 @@ impl PeerPolicy {
             .context("bind Iroh endpoint")
     }
 
-    /// Reports the local endpoint address after binding.
-    pub fn address_report(&self, endpoint: &Endpoint) -> Result<AddressReport> {
+    /// Returns the configured relay URL, if any.
+    #[allow(dead_code)]
+    pub fn relay_url(&self) -> Option<&RelayUrl> {
+        match self {
+            Self::LocalOnly => None,
+            Self::Remote(remote) => remote.relay_url.as_ref(),
+            Self::RelayOnly(relay) => Some(&relay.relay_url),
+        }
+    }
+
+    /// Returns whether this policy disables direct IP transports.
+    pub fn is_relay_only(&self) -> bool {
+        matches!(self, Self::RelayOnly(_))
+    }
+
+    /// Reports reachable direct and configured relay addresses separately.
+    pub fn transport_report(&self, endpoint: &Endpoint) -> Result<TransportReport> {
         let sockets = endpoint.bound_sockets();
-        let socket = match self {
-            Self::LocalOnly => sockets
-                .iter()
-                .copied()
-                .find(|socket| socket.ip().is_loopback())
-                .context("Iroh did not bind a loopback socket")?,
+        let direct = match self {
+            Self::LocalOnly => Some(
+                sockets
+                    .iter()
+                    .copied()
+                    .find(|socket| socket.ip().is_loopback())
+                    .context("Iroh did not bind a loopback socket")?,
+            ),
             Self::Remote(remote) => {
                 let matching = (!remote.bind.ip().is_unspecified())
                     .then(|| {
@@ -237,18 +325,28 @@ impl PeerPolicy {
                             .find(|socket| socket.ip() == remote.bind.ip())
                     })
                     .flatten();
-                matching
-                    .or_else(|| sockets.first().copied())
-                    .context("Iroh did not bind a socket")?
+                Some(
+                    matching
+                        .or_else(|| sockets.first().copied())
+                        .context("Iroh did not bind a socket")?,
+                )
+            }
+            Self::RelayOnly(_) => {
+                ensure!(
+                    sockets.is_empty(),
+                    "relay-only Iroh endpoint unexpectedly bound a direct socket"
+                );
+                None
             }
         };
         let relay_url = match self {
             Self::LocalOnly => None,
             Self::Remote(remote) => remote.relay_url.clone(),
+            Self::RelayOnly(relay) => Some(relay.relay_url.clone()),
         };
-        Ok(AddressReport {
+        Ok(TransportReport {
             endpoint_id: endpoint.id(),
-            socket,
+            direct,
             relay_url,
         })
     }
@@ -259,6 +357,7 @@ impl PeerPolicy {
         match self {
             Self::LocalOnly => true,
             Self::Remote(remote_policy) => remote_policy.allowed.contains(&remote),
+            Self::RelayOnly(relay) => relay.allowed.contains(&remote),
         }
     }
 
@@ -293,7 +392,7 @@ fn parse_allowlist(value: &str) -> Result<HashSet<EndpointId>> {
     }
     ensure!(
         !allowed.is_empty(),
-        "remote Iroh policy requires a nonempty peer allowlist"
+        "Iroh policy requires a nonempty peer allowlist"
     );
     Ok(allowed)
 }
@@ -311,6 +410,8 @@ fn parse_relay_url(value: &str) -> Result<RelayUrl> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use iroh::endpoint::VarInt;
 
@@ -319,6 +420,134 @@ mod tests {
 
     fn peer_id(seed: u8) -> EndpointId {
         SecretKey::from_bytes(&[seed; 32]).public()
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum ExpectedPath {
+        Direct,
+        Relay,
+    }
+
+    async fn bind_test_endpoint(
+        policy: &PeerPolicy,
+        identity: Option<SecretKey>,
+        alpns: Vec<Vec<u8>>,
+    ) -> Result<Endpoint> {
+        let builder = policy.configure_builder(Endpoint::builder(presets::Minimal), identity)?;
+        builder
+            .alpns(alpns)
+            .bind()
+            .await
+            .context("bind test Iroh endpoint")
+    }
+
+    async fn wait_online(endpoint: &Endpoint) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(10), endpoint.online())
+            .await
+            .context("Iroh endpoint did not reach its relay")?;
+        Ok(())
+    }
+
+    async fn wait_for_path(connection: &Connection, expected: ExpectedPath) -> Result<()> {
+        let wait = async {
+            loop {
+                let paths = connection.paths();
+                if !paths.is_empty() {
+                    match expected {
+                        ExpectedPath::Direct => {
+                            ensure!(
+                                paths.iter().all(|path| path.is_ip()),
+                                "unexpected relay path on direct connection"
+                            );
+                            if paths.iter().any(|path| path.is_selected() && path.is_ip()) {
+                                return Ok::<(), anyhow::Error>(());
+                            }
+                        }
+                        ExpectedPath::Relay => {
+                            ensure!(
+                                paths.iter().all(|path| path.is_relay()),
+                                "unexpected direct path on relay-only connection"
+                            );
+                            if paths
+                                .iter()
+                                .any(|path| path.is_selected() && path.is_relay())
+                            {
+                                return Ok::<(), anyhow::Error>(());
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .context("timed out waiting for selected Iroh path")?
+    }
+
+    async fn connect_once(
+        endpoint: &Endpoint,
+        address: EndpointAddr,
+        alpn: &[u8],
+        expected: ExpectedPath,
+    ) -> Result<()> {
+        let connection =
+            tokio::time::timeout(Duration::from_secs(10), endpoint.connect(address, alpn))
+                .await
+                .context("connect timed out")??;
+        ensure!(
+            connection.alpn() == alpn,
+            "unexpected negotiated ALPN {:?}",
+            connection.alpn()
+        );
+        wait_for_path(&connection, expected).await?;
+        // Wait for the server to close the original connection before the
+        // caller reconnects.
+        tokio::time::timeout(Duration::from_secs(10), connection.closed())
+            .await
+            .context("timed out waiting for server close")?;
+        Ok(())
+    }
+
+    async fn accept_checked(
+        policy: &PeerPolicy,
+        endpoint: &Endpoint,
+        alpn: &[u8],
+        expected_path: Option<ExpectedPath>,
+    ) -> Result<bool> {
+        let incoming = tokio::time::timeout(Duration::from_secs(10), endpoint.accept())
+            .await
+            .context("accept timed out")?
+            .context("listener closed")?;
+        let connection = tokio::time::timeout(Duration::from_secs(10), incoming)
+            .await
+            .context("handshake timed out")??;
+        ensure!(
+            connection.alpn() == alpn,
+            "unexpected negotiated ALPN {:?}",
+            connection.alpn()
+        );
+        let admitted = policy.admit_connection(&connection).is_ok();
+        if admitted {
+            if let Some(expected) = expected_path {
+                wait_for_path(&connection, expected).await?;
+            }
+            connection.close(VarInt::from(0u32), b"test complete");
+        } else {
+            connection.close(VarInt::from(1u32), b"peer not admitted");
+        }
+        Ok(admitted)
+    }
+
+    async fn connect_denied(endpoint: &Endpoint, address: EndpointAddr, alpn: &[u8]) -> Result<()> {
+        let connection =
+            tokio::time::timeout(Duration::from_secs(10), endpoint.connect(address, alpn))
+                .await
+                .context("connect timed out")??;
+        tokio::time::timeout(Duration::from_secs(10), connection.closed())
+            .await
+            .context("timed out waiting for denied connection to close")?;
+        Ok(())
     }
 
     #[test]
@@ -339,6 +568,7 @@ mod tests {
     fn rejects_invalid_or_incomplete_remote_configuration() {
         let peer = peer_id(7);
         let bind = "127.0.0.1:0";
+        let relay = "https://127.0.0.1:4001/";
 
         assert!(PeerPolicy::parse(Some("remote"), None, Some(bind), None).is_err());
         assert!(PeerPolicy::parse(Some("remote"), Some("  "), Some(bind), None).is_err());
@@ -385,16 +615,32 @@ mod tests {
             .is_err()
         );
         assert!(PeerPolicy::parse(Some("local-only"), None, Some(bind), None).is_err());
+        assert!(PeerPolicy::parse(Some("local-only"), None, None, Some(relay)).is_err());
+        assert!(PeerPolicy::remote([], "127.0.0.1:0".parse().unwrap(), None).is_err());
+
+        assert!(PeerPolicy::parse(Some("relay-only"), None, None, Some(relay)).is_err());
+        assert!(
+            PeerPolicy::parse(Some("relay-only"), Some(&peer.to_string()), None, None).is_err()
+        );
         assert!(
             PeerPolicy::parse(
-                Some("local-only"),
-                None,
-                None,
-                Some("https://relay.example.invalid")
+                Some("relay-only"),
+                Some(&peer.to_string()),
+                Some(bind),
+                Some(relay)
             )
             .is_err()
         );
-        assert!(PeerPolicy::remote([], "127.0.0.1:0".parse().unwrap(), None).is_err());
+        assert!(
+            PeerPolicy::parse(
+                Some("relay-only"),
+                Some(&peer.to_string()),
+                None,
+                Some("not-a-relay-url")
+            )
+            .is_err()
+        );
+        assert!(PeerPolicy::relay_only([], relay.parse().unwrap()).is_err());
     }
 
     #[test]
@@ -431,9 +677,9 @@ mod tests {
         };
         assert!(remote.relay_url().is_none());
 
-        let report = AddressReport {
+        let report = TransportReport {
             endpoint_id: first,
-            socket: "127.0.0.1:5000".parse().unwrap(),
+            direct: Some("127.0.0.1:5000".parse().unwrap()),
             relay_url: configured_relay,
         };
         let addr = report.endpoint_addr();
@@ -441,6 +687,39 @@ mod tests {
             addr.ip_addrs().next().copied(),
             Some("127.0.0.1:5000".parse().unwrap())
         );
+        assert_eq!(addr.relay_urls().next(), report.relay_url.as_ref());
+    }
+
+    #[test]
+    fn parses_relay_only_allowlist_and_relay() {
+        let first = peer_id(1);
+        let second = peer_id(2);
+        let allowlist = format!("{}, {}", first, second);
+        let policy = PeerPolicy::parse(
+            Some("relay"),
+            Some(&allowlist),
+            None,
+            Some("https://127.0.0.1:4001/"),
+        )
+        .unwrap();
+        assert!(policy.is_relay_only());
+        let PeerPolicy::RelayOnly(relay) = &policy else {
+            panic!("expected relay-only policy");
+        };
+        assert_eq!(relay.allowed().len(), 2);
+        assert_eq!(relay.relay_url().as_str(), "https://127.0.0.1:4001/");
+        assert_eq!(policy.relay_url(), Some(relay.relay_url()));
+        assert!(policy.admits(first));
+        assert!(policy.admits(second));
+        assert!(!policy.admits(peer_id(3)));
+
+        let report = TransportReport {
+            endpoint_id: first,
+            direct: None,
+            relay_url: Some("https://127.0.0.1:4001/".parse().unwrap()),
+        };
+        let addr = report.endpoint_addr();
+        assert_eq!(addr.ip_addrs().count(), 0);
         assert_eq!(addr.relay_urls().next(), report.relay_url.as_ref());
     }
 
@@ -454,8 +733,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let report = policy.address_report(&endpoint).unwrap();
-        assert!(report.socket.ip().is_loopback());
+        let report = policy.transport_report(&endpoint).unwrap();
+        let direct = report.direct.unwrap();
+        assert!(direct.ip().is_loopback());
         assert!(report.relay_url.is_none());
         let addr = report.endpoint_addr();
         assert_eq!(addr.ip_addrs().count(), 1);
@@ -464,26 +744,8 @@ mod tests {
         endpoint.close().await;
     }
 
-    async fn accept_checked(policy: &PeerPolicy, endpoint: &Endpoint, alpn: &[u8]) -> Result<bool> {
-        let incoming = tokio::time::timeout(std::time::Duration::from_secs(5), endpoint.accept())
-            .await
-            .context("accept timed out")?
-            .context("listener closed")?;
-        let connection = tokio::time::timeout(std::time::Duration::from_secs(5), incoming)
-            .await
-            .context("handshake timed out")??;
-        ensure!(
-            connection.alpn() == alpn,
-            "unexpected negotiated ALPN {:?}",
-            connection.alpn()
-        );
-        let admitted = policy.admit_connection(&connection).is_ok();
-        connection.close(VarInt::from(0u32), b"test complete");
-        Ok(admitted)
-    }
-
     #[tokio::test]
-    async fn remote_admission_checks_authenticated_peer_on_both_alpns() {
+    async fn direct_admission_checks_authenticated_peer_path_and_reconnect_on_both_alpns() {
         let allowed_client = PeerPolicy::default()
             .bind_endpoint(None, vec![])
             .await
@@ -502,36 +764,98 @@ mod tests {
             )
             .await
             .unwrap();
-        let report = server_policy.address_report(&server).unwrap();
-        assert!(report.socket.ip().is_loopback());
+        let report = server_policy.transport_report(&server).unwrap();
+        let direct = report.direct.unwrap();
+        assert!(direct.ip().is_loopback());
         assert_eq!(report.relay_url, None);
         let address = report.endpoint_addr();
+        assert_eq!(address.ip_addrs().count(), 1);
+        assert_eq!(address.relay_urls().count(), 0);
 
         for alpn in [REQUEST_ALPN, SUBSCRIPTION_ALPN] {
-            let allowed_accept = accept_checked(&server_policy, &server, alpn);
-            let allowed_connect = async {
-                let connection = allowed_client.connect(address.clone(), alpn).await?;
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                connection.close(VarInt::from(0u32), b"allowed client done");
-                Ok::<(), anyhow::Error>(())
-            };
-            let (admitted, _) = tokio::try_join!(allowed_accept, allowed_connect).unwrap();
-            assert!(admitted, "allowed peer rejected on ALPN {alpn:?}");
+            for attempt in 0..2 {
+                let allowed_accept =
+                    accept_checked(&server_policy, &server, alpn, Some(ExpectedPath::Direct));
+                let allowed_connect =
+                    connect_once(&allowed_client, address.clone(), alpn, ExpectedPath::Direct);
+                let (admitted, ()) = tokio::try_join!(allowed_accept, allowed_connect).unwrap();
+                assert!(
+                    admitted,
+                    "allowed peer rejected on ALPN {alpn:?} attempt {attempt}"
+                );
+            }
 
-            let unknown_accept = accept_checked(&server_policy, &server, alpn);
-            let unknown_connect = async {
-                let connection = unknown_client.connect(address.clone(), alpn).await?;
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                connection.close(VarInt::from(0u32), b"unknown client done");
-                Ok::<(), anyhow::Error>(())
-            };
-            let (admitted, _) = tokio::try_join!(unknown_accept, unknown_connect).unwrap();
+            let unknown_accept = accept_checked(&server_policy, &server, alpn, None);
+            let unknown_connect = connect_denied(&unknown_client, address.clone(), alpn);
+            let (admitted, ()) = tokio::try_join!(unknown_accept, unknown_connect).unwrap();
             assert!(!admitted, "unlisted peer admitted on ALPN {alpn:?}");
         }
 
         server.close().await;
         allowed_client.close().await;
         unknown_client.close().await;
+    }
+
+    #[tokio::test]
+    async fn relay_only_admission_checks_authenticated_peer_path_and_reconnect_on_both_alpns() {
+        let relay = relay_fixture::TestRelay::start().await.unwrap();
+        let relay_url = relay.url().clone();
+        let allowed_secret = SecretKey::from_bytes(&[21u8; 32]);
+        let unknown_secret = SecretKey::from_bytes(&[22u8; 32]);
+        let server_policy =
+            PeerPolicy::relay_only([allowed_secret.public()], relay_url.clone()).unwrap();
+        let server = bind_test_endpoint(
+            &server_policy,
+            None,
+            vec![REQUEST_ALPN.to_vec(), SUBSCRIPTION_ALPN.to_vec()],
+        )
+        .await
+        .unwrap();
+        wait_online(&server).await.unwrap();
+        let report = server_policy.transport_report(&server).unwrap();
+        assert!(report.direct.is_none());
+        assert_eq!(report.relay_url.as_ref(), Some(&relay_url));
+        let address = report.endpoint_addr();
+        assert_eq!(address.ip_addrs().count(), 0);
+        assert_eq!(address.relay_urls().count(), 1);
+        assert_eq!(address.relay_urls().next(), Some(&relay_url));
+
+        let allowed_policy = PeerPolicy::relay_only([server.id()], relay_url.clone()).unwrap();
+        let unknown_policy = PeerPolicy::relay_only([server.id()], relay_url.clone()).unwrap();
+
+        for alpn in [REQUEST_ALPN, SUBSCRIPTION_ALPN] {
+            for attempt in 0..2 {
+                let allowed_client =
+                    bind_test_endpoint(&allowed_policy, Some(allowed_secret.clone()), vec![])
+                        .await
+                        .unwrap();
+                wait_online(&allowed_client).await.unwrap();
+                let allowed_accept =
+                    accept_checked(&server_policy, &server, alpn, Some(ExpectedPath::Relay));
+                let allowed_connect =
+                    connect_once(&allowed_client, address.clone(), alpn, ExpectedPath::Relay);
+                let (admitted, ()) = tokio::try_join!(allowed_accept, allowed_connect).unwrap();
+                assert!(
+                    admitted,
+                    "allowed relay peer rejected on ALPN {alpn:?} attempt {attempt}"
+                );
+                allowed_client.close().await;
+            }
+
+            let unknown_client =
+                bind_test_endpoint(&unknown_policy, Some(unknown_secret.clone()), vec![])
+                    .await
+                    .unwrap();
+            wait_online(&unknown_client).await.unwrap();
+            let unknown_accept = accept_checked(&server_policy, &server, alpn, None);
+            let unknown_connect = connect_denied(&unknown_client, address.clone(), alpn);
+            let (admitted, ()) = tokio::try_join!(unknown_accept, unknown_connect).unwrap();
+            assert!(!admitted, "unlisted relay peer admitted on ALPN {alpn:?}");
+            unknown_client.close().await;
+        }
+
+        server.close().await;
+        relay.shutdown().await.unwrap();
     }
 
     #[test]
