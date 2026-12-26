@@ -1,6 +1,6 @@
 # On a conflict, keep main's and run reylo migrate dev
 version: 1
-schema: c71fe6ca
+schema: 83d2725a
 migrations:
   - name: init.sql
     checksum: 2514482f
@@ -44,3 +44,5 @@ migrations:
     checksum: 72f7148d
   - name: 20261226130654_blood_managed_toolkits.sql
     checksum: afdd808d
+  - name: 20261226134326_blood_skill_install.sql
+    checksum: a31945f3

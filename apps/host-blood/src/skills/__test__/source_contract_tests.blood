@@ -1,0 +1,28 @@
+namespace host_blood.skills
+
+test "source contract: slug punctuation, length and reserved name" {
+    assert valid_skill_slug("plain-slug")
+    assert valid_skill_slug("A..b_9-ok")
+    assert !valid_skill_slug("")
+    assert !valid_skill_slug(".git")
+    assert !valid_skill_slug(".GIT")
+    assert !valid_skill_slug("has space")
+    assert !valid_skill_slug("slash/name")
+    assert !valid_skill_slug("---")
+    let max = "a"
+    loop (index: u64 = 1) {
+        if index >= 128u64 { break }
+        max.push("a")
+        continue(index + 1u64)
+    }
+    assert max.len() == 128u64
+    assert valid_skill_slug(max.clone())
+    max.push("a")
+    assert max.len() == 129u64
+    assert !valid_skill_slug(max)
+    assert canonical_repository("Owner/Repo") is .Some("owner/repo")
+    assert canonical_repository("owner") is .None
+    assert canonical_repository("bad_owner/repo") is .None
+    assert canonical_repository(".git/repo") is .None
+    assert canonical_repository("owner/.git") is .None
+}

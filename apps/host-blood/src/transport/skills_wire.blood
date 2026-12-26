@@ -48,3 +48,151 @@ priv fn skill_registry_wire(route: IrohRoute, text: str) -> Option<str> needs { 
     let saved = host_blood.skills.Registry.set_enabled(input.body) catch { error => return .Some(skill_wire_error(error)) }
     .Some(iroh_reply(200, saved))
 }
+
+@derive(std.Json)
+priv struct SkillInstallEnvelope {
+    pub body: host_blood.skills.InstallSkillSource,
+}
+
+@derive(std.Json)
+priv struct LocalSkillEnableBody {
+    pub enabled: bool,
+}
+
+@derive(std.Json)
+priv struct LocalSkillEnableEnvelope {
+    pub body: LocalSkillEnableBody,
+}
+
+priv fn install_wire_error(error: host_blood.skills.InstallError) -> str {
+    let code = host_blood.skills.install_error_code(error)
+    let status = match error {
+        host_blood.skills.InstallError.InvalidRequest => 400u16,
+        host_blood.skills.InstallError.Busy => 409u16,
+        host_blood.skills.InstallError.NotFound => 404u16,
+        host_blood.skills.InstallError.Ambiguous => 409u16,
+        host_blood.skills.InstallError.UnsafeFiles => 422u16,
+        host_blood.skills.InstallError.Download => 502u16,
+        host_blood.skills.InstallError.Unavailable => 503u16,
+        host_blood.skills.InstallError.RequestIdConflict => 409u16,
+        host_blood.skills.InstallError.StaleRevision => 409u16,
+        host_blood.skills.InstallError.Forbidden => 403u16,
+    }
+    iroh_error(status, code)
+}
+
+/// POST /v1/skills/managed/install with the shared source DTO.
+pub fn skill_install_wire(route: IrohRoute, text: str) -> Option<str> needs { host_blood.skills.SkillInstall } {
+    if route.path != "/v1/skills/managed/install" { return .None }
+    if route.method != "POST" { return .Some(iroh_error(405, "method_not_allowed")) }
+    let input = std.json.decode<SkillInstallEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
+    let existing = host_blood.skills.SkillInstall.installed(
+        input.body.source.clone(), input.body.slug.clone(),
+    ) catch {
+        error => return .Some(install_wire_error(error)),
+    }
+    let saved = host_blood.skills.SkillInstall.install(input.body) catch {
+        error => return .Some(install_wire_error(error)),
+    }
+    .Some(iroh_reply(if existing { 200u16 } else { 201u16 }, saved))
+}
+
+priv fn local_skill_roots() -> Vec<str> needs { std.sys.Env } {
+    let roots: Vec<str> = []
+    let .Some(home) = std.sys.Env.var("HOME") else {
+        return roots
+    }
+    if std.path.is_abs(home.clone()) {
+        let agents = std.path.join(home.clone(), ".agents")
+        let _ = roots.push(agents)
+        let .Some(xdg) = std.sys.Env.var("XDG_CONFIG_HOME") else {
+            let default_config = std.path.join(home, ".config")
+            if std.path.is_abs(default_config.clone()) {
+                let _ = roots.push(std.path.join(default_config, "agents"))
+            }
+            return roots
+        }
+        if std.path.is_abs(xdg.clone()) {
+            let _ = roots.push(std.path.join(xdg, "agents"))
+        }
+    }
+    roots
+}
+
+/// GET /v1/skills/local and PUT /v1/skills/local/{id}.
+pub fn skill_local_wire(route: IrohRoute, text: str) -> Option<str> needs {
+    host_blood.skills.SkillInstall, std.sys.Env,
+} {
+    if route.path == "/v1/skills/local" {
+        if route.method != "GET" { return .Some(iroh_error(405, "method_not_allowed")) }
+        let roots = local_skill_roots()
+        let skills = host_blood.skills.SkillInstall.publish_local(roots, "".clone()) catch {
+            error => return .Some(install_wire_error(error)),
+        }
+        return .Some(iroh_reply(200, host_blood.skills.LocalSkillList { skills: skills }))
+    }
+    let parts = route.path.split("/")
+    if parts.len() != 5 || parts[1] != "v1" || parts[2] != "skills" || parts[3] != "local" {
+        return .None
+    }
+    if route.method != "PUT" { return .Some(iroh_error(405, "method_not_allowed")) }
+    let id = parts[4].clone()
+    if id.len() != 64u64 { return .Some(iroh_error(400, "invalid_request")) }
+    for index in 0..64u64 {
+        let byte = id.byte(index)
+        let hex = (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102) || (byte >= 65 && byte <= 70)
+        if !hex { return .Some(iroh_error(400, "invalid_request")) }
+    }
+    let input = std.json.decode<LocalSkillEnableEnvelope>(text) ?? return .Some(iroh_error(400, "invalid_request"))
+    let roots = local_skill_roots()
+    let saved = host_blood.skills.SkillInstall.set_local_enabled(
+        id, input.body.enabled, roots,
+    ) catch {
+        error => return .Some(install_wire_error(error)),
+    }
+    .Some(iroh_reply(200, saved))
+}
+
+priv fn skill_source_request(route: IrohRoute, text: str) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+} {
+    let path = std.sys.Env.var("SAKTI_BLOOD_PROJECT_DB") ?? return iroh_error(503, "store_unavailable")
+    let fixture = std.sys.Env.var("SAKTI_BLOOD_SKILL_CATALOG_FIXTURE")
+    provide { host_blood.skills.Registry.Sqlite(path), host_blood.skills.SkillFs.Host } {
+        if fixture is .Some(root) {
+            provide { host_blood.skills.PackageSource.Fixture(root), host_blood.skills.SkillInstall.Sqlite(path) } {
+                return skill_source_wire(route, text)
+            }
+        }
+        if route.path != "/v1/skills/managed/install" {
+            provide { host_blood.skills.PackageSource.Fixture(""), host_blood.skills.SkillInstall.Sqlite(path) } {
+                return skill_source_wire(route, text)
+            }
+        }
+        let data_dir = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? return iroh_error(503, "store_unavailable")
+        provide { host_blood.skills.PackageSource.Git(data_dir), host_blood.skills.SkillInstall.Sqlite(path) } {
+            skill_source_wire(route, text)
+        }
+    }
+}
+
+priv fn skill_source_wire(route: IrohRoute, text: str) -> str needs {
+    host_blood.skills.SkillInstall, std.sys.Env,
+} {
+    skill_install_wire(route, text) ?? skill_local_wire(route, text) ?? iroh_error(404, "unknown_request")
+}
+
+@export("sakti_iroh_adopt_skills")
+pub fn adopt_skills() -> i32 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let .Some(data_dir) = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") else { return 0 }
+        let path = std.sys.Env.var("SAKTI_BLOOD_PROJECT_DB") ?? return -1
+        provide {
+            host_blood.skills.Registry.Sqlite(path), host_blood.skills.SkillFs.Host,
+            host_blood.skills.PackageSource.Fixture(""), host_blood.skills.SkillInstall.Sqlite(path),
+        } {
+            host_blood.skills.SkillInstall.adopt(data_dir) ?? return -1
+            0
+        }
+    }
+}

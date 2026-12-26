@@ -1,0 +1,226 @@
+namespace host_blood.projects
+
+// Focused Project Clone tests. The real `GitCloneRunner` is driven against disposable
+// destination directories and a scripted `git` on the test `PATH`, so URL validation, argv,
+// reservation, failure cleanup, and partial-output preservation are observed without network.
+// Registration is verified through fake CloneRunner/CheckoutResolver/Store layers: a Store
+// fixture records every call in a file, proving success reaches registration and failure does not.
+
+/// Writes an executable fake `git` into `<root>/bin/git` and points the test `PATH` at it.
+priv fn clone_install_fake_git(root: str, body: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let bin = std.path.join(root, "bin")
+    std.sys.Fs.make_dir_all(bin.clone())?
+    let program = std.path.join(bin, "git")
+    std.sys.write_text(program.clone(), "#!/bin/sh\n${body}\n")?
+    let fd = std.sys.Fs.open(program, .Read)?
+    std.os.fchmod(fd.borrow().raw_fd(), 0o755) catch { _ => () }
+    std.sys.Fs.close(fd)?
+}
+
+priv fn clone_path_environment(root: str) needs { std.sys.Env.TestControl } {
+    let bin = std.path.join(root, "bin")
+    std.sys.Env.Test.set("PATH", bin)
+}
+
+priv fn clone_code(url: str, destination: str) -> str needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, CloneRunner,
+} {
+    try {
+        let _ = CloneRunner.checkout(url, destination)?
+        "ok"
+    } catch {
+        CloneProjectError.InvalidRequest => "invalid_request",
+        CloneProjectError.InvalidCheckout => "invalid_checkout",
+        CloneProjectError.DestinationExists => "destination_exists",
+        CloneProjectError.CloneFailed => "clone_failed",
+        CloneProjectError.StoreUnavailable => "store_unavailable",
+    }
+}
+
+priv layer CloneRunner.CloneFails: CloneRunner {
+    fn checkout(_url: str, _destination: str) -> str fails { CloneProjectError } {
+        fail .CloneFailed
+    }
+}
+
+priv layer CloneRunner.CloneSucceeds(path: str): CloneRunner {
+    fn checkout(_url: str, _destination: str) -> str fails { CloneProjectError } {
+        path.clone()
+    }
+}
+
+priv layer CheckoutResolver.CloneExact(path: str): CheckoutResolver {
+    fn resolve(request: str) -> Checkout fails { ProjectError } {
+        if request != path {
+            fail .InvalidCheckout
+        }
+        Checkout {
+            name: "repo",
+            root_path: path.clone(),
+            common_dir: "/work/repo/.git",
+        }
+    }
+}
+
+/// Records every registration attempt in `marker` so a failed clone proves the registry was
+/// never touched.
+priv layer Store.CloneRecording(marker: str): Store needs { std.sys.Fs } {
+    fn list() -> Snapshot fails { ProjectError } {
+        Snapshot { projects: [] }
+    }
+
+    fn register(checkout: Checkout, project_id: str) -> Registration fails { ProjectError } {
+        std.sys.write_text(marker.clone(), checkout.root_path.clone()) ?? fail .StoreUnavailable
+        Registration {
+            created: true,
+            project: Project {
+                project_id: project_id.clone(),
+                name: checkout.name.clone(),
+                root_path: checkout.root_path.clone(),
+            },
+        }
+    }
+}
+
+test "clone rejects invalid URLs and leaf names before starting Git" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.os.Libc, GitCloneRunner } {
+        let dir = std.test.TempDir.with_prefix("sakti-clone-invalid")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let marker = std.path.join(dir.path(), "git-ran")
+        clone_install_fake_git(dir.path(), "echo ran > \"${marker}\"; exit 1")?
+        clone_path_environment(dir.path())
+        let destination = std.path.join(dir.path(), "dest")
+        std.sys.Fs.make_dir_all(destination.clone())?
+
+        // A failing fake git makes any accidental start answer clone_failed. These all answer
+        // invalid_request and leave both the marker and destination untouched.
+        assert clone_code("http://example.com/repo.git", destination.clone()) == "invalid_request"
+        assert clone_code("file:///tmp/repo.git", destination.clone()) == "invalid_request"
+        assert clone_code("https://user@example.com/repo.git", destination.clone()) == "invalid_request"
+        assert clone_code("https://example.com/repo.git?ref=main", destination.clone()) == "invalid_request"
+        assert clone_code("https://example.com/repo.git#main", destination.clone()) == "invalid_request"
+        assert clone_code("ssh://git:secret@example.com/repo.git", destination.clone()) == "invalid_request"
+        assert clone_code("https://example.com/.git", destination.clone()) == "invalid_request"
+        assert clone_code("https://example.com/a/../", destination.clone()) == "invalid_request"
+        assert clone_code("https://example.com/bad%20name.git", destination.clone()) == "invalid_request"
+        assert clone_code("https://example.com/repo.git", "relative/parent") == "invalid_request"
+        assert clone_code("https://example.com/repo.git", std.path.join(dir.path(), "missing")) == "invalid_request"
+        assert !(std.sys.Fs.exists(marker)?)
+        let entries = std.sys.Fs.list(destination.clone())?
+        assert entries.len() == 0
+    }
+}
+
+test "clone accepts HTTPS and SSH repository leaves and reserves the destination" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.os.Libc, GitCloneRunner } {
+        let dir = std.test.TempDir.with_prefix("sakti-clone-accept")?
+        defer std.test.TempDir.close_quiet(move dir)
+        clone_install_fake_git(dir.path(), "exit 0")?
+        clone_path_environment(dir.path())
+        let destination = std.path.join(dir.path(), "dest")
+        std.sys.Fs.make_dir_all(destination.clone())?
+        let canonical_destination = std.path.resolve(destination)?
+
+        let https = provide { GitCloneRunner } {
+            CloneRunner.checkout("https://example.com/team/Repo.git", destination.clone())?
+        }
+        assert https == std.path.join(canonical_destination.clone(), "Repo")
+        assert std.sys.Fs.exists(https)?
+
+        let ssh = provide { GitCloneRunner } {
+            CloneRunner.checkout("ssh://git@example.com/team/ssh-repo.git/", destination.clone())?
+        }
+        assert ssh == std.path.join(canonical_destination.clone(), "ssh-repo")
+        assert std.sys.Fs.exists(ssh)?
+    }
+}
+
+test "clone refusal keeps existing destination data intact" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.os.Libc, GitCloneRunner } {
+        let dir = std.test.TempDir.with_prefix("sakti-clone-existing")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let marker = std.path.join(dir.path(), "git-ran")
+        clone_install_fake_git(dir.path(), "echo ran > \"${marker}\"; exit 0")?
+        clone_path_environment(dir.path())
+        let destination = std.path.join(dir.path(), "dest")
+        let existing = std.path.join(destination.clone(), "repo")
+        std.sys.Fs.make_dir_all(existing.clone())?
+        let stored = std.path.join(existing.clone(), "README.md")
+        std.sys.write_text(stored.clone(), "keep me\n")?
+
+        assert clone_code("https://example.com/repo.git", destination) == "destination_exists"
+        assert std.sys.Fs.exists(existing)?
+        assert (std.sys.Fs.read_text(stored)?) == "keep me\n"
+        assert !(std.sys.Fs.exists(marker)?)
+    }
+}
+
+test "failed clone removes only its empty reservation" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.os.Libc, GitCloneRunner } {
+        let dir = std.test.TempDir.with_prefix("sakti-clone-failed")?
+        defer std.test.TempDir.close_quiet(move dir)
+        clone_install_fake_git(dir.path(), "exit 1")?
+        clone_path_environment(dir.path())
+        let destination = std.path.join(dir.path(), "dest")
+        std.sys.Fs.make_dir_all(destination.clone())?
+
+        assert clone_code("https://example.com/repo.git", destination.clone()) == "clone_failed"
+        assert !(std.sys.Fs.exists(std.path.join(destination.clone(), "repo"))?)
+        assert std.sys.Fs.exists(destination)?
+    }
+}
+
+test "failed clone preserves partial output instead of deleting it" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.os.Libc, GitCloneRunner } {
+        let dir = std.test.TempDir.with_prefix("sakti-clone-partial")?
+        defer std.test.TempDir.close_quiet(move dir)
+        // Last argument is the reserved clone path. Leave a partial file in it and fail.
+        clone_install_fake_git(dir.path(), "echo partial > \"$7/partial.txt\"; exit 1")?
+        clone_path_environment(dir.path())
+        let destination = std.path.join(dir.path(), "dest")
+        std.sys.Fs.make_dir_all(destination.clone())?
+
+        assert clone_code("https://example.com/repo.git", destination.clone()) == "clone_failed"
+        let target = std.path.join(destination, "repo")
+        assert std.sys.Fs.exists(target.clone())?
+        assert (std.sys.Fs.read_text(std.path.join(target, "partial.txt"))?) == "partial\n"
+    }
+}
+
+test "fake clone runner permits registration only on success" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
+        let dir = std.test.TempDir.with_prefix("sakti-clone-register")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let marker = std.path.join(dir.path(), "registered")
+        let request = CloneProjectRequest {
+            url: "https://example.com/repo.git",
+            destination: "/work",
+        }
+
+        let failed = provide {
+            CloneRunner.CloneFails,
+            CheckoutResolver.CloneExact("/work/repo"),
+            Store.CloneRecording(marker.clone()),
+        } {
+            let rejected = try {
+                let _ = clone_project(request.clone())?
+                false
+            } catch { CloneProjectError.CloneFailed => true, _ => ? }
+            rejected
+        }
+        assert failed
+        assert !(std.sys.Fs.exists(marker.clone())?)
+
+        let registration = provide {
+            CloneRunner.CloneSucceeds("/work/repo"),
+            CheckoutResolver.CloneExact("/work/repo"),
+            Store.CloneRecording(marker.clone()),
+        } {
+            clone_project(request)?
+        }
+        assert registration.created
+        assert registration.project.name == "repo"
+        assert registration.project.root_path == "/work/repo"
+        assert (std.sys.Fs.read_text(marker)?) == "/work/repo"
+    }
+}

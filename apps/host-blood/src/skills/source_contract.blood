@@ -1,0 +1,84 @@
+namespace host_blood.skills
+
+/// Catalog identity carried into the installer after wire decoding.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct InstallSkillSource {
+    pub request_id: str,
+    pub source: str,
+    pub slug: str,
+    pub expected_revision: u64,
+}
+
+/// Read a path from a pinned revision. An omitted path reads SKILL.md.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReadPinnedSkill {
+    pub skill_id: str,
+    pub path: Option<str> = .None,
+}
+
+/// ASCII parity with the Rust installer slug rule.
+pub fn valid_skill_slug(value: str) -> bool {
+    if value.is_empty() || value.len() > 128 || value.eq_ignore_ascii_case(".git") {
+        return false
+    }
+    let bytes: [u8] = value
+    let has_alphanumeric = false
+    for byte in bytes {
+        let alphanumeric = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+        if !alphanumeric && byte != 45 && byte != 95 && byte != 46 { return false }
+        if alphanumeric { has_alphanumeric = true }
+    }
+    has_alphanumeric
+}
+
+/// ASCII parity with the Rust installer repository rule: owner and repo segments.
+pub fn valid_repository(owner: str, repo: str) -> bool {
+    if !valid_repository_component(owner, 39, false) || !valid_repository_component(repo, 100, true) {
+        return false
+    }
+    true
+}
+
+priv fn valid_repository_component(value: str, max: u64, dot_underscore: bool) -> bool {
+    if value.is_empty() || value.len() > max || value.eq_ignore_ascii_case(".git") {
+        return false
+    }
+    let bytes: [u8] = value
+    let has_alphanumeric = false
+    for byte in bytes {
+        let alphanumeric = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+        if alphanumeric {
+            has_alphanumeric = true
+        } else if byte != 45 && !(dot_underscore && (byte == 95 || byte == 46)) {
+            return false
+        }
+    }
+    has_alphanumeric
+}
+
+pub fn ascii_lower(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let input: [u8] = value
+    for byte in input {
+        if byte >= 65 && byte <= 90 {
+            out.push_byte(byte + 32)
+        } else {
+            out.push_byte(byte)
+        }
+    }
+    out.to_str() ?? value.clone()
+}
+
+/// Split `owner/repo` into its validated lowercase source or nothing.
+pub fn canonical_repository(source: str) -> Option<str> {
+    let parts = source.split("/")
+    if parts.len() != 2 {
+        return .None
+    }
+    if !valid_repository(parts[0], parts[1]) {
+        return .None
+    }
+    .Some(ascii_lower(source))
+}

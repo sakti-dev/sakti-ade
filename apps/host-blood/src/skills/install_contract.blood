@@ -1,0 +1,130 @@
+namespace host_blood.skills
+
+/// Additive Host-schema tables owned by [[SkillInstall.Sqlite]].
+///
+/// Pinned supporting files belong to one immutable Registry version. Origin rows
+/// map one stable filesystem or catalog identity to its preserved skill ID and
+/// revision, so installation and adoption replay without appending revisions.
+/// The Host migration applies this DDL before the adapter runs.
+pub const SKILL_INSTALL_SQLITE_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS blood_skill_files (
+    skill_id TEXT NOT NULL CHECK(length(skill_id) = 36),
+    revision INTEGER NOT NULL CHECK(revision >= 1),
+    path TEXT NOT NULL CHECK(length(CAST(path AS BLOB)) BETWEEN 1 AND 512),
+    content TEXT NOT NULL CHECK(length(CAST(content AS BLOB)) <= 12582912),
+    PRIMARY KEY(skill_id, revision, path),
+    FOREIGN KEY(skill_id, revision) REFERENCES blood_skill_versions(skill_id, revision)
+) STRICT;
+CREATE TABLE IF NOT EXISTS blood_skill_origins (
+    kind TEXT NOT NULL CHECK(kind IN ('managed','local','project')),
+    external_id TEXT NOT NULL CHECK(length(external_id) > 0),
+    request_id TEXT NOT NULL CHECK(length(request_id) = 36),
+    source TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    expected_revision INTEGER NOT NULL CHECK(expected_revision >= 0),
+    skill_id TEXT NOT NULL CHECK(length(skill_id) = 36),
+    revision INTEGER NOT NULL CHECK(revision >= 1),
+    fingerprint TEXT NOT NULL,
+    PRIMARY KEY(kind, external_id),
+    UNIQUE(kind, source, slug)
+) STRICT;
+CREATE TABLE IF NOT EXISTS blood_skill_install_requests (
+    request_id TEXT PRIMARY KEY NOT NULL CHECK(length(request_id) = 36),
+    payload TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('managed','local','project')),
+    external_id TEXT NOT NULL,
+    skill_id TEXT NOT NULL CHECK(length(skill_id) = 36),
+    revision INTEGER NOT NULL CHECK(revision >= 1)
+) STRICT;
+"""
+
+@derive(Copy, Eq)
+pub enum InstallError {
+    InvalidRequest,
+    Busy,
+    NotFound,
+    Ambiguous,
+    UnsafeFiles,
+    Download,
+    Unavailable,
+    RequestIdConflict,
+    StaleRevision,
+    Forbidden,
+}
+
+pub fn install_error_code(error: InstallError) -> str {
+    match error {
+        .InvalidRequest => "invalid_request",
+        .Busy => "skill_install_busy",
+        .NotFound => "skill_not_found",
+        .Ambiguous => "skill_ambiguous",
+        .UnsafeFiles => "skill_files_invalid",
+        .Download => "skill_download_failed",
+        .Unavailable => "store_unavailable",
+        .RequestIdConflict => "request_id_conflict",
+        .StaleRevision => "stale_revision",
+        .Forbidden => "forbidden",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SkillFsKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+pub struct SkillFsStat {
+    pub kind: SkillFsKind,
+    pub len: u64,
+    pub nlink: u64,
+}
+
+/// Narrow filesystem view used by installation, adoption, and inventory scans.
+pub service SkillFs {
+    fn lstat(path: str) -> Option<SkillFsStat>
+    fn names(directory: str) -> Vec<str> fails { InstallError }
+    fn read_text(path: str, limit: u64) -> Option<str>
+}
+
+/// Acquire one source package. Validation and copying happen after acquisition.
+/// The service never runs package scripts.
+pub service PackageSource {
+    fn acquire(source: str, slug: str) -> str fails { InstallError }
+    fn release(root: str) -> ()
+}
+
+@derive(std.Json)
+pub struct PinnedSkillDocument {
+    pub skill_id: str,
+    pub revision: u64,
+    pub path: str,
+    pub content: str,
+}
+
+/// One local inventory entry matching the existing protocol shape.
+@derive(std.Json)
+pub struct LocalSkillItem {
+    pub id: str,
+    pub source: Option<str>,
+    pub slug: str,
+    pub name: str,
+    pub enabled: bool,
+}
+
+@derive(std.Json)
+pub struct LocalSkillList {
+    pub skills: Vec<LocalSkillItem>,
+}
+
+/// Installation, adoption, and pinned file reads over Registry revisions.
+pub service SkillInstall {
+    fn installed(source: str, slug: str) -> bool fails { InstallError }
+    fn install(request: InstallSkillSource) -> SkillItem fails { InstallError }
+    fn read_pinned(request: ReadPinnedSkill) -> PinnedSkillDocument fails { InstallError }
+    fn adopt(data_dir: str) -> () fails { InstallError }
+    fn publish_local(roots: Vec<str>, data_dir: str) -> Vec<LocalSkillItem> fails { InstallError }
+    fn set_local_enabled(id: str, enabled: bool, roots: Vec<str>) -> LocalSkillItem fails { InstallError }
+    fn publish_project(project_id: str, workflow_json: str, data_dir: str) -> () fails { InstallError }
+}

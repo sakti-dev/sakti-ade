@@ -32,6 +32,34 @@ and responses at 1 MiB, and calls the Blood export with caller-owned buffers. Bl
 the request and writes the response. The probe checks the health response
 and the unknown-request response over the same connection.
 
+### Iroh peer configuration
+
+The standalone Host defaults to loopback. To allow remote peers, set
+`SAKTI_BLOOD_IROH_MODE=remote`, `SAKTI_BLOOD_IROH_BIND` to a socket address,
+and `SAKTI_BLOOD_IROH_ALLOWLIST` to a comma-separated list of Iroh endpoint
+IDs. Optional `SAKTI_BLOOD_IROH_RELAY` selects a configured relay. Use a
+concrete reachable address for direct connections. The same allowlist governs
+requests and subscriptions. Use a packaged data directory for a persistent Host
+identity.
+
+Create or print a probe client's endpoint ID with
+`target/debug/sakti-iroh-spike --peer-id /path/to/client-identity-dir`.
+Set `SAKTI_BLOOD_IROH_CLIENT_DIR` to that directory when running the probe
+with `--connect` or `--subscribe`. If using a relay, set
+`SAKTI_BLOOD_IROH_CLIENT_RELAY` to its URL.
+
+### Project Clone
+
+Send `POST /v1/projects/clone` with `url` and `destination`. The URL
+uses HTTPS or SSH, and the destination is an existing absolute parent
+directory. The Host derives the checkout name from the URL and registers
+the Project after Git succeeds. The operation returns `destination_exists`
+if that checkout path already exists.
+
+If Git finishes but registration fails, register the completed checkout
+through `POST /v1/projects` with its path. On a Git failure the Host removes
+an empty reservation and keeps non-empty partial output for inspection.
+
 ## Running the Host as a separate process
 
 Start the Host from the repository root using a prepared Project database:

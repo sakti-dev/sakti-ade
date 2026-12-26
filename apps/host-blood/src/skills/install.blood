@@ -1,0 +1,1148 @@
+namespace host_blood.skills
+
+priv const MAX_ENTRIES: u64 = 10000
+priv const MAX_DEPTH: u64 = 32
+priv const MAX_SKILL_BYTES: u64 = 16 * 1024 * 1024
+priv const MAX_INSTRUCTIONS: u64 = 256 * 1024
+priv const MAX_READ_BYTES: u64 = 12 * 1024
+priv const SKILL_MARKDOWN_MAX: u64 = 32768
+
+priv struct CollectedFile {
+    pub path: str,
+    pub content: str,
+}
+
+priv struct CollectedSkill {
+    pub name: str,
+    pub description: str,
+    pub markdown: str,
+    pub files: Vec<CollectedFile>,
+    pub fingerprint: str,
+}
+
+priv struct SkillMeta {
+    pub name: str,
+    pub description: str,
+}
+
+priv struct Candidate {
+    pub directory: str,
+    pub meta: SkillMeta,
+}
+
+priv struct WalkState {
+    pub entries: u64,
+    pub bytes: u64,
+    pub markdown: Option<str>,
+    pub files: Vec<CollectedFile>,
+}
+
+priv struct CandidateState {
+    pub entries: u64,
+    pub bytes: u64,
+    pub found: Vec<Candidate>,
+}
+
+priv struct OriginRow {
+    pub kind: str,
+    pub external_id: str,
+    pub request_id: str,
+    pub source: str,
+    pub slug: str,
+    pub expected_revision: u64,
+    pub skill_id: str,
+    pub revision: u64,
+    pub fingerprint: str,
+}
+
+priv struct LegacyManaged {
+    pub id: str,
+    pub source: str,
+    pub slug: str,
+    pub name: str,
+    pub enabled: bool,
+}
+
+priv struct LocalEntry {
+    pub id: str,
+    pub source: Option<str>,
+    pub slug: str,
+    pub name: str,
+    pub description: str,
+    pub directory: str,
+    pub enabled: bool,
+}
+
+@derive(std.Json)
+priv struct ProjectSkillRef {
+    pub id: str,
+    pub name: str,
+}
+
+priv fn collapse_space(value: str) -> str {
+    let text = value.trim().clone()
+    loop {
+        let next = text.replace("\n", " ").replace("\r", " ").replace("\t", " ").replace("  ", " ")
+        if next.len() == text.len() {
+            text = next
+            break
+        }
+        text = next
+    }
+    if text.len() > 1024 {
+        let boundary = text.floor_char_boundary(1024)
+        return text[0..boundary].clone()
+    }
+    text
+}
+
+priv fn unquote(value: str) -> str {
+    let text = value.trim().clone()
+    if text.len() >= 2 && ((text.starts_with("\"") && text.ends_with("\"")) || (text.starts_with("'") && text.ends_with("'"))) {
+        return text[1..text.len() - 1].clone()
+    }
+    text
+}
+
+priv fn parse_frontmatter(markdown: str) -> Option<SkillMeta> {
+    if !markdown.starts_with("---\n") { return .None }
+    let rest: str = markdown[4..markdown.len()].clone()
+    let end = rest.find("\n---") catch {
+        _ => return .None,
+    }
+    let yaml: str = rest[0..end].clone()
+    let name = ""
+    let description = ""
+    for line in yaml.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let colon = trimmed.find(":") catch { _ => continue }
+        if colon == 0 { continue }
+        let key = trimmed[0..colon].trim().clone()
+        let value = trimmed[colon + 1..trimmed.len()].trim().clone()
+        if key == "name" {
+            name = unquote(value)
+        } else if key == "description" {
+            description = unquote(value)
+        }
+    }
+    if name.trim().is_empty() { return .None }
+    .Some(SkillMeta { name: name, description: description })
+}
+
+priv fn sanitize_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let raw: [u8] = name
+    let pending = false
+    for byte in raw {
+        let ch = byte
+        if ch >= 65 && ch <= 90 { ch = ch + 32u8 }
+        let alnum = (ch >= 48 && ch <= 57) || (ch >= 97 && ch <= 122)
+        if alnum {
+            if pending && out.len() > 0 { out.push_byte(45u8) }
+            pending = false
+            out.push_byte(ch)
+        } else if out.len() > 0 {
+            pending = true
+        }
+    }
+    out.to_str() ?? name.clone()
+}
+
+priv fn fingerprint_text(seed: u64, text: str) -> u64 {
+    let total = seed
+    let weight = 1u64
+    let raw: [u8] = text
+    for byte in raw {
+        total = total + byte.to_u64() * weight
+        weight = weight + 1u64
+    }
+    total
+}
+
+priv fn collected_fingerprint(name: str, markdown: str, files: Vec<CollectedFile>) -> str {
+    let total = fingerprint_text(17u64, name)
+    total = total + fingerprint_text(31u64, markdown) * 3u64
+    for file in files.view_of() {
+        total = total + fingerprint_text(53u64, file.path.clone()) * 7u64
+        total = total + fingerprint_text(71u64, file.content.clone()) * 11u64
+    }
+    "${markdown.len()}:${files.len()}:${total}"
+}
+
+priv fn hex_nibble(nibble: u64) -> u8 {
+    let value = nibble % 16u64
+    if value < 10u64 { return 48u8 + value.to_u8() }
+    97u8 + (value - 10u64).to_u8()
+}
+
+/// Deterministic 64-hex local identity from a canonical path.
+priv fn local_id_text(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for lane in 0..64u64 {
+        let total = lane + 1u64
+        let weight = lane + 3u64
+        let raw: [u8] = path
+        for byte in raw {
+            total = total + byte.to_u64() * weight
+            weight = weight + 1u64
+        }
+        out.push_byte(hex_nibble(total))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn deterministic_uuid(seed: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let raw: [u8] = seed
+    for index in 0..32u64 {
+        let total = index * 13u64 + seed.len()
+        let weight = index + 5u64
+        for byte in raw {
+            total = total + byte.to_u64() * weight
+            weight = weight + 3u64
+        }
+        let value = total % 16u64
+        let nibble = if index == 12 {
+            4u64
+        } else if index == 16 {
+            8u64 + (value % 4u64)
+        } else {
+            value
+        }
+        out.push_byte(hex_nibble(nibble))
+        let text_now = out.to_str() ?? ""
+        if text_now.len() == 8 || text_now.len() == 13 || text_now.len() == 18 || text_now.len() == 23 {
+            out.push_byte(45u8)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn local_skill_uuid(id: str) -> str {
+    deterministic_uuid("local:${id}")
+}
+
+priv fn registry_error(error: SkillError) -> InstallError {
+    match error {
+        .InvalidRequest => .InvalidRequest,
+        .UnknownSkill => .NotFound,
+        .RequestIdConflict => .RequestIdConflict,
+        .StaleRevision => .StaleRevision,
+        .Forbidden => .Forbidden,
+        .Unavailable => .Unavailable,
+    }
+}
+
+// --- Filesystem walk ---------------------------------------------------------
+
+priv fn walk_tree(directory: str, relative: str, depth: u64, mut state: WalkState) needs { SkillFs } fails { InstallError } {
+    if depth > MAX_DEPTH { fail .UnsafeFiles }
+    let names = SkillFs.names(directory.clone())?
+    for name in names.view_of() {
+        if name == ".git" { continue }
+        state.entries += 1u64
+        if state.entries > MAX_ENTRIES { fail .UnsafeFiles }
+        let full = std.path.join(directory.clone(), name.clone())
+        let child_rel = if relative.is_empty() { name.clone() } else { "${relative}/${name}" }
+        let .Some(stat) = SkillFs.lstat(full.clone()) else { fail .UnsafeFiles }
+        match stat.kind {
+            .Symlink => fail .UnsafeFiles,
+            .Dir => walk_tree(full, child_rel, depth + 1u64, mut state)?,
+            .File => {
+                if child_rel == "SKILL.md" && stat.len > MAX_INSTRUCTIONS { fail .UnsafeFiles }
+                state.bytes += stat.len
+                if state.bytes > MAX_SKILL_BYTES { fail .UnsafeFiles }
+                let .Some(content) = SkillFs.read_text(full, MAX_SKILL_BYTES) else { fail .UnsafeFiles }
+                if child_rel == "SKILL.md" {
+                    state.markdown = .Some(content)
+                } else {
+                    state.files.push(CollectedFile { path: child_rel, content: content })
+                }
+            },
+            .Other => fail .UnsafeFiles,
+        }
+    }
+    ()
+}
+
+priv fn walk_candidates(directory: str, depth: u64, slug: str, mut state: CandidateState) needs { SkillFs } fails { InstallError } {
+    if depth > MAX_DEPTH { fail .UnsafeFiles }
+    let names = SkillFs.names(directory.clone())?
+    for name in names.view_of() {
+        if name == ".git" { continue }
+        state.entries += 1u64
+        if state.entries > MAX_ENTRIES { fail .UnsafeFiles }
+        let full = std.path.join(directory.clone(), name.clone())
+        let .Some(stat) = SkillFs.lstat(full.clone()) else { continue }
+        match stat.kind {
+            .Dir => walk_candidates(full, depth + 1u64, slug.clone(), mut state)?,
+            .File => {
+                if name != "SKILL.md" { continue }
+                state.bytes += stat.len
+                if stat.len > MAX_INSTRUCTIONS || state.bytes > MAX_SKILL_BYTES { fail .UnsafeFiles }
+                let .Some(content) = SkillFs.read_text(full, MAX_INSTRUCTIONS) else { fail .UnsafeFiles }
+                let .Some(meta) = parse_frontmatter(content) else { continue }
+                if meta.name == slug || sanitize_name(meta.name.clone()) == slug {
+                    state.found.push(Candidate { directory: directory.clone(), meta: meta })
+                }
+            },
+            _ => (),
+        }
+    }
+    ()
+}
+
+priv fn collect_candidate(candidate: Candidate, slug: str) -> CollectedSkill needs { SkillFs } fails { InstallError } {
+    let state = WalkState { entries: 0u64, bytes: 0u64, markdown: .None, files: [] }
+    walk_tree(candidate.directory.clone(), "", 0u64, mut state)?
+    let .Some(markdown) = state.markdown else { fail .NotFound }
+    let initial = candidate.meta.name.trim().clone()
+    let name = if initial.is_empty() || initial.len() > 128 { slug.clone() } else { initial }
+    let description = collapse_space(candidate.meta.description)
+    let files = state.files
+    let fingerprint = collected_fingerprint(name.clone(), markdown.clone(), files.clone())
+    CollectedSkill { name: name, description: description, markdown: markdown, files: files, fingerprint: fingerprint }
+}
+
+priv fn acquire_collected(slug: str, root: str) -> CollectedSkill needs { SkillFs } fails { InstallError } {
+    let state = CandidateState { entries: 0u64, bytes: 0u64, found: [] }
+    walk_candidates(root, 0u64, slug.clone(), mut state)?
+    if state.found.len() == 0u64 { fail .NotFound }
+    if state.found.len() > 1u64 { fail .Ambiguous }
+    collect_candidate(state.found[0], slug)?
+}
+
+// --- SQLite helpers ----------------------------------------------------------
+
+priv fn open_install(path: str, writable: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { InstallError } {
+    let exists = match try std.sys.Fs.exists(path) {
+        .Ok(value) => value,
+        .Err(_) => fail .Unavailable,
+    }
+    if !exists { fail .Unavailable }
+    let opened = host_blood.missions.integration.open_delivery(path, writable) catch { _ => fail .Unavailable }
+    opened
+}
+
+priv fn cell_text(rows: bsqlite.RowSet, index: u64, column: u64) -> str fails { InstallError } {
+    let cell = rows.cell(index, column) ?? fail .Unavailable
+    let value = cell.as_str() ?? fail .Unavailable
+    value.clone()
+}
+
+priv fn cell_i64(rows: bsqlite.RowSet, index: u64, column: u64) -> i64 fails { InstallError } {
+    let cell = rows.cell(index, column) ?? fail .Unavailable
+    cell.as_i64() ?? fail .Unavailable
+}
+
+priv fn origin_from_row(rows: bsqlite.RowSet, index: u64) -> OriginRow fails { InstallError } {
+    let kind = cell_text(rows, index, 0)?
+    let external_id = cell_text(rows, index, 1)?
+    let request_id = cell_text(rows, index, 2)?
+    let source = cell_text(rows, index, 3)?
+    let slug = cell_text(rows, index, 4)?
+    let expected = cell_i64(rows, index, 5)?
+    let skill_id = cell_text(rows, index, 6)?
+    let revision = cell_i64(rows, index, 7)?
+    let fingerprint = cell_text(rows, index, 8)?
+    if expected < 0 || revision < 1 { fail .Unavailable }
+    OriginRow {
+        kind: kind, external_id: external_id, request_id: request_id, source: source, slug: slug,
+        expected_revision: expected.to_u64(), skill_id: skill_id, revision: revision.to_u64(),
+        fingerprint: fingerprint,
+    }
+}
+
+priv fn origin_by_request(mut db: bsqlite.Database, request_id: str) -> Option<OriginRow> needs { std.sys.Fs } fails { InstallError } {
+    let rows = try {
+        db.query_params(
+            "SELECT kind, external_id, request_id, source, slug, expected_revision, skill_id, revision, fingerprint
+             FROM blood_skill_origins WHERE request_id = ? LIMIT 1",
+            [bsqlite.OwnedVal.text(request_id)],
+        )?
+    } catch {
+        _ => fail .Unavailable,
+    }
+    if rows.is_empty() { return .None }
+    .Some(origin_from_row(rows, 0)?)
+}
+
+priv fn origin_by_source(mut db: bsqlite.Database, kind: str, source: str, slug: str) -> Option<OriginRow> needs { std.sys.Fs } fails { InstallError } {
+    let rows = try {
+        db.query_params(
+            "SELECT kind, external_id, request_id, source, slug, expected_revision, skill_id, revision, fingerprint
+             FROM blood_skill_origins WHERE kind = ? AND source = ? AND slug = ? LIMIT 1",
+            [bsqlite.OwnedVal.text(kind), bsqlite.OwnedVal.text(source), bsqlite.OwnedVal.text(slug)],
+        )?
+    } catch {
+        _ => fail .Unavailable,
+    }
+    if rows.is_empty() { return .None }
+    .Some(origin_from_row(rows, 0)?)
+}
+
+priv fn origin_by_external(mut db: bsqlite.Database, kind: str, external_id: str) -> Option<OriginRow> needs { std.sys.Fs } fails { InstallError } {
+    let rows = try {
+        db.query_params(
+            "SELECT kind, external_id, request_id, source, slug, expected_revision, skill_id, revision, fingerprint
+             FROM blood_skill_origins WHERE kind = ? AND external_id = ? LIMIT 1",
+            [bsqlite.OwnedVal.text(kind), bsqlite.OwnedVal.text(external_id)],
+        )?
+    } catch {
+        _ => fail .Unavailable,
+    }
+    if rows.is_empty() { return .None }
+    .Some(origin_from_row(rows, 0)?)
+}
+
+priv fn save_origin(
+    path: str,
+    kind: str,
+    external_id: str,
+    request_id: str,
+    source: str,
+    slug: str,
+    expected_revision: u64,
+    skill_id: str,
+    revision: u64,
+    fingerprint: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { InstallError } {
+    let db = open_install(path, true)?
+    let changed = try {
+        db.exec_params(
+            "INSERT OR REPLACE INTO blood_skill_origins(
+                kind, external_id, request_id, source, slug, expected_revision, skill_id, revision, fingerprint)
+             VALUES (?,?,?,?,?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(kind),
+                bsqlite.OwnedVal.text(external_id),
+                bsqlite.OwnedVal.text(request_id),
+                bsqlite.OwnedVal.text(source),
+                bsqlite.OwnedVal.text(slug),
+                bsqlite.OwnedVal.Int(expected_revision.to_i64()),
+                bsqlite.OwnedVal.text(skill_id),
+                bsqlite.OwnedVal.Int(revision.to_i64()),
+                bsqlite.OwnedVal.text(fingerprint),
+            ],
+        )?
+    } catch {
+        _ => {
+            bsqlite.Database.close(move db)
+            fail .Unavailable
+        },
+    }
+    bsqlite.Database.close(move db)
+    if changed != 1 { fail .Unavailable }
+    ()
+}
+
+priv fn save_install_request(
+    path: str,
+    request_id: str,
+    payload: str,
+    kind: str,
+    external_id: str,
+    skill_id: str,
+    revision: u64,
+) needs { std.sys.Fs, std.sys.Clock } fails { InstallError } {
+    let db = open_install(path, true)?
+    let changed = try {
+        db.exec_params(
+            "INSERT OR REPLACE INTO blood_skill_install_requests(
+                request_id, payload, kind, external_id, skill_id, revision)
+             VALUES (?,?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(request_id),
+                bsqlite.OwnedVal.text(payload),
+                bsqlite.OwnedVal.text(kind),
+                bsqlite.OwnedVal.text(external_id),
+                bsqlite.OwnedVal.text(skill_id),
+                bsqlite.OwnedVal.Int(revision.to_i64()),
+            ],
+        )?
+    } catch {
+        _ => {
+            bsqlite.Database.close(move db)
+            fail .Unavailable
+        },
+    }
+    bsqlite.Database.close(move db)
+    if changed != 1 { fail .Unavailable }
+    ()
+}
+
+priv fn insert_files(
+    path: str,
+    skill_id: str,
+    revision: u64,
+    files: Vec<CollectedFile>,
+) needs { std.sys.Fs, std.sys.Clock } fails { InstallError } {
+    if files.is_empty() { return () }
+    let db = open_install(path, true)?
+    for file in files.view_of() {
+        let result = try {
+            db.exec_params(
+                "INSERT OR IGNORE INTO blood_skill_files(skill_id, revision, path, content) VALUES (?,?,?,?)",
+                [
+                    bsqlite.OwnedVal.text(skill_id.clone()),
+                    bsqlite.OwnedVal.Int(revision.to_i64()),
+                    bsqlite.OwnedVal.text(file.path.clone()),
+                    bsqlite.OwnedVal.text(file.content.clone()),
+                ],
+            )?
+        } catch {
+            _ => {
+                bsqlite.Database.close(move db)
+                fail .Unavailable
+            },
+        }
+        let _ = result
+    }
+    bsqlite.Database.close(move db)
+    ()
+}
+
+priv fn copy_files(path: str, skill_id: str, from_revision: u64, to_revision: u64) needs { std.sys.Fs, std.sys.Clock } fails { InstallError } {
+    let db = open_install(path, true)?
+    let copied = try {
+        db.exec_params(
+            "INSERT OR IGNORE INTO blood_skill_files(skill_id, revision, path, content)
+             SELECT skill_id, ?, path, content FROM blood_skill_files WHERE skill_id = ? AND revision = ?",
+            [
+                bsqlite.OwnedVal.Int(to_revision.to_i64()),
+                bsqlite.OwnedVal.text(skill_id),
+                bsqlite.OwnedVal.Int(from_revision.to_i64()),
+            ],
+        )?
+    } catch {
+        _ => {
+            bsqlite.Database.close(move db)
+            fail .Unavailable
+        },
+    }
+    bsqlite.Database.close(move db)
+    let _ = copied
+    ()
+}
+
+priv fn registry_item(skill_id: str) -> SkillItem needs { Registry } fails { InstallError } {
+    let listed = Registry.list() catch { error => fail registry_error(error) }
+    for item in listed.view_of() {
+        if item.skill_id == skill_id { return item.clone() }
+    }
+    fail .NotFound
+}
+
+priv fn head_revision(path: str, skill_id: str) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } fails { InstallError } {
+    let db = open_install(path, false)?
+    let rows = try {
+        db.query_params(
+            "SELECT revision FROM blood_skill_registry WHERE skill_id = ?",
+            [bsqlite.OwnedVal.text(skill_id)],
+        )?
+    } catch {
+        _ => {
+            bsqlite.Database.close(move db)
+            fail .NotFound
+        },
+    }
+    if rows.is_empty() {
+        bsqlite.Database.close(move db)
+        return .None
+    }
+    let revision = cell_i64(rows, 0, 0) catch {
+        _ => {
+            bsqlite.Database.close(move db)
+            fail .Unavailable
+        },
+    }
+    bsqlite.Database.close(move db)
+    if revision < 1i64 { return .None }
+    .Some(revision.to_u64())
+}
+
+priv fn file_content(path: str, skill_id: str, revision: u64, file_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { InstallError } {
+    let db = open_install(path, false)?
+    let rows = try {
+        db.query_params(
+            "SELECT content FROM blood_skill_files WHERE skill_id = ? AND revision = ? AND path = ?",
+            [
+                bsqlite.OwnedVal.text(skill_id),
+                bsqlite.OwnedVal.Int(revision.to_i64()),
+                bsqlite.OwnedVal.text(file_path),
+            ],
+        )?
+    } catch {
+        _ => {
+            bsqlite.Database.close(move db)
+            return .None
+        },
+    }
+    if rows.is_empty() {
+        bsqlite.Database.close(move db)
+        return .None
+    }
+    let content = cell_text(rows, 0, 0) catch {
+        _ => {
+            bsqlite.Database.close(move db)
+            fail .Unavailable
+        },
+    }
+    bsqlite.Database.close(move db)
+    .Some(content)
+}
+
+priv fn first_hex_flip(id: str) -> str {
+    let first = id.byte(0)
+    let replacement = if first == 48u8 { "1" } else { "0" }
+    "${replacement}${id[1..id.len()].clone()}"
+}
+
+priv fn sync_enabled(skill_id: str, revision: u64, enabled: bool, seed: str) needs { Registry } fails { InstallError } {
+    let item = registry_item(skill_id.clone())?
+    if item.enabled == enabled { return () }
+    let request_id = deterministic_uuid("enable:${seed}:${skill_id}:${revision}:${enabled}")
+    let _ = Registry.set_enabled(SetSkillEnabled {
+        request_id: request_id,
+        skill_id: skill_id.clone(),
+        expected_revision: revision,
+        enabled: enabled,
+    }) catch { error => fail registry_error(error) }
+    ()
+}
+
+// --- Installation ------------------------------------------------------------
+
+priv fn install_skill(path: str, request: InstallSkillSource) -> SkillItem needs {
+    Registry, SkillFs, PackageSource, std.sys.Fs, std.sys.Clock,
+} fails { InstallError } {
+    let .Some(request_id) = canonical_uuid_text(request.request_id) else { fail .InvalidRequest }
+    let .Some(source) = canonical_repository(request.source) else { fail .InvalidRequest }
+    if !valid_skill_slug(request.slug) { fail .InvalidRequest }
+    let slug = request.slug.clone()
+    let payload = std.json.encode(InstallSkillSource {
+        request_id: request_id.clone(), source: source.clone(), slug: slug.clone(),
+        expected_revision: request.expected_revision,
+    })
+    let db = open_install(path, true)?
+    let existing_request = origin_by_request(mut db, request_id.clone()) catch {
+        error => {
+            bsqlite.Database.close(move db)
+            fail error
+        },
+    }
+    if existing_request is .Some(origin) {
+        let matches = origin.kind == "managed" && origin.source == source && origin.slug == slug
+            && origin.expected_revision == request.expected_revision
+        bsqlite.Database.close(move db)
+        if !matches { fail .RequestIdConflict }
+        return registry_item(origin.skill_id)?
+    }
+    let existing_origin = origin_by_source(mut db, "managed", source.clone(), slug.clone()) catch {
+        error => {
+            bsqlite.Database.close(move db)
+            fail error
+        },
+    }
+    bsqlite.Database.close(move db)
+    if existing_origin is .Some(origin) {
+        if request.expected_revision != 0u64 && request.expected_revision != origin.revision {
+            fail .StaleRevision
+        }
+        return registry_item(origin.skill_id)?
+    }
+    let package = PackageSource.acquire(source.clone(), slug.clone()) catch { error => fail error }
+    let collected = acquire_collected(slug.clone(), package.clone()) catch {
+        error => {
+            PackageSource.release(package)
+            fail error
+        },
+    }
+    PackageSource.release(package)
+    let skill_id = request_id.clone()
+    let published = Registry.publish(PublishSkill {
+        request_id: request_id.clone(),
+        skill_id: skill_id.clone(),
+        expected_revision: 0u64,
+        name: collected.name.clone(),
+        description: collected.description.clone(),
+        markdown: collected.markdown.clone(),
+        roles: [host_blood.toolkits.codemode.ToolkitRole.Plan, host_blood.toolkits.codemode.ToolkitRole.Specify, host_blood.toolkits.codemode.ToolkitRole.Worker],
+        project_ids: [],
+    }) catch { error => fail registry_error(error) }
+    insert_files(path, skill_id.clone(), published.revision, collected.files.clone())?
+    let external_id = "${source}/${slug}"
+    save_origin(path, "managed", external_id.clone(), request_id.clone(), source.clone(), slug.clone(), request.expected_revision, skill_id.clone(), published.revision, collected.fingerprint.clone())?
+    save_install_request(path, request_id, payload, "managed", external_id, skill_id, published.revision)?
+    published
+}
+
+// --- Adoption of existing Rust managed skills --------------------------------
+
+priv fn legacy_managed_rows(path: str) -> Vec<LegacyManaged> needs { std.sys.Fs, std.sys.Clock } {
+    let db = match try open_install(path, false) {
+        .Ok(db) => db,
+        .Err(_) => return [],
+    }
+    let table_rows = try {
+        db.query("SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'managed_skills'")?
+    } catch {
+        _ => {
+            bsqlite.Database.close(move db)
+            return []
+        },
+    }
+    if table_rows.is_empty() {
+        bsqlite.Database.close(move db)
+        return []
+    }
+    let table_count = match table_rows.cell(0, 0) {
+        .Some(cell) => cell.as_i64() ?? 0,
+        .None => 0,
+    }
+    if table_count == 0 {
+        bsqlite.Database.close(move db)
+        return []
+    }
+    let rows = try {
+        db.query("SELECT id, source, slug, name, enabled FROM managed_skills ORDER BY source, slug, id")?
+    } catch {
+        _ => {
+            bsqlite.Database.close(move db)
+            return []
+        },
+    }
+    let legacy: Vec<LegacyManaged> = Vec.with_capacity<LegacyManaged>(rows.len())
+    for index in 0..rows.len() {
+        let id = cell_text(rows, index, 0) catch { _ => continue }
+        let source = cell_text(rows, index, 1) catch { _ => continue }
+        let slug = cell_text(rows, index, 2) catch { _ => continue }
+        let name = cell_text(rows, index, 3) catch { _ => continue }
+        let enabled = cell_i64(rows, index, 4) catch { _ => 0i64 }
+        legacy.push(LegacyManaged { id: id, source: source, slug: slug, name: name, enabled: enabled != 0 })
+    }
+    bsqlite.Database.close(move db)
+    legacy
+}
+
+priv fn register_valid_name(name: str) -> bool {
+    if name.trim().is_empty() || name.len() > 128 { return false }
+    for scalar in name.chars() {
+        if scalar < 32 || (scalar >= 127 && scalar <= 159) { return false }
+    }
+    true
+}
+
+priv fn adopt_one(path: str, data_dir: str, legacy: LegacyManaged) needs {
+    Registry, SkillFs, std.sys.Fs, std.sys.Clock,
+} fails { InstallError } {
+    let .Some(skill_id) = canonical_uuid_text(legacy.id) else { return () }
+    let source = ascii_lower(legacy.source)
+    let db = open_install(path, false)?
+    let by_source = origin_by_source(mut db, "managed", source.clone(), legacy.slug.clone()) catch {
+        error => {
+            bsqlite.Database.close(move db)
+            fail error
+        },
+    }
+    if by_source is .Some(_) {
+        bsqlite.Database.close(move db)
+        return ()
+    }
+    let by_id = origin_by_external(mut db, "managed", skill_id.clone()) catch {
+        error => {
+            bsqlite.Database.close(move db)
+            fail error
+        },
+    }
+    bsqlite.Database.close(move db)
+    if by_id is .Some(_) { return () }
+    let root = std.path.join(std.path.join(data_dir, "skills"), skill_id.clone())
+    let manifest = std.path.join(root.clone(), "SKILL.md")
+    let .Some(markdown) = SkillFs.read_text(manifest, MAX_INSTRUCTIONS) else {
+        return ()
+    }
+    if markdown.len() > SKILL_MARKDOWN_MAX { return () }
+    let state = WalkState { entries: 0u64, bytes: 0u64, markdown: .None, files: [] }
+    walk_tree(root, "", 0u64, mut state) catch { _ => return () }
+    let description = match parse_frontmatter(markdown.clone()) {
+        .Some(meta) => collapse_space(meta.description),
+        .None => "",
+    }
+    let meta_name = match parse_frontmatter(markdown.clone()) {
+        .Some(meta) => meta.name.trim().clone(),
+        .None => "",
+    }
+    let row_name = legacy.name.trim().clone()
+    let chosen = if register_valid_name(row_name.clone()) {
+        row_name
+    } else if register_valid_name(meta_name.clone()) {
+        meta_name
+    } else {
+        legacy.slug.clone()
+    }
+    if !register_valid_name(chosen.clone()) { return () }
+    let files = state.files
+    let fingerprint = collected_fingerprint(chosen.clone(), markdown.clone(), files.clone())
+    let published = Registry.publish(PublishSkill {
+        request_id: skill_id.clone(),
+        skill_id: skill_id.clone(),
+        expected_revision: 0u64,
+        name: chosen,
+        description: description,
+        markdown: markdown,
+        roles: [host_blood.toolkits.codemode.ToolkitRole.Plan, host_blood.toolkits.codemode.ToolkitRole.Specify, host_blood.toolkits.codemode.ToolkitRole.Worker],
+        project_ids: [],
+    }) catch {
+        SkillError.StaleRevision => return (),
+        _ => return (),
+    }
+    insert_files(path, skill_id.clone(), published.revision, files) catch { _ => return () }
+    if legacy.enabled && !published.enabled {
+        let enabled_request = first_hex_flip(skill_id.clone())
+        let _ = Registry.set_enabled(SetSkillEnabled {
+            request_id: enabled_request, skill_id: skill_id.clone(),
+            expected_revision: published.revision, enabled: true,
+        }) catch { _ => return () }
+    }
+    save_origin(
+        path, "managed", skill_id.clone(), skill_id.clone(), source, legacy.slug,
+        0u64, skill_id, published.revision, fingerprint,
+    ) catch { _ => () }
+    ()
+}
+
+priv fn adopt_managed(path: str, data_dir: str) needs {
+    Registry, SkillFs, std.sys.Fs, std.sys.Clock,
+} fails { InstallError } {
+    let rows = legacy_managed_rows(path)
+    for legacy in rows.view_of() {
+        adopt_one(path, data_dir.clone(), legacy.clone()) catch { _ => () }
+    }
+    ()
+}
+
+// --- Pinned reads ------------------------------------------------------------
+
+priv fn read_pinned_skill(path: str, request: ReadPinnedSkill) -> PinnedSkillDocument needs {
+    Registry, std.sys.Fs, std.sys.Clock,
+} fails { InstallError } {
+    let .Some(skill_id) = canonical_uuid_text(request.skill_id.clone()) else { fail .InvalidRequest }
+    let file_path = match request.path {
+        .Some(path) => path.clone(),
+        .None => "SKILL.md".clone(),
+    }
+    if !valid_relative_path(file_path.clone()) { fail .InvalidRequest }
+    let .Some(revision) = head_revision(path, skill_id.clone())? else { fail .NotFound }
+    if file_path == "SKILL.md" {
+        let version = Registry.version(skill_id.clone(), revision) catch { error => fail registry_error(error) }
+        return PinnedSkillDocument {
+            skill_id: skill_id, revision: revision, path: file_path, content: version.markdown,
+        }
+    }
+    let .Some(content) = file_content(path, skill_id.clone(), revision, file_path.clone())? else {
+        fail .NotFound
+    }
+    PinnedSkillDocument { skill_id: skill_id, revision: revision, path: file_path, content: content }
+}
+
+// --- Local inventory and publication -----------------------------------------
+
+priv fn local_has_control(value: str) -> bool {
+    for scalar in value.chars() {
+        if scalar < 32 || (scalar >= 127 && scalar <= 159) { return true }
+    }
+    false
+}
+
+priv fn local_enabled(path: str, id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let db = match try open_install(path, false) {
+        .Ok(db) => db,
+        .Err(_) => return false,
+    }
+    let rows = try {
+        db.query_params("SELECT 1 FROM local_skill_enablement WHERE id = ?", [bsqlite.OwnedVal.text(id)])?
+    } catch {
+        _ => {
+            bsqlite.Database.close(move db)
+            return false
+        },
+    }
+    let present = !rows.is_empty()
+    bsqlite.Database.close(move db)
+    present
+}
+
+priv fn local_meta_name(markdown: str, slug: str) -> (str, str) {
+    let .Some(meta) = parse_frontmatter(markdown) else { return (slug.clone(), "") }
+    let name = if meta.name.trim().is_empty() || meta.name.len() > 64 {
+        slug.clone()
+    } else {
+        meta.name.trim().clone()
+    }
+    (name, collapse_space(meta.description))
+}
+
+priv fn scan_local(path: str, roots: Vec<str>) -> Vec<LocalEntry> needs {
+    SkillFs, std.sys.Fs, std.sys.Clock,
+} fails { InstallError } {
+    let entries: Vec<LocalEntry> = []
+    let seen: Vec<str> = []
+    for root in roots.view_of() {
+        let skills_dir = std.path.join(root.clone(), "skills")
+        let names = SkillFs.names(skills_dir.clone()) catch { _ => continue }
+        for name in names.view_of() {
+            if name.starts_with(".") || name.len() > 255 || local_has_control(name.clone()) { continue }
+            let child = std.path.join(skills_dir.clone(), name.clone())
+            let resolved = std.path.resolve(child) ?? continue
+            if seen.contains(resolved.clone()) { continue }
+            let manifest = std.path.join(resolved.clone(), "SKILL.md")
+            let .Some(stat) = SkillFs.lstat(manifest.clone()) else { continue }
+            if stat.kind != .File { continue }
+            let _ = seen.push(resolved.clone())
+            let markdown = SkillFs.read_text(manifest, MAX_READ_BYTES) ?? ""
+            let (title, description) = local_meta_name(markdown, name.clone())
+            let id = local_id_text(resolved.clone())
+            entries.push(LocalEntry {
+                id: id.clone(), source: .None, slug: name.clone(), name: title.clone(),
+                description: description, directory: resolved, enabled: local_enabled(path, id.clone()),
+            })
+        }
+    }
+    entries.sort_by { left, right => local_order(left.slug, right.slug, left.id, right.id) }
+    entries
+}
+
+priv fn local_order(
+    left_slug: str, right_slug: str, left_id: str, right_id: str,
+) -> Ordering {
+    if left_slug < right_slug { return .Less }
+    if left_slug > right_slug { return .Greater }
+    if left_id < right_id { return .Less }
+    if left_id > right_id { return .Greater }
+    .Equal
+}
+
+priv fn local_item(entry: LocalEntry, enabled: bool) -> LocalSkillItem {
+    LocalSkillItem {
+        id: entry.id.clone(), source: entry.source.clone(), slug: entry.slug.clone(),
+        name: entry.name.clone(), enabled: enabled,
+    }
+}
+
+priv fn local_origin(path: str, id: str) -> Option<OriginRow> needs { std.sys.Fs, std.sys.Clock } {
+    let db = match try open_install(path, false) {
+        .Ok(db) => db,
+        .Err(_) => return .None,
+    }
+    let origin = origin_by_external(mut db, "local", id) catch {
+        _ => {
+            bsqlite.Database.close(move db)
+            return .None
+        },
+    }
+    bsqlite.Database.close(move db)
+    origin
+}
+
+priv fn publish_local_entry(path: str, entry: LocalEntry) needs {
+    Registry, SkillFs, std.sys.Fs, std.sys.Clock,
+} fails { InstallError } {
+    let state = WalkState { entries: 0u64, bytes: 0u64, markdown: .None, files: [] }
+    walk_tree(entry.directory.clone(), "", 0u64, mut state)?
+    let .Some(markdown) = state.markdown else { return () }
+    if markdown.len() > SKILL_MARKDOWN_MAX { return () }
+    let skill_id = local_skill_uuid(entry.id.clone())
+    let fingerprint = collected_fingerprint(entry.name.clone(), markdown.clone(), state.files.clone())
+    let existing = local_origin(path, entry.id.clone())
+    if existing is .Some(origin) {
+        if origin.fingerprint == fingerprint {
+            sync_enabled(skill_id, origin.revision, entry.enabled, "local") catch { _ => () }
+            return ()
+        }
+        let request_id = deterministic_uuid("local:${entry.id}:${fingerprint}")
+        let published = Registry.publish(PublishSkill {
+            request_id: request_id.clone(),
+            skill_id: skill_id.clone(),
+            expected_revision: origin.revision,
+            name: entry.name.clone(),
+            description: entry.description.clone(),
+            markdown: markdown.clone(),
+            roles: local_roles(),
+            project_ids: [],
+        }) catch { error => fail registry_error(error) }
+        insert_files(path, skill_id.clone(), published.revision, state.files.clone())?
+        save_origin(path, "local", entry.id.clone(), request_id, "local", entry.slug.clone(), origin.revision, skill_id.clone(), published.revision, fingerprint)?
+        sync_enabled(skill_id, published.revision, entry.enabled, "local") catch { _ => () }
+        return ()
+    }
+    let request_id = deterministic_uuid("local:${entry.id}:${fingerprint}")
+    let published = Registry.publish(PublishSkill {
+        request_id: request_id.clone(),
+        skill_id: skill_id.clone(),
+        expected_revision: 0u64,
+        name: entry.name.clone(),
+        description: entry.description.clone(),
+        markdown: markdown.clone(),
+        roles: local_roles(),
+        project_ids: [],
+    }) catch { error => fail registry_error(error) }
+    insert_files(path, skill_id.clone(), published.revision, state.files.clone())?
+    save_origin(path, "local", entry.id.clone(), request_id, "local", entry.slug.clone(), 0u64, skill_id.clone(), published.revision, fingerprint)?
+    sync_enabled(skill_id, published.revision, entry.enabled, "local") catch { _ => () }
+    ()
+}
+
+priv fn local_roles() -> Vec<host_blood.toolkits.codemode.ToolkitRole> {
+    [
+        host_blood.toolkits.codemode.ToolkitRole.Plan,
+        host_blood.toolkits.codemode.ToolkitRole.Specify,
+        host_blood.toolkits.codemode.ToolkitRole.Worker,
+    ]
+}
+
+priv fn publish_local_inventory(path: str, roots: Vec<str>, _data_dir: str) -> Vec<LocalSkillItem> needs {
+    Registry, SkillFs, std.sys.Fs, std.sys.Clock,
+} fails { InstallError } {
+    let entries = scan_local(path, roots)?
+    let listed: Vec<LocalSkillItem> = []
+    for entry in entries.view_of() {
+        publish_local_entry(path, entry.clone()) catch { _ => () }
+        listed.push(local_item(entry.clone(), entry.enabled))
+    }
+    listed
+}
+
+priv fn set_local_enabled_skill(
+    path: str, id: str, enabled: bool, roots: Vec<str>,
+) -> LocalSkillItem needs { Registry, SkillFs, std.sys.Fs, std.sys.Clock } fails { InstallError } {
+    let entries = scan_local(path, roots)?
+    let found: Option<LocalEntry> = .None
+    for entry in entries.view_of() {
+        if entry.id == id { found = .Some(entry.clone()) }
+    }
+    let .Some(entry) = found else { fail .NotFound }
+    let db = open_install(path, true)?
+    let changed = try {
+        if enabled {
+            db.exec_params("INSERT OR IGNORE INTO local_skill_enablement(id) VALUES (?)", [bsqlite.OwnedVal.text(id.clone())])?
+        } else {
+            db.exec_params("DELETE FROM local_skill_enablement WHERE id = ?", [bsqlite.OwnedVal.text(id.clone())])?
+        }
+    } catch {
+        _ => {
+            bsqlite.Database.close(move db)
+            fail .Unavailable
+        },
+    }
+    bsqlite.Database.close(move db)
+    let _ = changed
+    let skill_id = local_skill_uuid(entry.id.clone())
+    if local_origin(path, id.clone()) is .Some(origin) {
+        sync_enabled(skill_id, origin.revision, enabled, "local") catch { _ => () }
+    }
+    local_item(entry, enabled)
+}
+
+// --- Project inventory publication -------------------------------------------
+
+priv fn project_role(index: u64) -> Option<host_blood.toolkits.codemode.ToolkitRole> {
+    match index {
+        0u64 => .Some(host_blood.toolkits.codemode.ToolkitRole.Plan),
+        1u64 => .Some(host_blood.toolkits.codemode.ToolkitRole.Specify),
+        2u64 => .Some(host_blood.toolkits.codemode.ToolkitRole.Worker),
+        3u64 => .Some(host_blood.toolkits.codemode.ToolkitRole.Verify),
+        _ => .None,
+    }
+}
+
+priv fn publish_project_inventory(
+    path: str, project_id: str, workflow_json: str, _data_dir: str,
+) needs { Registry, std.sys.Fs, std.sys.Clock } fails { InstallError } {
+    let .Some(project) = canonical_uuid_text(project_id) else { fail .InvalidRequest }
+    let workflow = std.json.decode<Vec<Vec<ProjectSkillRef>>>(workflow_json) ?? return ()
+    for group_index in 0..workflow.len() {
+        let .Some(role) = project_role(group_index) else { continue }
+        let group = workflow[group_index]
+        for selection in group.view_of() {
+            let skill_id = match canonical_uuid_text(selection.id.clone()) {
+                .Some(uuid) => uuid,
+                .None => local_skill_uuid(selection.id.clone()),
+            }
+            let item = registry_item(skill_id.clone()) catch { _ => continue }
+            if item.roles.contains(role) && item.project_ids.contains(project.clone()) { continue }
+            let version = Registry.version(skill_id.clone(), item.revision) catch { _ => continue }
+            let roles = item.roles.clone()
+            if !roles.contains(role) { roles.push(role) }
+            let projects = item.project_ids.clone()
+            if !projects.contains(project.clone()) { projects.push(project.clone()) }
+            let request_id = deterministic_uuid("project:${project}:${skill_id}:${item.revision}:${lbl(role)}")
+            let published = Registry.publish(PublishSkill {
+                request_id: request_id,
+                skill_id: skill_id.clone(),
+                expected_revision: item.revision,
+                name: version.name.clone(),
+                description: version.description.clone(),
+                markdown: version.markdown.clone(),
+                roles: roles,
+                project_ids: projects,
+            }) catch { _ => continue }
+            copy_files(path, skill_id.clone(), item.revision, published.revision) catch { _ => () }
+        }
+    }
+    ()
+}
+
+/// Installation, adoption, local/Project inventory publication, and pinned reads
+/// over the shared Host database.
+pub layer SkillInstall.Sqlite(path: str): SkillInstall needs {
+    Registry, SkillFs, PackageSource, std.sys.Fs, std.sys.Clock,
+} {
+    fn installed(source: str, slug: str) -> bool fails { InstallError } {
+        let .Some(canonical) = canonical_repository(source) else { return false }
+        if !valid_skill_slug(slug.clone()) { return false }
+        let db = open_install(path, true)?
+        let origin = origin_by_source(mut db, "managed", canonical, slug) catch {
+            error => {
+                bsqlite.Database.close(move db)
+                fail error
+            },
+        }
+        bsqlite.Database.close(move db)
+        origin is .Some(_)
+    }
+
+    fn install(request: InstallSkillSource) -> SkillItem fails { InstallError } {
+        install_skill(path, request)?
+    }
+
+    fn read_pinned(request: ReadPinnedSkill) -> PinnedSkillDocument fails { InstallError } {
+        read_pinned_skill(path, request)?
+    }
+
+    fn adopt(data_dir: str) -> () fails { InstallError } {
+        adopt_managed(path, data_dir)?
+    }
+
+    fn publish_local(roots: Vec<str>, data_dir: str) -> Vec<LocalSkillItem> fails { InstallError } {
+        publish_local_inventory(path, roots, data_dir)?
+    }
+
+    fn set_local_enabled(id: str, enabled: bool, roots: Vec<str>) -> LocalSkillItem fails { InstallError } {
+        set_local_enabled_skill(path, id, enabled, roots)?
+    }
+
+    fn publish_project(project_id: str, workflow_json: str, data_dir: str) -> () fails { InstallError } {
+        publish_project_inventory(path, project_id, workflow_json, data_dir)?
+    }
+}
+
+priv fn lbl(role: host_blood.toolkits.codemode.ToolkitRole) -> str {
+    match role {
+        .Plan => "plan",
+        .Specify => "specify",
+        .Worker => "worker",
+        .Verify => "verify",
+    }
+}

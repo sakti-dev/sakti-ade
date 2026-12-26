@@ -76,9 +76,16 @@ def check_plan_to_delivery(probe, library, database, home, *, packaged=None, ado
 import json
 import sys
 import time
+import traceback
 from pathlib import Path
 
 root = Path(__file__).parent
+
+def log_provider_failure(kind, value, stack):
+    with (root / "provider-errors.log").open("a") as handle:
+        traceback.print_exception(kind, value, stack, file=handle)
+
+sys.excepthook = log_provider_failure
 
 def send(frame):
     print(json.dumps({"jsonrpc": "2.0", **frame}), flush=True)
@@ -257,7 +264,13 @@ for line in sys.stdin:
             snapshot = expect(call(payload("GET", route)), 200)
             if snapshot and snapshot["phase"] in phases:
                 return snapshot
-            assert time.monotonic() < deadline, (route, snapshot, expect(call(payload("GET", f"{prefix}/work-slices")), 200))
+            if time.monotonic() >= deadline:
+                log = workspace / "provider-errors.log"
+                provider_errors = log.read_text() if log.exists() else ""
+                raise AssertionError((
+                    route, snapshot, expect(call(payload("GET", f"{prefix}/work-slices")), 200),
+                    provider_errors,
+                ))
             time.sleep(0.05)
 
     def prompt_counts():

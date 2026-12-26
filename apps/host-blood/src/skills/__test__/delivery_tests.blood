@@ -377,7 +377,7 @@ test "delivery: stale generation is refused but historical receipt lookup still 
     }
 }
 
-test "delivery: read_skill_tool strictly accepts only skill_id and returns the pinned body" {
+test "delivery: read_skill_tool accepts skill_id and optional path, rejects other fields and returns the pinned body" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.test.TempDir.with_prefix("skill-delivery-tool")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -391,22 +391,29 @@ test "delivery: read_skill_tool strictly accepts only skill_id and returns the p
         } {
             let _ = Delivery.prepare(binding)?
             let ok = read_skill_tool(d_scope(D_ATTEMPT), "{\"skill_id\":\"${D_SKILL_MATCH}\"}")
-            let extra = read_skill_tool(
+            let path_read = read_skill_tool(
                 d_scope(D_ATTEMPT),
                 "{\"skill_id\":\"${D_SKILL_MATCH}\",\"path\":\"SKILL.md\"}",
             )
+            let extra = read_skill_tool(
+                d_scope(D_ATTEMPT),
+                "{\"skill_id\":\"${D_SKILL_MATCH}\",\"extra\":\"x\"}",
+            )
             let missing = read_skill_tool(d_scope(D_ATTEMPT), "{}")
             let wrong_type = read_skill_tool(d_scope(D_ATTEMPT), "{\"skill_id\":7}")
-            (ok, extra, missing, wrong_type)
+            (ok, path_read, extra, missing, wrong_type)
         }
         assert replies.0.ok
         assert replies.0.result_json.contains("original skill instructions")
         assert replies.0.result_json.contains("\"revision\":1")
-        assert !replies.1.ok
-        assert replies.1.result_json.contains("invalid_request")
+        assert replies.1.ok
+        assert replies.1.result_json.contains("original skill instructions")
+        assert replies.1.result_json.contains("\"path\":\"SKILL.md\"")
         assert !replies.2.ok
         assert replies.2.result_json.contains("invalid_request")
         assert !replies.3.ok
         assert replies.3.result_json.contains("invalid_request")
+        assert !replies.4.ok
+        assert replies.4.result_json.contains("invalid_request")
     }
 }

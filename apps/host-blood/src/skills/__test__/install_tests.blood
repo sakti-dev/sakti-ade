@@ -1,0 +1,320 @@
+namespace host_blood.skills
+
+priv const I_REQ_INSTALL: str = "11111111-1111-4111-8111-111111111111"
+priv const I_REQ_REPEAT: str = "22222222-2222-4222-8222-222222222222"
+priv const I_REQ_OTHER: str = "33333333-3333-4333-8333-333333333333"
+priv const I_LEGACY: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const I_MISSING: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+priv const I_FIXTURE_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS managed_skills (
+    id TEXT PRIMARY KEY NOT NULL,
+    source TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    UNIQUE (source, slug)
+);
+CREATE TABLE IF NOT EXISTS local_skill_enablement (
+    id TEXT PRIMARY KEY NOT NULL
+);
+${SKILL_REGISTRY_SQLITE_SCHEMA}
+${SKILL_INSTALL_SQLITE_SCHEMA}
+"""
+
+priv fn i_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(I_FIXTURE_SCHEMA)?
+}
+
+priv fn i_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn i_count(path: str, table: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT count(*) FROM ${table}")?
+    let .Some(cell) = rows.cell(0, 0) else { return -1 }
+    cell.as_i64() ?? -1
+}
+
+priv fn i_write(dir: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir.clone(), rel.clone())
+    match try std.path.parent(path.clone()) {
+        .Ok(parent) => std.sys.Fs.make_dir_all(parent)?,
+        .Err(_) => (),
+    }
+    std.sys.write_text(path, text)?
+}
+
+priv fn i_package(root: str, slug: str, body: str, notes: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root.clone(), "skills")
+    let target = std.path.join(dir, slug.clone())
+    i_write(target.clone(), "SKILL.md", "---\nname: ${slug}\ndescription: Fixture skill description.\n---\n${body}")?
+    i_write(target, "references/notes.md", notes)?
+}
+
+test "install: idempotent request and source identity, pinned support reads survive source edits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("skill-install")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        i_fixture(path)?
+        let checkout = dir.join("checkout")?
+        i_package(checkout.clone(), "fixture-skill", "Original body.", "Original notes.")?
+        let request = InstallSkillSource {
+            request_id: I_REQ_INSTALL.clone(), source: "Owner/Repo".clone(),
+            slug: "fixture-skill".clone(), expected_revision: 0u64,
+        }
+        let first = provide {
+            Registry.Sqlite(path), SkillFs.Host,
+            PackageSource.Fixture(checkout.clone()), SkillInstall.Sqlite(path),
+        } {
+            SkillInstall.install(request.clone())?
+        }
+        assert first.skill_id == I_REQ_INSTALL
+        assert first.revision == 1u64
+        assert !first.enabled
+        assert first.name == "fixture-skill"
+        assert first.description == "Fixture skill description."
+
+        let replayed = provide {
+            Registry.Sqlite(path), SkillFs.Host,
+            PackageSource.Fixture(checkout.clone()), SkillInstall.Sqlite(path),
+        } {
+            SkillInstall.install(request)?
+        }
+        assert replayed.skill_id == first.skill_id
+        assert replayed.revision == 1u64
+        let repeated = provide {
+            Registry.Sqlite(path), SkillFs.Host,
+            PackageSource.Fixture(checkout.clone()), SkillInstall.Sqlite(path),
+        } {
+            SkillInstall.install(InstallSkillSource {
+                request_id: I_REQ_REPEAT.clone(), source: "owner/repo".clone(),
+                slug: "fixture-skill".clone(), expected_revision: 0u64,
+            })?
+        }
+        assert repeated.skill_id == first.skill_id
+        assert repeated.revision == 1u64
+        assert i_count(path, "blood_skill_registry")? == 1
+        assert i_count(path, "blood_skill_versions")? == 1
+        assert i_count(path, "blood_skill_files")? == 1
+
+        // Changing the installed source does not alter the pinned revision.
+        i_package(checkout.clone(), "fixture-skill", "Changed body.", "Changed notes.")?
+        let reads = provide {
+            Registry.Sqlite(path), SkillFs.Host,
+            PackageSource.Fixture(checkout.clone()), SkillInstall.Sqlite(path),
+        } {
+            let body = SkillInstall.read_pinned(ReadPinnedSkill {
+                skill_id: I_REQ_INSTALL.clone(), path: .None,
+            })?
+            let notes = SkillInstall.read_pinned(ReadPinnedSkill {
+                skill_id: I_REQ_INSTALL.clone(), path: .Some("references/notes.md".clone()),
+            })?
+            let bad = try {
+                let _ = SkillInstall.read_pinned(ReadPinnedSkill {
+                    skill_id: I_REQ_INSTALL.clone(), path: .Some("../outside.md".clone()),
+                })?
+                true
+            } catch { _ => false }
+            (body, notes, bad)
+        }
+        assert reads.0.content == "---\nname: fixture-skill\ndescription: Fixture skill description.\n---\nOriginal body."
+        assert reads.1.content == "Original notes."
+        assert !reads.2
+    }
+}
+
+test "install: invalid source and slug fail before package acquisition" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("skill-install-invalid")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        i_fixture(path)?
+        let rejected = provide {
+            Registry.Sqlite(path), SkillFs.Host,
+            PackageSource.Fixture("".clone()), SkillInstall.Sqlite(path),
+        } {
+            let bad_slug = try {
+                let _ = SkillInstall.install(InstallSkillSource {
+                    request_id: I_REQ_INSTALL.clone(), source: "owner/repo".clone(),
+                    slug: ".git".clone(), expected_revision: 0u64,
+                })?
+                true
+            } catch { _ => false }
+            let bad_source = try {
+                let _ = SkillInstall.install(InstallSkillSource {
+                    request_id: I_REQ_REPEAT.clone(), source: "owner".clone(),
+                    slug: "valid".clone(), expected_revision: 0u64,
+                })?
+                true
+            } catch { _ => false }
+            (bad_slug, bad_source)
+        }
+        assert !rejected.0
+        assert !rejected.1
+        assert i_count(path, "blood_skill_registry")? == 0
+    }
+}
+
+test "adopt: preserves stable ID and enablement, skips missing content, and replays safely" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("skill-adopt")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        i_fixture(path)?
+        let data_dir = dir.join("data")?
+        let legacy_dir = std.path.join(std.path.join(data_dir.clone(), "skills"), I_LEGACY.clone())
+        i_write(legacy_dir.clone(), "SKILL.md", "---\nname: legacy-skill\ndescription: Legacy skill.\n---\nLegacy body.")?
+        i_write(legacy_dir.clone(), "references/usage.md", "Legacy usage.")?
+        i_exec(path, "INSERT INTO managed_skills(id,source,slug,name,enabled) VALUES
+            ('${I_LEGACY}','Owner/Repo','legacy-skill','Legacy Skill',1),
+            ('${I_MISSING}','owner/repo','missing-skill','Missing Skill',0)")?
+
+        let adopted = provide {
+            Registry.Sqlite(path), SkillFs.Host,
+            PackageSource.Fixture("".clone()), SkillInstall.Sqlite(path),
+        } {
+            SkillInstall.adopt(data_dir.clone())?
+            let listed = Registry.list()?
+            let body = SkillInstall.read_pinned(ReadPinnedSkill {
+                skill_id: I_LEGACY.clone(), path: .None,
+            })?
+            let support = SkillInstall.read_pinned(ReadPinnedSkill {
+                skill_id: I_LEGACY.clone(), path: .Some("references/usage.md".clone()),
+            })?
+            let missing = try {
+                let _ = SkillInstall.read_pinned(ReadPinnedSkill {
+                    skill_id: I_MISSING.clone(), path: .None,
+                })?
+                true
+            } catch { _ => false }
+            (listed, body, support, missing)
+        }
+        assert adopted.0.len() == 2u64
+        let found_legacy = false
+        let found_missing = false
+        for item in adopted.0.view_of() {
+            if item.skill_id == I_LEGACY {
+                assert item.revision == 1u64
+                assert item.enabled
+                found_legacy = true
+            }
+            if item.skill_id == I_MISSING {
+                assert item.revision == 0u64
+                assert !item.enabled
+                found_missing = true
+            }
+        }
+        assert found_legacy
+        assert found_missing
+        assert adopted.1.content.contains("Legacy body.")
+        assert adopted.2.content == "Legacy usage."
+        assert !adopted.3
+        assert i_count(path, "blood_skill_versions")? == 1
+        assert i_count(path, "blood_skill_origins")? == 1
+
+        // Modified source does not alter the pinned revision.
+        i_write(legacy_dir.clone(), "SKILL.md", "---\nname: legacy-skill\ndescription: Legacy skill.\n---\nChanged body.")?
+        let again = provide {
+            Registry.Sqlite(path), SkillFs.Host,
+            PackageSource.Fixture("".clone()), SkillInstall.Sqlite(path),
+        } {
+            SkillInstall.adopt(data_dir.clone())?
+            let body = SkillInstall.read_pinned(ReadPinnedSkill {
+                skill_id: I_LEGACY.clone(), path: .None,
+            })?
+            body
+        }
+        assert again.content.contains("Legacy body.")
+        assert i_count(path, "blood_skill_versions")? == 1
+        assert i_count(path, "blood_skill_origins")? == 1
+    }
+}
+
+test "local inventory: publishes stable revision and syncs enablement" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("skill-local")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        i_fixture(path)?
+        let root = dir.join(".agents")?
+        let skill_dir = std.path.join(std.path.join(root.clone(), "skills"), "local-skill")
+        i_write(skill_dir, "SKILL.md", "---\nname: local-skill\ndescription: Local skill.\n---\nLocal body.")?
+        let listed = provide {
+            Registry.Sqlite(path), SkillFs.Host,
+            PackageSource.Fixture("".clone()), SkillInstall.Sqlite(path),
+        } {
+            let first = SkillInstall.publish_local([root.clone()], "".clone())?
+            let repeat = SkillInstall.publish_local([root.clone()], "".clone())?
+            let enabled = SkillInstall.set_local_enabled(first[0].id.clone(), true, [root.clone()])?
+            let registry = Registry.list()?
+            (first, repeat, enabled, registry)
+        }
+        assert listed.0.len() == 1u64
+        assert listed.0[0].id.len() == 64u64
+        assert listed.0[0].name == "local-skill"
+        assert !listed.0[0].enabled
+        assert listed.1[0].id == listed.0[0].id
+        assert listed.2.enabled
+        assert i_count(path, "blood_skill_versions")? == 1
+        let found = false
+        for item in listed.3.view_of() {
+            if item.skill_id == local_skill_uuid(listed.0[0].id.clone()) {
+                assert item.enabled
+                assert item.revision == 1u64
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+test "role glue: Plan and Specify list and read enabled skills by name" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("skill-role")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        i_fixture(path)?
+        let root = dir.join(".agents")?
+        let skill_dir = std.path.join(std.path.join(root.clone(), "skills"), "role-skill")
+        i_write(skill_dir.clone(), "SKILL.md", "---\nname: role-skill\ndescription: Role skill.\n---\nRole body.")?
+        i_write(skill_dir, "references/notes.md", "Role notes.")?
+        let replies = provide {
+            Registry.Sqlite(path), SkillFs.Host,
+            PackageSource.Fixture("".clone()), SkillInstall.Sqlite(path),
+        } {
+            let listed = SkillInstall.publish_local([root.clone()], "".clone())?
+            let _ = SkillInstall.set_local_enabled(listed[0].id.clone(), true, [root.clone()])?
+            let plan_list = role_skill_tool("{}", host_blood.toolkits.codemode.ToolkitRole.Plan, [])
+            let specify_list = role_skill_tool("{\"offset\":0}", host_blood.toolkits.codemode.ToolkitRole.Specify, [])
+            let plan_read = role_skill_tool(
+                "{\"name\":\"role-skill\"}", host_blood.toolkits.codemode.ToolkitRole.Plan, [],
+            )
+            let support = role_skill_tool(
+                "{\"name\":\"role-skill\",\"path\":\"references/notes.md\"}",
+                host_blood.toolkits.codemode.ToolkitRole.Specify, [],
+            )
+            let verify = role_skill_tool(
+                "{\"name\":\"role-skill\"}", host_blood.toolkits.codemode.ToolkitRole.Verify, [],
+            )
+            (plan_list, specify_list, plan_read, support, verify)
+        }
+        assert replies.0.ok
+        assert replies.0.result_json.contains("role-skill")
+        assert replies.1.ok
+        assert replies.1.result_json.contains("Role skill.")
+        assert replies.2.ok
+        assert replies.2.result_json.contains("Role body.")
+        assert replies.3.ok
+        assert replies.3.result_json.contains("Role notes.")
+        assert !replies.4.ok
+        assert replies.4.result_json.contains("skill_unavailable")
+    }
+}

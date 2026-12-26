@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 import time
@@ -18,6 +19,25 @@ def run(host, probe, library, root):
         pass
     database = copy_store(baseline, root / "blood") / DB_FILE
     workspace = database.parent
+    legacy_id = str(uuid.uuid4())
+    legacy = workspace / "skills" / legacy_id
+    legacy.mkdir(parents=True)
+    (legacy / "SKILL.md").write_text(
+        "---\nname: legacy-skill\ndescription: Adopted from Rust.\n---\nLegacy body.\n"
+    )
+    with sqlite3.connect(database) as db:
+        db.execute(
+            "INSERT INTO managed_skills (id, source, slug, name, enabled) VALUES (?, ?, ?, ?, 1)",
+            (legacy_id, "fixture/legacy", "legacy-skill", "legacy-skill"),
+        )
+    catalog_root = workspace / "catalog"
+    catalog = catalog_root / "skills" / "fixture-skill"
+    (catalog / "references").mkdir(parents=True)
+    (catalog / "SKILL.md").write_text(
+        "---\nname: fixture-skill\ndescription: Installed fixture.\n---\nFixture body.\n"
+    )
+    notes = catalog / "references" / "notes.md"
+    notes.write_text("Pinned supporting file.\n")
     home = root / "home"
     home.mkdir()
     repositories = [
@@ -71,6 +91,12 @@ for line in sys.stdin:
                 "const b = await workspace_read_text(" + second + ");"
                 "if (!a.text.includes('original API') || a.text.includes('new HEAD')) throw Error('unpinned API');"
                 "if (!b.text.includes('original desktop')) throw Error('wrong Project');"
+                "const legacy = await read_skill({name:'legacy-skill'});"
+                "const skill = await read_skill({name:'fixture-skill'});"
+                "const notes = await read_skill({name:'fixture-skill',path:'references/notes.md'});"
+                "if (!legacy.content.includes('Legacy body.')) throw Error('legacy skill missing');"
+                "if (!skill.content.includes('Fixture body.')) throw Error('installed skill missing');"
+                "if (!notes.content.includes('Pinned supporting file.')) throw Error('supporting file changed');"
                 "return {verified:true};"
             )
             send({"method": transport["call"], "id": 100, "params": {
@@ -92,6 +118,8 @@ for line in sys.stdin:
     provider.chmod(0o700)
     env = {
         "SAKTI_BLOOD_PLAN_DB": str(database),
+        "SAKTI_BLOOD_DATA_DIR": str(workspace),
+        "SAKTI_BLOOD_SKILL_CATALOG_FIXTURE": str(catalog_root),
         "SAKTI_BLOOD_VIBE_BIN": str(provider),
         "SAKTI_BLOOD_VIBE_CWD": str(workspace),
         "SAKTI_BLOOD_CODEMODE_HELPER": str(library.with_name("sakti-psychoscript-helper")),
@@ -109,6 +137,21 @@ for line in sys.stdin:
             time.sleep(0.03)
 
     with iroh_host(probe, library, database, plan_env=env) as (call, startup):
+        skill_route = "/v1/skills/managed"
+        published = request(call, "GET", skill_route, 200)["skills"]
+        assert any(row["skill_id"] == legacy_id and row["enabled"] for row in published), published
+        installation = {
+            "request_id": str(uuid.uuid4()), "source": "fixture/catalog",
+            "slug": "fixture-skill", "expected_revision": 0,
+        }
+        installed = request(call, "POST", f"{skill_route}/install", 201, installation)
+        assert request(call, "POST", f"{skill_route}/install", 200, installation) == installed
+        skill_id = installed["skill_id"]
+        request(call, "PUT", f"{skill_route}/{skill_id}", 200, {
+            "request_id": str(uuid.uuid4()), "skill_id": skill_id,
+            "expected_revision": 1, "enabled": True,
+        })
+        notes.write_text("Changed source file.\n")
         projects = [request(call, "POST", "/v1/projects", 201, {"path": str(path)}) for path in repositories]
         ids = [project["project_id"] for project in projects]
         (workspace / "projects.json").write_text(json.dumps(ids))
@@ -135,16 +178,23 @@ for line in sys.stdin:
         assert {project["project_id"]: project["commit"] for project in completed["project_scope"]} == scope
 
         hold = {"request_id": str(uuid.uuid4()), "text": "Hold this turn", "project_ids": ids}
-        with delivery_activity(probe, startup, terminal["seq"]) as receive:
+        with delivery_activity(probe, startup, terminal["seq"]) as healthy:
             held = request(call, "POST", "/v1/plan/turns", 202, hold)
-            assert receive()["event"]["type"] == "turn_started"
-            assert receive()["event"]["delta"] == "Retained partial findings"
-            cancel = {"request_id": str(uuid.uuid4())}
-            cancel_path = f"/v1/plan/turns/{hold['request_id']}/cancel"
-            ack = request(call, "POST", cancel_path, 202, cancel)
-            assert request(call, "POST", cancel_path, 200, cancel) == ack
-            interrupted_event = receive()
-            assert interrupted_event["event"]["status"] == "interrupted", interrupted_event
+            started = healthy()
+            assert started["event"]["type"] == "turn_started"
+            with delivery_activity(probe, startup, terminal["seq"]) as disconnected:
+                assert disconnected() == started
+            with delivery_activity(probe, startup, started["seq"]) as resumed:
+                partial = healthy()
+                assert partial["event"]["delta"] == "Retained partial findings"
+                assert resumed() == partial
+                cancel = {"request_id": str(uuid.uuid4())}
+                cancel_path = f"/v1/plan/turns/{hold['request_id']}/cancel"
+                ack = request(call, "POST", cancel_path, 202, cancel)
+                assert request(call, "POST", cancel_path, 200, cancel) == ack
+                interrupted_event = healthy()
+                assert interrupted_event["event"]["status"] == "interrupted", interrupted_event
+                assert resumed() == interrupted_event
         interrupted_path = f"/v1/explorations/{held['exploration_id']}"
         interrupted = request(call, "GET", interrupted_path, 200)
         assert interrupted["status"] == "interrupted" and interrupted["findings_text"] == "Retained partial findings", interrupted
@@ -162,12 +212,16 @@ for line in sys.stdin:
         request(call, "GET", f"/v1/explorations/{uuid.uuid4()}", 404)
 
     with iroh_host(probe, library, database, plan_env=env) as (call, startup):
+        persisted = request(call, "GET", skill_route, 200)["skills"]
+        for stable_id in (legacy_id, skill_id):
+            matches = [row for row in persisted if row["skill_id"] == stable_id]
+            assert len(matches) == 1 and matches[0]["revision"] == 1 and matches[0]["enabled"], persisted
         assert request(call, "GET", path, 200) == completed
         assert request(call, "GET", interrupted_path, 200) == interrupted
         assert request(call, "POST", "/v1/plan/turns", 200, body)["exploration_id"] == turn["exploration_id"]
         with delivery_activity(probe, startup, interrupted_event["seq"] - 1) as receive:
             assert receive() == interrupted_event
-    print("Plan Exploration Iroh passed: pinned evidence after HEAD moved, cancellation, retained findings, replay and restart")
+    print("Plan Exploration Iroh passed: skills install and adoption, pinned reads, reconnect, cancellation, and restart")
 
 
 if __name__ == "__main__":

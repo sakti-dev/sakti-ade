@@ -51,6 +51,11 @@ Forge, and test layout.
    an owned value. For stateful services, link a layered fake test or
    the existing SQLite transaction and error mapping. Use distinct
    names for test fakes that share a Blood namespace.
+   For an Iroh route, include one full request envelope in the brief and
+   exercise it at the wire seam. For a new Blood export, update the
+   package's FFI symbol allowlist and verify it in a native build.
+   If a native worker thread calls Blood, keep the library loaded
+   through runtime shutdown and verify a clean standalone Host exit.
    Put the brief under
    `docs/blood-rewrite/briefs/<wave>/`. Send a short prompt that names
    the brief. Follow the user's concurrency limit and the provider's

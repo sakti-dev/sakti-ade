@@ -1,0 +1,206 @@
+namespace host_blood.projects
+
+// Project clone: `POST /v1/projects/clone` parity with `apps/host/src/projects/clone.rs`.
+//
+// The operation has two steps: reserve and clone into a new child of an existing canonical
+// destination directory, then register the completed checkout through the same Project registry
+// `POST /v1/projects` uses. The clone step validates the URL and repository leaf before any
+// filesystem mutation or Git process, resolves `git` from the absolute `PATH` entries, reserves
+// the destination atomically, and runs argv-only Git with prompts, hooks, submodules, and
+// protocols limited the way the Rust Host does. The command is bounded to 180 seconds.
+//
+// On failure only an empty directory created by this operation is removed. A directory holding
+// partial Git output or user data is never recursively deleted; the failure is reported as
+// `clone_failed` and the remaining output stays at the destination for inspection.
+//
+// **Recovery when cloning succeeds but registration fails.** The checkout is already complete
+// and stays at `<destination>/<leaf>`. The Host does not delete it, because it is a valid user
+// checkout rather than partial output. Retrying the same clone request answers
+// `destination_exists`; recover by registering that existing path through `POST /v1/projects`
+// (or by removing the new directory and cloning again once the Store is available).
+
+/// The checkout step of a clone, kept behind a service so tests can gate registration on the
+/// runner's result without spawning Git.
+pub service CloneRunner {
+    fn checkout(url: str, destination: str) -> str fails { CloneProjectError }
+}
+
+/// Production clone runner over the Host filesystem, environment, and process layers.
+pub layer GitCloneRunner: CloneRunner needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    fn checkout(url: str, destination: str) -> str fails { CloneProjectError } {
+        let parsed = std.url.parse(url) catch { std.Malformed { .. } => fail .InvalidRequest }
+        if parsed.scheme != "https" && parsed.scheme != "ssh" {
+            fail .InvalidRequest
+        }
+        if parsed.host.is_empty() {
+            fail .InvalidRequest
+        }
+        // WHATWG userinfo carries a password iff it contains a colon separator. `https` also
+        // refuses any username, while `ssh` accepts `git@` style userinfo.
+        if parsed.userinfo.contains(":") {
+            fail .InvalidRequest
+        }
+        if parsed.scheme == "https" && !parsed.userinfo.is_empty() {
+            fail .InvalidRequest
+        }
+        match parsed.query {
+            .Some(_) => fail .InvalidRequest,
+            .None => (),
+        }
+        match parsed.fragment {
+            .Some(_) => fail .InvalidRequest,
+            .None => (),
+        }
+        let name = clone_leaf(parsed.path) ?? fail .InvalidRequest
+        if !valid_clone_leaf(name.clone()) {
+            fail .InvalidRequest
+        }
+        if !std.path.is_abs(destination) {
+            fail .InvalidRequest
+        }
+        let parent = clone_destination_parent(destination) ?? fail .InvalidRequest
+        let .Some(git) = clone_git_program() else { fail .CloneFailed }
+        let path = std.path.join(parent.clone(), name)
+        let _ = try {
+            std.sys.Fs.create_dir(path.clone())?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => fail .DestinationExists,
+            std.sys.IoError { .. } => fail .InvalidRequest,
+        }
+        if !clone_command_succeeds(git, parent, url, path.clone()) {
+            // Git normally removes partial output itself. Remove only an empty reservation; a
+            // non-empty directory may hold partial or user data and must remain visible.
+            clone_remove_empty(path.clone())
+            fail .CloneFailed
+        }
+        path
+    }
+}
+
+/// Clone and then register the completed checkout through the existing Project registry.
+pub fn clone_project(request: CloneProjectRequest) -> Registration needs {
+    CloneRunner, CheckoutResolver, Store, std.sys.Random,
+} fails { CloneProjectError } {
+    let path = CloneRunner.checkout(request.url, request.destination)?
+    try {
+        register(path)?
+    } catch {
+        ProjectError.InvalidRequest => fail CloneProjectError.InvalidRequest,
+        ProjectError.InvalidCheckout => fail CloneProjectError.InvalidCheckout,
+        ProjectError.StoreUnavailable => fail CloneProjectError.StoreUnavailable,
+    }
+}
+
+/// The 180-second clone deadline matching the Rust Host.
+priv const CLONE_TIMEOUT_NS: u64 = 180_000_000_000u64
+
+/// The repository leaf Rust derives from `url.path().trim_end_matches('/')` and one `.git`
+/// suffix before the shared `valid_clone_leaf` validator runs.
+priv fn clone_leaf(path: str) -> Option<str> {
+    let end = path.len()
+    let trimmed_end = end
+    while trimmed_end > 0 && path.byte(trimmed_end - 1) == '/' {
+        trimmed_end -= 1
+    }
+    let trimmed = path[0..trimmed_end].clone()
+    let parts = trimmed.split("/")
+    let raw = if parts.is_empty() {
+        "".clone()
+    } else {
+        parts[parts.len() - 1].clone()
+    }
+    if raw.ends_with(".git") {
+        let cut = raw.len() - 4u64
+        .Some(raw[0..cut].clone())
+    } else {
+        .Some(raw)
+    }
+}
+
+/// An absolute existing destination directory, canonicalized so `<destination>/<leaf>` is
+/// compared and created against the same parent Git uses.
+priv fn clone_destination_parent(destination: str) -> Option<str> needs { std.sys.Fs } {
+    let resolved = std.path.resolve(destination) ?? return .None
+    let stat = std.sys.Fs.lstat(resolved.clone()) ?? return .None
+    if stat.kind is .Dir {
+        .Some(resolved)
+    } else {
+        .None
+    }
+}
+
+/// The first regular `git` file on an absolute `PATH` entry. Relative entries are ignored so the
+/// current directory cannot supply the program.
+priv fn clone_git_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(search) = std.sys.Env.var("PATH") else { return .None }
+    for dir in std.path.split_paths(search) {
+        if std.path.is_abs(dir.clone()) {
+            let candidate = std.path.join(dir.clone(), "git")
+            if clone_git_is_file(candidate.clone()) {
+                return .Some(candidate)
+            }
+        }
+    }
+    .None
+}
+
+/// Whether `path` resolves to a regular file, following links as Rust's `is_file` does.
+priv fn clone_git_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let target = std.path.resolve(path) ?? return false
+    let stat = std.sys.Fs.lstat(target) ?? return false
+    stat.kind is .File
+}
+
+/// Inherit the Host environment, drop the Git repository overrides, and pin the same clone
+/// guards the Rust Host sets. Keeping the inherited environment lets HTTPS proxies, credential
+/// helpers, and SSH agents work while `GIT_CONFIG_COUNT=0` ignores ambient Git config entries.
+priv fn clone_environment() -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let key = std.text.from_utf8_slice(entry.key.view_of()) ?? continue
+        if key == "GIT_DIR" || key == "GIT_WORK_TREE" || key == "GIT_CONFIG_COUNT" {
+            continue
+        }
+        let value = std.text.from_utf8_slice(entry.value.view_of()) ?? continue
+        entries.push("${key}=${value}")
+    }
+    entries.push("GIT_TERMINAL_PROMPT=0")
+    entries.push("GIT_ALLOW_PROTOCOL=https:ssh")
+    entries.push("GIT_CONFIG_COUNT=0")
+    entries
+}
+
+/// Run argv-only Git clone with output dropped, the destination parent as cwd, and the bounded
+/// deadline. Any spawn failure, timeout, signal, or nonzero exit is a failed clone.
+priv fn clone_command_succeeds(git: str, parent: str, url: str, path: str) -> bool needs {
+    std.sys.Process, std.sys.Env,
+} {
+    let cmd = std.sys.command(git)
+    std.sys.in_dir(mut cmd, parent)
+    cmd.env = .Some(clone_environment())
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "clone")
+    std.sys.arg(mut cmd, "--no-recurse-submodules")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, url)
+    std.sys.arg(mut cmd, path)
+    std.sys.timeout(mut cmd, CLONE_TIMEOUT_NS)
+    let out = std.sys.Process.run_status(cmd) catch { _ => return false }
+    if out.timed_out {
+        return false
+    }
+    match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+/// Remove only an empty directory; never recursive. Failures (including a non-empty directory
+/// holding partial Git output) are ignored so the original `clone_failed` answer survives.
+priv fn clone_remove_empty(path: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove(path) catch { _ => () }
+}

@@ -97,6 +97,46 @@ priv layer SpecifyTools: host_blood.toolkits.codemode.ToolDispatcher needs { Spe
     }
 }
 
+priv layer SpecifySkillTools(projects: Vec<str>): host_blood.toolkits.codemode.ToolDispatcher needs {
+    Specify, host_blood.toolkits.workspace.Files, host_blood.skills.Registry,
+    host_blood.skills.SkillInstall,
+} {
+    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
+        match call.name {
+            "workspace.read_text" => {
+                let input = std.json.decode<FileArgs>(call.args_json) ?? return refused("invalid_request")
+                let value = host_blood.toolkits.workspace.Files.read_text(scope, input.project, input.path) catch {
+                    error => return refused(host_blood.toolkits.workspace.Error.code(error)),
+                }
+                ok("{\"path\":${std.json.encode(input.path)},\"bytes\":${value.len()},\"text\":${std.json.encode(value)}}")
+            },
+            "workspace.search_text" => {
+                let input = std.json.decode<SearchArgs>(call.args_json) ?? return refused("invalid_request")
+                let value = host_blood.toolkits.workspace.Files.search_text(scope, input.project, input.query) catch {
+                    error => return refused(host_blood.toolkits.workspace.Error.code(error)),
+                }
+                ok("{\"paths\":${std.json.encode(value)}}")
+            },
+            "workspace.write_text" => {
+                let input = std.json.decode<WriteArgs>(call.args_json) ?? return refused("invalid_request")
+                host_blood.toolkits.workspace.Files.write_text(scope, input.project, input.path, input.previous, input.text) catch {
+                    error => return refused(host_blood.toolkits.workspace.Error.code(error)),
+                }
+                ok("{\"path\":${std.json.encode(input.path)},\"bytes\":${input.text.len()}}")
+            },
+            "specify.propose" => {
+                let proposal = std.json.decode<Proposal>(call.args_json) ?? return refused("invalid_request")
+                let review = Specify.propose(scope, proposal) ?? return refused("proposal_rejected")
+                ok(std.json.encode(review))
+            },
+            "read_skill" => host_blood.skills.role_skill_tool(
+                call.args_json, host_blood.toolkits.codemode.ToolkitRole.Specify, projects.clone(),
+            ),
+            _ => refused("unknown_tool"),
+        }
+    }
+}
+
 /// A Host-owned directory that exists, is canonical, is a directory, and is private.
 priv fn private_dir(path: str) -> bool needs { std.sys.Fs } {
     let present = match try std.sys.Fs.lstat(path) {
@@ -272,7 +312,7 @@ priv fn run_agent(job: QueuedJob, turn: TurnRecord, binding: str, context: Optio
 } {
     let scope = host_blood.toolkits.codemode.RunScope { mission_id: job.mission_id.clone(), attempt_id: job.turn_id.clone() }
     let tools: Vec<str> = if context.is_some() { [] } else {
-        ["workspace.read_text", "workspace.search_text", "workspace.write_text", "specify.propose"]
+        ["workspace.read_text", "workspace.search_text", "workspace.write_text", "specify.propose", "read_skill"]
     }
     let grant = host_blood.toolkits.codemode.TurnGrant { scope, tools, timeout_ms: 3000 }
     let text = match context {
@@ -347,9 +387,17 @@ priv fn run_job(config: RunConfig, job: QueuedJob, turn: TurnRecord) -> Terminal
         prepare_mount(config.db, config.data_dir, job.mission_id) ?? return .Failed { code: "harness_failed" }
     }
     let id = std.Uuid.v4() ?? return .Failed { code: "harness_failed" }
+    let projects: Vec<str> = []
+    for grant in mount.mounts.view_of() {
+        let _ = projects.push(grant.project_id.clone())
+    }
     provide {
         host_blood.agents.Vibe(config.program, ["acp"], config.cwd),
-        TurnAccess(mount), host_blood.toolkits.workspace.Files.Host, SpecifyTools,
+        TurnAccess(mount), host_blood.toolkits.workspace.Files.Host, SpecifySkillTools(projects),
+        host_blood.skills.Registry.Sqlite(config.db),
+        host_blood.skills.SkillFs.Host,
+        host_blood.skills.PackageSource.Fixture("".clone()),
+        host_blood.skills.SkillInstall.Sqlite(config.db),
         SpecifyCancellation, host_blood.toolkits.codemode.ProcessRuntime(config.helper), host_blood.agents.Granted
     } {
         run_agent(job, turn, std.Uuid.text(id), context)

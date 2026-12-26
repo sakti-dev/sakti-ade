@@ -22,9 +22,22 @@ pub fn ensure_draft(session: Session) -> ManagedDraft needs { MissionStore, Work
 }
 
 pub layer CodeModeTools(path: str): host_blood.toolkits.codemode.ToolDispatcher needs {
-    Store, MissionStore, Worktree, Review, std.sys.Fs, std.sys.Random
+    Store, MissionStore, Worktree, Review, std.sys.Fs, std.sys.Random,
+    host_blood.skills.Registry, host_blood.skills.SkillInstall,
 } {
     fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
+        if call.name == "read_skill" {
+            let loaded = Store.for_mission(scope.mission_id.clone()) catch {
+                _ => return host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"skill_unavailable\"}" },
+            }
+            let .Some(session) = loaded else {
+                return host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"skill_unavailable\"}" }
+            }
+            return host_blood.skills.role_skill_tool(
+                call.args_json, host_blood.toolkits.codemode.ToolkitRole.Plan,
+                [session.project_id.clone()],
+            )
+        }
         if call.name != "onboarding.ready" {
             return host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"unknown_tool\"}" }
         }

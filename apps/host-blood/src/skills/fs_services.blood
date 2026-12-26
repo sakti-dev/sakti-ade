@@ -1,0 +1,220 @@
+namespace host_blood.skills
+
+pub fn valid_relative_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 512 || path.starts_with("/") || path.contains("\\") || path.contains("\0") {
+        return false
+    }
+    let parts = path.split("/")
+    for part in parts.view_of() {
+        if part.is_empty() || part == "." || part == ".." || part.starts_with(".") {
+            return false
+        }
+    }
+    true
+}
+
+pub fn valid_uuid_text(value: str) -> bool {
+    if value.len() != 36 {
+        return false
+    }
+    for index in 0..36 {
+        let byte = value.byte(index)
+        if index == 8 || index == 13 || index == 18 || index == 23 {
+            if byte != 45 { return false }
+        } else if !((byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 70) || (byte >= 97 && byte <= 102)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn canonical_uuid_text(value: str) -> Option<str> {
+    if !valid_uuid_text(value) { return .None }
+    let parsed = try { std.Uuid.parse(value)? } catch { _ => return .None }
+    if std.Uuid.version(parsed) != 4 { return .None }
+    let variant = value.byte(19)
+    if variant != 56 && variant != 57 && variant != 65 && variant != 66 && variant != 97 && variant != 98 {
+        return .None
+    }
+    .Some(std.Uuid.text(parsed))
+}
+
+priv fn host_lstat(path: str) -> Option<SkillFsStat> needs { std.sys.Fs } {
+    let stat = match try std.sys.Fs.lstat(path) {
+        .Ok(stat) => stat,
+        .Err(_) => return .None,
+    }
+    let kind = match stat.kind {
+        .File => SkillFsKind.File,
+        .Dir => SkillFsKind.Dir,
+        .Symlink => SkillFsKind.Symlink,
+        _ => SkillFsKind.Other,
+    }
+    .Some(SkillFsStat { kind: kind, len: stat.len, nlink: stat.nlink })
+}
+
+/// Host-backed narrow filesystem view for skills files.
+pub layer SkillFs.Host: SkillFs needs { std.sys.Fs } {
+    fn lstat(path: str) -> Option<SkillFsStat> {
+        host_lstat(path)
+    }
+
+    fn names(directory: str) -> Vec<str> fails { InstallError } {
+        let entries = std.sys.Fs.list(directory) catch {
+            std.sys.IoError { kind: .NotFound, .. } => return [],
+            std.sys.IoError { .. } => fail .Unavailable,
+        }
+        let names: Vec<str> = Vec.with_capacity<str>(entries.len())
+        for entry in entries.view_of() {
+            names.push(entry.name.clone())
+        }
+        names.sort()
+        names
+    }
+
+    fn read_text(path: str, limit: u64) -> Option<str> {
+        let stat = match host_lstat(path) {
+            .Some(stat) => stat,
+            .None => return .None,
+        }
+        if stat.kind != .File || stat.nlink > 1u64 || stat.len > limit {
+            return .None
+        }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit) catch {
+            _ => return .None,
+        }
+        let text = std.text.from_utf8_slice(bytes.view_of()) ?? return .None
+        if text.contains("\0") {
+            return .None
+        }
+        .Some(text)
+    }
+}
+
+/// Trusted local fixture or catalog package root. Acquisition never executes code.
+pub layer PackageSource.Fixture(root: str): PackageSource {
+    fn acquire(_source: str, _slug: str) -> str {
+        root.clone()
+    }
+
+    fn release(_root: str) -> () {
+        ()
+    }
+}
+
+/// Git acquisition for a catalog source. Clone runs with hooks and prompts disabled,
+/// a bounded deadline, and one argument per operand. Validation happens afterwards.
+pub layer PackageSource.Git(data_dir: str): PackageSource needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
+} {
+    fn acquire(source: str, _slug: str) -> str fails { InstallError } {
+        let parent = std.path.join(data_dir, "skills")
+        let created = try {
+            std.sys.Fs.make_dir_all(parent.clone())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !created { fail .Unavailable }
+        let stage = git_stage(parent)?
+        let checkout = std.path.join(stage.clone(), "checkout")
+        let .Some(git) = resolve_git() else {
+            let _ = git_cleanup_data(stage)
+            fail .Download
+        }
+        let url = "https://github.com/${source}.git"
+        let cmd = std.sys.command(git.clone())
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+        std.sys.arg(mut cmd, "clone")
+        std.sys.arg(mut cmd, "--depth=1")
+        std.sys.arg(mut cmd, "--no-tags")
+        std.sys.arg(mut cmd, "--no-recurse-submodules")
+        std.sys.arg(mut cmd, "--template=")
+        std.sys.arg(mut cmd, "--")
+        std.sys.arg(mut cmd, url)
+        std.sys.arg(mut cmd, checkout.clone())
+        let .Some(path_value) = std.sys.Env.var("PATH") else {
+            let _ = git_cleanup_data(stage)
+            fail .Download
+        }
+        let env: Vec<str> = [
+            "PATH=${path_value}",
+            "GIT_CONFIG_NOSYSTEM=1",
+            "GIT_CONFIG_GLOBAL=/dev/null",
+            "GIT_ATTR_NOSYSTEM=1",
+            "GIT_TERMINAL_PROMPT=0",
+            "GIT_ALLOW_PROTOCOL=https",
+        ]
+        cmd.env = .Some(env)
+        std.sys.timeout(mut cmd, 60000000000u64)
+        let out = std.sys.run_bytes(cmd, 4096u64) ?? {
+            let _ = git_cleanup_data(stage)
+            fail .Download
+        }
+        if out.timed_out || out.truncated || out.spawn.is_some() {
+            let _ = git_cleanup_data(stage)
+            fail .Download
+        }
+        let ok = match out.status {
+            .Code { code } => code == 0,
+            _ => false,
+        }
+        if !ok {
+            let _ = git_cleanup_data(stage)
+            fail .Download
+        }
+        checkout
+    }
+
+    fn release(root: str) -> () {
+        let parent = match try std.path.parent(root) {
+            .Ok(parent) => parent,
+            .Err(_) => return (),
+        }
+        let _ = git_cleanup_data(parent)
+        ()
+    }
+}
+
+priv fn git_cleanup_data(path: str) -> bool needs { std.sys.Fs } {
+    let removed = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    removed
+}
+
+priv fn git_stage(parent: str) -> str needs {
+    std.sys.Process, std.sys.Clock, std.sys.Fs,
+} fails { InstallError } {
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    loop (attempt: u64 = 0) {
+        if attempt == 8 { fail .Unavailable }
+        let stage = std.path.join(parent, ".install-${pid}-${now}-${attempt}")
+        let made = try {
+            std.sys.Fs.create_dir_mode(stage, 0o700)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if made { return stage }
+        continue(attempt + 1)
+    }
+}
+
+priv fn resolve_git() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = std.sys.Env.var("PATH") else { return .None }
+    let dirs = std.path.split_paths(path)
+    for dir in dirs.view_of() {
+        if !std.path.is_abs(dir.clone()) { continue }
+        let candidate = std.path.join(dir.clone(), "git")
+        let program = std.path.resolve(candidate) ?? continue
+        let .Some(stat) = host_lstat(program.clone()) else { continue }
+        if stat.kind is .File { return .Some(program) }
+    }
+    .None
+}

@@ -1,0 +1,56 @@
+namespace host_blood
+
+// The Project Clone wire slice: `POST /v1/projects/clone` request decode and reply encoding.
+//
+// The contract matches `apps/host/src/http.rs` and `crates/protocol/src/project.rs`:
+// `{"url":"...","destination":"..."}` with unknown fields refused. A new registration answers
+// `201`, an existing registration `200`, malformed requests `400 invalid_request`, an existing
+// target directory `409 destination_exists`, a failed or timed-out clone `502 clone_failed`,
+// a completed clone that is not a readable checkout `422 invalid_checkout`, and unavailable
+// storage `503 store_unavailable`.
+//
+@derive(std.Json)
+priv struct ProjectCloneEnvelope {
+    pub body: host_blood.projects.CloneProjectRequest,
+}
+
+/// Route-independent clone wire, with dependencies injected for focused tests.
+pub fn project_clone_wire(method: str, path: str, text: str) -> str needs {
+    host_blood.projects.CloneRunner,
+    host_blood.projects.CheckoutResolver,
+    host_blood.projects.Store,
+    std.sys.Random,
+} {
+    if path != "/v1/projects/clone" {
+        return iroh_error(404, "unknown_request")
+    }
+    if method != "POST" {
+        return iroh_error(405, "method_not_allowed")
+    }
+    let input = std.json.decode<ProjectCloneEnvelope>(text) ?? return iroh_error(400, "invalid_request")
+    let result = host_blood.projects.clone_project(input.body) catch {
+        host_blood.projects.CloneProjectError.InvalidRequest => return iroh_error(400, "invalid_request"),
+        host_blood.projects.CloneProjectError.InvalidCheckout => return iroh_error(422, "invalid_checkout"),
+        host_blood.projects.CloneProjectError.DestinationExists => return iroh_error(409, "destination_exists"),
+        host_blood.projects.CloneProjectError.CloneFailed => return iroh_error(502, "clone_failed"),
+        host_blood.projects.CloneProjectError.StoreUnavailable => return iroh_error(503, "store_unavailable"),
+    }
+    iroh_reply(if result.created { 201 } else { 200 }, result.project)
+}
+
+/// Production route entry the Iroh dispatcher calls for `/v1/projects/clone`.
+pub fn project_clone_request(route: IrohRoute, text: str) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+} {
+    if route.path != "/v1/projects/clone" {
+        return iroh_error(404, "unknown_request")
+    }
+    let db_path = std.sys.Env.var("SAKTI_BLOOD_PROJECT_DB") ?? return iroh_error(503, "store_unavailable")
+    provide {
+        host_blood.projects.SqliteStore(db_path),
+        host_blood.projects.GitCheckoutResolver,
+        host_blood.projects.GitCloneRunner,
+    } {
+        project_clone_wire(route.method, route.path, text)
+    }
+}

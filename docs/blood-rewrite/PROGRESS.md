@@ -706,3 +706,43 @@ Iroh probe, and Psychoscript helper were reused.
   during parallel edits as sources of extra iteration.
 - Managed skill download and installation, live grants for other agent
   roles, and Client work remain open.
+
+## Host capabilities in progress
+
+- The [wave briefs](briefs/host-capabilities/README.md) cover Skills,
+  activity reconnect, Project Clone, and Iroh peer connectivity. Typed
+  translation generated three rule helpers. The generated package and
+  the Blood Host with in-place starters passed `blood check`.
+- Four Pi Wireloop DeepSeek workers own the implementation lanes.
+  Shared wiring and Iroh E2E remain with the integration owner.
+- Peer policy is wired to the standalone Host. Six focused Forge tests,
+  legacy Iroh smoke, and a separate-process test of allowed and refused
+  identities on both ALPNs passed. The direct test uses remote policy
+  on loopback. Relay and cross-machine connectivity are still unverified.
+- The native Activity subscriber is wired into the standalone Host with
+  separate timeouts for opening the stream and writing frames. Four Forge
+  tests passed for reconnect, resync, slow-consumer isolation, and shutdown.
+  Plan Exploration E2E verified two live subscribers against fake ACP and
+  durable cursor replay after restart. This run used the rebuilt probe
+  and the existing Blood library. Rerun with the combined wave build.
+- Skills install and local inventory routes are wired. The startup hook
+  adopts existing Rust-managed installs after database preparation.
+  Reylo added three supporting-file and install receipt tables, and all
+  14 Forge Host migration tests passed. Plan Exploration E2E passed
+  against rebuilt artifacts with a fixture install, Rust skill adoption,
+  a supporting-file read after editing the source, live reconnect, and
+  restart. All 15 focused Blood Skills tests and Worker Toolkits Iroh
+  regression passed. Project inventory publication still needs a live hook.
+- Project Clone now accepts the standard Iroh request envelope. All nine
+  focused clone and wire tests passed. The standalone Host test cloned a
+  local fixture through the Git launch seam, rejected an existing destination,
+  preserved failed clone output, and reopened the completed registration.
+  A separate health request finished while Git was held. The Iroh runtime
+  keeps the Blood library loaded until its blocking request threads exit.
+- The rebuilt probe and library passed Clone, peer admission, Plan
+  Exploration and Worker Toolkits through Merge after integration. One
+  Worker Toolkits run returned `harness_failed` in the API slice. The
+  next run reached Done. The fixture now reports provider tracebacks
+  when polling the review times out.
+- The combined suite passed all 455 Blood tests, all 28 Forge Iroh
+  tests, and Iroh health and unknown-request smoke.

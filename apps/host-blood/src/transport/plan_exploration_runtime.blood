@@ -36,7 +36,7 @@ priv fn drive_exploration(request_id: str, context: str, binding: str) -> i32 ne
     let .Running(run) = started else { return 1 }
     let grant = host_blood.toolkits.codemode.TurnGrant {
         scope: host_blood.toolkits.codemode.RunScope { mission_id: request_id.clone(), attempt_id: request_id.clone() },
-        tools: ["workspace.read_text", "workspace.search_text"],
+        tools: ["workspace.read_text", "workspace.search_text", "read_skill"],
         timeout_ms: 3000,
     }
     let ledger = host_blood.agents.empty_ledger()
@@ -143,9 +143,17 @@ priv fn run_pinned_plan(path: str, turn: host_blood.plan.Turn) -> i32 needs {
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? ""
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? ""
     let helper = std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER")
+    let project_ids: Vec<str> = []
+    for project in turn.project_scope.view_of() {
+        let _ = project_ids.push(project.project_id.clone())
+    }
     provide {
         host_blood.projects.GitCheckoutResolver,
         host_blood.plan.ExplorationEvidence.Git(pins),
+        host_blood.skills.Registry.Sqlite(path),
+        host_blood.skills.SkillFs.Host,
+        host_blood.skills.PackageSource.Fixture("".clone()),
+        host_blood.skills.SkillInstall.Sqlite(path),
     } {
         let evidence = host_blood.plan.ExplorationEvidence.excerpts() ?? return plan_pin_failure(request, .HarnessFailed, .None)
         let context = plan_evidence_context(turn, evidence)
@@ -153,7 +161,7 @@ priv fn run_pinned_plan(path: str, turn: host_blood.plan.Turn) -> i32 needs {
         let binding = std.Uuid.v4() ?? return plan_pin_failure(request, .HarnessFailed, .None)
         provide {
             host_blood.agents.Vibe(program, ["acp"], cwd),
-            host_blood.plan.ExplorationTools, PlanToolCancellation,
+            host_blood.plan.ExplorationTools.WithSkills(project_ids.clone()), PlanToolCancellation,
             host_blood.toolkits.codemode.ProcessRuntime(runtime),
             host_blood.agents.Granted,
         } {

@@ -1,0 +1,149 @@
+namespace host_blood
+
+// Focused Project Clone wire tests with injected fake runner/checkout/store layers. They pin the
+// request field strictness, status codes, error codes, and 201/200 reply shape without a Store or
+// Git process.
+
+@derive(std.Json)
+priv struct CloneWireErrorBody {
+    pub code: str,
+}
+
+@derive(std.Json)
+priv struct CloneWireErrorReply {
+    pub status: u16,
+    pub body: CloneWireErrorBody,
+}
+
+@derive(std.Json)
+priv struct CloneWireProjectReply {
+    pub status: u16,
+    pub body: host_blood.projects.Project,
+}
+
+priv layer CloneWireRunner: host_blood.projects.CloneRunner {
+    fn checkout(url: str, destination: str) -> str fails { host_blood.projects.CloneProjectError } {
+        if destination == "exists" {
+            fail .DestinationExists
+        }
+        if destination == "clone-fail" {
+            fail .CloneFailed
+        }
+        if destination == "bad-request" {
+            fail .InvalidRequest
+        }
+        if destination == "store-direct" {
+            fail .StoreUnavailable
+        }
+        if destination == "bad-checkout" {
+            return "/work/bad".clone()
+        }
+        if destination == "store-down" {
+            return "/work/store-down".clone()
+        }
+        if destination == "existing" {
+            return "/work/existing".clone()
+        }
+        if url.contains("repo") {
+            return "/work/repo".clone()
+        }
+        fail .InvalidRequest
+    }
+}
+
+priv layer CloneWireCheckout: host_blood.projects.CheckoutResolver {
+    fn resolve(path: str) -> host_blood.projects.Checkout fails { host_blood.projects.ProjectError } {
+        if path == "/work/bad" {
+            fail .InvalidCheckout
+        }
+        let name = if path == "/work/existing" { "existing" } else { "repo" }
+        host_blood.projects.Checkout {
+            name: name.clone(),
+            root_path: path.clone(),
+            common_dir: "${path}/.git",
+        }
+    }
+}
+
+priv layer CloneWireStore: host_blood.projects.Store {
+    fn list() -> host_blood.projects.Snapshot fails { host_blood.projects.ProjectError } {
+        host_blood.projects.Snapshot { projects: [] }
+    }
+
+    fn register(checkout: host_blood.projects.Checkout, project_id: str) -> host_blood.projects.Registration fails { host_blood.projects.ProjectError } {
+        if checkout.root_path == "/work/store-down" {
+            fail .StoreUnavailable
+        }
+        host_blood.projects.Registration {
+            created: checkout.root_path != "/work/existing",
+            project: host_blood.projects.Project {
+                project_id: project_id.clone(),
+                name: checkout.name.clone(),
+                root_path: checkout.root_path.clone(),
+            },
+        }
+    }
+}
+
+priv fn clone_wire_call(method: str, path: str, body: str) -> str {
+    provide {
+        CloneWireRunner,
+        CloneWireCheckout,
+        CloneWireStore,
+        std.sys.Random.Fixed,
+    } {
+        project_clone_wire(method, path, "{\"method\":${std.json.encode(method)},\"path\":${std.json.encode(path)},\"body\":${body}}")
+    }
+}
+
+priv fn clone_wire_error(reply: str) -> (u16, str) fails { std.json.Bad } {
+    let decoded = std.json.decode<CloneWireErrorReply>(reply)?
+    (decoded.status, decoded.body.code)
+}
+
+test "clone wire rejects malformed bodies and wrong routes" {
+    let bad_json = "{\"url\":\"https://example.com/repo.git\"}"
+    let unknown = "{\"url\":\"https://example.com/repo.git\",\"destination\":\"/work\",\"extra\":true}"
+    let missing = "{\"url\":\"https://example.com/repo.git\",\"destination\":\"/work\"}"
+    let valid = "{\"url\":\"https://example.com/repo.git\",\"destination\":\"/work\"}"
+
+    assert clone_wire_error(clone_wire_call("POST", "/v1/projects/clone", bad_json))? == (400u16, "invalid_request")
+    assert clone_wire_error(clone_wire_call("POST", "/v1/projects/clone", unknown))? == (400u16, "invalid_request")
+    assert clone_wire_error(clone_wire_call("GET", "/v1/projects/clone", valid))? == (405u16, "method_not_allowed")
+    assert clone_wire_error(clone_wire_call("POST", "/v1/projects/other", valid))? == (404u16, "unknown_request")
+    let _ = missing
+}
+
+test "clone wire maps clone and registration failures to protocol statuses" {
+    assert clone_wire_error(clone_wire_call("POST", "/v1/projects/clone",
+        "{\"url\":\"https://example.com/repo.git\",\"destination\":\"bad-request\"}"))? == (400u16, "invalid_request")
+    assert clone_wire_error(clone_wire_call("POST", "/v1/projects/clone",
+        "{\"url\":\"https://example.com/repo.git\",\"destination\":\"exists\"}"))? == (409u16, "destination_exists")
+    assert clone_wire_error(clone_wire_call("POST", "/v1/projects/clone",
+        "{\"url\":\"https://example.com/repo.git\",\"destination\":\"clone-fail\"}"))? == (502u16, "clone_failed")
+    assert clone_wire_error(clone_wire_call("POST", "/v1/projects/clone",
+        "{\"url\":\"https://example.com/repo.git\",\"destination\":\"bad-checkout\"}"))? == (422u16, "invalid_checkout")
+    assert clone_wire_error(clone_wire_call("POST", "/v1/projects/clone",
+        "{\"url\":\"https://example.com/repo.git\",\"destination\":\"store-direct\"}"))? == (503u16, "store_unavailable")
+    assert clone_wire_error(clone_wire_call("POST", "/v1/projects/clone",
+        "{\"url\":\"https://example.com/repo.git\",\"destination\":\"store-down\"}"))? == (503u16, "store_unavailable")
+}
+
+test "clone wire returns 201 for a new registration and 200 for an existing one" {
+    let created = std.json.decode<CloneWireProjectReply>(clone_wire_call(
+        "POST", "/v1/projects/clone",
+        "{\"url\":\"https://example.com/repo.git\",\"destination\":\"/work\"}",
+    ))?
+    assert created.status == 201
+    assert created.body.name == "repo"
+    assert created.body.root_path == "/work/repo"
+    assert created.body.project_id.len() == 36
+
+    let existing = std.json.decode<CloneWireProjectReply>(clone_wire_call(
+        "POST", "/v1/projects/clone",
+        "{\"url\":\"https://example.com/repo.git\",\"destination\":\"existing\"}",
+    ))?
+    assert existing.status == 200
+    assert existing.body.name == "existing"
+    assert existing.body.root_path == "/work/existing"
+}

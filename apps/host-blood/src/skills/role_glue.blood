@@ -1,0 +1,167 @@
+namespace host_blood.skills
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RoleSkillArgs {
+    pub name: Option<str> = .None,
+    pub path: Option<str> = .None,
+    pub offset: Option<u64> = .None,
+}
+
+@derive(std.Json)
+priv struct RoleSkillMeta {
+    pub name: str,
+    pub description: str,
+}
+
+@derive(std.Json)
+priv struct RoleSkillListPage {
+    pub skills: Vec<RoleSkillMeta>,
+    pub next_offset: Option<u64>,
+}
+
+@derive(std.Json)
+priv struct RoleSkillRead {
+    pub name: str,
+    pub path: str,
+    pub content: str,
+    pub skill_id: str,
+    pub revision: u64,
+}
+
+priv fn role_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply {
+        ok: false,
+        result_json: "{\"code\":${std.json.encode(code)}}",
+    }
+}
+
+priv fn role_ok(value: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply { ok: true, result_json: value.clone() }
+}
+
+priv fn role_scope_allows(allowed: Vec<str>, bound: Vec<str>) -> bool {
+    if allowed.is_empty() { return true }
+    if bound.is_empty() { return false }
+    for project in bound.view_of() {
+        if !allowed.contains(project.clone()) { return false }
+    }
+    true
+}
+
+priv fn role_item_eligible(item: SkillItem, role: host_blood.toolkits.codemode.ToolkitRole, projects: Vec<str>) -> bool {
+    if !item.enabled || item.revision == 0u64 { return false }
+    if !item.roles.contains(role) { return false }
+    role_scope_allows(item.project_ids, projects)
+}
+
+priv fn role_enabled_items(
+    role: host_blood.toolkits.codemode.ToolkitRole, projects: Vec<str>,
+) -> Vec<SkillItem> needs { Registry } fails { SkillError } {
+    let listed = Registry.list()?
+    let eligible: Vec<SkillItem> = []
+    for item in listed.view_of() {
+        if role_item_eligible(item.clone(), role, projects.clone()) {
+            eligible.push(item.clone())
+        }
+    }
+    eligible.sort_by { left, right => role_item_order(left.name, right.name, left.skill_id, right.skill_id) }
+    eligible
+}
+
+priv fn role_item_order(left_name: str, right_name: str, left_id: str, right_id: str) -> Ordering {
+    if left_name < right_name { return .Less }
+    if left_name > right_name { return .Greater }
+    if left_id < right_id { return .Less }
+    if left_id > right_id { return .Greater }
+    .Equal
+}
+
+priv fn role_distinct(items: Vec<SkillItem>) -> Vec<SkillItem> {
+    let unique: Vec<SkillItem> = []
+    let names: Vec<str> = []
+    for item in items.view_of() {
+        if names.contains(item.name.clone()) { continue }
+        let _ = names.push(item.name.clone())
+        unique.push(item.clone())
+    }
+    unique
+}
+
+/// Bounded enabled-skill metadata for Plan, Specify, and Onboarding prompts.
+pub fn role_skill_context(
+    role: host_blood.toolkits.codemode.ToolkitRole,
+    projects: Vec<str>,
+) -> str needs { Registry } {
+    let items = role_enabled_items(role, projects) catch { _ => return "" }
+    let unique = role_distinct(items)
+    if unique.is_empty() { return "" }
+    let context = "\n\nAvailable enabled skills. Use read_skill with {} to browse or with a name and optional relative path to read.\n"
+    for item in unique.view_of() {
+        let line = std.json.encode(RoleSkillMeta {
+            name: item.name.clone(), description: item.description.clone(),
+        })
+        if context.len() + line.len() + 1 > 4096 { break }
+        context.push(line)
+        context.push("\n")
+    }
+    context
+}
+
+/// The read_skill tool for Plan, Specify, and Onboarding scopes.
+///
+/// Existing Worker calls with `{skill_id}` stay on Delivery in `read_skill_tool`.
+pub fn role_skill_tool(
+    args_json: str,
+    role: host_blood.toolkits.codemode.ToolkitRole,
+    projects: Vec<str>,
+) -> host_blood.toolkits.codemode.ToolReply needs { Registry, SkillInstall } {
+    let input = std.json.decode<RoleSkillArgs>(args_json) ?? return role_refused("invalid_request")
+    if input.name is .None {
+        if input.path is .Some(_) { return role_refused("invalid_request") }
+        let offset = match input.offset {
+            .Some(value) => std.num.min(value, 8192u64),
+            .None => 0u64,
+        }
+        let items = role_enabled_items(role, projects) catch { _ => return role_refused("skill_unavailable") }
+        let unique = role_distinct(items)
+        let total = unique.len()
+        let skills: Vec<RoleSkillMeta> = []
+        let bytes = 0u64
+        for index in offset..total {
+            if skills.len() >= 24u64 { break }
+            let item = unique[index]
+            let meta = RoleSkillMeta { name: item.name.clone(), description: item.description.clone() }
+            let line = std.json.encode(meta.clone())
+            if bytes + line.len() + 1u64 > 24576u64 { break }
+            bytes = bytes + line.len() + 1u64
+            skills.push(meta)
+        }
+        let next = offset + skills.len()
+        let next_offset: Option<u64> = if next < total { .Some(next) } else { .None }
+        return role_ok(std.json.encode(RoleSkillListPage { skills: skills, next_offset: next_offset }))
+    }
+    let .Some(raw_name) = input.name else { return role_refused("invalid_request") }
+    let name = raw_name.trim().clone()
+    if name.is_empty() || name.len() > 256 || raw_name != name { return role_refused("invalid_request") }
+    let file_path = match input.path {
+        .Some(value) => value,
+        .None => "SKILL.md".clone(),
+    }
+    if file_path.is_empty() || file_path.len() > 512 { return role_refused("invalid_request") }
+    let items = role_enabled_items(role, projects) catch { _ => return role_refused("skill_unavailable") }
+    let found: Option<SkillItem> = .None
+    for item in items.view_of() {
+        if item.name == name { found = .Some(item.clone()) }
+    }
+    let .Some(item) = found else { return role_refused("skill_unavailable") }
+    let path_ok = valid_relative_path(file_path.clone())
+    if !path_ok { return role_refused("skill_file_unavailable") }
+    let document = SkillInstall.read_pinned(ReadPinnedSkill {
+        skill_id: item.skill_id.clone(), path: .Some(file_path.clone()),
+    }) catch { _ => return role_refused("skill_file_unavailable") }
+    role_ok(std.json.encode(RoleSkillRead {
+        name: name, path: file_path, content: document.content,
+        skill_id: document.skill_id, revision: document.revision,
+    }))
+}

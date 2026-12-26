@@ -69,7 +69,12 @@ pub fn poll_journal(subscription: Subscription, cursor: u64) -> PollResult needs
     }
     match next {
         .Current => .Idle,
-        .Event(entry) => .Event(activity(entry)),
+        .Event(entry) => {
+            if !activity_after_cursor(entry.seq, cursor) {
+                return .Unavailable
+            }
+            .Event(activity(entry))
+        },
         .Resync { head } => .Resync(head),
     }
 }
@@ -165,4 +170,9 @@ priv fn journal_event(event: Event) -> JournalEvent {
             error: error.clone(),
         },
     }
+}
+
+/// A live activity frame must move past the subscriber's last applied sequence.
+pub fn activity_after_cursor(seq: u64, cursor: u64) -> bool {
+    seq > cursor
 }

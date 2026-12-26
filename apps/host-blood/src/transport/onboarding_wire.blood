@@ -683,11 +683,15 @@ priv fn execute_onboarding_script(path: str, scope: host_blood.toolkits.codemode
         host_blood.projects.onboarding.DraftRoot.Configured(root), host_blood.projects.onboarding.Worktree.Host,
         host_blood.projects.onboarding.Review.Git, host_blood.projects.onboarding.CodeModeTools(path),
         host_blood.projects.GitCheckoutResolver,
+        host_blood.skills.Registry.Sqlite(path),
+        host_blood.skills.SkillFs.Host,
+        host_blood.skills.PackageSource.Fixture("".clone()),
+        host_blood.skills.SkillInstall.Sqlite(path),
         host_blood.toolkits.codemode.NoCancellation, host_blood.toolkits.codemode.ProcessRuntime(helper)
     } {
         let out = host_blood.toolkits.codemode.Runtime.execute(host_blood.toolkits.codemode.Script {
             scope: scope.clone(),
-            code: code.clone(), tools: ["onboarding.ready"], timeout_ms: 2000,
+            code: code.clone(), tools: ["onboarding.ready", "read_skill"], timeout_ms: 2000,
         }) ?? return false
         out.ok
     }

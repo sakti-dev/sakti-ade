@@ -202,6 +202,34 @@ pub layer ExplorationTools: host_blood.toolkits.codemode.ToolDispatcher needs { 
     }
 }
 
+/// Read-only workspace and skill tools for a Plan exploration with Project scope.
+pub layer ExplorationTools.WithSkills(project_ids: Vec<str>): host_blood.toolkits.codemode.ToolDispatcher needs {
+    ExplorationEvidence, host_blood.skills.Registry, host_blood.skills.SkillInstall,
+} {
+    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
+        match call.name {
+            "workspace.read_text" => {
+                let input = std.json.decode<EvidenceFileArgs>(call.args_json) ?? return ev_refused("invalid_request")
+                let text = ExplorationEvidence.read(input.project, input.path.clone()) catch {
+                    error => return ev_refused(EvidenceError.code(error)),
+                }
+                ev_ok("{\"path\":${std.json.encode(input.path)},\"bytes\":${text.len()},\"text\":${std.json.encode(text)}}")
+            },
+            "workspace.search_text" => {
+                let input = std.json.decode<EvidenceSearchArgs>(call.args_json) ?? return ev_refused("invalid_request")
+                let paths = ExplorationEvidence.search(input.project, input.query) catch {
+                    error => return ev_refused(EvidenceError.code(error)),
+                }
+                ev_ok("{\"paths\":${std.json.encode(paths)}}")
+            },
+            "read_skill" => host_blood.skills.role_skill_tool(
+                call.args_json, host_blood.toolkits.codemode.ToolkitRole.Plan, project_ids.clone(),
+            ),
+            _ => ev_refused("unknown_tool"),
+        }
+    }
+}
+
 @derive(std.Json)
 priv struct EvidenceFileArgs {
     pub project: str,

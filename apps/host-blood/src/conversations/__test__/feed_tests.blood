@@ -117,6 +117,30 @@ priv layer PlanJournal.BrokenToProveUnused: PlanJournal {
     }
 }
 
+/// A journal that violates the strictly-after contract by repeating the cursor.
+priv layer PlanJournal.TurnsStale: PlanJournal {
+    fn read_after(cursor: u64) -> JournalRead fails { JournalError } {
+        .Event(JournalEntry {
+            seq: cursor,
+            request_id: "turn-one",
+            ts_ms: 100,
+            event: .TurnStarted,
+        })
+    }
+}
+
+test "poll_journal requires a committed frame strictly after the cursor" {
+    assert activity_after_cursor(1, 0)
+    assert activity_after_cursor(2, 1)
+    assert !activity_after_cursor(1, 1)
+    assert !activity_after_cursor(0, 1)
+    assert !activity_after_cursor(0, 0)
+    assert !activity_after_cursor(std.u64.MAX, std.u64.MAX)
+    provide { PlanJournal.TurnsStale } {
+        assert poll_journal(turns_captain(2), 2) is .Unavailable
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Fixture journal
 // ---------------------------------------------------------------------------------------------

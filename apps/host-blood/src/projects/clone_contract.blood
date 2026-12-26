@@ -1,0 +1,29 @@
+namespace host_blood.projects
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CloneProjectRequest {
+    pub url: str,
+    pub destination: str,
+}
+
+pub enum CloneProjectError {
+    InvalidRequest,
+    InvalidCheckout,
+    DestinationExists,
+    CloneFailed,
+    StoreUnavailable,
+}
+
+/// Validate the final segment after URL parsing and .git suffix removal.
+pub fn valid_clone_leaf(name: str) -> bool {
+    if name.is_empty() || name == "." || name.starts_with("..") || name == ".git" {
+        return false
+    }
+    let bytes: [u8] = name
+    for byte in bytes {
+        let alphanumeric = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+        if !alphanumeric && byte != 45 && byte != 95 && byte != 46 { return false }
+    }
+    true
+}

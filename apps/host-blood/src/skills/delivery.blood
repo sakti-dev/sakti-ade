@@ -68,6 +68,10 @@ pub layer Delivery.Sqlite(path: str): Delivery needs {
         delivery_read(path, scope, skill_id)?
     }
 
+    fn read_file(scope: host_blood.toolkits.codemode.RunScope, skill_id: str, file_path: str) -> PinnedSkillDocument fails { SkillError } {
+        delivery_read_file(path, scope, skill_id, file_path)?
+    }
+
     fn receipts(binding: host_blood.toolkits.codemode.ToolkitBinding) -> Vec<SkillReceipt> fails { SkillError } {
         delivery_receipts(path, binding)?
     }
@@ -75,10 +79,23 @@ pub layer Delivery.Sqlite(path: str): Delivery needs {
 
 pub fn read_skill_tool(scope: host_blood.toolkits.codemode.RunScope, args_json: str) -> host_blood.toolkits.codemode.ToolReply needs { Delivery } {
     let input = std.json.decode<ReadSkillToolArgs>(args_json) ?? return delivery_refused("invalid_request")
-    if input.skill_id.is_empty() || input.skill_id.trim() != input.skill_id {
+    let .Some(skill_id) = input.skill_id else { return delivery_refused("invalid_request") }
+    if skill_id.is_empty() || skill_id.trim() != skill_id {
         return delivery_refused("invalid_request")
     }
-    let version = Delivery.read(scope, input.skill_id) catch {
+    if input.path is .Some(file_path) {
+        if file_path.is_empty() || file_path.len() > 512 { return delivery_refused("invalid_request") }
+        let document = Delivery.read_file(scope, skill_id, file_path) catch {
+            SkillError.InvalidRequest => return delivery_refused("invalid_request"),
+            SkillError.UnknownSkill => return delivery_refused("unknown_skill"),
+            SkillError.RequestIdConflict => return delivery_refused("request_id_conflict"),
+            SkillError.StaleRevision => return delivery_refused("stale_revision"),
+            SkillError.Forbidden => return delivery_refused("forbidden"),
+            SkillError.Unavailable => return delivery_refused("store_unavailable"),
+        }
+        return host_blood.toolkits.codemode.ToolReply { ok: true, result_json: std.json.encode(document) }
+    }
+    let version = Delivery.read(scope, skill_id) catch {
         SkillError.InvalidRequest => return delivery_refused("invalid_request"),
         SkillError.UnknownSkill => return delivery_refused("unknown_skill"),
         SkillError.RequestIdConflict => return delivery_refused("request_id_conflict"),
@@ -92,7 +109,8 @@ pub fn read_skill_tool(scope: host_blood.toolkits.codemode.RunScope, args_json: 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct ReadSkillToolArgs {
-    pub skill_id: str,
+    pub skill_id: Option<str> = .None,
+    pub path: Option<str> = .None,
 }
 
 priv fn delivery_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
@@ -454,6 +472,91 @@ priv fn delivery_read(path: str, scope: host_blood.toolkits.codemode.RunScope, s
     }
     delivery_record_receipt(path, scope, live, skill_id, revision)?
     version
+}
+
+priv fn delivery_read_file(
+    path: str,
+    scope: host_blood.toolkits.codemode.RunScope,
+    skill_id: str,
+    file_path: str,
+) -> PinnedSkillDocument needs { Registry, host_blood.toolkits.codemode.ToolkitAuthority, std.sys.Fs } fails { SkillError } {
+    if !valid_relative_path(file_path.clone()) { fail .InvalidRequest }
+    let live = delivery_live_binding(scope.clone())?
+    let key = delivery_generation_key(live.generation)
+    let db = delivery_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    let loaded = try {
+        let header = delivery_header_tx(mut db, scope.mission_id.clone(), scope.attempt_id.clone(), key.clone())?
+        let .Some(header) = header else {
+            let other = db.query_params(
+                "SELECT 1 FROM blood_skill_deliveries WHERE mission_id=? AND attempt_id=?",
+                [
+                    bsqlite.OwnedVal.text(scope.mission_id.clone()),
+                    bsqlite.OwnedVal.text(scope.attempt_id.clone()),
+                ],
+            )?
+            if !other.is_empty() { fail SkillError.StaleRevision }
+            fail SkillError.Forbidden
+        }
+        if header.role != delivery_role_label(live.role)
+            || !delivery_same_projects(
+                std.json.decode<Vec<str>>(header.project_ids) ?? fail SkillError.Unavailable,
+                live.project_ids.clone(),
+            )
+            || header.allow_script_control != live.allow_script_control
+            || header.allow_skills != live.allow_skills
+        {
+            fail SkillError.Forbidden
+        }
+        let rows = db.query_params(
+            "SELECT revision FROM blood_skill_delivery_items
+             WHERE mission_id=? AND attempt_id=? AND generation_key=? AND skill_id=?",
+            [
+                bsqlite.OwnedVal.text(scope.mission_id.clone()),
+                bsqlite.OwnedVal.text(scope.attempt_id.clone()),
+                bsqlite.OwnedVal.text(key.clone()),
+                bsqlite.OwnedVal.text(skill_id.clone()),
+            ],
+        )?
+        if rows.is_empty() { fail SkillError.Forbidden }
+        let revision = delivery_cell_i64(rows, 0, 0) ?? fail SkillError.Unavailable
+        if revision <= 0 { fail SkillError.Unavailable }
+        revision.to_u64()
+    } catch {
+        SkillError.InvalidRequest => fail .InvalidRequest,
+        SkillError.UnknownSkill => fail .UnknownSkill,
+        SkillError.RequestIdConflict => fail .RequestIdConflict,
+        SkillError.StaleRevision => fail .StaleRevision,
+        SkillError.Forbidden => fail .Forbidden,
+        SkillError.Unavailable => fail .Unavailable,
+        _ => fail .Unavailable,
+    }
+    let revision: u64 = loaded
+    let content = if file_path == "SKILL.md" {
+        let version = Registry.version(skill_id.clone(), revision) catch {
+            error => fail delivery_registry_error(error),
+        }
+        version.markdown
+    } else {
+        let db2 = delivery_open(path, false)?
+        defer bsqlite.Database.close(move db2)
+        let rows = db2.query_params(
+            "SELECT content FROM blood_skill_files WHERE skill_id=? AND revision=? AND path=?",
+            [
+                bsqlite.OwnedVal.text(skill_id.clone()),
+                bsqlite.OwnedVal.Int(revision.to_i64()),
+                bsqlite.OwnedVal.text(file_path.clone()),
+            ],
+        ) catch {
+            _ => fail SkillError.UnknownSkill,
+        }
+        if rows.is_empty() { fail .UnknownSkill }
+        delivery_cell_text(rows, 0, 0) ?? fail .Unavailable
+    }
+    delivery_record_receipt(path, scope, live, skill_id.clone(), revision)?
+    PinnedSkillDocument {
+        skill_id: skill_id.clone(), revision: revision, path: file_path.clone(), content: content,
+    }
 }
 
 priv fn delivery_record_receipt(

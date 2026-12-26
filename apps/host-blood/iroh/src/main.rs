@@ -26,10 +26,13 @@ mod bootstrap_contract;
 mod bootstrap_db;
 mod bootstrap_root;
 mod endpoint_identity;
+mod peer_policy;
 mod script_process;
+mod subscription;
 
 use bootstrap_contract::{DATA_DIR_ARG, DATABASE_FILE};
 use bootstrap_root::DataRoot;
+use peer_policy::PeerPolicy;
 
 const ALPN: &[u8] = b"sakti/health/1";
 const SUBSCRIPTION_ALPN: &[u8] = b"sakti/conversation-fixture/1";
@@ -40,6 +43,8 @@ const MAX_RESPONSE: usize = 1024 * 1024;
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(10);
 // Registration resolves a checkout, runs Git plumbing and commits to SQLite.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+// The Blood clone runner has a 180-second Git deadline.
+const DISPATCH_TIMEOUT: Duration = Duration::from_secs(210);
 const MAX_CONNECTIONS: usize = 16;
 
 type HandleRequest = unsafe extern "C" fn(*const u8, usize, *mut u8, usize) -> u32;
@@ -129,7 +134,7 @@ fn closed(reason: ConnectionError) -> Result<()> {
     }
 }
 
-async fn serve(connection: Connection, library: &Library) -> Result<()> {
+async fn serve(connection: Connection, library: Arc<Library>) -> Result<()> {
     loop {
         let accepted = tokio::select! {
             biased;
@@ -139,55 +144,49 @@ async fn serve(connection: Connection, library: &Library) -> Result<()> {
             }
         };
         let (mut send, mut recv) = accepted;
-        let request = recv
-            .read_to_end(MAX_REQUEST)
+        let request = tokio::time::timeout(REQUEST_TIMEOUT, recv.read_to_end(MAX_REQUEST))
             .await
+            .context("Iroh request body timed out")?
             .context("Iroh request exceeded the transport limit")?;
-        let response = dispatch(library, &request)?;
-        send.write_all(&response)
+        let library = Arc::clone(&library);
+        let response = tokio::task::spawn_blocking(move || dispatch(&library, &request))
             .await
+            .context("Blood request task failed")??;
+        tokio::time::timeout(REQUEST_TIMEOUT, send.write_all(&response))
+            .await
+            .context("Iroh response timed out")?
             .context("Iroh could not write the response")?;
         send.finish()?;
     }
 }
 
-async fn serve_subscription(connection: &Connection, library: &Library) -> Result<()> {
-    let (mut send, mut recv) = connection.accept_bi().await?;
-    let request = recv.read_to_end(MAX_REQUEST).await?;
+async fn serve_subscription(
+    connection: &Connection,
+    library: &Library,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
     let poll: Symbol<PollSubscription> = unsafe { library.get(b"sakti_iroh_poll")? };
-    let mut state = [0u64; 2];
-    let mut output = vec![0; 64 * 1024];
-    loop {
-        // The C ABI keeps the cursor in the opaque per-stream state buffer.
-        let result = with_blood_thread(library, || unsafe {
-            poll(
-                request.as_ptr(),
-                request.len(),
-                state.as_mut_ptr(),
-                state.len(),
-                output.as_mut_ptr(),
-                output.len(),
-            )
-        })?;
-        if result == 0 {
-            tokio::select! {
-                reason = connection.closed() => return closed(reason),
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-            }
-            continue;
-        }
-        let length = result.unsigned_abs() as usize;
-        let frame = output
-            .get(..length)
-            .context("invalid Blood stream frame length")?;
-        send.write_all(frame).await?;
-        send.write_all(b"\n").await?;
-        if result < 0 {
-            send.finish()?;
-            // Keep the connection alive until the finished bytes are received.
-            return closed(connection.closed().await);
-        }
-    }
+    subscription::serve_subscription(
+        connection,
+        |request, state, output| {
+            with_blood_thread(library, || unsafe {
+                poll(
+                    request.as_ptr(),
+                    request.len(),
+                    state.as_mut_ptr(),
+                    state.len(),
+                    output.as_mut_ptr(),
+                    output.len(),
+                )
+            })
+        },
+        subscription::SubscriptionConfig::default(),
+        async {
+            let _ = shutdown.wait_for(|stopping| *stopping).await;
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 async fn request(connection: &Connection, bytes: &[u8]) -> Result<serde_json::Value> {
@@ -202,10 +201,15 @@ async fn exchange(connection: &Connection, bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(recv.read_to_end(MAX_RESPONSE).await?)
 }
 
-async fn standalone(library: Library, root: Option<DataRoot>) -> Result<()> {
+async fn standalone(library: Arc<Library>, root: Option<DataRoot>) -> Result<()> {
+    let policy = Arc::new(PeerPolicy::parse(
+        peer_env("SAKTI_BLOOD_IROH_MODE")?.as_deref(),
+        peer_env("SAKTI_BLOOD_IROH_ALLOWLIST")?.as_deref(),
+        peer_env("SAKTI_BLOOD_IROH_BIND")?.as_deref(),
+        peer_env("SAKTI_BLOOD_IROH_RELAY")?.as_deref(),
+    )?);
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
-    let library = Arc::new(library);
     let identity = if let Some(root) = root.as_ref() {
         bootstrap_db::prepare_database(root.database()).await?;
         Some(endpoint_identity::load_or_create(root.path())?)
@@ -236,7 +240,9 @@ async fn standalone(library: Library, root: Option<DataRoot>) -> Result<()> {
     } else {
         None
     };
-    let endpoint = bind_with_identity(identity).await?;
+    let endpoint = policy
+        .bind_endpoint(identity, vec![ALPN.to_vec(), SUBSCRIPTION_ALPN.to_vec()])
+        .await?;
     type RecoverScripts = unsafe extern "C" fn() -> i32;
     if let Ok(recover) = unsafe { library.get::<RecoverScripts>(b"sakti_iroh_recover_scripts") } {
         ensure!(
@@ -244,19 +250,25 @@ async fn standalone(library: Library, root: Option<DataRoot>) -> Result<()> {
             "Blood script recovery failed"
         );
     }
+    if let Ok(adopt) = unsafe { library.get::<RecoverScripts>(b"sakti_iroh_adopt_skills") } {
+        ensure!(
+            with_blood_thread(&library, || unsafe { adopt() })? == 0,
+            "Blood managed skill adoption failed"
+        );
+    }
     if plan_db.is_some() {
         plan_tick(&library, 1)?;
     }
-    let address = loopback_address(&endpoint)?;
-    let socket = address.ip_addrs().next().context("missing bound address")?;
-    println!(
-        "{}",
-        serde_json::json!({
-            "event": "host_started",
-            "endpoint_id": endpoint.id().to_string(),
-            "address": socket.to_string(),
-        })
-    );
+    let address = policy.address_report(&endpoint)?;
+    let mut startup = serde_json::json!({
+        "event": "host_started",
+        "endpoint_id": address.endpoint_id.to_string(),
+        "address": address.socket.to_string(),
+    });
+    if let Some(relay) = address.relay_url {
+        startup["relay_url"] = serde_json::json!(relay.to_string());
+    }
+    println!("{}", startup);
     std::io::stdout().flush()?;
 
     let stop_plan = Arc::new(AtomicBool::new(false));
@@ -304,6 +316,7 @@ async fn standalone(library: Library, root: Option<DataRoot>) -> Result<()> {
         })
     });
     let mut connections = JoinSet::new();
+    let (stop_subscriptions, _) = tokio::sync::watch::channel(false);
     let result = loop {
         tokio::select! {
             biased;
@@ -320,23 +333,30 @@ async fn standalone(library: Library, root: Option<DataRoot>) -> Result<()> {
             incoming = endpoint.accept(), if connections.len() < MAX_CONNECTIONS => {
                 let Some(incoming) = incoming else { break Err(anyhow::anyhow!("Iroh listener closed")); };
                 let library = Arc::clone(&library);
+                let policy = Arc::clone(&policy);
+                let shutdown = stop_subscriptions.subscribe();
                 connections.spawn(async move {
                     let connection = tokio::time::timeout(REQUEST_TIMEOUT, incoming)
                         .await.context("Iroh handshake timed out")??;
-                    let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
-                        if connection.alpn() == SUBSCRIPTION_ALPN {
-                            serve_subscription(&connection, &library).await
-                        } else {
-                            serve(connection.clone(), &library).await
-                        }
-                    }).await;
+                    if let Err(error) = policy.admit_connection(&connection) {
+                        connection.close(VarInt::from(1u32), b"peer not admitted");
+                        return Err(error);
+                    }
+                    let result = if connection.alpn() == SUBSCRIPTION_ALPN {
+                        serve_subscription(&connection, &library, shutdown).await
+                    } else {
+                        tokio::time::timeout(DISPATCH_TIMEOUT, serve(connection.clone(), library))
+                            .await.context("Iroh request timed out")
+                            .and_then(|result| result)
+                    };
                     connection.close(VarInt::from(0u32), b"connection complete");
-                    result.context("Iroh connection timed out")?
+                    result
                 });
             }
         }
     };
     stop_plan.store(true, Ordering::Release);
+    stop_subscriptions.send_replace(true);
     endpoint.close().await;
     connections.shutdown().await;
     script_process::shutdown();
@@ -370,23 +390,23 @@ fn plan_tick(library: &Library, mode: u8) -> Result<()> {
     unreachable!("the last tick returns a result")
 }
 
-async fn connect(address: EndpointAddr, bytes: &[u8]) -> Result<Vec<u8>> {
-    let endpoint = bind().await?;
-    let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
-        let connection = endpoint.connect(address, ALPN).await?;
-        let result = exchange(&connection, bytes).await;
+async fn connect(endpoint: Endpoint, address: EndpointAddr, bytes: &[u8]) -> Result<Vec<u8>> {
+    let result = async {
+        let connection = tokio::time::timeout(REQUEST_TIMEOUT, endpoint.connect(address, ALPN))
+            .await
+            .context("Iroh request handshake timed out")??;
+        let result = tokio::time::timeout(DISPATCH_TIMEOUT, exchange(&connection, bytes)).await;
         connection.close(VarInt::from(0u32), b"request complete");
-        result
-    })
+        result.context("Iroh request timed out")?
+    }
     .await;
     endpoint.close().await;
-    result.context("Iroh request timed out")?
+    result
 }
 
-async fn subscribe(address: EndpointAddr, bytes: &[u8]) -> Result<()> {
+async fn subscribe(endpoint: Endpoint, address: EndpointAddr, bytes: &[u8]) -> Result<()> {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let endpoint = bind().await?;
     let result = async {
         let connection = tokio::time::timeout(
             REQUEST_TIMEOUT,
@@ -418,7 +438,7 @@ async fn subscribe(address: EndpointAddr, bytes: &[u8]) -> Result<()> {
 
 /// One connection, one JSON request, one JSON response. The transport only
 /// carries bytes; the Blood library owns the envelope and the response body.
-async fn forward(library: &Library, request_bytes: &[u8]) -> Result<Vec<u8>> {
+async fn forward(library: Arc<Library>, request_bytes: &[u8]) -> Result<Vec<u8>> {
     let server = bind().await?;
     let client = bind().await?;
     let address = loopback_address(&server)?;
@@ -432,14 +452,16 @@ async fn forward(library: &Library, request_bytes: &[u8]) -> Result<Vec<u8>> {
         connection.close(VarInt::from(0u32), b"request complete");
         Ok::<Vec<u8>, anyhow::Error>(response)
     };
-    let result =
-        tokio::time::timeout(REQUEST_TIMEOUT, async { tokio::try_join!(listener, probe) }).await;
+    let result = tokio::time::timeout(DISPATCH_TIMEOUT, async {
+        tokio::try_join!(listener, probe)
+    })
+    .await;
     tokio::join!(client.close(), server.close());
     let (_, response) = result.context("Iroh request timed out")??;
     Ok(response)
 }
 
-async fn smoke(library: &Library) -> Result<()> {
+async fn smoke(library: Arc<Library>) -> Result<()> {
     let server = bind().await?;
     let client = bind().await?;
     let address = loopback_address(&server)?;
@@ -502,10 +524,15 @@ fn main() -> Result<()> {
     } else {
         None
     };
-    tokio::runtime::Builder::new_current_thread()
+    // Keep native code loaded until every runtime thread has exited,
+    // including blocking request threads with Blood thread-local state.
+    let mut loaded_library = None;
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?
-        .block_on(run(args, root))
+        .build()?;
+    let result = runtime.block_on(run(args, root, &mut loaded_library));
+    drop(runtime);
+    result
 }
 
 fn configure_data_root(root: &DataRoot) {
@@ -526,9 +553,23 @@ fn configure_data_root(root: &DataRoot) {
     }
 }
 
-async fn run(args: Vec<OsString>, root: Option<DataRoot>) -> Result<()> {
+async fn run(
+    args: Vec<OsString>,
+    root: Option<DataRoot>,
+    loaded_library: &mut Option<Arc<Library>>,
+) -> Result<()> {
     let mut args = args.into_iter();
     let path = args.next().context("expected path to libhost_blood.so")?;
+    if path == "--peer-id" {
+        let directory = args.next().context("expected identity directory")?;
+        ensure!(args.next().is_none(), "unexpected extra argument");
+        let root = DataRoot::acquire(Path::new(&directory))?;
+        println!(
+            "{}",
+            endpoint_identity::load_or_create(root.path())?.public()
+        );
+        return Ok(());
+    }
     if path == "--connect" || path == "--subscribe" {
         let peer: EndpointId = args
             .next()
@@ -538,16 +579,43 @@ async fn run(args: Vec<OsString>, root: Option<DataRoot>) -> Result<()> {
         let socket: SocketAddr = args
             .next()
             .and_then(|value| value.into_string().ok())
-            .context("expected loopback socket address")?
+            .context("expected socket address")?
             .parse()?;
-        ensure!(socket.ip().is_loopback(), "expected a loopback address");
         ensure!(args.next().is_none(), "unexpected extra argument");
+        let identity_root = std::env::var_os("SAKTI_BLOOD_IROH_CLIENT_DIR")
+            .map(|directory| DataRoot::acquire(Path::new(&directory)))
+            .transpose()?;
+        let mut address = EndpointAddr::new(peer).with_ip_addr(socket);
+        let endpoint = if let Some(root) = identity_root {
+            let identity = endpoint_identity::load_or_create(root.path())?;
+            drop(root);
+            let bind = if socket.is_ipv4() {
+                "0.0.0.0:0"
+            } else {
+                "[::]:0"
+            };
+            let policy = PeerPolicy::parse_remote(
+                &peer.to_string(),
+                bind,
+                peer_env("SAKTI_BLOOD_IROH_CLIENT_RELAY")?.as_deref(),
+            )?;
+            let endpoint = policy.bind_endpoint(Some(identity), vec![]).await?;
+            if let Some(relay) = policy.address_report(&endpoint)?.relay_url {
+                address = address.with_relay_url(relay);
+            }
+            endpoint
+        } else {
+            ensure!(
+                socket.ip().is_loopback(),
+                "a remote address requires SAKTI_BLOOD_IROH_CLIENT_DIR"
+            );
+            bind().await?
+        };
         let bytes = read_request()?;
-        let address = EndpointAddr::new(peer).with_ip_addr(socket);
         if path == "--subscribe" {
-            return subscribe(address, &bytes).await;
+            return subscribe(endpoint, address, &bytes).await;
         }
-        return print_response(&connect(address, &bytes).await?);
+        return print_response(&connect(endpoint, address, &bytes).await?);
     }
     let mode = match args.next() {
         None => None,
@@ -559,7 +627,8 @@ async fn run(args: Vec<OsString>, root: Option<DataRoot>) -> Result<()> {
     ensure!(args.next().is_none(), "unexpected extra argument");
     let path = Path::new(&path).canonicalize()?;
     // The caller supplies the locally built Blood library.
-    let library = unsafe { Library::new(path)? };
+    let library = Arc::new(unsafe { Library::new(path)? });
+    *loaded_library = Some(Arc::clone(&library));
     type InstallScriptProcess = unsafe extern "C" fn(u64);
     if mode.as_deref() == Some(OsStr::new("--serve"))
         && let Ok(install) =
@@ -571,9 +640,19 @@ async fn run(args: Vec<OsString>, root: Option<DataRoot>) -> Result<()> {
     }
     match mode.as_deref().and_then(OsStr::to_str) {
         Some("--serve") => standalone(library, root).await,
-        Some("--request") => print_response(&forward(&library, &read_request()?).await?),
-        _ => smoke(&library).await,
+        Some("--request") => print_response(&forward(library, &read_request()?).await?),
+        _ => smoke(library).await,
     }
+}
+
+fn peer_env(key: &str) -> Result<Option<String>> {
+    std::env::var_os(key)
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("{key} must be UTF-8"))
+        })
+        .transpose()
 }
 
 fn print_response(response: &[u8]) -> Result<()> {
