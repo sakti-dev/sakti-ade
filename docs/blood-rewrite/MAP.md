@@ -163,9 +163,12 @@ entries record their results at the time of the wave.
     Captain foreground General and Explore and scoped observation are
     wired. Plan Exploration Iroh covers empty scoped inventory, pinned
     child reads, foreign-Project refusal, and child receipt recovery.
-    Verify populated observations through the public Host. Wire Leader
-    and Worker dispatch, checkpoint and takeover completion, durable
-    background scheduling, child web fetch, and provider-witness resume.
+    Captain background Explore has durable admission and scheduler
+    execution with headless coverage. A Worker checkpoint can create a
+    Git witness in focused tests. Verify populated observations through
+    the public Host. Wire Leader and Worker dispatch, checkpoint and
+    takeover completion, Leader background scheduling, child web fetch,
+    and provider-witness resume.
   - [ ] Existing Blood workspace, scripts and skill-reader tools.
     Compare advertised and callable tools for each role, including
     the Restricted Worker policy, then verify them through normal

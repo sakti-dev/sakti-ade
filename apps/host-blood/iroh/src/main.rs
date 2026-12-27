@@ -287,14 +287,17 @@ async fn standalone(library: Arc<Library>, root: Option<DataRoot>) -> Result<()>
         } else {
             0
         };
-    let workers: Vec<_> = (0..worker_count)
-        .map(|_| {
+    let modes = (0..worker_count)
+        .map(|_| 2)
+        .chain(plan_db.as_ref().map(|_| 3));
+    let workers: Vec<_> = modes
+        .map(|mode| {
             let library = Arc::clone(&library);
             let stop = Arc::clone(&stop_plan);
             let failed = Arc::clone(&worker_failed);
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Acquire) {
-                    if let Err(error) = plan_tick(&library, 2) {
+                    if let Err(error) = plan_tick(&library, mode) {
                         failed.store(true, Ordering::Release);
                         return Err(error);
                     }
@@ -312,7 +315,7 @@ async fn standalone(library: Arc<Library>, root: Option<DataRoot>) -> Result<()>
                 while !stop.load(Ordering::Acquire) {
                     ensure!(
                         !worker_failed.load(Ordering::Acquire),
-                        "Blood Build worker failed"
+                        "Blood background worker failed"
                     );
                     plan_tick(&library, 0)?;
                     std::thread::sleep(Duration::from_millis(150));
@@ -367,6 +370,11 @@ async fn standalone(library: Arc<Library>, root: Option<DataRoot>) -> Result<()>
     endpoint.close().await;
     connections.shutdown().await;
     script_process::shutdown();
+    let background_stop = if plan_db.is_some() {
+        plan_tick(&library, 4)
+    } else {
+        Ok(())
+    };
     if let Some(plan) = plan {
         plan.join()
             .map_err(|_| anyhow::anyhow!("Plan worker panicked"))?;
@@ -374,8 +382,9 @@ async fn standalone(library: Arc<Library>, root: Option<DataRoot>) -> Result<()>
     for worker in workers {
         worker
             .join()
-            .map_err(|_| anyhow::anyhow!("Blood Build worker panicked"))??;
+            .map_err(|_| anyhow::anyhow!("Blood background worker panicked"))??;
     }
+    background_stop?;
     result
 }
 
@@ -389,7 +398,7 @@ fn plan_tick(library: &Library, mode: u8) -> Result<()> {
         }
         // The dispatcher and Worker threads share a WAL. An idle coordinator
         // tick can race a short transaction from another lane.
-        if mode != 0 || attempt == 25 {
+        if matches!(mode, 1 | 2) || attempt == 25 {
             let phase = match (mode, status) {
                 (1, -11) => "delivery scheduler recovery",
                 (1, -12) => "Plan recovery",
@@ -401,6 +410,8 @@ fn plan_tick(library: &Library, mode: u8) -> Result<()> {
                 (1, -18) => "Bash output recovery",
                 (1, -19) => "Code Mode run recovery",
                 (1, -20) => "Subagent recovery",
+                (3, _) => "Captain background scheduler",
+                (4, _) => "Captain background shutdown",
                 _ => "background dispatch",
             };
             anyhow::bail!("Blood Host {phase} failed (tick {mode}, status {status})");

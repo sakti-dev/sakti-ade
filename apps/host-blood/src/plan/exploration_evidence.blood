@@ -369,6 +369,16 @@ priv fn ev_git_environment() -> Vec<str> {
     entries
 }
 
+/// Verify the saved checkout identity and commit object for a resumed reader.
+pub fn evidence_pin_is_available(pin: EvidencePin) -> bool needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env,
+} {
+    let .Some(program) = ev_git_program() else { return false }
+    if !ev_verify_pin(program, pin) { return false }
+    let .Some(kind) = ev_git_in(program, pin.root, ["cat-file", "-t", pin.commit.clone()], 64u64) else { return false }
+    kind == "commit\n"
+}
+
 /// Verify the private pin still names the same canonical checkout and common directory.
 priv fn ev_verify_pin(program: str, pin: EvidencePin) -> bool needs { std.sys.Process, std.sys.Fs } {
     if !valid_commit_id(pin.commit) { return false }

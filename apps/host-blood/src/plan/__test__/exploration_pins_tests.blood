@@ -160,6 +160,17 @@ test "pin returns registered identity and keeps the old commit after the branch 
             assert first.commit == first_head
             assert advanced.root == first.root
             assert advanced.common_dir == first.common_dir
+            let restored = reopen_exploration_pin(db, ProjectScope {
+                project_id: PINS_PROJECT_A, name: "API", commit: .Some(first_head.clone()),
+            })?
+            assert restored.commit == first_head
+            assert restored.root == first.root
+            assert restored.common_dir == first.common_dir
+            let absent = try reopen_exploration_pin(db, ProjectScope {
+                project_id: PINS_PROJECT_A, name: "API",
+                commit: .Some("0000000000000000000000000000000000000000"),
+            })
+            assert absent is .Err(.ProjectUnavailable)
         }
     }
 }

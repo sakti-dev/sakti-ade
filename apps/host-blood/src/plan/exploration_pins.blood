@@ -46,6 +46,16 @@ priv fn pins_text(rows: bsqlite.RowSet, index: u64, column: u64) -> str fails { 
     text.clone()
 }
 
+priv fn resolve_pin_checkout(db_path: str, project_id: str) -> RegisteredProject needs {
+    host_blood.projects.CheckoutResolver, std.sys.Fs,
+} fails { PinError } {
+    let found = try { pins_lookup(db_path, project_id)? } catch { _ => fail .StoreUnavailable }
+    let .Some(saved) = found else { fail .ProjectUnavailable }
+    let checkout = host_blood.projects.CheckoutResolver.resolve(saved.root_path) catch { _ => fail .ProjectUnavailable }
+    if checkout.root_path != saved.root_path || checkout.common_dir != saved.common_dir { fail .ProjectUnavailable }
+    saved
+}
+
 /// Pins one admitted Project's current tracked `HEAD` against its registered checkout identity.
 ///
 /// The durable registry supplies the canonical root and private Git common directory. A live
@@ -61,25 +71,35 @@ pub layer ExplorationPins.Git(db_path: str): ExplorationPins needs {
     std.sys.Clock,
 } {
     fn pin(project: ProjectScope) -> EvidencePin fails { PinError } {
-        let found = try { pins_lookup(db_path, project.project_id)? } catch { _ => fail .StoreUnavailable }
-        let .Some(saved) = found else { fail .ProjectUnavailable }
-        let checkout = host_blood.projects.CheckoutResolver.resolve(saved.root_path) catch { _ => fail .ProjectUnavailable }
-        if checkout.root_path != saved.root_path || checkout.common_dir != saved.common_dir {
-            fail .ProjectUnavailable
-        }
+        let saved = resolve_pin_checkout(db_path, project.project_id)?
         let .Some(git) = pins_git_program() else { fail .ProjectUnavailable }
-        let .Some(commit) = pins_head_commit(git, checkout.root_path) else { fail .ProjectUnavailable }
+        let .Some(commit) = pins_head_commit(git, saved.root_path) else { fail .ProjectUnavailable }
         if !valid_commit_id(commit) {
             fail .ProjectUnavailable
         }
         EvidencePin {
             project_id: saved.project_id.clone(),
             name: saved.name.clone(),
-            root: checkout.root_path.clone(),
-            common_dir: checkout.common_dir.clone(),
+            root: saved.root_path.clone(),
+            common_dir: saved.common_dir.clone(),
             commit,
         }
     }
+}
+
+/// Restore an accepted Project pin after the Captain's provider turn ended.
+/// The saved commit stays authoritative even when the checkout HEAD moved.
+pub fn reopen_exploration_pin(db_path: str, project: ProjectScope) -> EvidencePin needs {
+    host_blood.projects.CheckoutResolver, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} fails { PinError } {
+    let commit = project.commit.clone() ?? fail .ProjectUnavailable
+    let saved = resolve_pin_checkout(db_path, project.project_id)?
+    let pin = EvidencePin {
+        project_id: saved.project_id.clone(), name: saved.name.clone(),
+        root: saved.root_path.clone(), common_dir: saved.common_dir.clone(), commit,
+    }
+    if !evidence_pin_is_available(pin) { fail .ProjectUnavailable }
+    pin
 }
 
 /// The Git queries inherit the checkout resolver's time and output ceilings.

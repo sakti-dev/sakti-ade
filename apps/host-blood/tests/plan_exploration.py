@@ -81,6 +81,12 @@ for line in sys.stdin:
         if "Return the General fixture summary" in json.dumps(params):
             delta("General child finished")
         elif "Return the Explore fixture summary" in json.dumps(params):
+            if "background" in params["prompt"][0]["text"]:
+                (root / "background-ready").touch()
+                until = time.monotonic() + 20
+                while not (root / "background-go").exists():
+                    assert time.monotonic() < until
+                    time.sleep(0.03)
             transport = params["_meta"]["saktiTools"]
             local, foreign = json.loads((root / "projects.json").read_text())
             code = (
@@ -157,6 +163,18 @@ for line in sys.stdin:
                 result = json.loads(reply["result"]["content"][0]["text"])
                 assert result["child_run_id"] and f"{title} child finished" in result["summary"], result
                 (root / f"{preset}-child-id").write_text(result["child_run_id"])
+            args = {"preset": "explore", "task": "Return the Explore fixture summary in background",
+                    "projects": [ids[0]], "background": True}
+            launch = "await subagent_run(" + json.dumps(args) + ")"
+            send({"method": transport["call"], "id": 103, "params": {
+                "sessionId": "exploration", "binding": transport["binding"], "name": "sakti_codemode",
+                "arguments": {"code": "return [" + launch + "," + launch + "];"},
+            }})
+            reply = json.loads(sys.stdin.readline())
+            assert reply["id"] == 103 and not reply["result"]["isError"], reply
+            first, second = json.loads(reply["result"]["content"][0]["text"])
+            assert first == second and first["status"] == "running" and first["background"], (first, second)
+            (root / "background-child-id").write_text(first["child_run_id"])
             delta("Read both pinned Projects")
     result = {
         "initialize": {"protocolVersion": 1},
@@ -256,6 +274,21 @@ for line in sys.stdin:
         completed = request(call, "GET", path, 200)
         assert completed["findings_text"] == "Read both pinned Projects", completed
         assert {project["project_id"]: project["commit"] for project in completed["project_scope"]} == scope
+        wait_for((workspace / "background-ready").exists)
+        background_id = (workspace / "background-child-id").read_text()
+
+        def background_receipt():
+            with sqlite3.connect(database) as db:
+                return db.execute(
+                    "SELECT r.status, a.current_attempt FROM subagent_runs r "
+                    "JOIN subagent_assignments a ON a.child_id=r.id WHERE r.id=?", (background_id,),
+                ).fetchone()
+
+        status, attempt = background_receipt()
+        assert status == "running"
+        (workspace / "background-go").touch()
+        wait_for(lambda: background_receipt()[0] == "completed")
+        assert background_receipt() == ("completed", attempt)
 
         hold = {"request_id": str(uuid.uuid4()), "text": "Hold this turn", "project_ids": ids}
         with delivery_activity(probe, startup, terminal["seq"]) as healthy:
@@ -318,10 +351,13 @@ for line in sys.stdin:
             recovered = db.execute(
                 "SELECT status, ended_ms FROM subagent_runs WHERE id=?", (abandoned_child_id,),
             ).fetchone()
-        assert sorted(rows) == [(preset, child_id, "completed") for preset, child_id in sorted(children.items())], rows
+        expected = [(preset, child_id, "completed") for preset, child_id in children.items()]
+        expected.append(("explore", background_id, "completed"))
+        assert sorted(rows) == sorted(expected), rows
+        assert background_receipt() == ("completed", attempt)
         assert recovered and recovered[0] == "interrupted" and recovered[1] >= 1, recovered
     print(
-        "Plan Exploration Iroh passed: scoped inventory, General and Explore children, "
+        "Plan Exploration Iroh passed: scoped inventory, foreground and background children, "
         "pinned reads, restart recovery, skills, reconnect and cancellation"
     )
 

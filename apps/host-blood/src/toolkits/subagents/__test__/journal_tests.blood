@@ -3,6 +3,7 @@ namespace host_blood.toolkits.subagents
 // Focused durable subagent journal tests over disposable migrated-shape fixtures.
 
 priv const JT_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS plan_turns (request_id TEXT PRIMARY KEY, status TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS subagent_runs (
     id TEXT PRIMARY KEY,
     parent_scope TEXT NOT NULL,
@@ -332,6 +333,50 @@ test "journal admission deduplicates foreground completed runs and background re
         }
         assert bg_ambiguous_json.contains("\"status\":\"failed\"")
         assert bg_ambiguous_json.contains("\"background\":true")
+    }
+}
+
+test "background queue selects only the current admitted Explore attempt" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.test.TempDir.with_prefix("subagent-background-queue")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = jt_fixture(temp.path())?
+        let _ = admit_child(path, jt_assignment(jt_parent(.Plan, "captain", "turn-1", .None),
+            "explore", "Foreground", false))?
+        assert next_background_candidate(path)?.is_none()
+        let .Fresh { child_id, attempt_id } = admit_child(path, jt_assignment(
+            jt_parent(.Plan, "captain", "turn-2", .None), "explore", "Background", true,
+        ))? else { assert false; return }
+        let .Some(candidate) = next_background_candidate(path)? else { assert false; return }
+        assert candidate.child_id == child_id
+        assert candidate.attempt_id == attempt_id
+        assert candidate.parent.turn_id == "turn-2"
+        assert candidate.parent.ordinal.is_none()
+        assert candidate.assignment_stamp == "assignment-stamp"
+        assert claim_child(path, candidate.parent, child_id, attempt_id)?
+        assert next_background_candidate(path)?.is_none()
+    }
+}
+
+test "background startup keeps an unoffered job from a completed Captain turn" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.test.TempDir.with_prefix("subagent-background-restart")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = jt_fixture(temp.path())?
+        jt_exec(path, "INSERT INTO plan_turns VALUES ('turn-ok','completed'),('turn-stopped','interrupted')")?
+        let parent = jt_parent(.Plan, "captain", "turn-ok", .None)
+        let other = jt_parent(.Plan, "captain", "turn-stopped", .None)
+        let .Fresh { child_id, attempt_id } = admit_child(path, jt_assignment(
+            parent, "explore", "Not yet offered", true,
+        ))? else { assert false; return }
+        let _ = admit_child(path, jt_assignment(other, "explore", "Invalid parent", true))?
+        assert recover_children(path, 200u64)? == 1u64
+        let .Some(candidate) = next_background_candidate(path)? else { assert false; return }
+        assert candidate.child_id == child_id
+        assert candidate.attempt_id == attempt_id
+        assert claim_child(path, parent, child_id, attempt_id)?
+        assert recover_children(path, 300u64)? == 1u64
+        assert next_background_candidate(path)?.is_none()
     }
 }
 

@@ -190,6 +190,11 @@ pub fn iroh_plan_tick(recover: u8) -> i32 {
             }
         }
         if recover == 2 { return multi_worker_tick(path) }
+        if recover == 3 { return captain_background_tick(path) }
+        if recover == 4 {
+            host_blood.toolkits.subagents.interrupt_plan_background(path, host_blood.plan.now_ms()) ?? return -20
+            return 0
+        }
         let multi = multi_tick(path, recover != 0)
         if multi != 0 { return if recover == 1 && multi < 0 { -11 } else { multi } }
         let status = plan_tick(path, recover != 0)

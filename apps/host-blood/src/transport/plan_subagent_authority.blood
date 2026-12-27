@@ -1,23 +1,23 @@
 namespace host_blood
 
-priv layer PlanSubagentAuthority(request_id: str, stamp: str): host_blood.toolkits.subagents.SubagentHost needs {
-    host_blood.plan.Store, host_blood.agents.Adapter,
+priv layer PlanSubagentAuthority(request_id: str, stamp: str, background_db: Option<str>): host_blood.toolkits.subagents.SubagentHost needs {
+    host_blood.plan.Store, host_blood.agents.Adapter, std.sys.Fs, std.sys.Clock,
 } {
     fn parent_current(parent: host_blood.toolkits.subagents.Parent, parent_stamp: str) -> bool {
         parent.scope is .Plan && parent.conversation_id == "captain"
             && parent.turn_id == request_id && parent_stamp == stamp
-            && (host_blood.plan.run_is_active(request_id) ?? false)
+            && captain_parent_live(request_id, background_db.is_some())
     }
 
     fn parent_stopped(parent: host_blood.toolkits.subagents.Parent) -> bool {
-        parent.turn_id != request_id || !(host_blood.plan.run_is_active(request_id) ?? false)
+        parent.turn_id != request_id || !captain_parent_live(request_id, background_db.is_some())
     }
 
     fn background_stopped(
-        _parent: host_blood.toolkits.subagents.Parent, _child_id: str, _attempt_id: str,
+        parent: host_blood.toolkits.subagents.Parent, child_id: str, attempt_id: str,
     ) -> bool {
-        // Captain background dispatch needs a scheduler that owns the child after the turn.
-        true
+        let .Some(path) = background_db else { return true }
+        !captain_background_live(path, parent, child_id, attempt_id)
     }
 
     fn explicit_selection(provider: str, model: str) -> host_blood.agents.Selection fails {
@@ -71,7 +71,6 @@ priv layer PlanCaptainTools(
         let .Some(spec) = host_blood.toolkits.subagents.parse_child_spec(call.args_json) else {
             return captain_tool_error("invalid_child_arguments")
         }
-        if spec.background { return captain_tool_error("background_unavailable") }
         let selected: Vec<host_blood.plan.EvidencePin> = []
         let projects: Vec<host_blood.toolkits.subagents.ParentProject> = []
         for pin in pins.view_of() {
@@ -97,7 +96,7 @@ priv layer PlanCaptainTools(
         }
         let reply = provide {
             host_blood.agents.Vibe(program, ["acp"], cwd),
-            PlanSubagentAuthority(request_id, request_id),
+            PlanSubagentAuthority(request_id, request_id, .None),
             PlanChildCancellation(request_id),
             PlanChildTools(selected),
             host_blood.toolkits.subagents.SubagentJournal.Blood,
@@ -112,7 +111,9 @@ priv layer PlanCaptainTools(
             .Replay { result_json } | .Completed { result_json } => host_blood.toolkits.codemode.ToolReply {
                 ok: true, result_json,
             },
-            .Background { .. } => captain_tool_error("background_unavailable"),
+            .Background { receipt_json, .. } => host_blood.toolkits.codemode.ToolReply {
+                ok: true, result_json: receipt_json,
+            },
         }
     }
 }

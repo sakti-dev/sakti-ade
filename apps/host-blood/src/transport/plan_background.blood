@@ -1,0 +1,126 @@
+namespace host_blood
+
+priv fn captain_parent_live(request: str, background: bool) -> bool needs { host_blood.plan.Store } {
+    let found = host_blood.plan.Store.find(request) ?? return false
+    let .Some(turn) = found else { return false }
+    turn.terminal.is_none() || (background && turn.terminal is .Some(.Completed))
+}
+
+priv fn captain_background_live(
+    path: str, parent: host_blood.toolkits.subagents.Parent, child: str, attempt: str,
+) -> bool needs { host_blood.plan.Store, std.sys.Fs, std.sys.Clock } {
+    if !captain_parent_live(parent.turn_id, true) { return false }
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? return false
+    defer bsqlite.Database.close(move db)
+    let found = host_blood.toolkits.subagents.current_attempt(mut db, parent, child) ?? return false
+    let .Some(row) = found else { return false }
+    !row.cancelled && row.child_status == "running" && row.attempt_state == "executing" && row.attempt_id == attempt
+}
+
+priv layer CaptainBackgroundCancellation(
+    path: str, parent: host_blood.toolkits.subagents.Parent, child: str, attempt: str,
+): host_blood.toolkits.codemode.Cancellation needs { host_blood.plan.Store, std.sys.Fs, std.sys.Clock } {
+    fn requested(scope: host_blood.toolkits.codemode.RunScope) -> bool {
+        scope.mission_id != child || scope.attempt_id != attempt
+            || !captain_background_live(path, parent, child, attempt)
+    }
+}
+
+priv struct CaptainBackgroundGrant {
+    pub grant: host_blood.toolkits.subagents.ParentGrant,
+    pub pins: Vec<host_blood.plan.EvidencePin>,
+}
+
+/// Resolve the Candidate from the saved Plan turn. A successful Captain turn
+/// can leave background work behind. A failed or cancelled parent loses its
+/// grant even if an admitted child remains in the journal.
+priv fn captain_background_grant(
+    path: str, candidate: host_blood.toolkits.subagents.BackgroundCandidate,
+) -> CaptainBackgroundGrant needs {
+    host_blood.plan.Store, host_blood.projects.CheckoutResolver,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} fails { host_blood.toolkits.subagents.DispatchError } {
+    if !(candidate.parent.scope is .Plan) || candidate.parent.conversation_id != "captain"
+        || candidate.parent.turn_id != candidate.parent_stamp {
+        fail .ParentRevalidationFailed
+    }
+    let found = host_blood.plan.Store.find(candidate.parent.turn_id) ?? fail .JournalUnavailable
+    let .Some(turn) = found else { fail .ParentRevalidationFailed }
+    if turn.terminal.is_some() && !(turn.terminal is .Some(.Completed)) { fail .ParentStopped }
+    let .Some(id) = turn.exploration_id else { fail .ParentRevalidationFailed }
+    let evidence = host_blood.plan.read_exploration(path, id) ?? fail .JournalUnavailable
+    let .Some(exploration) = evidence else { fail .ParentRevalidationFailed }
+    if exploration.request_id != candidate.parent.turn_id { fail .ParentRevalidationFailed }
+    let pins: Vec<host_blood.plan.EvidencePin> = []
+    let projects: Vec<host_blood.toolkits.subagents.ParentProject> = []
+    for project in exploration.project_scope.view_of() {
+        let pin = host_blood.plan.reopen_exploration_pin(path, project) ?? fail .ParentRevalidationFailed
+        projects.push(host_blood.toolkits.subagents.ParentProject {
+            project_id: pin.project_id.clone(), worktree_root: pin.root.clone(),
+            pinned_commit: .Some(pin.commit.clone()),
+        })
+        pins.push(pin)
+    }
+    CaptainBackgroundGrant {
+        grant: host_blood.toolkits.subagents.ParentGrant {
+            parent: candidate.parent.clone(),
+            role: .Captain, selection: turn.effective_selection.clone(), projects,
+            other_registered_roots: [], allowed_external_roots: .Some([]),
+            parent_stamp: candidate.parent_stamp.clone(),
+        },
+        pins,
+    }
+}
+
+priv fn interrupt_background_candidate(
+    path: str, candidate: host_blood.toolkits.subagents.BackgroundCandidate,
+) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+    let claimed = host_blood.toolkits.subagents.claim_child(
+        path, candidate.parent, candidate.child_id, candidate.attempt_id,
+    ) ?? return -1
+    if !claimed { return 0 }
+    let _ = host_blood.toolkits.subagents.settle_child(
+        path, candidate.parent, candidate.child_id, candidate.attempt_id, "interrupted", "",
+    ) ?? return -1
+    1
+}
+
+priv fn captain_background_tick(path: str) -> i32 needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
+} {
+    let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? return 0
+    let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? return 0
+    let helper = std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER") ?? return 0
+    let next = host_blood.toolkits.subagents.background_candidate_for(path, .Some("plan")) ?? return -1
+    let .Some(candidate) = next else { return 0 }
+    provide {
+        host_blood.plan.Store.Sqlite(path),
+        host_blood.projects.GitCheckoutResolver,
+        host_blood.agents.Vibe(program, ["acp"], cwd),
+        PlanSubagentAuthority(candidate.parent.turn_id, candidate.parent_stamp, .Some(path.clone())),
+    } {
+        let resolved = captain_background_grant(path, candidate) catch {
+            host_blood.toolkits.subagents.DispatchError.JournalUnavailable => return -1,
+            _ => return interrupt_background_candidate(path, candidate),
+        }
+        let job = host_blood.toolkits.subagents.restore_background_job(path, candidate, resolved.grant) catch {
+            _ => return interrupt_background_candidate(path, candidate),
+        }
+        let selected: Vec<host_blood.plan.EvidencePin> = []
+        for pin in resolved.pins.view_of() {
+            for mount in job.prepared.grant.mounts.view_of() {
+                if mount.project_id == pin.project_id { selected.push(pin.clone()) }
+            }
+        }
+        provide {
+            CaptainBackgroundCancellation(path, candidate.parent, candidate.child_id, candidate.attempt_id),
+            PlanChildTools(selected),
+            host_blood.toolkits.subagents.SubagentJournal.Blood,
+            host_blood.toolkits.codemode.DurableRuntime(helper, path, .Subagent),
+            host_blood.agents.Granted,
+        } {
+            let _ = host_blood.toolkits.subagents.run_background(job) ?? return -1
+            1
+        }
+    }
+}

@@ -1,0 +1,194 @@
+namespace host_blood.toolkits.subagents
+
+// Focused background restore tests: rebuild from saved arguments, preserve the
+// candidate child/attempt identity, and refuse changed grants or stale data
+// before any scheduler claim.
+
+priv fn br_selection(agent: str, model: str) -> host_blood.agents.Selection {
+    host_blood.agents.Selection {
+        configuration: host_blood.agents.Configuration {
+            agent_id: agent.clone(),
+            model: .Some(model.clone()),
+            options: Map.new(),
+        },
+        profile_id: .None,
+    }
+}
+
+priv fn br_parent() -> ParentGrant {
+    ParentGrant {
+        parent: Parent {
+            scope: .Plan,
+            conversation_id: "captain",
+            turn_id: "turn-1",
+            ordinal: .Some(1u64),
+        },
+        role: .Captain,
+        selection: br_selection("vibe", "parent-model"),
+        projects: [
+            ParentProject {
+                project_id: "alpha",
+                worktree_root: "/repos/alpha",
+                pinned_commit: .Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            },
+            ParentProject {
+                project_id: "beta",
+                worktree_root: "/repos/beta",
+                pinned_commit: .Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            },
+        ],
+        other_registered_roots: ["/repos/outside"],
+        allowed_external_roots: .None,
+        host_data_dir: .Some("/var/lib/sakti"),
+        home_dir: .Some("/home/fixture"),
+        parent_stamp: "parent-stamp-1",
+    }
+}
+
+priv layer BrHost(): SubagentHost {
+    fn parent_current(_parent: Parent, _parent_stamp: str) -> bool {
+        true
+    }
+
+    fn parent_stopped(_parent: Parent) -> bool {
+        false
+    }
+
+    fn background_stopped(_parent: Parent, _child_id: str, _attempt_id: str) -> bool {
+        false
+    }
+
+    fn explicit_selection(provider: str, model: str) -> host_blood.agents.Selection fails {
+        DispatchError,
+    } {
+        br_selection(provider, model)
+    }
+
+    fn runtime_enabled(_selection: host_blood.agents.Selection) -> bool {
+        true
+    }
+}
+
+priv fn br_candidate(prepared: PreparedChild) -> BackgroundCandidate {
+    BackgroundCandidate {
+        parent: Parent {
+            scope: prepared.parent.scope,
+            conversation_id: prepared.parent.conversation_id.clone(),
+            turn_id: prepared.parent.turn_id.clone(),
+            ordinal: prepared.parent.ordinal,
+        },
+        child_id: "child-restored",
+        attempt_id: "attempt-restored",
+        parent_stamp: prepared.assignment.parent_stamp.clone(),
+        policy_stamp: prepared.assignment.policy_stamp.clone(),
+        assignment_stamp: prepared.assignment.assignment_stamp.clone(),
+        selection_json: std.json.encode(prepared.assignment.selection.clone()),
+        mounts_json: prepared.assignment.mounts_json.clone(),
+        arguments_json: prepared.assignment.arguments_json.clone(),
+        started_ms: prepared.assignment.started_ms,
+    }
+}
+
+priv fn br_restore_fail_is(
+    result: Result<BackgroundJob, DispatchError>,
+    expected: DispatchError,
+) -> bool {
+    match result {
+        .Err(error) => error == expected,
+        .Ok(_) => false,
+    }
+}
+
+test "background restore: rebuilds a prepared job with the candidate identity" {
+    provide { BrHost(), std.sys.SystemFs } {
+        let grant = br_parent()
+        let args = "{\"preset\":\"explore\",\"task\":\"Find the parser\",\"projects\":[\"alpha\"],\"background\":true}"
+        let prepared = prepare_child(grant, args, 100u64)?
+        let candidate = br_candidate(prepared)
+        let job = restore_background_job("unused.sqlite3", candidate, grant)?
+        assert job.db_path == "unused.sqlite3"
+        assert job.child_id == "child-restored"
+        assert job.attempt_id == "attempt-restored"
+        assert job.prepared.background
+        assert job.prepared.prompt == "Find the parser"
+        assert job.prepared.grant.role == "subagent_explore"
+        assert job.prepared.grant.mounts.len() == 1u64
+        assert job.prepared.grant.mounts[0u64].project_id == "alpha"
+        assert job.prepared.assignment.started_ms == 100u64
+        assert job.prepared.assignment.parent_stamp == "parent-stamp-1"
+        assert job.prepared.assignment.assignment_stamp == candidate.assignment_stamp
+    }
+}
+
+test "background restore: changed parent grant is stale" {
+    provide { BrHost(), std.sys.SystemFs } {
+        let grant = br_parent()
+        let args = "{\"preset\":\"explore\",\"task\":\"Find the parser\",\"projects\":[\"alpha\"],\"background\":true}"
+        let prepared = prepare_child(grant, args, 100u64)?
+        let candidate = br_candidate(prepared)
+
+        let changed_selection = br_parent()
+        changed_selection.selection = br_selection("vibe", "changed-model")
+        assert br_restore_fail_is(
+            try { restore_background_job("unused.sqlite3", candidate, changed_selection)? },
+            .JournalStale,
+        )
+
+        let changed_pin = br_parent()
+        changed_pin.projects[0u64].pinned_commit = .Some("cccccccccccccccccccccccccccccccccccccccc")
+        assert br_restore_fail_is(
+            try { restore_background_job("unused.sqlite3", candidate, changed_pin)? },
+            .JournalStale,
+        )
+
+        let changed_stamp = br_parent()
+        changed_stamp.parent_stamp = "parent-stamp-2"
+        assert br_restore_fail_is(
+            try { restore_background_job("unused.sqlite3", candidate, changed_stamp)? },
+            .JournalStale,
+        )
+    }
+}
+
+test "background restore: stale candidate and foreign parent are stale" {
+    provide { BrHost(), std.sys.SystemFs } {
+        let grant = br_parent()
+        let args = "{\"preset\":\"explore\",\"task\":\"Find the parser\",\"projects\":[\"alpha\"],\"background\":true}"
+        let prepared = prepare_child(grant, args, 100u64)?
+
+        let stale_stamp = br_candidate(prepared)
+        stale_stamp.assignment_stamp = "stale-assignment"
+        assert br_restore_fail_is(
+            try { restore_background_job("unused.sqlite3", stale_stamp, grant)? },
+            .JournalStale,
+        )
+
+        let stale_mounts = br_candidate(prepared)
+        stale_mounts.mounts_json = "[]"
+        assert br_restore_fail_is(
+            try { restore_background_job("unused.sqlite3", stale_mounts, grant)? },
+            .JournalStale,
+        )
+
+        let stale_selection = br_candidate(prepared)
+        stale_selection.selection_json = std.json.encode(br_selection("vibe", "other-model"))
+        assert br_restore_fail_is(
+            try { restore_background_job("unused.sqlite3", stale_selection, grant)? },
+            .JournalStale,
+        )
+
+        let foreign_parent = br_candidate(prepared)
+        foreign_parent.parent.turn_id = "turn-2"
+        assert br_restore_fail_is(
+            try { restore_background_job("unused.sqlite3", foreign_parent, grant)? },
+            .JournalStale,
+        )
+
+        let stale_identity = br_candidate(prepared)
+        stale_identity.child_id = ""
+        assert br_restore_fail_is(
+            try { restore_background_job("unused.sqlite3", stale_identity, grant)? },
+            .JournalStale,
+        )
+    }
+}

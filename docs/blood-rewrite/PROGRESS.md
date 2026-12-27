@@ -1176,6 +1176,29 @@ in-place starter. The parent owns the integrated E2E.
   worktree seal and takeover completion.
   The shared checkout passed `blood check --all-errors` and all 32
   combined journal, dispatch, observation and coordination tests.
+
+- The [live runtime follow-up](briefs/leader-subagents/live-runtime.md)
+  is in progress. The checkpoint starter passed its raw Git mode test.
+  The background scheduler reads the current admitted Explore attempt
+  from the durable journal. A scheduler that loses the claim no longer
+  settles another scheduler's attempt. The shared package check and
+  20 combined journal and dispatch tests passed, including duplicate
+  scheduler and queue eligibility coverage. The Captain grant builder
+  uses the saved Exploration commit after the provider turn returns.
+  All five exploration pin tests passed, including reopening the saved
+  commit after HEAD advances and refusing a missing object. Captain now
+  restores and runs queued children on a dedicated Host thread.
+  E2E Plan Exploration passed with a fake ACP child held until the
+  Captain turn completed, duplicate submission returning the same child
+  identity, a read of the saved pin, and the completed receipt retained
+  over restart. The shared build, Forge Iroh probe build, and 28 focused
+  journal, dispatch, job restore and Worker checkpoint tests passed.
+  A separate startup test passed for retaining an admitted child of a
+  completed Captain and interrupting the same child after it was claimed.
+  Checkpoint snapshots have an immutable Git witness and preserve the
+  detached worktree's HEAD and real index. Live Worker completion,
+  Leader takeover, background dispatch for Leader, Explore web fetch,
+  and provider-witness resume remain open.
 - Bash startup recovery now drops a writing receipt when its spool
   identity has changed. It preserves the replacement file. Lock or I/O
   failures remain recovery errors and preserve the receipt. `blood check`,

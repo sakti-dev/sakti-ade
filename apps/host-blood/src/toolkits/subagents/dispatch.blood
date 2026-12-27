@@ -842,6 +842,7 @@ pub enum BackgroundOutcome {
     Completed,
     Failed,
     Interrupted,
+    NotClaimed,
 }
 
 pub fn turn_grant(
@@ -1143,23 +1144,6 @@ pub fn run_background(job: BackgroundJob) -> BackgroundOutcome needs {
     std.sys.Clock,
 } fails { DispatchError } {
     let prepared = job.prepared
-    if child_stopped(
-        prepared.parent,
-        prepared.parent_stamp.clone(),
-        true,
-        job.child_id.clone(),
-        job.attempt_id.clone(),
-    ) {
-        let _ = settle_attempt(
-            job.db_path,
-            prepared,
-            job.child_id.clone(),
-            job.attempt_id.clone(),
-            "interrupted".clone(),
-            failed_result_json(job.child_id, job.attempt_id, "interrupted".clone()),
-        )
-        return .Interrupted
-    }
     let claimed = SubagentJournal.claim(
         job.db_path.clone(),
         parent_copy(prepared.parent),
@@ -1168,17 +1152,8 @@ pub fn run_background(job: BackgroundJob) -> BackgroundOutcome needs {
     ) catch {
         error => fail journal_error(error),
     }
-    if !claimed {
-        let _ = settle_attempt(
-            job.db_path,
-            prepared,
-            job.child_id.clone(),
-            job.attempt_id.clone(),
-            "interrupted".clone(),
-            failed_result_json(job.child_id.clone(), job.attempt_id.clone(), "interrupted".clone()),
-        )
-        return .Interrupted
-    }
+    // Only the scheduler that changed the row to executing may settle it.
+    if !claimed { return .NotClaimed }
     match run_turn(prepared.clone(), job.child_id.clone(), job.attempt_id.clone()) {
         .Completed { reply, truncated } => {
             let result = receipt_json(

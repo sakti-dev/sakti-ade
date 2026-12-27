@@ -61,7 +61,30 @@ priv const JOURNAL_SETTLE_ROW_SQL: str =
 priv const JOURNAL_RECOVER_SQL: str =
     "UPDATE subagent_runs
      SET status='interrupted', ended_ms=MAX(started_ms, ?)
-     WHERE status='running'"
+     WHERE status='running' AND id NOT IN (
+         SELECT a.child_id FROM subagent_assignments a
+         JOIN subagent_attempts t ON t.attempt_id=a.current_attempt AND t.child_id=a.child_id
+         JOIN subagent_runs r ON r.id=a.child_id
+         JOIN plan_turns p ON p.request_id=r.parent_id
+         WHERE a.cancelled=0 AND t.state='admitted' AND r.parent_scope='plan'
+           AND r.preset='explore' AND json_extract(r.arguments,'$.background')=1
+           AND p.status='completed'
+     )"
+
+/// Fence running Captain background providers during graceful shutdown.
+pub fn interrupt_plan_background(path: str, ended_ms: u64) -> () needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { JournalError } {
+    let db = journal_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    let ended = journal_int(ended_ms)?
+    let _ = db.exec_params(
+        "UPDATE subagent_runs SET status='interrupted', ended_ms=MAX(started_ms, ?)
+         WHERE status='running' AND parent_scope='plan' AND preset='explore'
+           AND json_extract(arguments,'$.background')=1",
+        [bsqlite.OwnedVal.Int(ended)],
+    ) catch { error => fail journal_db_error(error) }
+}
 
 @derive(std.Json)
 priv struct JournalBackgroundReceipt {
