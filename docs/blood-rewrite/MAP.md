@@ -251,16 +251,16 @@ Scope follow-ups to the exact remaining operation, role, or failure case.
     role grants.
   - [ ] Verify Code Mode domain tools. Multi-Project Verify exposes
     `verify.commit` and `verify.diff` with pinned target/candidate
-    evidence, path and content filtering, and a shared 48 KiB budget for
-    those calls. The Toolkit Iroh case checks their declarations and
-    evidence and refuses a foreign Project. Single-Project dispatch,
-    budget integration with other evidence calls, and budget exhaustion
+    evidence and shares a 48 KiB budget between Git evidence and optional
+    CodeDB text. Verify refuses zero-page requests and unsafe evidence,
+    checks paths, and filters candidate scan results from `read`, `ls`,
+    `find`, and `grep`. Single-Project dispatch and live budget exhaustion
     coverage remain open.
     Multi-Project Code Mode requires one valid `verify.submit_verdict`
-    after successful Git evidence, and persists the receipt with the
+    after successful pinned evidence, and persists the receipt with the
     review. The Toolkit Iroh scenario refuses a text-only verdict and
-    confirms the receipt survives restart. Extend the prerequisite to
-    Rust's other evidence calls and cover the other Verify entry points.
+    confirms the receipt survives restart. Cover the other Verify
+    entry points.
     Match the Rust Verify grant and enabled-skill responses for
     `skill.read` and `skill.list`. Blood currently exposes optional
     CodeDB in Verify and still accepts text verdicts in legacy review

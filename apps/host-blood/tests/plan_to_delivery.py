@@ -528,9 +528,17 @@ for line in sys.stdin:
                         assert symbol in result["text"], result
                     scan_code = (
                         "const project = " + json.dumps(projects[0]) + ";"
-                        "const early = await tool_call({name:'verify.submit_verdict',"
-                        "arguments:{verdict:'passed',summary:'Early result'}});"
-                        "if (early.reason !== 'Inspect a pinned Project first') throw Error('missing evidence gate');"
+                        "const submit = () => tool_call({name:'verify.submit_verdict',"
+                        "arguments:{verdict:'passed',summary:'Both Projects meet the specification.'}});"
+                        + ("" if have_codedb else
+                           "let zeroDenied = false;"
+                           "try { await ls({project,limit:0}); } catch (_) { zeroDenied = true; }"
+                           "if (!zeroDenied) throw Error('zero-page evidence admitted');"
+                           "if ((await submit()).reason !== 'Inspect a pinned Project first')"
+                           " throw Error('missing evidence gate');")
+                        + "const page = await read({project,path:'RESULT.md',format:'raw'});"
+                        "if (!page.content.includes('api-slice') || page.tag) throw Error('wrong candidate read');"
+                        "if (!(await submit()).submitted) throw Error('pinned scan or indexed evidence refused');"
                         "const docs = await tool_search({query:'verify'});"
                         "if (!docs.tools.some(t => t.name === 'verify.commit' && t.outputSchema.properties.oid)"
                         " || !docs.tools.some(t => t.name === 'verify.diff' && t.inputSchema.properties.path))"
@@ -544,8 +552,6 @@ for line in sys.stdin:
                         "try { await tool_call({name:'verify.commit',arguments:{project:'foreign'}}); }"
                         "catch (_) { deniedEvidence = true; }"
                         "if (!deniedEvidence) throw Error('foreign evidence admitted');"
-                        "const page = await read({project,path:'RESULT.md',format:'raw'});"
-                        "if (!page.content.includes('api-slice') || page.tag) throw Error('wrong candidate read');"
                         "const list = await ls({project});"
                         "if (!list.entries.some(e => e.name === 'RESULT.md')) throw Error('missing candidate entry');"
                         "const found = await find({project,pattern:'RESULT.md'});"
@@ -589,8 +595,9 @@ for line in sys.stdin:
                     "const args = " + json.dumps(verdict) + ";"
                     "const submit = () => tool_call({name:'verify.submit_verdict',arguments:args});"
                     "await tool_call({name:'verify.commit',arguments:{project:" + json.dumps(project) + "}});"
-                    "if (!(await submit()).submitted) throw Error('verdict refused');"
-                    "if ((await submit()).reason !== 'Verdict already submitted') throw Error('duplicate verdict admitted');"
+                    + ("" if (root / "toolkit-skill.json").exists() else
+                       "if (!(await submit()).submitted) throw Error('verdict refused');")
+                    + "if ((await submit()).reason !== 'Verdict already submitted') throw Error('duplicate verdict admitted');"
                     "return true;"
                 )
                 send({"method": transport["call"], "id": 64, "params": {

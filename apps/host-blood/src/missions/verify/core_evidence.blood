@@ -1,0 +1,292 @@
+namespace host_blood.missions.verify
+
+/// Whether a Code Mode tool result belongs to the Verify core-evidence lane.
+pub fn verify_core_evidence_tool(name: str) -> bool {
+    name == "read" || name == "ls" || name == "find" || name == "grep" || name.starts_with("codedb.")
+}
+
+/// Why `filter_core_evidence` refused a core-tool reply. Each variant is one
+/// Rust `VerifyDispatcher::filter_core` refusal, in check order: `NoEvidence`
+/// ("No pinned evidence was requested or returned"), `PathDenied` ("Path
+/// denied by review policy"), `UnsafeEvidence` ("Unsafe review evidence"),
+/// `MissingIndex` ("Missing indexed evidence") and `BudgetExhausted`
+/// ("Review index evidence budget exhausted"). The integration owner maps the
+/// variant to the exact refusal string.
+@derive(Copy)
+pub enum CoreEvidenceError {
+    NoEvidence,
+    PathDenied,
+    UnsafeEvidence,
+    MissingIndex,
+    BudgetExhausted,
+}
+
+/// The shared pinned-evidence byte budget for Verify Code Mode replies. This
+/// is Rust `snapshot_read::TOTAL` (48 KiB); the integration owner threads the
+/// running total through `used_bytes` and adds `bytes` back after the call.
+pub const CORE_EVIDENCE_TOTAL: u64 = 49152u64
+
+/// Filter one core-tool reply the way Rust `VerifyDispatcher::filter_core`
+/// does, over the exact JSON text the pinned scan and CodeDB cores produce.
+/// The pinned scan replies are `ls` `{"entries":[..],"truncated":b}`, `find`
+/// `{"files":[..],"truncated":b}`, `grep`
+/// `{"matches":[..],"total_shown":n,"truncated":b}` and `read` (free shape,
+/// passed through unfiltered); CodeDB replies carry their evidence in `text`.
+/// A zero `limit` in the request is a successful synthetic reply, never
+/// evidence. The request `path` and every row joined onto it are policy
+/// checked with the Verify path rule, unsafe rows are dropped, the grep
+/// `total_shown` is rewritten to the kept count, and the whole reply must
+/// stay safe review evidence. A `codedb.` name charges the `text` byte length
+/// against the shared budget: the caller supplies `used_bytes` already spent
+/// and receives the charge in `bytes`.
+pub fn filter_core_evidence(
+    name: str, args_json: str, value_json: str, used_bytes: u64,
+) -> PinnedEvidenceOutput fails { CoreEvidenceError } {
+    let args = std.json.Cursor.new(std.bytes.of_str(args_json))
+    if cef_u64_field(args, "limit") == .Some(0u64) { fail .NoEvidence }
+    let rel = match cef_str_field(args, "path") {
+        .Some(value) => value,
+        .None => ".",
+    }
+    if rel != "." && !cef_allowed(rel) { fail .PathDenied }
+
+    let rewritten = try { cef_rewrite(value_json, rel)? } catch {
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let out = rewritten ?? value_json.clone()
+    if !pe_safe_text(out) { fail .UnsafeEvidence }
+
+    let codedb_bytes = if name.starts_with("codedb.") {
+        let probe = std.json.Cursor.new(std.bytes.of_str(value_json))
+        let text = match cef_str_field(probe, "text") {
+            .Some(found) => found,
+            .None => fail .MissingIndex,
+        }
+        let bytes = text.len()
+        if bytes > CORE_EVIDENCE_TOTAL || used_bytes > CORE_EVIDENCE_TOTAL - bytes {
+            fail .BudgetExhausted
+        }
+        bytes
+    } else {
+        0u64
+    }
+    PinnedEvidenceOutput { json: out, bytes: codedb_bytes }
+}
+
+// --- Cursor readers ---------------------------------------------------------
+
+priv fn cef_kind(c: std.json.Cursor) -> Option<std.json.Kind> {
+    match try c.kind() {
+        .Ok(kind) => .Some(kind),
+        .Err(_) => .None,
+    }
+}
+
+priv fn cef_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    match try c.get_field(key) {
+        .Ok(found) => found,
+        .Err(_) => .None,
+    }
+}
+
+priv fn cef_str(c: std.json.Cursor) -> Option<str> {
+    if cef_kind(c) != .Some(.Str) { return .None }
+    match try c.as_str() {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+priv fn cef_str_field(c: std.json.Cursor, key: str) -> Option<str> {
+    let .Some(field) = cef_field(c, key) else { return .None }
+    cef_str(field)
+}
+
+priv fn cef_u64_field(c: std.json.Cursor, key: str) -> Option<u64> {
+    let .Some(field) = cef_field(c, key) else { return .None }
+    if cef_kind(field) != .Some(.Number) { return .None }
+    match try field.as_u64() {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+/// Exact raw JSON text of one value, for passthrough emission.
+priv fn cef_raw(c: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } {
+    std.text.from_utf8_slice(c.raw()?)?
+}
+
+// --- Row policy -------------------------------------------------------------
+
+/// The Verify path rule over a request path joined onto a row name, matching
+/// the Rust `allowed` closure that trims repeated `./` prefixes first.
+priv fn cef_allowed(joined: str) -> bool {
+    pe_evidence_path(pe_trim_start_dot_slash(joined))
+}
+
+/// One pinned scan reply array kind a row belongs to.
+@derive(Copy)
+priv enum CefRows {
+    Entries,
+    Files,
+}
+
+/// Rust keeps a row only when `e["name"].as_str()` (entries) or the string
+/// element (files) joined onto the request path passes the path policy.
+priv fn cef_row_keeps(elem: std.json.Cursor, rel: str, rows: CefRows) -> bool {
+    match rows {
+        .Entries => {
+            let name = match cef_str_field(elem, "name") {
+                .Some(found) => found,
+                .None => return false,
+            }
+            cef_allowed("${rel}/${name}")
+        },
+        .Files => {
+            let name = match cef_str(elem) {
+                .Some(found) => found,
+                .None => return false,
+            }
+            cef_allowed("${rel}/${name}")
+        },
+    }
+}
+
+/// First pass over one `entries` or `files` array: does every row survive?
+priv fn cef_rows_kept(mut array: std.json.Cursor, rel: str, rows: CefRows) -> bool fails { std.json.Bad } {
+    loop {
+        let elem = match array.next_elem()? {
+            .Some(found) => found,
+            .None => return true,
+        }
+        if !cef_row_keeps(elem, rel, rows) { return false }
+    }
+}
+
+/// Kept row raws for a rebuild of `entries` or `files`.
+priv fn cef_kept_raws(mut array: std.json.Cursor, rel: str, rows: CefRows) -> Vec<str> fails {
+    std.json.Bad, std.Malformed,
+} {
+    let kept: Vec<str> = []
+    loop {
+        let elem = match array.next_elem()? {
+            .Some(found) => found,
+            .None => break,
+        }
+        if !cef_row_keeps(elem, rel, rows) { continue }
+        kept.push(cef_raw(elem)?)
+    }
+    kept
+}
+
+/// Kept `matches` row raws: the path must be allowed and the whole row object
+/// must stay safe review evidence, matching the Rust `retain` closure.
+priv fn cef_kept_matches(mut array: std.json.Cursor, rel: str) -> Vec<str> fails {
+    std.json.Bad, std.Malformed,
+} {
+    let kept: Vec<str> = []
+    loop {
+        let elem = match array.next_elem()? {
+            .Some(found) => found,
+            .None => break,
+        }
+        let path = match cef_str_field(elem, "path") {
+            .Some(found) => found,
+            .None => continue,
+        }
+        if !cef_allowed("${rel}/${path}") { continue }
+        let raw = cef_raw(elem)?
+        if !pe_safe_text(raw) { continue }
+        kept.push(raw)
+    }
+    kept
+}
+
+// --- Reply rewrite ----------------------------------------------------------
+
+priv struct CefPlan {
+    pub rebuild: bool,
+    pub has_matches: bool,
+    pub matches: Vec<str>,
+}
+
+/// Decide whether the reply must be rebuilt: a `matches` array always is,
+/// because Rust rewrites `total_shown`; `entries` and `files` only when some
+/// row was dropped.
+priv fn cef_plan(mut value: std.json.Cursor, rel: str) -> CefPlan fails { std.json.Bad, std.Malformed } {
+    let plan = CefPlan { rebuild: false, has_matches: false, matches: [] }
+    loop {
+        let field = match value.next_field()? {
+            .Some(found) => found,
+            .None => break,
+        }
+        let key = std.text.from_utf8_slice(field.key_raw)?
+        let arr = field.value
+        if key == "matches" {
+            if cef_kind(arr) == .Some(.Array) {
+                plan.has_matches = true
+                plan.rebuild = true
+                plan.matches = cef_kept_matches(mut arr, rel)?
+            }
+        } else if key == "entries" {
+            if cef_kind(arr) == .Some(.Array) && !cef_rows_kept(mut arr, rel, .Entries)? {
+                plan.rebuild = true
+            }
+        } else if key == "files" {
+            if cef_kind(arr) == .Some(.Array) && !cef_rows_kept(mut arr, rel, .Files)? {
+                plan.rebuild = true
+            }
+        }
+    }
+    plan
+}
+
+/// Re-emit the reply object with filtered arrays and the grep `total_shown`
+/// count, preserving every other member's raw text and field order.
+priv fn cef_emit(mut value: std.json.Cursor, rel: str, plan: CefPlan) -> str fails {
+    std.json.Bad, std.Malformed,
+} {
+    let members: Vec<str> = []
+    let shown = false
+    loop {
+        let field = match value.next_field()? {
+            .Some(found) => found,
+            .None => break,
+        }
+        let key = std.text.from_utf8_slice(field.key_raw)?
+        let arr = field.value
+        if key == "matches" && plan.has_matches {
+            members.push("\"matches\":[${std.text.join(plan.matches, ",")}]")
+        } else if key == "entries" && cef_kind(arr) == .Some(.Array) {
+            let raws = cef_kept_raws(mut arr, rel, .Entries)?
+            members.push("\"entries\":[${std.text.join(raws, ",")}]")
+        } else if key == "files" && cef_kind(arr) == .Some(.Array) {
+            let raws = cef_kept_raws(mut arr, rel, .Files)?
+            members.push("\"files\":[${std.text.join(raws, ",")}]")
+        } else if key == "total_shown" && plan.has_matches {
+            members.push("\"total_shown\":${plan.matches.len()}")
+            shown = true
+        } else {
+            let raw = cef_raw(arr)?
+            members.push("${std.json.encode(key)}:${raw}")
+        }
+    }
+    if plan.has_matches && !shown {
+        members.push("\"total_shown\":${plan.matches.len()}")
+    }
+    "{${std.text.join(members, ",")}}"
+}
+
+/// `None` when the reply can stay exactly as the core produced it. Every pass
+/// builds its own cursor: iteration consumes a `std.json.Cursor`.
+priv fn cef_rewrite(value_json: str, rel: str) -> Option<str> fails {
+    std.json.Bad, std.Malformed,
+} {
+    let value = std.json.Cursor.new(std.bytes.of_str(value_json))
+    if cef_kind(value) != .Some(.Object) { return .None }
+    let plan = cef_plan(mut value, rel)?
+    if !plan.rebuild { return .None }
+    let emit = std.json.Cursor.new(std.bytes.of_str(value_json))
+    .Some(cef_emit(mut emit, rel, plan)?)
+}

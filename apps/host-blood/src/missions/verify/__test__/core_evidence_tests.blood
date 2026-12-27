@@ -1,0 +1,161 @@
+namespace host_blood.missions.verify
+
+// Focused parity tests for `filter_core_evidence`, the Blood port of Rust
+// `VerifyDispatcher::filter_core`. Each reply shape (ls entries, find files,
+// grep matches, free-shape read, codedb text) and each refusal gets a case,
+// over the exact JSON text the pinned scan and CodeDB cores produce.
+
+priv fn cev_args(json: str) -> str { json.clone() }
+
+test "verify core evidence: pinned scan replies pass through when every row is allowed" {
+    let ls = filter_core_evidence(
+        "ls",
+        cev_args("{\"path\":\"src\"}"),
+        "{\"entries\":[{\"name\":\"main.rs\",\"kind\":\"file\",\"size\":5},{\"name\":\"deep\",\"kind\":\"dir\"}],\"truncated\":false}",
+        0u64,
+    )?
+    assert ls.json == "{\"entries\":[{\"name\":\"main.rs\",\"kind\":\"file\",\"size\":5},{\"name\":\"deep\",\"kind\":\"dir\"}],\"truncated\":false}"
+    assert ls.bytes == 0u64
+
+    let find = filter_core_evidence(
+        "find",
+        cev_args("{\"path\":\"src\",\"pattern\":\"*.rs\"}"),
+        "{\"files\":[\"main.rs\",\"deep/more.rs\"],\"truncated\":false}",
+        0u64,
+    )?
+    assert find.json == "{\"files\":[\"main.rs\",\"deep/more.rs\"],\"truncated\":false}"
+
+    let read = filter_core_evidence(
+        "read",
+        cev_args("{\"path\":\"notes.txt\"}"),
+        "{\"path\":\"notes.txt\",\"content\":\"old needle\",\"start_line\":1,\"end_line\":1,\"total_lines\":1,\"truncated\":false}",
+        0u64,
+    )?
+    assert read.json == "{\"path\":\"notes.txt\",\"content\":\"old needle\",\"start_line\":1,\"end_line\":1,\"total_lines\":1,\"truncated\":false}"
+
+    // A free-shape reply with no top-level rows stays byte-identical: field
+    // order, unknown members and nested values are untouched.
+    let odd = filter_core_evidence(
+        "read",
+        cev_args("{\"path\":\".\"}"),
+        "{\"truncated\":false,\"tag\":\"x\",\"odd\":{\"nested\":[1,2]}}",
+        0u64,
+    )?
+    assert odd.json == "{\"truncated\":false,\"tag\":\"x\",\"odd\":{\"nested\":[1,2]}}"
+
+    let plain = filter_core_evidence("read", cev_args("{}"), "\"plain\"", 0u64)?
+    assert plain.json == "\"plain\""
+}
+
+test "verify core evidence: denied scan rows are dropped and grep total_shown is rewritten" {
+    let ls = filter_core_evidence(
+        "ls",
+        cev_args("{\"path\":\".\"}"),
+        "{\"entries\":[{\"name\":\"main.rs\",\"kind\":\"file\"},{\"name\":\"secret.txt\",\"kind\":\"file\"},{\"name\":\"notes.env\",\"kind\":\"file\"},{\"name\":\"ok.md\",\"kind\":\"file\"}],\"truncated\":false}",
+        0u64,
+    )?
+    assert ls.json == "{\"entries\":[{\"name\":\"main.rs\",\"kind\":\"file\"},{\"name\":\"ok.md\",\"kind\":\"file\"}],\"truncated\":false}"
+
+    let unnamed = filter_core_evidence(
+        "ls",
+        cev_args("{\"path\":\".\"}"),
+        "{\"entries\":[{\"kind\":\"file\"}],\"truncated\":false}",
+        0u64,
+    )?
+    assert unnamed.json == "{\"entries\":[],\"truncated\":false}"
+
+    let find = filter_core_evidence(
+        "find",
+        cev_args("{\"path\":\".\",\"pattern\":\"*\"}"),
+        "{\"files\":[\"main.rs\",\"secret.txt\"],\"truncated\":true}",
+        0u64,
+    )?
+    assert find.json == "{\"files\":[\"main.rs\"],\"truncated\":true}"
+
+    let grep = filter_core_evidence(
+        "grep",
+        cev_args("{\"path\":\".\",\"pattern\":\"needle\"}"),
+        "{\"matches\":[{\"path\":\"main.rs\",\"line\":1,\"text\":\"fn main() {}\"},{\"path\":\"secret.txt\",\"line\":2,\"text\":\"needle\"},{\"path\":\"deep/more.rs\",\"line\":3,\"text\":\"needle\"}],\"total_shown\":3,\"truncated\":false}",
+        0u64,
+    )?
+    assert grep.json == "{\"matches\":[{\"path\":\"main.rs\",\"line\":1,\"text\":\"fn main() {}\"},{\"path\":\"deep/more.rs\",\"line\":3,\"text\":\"needle\"}],\"total_shown\":2,\"truncated\":false}"
+
+    // A path-allowed row whose own text is unsafe review evidence is dropped.
+    let unsafe_row = filter_core_evidence(
+        "grep",
+        cev_args("{\"path\":\".\"}"),
+        "{\"matches\":[{\"path\":\"a.md\",\"line\":1,\"text\":\"good\"},{\"path\":\"b.md\",\"line\":2,\"text\":\"authorization: Bearer x\"}],\"total_shown\":2,\"truncated\":false}",
+        0u64,
+    )?
+    assert unsafe_row.json == "{\"matches\":[{\"path\":\"a.md\",\"line\":1,\"text\":\"good\"}],\"total_shown\":1,\"truncated\":false}"
+
+    let none = filter_core_evidence(
+        "grep",
+        cev_args("{\"path\":\".\"}"),
+        "{\"matches\":[{\"path\":\"secret.txt\",\"line\":1,\"text\":\"x\"}],\"total_shown\":1,\"truncated\":true}",
+        0u64,
+    )?
+    assert none.json == "{\"matches\":[],\"total_shown\":0,\"truncated\":true}"
+
+    // A grep reply without total_shown gains the kept count.
+    let added = filter_core_evidence(
+        "grep",
+        cev_args("{\"path\":\".\"}"),
+        "{\"matches\":[{\"path\":\"a.md\",\"line\":1,\"text\":\"ok\"}]}",
+        0u64,
+    )?
+    assert added.json == "{\"matches\":[{\"path\":\"a.md\",\"line\":1,\"text\":\"ok\"}],\"total_shown\":1}"
+
+    // The request path joins onto row names before the policy check, after
+    // trimming repeated ./ prefixes.
+    let joined = filter_core_evidence(
+        "ls",
+        cev_args("{\"path\":\"./src\"}"),
+        "{\"entries\":[{\"name\":\"main.rs\",\"kind\":\"file\"},{\"name\":\"secret.txt\",\"kind\":\"file\"}],\"truncated\":false}",
+        0u64,
+    )?
+    assert joined.json == "{\"entries\":[{\"name\":\"main.rs\",\"kind\":\"file\"}],\"truncated\":false}"
+}
+
+test "verify core evidence: codedb replies pass through and charge text bytes" {
+    let text = "fn main() {}"
+    let reply = "{\"text\":${std.json.encode(text)}}"
+    let ok = filter_core_evidence("codedb.context", cev_args("{}"), reply, 49140u64)?
+    assert ok.json == reply
+    assert ok.bytes == text.len()
+
+    let missing = try filter_core_evidence("codedb.symbol", cev_args("{}"), "{\"indexed\":false}", 0u64)
+    assert missing is .Err(.MissingIndex)
+
+    let big = ""
+    for _ in 0..50000u64 { big.push("a") }
+    let big_reply = "{\"text\":${std.json.encode(big)}}"
+    let over = try filter_core_evidence("codedb.explain", cev_args("{}"), big_reply, 0u64)
+    assert over is .Err(.BudgetExhausted)
+
+    let full = try filter_core_evidence("codedb.callpath", cev_args("{}"), "{\"text\":\"a\"}", 49152u64)
+    assert full is .Err(.BudgetExhausted)
+
+    // Scan tools never charge the budget even on identical replies.
+    let scan_free = filter_core_evidence("grep", cev_args("{}"), reply, 49152u64)?
+    assert scan_free.json == reply
+    assert scan_free.bytes == 0u64
+}
+
+test "verify core evidence: zero page, denied path and unsafe reply are refused" {
+    let zero = try filter_core_evidence("ls", cev_args("{\"limit\":0}"), "{\"entries\":[],\"truncated\":false}", 0u64)
+    assert zero is .Err(.NoEvidence)
+
+    let denied = try filter_core_evidence("ls", cev_args("{\"path\":\"secret.txt\"}"), "{\"entries\":[],\"truncated\":false}", 0u64)
+    assert denied is .Err(.PathDenied)
+
+    let denied_dot = try filter_core_evidence("find", cev_args("{\"path\":\"./secret.txt\",\"pattern\":\"*\"}"), "{\"files\":[],\"truncated\":false}", 0u64)
+    assert denied_dot is .Err(.PathDenied)
+
+    let unsafe_reply = try filter_core_evidence("read", cev_args("{\"path\":\"notes.txt\"}"), "{\"content\":\"password=hunter2\"}", 0u64)
+    assert unsafe_reply is .Err(.UnsafeEvidence)
+
+    // A non-zero limit is not a synthetic zero-page reply.
+    let paged = filter_core_evidence("ls", cev_args("{\"path\":\".\",\"limit\":500}"), "{\"entries\":[{\"name\":\"a.md\",\"kind\":\"file\"}],\"truncated\":false}", 0u64)?
+    assert paged.json == "{\"entries\":[{\"name\":\"a.md\",\"kind\":\"file\"}],\"truncated\":false}"
+}

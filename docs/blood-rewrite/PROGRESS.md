@@ -8,6 +8,16 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- Multi-Project Verify applies the Rust core evidence filter to candidate
+  `read`, `ls`, `find`, `grep`, and optional CodeDB replies before returning
+  them to the script. Successful pinned evidence unlocks
+  `verify.submit_verdict`. The per-turn 48 KiB budget covers CodeDB text
+  and pinned Git evidence. The package check, six core and Git evidence
+  tests, library build, and fake ACP Toolkit Iroh with and without the
+  Nix-pinned CodeDB scanner passed.
+  Iroh refuses a zero-page `ls`, keeps the verdict locked after that
+  refusal, and then accepts it after a pinned `read` before any Git evidence.
+  Single-Project dispatch and live budget exhaustion remain open.
 - Worker recovery notice scan, claim and parking passed the package check
   and all seven focused tests. Host startup now parks abandoned dispatches.
   The shared library build and both Legacy Integration Retry Iroh

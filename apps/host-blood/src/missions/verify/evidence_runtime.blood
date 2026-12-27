@@ -1,7 +1,5 @@
 namespace host_blood.missions.verify
 
-priv const VERIFY_EVIDENCE_LIMIT: u64 = 48 * 1024
-
 priv struct VerifyEvidenceState {
     pub used: u64,
     pub verdict: ReviewVerdictTurn,
@@ -33,7 +31,8 @@ priv layer VerifyReviewEvidenceTools(
     fn invoke(
         scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
-        if call.name != "verify.commit" && call.name != "verify.diff" && call.name != "verify.submit_verdict" {
+        let core = verify_core_evidence_tool(call.name.clone())
+        if !core && call.name != "verify.commit" && call.name != "verify.diff" && call.name != "verify.submit_verdict" {
             return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
         }
         if scope.mission_id != expected.mission_id || scope.attempt_id != expected.attempt_id {
@@ -60,35 +59,49 @@ priv layer VerifyReviewEvidenceTools(
             let reply = outcome.reply_json() ?? return evidence_refused("review_pin_changed")
             return host_blood.toolkits.codemode.ToolReply { ok: true, result_json: reply }
         }
-        let input = std.json.decode<VerifyEvidenceArgs>(call.args_json) ?? return evidence_refused("invalid_request")
-        let registered = host_blood.projects.Store.list() ?? return evidence_refused("store_unavailable")
-        let evidence_pins: Vec<PinnedReviewEvidence> = []
-        for i in 0..pins.len() {
-            let pin = pins[i]
-            for project in registered.projects.view_of() {
-                if project.project_id == pin.project.project_id {
-                    evidence_pins.push(PinnedReviewEvidence {
-                        project_id: project.project_id.clone(), project_name: project.name.clone(),
-                        root: roots[i].clone(), target_commit: pin.target_commit.clone(),
-                        candidate_commit: pin.candidate.clone(),
-                    })
-                    break
+        let output = if core {
+            let name = call.name.clone()
+            let args = call.args_json.clone()
+            let raw = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope.clone(), call)
+            if !raw.ok { return raw }
+            filter_core_evidence(name, args, raw.result_json, 0u64) catch {
+                CoreEvidenceError.NoEvidence => return evidence_refused("No pinned evidence was requested or returned"),
+                CoreEvidenceError.PathDenied => return evidence_refused("Path denied by review policy"),
+                CoreEvidenceError.UnsafeEvidence => return evidence_refused("Unsafe review evidence"),
+                CoreEvidenceError.MissingIndex => return evidence_refused("Missing indexed evidence"),
+                CoreEvidenceError.BudgetExhausted => return evidence_refused("Review index evidence budget exhausted"),
+            }
+        } else {
+            let input = std.json.decode<VerifyEvidenceArgs>(call.args_json) ?? return evidence_refused("invalid_request")
+            let registered = host_blood.projects.Store.list() ?? return evidence_refused("store_unavailable")
+            let evidence_pins: Vec<PinnedReviewEvidence> = []
+            for i in 0..pins.len() {
+                let pin = pins[i]
+                for project in registered.projects.view_of() {
+                    if project.project_id == pin.project.project_id {
+                        evidence_pins.push(PinnedReviewEvidence {
+                            project_id: project.project_id.clone(), project_name: project.name.clone(),
+                            root: roots[i].clone(), target_commit: pin.target_commit.clone(),
+                            candidate_commit: pin.candidate.clone(),
+                        })
+                        break
+                    }
                 }
             }
-        }
-        if evidence_pins.len() != pins.len() { return evidence_refused("review_pin_changed") }
-        let output = try {
-            if call.name == "verify.commit" {
-                inspect_pinned_review_commit(evidence_pins.view_of(), input.project)?
-            } else {
-                inspect_pinned_review_diff(evidence_pins.view_of(), input.project, input.path)?
+            if evidence_pins.len() != pins.len() { return evidence_refused("review_pin_changed") }
+            try {
+                if call.name == "verify.commit" {
+                    inspect_pinned_review_commit(evidence_pins.view_of(), input.project)?
+                } else {
+                    inspect_pinned_review_diff(evidence_pins.view_of(), input.project, input.path)?
+                }
+            } catch {
+                PinnedReviewEvidenceError.ProjectRequired => return evidence_refused("project_required"),
+                PinnedReviewEvidenceError.UnknownProject => return evidence_refused("unknown_project"),
+                PinnedReviewEvidenceError.PathDenied => return evidence_refused("forbidden"),
+                PinnedReviewEvidenceError.UnsafeEvidence => return evidence_refused("unsafe_evidence"),
+                PinnedReviewEvidenceError.Unavailable => return evidence_refused("evidence_unavailable"),
             }
-        } catch {
-            PinnedReviewEvidenceError.ProjectRequired => return evidence_refused("project_required"),
-            PinnedReviewEvidenceError.UnknownProject => return evidence_refused("unknown_project"),
-            PinnedReviewEvidenceError.PathDenied => return evidence_refused("forbidden"),
-            PinnedReviewEvidenceError.UnsafeEvidence => return evidence_refused("unsafe_evidence"),
-            PinnedReviewEvidenceError.Unavailable => return evidence_refused("evidence_unavailable"),
         }
         let latest = host_blood.missions.delivery.review_view(path, expected.attempt_id.clone())
             ?? return evidence_refused("store_unavailable")
@@ -97,17 +110,20 @@ priv layer VerifyReviewEvidenceTools(
             return evidence_refused("review_pin_changed")
         }
         let charged = std.sync.Shared.with_mutex(state) { mut current =>
-            if output.bytes > VERIFY_EVIDENCE_LIMIT - current.used { false }
+            if output.bytes > CORE_EVIDENCE_TOTAL - current.used { false }
             else {
                 current.used += output.bytes
                 current.verdict.confirm_evidence()
                 true
             }
         }
-        if !charged { return evidence_refused("evidence_budget_exhausted") }
+        if !charged {
+            return evidence_refused(if core { "Review index evidence budget exhausted" } else { "evidence_budget_exhausted" })
+        }
         host_blood.toolkits.codemode.ToolReply { ok: true, result_json: output.json }
     }
 }
+
 
 priv layer VerifyLiveEvidenceRuntime(
     helper: str,
