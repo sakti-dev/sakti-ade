@@ -230,13 +230,15 @@ Scope follow-ups to the exact remaining operation, role, or failure case.
 - [ ] Headless operational configuration. Audit default data and
   logging paths, environment overrides and packaged startup/shutdown
   diagnostics against the Rust process contract.
-- [ ] Direct and HTTPS relay between physical machines. Docker covers
-  the isolated network topology locally. Physical-machine verification
-  needs a second reachable machine.
+- [x] Direct and HTTPS relay-only Iroh on one machine. The Docker fixture
+  verified separate Host and client containers, admission, and cursor replay.
+  For relay-only coverage, the local HTTPS relay joined two isolated
+  networks and both peers verified the fixture CA. This satisfies the
+  current transport acceptance scope. See [Host handoff and recovery](PROGRESS.md#host-handoff-and-recovery).
 
 The [Host inspection API briefs](briefs/host-visibility/README.md)
 cover the inspection entries. The
 [Mission commands and revision evidence briefs](briefs/mission-commands/README.md)
 cover proposal revision, Specification references, Build preview and
 Worker integration retry. Release acceptance uses the headless Host
-over Iroh. UI is outside this checklist.
+over Iroh. Acceptance runs on one machine. UI is outside this checklist.

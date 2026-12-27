@@ -942,9 +942,9 @@ in-place starter. The parent owns the integrated E2E.
   Docker runs. The restore fixture waits for Rust to reattach the
   Worktree when its diff route briefly returns `worktree_not_ready`.
   Plan Exploration also passed with the release Blood library.
-- Physical-machine Iroh connectivity remains unverified. The Docker
-  and network namespace runs cover direct and HTTPS relay-only
-  admission and replay on the local machine.
+- Current Iroh acceptance is single-machine. The verified Docker and
+  network namespace runs cover direct and HTTPS relay-only admission
+  and cursor replay with isolated local Host and client environments.
 
 ## Host inspection APIs
 

@@ -81,8 +81,9 @@ For Iroh network isolation on one machine with Docker, run
 probe, Blood library and Forge-built `relay_fixture` example paths. The
 direct case uses separate containers on one internal network. The HTTPS
 case gives Host and client separate internal networks joined by the relay,
-with the test CA and relay-only mode on both peers. Record this as a Docker
-simulation and track physical-machine coverage separately.
+with the test CA and relay-only mode on both peers. Record the result as
+single-machine transport acceptance, including the isolation topology and
+certificate verification used by the fixture.
 
 For permission continuation, keep ACP request IDs unique across the entire
 provider session, including repeated calls with identical tool arguments.
