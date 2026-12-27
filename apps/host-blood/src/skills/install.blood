@@ -176,8 +176,9 @@ priv fn hex_nibble(nibble: u64) -> u8 {
     97u8 + (value - 10u64).to_u8()
 }
 
-/// Deterministic 64-hex local identity from a canonical path.
-priv fn local_id_text(path: str) -> str {
+/// Deterministic 64-hex local identity from a canonical path. Verify's
+/// inventory reuses it so `local_skill_enablement` rows resolve.
+pub fn local_id_text(path: str) -> str {
     let out = std.bytes.Bytes.new()
     for lane in 0..64u64 {
         let total = lane + 1u64
@@ -926,7 +927,9 @@ priv fn local_enabled(path: str, id: str) -> bool needs { std.sys.Fs, std.sys.Cl
     present
 }
 
-priv fn local_meta_name(markdown: str, slug: str) -> (str, str) {
+/// Catalog name and description for one on-disk SKILL.md, matching the Rust
+/// `metadata` rule: frontmatter name within 64 bytes, else the slug.
+pub fn local_meta_name(markdown: str, slug: str) -> (str, str) {
     let .Some(meta) = parse_frontmatter(markdown) else { return (slug.clone(), "") }
     let name = if meta.name.trim().is_empty() || meta.name.len() > 64 {
         slug.clone()

@@ -1,0 +1,605 @@
+namespace host_blood.skills
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct VerifySkillListArgs {
+    pub offset: Option<u64> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct VerifySkillReadArgs {
+    pub name: str,
+    pub path: Option<str> = .None,
+}
+
+/// Successful `skill.read` reply, matching the Rust Verify shape.
+@derive(std.Json)
+pub struct VerifySkillRead {
+    pub name: str,
+    pub path: str,
+    pub content: str,
+}
+
+/// Domain refusal returned as a successful result, matching Rust Verify.
+@derive(std.Json)
+pub struct VerifySkillError {
+    pub error: str,
+}
+
+/// One enabled skill Verify may read. Local entries carry a 64-hex id and a
+/// scanned directory; managed entries carry a Registry skill id, and an empty
+/// `directory` when the content lives only in the Registry.
+pub struct VerifySkillEntry {
+    pub id: str,
+    pub local: bool,
+    pub directory: str,
+    pub name: str,
+    pub description: str,
+}
+
+/// Rust `skills::access::MAX_BYTES`: one skill file read stays small.
+pub const VERIFY_SKILL_FILE_BYTES: u64 = 12 * 1024
+priv const VR_LOCK_BYTES: u64 = 4 * 1024 * 1024
+priv const VR_DIRECTORY_ENTRIES: u64 = 2048
+
+/// Verify separates canonical read and list and accepts null optional fields.
+pub fn verify_skill_request(tool: str, args_json: str) -> Option<ReadSkillRequest> {
+    match tool {
+        "skill.list" => {
+            let input = std.json.decode<VerifySkillListArgs>(args_json) ?? return .None
+            .Some(.List(read_skill_list_offset(input.offset ?? 0u64)))
+        },
+        "skill.read" => {
+            let input = std.json.decode<VerifySkillReadArgs>(args_json) ?? return .None
+            let path = input.path ?? READ_SKILL_DEFAULT_PATH.clone()
+            if !read_skill_bounded_text(input.name, READ_SKILL_MAX_NAME)
+                || !read_skill_bounded_text(path, READ_SKILL_MAX_PATH) {
+                return .None
+            }
+            .Some(.Read { name: input.name.clone(), path: path })
+        },
+        _ => .None,
+    }
+}
+
+/// Rust Verify exposes the enabled skill inventory as a paged name catalog.
+pub fn verify_skill_list_page(entries: Vec<SkillListEntry>, offset: u64) -> SkillListReply {
+    read_skill_page(entries, read_skill_list_offset(offset))
+}
+
+priv fn vr_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply {
+        ok: false,
+        result_json: "{\"code\":${std.json.encode(code)}}",
+    }
+}
+
+priv fn vr_result(encoded: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply { ok: true, result_json: encoded.clone() }
+}
+
+priv fn vr_domain_error(code: str) -> host_blood.toolkits.codemode.ToolReply {
+    vr_result(std.json.encode(VerifySkillError { error: code.clone() }))
+}
+
+/// Local roots Verify scans, matching the Host `HOME/.agents` and
+/// `XDG_CONFIG_HOME/agents` (or `HOME/.config/agents`) discovery rule.
+pub fn verify_skill_roots() -> Vec<str> needs { std.sys.Env } {
+    let roots: Vec<str> = []
+    let .Some(home) = std.sys.Env.var("HOME") else { return roots }
+    if !std.path.is_abs(home.clone()) { return roots }
+    let _ = roots.push(std.path.join(home.clone(), ".agents"))
+    let .Some(xdg) = std.sys.Env.var("XDG_CONFIG_HOME") else {
+        let default_config = std.path.join(home, ".config")
+        if std.path.is_abs(default_config.clone()) {
+            let _ = roots.push(std.path.join(default_config, "agents"))
+        }
+        return roots
+    }
+    if std.path.is_abs(xdg.clone()) {
+        let _ = roots.push(std.path.join(xdg, "agents"))
+    }
+    roots
+}
+
+/// Verify `skill.read` over the Host data directory and standard local roots.
+pub fn verify_skill_read_tool(args_json: str, root: str) -> host_blood.toolkits.codemode.ToolReply needs {
+    Registry, SkillInstall, SkillFs, std.sys.Fs, std.sys.Clock, std.sys.Env,
+} {
+    verify_skill_tool("skill.read", args_json, root, verify_skill_roots())
+}
+
+/// Verify `skill.list` over the Host data directory and standard local roots.
+pub fn verify_skill_list_tool(args_json: str, root: str) -> host_blood.toolkits.codemode.ToolReply needs {
+    Registry, SkillInstall, SkillFs, std.sys.Fs, std.sys.Clock, std.sys.Env,
+} {
+    verify_skill_tool("skill.list", args_json, root, verify_skill_roots())
+}
+
+/// The Verify `skill.read` and `skill.list` tools over the live enabled
+/// catalog, porting Rust `codemode_skill` and `codemode_skill_list`.
+///
+/// The catalog holds enabled Registry skills, adopted or legacy
+/// `managed_skills` rows with files under `<root>/skills/<id>`, and enabled
+/// imported skills under `roots`. `root` is the Host data directory holding
+/// `host.sqlite3`. Malformed arguments are refused; unknown names and missing
+/// files are domain errors inside a successful reply, as in Rust.
+pub fn verify_skill_tool(
+    tool: str, args_json: str, root: str, roots: Vec<str>,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    Registry, SkillInstall, SkillFs, std.sys.Fs, std.sys.Clock,
+} {
+    if tool != "skill.read" && tool != "skill.list" { return vr_refused("unknown_tool") }
+    let request = verify_skill_request(tool, args_json) ?? return vr_refused("invalid_request")
+    match request {
+        .List(offset) => vr_list(root, roots, offset),
+        .Read { name, path } => vr_read(root, roots, name, path),
+    }
+}
+
+priv fn vr_list(root: str, roots: Vec<str>, offset: u64) -> host_blood.toolkits.codemode.ToolReply needs {
+    Registry, SkillFs, std.sys.Fs, std.sys.Clock,
+} {
+    // Rust answers an unavailable or empty catalog with an empty page.
+    let .Some(catalog) = vr_catalog(root, roots) else {
+        return vr_result(std.json.encode(SkillListReply { skills: [], next_offset: .None }))
+    }
+    let entries: Vec<SkillListEntry> = []
+    for entry in catalog.view_of() {
+        entries.push(SkillListEntry { name: entry.name.clone(), description: entry.description.clone() })
+    }
+    let reply = std.json.encode(verify_skill_list_page(entries, offset))
+    if reply.len() > READ_SKILL_REPLY_BYTES { return vr_refused("skill_catalog_unavailable") }
+    vr_result(reply)
+}
+
+priv fn vr_read(
+    root: str, roots: Vec<str>, name: str, path: str,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    Registry, SkillInstall, SkillFs, std.sys.Fs, std.sys.Clock,
+} {
+    let catalog = vr_catalog(root.clone(), roots.clone()) ?? return vr_refused("skill_unavailable")
+    let found: Option<VerifySkillEntry> = .None
+    for entry in catalog.view_of() {
+        if entry.name == name { found = .Some(entry.clone()) }
+    }
+    let .Some(entry) = found else { return vr_domain_error("skill_unavailable") }
+    // Enablement is rechecked before and after the file read, as in Rust.
+    if vr_enabled(root.clone(), entry.clone()) != .Some(true) {
+        return vr_domain_error("skill_unavailable")
+    }
+    let content = vr_content(root.clone(), entry.clone(), path.clone())
+    if vr_enabled(root.clone(), entry.clone()) != .Some(true) {
+        return vr_domain_error("skill_unavailable")
+    }
+    match content {
+        .Some(content) => {
+            let reply = std.json.encode(VerifySkillRead {
+                name: name.clone(), path: path.clone(), content: content,
+            })
+            if reply.len() > READ_SKILL_REPLY_BYTES { return vr_refused("skill_unavailable") }
+            vr_result(reply)
+        },
+        .None => vr_domain_error("skill_file_unavailable"),
+    }
+}
+
+/// Current enablement of one entry: `local_skill_enablement` for imported
+/// skills, the Registry or legacy `managed_skills` row for managed skills.
+/// `None` when the store is unavailable.
+priv fn vr_enabled(root: str, entry: VerifySkillEntry) -> Option<bool> needs {
+    Registry, SkillFs, std.sys.Fs, std.sys.Clock,
+} {
+    if entry.local { return vr_local_enabled(std.path.join(root, "host.sqlite3"), entry.id) }
+    let views = vr_managed_views(root) ?? return .None
+    for view in views.view_of() {
+        if view.id == entry.id { return .Some(view.enabled) }
+    }
+    .Some(false)
+}
+
+/// Live file content for one entry. On-disk skills read through the checked
+/// filesystem layer; Registry-only skills read their current head revision.
+/// Supporting files require a regular SKILL.md beside them.
+priv fn vr_content(root: str, entry: VerifySkillEntry, path: str) -> Option<str> needs {
+    SkillInstall, SkillFs, std.sys.Fs,
+} {
+    if entry.directory.is_empty() {
+        if !valid_relative_path(path.clone()) { return .None }
+        let document = SkillInstall.read_pinned(ReadPinnedSkill {
+            skill_id: entry.id.clone(), path: .Some(path.clone()), revision: .None,
+        }) catch { _ => return .None }
+        if document.content.len() > VERIFY_SKILL_FILE_BYTES { return .None }
+        return .Some(document.content)
+    }
+    if path != READ_SKILL_DEFAULT_PATH && !vr_regular_file(std.path.join(entry.directory, READ_SKILL_DEFAULT_PATH)) {
+        return .None
+    }
+    if !valid_relative_path(path.clone()) { return .None }
+    SkillFs.read_text(std.path.join(entry.directory, path), VERIFY_SKILL_FILE_BYTES)
+}
+
+/// Rust `render_catalog`: the first entry per name wins, in inventory order.
+/// `None` for an empty catalog or an unreadable store.
+priv fn vr_catalog(root: str, roots: Vec<str>) -> Option<Vec<VerifySkillEntry>> needs {
+    Registry, SkillFs, std.sys.Fs, std.sys.Clock,
+} {
+    let inventory = vr_inventory(root, roots)?
+    let names: Vec<str> = []
+    let entries: Vec<VerifySkillEntry> = []
+    for item in inventory.view_of() {
+        if names.contains(item.name.clone()) { continue }
+        names.push(item.name.clone())
+        entries.push(item.clone())
+    }
+    if entries.is_empty() { return .None }
+    .Some(entries)
+}
+
+/// The enabled inventory in Rust order: managed skills by source, slug, and
+/// id, then imported skills. On-disk skills take their catalog name and
+/// description from the live SKILL.md; Registry-only skills from the Registry.
+priv fn vr_inventory(root: str, roots: Vec<str>) -> Option<Vec<VerifySkillEntry>> needs {
+    Registry, SkillFs, std.sys.Fs, std.sys.Clock,
+} {
+    let views = vr_managed_views(root.clone())?
+    let local_ids = vr_local_enablement(std.path.join(root.clone(), "host.sqlite3"))?
+    let entries: Vec<VerifySkillEntry> = []
+    for view in views.view_of() {
+        let item = view.clone()
+        if !item.enabled { continue }
+        let directory = std.path.join(std.path.join(root.clone(), "skills"), item.id.clone())
+        let on_disk = vr_regular_file(std.path.join(directory.clone(), READ_SKILL_DEFAULT_PATH))
+        // Legacy rows without files were never adopted and stay invisible.
+        if !on_disk && item.revision == 0u64 { continue }
+        let name = ""
+        let description = ""
+        if on_disk {
+            let markdown = SkillFs.read_text(
+                std.path.join(directory.clone(), READ_SKILL_DEFAULT_PATH), VERIFY_SKILL_FILE_BYTES,
+            ) ?? ""
+            let meta = local_meta_name(markdown, item.slug.clone())
+            name = meta.0
+            description = meta.1
+        } else {
+            name = item.name.clone()
+            description = item.description.clone()
+        }
+        entries.push(VerifySkillEntry {
+            id: item.id.clone(),
+            local: false,
+            directory: if on_disk { directory.clone() } else { "" },
+            name: name,
+            description: description,
+        })
+    }
+    if !local_ids.is_empty() {
+        match vr_scan_local(roots) {
+            .Some(skills) => {
+                for skill in skills.view_of() {
+                    let enabled_id = if local_ids.contains(skill.id.clone()) {
+                        skill.id.clone()
+                    } else if local_ids.contains(skill.blood_id.clone()) {
+                        skill.blood_id.clone()
+                    } else {
+                        continue
+                    }
+                    let markdown = SkillFs.read_text(
+                        std.path.join(skill.directory.clone(), READ_SKILL_DEFAULT_PATH), VERIFY_SKILL_FILE_BYTES,
+                    ) ?? ""
+                    let meta = local_meta_name(markdown, skill.slug.clone())
+                    entries.push(VerifySkillEntry {
+                        id: enabled_id, local: true, directory: skill.directory.clone(),
+                        name: meta.0, description: meta.1,
+                    })
+                }
+            },
+            .None => (),
+        }
+    }
+    .Some(entries)
+}
+
+priv struct VrManagedView {
+    pub id: str,
+    pub revision: u64,
+    pub enabled: bool,
+    pub name: str,
+    pub description: str,
+    pub source: str,
+    pub slug: str,
+}
+
+/// Managed skills from the Registry, or from legacy `managed_skills` when the
+/// Registry schema is absent. Rust Verify reads the legacy table directly.
+priv fn vr_managed_views(root: str) -> Option<Vec<VrManagedView>> needs {
+    Registry, std.sys.Fs, std.sys.Clock,
+} {
+    let views = Registry.list_managed() catch {
+        _ => return vr_legacy_managed(std.path.join(root, "host.sqlite3")),
+    }
+    let managed: Vec<VrManagedView> = []
+    for view in views.view_of() {
+        managed.push(VrManagedView {
+            id: view.item.skill_id.clone(), revision: view.item.revision,
+            enabled: view.item.enabled, name: view.item.name.clone(),
+            description: view.item.description.clone(), source: view.source.clone(),
+            slug: view.slug.clone(),
+        })
+    }
+    .Some(managed)
+}
+
+priv fn vr_legacy_managed(path: str) -> Option<Vec<VrManagedView>> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(db) = vr_open(path) else { return .None }
+    defer bsqlite.Database.close(move db)
+    let table_rows = try {
+        db.query("SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'managed_skills'")?
+    } catch {
+        _ => return .None,
+    }
+    let .Some(count_cell) = table_rows.cell(0, 0) else { return .None }
+    let count = count_cell.as_i64() ?? 0i64
+    if count == 0i64 { return .Some([]) }
+    let rows = try {
+        db.query("SELECT id, source, slug, name, enabled FROM managed_skills ORDER BY source, slug, id")?
+    } catch {
+        _ => return .None,
+    }
+    let managed: Vec<VrManagedView> = []
+    for index in 0..rows.len() {
+        let .Some(id_cell) = rows.cell(index, 0) else { return .None }
+        let .Some(raw_id) = id_cell.as_str() else { return .None }
+        let .Some(id) = canonical_uuid_text(raw_id.clone()) else { continue }
+        let .Some(source_cell) = rows.cell(index, 1) else { return .None }
+        let .Some(source) = source_cell.as_str() else { return .None }
+        let .Some(slug_cell) = rows.cell(index, 2) else { return .None }
+        let .Some(slug) = slug_cell.as_str() else { return .None }
+        let .Some(name_cell) = rows.cell(index, 3) else { return .None }
+        let .Some(name) = name_cell.as_str() else { return .None }
+        let .Some(enabled_cell) = rows.cell(index, 4) else { return .None }
+        let enabled_value = enabled_cell.as_i64() ?? 0i64
+        managed.push(VrManagedView {
+            id: id, revision: 0u64, enabled: enabled_value != 0i64,
+            name: name.clone(), description: "", source: source.clone(), slug: slug.clone(),
+        })
+    }
+    .Some(managed)
+}
+
+priv fn vr_regular_file(path: str) -> bool needs { SkillFs } {
+    match SkillFs.lstat(path) {
+        .Some(stat) => stat.kind == .File,
+        .None => false,
+    }
+}
+
+priv fn vr_open(path: str) -> Option<bsqlite.Database> needs { std.sys.Fs, std.sys.Clock } {
+    let exists = match try std.sys.Fs.exists(path) {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    if !exists { return .None }
+    let opened = host_blood.missions.integration.open_delivery(path, false) catch { _ => return .None }
+    .Some(opened)
+}
+
+/// Rust `list_local_skill_enablement`.
+priv fn vr_local_enablement(path: str) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(db) = vr_open(path) else { return .None }
+    defer bsqlite.Database.close(move db)
+    let rows = try { db.query("SELECT id FROM local_skill_enablement")? } catch { _ => return .None }
+    let ids: Vec<str> = []
+    for index in 0..rows.len() {
+        let .Some(cell) = rows.cell(index, 0) else { return .None }
+        let .Some(id) = cell.as_str() else { return .None }
+        ids.push(id.clone())
+    }
+    .Some(ids)
+}
+
+/// Rust `local_skill_enabled`.
+priv fn vr_local_enabled(path: str, id: str) -> Option<bool> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(db) = vr_open(path) else { return .None }
+    defer bsqlite.Database.close(move db)
+    let rows = try {
+        db.query_params("SELECT 1 FROM local_skill_enablement WHERE id = ?", [bsqlite.OwnedVal.text(id)])?
+    } catch {
+        _ => return .None,
+    }
+    .Some(!rows.is_empty())
+}
+
+priv struct VrLocalSkill {
+    pub id: str,
+    pub blood_id: str,
+    pub source: Option<str>,
+    pub slug: str,
+    pub directory: str,
+}
+
+priv fn vr_sha256_hex(text: str) -> str {
+    let raw: [u8] = text
+    let digest = std.crypto.sha256(raw)
+    let out = std.bytes.Bytes.new()
+    for byte in digest {
+        let high = byte / 16u8
+        let low = byte % 16u8
+        out.push_byte(if high < 10u8 { 48u8 + high } else { 97u8 + high - 10u8 })
+        out.push_byte(if low < 10u8 { 48u8 + low } else { 97u8 + low - 10u8 })
+    }
+    out.to_str() ?? ""
+}
+
+/// Port of the Rust `skill_inventory::scan`: every `skills/<slug>/SKILL.md`
+/// under `roots`, deduplicated by canonical directory. Between aliases of one
+/// directory a lock source wins, then the shortest slug. Entries are ordered
+/// by source, slug, and id. `None` when a directory exceeds the entry bound.
+priv fn vr_scan_local(roots: Vec<str>) -> Option<Vec<VrLocalSkill>> needs { SkillFs, std.sys.Fs } {
+    let locks: Vec<Option<std.json.Value>> = []
+    for root in roots.view_of() {
+        locks.push(vr_read_lock(root.clone()))
+    }
+    let entries: Map<str, VrLocalSkill> = Map.new()
+    for root_index in 0..roots.len() {
+        let skills_dir = std.path.join(roots[root_index].clone(), "skills")
+        let names = SkillFs.names(skills_dir.clone()) catch {
+            InstallError.Unavailable => return .None,
+            _ => continue,
+        }
+        if names.len() > VR_DIRECTORY_ENTRIES { return .None }
+        for name in names.view_of() {
+            if name.starts_with(".") || name.len() > 255 || vr_has_control(name.clone()) { continue }
+            let directory = std.path.resolve(std.path.join(skills_dir.clone(), name.clone())) catch {
+                _ => continue,
+            }
+            if !vr_regular_file(std.path.join(directory.clone(), READ_SKILL_DEFAULT_PATH)) { continue }
+            let lock: Option<std.json.Value> = locks[root_index].clone()
+            let source: Option<str> = match lock {
+                .Some(lock) => vr_locked_source(lock, name.clone()),
+                .None => Option.None,
+            }
+            let source: Option<str> = match source {
+                .Some(tracked) => Option.Some(tracked),
+                .None => vr_alias_source(roots.clone(), locks.clone(), name.clone(), directory.clone()),
+            }
+            match entries.get_view(directory.clone()) {
+                .Some(current) => {
+                    if !vr_prefer_alias(
+                        source.clone(), name.clone(), current.source.clone(), current.slug.clone(),
+                    ) {
+                        continue
+                    }
+                },
+                .None => (),
+            }
+            let _ = entries.insert(directory.clone(), VrLocalSkill {
+                id: vr_sha256_hex(directory.clone()), blood_id: local_id_text(directory.clone()),
+                source: source, slug: name.clone(), directory: directory.clone(),
+            })
+        }
+    }
+    let skills: Vec<VrLocalSkill> = []
+    for key in entries.keys_view() {
+        let .Some(skill) = entries.get_cloned(key.clone()) else { continue }
+        skills.push(skill)
+    }
+    skills.sort_by { left, right => vr_local_order(left, right) }
+    .Some(skills)
+}
+
+/// Rust keeps an existing alias unless the new one is tracked while the
+/// existing is not, or both track the same way and the new slug sorts first.
+priv fn vr_prefer_alias(
+    source: Option<str>, slug: str, current_source: Option<str>, current_slug: str,
+) -> bool {
+    let tracked = source is .Some(_)
+    let current_tracked = current_source is .Some(_)
+    if tracked != current_tracked { return tracked }
+    current_slug > slug
+}
+
+priv fn vr_local_order(left: VrLocalSkill, right: VrLocalSkill) -> Ordering {
+    match left.source {
+        .None => {
+            if right.source is .Some(_) { return .Less }
+        },
+        .Some(a) => {
+            match right.source {
+                .None => return .Greater,
+                .Some(b) => {
+                    if a < b { return .Less }
+                    if a > b { return .Greater }
+                },
+            }
+        },
+    }
+    if left.slug < right.slug { return .Less }
+    if left.slug > right.slug { return .Greater }
+    if left.id < right.id { return .Less }
+    if left.id > right.id { return .Greater }
+    .Equal
+}
+
+priv fn vr_has_control(value: str) -> bool {
+    for scalar in value.chars() {
+        if scalar < 32 || (scalar >= 127 && scalar <= 159) { return true }
+    }
+    false
+}
+
+/// Rust `read_lock`: the `.skill-lock.json` of one root.
+priv fn vr_read_lock(root: str) -> Option<std.json.Value> needs { SkillFs } {
+    let path = std.path.join(root, ".skill-lock.json")
+    let text = SkillFs.read_text(path, VR_LOCK_BYTES) ?? return .None
+    match try std.json.decode<std.json.Value>(text) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+/// A lock source for `slug` from another root whose `skills/<slug>` is the
+/// same directory or is absent, matching the Rust alias fallback.
+priv fn vr_alias_source(
+    roots: Vec<str>, locks: Vec<Option<std.json.Value>>, slug: str, directory: str,
+) -> Option<str> needs { std.sys.Fs } {
+    for index in 0..roots.len() {
+        let lock: Option<std.json.Value> = locks[index].clone()
+        let .Some(lock) = lock else { continue }
+        let .Some(source) = vr_locked_source(lock, slug.clone()) else { continue }
+        let candidate = std.path.join(std.path.join(roots[index].clone(), "skills"), slug.clone())
+        let stat = try {
+            std.sys.Fs.lstat(candidate.clone())?
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => return .Some(source),
+            _ => continue,
+        }
+        let _ = stat
+        let resolved = std.path.resolve(candidate) catch { _ => continue }
+        if resolved == directory { return .Some(source) }
+    }
+    .None
+}
+
+/// Rust `locked_source`: `skills.<slug>.source` as a lowercase `owner/repo`
+/// or a credential-free https or ssh URL, never a git URL with credentials.
+priv fn vr_locked_source(lock: std.json.Value, slug: str) -> Option<str> {
+    let .Some(skills) = lock.get_view("skills") else { return .None }
+    let .Some(entry) = skills.get_view(slug.clone()) else { return .None }
+    let .Some(source_value) = entry.get_view("source") else { return .None }
+    let .Some(source) = source_value.as_str() else { return .None }
+    let parts = source.split("/")
+    if parts.len() == 2 && vr_valid_repository(parts[0].clone(), parts[1].clone()) {
+        return .Some(ascii_lower(source.clone()))
+    }
+    let url = std.url.parse_view(source.clone()) catch { _ => return .None }
+    let scheme = url.scheme.clone()
+    let scheme_ok = std.text.eq_ignore_ascii_case(scheme.clone(), "https")
+        || std.text.eq_ignore_ascii_case(scheme.clone(), "ssh")
+    if !scheme_ok || url.host.is_empty() || !url.userinfo.is_empty() { return .None }
+    if url.query is .Some(_) || url.fragment is .Some(_) || source.len() > 256 { return .None }
+    .Some(source)
+}
+
+priv fn vr_ascii_alnum(byte: u8) -> bool {
+    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+}
+
+priv fn vr_valid_repository(owner: str, repo: str) -> bool {
+    if owner.is_empty() || owner.len() > 39 || repo.is_empty() || repo.len() > 100 { return false }
+    let owner_bytes: [u8] = owner
+    for byte in owner_bytes {
+        if !vr_ascii_alnum(byte) && byte != 45u8 { return false }
+    }
+    let repo_bytes: [u8] = repo
+    let alnum = false
+    for byte in repo_bytes {
+        if vr_ascii_alnum(byte) {
+            alnum = true
+        } else if byte != 45u8 && byte != 95u8 && byte != 46u8 {
+            return false
+        }
+    }
+    alnum
+}

@@ -8,6 +8,14 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- Verify Code Mode exposes `skill.read` and `skill.list` behind the
+  active review fence. The reader supports the enabled managed and local
+  catalogs and checks file access and enablement around reads. The package
+  check, eight focused reader and discovery tests, shared library build,
+  and Toolkit Iroh with fake ACP passed. Iroh listed the enabled fixture
+  skill and read its current revision while Workers used their pinned
+  revision. Skill reads leave the verdict evidence prerequisite intact.
+
 - The Mission conversation now exposes the Build Leader's pending Code
   Mode approval for the exact active turn. The lookup supports Blood's
   Mission-keyed scripts and inherited Rust conversation IDs. The package

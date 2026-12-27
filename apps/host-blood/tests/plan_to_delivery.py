@@ -530,6 +530,10 @@ for line in sys.stdin:
                         "const project = " + json.dumps(projects[0]) + ";"
                         "const submit = () => tool_call({name:'verify.submit_verdict',"
                         "arguments:{verdict:'passed',summary:'Both Projects meet the specification.'}});"
+                        "const skills = await tool_call({name:'skill.list',arguments:{}});"
+                        "if (!skills.skills.some(s => s.name === 'Fixture guidance')) throw Error('skill not listed');"
+                        "const guidance = await tool_call({name:'skill.read',arguments:{name:'Fixture guidance'}});"
+                        "if (!guidance.content.includes('updated skill instructions')) throw Error('wrong current skill');"
                         + ("" if have_codedb else
                            "let zeroDenied = false;"
                            "try { await ls({project,limit:0}); } catch (_) { zeroDenied = true; }"

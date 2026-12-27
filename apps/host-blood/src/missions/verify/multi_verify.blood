@@ -590,6 +590,8 @@ priv fn mv_review_turn_tools(
     }
     let grant = host_blood.toolkits.codemode.role_grant_with_code_db(binding, MV_REVIEW_GRANT_TIMEOUT_MS, code_db_available)
     grant.tools.push("verify.commit")
+    grant.tools.push("skill.read")
+    grant.tools.push("skill.list")
     grant.tools.push("verify.diff")
     grant.tools.push("verify.submit_verdict")
     let request = host_blood.agents.RunRequest {

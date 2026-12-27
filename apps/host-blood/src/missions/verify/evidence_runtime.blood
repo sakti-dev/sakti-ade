@@ -17,6 +17,21 @@ priv fn evidence_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
     }
 }
 
+priv fn verify_skill_reply(call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Env,
+} {
+    let root = host_blood.toolkits.codemode.artifacts_data_root() ?? return evidence_refused("store_unavailable")
+    let path = std.path.join(root, "host.sqlite3")
+    provide {
+        host_blood.skills.Registry.Sqlite(path.clone()),
+        host_blood.skills.SkillFs.Host,
+        host_blood.skills.PackageSource.Fixture(""),
+        host_blood.skills.SkillInstall.Sqlite(path),
+    } {
+        host_blood.skills.verify_skill_tool(call.name, call.args_json, root, host_blood.skills.verify_skill_roots())
+    }
+}
+
 /// The legacy Single-Project review and the delivery review table use
 /// different ownership records. Both share the same evidence tools.
 priv service VerifyEvidenceFence {
@@ -54,13 +69,14 @@ priv layer VerifyReviewEvidenceTools(
     state: view std.sync.Shared<std.sync.Mutex<VerifyEvidenceState>>,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.Cancellation,
-    VerifyEvidenceFence, host_blood.projects.Store, std.sys.Env, std.sys.Fs, std.sys.Process,
+    VerifyEvidenceFence, host_blood.projects.Store, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
 } {
     fn invoke(
         scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         let core = verify_core_evidence_tool(call.name.clone())
-        if !core && call.name != "verify.commit" && call.name != "verify.diff" && call.name != "verify.submit_verdict" {
+        let skill = call.name == "skill.read" || call.name == "skill.list"
+        if !core && !skill && call.name != "verify.commit" && call.name != "verify.diff" && call.name != "verify.submit_verdict" {
             return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
         }
         if scope.mission_id != expected.mission_id || scope.attempt_id != expected.attempt_id {
@@ -71,6 +87,14 @@ priv layer VerifyReviewEvidenceTools(
         }
         if host_blood.toolkits.codemode.Cancellation.requested(scope.clone()) {
             return evidence_refused("review_pin_changed")
+        }
+        if skill {
+            let reply = verify_skill_reply(call)
+            if VerifyEvidenceFence.refusal(false) is .Some(code) { return evidence_refused(code) }
+            if host_blood.toolkits.codemode.Cancellation.requested(scope) {
+                return evidence_refused("review_pin_changed")
+            }
+            return reply
         }
         if call.name == "verify.submit_verdict" {
             let project_ids: Vec<str> = []

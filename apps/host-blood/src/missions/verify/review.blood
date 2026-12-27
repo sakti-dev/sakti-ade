@@ -260,7 +260,9 @@ priv fn review_turn_tools(
         allow_skills: false,
     }
     let grant = host_blood.toolkits.codemode.role_grant_with_code_db(binding, REVIEW_TOOL_TIMEOUT_MS, code_db_available)
-    for tool in ["verify.commit", "verify.diff", "verify.submit_verdict"] { grant.tools.push(tool.clone()) }
+    for tool in ["verify.commit", "verify.diff", "verify.submit_verdict", "skill.read", "skill.list"] {
+        grant.tools.push(tool.clone())
+    }
     let request = host_blood.agents.RunRequest {
         request_id: input.build.build_id.clone(),
         effective_selection: host_blood.harnesses.providers.vibe.managed_default(),

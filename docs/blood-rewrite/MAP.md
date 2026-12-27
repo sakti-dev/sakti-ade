@@ -262,10 +262,11 @@ Scope follow-ups to the exact remaining operation, role, or failure case.
     after successful pinned evidence, and persists the receipt with the
     review. The Toolkit Iroh scenario refuses a text-only verdict.
     Toolkit and Single-Project Iroh confirm that receipts survive restart.
-    Match the Rust Verify grant and enabled-skill responses for
-    `skill.read` and `skill.list`. Blood currently exposes optional
-    CodeDB in Verify and accepts text verdicts in the tool-free reviewer.
-    Verify the remaining grant changes with fake ACP over Iroh.
+    Both Verify runtimes expose `skill.read` and `skill.list` for the
+    enabled catalog. Toolkit Iroh confirms discovery through the grant
+    and reading the enabled skill's current revision. Blood still
+    exposes optional CodeDB in Verify and accepts text verdicts in the
+    tool-free reviewer.
 - [ ] Remaining inherited active Rust Worker states. Verify a Rust
   Work Slice and Worker attempt written before handoff, including
   generation fencing and idempotent Git replay.

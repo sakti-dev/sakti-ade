@@ -1,0 +1,142 @@
+namespace host_blood.toolkits.codemode
+
+// Focused Verify skill declaration coverage. Names, prompt copy, schemas and
+// namespace metadata must match Rust Verify; the active grant still controls
+// which declarations discovery can expose.
+
+priv const VD_SKILL_READ_SUMMARY: str = "Read an enabled Host skill's SKILL.md or a supporting relative file."
+priv const VD_SKILL_READ_USAGE: str = "Use its exact name; omit path to read SKILL.md."
+priv const VD_SKILL_READ_EXAMPLE: str = "text(await skill.read({name:'code-review'}));"
+priv const VD_SKILL_READ_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"name\"],\"additionalProperties\":false}"
+
+priv const VD_SKILL_LIST_SUMMARY: str = "List enabled Host skills with their descriptions."
+priv const VD_SKILL_LIST_USAGE: str = "Optional offset paginates when more than 24 skills are enabled."
+priv const VD_SKILL_LIST_EXAMPLE: str = "text(await skill.list({}));"
+priv const VD_SKILL_LIST_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"offset\":{\"type\":\"integer\"}},\"required\":[],\"additionalProperties\":false}"
+
+test "verify skill documents: granted discovery exposes the exact Rust declarations" {
+    let docs = verify_documents()
+    assert docs.len() == 5u64
+    validate_declarations(docs.view_of())?
+
+    let cat: Catalog = catalog_of(["skill.read", "skill.list"])?
+    let visible: Vec<ToolDeclaration> = discover(cat.clone(), docs.view_of())?
+    assert visible.len() == 2u64
+
+    let read = visible[0u64]
+    assert read.name == "skill.read"
+    assert read.r#namespace == .Some("skill")
+    assert read.summary == VD_SKILL_READ_SUMMARY
+    assert read.summary.len() == 68u64
+    assert read.guidelines.len() == 1u64
+    assert read.guidelines[0u64] == VD_SKILL_READ_USAGE
+    assert read.examples.len() == 1u64
+    assert read.examples[0u64] == VD_SKILL_READ_EXAMPLE
+    assert read.input_schema == VD_SKILL_READ_SCHEMA
+    assert read.output_schema == "{}"
+    assert read.mcp_annotations is .None
+    assert !read.is_mcp
+    assert !read.inline_eligible
+    assert read.omit_project_for_single_project
+
+    let list = visible[1u64]
+    assert list.name == "skill.list"
+    assert list.r#namespace == .Some("skill")
+    assert list.summary == VD_SKILL_LIST_SUMMARY
+    assert list.summary.len() == 49u64
+    assert list.guidelines.len() == 1u64
+    assert list.guidelines[0u64] == VD_SKILL_LIST_USAGE
+    assert list.examples.len() == 1u64
+    assert list.examples[0u64] == VD_SKILL_LIST_EXAMPLE
+    assert list.input_schema == VD_SKILL_LIST_SCHEMA
+    assert list.output_schema == "{}"
+    assert list.mcp_annotations is .None
+    assert !list.is_mcp
+    assert !list.inline_eligible
+    assert list.omit_project_for_single_project
+
+    let selected: Vec<ToolDeclaration> = discover_selector(cat.clone(), docs.view_of(), "skill")?
+    assert selected.len() == 2u64
+    assert selected[0u64].name == "skill.read"
+    assert selected[1u64].name == "skill.list"
+    let exact: Vec<ToolDeclaration> = discover_selector(cat.clone(), docs.view_of(), "skill.list")?
+    assert exact.len() == 1u64
+    assert exact[0u64].name == "skill.list"
+
+    let found: Vec<ToolDeclaration> = search(cat.clone(), docs.view_of(), "SKILL.md")?
+    assert found.len() == 1u64
+    assert found[0u64].name == "skill.read"
+
+    let read_call: ToolCallTarget = parse_tool_call_args(
+        cat.clone(),
+        "{\"name\":\"skill.read\",\"arguments\":{\"name\":\"code-review\"}}",
+    )?
+    assert read_call.name == "skill.read"
+    assert read_call.arguments_json == "{\"name\":\"code-review\"}"
+    let list_call: ToolCallTarget = parse_tool_call_args(
+        cat.clone(),
+        "{\"name\":\"skill.list\",\"arguments\":{\"offset\":24}}",
+    )?
+    assert list_call.name == "skill.list"
+
+    let report: str = discovery_json(cat, docs.view_of(), [])?
+    assert report.contains("\"name\":\"skill.read\",\"binding\":\"skill_read\"")
+    assert report.contains("\"name\":\"skill.list\",\"binding\":\"skill_list\"")
+    assert report.contains("\"namespace\":\"skill\"")
+    assert report.contains(VD_SKILL_READ_SCHEMA)
+    assert report.contains(VD_SKILL_LIST_SCHEMA)
+    assert report.contains(VD_SKILL_READ_SUMMARY)
+    assert report.contains(VD_SKILL_LIST_SUMMARY)
+}
+
+test "verify skill documents: an absent skill grant filters both declarations out" {
+    let docs = verify_documents()
+    let cat: Catalog = catalog_of(["verify.commit", "verify.diff"])?
+    let visible: Vec<ToolDeclaration> = discover(cat.clone(), docs.view_of())?
+    assert visible.len() == 2u64
+    assert visible[0u64].name == "verify.commit"
+    assert visible[1u64].name == "verify.diff"
+
+    match try discover_selector(cat.clone(), docs.view_of(), "skill") {
+        .Err(DiscoveryError.OutsideGrant { name }) => assert name == "skill",
+        _ => assert false,
+    }
+    match try discover_selector(cat.clone(), docs.view_of(), "skill.read") {
+        .Err(DiscoveryError.OutsideGrant { name }) => assert name == "skill.read",
+        _ => assert false,
+    }
+    match try parse_tool_call_args(
+        cat.clone(),
+        "{\"name\":\"skill.read\",\"arguments\":{\"name\":\"code-review\"}}",
+    ) {
+        .Err(DiscoveryError.OutsideGrant { name }) => assert name == "skill.read",
+        _ => assert false,
+    }
+    match try parse_tool_call_args(
+        cat.clone(),
+        "{\"name\":\"skill.list\",\"arguments\":{}}",
+    ) {
+        .Err(DiscoveryError.OutsideGrant { name }) => assert name == "skill.list",
+        _ => assert false,
+    }
+    let found: Vec<ToolDeclaration> = search(cat.clone(), docs.view_of(), "enabled Host skill")?
+    assert found.is_empty()
+
+    let report: str = discovery_json(cat, docs.view_of(), [])?
+    assert !report.contains("\"name\":\"skill.read\"")
+    assert !report.contains("\"name\":\"skill.list\"")
+    assert !report.contains("\"namespace\":\"skill\"")
+    assert report.contains("\"name\":\"verify.commit\"")
+    assert report.contains("\"name\":\"verify.diff\"")
+}
+
+test "verify skill documents: namespace selection only returns the granted skill tools" {
+    let docs = verify_documents()
+    let cat: Catalog = catalog_of(["skill.read", "verify.commit"])?
+    let selected: Vec<ToolDeclaration> = discover_selector(cat.clone(), docs.view_of(), "skill")?
+    assert selected.len() == 1u64
+    assert selected[0u64].name == "skill.read"
+    let found: Vec<ToolDeclaration> = search(cat, docs.view_of(), "skill")?
+    assert found.len() == 1u64
+    assert found[0u64].name == "skill.read"
+}

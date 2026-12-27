@@ -3,10 +3,19 @@ namespace host_blood.toolkits.codemode
 pub fn verify_documents() -> Vec<ToolDeclaration> {
     [
         ToolDeclaration {
-            name: "verify.submit_verdict", r#namespace: .Some("verify"),
-            summary: "Submit one verdict on this inspected review.",
-            guidelines: ["Inspect the pinned commits first."],
-            input_schema: "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"verdict\"],\"properties\":{\"verdict\":{\"enum\":[\"passed\",\"findings\"]},\"summary\":{\"type\":\"string\",\"maxLength\":4096},\"findings\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"project_id\",\"summary\",\"evidence\"],\"properties\":{\"project_id\":{\"type\":\"string\",\"maxLength\":36},\"summary\":{\"type\":\"string\",\"maxLength\":4096},\"evidence\":{\"type\":\"string\",\"maxLength\":4096}}}}}}",
+            name: "skill.read", r#namespace: .Some("skill"),
+            summary: "Read an enabled Host skill's SKILL.md or a supporting relative file.",
+            guidelines: ["Use its exact name; omit path to read SKILL.md."],
+            examples: ["text(await skill.read({name:'code-review'}));"],
+            input_schema: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"name\"],\"additionalProperties\":false}",
+            inline_eligible: false,
+        },
+        ToolDeclaration {
+            name: "skill.list", r#namespace: .Some("skill"),
+            summary: "List enabled Host skills with their descriptions.",
+            guidelines: ["Optional offset paginates when more than 24 skills are enabled."],
+            examples: ["text(await skill.list({}));"],
+            input_schema: "{\"type\":\"object\",\"properties\":{\"offset\":{\"type\":\"integer\"}},\"required\":[],\"additionalProperties\":false}",
             inline_eligible: false,
         },
         ToolDeclaration {
@@ -21,6 +30,13 @@ pub fn verify_documents() -> Vec<ToolDeclaration> {
             summary: "Inspect the bounded policy-filtered diff between the pinned target and mission commits.",
             input_schema: "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[],\"properties\":{\"project\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}}}",
             output_schema: "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"project_id\",\"base_commit\",\"head_commit\",\"paths\",\"diff\",\"truncated\"],\"properties\":{\"project_id\":{\"type\":\"string\"},\"base_commit\":{\"type\":\"string\"},\"head_commit\":{\"type\":\"string\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"diff\":{\"type\":\"string\"},\"truncated\":{\"type\":\"boolean\"}}}",
+            inline_eligible: false,
+        },
+        ToolDeclaration {
+            name: "verify.submit_verdict", r#namespace: .Some("verify"),
+            summary: "Submit one verdict on this inspected review.",
+            guidelines: ["Inspect the pinned commits first."],
+            input_schema: "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"verdict\"],\"properties\":{\"verdict\":{\"enum\":[\"passed\",\"findings\"]},\"summary\":{\"type\":\"string\",\"maxLength\":4096},\"findings\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"project_id\",\"summary\",\"evidence\"],\"properties\":{\"project_id\":{\"type\":\"string\",\"maxLength\":36},\"summary\":{\"type\":\"string\",\"maxLength\":4096},\"evidence\":{\"type\":\"string\",\"maxLength\":4096}}}}}}",
             inline_eligible: false,
         },
     ]

@@ -1,0 +1,336 @@
+namespace host_blood.skills
+
+test "Verify skill listing accepts null and clamps the offset" {
+    assert verify_skill_request("skill.list", "{}") is .Some(.List(0u64))
+    assert verify_skill_request("skill.list", "{\"offset\":null}") is .Some(.List(0u64))
+    assert verify_skill_request("skill.list", "{\"offset\":9999}") is .Some(.List(8192u64))
+    assert verify_skill_request("skill.list", "{\"offset\":-1}") is .None
+    assert verify_skill_request("skill.list", "{\"name\":\"test\"}") is .None
+}
+
+test "Verify skill reads require a name and default the supporting file path" {
+    match verify_skill_request("skill.read", "{\"name\":\"test\",\"path\":null}") {
+        .Some(.Read { name, path }) => {
+            assert name == "test"
+            assert path == "SKILL.md"
+        },
+        _ => assert false,
+    }
+    assert verify_skill_request("skill.read", "{\"path\":\"notes.md\"}") is .None
+    assert verify_skill_request("skill.read", "{\"name\":\" \"}") is .None
+    assert verify_skill_request("skill.read", "{\"name\":\"test\",\"offset\":0}") is .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct VrTestRead {
+    pub name: str,
+    pub path: str,
+    pub content: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct VrTestError {
+    pub error: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct VrTestRefusal {
+    pub code: str,
+}
+
+priv const VR_TEST_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS managed_skills (
+    id TEXT PRIMARY KEY NOT NULL,
+    source TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    UNIQUE (source, slug)
+);
+CREATE TABLE IF NOT EXISTS local_skill_enablement (
+    id TEXT PRIMARY KEY NOT NULL
+);
+${SKILL_REGISTRY_SQLITE_SCHEMA}
+${SKILL_INSTALL_SQLITE_SCHEMA}
+"""
+
+priv fn vr_test_fixture(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(VR_TEST_SCHEMA)?
+}
+
+priv fn vr_test_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn vr_test_write(dir: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir.clone(), rel.clone())
+    match try std.path.parent(path.clone()) {
+        .Ok(parent) => std.sys.Fs.make_dir_all(parent)?,
+        .Err(_) => (),
+    }
+    std.sys.write_text(path, text)?
+}
+
+priv fn vr_test_skill(dir: str, name: str, description: str, body: str, notes: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    vr_test_write(dir.clone(), "SKILL.md", "---\nname: ${name}\ndescription: ${description}\n---\n${body}")?
+    vr_test_write(dir, "references/notes.md", notes)?
+}
+
+test "Verify catalog keeps enabled managed and local skills, first name wins, and refusals stay in domain errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("verify-skill")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let path = std.path.join(root.clone(), "host.sqlite3")
+        vr_test_fixture(path.clone())?
+        let enabled_id = "11111111-1111-4111-8111-111111111111"
+        let disabled_id = "22222222-2222-4222-8222-222222222222"
+        let duplicate_id = "33333333-3333-4333-8333-333333333333"
+        let missing_id = "44444444-4444-4444-8444-444444444444"
+        let enabled_dir = std.path.join(std.path.join(root.clone(), "skills"), enabled_id.clone())
+        vr_test_skill(enabled_dir.clone(), "enabled", "Use  when checking an enabled skill.", "Enabled skill", "Supporting notes")?
+        let disabled_dir = std.path.join(std.path.join(root.clone(), "skills"), disabled_id.clone())
+        vr_test_skill(disabled_dir, "disabled", "Disabled metadata.", "Disabled", "Disabled notes")?
+        let duplicate_dir = std.path.join(std.path.join(root.clone(), "skills"), duplicate_id.clone())
+        vr_test_skill(duplicate_dir.clone(), "enabled", "Duplicate metadata.", "Duplicate", "Duplicate notes")?
+        std.sys.Fs.symlink(
+            std.path.join(duplicate_dir.clone(), "SKILL.md"),
+            std.path.join(enabled_dir.clone(), "references/notes.link.md"),
+        )?
+        let local_root = std.path.join(root.clone(), "agents")
+        let local_dir = std.path.join(std.path.join(local_root.clone(), "skills"), "local-skill")
+        vr_test_write(local_dir.clone(), "SKILL.md", "---\nname: Local Skill\ndescription: Imported local skill.\n---\nLocal body")?
+        vr_test_write(local_dir.clone(), "references/notes.md", "Local notes")?
+        let disabled_local_dir = std.path.join(std.path.join(local_root.clone(), "skills"), "off-local")
+        vr_test_write(disabled_local_dir.clone(), "SKILL.md", "---\nname: Off Local\ndescription: Disabled local.\n---\nOff body")?
+        let local_id = local_id_text(std.path.resolve(local_dir) catch { _ => "" })
+        let duplicate_local_dir = std.path.join(std.path.join(local_root.clone(), "skills"), "dup-local")
+        vr_test_write(duplicate_local_dir.clone(), "SKILL.md", "---\nname: enabled\ndescription: Local duplicate metadata.\n---\nDuplicate local")?
+        let duplicate_local_id = local_id_text(std.path.resolve(duplicate_local_dir) catch { _ => "" })
+        vr_test_exec(path.clone(), "
+            INSERT INTO managed_skills VALUES
+                ('${enabled_id}','a/repo','enabled','Enabled',1),
+                ('${disabled_id}','a/repo','disabled','Disabled',0),
+                ('${duplicate_id}','z/repo','duplicate','Duplicate',1),
+                ('${missing_id}','a/repo','missing','Missing',1);
+            INSERT INTO local_skill_enablement VALUES
+                ('${local_id}'), ('${duplicate_local_id}');
+        ")?
+        let roots: Vec<str> = [local_root.clone(), std.path.join(root.clone(), "empty-agents")]
+        provide {
+            Registry.Sqlite(path.clone()), SkillInstall.Sqlite(path.clone()),
+            PackageSource.Fixture(""), SkillFs.Host,
+        } {
+            let listed = verify_skill_tool("skill.list", "{}", root.clone(), roots.clone())
+            assert listed.ok
+            let page = std.json.decode<SkillListReply>(listed.result_json.clone()) ?? assert false
+            assert page.next_offset is .None
+            assert page.skills.len() == 2u64
+            assert page.skills[0].name == "enabled"
+            assert page.skills[0].description == "Use when checking an enabled skill."
+            assert page.skills[1].name == "Local Skill"
+            assert page.skills[1].description == "Imported local skill."
+
+            let read = verify_skill_tool(
+                "skill.read", "{\"name\":\"enabled\"}", root.clone(), roots.clone(),
+            )
+            assert read.ok
+            let document = std.json.decode<VrTestRead>(read.result_json.clone()) ?? assert false
+            assert document.path == "SKILL.md"
+            assert document.content == "---\nname: enabled\ndescription: Use  when checking an enabled skill.\n---\nEnabled skill"
+            let notes = verify_skill_tool(
+                "skill.read", "{\"name\":\"enabled\",\"path\":\"references/notes.md\"}", root.clone(), roots.clone(),
+            )
+            let notes_doc = std.json.decode<VrTestRead>(notes.result_json.clone()) ?? assert false
+            assert notes_doc.content == "Supporting notes"
+            let local_notes = verify_skill_tool(
+                "skill.read", "{\"name\":\"Local Skill\",\"path\":\"references/notes.md\"}", root.clone(), roots.clone(),
+            )
+            let local_doc = std.json.decode<VrTestRead>(local_notes.result_json.clone()) ?? assert false
+            assert local_doc.content == "Local notes"
+
+            let symlink_read = verify_skill_tool(
+                "skill.read", "{\"name\":\"enabled\",\"path\":\"references/notes.link.md\"}", root.clone(), roots.clone(),
+            )
+            assert symlink_read.ok
+            let symlink_err = std.json.decode<VrTestError>(symlink_read.result_json.clone()) ?? assert false
+            assert symlink_err.error == "skill_file_unavailable"
+            let disabled_read = verify_skill_tool(
+                "skill.read", "{\"name\":\"disabled\"}", root.clone(), roots.clone(),
+            )
+            let disabled_err = std.json.decode<VrTestError>(disabled_read.result_json.clone()) ?? assert false
+            assert disabled_err.error == "skill_unavailable"
+            let off_read = verify_skill_tool(
+                "skill.read", "{\"name\":\"Off Local\"}", root.clone(), roots.clone(),
+            )
+            let off_err = std.json.decode<VrTestError>(off_read.result_json.clone()) ?? assert false
+            assert off_err.error == "skill_unavailable"
+            let missing_read = verify_skill_tool(
+                "skill.read", "{\"name\":\"Missing\"}", root.clone(), roots.clone(),
+            )
+            let missing_err = std.json.decode<VrTestError>(missing_read.result_json.clone()) ?? assert false
+            assert missing_err.error == "skill_unavailable"
+
+            let missing_file = verify_skill_tool(
+                "skill.read", "{\"name\":\"enabled\",\"path\":\"references/missing.md\"}",
+                root.clone(), roots.clone(),
+            )
+            let missing_file_err = std.json.decode<VrTestError>(missing_file.result_json.clone()) ?? assert false
+            assert missing_file_err.error == "skill_file_unavailable"
+
+            // Disabling the local row removes it from the next listing and read.
+            vr_test_exec(path.clone(), "DELETE FROM local_skill_enablement WHERE id = '${local_id}'")?
+            let after_disable = verify_skill_tool(
+                "skill.read", "{\"name\":\"Local Skill\"}", root.clone(), roots.clone(),
+            )
+            let after_err = std.json.decode<VrTestError>(after_disable.result_json.clone()) ?? assert false
+            assert after_err.error == "skill_unavailable"
+            let after_list = verify_skill_tool("skill.list", "{}", root.clone(), roots.clone())
+            let after_page = std.json.decode<SkillListReply>(after_list.result_json.clone()) ?? assert false
+            assert after_page.skills.len() == 1u64
+            assert after_page.skills[0].name == "enabled"
+
+            // Disabling every remaining enabled row empties both the catalog and reads.
+            vr_test_exec(path.clone(), "
+                UPDATE managed_skills SET enabled = 0 WHERE id IN ('${enabled_id}', '${duplicate_id}');
+                DELETE FROM local_skill_enablement WHERE id = '${duplicate_local_id}';
+            ")?
+            let emptied_read = verify_skill_tool(
+                "skill.read", "{\"name\":\"enabled\"}", root.clone(), roots.clone(),
+            )
+            assert !emptied_read.ok
+            let emptied_err = std.json.decode<VrTestRefusal>(emptied_read.result_json.clone()) ?? assert false
+            assert emptied_err.code == "skill_unavailable"
+            let emptied_list = verify_skill_tool("skill.list", "{}", root.clone(), roots.clone())
+            assert emptied_list.ok
+            let emptied_page = std.json.decode<SkillListReply>(emptied_list.result_json.clone()) ?? assert false
+            assert emptied_page.skills.len() == 0u64
+            assert emptied_page.next_offset is .None
+
+            let malformed = verify_skill_tool("skill.list", "{\"name\":\"x\"}", root.clone(), roots.clone())
+            assert !malformed.ok
+            let refusal = std.json.decode<VrTestRefusal>(malformed.result_json.clone()) ?? assert false
+            assert refusal.code == "invalid_request"
+        }
+    }
+}
+
+test "Verify catalog includes enabled Registry skills with pinned supporting files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("verify-skill-registry")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let path = std.path.join(root.clone(), "host.sqlite3")
+        vr_test_fixture(path.clone())?
+        let skill_id = "55555555-5555-4555-8555-555555555555"
+        let request_id = "66666666-6666-4666-8666-666666666666"
+        provide { Registry.Sqlite(path.clone()), SkillFs.Host, std.sys.Clock.Live } {
+            let _ = Registry.publish(PublishSkill {
+                request_id: request_id.clone(), skill_id: skill_id.clone(), expected_revision: 0u64,
+                name: "Registry Skill", description: "Published skill.",
+                markdown: "Registry body", roles: [host_blood.toolkits.codemode.ToolkitRole.Verify], project_ids: [],
+            })?
+            let _ = Registry.set_enabled(SetSkillEnabled {
+                request_id: "77777777-7777-4777-8777-777777777777".clone(),
+                skill_id: skill_id.clone(), expected_revision: 1u64, enabled: true,
+            })?
+        }
+        provide {
+            Registry.Sqlite(path.clone()), SkillInstall.Sqlite(path.clone()),
+            PackageSource.Fixture(""), SkillFs.Host,
+        } {
+            let listed = verify_skill_tool("skill.list", "{}", root.clone(), [])
+            assert listed.ok
+            let page = std.json.decode<SkillListReply>(listed.result_json.clone()) ?? assert false
+            assert page.skills.len() == 1u64
+            assert page.skills[0].name == "Registry Skill"
+            let read = verify_skill_tool("skill.read", "{\"name\":\"Registry Skill\"}", root.clone(), [])
+            assert read.ok
+            let document = std.json.decode<VrTestRead>(read.result_json.clone()) ?? assert false
+            assert document.content == "Registry body"
+            let missing = verify_skill_tool(
+                "skill.read", "{\"name\":\"Registry Skill\",\"path\":\"references/missing.md\"}", root.clone(), [],
+            )
+            let err = std.json.decode<VrTestError>(missing.result_json.clone()) ?? assert false
+            assert err.error == "skill_file_unavailable"
+        }
+    }
+}
+
+priv fn vr_test_sha256_hex(text: str) -> str {
+    let raw: [u8] = text
+    let digest = std.crypto.sha256(raw)
+    let out = std.bytes.Bytes.new()
+    for byte in digest {
+        let high = byte / 16u8
+        let low = byte % 16u8
+        out.push_byte(if high < 10u8 { 48u8 + high } else { 97u8 + high - 10u8 })
+        out.push_byte(if low < 10u8 { 48u8 + low } else { 97u8 + low - 10u8 })
+    }
+    out.to_str() ?? ""
+}
+
+test "Verify reads legacy managed rows and SHA-256 local enablement without Registry tables" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("verify-skill-legacy")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let path = std.path.join(root.clone(), "host.sqlite3")
+        vr_test_exec(path.clone(), """
+            CREATE TABLE managed_skills (
+                id TEXT PRIMARY KEY NOT NULL,
+                source TEXT NOT NULL,
+                slug TEXT NOT NULL,
+                name TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+                UNIQUE (source, slug)
+            );
+            CREATE TABLE local_skill_enablement (id TEXT PRIMARY KEY NOT NULL);
+        """)?
+        let managed_id = "88888888-8888-4888-8888-888888888888"
+        let managed_dir = std.path.join(std.path.join(root.clone(), "skills"), managed_id.clone())
+        vr_test_skill(managed_dir, "legacy-skill", "Adopted from Rust.", "Legacy body", "Legacy notes")?
+        let local_root = std.path.join(root.clone(), ".agents")
+        let local_dir = std.path.join(std.path.join(local_root.clone(), "skills"), "sha-local")
+        vr_test_write(local_dir.clone(), "SKILL.md", "---\nname: Sha Local\ndescription: SHA enabled.\n---\nSHA body")?
+        let local_id = vr_test_sha256_hex(std.path.resolve(local_dir) catch { _ => "" })
+        vr_test_exec(path.clone(), "
+            INSERT INTO managed_skills VALUES
+                ('${managed_id}','fixture/legacy','legacy-skill','legacy-skill',1);
+            INSERT INTO local_skill_enablement VALUES ('${local_id}');
+        ")?
+        let roots: Vec<str> = [local_root]
+        provide {
+            Registry.Sqlite(path.clone()), SkillInstall.Sqlite(path.clone()),
+            PackageSource.Fixture(""), SkillFs.Host,
+        } {
+            let listed = verify_skill_tool("skill.list", "{}", root.clone(), roots.clone())
+            assert listed.ok
+            let page = std.json.decode<SkillListReply>(listed.result_json.clone()) ?? assert false
+            assert page.skills.len() == 2u64
+            assert page.skills[0].name == "legacy-skill"
+            assert page.skills[0].description == "Adopted from Rust."
+            assert page.skills[1].name == "Sha Local"
+            let legacy = verify_skill_tool(
+                "skill.read", "{\"name\":\"legacy-skill\",\"path\":\"references/notes.md\"}",
+                root.clone(), roots.clone(),
+            )
+            assert legacy.ok
+            let legacy_doc = std.json.decode<VrTestRead>(legacy.result_json.clone()) ?? assert false
+            assert legacy_doc.content == "Legacy notes"
+            let local = verify_skill_tool(
+                "skill.read", "{\"name\":\"Sha Local\"}", root.clone(), roots.clone(),
+            )
+            assert local.ok
+            let local_doc = std.json.decode<VrTestRead>(local.result_json.clone()) ?? assert false
+            assert local_doc.content == "---\nname: Sha Local\ndescription: SHA enabled.\n---\nSHA body"
+        }
+    }
+}
