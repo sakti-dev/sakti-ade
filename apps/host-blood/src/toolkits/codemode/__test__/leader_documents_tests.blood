@@ -1,0 +1,88 @@
+namespace host_blood.toolkits.codemode
+
+test "leader documents: active Leader discovers the coordination declarations" {
+    let docs = leader_documents()
+    validate_declarations(docs.view_of())?
+    let cat: Catalog = catalog_of([
+        "orchestration.status",
+        "worker.message",
+        "work_slice.manage",
+        "worker.list",
+        "worker.status",
+        "worker.read",
+    ])?
+    let visible: Vec<ToolDeclaration> = discover(cat.clone(), docs.view_of())?
+    assert visible.len() == 6u64
+
+    let status = visible[0u64]
+    assert status.name == "orchestration.status"
+    assert status.r#namespace == .Some("orchestration")
+    assert status.summary == "Read the current approved Build and active slices."
+    assert status.input_schema == "{\"type\":\"object\",\"properties\":{},\"required\":[]}"
+
+    let message = visible[1u64]
+    assert message.name == "worker.message"
+    assert message.r#namespace == .Some("worker")
+    assert message.summary == "Queue an instruction for the current attempt of this active slice."
+    assert message.input_schema == "{\"type\":\"object\",\"properties\":{\"slice_id\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[]}"
+
+    let manage = visible[2u64]
+    assert manage.name == "work_slice.manage"
+    assert manage.r#namespace == .Some("work_slice")
+    assert manage.summary == "Retry, cancel, split, take over, or complete a Leader takeover of a current work slice."
+    assert manage.input_schema == "{\"type\":\"object\",\"properties\":{\"slice_id\":{\"type\":\"string\"},\"action\":{\"enum\":[\"retry\",\"cancel\",\"split\",\"take_over\",\"complete_takeover\"]},\"reason\":{\"type\":\"string\"},\"subtasks\":{\"type\":\"array\"},\"summary\":{\"type\":\"string\"},\"checks\":{\"type\":\"array\"}},\"required\":[]}"
+
+    let report: str = discovery_json(cat.clone(), docs.view_of(), [])?
+    assert report.contains("\"name\":\"orchestration.status\",\"binding\":\"orchestration_status\"")
+    assert report.contains("\"name\":\"worker.message\",\"binding\":\"worker_message\"")
+    assert report.contains("\"name\":\"work_slice.manage\",\"binding\":\"work_slice_manage\"")
+    assert report.contains("\"namespace\":\"work_slice\"")
+    assert report.contains(message.input_schema.clone())
+    assert report.contains(manage.input_schema.clone())
+
+    let found: Vec<ToolDeclaration> = search(cat.clone(), docs.view_of(), "worker.message")?
+    assert found.len() == 1u64
+    assert found[0u64].name == "worker.message"
+
+    let message_call: ToolCallTarget = parse_tool_call_args(
+        cat.clone(),
+        "{\"name\":\"worker.message\",\"arguments\":{\"slice_id\":\"api\",\"text\":\"Continue\"}}",
+    )?
+    assert message_call.name == "worker.message"
+    let manage_call: ToolCallTarget = parse_tool_call_args(
+        cat,
+        "{\"name\":\"work_slice.manage\",\"arguments\":{\"slice_id\":\"api\",\"action\":\"take_over\",\"reason\":\"Continue\"}}",
+    )?
+    assert manage_call.name == "work_slice.manage"
+}
+
+test "leader documents: an absent grant filters out the coordination declarations" {
+    let docs = leader_documents()
+    let cat: Catalog = catalog_of(["orchestration.status", "worker.list"])?
+    let visible: Vec<ToolDeclaration> = discover(cat.clone(), docs.view_of())?
+    assert visible.len() == 2u64
+    assert visible[0u64].name == "orchestration.status"
+    assert visible[1u64].name == "worker.list"
+
+    match try discover_selector(cat.clone(), docs.view_of(), "worker.message") {
+        .Err(DiscoveryError.OutsideGrant { name }) => assert name == "worker.message",
+        _ => assert false,
+    }
+    match try discover_selector(cat.clone(), docs.view_of(), "work_slice.manage") {
+        .Err(DiscoveryError.OutsideGrant { name }) => assert name == "work_slice.manage",
+        _ => assert false,
+    }
+    match try parse_tool_call_args(
+        cat.clone(),
+        "{\"name\":\"work_slice.manage\",\"arguments\":{\"slice_id\":\"api\",\"action\":\"retry\"}}",
+    ) {
+        .Err(DiscoveryError.OutsideGrant { name }) => assert name == "work_slice.manage",
+        _ => assert false,
+    }
+    let found: Vec<ToolDeclaration> = search(cat.clone(), docs.view_of(), "message")?
+    assert found.is_empty()
+    let report: str = discovery_json(cat, docs.view_of(), [])?
+    assert !report.contains("\"name\":\"worker.message\"")
+    assert !report.contains("\"name\":\"work_slice.manage\"")
+    assert report.contains("\"name\":\"orchestration.status\"")
+}

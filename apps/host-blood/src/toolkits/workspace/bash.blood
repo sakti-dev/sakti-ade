@@ -264,9 +264,13 @@ priv layer BashCapture.PreviewOnly: BashCapture {
 /// original status and exit code and is marked incomplete explicitly.
 priv fn bash_capture_failed_status() -> Status { .Interrupted }
 
-priv layer BashCapture.Saved(id: str): BashCapture needs { host_blood.toolkits.codemode.BashOutputStore } {
+priv layer BashCapture.Saved(
+    writer: view host_blood.toolkits.codemode.BashOutputWriter,
+): BashCapture needs {
+    std.sys.Fs, std.sys.Clock, std.os.Libc,
+} {
     fn append(bytes: [u8]) -> () fails { BashError } {
-        host_blood.toolkits.codemode.BashOutputStore.append(id, bytes) catch { _ => fail .Unavailable }
+        host_blood.toolkits.codemode.BashOutputWriter.append(writer, bytes) catch { _ => fail .Unavailable }
     }
 }
 
@@ -296,21 +300,23 @@ pub fn launch_saved_bash(authorization: Authorization, call: SavedBashCall) -> (
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
 } fails { BashError } {
     let owner = saved_bash_owner(authorization, call)
-    let id = host_blood.toolkits.codemode.BashOutputStore.begin(owner, authorization.command) catch { _ => fail .Unavailable }
-    let settled = false
+    let writer = host_blood.toolkits.codemode.BashOutputStore.begin(owner, authorization.command) catch { _ => fail .Unavailable }
+    let id = host_blood.toolkits.codemode.BashOutputWriter.id(writer)
+    defer host_blood.toolkits.codemode.BashOutputWriter.close(move writer)
+    let launch_finished = false
     defer {
-        if !settled {
-            let _ = try host_blood.toolkits.codemode.BashOutputStore.finish(id, host_blood.toolkits.codemode.BashOutputEnd {
+        if !launch_finished {
+            host_blood.toolkits.codemode.BashOutputWriter.finish(writer, host_blood.toolkits.codemode.BashOutputEnd {
                 status: .Interrupted, exit_code: .None,
-            })
+            }) catch { _ => () }
         }
     }
-    let receipt = provide { BashCapture.Saved(id.clone()) } { lab_launch(authorization, .None)? }
-    host_blood.toolkits.codemode.BashOutputStore.finish(id, host_blood.toolkits.codemode.BashOutputEnd {
+    let receipt = provide { BashCapture.Saved(writer) } { lab_launch(authorization, .None)? }
+    launch_finished = true
+    host_blood.toolkits.codemode.BashOutputWriter.finish(writer, host_blood.toolkits.codemode.BashOutputEnd {
         status: receipt.status, exit_code: receipt.exit_code,
         capture_failed: receipt.capture_failed,
     }) catch { _ => fail .Unavailable }
-    settled = true
     (id.clone(), receipt)
 }
 

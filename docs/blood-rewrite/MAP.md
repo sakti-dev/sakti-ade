@@ -179,8 +179,11 @@ Scope follow-ups to the exact remaining operation, role, or failure case.
     For Bash, verify descriptor-pinned Worktree admission, link preflight,
     and the sanitized read-only Git view. Capture append failure retains
     the process status and saved prefix, marks the receipt truncated, and
-    reports filter failure. Exercise stdout read failure separately, and
-    port the persistent writer lock. Settled spool permissions passed
+    reports filter failure. Exercise stdout read failure separately.
+    The writer holds one descriptor and an exclusive spool lease from
+    reservation through settlement. Focused tests cover recovery between
+    chunks, recovery after close, eviction under contention, and retry
+    after settlement publication fails. Settled spool permissions passed
     the live Worker Iroh fixture, and focused recovery tests covered
     interrupted writers, publication retry, and older writable spools.
     CodeDB has a scoped scanner and private index lifecycle. Full Access
@@ -232,6 +235,8 @@ Scope follow-ups to the exact remaining operation, role, or failure case.
   - [ ] Code Mode tool search and discovery. Worker Workspace schemas and
     active-grant exclusion have headless coverage. Distinct tool names
     mapping to one Psychoscript global have focused regression coverage.
+    Build Leader takeover over Iroh verifies the declarations for
+    `orchestration.status`, `worker.message`, and `work_slice.manage`.
     Verify remaining namespace and declaration metadata under the actual
     role grants.
 - [ ] Remaining inherited active Rust Worker states. Verify a Rust

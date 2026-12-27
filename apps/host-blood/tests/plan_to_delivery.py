@@ -1849,6 +1849,15 @@ if (child.summary !== "Leader child read the pinned Project") throw Error(JSON.s
                 assert expect(call(payload("PUT", f"{prefix}/permission-mode", mode)), 200) == mode
                 (workspace / "leader-takeover.js").write_text("""
 const manage = (args) => tool_call({name: "work_slice.manage", arguments: args});
+for (const [name, property] of [["orchestration.status", null], ["worker.message", "text"],
+                                ["work_slice.manage", "action"]]) {
+    const found = await tool_search({query: name});
+    const declaration = found.tools.find(tool => tool.name === name);
+    if (!declaration?.summary || declaration.inputSchema.type !== "object"
+        || (property && !declaration.inputSchema.properties[property])) {
+        throw Error("missing live Leader declaration for " + name);
+    }
+}
 const before = await tool_call({name: "orchestration.status", arguments: {}});
 const workers = await tool_call({name: "worker.list", arguments: {}});
 const child = await tool_call({

@@ -3,6 +3,21 @@ namespace host_blood.toolkits.codemode
 pub fn leader_documents() -> Vec<ToolDeclaration> {
     [
         ToolDeclaration {
+            name: "orchestration.status", r#namespace: .Some("orchestration"),
+            summary: "Read the current approved Build and active slices.",
+            input_schema: "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
+        },
+        ToolDeclaration {
+            name: "worker.message", r#namespace: .Some("worker"),
+            summary: "Queue an instruction for the current attempt of this active slice.",
+            input_schema: "{\"type\":\"object\",\"properties\":{\"slice_id\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[]}",
+        },
+        ToolDeclaration {
+            name: "work_slice.manage", r#namespace: .Some("work_slice"),
+            summary: "Retry, cancel, split, take over, or complete a Leader takeover of a current work slice.",
+            input_schema: "{\"type\":\"object\",\"properties\":{\"slice_id\":{\"type\":\"string\"},\"action\":{\"enum\":[\"retry\",\"cancel\",\"split\",\"take_over\",\"complete_takeover\"]},\"reason\":{\"type\":\"string\"},\"subtasks\":{\"type\":\"array\"},\"summary\":{\"type\":\"string\"},\"checks\":{\"type\":\"array\"}},\"required\":[]}",
+        },
+        ToolDeclaration {
             name: "mission.list", r#namespace: .Some("mission"),
             summary: "List Missions whose Projects are all in the current grant.",
             input_schema: "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",

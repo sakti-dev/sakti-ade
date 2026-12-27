@@ -104,7 +104,11 @@ priv fn bash_open_spool_at(directory: std.os.DirFd, id: str, expected: [u8], tot
 priv fn bash_validate_spool(
     fd: std.os.Fd, directory_stat: std.sys.CStat, expected: [u8], total: u64, access: BashSpoolAccess,
 ) -> () needs { std.os.Libc } fails { BashOutputError } {
-    std.os.flock(fd, if access is .Read { .SharedNonBlocking } else { .ExclusiveNonBlocking }) catch { _ => fail .Unavailable }
+    if access is .Read {
+        std.os.flock(fd, .SharedNonBlocking) catch { _ => fail .Unavailable }
+    } else {
+        bash_lock_spool_writer(fd)?
+    }
     let stat = std.os.Fd.fstat(fd) catch { _ => fail .Unavailable }
     let size = std.sys.stat_size(stat)
     let mode = std.sys.stat_mode(stat)
@@ -156,7 +160,7 @@ priv fn bash_spool_identity(fd: std.os.Fd, stat: std.sys.CStat) -> std.bytes.Byt
 
 /// Reserve the exact script call key before the sandbox can produce output.
 /// Only a successful commit transfers ownership of the new spool to SQLite.
-pub fn begin_bash_output(path: str, root: str, owner: BashOutputOwner, command: str) -> str needs {
+pub fn begin_bash_output(path: str, root: str, owner: BashOutputOwner, command: str) -> BashOutputWriter needs {
     std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc,
 } fails { BashOutputError } {
     if command.trim().is_empty() || command.len() > 16_384u64 || owner.ordinal == 0u64
@@ -175,6 +179,7 @@ pub fn begin_bash_output(path: str, root: str, owner: BashOutputOwner, command: 
     defer std.os.DirFd.close_quiet(move data)
     let directory = open_artifact_dir(data, true) catch { _ => fail .Unavailable }
     defer std.os.DirFd.close_quiet(move directory)
+    let directory_stat = std.os.DirFd.fstatat(directory, ".", std.os.AT_SYMLINK_NOFOLLOW) catch { _ => fail .Unavailable }
     let entropy = std.sys.Random.bytes(12u64) catch { _ => fail .Unavailable }
     let alphabet = "0123456789abcdefghjkmnpqrstvwxyz"
     let id = "run-"
@@ -192,11 +197,12 @@ pub fn begin_bash_output(path: str, root: str, owner: BashOutputOwner, command: 
     let fd = std.os.DirFd.open_at_bytes(
         directory, leaf.view_of(), std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow(), 0o600u32,
     ) catch { _ => fail .Unavailable }
-    defer std.sys.Fs.close_quiet(move fd)
+    errdefer std.sys.Fs.close_quiet(move fd)
     let committed = false
-    defer { if !committed { unlink_quiet(directory, name.clone()) } }
+    errdefer { if !committed { unlink_quiet(directory, name.clone()) } }
     let stat = std.os.Fd.fstat(fd) catch { _ => fail .Unavailable }
     let identity = bash_spool_identity(fd, stat)?
+    bash_validate_spool(fd, directory_stat, identity.view_of(), 0u64, .Write)?
     std.os.sync(fd) catch { _ => fail .Unavailable }
     std.os.DirFd.sync(directory) catch { _ => fail .Unavailable }
     let now = (std.time.wall_ns() / 1_000_000i64)
@@ -240,7 +246,109 @@ pub fn begin_bash_output(path: str, root: str, owner: BashOutputOwner, command: 
         .Some(value) => { reap_retired_bash_spool(directory, value) catch { _ => () } },
         .None => (),
     }
-    id
+    BashOutputWriter { id: id, path: path.clone(), fd: fd }
+}
+
+pub fn BashOutputWriter.id(w: BashOutputWriter) -> str { w.id.clone() }
+
+pub fn BashOutputWriter.close(move w: BashOutputWriter) -> () needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move w.fd)
+}
+
+/// Keep the descriptor pinned from reservation through capture and settlement.
+pub fn BashOutputWriter.append(w: BashOutputWriter, bytes: [u8]) -> () needs {
+    std.sys.Fs, std.sys.Clock, std.os.Libc,
+} fails { BashOutputError } {
+    if !valid_bash_output_id(w.id) { fail .Invalid }
+    let db = host_blood.missions.integration.open_delivery(w.path, true) catch { _ => fail .Unavailable }
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE") catch { _ => fail .Unavailable }
+    let rows = db.query_params(
+        "SELECT total_bytes,file_identity FROM codemode_bash_output WHERE id=? AND state='writing'",
+        [bsqlite.OwnedVal.text(w.id)],
+    ) catch { _ => fail .Unavailable }
+    if rows.is_empty() { fail .Conflict }
+    let size = rows.cell(0, 0) ?? fail .Unavailable
+    let count_i = size.as_i64() ?? fail .Unavailable
+    if count_i < 0 || count_i.to_u64() > BASH_OUTPUT_CAP { fail .Unavailable }
+    let count = count_i.to_u64()
+    let expected = (rows.cell(0, 1) ?? fail .Unavailable).as_blob() ?? fail .Unavailable
+    bash_verify_writer_fd(w.fd, expected, count, false)?
+    let take = std.num.min(bytes.len(), BASH_OUTPUT_CAP - count)
+    let written = 0u64
+    while written < take {
+        let chunk = std.num.min(take - written, 65_536u64)
+        let n = std.os.Fd.pwrite(w.fd, bytes[written..written+chunk], count+written) catch { _ => fail .Unavailable }
+        if n == 0u64 { fail .Unavailable }
+        written += n
+    }
+    bash_truncate_spool(w.fd, count+take)?
+    std.os.sync(w.fd) catch { _ => fail .Unavailable }
+    let _ = db.exec_params(
+        "UPDATE codemode_bash_output SET total_bytes=?,truncated=max(truncated,?) WHERE id=? AND state='writing'",
+        [bsqlite.OwnedVal.Int((count+take).to_i64()), bsqlite.OwnedVal.Int(if take < bytes.len() { 1 } else { 0 }), bsqlite.OwnedVal.text(w.id)],
+    ) catch { _ => fail .Unavailable }
+    let _ = db.exec("COMMIT") catch { _ => fail .Unavailable }
+}
+
+/// Settle through the leased descriptor, then release the lease. A failed
+/// publication still seals the pinned spool and allows an id-based retry.
+pub fn BashOutputWriter.finish(w: BashOutputWriter, result: BashOutputEnd) -> () needs {
+    std.sys.Fs, std.sys.Clock, std.os.Libc,
+} fails { BashOutputError } {
+    defer bash_unlock_spool(w.fd)
+    if !valid_bash_output_id(w.id) { fail .Invalid }
+    let db = host_blood.missions.integration.open_delivery(w.path, true) catch { _ => fail .Unavailable }
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE") catch { _ => fail .Unavailable }
+    let rows = db.query_params(
+        "SELECT total_bytes,file_identity FROM codemode_bash_output WHERE id=? AND state='writing'",
+        [bsqlite.OwnedVal.text(w.id)],
+    ) catch { _ => fail .Unavailable }
+    if rows.is_empty() { fail .Conflict }
+    let size = rows.cell(0, 0) ?? fail .Unavailable
+    let count_i = size.as_i64() ?? fail .Unavailable
+    if count_i < 0 || count_i.to_u64() > BASH_OUTPUT_CAP { fail .Unavailable }
+    let count = count_i.to_u64()
+    let expected = (rows.cell(0, 1) ?? fail .Unavailable).as_blob() ?? fail .Unavailable
+    bash_verify_writer_fd(w.fd, expected, count, true)?
+    let stat = std.os.Fd.fstat(w.fd) catch { _ => fail .Unavailable }
+    let trim_tail = std.sys.stat_size(stat) != count.to_i64()
+    if trim_tail {
+        bash_truncate_spool(w.fd, count)?
+    }
+    bash_seal_spool(w.fd)?
+    std.os.sync(w.fd) catch { _ => fail .Unavailable }
+    let exit = match result.exit_code {
+        .Some(value) => bsqlite.OwnedVal.Int(value),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let updated = db.exec_params(
+        "UPDATE codemode_bash_output SET state=?,exit_code=?,total_bytes=?,ended_ms=max(started_ms,?),truncated=max(truncated,?)
+         WHERE id=? AND state='writing'",
+        [
+            bsqlite.OwnedVal.text(host_blood.toolkits.workspace.Status.key(result.status)), exit,
+            bsqlite.OwnedVal.Int(count.to_i64()),
+            bsqlite.OwnedVal.Int(std.time.wall_ns() / 1_000_000i64),
+            bsqlite.OwnedVal.Int(if trim_tail || result.capture_failed || result.status is .Interrupted { 1 } else { 0 }),
+            bsqlite.OwnedVal.text(w.id),
+        ],
+    ) catch {
+        _ => {
+            let _ = try db.exec("ROLLBACK")
+            fail .Unavailable
+        },
+    }
+    if updated != 1i64 {
+        let _ = try db.exec("ROLLBACK")
+        fail .Conflict
+    }
+    let _ = db.exec("COMMIT") catch {
+        _ => {
+            let _ = try db.exec("ROLLBACK")
+            fail .Unavailable
+        },
+    }
 }
 
 priv struct RetiredBashSpool {
@@ -336,32 +444,8 @@ priv fn writing_bash_spool(mut db: bsqlite.Database, root: str, id: str, access:
 pub layer BashOutputStore.Sqlite(path: str, root: str): BashOutputStore needs {
     std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc,
 } {
-    fn begin(owner: BashOutputOwner, command: str) -> str fails { BashOutputError } {
+    fn begin(owner: BashOutputOwner, command: str) -> BashOutputWriter fails { BashOutputError } {
         begin_bash_output(path, root, owner, command)?
-    }
-
-    fn append(id: str, bytes: [u8]) -> () fails { BashOutputError } {
-        if !valid_bash_output_id(id) { fail .Invalid }
-        let db = host_blood.missions.integration.open_delivery(path, true) catch { _ => fail .Unavailable }
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec("BEGIN IMMEDIATE") catch { _ => fail .Unavailable }
-        let (fd, count) = writing_bash_spool(mut db, root, id, .Write)?
-        defer std.sys.Fs.close_quiet(move fd)
-        let take = std.num.min(bytes.len(), BASH_OUTPUT_CAP - count)
-        let written = 0u64
-        while written < take {
-            let chunk = std.num.min(take - written, 65_536u64)
-            let n = std.os.Fd.pwrite(fd, bytes[written..written+chunk], count+written) catch { _ => fail .Unavailable }
-            if n == 0u64 { fail .Unavailable }
-            written += n
-        }
-        std.os.ftruncate(mut fd, count+take) catch { _ => fail .Unavailable }
-        std.os.sync(fd) catch { _ => fail .Unavailable }
-        let _ = db.exec_params(
-            "UPDATE codemode_bash_output SET total_bytes=?,truncated=max(truncated,?) WHERE id=? AND state='writing'",
-            [bsqlite.OwnedVal.Int((count+take).to_i64()), bsqlite.OwnedVal.Int(if take < bytes.len() { 1 } else { 0 }), bsqlite.OwnedVal.text(id)],
-        ) catch { _ => fail .Unavailable }
-        let _ = db.exec("COMMIT") catch { _ => fail .Unavailable }
     }
 
     fn finish(id: str, result: BashOutputEnd) -> () fails { BashOutputError } {
@@ -607,6 +691,53 @@ priv fn reap_unowned_bash_leaf(
 /// Rust settles a spool with owner-read access on the pinned descriptor.
 priv fn bash_seal_spool(fd: std.os.Fd) -> () needs { std.os.Libc } fails { BashOutputError } {
     std.os.fchmod(fd.borrow().raw_fd(), 0o400u32) catch { _ => fail .Unavailable }
+}
+
+/// Acquire a writer lease on the descriptor that owns the spool.
+priv fn bash_lock_spool_writer(fd: std.os.Fd) -> () needs { std.os.Libc } fails { BashOutputError } {
+    std.os.flock(fd, .ExclusiveNonBlocking) catch { _ => fail .Unavailable }
+}
+
+priv fn bash_unlock_spool(fd: std.os.Fd) -> () needs { std.os.Libc } {
+    std.os.flock(fd, .Unlock) catch { _ => () }
+}
+
+priv fn bash_identity_eq(expected: [u8], actual: std.bytes.Bytes) -> bool {
+    if expected.len() != actual.len() { return false }
+    for index in 0..expected.len() {
+        if actual.view_of()[index] != expected[index] { return false }
+    }
+    true
+}
+
+priv fn bash_verify_writer_fd(
+    fd: std.os.Fd, expected: [u8], count: u64, allow_sealed: bool,
+) -> () needs { std.os.Libc } fails { BashOutputError } {
+    let stat = std.os.Fd.fstat(fd) catch { _ => fail .Unavailable }
+    let size = std.sys.stat_size(stat)
+    let mode = std.sys.stat_mode(stat)
+    let permissions = mode & 0o777u16
+    let writable = (permissions & 0o200u16) != 0u16
+    let sealed = allow_sealed && permissions == 0o400u16 && size == count.to_i64()
+    if std.sys.stat_meta(stat).kind != .File || std.sys.stat_nlink(stat) != 1u64
+        || (mode & 0o077u16) != 0u16 || size < 0i64 || size.to_u64() < count
+        || (!writable && !sealed) {
+        fail .Refused
+    }
+    let actual = bash_spool_identity(fd, stat)?
+    if !bash_identity_eq(expected, actual) { fail .Refused }
+}
+
+/// Truncate through a duplicate of the pinned descriptor so read-only writer
+/// borrows can still trim the committed prefix.
+priv fn bash_truncate_spool(fd: std.os.Fd, len: u64) -> () needs {
+    std.sys.Fs, std.os.Libc,
+} fails { BashOutputError } {
+    let raw = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
+    let duplicate = std.os.Libc.fcntl(raw, LINUX_F_DUPFD_CLOEXEC, 0) catch { _ => fail .Unavailable }
+    let copy = std.os.from_raw(duplicate)
+    defer std.sys.Fs.close_quiet(move copy)
+    std.os.ftruncate(mut copy, len) catch { _ => fail .Unavailable }
 }
 
 /// Earlier settlements left private spools writable. Seal them through the

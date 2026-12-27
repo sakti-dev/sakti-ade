@@ -28,6 +28,14 @@ pub struct BashOutputEnd {
     pub capture_failed: bool = false,
 }
 
+/// The live Bash writer descriptor and its exclusive spool lease. Close or
+/// settlement releases the lease; the descriptor stays pinned across chunks.
+pub struct BashOutputWriter {
+    priv id: str,
+    priv path: str,
+    priv fd: std.os.Fd,
+}
+
 pub struct SavedBashOutput {
     pub cwd: str,
     pub command: str,
@@ -39,8 +47,7 @@ pub struct SavedBashOutput {
 /// This is the Host-side spool seam. The runtime supplies a fresh owner proof
 /// for an output replay and validates the returned bytes before presentation.
 pub service BashOutputStore {
-    fn begin(owner: BashOutputOwner, command: str) -> str fails { BashOutputError }
-    fn append(id: str, bytes: [u8]) -> () fails { BashOutputError }
+    fn begin(owner: BashOutputOwner, command: str) -> BashOutputWriter fails { BashOutputError }
     fn finish(id: str, result: BashOutputEnd) -> () fails { BashOutputError }
     fn describe(call: host_blood.toolkits.workspace.SavedBashCall, mount: host_blood.toolkits.workspace.Mount, id: str) -> SavedBashOutput fails { BashOutputError }
     fn read(owner: BashOutputOwner, id: str) -> Vec<u8> fails { BashOutputError }

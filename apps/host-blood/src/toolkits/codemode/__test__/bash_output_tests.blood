@@ -58,9 +58,11 @@ priv fn bo_seed_completed(
     path: str, root: str, ordinal: u64, script: str, text: str,
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } fails { BashOutputError } {
     provide { BashOutputStore.Sqlite(path, root) } {
-        let id = BashOutputStore.begin(bo_owner(ordinal, script), "printf fixture")?
-        BashOutputStore.append(id.clone(), std.bytes.of_str(text).view_of())?
-        BashOutputStore.finish(id.clone(), BashOutputEnd { status: .Completed, exit_code: .Some(0) })?
+        let writer = BashOutputStore.begin(bo_owner(ordinal, script), "printf fixture")?
+        defer BashOutputWriter.close(move writer)
+        let id = BashOutputWriter.id(writer)
+        BashOutputWriter.append(writer, std.bytes.of_str(text).view_of())?
+        BashOutputWriter.finish(writer, BashOutputEnd { status: .Completed, exit_code: .Some(0) })?
         id
     }
 }
@@ -116,10 +118,12 @@ test "saved Bash output survives reopening and refuses a different Worktree iden
             cwd_path: std.bytes.of_str("/disposable-worktree"), root_identity: [1u8], cwd_identity: [1u8],
         }
         let id = provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
-            let id = BashOutputStore.begin(owner.clone(), "printf fixture")?
-            BashOutputStore.append(id.clone(), std.bytes.of_str("first ").view_of())?
-            BashOutputStore.append(id.clone(), std.bytes.of_str("second").view_of())?
-            BashOutputStore.finish(id.clone(), BashOutputEnd { status: .Completed, exit_code: .Some(0) })?
+            let writer = BashOutputStore.begin(owner.clone(), "printf fixture")?
+            defer BashOutputWriter.close(move writer)
+            let id = BashOutputWriter.id(writer)
+            BashOutputWriter.append(writer, std.bytes.of_str("first ").view_of())?
+            BashOutputWriter.append(writer, std.bytes.of_str("second").view_of())?
+            BashOutputWriter.finish(writer, BashOutputEnd { status: .Completed, exit_code: .Some(0) })?
             id
         }
         provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
@@ -130,8 +134,13 @@ test "saved Bash output survives reopening and refuses a different Worktree iden
             assert (try BashOutputStore.read(foreign, id.clone())) is .Err(.NotFound)
             let pending = owner.clone()
             pending.ordinal = 2u64
-            let interrupted = BashOutputStore.begin(pending, "printf partial")?
-            BashOutputStore.append(interrupted.clone(), std.bytes.of_str("partial").view_of())?
+            let interrupted = {
+                let writer = BashOutputStore.begin(pending, "printf partial")?
+                defer BashOutputWriter.close(move writer)
+                let pending_id = BashOutputWriter.id(writer)
+                BashOutputWriter.append(writer, std.bytes.of_str("partial").view_of())?
+                pending_id
+            }
             BashOutputStore.recover()?
             let partial = BashOutputStore.read(owner.clone(), interrupted)?
             assert std.text.from_utf8(partial)? == "partial"
@@ -220,16 +229,28 @@ test "Bash output eviction preserves committed spools on rollback and reaps afte
 
         bo_exec(path.clone(), "CREATE TRIGGER bo_block_delete BEFORE DELETE ON codemode_bash_output BEGIN SELECT RAISE(ABORT, 'blocked'); END;")?
 
-        let duplicate = provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
-            try BashOutputStore.begin(bo_owner(1u64, "script"), "printf duplicate")
+        provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
+            match try BashOutputStore.begin(bo_owner(1u64, "script"), "printf duplicate") {
+                .Err(.Conflict) => (),
+                .Err(_) => assert false,
+                .Ok(writer) => {
+                    BashOutputWriter.close(move writer)
+                    assert false
+                },
+            }
         }
-        assert duplicate is .Err(.Conflict)
         assert bo_count_spools(root.clone())? == 32u64
 
-        let blocked = provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
-            try BashOutputStore.begin(bo_owner(33u64, "script"), "printf blocked")
+        provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
+            match try BashOutputStore.begin(bo_owner(33u64, "script"), "printf blocked") {
+                .Err(.Unavailable) => (),
+                .Err(_) => assert false,
+                .Ok(writer) => {
+                    BashOutputWriter.close(move writer)
+                    assert false
+                },
+            }
         }
-        assert blocked is .Err(.Unavailable)
         assert bo_count_spools(root.clone())? == 32u64
         provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
             let body = BashOutputStore.read(bo_owner(1u64, "script"), first.clone())?
@@ -246,10 +267,12 @@ test "Bash output eviction preserves committed spools on rollback and reaps afte
         }
 
         let id = provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
-            let id = BashOutputStore.begin(bo_owner(33u64, "script"), "printf new")?
-            BashOutputStore.append(id.clone(), std.bytes.of_str("new").view_of())?
-            BashOutputStore.finish(id.clone(), BashOutputEnd { status: .Completed, exit_code: .Some(0) })?
-            id
+            let writer = BashOutputStore.begin(bo_owner(33u64, "script"), "printf new")?
+            defer BashOutputWriter.close(move writer)
+            let new_id = BashOutputWriter.id(writer)
+            BashOutputWriter.append(writer, std.bytes.of_str("new").view_of())?
+            BashOutputWriter.finish(writer, BashOutputEnd { status: .Completed, exit_code: .Some(0) })?
+            new_id
         }
         assert !(std.sys.Fs.exists(bo_spool(root.clone(), retired.clone()))?)
         assert bo_count_spools(root.clone())? == 32u64
@@ -257,8 +280,14 @@ test "Bash output eviction preserves committed spools on rollback and reaps afte
             let body = BashOutputStore.read(bo_owner(33u64, "script"), id.clone())?
             assert std.text.from_utf8(body)? == "new"
             assert (try BashOutputStore.read(bo_owner(33u64, "script"), retired.clone())) is .Err(.NotFound)
-            let replay = try BashOutputStore.begin(bo_owner(33u64, "script"), "printf replay")
-            assert replay is .Err(.Conflict)
+            match try BashOutputStore.begin(bo_owner(33u64, "script"), "printf replay") {
+                .Err(.Conflict) => (),
+                .Err(_) => assert false,
+                .Ok(writer) => {
+                    BashOutputWriter.close(move writer)
+                    assert false
+                },
+            }
         }
         assert bo_count_spools(root.clone())? == 32u64
     }
@@ -277,9 +306,11 @@ test "Bash output recovery trims interrupted writers and reaps replaced or orpha
         let linked = bo_seed_completed(path.clone(), root.clone(), 3u64, "script", "linked")?
         let missing = bo_seed_completed(path.clone(), root.clone(), 4u64, "script", "missing")?
         let writing = provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
-            let id = BashOutputStore.begin(bo_owner(5u64, "script"), "printf partial")?
-            BashOutputStore.append(id.clone(), std.bytes.of_str("partial").view_of())?
-            id
+            let writer = BashOutputStore.begin(bo_owner(5u64, "script"), "printf partial")?
+            defer BashOutputWriter.close(move writer)
+            let writing_id = BashOutputWriter.id(writer)
+            BashOutputWriter.append(writer, std.bytes.of_str("partial").view_of())?
+            writing_id
         }
         let tail = std.os.open(bo_spool(root.clone(), writing.clone()), std.os.O_RDWR | std.os.O_APPEND | std.os.O_CLOEXEC, 0u32) catch { _ => assert false }
         std.os.write_all(tail, std.bytes.of_str("tail").view_of()) catch { _ => assert false }
@@ -342,25 +373,20 @@ test "Bash output settlement seals the pinned spool and retries after publicatio
         let path = std.path.join(root.clone(), "host.sqlite3")
         std.sys.write_text(path.clone(), "")?
         bo_exec(path.clone(), BO_TEST_SCHEMA)?
-        let id = provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
-            let id = BashOutputStore.begin(bo_owner(1u64, "script"), "printf sealed")?
-            BashOutputStore.append(id.clone(), std.bytes.of_str("sealed retry").view_of())?
-            id
-        }
-        bo_exec(
-            path.clone(),
-            "CREATE TRIGGER bo_block_settle BEFORE UPDATE ON codemode_bash_output BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
-        )?
-        let failed = provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
-            try BashOutputStore.finish(id.clone(), BashOutputEnd { status: .Completed, exit_code: .Some(7) })
-        }
-        assert failed is .Err(.Unavailable)
-        assert bo_spool_mode(root.clone(), id.clone()) == 0o400u16
         provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
+            let writer = BashOutputStore.begin(bo_owner(1u64, "script"), "printf sealed")?
+            defer BashOutputWriter.close(move writer)
+            let id = BashOutputWriter.id(writer)
+            BashOutputWriter.append(writer, std.bytes.of_str("sealed retry").view_of())?
+            bo_exec(
+                path.clone(),
+                "CREATE TRIGGER bo_block_settle BEFORE UPDATE ON codemode_bash_output BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )?
+            let failed = try BashOutputWriter.finish(writer, BashOutputEnd { status: .Completed, exit_code: .Some(7) })
+            assert failed is .Err(.Unavailable)
+            assert bo_spool_mode(root.clone(), id.clone()) == 0o400u16
             assert (try BashOutputStore.read(bo_owner(1u64, "script"), id.clone())) is .Err(.NotFound)
-        }
-        bo_exec(path.clone(), "DROP TRIGGER bo_block_settle")?
-        provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
+            bo_exec(path.clone(), "DROP TRIGGER bo_block_settle")?
             BashOutputStore.finish(id.clone(), BashOutputEnd { status: .Completed, exit_code: .Some(7) })?
             let body = BashOutputStore.read(bo_owner(1u64, "script"), id.clone())?
             assert std.text.from_utf8(body)? == "sealed retry"
@@ -372,8 +398,8 @@ test "Bash output settlement seals the pinned spool and retries after publicatio
             )?
             assert described.status == "completed"
             assert described.exit_code == .Some(7)
+            assert bo_spool_mode(root.clone(), id.clone()) == 0o400u16
         }
-        assert bo_spool_mode(root.clone(), id.clone()) == 0o400u16
     }
 }
 
@@ -385,22 +411,19 @@ test "Bash output interrupted recovery retries a sealed writing spool" {
         let path = std.path.join(root.clone(), "host.sqlite3")
         std.sys.write_text(path.clone(), "")?
         bo_exec(path.clone(), BO_TEST_SCHEMA)?
-        let id = provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
-            let id = BashOutputStore.begin(bo_owner(1u64, "script"), "printf recover")?
-            BashOutputStore.append(id.clone(), std.bytes.of_str("recover sealed").view_of())?
-            id
-        }
-        bo_exec(
-            path.clone(),
-            "CREATE TRIGGER bo_block_settle BEFORE UPDATE ON codemode_bash_output BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
-        )?
-        let failed = provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
-            try BashOutputStore.finish(id.clone(), BashOutputEnd { status: .Completed, exit_code: .Some(0) })
-        }
-        assert failed is .Err(.Unavailable)
-        assert bo_spool_mode(root.clone(), id.clone()) == 0o400u16
-        bo_exec(path.clone(), "DROP TRIGGER bo_block_settle")?
         provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
+            let writer = BashOutputStore.begin(bo_owner(1u64, "script"), "printf recover")?
+            defer BashOutputWriter.close(move writer)
+            let id = BashOutputWriter.id(writer)
+            BashOutputWriter.append(writer, std.bytes.of_str("recover sealed").view_of())?
+            bo_exec(
+                path.clone(),
+                "CREATE TRIGGER bo_block_settle BEFORE UPDATE ON codemode_bash_output BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )?
+            let failed = try BashOutputWriter.finish(writer, BashOutputEnd { status: .Completed, exit_code: .Some(0) })
+            assert failed is .Err(.Unavailable)
+            assert bo_spool_mode(root.clone(), id.clone()) == 0o400u16
+            bo_exec(path.clone(), "DROP TRIGGER bo_block_settle")?
             BashOutputStore.recover()?
             let body = BashOutputStore.read(bo_owner(1u64, "script"), id.clone())?
             assert std.text.from_utf8(body)? == "recover sealed"
@@ -413,8 +436,8 @@ test "Bash output interrupted recovery retries a sealed writing spool" {
             assert described.status == "interrupted"
             assert described.exit_code is .None
             assert described.truncated
+            assert bo_spool_mode(root.clone(), id.clone()) == 0o400u16
         }
-        assert bo_spool_mode(root.clone(), id.clone()) == 0o400u16
     }
 }
 
@@ -461,9 +484,11 @@ test "Bash output recovery preserves a replaced private spool leaf" {
         std.sys.write_text(path.clone(), "")?
         bo_exec(path.clone(), BO_TEST_SCHEMA)?
         let id = provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
-            let id = BashOutputStore.begin(bo_owner(3u64, "script"), "printf replacement")?
-            BashOutputStore.append(id.clone(), std.bytes.of_str("old").view_of())?
-            id
+            let writer = BashOutputStore.begin(bo_owner(3u64, "script"), "printf replacement")?
+            defer BashOutputWriter.close(move writer)
+            let replaced_id = BashOutputWriter.id(writer)
+            BashOutputWriter.append(writer, std.bytes.of_str("old").view_of())?
+            replaced_id
         }
         let spool = bo_spool(root.clone(), id.clone())
         std.os.unlink(spool.clone())?
@@ -474,5 +499,109 @@ test "Bash output recovery preserves a replaced private spool leaf" {
         }
         assert std.sys.Fs.read_text(spool.clone())? == "replacement bytes are kept"
         assert bo_file_mode(spool) == 0o600u16
+    }
+}
+
+test "Bash output live writer lease excludes recovery between chunks" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("sakti-bash-lease-live")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let path = std.path.join(root.clone(), "host.sqlite3")
+        std.sys.write_text(path.clone(), "")?
+        bo_exec(path.clone(), BO_TEST_SCHEMA)?
+        provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
+            let writer = BashOutputStore.begin(bo_owner(1u64, "script"), "printf chunks")?
+            defer BashOutputWriter.close(move writer)
+            let id = BashOutputWriter.id(writer)
+            BashOutputWriter.append(writer, std.bytes.of_str("first ").view_of())?
+            BashOutputStore.recover()?
+            assert (try BashOutputStore.read(bo_owner(1u64, "script"), id.clone())) is .Err(.NotFound)
+            BashOutputWriter.append(writer, std.bytes.of_str("second").view_of())?
+            BashOutputWriter.finish(writer, BashOutputEnd { status: .Completed, exit_code: .Some(0) })?
+            let body = BashOutputStore.read(bo_owner(1u64, "script"), id.clone())?
+            assert std.text.from_utf8(body)? == "first second"
+        }
+    }
+}
+
+test "closing a Bash output writer lease allows recovery to interrupt its prefix" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("sakti-bash-lease-close")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let path = std.path.join(root.clone(), "host.sqlite3")
+        std.sys.write_text(path.clone(), "")?
+        bo_exec(path.clone(), BO_TEST_SCHEMA)?
+        let id = provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
+            let writer = BashOutputStore.begin(bo_owner(1u64, "script"), "printf partial")?
+            let closed_id = BashOutputWriter.id(writer)
+            match try BashOutputWriter.append(writer, std.bytes.of_str("partial prefix").view_of()) {
+                .Ok(_) => { BashOutputWriter.close(move writer) },
+                .Err(_) => {
+                    BashOutputWriter.close(move writer)
+                    assert false
+                },
+            }
+            closed_id
+        }
+        provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
+            BashOutputStore.recover()?
+            let body = BashOutputStore.read(bo_owner(1u64, "script"), id.clone())?
+            assert std.text.from_utf8(body)? == "partial prefix"
+            let described = BashOutputStore.describe(
+                host_blood.toolkits.workspace.SavedBashCall {
+                    scope: .Worker, conversation_id: "mission", turn_id: "turn", script_id: "script", ordinal: 1u64,
+                },
+                bo_mount(), id.clone(),
+            )?
+            assert described.status == "interrupted"
+            assert described.exit_code is .None
+            assert described.truncated
+        }
+        assert bo_spool_mode(root.clone(), id) == 0o400u16
+    }
+}
+
+test "Bash output eviction skips a leased spool without waiting on its lock" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("sakti-bash-evict-lease")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let path = std.path.join(root.clone(), "host.sqlite3")
+        std.sys.write_text(path.clone(), "")?
+        bo_exec(path.clone(), BO_TEST_SCHEMA)?
+        let _ = bo_seed_completed(path.clone(), root.clone(), 1u64, "script", "locked")?
+        loop (ordinal: u64 = 2u64) {
+            if ordinal > 32u64 { break }
+            let _ = bo_seed_completed(path.clone(), root.clone(), ordinal, "script", "body")?
+            continue(ordinal + 1u64)
+        }
+        let oldest = {
+            let db = bsqlite.Database.open_rw(path.clone())?
+            defer bsqlite.Database.close(move db)
+            let rows = db.query("SELECT id FROM codemode_bash_output WHERE state!='writing' ORDER BY ended_ms, id LIMIT 1")?
+            let oldest_cell = rows.cell(0, 0) ?? assert false
+            (oldest_cell.as_str() ?? assert false).clone()
+        }
+        let lease = std.os.open(bo_spool(root.clone(), oldest.clone()), std.os.O_RDONLY | std.os.O_CLOEXEC, 0u32) catch { _ => assert false }
+        defer std.sys.Fs.close_quiet(move lease)
+        std.os.flock(lease, .SharedNonBlocking) catch { _ => assert false }
+        let new_id = provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
+            let writer = BashOutputStore.begin(bo_owner(33u64, "script"), "printf new")?
+            defer BashOutputWriter.close(move writer)
+            let new_id = BashOutputWriter.id(writer)
+            BashOutputWriter.append(writer, std.bytes.of_str("new").view_of())?
+            BashOutputWriter.finish(writer, BashOutputEnd { status: .Completed, exit_code: .Some(0) })?
+            new_id
+        }
+        assert bo_count_spools(root.clone())? == 32u64
+        std.os.flock(lease, .Unlock) catch { _ => assert false }
+        provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
+            let locked = BashOutputStore.read(bo_owner(1u64, "script"), oldest.clone())?
+            assert std.text.from_utf8(locked)? == "locked"
+            let fresh = BashOutputStore.read(bo_owner(33u64, "script"), new_id.clone())?
+            assert std.text.from_utf8(fresh)? == "new"
+        }
     }
 }

@@ -35,6 +35,9 @@ large JSON responses in Blood. A large fixed array literal can make
 native code generation dominate the run.
 
 Reuse the checkout or the same disposable package path across rebuilds.
+Copy the Psychoscript helper as a regular file into a disposable package,
+or place its symlink there after Blood checks and builds. Remove that
+symlink before rebuilding at the same path.
 Give each Host run fresh data and Git checkouts inside its fixture. In
 Blood 0.0.23, compare `du -sh ~/.cache/blood/v1/ws ~/.cache/blood/objs`
 with `blood cache prune --max-gb 3 --dry-run` when diagnosing space

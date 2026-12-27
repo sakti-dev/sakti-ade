@@ -8,6 +8,21 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- Bash capture keeps the spool descriptor and exclusive lease through
+  settlement. Recovery skips a live writer and reconciles the committed
+  prefix after close. A settlement failure leaves the sealed spool
+  available for explicit retry without replacing the original process
+  outcome with an interrupted receipt. Direct stdout read failure coverage
+  stays open.
+- Build Leader discovery exposes the schema and summary for
+  `orchestration.status`, `worker.message`, and `work_slice.manage`
+  under the live grant. Other role declarations remain open.
+- The isolated package check, 15 focused tests, and shared library build
+  passed for both changes. The disposable fake ACP Iroh fixtures
+  `plan_to_delivery.py --toolkits` and `--leader-takeover` passed on
+  the final build. The initial Toolkit run stopped on a completed Leader
+  turn with `store_unavailable` after exercising the Bash spool.
+
 - Workspace scans normalize dot components and repeated or trailing
   separators in granted relative paths. Parent traversal, `.git` and
   absolute paths remain refused. The isolated package check, build, and
