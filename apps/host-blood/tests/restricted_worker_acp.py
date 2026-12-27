@@ -94,7 +94,7 @@ def check_scan(transport, project, project_name=None):
     )
     assert json.loads(call_code(transport, code)) is True
     if project_name is not None:
-        args = json.dumps({"project": project_name, "path": "README.md", "format": "raw"})
+        args = json.dumps({"project": project_name, "path": "./README.md/", "format": "raw"})
         page = json.loads(call_code(transport, "return await read(" + args + ");"))
         assert page["content"], page
 

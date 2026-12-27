@@ -82,8 +82,8 @@ pub struct ValidatedCall {
 priv fn scan_request_valid(
     path: str,
 ) -> bool {
-    if path == "." || path.is_empty() { return true }
-    host_blood.toolkits.workspace.relative_path(path).is_some()
+    path.len() <= host_blood.toolkits.workspace.MAX_PATH_BYTES
+        && host_blood.toolkits.workspace.scan_relative_path(path).is_some()
 }
 
 /// Classify, prove, decide, recheck the Worker workspace scope, then invoke.
@@ -234,7 +234,9 @@ pub fn validate_guarded_call(
                 || input.format.is_some() && input.format != .Some("raw") && input.format != .Some("anchored") {
                 return .Err("invalid_request")
             }
-            let path = host_blood.toolkits.workspace.relative_path(input.path.clone()) ?? return .Err("invalid_request")
+            if input.path.len() > host_blood.toolkits.workspace.MAX_PATH_BYTES { return .Err("invalid_request") }
+            let path = host_blood.toolkits.workspace.scan_relative_path(input.path.clone()) ?? return .Err("invalid_request")
+            if path.is_empty() { return .Err("invalid_request") }
             host_blood.toolkits.workspace.validate_workspace_project(run.project_id.clone(), input.project.clone()) catch {
                 error => return .Err(host_blood.toolkits.workspace.Error.code(error)),
             }

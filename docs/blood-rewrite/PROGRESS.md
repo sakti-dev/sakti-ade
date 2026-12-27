@@ -8,6 +8,13 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- Workspace scans normalize dot components and repeated or trailing
+  separators in granted relative paths. Parent traversal, `.git` and
+  absolute paths remain refused. The isolated package check, build, and
+  all 24 scan and permission tests passed. Iroh `--restricted-single`
+  verified a named Project read using `./README.md/` through the Restricted
+  admission path and passed the existing crash and consent scenarios.
+
 - Completed Leader CodeDB queries the saved Project snapshot. The package
   check, six focused Leader tests and library build passed. Iroh
   `plan_to_delivery.py --toolkits` passed with and without the pinned

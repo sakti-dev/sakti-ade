@@ -581,17 +581,11 @@ priv fn ps_same_checkout(tree: ViewRoot, git: PsGit, before: PsStamp) -> bool ne
 // ---------------------------------------------------------------------------------------------
 
 priv fn ps_request_path(raw: str) -> str fails { Error } {
-    if raw == "." || raw.is_empty() { return "" }
-    if raw.len() > PS_PATH_LIMIT || std.path.is_abs(raw.clone()) || raw.contains("\0") {
-        fail .InvalidPath
+    if raw.len() > PS_PATH_LIMIT { fail .InvalidPath }
+    match scan_relative_path(raw) {
+        .Some(value) => value,
+        .None => fail .InvalidPath,
     }
-    let parts: Vec<str> = []
-    for part in raw.split("/") {
-        if part.is_empty() || part == "." { continue }
-        if part == ".." || part == ".git" { fail .InvalidPath }
-        parts.push(part.clone())
-    }
-    std.text.join(parts, "/")
 }
 
 priv fn ps_valid_tree_path(path: str) -> bool {

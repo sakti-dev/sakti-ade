@@ -453,3 +453,58 @@ test "pinned scan grep budget and UTF-8 clipping match the live scan" {
         }
     }
 }
+
+test "pinned scan normalized spellings address the same committed target" {
+    provide { std.os.Libc, std.sys.Host } {
+        let tmp: std.test.TempDir = std.test.TempDir.with_prefix("sakti-pinned-scan-normalize")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        let base = pn_setup_repo(repo.clone())?
+        let root = std.path.resolve(repo.clone())?
+        let common = std.path.resolve(std.path.join(root.clone(), ".git"))?
+        let view = ViewRoot {
+            root: root.clone(),
+            common_dir: common.clone(),
+            base_commit: .None,
+            commit: .Some(base.clone()),
+        }
+
+        let read = pinned_scan_read(view, "./notes.txt//", .None, .None)?
+        assert read.content is .Some("old needle")
+
+        let src = pinned_scan_ls(view, "./src//", .None)?
+        assert src.entries.len() == 2u64
+        assert src.entries[0u64].name == "deep"
+        assert src.entries[0u64].kind == "dir"
+        assert src.entries[1u64].name == "main.rs"
+        assert src.entries[1u64].kind == "file"
+
+        let root_ls = pinned_scan_ls(view, "././", .None)?
+        assert root_ls.entries.len() > 0u64
+        assert root_ls.entries[0u64].name == "README.md"
+        assert !pn_has_entry(root_ls.entries.view_of(), ".git")
+
+        let src_rs = pinned_scan_find(view, "./src//", "*.rs", .None)?
+        assert src_rs.files.len() == 2u64
+        assert src_rs.files[0u64] == "deep/more.rs"
+        assert src_rs.files[1u64] == "main.rs"
+
+        let src_hits = pinned_scan_grep(
+            view, "./src//", "needle", .None, false, false, .None, .None,
+        )?
+        assert src_hits.total_shown == 1u64
+        assert src_hits.matches[0u64].path == "deep/more.rs"
+
+        let single_hits = pinned_scan_grep(
+            view, "./src/deep//more.rs/", "needle", .None, false, false, .None, .None,
+        )?
+        assert single_hits.total_shown == 1u64
+        assert single_hits.matches[0u64].path == "more.rs"
+
+        let bad_paths = ["../notes.txt", "src/../notes.txt", "src/.git", ".git/config", "/etc/passwd", "nul\u{0}byte"]
+        for path in bad_paths {
+            let reply: Result<ScanLs, Error> = try pinned_scan_ls(view, path.clone(), .None)
+            assert reply is .Err(.InvalidPath)
+        }
+    }
+}

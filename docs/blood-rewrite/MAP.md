@@ -161,7 +161,9 @@ Scope follow-ups to the exact remaining operation, role, or failure case.
     search limits are exhausted.
     Worker scan covers Full Access and Restricted modes, including exact
     registered Project names and foreign-selector refusal over Iroh.
-    Compare remaining Rust path rules, argument defaults and regex engine
+    Live and pinned scans normalize ordinary relative spellings. Restricted
+    Worker reads using a normalized spelling passed over Iroh. Compare
+    remaining Rust path rules, argument defaults and regex engine
     ceilings. Live and pinned grep share serialized-row budgets and UTF-8
     clipping. Iroh covers verbose comments with case-insensitive matching
     for Worker and Verify, and focused tests cover Unicode and repeats.

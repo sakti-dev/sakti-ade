@@ -763,3 +763,162 @@ test "scan: grep match budget counts exact serialized row bytes with context" {
         }
     }
 }
+
+test "scan: normalized scan spellings keep the same target and result paths" {
+    provide { std.os.Libc, std.sys.Host } {
+        let dir: std.test.TempDir = std.test.TempDir.with_prefix("sakti-scan-normalize")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let a = std.path.join(root.clone(), "a")
+        let b = std.path.join(root.clone(), "b")
+        let outside = std.path.join(root.clone(), "outside")
+        std.sys.Fs.make_dir_all(std.path.join(a.clone(), "src"))?
+        std.sys.Fs.make_dir_all(b.clone())?
+        std.sys.Fs.make_dir_all(outside.clone())?
+        sc_write(a.clone(), "src/good.rs", "needle frozen\n")?
+        sc_write(a.clone(), "notes.txt", "needle note\n")?
+        sc_binary(a.clone(), "image.png")?
+        sc_write(outside.clone(), "secret.txt", "needle outside\n")?
+        std.os.symlink(
+            std.path.join(outside.clone(), "secret.txt"),
+            std.path.join(a.clone(), "escape.txt"),
+        )?
+
+        assert scan_relative_path("./src//good.rs/") is .Some("src/good.rs")
+        assert scan_relative_path("./.") is .Some("")
+        let refused = ["..", "../x", "src/../x", "src/.git/config", ".git", "/etc/passwd", "nul\u{0}byte"]
+        for path in refused {
+            assert scan_relative_path(path) is .None
+        }
+
+        let scan_scope = sc_scope(SC_ATTEMPT)
+        let spellings = ["./src/good.rs", "src//good.rs", "src/./good.rs", "src/good.rs/"]
+        for spelling in spellings {
+            let reply = provide {
+                Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+            } {
+                try Scan.read(scan_scope.clone(), SC_PROJECT_A, spelling, .None, .None)
+            }
+            match reply {
+                .Ok(result) => {
+                    assert result.content is .Some("needle frozen")
+                    assert result.total_lines is .Some(1u64)
+                }
+                .Err(_) => assert false,
+            }
+        }
+        let binary = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.read(scan_scope.clone(), SC_PROJECT_A, "./image.png/", .None, .None)
+        }
+        match binary {
+            .Ok(result) => {
+                assert result.binary is .Some(true)
+                assert result.mime_hint is .Some("image/png")
+            }
+            .Err(_) => assert false,
+        }
+
+        let listed = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.ls(scan_scope.clone(), SC_PROJECT_A, "./src//", .None)
+        }
+        match listed {
+            .Ok(result) => {
+                assert result.entries.len() == 1u64
+                assert result.entries[0u64].name == "good.rs"
+                assert result.entries[0u64].kind == "file"
+            }
+            .Err(_) => assert false,
+        }
+        let root_entries = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.ls(scan_scope.clone(), SC_PROJECT_A, "././", .None)
+        }
+        match root_entries {
+            .Ok(result) => {
+                let has_src = false
+                for entry in result.entries.view_of() {
+                    if entry.name == "src" { has_src = true }
+                }
+                assert has_src
+            }
+            .Err(_) => assert false,
+        }
+
+        let src_found = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.find(scan_scope.clone(), SC_PROJECT_A, "./src//", "**/*.rs", .None)
+        }
+        match src_found {
+            .Ok(result) => {
+                assert result.files.len() == 1u64
+                assert result.files[0u64] == "good.rs"
+            }
+            .Err(_) => assert false,
+        }
+        let root_found = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.find(scan_scope.clone(), SC_PROJECT_A, "././", "**/*.rs", .None)
+        }
+        match root_found {
+            .Ok(result) => {
+                assert result.files.len() == 1u64
+                assert result.files[0u64] == "src/good.rs"
+            }
+            .Err(_) => assert false,
+        }
+
+        let src_hits = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.grep(
+                scan_scope.clone(), SC_PROJECT_A, "./src//", "needle", .None,
+                false, false, .None, .None,
+            )
+        }
+        match src_hits {
+            .Ok(result) => {
+                assert result.total_shown == 1u64
+                assert result.matches[0u64].path == "good.rs"
+            }
+            .Err(_) => assert false,
+        }
+        let single_hits = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.grep(
+                scan_scope.clone(), SC_PROJECT_A, "./notes.txt/", "needle", .None,
+                false, false, .None, .None,
+            )
+        }
+        match single_hits {
+            .Ok(result) => {
+                assert result.total_shown == 1u64
+                assert result.matches[0u64].path == "notes.txt"
+            }
+            .Err(_) => assert false,
+        }
+
+        let bad_paths = ["../outside", "src/../src", "src/.git", ".git", "/etc/passwd"]
+        for path in bad_paths {
+            let reply: Result<ScanLs, Error> = provide {
+                Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+            } {
+                try Scan.ls(scan_scope.clone(), SC_PROJECT_A, path, .None)
+            }
+            assert reply is .Err(.InvalidPath)
+        }
+        let escape: Result<ScanRead, Error> = provide {
+            Access.Two(scan_scope.clone(), a.clone(), b.clone()), Scan.Host,
+        } {
+            try Scan.read(scan_scope.clone(), SC_PROJECT_A, "./escape.txt", .None, .None)
+        }
+        assert escape is .Err(.InvalidPath)
+    }
+}

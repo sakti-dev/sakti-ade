@@ -404,8 +404,12 @@ pub layer Scan.Host: Scan needs { Access, std.sys.Fs } {
             .None => "",
         }
         let rows: Vec<ScanRow> = if single {
+            let normalized: str = match scan_relative_path(path) {
+                .Some(value) => value,
+                .None => path.clone(),
+            }
             [ScanRow {
-                name: scan_basename(path.clone()),
+                name: scan_basename(normalized),
                 kind: "file",
                 size: .None,
             }]
@@ -515,16 +519,50 @@ pub layer Scan.Host: Scan needs { Access, std.sys.Fs } {
     }
 }
 
-/// Resolve a read/scan spelling against the active grant. The scan tools accept
-/// `.` for the granted worktree root; every other spelling keeps the shared
-/// strict `relative_path` rule.
+/// Normalize an ordinary relative scan spelling the way Rust `paths::relative`
+/// does: repeated separators and `.` components fold away, while parent
+/// traversal, `.git`, absolute paths and NUL bytes stay refused. An empty
+/// answer names the granted worktree root.
+pub fn scan_relative_path(raw: str) -> Option<str> {
+    if std.path.is_abs(raw) || raw.contains("\0") {
+        return .None
+    }
+    let parts: Vec<str> = []
+    for part in raw.split("/") {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." || part == ".git" {
+            return .None
+        }
+        parts.push(part.clone())
+    }
+    if parts.is_empty() {
+        return .Some("")
+    }
+    .Some(std.text.join(parts, "/"))
+}
+
+/// Resolve a read/scan spelling against the active grant. Rust `relative`
+/// folds `.` components and repeated or trailing separators, so those scan
+/// spellings name the same target through the shared mount containment and
+/// link policy.
 priv fn scan_target(mount: Mount, raw: str) -> Target needs { std.sys.Fs } fails { Error } {
-    if raw == "." || raw.is_empty() {
+    if raw.len() > MAX_PATH_BYTES {
+        fail .InvalidPath
+    }
+    let relative: str = match scan_relative_path(raw) {
+        .Some(value) => value,
+        .None => fail .InvalidPath,
+    }
+    if scan_path_is_root(relative) {
         let root = mount_root(mount)?
         return Target { root: root.clone(), path: root.clone(), relative: "." }
     }
-    resolve_target(mount, raw)?
+    resolve_target(mount, relative)?
 }
+
+priv fn scan_path_is_root(raw: str) -> bool { raw.is_empty() }
 
 priv fn scan_read_bytes(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
     std.sys.Fs.read_regular_bounded_nofollow(path, limit) catch {
@@ -591,7 +629,11 @@ priv fn scan_split_lines(text: str) -> Vec<str> {
 }
 
 priv fn scan_mime_hint(path: str) -> str {
-    match scan_extension(path) {
+    let normalized: str = match scan_relative_path(path) {
+        .Some(value) => value,
+        .None => path.clone(),
+    }
+    match scan_extension(normalized) {
         .None => "application/octet-stream",
         .Some(ext) => {
             if ext == "png" {
