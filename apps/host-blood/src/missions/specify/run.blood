@@ -308,17 +308,13 @@ priv layer SpecifyCancellation: host_blood.toolkits.codemode.Cancellation needs 
     }
 }
 
-priv fn run_agent(job: QueuedJob, turn: TurnRecord, binding: str, context: Option<str>, required: str) -> Terminal needs {
+priv fn run_agent(job: QueuedJob, turn: TurnRecord, binding: str, context: Option<str>, required: str, tools: Vec<str>) -> Terminal needs {
     Store, host_blood.agents.Adapter, host_blood.agents.AcpReply, host_blood.toolkits.codemode.ProviderCodeMode, std.sys.Clock
 } {
     let scope = host_blood.toolkits.codemode.RunScope { mission_id: job.mission_id.clone(), attempt_id: job.turn_id.clone() }
-    let tools: Vec<str> = if context.is_some() { [] } else {
-        ["workspace.read_text", "workspace.search_text", "workspace.write_text", "specify.propose", "read_skill",
-         "workspace.edit_text", "workspace.apply_patch"]
-    }
     let shell_allowed = host_blood.toolkits.codemode.role_shell_allowed(host_blood.toolkits.codemode.ToolkitRole.Specify)
     let grant = host_blood.toolkits.codemode.TurnGrant {
-        scope, tools,
+        scope, tools: tools.clone(),
         timeout_ms: 30_000u64,
         shell_allowed: shell_allowed,
     }
@@ -328,7 +324,7 @@ priv fn run_agent(job: QueuedJob, turn: TurnRecord, binding: str, context: Optio
     }
     let run_id = host_blood.agents.Adapter.start(host_blood.agents.RunRequest {
         request_id: turn.turn_id.clone(), effective_selection: job.selection.clone(),
-        text, history: [], tool_binding: if context.is_some() { .None } else { .Some(binding.clone()) },
+        text, history: [], tool_binding: if context.is_some() || tools.is_empty() { .None } else { .Some(binding.clone()) },
     }) ?? return .Failed { code: "harness_failed" }
     defer { host_blood.agents.Adapter.close(run_id) ?? () }
     let ledger = host_blood.agents.empty_ledger()
@@ -404,29 +400,70 @@ pub fn tick(config: RunConfig, recover: bool) -> i32 needs { std.sys.Env, std.sy
 priv fn run_job(config: RunConfig, job: QueuedJob, turn: TurnRecord) -> Terminal needs {
     Store, Specify, host_blood.projects.Store, host_blood.projects.CheckoutResolver,
     host_blood.projects.onboarding.Review,
-    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc,
 } {
     let context = recovery_context(config.db, job) ?? return .Failed { code: "store_unavailable" }
-    let mount = if context.is_some() { MountConfig { mounts: [] } } else {
-        prepare_mount(config.db, config.data_dir, job.mission_id) ?? return .Failed { code: "harness_failed" }
+    let authority = if context.is_some() { LeaderTurnAuthority.Recovery } else {
+        turn_authority(config.db, job.mission_id, job.turn_id) catch {
+            _ => return .Failed { code: "store_unavailable" },
+        }
     }
+    match authority {
+        .Specify => {
+            let mount = prepare_mount(config.db, config.data_dir, job.mission_id) ?? return .Failed { code: "harness_failed" }
+            let id = std.Uuid.v4() ?? return .Failed { code: "harness_failed" }
+            let projects: Vec<str> = []
+            for grant in mount.mounts.view_of() {
+                let _ = projects.push(grant.project_id.clone())
+            }
+            let required = host_blood.skills.required_prompt(config.db, .Specify, projects.clone()) ?? return .Failed { code: "required_skill_unavailable" }
+            let tools: Vec<str> = ["workspace.read_text", "workspace.search_text", "workspace.write_text", "specify.propose", "read_skill",
+                 "workspace.edit_text", "workspace.apply_patch"]
+            provide {
+                host_blood.agents.Vibe(config.program, ["acp"], config.cwd),
+                TurnAccess(mount), host_blood.toolkits.workspace.Files.Host, SpecifySkillTools(projects),
+                host_blood.skills.Registry.Sqlite(config.db),
+                host_blood.skills.SkillFs.Host,
+                host_blood.skills.PackageSource.Fixture("".clone()),
+                host_blood.skills.SkillInstall.Sqlite(config.db),
+                SpecifyCancellation, host_blood.toolkits.codemode.DurableRuntime(config.helper, config.db, .Specify), host_blood.agents.Granted
+            } {
+                run_agent(job, turn, std.Uuid.text(id), context, required, tools)
+            }
+        },
+        .Live { grant } => run_leader_job(config, job, turn, .Some(grant), .None),
+        .Recovery => run_leader_job(config, job, turn, .None, context),
+        .Inactive => run_leader_job(config, job, turn, .None, .None),
+    }
+}
+
+priv fn run_leader_job(
+    config: RunConfig,
+    job: QueuedJob,
+    turn: TurnRecord,
+    grant: Option<LiveLeaderGrant>,
+    context: Option<str>,
+) -> Terminal needs {
+    Store, host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review,
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc
+} {
     let id = std.Uuid.v4() ?? return .Failed { code: "harness_failed" }
-    let projects: Vec<str> = []
-    for grant in mount.mounts.view_of() {
-        let _ = projects.push(grant.project_id.clone())
-    }
-    let required = if context.is_some() { "".clone() } else {
-        host_blood.skills.required_prompt(config.db, .Specify, projects.clone()) ?? return .Failed { code: "required_skill_unavailable" }
+    let live = grant is .Some(_)
+    let tools: Vec<str> = if live { live_leader_tool_names() } else { [] }
+    let build_id = match grant.clone() {
+        .Some(value) => value.build_id.clone(),
+        .None => "".clone(),
     }
     provide {
         host_blood.agents.Vibe(config.program, ["acp"], config.cwd),
-        TurnAccess(mount), host_blood.toolkits.workspace.Files.Host, SpecifySkillTools(projects),
-        host_blood.skills.Registry.Sqlite(config.db),
-        host_blood.skills.SkillFs.Host,
-        host_blood.skills.PackageSource.Fixture("".clone()),
-        host_blood.skills.SkillInstall.Sqlite(config.db),
+        TurnAccess(MountConfig { mounts: [] }), host_blood.toolkits.workspace.Files.Host,
+        host_blood.workers.WorkerDraftRoot(config.data_dir.clone()),
+        host_blood.workers.Checkpoint.Takeover(config.db.clone(), job.turn_id.clone()),
+        LeaderCoordinationTools(config.db.clone(), job.mission_id.clone(), build_id),
         SpecifyCancellation, host_blood.toolkits.codemode.DurableRuntime(config.helper, config.db, .Specify), host_blood.agents.Granted
     } {
-        run_agent(job, turn, std.Uuid.text(id), context, required)
+        let required: str = ""
+        run_agent(job, turn, std.Uuid.text(id), context, required, tools)
     }
 }

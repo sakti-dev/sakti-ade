@@ -1,0 +1,282 @@
+namespace host_blood
+
+// Focused tests for Explore web fetch: configured helper success, pinned child
+// pass-through, unavailable helper, deadline/cancellation refusal, and overflow
+// publication scoped to the child conversation, attempt, and script.
+
+priv const EW_SCHEMA: str = """
+CREATE TABLE codemode_overflow_artifacts (
+    artifact_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL CHECK(scope IN ('plan','onboarding','specify','worker','verify','subagent')),
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    script_id TEXT,
+    relative_path TEXT NOT NULL,
+    total_bytes INTEGER NOT NULL CHECK(total_bytes >= 0),
+    created_ms INTEGER NOT NULL CHECK(created_ms >= 0)
+) STRICT;
+"""
+
+@derive(std.Json)
+priv struct EwWire {
+    pub url: str,
+    pub final_url: str,
+    pub status: u64,
+    pub content_type: str,
+    pub format: str,
+    pub content: str,
+    pub truncated: bool,
+    pub title: Option<str> = .None,
+    pub overflow_id: Option<str> = .None,
+}
+
+priv fn ew_scope() -> host_blood.toolkits.codemode.RunScope {
+    host_blood.toolkits.codemode.RunScope {
+        mission_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        attempt_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    }
+}
+
+priv layer EwInner: host_blood.toolkits.codemode.ToolDispatcher {
+    fn invoke(
+        _scope: host_blood.toolkits.codemode.RunScope,
+        call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        if call.name == "read" {
+            return host_blood.toolkits.codemode.ToolReply {
+                ok: true, result_json: "{\"content\":\"pinned child read\"}",
+            }
+        }
+        host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"forbidden\"}" }
+    }
+}
+
+priv layer EwCancelled: host_blood.toolkits.codemode.Cancellation {
+    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+        true
+    }
+}
+
+priv fn ew_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn ew_fixture(temp: std.test.TempDir) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let root = std.path.join(temp.path(), "data")
+    std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+    let database = std.path.join(root.clone(), "host.sqlite3")
+    std.sys.write_text(database.clone(), "")?
+    ew_exec(database, EW_SCHEMA)?
+    root
+}
+
+priv fn ew_install_script(
+    root: str,
+    name: str,
+    body: str,
+) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let program = std.path.join(root, name)
+    std.sys.write_text(program.clone(), body)?
+    let fd = std.sys.Fs.open(program.clone(), .Read)?
+    std.os.fchmod(fd.borrow().raw_fd(), 0o755) catch { _ => () }
+    std.sys.Fs.close(fd)?
+    program
+}
+
+priv fn ew_helper_body(content: str) -> str {
+    let payload = "{\"ok\":true,\"page\":{\"final_url\":\"https://example.test/report\",\"status\":200,\"content_type\":\"text/html\",\"format\":\"markdown\",\"content\":${std.json.encode(content)},\"truncated\":false,\"title\":\"Report\"}}"
+    "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '${payload}'\n"
+}
+
+priv fn ew_web_call(args_json: str) -> host_blood.toolkits.codemode.ToolCall {
+    host_blood.toolkits.codemode.ToolCall { call_id: 1u64, name: "web_fetch", args_json: args_json.clone() }
+}
+
+priv fn ew_read_call() -> host_blood.toolkits.codemode.ToolCall {
+    host_blood.toolkits.codemode.ToolCall {
+        call_id: 1u64, name: "read", args_json: "{\"path\":\"README.md\"}",
+    }
+}
+
+priv fn ew_call(
+    scope: host_blood.toolkits.codemode.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+    path: str,
+    root: str,
+    script_id: str,
+    deadline: host_blood.toolkits.codemode.Deadline,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    host_blood.toolkits.codemode.Cancellation,
+    std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc,
+} {
+    provide { EwInner } {
+        provide { ExploreWebFetchDispatcher(path, root, script_id, deadline) } {
+            host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+        }
+    }
+}
+
+priv fn ew_restore_helper(original: Option<str>) needs { std.sys.Env.TestControl } {
+    match original {
+        .Some(value) => std.sys.Env.Test.set("SAKTI_BLOOD_WEB_FETCH_HELPER", value),
+        .None => std.sys.Env.Test.unset("SAKTI_BLOOD_WEB_FETCH_HELPER"),
+    }
+}
+
+test "explore web: configured helper succeeds and other calls pass through pinned tools" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess,
+        std.sys.Random.Live, std.os.Libc, host_blood.toolkits.codemode.NoCancellation,
+    } {
+        let original = std.sys.Env.var("SAKTI_BLOOD_WEB_FETCH_HELPER")
+        let dir = std.test.TempDir.with_prefix("sakti-explore-web")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = ew_fixture(dir)?
+        let path = std.path.join(root.clone(), "host.sqlite3")
+        let program = ew_install_script(dir.path(), "helper-ok", ew_helper_body("hello explorer".clone()))?
+        std.sys.Env.Test.set("SAKTI_BLOOD_WEB_FETCH_HELPER", program)
+        let scope = ew_scope()
+        let deadline = host_blood.toolkits.codemode.deadline_in(30_000u64)
+
+        let child = ew_call(scope.clone(), ew_read_call(), path.clone(), root.clone(), "script-1".clone(), deadline)
+        assert child.ok
+        assert child.result_json == "{\"content\":\"pinned child read\"}"
+
+        let reply = ew_call(
+            scope.clone(),
+            ew_web_call("{\"url\":\"https://example.test/report\"}"),
+            path.clone(), root.clone(), "script-1".clone(), deadline,
+        )
+        assert reply.ok
+        let decoded = std.json.decode<EwWire>(reply.result_json)?
+        assert decoded.url == "https://example.test/report"
+        assert decoded.final_url == "https://example.test/report"
+        assert decoded.status == 200u64
+        assert decoded.content == "hello explorer"
+        assert !decoded.truncated
+        assert decoded.overflow_id.is_none()
+
+        let expired = ew_call(
+            scope.clone(),
+            ew_web_call("{\"url\":\"https://example.test/report\"}"),
+            path.clone(), root.clone(), "script-1".clone(),
+            host_blood.toolkits.codemode.deadline_in(0u64),
+        )
+        assert !expired.ok
+        assert expired.result_json.contains("web_fetch stopped")
+
+        let cancelled = provide { EwCancelled } {
+            ew_call(
+                scope, ew_web_call("{\"url\":\"https://example.test/report\"}"),
+                path, root, "script-1".clone(), deadline,
+            )
+        }
+        assert !cancelled.ok
+        assert cancelled.result_json.contains("web_fetch stopped")
+        ew_restore_helper(original)
+    }
+}
+
+test "explore web: missing helper fails closed with the web_fetch unavailable error" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess,
+        std.sys.Random.Live, std.os.Libc, host_blood.toolkits.codemode.NoCancellation,
+    } {
+        let original = std.sys.Env.var("SAKTI_BLOOD_WEB_FETCH_HELPER")
+        let dir = std.test.TempDir.with_prefix("sakti-explore-web-missing")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = ew_fixture(dir)?
+        let path = std.path.join(root.clone(), "host.sqlite3")
+        std.sys.Env.Test.unset("SAKTI_BLOOD_WEB_FETCH_HELPER")
+        let scope = ew_scope()
+        let reply = ew_call(
+            scope, ew_web_call("{\"url\":\"https://example.test/report\"}"),
+            path, root, "script-2".clone(), host_blood.toolkits.codemode.deadline_in(30_000u64),
+        )
+        assert !reply.ok
+        assert reply.result_json.contains("web_fetch helper unavailable")
+        ew_restore_helper(original)
+    }
+}
+
+test "explore web: runtime layer installs the dispatcher and refuses a cancelled child turn" {
+    provide {
+        EwInner, EwCancelled, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Env.Test, std.os.Libc,
+    } {
+        let script = host_blood.toolkits.codemode.Script {
+            scope: ew_scope(),
+            code: "return true;".clone(),
+            tools: ["read", "web_fetch"],
+            timeout_ms: 30_000u64,
+        }
+        let result = try {
+            provide { ExploreWebFetchRuntime("missing-helper".clone(), "/nonexistent/host.sqlite3".clone()) } {
+                host_blood.toolkits.codemode.Runtime.execute(script)?
+            }
+        }
+        match result {
+            .Err(host_blood.toolkits.codemode.RuntimeError.Cancelled) => (),
+            _ => assert false,
+        }
+    }
+}
+
+test "explore web: overflow publishes one subagent artifact for the child attempt and script" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess,
+        std.sys.Random.Live, std.os.Libc, host_blood.toolkits.codemode.NoCancellation,
+    } {
+        let original = std.sys.Env.var("SAKTI_BLOOD_WEB_FETCH_HELPER")
+        let dir = std.test.TempDir.with_prefix("sakti-explore-web-overflow")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = ew_fixture(dir)?
+        let database = std.path.join(root.clone(), "host.sqlite3")
+        let content = ""
+        for _ in 0..300u64 { content.push("α") }
+        let program = ew_install_script(dir.path(), "helper-overflow", ew_helper_body(content.clone()))?
+        std.sys.Env.Test.set("SAKTI_BLOOD_WEB_FETCH_HELPER", program)
+        let scope = ew_scope()
+        let script_id = "script-overflow".clone()
+        let reply = ew_call(
+            scope.clone(),
+            ew_web_call("{\"url\":\"https://example.test/report\",\"max_chars\":256}"),
+            database.clone(), root.clone(), script_id.clone(),
+            host_blood.toolkits.codemode.deadline_in(30_000u64),
+        )
+        assert reply.ok
+        let decoded = std.json.decode<EwWire>(reply.result_json)?
+        assert decoded.truncated
+        assert std.text.char_count(decoded.content.clone()) == 256u64
+        let .Some(artifact_id) = decoded.overflow_id.clone() else { assert false }
+
+        let db = bsqlite.Database.open_rw(database.clone()) catch { _ => assert false }
+        defer bsqlite.Database.close(move db)
+        let rows = db.query_params(
+            "SELECT scope, conversation_id, turn_id, script_id, total_bytes
+             FROM codemode_overflow_artifacts WHERE artifact_id = ?",
+            [bsqlite.OwnedVal.text(artifact_id.clone())],
+        ) catch { _ => assert false }
+        if rows.is_empty() { assert false }
+        let .Some(scope_cell) = rows.cell(0u64, 0u64) else { assert false }
+        assert (scope_cell.as_str() ?? assert false) == "subagent"
+        let .Some(conversation_cell) = rows.cell(0u64, 1u64) else { assert false }
+        assert (conversation_cell.as_str() ?? assert false) == scope.mission_id
+        let .Some(turn_cell) = rows.cell(0u64, 2u64) else { assert false }
+        assert (turn_cell.as_str() ?? assert false) == scope.attempt_id
+        let .Some(script_cell) = rows.cell(0u64, 3u64) else { assert false }
+        assert (script_cell.as_str() ?? assert false) == script_id
+        let .Some(total_cell) = rows.cell(0u64, 4u64) else { assert false }
+        assert (total_cell.as_i64() ?? assert false) == 600i64
+
+        let slice = match try host_blood.toolkits.codemode.read_overflow(root.clone(), artifact_id, 0u64, 1_000u64) {
+            .Ok(.Some(value)) => value,
+            _ => assert false,
+        }
+        assert slice.content == content
+        assert slice.total_bytes == 600u64
+        ew_restore_helper(original)
+    }
+}

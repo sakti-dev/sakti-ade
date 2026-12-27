@@ -360,7 +360,7 @@ def check_standalone(probe, library, database, checkout):
 
 
 @contextmanager
-def iroh_subscription(probe, startup, cursor, *, scope="plan", conversation="captain"):
+def iroh_subscription(probe, startup, cursor, *, scope="plan", conversation="captain", timeout=10):
     with subprocess.Popen(
         [probe, "--subscribe", startup["endpoint_id"], startup["address"]],
         stdin=subprocess.PIPE,
@@ -383,7 +383,7 @@ def iroh_subscription(probe, startup, cursor, *, scope="plan", conversation="cap
             client.stdin.close()
 
             def receive():
-                line = lines.get(timeout=10)
+                line = lines.get(timeout=timeout)
                 assert line, "Iroh subscription ended before the expected event"
                 return json.loads(line)
 

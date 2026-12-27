@@ -1,0 +1,128 @@
+namespace host_blood
+
+/// Publish an Explore web overflow under the child conversation, its attempt,
+/// and the script that made the call.
+priv fn explore_web_owner(scope: host_blood.toolkits.codemode.RunScope, script_id: str)
+    -> host_blood.toolkits.codemode.OverflowOwner {
+    host_blood.toolkits.codemode.OverflowOwner {
+        scope: .Subagent, conversation_id: scope.mission_id.clone(),
+        turn_id: scope.attempt_id.clone(), script_id: .Some(script_id.clone()),
+    }
+}
+
+/// Stage and commit one Explore overflow receipt and its private artifact file.
+priv fn publish_explore_overflow(
+    path: str,
+    root: str,
+    scope: host_blood.toolkits.codemode.RunScope,
+    script_id: str,
+    content: [u8],
+) -> str needs {
+    host_blood.toolkits.codemode.Cancellation, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc,
+} fails { host_blood.toolkits.codemode.RuntimeError } {
+    if host_blood.toolkits.codemode.Cancellation.requested(scope) { fail .Cancelled }
+    let id = std.Uuid.v4() ?? fail .Unavailable
+    let artifact_id = std.Uuid.text(id)
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail .Unavailable
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE") ?? fail .Unavailable
+    // Hold the writer lock while checking the turn and publishing its receipt.
+    if host_blood.toolkits.codemode.Cancellation.requested(scope) {
+        let _ = try db.exec("ROLLBACK")
+        fail .Cancelled
+    }
+    let artifact = host_blood.toolkits.codemode.stage_overflow(
+        mut db, root,
+        explore_web_owner(scope, script_id),
+        artifact_id.clone(), content, host_blood.plan.now_ms(),
+    ) catch {
+        _ => {
+            let _ = try db.exec("ROLLBACK")
+            fail .Unavailable
+        },
+    }
+    let _ = db.exec("COMMIT") catch {
+        _ => {
+            let _ = try db.exec("ROLLBACK")
+            artifact.discard()
+            fail .Unavailable
+        },
+    }
+    artifact.keep()
+    artifact_id
+}
+
+/// Route bounded Explore web fetches over the pinned child tool dispatcher.
+/// Every other call passes through untouched, and overflow publication stays
+/// scoped to the child conversation, attempt, and script.
+priv layer ExploreWebFetchDispatcher(
+    path: str,
+    root: str,
+    script_id: str,
+    deadline: host_blood.toolkits.codemode.Deadline,
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher,
+    host_blood.toolkits.codemode.Cancellation,
+    std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc,
+} {
+    fn invoke(
+        scope: host_blood.toolkits.codemode.RunScope,
+        call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        if call.name != "web_fetch" {
+            return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+        }
+        let outcome = provide { host_blood.toolkits.workspace.WebReader.Configured(scope.clone()) } {
+            host_blood.toolkits.workspace.web_fetch(scope, call.args_json, deadline.remaining_ms())
+        }
+        let .Some(result) = outcome.result else { return outcome.reply.clone() }
+        let .Some(full) = result.overflow_content else { return outcome.reply.clone() }
+        let bytes = std.bytes.of_str(full)
+        let overflow_id: Option<str> = match try publish_explore_overflow(
+            path, root, scope, script_id.clone(), bytes.view_of(),
+        ) {
+            .Ok(id) => .Some(id.clone()),
+            .Err(host_blood.toolkits.codemode.RuntimeError.Cancelled) => {
+                return host_blood.toolkits.workspace.web_fetch_error(.Interrupted)
+            },
+            .Err(_) => .None,
+        }
+        if host_blood.toolkits.codemode.Cancellation.requested(scope) {
+            return host_blood.toolkits.workspace.web_fetch_error(.Interrupted)
+        }
+        host_blood.toolkits.codemode.ToolReply {
+            ok: true, result_json: host_blood.toolkits.workspace.encode_web_fetch_result(result, overflow_id),
+        }
+    }
+}
+
+/// Code Mode runtime for Explore children. It shares the child's pinned tool
+/// dispatcher while installing the Explore web fetch layer with the same
+/// Host-issued script ID and deadline that the durable run receives.
+priv layer ExploreWebFetchRuntime(program: str, path: str): host_blood.toolkits.codemode.Runtime needs {
+    host_blood.toolkits.codemode.ToolDispatcher,
+    host_blood.toolkits.codemode.Cancellation,
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc,
+} {
+    fn execute(
+        script: host_blood.toolkits.codemode.Script,
+    ) -> host_blood.toolkits.codemode.Outcome fails {
+        host_blood.toolkits.codemode.RuntimeError,
+    } {
+        let script_id = std.Uuid.text(std.Uuid.v4() ?? fail .Unavailable)
+        let deadline = host_blood.toolkits.codemode.deadline_in(script.timeout_ms)
+        let data_root = host_blood.toolkits.codemode.artifacts_data_root()
+        let root = match data_root.clone() {
+            .Some(value) => value,
+            .None => match try std.path.parent(path.clone()) {
+                .Ok(parent) => parent,
+                .Err(_) => "".clone(),
+            },
+        }
+        provide { ExploreWebFetchDispatcher(path, root, script_id.clone(), deadline) } {
+            host_blood.toolkits.codemode.execute_durable(
+                program, path, data_root, .Subagent, script_id, script,
+            )?
+        }
+    }
+}

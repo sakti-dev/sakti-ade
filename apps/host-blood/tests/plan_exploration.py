@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import time
 import uuid
 
-from plan_to_delivery import delivery_activity
+from plan_to_delivery import delivery_activity, write_fixture_web_helper
 from projects_parity import DB_FILE, RustHost, copy_store, envelope, git, iroh_host, make_checkout
 
 
@@ -81,7 +81,8 @@ for line in sys.stdin:
         if "Return the General fixture summary" in json.dumps(params):
             delta("General child finished")
         elif "Return the Explore fixture summary" in json.dumps(params):
-            if "background" in params["prompt"][0]["text"]:
+            background = "background" in params["prompt"][0]["text"]
+            if background:
                 (root / "background-ready").touch()
                 until = time.monotonic() + 20
                 while not (root / "background-go").exists():
@@ -97,7 +98,8 @@ for line in sys.stdin:
                 "try { await read({path:'README.md',project:" + json.dumps(foreign) + "}); }"
                 "catch (_) { denied=true; }"
                 "if (!denied) throw Error('Explore read a foreign Project');"
-                "return true;"
+                "return await web_fetch({url:'https://example.test/report',"
+                "format:'markdown',max_chars:256,timeout_ms:8000});"
             )
             send({"method": transport["call"], "id": 200, "params": {
                 "sessionId": "exploration", "binding": transport["binding"],
@@ -105,7 +107,11 @@ for line in sys.stdin:
             }})
             reply = json.loads(sys.stdin.readline())
             assert reply["id"] == 200 and not reply["result"]["isError"], reply
-            assert json.loads(reply["result"]["content"][0]["text"]) is True, reply
+            web = json.loads(reply["result"]["content"][0]["text"])
+            assert web["content"] == "\u03b1" * 256 and web["truncated"], web
+            assert web["final_url"] == "https://example.test/summary", web
+            suffix = "background" if background else "foreground"
+            (root / f"explore-web-{suffix}").write_text(web["overflow_id"])
             delta("Explore child finished")
         elif "Hold this turn" in json.dumps(params):
             (root / "holding.pid").write_text(str(os.getpid()))
@@ -193,6 +199,7 @@ for line in sys.stdin:
         "SAKTI_BLOOD_VIBE_BIN": str(provider),
         "SAKTI_BLOOD_VIBE_CWD": str(workspace),
         "SAKTI_BLOOD_CODEMODE_HELPER": str(library.with_name("sakti-psychoscript-helper")),
+        "SAKTI_BLOOD_WEB_FETCH_HELPER": write_fixture_web_helper(workspace),
     }
 
     def request(call, method, path, status, body=None):
@@ -251,7 +258,7 @@ for line in sys.stdin:
         (workspace / "projects.json").write_text(json.dumps(ids))
         scope = dict(zip(ids, (commits[path.name] for path in repositories)))
         body = {"request_id": str(uuid.uuid4()), "text": "Read the pinned Projects", "project_ids": ids[::-1]}
-        with delivery_activity(probe, startup) as receive:
+        with delivery_activity(probe, startup, timeout=35) as receive:
             turn = request(call, "POST", "/v1/plan/turns", 202, body)
             assert receive()["event"]["type"] == "turn_started"
             wait_for((workspace / "evidence-ready").exists)
@@ -289,6 +296,18 @@ for line in sys.stdin:
         (workspace / "background-go").touch()
         wait_for(lambda: background_receipt()[0] == "completed")
         assert background_receipt() == ("completed", attempt)
+        for lane in ("foreground", "background"):
+            artifact_id = (workspace / f"explore-web-{lane}").read_text()
+            artifact = request(call, "GET", f"/v1/codemode/artifacts/{artifact_id}", 200)
+            assert artifact["content"] == "\u03b1" * 300 and artifact["total_bytes"] == 600, artifact
+            owner = background_id if lane == "background" else (workspace / "explore-child-id").read_text()
+            with sqlite3.connect(database) as db:
+                row = db.execute(
+                    "SELECT o.scope,o.conversation_id,o.turn_id,o.script_id,a.current_attempt "
+                    "FROM codemode_overflow_artifacts o JOIN subagent_assignments a "
+                    "ON a.child_id=o.conversation_id WHERE o.artifact_id=?", (artifact_id,),
+                ).fetchone()
+            assert row and row[:2] == ("subagent", owner) and row[2] == row[4] and row[3], row
 
         hold = {"request_id": str(uuid.uuid4()), "text": "Hold this turn", "project_ids": ids}
         with delivery_activity(probe, startup, terminal["seq"]) as healthy:

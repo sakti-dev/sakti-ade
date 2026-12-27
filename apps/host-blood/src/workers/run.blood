@@ -14,8 +14,9 @@ pub struct RunConfig {
     pub toolkit_context: str = "",
 }
 
-/// One Worker turn's hard deadline, matching the Specify turn budget.
-priv const TURN_BUDGET_NS: u64 = 30000000000u64
+/// Rust's Worker RPC refreshes this deadline when it waits for another frame.
+priv const WORKER_IDLE_NS: u64 = 55_000_000_000u64
+priv const WORKER_MAX_FRAMES: u64 = 8192u64
 
 /// One bounded read from the provider stream.
 priv const READ_WAIT_MS: u64 = 100u64
@@ -218,7 +219,7 @@ priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim
     let grant = host_blood.toolkits.codemode.TurnGrant {
         scope: scope.clone(),
         tools,
-        timeout_ms: TURN_BUDGET_NS / 1_000_000u64,
+        timeout_ms: WORKER_IDLE_NS / 1_000_000u64,
         shell_allowed: shell_allowed,
     }
     if host_blood.toolkits.codemode.Cancellation.requested(scope) { return .Err(.Interrupted) }
@@ -235,16 +236,22 @@ priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim
     }
     defer { host_blood.agents.Adapter.close(run_id) ?? () }
     let ledger = host_blood.agents.empty_ledger()
-    let start = std.sys.Clock.now()
+    let last_progress = std.sys.Clock.now()
+    let frames = 0u64
     loop {
         if host_blood.toolkits.codemode.Cancellation.requested(scope) { return .Err(.Interrupted) }
-        if std.sys.Clock.now() - start >= TURN_BUDGET_NS {
+        if std.sys.Clock.now() - last_progress >= WORKER_IDLE_NS {
             return .Err(.HarnessTimeout)
         }
         let pulled = try host_blood.agents.Adapter.next(run_id, READ_WAIT_MS)
         let update = match pulled {
             .Ok(update) => update,
             .Err(_) => return .Err(.HarnessFailed),
+        }
+        if !(update is .Pending) {
+            frames += 1u64
+            if frames > WORKER_MAX_FRAMES { return .Err(.HarnessFailed) }
+            last_progress = std.sys.Clock.now()
         }
         match update {
             .Pending => (),
@@ -260,10 +267,9 @@ priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim
                     call_method: host_blood.agents.CALL_METHOD,
                 }
                 if host_blood.toolkits.codemode.Cancellation.requested(scope) { return .Err(.Interrupted) }
-                let elapsed = std.sys.Clock.now() - start
-                if elapsed >= TURN_BUDGET_NS { return .Err(.HarnessTimeout) }
-                let remaining_ms = (TURN_BUDGET_NS - elapsed) / 1_000_000u64
-                grant.timeout_ms = remaining_ms
+                // Keep the call ledger for deduplication across frames. Each
+                // provider request receives its own bounded dispatch window.
+                ledger.deadline_ms = .None
                 let result = host_blood.agents.answer(transport, grant, move ledger, frame, std.sys.Clock.now() / 1_000_000u64)
                 ledger = result.ledger
                 if !result.frame.is_empty() {
@@ -273,6 +279,7 @@ priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim
                         .Err(_) => return .Err(.HarnessFailed),
                     }
                 }
+                last_progress = std.sys.Clock.now()
             },
         }
     }

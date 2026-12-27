@@ -256,25 +256,7 @@ for line in sys.stdin:
                         body = answer["result"]["content"][0]["text"]
                         return body if refused else json.loads(body)
 
-                if deliverable == "api-slice" and toolkit_file.exists():
-                    # Group related tool calls so helper startup overhead does not consume the Worker turn.
-                    pages = hashline_call(60, (
-                        "return {raw:await read({path:'TOOLKIT.md',format:'raw'}),"
-                        "anchored:await read({path:'TOOLKIT.md',format:'anchored'})};"
-                    ))
-                    raw, anchored = pages["raw"], pages["anchored"]
-                    assert raw["content"] == "after" and "tag" not in raw, raw
-                    tag = anchored["tag"]
-                    assert len(tag) == 4 and all(ch in "0123456789ABCDEF" for ch in tag), anchored
-                    assert anchored["anchored_content"] == f"[TOOLKIT.md#{tag}]\n1:after", anchored
-                    invalid = f"[TOOLKIT.md#ZZZZ]\nPUT 1.=1:\n+invalid"
-                    hashline_call(62, "return await hashline_edit({input:" + json.dumps(invalid) + "});", refused=True)
-                    edit = f"[TOOLKIT.md#{tag}]\nPUT 1.=1:\n+anchored"
-                    edited = hashline_call(63, "return await hashline_edit({input:" + json.dumps(edit) + "});")
-                    assert edited["first_changed_line"] == 1 and edited["edits_applied"] == 1, edited
-                    assert edited["tag"] != tag and "anchored" in edited["updated_excerpt"], edited
-                    outdated = f"[TOOLKIT.md#{tag}]\nPUT 1.=1:\n+stale overwrite"
-                    hashline_call(64, "return await hashline_edit({input:" + json.dumps(outdated) + "});", refused=True)
+                if deliverable == "desktop-slice" and toolkit_file.exists():
                     selected_edit = {"project": project, "path": "CANONICAL.md", "oldText": "two", "newText": "TWO"}
                     result = hashline_call(65, (
                         "const created=await write({path:'CANONICAL.md',content:'one\\ntwo\\n'});"
@@ -287,6 +269,18 @@ for line in sys.stdin:
                     assert changed["first_changed_line"] == 2 and changed["edits_applied"] == 1, changed
                     assert "-two" in changed["diff"] and "+TWO" in changed["diff"], changed
                     assert updated == {"path": "CANONICAL.md", "bytes_written": 8, "created": False}, updated
+                    web = hashline_call(81, (
+                        "const doc = await tool_search({query:'web_fetch'});"
+                        "if (!doc.tools.some(t => t.name === 'web_fetch' && t.inputSchema.required.includes('url')))"
+                        "throw Error('missing web_fetch schema');"
+                        "return await tool_call({name:'web_fetch',arguments:{url:'https://example.test/report',"
+                        "format:'markdown',max_chars:256,timeout_ms:8000}});"
+                    ))
+                    assert web["url"] == "https://example.test/report", web
+                    assert web["final_url"] == "https://example.test/summary", web
+                    assert web["status"] == 200 and web["format"] == "markdown", web
+                    assert web["content"] == "\u03b1" * 256 and web["truncated"], web
+                    (root / "toolkit-web-overflow-id").write_text(web["overflow_id"])
                     recovery_path = "RECOVERY.md"
                     initial = "heading\ncontext before\nold target\ncontext after\nfooter\n"
                     later = "inserted\n" + initial
@@ -312,7 +306,7 @@ for line in sys.stdin:
                         "*** Begin Patch\n*** Add File: PATCH-SOURCE.md\n+before\n"
                         "*** Add File: PATCH-DELETE.md\n+retired\n*** End Patch"
                     )
-                    added = hashline_call(75, "return await apply_patch(" + json.dumps({"project": "api", "input": seed_patch}) + ");")
+                    added = hashline_call(75, "return await apply_patch(" + json.dumps({"project": "desktop", "input": seed_patch}) + ");")
                     assert added["added"] == ["PATCH-SOURCE.md", "PATCH-DELETE.md"], added
                     assert added["modified"] == added["deleted"] == [] and not added["truncated"], added
                     assert "--- /dev/null\n+++ PATCH-SOURCE.md\n" in added["diff"], added
@@ -336,20 +330,27 @@ for line in sys.stdin:
                     resulting_file, moved = after_patch["first"], after_patch["moved"]
                     assert resulting_file["content"] == "kept", resulting_file
                     assert moved["content"] == "after", moved
+                if deliverable == "api-slice" and toolkit_file.exists():
+                    # Group related tool calls so helper startup overhead does not consume the Worker turn.
+                    pages = hashline_call(60, (
+                        "return {raw:await read({path:'TOOLKIT.md',format:'raw'}),"
+                        "anchored:await read({path:'TOOLKIT.md',format:'anchored'})};"
+                    ))
+                    raw, anchored = pages["raw"], pages["anchored"]
+                    assert raw["content"] == "after" and "tag" not in raw, raw
+                    tag = anchored["tag"]
+                    assert len(tag) == 4 and all(ch in "0123456789ABCDEF" for ch in tag), anchored
+                    assert anchored["anchored_content"] == f"[TOOLKIT.md#{tag}]\n1:after", anchored
+                    invalid = f"[TOOLKIT.md#ZZZZ]\nPUT 1.=1:\n+invalid"
+                    hashline_call(62, "return await hashline_edit({input:" + json.dumps(invalid) + "});", refused=True)
+                    edit = f"[TOOLKIT.md#{tag}]\nPUT 1.=1:\n+anchored"
+                    edited = hashline_call(63, "return await hashline_edit({input:" + json.dumps(edit) + "});")
+                    assert edited["first_changed_line"] == 1 and edited["edits_applied"] == 1, edited
+                    assert edited["tag"] != tag and "anchored" in edited["updated_excerpt"], edited
+                    outdated = f"[TOOLKIT.md#{tag}]\nPUT 1.=1:\n+stale overwrite"
+                    hashline_call(64, "return await hashline_edit({input:" + json.dumps(outdated) + "});", refused=True)
                     foreign = {"project": projects[1], "path": "FOREIGN.md", "content": "refused"}
                     hashline_call(80, "return await write(" + json.dumps(foreign) + ");", refused=True)
-                    web = hashline_call(81, (
-                        "const doc = await tool_search({query:'web_fetch'});"
-                        "if (!doc.tools.some(t => t.name === 'web_fetch' && t.inputSchema.required.includes('url')))"
-                        "throw Error('missing web_fetch schema');"
-                        "return await tool_call({name:'web_fetch',arguments:{url:'https://example.test/report',"
-                        "format:'markdown',max_chars:256,timeout_ms:8000}});"
-                    ))
-                    assert web["url"] == "https://example.test/report", web
-                    assert web["final_url"] == "https://example.test/summary", web
-                    assert web["status"] == 200 and web["format"] == "markdown", web
-                    assert web["content"] == "\u03b1" * 256 and web["truncated"], web
-                    (root / "toolkit-web-overflow-id").write_text(web["overflow_id"])
                     filtered = hashline_call(82, (
                         "const x = await bash({command:\"printf 'retained'\",pipe:'exit 9'});"
                         "const replay = await bash({id:x.output_id});"
@@ -452,6 +453,18 @@ for line in sys.stdin:
                         else:
                             text = json.loads(reply["result"]["content"][0]["text"])["text"]
                             assert "toolkit_api_marker" in text and "toolkit_sample.rs" in text, text
+                    sealed = hashline_call(87, (
+                        "const report={report:'Checked the acceptance draft'};"
+                        "const first=await worker_complete(report);"
+                        "let refused=false;"
+                        "try { await bash({command:'touch POST-CHECKPOINT.md'}); }"
+                        "catch (error) { refused=String(error).includes('worker_grant_closed'); }"
+                        "const replay=await worker_complete(report);"
+                        "return {first,replay,refused};"
+                    ))
+                    assert sealed["first"]["recorded"] and sealed["replay"] == sealed["first"], sealed
+                    assert sealed["refused"], sealed
+                    (root / "toolkit-checkpoint-ok").touch()
             else:
                 log("specify")
                 scope = {"sessionId": "plan-to-delivery-fixture", "binding": transport["binding"]}
@@ -881,7 +894,12 @@ return {{verified: true}};
         assert expect(call(payload("POST", f"{prefix}/build", build_body)), 200) == graph
         assert expect(call(payload("POST", f"{prefix}/build", {"request_id": "d9999999-9999-4999-8999-999999999999", "revision": 2})), 409) == {"code": "stale_state"}
 
-        verified = wait_for(call, f"{prefix}/verify", {"in_review", "verify_blocked", "changes_requested"})
+        # The toolkit scenario drives multiple scripts and a dependent Worker
+        # before starting the reviewer. This wait covers the whole pipeline.
+        verified = wait_for(
+            call, f"{prefix}/verify", {"in_review", "verify_blocked", "changes_requested"},
+            timeout=100 if toolkits else 45,
+        )
         provider_log = workspace / "provider-errors.log"
         assert verified["phase"] == "in_review", (verified, provider_log.read_text() if provider_log.exists() else "")
         review_view = verified["review"]
@@ -974,6 +992,8 @@ return {{verified: true}};
 
         if toolkits:
             assert (workspace / "toolkit-worker-ok").exists()
+            assert (workspace / "toolkit-checkpoint-ok").exists()
+            assert not (api / "POST-CHECKPOINT.md").exists()
             assert (workspace / "toolkit-store-ok").exists()
             assert (workspace / "toolkit-verify-codedb-ok").exists() == bool(os.environ.get("SAKTI_CODEDB_BIN"))
             assert (workspace / "toolkit-verify-scan-ok").exists()
@@ -984,14 +1004,14 @@ return {{verified: true}};
             web_artifact = expect(call(payload("GET", f"/v1/codemode/artifacts/{web_id}")), 200)
             assert web_artifact["content"] == "\u03b1" * 300 and web_artifact["total_bytes"] == 600, web_artifact
             assert (api / "TOOLKIT.md").read_text() == "anchored\n"
-            assert (api / "CANONICAL.md").read_text() == "current\n"
-            assert (api / "RECOVERY.md").read_text() == (
+            assert (desktop / "CANONICAL.md").read_text() == "current\n"
+            assert (desktop / "RECOVERY.md").read_text() == (
                 "inserted\nheading\ncontext before\nrecovered target\ncontext after\nfooter\n"
             )
-            assert (api / "PATCH-MOVED.md").read_text() == "after\n"
-            assert (api / "PATCH-FIRST.md").read_text() == "kept\n"
-            assert not (api / "PATCH-SOURCE.md").exists()
-            assert not (api / "PATCH-DELETE.md").exists()
+            assert (desktop / "PATCH-MOVED.md").read_text() == "after\n"
+            assert (desktop / "PATCH-FIRST.md").read_text() == "kept\n"
+            assert not (desktop / "PATCH-SOURCE.md").exists()
+            assert not (desktop / "PATCH-DELETE.md").exists()
             assert not (api / "FOREIGN.md").exists()
             assert not (desktop / "FOREIGN.md").exists()
             assert (workspace / "toolkit-script-ok").exists()
@@ -1024,6 +1044,13 @@ return {{verified: true}};
                 interrupted = db.execute(
                     "SELECT status, ended_ms FROM codemode_runs WHERE script_id=?", (interrupted_script,),
                 ).fetchone()
+                checkpoints = db.execute(
+                    "SELECT checkpoint_ref FROM blood_worker_reports WHERE build_id=? AND attempt_id=?",
+                    (graph["build_id"], slices[2]["slice"]["attempt_id"]),
+                ).fetchall()
+            witness_ref = f"refs/heads/sakti/w/{mission['mission_id']}/{slices[2]['slice']['attempt_id']}"
+            witness = git(home, "rev-parse", "--verify", witness_ref, cwd=api)
+            assert checkpoints == [(witness,)], checkpoints
             assert owner == ("worker", slices[0]["slice"]["attempt_id"], slices[0]["slice"]["attempt_id"]), owner
             assert receipts == [(mission["mission_id"], slices[0]["slice"]["attempt_id"], 0, skill_id, 1)], receipts
             assert script_runs and [ordinal for ordinal, _ in script_runs] == list(range(1, len(script_runs) + 1)), script_runs

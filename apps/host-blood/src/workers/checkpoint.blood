@@ -387,6 +387,42 @@ priv struct ck_CheckoutView {
     pub common_id: str,
 }
 
+priv fn ck_takeover_authority(
+    path: str, run: CoordinationRun, leader_turn: str,
+) -> Result<ck_Authority, CheckpointError> needs { std.sys.Fs, std.sys.Clock } {
+    if !ck_valid_run(run) || run.generation > 9223372036854775807u64 { return .Err(.StaleAttempt) }
+    let grant = match host_blood.missions.specify.current_leader_grant(path, run.mission_id, leader_turn) {
+        .Ok(value) => value,
+        .Err(.StoreUnavailable) => return .Err(.Failed),
+        .Err(_) => return .Err(.StaleAttempt),
+    }
+    if grant.build_id != run.build_id { return .Err(.StaleAttempt) }
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? return .Err(.Failed)
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT s.base_commit FROM blood_work_slice_takeovers t
+         JOIN blood_multi_builds b ON b.build_id=t.build_id
+         JOIN blood_multi_slices s ON s.build_id=t.build_id AND s.slice_id=t.slice_id
+         JOIN blood_multi_attempts a ON a.attempt_id=t.attempt_id AND a.build_id=t.build_id AND a.slice_id=t.slice_id
+         JOIN blood_multi_worker_control c ON c.attempt_id=t.attempt_id
+           AND c.build_id=t.build_id AND c.slice_id=t.slice_id AND c.mission_id=b.mission_id
+         WHERE b.mission_id=? AND t.build_id=? AND t.slice_id=? AND t.project_id=? AND t.attempt_id=?
+           AND t.owner_kind='leader' AND t.state='active' AND t.fenced_version=?
+           AND t.fenced_version=t.prior_version+1 AND c.generation=t.fenced_version AND c.intent IS NULL
+           AND s.attempt_id=t.attempt_id AND s.project_id=t.project_id
+           AND s.state IN ('failed','interrupted') AND coalesce(s.error_code,'')!='slice_retired'
+           AND a.state!='active'",
+        [
+            bsqlite.OwnedVal.text(run.mission_id), bsqlite.OwnedVal.text(run.build_id),
+            bsqlite.OwnedVal.text(run.slice_id), bsqlite.OwnedVal.text(run.project_id),
+            bsqlite.OwnedVal.text(run.attempt_id), bsqlite.OwnedVal.Int(run.generation.to_i64()),
+        ],
+    ) ?? return .Err(.Failed)
+    let .Some(base) = ck_text_cell(rows, 0, 0) else { return .Err(.StaleAttempt) }
+    if !ck_full_oid(base) { return .Err(.Failed) }
+    .Ok(ck_Authority { base })
+}
+
 priv fn ck_lstat_id(path: str) -> Option<(str, bool)> needs { std.sys.Fs } {
     let stat = match try std.sys.Fs.lstat(path) {
         .Ok(stat) => stat,
@@ -814,6 +850,7 @@ priv fn ck_validate_subject(
     db_path: str,
     run: CoordinationRun,
     git: ck_GitTool,
+    leader_turn: Option<str>,
 ) -> Result<ck_Subject, CheckpointError> needs {
     host_blood.projects.Store,
     host_blood.projects.CheckoutResolver,
@@ -821,7 +858,10 @@ priv fn ck_validate_subject(
     host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Clock,
 } {
-    let authority = ck_live_authority(db_path.clone(), run.clone())?
+    let authority = match leader_turn {
+        .Some(turn) => ck_takeover_authority(db_path, run, turn)?,
+        .None => ck_live_authority(db_path, run)?,
+    }
     let checkout = ck_resolve_checkout(run.project_id.clone())?
     let worktree = ck_validate_worktree(git, run.attempt_id.clone(), authority.base.clone(), checkout.clone())?
     .Ok(ck_Subject { authority: authority, checkout: checkout, worktree: worktree })
@@ -856,10 +896,20 @@ pub fn seal_checkpoint(db_path: str, run: CoordinationRun, ts_ms: u64) -> str ne
     host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
 } fails { CheckpointError } {
+    ck_seal(db_path, run, ts_ms, .None)?
+}
+
+priv fn ck_seal(db_path: str, run: CoordinationRun, ts_ms: u64, leader_turn: Option<str>) -> str needs {
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review,
+    host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} fails { CheckpointError } {
     let _ = ts_ms
     let .Some(git) = ck_git_tool() else { fail .Failed }
     // First live-attempt check happens before any snapshot is captured.
-    let first = ck_validate_subject(db_path.clone(), run.clone(), git) catch {
+    let first = ck_validate_subject(db_path.clone(), run.clone(), git, leader_turn) catch {
         error => fail error,
     }
     let base = first.authority.base.clone()
@@ -870,7 +920,11 @@ pub fn seal_checkpoint(db_path: str, run: CoordinationRun, ts_ms: u64) -> str ne
     let .Some(base_tree) = ck_tree_of_commit(git, checkout_root.clone(), base.clone()) else {
         fail .Failed
     }
-    let reference = "refs/heads/sakti/w/${run.mission_id}/${run.attempt_id}"
+    let reference = if leader_turn.is_some() {
+        "refs/sakti/leader-checkpoints/${run.mission_id}/${run.attempt_id}/${run.generation}"
+    } else {
+        "refs/heads/sakti/w/${run.mission_id}/${run.attempt_id}"
+    }
     let existing = match ck_ref_tip(git, checkout_root.clone(), reference.clone()) {
         .Some(tip) => tip,
         .None => fail .Failed,
@@ -878,7 +932,7 @@ pub fn seal_checkpoint(db_path: str, run: CoordinationRun, ts_ms: u64) -> str ne
     // A pristine worktree is the frozen base tree; no new object or ref is
     // written, and an existing matching witness is still adopted.
     if tree == base_tree {
-        let current = ck_validate_subject(db_path.clone(), run.clone(), git) catch {
+        let current = ck_validate_subject(db_path.clone(), run.clone(), git, leader_turn) catch {
             error => fail error,
         }
         if !ck_same_subject(first.clone(), current) { fail .Failed }
@@ -898,7 +952,7 @@ pub fn seal_checkpoint(db_path: str, run: CoordinationRun, ts_ms: u64) -> str ne
             if !ck_commit_matches(git, checkout_root.clone(), tip.clone(), base.clone(), tree) {
                 fail .Failed
             }
-            let current = ck_validate_subject(db_path.clone(), run.clone(), git) catch {
+            let current = ck_validate_subject(db_path.clone(), run.clone(), git, leader_turn) catch {
                 error => fail error,
             }
             if !ck_same_subject(first.clone(), current) { fail .Failed }
@@ -911,7 +965,7 @@ pub fn seal_checkpoint(db_path: str, run: CoordinationRun, ts_ms: u64) -> str ne
     }
     // Revalidate the live attempt and generation, then both checkout and
     // worktree identity, before publishing the Git witness.
-    let current = ck_validate_subject(db_path.clone(), run.clone(), git) catch {
+    let current = ck_validate_subject(db_path.clone(), run.clone(), git, leader_turn) catch {
         error => fail error,
     }
     if !ck_same_subject(first.clone(), current) { fail .Failed }
@@ -919,7 +973,7 @@ pub fn seal_checkpoint(db_path: str, run: CoordinationRun, ts_ms: u64) -> str ne
         error => fail error,
     }
     if verify_tree != tree { fail .Failed }
-    let final_check = ck_validate_subject(db_path.clone(), run.clone(), git) catch {
+    let final_check = ck_validate_subject(db_path.clone(), run.clone(), git, leader_turn) catch {
         error => fail error,
     }
     if !ck_same_subject(first.clone(), final_check) { fail .Failed }
@@ -947,6 +1001,17 @@ pub fn seal_checkpoint(db_path: str, run: CoordinationRun, ts_ms: u64) -> str ne
     match confirmed {
         .Some(tip) => if tip == target { return target } else { fail .Failed },
         .None => fail .Failed,
+    }
+}
+
+/// Only the live Leader turn can seal a fenced takeover target.
+pub layer Checkpoint.Takeover(db_path: str, leader_turn: str): host_blood.workers.Checkpoint needs {
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    fn seal(run: CoordinationRun, ts_ms: u64) -> str fails { CheckpointError } {
+        ck_seal(db_path, run, ts_ms, .Some(leader_turn.clone()))?
     }
 }
 

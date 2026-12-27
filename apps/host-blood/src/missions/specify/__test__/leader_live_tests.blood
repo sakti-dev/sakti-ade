@@ -1,0 +1,298 @@
+namespace host_blood.missions.specify
+
+priv const LL_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const LL_BUILD: str = "22222222-2222-4222-8222-222222222222"
+priv const LL_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const LL_TURN: str = "33333333-3333-4333-8333-333333333333"
+priv const LL_BASE: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const LL_ATTEMPT: str = "attempt-frozen"
+
+priv struct LlSeal {
+    pub seals: u64 = 0,
+    pub last_attempt: str = "",
+}
+
+priv fn llt_cell() -> std.sync.Shared<std.sync.Mutex<LlSeal>> {
+    std.sync.Shared.new_mutex(LlSeal {})
+}
+
+priv layer LlCheckpoint(
+    cell: view std.sync.Shared<std.sync.Mutex<LlSeal>>,
+): host_blood.workers.Checkpoint {
+    fn seal(run: host_blood.workers.CoordinationRun, _ts_ms: u64) -> str fails {
+        host_blood.workers.CheckpointError,
+    } {
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.seals += 1u64
+            state.last_attempt = run.attempt_id.clone()
+        }
+        LL_BASE.clone()
+    }
+}
+
+priv fn llt_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+    let _ = db.exec(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
+    let _ = db.exec(LEADER_COORDINATION_SCHEMA)?
+    let _ = db.exec("CREATE TABLE mission_approvals(sequence INTEGER PRIMARY KEY, mission_id TEXT UNIQUE NOT NULL, conversation_id TEXT NOT NULL DEFAULT 'conversation');")?
+    let _ = db.exec("CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY NOT NULL, mission_id TEXT NOT NULL, revision INTEGER NOT NULL, specification TEXT NOT NULL, state TEXT NOT NULL, error TEXT);")?
+    let _ = db.exec("CREATE TABLE mission_delivery_gate(mission_id TEXT PRIMARY KEY NOT NULL, spec_revision INTEGER NOT NULL, approved_revision INTEGER NOT NULL, build_id TEXT);")?
+    let _ = db.exec("CREATE TABLE specify_approvals(mission_id TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(mission_id, revision));")?
+    let _ = db.exec("CREATE TABLE lifecycle_state(build_id TEXT PRIMARY KEY NOT NULL, phase TEXT NOT NULL, round INTEGER NOT NULL, version INTEGER NOT NULL, review_id TEXT, resume_required INTEGER NOT NULL DEFAULT 0, blocker TEXT);")?
+    let _ = db.exec("CREATE TABLE specify_turns(turn_id TEXT PRIMARY KEY NOT NULL, mission_id TEXT NOT NULL, request_id TEXT NOT NULL UNIQUE, prompt TEXT NOT NULL, selection TEXT NOT NULL, revision_at_submit INTEGER NOT NULL, state TEXT NOT NULL, cancel_requested INTEGER NOT NULL DEFAULT 0);")?
+    let _ = db.exec(BUILD_RECOVERY_SQLITE_SCHEMA)?
+    let _ = db.exec_params("INSERT INTO mission_approvals(mission_id) VALUES(?)", [bsqlite.OwnedVal.text(LL_MISSION)])?
+    let _ = db.exec_params(
+        "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
+         VALUES(?,?,1,'{}','ready')",
+        [bsqlite.OwnedVal.text(LL_BUILD), bsqlite.OwnedVal.text(LL_MISSION)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
+         VALUES(?,1,1,?)",
+        [bsqlite.OwnedVal.text(LL_MISSION), bsqlite.OwnedVal.text(LL_BUILD)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO specify_approvals(mission_id,revision) VALUES(?,1)",
+        [bsqlite.OwnedVal.text(LL_MISSION)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO lifecycle_state(build_id,phase,round,version,review_id,resume_required,blocker)
+         VALUES(?,'build',1,1,NULL,0,NULL)",
+        [bsqlite.OwnedVal.text(LL_BUILD)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state,cancel_requested)
+         VALUES(?,?,?,'Coordinate Build','{}',1,'running',0)",
+        [
+            bsqlite.OwnedVal.text(LL_TURN),
+            bsqlite.OwnedVal.text(LL_MISSION),
+            bsqlite.OwnedVal.text(LL_TURN),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms)
+         VALUES(?,?,1,?,'{}',1)",
+        [
+            bsqlite.OwnedVal.text(LL_BUILD),
+            bsqlite.OwnedVal.text(LL_MISSION),
+            bsqlite.OwnedVal.text("ll-build-request"),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_slices(
+            build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+            state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+         VALUES(?,0,'a',?,'Slice','[]','[]','failed',?,?,'worker_failed',NULL,NULL,1,1)",
+        [
+            bsqlite.OwnedVal.text(LL_BUILD),
+            bsqlite.OwnedVal.text(LL_PROJECT),
+            bsqlite.OwnedVal.text(LL_ATTEMPT),
+            bsqlite.OwnedVal.text(LL_BASE),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms,ended_ms)
+         VALUES(?,?,'a','interrupted',1,2)",
+        [bsqlite.OwnedVal.text(LL_ATTEMPT), bsqlite.OwnedVal.text(LL_BUILD)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_worker_control(
+            attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
+         VALUES(?,?,'a',?,NULL,1,0,1)",
+        [
+            bsqlite.OwnedVal.text(LL_ATTEMPT),
+            bsqlite.OwnedVal.text(LL_BUILD),
+            bsqlite.OwnedVal.text(LL_MISSION),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_work_slice_takeovers(
+            build_id,slice_id,project_id,attempt_id,prior_version,fenced_version,
+            owner_kind,reason,state,created_ms,updated_ms)
+         VALUES(?,'a',?,?,0,1,'leader','Worker stopped','active',1,1)",
+        [
+            bsqlite.OwnedVal.text(LL_BUILD),
+            bsqlite.OwnedVal.text(LL_PROJECT),
+            bsqlite.OwnedVal.text(LL_ATTEMPT),
+        ],
+    )?
+    ()
+}
+
+priv fn llt_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+    ()
+}
+
+priv fn llt_count(path: str, sql: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return 0u64 }
+    let .Some(value) = cell.as_i64() else { return 0u64 }
+    value.to_u64()
+}
+
+priv fn llt_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return "".clone() }
+    match cell.as_str() {
+        .Some(value) => value.clone(),
+        .None => "".clone(),
+    }
+}
+
+priv fn llt_call(
+    path: str,
+    mission_id: str,
+    build_id: str,
+    scope: host_blood.toolkits.codemode.RunScope,
+    name: str,
+    args_json: str,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    std.sys.Clock, std.sys.Fs, host_blood.workers.Checkpoint,
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Env,
+} {
+    provide {
+        LeaderCoordinationTools(path.clone(), mission_id.clone(), build_id.clone()),
+    } {
+        host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, host_blood.toolkits.codemode.ToolCall {
+            call_id: 1u64, name: name.clone(), args_json: args_json.clone(),
+        })
+    }
+}
+
+test "live leader grant refuses recovery advisory turns and inactive Builds" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("leader-live-refusal")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        llt_seed(path)?
+        let cell = llt_cell()
+        defer std.sync.Shared.release_mutex(move cell)
+        provide {
+            LlCheckpoint(cell),
+            host_blood.projects.SqliteStore(path.clone()),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.onboarding.Review.Git,
+            host_blood.projects.onboarding.DraftRoot.Configured(dir.path().clone()),
+        } {
+            let scope = host_blood.toolkits.codemode.RunScope {
+                mission_id: LL_MISSION, attempt_id: LL_TURN,
+            }
+            let live = llt_call(path.clone(), LL_MISSION, LL_BUILD, scope.clone(), "orchestration.status".clone(), "{}".clone())
+            assert live.ok
+            assert live.result_json.contains("\"build_id\":\"${LL_BUILD}\"")
+
+            llt_exec(path.clone(), "INSERT INTO leader_build_recovery(turn_id,build_id,operation_count) VALUES('${LL_TURN}','${LL_BUILD}',1)")?
+            let recovery = llt_call(path.clone(), LL_MISSION, LL_BUILD, scope.clone(), "orchestration.status".clone(), "{}".clone())
+            assert !recovery.ok
+            assert recovery.result_json.contains("recovery_read_only")
+
+            llt_exec(path.clone(), "DELETE FROM leader_build_recovery")?
+            llt_exec(path.clone(), "UPDATE lifecycle_state SET phase='verify' WHERE build_id='${LL_BUILD}'")?
+            let inactive = llt_call(path.clone(), LL_MISSION, LL_BUILD, scope.clone(), "orchestration.status".clone(), "{}".clone())
+            assert !inactive.ok
+            assert inactive.result_json.contains("leader_authority_denied")
+
+            // A stale Build stamp is likewise refused instead of falling back to Specification tools.
+            llt_exec(path.clone(), "UPDATE lifecycle_state SET phase='build',resume_required=1 WHERE build_id='${LL_BUILD}'")?
+            let parked = llt_call(path.clone(), LL_MISSION, LL_BUILD, scope, "orchestration.status".clone(), "{}".clone())
+            assert !parked.ok
+            assert parked.result_json.contains("leader_authority_denied")
+        }
+    }
+}
+
+test "live leader grant refuses stale turns and a foreign Build identity" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("leader-live-stale")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        llt_seed(path)?
+        let cell = llt_cell()
+        defer std.sync.Shared.release_mutex(move cell)
+        provide {
+            LlCheckpoint(cell),
+            host_blood.projects.SqliteStore(path.clone()),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.onboarding.Review.Git,
+            host_blood.projects.onboarding.DraftRoot.Configured(dir.path().clone()),
+        } {
+            let scope = host_blood.toolkits.codemode.RunScope {
+                mission_id: LL_MISSION, attempt_id: LL_TURN,
+            }
+            llt_exec(path.clone(), "UPDATE specify_turns SET state='cancelled' WHERE turn_id='${LL_TURN}'")?
+            let cancelled = llt_call(path.clone(), LL_MISSION, LL_BUILD, scope.clone(), "orchestration.status".clone(), "{}".clone())
+            assert !cancelled.ok
+            assert cancelled.result_json.contains("stale_leader_turn")
+
+            llt_exec(path.clone(), "UPDATE specify_turns SET state='running',cancel_requested=1 WHERE turn_id='${LL_TURN}'")?
+            let cancelling = llt_call(path.clone(), LL_MISSION, LL_BUILD, scope.clone(), "orchestration.status".clone(), "{}".clone())
+            assert !cancelling.ok
+            assert cancelling.result_json.contains("stale_leader_turn")
+
+            llt_exec(path.clone(), "UPDATE specify_turns SET cancel_requested=0 WHERE turn_id='${LL_TURN}'")?
+            let wrong_turn = host_blood.toolkits.codemode.RunScope {
+                mission_id: LL_MISSION, attempt_id: "44444444-4444-4444-8444-444444444444",
+            }
+            let stale = llt_call(path.clone(), LL_MISSION, LL_BUILD, wrong_turn, "orchestration.status".clone(), "{}".clone())
+            assert !stale.ok
+            assert stale.result_json.contains("stale_leader_turn")
+
+            let wrong_build = llt_call(path.clone(), LL_MISSION, "55555555-5555-4555-8555-555555555555", scope, "orchestration.status".clone(), "{}".clone())
+            assert !wrong_build.ok
+            assert wrong_build.result_json.contains("stale_leader_turn")
+        }
+    }
+}
+
+test "live leader takeover completion seals once and hands its result to integration" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("leader-live-takeover")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        llt_seed(path)?
+        let cell = llt_cell()
+        defer std.sync.Shared.release_mutex(move cell)
+        provide {
+            LlCheckpoint(cell),
+            host_blood.projects.SqliteStore(path.clone()),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.onboarding.Review.Git,
+            host_blood.projects.onboarding.DraftRoot.Configured(dir.path().clone()),
+        } {
+            let scope = host_blood.toolkits.codemode.RunScope {
+                mission_id: LL_MISSION, attempt_id: LL_TURN,
+            }
+            let args = "{\"slice_id\":\"a\",\"action\":\"complete_takeover\",\"summary\":\"Done\",\"checks\":[]}"
+            let first = llt_call(path.clone(), LL_MISSION, LL_BUILD, scope.clone(), "work_slice.manage".clone(), args.clone())
+            assert first.ok
+            assert first.result_json.contains("\"completed\":true")
+            assert first.result_json.contains("\"integration_queued\":true")
+            assert first.result_json.contains("\"result_commit\":\"${LL_BASE}\"")
+            assert llt_text(path.clone(), "SELECT state FROM blood_work_slice_takeovers WHERE slice_id='a'")? == "completed"
+            assert llt_text(path.clone(), "SELECT state FROM blood_multi_slices WHERE slice_id='a'")? == "awaiting_integration"
+            assert llt_text(path.clone(), "SELECT result_commit FROM blood_work_slice_takeovers WHERE slice_id='a'")? == LL_BASE
+            let seals = std.sync.Shared.with_mutex(cell) { state => state.seals }
+            assert seals == 1u64
+            assert std.sync.Shared.with_mutex(cell) { state => state.last_attempt.clone() } == LL_ATTEMPT
+
+            let replay = llt_call(path.clone(), LL_MISSION, LL_BUILD, scope, "work_slice.manage".clone(), args)
+            assert replay.ok
+            assert replay.result_json == first.result_json
+            assert llt_count(path.clone(), "SELECT count(*) FROM blood_slice_manage_receipts")? == 1u64
+            let seals_after = std.sync.Shared.with_mutex(cell) { state => state.seals }
+            assert seals_after == 1u64
+        }
+    }
+}

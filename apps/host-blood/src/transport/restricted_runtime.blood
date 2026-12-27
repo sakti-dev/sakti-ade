@@ -119,6 +119,7 @@ priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slic
         generation: claim.generation, project_id: claim.slice.project_id.clone(), mode,
     }
     let tools = host_blood.workers.worker_tools()
+    for name in worker_coordination_tool_names() { tools.push(name.clone()) }
     tools.push("workspace.edit_text")
     tools.push("workspace.apply_patch")
     for name in worker_scan_tool_names() { tools.push(name.clone()) }
@@ -128,26 +129,38 @@ priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slic
     tools.push("write")
     tools.push("bash")
     if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() { tools.push("web_fetch") }
-    let outcome = provide {
+    let coordination = coordination_run_for_claim(claim.clone())
+    let (outcome, frozen) = provide {
         host_blood.missions.work_slices.Slices.ForClaim(claim.slice.slice_id),
         host_blood.projects.SqliteStore(db_path), host_blood.projects.GitCheckoutResolver,
         host_blood.projects.onboarding.Review.Git, host_blood.workers.WorkerDraftRoot(data_dir),
         host_blood.projects.onboarding.Worktree.ForBuild(claim.build.build_id),
         host_blood.agents.Vibe(launch.program, launch.arguments, launch.session_cwd),
-        host_blood.workers.WorkerAccess(claim), host_blood.toolkits.workspace.Files.Host,
+        host_blood.workers.WorkerAccess(claim.clone()), host_blood.toolkits.workspace.Files.Host,
         host_blood.toolkits.workspace.Scan.Host, host_blood.toolkits.workspace.ProjectNames.Host,
         host_blood.workers.PermissionGate.Sqlite(db_path.clone()),
         RestrictedWorkspaceTools(run.clone()), RestrictedPermissionTools(db_path.clone(), run.clone()),
-        MultiWorkerCancellation(db_path.clone(), claim), RestrictedCodeModeRuntime(helper, db_path, data_dir, run),
+        host_blood.workers.Checkpoint.Host(db_path.clone()),
+        WorkerCoordinationDispatcher(db_path.clone(), coordination.clone()),
+        MultiWorkerCancellation(db_path.clone(), claim.clone()),
+        RestrictedCodeModeRuntime(helper, db_path.clone(), data_dir, run, coordination.clone()),
+        WorkerCoordinationRuntime(db_path.clone(), coordination),
         host_blood.agents.Granted,
         host_blood.workers.Worker.Host(host_blood.workers.RunConfig {
             selection: selection.clone(), use_claim_base: true, restricted: true,
             toolkit_tools: .Some(tools), toolkit_context: required.clone(),
         }),
     } {
-        host_blood.workers.Worker.run(claim)
+        let outcome = host_blood.workers.Worker.run(claim.clone())
+        let frozen = worker_completed_diff(db_path.clone(), claim.clone())
+        (outcome, frozen)
     }
-    if outcome is .Finished(_) {
+    let completed = frozen is .Some(_)
+    let outcome = match frozen {
+        .Some(diff) => host_blood.missions.work_slices.Outcome.Finished(diff),
+        .None => outcome,
+    }
+    if !completed && outcome is .Finished(_) {
         let permissions = host_blood.workers.list_permissions(db_path, claim.build.mission_id, claim.attempt_id)
             ?? return .Failed { code: "permission_mode_unavailable" }
         for permission in permissions.view_of() {

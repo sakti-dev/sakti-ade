@@ -1,0 +1,321 @@
+namespace host_blood
+
+/// The normal runnable claim supplies every Worker coordination selector.
+pub fn coordination_run_for_claim(
+    claim: host_blood.missions.work_slices.Claim,
+) -> host_blood.workers.CoordinationRun {
+    host_blood.workers.CoordinationRun {
+        mission_id: claim.build.mission_id.clone(),
+        build_id: claim.build.build_id.clone(),
+        slice_id: claim.slice.slice_id.clone(),
+        project_id: claim.slice.project_id.clone(),
+        attempt_id: claim.attempt_id.clone(),
+        generation: claim.generation,
+    }
+}
+
+pub fn worker_coordination_tool_names() -> Vec<str> {
+    ["worker.update_todos", "worker.message_leader", "worker.complete"]
+}
+
+pub fn worker_coordination_scope_matches(
+    run: host_blood.workers.CoordinationRun,
+    scope: host_blood.toolkits.codemode.RunScope,
+) -> bool {
+    scope.mission_id == run.mission_id && scope.attempt_id == run.attempt_id
+}
+
+priv fn wcr_valid_run(run: host_blood.workers.CoordinationRun) -> bool {
+    !run.mission_id.is_empty() && run.mission_id.len() <= 128u64
+        && !run.build_id.is_empty() && run.build_id.len() <= 128u64
+        && !run.slice_id.is_empty() && run.slice_id.len() <= 128u64
+        && !run.project_id.is_empty() && run.project_id.len() <= 128u64
+        && !run.attempt_id.is_empty() && run.attempt_id.len() <= 128u64
+        && run.generation <= std.i64.MAX.to_u64()
+}
+
+priv fn wcr_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } {
+    let rows = match try db.query_params(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
+        [bsqlite.OwnedVal.text(name)],
+    ) {
+        .Ok(rows) => rows,
+        .Err(_) => return false,
+    }
+    if rows.is_empty() { return false }
+    let .Some(cell) = rows.cell(0, 0) else { return false }
+    let .Some(count) = cell.as_i64() else { return false }
+    count > 0i64
+}
+
+priv fn wcr_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+priv fn wcr_u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<u64> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_i64() else { return .None }
+    if value < 0i64 { return .None }
+    .Some(value.to_u64())
+}
+
+priv fn wcr_optional_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    match cell.as_str() {
+        .Some(value) => .Some(value.clone()),
+        .None => .None,
+    }
+}
+
+/// Whether the Host claim still owns a live Worker authority row. This is the
+/// one scope/generation fence shared by the catalog, runtime execute check,
+/// and every tool call regardless of the permission mode.
+pub fn worker_coordination_live(
+    db_path: str,
+    run: host_blood.workers.CoordinationRun,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !wcr_valid_run(run.clone()) { return false }
+    let db = match try host_blood.missions.integration.open_delivery(db_path, false) {
+        .Ok(db) => db,
+        .Err(_) => return false,
+    }
+    defer bsqlite.Database.close(move db)
+    let active = db.query_params(
+        "SELECT 1 FROM blood_multi_builds b
+         JOIN blood_multi_slices s ON s.build_id=b.build_id
+         JOIN blood_multi_attempts a ON a.build_id=b.build_id AND a.slice_id=s.slice_id
+                                      AND a.attempt_id=s.attempt_id
+         WHERE b.build_id=? AND b.mission_id=? AND s.slice_id=? AND s.project_id=? AND s.attempt_id=?
+           AND s.state='running' AND coalesce(s.error_code,'')!='slice_retired' AND a.state='active'",
+        [
+            bsqlite.OwnedVal.text(run.build_id),
+            bsqlite.OwnedVal.text(run.mission_id),
+            bsqlite.OwnedVal.text(run.slice_id),
+            bsqlite.OwnedVal.text(run.project_id),
+            bsqlite.OwnedVal.text(run.attempt_id),
+        ],
+    ) ?? return false
+    if active.is_empty() { return false }
+    if wcr_table_exists(mut db, "blood_multi_worker_control") {
+        let controls = match try db.query_params(
+            "SELECT build_id,slice_id,mission_id,intent,generation
+             FROM blood_multi_worker_control WHERE attempt_id=?",
+            [bsqlite.OwnedVal.text(run.attempt_id.clone())],
+        ) {
+            .Ok(rows) => rows,
+            .Err(_) => return false,
+        }
+        if controls.is_empty() {
+            if run.generation != 0u64 { return false }
+        } else {
+            let .Some(cbuild) = wcr_text_cell(controls, 0, 0) else { return false }
+            let .Some(cslice) = wcr_text_cell(controls, 0, 1) else { return false }
+            let .Some(cmission) = wcr_text_cell(controls, 0, 2) else { return false }
+            let .Some(generation) = wcr_u64_cell(controls, 0, 4) else { return false }
+            if cbuild != run.build_id || cslice != run.slice_id
+                || cmission != run.mission_id || generation != run.generation
+            {
+                return false
+            }
+            match wcr_optional_text(controls, 0, 3) {
+                .Some(_) => return false,
+                .None => (),
+            }
+        }
+    } else if run.generation != 0u64 {
+        return false
+    }
+    true
+}
+
+/// The immutable checkpoint commit recorded by a successful
+/// `worker.complete` for this exact attempt and generation.
+pub fn worker_completion_witness(
+    db_path: str,
+    run: host_blood.workers.CoordinationRun,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if !wcr_valid_run(run.clone()) { return .None }
+    let db = match try host_blood.missions.integration.open_delivery(db_path, false) {
+        .Ok(db) => db,
+        .Err(_) => return .None,
+    }
+    defer bsqlite.Database.close(move db)
+    if !wcr_table_exists(mut db, "blood_worker_reports") { return .None }
+    let rows = match try db.query_params(
+        "SELECT checkpoint_ref FROM blood_worker_reports
+         WHERE build_id=? AND slice_id=? AND attempt_id=? AND generation=?",
+        [
+            bsqlite.OwnedVal.text(run.build_id.clone()),
+            bsqlite.OwnedVal.text(run.slice_id.clone()),
+            bsqlite.OwnedVal.text(run.attempt_id.clone()),
+            bsqlite.OwnedVal.Int(run.generation.to_i64()),
+        ],
+    ) {
+        .Ok(rows) => rows,
+        .Err(_) => return .None,
+    }
+    if rows.is_empty() { return .None }
+    let .Some(witness) = wcr_text_cell(rows, 0, 0) else { return .None }
+    if witness.is_empty() { return .None }
+    .Some(witness)
+}
+
+/// The exact frozen diff sealed by `worker.complete`, read from the recorded
+/// Git witness rather than the mutable attempt worktree.
+pub fn worker_completed_diff(
+    db_path: str,
+    claim: host_blood.missions.work_slices.Claim,
+) -> Option<host_blood.missions.work_slices.ResultDiff> needs {
+    host_blood.projects.Store,
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} {
+    let run = coordination_run_for_claim(claim.clone())
+    let .Some(commit) = worker_completion_witness(db_path, run) else { return .None }
+    let snapshot = match try host_blood.projects.Store.list() {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    let project_root: Option<str> = .None
+    for project in snapshot.projects {
+        if project.project_id == claim.slice.project_id {
+            project_root = .Some(project.root_path.clone())
+            break
+        }
+    }
+    let .Some(root) = project_root else { return .None }
+    match try host_blood.missions.integration.combined_diff(
+        root,
+        claim.build.base_commit.clone(),
+        commit,
+    ) {
+        .Ok(diff) => .Some(diff),
+        .Err(_) => .None,
+    }
+}
+
+/// Keep a durable completion authoritative even when the helper, provider, or
+/// a late cancel ends the turn with another outcome.
+pub fn worker_completed_outcome(
+    db_path: str,
+    claim: host_blood.missions.work_slices.Claim,
+    outcome: host_blood.missions.work_slices.Outcome,
+) -> host_blood.missions.work_slices.Outcome needs {
+    host_blood.projects.Store,
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+} {
+    match worker_completed_diff(db_path, claim) {
+        .Some(diff) => .Finished(diff),
+        .None => outcome,
+    }
+}
+
+priv fn wcr_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply {
+        ok: false,
+        result_json: "{\"code\":${std.json.encode(code)}}",
+    }
+}
+
+/// The live Worker dispatcher: enforce the claim's scope/generation fence,
+/// allow only the three coordination tools through their dedicated layer, and
+/// close the grant once completion is durably recorded. An identical
+/// `worker.complete` replay still reaches the coordination layer so it returns
+/// the saved result and witness instead of sealing again.
+pub layer WorkerCoordinationDispatcher(
+    db_path: str,
+    run: host_blood.workers.CoordinationRun,
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher,
+    host_blood.workers.Checkpoint,
+    std.sys.Clock, std.sys.Fs,
+} {
+    fn invoke(
+        scope: host_blood.toolkits.codemode.RunScope,
+        call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        // Ordinary tools already passed the outer call fence. Coordination
+        // tools validate their own authority inside their database operation.
+        if !worker_coordination_tool_names().contains(call.name) {
+            return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+        }
+        if !worker_coordination_scope_matches(run.clone(), scope.clone()) {
+            return wcr_refused("stale_attempt")
+        }
+        provide {
+            host_blood.workers.WorkerCoordinationTools(db_path.clone(), run.clone()),
+        } {
+            host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+        }
+    }
+}
+
+/// Outermost call fence for a Code Mode runtime's nested effect wrappers
+/// (Bash and web fetch). It runs before any of those wrappers so a tool call
+/// made inside the same script after `worker.complete` cannot reach an effect.
+pub layer WorkerCoordinationCallFence(
+    db_path: str,
+    run: host_blood.workers.CoordinationRun,
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher,
+    std.sys.Clock, std.sys.Fs,
+} {
+    // One dispatcher instance per script. Only worker.complete can publish
+    // the report for this attempt, and the helper dispatches serially.
+    let completion: std.sync.Mutex<Option<bool>> = std.sync.Mutex.new(.None)
+
+    fn invoke(
+        scope: host_blood.toolkits.codemode.RunScope,
+        call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        if !worker_coordination_scope_matches(run.clone(), scope.clone()) {
+            return wcr_refused("stale_attempt")
+        }
+        if !worker_coordination_live(db_path.clone(), run.clone()) {
+            return wcr_refused("stale_attempt")
+        }
+        let completed = completion.with { mut saved =>
+            if saved is .Some(value) { return value }
+            let found = worker_completion_witness(db_path, run).is_some()
+            saved = .Some(found)
+            found
+        }
+        if completed && call.name != "worker.complete" {
+            return wcr_refused("worker_grant_closed")
+        }
+        let sealing = call.name == "worker.complete"
+        let reply = host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+        if sealing && !completed {
+            let found = worker_completion_witness(db_path, run).is_some()
+            completion.with { mut saved => saved = .Some(found) }
+        }
+        reply
+    }
+}
+
+/// Runtime scope fence: every script admitted for this Worker run must still
+/// carry the Host-issued scope and live generation before it reaches the
+/// durable Code Mode runtime.
+pub layer WorkerCoordinationRuntime(
+    db_path: str,
+    run: host_blood.workers.CoordinationRun,
+): host_blood.toolkits.codemode.Runtime needs {
+    host_blood.toolkits.codemode.Runtime, std.sys.Fs, std.sys.Clock,
+} {
+    fn execute(
+        script: host_blood.toolkits.codemode.Script,
+    ) -> host_blood.toolkits.codemode.Outcome fails { host_blood.toolkits.codemode.RuntimeError } {
+        if !worker_coordination_scope_matches(run.clone(), script.scope.clone()) {
+            fail .Cancelled
+        }
+        if !worker_coordination_live(db_path.clone(), run.clone()) {
+            return host_blood.toolkits.codemode.Outcome {
+                ok: false,
+                result_json: "{\"code\":\"stale_attempt\"}",
+            }
+        }
+        let outcome: host_blood.toolkits.codemode.Outcome = host_blood.toolkits.codemode.Runtime.execute(script)?
+        outcome
+    }
+}

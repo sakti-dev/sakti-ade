@@ -1,0 +1,221 @@
+namespace host_blood.missions.specify
+
+/// Coordination is offered only after the Host resolves an active Build
+/// for the same Mission and a Leader turn with live Build authority.
+pub fn live_leader_tool_names() -> Vec<str> {
+    ["orchestration.status", "worker.message", "work_slice.manage",
+     "worker.list", "worker.status", "worker.read"]
+}
+
+/// The Host-resolved live Leader identity for one current Specify turn.
+/// Tool arguments never choose the Mission or Build.
+pub struct LiveLeaderGrant {
+    pub mission_id: str,
+    pub build_id: str,
+    pub turn_id: str,
+}
+
+/// What authority one Specify turn has over a Build. Recovery advisory turns
+/// never carry live tools, and a Build-phase turn without active authority
+/// must not fall back to Specification grants.
+pub enum LeaderTurnAuthority {
+    Specify,
+    Recovery,
+    Live { grant: LiveLeaderGrant },
+    Inactive,
+}
+
+@derive(Copy)
+pub enum LiveLeaderError {
+    StaleTurn,
+    RecoveryReadOnly,
+    AuthorityDenied,
+    StoreUnavailable,
+}
+
+pub fn LiveLeaderError.code(error: LiveLeaderError) -> str {
+    match error {
+        .StaleTurn => "stale_leader_turn",
+        .RecoveryReadOnly => "recovery_read_only",
+        .AuthorityDenied => "leader_authority_denied",
+        .StoreUnavailable => "leader_state_unavailable",
+    }
+}
+
+priv fn ll_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } {
+    let rows = match try db.query_params(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
+        [bsqlite.OwnedVal.text(name)],
+    ) {
+        .Ok(rows) => rows,
+        .Err(_) => return false,
+    }
+    if rows.is_empty() { return false }
+    let .Some(cell) = rows.cell(0, 0) else { return false }
+    let .Some(value) = cell.as_i64() else { return false }
+    value > 0i64
+}
+
+priv fn ll_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+priv fn ll_u64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<u64> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_i64() else { return .None }
+    if value < 0i64 { return .None }
+    .Some(value.to_u64())
+}
+
+/// Match the Rust `Stamp` merge fence without treating an in-flight merge as
+/// live Leader authority.
+priv fn ll_merge_fenced(mut db: bsqlite.Database, build_id: str) -> bool needs { std.sys.Fs } {
+    if ll_table_exists(mut db, "lifecycle_merged_projects") {
+        let merged = match try db.query_params(
+            "SELECT 1 FROM lifecycle_merged_projects WHERE build_id=? LIMIT 1",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        ) {
+            .Ok(rows) => rows,
+            .Err(_) => return true,
+        }
+        if !merged.is_empty() { return true }
+    }
+    if ll_table_exists(mut db, "mission_merge_operations") {
+        let in_flight = match try db.query_params(
+            "SELECT 1 FROM mission_merge_operations
+             WHERE build_id=? AND state IN ('queued','running','recovering') LIMIT 1",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        ) {
+            .Ok(rows) => rows,
+            .Err(_) => return true,
+        }
+        if !in_flight.is_empty() { return true }
+    }
+    false
+}
+
+priv fn ll_classify(
+    db_path: str,
+    mission_id: str,
+    turn_id: str,
+) -> Result<LeaderTurnAuthority, LiveLeaderError> needs { std.sys.Fs, std.sys.Clock } {
+    if mission_id.is_empty() || turn_id.is_empty() {
+        return .Err(.StaleTurn)
+    }
+    let db = host_blood.missions.integration.open_delivery(db_path, false) catch {
+        _ => return .Err(.StoreUnavailable),
+    }
+    defer bsqlite.Database.close(move db)
+    let turn_rows = match try db.query_params(
+        "SELECT t.state,coalesce(t.cancel_requested,0),coalesce(g.build_id,''),coalesce(r.build_id,'')
+         FROM specify_turns t
+         JOIN mission_approvals a ON a.mission_id=t.mission_id
+         LEFT JOIN mission_delivery_gate g ON g.mission_id=t.mission_id
+         LEFT JOIN leader_build_recovery r ON r.turn_id=t.turn_id
+         WHERE t.turn_id=? AND t.mission_id=?",
+        [
+            bsqlite.OwnedVal.text(turn_id.clone()),
+            bsqlite.OwnedVal.text(mission_id.clone()),
+        ],
+    ) {
+        .Ok(rows) => rows,
+        .Err(_) => return .Err(.StoreUnavailable),
+    }
+    if turn_rows.is_empty() { return .Err(.StaleTurn) }
+    let .Some(state) = ll_text(turn_rows, 0, 0) else { return .Err(.StoreUnavailable) }
+    let .Some(cancelled) = ll_u64(turn_rows, 0, 1) else { return .Err(.StoreUnavailable) }
+    if state != "running" || cancelled != 0u64 { return .Err(.StaleTurn) }
+    let .Some(recovery_build) = ll_text(turn_rows, 0, 3) else { return .Err(.StoreUnavailable) }
+    if !recovery_build.is_empty() { return .Ok(.Recovery) }
+    let .Some(build_id) = ll_text(turn_rows, 0, 2) else { return .Err(.StoreUnavailable) }
+    if build_id.is_empty() { return .Ok(.Specify) }
+
+    let stamp = if ll_table_exists(mut db, "specify_approvals") {
+        match try db.query_params(
+            "SELECT coalesce(s.phase,'build'),coalesce(s.resume_required,0),
+                    coalesce(s.review_id,''),coalesce(s.blocker,''),b.state,b.revision,
+                    g.spec_revision,g.approved_revision
+             FROM build_authorizations b
+             JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
+             JOIN specify_approvals ap ON ap.mission_id=b.mission_id AND ap.revision=b.revision
+             LEFT JOIN lifecycle_state s ON s.build_id=b.build_id
+             WHERE b.build_id=? AND b.mission_id=?",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(mission_id.clone()),
+            ],
+        ) {
+            .Ok(rows) => rows,
+            .Err(_) => return .Err(.StoreUnavailable),
+        }
+    } else {
+        match try db.query_params(
+            "SELECT coalesce(s.phase,'build'),coalesce(s.resume_required,0),
+                    coalesce(s.review_id,''),coalesce(s.blocker,''),b.state,b.revision,
+                    g.spec_revision,g.approved_revision
+             FROM build_authorizations b
+             JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
+             LEFT JOIN lifecycle_state s ON s.build_id=b.build_id
+             WHERE b.build_id=? AND b.mission_id=?",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(mission_id.clone()),
+            ],
+        ) {
+            .Ok(rows) => rows,
+            .Err(_) => return .Err(.StoreUnavailable),
+        }
+    }
+    if stamp.is_empty() { return .Ok(.Inactive) }
+    let .Some(phase) = ll_text(stamp, 0, 0) else { return .Err(.StoreUnavailable) }
+    let .Some(resume_required) = ll_u64(stamp, 0, 1) else { return .Err(.StoreUnavailable) }
+    let .Some(review_id) = ll_text(stamp, 0, 2) else { return .Err(.StoreUnavailable) }
+    let .Some(blocker) = ll_text(stamp, 0, 3) else { return .Err(.StoreUnavailable) }
+    let .Some(build_state) = ll_text(stamp, 0, 4) else { return .Err(.StoreUnavailable) }
+    let .Some(revision) = ll_u64(stamp, 0, 5) else { return .Err(.StoreUnavailable) }
+    let .Some(spec_revision) = ll_u64(stamp, 0, 6) else { return .Err(.StoreUnavailable) }
+    let .Some(approved_revision) = ll_u64(stamp, 0, 7) else { return .Err(.StoreUnavailable) }
+    let active = phase == "build"
+        && build_state == "ready"
+        && resume_required == 0u64
+        && review_id.is_empty()
+        && blocker.is_empty()
+        && revision == spec_revision
+        && revision == approved_revision
+        && !ll_merge_fenced(mut db, build_id.clone())
+    if !active { return .Ok(.Inactive) }
+    .Ok(.Live {
+        grant: LiveLeaderGrant {
+            mission_id: mission_id.clone(),
+            build_id: build_id,
+            turn_id: turn_id.clone(),
+        },
+    })
+}
+
+/// Classify one turn so the runner can choose the exact tool grant. Recovery
+/// turns and inactive Build turns never receive Specification write tools.
+pub fn turn_authority(
+    db_path: str,
+    mission_id: str,
+    turn_id: str,
+) -> Result<LeaderTurnAuthority, LiveLeaderError> needs { std.sys.Fs, std.sys.Clock } {
+    ll_classify(db_path, mission_id, turn_id)
+}
+
+/// Resolve the exact live Leader grant for one running turn, failing with a
+/// stable refusal code when this turn has no live Build authority.
+pub fn current_leader_grant(
+    db_path: str,
+    mission_id: str,
+    turn_id: str,
+) -> Result<LiveLeaderGrant, LiveLeaderError> needs { std.sys.Fs, std.sys.Clock } {
+    match ll_classify(db_path, mission_id, turn_id) {
+        .Ok(.Live { grant }) => .Ok(grant),
+        .Ok(.Recovery) => .Err(.RecoveryReadOnly),
+        .Ok(.Specify) | .Ok(.Inactive) => .Err(.AuthorityDenied),
+        .Err(error) => .Err(error),
+    }
+}

@@ -1199,6 +1199,62 @@ in-place starter. The parent owns the integrated E2E.
   detached worktree's HEAD and real index. Live Worker completion,
   Leader takeover, background dispatch for Leader, Explore web fetch,
   and provider-witness resume remain open.
+
+- The Explore web fetch lane passed four focused tests in a disposable
+  package. Foreground and background Captain paths now install the
+  Explore dispatcher over the pinned Project tools. The expanded Iroh
+  fixture uses a local web helper and checks clipping, full artifact
+  readback, and the child, attempt and script recorded in its receipt.
+  Fixture syntax and patch checks passed. Combined build and E2E are
+  pending after the other runtime lanes release the shared build slot.
+  The live Leader lane reported eight focused tests passing for role
+  routing, stale turns, coordination and replay. The production
+  takeover checkpoint now has its own layer, revalidating the live
+  Leader and fenced takeover before saving a generation-specific Git
+  witness. Shared checks and public takeover acceptance are pending.
+  The shared package check passed after fixing error mapping in the
+  takeover layer. The combined focused run passed 21 of 22 tests.
+  The first Witness candidate observation test failed with a SQLite
+  fixture error. The lane corrected the fixture and reported all eight
+  witness recovery tests passing. A real provider proof adapter and
+  the public recovery route are still open. Worker code adds the
+  completion fence outside
+  Bash and web dispatch. The delegated result could not be retrieved
+  because T3 returned ENOSPC. Production verification is in progress.
+  The shared library rebuilt, and the Plan Exploration Iroh scenario
+  passed for both foreground and background web fetch, including public
+  artifact readback and the persisted child, attempt and script binding.
+  The first fixture runs exceeded the ten-second subscription wait.
+  The combined exploration scenario now allows 35 seconds for the
+  event without changing the Host's 30-second turn budget.
+  The shared rerun passed all 22 focused tests after the witness
+  fixture correction. The first Plan-to-Delivery toolkit run reached
+  the Worker deadline before checkpoint. The runtime now checks each
+  effect once at the outer call fence. Canonical edit and web
+  assertions run on the desktop slice so the API slice has time for
+  its remaining checks within the same deadline.
+  Subsequent runs still found runtime timing gaps. The toolkit retry
+  reached the Worker deadline during patch checks, so the fixture now
+  runs hashline recovery and patch operations on the desktop slice
+  as well. Restricted Single reached an expired patch consent after
+  the preceding approvals. Its full run remains unverified.
+  The Worker call fence now caches the completion lookup for one
+  script and refreshes it immediately after `worker.complete`.
+  The live generation check still runs on each call. The package check
+  passed and the focused Worker test and Iroh rerun are in progress.
+  The Worker provider loop now follows Rust's rolling 55-second idle
+  timeout and 8,192-frame limit, with a bounded window for each script.
+  Restricted Single passed over Iroh after a crash and Resume All,
+  including fresh structured-edit, patch and Bash approvals through Merge.
+  The toolkit run integrated all three slices and entered Verify before
+  reaching the fixture's 45-second pipeline wait. The toolkit fixture now
+  allows 100 seconds for Build and Verify together. The Host's Verify
+  timeout is unchanged.
+  The retained toolkit rerun passed with CodeDB enabled, including scoped
+  Worker scripts, one completion report and Git witness, post-completion
+  write refusal, candidate-pinned Verify, Merge and restart replay.
+  The final shared package check and all 24 focused Worker, Leader,
+  Explore and witness tests passed.
 - Bash startup recovery now drops a writing receipt when its spool
   identity has changed. It preserves the replacement file. Lock or I/O
   failures remain recovery errors and preserve the receipt. `blood check`,

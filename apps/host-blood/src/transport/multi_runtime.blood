@@ -243,14 +243,15 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
         if !(host_blood.workers.select_worker_dispatch(mode, .None, true) is .NativeFullAccess) {
             return multi_finish_worker(claim, restricted_worker_run(path, claim, data_dir, helper, mode, selections.worker, required))
         }
+        let coordination = coordination_run_for_claim(claim.clone())
         provide {
             host_blood.missions.work_slices.Slices.ForClaim(claim.slice.slice_id),
             host_blood.projects.SqliteStore(path), host_blood.projects.GitCheckoutResolver,
             host_blood.projects.onboarding.Review.Git, host_blood.workers.WorkerDraftRoot(data_dir),
             host_blood.projects.onboarding.Worktree.ForBuild(claim.build.build_id),
             host_blood.agents.Vibe(program, ["acp"], cwd),
-            host_blood.workers.WorkerAccess(claim), host_blood.toolkits.workspace.Files.Host,
-            WorkerToolkitAuthority(path, claim), WorkerScriptWorkspace,
+            host_blood.workers.WorkerAccess(claim.clone()), host_blood.toolkits.workspace.Files.Host,
+            WorkerToolkitAuthority(path, claim.clone()), WorkerScriptWorkspace,
             WorkerGitAccess, host_blood.toolkits.workspace.GitEvidence.Host,
             WorkerCodeDbAccess, host_blood.toolkits.codemode.CodeDbBackend.Pinned(data_dir),
             host_blood.toolkits.workspace.Scan.Host,
@@ -261,10 +262,15 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
             host_blood.toolkits.scripts.ScriptRuns.Sqlite(path),
             host_blood.skills.Registry.Sqlite(path), host_blood.skills.Delivery.Sqlite(path),
             host_blood.toolkits.workspace.ProjectNames.Host,
-            WorkerToolkitDispatcher, MultiWorkerCancellation(path, claim),
-            WorkerOverflowRuntime(helper, path, data_dir), host_blood.agents.Granted,
+            host_blood.workers.Checkpoint.Host(path),
+            WorkerToolkitDispatcher,
+            WorkerCoordinationDispatcher(path, coordination.clone()),
+            MultiWorkerCancellation(path, claim.clone()),
+            WorkerOverflowRuntime(helper, path, data_dir, coordination.clone()),
+            WorkerCoordinationRuntime(path, coordination),
+            host_blood.agents.Granted,
         } {
-            let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(worker_toolkit_scope(claim)) ?? return multi_finish_worker(claim, .Failed { code: "toolkit_unavailable" })
+            let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(worker_toolkit_scope(claim.clone())) ?? return multi_finish_worker(claim, .Failed { code: "toolkit_unavailable" })
             let skills = host_blood.skills.Delivery.prepare(binding) ?? return multi_finish_worker(claim, .Failed { code: "skill_store_unavailable" })
             let grant = host_blood.toolkits.codemode.role_grant(binding, 30_000u64)
             let tools = grant.tools.clone()
@@ -277,6 +283,7 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
             tools.push("edit")
             tools.push("write")
             tools.push("script.manage")
+            for name in worker_coordination_tool_names() { tools.push(name.clone()) }
             for name in host_blood.toolkits.workspace.git_tool_names() { tools.push(name.clone()) }
             for name in worker_scan_tool_names() { tools.push(name.clone()) }
             if host_blood.toolkits.codemode.scanner_from_env().is_some() {
@@ -288,9 +295,21 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
                     toolkit_tools: .Some(tools), toolkit_context: "${required}${worker_toolkit_context(skills)}",
                 }),
             } {
-                host_blood.workers.Worker.run(claim)
+                host_blood.workers.Worker.run(claim.clone())
             }
-            host_blood.toolkits.scripts.close_attempt_scripts(path, binding) ?? return multi_finish_worker(claim, .Failed { code: "script_cleanup_failed" })
+            let frozen = worker_completed_diff(path, claim.clone())
+            let completed = frozen is .Some(_)
+            let outcome = match frozen {
+                .Some(diff) => host_blood.missions.work_slices.Outcome.Finished(diff),
+                .None => outcome,
+            }
+            let cleanup_ok = match try host_blood.toolkits.scripts.close_attempt_scripts(path, binding) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+            if !cleanup_ok && !completed {
+                return multi_finish_worker(claim, .Failed { code: "script_cleanup_failed" })
+            }
             multi_finish_worker(claim, outcome)
         }
     }

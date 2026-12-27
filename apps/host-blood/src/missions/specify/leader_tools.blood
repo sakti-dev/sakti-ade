@@ -195,6 +195,23 @@ priv enum ManageStage {
     Retry { attempt_id: str, request_id: str, fingerprint: str, receipt: str },
 }
 
+priv struct CompleteTarget {
+    pub mission_id: str,
+    pub slice_id: str,
+    pub project_id: str,
+    pub attempt_id: str,
+    pub fenced_version: u64,
+    pub base_commit: str,
+    pub fingerprint: str,
+    pub summary: str,
+    pub checks_json: Option<str>,
+}
+
+priv enum CompleteStage {
+    Done { receipt: str },
+    Seal { target: CompleteTarget },
+}
+
 priv const LT_MAX_GENERATION: u64 = 9223372036854775807u64
 
 priv fn lt_leader_open(path: str, writable: bool) -> bsqlite.Database needs {
@@ -1513,6 +1530,355 @@ pub fn work_slice_manage(
     }
 }
 
+priv fn lt_optional_param(value: Option<str>) -> bsqlite.OwnedVal {
+    match value {
+        .Some(text) => bsqlite.OwnedVal.text(text),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn lt_takeover_diff(
+    target: CompleteTarget,
+    result_commit: str,
+) -> Option<host_blood.missions.work_slices.ResultDiff> needs {
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    if result_commit == target.base_commit {
+        return .Some(host_blood.missions.work_slices.ResultDiff { paths: [], patch: "" })
+    }
+    let snapshot = host_blood.projects.Store.list() catch { _ => return .None }
+    let root_path = ""
+    for project in snapshot.projects.view_of() {
+        if project.project_id == target.project_id {
+            root_path = project.root_path.clone()
+            break
+        }
+    }
+    if root_path.is_empty() { return .None }
+    let preflight = host_blood.projects.onboarding.Review.preflight(root_path) catch {
+        _ => return .None,
+    }
+    let checkout = preflight.checkout
+    checkout.head_oid = target.base_commit.clone()
+    let .Some(root) = host_blood.projects.onboarding.DraftRoot.root() else { return .None }
+    let worktree = std.path.join(
+        std.path.join(root, host_blood.projects.onboarding.DraftRoot.directory_name()),
+        target.attempt_id.clone(),
+    )
+    let review = host_blood.projects.onboarding.Review.capture(
+        host_blood.projects.onboarding.ReviewKey {
+            project_id: target.project_id.clone(),
+            mission_id: target.mission_id.clone(),
+            attempt_id: target.attempt_id.clone(),
+            proposal_id: target.attempt_id.clone(),
+        },
+        checkout,
+        worktree,
+    ) catch { _ => return .None }
+    .Some(host_blood.missions.work_slices.ResultDiff {
+        paths: review.changed_paths.clone(),
+        patch: review.diff.clone(),
+    })
+}
+
+priv fn lt_complete_prepare(
+    db_path: str,
+    mission_id: str,
+    build_id: str,
+    request: ManageRequest,
+    args_json: str,
+    ts_ms: u64,
+) -> CompleteStage needs { std.sys.Fs, std.sys.Clock } fails { LeaderToolError } {
+    let db = lt_leader_open(db_path, true)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> CompleteStage {
+        let _ = tx.exec(LEADER_COORDINATION_SCHEMA)?
+        let builds = tx.query_params(
+            "SELECT 1 FROM blood_multi_builds WHERE build_id=? AND mission_id=?",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(mission_id.clone()),
+            ],
+        )?
+        if builds.is_empty() { return CompleteStage.Done { receipt: "{\"error\":\"stale\"}" } }
+        let slices = lt_slice_rows(mut tx, build_id.clone())?
+        let .Some(target) = lt_find_slice(slices, request.slice_id.clone()) else {
+            return CompleteStage.Done { receipt: "{\"error\":\"stale\"}" }
+        }
+        let fingerprint = lt_receipt_key(mission_id.clone(), build_id.clone(), request.clone(), args_json.clone())
+        match lt_load_receipt(
+            mut tx,
+            fingerprint.clone(),
+            target.attempt_id.clone(),
+            "complete_takeover".clone(),
+            target.state.clone(),
+        )? {
+            .Some(receipt) => return CompleteStage.Done { receipt: receipt },
+            .None => (),
+        }
+        if target.error_code == .Some("slice_retired".clone()) {
+            return CompleteStage.Done { receipt: "{\"error\":\"stale\"}" }
+        }
+        let observed = lt_observe_slice(mut tx, build_id.clone(), target.clone())?
+        if observed.integrated || observed.state == "awaiting_integration" {
+            return CompleteStage.Done {
+                receipt: "{\"error\":\"blocked\",\"reason\":\"result_integrated_or_unsettled\"}",
+            }
+        }
+        let takeover = tx.query_params(
+            "SELECT t.project_id,t.attempt_id,t.prior_version,t.fenced_version,s.base_commit,s.attempt_id
+             FROM blood_work_slice_takeovers t
+             JOIN blood_multi_slices s ON s.build_id=t.build_id AND s.slice_id=t.slice_id
+             WHERE t.build_id=? AND t.slice_id=? AND t.state='active'",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(request.slice_id.clone()),
+            ],
+        )?
+        if takeover.is_empty() {
+            return CompleteStage.Done {
+                receipt: "{\"error\":\"blocked\",\"reason\":\"no_active_takeover\"}",
+            }
+        }
+        let project_id = lt_text_cell(takeover, 0, 0) ?? return CompleteStage.Done { receipt: "{\"error\":\"stale\"}" }
+        let attempt_id = lt_text_cell(takeover, 0, 1) ?? return CompleteStage.Done { receipt: "{\"error\":\"stale\"}" }
+        let prior_version = lt_u64_cell(takeover, 0, 2) ?? return CompleteStage.Done { receipt: "{\"error\":\"stale\"}" }
+        let fenced_version = lt_u64_cell(takeover, 0, 3) ?? return CompleteStage.Done { receipt: "{\"error\":\"stale\"}" }
+        let base_commit = lt_text_cell(takeover, 0, 4) ?? "".clone()
+        let slice_attempt = lt_optional_text(takeover, 0, 5)
+        if prior_version >= LT_MAX_GENERATION || fenced_version != prior_version + 1u64
+            || target.attempt_id != .Some(attempt_id.clone())
+            || slice_attempt != .Some(attempt_id.clone())
+            || base_commit.is_empty()
+            || !lt_valid_sha(base_commit.clone())
+        {
+            return CompleteStage.Done { receipt: "{\"error\":\"stale\"}" }
+        }
+        let attempts = tx.query_params(
+            "SELECT state FROM blood_multi_attempts WHERE attempt_id=? AND build_id=? AND slice_id=?",
+            [
+                bsqlite.OwnedVal.text(attempt_id.clone()),
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(request.slice_id.clone()),
+            ],
+        )?
+        if attempts.is_empty() {
+            return CompleteStage.Done { receipt: "{\"error\":\"stale\"}" }
+        }
+        let attempt_state = lt_text_cell(attempts, 0, 0) ?? "active"
+        if attempt_state == "active" {
+            return CompleteStage.Done { receipt: "{\"error\":\"stale\"}" }
+        }
+        let controls = tx.query_params(
+            "SELECT generation,intent FROM blood_multi_worker_control
+             WHERE attempt_id=? AND build_id=? AND slice_id=? AND mission_id=?",
+            [
+                bsqlite.OwnedVal.text(attempt_id.clone()),
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(request.slice_id.clone()),
+                bsqlite.OwnedVal.text(mission_id.clone()),
+            ],
+        )?
+        if controls.is_empty() {
+            return CompleteStage.Done { receipt: "{\"error\":\"stale\"}" }
+        }
+        let generation = lt_u64_cell(controls, 0, 0) ?? 0u64
+        if generation != fenced_version || lt_optional_text(controls, 0, 1) is .Some(_) {
+            return CompleteStage.Done { receipt: "{\"error\":\"stale\"}" }
+        }
+        let checks_json: Option<str> = match request.checks.clone() {
+            .Some(checks) => .Some(std.json.encode(checks)),
+            .None => .None,
+        }
+        CompleteStage.Seal {
+            target: CompleteTarget {
+                mission_id: mission_id.clone(),
+                slice_id: request.slice_id.clone(),
+                project_id: project_id,
+                attempt_id: attempt_id,
+                fenced_version: fenced_version,
+                base_commit: base_commit,
+                fingerprint: fingerprint,
+                summary: request.summary.clone() ?? "",
+                checks_json: checks_json,
+            },
+        }
+    }) catch {
+        LeaderToolError.StoreUnavailable => fail .StoreUnavailable,
+        LeaderToolError.StaleLeaderTurn => fail .StaleLeaderTurn,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+/// Complete one Leader takeover against its frozen worktree. The exact replay
+/// returns the saved receipt without sealing or handing the result to
+/// integration twice.
+pub fn complete_takeover_manage(
+    db_path: str,
+    mission_id: str,
+    build_id: str,
+    args_json: str,
+    ts_ms: u64,
+) -> str needs {
+    std.sys.Fs, std.sys.Clock, host_blood.workers.Checkpoint,
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Env,
+} fails { LeaderToolError } {
+    let .Some(request) = lt_manage_request(args_json.clone()) else {
+        return "{\"error\":\"invalid\"}"
+    }
+    if request.action != "complete_takeover" { return "{\"error\":\"invalid\"}" }
+    let stage = lt_complete_prepare(
+        db_path.clone(), mission_id.clone(), build_id.clone(),
+        request.clone(), args_json.clone(), ts_ms,
+    )?
+    let target = match stage {
+        .Done { receipt } => return receipt,
+        .Seal { target } => target,
+    }
+    let run = host_blood.workers.CoordinationRun {
+        mission_id: mission_id.clone(),
+        build_id: build_id.clone(),
+        slice_id: target.slice_id.clone(),
+        project_id: target.project_id.clone(),
+        attempt_id: target.attempt_id.clone(),
+        generation: target.fenced_version,
+    }
+    let result_commit = host_blood.workers.Checkpoint.seal(run, ts_ms) catch {
+        host_blood.workers.CheckpointError.StaleAttempt => return "{\"error\":\"stale\"}",
+        _ => return "{\"error\":\"blocked\",\"reason\":\"checkpoint_unavailable\"}",
+    }
+    let .Some(diff) = lt_takeover_diff(target.clone(), result_commit.clone()) else {
+        return "{\"error\":\"blocked\",\"reason\":\"checkpoint_unavailable\"}"
+    }
+    let db = lt_leader_open(db_path, true)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> str {
+        let _ = tx.exec(LEADER_COORDINATION_SCHEMA)?
+        let existing = tx.query_params(
+            "SELECT receipt_json FROM blood_slice_manage_receipts WHERE fingerprint=?",
+            [bsqlite.OwnedVal.text(target.fingerprint.clone())],
+        )?
+        if !existing.is_empty() {
+            let .Some(saved) = lt_text_cell(existing, 0, 0) else { fail .StoreUnavailable }
+            return saved
+        }
+        let takeover = tx.query_params(
+            "SELECT t.project_id,t.attempt_id,t.fenced_version,s.base_commit
+             FROM blood_work_slice_takeovers t
+             JOIN blood_multi_slices s ON s.build_id=t.build_id AND s.slice_id=t.slice_id
+             WHERE t.build_id=? AND t.slice_id=? AND t.attempt_id=? AND t.state='active'",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(target.slice_id.clone()),
+                bsqlite.OwnedVal.text(target.attempt_id.clone()),
+            ],
+        )?
+        if takeover.is_empty() {
+            return "{\"error\":\"blocked\",\"reason\":\"no_active_takeover\"}"
+        }
+        let saved_project = lt_text_cell(takeover, 0, 0) ?? ""
+        let saved_attempt = lt_text_cell(takeover, 0, 1) ?? ""
+        let saved_fenced = lt_u64_cell(takeover, 0, 2) ?? 0u64
+        let saved_base = lt_text_cell(takeover, 0, 3) ?? ""
+        if saved_project != target.project_id || saved_attempt != target.attempt_id
+            || saved_fenced != target.fenced_version || saved_base != target.base_commit
+        {
+            return "{\"error\":\"stale\"}"
+        }
+        let attempts = tx.query_params(
+            "SELECT state FROM blood_multi_attempts WHERE attempt_id=? AND build_id=? AND slice_id=?",
+            [
+                bsqlite.OwnedVal.text(target.attempt_id.clone()),
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(target.slice_id.clone()),
+            ],
+        )?
+        if attempts.is_empty() {
+            return "{\"error\":\"stale\"}"
+        }
+        if (lt_text_cell(attempts, 0, 0) ?? "active") == "active" {
+            return "{\"error\":\"stale\"}"
+        }
+        let controls = tx.query_params(
+            "SELECT generation,intent FROM blood_multi_worker_control
+             WHERE attempt_id=? AND build_id=? AND slice_id=? AND mission_id=?",
+            [
+                bsqlite.OwnedVal.text(target.attempt_id.clone()),
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(target.slice_id.clone()),
+                bsqlite.OwnedVal.text(mission_id.clone()),
+            ],
+        )?
+        if controls.is_empty() {
+            return "{\"error\":\"stale\"}"
+        }
+        if (lt_u64_cell(controls, 0, 0) ?? 0u64) != target.fenced_version
+            || lt_optional_text(controls, 0, 1) is .Some(_)
+        {
+            return "{\"error\":\"stale\"}"
+        }
+        let _ = tx.exec_params(
+            "UPDATE blood_multi_attempts SET state='finished',ended_ms=COALESCE(ended_ms,?)
+             WHERE attempt_id=? AND build_id=? AND slice_id=?",
+            [
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                bsqlite.OwnedVal.text(target.attempt_id.clone()),
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(target.slice_id.clone()),
+            ],
+        )?
+        let updated = tx.exec_params(
+            "UPDATE blood_multi_slices
+             SET state='awaiting_integration',error_code=NULL,diff_paths=?,diff_patch=?,updated_ms=?
+             WHERE build_id=? AND slice_id=? AND attempt_id=?
+               AND state NOT IN ('integrated','awaiting_integration')",
+            [
+                bsqlite.OwnedVal.text(std.json.encode(diff.paths.clone())),
+                bsqlite.OwnedVal.text(diff.patch.clone()),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(target.slice_id.clone()),
+                bsqlite.OwnedVal.text(target.attempt_id.clone()),
+            ],
+        )?
+        if updated != 1i64 { return "{\"error\":\"stale\"}" }
+        let completed = tx.exec_params(
+            "UPDATE blood_work_slice_takeovers
+             SET state='completed',summary=?,checks_json=?,result_commit=?,updated_ms=?
+             WHERE build_id=? AND slice_id=? AND attempt_id=? AND state='active'",
+            [
+                bsqlite.OwnedVal.text(target.summary.clone()),
+                lt_optional_param(target.checks_json.clone()),
+                bsqlite.OwnedVal.text(result_commit.clone()),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(target.slice_id.clone()),
+                bsqlite.OwnedVal.text(target.attempt_id.clone()),
+            ],
+        )?
+        if completed != 1i64 { return "{\"error\":\"stale\"}" }
+        let receipt = "{\"completed\":true,\"slice_id\":${std.json.encode(target.slice_id.clone())},\"project_id\":${std.json.encode(target.project_id.clone())},\"attempt_id\":${std.json.encode(target.attempt_id.clone())},\"result_commit\":${std.json.encode(result_commit)},\"owner_kind\":\"leader\",\"integration_queued\":true}"
+        lt_save_receipt(
+            mut tx,
+            target.fingerprint.clone(),
+            mission_id.clone(),
+            build_id.clone(),
+            target.slice_id.clone(),
+            "complete_takeover".clone(),
+            .Some(target.attempt_id.clone()),
+            receipt.clone(),
+            ts_ms,
+        )?
+        receipt
+    }) catch {
+        _ => fail .StoreUnavailable,
+    }
+}
+
 priv fn lt_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
     host_blood.toolkits.codemode.ToolReply {
         ok: false,
@@ -1530,12 +1896,25 @@ pub layer LeaderCoordinationTools(
     db_path: str,
     mission_id: str,
     build_id: str,
-): host_blood.toolkits.codemode.ToolDispatcher needs { std.sys.Clock, std.sys.Fs } {
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    std.sys.Clock, std.sys.Fs, host_blood.workers.Checkpoint,
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Env,
+} {
     fn invoke(
         scope: host_blood.toolkits.codemode.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         if scope.mission_id != mission_id { return lt_refused("stale_leader_turn") }
+        let grant = current_leader_grant(
+            db_path.clone(), mission_id.clone(), scope.attempt_id.clone(),
+        ) catch {
+            error => return lt_refused(LiveLeaderError.code(error)),
+        }
+        if grant.mission_id != mission_id || grant.build_id != build_id {
+            return lt_refused("stale_leader_turn")
+        }
         let now = host_blood.projects.onboarding.now_ms()
         match call.name {
             "orchestration.status" => {
@@ -1553,10 +1932,31 @@ pub layer LeaderCoordinationTools(
                 lt_ok(value)
             },
             "work_slice.manage" => {
-                let value = work_slice_manage(
-                    db_path.clone(), mission_id.clone(), build_id.clone(), call.args_json, now,
+                let is_complete = match lt_manage_request(call.args_json.clone()) {
+                    .Some(request) => request.action == "complete_takeover",
+                    .None => false,
+                }
+                let value = if is_complete {
+                    complete_takeover_manage(
+                        db_path.clone(), mission_id.clone(), build_id.clone(), call.args_json, now,
+                    ) catch {
+                        error => return lt_refused(LeaderToolError.code(error)),
+                    }
+                } else {
+                    work_slice_manage(
+                        db_path.clone(), mission_id.clone(), build_id.clone(), call.args_json, now,
+                    ) catch {
+                        error => return lt_refused(LeaderToolError.code(error)),
+                    }
+                }
+                lt_ok(value)
+            },
+            "worker.list" | "worker.status" | "worker.read" => {
+                let value = host_blood.toolkits.worker_observation.observe(
+                    db_path.clone(), .Specify, scope.attempt_id.clone(),
+                    .Some(mission_id.clone()), [], call.name.clone(), call.args_json.clone(),
                 ) catch {
-                    error => return lt_refused(LeaderToolError.code(error)),
+                    _ => return lt_refused("leader_state_unavailable"),
                 }
                 lt_ok(value)
             },

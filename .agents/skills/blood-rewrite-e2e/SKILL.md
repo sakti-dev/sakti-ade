@@ -111,6 +111,9 @@ empty. Check the reviewed proposal through the Onboarding route.
   When a script runs multiple Bash calls, inspect the shared
   script deadline and the enclosing turn before changing the outer E2E
   wait. A timeout test should assert the child was reaped.
+  The Plan-to-Delivery toolkit fixture waits for several Worker scripts,
+  a dependent slice, Integration and Verify. Allow for that whole
+  sequence in the fixture and keep the Host's individual deadlines.
 - **Replay or approval** — compare the persisted turn or revision with
   the response and subscription cursor. Check that retries preserve the
   original identity and do not repeat side effects.
