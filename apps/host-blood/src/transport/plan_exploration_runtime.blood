@@ -27,7 +27,7 @@ priv fn drive_exploration(request_id: str, context: str, binding: str) -> i32 ne
     host_blood.agents.Adapter,
     host_blood.agents.AcpReply,
     host_blood.toolkits.codemode.ProviderCodeMode,
-    std.sys.Clock,
+    std.sys.Clock, std.sys.Env,
 } {
     let started = host_blood.plan.begin_with_context(request_id, context, .Some(binding.clone())) catch {
         host_blood.plan.RunError.AlreadyFinished => return 0,
@@ -43,6 +43,9 @@ priv fn drive_exploration(request_id: str, context: str, binding: str) -> i32 ne
         ],
         timeout_ms: 30_000u64,
         shell_allowed: shell_allowed,
+    }
+    if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() {
+        grant.tools.push("web_fetch")
     }
     let ledger = host_blood.agents.empty_ledger()
     let start = std.sys.Clock.now()
@@ -177,7 +180,7 @@ priv fn run_pinned_plan(path: str, turn: host_blood.plan.Turn) -> i32 needs {
             host_blood.plan.ExplorationTools.WithSkills(project_ids.clone()),
             PlanCaptainTools(path, request, runtime, turn.effective_selection, pins, program, cwd),
             PlanToolCancellation,
-            host_blood.toolkits.codemode.DurableRuntime(runtime, path, .Plan),
+            RoleWebFetchRuntime(runtime, path, .Plan),
             host_blood.agents.Granted,
         } {
             drive_exploration(request, context, std.Uuid.text(binding))

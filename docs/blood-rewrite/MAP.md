@@ -158,7 +158,9 @@ entries record their results at the time of the wave.
     engine limits, Unicode tables, repeat behavior, and truncation parity.
     Compare pinned Git exposure with Rust's read-only Bash view and Verify's
     read-only scan grant. `web_fetch` has bounded transport and overflow
-    publication for Workers. Extend it to the other permitted Rust roles.
+    publication for Workers, Captain, Specify, active Build Leader and
+    Explore. Verify refusal passed over Iroh. Port Onboarding provider
+    request/reply dispatch and audit the remaining Leader Done grant.
     For Bash, verify descriptor-pinned Worktree admission, link preflight,
     and the sanitized read-only Git view. Match Rust's capture-failure
     status, persistent writer lock, and settled spool permissions.

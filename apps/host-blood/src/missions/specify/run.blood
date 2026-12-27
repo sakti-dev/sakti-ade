@@ -433,6 +433,9 @@ priv fn run_job(config: RunConfig, job: QueuedJob, turn: TurnRecord) -> Terminal
             let required = host_blood.skills.required_prompt(config.db, .Specify, projects.clone()) ?? return .Failed { code: "required_skill_unavailable" }
             let tools: Vec<str> = ["workspace.read_text", "workspace.search_text", "workspace.write_text", "specify.propose", "read_skill",
                  "workspace.edit_text", "workspace.apply_patch", "subagent.run"]
+            if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() {
+                tools.push("web_fetch")
+            }
             provide {
                 host_blood.harnesses.providers.vibe.Vibe(config.program, ["acp"], config.cwd),
                 TurnAccess(mount), host_blood.toolkits.workspace.Files.Host, SpecifySkillTools(projects),
@@ -442,7 +445,7 @@ priv fn run_job(config: RunConfig, job: QueuedJob, turn: TurnRecord) -> Terminal
                 host_blood.skills.SkillInstall.Sqlite(config.db),
                 host_blood.LeaderSubagentTools(config.db.clone(), job.mission_id.clone(), job.turn_id.clone(),
                     config.program.clone(), config.cwd.clone(), config.helper.clone()),
-                SpecifyCancellation, host_blood.toolkits.codemode.DurableRuntime(config.helper, config.db, .Specify), host_blood.agents.Granted
+                SpecifyCancellation, host_blood.RoleWebFetchRuntime(config.helper, config.db, .Specify), host_blood.agents.Granted
             } {
                 run_agent(job, turn, std.Uuid.text(id), context, required, tools)
             }
@@ -472,6 +475,9 @@ priv fn run_leader_job(
                      "workspace.write_text", "workspace.edit_text", "workspace.apply_patch"] {
             tools.push(name.clone())
         }
+        if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() {
+            tools.push("web_fetch")
+        }
     }
     let build_id = match grant.clone() {
         .Some(value) => value.build_id.clone(),
@@ -486,7 +492,7 @@ priv fn run_leader_job(
         LeaderTakeoverTools,
         host_blood.LeaderSubagentTools(config.db.clone(), job.mission_id.clone(), job.turn_id.clone(),
             config.program.clone(), config.cwd.clone(), config.helper.clone()),
-        SpecifyCancellation, host_blood.toolkits.codemode.DurableRuntime(config.helper, config.db, .Specify), host_blood.agents.Granted
+        SpecifyCancellation, host_blood.RoleWebFetchRuntime(config.helper, config.db, .Specify), host_blood.agents.Granted
     } {
         let required: str = ""
         run_agent(job, turn, std.Uuid.text(id), context, required, tools)

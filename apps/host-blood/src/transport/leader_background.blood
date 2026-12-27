@@ -75,7 +75,7 @@ pub layer LeaderSubagentTools(
             LeaderChildCancellation(path.clone(), resolved.grant.parent.clone(), stamp),
             PlanChildTools(selected),
             host_blood.toolkits.subagents.SubagentJournal.Blood,
-            ExploreWebFetchRuntime(helper, path.clone()),
+            RoleWebFetchRuntime(helper, path.clone(), .Subagent),
             host_blood.agents.Granted,
         } {
             host_blood.toolkits.subagents.dispatch(path, resolved.grant, call.args_json, host_blood.plan.now_ms()) catch {
@@ -875,7 +875,7 @@ pub fn leader_background_tick(path: str) -> i32 needs {
             ),
             PlanChildTools(selected),
             host_blood.toolkits.subagents.SubagentJournal.Blood,
-            ExploreWebFetchRuntime(helper, path),
+            RoleWebFetchRuntime(helper, path, .Subagent),
             host_blood.agents.Granted,
         } {
             let _ = host_blood.toolkits.subagents.run_background(job) ?? return -1

@@ -521,6 +521,10 @@ for line in sys.stdin:
                         "if (!found.files.includes('RESULT.md')) throw Error('missing candidate file');"
                         "const hit = await grep({project,path:'toolkit_sample.rs',pattern:'toolkit_api_marker'});"
                         "if (hit.matches.length !== 1) throw Error('missing candidate match');"
+                        "let webDenied = false;"
+                        "try { await tool_call({name:'web_fetch',arguments:{url:'https://example.test/report'}}); }"
+                        "catch (_) { webDenied = true; }"
+                        "if (!webDenied) throw Error('Verify admitted web fetch');"
                         "let foreign = false;"
                         "try { await read({project:'foreign',path:'RESULT.md'}); } catch (_) { foreign = true; }"
                         "if (!foreign) throw Error('foreign project admitted');"
@@ -780,6 +784,10 @@ for line in sys.stdin:
 
         # Specify turn: fake ACP reads both mounts and proposes the DAG + check.
         prefix = f"/v1/missions/{mission['mission_id']}"
+        specify_web = """
+const web = await web_fetch({url: "https://example.test/report", max_chars: 256, timeout_ms: 8000});
+if (!web.truncated || !web.overflow_id) throw Error("missing Specify web overflow");
+""" if toolkits else ""
         provider.with_suffix(".js").write_text(
             f"""
 const api = {json.dumps(ids[0])};
@@ -793,6 +801,7 @@ try {{
     await workspace_read_text({{project: "d8888888-8888-4888-8888-888888888888", path: "README.md"}});
 }} catch (error) {{ outside = String(error).includes("unknown_project"); }}
 if (!outside) throw Error("ungranted Project was not refused");
+{specify_web}
 const markdown = {json.dumps(document)};
 await workspace_write_text({{project: api, path: "SPEC.md", text: markdown}});
 const proposal = await specify_propose({{
@@ -1324,8 +1333,9 @@ for line in sys.stdin:
         "SAKTI_BLOOD_CODEMODE_HELPER": str(library.with_name("sakti-psychoscript-helper")),
     }
 
-    if restricted:
+    if restricted or leader_takeover:
         env["SAKTI_BLOOD_WEB_FETCH_HELPER"] = write_fixture_web_helper(workspace)
+    if restricted:
         python = Path(sys.executable).resolve()
         root = Path(*python.parts[:4])
         closure = subprocess.check_output(["nix-store", "-qR", root], text=True).splitlines()
@@ -1745,7 +1755,9 @@ const completed = await manage(completion);
 if (!completed.completed) throw Error(JSON.stringify(completed));
 if (!(await takeoverUnavailable(started.project))) throw Error("still mounted after completion");
 const replay = await manage(completion);
-return {before, workers, child, started, completed, replay};
+const web = await web_fetch({url: "https://example.test/report", max_chars: 256, timeout_ms: 8000});
+if (!web.truncated || !web.overflow_id) throw Error("missing Leader web overflow");
+return {before, workers, child, started, completed, replay, web};
 """.replace("PROJECT_ID", json.dumps(ids[0])))
                 leader = expect(call(payload("POST", f"{prefix}/turns", {
                     "request_id": str(uuid.uuid4()), "text": "Take over the frozen API slice",
@@ -1762,6 +1774,8 @@ return {before, workers, child, started, completed, replay};
                     assert time.monotonic() < deadline, turn
                     time.sleep(0.08)
                 result = json.loads(outcome.read_text())
+                artifact = expect(call(payload("GET", f"/v1/codemode/artifacts/{result['web']['overflow_id']}")), 200)
+                assert artifact["content"] == "\u03b1" * 300, artifact
                 assert result["started"]["attempt_id"] == api_attempt, result
                 assert result["started"]["fenced_version"] == result["started"]["prior_version"] + 1, result
                 assert result["completed"] == result["replay"], result

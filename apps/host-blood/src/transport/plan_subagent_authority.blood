@@ -100,7 +100,7 @@ priv layer PlanCaptainTools(
             PlanChildCancellation(request_id),
             PlanChildTools(selected),
             host_blood.toolkits.subagents.SubagentJournal.Blood,
-            ExploreWebFetchRuntime(helper, path),
+            RoleWebFetchRuntime(helper, path, .Subagent),
             host_blood.agents.Granted,
         } {
             host_blood.toolkits.subagents.dispatch(path, grant, call.args_json, host_blood.plan.now_ms()) catch {

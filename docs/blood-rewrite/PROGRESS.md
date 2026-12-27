@@ -20,6 +20,12 @@ See [MAP.md](MAP.md) for the inventory of Host capabilities to port.
   ACP, including the exact repeated-line diff for a move. The 2,200-line
   fixture preserves two localized hunks above the former matrix budget.
   Inputs beyond the new search limits use a bounded replacement fallback.
+- The shared web runtime keeps Captain, Leader and Explore overflow under
+  the owning conversation, turn and script. The package check, four focused
+  web runtime tests, and three disposable Iroh scenarios passed: Plan
+  Exploration, Plan-to-Delivery Toolkit, and Leader takeover. Verify
+  refused web fetch. Onboarding still needs an ACP provider request/reply
+  loop before exposing these tools.
 
 ## Landed in `11809f28`
 

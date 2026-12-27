@@ -145,7 +145,8 @@ for line in sys.stdin:
                 "const workers = await worker_list({});"
                 "if (!Array.isArray(workers.workers) || workers.workers.length !== 0)"
                 "throw Error('unexpected Worker inventory');"
-                "return {verified:true};"
+                "return await web_fetch({url:'https://example.test/report',"
+                "format:'markdown',max_chars:256,timeout_ms:8000});"
             )
             send({"method": transport["call"], "id": 100, "params": {
                 "sessionId": "exploration", "binding": transport["binding"],
@@ -153,6 +154,9 @@ for line in sys.stdin:
             }})
             reply = json.loads(sys.stdin.readline())
             assert reply["id"] == 100 and not reply["result"]["isError"], reply
+            web = json.loads(reply["result"]["content"][0]["text"])
+            assert web["content"] == "\u03b1" * 256 and web["truncated"], web
+            (root / "captain-web").write_text(web["overflow_id"])
             children = (
                 ("general", "General", {}),
                 ("explore", "Explore", {"projects": [ids[0]]}),
@@ -281,6 +285,15 @@ for line in sys.stdin:
         completed = request(call, "GET", path, 200)
         assert completed["findings_text"] == "Read both pinned Projects", completed
         assert {project["project_id"]: project["commit"] for project in completed["project_scope"]} == scope
+        captain_artifact = (workspace / "captain-web").read_text()
+        artifact = request(call, "GET", f"/v1/codemode/artifacts/{captain_artifact}", 200)
+        assert artifact["content"] == "\u03b1" * 300 and artifact["total_bytes"] == 600, artifact
+        with sqlite3.connect(database) as db:
+            row = db.execute(
+                "SELECT scope,conversation_id,turn_id,script_id FROM codemode_overflow_artifacts "
+                "WHERE artifact_id=?", (captain_artifact,),
+            ).fetchone()
+        assert row and row[:3] == ("plan", "captain", turn["request_id"]) and row[3], row
         wait_for((workspace / "background-ready").exists)
         background_id = (workspace / "background-child-id").read_text()
 

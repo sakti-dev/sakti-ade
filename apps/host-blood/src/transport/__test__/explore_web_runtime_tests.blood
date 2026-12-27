@@ -112,7 +112,7 @@ priv fn ew_call(
     std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc,
 } {
     provide { EwInner } {
-        provide { ExploreWebFetchDispatcher(path, root, script_id, deadline) } {
+        provide { RoleWebFetchDispatcher(.Subagent, path, root, script_id, deadline) } {
             host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
         }
     }
@@ -213,7 +213,7 @@ test "explore web: runtime layer installs the dispatcher and refuses a cancelled
             timeout_ms: 30_000u64,
         }
         let result = try {
-            provide { ExploreWebFetchRuntime("missing-helper".clone(), "/nonexistent/host.sqlite3".clone()) } {
+            provide { RoleWebFetchRuntime("missing-helper".clone(), "/nonexistent/host.sqlite3".clone(), .Subagent) } {
                 host_blood.toolkits.codemode.Runtime.execute(script)?
             }
         }

@@ -1,17 +1,22 @@
 namespace host_blood
 
-/// Publish an Explore web overflow under the child conversation, its attempt,
-/// and the script that made the call.
-priv fn explore_web_owner(scope: host_blood.toolkits.codemode.RunScope, script_id: str)
+/// Keep web overflow under the same conversation, turn, and script as the durable run.
+priv fn role_web_owner(kind: host_blood.toolkits.codemode.OverflowScope, scope: host_blood.toolkits.codemode.RunScope, script_id: str)
     -> host_blood.toolkits.codemode.OverflowOwner {
     host_blood.toolkits.codemode.OverflowOwner {
-        scope: .Subagent, conversation_id: scope.mission_id.clone(),
+        scope: kind,
+        conversation_id: match kind {
+            .Plan => "captain".clone(),
+            .Worker => scope.attempt_id.clone(),
+            _ => scope.mission_id.clone(),
+        },
         turn_id: scope.attempt_id.clone(), script_id: .Some(script_id.clone()),
     }
 }
 
-/// Stage and commit one Explore overflow receipt and its private artifact file.
-priv fn publish_explore_overflow(
+/// Stage and commit one overflow receipt and its private artifact file.
+priv fn publish_role_web_overflow(
+    kind: host_blood.toolkits.codemode.OverflowScope,
     path: str,
     root: str,
     scope: host_blood.toolkits.codemode.RunScope,
@@ -33,7 +38,7 @@ priv fn publish_explore_overflow(
     }
     let artifact = host_blood.toolkits.codemode.stage_overflow(
         mut db, root,
-        explore_web_owner(scope, script_id),
+        role_web_owner(kind, scope, script_id),
         artifact_id.clone(), content, host_blood.plan.now_ms(),
     ) catch {
         _ => {
@@ -52,10 +57,10 @@ priv fn publish_explore_overflow(
     artifact_id
 }
 
-/// Route bounded Explore web fetches over the pinned child tool dispatcher.
-/// Every other call passes through untouched, and overflow publication stays
-/// scoped to the child conversation, attempt, and script.
-priv layer ExploreWebFetchDispatcher(
+/// Route bounded web fetches admitted by the active grant. Every other call
+/// passes through the role's usual dispatcher.
+priv layer RoleWebFetchDispatcher(
+    kind: host_blood.toolkits.codemode.OverflowScope,
     path: str,
     root: str,
     script_id: str,
@@ -78,8 +83,8 @@ priv layer ExploreWebFetchDispatcher(
         let .Some(result) = outcome.result else { return outcome.reply.clone() }
         let .Some(full) = result.overflow_content else { return outcome.reply.clone() }
         let bytes = std.bytes.of_str(full)
-        let overflow_id: Option<str> = match try publish_explore_overflow(
-            path, root, scope, script_id.clone(), bytes.view_of(),
+        let overflow_id: Option<str> = match try publish_role_web_overflow(
+            kind, path, root, scope, script_id.clone(), bytes.view_of(),
         ) {
             .Ok(id) => .Some(id.clone()),
             .Err(host_blood.toolkits.codemode.RuntimeError.Cancelled) => {
@@ -96,10 +101,8 @@ priv layer ExploreWebFetchDispatcher(
     }
 }
 
-/// Code Mode runtime for Explore children. It shares the child's pinned tool
-/// dispatcher while installing the Explore web fetch layer with the same
-/// Host-issued script ID and deadline that the durable run receives.
-priv layer ExploreWebFetchRuntime(program: str, path: str): host_blood.toolkits.codemode.Runtime needs {
+/// Use the same owner and deadline for the role's durable script and web overflow.
+pub layer RoleWebFetchRuntime(program: str, path: str, kind: host_blood.toolkits.codemode.OverflowScope): host_blood.toolkits.codemode.Runtime needs {
     host_blood.toolkits.codemode.ToolDispatcher,
     host_blood.toolkits.codemode.Cancellation,
     std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc,
@@ -119,9 +122,9 @@ priv layer ExploreWebFetchRuntime(program: str, path: str): host_blood.toolkits.
                 .Err(_) => "".clone(),
             },
         }
-        provide { ExploreWebFetchDispatcher(path, root, script_id.clone(), deadline) } {
+        provide { RoleWebFetchDispatcher(kind, path, root, script_id.clone(), deadline) } {
             host_blood.toolkits.codemode.execute_durable(
-                program, path, data_root, .Subagent, script_id, script,
+                program, path, data_root, kind, script_id, script,
             )?
         }
     }

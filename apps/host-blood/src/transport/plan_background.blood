@@ -116,7 +116,7 @@ priv fn captain_background_tick(path: str) -> i32 needs {
             CaptainBackgroundCancellation(path, candidate.parent, candidate.child_id, candidate.attempt_id),
             PlanChildTools(selected),
             host_blood.toolkits.subagents.SubagentJournal.Blood,
-            ExploreWebFetchRuntime(helper, path),
+            RoleWebFetchRuntime(helper, path, .Subagent),
             host_blood.agents.Granted,
         } {
             let _ = host_blood.toolkits.subagents.run_background(job) ?? return -1

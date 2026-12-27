@@ -1,7 +1,7 @@
 # Explore web fetch
 
 Baseline `bda405ea`. Follow AGENTS.md and [the worker guide](../README.md).
-Own `apps/host-blood/src/transport/explore_web_runtime.blood` and its tests.
+Own `apps/host-blood/src/transport/role_web_fetch_runtime.blood` and its tests.
 Use its in-place `explore_web_owner` starter to bind overflow to the
 child, attempt, and script. Compare the Explore role in
 `apps/host/src/toolkits/codemode/roles.rs` and reuse the existing bounded
