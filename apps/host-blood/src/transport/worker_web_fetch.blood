@@ -1,0 +1,45 @@
+namespace host_blood
+
+/// Publish web overflow under the Worker turn and script that made the call.
+/// The Code Mode catalog admits the name before dispatch, and cancellation is
+/// bound to that turn's Host-issued scope.
+priv layer WorkerWebFetchDispatcher(
+    path: str,
+    root: str,
+    script_id: str,
+    deadline: host_blood.toolkits.codemode.Deadline,
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher,
+    host_blood.toolkits.codemode.Cancellation,
+    std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc,
+} {
+    fn invoke(
+        scope: host_blood.toolkits.codemode.RunScope,
+        call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        if call.name != "web_fetch" {
+            return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+        }
+        let outcome = provide { host_blood.toolkits.workspace.WebReader.Configured(scope.clone()) } {
+            host_blood.toolkits.workspace.web_fetch(scope, call.args_json, deadline.remaining_ms())
+        }
+        let .Some(result) = outcome.result else { return outcome.reply.clone() }
+        let .Some(full) = result.overflow_content else { return outcome.reply.clone() }
+        let bytes = std.bytes.of_str(full)
+        let overflow_id: Option<str> = match try publish_worker_overflow(
+            path, root, scope, .Some(script_id.clone()), bytes.view_of(),
+        ) {
+            .Ok(id) => .Some(id.clone()),
+            .Err(host_blood.toolkits.codemode.RuntimeError.Cancelled) => {
+                return host_blood.toolkits.workspace.web_fetch_error(.Interrupted)
+            },
+            .Err(_) => .None,
+        }
+        if host_blood.toolkits.codemode.Cancellation.requested(scope) {
+            return host_blood.toolkits.workspace.web_fetch_error(.Interrupted)
+        }
+        host_blood.toolkits.codemode.ToolReply {
+            ok: true, result_json: host_blood.toolkits.workspace.encode_web_fetch_result(result, overflow_id),
+        }
+    }
+}

@@ -1,6 +1,7 @@
 namespace host_blood.toolkits.codemode
 
 priv const BASH_OUTPUT_CAP: u64 = 2_097_152u64
+priv const BASH_OUTPUT_MAX_RECEIPTS: i64 = 32i64
 priv const LINUX_F_DUPFD_CLOEXEC: i32 = 1030
 
 /// Read a settled receipt for a Host-verified owner. The lookup binds both
@@ -64,6 +65,7 @@ priv fn bash_open_spool_at(directory: std.os.DirFd, id: str, expected: [u8], tot
     let fd = std.os.DirFd.open_at_bytes(directory, name.view_of(), flags, 0u32) catch {
         std.os.Errno { code } => {
             if code == std.os.ENOENT { fail .NotFound }
+            if code == std.os.ELOOP || code == std.os.ENOTDIR || code == std.os.EACCES { fail .Refused }
             fail .Unavailable
         },
     }
@@ -149,7 +151,7 @@ pub fn begin_bash_output(path: str, root: str, owner: BashOutputOwner, command: 
     let _ = db.exec("BEGIN IMMEDIATE") catch { _ => fail .Unavailable }
     let count = db.query("SELECT count(*) FROM codemode_bash_output") catch { _ => fail .Unavailable }
     let slots = count.cell(0, 0) ?? fail .Unavailable
-    let full = (slots.as_i64() ?? fail .Unavailable) >= 32
+    let full = (slots.as_i64() ?? fail .Unavailable) >= BASH_OUTPUT_MAX_RECEIPTS
     let name = "${id}.bashlog"
     let leaf = std.path.OsPath.from_str(name)
     let fd = std.os.DirFd.open_at_bytes(
@@ -178,14 +180,42 @@ pub fn begin_bash_output(path: str, root: str, owner: BashOutputOwner, command: 
             bsqlite.OwnedVal.text(command), bsqlite.OwnedVal.Int(now),
         ],
     ) catch { _ => fail .Unavailable }
-    if inserted != 1i64 { fail .Conflict }
-    if full { evict_bash_output(mut db, directory)? }
-    let _ = db.exec("COMMIT") catch { _ => fail .Unavailable }
+    if inserted != 1i64 {
+        let _ = try db.exec("ROLLBACK")
+        fail .Conflict
+    }
+    let retired: Option<RetiredBashSpool> = .None
+    if full {
+        match try evict_bash_output(mut db, directory) {
+            .Ok(value) => { retired = .Some(value) },
+            .Err(error) => {
+                let _ = try db.exec("ROLLBACK")
+                fail error
+            },
+        }
+    }
+    let _ = db.exec("COMMIT") catch {
+        _ => {
+            let _ = try db.exec("ROLLBACK")
+            fail .Unavailable
+        },
+    }
     committed = true
+    match retired {
+        .Some(value) => { reap_retired_bash_spool(directory, value) catch { _ => () } },
+        .None => (),
+    }
     id
 }
 
-priv fn evict_bash_output(mut db: bsqlite.Database, directory: std.os.DirFd) -> () needs {
+priv struct RetiredBashSpool {
+    id: str,
+    identity: Vec<u8>,
+    total_bytes: u64,
+    has_file: bool,
+}
+
+priv fn evict_bash_output(mut db: bsqlite.Database, directory: std.os.DirFd) -> RetiredBashSpool needs {
     std.sys.Fs, std.os.Libc,
 } fails { BashOutputError } {
     let rows = db.query(
@@ -194,18 +224,23 @@ priv fn evict_bash_output(mut db: bsqlite.Database, directory: std.os.DirFd) -> 
     ) catch { _ => fail .Unavailable }
     for index in 0..rows.len() {
         let id_cell = rows.cell(index, 0) ?? fail .Unavailable
-        let id = id_cell.as_str() ?? fail .Unavailable
+        let id = (id_cell.as_str() ?? fail .Unavailable).clone()
         if !valid_bash_output_id(id) { continue }
         let size_cell = rows.cell(index, 1) ?? fail .Unavailable
         let size = size_cell.as_i64() ?? fail .Unavailable
         if size < 0 || size.to_u64() > BASH_OUTPUT_CAP { continue }
         let identity = rows.cell(index, 2) ?? fail .Unavailable
         let expected = identity.as_blob() ?? fail .Unavailable
-        match try bash_open_spool_at(directory, id, expected, size.to_u64(), true) {
+        let retired = RetiredBashSpool {
+            id: id.clone(), identity: Vec.new<u8>(), total_bytes: size.to_u64(), has_file: false,
+        }
+        match try bash_open_spool_at(directory, id.clone(), expected, size.to_u64(), true) {
             .Ok(fd) => {
                 defer std.sys.Fs.close_quiet(move fd)
-                std.os.DirFd.unlink_at(directory, "${id}.bashlog", 0) catch { _ => fail .Unavailable }
-                std.os.DirFd.sync(directory) catch { _ => fail .Unavailable }
+                for byte in expected {
+                    retired.identity.push(byte)
+                }
+                retired.has_file = true
             },
             .Err(.NotFound) => (),
             .Err(_) => continue,
@@ -213,9 +248,38 @@ priv fn evict_bash_output(mut db: bsqlite.Database, directory: std.os.DirFd) -> 
         let _ = db.exec_params("DELETE FROM codemode_bash_output WHERE id=?", [bsqlite.OwnedVal.text(id)]) catch {
             _ => fail .Unavailable,
         }
-        return ()
+        return retired
     }
     fail .Unavailable
+}
+
+/// Remove a retired spool only after its receipt deletion committed. Revalidate
+/// the opened private leaf against the recorded identity and path before unlink.
+priv fn reap_retired_bash_spool(directory: std.os.DirFd, retired: RetiredBashSpool) -> () needs {
+    std.sys.Fs, std.os.Libc,
+} fails { BashOutputError } {
+    if !retired.has_file { return () }
+    let fd = bash_open_spool_at(directory, retired.id.clone(), retired.identity.view_of(), retired.total_bytes, true)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let opened = std.os.Fd.fstat(fd) catch { _ => fail .Unavailable }
+    let name = "${retired.id}.bashlog"
+    let current = std.os.DirFd.fstatat(directory, name.clone(), std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return () }
+            fail .Unavailable
+        },
+    }
+    if std.sys.stat_dev(current) != std.sys.stat_dev(opened)
+        || std.sys.stat_ino(current) != std.sys.stat_ino(opened) {
+        fail .Refused
+    }
+    std.os.DirFd.unlink_at(directory, name, 0) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return () }
+            fail .Unavailable
+        },
+    }
+    std.os.DirFd.sync(directory) catch { _ => fail .Unavailable }
 }
 
 priv fn writing_bash_spool(mut db: bsqlite.Database, root: str, id: str) -> (std.os.Fd, u64) needs {
@@ -306,15 +370,44 @@ pub layer BashOutputStore.Sqlite(path: str, root: str): BashOutputStore needs {
         defer bsqlite.Database.close(move db)
         let tables = db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='codemode_bash_output'") catch { _ => fail .Unavailable }
         if tables.is_empty() { return () }
-        let rows = db.query("SELECT id FROM codemode_bash_output WHERE state='writing'") catch { _ => fail .Unavailable }
-        for index in 0..rows.len() {
-            let cell = rows.cell(index, 0) ?? fail .Unavailable
-            let id = cell.as_str() ?? fail .Unavailable
-            finish_bash_output(path, root, id, BashOutputEnd { status: .Interrupted, exit_code: .None }) catch {
-                BashOutputError.NotFound | BashOutputError.Refused => discard_unusable_bash_receipt(path, id)?,
-                error => fail error,
+        let writing = db.query("SELECT id FROM codemode_bash_output WHERE state='writing'") catch { _ => fail .Unavailable }
+        for index in 0..writing.len() {
+            let cell = writing.cell(index, 0) ?? fail .Unavailable
+            let id = (cell.as_str() ?? fail .Unavailable).clone()
+            match try finish_bash_output(path.clone(), root.clone(), id.clone(), BashOutputEnd { status: .Interrupted, exit_code: .None }) {
+                .Ok(_) => (),
+                .Err(.NotFound) | .Err(.Refused) => discard_unusable_bash_receipt(path.clone(), id)?,
+                .Err(.Unavailable) => (),
+                .Err(error) => fail error,
             }
         }
+        let settled = db.query(
+            "SELECT id,file_identity,total_bytes FROM codemode_bash_output
+             WHERE state!='writing' ORDER BY id",
+        ) catch { _ => fail .Unavailable }
+        for index in 0..settled.len() {
+            let cell = settled.cell(index, 0) ?? fail .Unavailable
+            let id = (cell.as_str() ?? fail .Unavailable).clone()
+            if !valid_bash_output_id(id) {
+                discard_settled_bash_receipt(path.clone(), id.clone())?
+                continue
+            }
+            let identity = settled.cell(index, 1) ?? fail .Unavailable
+            let expected = identity.as_blob() ?? fail .Unavailable
+            let size_cell = settled.cell(index, 2) ?? fail .Unavailable
+            let size = size_cell.as_i64() ?? fail .Unavailable
+            if size < 0 || size.to_u64() > BASH_OUTPUT_CAP {
+                discard_settled_bash_receipt(path.clone(), id.clone())?
+                continue
+            }
+            match try bash_open_spool(root.clone(), id.clone(), expected, size.to_u64(), false) {
+                .Ok(fd) => std.sys.Fs.close_quiet(move fd),
+                .Err(.NotFound) | .Err(.Refused) => discard_settled_bash_receipt(path.clone(), id.clone())?,
+                .Err(.Unavailable) => (),
+                .Err(error) => fail error,
+            }
+        }
+        reap_orphan_bash_spools(path, root)?
     }
 }
 
@@ -325,6 +418,119 @@ priv fn discard_unusable_bash_receipt(path: str, id: str) -> () needs { std.sys.
         "DELETE FROM codemode_bash_output WHERE id=? AND state='writing'",
         [bsqlite.OwnedVal.text(id)],
     ) catch { _ => fail .Unavailable }
+}
+
+priv fn discard_settled_bash_receipt(path: str, id: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { BashOutputError } {
+    let db = host_blood.missions.integration.open_delivery(path, true) catch { _ => fail .Unavailable }
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "DELETE FROM codemode_bash_output WHERE id=? AND state!='writing'",
+        [bsqlite.OwnedVal.text(id)],
+    ) catch { _ => fail .Unavailable }
+}
+
+priv fn reap_orphan_bash_spools(path: str, root: str) -> () needs {
+    std.sys.Fs, std.sys.Clock, std.os.Libc,
+} fails { BashOutputError } {
+    let db = host_blood.missions.integration.open_delivery(path, false) catch { _ => fail .Unavailable }
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT id FROM codemode_bash_output") catch { _ => fail .Unavailable }
+    let retained: Set<str> = Set.new()
+    for index in 0..rows.len() {
+        let cell = rows.cell(index, 0) ?? fail .Unavailable
+        retained.insert((cell.as_str() ?? fail .Unavailable).clone())
+    }
+    let data = std.os.DirFd.open_dir_nofollow(root) catch { _ => fail .Unavailable }
+    defer std.os.DirFd.close_quiet(move data)
+    let _ = try {
+        let _ = std.os.DirFd.fstatat(data, "codemode-artifacts", std.os.AT_SYMLINK_NOFOLLOW)?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return () }
+            fail .Unavailable
+        },
+    }
+    let directory = open_artifact_dir(data, false) catch { _ => fail .Unavailable }
+    defer std.os.DirFd.close_quiet(move directory)
+    let directory_stat = std.os.DirFd.fstatat(directory, ".", std.os.AT_SYMLINK_NOFOLLOW) catch { _ => fail .Unavailable }
+    let listing = std.os.list_dir_lossless("/proc/self/fd/${std.os.DirFd.raw_fd(directory)}") catch { _ => fail .Unavailable }
+    let changed = false
+    for entry in listing.entries.view_of() {
+        let name = entry.name.clone()
+        let suffix = ".bashlog"
+        if !name.ends_with(suffix) { continue }
+        let id = name[0..name.len() - suffix.len()].clone()
+        if !id.starts_with("run-") { continue }
+        if retained.contains(id.clone()) { continue }
+        match try reap_unowned_bash_leaf(directory, directory_stat, name) {
+            .Ok(reaped) => { if reaped { changed = true } },
+            .Err(error) => fail error,
+        }
+    }
+    if changed {
+        std.os.DirFd.sync(directory) catch { _ => fail .Unavailable }
+    }
+}
+
+priv fn reap_unowned_bash_leaf(
+    directory: std.os.DirFd, directory_stat: std.sys.CStat, name: str,
+) -> bool needs { std.sys.Fs, std.os.Libc } fails { BashOutputError } {
+    let stat = std.os.DirFd.fstatat(directory, name.clone(), std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return false }
+            fail .Unavailable
+        },
+    }
+    let meta = std.sys.stat_meta(stat)
+    if meta.kind is .Dir { return false }
+    if meta.kind != .File {
+        std.os.DirFd.unlink_at(directory, name, 0) catch {
+            std.os.Errno { code } => {
+                if code == std.os.ENOENT { return false }
+                fail .Unavailable
+            },
+        }
+        return true
+    }
+    if std.sys.stat_nlink(stat) != 1u64 || std.sys.stat_uid(stat) != std.sys.stat_uid(directory_stat)
+        || (std.sys.stat_mode(stat) & 0o077u16) != 0u16 {
+        std.os.DirFd.unlink_at(directory, name, 0) catch {
+            std.os.Errno { code } => {
+                if code == std.os.ENOENT { return false }
+                fail .Unavailable
+            },
+        }
+        return true
+    }
+    let os_name = std.path.OsPath.from_str(name)
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = std.os.DirFd.open_at_bytes(directory, os_name.view_of(), flags, 0u32) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return false }
+            if code == std.os.ELOOP || code == std.os.ENOTDIR || code == std.os.EACCES {
+                std.os.DirFd.unlink_at(directory, name, 0) catch { _ => () }
+                return true
+            }
+            fail .Unavailable
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.os.flock(fd, .ExclusiveNonBlocking) catch { _ => return false }
+    let opened = std.os.Fd.fstat(fd) catch { _ => fail .Unavailable }
+    if std.sys.stat_meta(opened).kind != .File || std.sys.stat_nlink(opened) != 1u64 { return false }
+    let current = std.os.DirFd.fstatat(directory, name.clone(), std.os.AT_SYMLINK_NOFOLLOW) catch { _ => return false }
+    if std.sys.stat_dev(current) != std.sys.stat_dev(opened)
+        || std.sys.stat_ino(current) != std.sys.stat_ino(opened) {
+        return false
+    }
+    std.os.DirFd.unlink_at(directory, name, 0) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return true }
+            fail .Unavailable
+        },
+    }
+    true
 }
 
 priv fn finish_bash_output(path: str, root: str, id: str, result: BashOutputEnd) -> () needs {

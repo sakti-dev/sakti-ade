@@ -108,7 +108,7 @@ pub fn restricted_bash_tool(
     }
     let saved_call = worker_bash_saved_call(scope, script_id, call)
     match try worker_bash_execute(prepared, saved_call, deadline) {
-        .Ok(result) => host_blood.toolkits.codemode.ToolReply { ok: true, result_json: std.json.encode(result) },
+        .Ok(result) => host_blood.toolkits.codemode.ToolReply { ok: true, result_json: worker_bash_reply_json(result) },
         .Err(error) => restricted_bash_refused(host_blood.toolkits.workspace.BashError.code(error)),
     }
 }
@@ -157,11 +157,12 @@ pub layer RestrictedCodeModeRuntime(
     fn execute(
         script: host_blood.toolkits.codemode.Script,
     ) -> host_blood.toolkits.codemode.Outcome fails { host_blood.toolkits.codemode.RuntimeError } {
-        let script_id = std.Uuid.v4() ?? fail .Unavailable
+        let script_id = std.Uuid.text(std.Uuid.v4() ?? fail .Unavailable)
         let deadline = host_blood.toolkits.codemode.deadline_in(script.timeout_ms)
         provide {
             host_blood.toolkits.codemode.BashOutputStore.Sqlite(db_path.clone(), root.clone()),
-            RestrictedBashTools(db_path.clone(), run.clone(), std.Uuid.text(script_id), deadline),
+            RestrictedBashTools(db_path.clone(), run.clone(), script_id.clone(), deadline),
+            WorkerWebFetchDispatcher(db_path.clone(), root.clone(), script_id, deadline),
         } {
             host_blood.toolkits.codemode.execute_process(program.clone(), script)?
         }

@@ -1,0 +1,456 @@
+namespace host_blood.toolkits.workspace
+
+// Bounded Host web_fetch over the configured native helper.
+//
+// The Rust reference is `apps/host/src/toolkits/workspace/web_fetch.rs`. The helper owns
+// URL validation, socket pinning, redirects, retries, decompression and page rendering; this
+// Blood layer owns strict argument normalization, the Host-issued deadline, the single helper
+// frame, bounded UTF-8-safe clipping, and the result wire fields. Host role admission and
+// overflow receipt publication stay with the dispatcher integration.
+
+pub const DEFAULT_MAX_CHARS: u64 = 65_536u64
+pub const MIN_MAX_CHARS: u64 = 256u64
+pub const MAX_MAX_CHARS: u64 = 200_000u64
+pub const DEFAULT_TIMEOUT_MS: u64 = 20_000u64
+pub const MIN_TIMEOUT_MS: u64 = 1_000u64
+pub const MAX_TIMEOUT_MS: u64 = 60_000u64
+pub const MAX_HELPER_REQUEST_BYTES: u64 = 65_536u64
+pub const MAX_HELPER_STDOUT_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WebFetchArgs {
+    pub url: str,
+    pub format: Option<str> = .None,
+    pub max_chars: Option<u64> = .None,
+    pub timeout_ms: Option<u64> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WebReaderRequest {
+    pub url: str,
+    pub format: str,
+    pub timeout_ms: u64,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WebReaderPage {
+    pub final_url: str,
+    pub status: u64,
+    pub content_type: str,
+    pub format: str,
+    pub content: str,
+    pub truncated: bool,
+    pub title: Option<str> = .None,
+}
+
+pub enum WebFetchError {
+    InvalidRequest,
+    InvalidFormat,
+    InvalidUrl { message: str }
+    Stopped,
+    TimedOut,
+    Interrupted,
+    Unavailable,
+    Failed { code: str, message: str }
+}
+
+/// The stable failure message the Rust Host puts in `ToolError`.
+pub fn WebFetchError.message(e: WebFetchError) -> str {
+    match e {
+        .InvalidRequest => "invalid web_fetch arguments",
+        .InvalidFormat => "format must be 'markdown', 'text', or 'raw'",
+        .InvalidUrl { message } => message.clone(),
+        .Stopped => "web_fetch stopped",
+        .TimedOut => "web_fetch timed out",
+        .Interrupted => "web_fetch cancelled",
+        .Unavailable => "web_fetch helper unavailable",
+        .Failed { message, .. } => message.clone(),
+    }
+}
+
+pub fn web_fetch_max_chars(requested: u64) -> u64 {
+    if requested < 256u64 { 256u64 }
+    else if requested > 200_000u64 { 200_000u64 }
+    else { requested }
+}
+
+pub fn web_fetch_timeout_ms(requested: u64) -> u64 {
+    if requested < 1_000u64 { 1_000u64 }
+    else if requested > 60_000u64 { 60_000u64 }
+    else { requested }
+}
+
+/// The normalized request passed to the reader. `url` stays the raw argument for the wire
+/// result; `target_url` is the canonical parsed URL the Rust Host hands the reader.
+pub struct NormalizedWebFetch {
+    pub url: str,
+    pub target_url: str,
+    pub format: str,
+    pub max_chars: u64,
+    pub timeout_ms: u64,
+}
+
+/// A successful fetch before overflow publication. `overflow_content` holds the full page
+/// content whenever `content` was clipped, so the Host can publish it under its script owner
+/// and then encode the reply with the resulting artifact id.
+pub struct WebFetchResult {
+    pub url: str,
+    pub final_url: str,
+    pub status: u64,
+    pub content_type: str,
+    pub format: str,
+    pub content: str,
+    pub truncated: bool,
+    pub title: Option<str> = .None,
+    pub overflow_content: Option<str> = .None,
+}
+
+pub struct WebFetchOutcome {
+    pub reply: host_blood.toolkits.codemode.ToolReply,
+    pub result: Option<WebFetchResult> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WebReaderReply {
+    pub ok: bool,
+    pub page: Option<WebReaderPage> = .None,
+    pub code: Option<str> = .None,
+    pub message: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WebFetchWireResult {
+    pub url: str,
+    pub final_url: str,
+    pub status: u64,
+    pub content_type: str,
+    pub format: str,
+    pub content: str,
+    pub truncated: bool,
+    @std.Json(omit_empty)
+    pub title: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub overflow_id: Option<str> = .None,
+}
+
+/// Bounded native transport and rendering. Host admission and artifact
+/// publication stay in the Blood tool layer.
+pub service WebReader {
+    fn fetch(request: WebReaderRequest) -> WebReaderPage fails { WebFetchError }
+}
+
+/// Resolve the helper path from Host configuration, never from tool arguments.
+pub fn web_fetch_helper_from_env() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("SAKTI_BLOOD_WEB_FETCH_HELPER") {
+        .Some(value) => if value.is_empty() { .None } else { .Some(value) },
+        .None => .None,
+    }
+}
+
+/// Production binding over the Host-configured helper executable.
+pub layer WebReader.Configured(scope: host_blood.toolkits.codemode.RunScope): WebReader needs {
+    host_blood.toolkits.codemode.Cancellation, std.sys.Env, std.sys.Process, std.sys.Clock,
+} {
+    fn fetch(request: WebReaderRequest) -> WebReaderPage fails { WebFetchError } {
+        let .Some(program) = web_fetch_helper_from_env() else { fail .Unavailable }
+        helper_fetch(program, request, scope.clone())?
+    }
+}
+
+/// Controlled binding for a fake or packaged helper executable.
+pub layer WebReader.Helper(
+    program: str,
+    scope: host_blood.toolkits.codemode.RunScope,
+): WebReader needs {
+    host_blood.toolkits.codemode.Cancellation, std.sys.Process, std.sys.Clock,
+} {
+    fn fetch(request: WebReaderRequest) -> WebReaderPage fails { WebFetchError } {
+        helper_fetch(program.clone(), request, scope.clone())?
+    }
+}
+
+/// Parse and normalize strict `web_fetch` arguments against the Rust Host defaults and bounds.
+pub fn normalize_web_fetch(args_json: str) -> NormalizedWebFetch fails { WebFetchError } {
+    let args = std.json.decode<WebFetchArgs>(args_json) ?? fail .InvalidRequest
+    let parsed = std.url.parse(args.url.clone()) catch {
+        std.Malformed { .. } => fail .InvalidUrl { message: "Invalid URL" }
+    }
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        fail .InvalidUrl { message: "Only http:// and https:// URLs are permitted (got ${parsed.scheme}://)" }
+    }
+    if !parsed.userinfo.is_empty() {
+        fail .InvalidUrl { message: "Credentials in URLs are not permitted" }
+    }
+    if parsed.host.is_empty() {
+        fail .InvalidUrl { message: "URL must include a host" }
+    }
+    let format: str = match args.format.clone() {
+        .Some(value) => value,
+        .None => "markdown".clone(),
+    }
+    if format != "markdown" && format != "text" && format != "raw" {
+        fail .InvalidFormat
+    }
+    let max_chars: u64 = match args.max_chars {
+        .Some(requested) => web_fetch_max_chars(requested),
+        .None => DEFAULT_MAX_CHARS,
+    }
+    let timeout: u64 = match args.timeout_ms {
+        .Some(requested) => web_fetch_timeout_ms(requested),
+        .None => DEFAULT_TIMEOUT_MS,
+    }
+    NormalizedWebFetch {
+        url: args.url.clone(),
+        target_url: parsed.text.clone(),
+        format: format,
+        max_chars: max_chars,
+        timeout_ms: timeout,
+    }
+}
+
+/// Fetch one page under the remaining Host budget. The helper receives the smaller of the
+/// clamped user timeout and the Host-issued remaining time, including values below the
+/// user-visible minimum. Overflow content is returned separately from the clipped result.
+pub fn fetch_web(
+    scope: host_blood.toolkits.codemode.RunScope,
+    args_json: str,
+    remaining_ms: u64,
+) -> WebFetchResult needs {
+    WebReader, host_blood.toolkits.codemode.Cancellation,
+} fails { WebFetchError } {
+    let normalized = normalize_web_fetch(args_json)?
+    let limit = std.num.min(normalized.timeout_ms, remaining_ms)
+    if host_blood.toolkits.codemode.Cancellation.requested(scope) || limit == 0u64 {
+        fail .Stopped
+    }
+    let page = WebReader.fetch(WebReaderRequest {
+        url: normalized.target_url,
+        format: normalized.format,
+        timeout_ms: limit,
+    }) catch {
+        error => fail error,
+    }
+    if host_blood.toolkits.codemode.Cancellation.requested(scope) {
+        fail .Interrupted
+    }
+
+    let full = page.content
+    let char_count = std.text.char_count(full.clone())
+    let content: str = if char_count > normalized.max_chars {
+        let end_byte: u64 = full.len()
+        let seen: u64 = 0u64
+        for (index, _) in full.char_indices() {
+            if seen == normalized.max_chars {
+                end_byte = index
+                break
+            }
+            seen += 1u64
+        }
+        full[0..end_byte].clone()
+    } else {
+        full.clone()
+    }
+    let clipped = char_count > normalized.max_chars
+    let overflow_content: Option<str> = if clipped { .Some(full.clone()) } else { .None }
+    if host_blood.toolkits.codemode.Cancellation.requested(scope) {
+        fail .Interrupted
+    }
+    WebFetchResult {
+        url: normalized.url,
+        final_url: page.final_url,
+        status: page.status,
+        content_type: page.content_type,
+        format: page.format,
+        content: content,
+        truncated: clipped || page.truncated,
+        title: page.title,
+        overflow_content: overflow_content,
+    }
+}
+
+/// Tool adapter returning the clipped wire reply and, on overflow, the full content separately.
+pub fn web_fetch(
+    scope: host_blood.toolkits.codemode.RunScope,
+    args_json: str,
+    remaining_ms: u64,
+) -> WebFetchOutcome needs {
+    WebReader, host_blood.toolkits.codemode.Cancellation,
+} {
+    let result = fetch_web(scope, args_json, remaining_ms) catch {
+        error => return WebFetchOutcome {
+            reply: web_fetch_error(error),
+            result: .None,
+        },
+    }
+    let reply = host_blood.toolkits.codemode.ToolReply {
+        ok: true,
+        result_json: encode_web_fetch_result(result.clone(), .None),
+    }
+    WebFetchOutcome { reply: reply, result: .Some(result) }
+}
+
+/// Encode the Rust-compatible result fields. `title` is omitted when absent and
+/// `overflow_id` is added only when the parent has published the overflow content.
+pub fn encode_web_fetch_result(result: WebFetchResult, overflow_id: Option<str>) -> str {
+    std.json.encode(WebFetchWireResult {
+        url: result.url.clone(),
+        final_url: result.final_url.clone(),
+        status: result.status,
+        content_type: result.content_type.clone(),
+        format: result.format.clone(),
+        content: result.content.clone(),
+        truncated: result.truncated,
+        title: result.title.clone(),
+        overflow_id: overflow_id.clone(),
+    })
+}
+
+pub fn web_fetch_error(error: WebFetchError) -> host_blood.toolkits.codemode.ToolReply {
+    let message = WebFetchError.message(error)
+    host_blood.toolkits.codemode.ToolReply {
+        ok: false,
+        result_json: "{\"code\":\"tool_error\",\"message\":${std.json.encode(message)}}",
+    }
+}
+
+priv fn invalid_response() -> WebFetchError {
+    .Failed { code: "invalid_response", message: "web_fetch helper returned an invalid response" }
+}
+
+priv fn helper_exit_error(exit: std.sys.Exit) -> WebFetchError {
+    let detail: str = match exit {
+        .Code { code } => "code ${code}",
+        .Signal { number } => "signal ${number}",
+        .Unknown => "unknown status",
+    }
+    .Failed { code: "helper_exit", message: "web_fetch helper exited with ${detail}" }
+}
+
+/// One helper process serves one request over a single strict JSON frame. Its stdout is
+/// bounded to 32 MiB and every wait honors both the request deadline and turn cancellation.
+priv fn helper_fetch(
+    program: str,
+    request: WebReaderRequest,
+    scope: host_blood.toolkits.codemode.RunScope,
+) -> WebReaderPage needs {
+    host_blood.toolkits.codemode.Cancellation, std.sys.Process, std.sys.Clock,
+} fails { WebFetchError } {
+    if request.timeout_ms == 0u64 || request.timeout_ms > MAX_TIMEOUT_MS {
+        fail .InvalidRequest
+    }
+    if request.format != "markdown" && request.format != "text" && request.format != "raw" {
+        fail .InvalidRequest
+    }
+    if request.url.is_empty() {
+        fail .InvalidRequest
+    }
+    if host_blood.toolkits.codemode.Cancellation.requested(scope) {
+        fail .Interrupted
+    }
+    let started = std.sys.Clock.now()
+    let budget_ns = request.timeout_ms * 1_000_000u64
+    let deadline = started + budget_ns
+    let payload = std.json.encode(request)
+    if payload.len > MAX_HELPER_REQUEST_BYTES {
+        fail .InvalidRequest
+    }
+    let cmd = std.sys.command(program)
+    std.sys.timeout(mut cmd, budget_ns)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }) catch {
+        std.sys.IoError { .. } => fail .Unavailable,
+    }
+    defer std.sys.IoChild.abort(move child)
+    let bytes = std.bytes.of_str(payload)
+    std.sys.IoChild.write_all(mut child, bytes.view_of()) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail .TimedOut,
+        _ => fail .Failed { code: "helper_pipe", message: "web_fetch helper input pipe failed" },
+    }
+    std.sys.IoChild.close_stdin(mut child)
+
+    let pending = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = std.bytes.Bytes.with_capacity(65_536u64)
+    loop {
+        if host_blood.toolkits.codemode.Cancellation.requested(scope) {
+            fail .Interrupted
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail .TimedOut
+        }
+        chunk.clear()
+        let wait_ns = std.num.min(deadline - now, 50_000_000u64)
+        let read = std.sys.IoChild.read_stdout_within(mut child, mut chunk, wait_ns) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            _ => fail .Failed { code: "helper_pipe", message: "web_fetch helper output pipe failed" },
+        }
+        if read == 0u64 {
+            break
+        }
+        if pending.len() + chunk.len() > MAX_HELPER_STDOUT_BYTES {
+            fail .Failed {
+                code: "response_too_large",
+                message: "web_fetch helper response exceeded 32 MiB",
+            }
+        }
+        pending.push_bytes(chunk.view_of())
+    }
+
+    let exit = loop {
+        if host_blood.toolkits.codemode.Cancellation.requested(scope) {
+            fail .Interrupted
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail .TimedOut
+        }
+        let wait_ns = std.num.min(deadline - now, 50_000_000u64)
+        let waited = std.sys.IoChild.wait_within(mut child, wait_ns) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            _ => fail .Failed { code: "helper_pipe", message: "web_fetch helper wait failed" },
+        }
+        match waited {
+            .Some(value) => break value,
+            .None => continue,
+        }
+    }
+    if host_blood.toolkits.codemode.Cancellation.requested(scope) {
+        fail .Interrupted
+    }
+    match exit {
+        .Code { code } => if code != 0u8 { fail helper_exit_error(exit) },
+        _ => fail helper_exit_error(exit),
+    }
+
+    let text = pending.into_str() catch { _ => fail invalid_response() }
+    let reply = std.json.decode<WebReaderReply>(text) catch { _ => fail invalid_response() }
+    if reply.ok {
+        if reply.code is .Some(_) || reply.message is .Some(_) {
+            fail invalid_response()
+        }
+        let .Some(page) = reply.page else { fail invalid_response() }
+        if page.format != "markdown" && page.format != "text" && page.format != "raw" {
+            fail invalid_response()
+        }
+        return page
+    }
+    if reply.page is .Some(_) {
+        fail invalid_response()
+    }
+    let .Some(code) = reply.code else { fail invalid_response() }
+    let .Some(message) = reply.message else { fail invalid_response() }
+    if code == "timed_out" { fail .TimedOut }
+    if code == "cancelled" || code == "interrupted" { fail .Interrupted }
+    fail .Failed { code: code, message: message }
+}

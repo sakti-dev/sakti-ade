@@ -72,6 +72,10 @@ priv layer RbNoTools: host_blood.toolkits.codemode.ToolDispatcher {
 }
 
 priv fn rb_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    rb_seed_mode(path, "ask_for_approval")?
+}
+
+priv fn rb_seed_mode(path: str, mode: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
@@ -126,7 +130,7 @@ priv fn rb_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
         [
             bsqlite.OwnedVal.text(RB_MISSION),
             bsqlite.OwnedVal.text("rb-mode-request"),
-            bsqlite.OwnedVal.text("ask_for_approval"),
+            bsqlite.OwnedVal.text(mode),
         ],
     )?
 }
@@ -444,6 +448,210 @@ test "restricted bash: plain saved replay is read-only owner-checked and filter 
             let foreign = rb_invoke(scope, rb_replay(output_id, .None), run, db_path.clone())
             assert !foreign.ok
             assert !foreign.result_json.contains("replay-body")
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct RbFilterResult {
+    pub output_id: str,
+    pub output: str,
+    pub command_status: str,
+    pub exit_code: Option<i64>,
+    pub truncated: bool,
+    pub pipe_status: Option<str>,
+    pub pipe_exit_code: Option<i64>,
+}
+
+priv fn rb_full_run() -> host_blood.workers.PermissionRun {
+    host_blood.workers.PermissionRun {
+        mission_id: RB_MISSION, build_id: RB_BUILD, slice_id: RB_SLICE,
+        attempt_id: RB_ATTEMPT, generation: 0u64, project_id: RB_PROJECT,
+        mode: .FullAccess,
+    }
+}
+
+priv fn rb_command_pipe(command: str, pipe: str, timeout_ms: Option<u64>) -> host_blood.toolkits.codemode.ToolCall {
+    let timeout = match timeout_ms {
+        .Some(value) => ",\"timeout_ms\":${value}",
+        .None => "",
+    }
+    host_blood.toolkits.codemode.ToolCall {
+        call_id: 1u64, name: "bash",
+        args_json: "{\"command\":${std.json.encode(command)},\"pipe\":${std.json.encode(pipe)}${timeout}}",
+    }
+}
+
+priv fn rb_filter_result(reply: host_blood.toolkits.codemode.ToolReply) -> RbFilterResult {
+    std.json.decode<RbFilterResult>(reply.result_json) ?? RbFilterResult {
+        output_id: "", output: "", command_status: "", exit_code: .None,
+        truncated: false, pipe_status: .None, pipe_exit_code: .None,
+    }
+}
+
+priv layer RbCancelAfter(start_ns: u64, delay_ns: u64): host_blood.toolkits.codemode.Cancellation needs { std.sys.Clock } {
+    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+        std.sys.Clock.now() - start_ns >= delay_ns
+    }
+}
+
+test "restricted bash: filter receipts preserve exit status, truncation, timeout, and failure message" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("sakti-rb-filter-receipts")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let data = std.path.join(tmp.path(), "data")
+        let root = std.path.join(tmp.path(), "worktree")
+        std.sys.Fs.create_dir_mode(data.clone(), 0o700)?
+        std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+        let db_path = std.path.join(data.clone(), "host.sqlite3")
+        std.sys.write_text(db_path.clone(), "")?
+        rb_seed_mode(db_path.clone(), "full_access")?
+        let run = rb_full_run()
+        let scope = rb_scope()
+        provide { RbAccess(root.clone()), host_blood.toolkits.codemode.NoCancellation, host_blood.toolkits.codemode.BashOutputStore.Sqlite(db_path.clone(), data.clone()), RbNoTools } {
+            let ok = rb_invoke(scope, rb_command_pipe("printf 'alpha\\nbeta\\n'", "grep beta", .None), run, db_path.clone())
+            assert ok.ok
+            let ok_result = rb_filter_result(ok)
+            assert ok_result.pipe_status is .Some("completed")
+            assert ok_result.pipe_exit_code is .Some(0)
+            assert ok_result.output == "beta\n"
+
+            let no_match = rb_invoke(scope, rb_command_pipe("printf 'alpha\\n'", "grep zeta", .None), run, db_path.clone())
+            assert no_match.ok
+            let no_match_result = rb_filter_result(no_match)
+            assert no_match_result.pipe_status is .Some("completed")
+            assert no_match_result.pipe_exit_code is .Some(1)
+            assert no_match_result.output == ""
+
+            let bad = rb_invoke(scope, rb_command_pipe("printf 'retained'", "exit 9", .None), run, db_path.clone())
+            assert bad.ok
+            let bad_result = rb_filter_result(bad)
+            assert bad_result.pipe_status is .Some("failed")
+            assert bad_result.pipe_exit_code is .Some(9)
+            assert bad_result.output == ""
+            let replay_bad = rb_invoke(scope, rb_replay(bad_result.output_id.clone(), .None), run, db_path.clone())
+            assert replay_bad.ok
+            assert rb_result(replay_bad).output_id == bad_result.output_id
+            assert rb_result(replay_bad).output == "retained"
+
+            let long_out = rb_invoke(scope, rb_command_pipe("printf '%050000d' 0", "wc -c", .None), run, db_path.clone())
+            assert long_out.ok
+            let long_result = rb_filter_result(long_out)
+            assert long_result.pipe_status is .Some("completed")
+            assert long_result.pipe_exit_code is .Some(0)
+            assert long_result.truncated
+            assert long_result.output.trim() == "50000"
+
+            let filter_timeout = rb_invoke(scope, rb_command_pipe("printf 'timeout-body'", "sleep 5", .Some(3_000u64)), run, db_path.clone())
+            assert filter_timeout.ok
+            assert filter_timeout.result_json.contains("\"pipe_exit_code\":null")
+            let filter_timeout_result = rb_filter_result(filter_timeout)
+            assert filter_timeout_result.command_status == "completed"
+            assert filter_timeout_result.pipe_status is .Some("timed_out")
+            assert filter_timeout_result.pipe_exit_code is .None
+            assert filter_timeout_result.output == ""
+
+            let timed = rb_invoke(scope, rb_command_pipe("head -c 50000 /dev/zero | tr '\\000' x; sleep 5", "wc -c", .Some(1_000u64)), run, db_path.clone())
+            assert timed.ok
+            assert timed.result_json.contains("\"pipe_exit_code\":null")
+            let timed_result = rb_filter_result(timed)
+            assert timed_result.command_status == "timed_out"
+            assert timed_result.exit_code is .None
+            assert timed_result.pipe_status is .Some("timed_out")
+            assert timed_result.pipe_exit_code is .None
+            assert timed_result.truncated
+            assert timed_result.output.contains("Original process did not complete")
+            assert timed_result.output.contains("The original output ID is unchanged.")
+            let replay_timed = rb_invoke(scope, rb_replay(timed_result.output_id.clone(), .None), run, db_path.clone())
+            assert replay_timed.ok
+            assert rb_result(replay_timed).output_id == timed_result.output_id
+
+            let original = rb_invoke(scope, rb_command("printf 'original-body'"), run, db_path.clone())
+            assert original.ok
+            let original_result = rb_result(original)
+            let replay_filter = rb_invoke(scope, rb_replay(original_result.output_id.clone(), .Some("grep original")), run, db_path.clone())
+            assert replay_filter.ok
+            let replay_filter_result = rb_filter_result(replay_filter)
+            assert replay_filter_result.output_id == original_result.output_id
+            assert replay_filter_result.pipe_status is .Some("completed")
+            assert replay_filter_result.pipe_exit_code is .Some(0)
+            assert replay_filter_result.output.contains("original-body")
+            let replay_one = rb_invoke(scope, rb_replay(original_result.output_id.clone(), .Some("grep absent")), run, db_path.clone())
+            assert replay_one.ok
+            let replay_one_result = rb_filter_result(replay_one)
+            assert replay_one_result.pipe_status is .Some("completed")
+            assert replay_one_result.pipe_exit_code is .Some(1)
+            assert replay_one_result.output == ""
+            let replay_nine = rb_invoke(scope, rb_replay(original_result.output_id.clone(), .Some("exit 9")), run, db_path.clone())
+            assert replay_nine.ok
+            let replay_nine_result = rb_filter_result(replay_nine)
+            assert replay_nine_result.pipe_status is .Some("failed")
+            assert replay_nine_result.pipe_exit_code is .Some(9)
+            assert replay_nine_result.output == ""
+
+            let spool = std.path.join(data.clone(), "codemode-artifacts/${original_result.output_id}.bashlog")
+            std.sys.Fs.remove(spool)?
+            let unavailable = rb_invoke(scope, rb_replay(original_result.output_id.clone(), .Some("wc -c")), run, db_path.clone())
+            assert unavailable.ok
+            assert unavailable.result_json.contains("\"pipe_exit_code\":null")
+            let unavailable_result = rb_filter_result(unavailable)
+            assert unavailable_result.output_id == original_result.output_id
+            assert unavailable_result.pipe_status is .Some("failed")
+            assert unavailable_result.pipe_exit_code is .None
+            assert unavailable_result.output.contains("The original output ID is unchanged.")
+            assert !unavailable_result.output.contains("original-body")
+        }
+    }
+}
+
+test "restricted bash: swapped worktree cwd identity refuses bytes after execution" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("sakti-rb-filter-identity")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let data = std.path.join(tmp.path(), "data")
+        let root = std.path.join(tmp.path(), "worktree")
+        std.sys.Fs.create_dir_mode(data.clone(), 0o700)?
+        std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+        std.sys.Fs.create_dir_mode(std.path.join(root.clone(), "sub"), 0o700)?
+        let db_path = std.path.join(data.clone(), "host.sqlite3")
+        std.sys.write_text(db_path.clone(), "")?
+        rb_seed_mode(db_path.clone(), "full_access")?
+        let run = rb_full_run()
+        let scope = rb_scope()
+        provide { RbAccess(root.clone()), host_blood.toolkits.codemode.NoCancellation, host_blood.toolkits.codemode.BashOutputStore.Sqlite(db_path.clone(), data.clone()), RbNoTools } {
+            let call = rb_command_cwd("cd .. && mv sub sub-old && mkdir sub && printf 'stale-bytes'", "sub")
+            let reply = rb_invoke(scope, call, run, db_path.clone())
+            assert !reply.ok
+            assert reply.result_json.contains("stale_attempt")
+            assert !reply.result_json.contains("stale-bytes")
+        }
+    }
+}
+
+test "restricted bash: cancellation before reply recheck withholds filter bytes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("sakti-rb-filter-cancel")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let data = std.path.join(tmp.path(), "data")
+        let root = std.path.join(tmp.path(), "worktree")
+        std.sys.Fs.create_dir_mode(data.clone(), 0o700)?
+        std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+        let db_path = std.path.join(data.clone(), "host.sqlite3")
+        std.sys.write_text(db_path.clone(), "")?
+        rb_seed_mode(db_path.clone(), "full_access")?
+        let run = rb_full_run()
+        let scope = rb_scope()
+        let start = std.sys.Clock.now()
+        provide { RbAccess(root.clone()), RbCancelAfter(start, 1_200_000_000u64), host_blood.toolkits.codemode.BashOutputStore.Sqlite(db_path.clone(), data.clone()), RbNoTools } {
+            let script_id = std.Uuid.v4()?
+            let reply = provide {
+                RestrictedBashTools(db_path.clone(), run, std.Uuid.text(script_id), host_blood.toolkits.codemode.deadline_in(30_000u64)),
+            } {
+                host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, rb_command("printf 'withheld-bytes'; sleep 5"))
+            }
+            assert !reply.ok
+            assert reply.result_json.contains("cancelled")
+            assert !reply.result_json.contains("withheld-bytes")
         }
     }
 }

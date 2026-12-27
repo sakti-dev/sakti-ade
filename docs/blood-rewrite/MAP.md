@@ -132,10 +132,11 @@ entries record their results at the time of the wave.
     scan selectors, allowed paths, and argument defaults. Finish regex
     engine limits, Unicode tables, repeat behavior, and truncation parity.
     Compare pinned Git exposure with Rust's read-only Bash view and Verify's
-    read-only scan grant. Port `web_fetch` and its bounded response and overflow behavior.
-    For Bash, verify descriptor-pinned Worktree admission, link
-    preflight, the sanitized read-only Git view, persistent output
-    and filtering before exposing the full shell surface.
+    read-only scan grant. `web_fetch` has bounded transport and overflow
+    publication for Workers. Extend it to the other permitted Rust roles.
+    For Bash, verify descriptor-pinned Worktree admission, link preflight,
+    and the sanitized read-only Git view. Match Rust's capture-failure
+    status, persistent writer lock, and settled spool permissions.
     CodeDB has a scoped scanner and private index lifecycle. Full Access
     Worker dispatch and candidate-pinned Verify are verified over Iroh.
     Match remaining role bindings and the Rust scanner's syscall restrictions

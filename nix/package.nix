@@ -174,12 +174,14 @@ let
   } ''
     mkdir -p "$out/bin" "$out/lib"
     install -Dm755 ${irohHost}/bin/sakti-iroh-spike "$out/bin/sakti-iroh-spike"
+    install -Dm755 ${irohHost}/bin/sakti-web-fetch "$out/lib/sakti-web-fetch"
     install -Dm755 ${hostBloodLibrary}/lib/libhost_blood.so "$out/lib/libhost_blood.so"
     install -Dm755 ${psychoscriptHelper}/bin/sakti-psychoscript-helper "$out/lib/sakti-psychoscript-helper"
     makeWrapper ${irohHost}/bin/sakti-iroh-spike "$out/bin/sakti-host-blood" \
       --suffix PATH : ${lib.makeBinPath [ pkgs.git pkgs.bubblewrap pkgs.bash pkgs.coreutils pkgs.curl pkgs.libsecret ]} \
       --set-default SAKTI_CODEDB_BIN ${codedb}/bin/codedb \
       --set-default SAKTI_BLOOD_CODEMODE_HELPER "$out/lib/sakti-psychoscript-helper" \
+      --set-default SAKTI_BLOOD_WEB_FETCH_HELPER "$out/lib/sakti-web-fetch" \
       --add-flags "${hostBloodLibrary}/lib/libhost_blood.so --serve"
   '';
 

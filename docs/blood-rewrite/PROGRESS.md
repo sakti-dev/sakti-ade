@@ -1378,3 +1378,32 @@ in-place starter. The parent owns the integrated E2E.
   reviewer opened and `integration_unavailable` on a slice before Verify.
   Both scenarios passed on fresh disposable databases without an
   integration or skill change.
+
+- The [web fetch and Bash wave](briefs/web-and-bash/README.md) is
+  verified. Four independent lanes cover the native web reader, the Blood
+  web tool, Bash filter receipts, and Bash spool recovery. The starter
+  Blood package passed `blood check`. The typed web limits port emitted
+  two bodies with no TODOs and matched Rust on 64 deterministic samples.
+  Parent fixtures cover web discovery, UTF-8 overflow publication,
+  and Bash filter failure with replay of the retained output.
+  The native helper passed eight Forge tests for framing, rendering,
+  redirects, retry and timeout handling, compression, and private-address
+  refusal. The helper binary and Iroh probe built successfully. The
+  helper uses direct connections so each request uses the address checked
+  by the Host's network policy. Blood dispatch advertises `web_fetch` to
+  Workers when the helper is configured, with overflow scoped to the
+  Worker turn and script. The integrated Blood package passed `blood check`,
+  eleven focused tests and the shared library build. The Iroh
+  `--toolkits` scenario passed with web discovery, UTF-8 clipping and
+  public overflow readback. The Iroh `--restricted-single` scenario passed
+  with web reads in the Restricted Worker and the existing approval and
+  resume checks. Both scenarios used a configured fake web helper.
+  The combined changes passed `blood check --all-errors` and 22 focused
+  Blood tests. Bash now reaps an evicted spool after its receipt deletion
+  commits, and startup removes orphaned output and reconciles interrupted
+  writers. The test rerun corrected the orphan filename suffix and
+  synchronized the filter fixtures' permission mode with the persisted mode.
+  Both Iroh scenarios passed again after rebuilding the combined changes.
+  The Nix package derivation evaluated successfully.
+  Rust's run-long writer lock, settled spool permissions, and explicit
+  capture-failure status remain open.

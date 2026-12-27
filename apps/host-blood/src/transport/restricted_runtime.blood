@@ -127,6 +127,7 @@ priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slic
     tools.push("edit")
     tools.push("write")
     tools.push("bash")
+    if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() { tools.push("web_fetch") }
     let outcome = provide {
         host_blood.missions.work_slices.Slices.ForClaim(claim.slice.slice_id),
         host_blood.projects.SqliteStore(db_path), host_blood.projects.GitCheckoutResolver,

@@ -1,5 +1,49 @@
 namespace host_blood.toolkits.codemode
 
+priv fn bo_owner(ordinal: u64, script: str) -> BashOutputOwner {
+    BashOutputOwner {
+        scope: .Worker, conversation_id: "mission", turn_id: "turn", script_id: script.clone(),
+        ordinal: ordinal, project_id: "project", root_path: std.bytes.of_str("/disposable-worktree"),
+        cwd_path: std.bytes.of_str("/disposable-worktree"), root_identity: [1u8], cwd_identity: [1u8],
+    }
+}
+
+priv fn bo_spool(root: str, id: str) -> str {
+    std.path.join(root.clone(), "codemode-artifacts/${id}.bashlog")
+}
+
+priv fn bo_exec(path: str, sql: str) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn bo_count_spools(root: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(std.path.join(root.clone(), "codemode-artifacts"))?
+    let count = 0u64
+    for entry in entries.view_of() {
+        if entry.name.ends_with(".bashlog") { count += 1u64 }
+    }
+    count
+}
+
+priv fn bo_seed_completed(
+    path: str, root: str, ordinal: u64, script: str, text: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } fails { BashOutputError } {
+    provide { BashOutputStore.Sqlite(path, root) } {
+        let id = BashOutputStore.begin(bo_owner(ordinal, script), "printf fixture")?
+        BashOutputStore.append(id.clone(), std.bytes.of_str(text).view_of())?
+        BashOutputStore.finish(id.clone(), BashOutputEnd { status: .Completed, exit_code: .Some(0) })?
+        id
+    }
+}
+
+priv fn bo_mount() -> host_blood.toolkits.workspace.Mount {
+    host_blood.toolkits.workspace.Mount {
+        project_id: "project", worktree_root: "/disposable-worktree", can_write: true,
+    }
+}
+
 priv const BO_TEST_SCHEMA: str = """
 -- Bodies live only in private, descriptor-anchored files. No model-supplied filename.
 CREATE TABLE IF NOT EXISTS codemode_bash_output (
@@ -27,6 +71,7 @@ CREATE TABLE IF NOT EXISTS codemode_bash_output (
     UNIQUE(scope,conversation_id,turn_id,script_id,ordinal)
 ) STRICT;
 """
+
 
 test "saved Bash output survives reopening and refuses a different Worktree identity" {
     provide { std.sys.Host, std.os.Libc } {
@@ -127,5 +172,136 @@ test "saved Bash capture keeps the full stream beyond the preview" {
             assert filtered.output.trim() == "50005"
             assert BashOutputStore.read(owner, id)?.len() == 50_005u64
         }
+    }
+}
+
+test "Bash output eviction preserves committed spools on rollback and reaps after commit" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("sakti-bash-evict")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let path = std.path.join(root.clone(), "host.sqlite3")
+        std.sys.write_text(path.clone(), "")?
+        bo_exec(path.clone(), BO_TEST_SCHEMA)?
+        let first = bo_seed_completed(path.clone(), root.clone(), 1u64, "script", "first")?
+        loop (ordinal: u64 = 2u64) {
+            if ordinal > 32u64 { break }
+            let _ = bo_seed_completed(path.clone(), root.clone(), ordinal, "script", "body")?
+            continue(ordinal + 1u64)
+        }
+        assert bo_count_spools(root.clone())? == 32u64
+
+        bo_exec(path.clone(), "CREATE TRIGGER bo_block_delete BEFORE DELETE ON codemode_bash_output BEGIN SELECT RAISE(ABORT, 'blocked'); END;")?
+
+        let duplicate = provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
+            try BashOutputStore.begin(bo_owner(1u64, "script"), "printf duplicate")
+        }
+        assert duplicate is .Err(.Conflict)
+        assert bo_count_spools(root.clone())? == 32u64
+
+        let blocked = provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
+            try BashOutputStore.begin(bo_owner(33u64, "script"), "printf blocked")
+        }
+        assert blocked is .Err(.Unavailable)
+        assert bo_count_spools(root.clone())? == 32u64
+        provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
+            let body = BashOutputStore.read(bo_owner(1u64, "script"), first.clone())?
+            assert std.text.from_utf8(body)? == "first"
+        }
+
+        let retired = {
+            let db = bsqlite.Database.open_rw(path.clone())?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("DROP TRIGGER bo_block_delete")?
+            let rows = db.query("SELECT id FROM codemode_bash_output WHERE state!='writing' ORDER BY ended_ms, id LIMIT 1")?
+            let retired_cell = rows.cell(0, 0) ?? assert false
+            (retired_cell.as_str() ?? assert false).clone()
+        }
+
+        let id = provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
+            let id = BashOutputStore.begin(bo_owner(33u64, "script"), "printf new")?
+            BashOutputStore.append(id.clone(), std.bytes.of_str("new").view_of())?
+            BashOutputStore.finish(id.clone(), BashOutputEnd { status: .Completed, exit_code: .Some(0) })?
+            id
+        }
+        assert !(std.sys.Fs.exists(bo_spool(root.clone(), retired.clone()))?)
+        assert bo_count_spools(root.clone())? == 32u64
+        provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
+            let body = BashOutputStore.read(bo_owner(33u64, "script"), id.clone())?
+            assert std.text.from_utf8(body)? == "new"
+            assert (try BashOutputStore.read(bo_owner(33u64, "script"), retired.clone())) is .Err(.NotFound)
+            let replay = try BashOutputStore.begin(bo_owner(33u64, "script"), "printf replay")
+            assert replay is .Err(.Conflict)
+        }
+        assert bo_count_spools(root.clone())? == 32u64
+    }
+}
+
+test "Bash output recovery trims interrupted writers and reaps replaced or orphan spools" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("sakti-bash-recover")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let path = std.path.join(root.clone(), "host.sqlite3")
+        std.sys.write_text(path.clone(), "")?
+        bo_exec(path.clone(), BO_TEST_SCHEMA)?
+        let settled = bo_seed_completed(path.clone(), root.clone(), 1u64, "script", "settled")?
+        let replaced = bo_seed_completed(path.clone(), root.clone(), 2u64, "script", "replaced")?
+        let linked = bo_seed_completed(path.clone(), root.clone(), 3u64, "script", "linked")?
+        let missing = bo_seed_completed(path.clone(), root.clone(), 4u64, "script", "missing")?
+        let writing = provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
+            let id = BashOutputStore.begin(bo_owner(5u64, "script"), "printf partial")?
+            BashOutputStore.append(id.clone(), std.bytes.of_str("partial").view_of())?
+            id
+        }
+        let tail = std.os.open(bo_spool(root.clone(), writing.clone()), std.os.O_RDWR | std.os.O_APPEND | std.os.O_CLOEXEC, 0u32) catch { _ => assert false }
+        std.os.write_all(tail, std.bytes.of_str("tail").view_of()) catch { _ => assert false }
+        std.os.sync(tail) catch { _ => assert false }
+        std.os.close_quiet(move tail)
+
+        let orphan_id = "run-000000000000"
+        let orphan_fd = std.os.open(bo_spool(root.clone(), orphan_id), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600u32) catch { _ => assert false }
+        std.os.write_all(orphan_fd, std.bytes.of_str("orphan").view_of()) catch { _ => assert false }
+        std.os.sync(orphan_fd) catch { _ => assert false }
+        std.os.close_quiet(move orphan_fd)
+
+        std.sys.Fs.write_atomic(bo_spool(root.clone(), replaced.clone()), std.bytes.of_str("changed"))?
+        let outside = std.path.join(root.clone(), "outside.txt")
+        std.sys.write_text(outside.clone(), "keep")?
+        std.os.unlink(bo_spool(root.clone(), linked.clone()))?
+        std.os.symlink(outside.clone(), bo_spool(root.clone(), linked.clone()))?
+        std.os.unlink(bo_spool(root.clone(), missing.clone()))?
+
+        provide { BashOutputStore.Sqlite(path.clone(), root.clone()) } {
+            BashOutputStore.recover()?
+            let partial = BashOutputStore.read(bo_owner(5u64, "script"), writing.clone())?
+            assert std.text.from_utf8(partial)? == "partial"
+            let described = BashOutputStore.describe(
+                host_blood.toolkits.workspace.SavedBashCall {
+                    scope: .Worker, conversation_id: "mission", turn_id: "turn", script_id: "script", ordinal: 5u64,
+                },
+                bo_mount(), writing.clone(),
+            )?
+            assert described.cwd == ""
+            assert described.command == "printf partial"
+            assert described.status == "interrupted"
+            assert described.exit_code is .None
+            assert described.truncated
+            assert (try BashOutputStore.finish(writing.clone(), BashOutputEnd { status: .Interrupted, exit_code: .None })) is .Err(.Conflict)
+            let kept = BashOutputStore.read(bo_owner(1u64, "script"), settled.clone())?
+            assert std.text.from_utf8(kept)? == "settled"
+            assert (try BashOutputStore.read(bo_owner(2u64, "script"), replaced.clone())) is .Err(.NotFound)
+            assert (try BashOutputStore.read(bo_owner(3u64, "script"), linked.clone())) is .Err(.NotFound)
+            assert (try BashOutputStore.read(bo_owner(4u64, "script"), missing.clone())) is .Err(.NotFound)
+            let foreign = host_blood.toolkits.workspace.SavedBashCall {
+                scope: .Worker, conversation_id: "other", turn_id: "turn", script_id: "script", ordinal: 1u64,
+            }
+            assert (try BashOutputStore.describe(foreign, bo_mount(), settled.clone())) is .Err(.NotFound)
+        }
+        assert !(std.sys.Fs.exists(bo_spool(root.clone(), replaced.clone()))?)
+        assert !(std.sys.Fs.exists(bo_spool(root.clone(), linked.clone()))?)
+        assert !(std.sys.Fs.exists(bo_spool(root.clone(), missing.clone()))?)
+        assert !(std.sys.Fs.exists(bo_spool(root.clone(), orphan_id.clone()))?)
+        assert std.sys.Fs.read_text(outside)? == "keep"
     }
 }

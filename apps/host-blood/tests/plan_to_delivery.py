@@ -25,6 +25,23 @@ from projects_parity import (
 )
 
 
+def write_fixture_web_helper(workspace):
+    helper = workspace / "toolkit-web-helper"
+    helper.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "request = json.load(sys.stdin)\n"
+        "assert request['url'] == 'https://example.test/report', request\n"
+        "assert request['format'] == 'markdown', request\n"
+        "assert 0 < request['timeout_ms'] <= 8000, request\n"
+        "print(json.dumps({'ok': True, 'page': {'final_url': 'https://example.test/summary', "
+        "'status': 200, 'content_type': 'text/html', 'format': 'markdown', "
+        "'content': '\\u03b1' * 300, 'truncated': False, 'title': 'Fixture page'}}))\n"
+    )
+    helper.chmod(0o700)
+    return str(helper)
+
+
 def check_plan_to_delivery(probe, library, database, home, *, packaged=None, adopted_project=None,
                            agent_configuration=False, workspace_check=None, toolkits=False,
                            inspection=None, before_build=None):
@@ -308,6 +325,27 @@ for line in sys.stdin:
                     assert moved["content"] == "after", moved
                     foreign = {"project": projects[1], "path": "FOREIGN.md", "content": "refused"}
                     hashline_call(80, "return await write(" + json.dumps(foreign) + ");", refused=True)
+                    web = hashline_call(81, (
+                        "const doc = await tool_search({query:'web_fetch'});"
+                        "if (!doc.tools.some(t => t.name === 'web_fetch' && t.inputSchema.required.includes('url')))"
+                        "throw Error('missing web_fetch schema');"
+                        "return await tool_call({name:'web_fetch',arguments:{url:'https://example.test/report',"
+                        "format:'markdown',max_chars:256,timeout_ms:8000}});"
+                    ))
+                    assert web["url"] == "https://example.test/report", web
+                    assert web["final_url"] == "https://example.test/summary", web
+                    assert web["status"] == 200 and web["format"] == "markdown", web
+                    assert web["content"] == "\u03b1" * 256 and web["truncated"], web
+                    (root / "toolkit-web-overflow-id").write_text(web["overflow_id"])
+                    filtered = hashline_call(82, (
+                        "const x = await bash({command:\"printf 'retained'\",pipe:'exit 9'});"
+                        "const replay = await bash({id:x.output_id});"
+                        "return {x,replay};"
+                    ))
+                    assert filtered["x"]["pipe_status"] == "failed", filtered
+                    assert filtered["x"]["pipe_exit_code"] == 9, filtered
+                    assert filtered["replay"]["output_id"] == filtered["x"]["output_id"], filtered
+                    assert filtered["replay"]["output"] == "retained", filtered
                     send({"method": transport["call"], "id": 47, "params": {
                         "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
                         "name": "sakti_codemode", "arguments": {"code": (
@@ -500,6 +538,7 @@ for line in sys.stdin:
     if toolkits:
         if not os.environ.get("SAKTI_CODEDB_BIN"):
             (workspace / "toolkit-no-codedb").touch()
+        env["SAKTI_BLOOD_WEB_FETCH_HELPER"] = write_fixture_web_helper(workspace)
         bin_dir = workspace / "fixture-bin"
         bin_dir.mkdir()
         manager = bin_dir / "npm"
@@ -895,6 +934,9 @@ return {{verified: true}};
             artifact_id = (workspace / "toolkit-overflow-id").read_text()
             artifact = expect(call(payload("GET", f"/v1/codemode/artifacts/{artifact_id}?offset=48000")), 200)
             assert artifact["content"] == 'x"' and artifact["total_bytes"] == 48002, artifact
+            web_id = (workspace / "toolkit-web-overflow-id").read_text()
+            web_artifact = expect(call(payload("GET", f"/v1/codemode/artifacts/{web_id}")), 200)
+            assert web_artifact["content"] == "\u03b1" * 300 and web_artifact["total_bytes"] == 600, web_artifact
             assert (api / "TOOLKIT.md").read_text() == "anchored\n"
             assert (api / "CANONICAL.md").read_text() == "current\n"
             assert (api / "RECOVERY.md").read_text() == (
@@ -1157,6 +1199,7 @@ for line in sys.stdin:
     }
 
     if restricted:
+        env["SAKTI_BLOOD_WEB_FETCH_HELPER"] = write_fixture_web_helper(workspace)
         python = Path(sys.executable).resolve()
         root = Path(*python.parts[:4])
         closure = subprocess.check_output(["nix-store", "-qR", root], text=True).splitlines()
@@ -1165,7 +1208,7 @@ for line in sys.stdin:
             "launcher": shutil.which("bwrap"),
             "executable": str(python),
             "runtime_roots": closure,
-            "arguments": ["-I", "-c", fixture, str(api)] + (["structured"] if single_project else []),
+            "arguments": ["-I", "-c", fixture, str(api), "web-fetch"] + (["structured"] if single_project else []),
         })
         provider.write_text(provider.read_text().replace("if count == 1\n                else", "if False\n                else"))
 

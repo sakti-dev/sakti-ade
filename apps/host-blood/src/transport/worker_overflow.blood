@@ -14,52 +14,66 @@ priv layer WorkerOverflowRuntime(program: str, path: str, root: str): host_blood
     fn execute(script: host_blood.toolkits.codemode.Script) -> host_blood.toolkits.codemode.Outcome fails {
         host_blood.toolkits.codemode.RuntimeError,
     } {
-        let script_id = std.Uuid.v4() ?? fail .Unavailable
+        let script_id = std.Uuid.text(std.Uuid.v4() ?? fail .Unavailable)
+        let deadline = host_blood.toolkits.codemode.deadline_in(script.timeout_ms)
         let result = provide {
             host_blood.toolkits.codemode.BashOutputStore.Sqlite(path, root),
-            WorkerBashDispatcher(std.Uuid.text(script_id), host_blood.toolkits.codemode.deadline_in(script.timeout_ms)),
+            WorkerBashDispatcher(script_id.clone(), deadline),
+            WorkerWebFetchDispatcher(path, root, script_id, deadline),
         } { host_blood.toolkits.codemode.execute_process(program, script)? }
         if !result.ok || result.result_json.len() <= host_blood.toolkits.codemode.MAX_ARTIFACT_SLICE_BYTES {
             return result
         }
-        let scope = script.scope
-        if host_blood.toolkits.codemode.Cancellation.requested(scope) { fail .Cancelled }
-        let id = std.Uuid.v4() ?? fail .Unavailable
-        let artifact_id = std.Uuid.text(id)
         let content = std.bytes.of_str(result.result_json)
-        let db = host_blood.missions.integration.open_delivery(path, true) ?? fail .Unavailable
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec("BEGIN IMMEDIATE") ?? fail .Unavailable
-        // Hold the writer lock while checking the generation and publishing its receipt.
-        if host_blood.toolkits.codemode.Cancellation.requested(scope) {
-            let _ = try db.exec("ROLLBACK")
-            fail .Cancelled
-        }
-        let artifact = host_blood.toolkits.codemode.stage_overflow(
-            mut db, root,
-            host_blood.toolkits.codemode.OverflowOwner {
-                scope: .Worker, conversation_id: scope.mission_id.clone(),
-                turn_id: scope.attempt_id.clone(), script_id: .None,
-            },
-            artifact_id.clone(), content.view_of(), host_blood.plan.now_ms(),
-        ) catch {
-            _ => {
-                let _ = try db.exec("ROLLBACK")
-                fail host_blood.toolkits.codemode.RuntimeError.Unavailable
-            },
-        }
-        let _ = db.exec("COMMIT") catch {
-            _ => {
-                let _ = try db.exec("ROLLBACK")
-                artifact.discard()
-                fail host_blood.toolkits.codemode.RuntimeError.Unavailable
-            },
-        }
-        artifact.keep()
+        let artifact_id = publish_worker_overflow(path, root, script.scope, .None, content.view_of())?
         host_blood.toolkits.codemode.Outcome {
             ok: true, result_json: std.json.encode(WorkerOverflowResult {
                 overflow_artifact_id: artifact_id, total_bytes: content.len(),
             }),
         }
     }
+}
+
+priv fn publish_worker_overflow(
+    path: str,
+    root: str,
+    scope: host_blood.toolkits.codemode.RunScope,
+    script_id: Option<str>,
+    content: [u8],
+) -> str needs {
+    host_blood.toolkits.codemode.Cancellation, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc,
+} fails { host_blood.toolkits.codemode.RuntimeError } {
+    if host_blood.toolkits.codemode.Cancellation.requested(scope) { fail .Cancelled }
+    let id = std.Uuid.v4() ?? fail .Unavailable
+    let artifact_id = std.Uuid.text(id)
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail .Unavailable
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE") ?? fail .Unavailable
+    // Hold the writer lock while checking the generation and publishing its receipt.
+    if host_blood.toolkits.codemode.Cancellation.requested(scope) {
+        let _ = try db.exec("ROLLBACK")
+        fail .Cancelled
+    }
+    let artifact = host_blood.toolkits.codemode.stage_overflow(
+        mut db, root,
+        host_blood.toolkits.codemode.OverflowOwner {
+            scope: .Worker, conversation_id: scope.mission_id.clone(),
+            turn_id: scope.attempt_id.clone(), script_id: script_id.clone(),
+        },
+        artifact_id.clone(), content, host_blood.plan.now_ms(),
+    ) catch {
+        _ => {
+            let _ = try db.exec("ROLLBACK")
+            fail .Unavailable
+        },
+    }
+    let _ = db.exec("COMMIT") catch {
+        _ => {
+            let _ = try db.exec("ROLLBACK")
+            artifact.discard()
+            fail .Unavailable
+        },
+    }
+    artifact.keep()
+    artifact_id
 }

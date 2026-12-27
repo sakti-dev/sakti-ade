@@ -6,7 +6,7 @@ namespace host_blood.toolkits.codemode
 
 test "workspace documents: names and metadata match the Workspace and Git catalog" {
     let docs = workspace_documents()
-    assert docs.len() == 13u64
+    assert docs.len() == 14u64
     validate_declarations(docs.view_of())?
 
     let names: Vec<str> = []
@@ -32,6 +32,7 @@ test "workspace documents: names and metadata match the Workspace and Git catalo
     assert names[10u64] == "git.log"
     assert names[11u64] == "git.show"
     assert names[12u64] == "git.branches"
+    assert names[13u64] == "web_fetch"
 
     let read = docs[0u64]
     assert read.r#namespace is .None

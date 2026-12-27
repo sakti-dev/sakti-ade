@@ -1,0 +1,387 @@
+namespace host_blood.toolkits.workspace
+
+// Focused tests for the Blood web_fetch layer. Fake WebReader layers check argument
+// normalization, deadline selection, clipping and wire fields without any network. Fake helper
+// executables check the exact helper frame, bounded response decoding, exit and timeout handling.
+
+@derive(std.Json)
+priv struct WfWire {
+    pub url: str,
+    pub final_url: str,
+    pub status: u64,
+    pub content_type: str,
+    pub format: str,
+    pub content: str,
+    pub truncated: bool,
+    pub title: Option<str> = .None,
+    pub overflow_id: Option<str> = .None,
+}
+
+priv fn wf_scope() -> host_blood.toolkits.codemode.RunScope {
+    host_blood.toolkits.codemode.RunScope {
+        mission_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        attempt_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    }
+}
+
+priv fn wf_page(content: str, format: str, truncated: bool, title: Option<str>) -> WebReaderPage {
+    WebReaderPage {
+        final_url: "https://example.test/summary".clone(),
+        status: 200u64,
+        content_type: "text/html".clone(),
+        format: format.clone(),
+        content: content.clone(),
+        truncated: truncated,
+        title: title.clone(),
+    }
+}
+
+priv layer Wf.FixedReader(expected: WebReaderRequest, page: WebReaderPage): WebReader {
+    fn fetch(request: WebReaderRequest) -> WebReaderPage fails { WebFetchError } {
+        if request.url != expected.url
+            || request.format != expected.format
+            || request.timeout_ms != expected.timeout_ms {
+            fail .Failed { code: "wrong_request", message: "fake reader saw an unexpected request" }
+        }
+        page.clone()
+    }
+}
+
+priv layer Wf.FailingReader(kind: u64): WebReader {
+    fn fetch(_request: WebReaderRequest) -> WebReaderPage fails { WebFetchError } {
+        if kind == 0u64 { fail .InvalidRequest }
+        if kind == 1u64 { fail .TimedOut }
+        if kind == 2u64 { fail .Interrupted }
+        if kind == 3u64 { fail .Failed { code: "upstream", message: "upstream failed" } }
+        fail .Unavailable
+    }
+}
+
+priv layer Wf.CancelAfter(
+    cell: view std.sync.Shared<std.sync.Mutex<u64>>,
+    after: u64,
+): host_blood.toolkits.codemode.Cancellation {
+    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+        std.sync.Shared.with_mutex(cell) { mut n =>
+            n = n + 1u64
+            n >= after
+        }
+    }
+}
+
+priv fn wf_install_script(
+    root: str,
+    name: str,
+    body: str,
+) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let program = std.path.join(root, name)
+    std.sys.write_text(program.clone(), body)?
+    let fd = std.sys.Fs.open(program.clone(), .Read)?
+    std.os.fchmod(fd.borrow().raw_fd(), 0o755) catch { _ => () }
+    std.sys.Fs.close(fd)?
+    program
+}
+
+priv fn wf_run_helper(
+    program: str,
+    args_json: str,
+    remaining_ms: u64,
+) -> WebFetchOutcome needs { std.sys.Process, std.sys.Clock } {
+    let scope = wf_scope()
+    provide { WebReader.Helper(program, scope.clone()), host_blood.toolkits.codemode.NoCancellation } {
+        web_fetch(scope, args_json, remaining_ms)
+    }
+}
+
+test "web fetch: defaults, clamping, strict arguments and URL validation match the Rust Host" {
+    assert web_fetch_max_chars(0u64) == 256u64
+    assert web_fetch_max_chars(255u64) == 256u64
+    assert web_fetch_max_chars(1_024u64) == 1_024u64
+    assert web_fetch_max_chars(999_999u64) == 200_000u64
+    assert web_fetch_timeout_ms(0u64) == 1_000u64
+    assert web_fetch_timeout_ms(999u64) == 1_000u64
+    assert web_fetch_timeout_ms(8_000u64) == 8_000u64
+    assert web_fetch_timeout_ms(999_999u64) == 60_000u64
+
+    let defaults = normalize_web_fetch("{\"url\":\"https://example.test/report\"}")?
+    assert defaults.url == "https://example.test/report"
+    assert defaults.target_url == "https://example.test/report"
+    assert defaults.format == "markdown"
+    assert defaults.max_chars == 65_536u64
+    assert defaults.timeout_ms == 20_000u64
+
+    let clamped = normalize_web_fetch(
+        "{\"url\":\"HTTPS://Example.TEST/report\",\"format\":\"raw\",\"max_chars\":0,\"timeout_ms\":999999}",
+    )?
+    assert clamped.url == "HTTPS://Example.TEST/report"
+    assert clamped.target_url == "https://example.test/report"
+    assert clamped.format == "raw"
+    assert clamped.max_chars == 256u64
+    assert clamped.timeout_ms == 60_000u64
+
+    let invalid_args = try {
+        let _ = normalize_web_fetch("{\"url\":\"https://example.test\",\"extra\":true}")?
+        "ok"
+    } catch { error => WebFetchError.message(error) }
+    assert invalid_args == "invalid web_fetch arguments"
+    let missing_url = try {
+        let _ = normalize_web_fetch("{}")?
+        "ok"
+    } catch { error => WebFetchError.message(error) }
+    assert missing_url == "invalid web_fetch arguments"
+    let bad_format = try {
+        let _ = normalize_web_fetch("{\"url\":\"https://example.test\",\"format\":\"html\"}")?
+        "ok"
+    } catch { error => WebFetchError.message(error) }
+    assert bad_format == "format must be 'markdown', 'text', or 'raw'"
+
+    let bad_scheme = try {
+        let _ = normalize_web_fetch("{\"url\":\"file:///etc/passwd\"}")?
+        "ok"
+    } catch { error => WebFetchError.message(error) }
+    assert bad_scheme == "Only http:// and https:// URLs are permitted (got file://)"
+    let credentials = try {
+        let _ = normalize_web_fetch("{\"url\":\"https://user:pass@example.test/\"}")?
+        "ok"
+    } catch { error => WebFetchError.message(error) }
+    assert credentials == "Credentials in URLs are not permitted"
+    let malformed = try {
+        let _ = normalize_web_fetch("{\"url\":\"not-a-url\"}")?
+        "ok"
+    } catch { error => WebFetchError.message(error) }
+    assert malformed == "Invalid URL"
+}
+
+test "web fetch: a fake reader returns the Rust wire fields and deadline selection" {
+    let expected = WebReaderRequest {
+        url: "https://example.test/report".clone(),
+        format: "markdown".clone(),
+        timeout_ms: 8_000u64,
+    }
+    let page = wf_page("hello world".clone(), "markdown".clone(), false, .Some("Fixture page".clone()))
+    let outcome = provide { Wf.FixedReader(expected, page), host_blood.toolkits.codemode.NoCancellation } {
+        web_fetch(
+            wf_scope(),
+            "{\"url\":\"https://Example.test/report\",\"format\":\"markdown\",\"timeout_ms\":8000}",
+            9_000u64,
+        )
+    }
+    assert outcome.reply.ok
+    let wire = std.json.decode<WfWire>(outcome.reply.result_json.clone())?
+    assert wire.url == "https://Example.test/report"
+    assert wire.final_url == "https://example.test/summary"
+    assert wire.status == 200u64
+    assert wire.content_type == "text/html"
+    assert wire.format == "markdown"
+    assert wire.content == "hello world"
+    assert !wire.truncated
+    assert wire.title == .Some("Fixture page")
+    assert wire.overflow_id is .None
+    let result = match outcome.result {
+        .Some(value) => value,
+        .None => assert false,
+    }
+    assert result.overflow_content is .None
+}
+
+test "web fetch: Unicode clipping is scalar-safe and returns full overflow content separately" {
+    let content = std.text.repeat("α", 300u64)
+    let expected_content = std.text.repeat("α", 256u64)
+    let expected = WebReaderRequest {
+        url: "https://example.test/report".clone(),
+        format: "markdown".clone(),
+        timeout_ms: 7_000u64,
+    }
+    let page = wf_page(content.clone(), "markdown".clone(), false, .None)
+    let outcome = provide { Wf.FixedReader(expected, page), host_blood.toolkits.codemode.NoCancellation } {
+        web_fetch(
+            wf_scope(),
+            "{\"url\":\"https://example.test/report\",\"max_chars\":256,\"timeout_ms\":8000}",
+            7_000u64,
+        )
+    }
+    assert outcome.reply.ok
+    let wire = std.json.decode<WfWire>(outcome.reply.result_json.clone())?
+    assert wire.content == expected_content
+    assert std.text.char_count(wire.content.clone()) == 256u64
+    assert wire.truncated
+    assert wire.title is .None
+    assert !outcome.reply.result_json.contains("\"title\"")
+    assert !outcome.reply.result_json.contains("\"overflow_id\"")
+    let result = match outcome.result {
+        .Some(value) => value,
+        .None => assert false,
+    }
+    assert std.text.char_count(result.content.clone()) == 256u64
+    match result.overflow_content {
+        .Some(full) => assert full == content,
+        .None => assert false,
+    }
+    let with_overflow = encode_web_fetch_result(result, .Some("overflow-7".clone()))
+    let published = std.json.decode<WfWire>(with_overflow)?
+    assert published.overflow_id == .Some("overflow-7")
+    assert published.content == expected_content
+}
+
+test "web fetch: a reader's own truncation is preserved without overflow content" {
+    let expected = WebReaderRequest {
+        url: "https://example.test/report".clone(),
+        format: "text".clone(),
+        timeout_ms: 20_000u64,
+    }
+    let page = wf_page("short".clone(), "text".clone(), true, .None)
+    let outcome = provide { Wf.FixedReader(expected, page), host_blood.toolkits.codemode.NoCancellation } {
+        web_fetch(wf_scope(), "{\"url\":\"https://example.test/report\",\"format\":\"text\"}", 60_000u64)
+    }
+    assert outcome.reply.ok
+    let result = match outcome.result {
+        .Some(value) => value,
+        .None => assert false,
+    }
+    assert result.truncated
+    assert result.overflow_content is .None
+}
+
+test "web fetch: reader failures, zero budget and cancellation become distinct replies" {
+    let failed = provide { Wf.FailingReader(3u64), host_blood.toolkits.codemode.NoCancellation } {
+        web_fetch(wf_scope(), "{\"url\":\"https://example.test/report\"}", 5_000u64)
+    }
+    assert !failed.reply.ok
+    assert failed.reply.result_json.contains("\"code\":\"tool_error\"")
+    assert failed.reply.result_json.contains("upstream failed")
+    assert failed.result is .None
+
+    let timed_out = provide { Wf.FailingReader(1u64), host_blood.toolkits.codemode.NoCancellation } {
+        web_fetch(wf_scope(), "{\"url\":\"https://example.test/report\"}", 5_000u64)
+    }
+    assert !timed_out.reply.ok
+    assert timed_out.reply.result_json.contains("web_fetch timed out")
+
+    let stopped = provide { Wf.FailingReader(0u64), host_blood.toolkits.codemode.NoCancellation } {
+        web_fetch(wf_scope(), "{\"url\":\"https://example.test/report\"}", 0u64)
+    }
+    assert !stopped.reply.ok
+    assert stopped.reply.result_json.contains("web_fetch stopped")
+
+    let cancel_cell = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move cancel_cell)
+    let cancelled = provide { Wf.CancelAfter(cancel_cell, 1u64), Wf.FailingReader(0u64) } {
+        web_fetch(wf_scope(), "{\"url\":\"https://example.test/report\"}", 5_000u64)
+    }
+    assert !cancelled.reply.ok
+    assert cancelled.reply.result_json.contains("web_fetch stopped")
+}
+
+test "web fetch: the configured helper frame is exact, clamped and clipped end-to-end" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("sakti-web-helper")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let marker = std.path.join(dir.path(), "request.json")
+        let content = std.text.repeat("α", 300u64)
+        let script = "#!/bin/sh\ncat > \"${marker}\"\nprintf '%s\\n' '{\"ok\":true,\"page\":{\"final_url\":\"https://example.test/summary\",\"status\":200,\"content_type\":\"text/html\",\"format\":\"markdown\",\"content\":\"${content}\",\"truncated\":false,\"title\":\"Fixture page\"}}'\n"
+        let program = wf_install_script(dir.path(), "web-helper", script)?
+
+        std.sys.Env.Test.set("SAKTI_BLOOD_WEB_FETCH_HELPER", program)
+        let scope = wf_scope()
+        let outcome = provide { WebReader.Configured(scope.clone()), host_blood.toolkits.codemode.NoCancellation } {
+            web_fetch(
+                scope,
+                "{\"url\":\"https://example.test/report\",\"format\":\"markdown\",\"max_chars\":256,\"timeout_ms\":8000}",
+                7_000u64,
+            )
+        }
+        std.sys.Env.Test.unset("SAKTI_BLOOD_WEB_FETCH_HELPER")
+
+        assert outcome.reply.ok
+        let request = std.json.decode<WebReaderRequest>(std.sys.Fs.read_text(marker)?)?
+        assert request.url == "https://example.test/report"
+        assert request.format == "markdown"
+        assert request.timeout_ms == 7_000u64
+        let wire = std.json.decode<WfWire>(outcome.reply.result_json.clone())?
+        assert wire.content == std.text.repeat("α", 256u64)
+        assert wire.truncated
+        assert wire.title == .Some("Fixture page")
+        let result = match outcome.result {
+            .Some(value) => value,
+            .None => assert false,
+        }
+        match result.overflow_content {
+            .Some(full) => assert full == content,
+            .None => assert false,
+        }
+    }
+}
+
+test "web fetch: helper failures, malformed frames and nonzero exit are observable" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("sakti-web-helper-errors")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let args = "{\"url\":\"https://example.test/report\",\"timeout_ms\":1000}"
+
+        let failure_script = "#!/bin/sh\nprintf '%s\\n' '{\"ok\":false,\"code\":\"invalid_request\",\"message\":\"Invalid web reader request\"}'\n"
+        let failed_program = wf_install_script(dir.path(), "helper-failure", failure_script)?
+        let failed = wf_run_helper(failed_program, args, 5_000u64)
+        assert !failed.reply.ok
+        assert failed.reply.result_json.contains("Invalid web reader request")
+
+        let malformed_script = "#!/bin/sh\nprintf '%s\\n' 'not json'\n"
+        let malformed_program = wf_install_script(dir.path(), "helper-malformed", malformed_script)?
+        let malformed = wf_run_helper(malformed_program, args, 5_000u64)
+        assert !malformed.reply.ok
+        assert malformed.reply.result_json.contains("invalid response")
+
+        let extra_script = "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true,\"page\":{\"final_url\":\"https://example.test/\",\"status\":200,\"content_type\":\"text/html\",\"format\":\"markdown\",\"content\":\"x\",\"truncated\":false},\"extra\":1}'\n"
+        let extra_program = wf_install_script(dir.path(), "helper-extra", extra_script)?
+        let extra = wf_run_helper(extra_program, args, 5_000u64)
+        assert !extra.reply.ok
+        assert extra.reply.result_json.contains("invalid response")
+
+        let nonzero_script = "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true,\"page\":{\"final_url\":\"https://example.test/\",\"status\":200,\"content_type\":\"text/html\",\"format\":\"markdown\",\"content\":\"x\",\"truncated\":false}}'\nexit 3\n"
+        let nonzero_program = wf_install_script(dir.path(), "helper-exit", nonzero_script)?
+        let nonzero = wf_run_helper(nonzero_program, args, 5_000u64)
+        assert !nonzero.reply.ok
+        assert nonzero.reply.result_json.contains("exited with code 3")
+
+        let slow_script = "#!/bin/sh\nsleep 2\n"
+        let slow_program = wf_install_script(dir.path(), "helper-slow", slow_script)?
+        let timed = wf_run_helper(slow_program.clone(), args, 80u64)
+        assert !timed.reply.ok
+        assert timed.reply.result_json.contains("web_fetch timed out")
+
+        let cell = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move cell)
+        let cancelled = provide { WebReader.Helper(slow_program, wf_scope()), Wf.CancelAfter(cell, 3u64) } {
+            web_fetch(wf_scope(), args.clone(), 5_000u64)
+        }
+        assert !cancelled.reply.ok
+        assert cancelled.reply.result_json.contains("web_fetch cancelled")
+    }
+}
+
+test "web fetch: configured helper is required and missing configuration fails closed" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc } {
+        let original = std.sys.Env.var("SAKTI_BLOOD_WEB_FETCH_HELPER")
+        match original {
+            .Some(value) => std.sys.Env.Test.set("SAKTI_BLOOD_WEB_FETCH_HELPER", value),
+            .None => std.sys.Env.Test.unset("SAKTI_BLOOD_WEB_FETCH_HELPER"),
+        }
+        std.sys.Env.Test.unset("SAKTI_BLOOD_WEB_FETCH_HELPER")
+        let scope = wf_scope()
+        let missing = provide { WebReader.Configured(scope.clone()), host_blood.toolkits.codemode.NoCancellation } {
+            web_fetch(scope.clone(), "{\"url\":\"https://example.test/report\"}", 5_000u64)
+        }
+        assert !missing.reply.ok
+        assert missing.reply.result_json.contains("web_fetch helper unavailable")
+
+        std.sys.Env.Test.set("SAKTI_BLOOD_WEB_FETCH_HELPER", "")
+        let empty = provide { WebReader.Configured(scope.clone()), host_blood.toolkits.codemode.NoCancellation } {
+            web_fetch(scope, "{\"url\":\"https://example.test/report\"}", 5_000u64)
+        }
+        assert !empty.reply.ok
+        assert empty.reply.result_json.contains("web_fetch helper unavailable")
+        match original {
+            .Some(value) => std.sys.Env.Test.set("SAKTI_BLOOD_WEB_FETCH_HELPER", value),
+            .None => std.sys.Env.Test.unset("SAKTI_BLOOD_WEB_FETCH_HELPER"),
+        }
+    }
+}

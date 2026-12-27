@@ -21,12 +21,18 @@ def prompt(params):
     text = json.dumps(params)
     project = re.search(r"Project ID: ([a-f0-9-]+)", text)[1]
     check_scan(transport, project)
+    if "web-fetch" in sys.argv[2:]:
+        web = json.loads(call_code(
+            transport, "return await web_fetch({url:'https://example.test/report',timeout_ms:8000});",
+        ))
+        assert web["final_url"] == "https://example.test/summary", web
+        assert web["content"] == "\u03b1" * 300 and not web["truncated"], web
     desktop = "(desktop-slice)" in text
     if desktop:
         assert write(transport, project, "DENIED.md") == "denied"
     path = "ACCEPTANCE.md" if "(acceptance-slice)" in text else "RESULT.md"
     assert write(transport, project, path) == "written"
-    if len(sys.argv) > 2 and path == "RESULT.md":
+    if "structured" in sys.argv[2:] and path == "RESULT.md":
         edit = {
             "project": project, "path": path,
             "edits": [{"old_text": "guarded", "new_text": "approved structured edit"}],

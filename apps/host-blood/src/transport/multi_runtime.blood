@@ -269,6 +269,7 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
             let grant = host_blood.toolkits.codemode.role_grant(binding, 30_000u64)
             let tools = grant.tools.clone()
             tools.push("bash")
+            if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() { tools.push("web_fetch") }
             tools.push("workspace.edit_text")
             tools.push("workspace.apply_patch")
             tools.push("hashline_edit")
