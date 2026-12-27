@@ -1235,7 +1235,7 @@ priv fn lc_resume_legacy_verify(
         let interrupted_verdict: host_blood.missions.verify.Verdict = .Blocked { code: "host_interrupted" }
         let changed = tx.exec_params(
             "UPDATE blood_delivery_results
-             SET phase='verify_blocked',result=?,reverify=1
+             SET phase='verify_blocked',result=?,verdict_receipt=NULL,reverify=1
              WHERE build_id=?",
             [
                 bsqlite.OwnedVal.text(std.json.encode(interrupted_verdict)),

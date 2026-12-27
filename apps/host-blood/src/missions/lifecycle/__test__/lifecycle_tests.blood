@@ -101,7 +101,8 @@ CREATE TABLE blood_delivery_results (
     target_branch TEXT,
     target_commit TEXT,
     merge_candidate TEXT,
-    reverify INTEGER NOT NULL DEFAULT 0
+    reverify INTEGER NOT NULL DEFAULT 0,
+    verdict_receipt TEXT
 );
 CREATE TABLE blood_merge_operations (
     request_id TEXT PRIMARY KEY NOT NULL,
@@ -623,8 +624,8 @@ test "legacy Verify interruption reuses retry semantics" {
         lt_exec(path, "INSERT INTO work_slices(build_id,state,attempt_id,error_code,diff_patch,updated_ms)
             VALUES('${LC_BUILD}','awaiting_integration','${LC_ATTEMPT_A}',NULL,'',0)")?
         lt_exec(path, "INSERT INTO blood_delivery_results(
-            build_id,attempt_id,revision,phase,mission_commit,result,reverify)
-            VALUES('${LC_BUILD}','${LC_ATTEMPT_A}',1,'verify_blocked','${LC_BASE_A}','${verdict_json}',0)")?
+            build_id,attempt_id,revision,phase,mission_commit,result,reverify,verdict_receipt)
+            VALUES('${LC_BUILD}','${LC_ATTEMPT_A}',1,'verify_blocked','${LC_BASE_A}','${verdict_json}',0,'{\"verdict\":\"passed\",\"summary\":\"Old summary\"}')")?
 
         let before = snapshot(path, LC_MISSION)?
         assert before.phase == .Verify
@@ -633,6 +634,7 @@ test "legacy Verify interruption reuses retry semantics" {
         assert resume_all(path, LC_MISSION, ResumeRequest { request_id: LC_REQUEST_1 }, 100)?
         assert lt_int(path, "SELECT reverify FROM blood_delivery_results WHERE build_id='${LC_BUILD}'")? == 1
         assert lt_text(path, "SELECT phase FROM blood_delivery_results WHERE build_id='${LC_BUILD}'")? == .Some("verify_blocked")
+        assert lt_text(path, "SELECT verdict_receipt FROM blood_delivery_results WHERE build_id='${LC_BUILD}'")? == .None
         assert !resume_all(path, LC_MISSION, ResumeRequest { request_id: LC_REQUEST_1 }, 101)?
     }
 }

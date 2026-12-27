@@ -257,18 +257,15 @@ Scope follow-ups to the exact remaining operation, role, or failure case.
     evidence and shares a 48 KiB budget between Git evidence and optional
     CodeDB text. Verify refuses zero-page requests and unsafe evidence,
     checks paths, and filters candidate scan results from `read`, `ls`,
-    `find`, and `grep`. Single-Project dispatch and live budget exhaustion
-    coverage remain open.
-    Multi-Project Code Mode requires one valid `verify.submit_verdict`
+    `find`, and `grep`. Live budget exhaustion coverage remains open.
+    Single- and Multi-Project Code Mode require one valid `verify.submit_verdict`
     after successful pinned evidence, and persists the receipt with the
-    review. The Toolkit Iroh scenario refuses a text-only verdict and
-    confirms the receipt survives restart. Cover the other Verify
-    entry points.
+    review. The Toolkit Iroh scenario refuses a text-only verdict.
+    Toolkit and Single-Project Iroh confirm that receipts survive restart.
     Match the Rust Verify grant and enabled-skill responses for
     `skill.read` and `skill.list`. Blood currently exposes optional
-    CodeDB in Verify and still accepts text verdicts in legacy review
-    paths. Verify the remaining grant and receipt changes with fake ACP
-    over Iroh.
+    CodeDB in Verify and accepts text verdicts in the tool-free reviewer.
+    Verify the remaining grant changes with fake ACP over Iroh.
 - [ ] Remaining inherited active Rust Worker states. Verify a Rust
   Work Slice and Worker attempt written before handoff, including
   generation fencing and idempotent Git replay.

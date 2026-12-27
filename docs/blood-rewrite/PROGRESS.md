@@ -8,6 +8,16 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- Single-Project Verify with Code Mode now uses the shared evidence filter,
+  checks its own durable review and Git pins, and requires a submitted
+  verdict. The Reylo migration adds an optional receipt and keeps the
+  existing verdict projection for phase and repair logic. The 29 focused
+  tests passed, including legacy rows and reset paths. The storage guard's
+  four receipt tests passed after adding refusal of mismatched verdicts.
+  Single-Project Iroh verifies the evidence prerequisite, duplicate
+  refusal, pinned checks, and receipt replay after restart. Multi-Project
+  Toolkit Iroh passed on the same library build.
+
 - Worker recovery notice publication revalidates the exact claim and only
   stores canonical advice. The Iroh recovery read returns the saved state
   and advice without mutating the notice. The package check, 16 focused

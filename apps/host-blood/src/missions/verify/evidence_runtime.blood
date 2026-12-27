@@ -17,6 +17,36 @@ priv fn evidence_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
     }
 }
 
+/// The legacy Single-Project review and the delivery review table use
+/// different ownership records. Both share the same evidence tools.
+priv service VerifyEvidenceFence {
+    fn refusal(check_pins: bool) -> Option<str>
+}
+
+priv layer MultiVerifyEvidenceFence(
+    expected: host_blood.toolkits.codemode.RunScope,
+    pins: Vec<host_blood.missions.delivery.ProjectPin>,
+    roots: Vec<str>,
+): VerifyEvidenceFence needs {
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review, std.sys.Clock, std.sys.Env,
+    std.sys.Fs, std.sys.Process,
+} {
+    fn refusal(check_pins: bool) -> Option<str> {
+        let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return .Some("store_unavailable")
+        let current = host_blood.missions.delivery.review_view(path, expected.attempt_id.clone())
+            ?? return .Some("store_unavailable")
+        let .Some(review) = current else { return .Some("review_pin_changed") }
+        if review.phase != "verifying" { return .Some("review_pin_changed") }
+        if !check_pins { return .None }
+        match mv_inspect(expected.attempt_id.clone(), pins.clone()) {
+            .Ok(live) if live.roots == roots => .None,
+            .Ok(_) => .Some("review_pin_changed"),
+            .Err(code) => .Some(code.clone()),
+        }
+    }
+}
+
 priv layer VerifyReviewEvidenceTools(
     expected: host_blood.toolkits.codemode.RunScope,
     pins: Vec<host_blood.missions.delivery.ProjectPin>,
@@ -24,9 +54,7 @@ priv layer VerifyReviewEvidenceTools(
     state: view std.sync.Shared<std.sync.Mutex<VerifyEvidenceState>>,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.Cancellation,
-    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
-    host_blood.projects.onboarding.Review, std.sys.Clock, std.sys.Env,
-    std.sys.Fs, std.sys.Process,
+    VerifyEvidenceFence, host_blood.projects.Store, std.sys.Env, std.sys.Fs, std.sys.Process,
 } {
     fn invoke(
         scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall,
@@ -38,16 +66,10 @@ priv layer VerifyReviewEvidenceTools(
         if scope.mission_id != expected.mission_id || scope.attempt_id != expected.attempt_id {
             return evidence_refused("review_pin_changed")
         }
-        let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return evidence_refused("store_unavailable")
-        let current = host_blood.missions.delivery.review_view(path.clone(), expected.attempt_id.clone())
-            ?? return evidence_refused("store_unavailable")
-        let .Some(review) = current else { return evidence_refused("review_pin_changed") }
-        if review.phase != "verifying" { return evidence_refused("review_pin_changed") }
-        let live = match mv_inspect(expected.attempt_id.clone(), pins.clone()) {
-            .Ok(value) => value,
-            .Err(code) => return evidence_refused(code),
+        if VerifyEvidenceFence.refusal(true) is .Some(code) {
+            return evidence_refused(code)
         }
-        if live.roots != roots || host_blood.toolkits.codemode.Cancellation.requested(scope.clone()) {
+        if host_blood.toolkits.codemode.Cancellation.requested(scope.clone()) {
             return evidence_refused("review_pin_changed")
         }
         if call.name == "verify.submit_verdict" {
@@ -103,10 +125,10 @@ priv layer VerifyReviewEvidenceTools(
                 PinnedReviewEvidenceError.Unavailable => return evidence_refused("evidence_unavailable"),
             }
         }
-        let latest = host_blood.missions.delivery.review_view(path, expected.attempt_id.clone())
-            ?? return evidence_refused("store_unavailable")
-        let .Some(review) = latest else { return evidence_refused("review_pin_changed") }
-        if review.phase != "verifying" || host_blood.toolkits.codemode.Cancellation.requested(scope) {
+        if VerifyEvidenceFence.refusal(false) is .Some(code) {
+            return evidence_refused(code)
+        }
+        if host_blood.toolkits.codemode.Cancellation.requested(scope) {
             return evidence_refused("review_pin_changed")
         }
         let charged = std.sync.Shared.with_mutex(state) { mut current =>
@@ -143,7 +165,71 @@ priv layer VerifyLiveEvidenceRuntime(
         provide {
             VerifyCodeDbAccess(scope.clone(), pins.clone()),
             VerifyPinnedToolkitDispatcher(scope.clone(), pins.clone()),
+            MultiVerifyEvidenceFence(scope.clone(), pins.clone(), roots.clone()),
             VerifyReviewEvidenceTools(scope.clone(), pins.clone(), roots.clone(), state),
+        } {
+            run_verify_script(helper.clone(), script)?
+        }
+    }
+}
+
+priv layer SingleVerifyEvidenceFence(
+    path: str,
+    input: Input,
+    pin: host_blood.missions.delivery.ProjectPin,
+): VerifyEvidenceFence needs {
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process,
+} {
+    fn refusal(_check_pins: bool) -> Option<str> {
+        let result = host_blood.missions.integration.read_result(path, input.build.build_id)
+            ?? return .Some("store_unavailable")
+        let .Some(review) = result else { return .Some("review_pin_changed") }
+        if review.phase != "verifying" || review.revision != input.build.revision
+            || input.review_attempt_id != .Some(review.attempt_id.clone())
+            || review.mission_commit != .Some(pin.mission_commit.clone()) {
+            return .Some("review_pin_changed")
+        }
+        let root = match mv_lookup(pin.project.project_id) {
+            .Found(value) => value,
+            .Missing => return .Some("review_pin_changed"),
+            .Unavailable => return .Some("store_unavailable"),
+        }
+        let checkout = host_blood.projects.CheckoutResolver.resolve(root)
+            ?? return .Some("review_pin_changed")
+        if checkout.root_path != input.published.checkout { return .Some("review_pin_changed") }
+        let git = mv_git_tool() ?? return .Some("candidate_unavailable")
+        let target = mv_ref_tip(git, checkout.root_path, pin.project.target_branch)
+        let mission = mv_ref_tip(git, checkout.root_path, "refs/heads/sakti/blood-missions/${input.build.build_id}")
+        if target != .Some(.Some(pin.target_commit.clone())) || mission != .Some(.Some(pin.mission_commit.clone())) {
+            return .Some("review_pin_changed")
+        }
+        .None
+    }
+}
+
+priv layer SingleVerifyEvidenceRuntime(
+    helper: str,
+    path: str,
+    input: Input,
+    scope: host_blood.toolkits.codemode.RunScope,
+    pin: host_blood.missions.delivery.ProjectPin,
+    state: view std.sync.Shared<std.sync.Mutex<VerifyEvidenceState>>,
+): host_blood.toolkits.codemode.Runtime needs {
+    host_blood.toolkits.codemode.CodeDbBackend, host_blood.toolkits.codemode.Cancellation,
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.os.Libc,
+} {
+    fn execute(
+        script: host_blood.toolkits.codemode.Script,
+    ) -> host_blood.toolkits.codemode.Outcome fails { host_blood.toolkits.codemode.RuntimeError } {
+        let pins: Vec<host_blood.missions.delivery.ProjectPin> = [pin.clone()]
+        let roots: Vec<str> = [input.published.checkout.clone()]
+        provide {
+            VerifyCodeDbAccess(scope.clone(), pins.clone()),
+            VerifyPinnedToolkitDispatcher(scope.clone(), pins.clone()),
+            SingleVerifyEvidenceFence(path.clone(), input.clone(), pin.clone()),
+            VerifyReviewEvidenceTools(scope.clone(), pins, roots, state),
         } {
             run_verify_script(helper.clone(), script)?
         }

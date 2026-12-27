@@ -1010,8 +1010,9 @@ return {{verified: true}};
 
     reviewer = database.parent / "verify-acp"
     code_db_enabled = bool(os.environ.get("SAKTI_CODEDB_BIN"))
+    reviewer.with_name("verify-project-id").write_text(project_id)
     if code_db_enabled:
-        reviewer.with_name("verify-project-id").write_text(project_id)
+        reviewer.with_name("verify-use-codedb").touch()
     reviewer.write_text(f"#!{sys.executable}\n" + r'''
 import json, sys
 from pathlib import Path
@@ -1030,10 +1031,29 @@ for line in sys.stdin:
             prompts.write(prompt + "\n")
         if Path(__file__).with_suffix(".hold").exists():
             continue
+        assert transport, params
         project_file = Path(__file__).with_name("verify-project-id")
-        if project_file.exists():
-            assert transport, params
-            args = json.dumps({"project": project_file.read_text(), "name": "single_candidate_marker"})
+        project = project_file.read_text()
+        code = (
+            "const project = " + json.dumps(project) + ";"
+            "const submit = () => tool_call({name:'verify.submit_verdict',arguments:{"
+            "verdict:'passed',summary:'The patch satisfies the approved spec.'}});"
+            "if ((await submit()).reason !== 'Inspect a pinned Project first') throw Error('missing evidence gate');"
+            "const info = await tool_call({name:'verify.commit',arguments:{project}});"
+            "const diff = await tool_call({name:'verify.diff',arguments:{path:'IMPLEMENTED.md'}});"
+            "if (info.oid !== diff.head_commit || !diff.paths.includes('IMPLEMENTED.md')) throw Error('wrong candidate');"
+            "if (!(await submit()).submitted) throw Error('verdict refused');"
+            "if ((await submit()).reason !== 'Verdict already submitted') throw Error('duplicate verdict accepted');"
+            "return true;"
+        )
+        send({"method": transport["call"], "id": 50, "params": {
+            "sessionId": "verify-fixture", "binding": transport["binding"],
+            "name": "sakti_codemode", "arguments": {"code": code},
+        }})
+        reply = json.loads(sys.stdin.readline())
+        assert reply["id"] == 50 and not reply["result"]["isError"], reply
+        if project_file.with_name("verify-use-codedb").exists():
+            args = json.dumps({"project": project, "name": "single_candidate_marker"})
             send({"method": transport["call"], "id": 51, "params": {
                 "sessionId": "verify-fixture", "binding": transport["binding"],
                 "name": "sakti_codemode", "arguments": {
@@ -1045,8 +1065,6 @@ for line in sys.stdin:
             text = json.loads(reply["result"]["content"][0]["text"])["text"]
             assert "single_candidate_marker" in text and "verify_sample.rs" in text, text
             Path(__file__).with_suffix(".codedb").touch()
-        else:
-            assert transport is None, params
         send({"method": "session/update", "params": {
             "sessionId": "verify-fixture", "update": {
                 "sessionUpdate": "agent_message_chunk",
@@ -1096,6 +1114,9 @@ for line in sys.stdin:
     with iroh_host(probe, library, database, plan_env=env) as (call, _):
         verified = wait_for_verify(call)
         assert verified["phase"] == "in_review", verified
+        assert verified["verdict_receipt"] == {
+            "verdict": "passed", "summary": "The patch satisfies the approved spec.",
+        }, verified
         assert verified["build_id"] == build_id and verified["revision"] == 1, verified
         assert verified["attempt_id"] == result["slice"]["attempt_id"], verified
         assert expect(call(slices), 200)["slice"]["state"] == "integrated"

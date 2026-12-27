@@ -2140,3 +2140,5 @@ CREATE TABLE blood_codemode_approval_tickets (
 );
 CREATE INDEX blood_codemode_approval_tickets_by_lease
     ON blood_codemode_approval_tickets(lease_id, decision_claimed);
+
+ALTER TABLE blood_delivery_results ADD COLUMN verdict_receipt TEXT;

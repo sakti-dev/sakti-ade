@@ -158,7 +158,7 @@ test "Blood single-Project state exposes pending, receipt and blocked failure" {
         );
         CREATE TABLE blood_delivery_results (
             build_id TEXT PRIMARY KEY NOT NULL, attempt_id TEXT NOT NULL, revision INTEGER NOT NULL,
-            phase TEXT NOT NULL, mission_commit TEXT, result TEXT
+            phase TEXT NOT NULL, mission_commit TEXT, result TEXT, verdict_receipt TEXT
         );")?
         let blocked_verdict: host_blood.missions.verify.Verdict = .Blocked { code: "integration_conflict" }
         let blocked_json = std.json.encode(blocked_verdict)
@@ -172,9 +172,9 @@ test "Blood single-Project state exposes pending, receipt and blocked failure" {
             INSERT INTO build_admissions VALUES('${INV_BUILD_D}','project-d','{}','base-d');
             INSERT INTO work_slices VALUES(1,'${INV_BUILD_OLD}','single','project-a','awaiting_integration','attempt-a',NULL,'[]','patch',1,1);
             INSERT INTO work_slices VALUES(2,'${INV_BUILD_NEW}','single','project-b','awaiting_integration','attempt-b',NULL,'[]','patch',1,1);
-            INSERT INTO blood_delivery_results VALUES('${INV_BUILD_NEW}','attempt-b',1,'verifying','commit-b',NULL);
+            INSERT INTO blood_delivery_results VALUES('${INV_BUILD_NEW}','attempt-b',1,'verifying','commit-b',NULL,NULL);
             INSERT INTO work_slices VALUES(3,'${INV_BUILD_C}','single','project-c','awaiting_integration','attempt-c',NULL,'[]','patch',1,1);
-            INSERT INTO blood_delivery_results VALUES('${INV_BUILD_C}','attempt-c',1,'integration_blocked',NULL,'${blocked_json}');
+            INSERT INTO blood_delivery_results VALUES('${INV_BUILD_C}','attempt-c',1,'integration_blocked',NULL,'${blocked_json}',NULL);
             INSERT INTO work_slices VALUES(4,'${INV_BUILD_D}','single','project-d','failed','attempt-d','worker_boom',NULL,NULL,1,1);
         ")?
         let pending = snapshot(path, INV_MISSION_A)?

@@ -33,6 +33,7 @@ pub fn run(path: str, candidate: Candidate) -> i32 needs {
     )
     let input = host_blood.missions.verify.Input {
         build: job.build.clone(), published: published.clone(),
+        review_attempt_id: .Some(job.attempt_id.clone()),
         specification: candidate.specification.clone(), diff: job.diff.clone(),
         check_snapshot: check_snapshot,
     }
@@ -43,8 +44,8 @@ pub fn run(path: str, candidate: Candidate) -> i32 needs {
         },
     }
     let (target, review) = prepared
-    let verdict = review_delivery(review, input, target, candidate.has_check)
-    finish_review(path, job, published.commit, verdict, .Some(target)) ?? return -1
+    let outcome = review_delivery(review, input, target, candidate.has_check)
+    finish_review_with_receipt(path, job, published.commit, outcome.verdict, .Some(target), outcome.receipt) ?? return -1
     1
 }
 
@@ -75,6 +76,7 @@ priv fn prepare_review(input: host_blood.missions.verify.Input) -> (ReviewTarget
         merge_candidate: .Some(combined.clone()),
         target_commit: .Some(checkout.checkout.head_oid.clone()),
         target_branch: .Some(checkout.checkout.target_ref.clone()),
+        review_attempt_id: input.review_attempt_id.clone(),
         specification: input.specification.clone(),
         check_snapshot: input.check_snapshot.clone(),
         diff,
@@ -86,18 +88,25 @@ priv fn prepare_review(input: host_blood.missions.verify.Input) -> (ReviewTarget
     }, review)
 }
 
-priv fn review_delivery(review: host_blood.missions.verify.Input, original: host_blood.missions.verify.Input, pin: ReviewTarget, has_check: bool) -> host_blood.missions.verify.Verdict needs {
+priv fn review_delivery(review: host_blood.missions.verify.Input, original: host_blood.missions.verify.Input, pin: ReviewTarget, has_check: bool) -> host_blood.missions.verify.ReviewOutcome needs {
     host_blood.missions.verify.Reviewer, host_blood.projects.onboarding.Review,
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
 } {
     if has_check {
-        if host_blood.missions.verify.check_approved(review) is .Some(code) { return .Blocked { code } }
+        if host_blood.missions.verify.check_approved(review) is .Some(code) {
+            return host_blood.missions.verify.ReviewOutcome { verdict: .Blocked { code } }
+        }
     }
-    let verdict = host_blood.missions.verify.Reviewer.review(review)
-    if !published_tip_matches(original) { return .Blocked { code: "mission_commit_changed" } }
-    let current = host_blood.projects.onboarding.Review.preflight(original.published.checkout) ?? return .Blocked { code: "review_pin_changed" }
-    if current.checkout.target_ref != pin.branch || current.checkout.head_oid != pin.commit { return .Blocked { code: "review_pin_changed" } }
-    verdict
+    let outcome = host_blood.missions.verify.Reviewer.review(review)
+    if !published_tip_matches(original) {
+        return host_blood.missions.verify.ReviewOutcome { verdict: .Blocked { code: "mission_commit_changed" } }
+    }
+    let current = host_blood.projects.onboarding.Review.preflight(original.published.checkout)
+        ?? return host_blood.missions.verify.ReviewOutcome { verdict: .Blocked { code: "review_pin_changed" } }
+    if current.checkout.target_ref != pin.branch || current.checkout.head_oid != pin.commit {
+        return host_blood.missions.verify.ReviewOutcome { verdict: .Blocked { code: "review_pin_changed" } }
+    }
+    outcome
 }
 
 priv fn published_tip_matches(input: host_blood.missions.verify.Input) -> bool needs {

@@ -999,7 +999,7 @@ priv fn retry_accept(
         } else {
             let updated = tx.exec_params(
                 "UPDATE blood_delivery_results
-                 SET phase='integrating',result=NULL
+                 SET phase='integrating',result=NULL,verdict_receipt=NULL
                  WHERE build_id=? AND attempt_id=?
                    AND phase='integration_blocked' AND mission_commit IS NULL",
                 [

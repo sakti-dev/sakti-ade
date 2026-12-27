@@ -289,10 +289,10 @@ test "single verify codedb: layer blocks absent pins before opening a reviewer t
         host_blood.projects.Store.SrStore(SR_PROJECT.clone(), "/unused/sr-root"),
         SrAdapter(cell),
         std.os.Libc,
-        Reviewer.Tools("/unused/sr-state", "/unused/sr-helper"),
+        Reviewer.Tools("/unused/sr-state", "/unused/sr-helper", "/unused/sr-db"),
     } {
         let verdict = Reviewer.review(sr_pin_input(.None, .None))
-        assert sr_blocked(verdict) == "candidate_unavailable"
+        assert sr_blocked(verdict.verdict) == "candidate_unavailable"
         let no_branch = sr_input(
             .Some(SR_CANDIDATE.clone()),
             .Some(SR_TARGET_COMMIT.clone()),
@@ -301,13 +301,13 @@ test "single verify codedb: layer blocks absent pins before opening a reviewer t
             .None,
         )
         let verdict = Reviewer.review(no_branch)
-        assert sr_blocked(verdict) == "candidate_unavailable"
+        assert sr_blocked(verdict.verdict) == "candidate_unavailable"
     }
     assert sr_closes(cell) == 0u64
     assert sr_requests(cell).len() == 0u64
 }
 
-test "single verify codedb: production layer opens the reviewer under the Build identity" {
+test "single verify codedb: production layer rejects text-only output under the Build identity" {
     let cell = sr_turn([.Text(SR_PASS.clone()), .Done])
     defer std.sync.Shared.release_mutex(move cell)
     provide {
@@ -316,10 +316,11 @@ test "single verify codedb: production layer opens the reviewer under the Build 
         host_blood.projects.Store.SrStore(SR_PROJECT.clone(), "/unused/sr-root"),
         SrAdapter(cell),
         std.os.Libc,
-        Reviewer.Tools("/unused/sr-state", "/unused/sr-helper"),
+        Reviewer.Tools("/unused/sr-state", "/unused/sr-helper", "/unused/sr-db"),
     } {
         let verdict = Reviewer.review(sr_pin_input(.Some(SR_CANDIDATE.clone()), .Some(SR_TARGET_COMMIT.clone())))
-        assert verdict is .Passed
+        assert sr_blocked(verdict.verdict) == "invalid_response"
+        assert verdict.receipt.is_none()
     }
     assert sr_closes(cell) == 1u64
     let requests = sr_requests(cell)
@@ -436,6 +437,8 @@ test "single verify codedb: tool turn grants only Verify role tools under the Ho
     defer std.sync.Shared.release_mutex(move cell)
     let input = sr_pin_input(.Some(SR_CANDIDATE.clone()), .Some(SR_TARGET_COMMIT.clone()))
     let scope = sr_scope(SR_BUILD.clone())
+    let state = std.sync.Shared.new_mutex(VerifyEvidenceState { used: 0u64, verdict: ReviewVerdictTurn.new(false) })
+    defer std.sync.Shared.release_mutex(move state)
     let verdict = provide {
         std.sys.Clock.Fixed,
         SrAdapter(cell),
@@ -443,9 +446,9 @@ test "single verify codedb: tool turn grants only Verify role tools under the Ho
         SrRuntime,
         host_blood.toolkits.codemode.NoCancellation,
     } {
-        review_turn_tools(input, scope, true)
+        review_turn_tools(input, scope, true, state)
     }
-    assert verdict is .Passed
+    assert sr_blocked(verdict) == "invalid_response"
     assert sr_closes(cell) == 1u64
     let requests = sr_requests(cell)
     assert requests.len() == 1u64
@@ -460,6 +463,9 @@ test "single verify codedb: tool turn grants only Verify role tools under the Ho
     assert body.contains(SR_BUILD)
     assert body.contains("codedb.context")
     assert body.contains("codedb.symbol")
+    assert body.contains("verify.commit")
+    assert body.contains("verify.diff")
+    assert body.contains("verify.submit_verdict")
     assert body.contains("timeout_ms")
     assert body.contains("30000")
     assert !body.contains("workspace.write_text")
@@ -474,6 +480,8 @@ test "single verify codedb: tool turn advertises scan-only grant without CodeDB"
     defer std.sync.Shared.release_mutex(move cell)
     let input = sr_pin_input(.Some(SR_CANDIDATE.clone()), .Some(SR_TARGET_COMMIT.clone()))
     let scope = sr_scope(SR_BUILD.clone())
+    let state = std.sync.Shared.new_mutex(VerifyEvidenceState { used: 0u64, verdict: ReviewVerdictTurn.new(false) })
+    defer std.sync.Shared.release_mutex(move state)
     let verdict = provide {
         std.sys.Clock.Fixed,
         SrAdapter(cell),
@@ -481,9 +489,9 @@ test "single verify codedb: tool turn advertises scan-only grant without CodeDB"
         SrRuntime,
         host_blood.toolkits.codemode.NoCancellation,
     } {
-        review_turn_tools(input, scope, false)
+        review_turn_tools(input, scope, false, state)
     }
-    assert verdict is .Passed
+    assert sr_blocked(verdict) == "invalid_response"
     assert sr_closes(cell) == 1u64
     let requests = sr_requests(cell)
     assert requests.len() == 1u64
@@ -512,6 +520,8 @@ test "single verify codedb: tool turn preserves reply limits and closes on every
     let oversized = sr_turn([.Text(huge), .Done])
     defer std.sync.Shared.release_mutex(move oversized)
     let input = sr_pin_input(.Some(SR_CANDIDATE.clone()), .Some(SR_TARGET_COMMIT.clone()))
+    let state = std.sync.Shared.new_mutex(VerifyEvidenceState { used: 0u64, verdict: ReviewVerdictTurn.new(false) })
+    defer std.sync.Shared.release_mutex(move state)
     provide {
         std.sys.Clock.Fixed,
         SrAdapter(oversized),
@@ -519,7 +529,7 @@ test "single verify codedb: tool turn preserves reply limits and closes on every
         SrRuntime,
         host_blood.toolkits.codemode.NoCancellation,
     } {
-        let verdict = review_turn_tools(input, sr_scope(SR_BUILD.clone()), true)
+        let verdict = review_turn_tools(input, sr_scope(SR_BUILD.clone()), true, state)
         assert sr_blocked(verdict) == "reply_too_large"
     }
     assert sr_closes(oversized) == 1u64
@@ -532,7 +542,7 @@ test "single verify codedb: tool turn preserves reply limits and closes on every
         SrRuntime,
         host_blood.toolkits.codemode.NoCancellation,
     } {
-        let verdict = review_turn_tools(input, sr_scope(SR_BUILD.clone()), true)
+        let verdict = review_turn_tools(input, sr_scope(SR_BUILD.clone()), true, state)
         assert sr_blocked(verdict) == "harness_failed"
     }
     assert sr_closes(broken) == 1u64

@@ -26,7 +26,7 @@ priv fn delivery_tick(path: str, recover: bool) -> i32 needs {
         let root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR")
         let helper = std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER")
         if root is .Some(data_root) && helper is .Some(program) {
-            return provide { host_blood.missions.verify.Reviewer.Tools(data_root, program) } {
+            return provide { host_blood.missions.verify.Reviewer.Tools(data_root, program, path.clone()) } {
                 host_blood.missions.integration.run(path, candidate)
             }
         }

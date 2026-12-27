@@ -133,7 +133,7 @@ pub fn finish(path: str, intent: Intent, result: Result<str, Error>) needs { std
         if phase == "stale" {
             let outcome: host_blood.missions.verify.Verdict = .Blocked { code: "review_pin_changed" }
             let _ = tx.exec_params(
-                "UPDATE blood_delivery_results SET phase='verify_blocked',result=?
+                "UPDATE blood_delivery_results SET phase='verify_blocked',result=?,verdict_receipt=NULL
                  WHERE build_id=? AND phase='in_review'
                    AND review_id=(SELECT review_id FROM blood_merge_operations WHERE request_id=?)",
                 [

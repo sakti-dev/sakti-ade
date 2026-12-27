@@ -19,11 +19,17 @@ pub struct Input {
     pub merge_candidate: Option<str> = .None,
     pub target_commit: Option<str> = .None,
     pub target_branch: Option<str> = .None,
+    pub review_attempt_id: Option<str> = .None,
     pub specification: str,
     pub diff: host_blood.missions.work_slices.ResultDiff,
     pub check_snapshot: Option<host_blood.missions.specify.VerificationCheckSnapshot> = .None,
 }
 
+pub struct ReviewOutcome {
+    pub verdict: Verdict,
+    pub receipt: Option<ReviewVerdictReceipt> = .None,
+}
+
 pub service Reviewer {
-    fn review(input: Input) -> Verdict
+    fn review(input: Input) -> ReviewOutcome
 }

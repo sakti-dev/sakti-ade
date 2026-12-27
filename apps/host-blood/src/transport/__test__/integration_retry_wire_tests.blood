@@ -344,7 +344,7 @@ test "integration retry reopens a blocked single-Project delivery" {
             );
             CREATE TABLE blood_delivery_results (
                 build_id TEXT PRIMARY KEY NOT NULL, attempt_id TEXT NOT NULL, revision INTEGER NOT NULL,
-                phase TEXT NOT NULL, mission_commit TEXT, result TEXT
+                phase TEXT NOT NULL, mission_commit TEXT, result TEXT, verdict_receipt TEXT
             );")?
         ir_exec_project(path, root, base)?
         ir_exec(path, "INSERT INTO mission_approvals VALUES('${IR_MISSION}');
@@ -352,7 +352,8 @@ test "integration retry reopens a blocked single-Project delivery" {
             INSERT INTO build_admissions VALUES('${IR_BUILD}','${IR_PROJECT}','{}','${base}');
             INSERT INTO work_slices VALUES(
               1,'${IR_BUILD}','single','${IR_PROJECT}','awaiting_integration','${IR_ATTEMPT}',NULL,'[]','patch',1,1);
-            INSERT INTO blood_delivery_results VALUES(
+            INSERT INTO blood_delivery_results(
+              build_id,attempt_id,revision,phase,mission_commit,result) VALUES(
               '${IR_BUILD}','${IR_ATTEMPT}',1,'integration_blocked',NULL,'\"integration_conflict\"');")?
         ir_enable(path)
         defer ir_disable()

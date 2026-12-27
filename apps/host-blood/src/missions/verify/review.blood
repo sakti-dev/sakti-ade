@@ -101,8 +101,8 @@ priv struct ReviewRequest {
 /// The managed read-only reviewer without Code Mode tools. This is the
 /// fallback whenever the Code Mode helper is not configured.
 pub layer Reviewer.Acp: Reviewer needs { host_blood.agents.Adapter, std.sys.Clock } {
-    fn review(input: Input) -> Verdict {
-        review_turn(input)
+    fn review(input: Input) -> ReviewOutcome {
+        ReviewOutcome { verdict: review_turn(input) }
     }
 }
 
@@ -117,35 +117,39 @@ pub layer Reviewer.Acp: Reviewer needs { host_blood.agents.Adapter, std.sys.Cloc
 /// delivery candidate. Without a CodeDB scanner the same runtime still binds
 /// the candidate scan tools; an absent or empty helper keeps the tool-free
 /// [[Reviewer.Acp]] behavior.
-pub layer Reviewer.Tools(data_root: str, helper: str): Reviewer needs {
+pub layer Reviewer.Tools(data_root: str, helper: str, db_path: str): Reviewer needs {
     host_blood.agents.Adapter,
     host_blood.agents.AcpReply,
     host_blood.projects.Store,
     host_blood.projects.CheckoutResolver,
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.os.Libc,
 } {
-    fn review(input: Input) -> Verdict {
-        if helper.is_empty() { return review_turn(input) }
+    fn review(input: Input) -> ReviewOutcome {
+        if helper.is_empty() { return ReviewOutcome { verdict: review_turn(input) } }
         let .Some(target_branch) = input.target_branch else {
-            return .Blocked { code: "candidate_unavailable" }
+            return ReviewOutcome { verdict: .Blocked { code: "candidate_unavailable" } }
         }
         let .Some(pin) = single_review_pin(input, target_branch) else {
-            return .Blocked { code: "candidate_unavailable" }
+            return ReviewOutcome { verdict: .Blocked { code: "candidate_unavailable" } }
         }
-        let pins: Vec<host_blood.missions.delivery.ProjectPin> = [pin]
         let scope = host_blood.toolkits.codemode.RunScope {
             mission_id: input.build.mission_id.clone(),
             attempt_id: input.build.build_id.clone(),
         }
         let code_db_available = verify_code_db_available()
+        let state = std.sync.Shared.new_mutex(VerifyEvidenceState {
+            used: 0u64, verdict: ReviewVerdictTurn.new(false),
+        })
+        defer std.sync.Shared.release_mutex(move state)
         provide {
-            VerifyCodeDbAccess(scope.clone(), pins.clone()),
             host_blood.toolkits.codemode.CodeDbBackend.Pinned(data_root.clone()),
-            VerifyCodeModeRuntime(helper.clone(), scope.clone(), pins.clone()),
             host_blood.toolkits.codemode.NoCancellation,
+            SingleVerifyEvidenceRuntime(helper.clone(), db_path.clone(), input.clone(), scope.clone(), pin, state),
             host_blood.agents.Granted,
         } {
-            review_turn_tools(input, scope, code_db_available)
+            let verdict = review_turn_tools(input, scope, code_db_available, state)
+            let receipt: Option<ReviewVerdictReceipt> = if verdict is .Blocked { .. } { .None } else { single_review_receipt(state) }
+            ReviewOutcome { verdict, receipt }
         }
     }
 }
@@ -239,6 +243,7 @@ priv fn review_turn_tools(
     input: Input,
     scope: host_blood.toolkits.codemode.RunScope,
     code_db_available: bool,
+    state: view std.sync.Shared<std.sync.Mutex<VerifyEvidenceState>>,
 ) -> Verdict needs {
     host_blood.agents.Adapter,
     host_blood.agents.AcpReply,
@@ -254,19 +259,19 @@ priv fn review_turn_tools(
         allow_script_control: false,
         allow_skills: false,
     }
-    let shell_allowed = host_blood.toolkits.codemode.role_shell_allowed(host_blood.toolkits.codemode.ToolkitRole.Verify)
     let grant = host_blood.toolkits.codemode.role_grant_with_code_db(binding, REVIEW_TOOL_TIMEOUT_MS, code_db_available)
+    for tool in ["verify.commit", "verify.diff", "verify.submit_verdict"] { grant.tools.push(tool.clone()) }
     let request = host_blood.agents.RunRequest {
         request_id: input.build.build_id.clone(),
         effective_selection: host_blood.harnesses.providers.vibe.managed_default(),
-        text: "${review_prompt(input)}${review_tools_note(code_db_available)}",
+        text: "${single_tool_review_prompt(input)}${review_tools_note(code_db_available)}",
         history: [],
         tool_binding: .Some(scope.attempt_id.clone()),
     }
     let run_id = host_blood.agents.Adapter.start(request) ?? return .Blocked { code: "harness_failed" }
     defer { host_blood.agents.Adapter.close(run_id) ?? () }
     let ledger = host_blood.agents.empty_ledger()
-    let reply: str = ""
+    let reply_bytes: u64 = 0u64
     let start = std.sys.Clock.now()
     loop {
         if std.sys.Clock.now() - start >= REVIEW_BUDGET_NS {
@@ -275,12 +280,24 @@ priv fn review_turn_tools(
         let pulled = host_blood.agents.Adapter.next(run_id, READ_WAIT_MS) ?? return .Blocked { code: "harness_failed" }
         match pulled {
             .Pending => (),
-            .Completed => return judge(reply),
+            .Completed => {
+                let .Some(receipt) = single_review_receipt(state) else {
+                    return .Blocked { code: "invalid_response" }
+                }
+                return match receipt {
+                    .Passed { .. } => .Passed,
+                    .Findings { findings } => {
+                        let projected: Vec<Finding> = []
+                        for finding in findings.view_of() { projected.push(Finding { summary: finding.summary.clone() }) }
+                        .ChangesRequested { findings: projected }
+                    },
+                }
+            },
             .TextDelta(delta) => {
-                if delta.len() > REPLY_LIMIT - reply.len() {
+                if delta.len() > REPLY_LIMIT - reply_bytes {
                     return .Blocked { code: "reply_too_large" }
                 }
-                reply.push(delta)
+                reply_bytes += delta.len()
             },
             .CodeMode(_) => return .Blocked { code: "tool_not_permitted" },
             .ProviderCall { session_id, frame } => {
@@ -315,9 +332,28 @@ priv fn review_turn_tools(
     }
 }
 
+priv fn single_review_receipt(
+    state: view std.sync.Shared<std.sync.Mutex<VerifyEvidenceState>>,
+) -> Option<ReviewVerdictReceipt> {
+    std.sync.Shared.with_mutex(state) { mut current => current.verdict.submitted.clone() }
+}
+
 /// The exact instruction plus the frozen specification and integrated patch.
 priv fn review_prompt(input: Input) -> str {
-    let request = ReviewRequest {
+    "${REVIEW_INSTRUCTIONS}${std.json.encode(review_request(input))}"
+}
+
+priv fn single_tool_review_prompt(input: Input) -> str {
+    let instructions = """
+You are the read-only Verify reviewer. Judge the approved specification against the pinned candidate. Do not edit files or repeat secrets.
+Inspect the pinned Project using read, verify.commit or verify.diff. Call verify.submit_verdict once with either passed and a summary, or findings with Project IDs, summaries and evidence.
+Review exactly this request JSON:
+"""
+    "${instructions}${std.json.encode(review_request(input))}"
+}
+
+priv fn review_request(input: Input) -> ReviewRequest {
+    ReviewRequest {
         mission_id: input.build.mission_id.clone(),
         mission_commit: input.published.commit.clone(),
         merge_candidate: input.merge_candidate.clone(),
@@ -331,7 +367,6 @@ priv fn review_prompt(input: Input) -> str {
         paths: input.diff.paths.clone(),
         patch: input.diff.patch.clone(),
     }
-    "${REVIEW_INSTRUCTIONS}${std.json.encode(request)}"
 }
 
 /// Decode one accumulated reply into a verdict.
