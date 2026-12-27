@@ -7,7 +7,7 @@ Toolkit and Code Mode come first. Each checkbox covers a related group of work t
 - [ ] **1. Toolkit and Code Mode. Current priority.**
   - Finish tool availability and grants by role. Cover anchored reads and edits, canonical mutations, scans, Git evidence, Bash workspace boundaries, web fetch, and CodeDB. Compare discovery, argument and result shapes, and scope refusal, including Restricted Worker, Leader, and subagents.
   - Finish approval events and session grants. Over Iroh, verify event replay after reconnect, allow and deny, interruption and mode switch, and exact-action reuse only within the approved ACP session and scope. Also verify console, paused-line, and artifact receipts.
-  - Finish Verify budget and enabled skill coverage. Exercise the shared evidence limit, compare the optional CodeDB and tool-free grants with Rust, and verify managed skill installation, enablement, and live Project inventory with disposable sources.
+  - Finish Verify grant and enabled skill coverage. Compare the optional CodeDB and tool-free grants with Rust, and verify managed skill installation, enablement, and live Project inventory with disposable sources. Toolkit Iroh verifies that the shared 48 KiB evidence budget survives across scripts and that refused calls leave the remainder available.
   - **Already verified:** Leader Deny and Approve Once, the public pending approval card, pinned Verify evidence and verdict receipts, and enabled skill reads. See the [Toolkit parity audit](TOOLKIT-PARITY.md#acceptance-evidence-for-follow-up-waves).
 
 - [ ] **2. Recovery, Worker handoff, and conversations.**

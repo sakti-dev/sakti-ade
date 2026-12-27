@@ -8,6 +8,11 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- Toolkit Iroh verifies the 48 KiB Verify evidence budget across separate
+  scripts in one review turn. Pinned diffs consume the shared budget, a
+  further large diff is refused, and a smaller diff still succeeds. The
+  fake ACP fixture runs this case without a CodeDB scanner.
+
 - Worker recovery has a standalone scheduler that starts after
   startup recovery and signals the Assessment cancellation service before
   joining the background thread. The package check, 55 focused dispatch

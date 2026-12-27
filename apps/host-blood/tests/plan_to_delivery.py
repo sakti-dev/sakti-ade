@@ -343,6 +343,11 @@ for line in sys.stdin:
                     assert resulting_file["content"] == "kept", resulting_file
                     assert moved["content"] == "b\na\na", moved
                 if deliverable == "api-slice" and toolkit_file.exists():
+                    hashline_call(90, (
+                        "await workspace_write_text({project:" + json.dumps(project) + ","
+                        "path:'VERIFY-EVIDENCE.md',text:'disposable evidence line\\n'.repeat(115)});"
+                        "return true;"
+                    ))
                     # Group related tool calls so helper startup overhead does not consume the Worker turn.
                     pages = hashline_call(60, (
                         "return {raw:await read({path:'TOOLKIT.md',format:'raw'}),"
@@ -610,6 +615,29 @@ for line in sys.stdin:
                 }})
                 reply = json.loads(sys.stdin.readline())
                 assert reply["id"] == 64 and not reply["result"]["isError"], reply
+                if (root / "toolkit-no-codedb").exists():
+                    diff_call = (
+                        "const diff = (path) => tool_call({name:'verify.diff',"
+                        "arguments:{project:" + json.dumps(project) + ",path}});"
+                    )
+                    for call_id, checks in (
+                        (91, "const result = await diff('VERIFY-EVIDENCE.md');"
+                             "if (result.truncated || result.diff.length < 3100 || result.diff.length >= 3200)"
+                             " throw Error('expected a large pinned diff');"),
+                        (92, "for (let i = 0; i < 14; i++) await diff('VERIFY-EVIDENCE.md');"),
+                        (93, "let refused = false;"
+                             "try { await diff('VERIFY-EVIDENCE.md'); }"
+                             "catch (error) { refused = String(error).includes('evidence_budget_exhausted'); }"
+                             "if (!refused) throw Error('expected turn budget refusal');"
+                             "const small = await diff('RESULT.md');"
+                             "if (!small.diff.includes('+api-slice')) throw Error('refused call debited budget');"),
+                    ):
+                        send({"method": transport["call"], "id": call_id, "params": {
+                            "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
+                            "name": "sakti_codemode", "arguments": {"code": diff_call + checks + "return true;"},
+                        }})
+                        result = json.loads(sys.stdin.readline())
+                        assert result["id"] == call_id and not result["result"]["isError"], result
             log("verify")
             with (root / "review-prompt").open("a") as handle:
                 handle.write(prompt + "\n")
@@ -987,7 +1015,9 @@ return {{verified: true}};
         provider_log = workspace / "provider-errors.log"
         if toolkits:
             assert verified["phase"] == "verify_blocked", verified
-            assert verified["review"]["verdict"]["blocked"]["code"] == "invalid_response", verified
+            assert verified["review"]["verdict"]["blocked"]["code"] == "invalid_response", (
+                verified, provider_log.read_text() if provider_log.exists() else "",
+            )
             assert "verdict_receipt" not in verified["review"], verified
             (workspace / "verify-text-only").unlink()
             expect(call(payload("POST", f"{prefix}/verify/retry", {})), 202)
