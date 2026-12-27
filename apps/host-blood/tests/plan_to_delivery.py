@@ -1169,7 +1169,26 @@ for line in sys.stdin:
         verifying = "Verify reviewer" in prompt
         if "Plan both Projects" in prompt:
             transport = None
-        if transport and not verifying:
+        if "Inspect the pinned Leader Project" in prompt:
+            wait_gate("leader-child-go")
+            projects = json.loads((root / "projects.json").read_text())
+            code = (
+                "const page = await read({path:'README.md',project:" + json.dumps(projects[0]) + "});"
+                "if (!page.content.includes('api baseline')) throw Error('wrong Leader Project pin');"
+                "let denied = false;"
+                "try { await read({path:'README.md',project:" + json.dumps(projects[1]) + "}); }"
+                "catch (_) { denied = true; }"
+                "if (!denied) throw Error('read a Project outside the child grant');"
+                "return true;"
+            )
+            assert tool(transport, code) is True
+            send({"method": "session/update", "params": {
+                "sessionId": "mission-recovery-fixture", "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Leader child read the pinned Project"},
+                },
+            }})
+        elif transport and not verifying:
             deliverable = next(
                 (name for name in (
                     "api-slice", "desktop-slice", "acceptance-slice", "repair-slice", "replacement-slice",
@@ -1688,14 +1707,20 @@ return {{verified: true}};
 const manage = (args) => tool_call({name: "work_slice.manage", arguments: args});
 const before = await tool_call({name: "orchestration.status", arguments: {}});
 const workers = await tool_call({name: "worker.list", arguments: {}});
+const child = await tool_call({
+  name: "subagent.run",
+  arguments: {preset: "explore", task: "Inspect the pinned Leader Project", background: true,
+              projects: [PROJECT_ID]},
+});
+if (child.status !== "running") throw Error(JSON.stringify(child));
 const started = await manage({slice_id: "api-slice", action: "take_over", reason: "Continue the paused work"});
 if (!started.taken_over) throw Error(JSON.stringify(started));
 const completion = {slice_id: "api-slice", action: "complete_takeover", summary: "Preserved the partial edit"};
 const completed = await manage(completion);
 if (!completed.completed) throw Error(JSON.stringify(completed));
 const replay = await manage(completion);
-return {before, workers, started, completed, replay};
-""")
+return {before, workers, child, started, completed, replay};
+""".replace("PROJECT_ID", json.dumps(ids[0])))
                 leader = expect(call(payload("POST", f"{prefix}/turns", {
                     "request_id": str(uuid.uuid4()), "text": "Take over the frozen API slice",
                 })), 202)
@@ -1724,7 +1749,34 @@ return {before, workers, started, completed, replay};
                 slices = wait_slices(lambda items: items["api-slice"]["slice"]["state"] == "integrated")
                 assert slices["api-slice"]["slice"]["attempt_id"] == api_attempt, slices
                 assert prompt_counts()["worker:api-slice"] == 1, prompt_counts()
-                print("Leader takeover Iroh passed: populated observation, frozen edit, checkpoint replay and integration")
+                deadline = time.monotonic() + 35
+                while True:
+                    conversation = expect(call(payload("GET", f"{prefix}/conversation")), 200)
+                    turn = next(t for t in conversation["turns"] if t["turn_id"] == leader["turn_id"])
+                    if turn["status"] == "completed":
+                        break
+                    assert turn["status"] == "running" and time.monotonic() < deadline, turn
+                    time.sleep(0.08)
+                (workspace / "leader-child-go").touch()
+                child_id = result["child"]["child_run_id"]
+                deadline = time.monotonic() + 35
+                with sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True) as db:
+                    while True:
+                        child = db.execute(
+                            "SELECT s.status,json_extract(s.result_json,'$.summary') FROM subagent_runs s "
+                            "JOIN subagent_assignments a ON a.child_id=s.id "
+                            "JOIN subagent_attempts x ON x.attempt_id=a.current_attempt "
+                            "WHERE s.id=? AND s.parent_scope='specify' AND s.parent_id=?",
+                            (child_id, leader["turn_id"]),
+                        ).fetchone()
+                        if child == ("completed", "Leader child read the pinned Project"):
+                            break
+                        provider_log = workspace / "provider-errors.log"
+                        assert child and child[0] == "running" and time.monotonic() < deadline, (
+                            child, provider_log.read_text() if provider_log.exists() else "",
+                        )
+                        time.sleep(0.08)
+                print("Leader takeover Iroh passed: populated observation, checkpoint replay, integration and background Explore")
                 return
         else:
             worker(desktop_attempt, "cancel", cancel_request, 202)

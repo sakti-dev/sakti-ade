@@ -1,0 +1,599 @@
+namespace host_blood
+
+/// Maximum POST body size for `/v1/workspace/recovery/resume-all`, matching
+/// the Rust route's `DefaultBodyLimit::max(32 * 1024)`.
+pub const WORKSPACE_RECOVERY_BODY_LIMIT: u64 = 32 * 1024
+
+@derive(std.Json, Eq)
+pub struct WorkspaceRecoveryTarget {
+    pub scope: str,
+    pub mission_id: str,
+    pub attempt_id: str,
+}
+
+@derive(std.Json)
+pub struct WorkspaceRecoverySubmission {
+    pub request_id: str,
+    pub items: Vec<WorkspaceRecoveryTarget>,
+}
+
+@derive(std.Json, Eq)
+pub struct WorkspaceRecoveryResult {
+    pub scope: str,
+    pub mission_id: str,
+    pub attempt_id: str,
+    pub outcome: str,
+    pub reason: Option<str>,
+}
+
+/// One row of `GET /v1/workspace/recovery`. The exact six-field shape is
+/// validated by [[decode_workspace_recovery_row]] before a role row reaches
+/// the response, mirroring Rust's `valid_row`.
+@derive(std.Json)
+pub struct WorkspaceRecoveryRow {
+    pub scope: str,
+    pub mission_id: str,
+    pub attempt_id: str,
+    pub title: str,
+    pub state: str,
+    pub reason: Option<str>,
+}
+
+@derive(std.Json)
+pub struct WorkspaceRecoveryList {
+    pub items: Vec<WorkspaceRecoveryRow>,
+}
+
+@derive(std.Json)
+pub struct WorkspaceRecoveryReceipt {
+    pub request_id: str,
+    pub results: Vec<WorkspaceRecoveryResult>,
+}
+
+/// Route-level failures. Rust maps `Invalid` to 400, `Conflict` to 409 and
+/// every store/service failure to 503.
+@derive(Copy, Eq)
+pub enum WorkspaceRecoveryError {
+    Invalid,
+    Conflict,
+    Store,
+}
+
+/// Role-owned list and resume bindings. The parent supplies one layer that
+/// dispatches each known scope to its role implementation. `list` returns raw
+/// JSON row objects so the shared boundary can apply `valid_row`. `resume`
+/// must run the role's state mutation and its `workspace_recovery_results`
+/// insert in the role's own writer transaction, using
+/// [[insert_workspace_recovery_result]].
+pub service WorkspaceRecoveryRoles {
+    fn list(scope: str) -> Vec<str> fails { WorkspaceRecoveryError }
+    fn resume(path: str, request_id: str, target: WorkspaceRecoveryTarget) -> WorkspaceRecoveryResult fails { WorkspaceRecoveryError }
+}
+
+/// The list and resume routes share Rust's workspace scope vocabulary.
+pub fn known_workspace_recovery_scope(scope: str) -> bool {
+    scope == "onboarding" || scope == "captain" || scope == "leader"
+        || scope == "worker" || scope == "verify" || scope == "subagent"
+        || scope == "assessment"
+}
+
+/// List scopes in Rust's `list` order. The final response still sorts all rows
+/// by `mission_id`.
+pub fn workspace_recovery_scopes() -> Vec<str> {
+    [
+        "onboarding".clone(), "captain".clone(), "leader".clone(),
+        "worker".clone(), "verify".clone(), "subagent".clone(),
+        "assessment".clone(),
+    ]
+}
+
+priv fn recovery_wire_uuid(value: str) -> bool {
+    if !host_blood.missions.specify.valid_uuid(value) { return false }
+    for i in 0..value.len() {
+        let byte = value.byte(i)
+        if byte >= 65 && byte <= 70 { return false }
+    }
+    true
+}
+
+/// Requests that reorder the same targets produce the same stored identity.
+pub fn canonical_workspace_recovery_items(input: WorkspaceRecoverySubmission) -> Option<Vec<WorkspaceRecoveryTarget>> {
+    if !recovery_wire_uuid(input.request_id) || input.items.is_empty() { return .None }
+    let items = input.items.clone()
+    items.sort_by { left, right =>
+        if left.mission_id < right.mission_id { .Less }
+        else if left.mission_id > right.mission_id { .Greater }
+        else { .Equal }
+    }
+    for i in 0..items.len() {
+        let item = items[i]
+        if !known_workspace_recovery_scope(item.scope)
+            || !recovery_wire_uuid(item.mission_id)
+            || !recovery_wire_uuid(item.attempt_id) { return .None }
+        if i > 0 && items[i - 1].mission_id == item.mission_id { return .None }
+    }
+    .Some(items)
+}
+
+// --- Strict JSON boundary decoders -----------------------------------------
+
+priv fn wr_decode_submission_inner(text: str) -> WorkspaceRecoverySubmission fails { AgentWireDecodeError } {
+    let _ = std.json.decode<std.json.Value>(text) ?? fail .Invalid
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    wire_check_object(root, ["request_id", "items"], ["request_id", "items"])?
+    let request_id = wire_str(wire_field(root, "request_id")?)?
+    let list = wire_field(root, "items")?
+    if wire_kind(list)? != .Array { fail .Invalid }
+    let items: Vec<WorkspaceRecoveryTarget> = []
+    let it = list
+    loop {
+        match it.next_elem() ?? fail .Invalid {
+            .Some(elem) => {
+                wire_check_object(
+                    elem,
+                    ["scope", "mission_id", "attempt_id"],
+                    ["scope", "mission_id", "attempt_id"],
+                )?
+                items.push(WorkspaceRecoveryTarget {
+                    scope: wire_str(wire_field(elem, "scope")?)?,
+                    mission_id: wire_str(wire_field(elem, "mission_id")?)?,
+                    attempt_id: wire_str(wire_field(elem, "attempt_id")?)?,
+                })
+            },
+            .None => break,
+        }
+    }
+    WorkspaceRecoverySubmission { request_id: request_id, items: items }
+}
+
+/// Decode one raw POST body with Rust's strict submission shape, then
+/// canonicalize it. Unknown keys, unknown scopes, malformed/non-canonical
+/// UUIDs, empty target sets, duplicate missions, and bodies over 32 KiB all
+/// return `.None`.
+pub fn decode_workspace_recovery_submission(text: str) -> Option<WorkspaceRecoverySubmission> {
+    if text.len() > WORKSPACE_RECOVERY_BODY_LIMIT { return .None }
+    let parsed = try { wr_decode_submission_inner(text)? } catch {
+        _ => return .None,
+    }
+    let .Some(items) = canonical_workspace_recovery_items(parsed.clone()) else { return .None }
+    .Some(WorkspaceRecoverySubmission { request_id: parsed.request_id, items: items })
+}
+
+priv fn wr_decode_row_inner(
+    text: str, expected_scope: str,
+) -> WorkspaceRecoveryRow fails { AgentWireDecodeError } {
+    let _ = std.json.decode<std.json.Value>(text) ?? fail .Invalid
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    wire_check_object(
+        root,
+        ["scope", "mission_id", "attempt_id", "title", "state", "reason"],
+        ["scope", "mission_id", "attempt_id", "title", "state", "reason"],
+    )?
+    let scope = wire_str(wire_field(root, "scope")?)?
+    if scope != expected_scope { fail .Invalid }
+    let mission_id = wire_str(wire_field(root, "mission_id")?)?
+    if !recovery_wire_uuid(mission_id.clone()) { fail .Invalid }
+    let attempt_id = wire_str(wire_field(root, "attempt_id")?)?
+    if !recovery_wire_uuid(attempt_id.clone()) { fail .Invalid }
+    let title = wire_str(wire_field(root, "title")?)?
+    if title.trim().is_empty() { fail .Invalid }
+    let state = wire_str(wire_field(root, "state")?)?
+    let reason_cursor = wire_field(root, "reason")?
+    let reason: Option<str> = if state == "resumable" {
+        if wire_kind(reason_cursor)? != .Null { fail .Invalid }
+        .None
+    } else if state == "blocked" {
+        let value = wire_str(reason_cursor)?
+        if value.trim().is_empty() { fail .Invalid }
+        .Some(value)
+    } else {
+        fail .Invalid
+    }
+    WorkspaceRecoveryRow {
+        scope: scope,
+        mission_id: mission_id,
+        attempt_id: attempt_id,
+        title: title,
+        state: state,
+        reason: reason,
+    }
+}
+
+/// Strictly decode one workspace discovery row. The object must have exactly
+/// the six public fields, and its scope, IDs, title, state and reason must
+/// satisfy Rust's `valid_row`.
+pub fn decode_workspace_recovery_row(
+    text: str, expected_scope: str,
+) -> Option<WorkspaceRecoveryRow> {
+    let row = try { wr_decode_row_inner(text, expected_scope)? } catch {
+        _ => return .None,
+    }
+    .Some(row)
+}
+
+/// Validate an already typed row with the same rules as Rust's `valid_row`.
+pub fn valid_workspace_recovery_row(
+    row: WorkspaceRecoveryRow, expected_scope: str,
+) -> bool {
+    let scope_ok = row.scope == expected_scope
+    let mission_ok = recovery_wire_uuid(row.mission_id.clone())
+    let attempt_ok = recovery_wire_uuid(row.attempt_id.clone())
+    let title_ok = !row.title.trim().is_empty()
+    let state = row.state.clone()
+    let reason_ok = match row.reason {
+        .None => state == "resumable",
+        .Some(text) => state == "blocked" && !text.trim().is_empty(),
+    }
+    scope_ok && mission_ok && attempt_ok && title_ok && reason_ok
+}
+
+// --- SQLite request claim, receipt, and result helpers ----------------------
+
+priv const WR_INSERT_REQUEST_SQL: str =
+    "INSERT OR IGNORE INTO workspace_recovery_requests(request_id,targets) VALUES(?1,?2)"
+
+priv const WR_SELECT_REQUEST_SQL: str =
+    "SELECT targets FROM workspace_recovery_requests WHERE request_id=?1"
+
+priv const WR_MEMBER_SQL: str =
+    "SELECT EXISTS(SELECT 1 FROM workspace_recovery_requests q,json_each(q.targets) j
+     WHERE q.request_id=?1 AND json_extract(j.value,'$.scope')=?2
+       AND json_extract(j.value,'$.mission_id')=?3
+       AND json_extract(j.value,'$.attempt_id')=?4)"
+
+priv const WR_SELECT_RESULT_SQL: str =
+    "SELECT attempt_id,outcome,reason FROM workspace_recovery_results
+     WHERE request_id=?1 AND mission_id=?2"
+
+priv const WR_INSERT_RESULT_SQL: str =
+    "INSERT INTO workspace_recovery_results(request_id,mission_id,attempt_id,outcome,reason)
+     VALUES(?1,?2,?3,?4,?5)"
+
+priv fn wr_open(path: str, writable: bool) -> bsqlite.Database needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { WorkspaceRecoveryError } {
+    let db = try {
+        if writable { bsqlite.Database.open_rw(path)? } else { bsqlite.Database.open(path)? }
+    } catch {
+        _ => fail .Store,
+    }
+    db.set_busy_timeout(std.time.millis(500))
+    db
+}
+
+priv fn wr_text_cell(
+    rows: bsqlite.RowSet, row: u64, column: u64,
+) -> str fails { WorkspaceRecoveryError } {
+    let .Some(cell) = rows.cell(row, column) else { fail .Store }
+    let .Some(text) = cell.as_str() else { fail .Store }
+    text.clone()
+}
+
+priv fn wr_optional_text_cell(
+    rows: bsqlite.RowSet, row: u64, column: u64,
+) -> Option<str> fails { WorkspaceRecoveryError } {
+    let .Some(cell) = rows.cell(row, column) else { fail .Store }
+    if cell.is_null() { return .None }
+    let .Some(text) = cell.as_str() else { fail .Store }
+    .Some(text.clone())
+}
+
+priv fn wr_flag(
+    rows: bsqlite.RowSet,
+) -> bool fails { WorkspaceRecoveryError } {
+    if rows.is_empty() { fail .Store }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { fail .Store }
+    let value = cell.as_i64() ?? fail .Store
+    value != 0i64
+}
+
+/// Check membership of the exact `(scope, mission_id, attempt_id)` target in
+/// a stored request. Role writers call this inside their own transaction
+/// before mutating state or inserting a result, matching Rust's per-role
+/// membership check.
+pub fn workspace_recovery_request_member(
+    mut tx: bsqlite.Database, request_id: str, target: WorkspaceRecoveryTarget,
+) -> bool needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let rows = tx.query_params(WR_MEMBER_SQL, [
+        bsqlite.OwnedVal.text(request_id),
+        bsqlite.OwnedVal.text(target.scope),
+        bsqlite.OwnedVal.text(target.mission_id),
+        bsqlite.OwnedVal.text(target.attempt_id),
+    ]) catch { error => fail wr_db_error(error) }
+    wr_flag(rows)?
+}
+
+priv fn wr_db_error(error: bsqlite.Error) -> WorkspaceRecoveryError {
+    if error is .Constraint { .Conflict } else { .Store }
+}
+
+priv fn wr_result_valid(result: WorkspaceRecoveryResult) -> bool {
+    let state = result.outcome.clone()
+    let reason_ok = match result.reason {
+        .None => state == "resumed",
+        .Some(text) => (state == "blocked" || state == "stale") && !text.trim().is_empty(),
+    }
+    (state == "resumed" || state == "blocked" || state == "stale") && reason_ok
+}
+
+priv fn wr_receipt_in(
+    mut db: bsqlite.Database, request_id: str, target: WorkspaceRecoveryTarget,
+) -> Option<WorkspaceRecoveryResult> needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    let members = db.query_params(WR_MEMBER_SQL, [
+        bsqlite.OwnedVal.text(request_id.clone()),
+        bsqlite.OwnedVal.text(target.scope.clone()),
+        bsqlite.OwnedVal.text(target.mission_id.clone()),
+        bsqlite.OwnedVal.text(target.attempt_id.clone()),
+    ]) catch { error => fail wr_db_error(error) }
+    if !wr_flag(members)? { fail .Store }
+    let rows = db.query_params(WR_SELECT_RESULT_SQL, [
+        bsqlite.OwnedVal.text(request_id),
+        bsqlite.OwnedVal.text(target.mission_id.clone()),
+    ]) catch { error => fail wr_db_error(error) }
+    if rows.is_empty() { return .None }
+    let attempt = wr_text_cell(rows, 0u64, 0u64)?
+    let outcome = wr_text_cell(rows, 0u64, 1u64)?
+    let reason = wr_optional_text_cell(rows, 0u64, 2u64)?
+    if attempt != target.attempt_id { fail .Store }
+    let result = WorkspaceRecoveryResult {
+        scope: target.scope.clone(),
+        mission_id: target.mission_id.clone(),
+        attempt_id: attempt,
+        outcome: outcome,
+        reason: reason,
+    }
+    if !wr_result_valid(result.clone()) { fail .Store }
+    .Some(result)
+}
+
+/// Read one durable receipt from the shared journal. The tuple must belong to
+/// the stored request, the saved attempt must equal the requested attempt, and
+/// the saved outcome/reason must satisfy the public shape. Missing result rows
+/// return `.None`; corrupted or absent state is a store error.
+pub fn stored_workspace_recovery_receipt(
+    path: str, request_id: str, target: WorkspaceRecoveryTarget,
+) -> Option<WorkspaceRecoveryResult> needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceRecoveryError } {
+    let db = wr_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    wr_receipt_in(mut db, request_id, target)?
+}
+
+/// Atomically claim one request ID and compare its canonical target set. An
+/// identical set replays; a different set under the same ID fails `Conflict`.
+/// Returns the canonical target order for this request.
+pub fn claim_workspace_recovery_request(
+    path: str, submission: WorkspaceRecoverySubmission,
+) -> Vec<WorkspaceRecoveryTarget> needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceRecoveryError } {
+    let .Some(items) = canonical_workspace_recovery_items(submission.clone()) else { fail .Invalid }
+    let request_id = submission.request_id.clone()
+    let canonical = std.json.encode(items.clone())
+    let db = wr_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    let _ = try {
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+            let _ = tx.exec_params(WR_INSERT_REQUEST_SQL, [
+                bsqlite.OwnedVal.text(request_id.clone()),
+                bsqlite.OwnedVal.text(canonical.clone()),
+            ]) catch { error => fail wr_db_error(error) }
+            let rows = tx.query_params(WR_SELECT_REQUEST_SQL, [
+                bsqlite.OwnedVal.text(request_id.clone()),
+            ]) catch { error => fail wr_db_error(error) }
+            let saved = wr_text_cell(rows, 0u64, 0u64)?
+            if saved != canonical { fail .Conflict }
+            ()
+        }) catch {
+            WorkspaceRecoveryError.Invalid => fail .Invalid,
+            WorkspaceRecoveryError.Conflict => fail .Conflict,
+            WorkspaceRecoveryError.Store => fail .Store,
+            error => fail wr_db_error(error),
+        }
+    } catch {
+        WorkspaceRecoveryError.Invalid => fail .Invalid,
+        WorkspaceRecoveryError.Conflict => fail .Conflict,
+        _ => fail .Store,
+    }
+    items
+}
+
+/// Insert one role result inside the role's own writer transaction. The target
+/// must match the result, belong to the claimed request, and carry a valid
+/// outcome/reason before the row is written.
+pub fn insert_workspace_recovery_result(
+    mut tx: bsqlite.Database,
+    request_id: str,
+    target: WorkspaceRecoveryTarget,
+    result: WorkspaceRecoveryResult,
+) needs { std.sys.Fs } fails { WorkspaceRecoveryError } {
+    if result.scope != target.scope
+        || result.mission_id != target.mission_id
+        || result.attempt_id != target.attempt_id { fail .Store }
+    if !wr_result_valid(result.clone()) { fail .Store }
+    if !workspace_recovery_request_member(mut tx, request_id.clone(), target.clone())? {
+        fail .Store
+    }
+    let outcome = result.outcome.clone()
+    let reason = match result.reason {
+        .Some(text) => bsqlite.OwnedVal.text(text),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let _ = tx.exec_params(WR_INSERT_RESULT_SQL, [
+        bsqlite.OwnedVal.text(request_id),
+        bsqlite.OwnedVal.text(target.mission_id),
+        bsqlite.OwnedVal.text(target.attempt_id),
+        bsqlite.OwnedVal.text(outcome),
+        reason,
+    ]) catch { error => fail wr_db_error(error) }
+    ()
+}
+
+// --- Shared list and resume orchestration -----------------------------------
+
+/// Validate and merge every configured scope's rows, sort by ascending
+/// `mission_id`, and reject duplicate missions as a store failure.
+pub fn list_workspace_recovery() -> WorkspaceRecoveryList needs {
+    WorkspaceRecoveryRoles,
+} fails { WorkspaceRecoveryError } {
+    let items: Vec<WorkspaceRecoveryRow> = []
+    for scope in workspace_recovery_scopes() {
+        let rows = WorkspaceRecoveryRoles.list(scope.clone()) catch {
+            _ => fail .Store,
+        }
+        for raw in rows {
+            let .Some(row) = decode_workspace_recovery_row(raw, scope.clone()) else {
+                fail .Store
+            }
+            items.push(row)
+        }
+    }
+    items.sort_by { left, right =>
+        if left.mission_id < right.mission_id { .Less }
+        else if left.mission_id > right.mission_id { .Greater }
+        else { .Equal }
+    }
+    for i in 1..items.len() {
+        if items[i - 1].mission_id == items[i].mission_id { fail .Store }
+    }
+    WorkspaceRecoveryList { items: items }
+}
+
+/// Claim the request atomically, then process targets in canonical mission
+/// order. Already stored receipts are returned without calling the role. A
+/// fresh role result must equal the durable receipt that the role committed
+/// before this call can resolve. Any callback or mismatch failure leaves the
+/// request pending for an explicit retry.
+pub fn resume_workspace_recovery(
+    path: str, submission: WorkspaceRecoverySubmission,
+) -> WorkspaceRecoveryReceipt needs {
+    std.sys.Fs, std.sys.Clock, WorkspaceRecoveryRoles,
+} fails { WorkspaceRecoveryError } {
+    let items = claim_workspace_recovery_request(path.clone(), submission.clone())?
+    let request_id = submission.request_id.clone()
+    let results: Vec<WorkspaceRecoveryResult> = []
+    for target in items {
+        let saved = stored_workspace_recovery_receipt(
+            path.clone(), request_id.clone(), target.clone(),
+        )?
+        let result = match saved {
+            .Some(existing) => existing,
+            .None => {
+                let returned = WorkspaceRecoveryRoles.resume(
+                    path.clone(), request_id.clone(), target.clone(),
+                ) catch { _ => fail .Store }
+                let .Some(durable) = stored_workspace_recovery_receipt(
+                    path.clone(), request_id.clone(), target.clone(),
+                )? else { fail .Store }
+                if returned != durable { fail .Store }
+                durable
+            },
+        }
+        results.push(result)
+    }
+    WorkspaceRecoveryReceipt { request_id: request_id, results: results }
+}
+
+// --- Wire route helpers -----------------------------------------------------
+
+@derive(std.Json)
+priv struct WorkspaceRecoveryMessage {
+    pub message: str,
+}
+
+pub fn workspace_recovery_error_reply(error: WorkspaceRecoveryError) -> str {
+    match error {
+        .Invalid => iroh_reply(400, WorkspaceRecoveryMessage {
+            message: "Invalid workspace recovery request.".clone(),
+        }),
+        .Conflict => iroh_reply(409, WorkspaceRecoveryMessage {
+            message: "This request ID belongs to a different set of attempts.".clone(),
+        }),
+        .Store => iroh_reply(503, WorkspaceRecoveryMessage {
+            message: "Recovery could not be confirmed. Retry the same request.".clone(),
+        }),
+    }
+}
+
+priv fn wr_envelope_body(text: str) -> Option<str> {
+    let body = try {
+        let _ = std.json.decode<std.json.Value>(text) ?? fail AgentWireDecodeError.Invalid
+        let root = std.json.Cursor.new(std.bytes.of_str(text))
+        wire_check_object(root, ["method", "path", "body"], ["method", "path", "body"])?
+        let body_cursor = wire_field(root, "body")?
+        let raw = body_cursor.raw() ?? fail AgentWireDecodeError.Invalid
+        if raw.len() > WORKSPACE_RECOVERY_BODY_LIMIT { fail AgentWireDecodeError.Invalid }
+        std.text.from_utf8_slice(raw) catch { _ => fail AgentWireDecodeError.Invalid }
+    } catch {
+        _ => return .None,
+    }
+    .Some(body)
+}
+
+/// Route one already-parsed request envelope against a specific Host
+/// database. Returns `.None` for unowned paths. POST bodies are strictly
+/// decoded from the raw envelope and capped at 32 KiB.
+pub fn workspace_recovery_route_at(
+    db_path: str, route: IrohRoute, text: str,
+) -> Option<str> needs {
+    std.sys.Fs, std.sys.Clock, WorkspaceRecoveryRoles,
+} {
+    if route.path == "/v1/workspace/recovery" {
+        if route.method != "GET" {
+            return .Some(iroh_error(405, "method_not_allowed"))
+        }
+        let listed = list_workspace_recovery() catch {
+            error => return .Some(workspace_recovery_error_reply(error)),
+        }
+        return .Some(iroh_reply(200, listed))
+    }
+    if route.path == "/v1/workspace/recovery/resume-all" {
+        if route.method != "POST" {
+            return .Some(iroh_error(405, "method_not_allowed"))
+        }
+        let .Some(body) = wr_envelope_body(text) else {
+            return .Some(workspace_recovery_error_reply(.Invalid))
+        }
+        let .Some(submission) = decode_workspace_recovery_submission(body) else {
+            return .Some(workspace_recovery_error_reply(.Invalid))
+        }
+        let receipt = resume_workspace_recovery(db_path, submission) catch {
+            error => return .Some(workspace_recovery_error_reply(error)),
+        }
+        return .Some(iroh_reply(200, receipt))
+    }
+    .None
+}
+
+priv fn wr_db_path() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") {
+        .Some(path) => if path.is_empty() { () } else { return .Some(path) },
+        .None => (),
+    }
+    match std.sys.Env.var("SAKTI_BLOOD_PROJECT_DB") {
+        .Some(path) => if path.is_empty() { .None } else { .Some(path) },
+        .None => .None,
+    }
+}
+
+/// Route one request envelope using the configured Host database environment.
+/// The parent binds this matcher in Iroh dispatch after role layers exist.
+pub fn workspace_recovery_route(
+    route: IrohRoute, text: str,
+) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, WorkspaceRecoveryRoles,
+} {
+    if route.path != "/v1/workspace/recovery"
+        && route.path != "/v1/workspace/recovery/resume-all" {
+        return .None
+    }
+    let path = wr_db_path() ?? return .Some(workspace_recovery_error_reply(.Store))
+    workspace_recovery_route_at(path, route, text)
+}
+
+/// Focused wire seam taking the public JSON envelope directly.
+pub fn workspace_recovery_envelope(
+    db_path: str, text: str,
+) -> Option<str> needs {
+    std.sys.Fs, std.sys.Clock, WorkspaceRecoveryRoles,
+} {
+    let route = std.json.decode<IrohRoute>(text) ?? return .None
+    workspace_recovery_route_at(db_path, route, text)
+}

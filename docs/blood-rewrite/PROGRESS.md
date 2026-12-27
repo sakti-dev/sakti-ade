@@ -1272,6 +1272,31 @@ in-place starter. The parent owns the integrated E2E.
   `--leader-takeover` scenario passed. The fixture checks populated
   observation, the frozen edit, exact replay and Integration. Live
   Leader edits through a takeover mount remain open.
+  A cold Blood 0.0.23 build after clearing the global Blood cache
+  measured 34 MiB after dependency fetch, 216 MiB after the package
+  check, 825 MiB after the shared library build, and 1.3 GiB after 32
+  focused tests passed. The rebuilt library also passed the Leader
+  takeover Iroh scenario with no further change at that measurement
+  precision. The previous cache held 61 GiB across 162 workspace
+  buckets and the shared object store. A prune dry run would have
+  reclaimed only 123.5 MiB.
+  Build Leader admission now exposes `subagent.run` through the live
+  coordinator. Background Explore reconstructs the Project pin from the
+  saved Build graph when an older Mission member has no commit in its
+  row. The headless takeover scenario passed with a fake background
+  child completing after the Leader turn settled, reading the assigned
+  pin and refusing a read of another Project. The Specify-phase
+  subagent grant remains open. The final package check and all 37
+  focused journal, background, receipt and proof tests passed,
+  including retention of the admitted child of a completed Leader on
+  startup. The Captain Plan Exploration Iroh regression passed with the
+  shared scheduler.
+  The shared workspace recovery wire validates and canonicalizes the
+  target set. Recovery receipts commit with subagent replacement and
+  preserve the old attempt identity. Pi proof validation has a typed
+  resolver seam and deterministic tests. The production native Pi
+  resolver, role callbacks, live workspace recovery route and successor
+  wake remain open.
 - Bash startup recovery now drops a writing receipt when its spool
   identity has changed. It preserves the replacement file. Lock or I/O
   failures remain recovery errors and preserve the receipt. `blood check`,

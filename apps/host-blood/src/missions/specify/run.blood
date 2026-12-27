@@ -451,6 +451,7 @@ priv fn run_leader_job(
     let id = std.Uuid.v4() ?? return .Failed { code: "harness_failed" }
     let live = grant is .Some(_)
     let tools: Vec<str> = if live { live_leader_tool_names() } else { [] }
+    if live { tools.push("subagent.run") }
     let build_id = match grant.clone() {
         .Some(value) => value.build_id.clone(),
         .None => "".clone(),
@@ -461,6 +462,8 @@ priv fn run_leader_job(
         host_blood.workers.WorkerDraftRoot(config.data_dir.clone()),
         host_blood.workers.Checkpoint.Takeover(config.db.clone(), job.turn_id.clone()),
         LeaderCoordinationTools(config.db.clone(), job.mission_id.clone(), build_id),
+        host_blood.LeaderSubagentTools(config.db.clone(), job.mission_id.clone(), job.turn_id.clone(),
+            config.program.clone(), config.cwd.clone(), config.helper.clone()),
         SpecifyCancellation, host_blood.toolkits.codemode.DurableRuntime(config.helper, config.db, .Specify), host_blood.agents.Granted
     } {
         let required: str = ""

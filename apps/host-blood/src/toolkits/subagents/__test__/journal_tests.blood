@@ -4,6 +4,9 @@ namespace host_blood.toolkits.subagents
 
 priv const JT_SCHEMA: str = """
 CREATE TABLE IF NOT EXISTS plan_turns (request_id TEXT PRIMARY KEY, status TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS specify_turns (
+    turn_id TEXT PRIMARY KEY, state TEXT NOT NULL, cancel_requested INTEGER NOT NULL DEFAULT 0
+) STRICT;
 CREATE TABLE IF NOT EXISTS subagent_runs (
     id TEXT PRIMARY KEY,
     parent_scope TEXT NOT NULL,
@@ -358,7 +361,7 @@ test "background queue selects only the current admitted Explore attempt" {
     }
 }
 
-test "background startup keeps an unoffered job from a completed Captain turn" {
+test "background startup keeps unoffered jobs from completed Captain and Leader turns" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("subagent-background-restart")?
         defer std.test.TempDir.close_quiet(move temp)
@@ -377,6 +380,21 @@ test "background startup keeps an unoffered job from a completed Captain turn" {
         assert claim_child(path, parent, child_id, attempt_id)?
         assert recover_children(path, 300u64)? == 1u64
         assert next_background_candidate(path)?.is_none()
+
+        jt_exec(path, "INSERT INTO specify_turns(turn_id,state) VALUES('leader-ok','completed'),('leader-busy','running')")?
+        let leader = jt_parent(.Specify, "mission", "leader-ok", .None)
+        let pending = jt_parent(.Specify, "mission", "leader-busy", .None)
+        let .Fresh { child_id: leader_child, attempt_id: leader_attempt } = admit_child(
+            path, jt_assignment(leader, "explore", "Leader not yet offered", true),
+        )? else { assert false; return }
+        let _ = admit_child(path, jt_assignment(pending, "explore", "Unsettled Leader", true))?
+        assert recover_children(path, 400u64)? == 1u64
+        let .Some(leader_job) = background_candidate_for(path, .Some("specify"))? else {
+            assert false
+            return
+        }
+        assert leader_job.child_id == leader_child
+        assert leader_job.attempt_id == leader_attempt
     }
 }
 

@@ -172,8 +172,10 @@ entries record their results at the time of the wave.
     takeover of a paused attempt, frozen Git diff, exact replay and
     Integration. Port the live `slice:<id>` Worktree grant, including
     directory identity and permission mode, so a Leader can edit the
-    takeover target before sealing it. Leader background scheduling and
-    provider-witness resume remain open.
+    takeover target before sealing it. Build Leader background Explore
+    now runs through the live scheduler with the pinned Project grant.
+    Verify the Specify-phase grant, restart behavior and provider-witness
+    resume.
   - [ ] Existing Blood workspace, scripts and skill-reader tools.
     Compare advertised and callable tools for each role, including
     the Restricted Worker policy, then verify them through normal

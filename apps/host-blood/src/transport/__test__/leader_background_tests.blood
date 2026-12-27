@@ -1,0 +1,727 @@
+namespace host_blood
+
+// Focused Leader background grant, restore and fencing tests over disposable
+// migrated-shape fixtures and real Git pins.
+
+priv const LB_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const LB_CONVERSATION: str = "22222222-2222-4222-8222-222222222222"
+priv const LB_TURN: str = "33333333-3333-4333-8333-333333333333"
+priv const LB_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const LB_BUILD: str = "44444444-4444-4444-8444-444444444444"
+priv const LB_CHILD: str = "55555555-5555-4555-8555-555555555555"
+priv const LB_ATTEMPT: str = "66666666-6666-4666-8666-666666666666"
+priv const LB_CHILD_OLD_CLAIM: str = "77777777-7777-4777-8777-777777777777"
+priv const LB_ATTEMPT_OLD_CLAIM: str = "88888888-8888-4888-8888-888888888888"
+
+priv const LB_SCHEMA: str = """
+CREATE TABLE projects (
+    project_id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    common_dir TEXT NOT NULL
+);
+CREATE TABLE mission_approvals (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT UNIQUE NOT NULL,
+    conversation_id TEXT NOT NULL,
+    selection_json TEXT NOT NULL
+);
+CREATE TABLE mission_members (
+    mission_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    project_id TEXT NOT NULL,
+    project_json TEXT NOT NULL,
+    PRIMARY KEY(mission_id, ordinal)
+);
+CREATE TABLE mission_delivery_gate (
+    mission_id TEXT PRIMARY KEY NOT NULL,
+    spec_revision INTEGER NOT NULL DEFAULT 0,
+    approved_revision INTEGER,
+    build_id TEXT
+);
+CREATE TABLE lifecycle_state (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    phase TEXT NOT NULL,
+    round INTEGER NOT NULL DEFAULT 1,
+    version INTEGER NOT NULL DEFAULT 1,
+    review_id TEXT,
+    resume_required INTEGER NOT NULL DEFAULT 0,
+    blocker TEXT
+);
+CREATE TABLE mission_permission_modes (
+    mission_id TEXT PRIMARY KEY NOT NULL,
+    mode TEXT NOT NULL
+);
+CREATE TABLE specify_turns (
+    seq INTEGER PRIMARY KEY,
+    turn_id TEXT UNIQUE NOT NULL,
+    mission_id TEXT NOT NULL,
+    request_id TEXT UNIQUE NOT NULL,
+    prompt TEXT NOT NULL,
+    selection TEXT NOT NULL,
+    revision_at_submit INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    cancel_requested INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE subagent_runs (
+    id TEXT PRIMARY KEY,
+    parent_scope TEXT NOT NULL,
+    parent_id TEXT NOT NULL,
+    parent_ordinal INTEGER,
+    preset TEXT NOT NULL,
+    arguments TEXT NOT NULL,
+    title TEXT NOT NULL,
+    task TEXT NOT NULL,
+    reply TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK(status IN ('running','completed','failed','interrupted')),
+    started_ms INTEGER NOT NULL,
+    ended_ms INTEGER,
+    result_json TEXT
+);
+CREATE TABLE subagent_assignments (
+    child_id TEXT PRIMARY KEY REFERENCES subagent_runs(id),
+    current_attempt TEXT NOT NULL UNIQUE,
+    parent_conversation TEXT NOT NULL,
+    parent_stamp TEXT NOT NULL,
+    assignment_stamp TEXT NOT NULL,
+    policy_stamp TEXT NOT NULL,
+    selection_json TEXT NOT NULL,
+    mounts TEXT NOT NULL,
+    cancelled INTEGER NOT NULL DEFAULT 0 CHECK(cancelled IN(0,1))
+);
+CREATE TABLE subagent_attempts (
+    attempt_id TEXT PRIMARY KEY,
+    child_id TEXT NOT NULL REFERENCES subagent_assignments(child_id),
+    prior TEXT,
+    state TEXT NOT NULL CHECK(state IN ('admitted','executing','pre_offer','ambiguous','cancelled','completed')),
+    reply TEXT NOT NULL DEFAULT '',
+    final_report TEXT,
+    blocker TEXT,
+    witness TEXT,
+    checkpoint TEXT,
+    position TEXT,
+    continuity TEXT
+);
+"""
+
+@derive(std.Json)
+priv struct LbMember {
+    pub project_id: str,
+    pub name: str,
+    pub base_branch: str,
+    pub base_commit: str,
+}
+
+priv layer LbAdapter: host_blood.agents.Adapter {
+    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+        selection.clone()
+    }
+
+    fn start(_request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+        fail .Unavailable
+    }
+
+    fn next(_run_id: str, _wait_ms: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+        fail .Unavailable
+    }
+
+    fn close(_run_id: str) -> () fails { host_blood.agents.AdapterError } {
+        ()
+    }
+}
+
+priv fn lb_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index].clone())
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn lb_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    for index in 0..args.len() {
+        std.sys.arg(mut cmd, args[index].clone())
+    }
+    let out = std.sys.Process.run(cmd) catch { _ => return "" }
+    let text = out.stdout.clone()
+    if text.ends_with("\n") { return text[0..text.len() - 1].clone() }
+    text
+}
+
+priv fn lb_repo(root: str) needs { std.sys.Process, std.sys.Fs } fails {
+    std.sys.IoError, std.sys.Nonzero,
+} {
+    std.sys.Fs.make_dir_all(root.clone())?
+    lb_git(root.clone(), ["init", "--quiet", "--initial-branch=main"])?
+    lb_git(root.clone(), ["config", "user.name", "Sakti Fixture"])?
+    lb_git(root.clone(), ["config", "user.email", "sakti@example.invalid"])?
+    lb_git(root.clone(), ["config", "commit.gpgsign", "false"])?
+    std.sys.write_text(std.path.join(root.clone(), "note.txt"), "leader pin\n")?
+    lb_git(root.clone(), ["add", "-A"])?
+    lb_git(root.clone(), ["commit", "--quiet", "-m", "base"])?
+    ()
+}
+
+priv fn lb_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn lb_exec_params(
+    path: str, sql: str, params: [bsqlite.OwnedVal],
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn lb_text(path: str, sql: str, params: [bsqlite.OwnedVal]) -> Option<str> needs {
+    std.sys.Fs,
+} fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(sql, params)?
+    if rows.is_empty() { return .None }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
+    let .Some(text) = cell.as_str() else { return .None }
+    .Some(text.clone())
+}
+
+priv fn lb_int(path: str, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs {
+    std.sys.Fs,
+} fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(sql, params)?
+    if rows.is_empty() { return -1i64 }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return -1i64 }
+    cell.as_i64() ?? -1i64
+}
+
+priv fn lb_selection() -> host_blood.agents.Selection {
+    host_blood.agents.Selection {
+        configuration: host_blood.agents.Configuration {
+            agent_id: "pi".clone(),
+            model: .Some("fixture-model".clone()),
+            options: Map.new(),
+        },
+        profile_id: .None,
+    }
+}
+
+priv fn lb_other_selection() -> host_blood.agents.Selection {
+    host_blood.agents.Selection {
+        configuration: host_blood.agents.Configuration {
+            agent_id: "codex".clone(),
+            model: .Some("other-model".clone()),
+            options: Map.new(),
+        },
+        profile_id: .None,
+    }
+}
+
+priv fn lb_seed(
+    path: str,
+    root: str,
+    commit: str,
+    state: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    lb_exec(path.clone(), LB_SCHEMA)?
+    let common = std.path.join(root.clone(), ".git")
+    lb_exec_params(
+        path.clone(),
+        "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(LB_PROJECT),
+            bsqlite.OwnedVal.text("Alpha"),
+            bsqlite.OwnedVal.text(root.clone()),
+            bsqlite.OwnedVal.text(common.clone()),
+        ],
+    )?
+    let selection = std.json.encode(lb_selection())
+    lb_exec_params(
+        path.clone(),
+        "INSERT INTO mission_approvals(mission_id,conversation_id,selection_json) VALUES(?,?,?)",
+        [
+            bsqlite.OwnedVal.text(LB_MISSION),
+            bsqlite.OwnedVal.text(LB_CONVERSATION),
+            bsqlite.OwnedVal.text(selection.clone()),
+        ],
+    )?
+    let member = std.json.encode(LbMember {
+        project_id: LB_PROJECT,
+        name: "Alpha".clone(),
+        base_branch: "refs/heads/main".clone(),
+        base_commit: commit.clone(),
+    })
+    lb_exec_params(
+        path.clone(),
+        "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?,0,?,?)",
+        [
+            bsqlite.OwnedVal.text(LB_MISSION),
+            bsqlite.OwnedVal.text(LB_PROJECT),
+            bsqlite.OwnedVal.text(member),
+        ],
+    )?
+    lb_exec_params(
+        path.clone(),
+        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES(?,0,NULL,NULL)",
+        [bsqlite.OwnedVal.text(LB_MISSION)],
+    )?
+    lb_exec_params(
+        path.clone(),
+        "INSERT INTO specify_turns(seq,turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state,cancel_requested)
+         VALUES(1,?,?,?,'Explore background',?,0,?,0)",
+        [
+            bsqlite.OwnedVal.text(LB_TURN),
+            bsqlite.OwnedVal.text(LB_MISSION),
+            bsqlite.OwnedVal.text(LB_TURN),
+            bsqlite.OwnedVal.text(selection),
+            bsqlite.OwnedVal.text(state),
+        ],
+    )?
+}
+
+priv fn lb_candidate(
+    grant: LeaderBackgroundGrant,
+) -> host_blood.toolkits.subagents.BackgroundCandidate {
+    host_blood.toolkits.subagents.BackgroundCandidate {
+        parent: host_blood.toolkits.subagents.Parent {
+            scope: grant.grant.parent.scope,
+            conversation_id: grant.grant.parent.conversation_id.clone(),
+            turn_id: grant.grant.parent.turn_id.clone(),
+            ordinal: grant.grant.parent.ordinal,
+        },
+        child_id: LB_CHILD.clone(),
+        attempt_id: LB_ATTEMPT.clone(),
+        parent_stamp: grant.grant.parent_stamp.clone(),
+        policy_stamp: "policy-stamp".clone(),
+        assignment_stamp: "assignment-stamp".clone(),
+        selection_json: std.json.encode(grant.grant.selection.clone()),
+        mounts_json: "[]".clone(),
+        arguments_json: "{\"preset\":\"explore\",\"task\":\"Trace\",\"background\":true}".clone(),
+        started_ms: 100u64,
+    }
+}
+
+priv fn lb_failed_with(
+    result: Result<LeaderBackgroundGrant, host_blood.toolkits.subagents.DispatchError>,
+    expected: host_blood.toolkits.subagents.DispatchError,
+) -> bool {
+    match result {
+        .Err(error) => error == expected,
+        .Ok(_) => false,
+    }
+}
+
+priv fn lb_role_is(
+    role: host_blood.toolkits.subagents.ParentRole,
+    expected: host_blood.toolkits.subagents.ParentRole,
+) -> bool {
+    match role {
+        .LeaderSpecify => expected == .LeaderSpecify,
+        .LeaderBuild => expected == .LeaderBuild,
+        _ => false,
+    }
+}
+
+test "leader background grant uses saved pins, selection and phase and denies stopped parents" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("leader-bg-grant")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.path.join(dir.path(), "repo")
+        lb_repo(root.clone())?
+        let root = std.path.resolve(root) ?? root
+        let base = lb_git_text(root.clone(), ["rev-parse", "HEAD"])
+        assert base.len() == 40
+        let data = std.path.join(dir.path(), "data")
+        std.sys.Fs.make_dir_all(data.clone())?
+        let data = std.path.resolve(data) ?? data
+        let path = std.path.join(data.clone(), "host.sqlite3")
+        lb_seed(path.clone(), root.clone(), base.clone(), "running".clone())?
+
+        let grant = leader_parent_grant(path.clone(), LB_MISSION.clone(), LB_TURN.clone())?
+        assert lb_role_is(grant.grant.role, .LeaderSpecify)
+        assert grant.grant.selection == lb_selection()
+        match grant.grant.parent.scope {
+            .Specify => (),
+            _ => assert false,
+        }
+        assert grant.grant.parent.conversation_id == LB_CONVERSATION
+        assert grant.grant.parent.turn_id == LB_TURN
+        assert grant.grant.projects.len() == 1u64
+        assert grant.grant.projects[0u64].project_id == LB_PROJECT
+        assert grant.grant.projects[0u64].worktree_root == root
+        assert grant.grant.projects[0u64].pinned_commit == .Some(base.clone())
+        assert grant.pins.len() == 1u64
+        assert grant.pins[0u64].commit == base
+        assert grant.grant.parent_stamp.len() == 64u64
+        let selection = std.json.encode(lb_selection())
+        let material = leader_child_parent_material(
+            path.clone(), LB_TURN.clone(), selection, false,
+        )? ?? assert false
+        assert grant.grant.parent_stamp == host_blood.missions.specify.reference_digest(material)
+
+        let candidate = lb_candidate(grant.clone())
+        // A permission mode change is part of the persisted parent stamp.
+        lb_exec_params(
+            path.clone(),
+            "INSERT INTO mission_permission_modes(mission_id,mode) VALUES(?,?)",
+            [
+                bsqlite.OwnedVal.text(LB_MISSION),
+                bsqlite.OwnedVal.text("full_access"),
+            ],
+        )?
+        assert lb_failed_with(
+            try { leader_background_grant(path.clone(), candidate.clone())? },
+            .ParentRevalidationFailed,
+        )
+        let changed_permission = leader_parent_grant(path.clone(), LB_MISSION.clone(), LB_TURN.clone())?
+        assert changed_permission.grant.parent_stamp != candidate.parent_stamp
+
+        // Selection changes are denied against the saved admission stamp.
+        lb_exec(
+            path.clone(),
+            "UPDATE specify_turns SET selection='${std.json.encode(lb_other_selection())}' WHERE turn_id='${LB_TURN}'",
+        )?
+        assert lb_failed_with(
+            try { leader_background_grant(path.clone(), candidate.clone())? },
+            .ParentRevalidationFailed,
+        )
+        lb_exec(
+            path.clone(),
+            "UPDATE specify_turns SET selection='${std.json.encode(lb_selection())}' WHERE turn_id='${LB_TURN}'",
+        )?
+
+        // A Build phase changes both role and stamp.
+        lb_exec(
+            path.clone(),
+            "UPDATE mission_delivery_gate SET build_id='${LB_BUILD}' WHERE mission_id='${LB_MISSION}'",
+        )?
+        lb_exec(
+            path.clone(),
+            "INSERT INTO lifecycle_state(build_id,phase,round,version,resume_required)
+             VALUES('${LB_BUILD}','build',1,1,0)",
+        )?
+        let build_grant = leader_parent_grant(path.clone(), LB_MISSION.clone(), LB_TURN.clone())?
+        assert lb_role_is(build_grant.grant.role, .LeaderBuild)
+        assert build_grant.grant.parent_stamp != changed_permission.grant.parent_stamp
+        let build_candidate = lb_candidate(build_grant.clone())
+        lb_exec(
+            path.clone(),
+            "UPDATE lifecycle_state SET phase='verify' WHERE build_id='${LB_BUILD}'",
+        )?
+        assert lb_failed_with(
+            try { leader_background_grant(path.clone(), build_candidate.clone())? },
+            .ParentRevalidationFailed,
+        )
+        let verify_grant = leader_parent_grant(path.clone(), LB_MISSION.clone(), LB_TURN.clone())?
+        assert verify_grant.grant.parent_stamp != build_grant.grant.parent_stamp
+        let verify_candidate = lb_candidate(verify_grant.clone())
+
+        // A normally completed turn may only retain already admitted work.
+        lb_exec(
+            path.clone(),
+            "UPDATE specify_turns SET state='completed' WHERE turn_id='${LB_TURN}'",
+        )?
+        assert lb_failed_with(
+            try { leader_parent_grant(path.clone(), LB_MISSION.clone(), LB_TURN.clone())? },
+            .ParentStopped,
+        )
+        let completed = leader_background_grant(path.clone(), verify_candidate.clone())?
+        assert completed.grant.parent_stamp == verify_candidate.parent_stamp
+        assert lb_failed_with(
+            try { leader_background_grant(path.clone(), lb_candidate(changed_permission))? },
+            .ParentRevalidationFailed,
+        )
+
+        lb_exec(
+            path.clone(),
+            "UPDATE specify_turns SET state='failed' WHERE turn_id='${LB_TURN}'",
+        )?
+        assert lb_failed_with(
+            try { leader_background_grant(path.clone(), verify_candidate.clone())? },
+            .ParentStopped,
+        )
+        lb_exec(
+            path.clone(),
+            "UPDATE specify_turns SET state='completed',cancel_requested=1 WHERE turn_id='${LB_TURN}'",
+        )?
+        assert lb_failed_with(
+            try { leader_background_grant(path.clone(), verify_candidate)? },
+            .ParentStopped,
+        )
+    }
+}
+
+test "leader background restore preserves candidate identity and refuses changed pins" {
+    provide { std.sys.Host, std.os.Libc, LbAdapter } {
+        let dir = std.test.TempDir.with_prefix("leader-bg-restore")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.path.join(dir.path(), "repo")
+        lb_repo(root.clone())?
+        let root = std.path.resolve(root) ?? root
+        let base = lb_git_text(root.clone(), ["rev-parse", "HEAD"])
+        let data = std.path.join(dir.path(), "data")
+        std.sys.Fs.make_dir_all(data.clone())?
+        let data = std.path.resolve(data) ?? data
+        let path = std.path.join(data.clone(), "host.sqlite3")
+        lb_seed(path.clone(), root.clone(), base.clone(), "running".clone())?
+
+        let grant = leader_parent_grant(path.clone(), LB_MISSION.clone(), LB_TURN.clone())?
+        let args = "{\"preset\":\"explore\",\"task\":\"Check the pins\",\"background\":true}"
+        let prepared = provide {
+            LeaderParentAuthority(path.clone(), LB_TURN.clone(), grant.grant.parent_stamp.clone(), false),
+        } {
+            host_blood.toolkits.subagents.prepare_child(grant.grant.clone(), args.clone(), 100u64)?
+        }
+        let candidate = host_blood.toolkits.subagents.BackgroundCandidate {
+            parent: prepared.parent.clone(),
+            child_id: LB_CHILD.clone(),
+            attempt_id: LB_ATTEMPT.clone(),
+            parent_stamp: prepared.assignment.parent_stamp.clone(),
+            policy_stamp: prepared.assignment.policy_stamp.clone(),
+            assignment_stamp: prepared.assignment.assignment_stamp.clone(),
+            selection_json: std.json.encode(prepared.assignment.selection.clone()),
+            mounts_json: prepared.assignment.mounts_json.clone(),
+            arguments_json: prepared.assignment.arguments_json.clone(),
+            started_ms: prepared.assignment.started_ms,
+        }
+        let restored = provide {
+            LeaderParentAuthority(path.clone(), LB_TURN.clone(), grant.grant.parent_stamp.clone(), true),
+        } {
+            host_blood.toolkits.subagents.restore_background_job(
+                path.clone(), candidate.clone(), grant.grant.clone(),
+            )?
+        }
+        assert restored.child_id == LB_CHILD
+        assert restored.attempt_id == LB_ATTEMPT
+        assert restored.prepared.grant.mounts.len() == 1u64
+        assert restored.prepared.grant.mounts[0u64].pinned_commit == .Some(base.clone())
+
+        std.sys.write_text(std.path.join(root.clone(), "note.txt"), "changed pin\n")?
+        lb_git(root.clone(), ["add", "-A"])?
+        lb_git(root.clone(), ["commit", "--quiet", "-m", "second"])?
+        let next_pin = lb_git_text(root.clone(), ["rev-parse", "HEAD"])
+        assert next_pin != base
+        let member = std.json.encode(LbMember {
+            project_id: LB_PROJECT,
+            name: "Alpha".clone(),
+            base_branch: "refs/heads/main".clone(),
+            base_commit: next_pin.clone(),
+        })
+        lb_exec_params(
+            path.clone(),
+            "UPDATE mission_members SET project_json=? WHERE mission_id=? AND project_id=?",
+            [
+                bsqlite.OwnedVal.text(member),
+                bsqlite.OwnedVal.text(LB_MISSION),
+                bsqlite.OwnedVal.text(LB_PROJECT),
+            ],
+        )?
+        let refreshed = leader_background_grant(path.clone(), candidate.clone())?
+        assert refreshed.grant.projects[0u64].pinned_commit == .Some(next_pin)
+        let stale = try {
+            provide {
+                LeaderParentAuthority(path.clone(), LB_TURN.clone(), refreshed.grant.parent_stamp.clone(), true),
+            } {
+                host_blood.toolkits.subagents.restore_background_job(
+                    path.clone(), candidate.clone(), refreshed.grant.clone(),
+                )?
+            }
+            false
+        } catch {
+            host_blood.toolkits.subagents.DispatchError.JournalStale => true,
+            _ => false,
+        }
+        assert stale
+        // The original grant remains valid for the unchanged persisted pins.
+        let still_current = provide {
+            LeaderParentAuthority(path.clone(), LB_TURN.clone(), grant.grant.parent_stamp.clone(), true),
+        } {
+            host_blood.toolkits.subagents.restore_background_job(
+                path.clone(), candidate.clone(), grant.grant,
+            )?
+        }
+        assert still_current.attempt_id == LB_ATTEMPT
+
+        // A changed turn selection invalidates the saved parent stamp.
+        lb_exec(
+            path.clone(),
+            "UPDATE specify_turns SET selection='${std.json.encode(lb_other_selection())}' WHERE turn_id='${LB_TURN}'",
+        )?
+        assert lb_failed_with(
+            try { leader_background_grant(path.clone(), candidate)? },
+            .ParentRevalidationFailed,
+        )
+    }
+}
+
+priv fn lb_seed_journal(
+    path: str,
+    child: str,
+    attempt: str,
+    state: str,
+    cancelled: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    lb_exec_params(
+        path.clone(),
+        "INSERT INTO subagent_runs(id,parent_scope,parent_id,parent_ordinal,preset,arguments,title,task,status,started_ms)
+         VALUES(?, 'specify', ?, NULL, 'explore',
+                 '{\"preset\":\"explore\",\"task\":\"Explore\",\"background\":true}',
+                 'Explore', 'Explore', 'running', 10)",
+        [
+            bsqlite.OwnedVal.text(child.clone()),
+            bsqlite.OwnedVal.text(LB_TURN),
+        ],
+    )?
+    lb_exec_params(
+        path.clone(),
+        "INSERT INTO subagent_assignments(
+            child_id,current_attempt,parent_conversation,parent_stamp,assignment_stamp,
+            policy_stamp,selection_json,mounts,cancelled)
+         VALUES(?,?,?,'parent-stamp','assignment-stamp','policy-stamp','{}','[]',?)",
+        [
+            bsqlite.OwnedVal.text(child.clone()),
+            bsqlite.OwnedVal.text(attempt.clone()),
+            bsqlite.OwnedVal.text(LB_CONVERSATION),
+            bsqlite.OwnedVal.Int(cancelled),
+        ],
+    )?
+    lb_exec_params(
+        path.clone(),
+        "INSERT INTO subagent_attempts(attempt_id,child_id,state) VALUES(?,?,?)",
+        [
+            bsqlite.OwnedVal.text(attempt),
+            bsqlite.OwnedVal.text(child),
+            bsqlite.OwnedVal.text(state),
+        ],
+    )?
+}
+
+test "leader background tick interrupts a stopped parent candidate and preserves a lost claim" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live,
+        std.sys.SystemProcess, std.sys.Random.Live, std.os.Libc,
+    } {
+        let dir = std.test.TempDir.with_prefix("leader-bg-tick")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.path.join(dir.path(), "repo")
+        lb_repo(root.clone())?
+        let root = std.path.resolve(root) ?? root
+        let base = lb_git_text(root.clone(), ["rev-parse", "HEAD"])
+        let data = std.path.join(dir.path(), "data")
+        std.sys.Fs.make_dir_all(data.clone())?
+        let data = std.path.resolve(data) ?? data
+        let path = std.path.join(data.clone(), "host.sqlite3")
+        lb_seed(path.clone(), root, base, "failed".clone())?
+        lb_seed_journal(path.clone(), LB_CHILD.clone(), LB_ATTEMPT.clone(), "admitted".clone(), 0i64)?
+
+        std.sys.Env.Test.set("SAKTI_BLOOD_VIBE_BIN", "/nonexistent/vibe".clone())
+        defer std.sys.Env.Test.unset("SAKTI_BLOOD_VIBE_BIN")
+        std.sys.Env.Test.set("SAKTI_BLOOD_VIBE_CWD", dir.path().clone())
+        defer std.sys.Env.Test.unset("SAKTI_BLOOD_VIBE_CWD")
+        std.sys.Env.Test.set("SAKTI_BLOOD_CODEMODE_HELPER", "/nonexistent/helper".clone())
+        defer std.sys.Env.Test.unset("SAKTI_BLOOD_CODEMODE_HELPER")
+        std.sys.Env.Test.set("SAKTI_BLOOD_DATA_DIR", data.clone())
+        defer std.sys.Env.Test.unset("SAKTI_BLOOD_DATA_DIR")
+
+        let ticked = leader_background_tick(path.clone())
+        assert ticked == 1
+        assert lb_text(
+            path.clone(),
+            "SELECT status FROM subagent_runs WHERE id=?",
+            [bsqlite.OwnedVal.text(LB_CHILD)],
+        )? == .Some("interrupted")
+        assert lb_text(
+            path.clone(),
+            "SELECT state FROM subagent_attempts WHERE attempt_id=?",
+            [bsqlite.OwnedVal.text(LB_ATTEMPT)],
+        )? == .Some("cancelled")
+        assert lb_int(
+            path.clone(),
+            "SELECT cancelled FROM subagent_assignments WHERE child_id=?",
+            [bsqlite.OwnedVal.text(LB_CHILD)],
+        )? == 1i64
+
+        // An executing attempt owned by another executor must not be settled
+        // after this executor loses the claim.
+        lb_seed_journal(
+            path.clone(), LB_CHILD_OLD_CLAIM.clone(), LB_ATTEMPT_OLD_CLAIM.clone(),
+            "executing".clone(), 0i64,
+        )?
+        let lost = host_blood.toolkits.subagents.BackgroundCandidate {
+            parent: host_blood.toolkits.subagents.Parent {
+                scope: .Specify,
+                conversation_id: LB_CONVERSATION.clone(),
+                turn_id: LB_TURN.clone(),
+                ordinal: .None,
+            },
+            child_id: LB_CHILD_OLD_CLAIM.clone(),
+            attempt_id: LB_ATTEMPT_OLD_CLAIM.clone(),
+            parent_stamp: "parent-stamp".clone(),
+            policy_stamp: "policy-stamp".clone(),
+            assignment_stamp: "assignment-stamp".clone(),
+            selection_json: "{}".clone(),
+            mounts_json: "[]".clone(),
+            arguments_json: "{\"preset\":\"explore\",\"task\":\"Explore\",\"background\":true}".clone(),
+            started_ms: 10u64,
+        }
+        assert leader_interrupt_candidate(path.clone(), lost) == 0
+        assert lb_text(
+            path.clone(),
+            "SELECT status FROM subagent_runs WHERE id=?",
+            [bsqlite.OwnedVal.text(LB_CHILD_OLD_CLAIM)],
+        )? == .Some("running")
+        assert lb_text(
+            path.clone(),
+            "SELECT state FROM subagent_attempts WHERE attempt_id=?",
+            [bsqlite.OwnedVal.text(LB_ATTEMPT_OLD_CLAIM)],
+        )? == .Some("executing")
+        assert lb_int(
+            path.clone(),
+            "SELECT cancelled FROM subagent_assignments WHERE child_id=?",
+            [bsqlite.OwnedVal.text(LB_CHILD_OLD_CLAIM)],
+        )? == 0i64
+
+        // Graceful shutdown fences only the Leader scope.
+        lb_exec_params(
+            path.clone(),
+            "INSERT INTO subagent_runs(id,parent_scope,parent_id,parent_ordinal,preset,arguments,title,task,status,started_ms)
+             VALUES('plan-child','plan','plan-turn',NULL,'explore',
+                    '{\"preset\":\"explore\",\"task\":\"Explore\",\"background\":true}',
+                    'Explore','Explore','running',10)",
+            [],
+        )?
+        interrupt_leader_background(path.clone(), 999u64) catch { _ => assert false }
+        assert lb_text(
+            path.clone(),
+            "SELECT status FROM subagent_runs WHERE id=?",
+            [bsqlite.OwnedVal.text(LB_CHILD_OLD_CLAIM)],
+        )? == .Some("interrupted")
+        assert lb_int(
+            path.clone(),
+            "SELECT ended_ms FROM subagent_runs WHERE id=?",
+            [bsqlite.OwnedVal.text(LB_CHILD_OLD_CLAIM)],
+        )? == 999i64
+        assert lb_text(
+            path.clone(),
+            "SELECT status FROM subagent_runs WHERE id=?",
+            [bsqlite.OwnedVal.text("plan-child")],
+        )? == .Some("running")
+    }
+}

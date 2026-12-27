@@ -69,6 +69,15 @@ priv const JOURNAL_RECOVER_SQL: str =
          WHERE a.cancelled=0 AND t.state='admitted' AND r.parent_scope='plan'
            AND r.preset='explore' AND json_extract(r.arguments,'$.background')=1
            AND p.status='completed'
+     )
+     AND id NOT IN (
+         SELECT a.child_id FROM subagent_assignments a
+         JOIN subagent_attempts t ON t.attempt_id=a.current_attempt AND t.child_id=a.child_id
+         JOIN subagent_runs r ON r.id=a.child_id
+         JOIN specify_turns l ON l.turn_id=r.parent_id
+         WHERE a.cancelled=0 AND t.state='admitted' AND r.parent_scope='specify'
+           AND r.preset='explore' AND json_extract(r.arguments,'$.background')=1
+           AND l.state='completed' AND l.cancel_requested=0
      )"
 
 /// Fence running Captain background providers during graceful shutdown.

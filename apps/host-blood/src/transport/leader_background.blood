@@ -1,0 +1,717 @@
+namespace host_blood
+
+/// A Leader child keeps its parent only while the recorded turn and delivery
+/// authority match, including after normal settlement of the parent turn.
+priv const LEADER_CHILD_PARENT_SQL: str =
+    "SELECT json_array(t.turn_id,t.mission_id,a.conversation_id,t.selection,
+            t.revision_at_submit,g.spec_revision,g.approved_revision,g.build_id,
+            s.phase,s.version,s.review_id,coalesce(s.resume_required,0),s.blocker,p.mode)
+     FROM specify_turns t JOIN mission_approvals a USING(mission_id)
+     LEFT JOIN mission_delivery_gate g USING(mission_id)
+     LEFT JOIN lifecycle_state s ON s.build_id=g.build_id
+     LEFT JOIN mission_permission_modes p USING(mission_id)
+     WHERE t.turn_id=?1 AND t.selection=?2 AND t.cancel_requested=0
+       AND (t.state='running' OR (?3 AND t.state='completed'))"
+
+priv fn leader_child_parent_material(
+    path: str, turn: str, selection_json: str, allow_completed: bool,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { host_blood.toolkits.subagents.DispatchError } {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail .JournalUnavailable
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(LEADER_CHILD_PARENT_SQL, [
+        bsqlite.OwnedVal.text(turn),
+        bsqlite.OwnedVal.text(selection_json),
+        bsqlite.OwnedVal.Int(if allow_completed { 1i64 } else { 0i64 }),
+    ]) ?? fail .JournalUnavailable
+    if rows.is_empty() { return .None }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { fail .JournalUnavailable }
+    let material = cell.as_str() ?? fail .JournalUnavailable
+    .Some(material.clone())
+}
+
+/// One Host-selected Project pin plus the registered checkout identity that
+/// can answer pinned reads for it.
+pub struct LeaderBackgroundGrant {
+    pub grant: host_blood.toolkits.subagents.ParentGrant,
+    pub pins: Vec<host_blood.plan.EvidencePin>,
+}
+
+/// Dispatch subagents from the current Leader turn. Other tool names keep
+/// using the role dispatcher installed below this layer.
+pub layer LeaderSubagentTools(
+    path: str, mission: str, turn: str, program: str, cwd: str, helper: str,
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
+} {
+    fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall)
+        -> host_blood.toolkits.codemode.ToolReply {
+        if call.name != "subagent.run" {
+            return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+        }
+        if scope.mission_id != mission || scope.attempt_id != turn {
+            return leader_child_denied("stale_leader_turn")
+        }
+        let .Some(spec) = host_blood.toolkits.subagents.parse_child_spec(call.args_json.clone()) else {
+            return leader_child_denied("invalid_child_arguments")
+        }
+        let resolved = leader_parent_grant(path.clone(), mission.clone(), turn.clone()) catch {
+            error => return leader_child_denied(host_blood.toolkits.subagents.error_code(error)),
+        }
+        let selected: Vec<host_blood.plan.EvidencePin> = []
+        if spec.preset == "explore" {
+            for pin in resolved.pins.view_of() {
+                let keep = match spec.projects.clone() {
+                    .None => true,
+                    .Some(ids) => ids.contains(pin.project_id.clone()),
+                }
+                if keep { selected.push(pin.clone()) }
+            }
+        }
+        let stamp = resolved.grant.parent_stamp.clone()
+        let reply = provide {
+            host_blood.agents.Vibe(program, ["acp"], cwd),
+            LeaderParentAuthority(path.clone(), turn.clone(), stamp.clone(), false),
+            LeaderChildCancellation(path.clone(), resolved.grant.parent.clone(), stamp),
+            PlanChildTools(selected),
+            host_blood.toolkits.subagents.SubagentJournal.Blood,
+            ExploreWebFetchRuntime(helper, path.clone()),
+            host_blood.agents.Granted,
+        } {
+            host_blood.toolkits.subagents.dispatch(path, resolved.grant, call.args_json, host_blood.plan.now_ms()) catch {
+                error => return leader_child_denied(host_blood.toolkits.subagents.error_code(error)),
+            }
+        }
+        match reply {
+            .Replay { result_json } | .Completed { result_json } =>
+                host_blood.toolkits.codemode.ToolReply { ok: true, result_json },
+            .Background { receipt_json, .. } =>
+                host_blood.toolkits.codemode.ToolReply { ok: true, result_json: receipt_json },
+        }
+    }
+}
+
+priv layer LeaderChildCancellation(
+    path: str, parent: host_blood.toolkits.subagents.Parent, stamp: str,
+): host_blood.toolkits.codemode.Cancellation needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+        !leader_parent_matches(path.clone(), parent.turn_id.clone(), parent.clone(), stamp.clone(), false)
+    }
+}
+
+priv fn leader_child_denied(code: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply {
+        ok: false, result_json: "{\"code\":${std.json.encode(code)}}",
+    }
+}
+
+@derive(std.Json)
+priv struct LeaderMemberProject {
+    pub project_id: str = "",
+    pub name: str = "",
+    pub base_branch: str = "",
+    pub base_commit: str = "",
+}
+
+priv struct LeaderParentRow {
+    pub mission_id: str,
+    pub conversation_id: str,
+    pub selection_json: str,
+    pub build_id: str,
+    pub phase: str,
+    pub state: str,
+    pub cancel_requested: i64,
+}
+
+priv struct LeaderProjects {
+    pub pins: Vec<host_blood.plan.EvidencePin>,
+    pub others: Vec<str>,
+}
+
+priv fn leader_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+priv fn leader_i64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<i64> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    cell.as_i64()
+}
+
+priv fn leader_data_dir(path: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") {
+        .Some(value) => if value.trim().is_empty() { .None } else { .Some(value) },
+        .None => match try std.path.parent(path.clone()) {
+            .Ok(parent) => if parent.trim().is_empty() { .None } else { .Some(parent) },
+            .Err(_) => .None,
+        },
+    }
+}
+
+priv fn leader_parent_row(
+    path: str, turn_id: str,
+) -> Option<LeaderParentRow> needs { std.sys.Fs, std.sys.Clock } fails { host_blood.toolkits.subagents.DispatchError } {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail .JournalUnavailable
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT t.mission_id,a.conversation_id,t.selection,coalesce(g.build_id,''),
+                coalesce(s.phase,''),t.state,coalesce(t.cancel_requested,0)
+         FROM specify_turns t JOIN mission_approvals a USING(mission_id)
+         LEFT JOIN mission_delivery_gate g ON g.mission_id=t.mission_id
+         LEFT JOIN lifecycle_state s ON s.build_id=g.build_id
+         WHERE t.turn_id=?1 LIMIT 1",
+        [bsqlite.OwnedVal.text(turn_id)],
+    ) ?? fail .JournalUnavailable
+    if rows.is_empty() { return .None }
+    .Some(LeaderParentRow {
+        mission_id: leader_text(rows, 0u64, 0u64) ?? fail .JournalUnavailable,
+        conversation_id: leader_text(rows, 0u64, 1u64) ?? fail .JournalUnavailable,
+        selection_json: leader_text(rows, 0u64, 2u64) ?? fail .JournalUnavailable,
+        build_id: leader_text(rows, 0u64, 3u64) ?? fail .JournalUnavailable,
+        phase: leader_text(rows, 0u64, 4u64) ?? fail .JournalUnavailable,
+        state: leader_text(rows, 0u64, 5u64) ?? fail .JournalUnavailable,
+        cancel_requested: leader_i64(rows, 0u64, 6u64) ?? fail .JournalUnavailable,
+    })
+}
+
+/// The saved Mission Project pins are the only Project authority. A pin whose
+/// registered checkout or commit can no longer be read is not a mount.
+priv fn leader_projects(
+    path: str, mission_id: str, build_id: str,
+) -> LeaderProjects needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+} fails { host_blood.toolkits.subagents.DispatchError } {
+    let db = host_blood.missions.integration.open_delivery(path, false) ?? fail .JournalUnavailable
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT m.project_id,m.project_json,p.name,p.root_path,p.common_dir
+         FROM mission_members m JOIN projects p ON p.project_id=m.project_id
+         WHERE m.mission_id=? ORDER BY m.ordinal",
+        [bsqlite.OwnedVal.text(mission_id)],
+    ) ?? fail .JournalUnavailable
+    if rows.is_empty() || rows.len() > 8u64 { fail .ParentRevalidationFailed }
+    let pins: Vec<host_blood.plan.EvidencePin> = []
+    let seen = Set.new<str>()
+    for index in 0..rows.len() {
+        let project_id = leader_text(rows, index, 0u64) ?? fail .ParentRevalidationFailed
+        let raw = leader_text(rows, index, 1u64) ?? fail .ParentRevalidationFailed
+        let project_name = leader_text(rows, index, 2u64) ?? fail .ParentRevalidationFailed
+        let root = leader_text(rows, index, 3u64) ?? fail .ParentRevalidationFailed
+        let common = leader_text(rows, index, 4u64) ?? fail .ParentRevalidationFailed
+        if !host_blood.missions.specify.valid_uuid(project_id.clone())
+            || !seen.insert(project_id.clone()) {
+            fail .ParentRevalidationFailed
+        }
+        let saved = std.json.decode<LeaderMemberProject>(raw) ?? fail .ParentRevalidationFailed
+        if !saved.project_id.is_empty() && saved.project_id != project_id {
+            fail .ParentRevalidationFailed
+        }
+        let commit = if saved.base_commit.is_empty() && !build_id.is_empty() {
+            let build_pin = db.query_params(
+                "SELECT json_extract(p.value,'$.base_commit')
+                 FROM blood_multi_builds b,json_each(b.graph_json,'$.projects') p
+                 WHERE b.build_id=? AND b.mission_id=? AND json_extract(p.value,'$.project_id')=?",
+                [bsqlite.OwnedVal.text(build_id.clone()), bsqlite.OwnedVal.text(mission_id.clone()),
+                 bsqlite.OwnedVal.text(project_id.clone())],
+            ) ?? fail .JournalUnavailable
+            leader_text(build_pin, 0u64, 0u64) ?? fail .ParentRevalidationFailed
+        } else {
+            saved.base_commit.clone()
+        }
+        if !host_blood.missions.specify.valid_reference_commit(commit.clone()) {
+            fail .ParentRevalidationFailed
+        }
+        let name = if saved.name.trim().is_empty() { project_name } else { saved.name.clone() }
+        let pin = host_blood.plan.EvidencePin {
+            project_id: project_id.clone(),
+            name: name,
+            root: root,
+            common_dir: common,
+            commit,
+        }
+        if !host_blood.plan.evidence_pin_is_available(pin.clone()) {
+            fail .ParentRevalidationFailed
+        }
+        pins.push(pin)
+    }
+    let others: Vec<str> = []
+    let roots = db.query_params(
+        "SELECT root_path FROM projects ORDER BY project_id",
+        [],
+    ) ?? fail .JournalUnavailable
+    for index in 0..roots.len() {
+        let root = leader_text(roots, index, 0u64) ?? fail .JournalUnavailable
+        others.push(root)
+    }
+    LeaderProjects { pins: pins, others: others }
+}
+
+priv fn leader_role(build_id: str, phase: str) -> Option<host_blood.toolkits.subagents.ParentRole> {
+    if build_id.trim().is_empty() {
+        return .Some(.LeaderSpecify)
+    }
+    match phase {
+        "specify" => .Some(.LeaderSpecify),
+        "" | "build" | "verify" | "in_review" => .Some(.LeaderBuild),
+        _ => .None,
+    }
+}
+
+priv fn leader_grant_from_row(
+    path: str,
+    row: LeaderParentRow,
+    turn_id: str,
+    candidate: Option<host_blood.toolkits.subagents.BackgroundCandidate>,
+    allow_completed: bool,
+) -> LeaderBackgroundGrant needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} fails { host_blood.toolkits.subagents.DispatchError } {
+    if row.cancel_requested != 0i64 {
+        fail .ParentStopped
+    }
+    if row.state == "failed" || row.state == "interrupted" || row.state == "cancelled" {
+        fail .ParentStopped
+    }
+    if row.state != "running" && row.state != "completed" {
+        fail .ParentRevalidationFailed
+    }
+    if row.state == "completed" && !allow_completed {
+        fail .ParentStopped
+    }
+    match candidate.clone() {
+        .Some(value) => {
+            if !(value.parent.scope is .Specify) {
+                fail .ParentScopeMismatch
+            }
+            if value.parent.turn_id != turn_id
+                || value.parent.conversation_id != row.conversation_id {
+                fail .ParentRevalidationFailed
+            }
+            if value.parent_stamp.trim().is_empty() {
+                fail .ParentRevalidationFailed
+            }
+        },
+        .None => (),
+    }
+    let material_result = try {
+        leader_child_parent_material(
+            path.clone(), turn_id.clone(), row.selection_json.clone(), allow_completed,
+        )?
+    }
+    let material = match material_result {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => fail .ParentRevalidationFailed,
+        .Err(error) => fail error,
+    }
+    let stamp = host_blood.missions.specify.reference_digest(material)
+    match candidate.clone() {
+        .Some(value) => if value.parent_stamp != stamp {
+            fail .ParentRevalidationFailed
+        },
+        .None => (),
+    }
+    let .Some(role) = leader_role(row.build_id.clone(), row.phase.clone()) else {
+        fail .ParentScopeMismatch
+    }
+    let selection = std.json.decode<host_blood.agents.Selection>(row.selection_json.clone())
+        ?? fail .ParentRevalidationFailed
+    let resolved = leader_projects(path.clone(), row.mission_id.clone(), row.build_id.clone())?
+    let projects: Vec<host_blood.toolkits.subagents.ParentProject> = []
+    for pin in resolved.pins.view_of() {
+        projects.push(host_blood.toolkits.subagents.ParentProject {
+            project_id: pin.project_id.clone(),
+            worktree_root: pin.root.clone(),
+            pinned_commit: .Some(pin.commit.clone()),
+        })
+    }
+    let parent = match candidate {
+        .Some(value) => host_blood.toolkits.subagents.Parent {
+            scope: .Specify,
+            conversation_id: value.parent.conversation_id.clone(),
+            turn_id: turn_id.clone(),
+            ordinal: value.parent.ordinal,
+        },
+        .None => host_blood.toolkits.subagents.Parent {
+            scope: .Specify,
+            conversation_id: row.conversation_id.clone(),
+            turn_id: turn_id.clone(),
+            ordinal: .None,
+        },
+    }
+    LeaderBackgroundGrant {
+        grant: host_blood.toolkits.subagents.ParentGrant {
+            parent: parent,
+            role: role,
+            selection: selection,
+            projects: projects,
+            other_registered_roots: resolved.others.clone(),
+            allowed_external_roots: .Some([]),
+            host_data_dir: leader_data_dir(path.clone()),
+            home_dir: std.sys.Env.var("HOME"),
+            parent_stamp: stamp,
+        },
+        pins: resolved.pins,
+    }
+}
+
+/// Build the live Leader grant for one Specify turn. This is the admission
+/// builder: a completed, failed or cancelled turn cannot authorize new work.
+pub fn leader_parent_grant(
+    path: str, mission_id: str, turn_id: str,
+) -> LeaderBackgroundGrant needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} fails { host_blood.toolkits.subagents.DispatchError } {
+    if mission_id.trim().is_empty() || turn_id.trim().is_empty() {
+        fail .ParentRevalidationFailed
+    }
+    let .Some(row) = leader_parent_row(path.clone(), turn_id.clone())? else {
+        fail .ParentRevalidationFailed
+    }
+    if row.mission_id != mission_id {
+        fail .ParentRevalidationFailed
+    }
+    leader_grant_from_row(path, row, turn_id, .None, false)?
+}
+
+/// Revalidate one queued Leader background child. A normally completed Leader
+/// turn keeps its admitted child while the persisted stamp still matches.
+pub fn leader_background_grant(
+    path: str, candidate: host_blood.toolkits.subagents.BackgroundCandidate,
+) -> LeaderBackgroundGrant needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} fails { host_blood.toolkits.subagents.DispatchError } {
+    if !(candidate.parent.scope is .Specify) {
+        fail .ParentScopeMismatch
+    }
+    let .Some(row) = leader_parent_row(path.clone(), candidate.parent.turn_id.clone())? else {
+        fail .ParentRevalidationFailed
+    }
+    leader_grant_from_row(path, row, candidate.parent.turn_id.clone(), .Some(candidate.clone()), true)?
+}
+
+/// The Host authority for one Leader turn's subagent dispatch or background
+/// execution. `allow_completed` is false at the live admission seam and true
+/// only when restoring already admitted background work.
+pub layer LeaderParentAuthority(
+    path: str,
+    turn_id: str,
+    parent_stamp: str,
+    allow_completed: bool,
+): host_blood.toolkits.subagents.SubagentHost needs {
+    host_blood.agents.Adapter,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+} {
+    fn parent_current(
+        parent: host_blood.toolkits.subagents.Parent, stamp: str,
+    ) -> bool {
+        if !(parent.scope is .Specify) || parent.turn_id != turn_id || stamp != parent_stamp {
+            return false
+        }
+        leader_parent_matches(path.clone(), turn_id.clone(), parent, parent_stamp.clone(), allow_completed)
+    }
+
+    fn parent_stopped(parent: host_blood.toolkits.subagents.Parent) -> bool {
+        parent.turn_id != turn_id
+            || !leader_parent_matches(path.clone(), turn_id.clone(), parent, parent_stamp.clone(), allow_completed)
+    }
+
+    fn background_stopped(
+        parent: host_blood.toolkits.subagents.Parent, child_id: str, attempt_id: str,
+    ) -> bool {
+        if !(parent.scope is .Specify) || parent.turn_id != turn_id {
+            return true
+        }
+        !leader_background_live(
+            path.clone(), parent, parent_stamp.clone(), child_id, attempt_id,
+        )
+    }
+
+    fn explicit_selection(
+        provider: str, model: str,
+    ) -> host_blood.agents.Selection fails {
+        host_blood.toolkits.subagents.DispatchError,
+    } {
+        host_blood.agents.Adapter.resolve(host_blood.agents.Selection {
+            configuration: host_blood.agents.Configuration {
+                agent_id: provider.clone(),
+                model: .Some(model.clone()),
+                options: Map.new(),
+            },
+            profile_id: .None,
+        }) ?? fail .ProviderCatalogUnavailable
+    }
+
+    fn runtime_enabled(selection: host_blood.agents.Selection) -> bool {
+        (try host_blood.agents.Adapter.resolve(selection)).is_ok()
+    }
+}
+
+/// Fence one running Leader background attempt through its durable parent and
+/// current attempt identity.
+pub layer LeaderBackgroundCancellation(
+    path: str,
+    parent: host_blood.toolkits.subagents.Parent,
+    parent_stamp: str,
+    child: str,
+    attempt: str,
+): host_blood.toolkits.codemode.Cancellation needs {
+    host_blood.agents.Adapter,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+} {
+    fn requested(scope: host_blood.toolkits.codemode.RunScope) -> bool {
+        scope.mission_id != child || scope.attempt_id != attempt
+            || !leader_background_live(path.clone(), parent, parent_stamp.clone(), child.clone(), attempt.clone())
+    }
+}
+
+priv layer LeaderRestoreHost: host_blood.toolkits.subagents.SubagentHost needs {
+    host_blood.agents.Adapter,
+} {
+    fn parent_current(
+        _parent: host_blood.toolkits.subagents.Parent, _stamp: str,
+    ) -> bool {
+        true
+    }
+
+    fn parent_stopped(_parent: host_blood.toolkits.subagents.Parent) -> bool {
+        false
+    }
+
+    fn background_stopped(
+        _parent: host_blood.toolkits.subagents.Parent, _child_id: str, _attempt_id: str,
+    ) -> bool {
+        false
+    }
+
+    fn explicit_selection(
+        provider: str, model: str,
+    ) -> host_blood.agents.Selection fails {
+        host_blood.toolkits.subagents.DispatchError,
+    } {
+        host_blood.agents.Adapter.resolve(host_blood.agents.Selection {
+            configuration: host_blood.agents.Configuration {
+                agent_id: provider.clone(),
+                model: .Some(model.clone()),
+                options: Map.new(),
+            },
+            profile_id: .None,
+        }) ?? fail .ProviderCatalogUnavailable
+    }
+
+    fn runtime_enabled(selection: host_blood.agents.Selection) -> bool {
+        (try host_blood.agents.Adapter.resolve(selection)).is_ok()
+    }
+}
+
+priv fn leader_parent_matches(
+    path: str,
+    turn_id: str,
+    parent: host_blood.toolkits.subagents.Parent,
+    parent_stamp: str,
+    allow_completed: bool,
+) -> bool needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    let found = leader_parent_row(path.clone(), turn_id.clone()) catch { _ => return false }
+    let .Some(row) = found else { return false }
+    let resolved = leader_grant_from_row(
+        path, row, turn_id, .None, allow_completed,
+    ) catch { _ => return false }
+    resolved.grant.parent_stamp == parent_stamp
+        && resolved.grant.parent.conversation_id == parent.conversation_id
+}
+
+priv fn leader_candidate_by_attempt(
+    path: str,
+    parent: host_blood.toolkits.subagents.Parent,
+    child: str,
+    attempt: str,
+) -> Option<host_blood.toolkits.subagents.BackgroundCandidate> needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { host_blood.toolkits.subagents.JournalError } {
+    let db = host_blood.missions.integration.open_delivery(path, false) catch {
+        _ => fail .Unavailable,
+    }
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT r.parent_scope,r.parent_id,r.parent_ordinal,a.parent_conversation,
+                r.id,a.current_attempt,a.parent_stamp,a.policy_stamp,a.assignment_stamp,
+                a.selection_json,a.mounts,r.arguments,r.started_ms
+         FROM subagent_runs r
+         JOIN subagent_assignments a ON a.child_id=r.id
+         JOIN subagent_attempts t ON t.attempt_id=a.current_attempt AND t.child_id=r.id
+         WHERE r.id=?1 AND a.current_attempt=?2 AND r.parent_scope='specify'
+           AND r.parent_id=?3 AND a.parent_conversation=?4
+           AND a.cancelled=0 AND r.status='running' AND t.state='executing'
+           AND json_extract(r.arguments,'$.background')=1
+         LIMIT 1",
+        [
+            bsqlite.OwnedVal.text(child),
+            bsqlite.OwnedVal.text(attempt),
+            bsqlite.OwnedVal.text(parent.turn_id),
+            bsqlite.OwnedVal.text(parent.conversation_id),
+        ],
+    ) catch { _ => fail .Unavailable }
+    if rows.is_empty() { return .None }
+    let scope = match leader_text(rows, 0u64, 0u64) ?? fail .Unavailable {
+        "plan" => host_blood.toolkits.codemode.OverflowScope.Plan,
+        "specify" => host_blood.toolkits.codemode.OverflowScope.Specify,
+        _ => fail .Unavailable,
+    }
+    let ordinal: Option<u64> = match leader_i64(rows, 0u64, 2u64) {
+        .None => .None,
+        .Some(value) => {
+            if value < 0i64 { fail .Unavailable }
+            .Some(value.to_u64())
+        },
+    }
+    let started = leader_i64(rows, 0u64, 12u64) ?? fail .Unavailable
+    if started < 0i64 { fail .Unavailable }
+    .Some(host_blood.toolkits.subagents.BackgroundCandidate {
+        parent: host_blood.toolkits.subagents.Parent {
+            scope: scope,
+            ordinal: ordinal,
+            turn_id: leader_text(rows, 0u64, 1u64) ?? fail .Unavailable,
+            conversation_id: leader_text(rows, 0u64, 3u64) ?? fail .Unavailable,
+        },
+        child_id: leader_text(rows, 0u64, 4u64) ?? fail .Unavailable,
+        attempt_id: leader_text(rows, 0u64, 5u64) ?? fail .Unavailable,
+        parent_stamp: leader_text(rows, 0u64, 6u64) ?? fail .Unavailable,
+        policy_stamp: leader_text(rows, 0u64, 7u64) ?? fail .Unavailable,
+        assignment_stamp: leader_text(rows, 0u64, 8u64) ?? fail .Unavailable,
+        selection_json: leader_text(rows, 0u64, 9u64) ?? fail .Unavailable,
+        mounts_json: leader_text(rows, 0u64, 10u64) ?? fail .Unavailable,
+        arguments_json: leader_text(rows, 0u64, 11u64) ?? fail .Unavailable,
+        started_ms: started.to_u64(),
+    })
+}
+
+priv fn leader_background_live(
+    path: str,
+    parent: host_blood.toolkits.subagents.Parent,
+    parent_stamp: str,
+    child: str,
+    attempt: str,
+) -> bool needs {
+    host_blood.agents.Adapter,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+} {
+    if !(parent.scope is .Specify) || parent_stamp.trim().is_empty() {
+        return false
+    }
+    let found = leader_candidate_by_attempt(
+        path.clone(), parent, child, attempt,
+    ) catch { _ => return false }
+    let .Some(candidate) = found else { return false }
+    if candidate.parent_stamp != parent_stamp {
+        return false
+    }
+    let resolved = leader_background_grant(path.clone(), candidate.clone()) catch {
+        _ => return false,
+    }
+    let restored = try {
+        provide { LeaderRestoreHost } {
+            host_blood.toolkits.subagents.restore_background_job(
+                path.clone(), candidate, resolved.grant,
+            )?
+        }
+    } catch { _ => return false }
+    let _ = restored
+    true
+}
+
+priv fn leader_interrupt_candidate(
+    path: str,
+    candidate: host_blood.toolkits.subagents.BackgroundCandidate,
+) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+    let claimed = host_blood.toolkits.subagents.claim_child(
+        path, candidate.parent, candidate.child_id, candidate.attempt_id,
+    ) ?? return -1
+    if !claimed { return 0 }
+    let _ = host_blood.toolkits.subagents.settle_child(
+        path, candidate.parent, candidate.child_id, candidate.attempt_id, "interrupted", "",
+    ) ?? return -1
+    1
+}
+
+/// Fence running Specify-scope background Explore work during graceful
+/// shutdown, matching `interrupt_plan_background` for the Leader scope.
+pub fn interrupt_leader_background(
+    path: str, ended_ms: u64,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails {
+    host_blood.toolkits.subagents.JournalError,
+} {
+    if ended_ms > 9_223_372_036_854_775_807u64 { fail .InvalidRequest }
+    let db = host_blood.missions.integration.open_delivery(path, true) catch {
+        _ => fail .Unavailable,
+    }
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "UPDATE subagent_runs SET status='interrupted', ended_ms=MAX(started_ms, ?)
+         WHERE status='running' AND parent_scope='specify' AND preset='explore'
+           AND json_extract(arguments,'$.background')=1",
+        [bsqlite.OwnedVal.Int(ended_ms.to_i64())],
+    ) catch { _ => fail .Unavailable }
+}
+
+/// Schedule one admitted Leader background Explore child through the normal
+/// subagent journal. A stale grant or changed pin interrupts the candidate;
+/// a lost claim is never settled by this executor.
+pub fn leader_background_tick(path: str) -> i32 needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
+} {
+    let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? return 0
+    let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? return 0
+    let helper = std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER") ?? return 0
+    let next = host_blood.toolkits.subagents.background_candidate_for(path, .Some("specify"))
+        ?? return -1
+    let .Some(candidate) = next else { return 0 }
+    provide {
+        host_blood.projects.GitCheckoutResolver,
+        host_blood.agents.Vibe(program, ["acp"], cwd),
+        LeaderParentAuthority(
+            path.clone(), candidate.parent.turn_id.clone(), candidate.parent_stamp.clone(), true,
+        ),
+    } {
+        let resolved = leader_background_grant(path, candidate.clone()) catch {
+            host_blood.toolkits.subagents.DispatchError.JournalUnavailable => return -1,
+            _ => return leader_interrupt_candidate(path, candidate),
+        }
+        let job = host_blood.toolkits.subagents.restore_background_job(
+            path, candidate.clone(), resolved.grant,
+        ) catch {
+            _ => return leader_interrupt_candidate(path, candidate),
+        }
+        let selected: Vec<host_blood.plan.EvidencePin> = []
+        for pin in resolved.pins.view_of() {
+            for mount in job.prepared.grant.mounts.view_of() {
+                if mount.project_id == pin.project_id { selected.push(pin.clone()) }
+            }
+        }
+        provide {
+            LeaderBackgroundCancellation(
+                path, candidate.parent, candidate.parent_stamp,
+                candidate.child_id, candidate.attempt_id,
+            ),
+            PlanChildTools(selected),
+            host_blood.toolkits.subagents.SubagentJournal.Blood,
+            ExploreWebFetchRuntime(helper, path),
+            host_blood.agents.Granted,
+        } {
+            let _ = host_blood.toolkits.subagents.run_background(job) ?? return -1
+            1
+        }
+    }
+}

@@ -1,0 +1,669 @@
+namespace host_blood
+
+// Focused verification for the workspace recovery request journal. The fake
+// role service uses its own writer transaction and the shared result helper,
+// so partial completion, replay, mismatch and malformed row cases exercise the
+// same durable contract the production role layers will bind.
+
+priv const WRW_REQ: str = "00000000-0000-4000-8000-000000000001"
+priv const WRW_REQ_2: str = "00000000-0000-4000-8000-000000000009"
+priv const WRW_M_A: str = "00000000-0000-4000-8000-000000000002"
+priv const WRW_M_B: str = "00000000-0000-4000-8000-000000000003"
+priv const WRW_M_C: str = "00000000-0000-4000-8000-000000000004"
+priv const WRW_M_D: str = "00000000-0000-4000-8000-000000000005"
+priv const WRW_A_A: str = "00000000-0000-4000-8000-000000000012"
+priv const WRW_A_B: str = "00000000-0000-4000-8000-000000000013"
+priv const WRW_A_C: str = "00000000-0000-4000-8000-000000000014"
+priv const WRW_A_D: str = "00000000-0000-4000-8000-000000000015"
+priv const WRW_UPPER: str = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
+
+priv const WRW_SCHEMA: str = """
+CREATE TABLE workspace_recovery_requests (
+    request_id TEXT PRIMARY KEY, targets TEXT NOT NULL
+) STRICT;
+CREATE TABLE workspace_recovery_results (
+    request_id TEXT NOT NULL REFERENCES workspace_recovery_requests(request_id),
+    mission_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK(outcome IN ('resumed','stale','blocked')), reason TEXT,
+    PRIMARY KEY(request_id,mission_id)
+) STRICT;
+CREATE TABLE test_role_state (
+    mission_id TEXT PRIMARY KEY, state TEXT NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX workspace_recovery_claim
+    ON workspace_recovery_results(mission_id,attempt_id) WHERE outcome='resumed';
+CREATE TRIGGER workspace_recovery_exact_result
+BEFORE INSERT ON workspace_recovery_results
+WHEN NOT EXISTS (
+    SELECT 1 FROM workspace_recovery_requests q, json_each(q.targets) j
+    WHERE q.request_id=NEW.request_id
+      AND json_extract(j.value,'$.mission_id')=NEW.mission_id
+      AND json_extract(j.value,'$.attempt_id')=NEW.attempt_id
+      AND json_extract(j.value,'$.scope') IN ('onboarding','captain','leader','worker','verify','subagent','assessment')
+)
+OR (NEW.outcome='resumed' AND NEW.reason IS NOT NULL)
+OR (NEW.outcome IN ('blocked','stale') AND (NEW.reason IS NULL OR length(trim(NEW.reason))=0))
+BEGIN
+    SELECT RAISE(ABORT,'invalid workspace recovery result');
+END;
+"""
+
+@derive(std.Json)
+priv struct WrwMessage {
+    pub message: str,
+}
+
+@derive(std.Json)
+priv struct WrwErrorReply {
+    pub status: u16,
+    pub body: WrwMessage,
+}
+
+@derive(std.Json)
+priv struct WrwReceiptBody {
+    pub request_id: str,
+    pub results: Vec<WorkspaceRecoveryResult>,
+}
+
+@derive(std.Json)
+priv struct WrwReceiptReply {
+    pub status: u16,
+    pub body: WrwReceiptBody,
+}
+
+@derive(std.Json)
+priv struct WrwListReply {
+    pub status: u16,
+    pub body: WorkspaceRecoveryList,
+}
+
+priv struct WrwState {
+    pub calls: Vec<str>,
+    pub mode: str,
+    pub fail_mission: Option<str>,
+    pub onboarding_rows: Vec<str>,
+    pub subagent_rows: Vec<str>,
+    pub list_fail_scope: Option<str>,
+}
+
+priv fn wrw_state(mode: str) -> std.sync.Shared<std.sync.Mutex<WrwState>> {
+    std.sync.Shared.new_mutex(WrwState {
+        calls: [],
+        mode: mode.clone(),
+        fail_mission: .None,
+        onboarding_rows: [],
+        subagent_rows: [],
+        list_fail_scope: .None,
+    })
+}
+
+priv fn wrw_set_mode(
+    cell: view std.sync.Shared<std.sync.Mutex<WrwState>>, mode: str,
+) {
+    std.sync.Shared.with_mutex(cell) { mut state => state.mode = mode.clone() }
+}
+
+priv fn wrw_set_fail(
+    cell: view std.sync.Shared<std.sync.Mutex<WrwState>>, mission: Option<str>,
+) {
+    std.sync.Shared.with_mutex(cell) { mut state => state.fail_mission = mission.clone() }
+}
+
+priv fn wrw_set_rows(
+    cell: view std.sync.Shared<std.sync.Mutex<WrwState>>,
+    onboarding: Vec<str>, subagent: Vec<str>,
+) {
+    std.sync.Shared.with_mutex(cell) { mut state => {
+        state.onboarding_rows = onboarding.clone()
+        state.subagent_rows = subagent.clone()
+    }}
+}
+
+priv fn wrw_set_list_fail(
+    cell: view std.sync.Shared<std.sync.Mutex<WrwState>>, scope: Option<str>,
+) {
+    std.sync.Shared.with_mutex(cell) { mut state => state.list_fail_scope = scope.clone() }
+}
+
+priv fn wrw_calls(
+    cell: view std.sync.Shared<std.sync.Mutex<WrwState>>,
+) -> Vec<str> {
+    std.sync.Shared.with_mutex(cell) { state => state.calls.clone() }
+}
+
+priv fn wrw_clear_calls(
+    cell: view std.sync.Shared<std.sync.Mutex<WrwState>>,
+) {
+    std.sync.Shared.with_mutex(cell) { mut state => state.calls.clear() }
+}
+
+priv fn wrw_result(
+    target: WorkspaceRecoveryTarget, outcome: str, reason: Option<str>,
+) -> WorkspaceRecoveryResult {
+    WorkspaceRecoveryResult {
+        scope: target.scope.clone(),
+        mission_id: target.mission_id.clone(),
+        attempt_id: target.attempt_id.clone(),
+        outcome: outcome.clone(),
+        reason: reason.clone(),
+    }
+}
+
+priv fn wrw_resume_impl(
+    cell: view std.sync.Shared<std.sync.Mutex<WrwState>>,
+    path: str,
+    request_id: str,
+    target: WorkspaceRecoveryTarget,
+) -> WorkspaceRecoveryResult needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { WorkspaceRecoveryError } {
+    let mode = std.sync.Shared.with_mutex(cell) { mut state => {
+        state.calls.push(target.mission_id.clone())
+        state.mode.clone()
+    }}
+    let fail_mission = std.sync.Shared.with_mutex(cell) { state => state.fail_mission.clone() }
+    match fail_mission {
+        .Some(mission) => if mission == target.mission_id { fail .Store },
+        .None => (),
+    }
+    if mode == "fail" { fail .Store }
+    let result = if mode == "blocked" {
+        wrw_result(target.clone(), "blocked", .Some("Role blocked.".clone()))
+    } else if mode == "stale" {
+        wrw_result(target.clone(), "stale", .Some("Role stale.".clone()))
+    } else {
+        wrw_result(target.clone(), "resumed", .None)
+    }
+    if mode == "no_commit" { return result }
+    let db = bsqlite.Database.open_rw(path) catch {
+        _ => fail WorkspaceRecoveryError.Store,
+    }
+    defer bsqlite.Database.close(move db)
+    let committed = db.transaction_immediate(
+        |mut tx: bsqlite.Database| -> WorkspaceRecoveryResult {
+            if mode == "resumed" || mode == "wrong_result" {
+                let _ = tx.exec_params(
+                    "UPDATE test_role_state SET state='resumed' WHERE mission_id=?",
+                    [bsqlite.OwnedVal.text(target.mission_id.clone())],
+                ) catch { _ => fail WorkspaceRecoveryError.Store }
+            }
+            insert_workspace_recovery_result(
+                mut tx, request_id.clone(), target.clone(), result.clone(),
+            ) catch { _ => fail WorkspaceRecoveryError.Store }
+            result.clone()
+        },
+    ) catch { _ => fail .Store }
+    if mode == "wrong_result" {
+        return wrw_result(target, "stale", .Some("Different result.".clone()))
+    }
+    committed
+}
+
+priv layer WrwRoles(
+    cell: view std.sync.Shared<std.sync.Mutex<WrwState>>,
+): WorkspaceRecoveryRoles needs { std.sys.Fs, std.sys.Clock } {
+    fn list(scope: str) -> Vec<str> fails { WorkspaceRecoveryError } {
+        let fail_scope = std.sync.Shared.with_mutex(cell) { state => state.list_fail_scope.clone() }
+        match fail_scope {
+            .Some(value) => if value == scope { fail .Store },
+            .None => (),
+        }
+        if scope == "onboarding" {
+            return std.sync.Shared.with_mutex(cell) { state => state.onboarding_rows.clone() }
+        }
+        if scope == "subagent" {
+            return std.sync.Shared.with_mutex(cell) { state => state.subagent_rows.clone() }
+        }
+        []
+    }
+
+    fn resume(
+        path: str, request_id: str, target: WorkspaceRecoveryTarget,
+    ) -> WorkspaceRecoveryResult fails { WorkspaceRecoveryError } {
+        wrw_resume_impl(cell, path, request_id, target)?
+    }
+}
+
+priv fn wrw_exec(path: str, sql: str) needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn wrw_text(path: str, sql: str) -> Option<str> needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() { return .None }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
+    let .Some(text) = cell.as_str() else { return .None }
+    .Some(text.clone())
+}
+
+priv fn wrw_int(path: str, sql: str) -> i64 needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() { return -1i64 }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return -1i64 }
+    cell.as_i64() ?? -1i64
+}
+
+priv fn wrw_fixture(dir: std.test.TempDir) -> str needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { bsqlite.Error, std.sys.IoError } {
+    let path = dir.join("host.sqlite3")?
+    wrw_exec(path.clone(), WRW_SCHEMA)?
+    wrw_exec(path.clone(), "INSERT INTO test_role_state VALUES('${WRW_M_A}','interrupted')")?
+    wrw_exec(path.clone(), "INSERT INTO test_role_state VALUES('${WRW_M_B}','interrupted')")?
+    wrw_exec(path.clone(), "INSERT INTO test_role_state VALUES('${WRW_M_C}','interrupted')")?
+    wrw_exec(path.clone(), "INSERT INTO test_role_state VALUES('${WRW_M_D}','interrupted')")?
+    path
+}
+
+priv fn wrw_target(scope: str, mission: str, attempt: str) -> WorkspaceRecoveryTarget {
+    WorkspaceRecoveryTarget {
+        scope: scope.clone(),
+        mission_id: mission.clone(),
+        attempt_id: attempt.clone(),
+    }
+}
+
+priv fn wrw_submission(request_id: str, items: Vec<WorkspaceRecoveryTarget>) -> WorkspaceRecoverySubmission {
+    WorkspaceRecoverySubmission { request_id: request_id.clone(), items: items.clone() }
+}
+
+priv fn wrw_row(
+    scope: str, mission: str, attempt: str, title: str, state: str, reason: str,
+) -> str {
+    let reason_json = if reason.is_empty() { "null".clone() } else { std.json.encode(reason.clone()) }
+    "{\"scope\":${std.json.encode(scope)},\"mission_id\":\"${mission}\",\"attempt_id\":\"${attempt}\",\"title\":${std.json.encode(title)},\"state\":${std.json.encode(state)},\"reason\":${reason_json}}"
+}
+
+priv fn wrw_caught(failed: bool) -> bool {
+    failed
+}
+
+test "workspace recovery accepts strict canonical submissions only" {
+    let body = "{\"request_id\":\"${WRW_REQ}\",\"items\":[{\"scope\":\"worker\",\"mission_id\":\"${WRW_M_B}\",\"attempt_id\":\"${WRW_A_B}\"},{\"scope\":\"subagent\",\"mission_id\":\"${WRW_M_A}\",\"attempt_id\":\"${WRW_A_A}\"}]}"
+    let .Some(decoded) = decode_workspace_recovery_submission(body) else {
+        assert false
+        return
+    }
+    assert decoded.request_id == WRW_REQ
+    assert decoded.items.len() == 2u64
+    assert decoded.items[0u64].mission_id == WRW_M_A
+    assert decoded.items[0u64].scope == "subagent"
+    assert decoded.items[1u64].mission_id == WRW_M_B
+    assert decoded.items[1u64].scope == "worker"
+
+    for bad in [
+        "{\"request_id\":\"${WRW_REQ}\",\"items\":[]}",
+        "{\"request_id\":\"${WRW_UPPER}\",\"items\":[{\"scope\":\"subagent\",\"mission_id\":\"${WRW_M_A}\",\"attempt_id\":\"${WRW_A_A}\"}]}",
+        "{\"request_id\":\"00000000-0000-3000-8000-000000000001\",\"items\":[{\"scope\":\"subagent\",\"mission_id\":\"${WRW_M_A}\",\"attempt_id\":\"${WRW_A_A}\"}]}",
+        "{\"request_id\":\"${WRW_REQ}\",\"items\":[{\"scope\":\"unknown\",\"mission_id\":\"${WRW_M_A}\",\"attempt_id\":\"${WRW_A_A}\"}]}",
+        "{\"request_id\":\"${WRW_REQ}\",\"extra\":1,\"items\":[{\"scope\":\"subagent\",\"mission_id\":\"${WRW_M_A}\",\"attempt_id\":\"${WRW_A_A}\"}]}",
+        "{\"request_id\":\"${WRW_REQ}\",\"items\":[{\"scope\":\"subagent\",\"mission_id\":\"${WRW_M_A}\",\"attempt_id\":\"${WRW_A_A}\",\"extra\":1}]}",
+        "{\"request_id\":\"${WRW_REQ}\",\"items\":[{\"scope\":\"subagent\",\"mission_id\":\"${WRW_M_A}\",\"attempt_id\":\"${WRW_A_A}\"},{\"scope\":\"worker\",\"mission_id\":\"${WRW_M_A}\",\"attempt_id\":\"${WRW_A_B}\"}]}",
+        "{\"request_id\":\"${WRW_REQ}\",\"items\":[{\"scope\":\"subagent\",\"mission_id\":\"${WRW_M_A}\"}]}",
+        "{\"request_id\":\"${WRW_REQ}\",\"items\":[{\"scope\":\"subagent\",\"mission_id\":\"${WRW_M_A}\",\"attempt_id\":5}]}",
+        "{\"request_id\":\"${WRW_REQ}\",\"items\":[{\"scope\":\"subagent\",\"mission_id\":\"${WRW_M_A}\",\"attempt_id\":\"${WRW_A_A}\"}],\"items\":[]}",
+        "[]",
+    ] {
+        assert decode_workspace_recovery_submission(bad) is .None
+    }
+
+    let huge = std.bytes.Bytes.with_capacity(33000)
+    huge.push_str(body.clone())
+    for _ in 0..33000 {
+        huge.push_byte(32)
+    }
+    let huge_text = huge.to_str() ?? ""
+    assert huge_text.len() > 32768u64
+    assert decode_workspace_recovery_submission(huge_text) is .None
+}
+
+test "workspace recovery row validation matches the six-field public shape" {
+    let ok = wrw_row("onboarding", WRW_M_A, WRW_A_A, "API", "resumable", "")
+    let .Some(row) = decode_workspace_recovery_row(ok.clone(), "onboarding") else {
+        assert false
+        return
+    }
+    assert valid_workspace_recovery_row(row.clone(), "onboarding")
+    assert !valid_workspace_recovery_row(row, "subagent")
+
+    let blocked = wrw_row("subagent", WRW_M_B, WRW_A_B, "Worker", "blocked", "Needs review.")
+    let .Some(blocked_row) = decode_workspace_recovery_row(blocked, "subagent") else {
+        assert false
+        return
+    }
+    assert blocked_row.scope == "subagent"
+    assert blocked_row.mission_id == WRW_M_B
+    assert blocked_row.attempt_id == WRW_A_B
+    assert blocked_row.title == "Worker"
+    assert blocked_row.state == "blocked"
+    assert blocked_row.reason == .Some("Needs review.".clone())
+
+    for bad in [
+        wrw_row("subagent", WRW_M_B, WRW_A_B, "Worker", "blocked", ""),
+        wrw_row("subagent", WRW_M_B, WRW_A_B, "  ", "resumable", ""),
+        wrw_row("subagent", WRW_M_B, WRW_A_B, "Worker", "waiting", ""),
+        wrw_row("subagent", WRW_UPPER, WRW_A_B, "Worker", "resumable", ""),
+        "{\"scope\":\"subagent\",\"mission_id\":\"${WRW_M_B}\",\"attempt_id\":\"${WRW_A_B}\",\"title\":\"Worker\",\"state\":\"resumable\",\"reason\":null,\"extra\":1}",
+        "{\"scope\":\"subagent\",\"mission_id\":\"${WRW_M_B}\",\"attempt_id\":\"${WRW_A_B}\",\"title\":\"Worker\",\"state\":\"resumable\"}",
+    ] {
+        assert decode_workspace_recovery_row(bad, "subagent") is .None
+    }
+}
+
+test "workspace recovery list validates, orders and merges role rows" {
+    let cell = wrw_state("resumed")
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        WrwRoles(cell), std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("workspace-recovery-list")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = wrw_fixture(dir)?
+
+        wrw_set_rows(
+            cell,
+            [wrw_row("onboarding", WRW_M_B, WRW_A_B, "Beta", "resumable", "")],
+            [wrw_row("subagent", WRW_M_A, WRW_A_A, "Alpha", "blocked", "Parent moved.")],
+        )
+        let listed = list_workspace_recovery()?
+        assert listed.items.len() == 2u64
+        assert listed.items[0u64].mission_id == WRW_M_A
+        assert listed.items[0u64].state == "blocked"
+        assert listed.items[0u64].reason == .Some("Parent moved.".clone())
+        assert listed.items[1u64].mission_id == WRW_M_B
+        assert listed.items[1u64].reason is .None
+
+        let get_envelope = "{\"method\":\"GET\",\"path\":\"/v1/workspace/recovery\"}"
+        let .Some(reply) = workspace_recovery_envelope(path.clone(), get_envelope) else {
+            assert false
+            return
+        }
+        let decoded = std.json.decode<WrwListReply>(reply)?
+        assert decoded.status == 200u16
+        assert decoded.body.items.len() == 2u64
+        assert decoded.body.items[0u64].mission_id == WRW_M_A
+
+        wrw_set_rows(
+            cell,
+            [],
+            ["{\"scope\":\"subagent\",\"mission_id\":\"${WRW_M_A}\",\"attempt_id\":\"${WRW_A_A}\",\"title\":\"Alpha\",\"state\":\"resumable\",\"reason\":null,\"extra\":1}".clone()],
+        )
+        let invalid = try { let _ = list_workspace_recovery()?; false } catch { _ => true }
+        assert wrw_caught(invalid)
+
+        wrw_set_rows(
+            cell,
+            [wrw_row("onboarding", WRW_M_A, WRW_A_A, "Alpha", "resumable", "")],
+            [wrw_row("subagent", WRW_M_A, WRW_A_B, "Alpha", "resumable", "")],
+        )
+        let duplicate = try { let _ = list_workspace_recovery()?; false } catch { _ => true }
+        assert wrw_caught(duplicate)
+
+        wrw_set_rows(
+            cell,
+            [wrw_row("onboarding", WRW_M_A, WRW_A_A, "Alpha", "resumable", "")],
+            [],
+        )
+        wrw_set_list_fail(cell, .Some("subagent".clone()))
+        let unavailable = try { let _ = list_workspace_recovery()?; false } catch { _ => true }
+        assert wrw_caught(unavailable)
+    }
+}
+
+test "workspace recovery claims once, replays receipts and refuses a different target set" {
+    let cell = wrw_state("resumed")
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        WrwRoles(cell), std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("workspace-recovery-journal")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = wrw_fixture(dir)?
+        let submission = wrw_submission(WRW_REQ.clone(), [
+            wrw_target("worker", WRW_M_B.clone(), WRW_A_B.clone()),
+            wrw_target("subagent", WRW_M_A.clone(), WRW_A_A.clone()),
+        ])
+        let receipt = resume_workspace_recovery(path.clone(), submission.clone())?
+        assert receipt.request_id == WRW_REQ
+        assert receipt.results.len() == 2u64
+        assert receipt.results[0u64].mission_id == WRW_M_A
+        assert receipt.results[0u64].outcome == "resumed"
+        assert receipt.results[1u64].mission_id == WRW_M_B
+        assert wrw_calls(cell) == [WRW_M_A.clone(), WRW_M_B.clone()]
+        assert wrw_text(path.clone(), "SELECT state FROM test_role_state WHERE mission_id='${WRW_M_A}'")? == .Some("resumed".clone())
+        assert wrw_text(path.clone(), "SELECT state FROM test_role_state WHERE mission_id='${WRW_M_B}'")? == .Some("resumed".clone())
+
+        let expected_targets = "[{\"scope\":\"subagent\",\"mission_id\":\"${WRW_M_A}\",\"attempt_id\":\"${WRW_A_A}\"},{\"scope\":\"worker\",\"mission_id\":\"${WRW_M_B}\",\"attempt_id\":\"${WRW_A_B}\"}]"
+        assert wrw_text(path.clone(), "SELECT targets FROM workspace_recovery_requests WHERE request_id='${WRW_REQ}'")? == .Some(expected_targets)
+
+        wrw_clear_calls(cell)
+        let reordered = wrw_submission(WRW_REQ.clone(), [
+            wrw_target("subagent", WRW_M_A.clone(), WRW_A_A.clone()),
+            wrw_target("worker", WRW_M_B.clone(), WRW_A_B.clone()),
+        ])
+        let replay = resume_workspace_recovery(path.clone(), reordered)?
+        assert std.json.encode(replay) == std.json.encode(receipt)
+        assert wrw_calls(cell).len() == 0u64
+
+        let changed = wrw_submission(WRW_REQ.clone(), [
+            wrw_target("subagent", WRW_M_A.clone(), WRW_A_A.clone()),
+        ])
+        let conflict = try {
+            let _ = resume_workspace_recovery(path.clone(), changed)?;
+            false
+        } catch { WorkspaceRecoveryError.Conflict => true, _ => false }
+        assert conflict
+        assert wrw_calls(cell).len() == 0u64
+        assert wrw_int(path.clone(), "SELECT count(*) FROM workspace_recovery_results WHERE request_id='${WRW_REQ}'")? == 2i64
+    }
+}
+
+test "workspace recovery persists partial progress and resumes only unsettled targets" {
+    let cell = wrw_state("resumed")
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        WrwRoles(cell), std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("workspace-recovery-partial")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = wrw_fixture(dir)?
+        let submission = wrw_submission(WRW_REQ.clone(), [
+            wrw_target("subagent", WRW_M_A.clone(), WRW_A_A.clone()),
+            wrw_target("worker", WRW_M_B.clone(), WRW_A_B.clone()),
+        ])
+        wrw_set_fail(cell, .Some(WRW_M_B.clone()))
+        let first = try {
+            let _ = resume_workspace_recovery(path.clone(), submission.clone())?;
+            false
+        } catch { WorkspaceRecoveryError.Store => true, _ => false }
+        assert first
+        assert wrw_calls(cell) == [WRW_M_A.clone(), WRW_M_B.clone()]
+        assert wrw_int(path.clone(), "SELECT count(*) FROM workspace_recovery_results WHERE request_id='${WRW_REQ}'")? == 1i64
+        assert wrw_int(path.clone(), "SELECT count(*) FROM workspace_recovery_requests WHERE request_id='${WRW_REQ}'")? == 1i64
+        assert wrw_text(path.clone(), "SELECT state FROM test_role_state WHERE mission_id='${WRW_M_A}'")? == .Some("resumed".clone())
+        assert wrw_text(path.clone(), "SELECT state FROM test_role_state WHERE mission_id='${WRW_M_B}'")? == .Some("interrupted".clone())
+
+        wrw_set_fail(cell, .None)
+        wrw_clear_calls(cell)
+        let resumed = resume_workspace_recovery(path.clone(), submission)?
+        assert resumed.results.len() == 2u64
+        assert wrw_calls(cell) == [WRW_M_B.clone()]
+        assert wrw_text(path.clone(), "SELECT state FROM test_role_state WHERE mission_id='${WRW_M_B}'")? == .Some("resumed".clone())
+        assert wrw_int(path.clone(), "SELECT count(*) FROM workspace_recovery_results WHERE request_id='${WRW_REQ}'")? == 2i64
+    }
+}
+
+test "workspace recovery requires the role result to match its durable receipt" {
+    let cell = wrw_state("wrong_result")
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        WrwRoles(cell), std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("workspace-recovery-mismatch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = wrw_fixture(dir)?
+
+        let mismatched = wrw_submission(WRW_REQ.clone(), [
+            wrw_target("subagent", WRW_M_C.clone(), WRW_A_C.clone()),
+        ])
+        let refused = try {
+            let _ = resume_workspace_recovery(path.clone(), mismatched.clone())?;
+            false
+        } catch { WorkspaceRecoveryError.Store => true, _ => false }
+        assert refused
+        assert wrw_calls(cell) == [WRW_M_C.clone()]
+        assert wrw_int(path.clone(), "SELECT count(*) FROM workspace_recovery_results WHERE request_id='${WRW_REQ}'")? == 1i64
+        assert wrw_text(path.clone(), "SELECT state FROM test_role_state WHERE mission_id='${WRW_M_C}'")? == .Some("resumed".clone())
+
+        wrw_set_mode(cell, "resumed")
+        wrw_clear_calls(cell)
+        let replay = resume_workspace_recovery(path.clone(), mismatched)?
+        assert replay.results[0u64].outcome == "resumed"
+        assert wrw_calls(cell).len() == 0u64
+
+        wrw_set_mode(cell, "no_commit")
+        let uncommitted = wrw_submission(WRW_REQ_2.clone(), [
+            wrw_target("verify", WRW_M_D.clone(), WRW_A_D.clone()),
+        ])
+        let missing = try {
+            let _ = resume_workspace_recovery(path.clone(), uncommitted.clone())?;
+            false
+        } catch { WorkspaceRecoveryError.Store => true, _ => false }
+        assert missing
+        assert wrw_calls(cell) == [WRW_M_D.clone()]
+        assert wrw_int(path.clone(), "SELECT count(*) FROM workspace_recovery_results WHERE request_id='${WRW_REQ_2}'")? == 0i64
+
+        wrw_set_mode(cell, "resumed")
+        wrw_clear_calls(cell)
+        let recovered = resume_workspace_recovery(path.clone(), uncommitted)?
+        assert recovered.results[0u64].outcome == "resumed"
+        assert wrw_calls(cell) == [WRW_M_D.clone()]
+    }
+}
+
+test "workspace recovery route accepts the public resume-all envelope and validates errors" {
+    let cell = wrw_state("resumed")
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        WrwRoles(cell), std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("workspace-recovery-route")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = wrw_fixture(dir)?
+        let envelope = "{\"method\":\"POST\",\"path\":\"/v1/workspace/recovery/resume-all\",\"body\":{\"request_id\":\"${WRW_REQ}\",\"items\":[{\"scope\":\"subagent\",\"mission_id\":\"${WRW_M_A}\",\"attempt_id\":\"${WRW_A_A}\"}]}}"
+        let .Some(reply) = workspace_recovery_envelope(path.clone(), envelope.clone()) else {
+            assert false
+            return
+        }
+        let decoded = std.json.decode<WrwReceiptReply>(reply.clone())?
+        assert decoded.status == 200u16
+        assert decoded.body.request_id == WRW_REQ
+        assert decoded.body.results.len() == 1u64
+        assert decoded.body.results[0u64].scope == "subagent"
+        assert decoded.body.results[0u64].outcome == "resumed"
+
+        wrw_clear_calls(cell)
+        let .Some(replay) = workspace_recovery_envelope(path.clone(), envelope) else {
+            assert false
+            return
+        }
+        assert replay == reply
+        assert wrw_calls(cell).len() == 0u64
+
+        let unknown = "{\"method\":\"POST\",\"path\":\"/v1/workspace/recovery/resume-all\",\"body\":{\"request_id\":\"${WRW_REQ_2}\",\"items\":[{\"scope\":\"subagent\",\"mission_id\":\"${WRW_M_A}\",\"attempt_id\":\"${WRW_A_A}\",\"extra\":1}]}}"
+        let .Some(invalid_reply) = workspace_recovery_envelope(path.clone(), unknown) else {
+            assert false
+            return
+        }
+        let invalid = std.json.decode<WrwErrorReply>(invalid_reply)?
+        assert invalid.status == 400u16
+        assert invalid.body.message == "Invalid workspace recovery request."
+
+        let conflict_body = "{\"method\":\"POST\",\"path\":\"/v1/workspace/recovery/resume-all\",\"body\":{\"request_id\":\"${WRW_REQ}\",\"items\":[{\"scope\":\"subagent\",\"mission_id\":\"${WRW_M_B}\",\"attempt_id\":\"${WRW_A_B}\"}]}}"
+        let .Some(conflict_reply) = workspace_recovery_envelope(path.clone(), conflict_body) else {
+            assert false
+            return
+        }
+        let conflict = std.json.decode<WrwErrorReply>(conflict_reply)?
+        assert conflict.status == 409u16
+        assert conflict.body.message == "This request ID belongs to a different set of attempts."
+
+        let too_big = std.bytes.Bytes.with_capacity(33000)
+        too_big.push_str("{\"method\":\"POST\",\"path\":\"/v1/workspace/recovery/resume-all\",\"body\":{")
+        for _ in 0..33000 {
+            too_big.push_byte(32)
+        }
+        too_big.push_str("\"request_id\":\"${WRW_REQ_2}\",\"items\":[{\"scope\":\"subagent\",\"mission_id\":\"${WRW_M_A}\",\"attempt_id\":\"${WRW_A_A}\"}]}}")
+        let huge = too_big.to_str() ?? ""
+        let .Some(big_reply) = workspace_recovery_envelope(path, huge) else {
+            assert false
+            return
+        }
+        let oversized = std.json.decode<WrwErrorReply>(big_reply)?
+        assert oversized.status == 400u16
+    }
+}
+
+test "workspace recovery role helper refuses a foreign target inside a writer transaction" {
+    let cell = wrw_state("resumed")
+    defer std.sync.Shared.release_mutex(move cell)
+    provide {
+        WrwRoles(cell), std.sys.SystemFs, std.sys.Env.Test,
+        std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let dir = std.test.TempDir.with_prefix("workspace-recovery-member")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = wrw_fixture(dir)?
+        let submission = wrw_submission(WRW_REQ.clone(), [
+            wrw_target("subagent", WRW_M_A.clone(), WRW_A_A.clone()),
+        ])
+        let _ = claim_workspace_recovery_request(path.clone(), submission)?
+        let db = bsqlite.Database.open_rw(path.clone())?
+        defer bsqlite.Database.close(move db)
+        let member = workspace_recovery_request_member(
+            mut db, WRW_REQ.clone(), wrw_target("subagent", WRW_M_A.clone(), WRW_A_A.clone()),
+        )?
+        assert member
+        let foreign = workspace_recovery_request_member(
+            mut db, WRW_REQ.clone(), wrw_target("subagent", WRW_M_B.clone(), WRW_A_B.clone()),
+        )?
+        assert !foreign
+        let outcome = db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+            let wrong_target = wrw_target("subagent", WRW_M_B.clone(), WRW_A_B.clone())
+            let wrong_result = wrw_result(wrong_target.clone(), "blocked", .Some("Foreign.".clone()))
+            let refused = try {
+                insert_workspace_recovery_result(
+                    mut tx, WRW_REQ.clone(), wrong_target, wrong_result,
+                )?
+                false
+            } catch { _ => true }
+            if !refused { fail WorkspaceRecoveryError.Store }
+            let right_target = wrw_target("subagent", WRW_M_A.clone(), WRW_A_A.clone())
+            let right_result = wrw_result(right_target.clone(), "blocked", .Some("Blocked.".clone()))
+            insert_workspace_recovery_result(
+                mut tx, WRW_REQ.clone(), right_target, right_result,
+            ) catch { _ => fail WorkspaceRecoveryError.Store }
+            true
+        }) catch { _ => fail WorkspaceRecoveryError.Store }
+        assert outcome
+        assert wrw_int(path.clone(), "SELECT count(*) FROM workspace_recovery_results WHERE request_id='${WRW_REQ}'")? == 1i64
+        assert wrw_text(path, "SELECT outcome FROM workspace_recovery_results WHERE request_id='${WRW_REQ}'")? == .Some("blocked".clone())
+    }
+}
