@@ -144,19 +144,23 @@ entries record their results at the time of the wave.
   - [ ] Code Mode approvals, artifacts, assessment and turn
     supervision. Verify allowed, refused, interrupted and replayed
     operations with fake ACP. Wire live approval waiters, session
-    consent and durable mode changes. Extend overflow publication
-    beyond Full Access Worker results and verify crash cleanup.
-    Match the durable Code Mode store and atomic run settlement.
-    Match Rust's role-specific Code Mode default and maximum deadlines,
-    including an explicitly requested script timeout and its interaction
-    with the enclosing Worker turn and cancellation.
+    consent and durable mode changes. Blood atomically settles script
+    receipts, store deltas and final-result overflow. Worker store and
+    restart checks pass over Iroh for the integrated flows. Role timeout
+    clamps and the enclosing turn budget have focused tests. Match Rust
+    operation and review identity, console and paused-line receipts,
+    artifact crash cleanup, and assessment and subagent bindings.
   - [ ] Leader and subagent tools, Worker observation, activity and
-    snapshots. Include `list_missions`, `get_mission`,
+    snapshots. Use the production Rust bindings as the wire reference,
+    including `mission.list`, `mission.get`, `orchestration.status`,
+    `worker.message`, `worker.list`, `worker.status`, `worker.read`,
+    `worker.complete`, and `subagent.run`. Compare the older tool surface
+    including `list_missions`, `get_mission`,
     `orchestration_status`, `message_worker`, `manage_work_slice`,
     `message_leader`, `complete_task`, `update_todos`,
     `get_verify_findings`, `propose_repair_slices`, `explore` and
-    `delegate_subagent` where the Rust role grants them. Verify role
-    routing and durable continuity.
+    `delegate_subagent` against the live grants before adding aliases.
+    Verify role routing and durable continuity.
   - [ ] Existing Blood workspace, scripts and skill-reader tools.
     Compare advertised and callable tools for each role, including
     the Restricted Worker policy, then verify them through normal

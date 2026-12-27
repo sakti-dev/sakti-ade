@@ -1407,3 +1407,27 @@ in-place starter. The parent owns the integrated E2E.
   The Nix package derivation evaluated successfully.
   Rust's run-long writer lock, settled spool permissions, and explicit
   capture-failure status remain open.
+
+- The [Code Mode durability wave](briefs/codemode-durability/README.md)
+  is verified for the integrated Blood Host flows. Scripts now admit a
+  scoped receipt before helper launch. Terminal settlement, successful
+  store deltas, and final-result overflow publication share a writer
+  transaction. Startup closes stale approval leases and running script
+  receipts. The provider bridge clamps requested deadlines against role
+  limits and the remaining monotonic turn budget. The `ba.py --rustc`
+  draft emitted one deadline body with zero TODOs. Numeric ABI verification
+  skipped its optional argument. `blood check --all-errors`, 46 focused
+  Blood tests, the shared library build, 11 helper tests, the helper build,
+  and the Forge Iroh probe build passed.
+  Iroh `--toolkits` passed with fake ACP, including same-attempt store
+  readback, failed-write rollback, cross-attempt isolation, overflow
+  readback and a seeded running receipt interrupted on restart. Iroh
+  `--restricted-single` passed with store readback, approvals, crash
+  recovery, resumption and Merge. The first combined fixture exhausted
+  the Worker turn budget. Grouping tool calls and distributing the Bash
+  and CodeDB checks across the existing Worker attempts resolved it
+  within the same deadline. Blood currently identifies Worker turns by
+  attempt and Verify turns by Build. Rust's operation and review binding,
+  streamed console and paused-line receipts, artifact cleanup after an
+  interrupted write, and assessment and subagent runtime integration
+  remain open.

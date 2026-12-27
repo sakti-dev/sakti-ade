@@ -40,6 +40,25 @@ pub struct Outcome {
     pub result_json: str,
 }
 
+/// JSON text preserves values across the helper pipe and SQLite.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct StoreEntry {
+    pub key: str,
+    pub value_json: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct StoreDelta {
+    pub set: Vec<StoreEntry> = [],
+    pub delete: Vec<str> = [],
+}
+
+pub const MAX_STORE_VALUE_BYTES: u64 = 256u64 * 1024u64
+pub const MAX_STORE_TOTAL_BYTES: u64 = 1024u64 * 1024u64
+pub const MAX_SCRIPT_TIMEOUT_MS: u64 = 600_000u64
+
 /// Why a helper run ended. Mirrors `FinishStatus` in `crates/codemode-helper/src/ipc.rs`.
 @derive(Copy)
 pub enum FinishStatus {

@@ -175,7 +175,7 @@ pub layer VerifyCodeModeRuntime(
     host_blood.projects.Store,
     host_blood.projects.CheckoutResolver,
     host_blood.toolkits.codemode.Cancellation,
-    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
 } {
     fn execute(
         script: host_blood.toolkits.codemode.Script,
@@ -184,6 +184,12 @@ pub layer VerifyCodeModeRuntime(
             VerifyCodeDbAccess(scope.clone(), pins.clone()),
             VerifyPinnedToolkitDispatcher(scope.clone(), pins.clone()),
         } {
+            if std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") is .Some(path) {
+                let id = std.Uuid.text(std.Uuid.v4() ?? fail .Unavailable)
+                return host_blood.toolkits.codemode.execute_durable(
+                    helper, path, host_blood.toolkits.codemode.artifacts_data_root(), .Verify, id, script,
+                )?
+            }
             host_blood.toolkits.codemode.execute_process(helper.clone(), script)?
         }
     }

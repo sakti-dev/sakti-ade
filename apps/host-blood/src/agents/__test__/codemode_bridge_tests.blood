@@ -48,6 +48,10 @@ pub layer EchoRuntime(marker: str): host_blood.toolkits.codemode.Runtime {
     }
 }
 
+pub layer BridgeCancelled: host_blood.toolkits.codemode.Cancellation {
+    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool { true }
+}
+
 
 // Minimal reply readers. Each reader owns its bytes so the cursor borrow stays
 // local, and each wraps `std.json.Bad` the way `frame.blood` does.
@@ -342,6 +346,18 @@ test "bridge: requested script timeouts clamp to role bounds and the enclosing g
         )
         assert result_text(shell_large).contains("\"timeout_ms\":600000")
 
+        let read_only_with_bash: str = bridge_answer_timeout(
+            bridge_grant_with_timeout(bash_tools.clone(), 900_000u64, false),
+            call_frame("33", "session-1", "bind-1", "{\"code\":\"return 1\",\"timeout_ms\":900000}"),
+        )
+        assert result_text(read_only_with_bash).contains("\"timeout_ms\":300000")
+
+        let shell_default: str = bridge_answer_timeout(
+            bridge_grant_with_timeout(tools.clone(), 900_000u64, true),
+            call_frame("34", "session-1", "bind-1", "{\"code\":\"return 1\"}"),
+        )
+        assert result_text(shell_default).contains("\"timeout_ms\":120000")
+
         let bounded: str = bridge_answer_timeout(
             bridge_grant_with_timeout(tools.clone(), 1_500u64, false),
             call_frame("29", "session-1", "bind-1", "{\"code\":\"return 1\",\"timeout_ms\":5000}"),
@@ -368,5 +384,77 @@ test "bridge: invalid script timeouts are refused before the ledger opens a call
         let answered: Answered = answer_with(true, "invalid", empty_ledger(), call_frame("31", "session-1", "bind-1", arguments), 1_000u64)
         assert error_code(answered.frame) == ERR_INVALID_PARAMS
         assert answered.ledger.spent.len() == 0u64
+    }
+}
+
+test "bridge: zero remaining time makes the script time out under its exact provider id" {
+    provide { Granted, EchoRuntime("zero"), host_blood.toolkits.codemode.NoCancellation, std.sys.Clock.Live } {
+        let answered: Answered = answer(
+            bridge_transport(),
+            bridge_grant_with_timeout(["workspace.read_text"], 0u64, false),
+            empty_ledger(),
+            call_frame("\"zero-id\"", "session-1", "bind-1", "{\"code\":\"return 1\"}"),
+            1_000u64,
+        )
+        assert answered.frame.contains("\"id\":\"zero-id\"")
+        assert is_error(answered.frame)
+        assert result_text(answered.frame).contains("\"code\":\"timed_out\"")
+        assert !result_text(answered.frame).contains("\"marker\":\"zero\"")
+        assert answered.ledger.spent.len() == 1u64
+        assert answered.ledger.open.len() == 0u64
+    }
+}
+
+test "bridge: repeated calls on one enclosing turn use the shrinking remainder" {
+    provide { Granted, EchoRuntime("repeat"), host_blood.toolkits.codemode.NoCancellation, std.sys.Clock.Live } {
+        let tools: Vec<str> = ["workspace.read_text"]
+        let first: Answered = answer(
+            bridge_transport(),
+            bridge_grant_with_timeout(tools.clone(), 10_000u64, false),
+            empty_ledger(),
+            call_frame("50", "session-1", "bind-1", "{\"code\":\"return 1\",\"timeout_ms\":9000}"),
+            1_000u64,
+        )
+        assert first.frame.contains("\"id\":50")
+        assert result_text(first.frame).contains("\"timeout_ms\":9000")
+        let second: Answered = answer(
+            bridge_transport(),
+            bridge_grant_with_timeout(tools.clone(), 10_000u64, false),
+            first.ledger,
+            call_frame("51", "session-1", "bind-1", "{\"code\":\"return 1\",\"timeout_ms\":9000}"),
+            4_000u64,
+        )
+        assert second.frame.contains("\"id\":51")
+        assert result_text(second.frame).contains("\"timeout_ms\":7000")
+        let third: Answered = answer(
+            bridge_transport(),
+            bridge_grant_with_timeout(tools.clone(), 10_000u64, false),
+            second.ledger,
+            call_frame("52", "session-1", "bind-1", "{\"code\":\"return 1\",\"timeout_ms\":9000}"),
+            11_000u64,
+        )
+        assert third.frame.contains("\"id\":52")
+        assert is_error(third.frame)
+        assert result_text(third.frame).contains("\"code\":\"timed_out\"")
+        assert third.ledger.spent.len() == 3u64
+        assert third.ledger.open.len() == 0u64
+    }
+}
+
+test "bridge: a cancelled grant never runs the script and keeps its reply id" {
+    provide { Granted, EchoRuntime("cancelled-run"), BridgeCancelled, std.sys.Clock.Live } {
+        let answered: Answered = answer(
+            bridge_transport(),
+            bridge_grant_with_timeout(["workspace.read_text"], 10_000u64, false),
+            empty_ledger(),
+            call_frame("60", "session-1", "bind-1", "{\"code\":\"return 1\"}"),
+            1_000u64,
+        )
+        assert answered.frame.contains("\"id\":60")
+        assert is_error(answered.frame)
+        assert result_text(answered.frame).contains("\"code\":\"cancelled\"")
+        assert !result_text(answered.frame).contains("\"marker\":\"cancelled-run\"")
+        assert answered.ledger.spent.len() == 1u64
+        assert answered.ledger.open.len() == 0u64
     }
 }

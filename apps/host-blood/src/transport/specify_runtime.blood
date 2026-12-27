@@ -63,7 +63,7 @@ priv fn specify_request(route: IrohRoute, text: str) -> str needs { std.sys.Env,
     }
 }
 
-priv fn specify_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+priv fn specify_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } {
     if specify_db().is_none() { return 0 }
     let data_dir = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? return -1
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? return -1

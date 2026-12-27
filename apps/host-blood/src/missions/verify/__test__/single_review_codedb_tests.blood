@@ -288,6 +288,7 @@ test "single verify codedb: layer blocks absent pins before opening a reviewer t
         host_blood.projects.GitCheckoutResolver,
         host_blood.projects.Store.SrStore(SR_PROJECT.clone(), "/unused/sr-root"),
         SrAdapter(cell),
+        std.os.Libc,
         Reviewer.Tools("/unused/sr-state", "/unused/sr-helper"),
     } {
         let verdict = Reviewer.review(sr_pin_input(.None, .None))
@@ -314,6 +315,7 @@ test "single verify codedb: production layer opens the reviewer under the Build 
         host_blood.projects.GitCheckoutResolver,
         host_blood.projects.Store.SrStore(SR_PROJECT.clone(), "/unused/sr-root"),
         SrAdapter(cell),
+        std.os.Libc,
         Reviewer.Tools("/unused/sr-state", "/unused/sr-helper"),
     } {
         let verdict = Reviewer.review(sr_pin_input(.Some(SR_CANDIDATE.clone()), .Some(SR_TARGET_COMMIT.clone())))

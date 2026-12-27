@@ -155,3 +155,129 @@ test "jsonvalue: JSON text round-trips through the VM value" {
     assert try { json_to_value("")? } is .Err
     assert try { json_to_value("{\"a\":}")? } is .Err
 }
+
+priv fn ps_store_state(snapshot: Vec<StoreEntry>) -> StoreState {
+    match store_state_from_snapshot(snapshot) {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            store_state_empty()
+        },
+    }
+}
+
+test "psychoscript store: synchronous globals see earlier writes, snapshot and deletion" {
+    let limits: RuntimeLimits = limits_default()
+    let cell = std.sync.Shared.new_mutex(ps_store_state([
+        StoreEntry { key: "seed", value_json: "{\"n\":1}" },
+    ]))
+    defer std.sync.Shared.release_mutex(move cell)
+    let script: Script = ps_script("""
+store('x', [load('seed')]);
+load('x').push(9);
+store('seed', undefined);
+store('obj', { b: load('x')[0].n, a: 1 });
+return [load('x'), load('missing') === undefined, load('seed') === undefined, load('obj')];
+""", [])
+    let report: RunReport = provide {
+        PsychoscriptWithStore(script.tools.clone(), limits, cell),
+        EchoTool, NoCancellation, std.sys.Clock.Live,
+    } {
+        run_one(script)
+    }
+    assert FinishStatus.tag(report.status) == "completed"
+    assert report.result_json == "[[{\"n\":1}],true,true,{\"a\":1,\"b\":1}]"
+    let delta: Option<StoreDelta> = std.sync.Shared.with_mutex(cell) { state =>
+        store_delta_for_status(report.status, state.clone())
+    }
+    let .Some(change) = delta else { assert false; return }
+    assert change.set.len() == 2u64
+    assert change.set[0u64].key == "obj"
+    assert change.set[0u64].value_json == "{\"a\":1,\"b\":1}"
+    assert change.set[1u64].key == "x"
+    assert change.set[1u64].value_json == "[{\"n\":1}]"
+    assert change.delete.len() == 1u64
+    assert change.delete[0u64] == "seed"
+}
+
+test "psychoscript store: failed and timed-out scripts return no delta" {
+    for code in [
+        "store('hidden', true); throw new Error('no')",
+        "store('hidden', true); while (true) {}",
+    ] {
+        let limits: RuntimeLimits = RuntimeLimits {
+            timeout_ms: 150u64,
+            memory_limit_bytes: 128u64 * 1024u64 * 1024u64,
+            stack_limit_bytes: 512u64 * 1024u64,
+            max_total_calls: 128u64,
+            max_result_bytes: 4u64 * 1024u64 * 1024u64,
+        }
+        let cell = std.sync.Shared.new_mutex(store_state_empty())
+        defer std.sync.Shared.release_mutex(move cell)
+        let script: Script = ps_script(code, [])
+        let report: RunReport = provide {
+            PsychoscriptWithStore(script.tools.clone(), limits, cell),
+            EchoTool, NoCancellation, std.sys.Clock.Live,
+        } {
+            run_one(script)
+        }
+        assert FinishStatus.tag(report.status) != "completed"
+        let delta: Option<StoreDelta> = std.sync.Shared.with_mutex(cell) { state =>
+            store_delta_for_status(report.status, state.clone())
+        }
+        assert delta is .None
+    }
+}
+
+test "psychoscript store: malformed keys, unsupported values and limits throw typed errors" {
+    let limits: RuntimeLimits = limits_default()
+    let cell = std.sync.Shared.new_mutex(store_state_empty())
+    defer std.sync.Shared.release_mutex(move cell)
+    let script: Script = ps_script("""
+let keyType = false;
+try { store('', 1) } catch (e) { keyType = e instanceof TypeError }
+try { load('') } catch (e) { keyType = keyType && e instanceof TypeError }
+let valueType = false;
+try { store('f', () => {}) } catch (e) { valueType = e instanceof TypeError }
+const big = 'a'.repeat(262145);
+let valueRange = false;
+try { store('big', big) } catch (e) { valueRange = e instanceof RangeError }
+const chunk = 'a'.repeat(220000);
+for (let i = 0; i < 4; i++) store('k' + i, chunk);
+let totalRange = false;
+try { store('k4', chunk) } catch (e) { totalRange = e instanceof RangeError }
+return [keyType, valueType, valueRange, totalRange, load('big') === undefined, load('k4') === undefined];
+""", [])
+    let report: RunReport = provide {
+        PsychoscriptWithStore(script.tools.clone(), limits, cell),
+        EchoTool, NoCancellation, std.sys.Clock.Live,
+    } {
+        run_one(script)
+    }
+    assert FinishStatus.tag(report.status) == "completed"
+    assert report.result_json == "[true,true,true,true,true,true]"
+    let delta: Option<StoreDelta> = std.sync.Shared.with_mutex(cell) { state =>
+        store_delta_for_status(report.status, state.clone())
+    }
+    let .Some(change) = delta else { assert false; return }
+    assert change.set.len() == 4u64
+    assert change.delete.len() == 0u64
+}
+
+test "psychoscript store: malformed and oversized snapshots are refused before the VM" {
+    let emptyKey: Result<StoreState, RuntimeError> = store_state_from_snapshot([
+        StoreEntry { key: "", value_json: "1" },
+    ])
+    assert emptyKey is .Err(.InvalidFrame)
+    let badJson: Result<StoreState, RuntimeError> = store_state_from_snapshot([
+        StoreEntry { key: "x", value_json: "{" },
+    ])
+    assert badJson is .Err(.InvalidFrame)
+    let oversized = "{\"a\":\""
+    oversized.push("a".repeat(262144))
+    oversized.push("\"}")
+    let overValue: Result<StoreState, RuntimeError> = store_state_from_snapshot([
+        StoreEntry { key: "x", value_json: oversized },
+    ])
+    assert overValue is .Err(.InvalidFrame)
+}

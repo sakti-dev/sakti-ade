@@ -399,6 +399,7 @@ fn plan_tick(library: &Library, mode: u8) -> Result<()> {
                 (1, -16) => "Build recovery",
                 (1, -17) => "Code Mode approval recovery",
                 (1, -18) => "Bash output recovery",
+                (1, -19) => "Code Mode run recovery",
                 _ => "background dispatch",
             };
             anyhow::bail!("Blood Host {phase} failed (tick {mode}, status {status})");

@@ -38,7 +38,7 @@ priv fn drive_exploration(request_id: str, context: str, binding: str) -> i32 ne
     let grant = host_blood.toolkits.codemode.TurnGrant {
         scope: host_blood.toolkits.codemode.RunScope { mission_id: request_id.clone(), attempt_id: request_id.clone() },
         tools: ["workspace.read_text", "workspace.search_text", "read_skill"],
-        timeout_ms: host_blood.toolkits.codemode.script_timeout_ms(shell_allowed, .None, 30_000u64),
+        timeout_ms: 30_000u64,
         shell_allowed: shell_allowed,
     }
     let ledger = host_blood.agents.empty_ledger()
@@ -65,12 +65,12 @@ priv fn drive_exploration(request_id: str, context: str, binding: str) -> i32 ne
                 return if result is .Unavailable { -1 } else { 1 }
             }
             let remaining_ms = (30000000000u64 - elapsed) / 1_000_000u64
-            grant.timeout_ms = host_blood.toolkits.codemode.script_timeout_ms(shell_allowed, .None, remaining_ms)
+            grant.timeout_ms = remaining_ms
             let transport = host_blood.agents.TurnTransport {
                 session_id: session_id.clone(), binding: binding.clone(), version: host_blood.agents.TRANSPORT_VERSION,
                 list_method: host_blood.agents.LIST_METHOD, call_method: host_blood.agents.CALL_METHOD,
             }
-            let result = host_blood.agents.answer(transport, grant, move ledger, frame, host_blood.plan.now_ms())
+            let result = host_blood.agents.answer(transport, grant, move ledger, frame, std.sys.Clock.now() / 1_000_000u64)
             ledger = result.ledger
             if !result.frame.is_empty() {
                 let replied = try host_blood.agents.AcpReply.reply(run.adapter_run_id, result.frame)
@@ -128,7 +128,7 @@ priv fn plan_exploration_route(route: IrohRoute, text: str) -> Option<str> needs
 
 priv fn run_pinned_plan(path: str, turn: host_blood.plan.Turn) -> i32 needs {
     host_blood.plan.Store,
-    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc,
 } {
     let pins: Vec<host_blood.plan.EvidencePin> = []
     let request = turn.submission.request_id
@@ -172,7 +172,7 @@ priv fn run_pinned_plan(path: str, turn: host_blood.plan.Turn) -> i32 needs {
         provide {
             host_blood.agents.Vibe(program, ["acp"], cwd),
             host_blood.plan.ExplorationTools.WithSkills(project_ids.clone()), PlanToolCancellation,
-            host_blood.toolkits.codemode.ProcessRuntime(runtime),
+            host_blood.toolkits.codemode.DurableRuntime(runtime, path, .Plan),
             host_blood.agents.Granted,
         } {
             drive_exploration(request, context, std.Uuid.text(binding))

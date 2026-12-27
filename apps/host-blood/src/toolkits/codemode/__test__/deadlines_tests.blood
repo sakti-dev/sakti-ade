@@ -41,3 +41,17 @@ test "deadlines: role grants carry the shell capability of their role" {
     assert role_grant(dt_binding(.Worker), 30_000u64).shell_allowed
     assert !role_grant(dt_binding(.Verify), 30_000u64).shell_allowed
 }
+
+test "deadlines: grant normalization follows role capability and remaining turn budget" {
+    let shell = role_grant(dt_binding(.Specify), 900_000u64)
+    assert grant_script_timeout_ms(shell, .None) == 120_000u64
+    assert grant_script_timeout_ms(shell, .Some(900_000u64)) == 600_000u64
+    let read_only = role_grant(dt_binding(.Verify), 900_000u64)
+    assert !read_only.shell_allowed
+    assert grant_script_timeout_ms(read_only, .None) == 60_000u64
+    assert grant_script_timeout_ms(read_only, .Some(900_000u64)) == 300_000u64
+    let near = role_grant(dt_binding(.Specify), 500u64)
+    assert grant_script_timeout_ms(near, .Some(60_000u64)) == 500u64
+    let expired = role_grant(dt_binding(.Specify), 0u64)
+    assert grant_script_timeout_ms(expired, .None) == 0u64
+}

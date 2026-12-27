@@ -1,0 +1,162 @@
+namespace host_blood.toolkits.codemode
+
+/// Existing Rust rows are the source of truth for the conversation snapshot.
+priv const STORE_SNAPSHOT_SQL: str = "SELECT key, value_json
+    FROM codemode_store WHERE scope=? AND conversation_id=? ORDER BY key"
+
+priv const STORE_WRITE_SQL: str = "INSERT INTO codemode_store
+    (scope, conversation_id, key, value_json, updated_ms) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(scope, conversation_id, key) DO UPDATE
+    SET value_json=excluded.value_json, updated_ms=excluded.updated_ms"
+
+priv const STORE_SIZE_SQL: str = "SELECT COALESCE(SUM(
+    length(CAST(key AS BLOB)) + length(CAST(value_json AS BLOB))), 0)
+    FROM codemode_store WHERE scope=? AND conversation_id=?"
+
+priv const STORE_DELETE_SQL: str = "DELETE FROM codemode_store
+    WHERE scope=? AND conversation_id=? AND key=?"
+
+/// Load one conversation's bounded snapshot as stored JSON text, ordered by key.
+pub fn load_conversation_store(
+    path: str,
+    scope: OverflowScope,
+    conversation_id: str,
+) -> Vec<StoreEntry> needs { std.sys.Fs, std.sys.Clock } fails { DurabilityError } {
+    let db = host_blood.missions.integration.open_delivery(path, false) catch {
+        _ => fail .Unavailable,
+    }
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        STORE_SNAPSHOT_SQL,
+        [
+            bsqlite.OwnedVal.text(scope_key(scope)),
+            bsqlite.OwnedVal.text(conversation_id),
+        ],
+    ) catch { _ => fail .Unavailable }
+    let entries: Vec<StoreEntry> = Vec.with_capacity(rows.len())
+    let total_bytes: u64 = 0u64
+    for index in 0..rows.len() {
+        let key_cell = rows.cell(index, 0u64) ?? fail .Unavailable
+        let key = (key_cell.as_str() ?? fail .Unavailable).clone()
+        let value_cell = rows.cell(index, 1u64) ?? fail .Unavailable
+        let value_json = (value_cell.as_str() ?? fail .Unavailable).clone()
+        if key.is_empty() {
+            fail .Unavailable
+        }
+        let _ = std.json.decode<std.json.Value>(value_json.clone()) ?? fail .Unavailable
+        if value_json.len() > MAX_STORE_VALUE_BYTES {
+            fail .LimitExceeded
+        }
+        if key.len() > MAX_STORE_TOTAL_BYTES - total_bytes
+            || value_json.len() > MAX_STORE_TOTAL_BYTES - total_bytes - key.len() {
+            fail .LimitExceeded
+        }
+        total_bytes += key.len() + value_json.len()
+        entries.push(StoreEntry { key: key.clone(), value_json: value_json.clone() })
+    }
+    entries
+}
+
+/// Apply one run's set-then-delete delta inside the caller's transaction. Each
+/// call uses a savepoint so a rejected write leaves no partial change visible
+/// to the enclosing settlement transaction.
+pub fn apply_conversation_store_delta(
+    mut db: bsqlite.Database,
+    scope: OverflowScope,
+    conversation_id: str,
+    delta: StoreDelta,
+    updated_ms: u64,
+) -> u64 needs { std.sys.Fs } fails { DurabilityError } {
+    if updated_ms > 9_223_372_036_854_775_807u64 {
+        fail .InvalidRequest
+    }
+    for entry in delta.set.view_of() {
+        if entry.key.is_empty() {
+            fail .InvalidRequest
+        }
+        if entry.value_json.len() > MAX_STORE_VALUE_BYTES {
+            fail .LimitExceeded
+        }
+        let _ = std.json.decode<std.json.Value>(entry.value_json.clone()) ?? fail .InvalidRequest
+    }
+    for key in delta.delete.view_of() {
+        if key.is_empty() {
+            fail .InvalidRequest
+        }
+    }
+    let scope_key_text = scope_key(scope)
+    let updated = updated_ms.to_i64()
+    let _ = db.exec_params("SAVEPOINT codemode_store_delta", []) catch { _ => fail .Unavailable }
+    let outcome = store_delta_in_savepoint(
+        mut db, scope_key_text.clone(), conversation_id.clone(), delta, updated,
+    )
+    match outcome {
+        .Ok(bytes) => {
+            let _ = db.exec_params("RELEASE codemode_store_delta", []) catch {
+                _ => {
+                    let _ = db.exec_params("ROLLBACK TO codemode_store_delta", []) catch { _ => 0i64 }
+                    let _ = db.exec_params("RELEASE codemode_store_delta", []) catch { _ => 0i64 }
+                    fail .Unavailable
+                },
+            }
+            bytes
+        },
+        .Err(error) => {
+            let _ = db.exec_params("ROLLBACK TO codemode_store_delta", []) catch { _ => 0i64 }
+            let _ = db.exec_params("RELEASE codemode_store_delta", []) catch { _ => 0i64 }
+            fail error
+        },
+    }
+}
+
+priv fn store_delta_in_savepoint(
+    mut db: bsqlite.Database,
+    scope_key_text: str,
+    conversation_id: str,
+    delta: StoreDelta,
+    updated: i64,
+) -> Result<u64, DurabilityError> needs { std.sys.Fs } {
+    for entry in delta.set.view_of() {
+        let _ = db.exec_params(
+            STORE_WRITE_SQL,
+            [
+                bsqlite.OwnedVal.text(scope_key_text.clone()),
+                bsqlite.OwnedVal.text(conversation_id.clone()),
+                bsqlite.OwnedVal.text(entry.key.clone()),
+                bsqlite.OwnedVal.text(entry.value_json.clone()),
+                bsqlite.OwnedVal.Int(updated),
+            ],
+        ) catch { _ => return .Err(.Unavailable) }
+    }
+    for key in delta.delete.view_of() {
+        let _ = db.exec_params(
+            STORE_DELETE_SQL,
+            [
+                bsqlite.OwnedVal.text(scope_key_text.clone()),
+                bsqlite.OwnedVal.text(conversation_id.clone()),
+                bsqlite.OwnedVal.text(key.clone()),
+            ],
+        ) catch { _ => return .Err(.Unavailable) }
+    }
+    let rows = db.query_params(
+        STORE_SIZE_SQL,
+        [bsqlite.OwnedVal.text(scope_key_text.clone()), bsqlite.OwnedVal.text(conversation_id.clone())],
+    ) catch { _ => return .Err(.Unavailable) }
+    if rows.is_empty() {
+        return .Err(.Unavailable)
+    }
+    let .Some(size_cell) = rows.cell(0u64, 0u64) else {
+        return .Err(.Unavailable)
+    }
+    let .Some(size_value) = size_cell.as_i64() else {
+        return .Err(.Unavailable)
+    }
+    if size_value < 0i64 {
+        return .Err(.Unavailable)
+    }
+    let bytes = size_value.to_u64()
+    if bytes > MAX_STORE_TOTAL_BYTES {
+        return .Err(.LimitExceeded)
+    }
+    .Ok(bytes)
+}

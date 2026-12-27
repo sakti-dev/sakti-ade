@@ -1,0 +1,147 @@
+namespace host_blood.toolkits.codemode
+
+@derive(std.Json)
+priv struct DurableOverflowResult {
+    pub overflow_artifact_id: str,
+    pub total_bytes: u64,
+}
+
+/// A scoped runtime for roles that do not install script-specific dispatchers.
+pub layer DurableRuntime(program: str, path: str, kind: OverflowScope): Runtime needs {
+    ToolDispatcher, Cancellation, std.sys.Process, std.sys.Fs, std.sys.Clock,
+    std.sys.Random, std.sys.Env, std.os.Libc,
+} {
+    fn execute(script: Script) -> Outcome fails { RuntimeError } {
+        let id = std.Uuid.text(std.Uuid.v4() ?? fail .Unavailable)
+        execute_durable(program, path, artifacts_data_root(), kind, id, script)?
+    }
+}
+
+/// Admit before starting the helper. The run and its store changes settle
+/// together, after the Host has checked that the turn is still current.
+pub fn execute_durable(
+    program: str, path: str, root: Option<str>, kind: OverflowScope,
+    script_id: str, script: Script,
+) -> Outcome needs {
+    ToolDispatcher, Cancellation, std.sys.Process, std.sys.Fs, std.sys.Clock,
+    std.sys.Random, std.os.Libc,
+} fails { RuntimeError } {
+    let scope = script.scope.clone()
+    if Cancellation.requested(scope) { fail .Cancelled }
+    let conversation_id = match kind {
+        .Plan => "captain",
+        .Worker => scope.attempt_id.clone(),
+        _ => scope.mission_id.clone(),
+    }
+    let owner = DurableRunOwner {
+        scope: kind, conversation_id,
+        turn_id: scope.attempt_id.clone(), script_id: script_id.clone(),
+    }
+    let started_ms = host_blood.plan.now_ms()
+    let _ = admit_durable_run(path, owner, script.code, started_ms) ?? fail .Unavailable
+    let state = try {
+        let snapshot = load_conversation_store(path, kind, owner.conversation_id) ?? fail RuntimeError.Unavailable
+        execute_process_with_store(program, script, snapshot)?
+    } catch {
+        error => {
+            finish_durable_error(path, owner, error, started_ms)?
+            fail error
+        },
+    }
+    publish_durable_outcome(path, root, scope, owner, move state, started_ms) catch {
+        error => {
+            finish_durable_error(path, owner, error, started_ms)?
+            fail error
+        },
+    }
+}
+
+priv fn finish_durable_error(
+    path: str, owner: DurableRunOwner, error: RuntimeError, started_ms: u64,
+) -> () needs { std.sys.Fs, std.sys.Clock } fails { RuntimeError } {
+    let status = match error {
+        .TimedOut => DurableRunStatus.TimedOut,
+        .Cancelled => DurableRunStatus.Aborted,
+        _ => DurableRunStatus.Failed,
+    }
+    let message = match error {
+        .TimedOut => "Script timed out",
+        .Cancelled => "Script cancelled",
+        .InvalidFrame => "Invalid Code Mode helper frame",
+        .Unavailable => "Could not publish script outcome",
+    }
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail .Unavailable
+    defer bsqlite.Database.close(move db)
+    let _ = settle_durable_run(mut db, owner, DurableRunFinish {
+        status, error_message: .Some(message),
+        ended_ms: std.num.max(started_ms, host_blood.plan.now_ms()),
+    }) ?? fail .Unavailable
+}
+
+priv fn publish_durable_outcome(
+    path: str, root: Option<str>, scope: RunScope, owner: DurableRunOwner,
+    move state: StatefulOutcome, started_ms: u64,
+) -> Outcome needs { Cancellation, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } fails { RuntimeError } {
+    let db = host_blood.missions.integration.open_delivery(path, true) ?? fail .Unavailable
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE") ?? fail .Unavailable
+    // On every early error, closing the connection rolls back the writer transaction.
+    if Cancellation.requested(scope) { fail .Cancelled }
+    let ended_ms = std.num.max(started_ms, host_blood.plan.now_ms())
+    let status = match state.status {
+        .Completed => DurableRunStatus.Completed,
+        .TimedOut => DurableRunStatus.TimedOut,
+        .Cancelled => DurableRunStatus.Aborted,
+        _ => DurableRunStatus.Failed,
+    }
+    let preview = durable_preview(state.outcome.result_json)
+    let finish = DurableRunFinish {
+        status,
+        return_preview: if state.outcome.ok { .Some(preview.clone()) } else { .None },
+        error_message: if state.outcome.ok { .None } else { .Some(preview) },
+        ended_ms,
+    }
+    if state.outcome.ok && state.status is .Completed {
+        if state.store_delta is .Some(delta) {
+            let _ = apply_conversation_store_delta(mut db, owner.scope, owner.conversation_id, delta, ended_ms) ?? fail .Unavailable
+        }
+        if state.outcome.result_json.len() > MAX_ARTIFACT_SLICE_BYTES {
+            if root is .Some(data_root) {
+                return commit_durable_overflow(mut db, data_root, owner, mut finish, state.outcome.result_json)?
+            }
+        }
+    }
+    if !(settle_durable_run(mut db, owner, finish) ?? fail .Unavailable) { fail .Unavailable }
+    let _ = db.exec("COMMIT") ?? fail .Unavailable
+    state.outcome
+}
+
+priv fn commit_durable_overflow(
+    mut db: bsqlite.Database, root: str, owner: DurableRunOwner, mut finish: DurableRunFinish,
+    result_json: str,
+) -> Outcome needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { RuntimeError } {
+    let id = std.Uuid.text(std.Uuid.v4() ?? fail .Unavailable)
+    let content = std.bytes.of_str(result_json)
+    let artifact = stage_overflow(mut db, root, OverflowOwner {
+        scope: owner.scope, conversation_id: owner.conversation_id.clone(),
+        turn_id: owner.turn_id.clone(), script_id: .Some(owner.script_id.clone()),
+    }, id.clone(), content.view_of(), finish.ended_ms) ?? fail .Unavailable
+    defer OverflowArtifact.discard(move artifact)
+    finish.overflow_artifact_id = .Some(id.clone())
+    if !(settle_durable_run(mut db, owner, finish) ?? fail .Unavailable) { fail .Unavailable }
+    let _ = db.exec("COMMIT") ?? fail .Unavailable
+    artifact.keep()
+    Outcome {
+        ok: true, result_json: std.json.encode(DurableOverflowResult {
+            overflow_artifact_id: id, total_bytes: content.len(),
+        }),
+    }
+}
+
+priv fn durable_preview(value: str) -> str {
+    if value.len() <= 4096 { return value.clone() }
+    let bytes = std.bytes.of_str(value)
+    let view = bytes.view_of()
+    let end = std.bytes.utf8_safe_prefix_len(view, 4096)
+    std.text.from_utf8_slice(view[0..end]) ?? ""
+}

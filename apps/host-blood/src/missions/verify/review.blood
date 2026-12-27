@@ -122,7 +122,7 @@ pub layer Reviewer.Tools(data_root: str, helper: str): Reviewer needs {
     host_blood.agents.AcpReply,
     host_blood.projects.Store,
     host_blood.projects.CheckoutResolver,
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process,
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.os.Libc,
 } {
     fn review(input: Input) -> Verdict {
         if helper.is_empty() { return review_turn(input) }
@@ -287,7 +287,7 @@ priv fn review_turn_tools(
                 let elapsed = std.sys.Clock.now() - start
                 if elapsed >= REVIEW_BUDGET_NS { return .Blocked { code: "harness_timeout" } }
                 let remaining_ms = (REVIEW_BUDGET_NS - elapsed) / 1_000_000u64
-                grant.timeout_ms = host_blood.toolkits.codemode.script_timeout_ms(shell_allowed, .None, remaining_ms)
+                grant.timeout_ms = remaining_ms
                 let transport = host_blood.agents.TurnTransport {
                     session_id: session_id,
                     binding: scope.attempt_id.clone(),
@@ -300,7 +300,7 @@ priv fn review_turn_tools(
                     grant,
                     move ledger,
                     frame,
-                    host_blood.projects.onboarding.now_ms(),
+                    std.sys.Clock.now() / 1_000_000u64,
                 )
                 ledger = result.ledger
                 if !result.frame.is_empty() {

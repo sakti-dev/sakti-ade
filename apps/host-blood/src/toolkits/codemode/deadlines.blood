@@ -13,7 +13,17 @@ pub fn role_shell_allowed(role: ToolkitRole) -> bool {
 /// Resolve the script request against the Host's role and enclosing turn.
 pub fn script_timeout_ms(shell_allowed: bool, requested: Option<u64>, remaining_ms: u64) -> u64 {
     let default_ms = if shell_allowed { 120_000u64 } else { 60_000u64 }
-    let maximum_ms = if shell_allowed { 600_000u64 } else { 300_000u64 }
-    let duration = std.num.clamp(requested ?? default_ms, 1_000u64, maximum_ms)
-    std.num.min(duration, remaining_ms)
+    let maximum_ms = if shell_allowed { MAX_SCRIPT_TIMEOUT_MS } else { 300_000u64 }
+    let duration = requested ?? default_ms
+    let bounded_ms = if duration < 1_000u64 { 1_000u64 }
+        else if duration > maximum_ms { maximum_ms }
+        else { duration }
+    std.num.min(bounded_ms, remaining_ms)
+}
+
+/// Resolve a provider request against the grant's actual role capability and
+/// the enclosing turn's remaining budget. The grant's `timeout_ms` is the
+/// remainder at admission, never a fresh per-script budget.
+pub fn grant_script_timeout_ms(grant: TurnGrant, requested: Option<u64>) -> u64 {
+    script_timeout_ms(grant.shell_allowed, requested, grant.timeout_ms)
 }

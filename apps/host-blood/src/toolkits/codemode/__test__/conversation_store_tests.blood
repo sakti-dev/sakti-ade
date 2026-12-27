@@ -1,0 +1,283 @@
+namespace host_blood.toolkits.codemode
+
+// Focused conversation-store tests over a disposable migrated table and
+// Rust-shaped rows.
+
+priv const CS_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS codemode_store (
+    scope TEXT NOT NULL CHECK(scope IN ('plan','onboarding','specify','worker','verify','subagent')),
+    conversation_id TEXT NOT NULL,
+    key TEXT NOT NULL CHECK(length(key) >= 1),
+    value_json TEXT NOT NULL,
+    updated_ms INTEGER NOT NULL CHECK(updated_ms >= 0),
+    PRIMARY KEY(scope, conversation_id, key)
+) STRICT;
+"""
+
+priv fn cs_fixture(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let path = std.path.join(base.clone(), "host.sqlite3")
+    std.sys.write_text(path.clone(), "")?
+    let db = bsqlite.Database.open_rw(path.clone())?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(CS_SCHEMA)?
+    path
+}
+
+priv fn cs_seed(
+    path: str, scope: str, conversation_id: str, key: str, value_json: str, updated_ms: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO codemode_store(scope,conversation_id,key,value_json,updated_ms)
+         VALUES(?,?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(scope),
+            bsqlite.OwnedVal.text(conversation_id),
+            bsqlite.OwnedVal.text(key),
+            bsqlite.OwnedVal.text(value_json),
+            bsqlite.OwnedVal.Int(updated_ms),
+        ],
+    )?
+}
+
+priv fn cs_entry(key: str, value_json: str) -> StoreEntry {
+    StoreEntry { key: key.clone(), value_json: value_json.clone() }
+}
+
+priv fn cs_apply_committed(
+    path: str,
+    scope: OverflowScope,
+    conversation_id: str,
+    delta: StoreDelta,
+    updated_ms: u64,
+) -> Result<u64, DurabilityError> needs { std.sys.Fs } {
+    let db = bsqlite.Database.open_rw(path) catch { _ => return .Err(.Unavailable) }
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE") catch { _ => return .Err(.Unavailable) }
+    match try apply_conversation_store_delta(mut db, scope, conversation_id, delta, updated_ms) {
+        .Ok(bytes) => {
+            let _ = db.exec("COMMIT") catch { _ => return .Err(.Unavailable) }
+            .Ok(bytes)
+        },
+        .Err(error) => {
+            let _ = db.exec_params("ROLLBACK", []) catch { _ => 0i64 }
+            .Err(error)
+        },
+    }
+}
+
+priv fn cs_updated_ms(
+    path: str, scope: str, conversation_id: str, key: str,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT updated_ms FROM codemode_store WHERE scope=? AND conversation_id=? AND key=?",
+        [
+            bsqlite.OwnedVal.text(scope),
+            bsqlite.OwnedVal.text(conversation_id),
+            bsqlite.OwnedVal.text(key),
+        ],
+    )?
+    if rows.is_empty() {
+        return -1i64
+    }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return -1i64 }
+    cell.as_i64() ?? -1i64
+}
+
+priv fn cs_repeat(text: str, count: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..count { out.push_str(text.clone()) }
+    out.to_str() ?? assert false
+}
+
+test "conversation store loads ordered Rust-shaped rows per scope and conversation" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("conversation-store-load")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = cs_fixture(temp.path())?
+        cs_seed(path.clone(), "plan", "c", "b", "{\"m\":2}", 1i64)?
+        cs_seed(path.clone(), "plan", "c", "a", "{\"n\":[1,null]}", 2i64)?
+        cs_seed(path.clone(), "worker", "c", "a", "false", 3i64)?
+        cs_seed(path.clone(), "plan", "other", "a", "\"elsewhere\"", 4i64)?
+
+        let entries = load_conversation_store(path.clone(), .Plan, "c")?
+        assert entries.len() == 2u64
+        assert entries[0].key == "a"
+        assert entries[0].value_json == "{\"n\":[1,null]}"
+        assert entries[1].key == "b"
+        assert entries[1].value_json == "{\"m\":2}"
+
+        let worker = load_conversation_store(path.clone(), .Worker, "c")?
+        assert worker.len() == 1u64
+        assert worker[0].key == "a"
+        assert worker[0].value_json == "false"
+        let missing = load_conversation_store(path.clone(), .Plan, "missing")?
+        assert missing.is_empty()
+    }
+}
+
+test "conversation store replaces, deletes, accounts bytes, and orders set before delete" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("conversation-store-apply")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = cs_fixture(temp.path())?
+        let first = cs_apply_committed(
+            path.clone(), .Plan, "c",
+            StoreDelta {
+                set: [cs_entry("a", "{\"n\":1}"), cs_entry("b", "{\"m\":2}")],
+                delete: [],
+            },
+            1u64,
+        )
+        assert first is .Ok(_)
+        cs_seed(path.clone(), "worker", "c", "a", "{\"other\":true}", 1i64)?
+
+        let second = cs_apply_committed(
+            path.clone(), .Plan, "c",
+            StoreDelta {
+                set: [cs_entry("a", "{\"nested\":[1,null]}")],
+                delete: ["b", "missing"],
+            },
+            2u64,
+        )
+        assert second is .Ok(_)
+        let entries = load_conversation_store(path.clone(), .Plan, "c")?
+        assert entries.len() == 1u64
+        assert entries[0].key == "a"
+        assert entries[0].value_json == "{\"nested\":[1,null]}"
+        let expected_bytes = 0u64
+        for entry in entries.view_of() {
+            expected_bytes += entry.key.len() + entry.value_json.len()
+        }
+        let returned_bytes = match second {
+            .Ok(value) => value,
+            .Err(_) => { assert false; 0u64 },
+        }
+        assert returned_bytes == expected_bytes
+        assert cs_updated_ms(path.clone(), "plan", "c", "a")? == 2i64
+
+        let worker = load_conversation_store(path.clone(), .Worker, "c")?
+        assert worker.len() == 1u64
+        assert worker[0].value_json == "{\"other\":true}"
+
+        let ordered = cs_apply_committed(
+            path.clone(), .Plan, "order",
+            StoreDelta { set: [cs_entry("same", "1")], delete: ["same"] },
+            3u64,
+        )
+        assert ordered is .Ok(_)
+        let ordered_entries = load_conversation_store(path.clone(), .Plan, "order")?
+        assert ordered_entries.is_empty()
+    }
+}
+
+test "conversation store rolls back a failed delta inside the caller transaction" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("conversation-store-rollback")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = cs_fixture(temp.path())?
+        cs_seed(path.clone(), "plan", "c", "a", "1", 1i64)?
+        let db = bsqlite.Database.open_rw(path.clone()) catch { _ => assert false }
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec(
+            "CREATE TRIGGER cs_fail_second BEFORE INSERT ON codemode_store
+             WHEN NEW.key='y' BEGIN SELECT RAISE(ABORT,'fault'); END;",
+        ) catch { _ => assert false }
+        let _ = db.exec("BEGIN IMMEDIATE") catch { _ => assert false }
+        let failed = try apply_conversation_store_delta(
+            mut db, .Plan, "c",
+            StoreDelta {
+                set: [cs_entry("x", "1"), cs_entry("y", "2")],
+                delete: ["a"],
+            },
+            2u64,
+        )
+        assert failed is .Err(.Unavailable)
+        let _ = db.exec("COMMIT") catch { _ => assert false }
+        let _ = db.exec("DROP TRIGGER cs_fail_second") catch { _ => assert false }
+
+        let rows = db.query_params(
+            "SELECT key, value_json FROM codemode_store WHERE scope='plan' AND conversation_id='c' ORDER BY key",
+            [],
+        ) catch { _ => assert false }
+        assert rows.len() == 1u64
+        let .Some(key_cell) = rows.cell(0u64, 0u64) else { assert false }
+        assert (key_cell.as_str() ?? assert false) == "a"
+        let .Some(value_cell) = rows.cell(0u64, 1u64) else { assert false }
+        assert (value_cell.as_str() ?? assert false) == "1"
+    }
+}
+
+test "conversation store rejects malformed JSON and budget overflow without partial writes" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("conversation-store-limits")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = cs_fixture(temp.path())?
+        cs_seed(path.clone(), "plan", "c", "keep", "{\"ok\":true}", 10i64)?
+
+        let malformed = cs_apply_committed(
+            path.clone(), .Plan, "c",
+            StoreDelta {
+                set: [cs_entry("good", "1"), cs_entry("keep", "{not json")],
+                delete: ["missing"],
+            },
+            11u64,
+        )
+        assert malformed is .Err(.InvalidRequest)
+        let after_malformed = load_conversation_store(path.clone(), .Plan, "c")?
+        assert after_malformed.len() == 1u64
+        assert after_malformed[0].key == "keep"
+        assert after_malformed[0].value_json == "{\"ok\":true}"
+        assert cs_updated_ms(path.clone(), "plan", "c", "keep")? == 10i64
+
+        let too_big = "\"${cs_repeat("x", 262_143u64)}\""
+        let over_value = cs_apply_committed(
+            path.clone(), .Plan, "c",
+            StoreDelta {
+                set: [cs_entry("small", "1"), cs_entry("big", too_big)],
+                delete: ["keep"],
+            },
+            12u64,
+        )
+        assert over_value is .Err(.LimitExceeded)
+        let after_value = load_conversation_store(path.clone(), .Plan, "c")?
+        assert after_value.len() == 1u64
+        assert after_value[0].key == "keep"
+        assert cs_updated_ms(path.clone(), "plan", "c", "keep")? == 10i64
+
+        let max_value = "\"${cs_repeat("y", 262_142u64)}\""
+        let boundary = cs_apply_committed(
+            path.clone(), .Plan, "c",
+            StoreDelta { set: [cs_entry("max", max_value)], delete: [] },
+            13u64,
+        )
+        assert boundary is .Ok(_)
+
+        // Fill most of the conversation total, then push one more key over 1 MiB.
+        let four_fifths = "\"${cs_repeat("a", 249_998u64)}\""
+        cs_seed(path.clone(), "plan", "big", "a", four_fifths.clone(), 1i64)?
+        cs_seed(path.clone(), "plan", "big", "b", four_fifths.clone(), 1i64)?
+        cs_seed(path.clone(), "plan", "big", "c", four_fifths.clone(), 1i64)?
+        cs_seed(path.clone(), "plan", "big", "d", four_fifths.clone(), 1i64)?
+        let small_value = "\"${cs_repeat("b", 49_998u64)}\""
+        let over_total = cs_apply_committed(
+            path.clone(), .Plan, "big",
+            StoreDelta {
+                set: [cs_entry("new", "1"), cs_entry("e", small_value)],
+                delete: [],
+            },
+            2u64,
+        )
+        assert over_total is .Err(.LimitExceeded)
+        let total_entries = load_conversation_store(path.clone(), .Plan, "big")?
+        assert total_entries.len() == 4u64
+        assert total_entries[0].key == "a"
+        assert total_entries[0].value_json == four_fifths
+        assert total_entries[3].key == "d"
+        assert cs_updated_ms(path.clone(), "plan", "big", "a")? == 1i64
+        assert cs_updated_ms(path.clone(), "plan", "big", "e")? == -1i64
+    }
+}

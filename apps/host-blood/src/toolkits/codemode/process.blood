@@ -1,5 +1,13 @@
 namespace host_blood.toolkits.codemode
 
+/// One finished script as the Host settles it: the VM outcome, the terminal
+/// status, and a store delta only when the helper completed successfully.
+pub struct StatefulOutcome {
+    pub outcome: Outcome,
+    pub status: FinishStatus,
+    pub store_delta: Option<StoreDelta>,
+}
+
 pub layer ProcessRuntime(program: str): Runtime needs { ToolDispatcher, Cancellation, std.sys.Process, std.sys.Clock } {
     fn execute(script: Script) -> Outcome fails { RuntimeError } {
         execute_process(program, script)?
@@ -9,22 +17,44 @@ pub layer ProcessRuntime(program: str): Runtime needs { ToolDispatcher, Cancella
 pub fn execute_process(program: str, script: Script) -> Outcome needs {
     ToolDispatcher, Cancellation, std.sys.Process, std.sys.Clock,
 } fails { RuntimeError } {
-    if script.code.len() > 65536 || script.timeout_ms == 0 || script.timeout_ms > DEFAULT_TIMEOUT_MS { fail .InvalidFrame }
+    let state: StatefulOutcome = execute_inner(program, script, .None)?
+    state.outcome
+}
+
+/// Runs one script with the Host-issued conversation snapshot and returns
+/// its optional committed store delta. No SQLite access lives here.
+pub fn execute_process_with_store(
+    program: str, script: Script, snapshot: Vec<StoreEntry>,
+) -> StatefulOutcome needs {
+    ToolDispatcher, Cancellation, std.sys.Process, std.sys.Clock,
+} fails { RuntimeError } {
+    execute_inner(program, script, .Some(snapshot.clone()))?
+}
+
+priv fn execute_inner(
+    program: str, script: Script, snapshot: Option<Vec<StoreEntry>>,
+) -> StatefulOutcome needs {
+    ToolDispatcher, Cancellation, std.sys.Process, std.sys.Clock,
+} fails { RuntimeError } {
+    if script.code.len() > 65536 || script.timeout_ms == 0 || script.timeout_ms > MAX_SCRIPT_TIMEOUT_MS { fail .InvalidFrame }
     let child = std.sys.spawn_io(std.sys.command(program), std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .Capture, stderr: .Null,
         own_group: true, reset_sigpipe: true, detached: false,
     }) ?? fail RuntimeError.Unavailable
     defer std.sys.IoChild.abort(move child)
-    exchange(mut child, script)?
+    exchange(mut child, script, snapshot)?
 }
 
 priv fn send_frame(mut child: std.sys.IoChild, frame: str) fails { RuntimeError } {
+    if frame.len() + 1u64 > MAX_FRAME_BYTES { fail .InvalidFrame }
     let line = "$frame\n"
     std.sys.IoChild.write_all(mut child, std.bytes.of_str(line)) ?? fail RuntimeError.Unavailable
 }
 
-priv fn exchange(mut child: std.sys.IoChild, script: Script) -> Outcome needs {
-    ToolDispatcher, Cancellation, std.sys.Clock
+priv fn exchange(
+    mut child: std.sys.IoChild, script: Script, snapshot: Option<Vec<StoreEntry>>,
+) -> StatefulOutcome needs {
+    ToolDispatcher, Cancellation, std.sys.Clock,
 } fails { RuntimeError } {
     let budget = deadline_in(script.timeout_ms)
     let code = std.json.encode(script.code)
@@ -35,9 +65,17 @@ priv fn exchange(mut child: std.sys.IoChild, script: Script) -> Outcome needs {
         tool_names.push("tool_search")
         tool_names.push("tool_call")
     }
-    let tools = std.json.encode(tool_names.clone())
     let vm_timeout = script.timeout_ms
-    send_frame(mut child, "{\"type\":\"eval\",\"code\":$code,\"tools\":$tools,\"timeout_ms\":$vm_timeout}")?
+    let eval: str = match snapshot {
+        .Some(entries) => eval_frame_with_store(
+            script.code.clone(), tool_names.clone(), vm_timeout, entries,
+        ),
+        .None => {
+            let tools = std.json.encode(tool_names.clone())
+            "{\"type\":\"eval\",\"code\":$code,\"tools\":$tools,\"timeout_ms\":$vm_timeout}"
+        },
+    }
+    send_frame(mut child, eval)?
     let calls = calls_with_limit(limits_default().max_total_calls)
     let pending = std.bytes.Bytes.with_capacity(4096)
     loop {
@@ -54,9 +92,15 @@ priv fn exchange(mut child: std.sys.IoChild, script: Script) -> Outcome needs {
         if bytes[bytes.len() - 1] != 10u8 { continue }
         let text = std.text.from_utf8_slice(bytes) ?? fail RuntimeError.InvalidFrame
         match parse_helper_frame(text.trim())? {
-            .Finished { status, result_json } => {
+            .Finished { status, result_json, store_delta } => {
                 if status is .TimedOut { fail .TimedOut }
-                return Outcome { ok: status is .Completed, result_json }
+                let completed: bool = status is .Completed
+                let published: Option<StoreDelta> = if completed { store_delta } else { .None }
+                return StatefulOutcome {
+                    outcome: Outcome { ok: completed, result_json: result_json },
+                    status: status,
+                    store_delta: published,
+                }
             },
             .ToolCall { call_id, name, args_json } => {
                 let ordinal = calls.spend() ?? fail RuntimeError.InvalidFrame

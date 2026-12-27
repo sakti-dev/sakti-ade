@@ -117,10 +117,30 @@ pub struct Ledger {
     pub spent: Vec<str>
     pub limit: u64
     pub closed: bool
+    /// Absolute monotonic deadline for the enclosing provider turn. The first
+    /// frame anchors it from the Host-issued remainder; later frames measure
+    /// against it so repeated scripts cannot refresh or extend the turn.
+    pub deadline_ms: Option<u64>
 }
 
 pub fn empty_ledger() -> Ledger {
-    Ledger { open: [], spent: [], limit: MAX_CALLS_PER_TURN, closed: false }
+    Ledger { open: [], spent: [], limit: MAX_CALLS_PER_TURN, closed: false, deadline_ms: .None }
+}
+
+/// Measure the remaining enclosing budget against the turn's first anchored
+/// deadline. A caller that refreshes a grant for each script still cannot
+/// extend the turn because the anchored remainder only shrinks.
+pub fn Ledger.remaining_ms(mut l: Ledger, grant_remaining_ms: u64, now_ms: u64) -> u64 {
+    let deadline: u64 = match l.deadline_ms {
+        .Some(value) => value,
+        .None => {
+            let anchored: u64 = now_ms + grant_remaining_ms
+            l.deadline_ms = .Some(anchored)
+            anchored
+        }
+    }
+    let by_turn: u64 = if now_ms >= deadline { 0u64 } else { deadline - now_ms }
+    std.num.min(grant_remaining_ms, by_turn)
 }
 
 /// Drop calls whose lease elapsed. Timeout cleanup never runs a script; it only
@@ -432,6 +452,13 @@ priv fn fence(t: TurnTransport, session_id: str, binding: str) -> () fails { Bri
 /// provider turn keeps going and the script never runs.
 pub fn answer(t: TurnTransport, grant: host_blood.toolkits.codemode.TurnGrant, move ledger: Ledger, frame: str, now_ms: u64) -> Answered needs { host_blood.toolkits.codemode.ProviderCodeMode } {
     ledger.expire(now_ms)
+    let remaining_ms: u64 = ledger.remaining_ms(grant.timeout_ms, now_ms)
+    let granted = host_blood.toolkits.codemode.TurnGrant {
+        scope: grant.scope.clone(),
+        tools: grant.tools.clone(),
+        timeout_ms: remaining_ms,
+        shell_allowed: grant.shell_allowed,
+    }
     let parsed: Result<Inbound, BridgeError> = try parse_inbound(t.list_method, t.call_method, frame)
     let inbound: Inbound = match parsed {
         .Ok(value) => value,
@@ -448,7 +475,7 @@ pub fn answer(t: TurnTransport, grant: host_blood.toolkits.codemode.TurnGrant, m
             match refused {
                 .Err(error) => refuse(move ledger, call_id, error),
                 .Ok(_) => {
-                    let catalog: host_blood.toolkits.codemode.Catalog = host_blood.toolkits.codemode.ProviderCodeMode.catalog(grant)
+                    let catalog: host_blood.toolkits.codemode.Catalog = host_blood.toolkits.codemode.ProviderCodeMode.catalog(granted)
                     let reply: str = discovery_frame(call_id, catalog.tools)
                     Answered { ledger: ledger, frame: reply }
                 }
@@ -461,7 +488,7 @@ pub fn answer(t: TurnTransport, grant: host_blood.toolkits.codemode.TurnGrant, m
             let call: host_blood.toolkits.codemode.ProviderScriptCall = host_blood.toolkits.codemode.ProviderScriptCall {
                 call_id: "legacy", code: code, timeout_ms: .None,
             }
-            let _ = host_blood.toolkits.codemode.ProviderCodeMode.run(grant, call)
+            let _ = host_blood.toolkits.codemode.ProviderCodeMode.run(granted, call)
             Answered { ledger: ledger, frame: "" }
         }
         .Call { call_id, session_id, binding, code, timeout_ms } => {
@@ -483,7 +510,7 @@ pub fn answer(t: TurnTransport, grant: host_blood.toolkits.codemode.TurnGrant, m
                     let call: host_blood.toolkits.codemode.ProviderScriptCall = host_blood.toolkits.codemode.ProviderScriptCall {
                         call_id: call_id.clone(), code: code, timeout_ms: timeout_ms,
                     }
-                    let reply: host_blood.toolkits.codemode.ToolReply = host_blood.toolkits.codemode.ProviderCodeMode.run(grant, call)
+                    let reply: host_blood.toolkits.codemode.ToolReply = host_blood.toolkits.codemode.ProviderCodeMode.run(granted, call)
                     ledger.settle(call_id)
                     let answer: str = result_frame(call_id, reply)
                     Answered { ledger: ledger, frame: answer }
@@ -517,8 +544,7 @@ pub layer Granted: host_blood.toolkits.codemode.ProviderCodeMode needs {
             .Ok(value) => value,
             .Err(_) => return host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"unknown_tool\"}" },
         }
-        let shell_allowed: bool = grant.shell_allowed || grant.tools.contains("bash")
-        let timeout_ms: u64 = host_blood.toolkits.codemode.script_timeout_ms(shell_allowed, call.timeout_ms, grant.timeout_ms)
+        let timeout_ms: u64 = host_blood.toolkits.codemode.grant_script_timeout_ms(grant, call.timeout_ms)
         let script: host_blood.toolkits.codemode.Script = host_blood.toolkits.codemode.Script {
             scope: grant.scope.clone(),
             code: call.code.clone(),

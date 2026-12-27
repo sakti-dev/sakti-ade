@@ -22,6 +22,10 @@ def prompt(params):
     project = re.search(r"Project ID: ([a-f0-9-]+)", text)[1]
     check_scan(transport, project)
     if "web-fetch" in sys.argv[2:]:
+        seeded = call_code(transport, "store('restricted-receipt', 'persisted'); return true;")
+        assert json.loads(seeded) is True, seeded
+        retained = call_code(transport, "return load('restricted-receipt');")
+        assert json.loads(retained) == "persisted", retained
         web = json.loads(call_code(
             transport, "return await web_fetch({url:'https://example.test/report',timeout_ms:8000});",
         ))

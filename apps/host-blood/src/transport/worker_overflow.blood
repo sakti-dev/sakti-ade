@@ -1,11 +1,5 @@
 namespace host_blood
 
-@derive(std.Json)
-priv struct WorkerOverflowResult {
-    pub overflow_artifact_id: str,
-    pub total_bytes: u64,
-}
-
 priv layer WorkerOverflowRuntime(program: str, path: str, root: str): host_blood.toolkits.codemode.Runtime needs {
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.Cancellation,
     std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc,
@@ -16,20 +10,14 @@ priv layer WorkerOverflowRuntime(program: str, path: str, root: str): host_blood
     } {
         let script_id = std.Uuid.text(std.Uuid.v4() ?? fail .Unavailable)
         let deadline = host_blood.toolkits.codemode.deadline_in(script.timeout_ms)
-        let result = provide {
+        provide {
             host_blood.toolkits.codemode.BashOutputStore.Sqlite(path, root),
             WorkerBashDispatcher(script_id.clone(), deadline),
-            WorkerWebFetchDispatcher(path, root, script_id, deadline),
-        } { host_blood.toolkits.codemode.execute_process(program, script)? }
-        if !result.ok || result.result_json.len() <= host_blood.toolkits.codemode.MAX_ARTIFACT_SLICE_BYTES {
-            return result
-        }
-        let content = std.bytes.of_str(result.result_json)
-        let artifact_id = publish_worker_overflow(path, root, script.scope, .None, content.view_of())?
-        host_blood.toolkits.codemode.Outcome {
-            ok: true, result_json: std.json.encode(WorkerOverflowResult {
-                overflow_artifact_id: artifact_id, total_bytes: content.len(),
-            }),
+            WorkerWebFetchDispatcher(path, root, script_id.clone(), deadline),
+        } {
+            host_blood.toolkits.codemode.execute_durable(
+                program, path, .Some(root.clone()), .Worker, script_id, script,
+            )?
         }
     }
 }

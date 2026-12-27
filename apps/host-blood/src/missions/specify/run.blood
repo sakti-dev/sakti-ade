@@ -319,7 +319,7 @@ priv fn run_agent(job: QueuedJob, turn: TurnRecord, binding: str, context: Optio
     let shell_allowed = host_blood.toolkits.codemode.role_shell_allowed(host_blood.toolkits.codemode.ToolkitRole.Specify)
     let grant = host_blood.toolkits.codemode.TurnGrant {
         scope, tools,
-        timeout_ms: host_blood.toolkits.codemode.script_timeout_ms(shell_allowed, .None, 30_000u64),
+        timeout_ms: 30_000u64,
         shell_allowed: shell_allowed,
     }
     let text = match context {
@@ -348,12 +348,12 @@ priv fn run_agent(job: QueuedJob, turn: TurnRecord, binding: str, context: Optio
                 let elapsed = std.sys.Clock.now() - start
                 if elapsed >= 30000000000u64 { return .Failed { code: "harness_timeout" } }
                 let remaining_ms = (30000000000u64 - elapsed) / 1_000_000u64
-                grant.timeout_ms = host_blood.toolkits.codemode.script_timeout_ms(shell_allowed, .None, remaining_ms)
+                grant.timeout_ms = remaining_ms
                 let transport = host_blood.agents.TurnTransport {
                     session_id, binding: binding.clone(), version: host_blood.agents.TRANSPORT_VERSION,
                     list_method: host_blood.agents.LIST_METHOD, call_method: host_blood.agents.CALL_METHOD,
                 }
-                let result = host_blood.agents.answer(transport, grant, move ledger, frame, now_ms)
+                let result = host_blood.agents.answer(transport, grant, move ledger, frame, std.sys.Clock.now() / 1_000_000u64)
                 ledger = result.ledger
                 if !result.frame.is_empty() {
                     host_blood.agents.AcpReply.reply(run_id, result.frame) ?? return .Failed { code: "harness_failed" }
@@ -363,7 +363,7 @@ priv fn run_agent(job: QueuedJob, turn: TurnRecord, binding: str, context: Optio
     }
 }
 
-pub fn tick(config: RunConfig, recover: bool) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+pub fn tick(config: RunConfig, recover: bool) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } {
     provide {
         Store.Sqlite(config.db), Specify.Live,
         host_blood.projects.SqliteStore(config.db), host_blood.projects.GitCheckoutResolver,
@@ -404,7 +404,7 @@ pub fn tick(config: RunConfig, recover: bool) -> i32 needs { std.sys.Env, std.sy
 priv fn run_job(config: RunConfig, job: QueuedJob, turn: TurnRecord) -> Terminal needs {
     Store, Specify, host_blood.projects.Store, host_blood.projects.CheckoutResolver,
     host_blood.projects.onboarding.Review,
-    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc
 } {
     let context = recovery_context(config.db, job) ?? return .Failed { code: "store_unavailable" }
     let mount = if context.is_some() { MountConfig { mounts: [] } } else {
@@ -425,7 +425,7 @@ priv fn run_job(config: RunConfig, job: QueuedJob, turn: TurnRecord) -> Terminal
         host_blood.skills.SkillFs.Host,
         host_blood.skills.PackageSource.Fixture("".clone()),
         host_blood.skills.SkillInstall.Sqlite(config.db),
-        SpecifyCancellation, host_blood.toolkits.codemode.ProcessRuntime(config.helper), host_blood.agents.Granted
+        SpecifyCancellation, host_blood.toolkits.codemode.DurableRuntime(config.helper, config.db, .Specify), host_blood.agents.Granted
     } {
         run_agent(job, turn, std.Uuid.text(id), context, required)
     }

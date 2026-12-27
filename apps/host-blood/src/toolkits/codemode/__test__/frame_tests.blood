@@ -33,11 +33,12 @@ priv fn scripted(lines: [str]) -> Vec<str> {
 test "frame: an eval frame carries the code, the catalog and the deadline" {
     let frame: HostFrame = parse_host_frame("{\"type\":\"eval\",\"code\":\"return 1\",\"tools\":[\"onboarding.ready\"],\"timeout_ms\":2500}")?
     match frame {
-        .Eval { code, tools, timeout_ms } => {
+        .Eval { code, tools, timeout_ms, store_snapshot } => {
             assert code == "return 1"
             assert tools.len() == 1u64
             assert tools[0u64] == "onboarding.ready"
             assert timeout_ms == 2500u64
+            assert store_snapshot.len() == 0u64
         }
         _ => assert false,
     }
@@ -64,6 +65,30 @@ test "frame: malformed, truncated and unknown frames are refused, not guessed" {
     assert try { parse_host_frame("{\"type\":\"tool_result\",\"call_id\":\"7\",\"ok\":true,\"result_json\":\"\"}")? } is .Err
     assert try { parse_helper_frame("{\"type\":\"finished\",\"status\":\"almost\",\"result_json\":\"\"}")? } is .Err
     assert try { parse_helper_frame("{\"type\":\"tool_call\",\"call_id\":1,\"name\":\"onboarding.ready\"}")? } is .Err
+    assert try { parse_host_frame("{\"type\":\"eval\",\"code\":\"x\",\"tools\":[],\"timeout_ms\":1,\"store_snapshot\":{}}")? } is .Err
+    assert try { parse_helper_frame("{\"type\":\"finished\",\"status\":\"completed\",\"result_json\":\"\",\"store_delta\":{\"set\":[],\"delete\":[],\"extra\":1}}")? } is .Err
+}
+
+test "frame: eval frames carry an optional store snapshot and decode old helpers" {
+    let old = parse_host_frame("{\"type\":\"eval\",\"code\":\"return 1\",\"tools\":[],\"timeout_ms\":1}")?
+    match old {
+        .Eval { store_snapshot, .. } => assert store_snapshot.len() == 0u64,
+        _ => assert false,
+    }
+    let frame: str = eval_frame_with_store("return load('seed')", ["read"], 2500u64, [
+        StoreEntry { key: "seed", value_json: "{\"a\":1}" },
+    ])
+    match parse_host_frame(frame)? {
+        .Eval { code, tools, timeout_ms, store_snapshot } => {
+            assert code == "return load('seed')"
+            assert tools.len() == 1u64
+            assert timeout_ms == 2500u64
+            assert store_snapshot.len() == 1u64
+            assert store_snapshot[0u64].key == "seed"
+            assert store_snapshot[0u64].value_json == "{\"a\":1}"
+        }
+        _ => assert false,
+    }
 }
 
 test "frame: helper frames round-trip through the Host's parser" {
@@ -78,9 +103,27 @@ test "frame: helper frames round-trip through the Host's parser" {
     }
     let done: str = finished_frame(.TimedOut, "{}")
     match parse_helper_frame(done)? {
-        .Finished { status, result_json } => {
+        .Finished { status, result_json, store_delta } => {
             assert FinishStatus.tag(status) == "timed_out"
             assert result_json == "{}"
+            assert store_delta is .None
+        }
+        _ => assert false,
+    }
+    let stored: str = finished_frame_with_store(.Completed, "1", .Some(StoreDelta {
+        set: [StoreEntry { key: "x", value_json: "[1]" }],
+        delete: ["seed"],
+    }))
+    match parse_helper_frame(stored)? {
+        .Finished { status, result_json, store_delta } => {
+            assert FinishStatus.tag(status) == "completed"
+            assert result_json == "1"
+            let .Some(delta) = store_delta else { assert false; return }
+            assert delta.set.len() == 1u64
+            assert delta.set[0u64].key == "x"
+            assert delta.set[0u64].value_json == "[1]"
+            assert delta.delete.len() == 1u64
+            assert delta.delete[0u64] == "seed"
         }
         _ => assert false,
     }

@@ -5,7 +5,7 @@ priv fn delivery_enabled() -> bool needs { std.sys.Env } {
 }
 
 priv fn delivery_tick(path: str, recover: bool) -> i32 needs {
-    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc
 } {
     if !delivery_enabled() { return 0 }
     if recover {

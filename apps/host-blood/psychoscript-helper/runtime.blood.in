@@ -1,5 +1,259 @@
 namespace host_blood.toolkits.codemode
 
+/// One run-local conversation store. Values are canonical JSON text; a
+/// touched key becomes either a set entry (present) or a delete entry (removed).
+pub struct StoreState {
+    pub values: Map<str, str>,
+    pub touched: Map<str, bool>,
+    pub store_size: u64,
+}
+
+pub fn store_state_empty() -> StoreState {
+    StoreState { values: Map.new(), touched: Map.new(), store_size: 0u64 }
+}
+
+/// Load the Host-issued snapshot under the same validation and byte budget as
+/// the reference helper. Every key is non-empty and every value is valid JSON.
+pub fn store_state_from_snapshot(snapshot: Vec<StoreEntry>) -> Result<StoreState, RuntimeError> {
+    let state = store_state_empty()
+    for i in 0..snapshot.len() {
+        let key: str = snapshot[i].key.clone()
+        let raw: str = snapshot[i].value_json.clone()
+        if key.is_empty() { return .Err(.InvalidFrame) }
+        let valid: bool = try {
+            let _ = std.json.decode<std.json.Value>(raw.clone())?
+            true
+        } catch {
+            _ => false
+        }
+        if !valid { return .Err(.InvalidFrame) }
+        if raw.len() > MAX_STORE_VALUE_BYTES { return .Err(.InvalidFrame) }
+        let old: u64 = match state.values.lookup(key.clone()) {
+            .Some(previous) => key.len() + previous.len(),
+            .None => 0u64,
+        }
+        if old > state.store_size { return .Err(.InvalidFrame) }
+        state.store_size -= old
+        if key.len() > MAX_STORE_TOTAL_BYTES - state.store_size { return .Err(.InvalidFrame) }
+        state.store_size += key.len()
+        if raw.len() > MAX_STORE_TOTAL_BYTES - state.store_size { return .Err(.InvalidFrame) }
+        state.store_size += raw.len()
+        let _ = state.values.insert(key.clone(), raw)
+    }
+    .Ok(state)
+}
+
+/// The successful delta for touched keys, sorted by key like the Rust BTreeMap.
+pub fn store_delta_from_state(state: StoreState) -> Option<StoreDelta> {
+    let keys: Vec<str> = []
+    let touched = state.touched.clone()
+    for key in touched.keys_view() { keys.push(key.clone()) }
+    keys.sort()
+    let set: Vec<StoreEntry> = []
+    let delete: Vec<str> = []
+    for i in 0..keys.len() {
+        let key: str = keys[i].clone()
+        match state.values.lookup(key.clone()) {
+            .Some(raw) => set.push(StoreEntry { key: key.clone(), value_json: raw.clone() }),
+            .None => delete.push(key.clone()),
+        }
+    }
+    if set.len() == 0u64 && delete.len() == 0u64 {
+        .None
+    } else {
+        .Some(StoreDelta { set: set, delete: delete })
+    }
+}
+
+/// The helper exports a delta only when the run's terminal status is successful.
+pub fn store_delta_for_status(status: FinishStatus, state: StoreState) -> Option<StoreDelta> {
+    if status is .Completed { store_delta_from_state(state) } else { .None }
+}
+
+pub fn store_state_put(mut state: StoreState, key: str, value: Option<str>) -> Option<str> {
+    if key.is_empty() { return .Some("Expected non-empty store key") }
+    let old: u64 = match state.values.lookup(key.clone()) {
+        .Some(previous) => key.len() + previous.len(),
+        .None => 0u64,
+    }
+    let raw_len: u64 = match value.clone() {
+        .Some(raw) => {
+            if raw.len() > MAX_STORE_VALUE_BYTES { return .Some("Store value exceeds limit") }
+            let valid: bool = try {
+                let _ = std.json.decode<std.json.Value>(raw.clone())?
+                true
+            } catch {
+                _ => false
+            }
+            if !valid { return .Some("Store value is not supported JSON") }
+            key.len() + raw.len()
+        },
+        .None => 0u64,
+    }
+    let size: u64 = state.store_size - old + raw_len
+    if size > MAX_STORE_TOTAL_BYTES { return .Some("Store total exceeds limit") }
+    state.store_size = size
+    let _ = state.touched.insert(key.clone(), true)
+    match value {
+        .Some(raw) => { let _ = state.values.insert(key.clone(), raw.clone()) },
+        .None => { let _ = state.values.remove(key.clone()) },
+    }
+    .None
+}
+
+priv fn store_key(value: ps.Value) -> Option<str> {
+    match value {
+        ps.Value.Str { value, .. } => if value.is_empty() { .None } else { .Some(value.clone()) },
+        ps.Value.Labeled { value, .. } => store_key(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn store_deletes(value: ps.Value) -> bool {
+    match value {
+        ps.Value.Undefined => true,
+        ps.Value.Labeled { value, .. } => store_deletes(value.clone()),
+        _ => false,
+    }
+}
+
+priv fn store_omitted(value: ps.Value) -> bool {
+    match value {
+        ps.Value.Undefined => true,
+        ps.Value.Function => true,
+        ps.Value.Hole => true,
+        ps.Value.Labeled { value, .. } => store_omitted(value.clone()),
+        _ => false,
+    }
+}
+
+/// The top-level value rule: undefined is a deletion handled by the caller;
+/// functions and other unrepresentable values are a TypeError.
+priv fn store_jsonify(value: ps.Value) -> Option<str> {
+    match value {
+        ps.Value.Undefined => .None,
+        ps.Value.Function => .None,
+        ps.Value.Hole => .None,
+        ps.Value.Labeled { value, .. } => store_jsonify(value.clone()),
+        other => .Some(json_stringify(other)),
+    }
+}
+
+/// JSON.stringify-compatible serialization with object keys sorted
+/// canonically, matching the reference helper's serde_json delta shape.
+priv fn json_stringify(value: ps.Value) -> str {
+    match value {
+        ps.Value.Undefined => "null",
+        ps.Value.Null => "null",
+        ps.Value.Bool { value } => if value { "true" } else { "false" },
+        ps.Value.Number { value } => value_to_json(ps.Value.Number { value: value }),
+        ps.Value.Str { value, .. } => std.json.encode(value),
+        ps.Value.Array { items } => json_stringify_array(items),
+        ps.Value.Object { keys, values } => json_stringify_object(keys, values),
+        ps.Value.Map { .. } => "{}",
+        ps.Value.Set { .. } => "{}",
+        ps.Value.Labeled { value, .. } => json_stringify(value.clone()),
+        ps.Value.Function => "null",
+        ps.Value.Hole => "null",
+        ps.Value.Error { .. } => "{}",
+        ps.Value.Bytes { data } => std.json.encode(std.text.from_utf8_lossy(data)),
+    }
+}
+
+priv fn json_stringify_array(items: Vec<ps.Value>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    b.push_str("[")
+    for i in 0..items.len() {
+        if i > 0u64 { b.push_str(",") }
+        if store_omitted(items[i].clone()) {
+            b.push_str("null")
+        } else {
+            b.push_str(json_stringify(items[i].clone()))
+        }
+    }
+    b.push_str("]")
+    b.to_str() ?? "[]"
+}
+
+priv struct JsonPair {
+    pub key: str,
+    pub value: ps.Value,
+}
+
+priv fn json_stringify_object(keys: Vec<str>, values: Vec<ps.Value>) -> str {
+    let pairs: Vec<JsonPair> = []
+    for i in 0..keys.len() {
+        if !store_omitted(values[i].clone()) {
+            pairs.push(JsonPair { key: keys[i].clone(), value: values[i].clone() })
+        }
+    }
+    pairs.sort_by(|a: JsonPair, b: JsonPair| -> std.Ordering {
+        std.text.cmp(a.key.clone(), b.key.clone())
+    })
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    b.push_str("{")
+    for i in 0..pairs.len() {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str(std.json.encode(pairs[i].key.clone()))
+        b.push_str(":")
+        b.push_str(json_stringify(pairs[i].value.clone()))
+    }
+    b.push_str("}")
+    b.to_str() ?? "{}"
+}
+
+priv fn store_error(name: str, message: str) -> ps.Return {
+    ps.Return.Throw {
+        value: ps.Value.Error { name: name.clone(), message: message.clone(), stack: "" },
+    }
+}
+
+pub fn store_load(
+    cell: view std.sync.Shared<std.sync.Mutex<StoreState>>, key_value: ps.Value,
+) -> ps.Return {
+    let key: str = match store_key(key_value) {
+        .Some(value) => value,
+        .None => return store_error("TypeError", "Expected non-empty store key"),
+    }
+    let data: Option<str> = std.sync.Shared.with_mutex(cell) { state =>
+        state.values.lookup(key.clone())
+    }
+    match data {
+        .None => ps.Return.Value { value: ps.Value.Undefined },
+        .Some(raw) => match try json_to_value(raw) {
+            .Ok(value) => ps.Return.Value { value: value },
+            .Err(_) => ps.Return.Fail {
+                failure: ps.failure("HostFailure", "The stored value is malformed JSON."),
+            },
+        },
+    }
+}
+
+pub fn store_put(
+    cell: view std.sync.Shared<std.sync.Mutex<StoreState>>,
+    key_value: ps.Value, value: ps.Value,
+) -> ps.Return {
+    let key: str = match store_key(key_value) {
+        .Some(found) => found,
+        .None => return store_error("TypeError", "Expected non-empty store key"),
+    }
+    let next: Option<str> = if store_deletes(value.clone()) {
+        .None
+    } else {
+        match store_jsonify(value.clone()) {
+            .Some(raw) => .Some(raw),
+            .None => return store_error("TypeError", "Expected a JSON value"),
+        }
+    }
+    let failure: Option<str> = std.sync.Shared.with_mutex(cell) { mut state =>
+        store_state_put(mut state, key.clone(), next.clone())
+    }
+    match failure {
+        .Some(message) => store_error("RangeError", message),
+        .None => ps.Return.Value { value: ps.Value.Undefined },
+    }
+}
+
 /// The pure-Blood VM behind the `Runtime` contract. One run, one fresh interpreter: the VM
 /// keeps nothing between scripts, and OS access stays on the Host side of `ToolDispatcher`.
 ///
@@ -8,40 +262,63 @@ namespace host_blood.toolkits.codemode
 /// only reach what the Host issued, never a name of its own choosing.
 pub layer Psychoscript(tools: Vec<str>, limits: RuntimeLimits): Runtime needs { ToolDispatcher, Cancellation, std.sys.Clock } {
     fn execute(script: Script) -> Outcome fails { RuntimeError } {
-        let resolved: Catalog = catalog_of(script.tools) catch {
-            CatalogError.UnknownTool { .. } => fail .Unavailable,
-            CatalogError.DuplicateBinding { .. } => fail .Unavailable,
-        }
-        let allowed: Vec<str> = resolved.resolve(tools) catch {
-            CatalogError.UnknownTool { .. } => fail .Unavailable,
-            CatalogError.DuplicateBinding { .. } => fail .Unavailable,
-        }
-        if Cancellation.requested(script.scope) {
-            fail .Cancelled
-        }
-        let spec: ps.RunSpec = ps.run_spec_default()
-        spec.limits.timeout_ms = .Some(script.timeout_ms)
-        spec.limits.max_heap_bytes = .Some(limits.memory_limit_bytes)
-        spec.limits.max_result_bytes = .Some(limits.max_result_bytes)
-        let budget: Deadline = deadline_in(script.timeout_ms)
-        for i in 0..allowed.len() {
-            spec.globals.push(ps.Global.HostFn { name: binding_of(allowed[i].clone()) })
-        }
-        let code: str = script.code.clone()
-        let scope: RunScope = script.scope.clone()
-        let names: Vec<str> = allowed.clone()
-        let out: ps.Outcome = provide { ToolHost(scope, names, budget), ps.InternalSecrets } {
-            ps.run_pure(spec, ps.Script { name: "codemode.js", code: code })
-        }
-        match out.result {
-            ps.RunResult.Done { value } => Outcome { ok: true, result_json: value_to_json(value) },
-            ps.RunResult.Failed { error } => {
-                let quoted_code: str = std.json.encode(error.kind.clone())
-                let quoted_message: str = std.json.encode(error.message.clone())
-                Outcome {
-                    ok: false,
-                    result_json: "{\"code\":${quoted_code},\"message\":${quoted_message}}",
-                }
+        let cell = std.sync.Shared.new_mutex(store_state_empty())
+        defer std.sync.Shared.release_mutex(move cell)
+        execute_script_cell(tools.clone(), limits, script, cell)?
+    }
+}
+
+/// The helper process variant: the snapshot is loaded before the VM starts and
+/// the caller reads the committed delta from the cell only after a successful run.
+pub layer PsychoscriptWithStore(
+    tools: Vec<str>, limits: RuntimeLimits,
+    cell: view std.sync.Shared<std.sync.Mutex<StoreState>>,
+): Runtime needs { ToolDispatcher, Cancellation, std.sys.Clock } {
+    fn execute(script: Script) -> Outcome fails { RuntimeError } {
+        execute_script_cell(tools.clone(), limits, script, cell)?
+    }
+}
+
+priv fn execute_script_cell(
+    tools: Vec<str>, limits: RuntimeLimits, script: Script,
+    store: view std.sync.Shared<std.sync.Mutex<StoreState>>,
+) -> Outcome needs { ToolDispatcher, Cancellation, std.sys.Clock } fails { RuntimeError } {
+    let resolved: Catalog = catalog_of(script.tools) catch {
+        CatalogError.UnknownTool { .. } => fail .Unavailable,
+        CatalogError.DuplicateBinding { .. } => fail .Unavailable,
+    }
+    let allowed: Vec<str> = resolved.resolve(tools) catch {
+        CatalogError.UnknownTool { .. } => fail .Unavailable,
+        CatalogError.DuplicateBinding { .. } => fail .Unavailable,
+    }
+    if Cancellation.requested(script.scope) {
+        fail .Cancelled
+    }
+    let spec: ps.RunSpec = ps.run_spec_default()
+    spec.limits.timeout_ms = .Some(script.timeout_ms)
+    spec.limits.max_heap_bytes = .Some(limits.memory_limit_bytes)
+    spec.limits.max_result_bytes = .Some(limits.max_result_bytes)
+    let budget: Deadline = deadline_in(script.timeout_ms)
+    for i in 0..allowed.len() {
+        spec.globals.push(ps.Global.HostFn { name: binding_of(allowed[i].clone()) })
+    }
+    // Store globals are synchronous Host functions, never catalog tools.
+    spec.globals.push(ps.Global.HostFn { name: "load" })
+    spec.globals.push(ps.Global.HostFn { name: "store" })
+    let code: str = script.code.clone()
+    let scope: RunScope = script.scope.clone()
+    let names: Vec<str> = allowed.clone()
+    let out: ps.Outcome = provide { ToolHost(scope, names, budget, store), ps.InternalSecrets } {
+        ps.run_pure(spec, ps.Script { name: "codemode.js", code: code })
+    }
+    match out.result {
+        ps.RunResult.Done { value } => Outcome { ok: true, result_json: value_to_json(value) },
+        ps.RunResult.Failed { error } => {
+            let quoted_code: str = std.json.encode(error.kind.clone())
+            let quoted_message: str = std.json.encode(error.message.clone())
+            Outcome {
+                ok: false,
+                result_json: "{\"code\":${quoted_code},\"message\":${quoted_message}}",
             }
         }
     }
@@ -50,13 +327,25 @@ pub layer Psychoscript(tools: Vec<str>, limits: RuntimeLimits): Runtime needs { 
 /// The `ps.Host` side of a run: a VM global call becomes one dispatcher call, and its JSON
 /// reply becomes the value the script awaited. Cancellation and the deadline are checked on
 /// every call, so a runaway script stops at its next tool rather than at process exit.
-pub layer ToolHost(scope: RunScope, tools: Vec<str>, budget: Deadline): ps.Host needs { ToolDispatcher, Cancellation, std.sys.Clock } {
+pub layer ToolHost(
+    scope: RunScope, tools: Vec<str>, budget: Deadline,
+    store: view std.sync.Shared<std.sync.Mutex<StoreState>>,
+): ps.Host needs { ToolDispatcher, Cancellation, std.sys.Clock } {
     fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
         if Cancellation.requested(scope) {
             return ps.Return.Fail { failure: ps.failure("HostFailure", "This turn was cancelled.") }
         }
         if budget.expired() {
             return ps.Return.Fail { failure: ps.failure("HostFailure", "The script deadline expired.") }
+        }
+        if name == "load" {
+            let key: ps.Value = if args.len() > 0u64 { args[0u64].clone() } else { ps.Value.Undefined }
+            return store_load(store, key)
+        }
+        if name == "store" {
+            let key: ps.Value = if args.len() > 0u64 { args[0u64].clone() } else { ps.Value.Undefined }
+            let value: ps.Value = if args.len() > 1u64 { args[1u64].clone() } else { ps.Value.Undefined }
+            return store_put(store, key, value)
         }
         let catalog: Catalog = catalog_of(tools) catch {
             CatalogError.UnknownTool { .. } => Catalog.empty(),

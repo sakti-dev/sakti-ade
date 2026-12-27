@@ -1,0 +1,202 @@
+namespace host_blood.toolkits.codemode
+
+/// The Host assigns the identity before opening a helper.
+pub struct DurableRunOwner {
+    pub scope: OverflowScope,
+    pub conversation_id: str,
+    pub turn_id: str,
+    pub script_id: str,
+}
+
+@derive(Copy)
+pub enum DurabilityError {
+    InvalidRequest,
+    LimitExceeded,
+    Unavailable,
+}
+
+@derive(Copy)
+pub enum DurableRunStatus {
+    Completed,
+    Failed,
+    TimedOut,
+    Stalled,
+    Aborted,
+    Interrupted,
+}
+
+pub fn DurableRunStatus.key(status: DurableRunStatus) -> str {
+    match status {
+        .Completed => "completed",
+        .Failed => "failed",
+        .TimedOut => "timed_out",
+        .Stalled => "stalled",
+        .Aborted => "aborted",
+        .Interrupted => "interrupted",
+    }
+}
+
+pub struct DurableRunFinish {
+    pub status: DurableRunStatus,
+    pub console_output: Option<str> = .None,
+    pub return_preview: Option<str> = .None,
+    pub error_message: Option<str> = .None,
+    pub error_line: Option<u64> = .None,
+    pub overflow_artifact_id: Option<str> = .None,
+    pub ended_ms: u64,
+}
+
+pub const DURABLE_RUN_NEXT_ORDINAL_SQL: str = "SELECT COALESCE(MAX(ordinal), 0) + 1
+    FROM codemode_runs WHERE scope=? AND turn_id=?"
+
+priv const DURABLE_RUN_I64_MAX: u64 = 9_223_372_036_854_775_807u64
+
+priv const DURABLE_RUN_INSERT_SQL: str = "INSERT INTO codemode_runs
+    (script_id, scope, conversation_id, turn_id, ordinal, code, line_count, status, started_ms)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)"
+
+priv const DURABLE_RUN_SETTLE_SQL: str = "UPDATE codemode_runs
+    SET status = ?, console_output = ?, return_preview = ?,
+        error_message = ?, error_line = ?, overflow_artifact_id = ?,
+        ended_ms = MAX(started_ms, ?), paused_line = NULL
+    WHERE script_id = ? AND scope = ? AND conversation_id = ? AND turn_id = ? AND status = 'running'"
+
+priv const DURABLE_RUN_INTERRUPT_SQL: str = "UPDATE codemode_runs
+    SET status = 'interrupted', ended_ms = MAX(started_ms, ?), paused_line = NULL
+    WHERE status = 'running'"
+
+priv fn durable_int(value: u64) -> i64 fails { DurabilityError } {
+    if value > DURABLE_RUN_I64_MAX { fail .LimitExceeded }
+    value.to_i64()
+}
+
+priv fn durable_opt_text(value: Option<str>) -> bsqlite.OwnedVal {
+    match value {
+        .Some(text) => bsqlite.OwnedVal.text(text),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn durable_error_line(value: Option<u64>) -> bsqlite.OwnedVal fails { DurabilityError } {
+    match value {
+        .Some(line) => {
+            if line == 0u64 { fail .InvalidRequest }
+            if line > DURABLE_RUN_I64_MAX { fail .LimitExceeded }
+            bsqlite.OwnedVal.Int(line.to_i64())
+        },
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn durable_db_error(error: bsqlite.Error) -> DurabilityError {
+    if error is .Constraint { .InvalidRequest } else { .Unavailable }
+}
+
+/// Reopen the prepared Host database through the shared WAL retry policy.
+priv fn durable_open(path: str, writable: bool) -> bsqlite.Database needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { DurabilityError } {
+    host_blood.missions.integration.open_delivery(path, writable) catch {
+        _ => fail .Unavailable,
+    }
+}
+
+/// Admit one running receipt and allocate its turn ordinal inside the writer
+/// transaction, matching Rust `admit_run` and `next_run_ordinal.sql`.
+pub fn admit_durable_run(
+    path: str,
+    owner: DurableRunOwner,
+    code: str,
+    started_ms: u64,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { DurabilityError } {
+    let started = durable_int(started_ms)?
+    let line_count = durable_int(code.lines().len())?
+    let scope = scope_key(owner.scope)
+    let db = durable_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
+        let rows = tx.query_params(
+            DURABLE_RUN_NEXT_ORDINAL_SQL,
+            [
+                bsqlite.OwnedVal.text(scope),
+                bsqlite.OwnedVal.text(owner.turn_id),
+            ],
+        ) catch { error => fail durable_db_error(error) }
+        if rows.is_empty() { fail .Unavailable }
+        let cell = rows.cell(0u64, 0u64) ?? fail .Unavailable
+        let next = cell.as_i64() ?? fail .Unavailable
+        if next < 1i64 { fail .Unavailable }
+        let _ = tx.exec_params(
+            DURABLE_RUN_INSERT_SQL,
+            [
+                bsqlite.OwnedVal.text(owner.script_id),
+                bsqlite.OwnedVal.text(scope),
+                bsqlite.OwnedVal.text(owner.conversation_id),
+                bsqlite.OwnedVal.text(owner.turn_id),
+                bsqlite.OwnedVal.Int(next),
+                bsqlite.OwnedVal.text(code),
+                bsqlite.OwnedVal.Int(line_count),
+                bsqlite.OwnedVal.Int(started),
+            ],
+        ) catch { error => fail durable_db_error(error) }
+        next.to_u64()
+    }) catch {
+        DurabilityError.InvalidRequest => fail .InvalidRequest,
+        DurabilityError.LimitExceeded => fail .LimitExceeded,
+        _ => fail .Unavailable,
+    }
+}
+
+/// Settle one running receipt owned by `owner`. Runs inside the caller's
+/// transaction so a success and its store delta commit together. Returns false
+/// when the receipt is already terminal, belongs to another owner, or is absent.
+pub fn settle_durable_run(
+    mut db: bsqlite.Database,
+    owner: DurableRunOwner,
+    finish: DurableRunFinish,
+) -> bool needs { std.sys.Fs } fails { DurabilityError } {
+    let status = DurableRunStatus.key(finish.status)
+    let ended = durable_int(finish.ended_ms)?
+    let error_line = durable_error_line(finish.error_line)?
+    let scope = scope_key(owner.scope)
+    let changed = db.exec_params(
+        DURABLE_RUN_SETTLE_SQL,
+        [
+            bsqlite.OwnedVal.text(status),
+            durable_opt_text(finish.console_output),
+            durable_opt_text(finish.return_preview),
+            durable_opt_text(finish.error_message),
+            error_line,
+            durable_opt_text(finish.overflow_artifact_id),
+            bsqlite.OwnedVal.Int(ended),
+            bsqlite.OwnedVal.text(owner.script_id),
+            bsqlite.OwnedVal.text(scope),
+            bsqlite.OwnedVal.text(owner.conversation_id),
+            bsqlite.OwnedVal.text(owner.turn_id),
+        ],
+    ) catch { error => fail durable_db_error(error) }
+    changed == 1i64
+}
+
+/// Close every running receipt after restart, retaining already-terminal rows
+/// and clamping the end time to the original start time.
+pub fn interrupt_durable_runs(
+    path: str,
+    ended_ms: u64,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { DurabilityError } {
+    let ended = durable_int(ended_ms)?
+    let db = durable_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> u64 {
+        let changed = tx.exec_params(
+            DURABLE_RUN_INTERRUPT_SQL,
+            [bsqlite.OwnedVal.Int(ended)],
+        ) catch { _ => fail .Unavailable }
+        if changed < 0i64 { fail .Unavailable }
+        changed.to_u64()
+    }) catch {
+        DurabilityError.LimitExceeded => fail .LimitExceeded,
+        DurabilityError.InvalidRequest => fail .InvalidRequest,
+        _ => fail .Unavailable,
+    }
+}

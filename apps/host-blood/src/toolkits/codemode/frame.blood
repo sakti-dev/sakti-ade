@@ -7,15 +7,25 @@ pub const MAX_FRAME_BYTES: u64 = 8u64 * 1024u64 * 1024u64
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 60_000u64
 
+/// The first frame carries only the Host-issued conversation snapshot.
+pub fn eval_frame_with_store(
+    code: str, tools: Vec<str>, timeout_ms: u64, store_snapshot: Vec<StoreEntry>,
+) -> str {
+    let source = std.json.encode(code)
+    let catalog = std.json.encode(tools)
+    let snapshot = std.json.encode(store_snapshot)
+    "{\"type\":\"eval\",\"code\":$source,\"tools\":$catalog,\"timeout_ms\":$timeout_ms,\"store_snapshot\":$snapshot}"
+}
+
 pub enum HostFrame {
-    Eval { code: str, tools: Vec<str>, timeout_ms: u64 }
+    Eval { code: str, tools: Vec<str>, timeout_ms: u64, store_snapshot: Vec<StoreEntry> }
     ToolResult { call_id: u64, ok: bool, result_json: str }
     Abort { reason: str }
 }
 
 pub enum HelperFrame {
     ToolCall { call_id: u64, name: str, args_json: str }
-    Finished { status: FinishStatus, result_json: str }
+    Finished { status: FinishStatus, result_json: str, store_delta: Option<StoreDelta> }
 }
 
 /// The pipe a helper process is started with. `next(at)` yields the `at`-th Host frame, so the
@@ -125,6 +135,24 @@ priv fn need_text_list(c: std.json.Cursor, key: str) -> Vec<str> fails { Runtime
     out
 }
 
+priv fn opt_store_snapshot(c: std.json.Cursor, key: str) -> Vec<StoreEntry> fails { RuntimeError } {
+    match c_opt_field(c, key)? {
+        .Some(col) => col.decode<Vec<StoreEntry>>() catch {
+            std.json.Bad { .. } => fail .InvalidFrame,
+        },
+        .None => [],
+    }
+}
+
+priv fn opt_store_delta(c: std.json.Cursor, key: str) -> Option<StoreDelta> fails { RuntimeError } {
+    match c_opt_field(c, key)? {
+        .Some(col) => .Some(col.decode<StoreDelta>() catch {
+            std.json.Bad { .. } => fail .InvalidFrame,
+        }),
+        .None => .None,
+    }
+}
+
 /// A Host-to-helper frame. A missing, mistyped or unknown member is `InvalidFrame`.
 pub fn parse_host_frame(text: str) -> HostFrame fails { RuntimeError } {
     let src: Vec<u8> = std.bytes.of_str(text)
@@ -138,6 +166,7 @@ pub fn parse_host_frame(text: str) -> HostFrame fails { RuntimeError } {
             code: need_str(c, "code")?,
             tools: need_text_list(c, "tools")?,
             timeout_ms: need_u64(c, "timeout_ms")?,
+            store_snapshot: opt_store_snapshot(c, "store_snapshot")?,
         }
     } else if tag == "tool_result" {
         HostFrame.ToolResult {
@@ -171,7 +200,11 @@ pub fn parse_helper_frame(text: str) -> HelperFrame fails { RuntimeError } {
             .Some(s) => s,
             .None => fail .InvalidFrame,
         }
-        HelperFrame.Finished { status: status, result_json: need_str(c, "result_json")? }
+        HelperFrame.Finished {
+            status: status,
+            result_json: need_str(c, "result_json")?,
+            store_delta: opt_store_delta(c, "store_delta")?,
+        }
     } else {
         fail .InvalidFrame
     }
@@ -184,8 +217,20 @@ pub fn tool_call_frame(call_id: u64, name: str, args_json: str) -> str {
 }
 
 pub fn finished_frame(status: FinishStatus, result_json: str) -> str {
+    finished_frame_with_store(status, result_json, .None)
+}
+
+/// A terminal frame optionally carrying the committed store delta. Older helpers omit the
+/// member, which decodes as `None`; `finished_frame` keeps the previous wire shape.
+pub fn finished_frame_with_store(
+    status: FinishStatus, result_json: str, store_delta: Option<StoreDelta>,
+) -> str {
     let quoted: str = std.json.encode(result_json)
-    "{\"type\":\"finished\",\"status\":\"${FinishStatus.tag(status)}\",\"result_json\":${quoted}}"
+    let delta: str = match store_delta {
+        .Some(value) => ",\"store_delta\":${std.json.encode(value)}",
+        .None => "",
+    }
+    "{\"type\":\"finished\",\"status\":\"${FinishStatus.tag(status)}\",\"result_json\":${quoted}${delta}}"
 }
 
 /// The Host's reply to one helper call, encoded as the helper reads it back.

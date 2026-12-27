@@ -245,7 +245,7 @@ for line in sys.stdin:
                 }})
                 reply = json.loads(sys.stdin.readline())
                 assert reply["id"] == 42 and not reply["result"]["isError"], reply
-                if deliverable == "api-slice" and toolkit_file.exists():
+                if toolkit_file.exists():
                     def hashline_call(call_id, source, *, refused=False):
                         send({"method": transport["call"], "id": call_id, "params": {
                             "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
@@ -256,9 +256,14 @@ for line in sys.stdin:
                         body = answer["result"]["content"][0]["text"]
                         return body if refused else json.loads(body)
 
-                    raw = hashline_call(60, "return await read({path:'TOOLKIT.md',format:'raw'});")
+                if deliverable == "api-slice" and toolkit_file.exists():
+                    # Group related tool calls so helper startup overhead does not consume the Worker turn.
+                    pages = hashline_call(60, (
+                        "return {raw:await read({path:'TOOLKIT.md',format:'raw'}),"
+                        "anchored:await read({path:'TOOLKIT.md',format:'anchored'})};"
+                    ))
+                    raw, anchored = pages["raw"], pages["anchored"]
                     assert raw["content"] == "after" and "tag" not in raw, raw
-                    anchored = hashline_call(61, "return await read({path:'TOOLKIT.md',format:'anchored'});")
                     tag = anchored["tag"]
                     assert len(tag) == 4 and all(ch in "0123456789ABCDEF" for ch in tag), anchored
                     assert anchored["anchored_content"] == f"[TOOLKIT.md#{tag}]\n1:after", anchored
@@ -270,34 +275,39 @@ for line in sys.stdin:
                     assert edited["tag"] != tag and "anchored" in edited["updated_excerpt"], edited
                     outdated = f"[TOOLKIT.md#{tag}]\nPUT 1.=1:\n+stale overwrite"
                     hashline_call(64, "return await hashline_edit({input:" + json.dumps(outdated) + "});", refused=True)
-                    created = hashline_call(65, "return await write({path:'CANONICAL.md',content:'one\\ntwo\\n'});")
-                    assert created == {"path": "CANONICAL.md", "bytes_written": 8, "created": True}, created
                     selected_edit = {"project": project, "path": "CANONICAL.md", "oldText": "two", "newText": "TWO"}
-                    changed = hashline_call(66, "return await edit(" + json.dumps(selected_edit) + ");")
+                    result = hashline_call(65, (
+                        "const created=await write({path:'CANONICAL.md',content:'one\\ntwo\\n'});"
+                        "const changed=await edit(" + json.dumps(selected_edit) + ");"
+                        "const updated=await write({path:'CANONICAL.md',content:'current\\n'});"
+                        "return {created,changed,updated};"
+                    ))
+                    created, changed, updated = result["created"], result["changed"], result["updated"]
+                    assert created == {"path": "CANONICAL.md", "bytes_written": 8, "created": True}, created
                     assert changed["first_changed_line"] == 2 and changed["edits_applied"] == 1, changed
                     assert "-two" in changed["diff"] and "+TWO" in changed["diff"], changed
-                    updated = hashline_call(67, "return await write({path:'CANONICAL.md',content:'current\\n'});")
                     assert updated == {"path": "CANONICAL.md", "bytes_written": 8, "created": False}, updated
                     recovery_path = "RECOVERY.md"
                     initial = "heading\ncontext before\nold target\ncontext after\nfooter\n"
-                    write_code = "return await write(" + json.dumps({"path": recovery_path, "content": initial}) + ");"
-                    hashline_call(68, write_code)
-                    prior = hashline_call(69, "return await read({path:'RECOVERY.md'});")
                     later = "inserted\n" + initial
-                    write_code = "return await write(" + json.dumps({"project": project, "path": recovery_path, "content": later}) + ");"
-                    hashline_call(70, write_code)
+                    prior = hashline_call(68, (
+                        "await write(" + json.dumps({"path": recovery_path, "content": initial}) + ");"
+                        "const prior=await read({path:'RECOVERY.md'});"
+                        "await write(" + json.dumps({"project": project, "path": recovery_path, "content": later}) + ");"
+                        "return prior;"
+                    ))
                     shifted = f"[RECOVERY.md#{prior['tag']}]\nPUT 3.=3:\n+recovered target"
                     recovered = hashline_call(71, "return await hashline_edit(" + json.dumps({"project": project, "input": shifted}) + ");")
                     assert recovered["first_changed_line"] == 4 and recovered["warnings"], recovered
                     identical = f"[RECOVERY.md#{recovered['tag']}]\nPUT 4.=4:\n+recovered target"
-                    for call_id in (72, 73, 74):
-                        refusal = hashline_call(
-                            call_id, "return await hashline_edit({input:" + json.dumps(identical) + "});", refused=True,
-                        )
-                        if call_id < 74:
-                            assert "produced no change" in refusal, refusal
-                        else:
-                            assert "3 times in a row" in refusal, refusal
+                    refusals = hashline_call(72, (
+                        "const errors=[]; for (let i=0;i<3;i++) {"
+                        "try { await hashline_edit({input:" + json.dumps(identical) + "}); }"
+                        "catch (error) { errors.push(String(error)); } } return errors;"
+                    ))
+                    assert len(refusals) == 3, refusals
+                    assert all("produced no change" in message for message in refusals[:2]), refusals
+                    assert "3 times in a row" in refusals[2], refusals
                     seed_patch = (
                         "*** Begin Patch\n*** Add File: PATCH-SOURCE.md\n+before\n"
                         "*** Add File: PATCH-DELETE.md\n+retired\n*** End Patch"
@@ -319,9 +329,12 @@ for line in sys.stdin:
                         "*** Update File: PATCH-MOVED.md\n@@\n-missing context\n+never written\n*** End Patch"
                     )
                     hashline_call(77, "return await apply_patch(" + json.dumps({"input": partial}) + ");", refused=True)
-                    resulting_file = hashline_call(78, "return await read({path:'PATCH-FIRST.md',format:'raw'});")
+                    after_patch = hashline_call(78, (
+                        "return {first:await read({path:'PATCH-FIRST.md',format:'raw'}),"
+                        "moved:await read({path:'PATCH-MOVED.md',format:'raw'})};"
+                    ))
+                    resulting_file, moved = after_patch["first"], after_patch["moved"]
                     assert resulting_file["content"] == "kept", resulting_file
-                    moved = hashline_call(79, "return await read({path:'PATCH-MOVED.md',format:'raw'});")
                     assert moved["content"] == "after", moved
                     foreign = {"project": projects[1], "path": "FOREIGN.md", "content": "refused"}
                     hashline_call(80, "return await write(" + json.dumps(foreign) + ");", refused=True)
@@ -346,6 +359,48 @@ for line in sys.stdin:
                     assert filtered["x"]["pipe_exit_code"] == 9, filtered
                     assert filtered["replay"]["output_id"] == filtered["x"]["output_id"], filtered
                     assert filtered["replay"]["output"] == "retained", filtered
+                    stored = hashline_call(83, (
+                        "if (load('wave-state') !== undefined) throw Error('unexpected initial value');"
+                        "store('wave-state', {version:1, labels:['draft']});"
+                        "store('temporary', 1); store('temporary', undefined);"
+                        "return {state:load('wave-state'), deleted:load('temporary') === undefined};"
+                    ))
+                    assert stored == {"state": {"version": 1, "labels": ["draft"]}, "deleted": True}, stored
+                    hashline_call(84, "store('wave-state', {version:2}); throw Error('discard me');", refused=True)
+                    kept = hashline_call(85, "return load('wave-state');")
+                    assert kept == {"version": 1, "labels": ["draft"]}, kept
+                    (root / "toolkit-bash-id").write_text(filtered["x"]["output_id"])
+                    send({"method": transport["call"], "id": 44, "params": {
+                        "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
+                        "name": "sakti_codemode", "arguments": {"code": "return 'x'.repeat(48000);"},
+                    }})
+                    reply = json.loads(sys.stdin.readline())
+                    assert reply["id"] == 44 and not reply["result"]["isError"], reply
+                    overflow = json.loads(reply["result"]["content"][0]["text"])
+                    assert overflow["total_bytes"] == 48002, overflow
+                    (root / "toolkit-overflow-id").write_text(overflow["overflow_artifact_id"])
+                if deliverable == "acceptance-slice" and toolkit_file.exists():
+                    saved_id = json.dumps((root / "toolkit-bash-id").read_text())
+                    send({"method": transport["call"], "id": 49, "params": {
+                        "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
+                        "name": "sakti_codemode", "arguments": {
+                            "code": "return await bash({id:" + saved_id + "});",
+                        },
+                    }})
+                    refused = json.loads(sys.stdin.readline())
+                    assert refused["id"] == 49 and refused["result"]["isError"], refused
+                    assert "not_found" in json.dumps(refused), refused
+                    send({"method": transport["call"], "id": 86, "params": {
+                        "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
+                        "name": "sakti_codemode", "arguments": {
+                            "code": "return {isolated:load('wave-state') === undefined};",
+                        },
+                    }})
+                    answer = json.loads(sys.stdin.readline())
+                    assert answer["id"] == 86 and not answer["result"]["isError"], answer
+                    state = json.loads(answer["result"]["content"][0]["text"])
+                    assert state == {"isolated": True}, state
+                    (root / "toolkit-store-ok").touch()
                     send({"method": transport["call"], "id": 47, "params": {
                         "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
                         "name": "sakti_codemode", "arguments": {"code": (
@@ -361,7 +416,6 @@ for line in sys.stdin:
                     assert first["pipe_status"] == "completed" and first["output"].strip() == "5", first
                     assert second["output"] == "second" and second["command_status"] == "completed", second
                     assert first["output_id"] != second["output_id"], bash_results
-                    (root / "toolkit-bash-id").write_text(first["output_id"])
                     saved_id = json.dumps(first["output_id"])
                     send({"method": transport["call"], "id": 48, "params": {
                         "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
@@ -398,26 +452,6 @@ for line in sys.stdin:
                         else:
                             text = json.loads(reply["result"]["content"][0]["text"])["text"]
                             assert "toolkit_api_marker" in text and "toolkit_sample.rs" in text, text
-                    send({"method": transport["call"], "id": 44, "params": {
-                        "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
-                        "name": "sakti_codemode", "arguments": {"code": "return 'x'.repeat(48000);"},
-                    }})
-                    reply = json.loads(sys.stdin.readline())
-                    assert reply["id"] == 44 and not reply["result"]["isError"], reply
-                    overflow = json.loads(reply["result"]["content"][0]["text"])
-                    assert overflow["total_bytes"] == 48002, overflow
-                    (root / "toolkit-overflow-id").write_text(overflow["overflow_artifact_id"])
-                if deliverable == "acceptance-slice" and toolkit_file.exists():
-                    saved_id = json.dumps((root / "toolkit-bash-id").read_text())
-                    send({"method": transport["call"], "id": 49, "params": {
-                        "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
-                        "name": "sakti_codemode", "arguments": {
-                            "code": "return await bash({id:" + saved_id + "});",
-                        },
-                    }})
-                    refused = json.loads(sys.stdin.readline())
-                    assert refused["id"] == 49 and refused["result"]["isError"], refused
-                    assert "not_found" in json.dumps(refused), refused
             else:
                 log("specify")
                 scope = {"sessionId": "plan-to-delivery-fixture", "binding": transport["binding"]}
@@ -886,6 +920,17 @@ return {{verified: true}};
         review_prompts = (workspace / "review-prompt").read_text().splitlines()
         assert len(review_prompts) == 1 and "api-slice" in review_prompts[0] and "desktop-slice" in review_prompts[0], review_prompts
 
+    # Model a receipt left by a process that exited before its helper settled.
+    interrupted_script = str(uuid.uuid4())
+    if toolkits:
+        with sqlite3.connect(database) as db:
+            db.execute(
+                "INSERT INTO codemode_runs (script_id,scope,conversation_id,turn_id,ordinal,code,line_count,status,started_ms)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (interrupted_script, "worker", str(uuid.uuid4()), str(uuid.uuid4()), 1,
+                 "return 1;", 1, "running", 1),
+            )
+
     # Replay every durable write after another restart without extra work or receipts.
     with iroh_host(probe, library, database, plan_env=env, packaged=packaged) as (call, startup):
         if packaged is not None:
@@ -929,6 +974,7 @@ return {{verified: true}};
 
         if toolkits:
             assert (workspace / "toolkit-worker-ok").exists()
+            assert (workspace / "toolkit-store-ok").exists()
             assert (workspace / "toolkit-verify-codedb-ok").exists() == bool(os.environ.get("SAKTI_CODEDB_BIN"))
             assert (workspace / "toolkit-verify-scan-ok").exists()
             artifact_id = (workspace / "toolkit-overflow-id").read_text()
@@ -966,8 +1012,25 @@ return {{verified: true}};
                 receipts = db.execute(
                     "SELECT mission_id, attempt_id, generation, skill_id, revision FROM blood_skill_delivery_receipts"
                 ).fetchall()
-            assert owner == ("worker", mission["mission_id"], slices[0]["slice"]["attempt_id"]), owner
+                script_runs = db.execute(
+                    "SELECT ordinal, status FROM codemode_runs "
+                    "WHERE scope='worker' AND conversation_id=? AND turn_id=? ORDER BY ordinal",
+                    (slices[0]["slice"]["attempt_id"], slices[0]["slice"]["attempt_id"]),
+                ).fetchall()
+                state = db.execute(
+                    "SELECT value_json FROM codemode_store WHERE scope='worker' AND conversation_id=? AND key=?",
+                    (slices[0]["slice"]["attempt_id"], "wave-state"),
+                ).fetchone()
+                interrupted = db.execute(
+                    "SELECT status, ended_ms FROM codemode_runs WHERE script_id=?", (interrupted_script,),
+                ).fetchone()
+            assert owner == ("worker", slices[0]["slice"]["attempt_id"], slices[0]["slice"]["attempt_id"]), owner
             assert receipts == [(mission["mission_id"], slices[0]["slice"]["attempt_id"], 0, skill_id, 1)], receipts
+            assert script_runs and [ordinal for ordinal, _ in script_runs] == list(range(1, len(script_runs) + 1)), script_runs
+            assert {"completed", "failed"} <= {status for _, status in script_runs}, script_runs
+            assert all(status != "running" for _, status in script_runs), script_runs
+            assert state and json.loads(state[0]) == {"version": 1, "labels": ["draft"]}, state
+            assert interrupted and interrupted[0] == "interrupted" and interrupted[1] >= 1, interrupted
             print("Toolkits Iroh passed: scoped script control, cleanup, and pinned skill receipt after restart")
         if workspace_check is not None:
             workspace_check(call, prefix, ids, (api, desktop))

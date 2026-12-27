@@ -13,6 +13,7 @@ priv fn read_frame() -> str needs { std.sys.Stdio } fails { RuntimeError } {
 }
 
 priv fn write_frame(frame: str) needs { std.sys.Stdio } fails { RuntimeError } {
+    if frame.len() + 1u64 > MAX_FRAME_BYTES { fail .InvalidFrame }
     std.sys.Stdio.write_out(std.bytes.of_str("$frame\n")) ?? fail RuntimeError.Unavailable
 }
 
@@ -31,22 +32,30 @@ priv layer Pipe: ToolDispatcher needs { std.sys.Stdio } {
     }
 }
 
-priv fn report(script: Script) -> u8 needs { Runtime, Cancellation, std.sys.Clock, std.sys.Stdio } {
-    let result = run_one(script)
-    write_frame(finished_frame(result.status, result.result_json)) ?? return 1u8
-    0u8
-}
-
 pub fn main() -> u8 needs { std.sys.Stdio } {
     let initial = parse_host_frame(read_frame() ?? return 1u8) ?? return 1u8
-    let .Eval { code, tools, timeout_ms } = initial else { return 1u8 }
-    if timeout_ms == 0 || timeout_ms > DEFAULT_TIMEOUT_MS || code.len() > 65536 { return 1u8 }
+    let .Eval { code, tools, timeout_ms, store_snapshot } = initial else { return 1u8 }
+    if timeout_ms == 0 || timeout_ms > MAX_SCRIPT_TIMEOUT_MS || code.len() > 65536 { return 1u8 }
+    let initial_state: StoreState = match store_state_from_snapshot(store_snapshot) {
+        .Ok(value) => value,
+        .Err(_) => return 1u8,
+    }
+    let cell = std.sync.Shared.new_mutex(initial_state)
+    defer std.sync.Shared.release_mutex(move cell)
     let script = Script {
         scope: RunScope { mission_id: "", attempt_id: "" },
         code: code.clone(), tools: tools.clone(), timeout_ms,
     }
     let limits = limits_default()
-    provide { Psychoscript(tools.clone(), limits), Pipe, NoCancellation, std.sys.Clock.Live } {
-        report(script)
+    let result: RunReport = provide {
+        PsychoscriptWithStore(tools.clone(), limits, cell), Pipe, NoCancellation, std.sys.Clock.Live,
+    } {
+        run_one(script)
     }
+    // A failed, cancelled or timed-out script cannot publish a store delta.
+    let delta: Option<StoreDelta> = std.sync.Shared.with_mutex(cell) { state =>
+        store_delta_for_status(result.status, state.clone())
+    }
+    write_frame(finished_frame_with_store(result.status, result.result_json, delta)) ?? return 1u8
+    0u8
 }

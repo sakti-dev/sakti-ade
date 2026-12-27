@@ -162,9 +162,11 @@ pub layer RestrictedCodeModeRuntime(
         provide {
             host_blood.toolkits.codemode.BashOutputStore.Sqlite(db_path.clone(), root.clone()),
             RestrictedBashTools(db_path.clone(), run.clone(), script_id.clone(), deadline),
-            WorkerWebFetchDispatcher(db_path.clone(), root.clone(), script_id, deadline),
+            WorkerWebFetchDispatcher(db_path.clone(), root.clone(), script_id.clone(), deadline),
         } {
-            host_blood.toolkits.codemode.execute_process(program.clone(), script)?
+            host_blood.toolkits.codemode.execute_durable(
+                program.clone(), db_path.clone(), .Some(root.clone()), .Worker, script_id, script,
+            )?
         }
     }
 }

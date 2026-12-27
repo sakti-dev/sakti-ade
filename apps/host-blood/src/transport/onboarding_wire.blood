@@ -689,7 +689,7 @@ priv fn managed_prepare(id: str, configured: Option<host_blood.agents.Selection>
 }
 
 priv fn execute_onboarding_script(path: str, scope: host_blood.toolkits.codemode.RunScope, code: str) -> bool needs {
-    host_blood.projects.onboarding.Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
+    host_blood.projects.onboarding.Store, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc
 } {
     let root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? return false
     let helper = std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER") ?? return false
@@ -702,7 +702,7 @@ priv fn execute_onboarding_script(path: str, scope: host_blood.toolkits.codemode
         host_blood.skills.SkillFs.Host,
         host_blood.skills.PackageSource.Fixture("".clone()),
         host_blood.skills.SkillInstall.Sqlite(path),
-        host_blood.toolkits.codemode.NoCancellation, host_blood.toolkits.codemode.ProcessRuntime(helper)
+        host_blood.toolkits.codemode.NoCancellation, host_blood.toolkits.codemode.DurableRuntime(helper, path, .Onboarding)
     } {
         let out = host_blood.toolkits.codemode.Runtime.execute(host_blood.toolkits.codemode.Script {
             scope: scope.clone(),
@@ -717,7 +717,7 @@ priv fn onboarding_db() -> Option<str> needs { std.sys.Env } {
     std.sys.Env.var("SAKTI_BLOOD_PLAN_DB")
 }
 
-priv fn onboarding_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+priv fn onboarding_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } {
     if onboarding_db().is_none() { return 0 }
     provide { host_blood.projects.onboarding.Store.Sqlite(path) } {
         if recover {

@@ -218,7 +218,7 @@ priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim
     let grant = host_blood.toolkits.codemode.TurnGrant {
         scope: scope.clone(),
         tools,
-        timeout_ms: host_blood.toolkits.codemode.script_timeout_ms(shell_allowed, .None, TURN_BUDGET_NS / 1_000_000u64),
+        timeout_ms: TURN_BUDGET_NS / 1_000_000u64,
         shell_allowed: shell_allowed,
     }
     if host_blood.toolkits.codemode.Cancellation.requested(scope) { return .Err(.Interrupted) }
@@ -246,7 +246,6 @@ priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim
             .Ok(update) => update,
             .Err(_) => return .Err(.HarnessFailed),
         }
-        let now_ms = host_blood.projects.onboarding.now_ms()
         match update {
             .Pending => (),
             .Completed => return .Ok(()),
@@ -264,8 +263,8 @@ priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim
                 let elapsed = std.sys.Clock.now() - start
                 if elapsed >= TURN_BUDGET_NS { return .Err(.HarnessTimeout) }
                 let remaining_ms = (TURN_BUDGET_NS - elapsed) / 1_000_000u64
-                grant.timeout_ms = host_blood.toolkits.codemode.script_timeout_ms(shell_allowed, .None, remaining_ms)
-                let result = host_blood.agents.answer(transport, grant, move ledger, frame, now_ms)
+                grant.timeout_ms = remaining_ms
+                let result = host_blood.agents.answer(transport, grant, move ledger, frame, std.sys.Clock.now() / 1_000_000u64)
                 ledger = result.ledger
                 if !result.frame.is_empty() {
                     let sent = try host_blood.agents.AcpReply.reply(run_id, result.frame)

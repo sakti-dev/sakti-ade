@@ -1,0 +1,281 @@
+namespace host_blood.toolkits.codemode
+
+// Focused durable receipt tests over the shared Reylo codemode_runs table.
+
+priv const DR_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS codemode_runs (
+    script_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL CHECK(scope IN ('plan','onboarding','specify','worker','verify','subagent')),
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK(ordinal >= 1),
+    code TEXT NOT NULL,
+    line_count INTEGER NOT NULL CHECK(line_count >= 0),
+    status TEXT NOT NULL CHECK(status IN ('running','completed','failed','timed_out','stalled','aborted','interrupted')),
+    console_output TEXT,
+    return_preview TEXT,
+    error_message TEXT,
+    error_line INTEGER CHECK(error_line IS NULL OR error_line >= 1),
+    paused_line INTEGER CHECK(paused_line IS NULL OR paused_line >= 1),
+    overflow_artifact_id TEXT,
+    started_ms INTEGER NOT NULL CHECK(started_ms >= 0),
+    ended_ms INTEGER CHECK(ended_ms IS NULL OR ended_ms >= started_ms)
+) STRICT;
+CREATE INDEX IF NOT EXISTS codemode_runs_by_scope
+    ON codemode_runs(scope, turn_id, ordinal);
+"""
+
+priv fn dr_fixture(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let root = std.path.join(base, "data")
+    std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+    let path = std.path.join(root.clone(), "host.sqlite3")
+    std.sys.write_text(path.clone(), "")?
+    let db = bsqlite.Database.open_rw(path.clone())?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(DR_SCHEMA)?
+    path
+}
+
+priv fn dr_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn dr_seed_legacy(
+    path: str,
+    script_id: str,
+    scope: str,
+    conversation_id: str,
+    turn_id: str,
+    ordinal: u64,
+    status: str,
+    started_ms: u64,
+    ended_ms: Option<u64>,
+    paused_line: Option<u64>,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ended = match ended_ms {
+        .Some(value) => bsqlite.OwnedVal.Int(value.to_i64()),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let paused = match paused_line {
+        .Some(value) => bsqlite.OwnedVal.Int(value.to_i64()),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(
+        "INSERT INTO codemode_runs
+         (script_id,scope,conversation_id,turn_id,ordinal,code,line_count,status,
+          console_output,return_preview,error_message,error_line,paused_line,
+          overflow_artifact_id,started_ms,ended_ms)
+         VALUES (?,?,?,?,?,'legacy',1,?,'legacy-out','legacy-preview','legacy-error',3,?,'artifact',?,?)",
+        [
+            bsqlite.OwnedVal.text(script_id),
+            bsqlite.OwnedVal.text(scope),
+            bsqlite.OwnedVal.text(conversation_id),
+            bsqlite.OwnedVal.text(turn_id),
+            bsqlite.OwnedVal.Int(ordinal.to_i64()),
+            bsqlite.OwnedVal.text(status),
+            paused,
+            bsqlite.OwnedVal.Int(started_ms.to_i64()),
+            ended,
+        ],
+    )?
+}
+
+priv fn dr_owner(scope: OverflowScope, conversation: str, turn: str, script: str) -> DurableRunOwner {
+    DurableRunOwner {
+        scope: scope,
+        conversation_id: conversation.clone(),
+        turn_id: turn.clone(),
+        script_id: script.clone(),
+    }
+}
+
+priv fn dr_row_text(path: str, script_id: str, column: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT ${column} FROM codemode_runs WHERE script_id=?",
+        [bsqlite.OwnedVal.text(script_id)],
+    )?
+    if rows.is_empty() { return .None }
+    let cell = rows.cell(0u64, 0u64) ?? return .None
+    .Some((cell.as_str() ?? return .None).clone())
+}
+
+priv fn dr_text(path: str, script_id: str, column: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    match dr_row_text(path, script_id, column)? {
+        .Some(text) => text,
+        .None => "",
+    }
+}
+
+priv fn dr_row_int(path: str, script_id: str, column: str) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT ${column} FROM codemode_runs WHERE script_id=?",
+        [bsqlite.OwnedVal.text(script_id)],
+    )?
+    if rows.is_empty() { return .None }
+    let cell = rows.cell(0u64, 0u64) ?? return .None
+    cell.as_i64()
+}
+
+test "durable admission allocates ordinals per turn and counts legacy rows" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let temp = std.test.TempDir.with_prefix("durable-admit")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = dr_fixture(temp.path())?
+        dr_seed_legacy(path.clone(), "legacy", "worker", "chat", "turn-a", 4u64, "completed", 3u64, .Some(9u64), .None)?
+
+        let owner_a = dr_owner(.Worker, "chat", "turn-a", "script-a")
+        let ordinal = admit_durable_run(path.clone(), owner_a, "first\nsecond\n", 10u64)?
+        assert ordinal == 5u64
+        assert dr_text(path.clone(), "script-a", "status")? == "running"
+        assert dr_row_int(path.clone(), "script-a", "ordinal")? == .Some(5i64)
+        assert dr_row_int(path.clone(), "script-a", "line_count")? == .Some(2i64)
+        assert dr_row_int(path.clone(), "script-a", "started_ms")? == .Some(10i64)
+        assert dr_row_int(path.clone(), "script-a", "ended_ms")? == .None
+        assert dr_text(path.clone(), "script-a", "code")? == "first\nsecond\n"
+
+        let duplicate = try admit_durable_run(path.clone(), dr_owner(.Worker, "chat", "turn-a", "script-a"), "other", 11u64)
+        assert duplicate is .Err(.InvalidRequest)
+        assert dr_text(path.clone(), "script-a", "code")? == "first\nsecond\n"
+
+        let next = admit_durable_run(path.clone(), dr_owner(.Worker, "chat", "turn-a", "script-b"), "", 12u64)?
+        assert next == 6u64
+        assert dr_row_int(path.clone(), "script-b", "line_count")? == .Some(0i64)
+
+        assert admit_durable_run(path.clone(), dr_owner(.Worker, "chat", "turn-b", "script-c"), "x", 13u64)? == 1u64
+        assert admit_durable_run(path.clone(), dr_owner(.Verify, "chat", "turn-a", "script-d"), "x", 14u64)? == 1u64
+    }
+}
+
+test "durable settlement is one-shot, scoped and transaction-local" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let temp = std.test.TempDir.with_prefix("durable-settle")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = dr_fixture(temp.path())?
+        let owner = dr_owner(.Worker, "chat", "turn", "script")
+        assert admit_durable_run(path.clone(), owner, "code", 100u64)? == 1u64
+        dr_exec(path.clone(), "UPDATE codemode_runs SET paused_line=7 WHERE script_id='script'")?
+
+        let db = bsqlite.Database.open_rw(path.clone()) catch { _ => assert false }
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("BEGIN IMMEDIATE") catch { _ => assert false }
+        let settled = settle_durable_run(
+            mut db,
+            dr_owner(.Worker, "chat", "turn", "script"),
+            DurableRunFinish {
+                status: .Completed,
+                console_output: .Some("out"),
+                return_preview: .Some("preview"),
+                error_message: .None,
+                error_line: .None,
+                overflow_artifact_id: .Some("artifact"),
+                ended_ms: 50u64,
+            },
+        ) catch { _ => assert false }
+        assert settled
+        let _ = db.exec("ROLLBACK") catch { _ => assert false }
+    }
+}
+
+test "durable settlement commits once and ignores duplicate or foreign updates" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let temp = std.test.TempDir.with_prefix("durable-settle-commit")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = dr_fixture(temp.path())?
+        let owner = dr_owner(.Worker, "chat", "turn", "script")
+        assert admit_durable_run(path.clone(), owner, "code", 100u64)? == 1u64
+        dr_exec(path.clone(), "UPDATE codemode_runs SET paused_line=7 WHERE script_id='script'")?
+
+        let db = bsqlite.Database.open_rw(path.clone()) catch { _ => assert false }
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("BEGIN IMMEDIATE") catch { _ => assert false }
+        let committed = settle_durable_run(
+            mut db,
+            dr_owner(.Worker, "chat", "turn", "script"),
+            DurableRunFinish {
+                status: .Failed,
+                console_output: .Some("out"),
+                return_preview: .Some("preview"),
+                error_message: .Some("boom"),
+                error_line: .Some(2u64),
+                overflow_artifact_id: .Some("artifact"),
+                ended_ms: 50u64,
+            },
+        ) catch { _ => assert false }
+        assert committed
+        let _ = db.exec("COMMIT") catch { _ => assert false }
+
+        assert dr_text(path.clone(), "script", "status")? == "failed"
+        assert dr_text(path.clone(), "script", "console_output")? == "out"
+        assert dr_text(path.clone(), "script", "return_preview")? == "preview"
+        assert dr_text(path.clone(), "script", "error_message")? == "boom"
+        assert dr_row_int(path.clone(), "script", "error_line")? == .Some(2i64)
+        assert dr_text(path.clone(), "script", "overflow_artifact_id")? == "artifact"
+        assert dr_row_int(path.clone(), "script", "ended_ms")? == .Some(100i64)
+        assert dr_row_int(path.clone(), "script", "paused_line")? == .None
+
+        let duplicate_db = bsqlite.Database.open_rw(path.clone()) catch { _ => assert false }
+        defer bsqlite.Database.close(move duplicate_db)
+        let duplicate = settle_durable_run(
+            mut duplicate_db,
+            dr_owner(.Worker, "chat", "turn", "script"),
+            DurableRunFinish {
+                status: .Completed,
+                console_output: .Some("changed"),
+                ended_ms: 999u64,
+            },
+        ) catch { _ => assert false }
+        assert !duplicate
+        assert dr_text(path.clone(), "script", "status")? == "failed"
+        assert dr_text(path.clone(), "script", "console_output")? == "out"
+
+        let foreign = settle_durable_run(
+            mut duplicate_db,
+            dr_owner(.Verify, "chat", "turn", "script"),
+            DurableRunFinish {
+                status: .Completed,
+                console_output: .Some("foreign"),
+                ended_ms: 999u64,
+            },
+        ) catch { _ => assert false }
+        assert !foreign
+        assert dr_text(path.clone(), "script", "status")? == "failed"
+        assert dr_text(path.clone(), "script", "console_output")? == "out"
+    }
+}
+
+test "durable restart interrupts only running legacy receipts and clamps end time" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let temp = std.test.TempDir.with_prefix("durable-interrupt")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = dr_fixture(temp.path())?
+        dr_seed_legacy(path.clone(), "running-late", "worker", "chat", "turn", 1u64, "running", 100u64, .None, .Some(2u64))?
+        dr_seed_legacy(path.clone(), "running-early", "verify", "chat", "turn", 1u64, "running", 5u64, .None, .Some(4u64))?
+        dr_seed_legacy(path.clone(), "completed", "worker", "chat", "turn", 2u64, "completed", 3u64, .Some(9u64), .None)?
+        dr_seed_legacy(path.clone(), "interrupted", "worker", "chat", "turn", 3u64, "interrupted", 3u64, .Some(9u64), .None)?
+
+        assert interrupt_durable_runs(path.clone(), 50u64)? == 2u64
+        assert dr_text(path.clone(), "running-late", "status")? == "interrupted"
+        assert dr_row_int(path.clone(), "running-late", "ended_ms")? == .Some(100i64)
+        assert dr_row_int(path.clone(), "running-late", "paused_line")? == .None
+        assert dr_text(path.clone(), "running-early", "status")? == "interrupted"
+        assert dr_row_int(path.clone(), "running-early", "ended_ms")? == .Some(50i64)
+        assert dr_row_int(path.clone(), "running-early", "paused_line")? == .None
+
+        assert dr_text(path.clone(), "completed", "status")? == "completed"
+        assert dr_row_int(path.clone(), "completed", "ended_ms")? == .Some(9i64)
+        assert dr_text(path.clone(), "completed", "console_output")? == "legacy-out"
+        assert dr_text(path.clone(), "interrupted", "status")? == "interrupted"
+        assert dr_row_int(path.clone(), "interrupted", "ended_ms")? == .Some(9i64)
+
+        assert interrupt_durable_runs(path.clone(), 500u64)? == 0u64
+        assert dr_row_int(path.clone(), "running-early", "ended_ms")? == .Some(50i64)
+    }
+}

@@ -89,7 +89,7 @@ pub layer host_blood.missions.delivery.Verifier.ToolsHost(
     host_blood.projects.onboarding.Review,
     host_blood.agents.Adapter,
     host_blood.agents.AcpReply,
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process,
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.os.Libc,
 } {
     fn prepare(tips: Vec<host_blood.missions.delivery.ProjectTip>) -> Vec<host_blood.missions.delivery.ProjectPin> fails { host_blood.missions.delivery.Error } {
         mv_prepare(tips)?
@@ -596,7 +596,7 @@ priv fn mv_review_turn_tools(
                 let elapsed = std.sys.Clock.now() - start
                 if elapsed >= REVIEW_BUDGET_NS { return .Blocked { code: "harness_timeout" } }
                 let remaining_ms = (REVIEW_BUDGET_NS - elapsed) / 1_000_000u64
-                grant.timeout_ms = host_blood.toolkits.codemode.script_timeout_ms(shell_allowed, .None, remaining_ms)
+                grant.timeout_ms = remaining_ms
                 let transport = host_blood.agents.TurnTransport {
                     session_id: session_id,
                     binding: scope.attempt_id.clone(),
@@ -609,7 +609,7 @@ priv fn mv_review_turn_tools(
                     grant,
                     move ledger,
                     frame,
-                    host_blood.projects.onboarding.now_ms(),
+                    std.sys.Clock.now() / 1_000_000u64,
                 )
                 ledger = result.ledger
                 if !result.frame.is_empty() {
