@@ -1,0 +1,142 @@
+namespace host_blood.projects.onboarding
+
+/// The Onboarding read tools share the active draft's single-Project grant.
+pub fn onboarding_workspace_read_tools() -> Vec<str> {
+    ["read", "ls", "find", "grep"]
+}
+
+/// Resolve the exact active Onboarding attempt and its reopened managed draft.
+///
+/// Onboarding has one Project and one detached draft. A read from a stale
+/// attempt, a different Project, or a draft that no longer reopens is refused
+/// before the filesystem tool sees a root.
+pub layer OnboardingWorkspaceAccess: host_blood.toolkits.workspace.Access needs {
+    Store, MissionStore, Worktree,
+} {
+    fn mount(
+        scope: host_blood.toolkits.codemode.RunScope,
+        project_id: str,
+    ) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
+        let session = onboarding_active_session(scope.clone())?
+        if project_id != session.project_id { fail .UnknownProject }
+        let saved = MissionStore.draft(scope.mission_id.clone()) catch {
+            _ => fail .Unavailable,
+        }
+        let .Some(draft) = saved else { fail .Unavailable }
+        let root = Worktree.reopen(draft) catch {
+            _ => fail .Unavailable,
+        }
+        host_blood.toolkits.workspace.Mount {
+            project_id: project_id.clone(),
+            worktree_root: root,
+            can_write: true,
+        }
+    }
+}
+
+/// The live setup attempt this read scope must belong to.
+priv fn onboarding_active_session(
+    scope: host_blood.toolkits.codemode.RunScope,
+) -> Session needs { Store } fails { host_blood.toolkits.workspace.Error } {
+    let session = load(scope.mission_id.clone()) catch {
+        Error.StoreUnavailable => fail .Unavailable,
+        _ => fail .StaleAttempt,
+    }
+    if session.turns.is_empty() { fail .StaleAttempt }
+    let last = session.turns[session.turns.len() - 1u64]
+    if last.attempt_id != scope.attempt_id || last.status != .Running {
+        fail .StaleAttempt
+    }
+    session
+}
+
+/// Refuse a Project selector that does not name the Mission's one Project.
+priv fn onboarding_scan_project(
+    project: str,
+    selector: Option<str>,
+) -> str needs {
+    host_blood.toolkits.workspace.ProjectNames,
+} fails { host_blood.toolkits.workspace.Error } {
+    host_blood.toolkits.workspace.validate_workspace_project(project.clone(), selector)?
+    project.clone()
+}
+
+/// Serve one Onboarding workspace read through the shared scan and anchored
+/// read implementations. The Project and draft come only from Host state; the
+/// request can narrow a selector but never choose another Project or attempt.
+pub fn onboarding_workspace_tool(
+    scope: host_blood.toolkits.codemode.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+    mut snapshots: host_blood.toolkits.workspace.HashlineSnapshotStore,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    Store,
+    host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.workspace.Scan,
+    host_blood.toolkits.workspace.ProjectNames,
+    std.sys.Fs,
+} {
+    if !onboarding_workspace_read_tools().contains(call.name.clone()) {
+        return host_blood.toolkits.codemode.ToolReply {
+            ok: false,
+            result_json: "{\"code\":\"unknown_tool\"}",
+        }
+    }
+    let result = onboarding_workspace_call(scope, call, mut snapshots) catch {
+        error => return host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":${std.json.encode(host_blood.toolkits.workspace.Error.code(error))}}" },
+    }
+    host_blood.toolkits.codemode.ToolReply { ok: true, result_json: result }
+}
+
+priv fn onboarding_workspace_call(
+    scope: host_blood.toolkits.codemode.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+    mut snapshots: host_blood.toolkits.workspace.HashlineSnapshotStore,
+) -> str needs {
+    Store,
+    host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.workspace.Scan,
+    host_blood.toolkits.workspace.ProjectNames,
+    std.sys.Fs,
+} fails { host_blood.toolkits.workspace.Error } {
+    let session = onboarding_active_session(scope.clone())?
+    let project = session.project_id.clone()
+    match call.name {
+        "read" => {
+            let args = std.json.decode<host_blood.toolkits.workspace.ScanReadRequest>(call.args_json) ?? fail .InvalidPath
+            let bound = onboarding_scan_project(project, args.project)?
+            let result = match args.format {
+                .Some("raw") => host_blood.toolkits.workspace.Scan.read(
+                    scope, bound, args.path, args.offset, args.limit,
+                )?,
+                .Some("anchored") | .None => host_blood.toolkits.workspace.anchored_workspace_read(
+                    scope, bound, args.path, args.offset, args.limit, mut snapshots,
+                )?,
+                _ => fail .InvalidPath,
+            }
+            std.json.encode(result)
+        },
+        "ls" => {
+            let args = std.json.decode<host_blood.toolkits.workspace.ScanListRequest>(call.args_json) ?? fail .InvalidPath
+            let bound = onboarding_scan_project(project, args.project)?
+            std.json.encode(host_blood.toolkits.workspace.Scan.ls(
+                scope, bound, args.path, args.limit,
+            )?)
+        },
+        "find" => {
+            let args = std.json.decode<host_blood.toolkits.workspace.ScanFindRequest>(call.args_json) ?? fail .InvalidPath
+            let bound = onboarding_scan_project(project, args.project)?
+            std.json.encode(host_blood.toolkits.workspace.Scan.find(
+                scope, bound, args.path, args.pattern, args.limit,
+            )?)
+        },
+        "grep" => {
+            let args = std.json.decode<host_blood.toolkits.workspace.ScanGrepRequest>(call.args_json) ?? fail .InvalidPath
+            let bound = onboarding_scan_project(project, args.project)?
+            std.json.encode(host_blood.toolkits.workspace.Scan.grep(
+                scope, bound, args.path, args.pattern,
+                args.glob, args.literal, args.ignore_case, args.context, args.limit,
+            )?)
+        },
+        _ => fail .InvalidPath,
+    }
+}

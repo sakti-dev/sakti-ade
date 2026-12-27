@@ -693,9 +693,17 @@ priv fn execute_onboarding_script(path: str, scope: host_blood.toolkits.codemode
 } {
     let root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? return false
     let helper = std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER") ?? return false
+    let tools: Vec<str> = ["onboarding.ready", "read_skill"]
+    for name in host_blood.projects.onboarding.onboarding_workspace_read_tools() {
+        tools.push(name.clone())
+    }
     provide {
         host_blood.projects.onboarding.MissionStore.Sqlite(path),
+        host_blood.projects.SqliteStore(path),
         host_blood.projects.onboarding.DraftRoot.Configured(root), host_blood.projects.onboarding.Worktree.Host,
+        host_blood.projects.onboarding.OnboardingWorkspaceAccess,
+        host_blood.toolkits.workspace.Scan.Host,
+        host_blood.toolkits.workspace.ProjectNames.Host,
         host_blood.projects.onboarding.Review.Git, host_blood.projects.onboarding.CodeModeTools(path),
         host_blood.projects.GitCheckoutResolver,
         host_blood.skills.Registry.Sqlite(path),
@@ -706,7 +714,7 @@ priv fn execute_onboarding_script(path: str, scope: host_blood.toolkits.codemode
     } {
         let out = host_blood.toolkits.codemode.Runtime.execute(host_blood.toolkits.codemode.Script {
             scope: scope.clone(),
-            code: code.clone(), tools: ["onboarding.ready", "read_skill"], timeout_ms: 2000,
+            code: code.clone(), tools: tools.clone(), timeout_ms: 2000,
         }) ?? return false
         out.ok
     }
@@ -721,7 +729,11 @@ priv fn onboarding_call_reply(
 } {
     provide {
         host_blood.projects.onboarding.MissionStore.Sqlite(path),
+        host_blood.projects.SqliteStore(path),
         host_blood.projects.onboarding.DraftRoot.Configured(root), host_blood.projects.onboarding.Worktree.Host,
+        host_blood.projects.onboarding.OnboardingWorkspaceAccess,
+        host_blood.toolkits.workspace.Scan.Host,
+        host_blood.toolkits.workspace.ProjectNames.Host,
         host_blood.projects.onboarding.Review.Git, host_blood.projects.onboarding.CodeModeTools(path),
         host_blood.projects.GitCheckoutResolver,
         host_blood.skills.Registry.Sqlite(path),
@@ -764,6 +776,9 @@ priv fn onboarding_tick(path: str, recover: bool) -> i32 needs { std.sys.Env, st
             let .Running(run) = started else { return 1 }
             let scope = host_blood.toolkits.codemode.RunScope { mission_id: mission.clone(), attempt_id: attempt.clone() }
             let tools: Vec<str> = ["onboarding.ready", "read_skill"]
+            for name in host_blood.projects.onboarding.onboarding_workspace_read_tools() {
+                tools.push(name.clone())
+            }
             if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() { tools.push("web_fetch") }
             let ledger = host_blood.agents.empty_ledger()
             let start = std.sys.Clock.now()

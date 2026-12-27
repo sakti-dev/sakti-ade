@@ -673,6 +673,21 @@ def check_onboarding(probe, library, database, checkout, home):
     bound.touch()
     (draft / "README.md").write_text("reviewed setup\n")
     fake.with_name("codemode.js").write_text("""
+const page = await read({path: "README.md", format: "raw"});
+if (page.content.trim() !== "reviewed setup") throw Error("read did not use the draft");
+const anchored = await read({path: "README.md"});
+if (!/^[0-9A-F]{4}$/.test(anchored.tag) || !anchored.anchored_content.includes("1:reviewed setup"))
+    throw Error("expected an anchored draft read");
+const listing = await ls({});
+if (!listing.entries.some(entry => entry.name === "README.md")) throw Error("missing ls entry");
+const found = await find({pattern: "README.md"});
+if (!found.files.includes("README.md")) throw Error("missing find entry");
+const hits = await grep({pattern: "reviewed setup", literal: true});
+if (!hits.matches.some(hit => hit.path === "README.md")) throw Error("missing grep match");
+let foreignRefused = false;
+try { await read({path: "README.md", project: "00000000-0000-4000-8000-000000000099"}); }
+catch (_) { foreignRefused = true; }
+if (!foreignRefused) throw Error("foreign Project read was allowed");
 const intent = {summary: 'Setup README', captain_handoff: 'Use the reviewed setup',
     workflow_skills: [[], [], [], []]};
 const validation = await onboarding_ready({...intent, validate_only: true});

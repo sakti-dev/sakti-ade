@@ -8,6 +8,12 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- Onboarding Code Mode reads the active managed draft through `read`,
+  `ls`, `find`, and `grep`. The package check, nine Onboarding storage
+  tests, shared library build, and Onboarding Iroh scenario passed. The
+  fake ACP turn checked raw and anchored reads of draft-only content,
+  listing, finding, grep, and rejection of a foreign Project.
+
 - Assessment workspace recovery now checks the current Worker or Merge
   owner, pinned Pi witness, and private session directory through the
   public recovery dispatcher. The package check and 13 focused tests

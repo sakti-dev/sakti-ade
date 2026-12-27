@@ -77,7 +77,7 @@ matches based on the dispatch paths above.
 | Rust role | Closest Blood runtime and remaining coverage |
 | --- | --- |
 | Captain | Plan exploration has pinned workspace read/search and skill read. Captain scan, broader CodeDB and web grants, orchestration and subagents remain open. |
-| Project Onboarding | Dedicated Onboarding flow has its own binding and review tool. Full Rust workspace, Bash, evidence, orchestration and subagent grants are unverified. |
+| Project Onboarding | The bound ACP flow exercises its review tool and the active draft's raw and anchored reads, list, find, and grep over Iroh. The fixture also checks foreign Project refusal. Remaining Rust workspace operations, Bash, evidence, orchestration and subagent grants are unverified. |
 | Leader Specify | Specify exposes file reads and writes, structured edits, skill read and proposal submission. Rust hashline, scan, Bash, CodeDB, web, orchestration and subagent surfaces are incomplete. |
 | Leader Build | Build and repair APIs exist. Dedicated runtime parity for Leader Build tools and continuity remains open. |
 | Leader Done | No equivalent dedicated toolkit role found. |

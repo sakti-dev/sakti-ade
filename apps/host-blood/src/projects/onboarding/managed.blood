@@ -24,8 +24,19 @@ pub fn ensure_draft(session: Session) -> ManagedDraft needs { MissionStore, Work
 pub layer CodeModeTools(path: str): host_blood.toolkits.codemode.ToolDispatcher needs {
     Store, MissionStore, Worktree, Review, std.sys.Fs, std.sys.Random,
     host_blood.skills.Registry, host_blood.skills.SkillInstall,
+    host_blood.toolkits.workspace.Access,
+    host_blood.toolkits.workspace.Scan,
+    host_blood.toolkits.workspace.ProjectNames,
 } {
+    let snapshots: std.sync.Mutex<host_blood.toolkits.workspace.HashlineSnapshotStore> =
+        std.sync.Mutex.new(host_blood.toolkits.workspace.HashlineSnapshotStore.new())
+
     fn invoke(scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
+        if onboarding_workspace_read_tools().contains(call.name.clone()) {
+            return snapshots.with { mut store =>
+                onboarding_workspace_tool(scope, call, mut store)
+            }
+        }
         if call.name == "read_skill" {
             let loaded = Store.for_mission(scope.mission_id.clone()) catch {
                 _ => return host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"skill_unavailable\"}" },
