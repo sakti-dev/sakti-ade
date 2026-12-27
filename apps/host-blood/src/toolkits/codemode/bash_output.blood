@@ -4,6 +4,14 @@ priv const BASH_OUTPUT_CAP: u64 = 2_097_152u64
 priv const BASH_OUTPUT_MAX_RECEIPTS: i64 = 32i64
 priv const LINUX_F_DUPFD_CLOEXEC: i32 = 1030
 
+@derive(Copy)
+priv enum BashSpoolAccess {
+    Read,
+    Write,
+    Settle,
+    Reap,
+}
+
 /// Read a settled receipt for a Host-verified owner. The lookup binds both
 /// directory identities and the conversation before opening the spool.
 pub fn read_bash_output(path: str, root: str, owner: BashOutputOwner, id: str) -> Vec<u8> needs {
@@ -32,14 +40,14 @@ pub fn read_bash_output(path: str, root: str, owner: BashOutputOwner, id: str) -
     let identity = rows.cell(0, 1) ?? fail .Unavailable
     let expected = identity.as_blob() ?? fail .Unavailable
 
-    let fd = bash_open_spool(root, id, expected, total.to_u64(), false)?
+    let fd = bash_open_spool(root, id, expected, total.to_u64(), .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let contents = std.sys.Fs.read_exact_at(fd, 0u64, total.to_u64()) catch { _ => fail .Unavailable }
     if contents.len() != total.to_u64() { fail .Unavailable }
     contents
 }
 
-priv fn bash_open_spool(root: str, id: str, expected: [u8], total: u64, writable: bool) -> std.os.Fd needs {
+priv fn bash_open_spool(root: str, id: str, expected: [u8], total: u64, access: BashSpoolAccess) -> std.os.Fd needs {
     std.sys.Fs, std.os.Libc,
 } fails { BashOutputError } {
     let data = std.os.DirFd.open_dir_nofollow(root) catch { _ => fail .Unavailable }
@@ -52,24 +60,39 @@ priv fn bash_open_spool(root: str, id: str, expected: [u8], total: u64, writable
     }
     let directory = open_artifact_dir(data, false) catch { _ => fail .Unavailable }
     defer std.os.DirFd.close_quiet(move directory)
-    bash_open_spool_at(directory, id, expected, total, writable)?
+    bash_open_spool_at(directory, id, expected, total, access)?
 }
 
-priv fn bash_open_spool_at(directory: std.os.DirFd, id: str, expected: [u8], total: u64, writable: bool) -> std.os.Fd needs {
+priv fn open_bash_spool_leaf(directory: std.os.DirFd, name: str, flags: i32) -> std.os.Fd needs {
     std.sys.Fs, std.os.Libc,
 } fails { BashOutputError } {
-    let directory_stat = std.os.DirFd.fstatat(directory, ".", std.os.AT_SYMLINK_NOFOLLOW) catch { _ => fail .Unavailable }
-    let name = std.path.OsPath.from_str("${id}.bashlog")
-    let mode = if writable { std.os.O_RDWR } else { std.os.O_RDONLY }
-    let flags = mode | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
-    let fd = std.os.DirFd.open_at_bytes(directory, name.view_of(), flags, 0u32) catch {
+    let leaf = std.path.OsPath.from_str(name)
+    std.os.DirFd.open_at_bytes(directory, leaf.view_of(), flags, 0u32) catch {
         std.os.Errno { code } => {
             if code == std.os.ENOENT { fail .NotFound }
             if code == std.os.ELOOP || code == std.os.ENOTDIR || code == std.os.EACCES { fail .Refused }
             fail .Unavailable
         },
     }
-    match try bash_validate_spool(fd, directory_stat, expected, total, writable) {
+}
+
+priv fn bash_open_spool_at(directory: std.os.DirFd, id: str, expected: [u8], total: u64, access: BashSpoolAccess) -> std.os.Fd needs {
+    std.sys.Fs, std.os.Libc,
+} fails { BashOutputError } {
+    let directory_stat = std.os.DirFd.fstatat(directory, ".", std.os.AT_SYMLINK_NOFOLLOW) catch { _ => fail .Unavailable }
+    let name = "${id}.bashlog"
+    let read_flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let write_flags = std.os.O_RDWR | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = match access {
+        .Write => open_bash_spool_leaf(directory, name.clone(), write_flags)?,
+        .Settle => match try open_bash_spool_leaf(directory, name.clone(), write_flags) {
+            .Ok(fd) => move fd,
+            .Err(.Refused) => open_bash_spool_leaf(directory, name.clone(), read_flags)?,
+            .Err(error) => fail error,
+        },
+        _ => open_bash_spool_leaf(directory, name.clone(), read_flags)?,
+    }
+    match try bash_validate_spool(fd, directory_stat, expected, total, access) {
         .Ok(_) => move fd,
         .Err(error) => {
             std.sys.Fs.close_quiet(move fd)
@@ -79,15 +102,27 @@ priv fn bash_open_spool_at(directory: std.os.DirFd, id: str, expected: [u8], tot
 }
 
 priv fn bash_validate_spool(
-    fd: std.os.Fd, directory_stat: std.sys.CStat, expected: [u8], total: u64, writable: bool,
+    fd: std.os.Fd, directory_stat: std.sys.CStat, expected: [u8], total: u64, access: BashSpoolAccess,
 ) -> () needs { std.os.Libc } fails { BashOutputError } {
-    std.os.flock(fd, if writable { .ExclusiveNonBlocking } else { .SharedNonBlocking }) catch { _ => fail .Unavailable }
+    std.os.flock(fd, if access is .Read { .SharedNonBlocking } else { .ExclusiveNonBlocking }) catch { _ => fail .Unavailable }
     let stat = std.os.Fd.fstat(fd) catch { _ => fail .Unavailable }
     let size = std.sys.stat_size(stat)
+    let mode = std.sys.stat_mode(stat)
+    let permissions = mode & 0o777u16
     if std.sys.stat_meta(stat).kind != .File || std.sys.stat_nlink(stat) != 1u64
         || std.sys.stat_uid(stat) != std.sys.stat_uid(directory_stat)
-        || (std.sys.stat_mode(stat) & 0o077u16) != 0u16 || size < 0i64 || size.to_u64() < total || (!writable && size.to_u64() != total) {
+        || (mode & 0o077u16) != 0u16 || size < 0i64 || size.to_u64() < total {
         fail .Refused
+    }
+    match access {
+        .Read => { if size.to_u64() != total { fail .Refused } },
+        .Write => { if (permissions & 0o200u16) == 0u16 { fail .Refused } },
+        .Settle => {
+            if (permissions & 0o200u16) == 0u16 && (permissions != 0o400u16 || size.to_u64() != total) {
+                fail .Refused
+            }
+        },
+        .Reap => (),
     }
     let actual = bash_spool_identity(fd, stat)?
     if expected.len() != actual.len() { fail .Refused }
@@ -234,7 +269,7 @@ priv fn evict_bash_output(mut db: bsqlite.Database, directory: std.os.DirFd) -> 
         let retired = RetiredBashSpool {
             id: id.clone(), identity: Vec.new<u8>(), total_bytes: size.to_u64(), has_file: false,
         }
-        match try bash_open_spool_at(directory, id.clone(), expected, size.to_u64(), true) {
+        match try bash_open_spool_at(directory, id.clone(), expected, size.to_u64(), .Reap) {
             .Ok(fd) => {
                 defer std.sys.Fs.close_quiet(move fd)
                 for byte in expected {
@@ -259,7 +294,7 @@ priv fn reap_retired_bash_spool(directory: std.os.DirFd, retired: RetiredBashSpo
     std.sys.Fs, std.os.Libc,
 } fails { BashOutputError } {
     if !retired.has_file { return () }
-    let fd = bash_open_spool_at(directory, retired.id.clone(), retired.identity.view_of(), retired.total_bytes, true)?
+    let fd = bash_open_spool_at(directory, retired.id.clone(), retired.identity.view_of(), retired.total_bytes, .Reap)?
     defer std.sys.Fs.close_quiet(move fd)
     let opened = std.os.Fd.fstat(fd) catch { _ => fail .Unavailable }
     let name = "${retired.id}.bashlog"
@@ -282,7 +317,7 @@ priv fn reap_retired_bash_spool(directory: std.os.DirFd, retired: RetiredBashSpo
     std.os.DirFd.sync(directory) catch { _ => fail .Unavailable }
 }
 
-priv fn writing_bash_spool(mut db: bsqlite.Database, root: str, id: str) -> (std.os.Fd, u64) needs {
+priv fn writing_bash_spool(mut db: bsqlite.Database, root: str, id: str, access: BashSpoolAccess) -> (std.os.Fd, u64) needs {
     std.sys.Fs, std.os.Libc,
 } fails { BashOutputError } {
     let rows = db.query_params(
@@ -295,7 +330,7 @@ priv fn writing_bash_spool(mut db: bsqlite.Database, root: str, id: str) -> (std
     let identity = rows.cell(0, 1) ?? fail .Unavailable
     let expected = identity.as_blob() ?? fail .Unavailable
     if count < 0 || count.to_u64() > BASH_OUTPUT_CAP { fail .Unavailable }
-    (bash_open_spool(root, id, expected, count.to_u64(), true)?, count.to_u64())
+    (bash_open_spool(root, id, expected, count.to_u64(), access)?, count.to_u64())
 }
 
 pub layer BashOutputStore.Sqlite(path: str, root: str): BashOutputStore needs {
@@ -310,7 +345,7 @@ pub layer BashOutputStore.Sqlite(path: str, root: str): BashOutputStore needs {
         let db = host_blood.missions.integration.open_delivery(path, true) catch { _ => fail .Unavailable }
         defer bsqlite.Database.close(move db)
         let _ = db.exec("BEGIN IMMEDIATE") catch { _ => fail .Unavailable }
-        let (fd, count) = writing_bash_spool(mut db, root, id)?
+        let (fd, count) = writing_bash_spool(mut db, root, id, .Write)?
         defer std.sys.Fs.close_quiet(move fd)
         let take = std.num.min(bytes.len(), BASH_OUTPUT_CAP - count)
         let written = 0u64
@@ -370,13 +405,19 @@ pub layer BashOutputStore.Sqlite(path: str, root: str): BashOutputStore needs {
         defer bsqlite.Database.close(move db)
         let tables = db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='codemode_bash_output'") catch { _ => fail .Unavailable }
         if tables.is_empty() { return () }
+        let preserved: Set<str> = Set.new()
         let writing = db.query("SELECT id FROM codemode_bash_output WHERE state='writing'") catch { _ => fail .Unavailable }
         for index in 0..writing.len() {
             let cell = writing.cell(index, 0) ?? fail .Unavailable
             let id = (cell.as_str() ?? fail .Unavailable).clone()
             match try finish_bash_output(path.clone(), root.clone(), id.clone(), BashOutputEnd { status: .Interrupted, exit_code: .None }) {
                 .Ok(_) => (),
-                .Err(.NotFound) | .Err(.Refused) => discard_unusable_bash_receipt(path.clone(), id)?,
+                .Err(.NotFound) | .Err(.Refused) => {
+                    if preserve_replaced_bash_leaf(root.clone(), id.clone()) {
+                        preserved.insert(id.clone())
+                    }
+                    discard_unusable_bash_receipt(path.clone(), id)?
+                },
                 .Err(.Unavailable) => (),
                 .Err(error) => fail error,
             }
@@ -400,14 +441,27 @@ pub layer BashOutputStore.Sqlite(path: str, root: str): BashOutputStore needs {
                 discard_settled_bash_receipt(path.clone(), id.clone())?
                 continue
             }
-            match try bash_open_spool(root.clone(), id.clone(), expected, size.to_u64(), false) {
-                .Ok(fd) => std.sys.Fs.close_quiet(move fd),
-                .Err(.NotFound) | .Err(.Refused) => discard_settled_bash_receipt(path.clone(), id.clone())?,
+            match try bash_open_spool(root.clone(), id.clone(), expected, size.to_u64(), .Read) {
+                .Ok(fd) => {
+                    match try seal_old_settled_bash_spool(fd) {
+                        .Ok(_) => std.sys.Fs.close_quiet(move fd),
+                        .Err(error) => {
+                            std.sys.Fs.close_quiet(move fd)
+                            fail error
+                        },
+                    }
+                },
+                .Err(.NotFound) | .Err(.Refused) => {
+                    if preserve_replaced_bash_leaf(root.clone(), id.clone()) {
+                        preserved.insert(id.clone())
+                    }
+                    discard_settled_bash_receipt(path.clone(), id.clone())?
+                },
                 .Err(.Unavailable) => (),
                 .Err(error) => fail error,
             }
         }
-        reap_orphan_bash_spools(path, root)?
+        reap_orphan_bash_spools(path, root, preserved)?
     }
 }
 
@@ -429,7 +483,24 @@ priv fn discard_settled_bash_receipt(path: str, id: str) -> () needs { std.sys.F
     ) catch { _ => fail .Unavailable }
 }
 
-priv fn reap_orphan_bash_spools(path: str, root: str) -> () needs {
+/// A receipt that no longer matches its path may have been replaced by another
+/// private spool file. Preserve that leaf during this reconciliation instead of
+/// mutating it by pathname; unsafe or linked leaves are still reaped.
+priv fn preserve_replaced_bash_leaf(root: str, id: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if !valid_bash_output_id(id) { return false }
+    let data = std.os.DirFd.open_dir_nofollow(root) catch { _ => return false }
+    defer std.os.DirFd.close_quiet(move data)
+    let _ = std.os.DirFd.fstatat(data, "codemode-artifacts", std.os.AT_SYMLINK_NOFOLLOW) catch { _ => return false }
+    let directory = open_artifact_dir(data, false) catch { _ => return false }
+    defer std.os.DirFd.close_quiet(move directory)
+    let directory_stat = std.os.DirFd.fstatat(directory, ".", std.os.AT_SYMLINK_NOFOLLOW) catch { _ => return false }
+    let stat = std.os.DirFd.fstatat(directory, "${id}.bashlog", std.os.AT_SYMLINK_NOFOLLOW) catch { _ => return false }
+    std.sys.stat_meta(stat).kind is .File && std.sys.stat_nlink(stat) == 1u64
+        && std.sys.stat_uid(stat) == std.sys.stat_uid(directory_stat)
+        && (std.sys.stat_mode(stat) & 0o077u16) == 0u16
+}
+
+priv fn reap_orphan_bash_spools(path: str, root: str, preserved: Set<str>) -> () needs {
     std.sys.Fs, std.sys.Clock, std.os.Libc,
 } fails { BashOutputError } {
     let db = host_blood.missions.integration.open_delivery(path, false) catch { _ => fail .Unavailable }
@@ -462,7 +533,7 @@ priv fn reap_orphan_bash_spools(path: str, root: str) -> () needs {
         if !name.ends_with(suffix) { continue }
         let id = name[0..name.len() - suffix.len()].clone()
         if !id.starts_with("run-") { continue }
-        if retained.contains(id.clone()) { continue }
+        if retained.contains(id.clone()) || preserved.contains(id.clone()) { continue }
         match try reap_unowned_bash_leaf(directory, directory_stat, name) {
             .Ok(reaped) => { if reaped { changed = true } },
             .Err(error) => fail error,
@@ -533,6 +604,21 @@ priv fn reap_unowned_bash_leaf(
     true
 }
 
+/// Rust settles a spool with owner-read access on the pinned descriptor.
+priv fn bash_seal_spool(fd: std.os.Fd) -> () needs { std.os.Libc } fails { BashOutputError } {
+    std.os.fchmod(fd.borrow().raw_fd(), 0o400u32) catch { _ => fail .Unavailable }
+}
+
+/// Earlier settlements left private spools writable. Seal them through the
+/// identity-checked descriptor without mutating whatever now holds the path.
+priv fn seal_old_settled_bash_spool(fd: std.os.Fd) -> () needs { std.os.Libc } fails { BashOutputError } {
+    let stat = std.os.Fd.fstat(fd) catch { _ => fail .Unavailable }
+    if (std.sys.stat_mode(stat) & 0o777u16) != 0o400u16 {
+        bash_seal_spool(fd)?
+        std.os.sync(fd) catch { _ => fail .Unavailable }
+    }
+}
+
 priv fn finish_bash_output(path: str, root: str, id: str, result: BashOutputEnd) -> () needs {
     std.sys.Fs, std.sys.Clock, std.os.Libc,
 } fails { BashOutputError } {
@@ -540,26 +626,42 @@ priv fn finish_bash_output(path: str, root: str, id: str, result: BashOutputEnd)
     let db = host_blood.missions.integration.open_delivery(path, true) catch { _ => fail .Unavailable }
     defer bsqlite.Database.close(move db)
     let _ = db.exec("BEGIN IMMEDIATE") catch { _ => fail .Unavailable }
-    let (fd, count) = writing_bash_spool(mut db, root, id)?
+    let (fd, count) = writing_bash_spool(mut db, root, id, .Settle)?
     defer std.sys.Fs.close_quiet(move fd)
     let stat = std.os.Fd.fstat(fd) catch { _ => fail .Unavailable }
     let trim_tail = std.sys.stat_size(stat) != count.to_i64()
     if trim_tail {
         std.os.ftruncate(mut fd, count) catch { _ => fail .Unavailable }
-        std.os.sync(fd) catch { _ => fail .Unavailable }
     }
+    bash_seal_spool(fd)?
+    std.os.sync(fd) catch { _ => fail .Unavailable }
     let exit = match result.exit_code {
         .Some(value) => bsqlite.OwnedVal.Int(value),
         .None => bsqlite.OwnedVal.Null,
     }
-    let _ = db.exec_params(
-        "UPDATE codemode_bash_output SET state=?,exit_code=?,ended_ms=max(started_ms,?),truncated=max(truncated,?)
+    let updated = db.exec_params(
+        "UPDATE codemode_bash_output SET state=?,exit_code=?,total_bytes=?,ended_ms=max(started_ms,?),truncated=max(truncated,?)
          WHERE id=? AND state='writing'",
         [
             bsqlite.OwnedVal.text(host_blood.toolkits.workspace.Status.key(result.status)), exit,
+            bsqlite.OwnedVal.Int(count.to_i64()),
             bsqlite.OwnedVal.Int(std.time.wall_ns() / 1_000_000i64),
             bsqlite.OwnedVal.Int(if trim_tail || result.status is .Interrupted { 1 } else { 0 }), bsqlite.OwnedVal.text(id),
         ],
-    ) catch { _ => fail .Unavailable }
-    let _ = db.exec("COMMIT") catch { _ => fail .Unavailable }
+    ) catch {
+        _ => {
+            let _ = try db.exec("ROLLBACK")
+            fail .Unavailable
+        },
+    }
+    if updated != 1i64 {
+        let _ = try db.exec("ROLLBACK")
+        fail .Conflict
+    }
+    let _ = db.exec("COMMIT") catch {
+        _ => {
+            let _ = try db.exec("ROLLBACK")
+            fail .Unavailable
+        },
+    }
 }

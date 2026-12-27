@@ -8,6 +8,14 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- Bash spool settlement seals the pinned descriptor to owner-read `0400`.
+  The isolated package check, all eight `bash_output_tests.blood` cases,
+  library build, and `plan_to_delivery.py --toolkits` passed. The live
+  fixture verifies `0400`, replay in the owning attempt, and refusal from
+  another attempt. Focused tests cover interrupted recovery, legacy spool
+  sealing, and retry after receipt publication fails. Capture-failure
+  status and a run-long writer lock remain open.
+
 - Toolkit and Code Mode are the next acceptance targets. Work on native
   Pi is paused after the JSONL framing starter. Native providers are
   scheduled for the last implementation wave.

@@ -174,7 +174,9 @@ Scope follow-ups to the exact remaining operation, role, or failure case.
     Compare its remaining Rust declarations separately.
     For Bash, verify descriptor-pinned Worktree admission, link preflight,
     and the sanitized read-only Git view. Match Rust's capture-failure
-    status, persistent writer lock, and settled spool permissions.
+    status and persistent writer lock. Settled spool permissions passed
+    the live Worker Iroh fixture, and focused recovery tests covered
+    interrupted writers, publication retry, and older writable spools.
     CodeDB has a scoped scanner and private index lifecycle. Full Access
     Worker dispatch and candidate-pinned Verify are verified over Iroh.
     Match remaining role bindings and the Rust scanner's syscall restrictions

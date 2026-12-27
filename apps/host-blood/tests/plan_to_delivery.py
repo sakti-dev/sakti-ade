@@ -1022,6 +1022,9 @@ return {{verified: true}};
             assert (workspace / "toolkit-store-ok").exists()
             assert (workspace / "toolkit-verify-codedb-ok").exists() == bool(os.environ.get("SAKTI_CODEDB_BIN"))
             assert (workspace / "toolkit-verify-scan-ok").exists()
+            bash_id = (workspace / "toolkit-bash-id").read_text()
+            bash_spool = database.parent / "codemode-artifacts" / f"{bash_id}.bashlog"
+            assert bash_spool.stat().st_mode & 0o777 == 0o400, bash_spool
             artifact_id = (workspace / "toolkit-overflow-id").read_text()
             artifact = expect(call(payload("GET", f"/v1/codemode/artifacts/{artifact_id}?offset=48000")), 200)
             assert artifact["content"] == 'x"' and artifact["total_bytes"] == 48002, artifact
