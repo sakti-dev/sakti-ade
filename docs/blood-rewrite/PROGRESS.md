@@ -8,6 +8,16 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- Worker recovery has a standalone scheduler that starts after
+  startup recovery and signals the Assessment cancellation service before
+  joining the background thread. The package check, 55 focused dispatch
+  and Assessment tests, Forge probe build, and both Legacy Integration
+  Retry Iroh cases passed. The live Worker recovery fixture uses fake ACP
+  and Psychoscript to publish advice from a frozen prompt in a private
+  cwd. The public route returns the same ready advice after restart.
+  The fixture verifies that the provider launched once. Workspace
+  recovery of an interrupted Assessment remains open.
+
 - Verify Code Mode exposes `skill.read` and `skill.list` behind the
   active review fence. The reader supports the enabled managed and local
   catalogs and checks file access and enablement around reads. The package

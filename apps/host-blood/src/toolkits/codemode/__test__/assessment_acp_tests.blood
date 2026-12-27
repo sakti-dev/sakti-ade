@@ -1,0 +1,501 @@
+namespace host_blood.toolkits.codemode
+
+// Focused assessment ACP execution tests. A disposable fake Vibe provider
+// speaks the real ACP stdio protocol through the Host's Vibe layer; only the
+// Worker/Merge owner and Code Mode runtime are local fixtures.
+
+priv const AACP_SCHEMA: str = """
+CREATE TABLE assessment_sessions (
+    id TEXT PRIMARY KEY, parent TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL CHECK(kind IN ('worker','merge')), mission TEXT NOT NULL,
+    seal TEXT NOT NULL, selection TEXT NOT NULL CHECK(json_valid(selection)), cwd_identity TEXT NOT NULL,
+    active TEXT NOT NULL UNIQUE
+) STRICT;
+CREATE TABLE assessment_attempts (
+    id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES assessment_sessions(id),
+    previous TEXT UNIQUE REFERENCES assessment_attempts(id),
+    state TEXT NOT NULL CHECK(state IN ('reserved','running','interrupted','unknown','closed','cancelled','completed')),
+    witness TEXT CHECK(witness IS NULL OR json_valid(witness)), partial TEXT NOT NULL DEFAULT '',
+    submission TEXT CHECK(submission IS NULL OR json_valid(submission)),
+    checkpoint TEXT, position TEXT, continuity TEXT
+) STRICT;
+CREATE TABLE assessment_advisories (
+    parent TEXT PRIMARY KEY REFERENCES assessment_sessions(parent),
+    attempt TEXT NOT NULL UNIQUE REFERENCES assessment_attempts(id), result TEXT NOT NULL CHECK(json_valid(result))
+) STRICT;
+"""
+
+priv fn aacp_valid_worker_args() -> str {
+    "{\"action\":\"ask_user\",\"reason\":\"Review test results\",\"suggested_direction\":null}"
+}
+
+priv fn aacp_owner_marker(dir: str) -> str {
+    std.path.join(dir, "owner-current")
+}
+
+priv fn aacp_log(dir: str) -> str {
+    std.path.join(dir, "provider")
+}
+
+priv fn aacp_binding() -> AssessmentBinding {
+    let selection = host_blood.harnesses.providers.vibe.managed_default()
+    AssessmentBinding {
+        kind: .Worker,
+        session_id: "session-1".clone(),
+        attempt_id: "attempt-1".clone(),
+        parent_id: "parent-1".clone(),
+        mission_id: "mission-1".clone(),
+        seal: "seal-1".clone(),
+        selection_json: std.json.encode(selection),
+    }
+}
+
+priv fn aacp_seed(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(AACP_SCHEMA)?
+}
+
+priv fn aacp_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn aacp_submission(path: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT submission FROM assessment_attempts WHERE id='attempt-1'")?
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+priv fn aacp_state(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT state FROM assessment_attempts WHERE id='attempt-1'")?
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return "" }
+    match cell.as_str() {
+        .Some(value) => value.clone(),
+        .None => "".clone(),
+    }
+}
+
+priv layer AacpFileOwner(marker: str): AssessmentSubmissionOwner needs { std.sys.Fs } {
+    fn current(mut tx: bsqlite.Database, _binding: AssessmentBinding) -> bool fails { AssessmentSubmissionError } {
+        let _ = tx
+        match try std.sys.Fs.exists(marker.clone()) {
+            .Ok(true) => true,
+            _ => false,
+        }
+    }
+}
+
+priv layer AacpFileCancellation(marker: str): Cancellation needs { std.sys.Fs } {
+    fn requested(_scope: RunScope) -> bool {
+        match try std.sys.Fs.exists(marker.clone()) {
+            .Ok(true) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Executes the submission tool through the real bounded dispatcher, using
+/// the script's granted tool name and the code token chosen by the fake
+/// provider. It proves discovery, grant, dispatch, validation and persistence
+/// without a separate Code Mode helper binary.
+priv layer AacpRuntime: Runtime needs { ToolDispatcher } {
+    fn execute(script: Script) -> Outcome fails { RuntimeError } {
+        let granted = if script.tools.len() == 1u64 { script.tools[0].clone() } else { "" }
+        let token = script.code.trim()
+        let call_name = if token == "wrong_tool" {
+            "assessment.submit_merge_candidate".clone()
+        } else {
+            granted
+        }
+        let args_json = if token == "valid" || token == "wrong_tool" {
+            aacp_valid_worker_args()
+        } else {
+            "{}".clone()
+        }
+        let reply = ToolDispatcher.invoke(
+            script.scope,
+            ToolCall { call_id: 1u64, name: call_name, args_json: args_json },
+        )
+        Outcome { ok: reply.ok, result_json: reply.result_json }
+    }
+}
+
+priv fn aacp_fake_script() -> str {
+    r#"#!/bin/sh
+mode="$1"
+log="$2"
+owner="$3"
+id_of() {
+  printf '%s' "$1" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'
+}
+binding_of() {
+  printf '%s' "$1" | sed -n 's/.*"binding":"\([^"]*\)".*/\1/p'
+}
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$(id_of "$line")" ;;
+    *'"method":"_auth/status"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"authenticated":true,"configError":null}}\n' "$(id_of "$line")" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fake-session"}}\n' "$(id_of "$line")" ;;
+    *'"method":"session/set_model"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"currentModelId":"fake-model"}}\n' "$(id_of "$line")" ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[]}}\n' "$(id_of "$line")" ;;
+    *'"method":"session/prompt"'*)
+      prompt=$(id_of "$line")
+      binding=$(binding_of "$line")
+      printf '%s' "$$" > "${log}.pid"
+      case "$mode" in
+        accept|reject)
+          code=valid
+          if [ "$mode" = "reject" ]; then code=invalid; fi
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Evidence reviewed."}}}}\n'
+          printf '{"jsonrpc":"2.0","id":19,"method":"_sakti/tools/list","params":{"sessionId":"fake-session","binding":"%s"}}\n' "$binding"
+          IFS= read -r list_reply
+          printf '%s' "$list_reply" > "${log}.list"
+          printf '{"jsonrpc":"2.0","id":20,"method":"_sakti/tools/call","params":{"sessionId":"fake-session","binding":"%s","name":"sakti_codemode","arguments":{"code":"%s"}}}\n' "$binding" "$code"
+          IFS= read -r call_reply
+          printf '%s' "$call_reply" > "${log}.call"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt" ;;
+        cancel)
+          : > "${log}.cancelled"
+          sleep 30 ;;
+        stale)
+          rm -f "$owner"
+          sleep 30 ;;
+        error)
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"boom"}}\n' "$prompt" ;;
+        *)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt" ;;
+      esac ;;
+  esac
+done
+"#
+}
+
+priv fn aacp_fake_args(mode: str, log: str, owner: str) -> Vec<str> {
+    ["-c", aacp_fake_script(), "sakti-fake-acp", mode.clone(), log.clone(), owner.clone()]
+}
+
+priv fn aacp_text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { _ => "".clone() }
+}
+
+priv fn aacp_proc_alive(pid: str) -> bool needs { std.sys.Fs } {
+    if pid.is_empty() { return false }
+    match try std.sys.Fs.exists(std.path.join("/proc", pid)) {
+        .Ok(alive) => alive,
+        _ => false,
+    }
+}
+
+test "assessment grant exposes only the matching submission tool for the exact owner and attempt" {
+    let binding = aacp_binding()
+    let worker = assessment_turn_grant(binding.clone(), 1234u64)
+    assert worker.scope.mission_id == "session-1"
+    assert worker.scope.attempt_id == "attempt-1"
+    assert worker.tools.len() == 1u64
+    assert worker.tools[0] == "assessment.submit_worker_recovery_advice"
+    assert !worker.shell_allowed
+    assert worker.timeout_ms == 1234u64
+
+    let merge_binding = AssessmentBinding {
+        kind: .Merge,
+        session_id: binding.session_id.clone(),
+        attempt_id: binding.attempt_id.clone(),
+        parent_id: binding.parent_id.clone(),
+        mission_id: binding.mission_id.clone(),
+        seal: binding.seal.clone(),
+        selection_json: binding.selection_json.clone(),
+    }
+    let merge = assessment_turn_grant(merge_binding, 99u64)
+    assert merge.tools.len() == 1u64
+    assert merge.tools[0] == "assessment.submit_merge_candidate"
+    assert !merge.shell_allowed
+
+    let blank = assessment_turn_grant(
+        AssessmentBinding {
+            kind: .Worker,
+            session_id: "".clone(),
+            attempt_id: binding.attempt_id.clone(),
+            parent_id: binding.parent_id.clone(),
+            mission_id: binding.mission_id.clone(),
+            seal: binding.seal.clone(),
+            selection_json: binding.selection_json.clone(),
+        },
+        100u64,
+    )
+    assert blank.tools.is_empty()
+    assert !blank.shell_allowed
+}
+
+test "assessment ACP fake provider discovers and accepts one bound submission" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("assessment-acp-accept")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "host.sqlite3")
+        aacp_seed(path.clone())?
+        let marker = aacp_owner_marker(dir.path())
+        let log = aacp_log(dir.path())
+        std.sys.write_text(marker.clone(), "current".clone())?
+        let binding = aacp_binding()
+        let selection = host_blood.harnesses.providers.vibe.managed_default()
+        provide {
+            AacpFileOwner(marker.clone()),
+            AacpFileCancellation(std.path.join(dir.path(), "never-cancel")),
+            AacpRuntime,
+            AssessmentResultDispatcher(path.clone(), binding.clone()),
+            host_blood.agents.Granted,
+            host_blood.harnesses.providers.vibe.Vibe(
+                "/bin/sh", aacp_fake_args("accept".clone(), log.clone(), marker.clone()),
+                dir.path().clone(),
+            ),
+        } {
+            let reservation = reserve_assessment_attempt(path.clone(), binding.clone(), "1:1".clone()) catch {
+                _ => assert false
+            }
+            let outcome = run_assessment_provider(AssessmentRunRequest {
+                path: path.clone(),
+                reservation: reservation,
+                cwd: dir.path().clone(),
+                text: "Assess the failed Worker turn.".clone(),
+                binding_token: "assessment-bind".clone(),
+            })
+            match outcome {
+                .Finished(.Completed { result_json }) => assert result_json == .Some(aacp_valid_worker_args()),
+                _ => assert false,
+            }
+        }
+        assert aacp_state(path.clone())? == "running"
+        assert aacp_submission(path.clone())? == .Some(aacp_valid_worker_args())
+        let db = bsqlite.Database.open(path.clone())?
+        defer bsqlite.Database.close(move db)
+        let partial = db.query("SELECT partial FROM assessment_attempts WHERE id='attempt-1'")?
+        let .Some(text) = partial.cell(0u64, 0u64) else { assert false }
+        assert text.as_str() == .Some("Evidence reviewed.")
+        let list_reply = aacp_text("${log}.list")
+        assert list_reply.contains("assessment.submit_worker_recovery_advice")
+        assert !list_reply.contains("workspace.write_text")
+        assert !list_reply.contains("assessment.submit_merge_candidate")
+        let call_reply = aacp_text("${log}.call")
+        assert call_reply.contains("submitted")
+        assert !call_reply.contains("\"isError\":true")
+        let pid = aacp_text("${log}.pid")
+        assert !aacp_proc_alive(pid)
+    }
+}
+
+test "assessment ACP fake provider receives a rejection and stores no submission" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("assessment-acp-reject")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "host.sqlite3")
+        aacp_seed(path.clone())?
+        let marker = aacp_owner_marker(dir.path())
+        let log = aacp_log(dir.path())
+        std.sys.write_text(marker.clone(), "current".clone())?
+        let binding = aacp_binding()
+        provide {
+            AacpFileOwner(marker.clone()),
+            AacpFileCancellation(std.path.join(dir.path(), "never-cancel")),
+            AacpRuntime,
+            AssessmentResultDispatcher(path.clone(), binding.clone()),
+            host_blood.agents.Granted,
+            host_blood.harnesses.providers.vibe.Vibe(
+                "/bin/sh", aacp_fake_args("reject".clone(), log.clone(), marker.clone()),
+                dir.path().clone(),
+            ),
+        } {
+            let reservation = reserve_assessment_attempt(path.clone(), binding.clone(), "1:1".clone()) catch {
+                _ => assert false
+            }
+            let outcome = run_assessment_provider(AssessmentRunRequest {
+                path: path.clone(),
+                reservation: reservation,
+                cwd: dir.path().clone(),
+                text: "Assess the failed Worker turn.".clone(),
+                binding_token: "assessment-bind".clone(),
+            })
+            // The provider ended normally; settlement can only see no result.
+            match outcome {
+                .Finished(.Completed { result_json }) => assert result_json.is_none(),
+                _ => assert false,
+            }
+        }
+        assert aacp_submission(path.clone())?.is_none()
+        let call_reply = aacp_text("${log}.call")
+        assert call_reply.contains("\"isError\":true")
+        assert call_reply.contains("assessment_submission_rejected")
+        let pid = aacp_text("${log}.pid")
+        assert !aacp_proc_alive(pid)
+    }
+}
+
+test "assessment ACP cancelled turn closes the provider process" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("assessment-acp-cancel")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "host.sqlite3")
+        aacp_seed(path.clone())?
+        let marker = aacp_owner_marker(dir.path())
+        let cancel = std.path.join(dir.path(), "cancel")
+        let log = aacp_log(dir.path())
+        std.sys.write_text(marker.clone(), "current".clone())?
+        let binding = aacp_binding()
+        provide {
+            AacpFileOwner(marker.clone()),
+            AacpFileCancellation("${log}.cancelled".clone()),
+            AacpRuntime,
+            AssessmentResultDispatcher(path.clone(), binding.clone()),
+            host_blood.agents.Granted,
+            host_blood.harnesses.providers.vibe.Vibe(
+                "/bin/sh", aacp_fake_args("cancel".clone(), log.clone(), marker.clone()),
+                dir.path().clone(),
+            ),
+        } {
+            let reservation = reserve_assessment_attempt(path.clone(), binding.clone(), "1:1".clone()) catch {
+                _ => assert false
+            }
+            let outcome = run_assessment_provider(AssessmentRunRequest {
+                path: path.clone(),
+                reservation: reservation,
+                cwd: dir.path().clone(),
+                text: "Assess the failed Worker turn.".clone(),
+                binding_token: "assessment-bind".clone(),
+            })
+            assert outcome is .Cancelled
+        }
+        assert !(std.sys.Fs.exists(cancel)?)
+        let pid = aacp_text("${log}.pid")
+        assert !pid.is_empty()
+        assert !aacp_proc_alive(pid)
+        assert aacp_submission(path)?.is_none()
+    }
+}
+
+test "assessment ACP stale owner closes the provider process and pre-start cancellation launches nothing" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("assessment-acp-stale")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "host.sqlite3")
+        aacp_seed(path.clone())?
+        let marker = aacp_owner_marker(dir.path())
+        let log = aacp_log(dir.path())
+        std.sys.write_text(marker.clone(), "current".clone())?
+        let binding = aacp_binding()
+        provide {
+            AacpFileOwner(marker.clone()),
+            AacpFileCancellation(std.path.join(dir.path(), "pre-cancel")),
+            AacpRuntime,
+            AssessmentResultDispatcher(path.clone(), binding.clone()),
+            host_blood.agents.Granted,
+            host_blood.harnesses.providers.vibe.Vibe(
+                "/bin/sh", aacp_fake_args("stale".clone(), log.clone(), marker.clone()),
+                dir.path().clone(),
+            ),
+        } {
+            let reservation = reserve_assessment_attempt(path.clone(), binding.clone(), "1:1".clone()) catch {
+                _ => assert false
+            }
+            let outcome = run_assessment_provider(AssessmentRunRequest {
+                path: path.clone(),
+                reservation: reservation,
+                cwd: dir.path().clone(),
+                text: "Assess the failed Worker turn.".clone(),
+                binding_token: "assessment-bind".clone(),
+            })
+            assert outcome is .Stale
+        }
+        let pid = aacp_text("${log}.pid")
+        assert !pid.is_empty()
+        assert !aacp_proc_alive(pid)
+        assert aacp_state(path.clone())? == "running"
+
+        // A cancelled turn is refused before admission or provider startup.
+        let cancel_path = std.path.join(dir.path(), "cancel.sqlite3")
+        aacp_seed(cancel_path.clone())?
+        let cancel_marker = std.path.join(dir.path(), "pre-cancel")
+        std.sys.write_text(marker.clone(), "current".clone())?
+        std.sys.write_text(cancel_marker.clone(), "cancel".clone())?
+        let cancel_log = std.path.join(dir.path(), "cancel-provider")
+        provide {
+            AacpFileOwner(marker.clone()),
+            AacpFileCancellation(cancel_marker.clone()),
+            AacpRuntime,
+            AssessmentResultDispatcher(cancel_path.clone(), binding.clone()),
+            host_blood.agents.Granted,
+            host_blood.harnesses.providers.vibe.Vibe(
+                "/bin/sh", aacp_fake_args("accept".clone(), cancel_log.clone(), marker.clone()),
+                dir.path().clone(),
+            ),
+        } {
+            let reservation = reserve_assessment_attempt(cancel_path.clone(), binding.clone(), "1:1".clone()) catch {
+                _ => assert false
+            }
+            let outcome = run_assessment_provider(AssessmentRunRequest {
+                path: cancel_path.clone(),
+                reservation: reservation,
+                cwd: dir.path().clone(),
+                text: "Assess the failed Worker turn.".clone(),
+                binding_token: "assessment-bind".clone(),
+            })
+            assert outcome is .NotStarted
+            assert assessment_settlement_outcome(move outcome).is_none()
+        }
+        assert aacp_state(cancel_path.clone())? == "reserved"
+        assert !std.sys.Fs.exists("${cancel_log}.pid")?
+    }
+}
+
+test "assessment ACP adapter error stays a failure and reaps the provider" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("assessment-acp-error")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "host.sqlite3")
+        aacp_seed(path.clone())?
+        let marker = aacp_owner_marker(dir.path())
+        let log = aacp_log(dir.path())
+        std.sys.write_text(marker.clone(), "current".clone())?
+        let binding = aacp_binding()
+        provide {
+            AacpFileOwner(marker.clone()),
+            AacpFileCancellation(std.path.join(dir.path(), "never-cancel")),
+            AacpRuntime,
+            AssessmentResultDispatcher(path.clone(), binding.clone()),
+            host_blood.agents.Granted,
+            host_blood.harnesses.providers.vibe.Vibe(
+                "/bin/sh", aacp_fake_args("error".clone(), log.clone(), marker.clone()),
+                dir.path().clone(),
+            ),
+        } {
+            let reservation = reserve_assessment_attempt(path.clone(), binding.clone(), "1:1".clone()) catch {
+                _ => assert false
+            }
+            let outcome = run_assessment_provider(AssessmentRunRequest {
+                path: path.clone(),
+                reservation: reservation,
+                cwd: dir.path().clone(),
+                text: "Assess the failed Worker turn.".clone(),
+                binding_token: "assessment-bind".clone(),
+            })
+            // An ordinary ACP error is not cancellation and proves no pre-offer safety.
+            match outcome {
+                .Finished(.Failed) => (),
+                _ => assert false,
+            }
+        }
+        let pid = aacp_text("${log}.pid")
+        assert !pid.is_empty()
+        assert !aacp_proc_alive(pid)
+        assert aacp_submission(path)?.is_none()
+    }
+}

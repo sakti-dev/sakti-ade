@@ -1,0 +1,215 @@
+namespace host_blood
+
+/// One Host-issued assessment turn over an already reserved attempt. The
+/// Host creates and pins the private cwd before reserving; this runtime
+/// rechecks that pin and derives the adapter working directory from it.
+pub struct AssessmentRuntimeRequest {
+    pub path: str,
+    pub root: str,
+    pub reservation: host_blood.toolkits.codemode.AssessmentReservation,
+    pub text: str,
+    pub acp_program: str,
+    pub acp_args: Vec<str> = ["acp"],
+    pub code_mode_program: str,
+    pub history: Vec<host_blood.agents.Exchange> = [],
+    pub timeout_ms: u64 = 30_000u64,
+}
+
+/// Run one owner-issued reserved attempt, then settle only the provider run
+/// this call claimed. A retry against an already-running or finished attempt
+/// launches no second provider and returns no second settlement.
+pub fn run_reserved_assessment_attempt(
+    request: AssessmentRuntimeRequest,
+) -> Option<host_blood.toolkits.codemode.AssessmentSettlementReceipt> needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+    host_blood.toolkits.codemode.Cancellation,
+    host_blood.missions.MergeAssessmentEvidence,
+} {
+    let binding = request.reservation.binding.clone()
+    let .Some(cwd) = ar_private_cwd(
+        request.root.clone(),
+        binding.clone(),
+        request.reservation.cwd_identity.clone(),
+    ) else { return .None }
+    let path = request.path.clone()
+    let program = request.acp_program.clone()
+    let args = request.acp_args.clone()
+    let helper = request.code_mode_program.clone()
+    match binding.kind {
+        .Worker => provide {
+            host_blood.workers.WorkerAssessmentSubmissionOwner,
+            host_blood.workers.WorkerAssessmentPublisher,
+            host_blood.toolkits.codemode.ProcessRuntime(helper),
+            host_blood.toolkits.codemode.AssessmentResultDispatcher(path.clone(), binding.clone()),
+            host_blood.agents.Granted,
+            host_blood.harnesses.providers.vibe.Vibe(program, args, cwd.clone()),
+        } {
+            ar_execute_selected(request, cwd, false)
+        },
+        .Merge => provide {
+            host_blood.missions.MergeAssessmentSubmissionOwner,
+            host_blood.missions.MergeAssessmentPublisher,
+            host_blood.toolkits.codemode.ProcessRuntime(helper),
+            host_blood.toolkits.codemode.AssessmentResultDispatcher(path.clone(), binding.clone()),
+            host_blood.agents.Granted,
+            host_blood.harnesses.providers.vibe.Vibe(program, args, cwd.clone()),
+        } {
+            ar_execute_selected(request, cwd, true)
+        },
+    }
+}
+
+/// Only the caller that acquired a provider claim has an outcome to settle.
+priv fn persist_assessment_provider_outcome(
+    path: str,
+    binding: host_blood.toolkits.codemode.AssessmentBinding,
+    move outcome: host_blood.toolkits.codemode.AssessmentAcpOutcome,
+) -> Option<host_blood.toolkits.codemode.AssessmentSettlementReceipt> needs {
+    std.sys.Fs,
+    host_blood.toolkits.codemode.Cancellation,
+    host_blood.toolkits.codemode.AssessmentSubmissionOwner,
+    host_blood.toolkits.codemode.AssessmentOwnerPublisher,
+} fails { host_blood.toolkits.codemode.AssessmentSettlementError } {
+    let .Some(terminal) = host_blood.toolkits.codemode.assessment_settlement_outcome(move outcome) else {
+        return .None
+    }
+    .Some(host_blood.toolkits.codemode.settle_assessment_attempt(path, binding, terminal)?)
+}
+
+priv fn ar_execute_selected(
+    request: AssessmentRuntimeRequest,
+    cwd: str,
+    merge: bool,
+) -> Option<host_blood.toolkits.codemode.AssessmentSettlementReceipt> needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random,
+    host_blood.toolkits.codemode.AssessmentSubmissionOwner,
+    host_blood.toolkits.codemode.AssessmentOwnerPublisher,
+    host_blood.agents.Adapter,
+    host_blood.agents.AcpReply,
+    host_blood.toolkits.codemode.ProviderCodeMode,
+    host_blood.toolkits.codemode.Cancellation,
+    host_blood.missions.MergeAssessmentEvidence,
+} {
+    let binding = request.reservation.binding.clone()
+    if !host_blood.toolkits.codemode.assessment_binding_valid(binding.clone()) { return .None }
+    if request.text.trim().is_empty() || request.timeout_ms == 0u64 { return .None }
+    let scope = host_blood.toolkits.codemode.RunScope {
+        mission_id: binding.session_id.clone(),
+        attempt_id: binding.attempt_id.clone(),
+    }
+    if host_blood.toolkits.codemode.Cancellation.requested(scope.clone()) { return .None }
+    let parked = if merge {
+        let .Some(value) = ar_attempt_parked(request.path.clone(), binding.clone()) else {
+            return .None
+        }
+        value
+    } else {
+        false
+    }
+    if merge {
+        if !host_blood.missions.merge_assessment_pins(
+            request.path.clone(), request.root.clone(), binding.parent_id.clone(), parked,
+        ) {
+            return .None
+        }
+        if host_blood.toolkits.codemode.Cancellation.requested(scope.clone()) { return .None }
+    }
+    let token = std.Uuid.text(std.Uuid.v4() ?? return .None)
+    let outcome = host_blood.toolkits.codemode.run_assessment_provider(
+        host_blood.toolkits.codemode.AssessmentRunRequest {
+            path: request.path.clone(),
+            reservation: request.reservation.clone(),
+            cwd: cwd.clone(),
+            text: request.text.clone(),
+            binding_token: token,
+            history: request.history.clone(),
+            timeout_ms: request.timeout_ms,
+        },
+    )
+    let .Some(terminal) = host_blood.toolkits.codemode.assessment_settlement_outcome(move outcome) else {
+        return .None
+    }
+    let settle_outcome = if merge {
+        // The pin check must stay outside the writer transaction. Recheck it
+        // after the provider turn before allowing a Completed outcome to reach
+        // publication, and recheck cancellation on both sides of that check.
+        let blocked = if host_blood.toolkits.codemode.Cancellation.requested(scope.clone()) {
+            true
+        } else {
+            let pins = host_blood.missions.merge_assessment_pins(
+                request.path.clone(), request.root.clone(), binding.parent_id.clone(), parked,
+            )
+            !pins || host_blood.toolkits.codemode.Cancellation.requested(scope.clone())
+        }
+        if blocked {
+            host_blood.toolkits.codemode.AssessmentAcpOutcome.Finished(
+                host_blood.toolkits.codemode.AssessmentProviderOutcome.Failed,
+            )
+        } else {
+            host_blood.toolkits.codemode.AssessmentAcpOutcome.Finished(terminal)
+        }
+    } else {
+        host_blood.toolkits.codemode.AssessmentAcpOutcome.Finished(terminal)
+    }
+    persist_assessment_provider_outcome(
+        request.path.clone(), binding, move settle_outcome,
+    ) catch {
+        host_blood.toolkits.codemode.AssessmentSettlementError.Invalid => .None,
+        host_blood.toolkits.codemode.AssessmentSettlementError.Stale => .None,
+        host_blood.toolkits.codemode.AssessmentSettlementError.Unavailable => .None,
+    }
+}
+
+/// Require the canonical, empty, owner-private cwd recorded by the
+/// reservation. Mirrors Rust `Attempt::path_ok` over `roles::private_empty`.
+priv fn ar_private_cwd(
+    root: str,
+    binding: host_blood.toolkits.codemode.AssessmentBinding,
+    expected_identity: str,
+) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    if binding.session_id.is_empty() || binding.session_id == "."
+        || binding.session_id.contains("/") || binding.session_id.contains("..")
+    {
+        return .None
+    }
+    let base_name = match binding.kind {
+        .Merge => "proposal-cwd",
+        .Worker => "leader-cwd",
+    }
+    let base = std.path.join(root, base_name)
+    let base_resolved = std.path.resolve(base.clone()) ?? return .None
+    if base_resolved != base { return .None }
+    let cwd = std.path.join(base, binding.session_id.clone())
+    let stat = std.sys.Fs.lstat(cwd.clone()) ?? return .None
+    if stat.kind != .Dir || (stat.mode & 0o077u16) != 0u16 { return .None }
+    let info = std.os.lstat(cwd.clone()) catch { std.os.Errno { .. } => return .None }
+    let .Some(owner) = std.os.current_euid() else { return .None }
+    if std.sys.stat_uid(info) != owner { return .None }
+    let resolved = std.path.resolve(cwd.clone()) ?? return .None
+    if resolved != cwd { return .None }
+    let entries = std.sys.Fs.list(cwd.clone()) ?? return .None
+    if !entries.is_empty() { return .None }
+    if "${stat.dev}:${stat.inode}" != expected_identity { return .None }
+    .Some(cwd)
+}
+
+/// The Merge owner's live/parked mode follows the attempt's successor bit,
+/// which was fixed by the same owner-issued reservation.
+priv fn ar_attempt_parked(
+    path: str,
+    binding: host_blood.toolkits.codemode.AssessmentBinding,
+) -> Option<bool> needs { std.sys.Fs } {
+    let db = bsqlite.Database.open(path) ?? return .None
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT previous IS NOT NULL FROM assessment_attempts WHERE id=?1 AND session=?2",
+        [
+            bsqlite.OwnedVal.text(binding.attempt_id),
+            bsqlite.OwnedVal.text(binding.session_id),
+        ],
+    ) ?? return .None
+    if rows.is_empty() { return .None }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
+    let value = cell.as_i64() ?? return .None
+    .Some(value != 0i64)
+}

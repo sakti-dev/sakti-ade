@@ -1,0 +1,690 @@
+namespace host_blood.toolkits.codemode
+
+// Durable classification and successor reservation for interrupted assessment
+// attempts. A saved witness is evidence, never resume authority. The injected
+// verifier validates the native pre-offer proof outside SQLite; the writer
+// transaction rechecks owner authority, the exact active attempt, empty
+// effects, and the same witness before reserving one successor and storing the
+// aggregate recovery receipt together. Native launch and Iroh wiring stay with
+// the Host integration.
+
+pub fn assessment_recovery_state_visible(state: str) -> bool {
+    state == "interrupted" || state == "unknown"
+}
+
+@derive(Copy)
+pub enum AssessmentRecoveryError {
+    InvalidRequest,
+    Stale,
+    Unavailable,
+}
+
+/// Shared workspace-recovery target shape stored in the request journal.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct AssessmentRecoveryTarget {
+    pub scope: str,
+    pub mission_id: str,
+    pub attempt_id: str,
+}
+
+/// One assessment recovery target identified by its request and session/attempt.
+pub struct AssessmentRecoveryRequest {
+    pub request_id: str,
+    pub mission_id: str,
+    pub attempt_id: str,
+}
+
+/// One active assessment session joined to its current attempt.
+pub struct AssessmentRecoveryCandidate {
+    pub session_id: str,
+    pub parent_id: str,
+    pub mission_id: str,
+    pub kind: str,
+    pub seal: str,
+    pub selection_json: str,
+    pub cwd_identity: str,
+    pub attempt_id: str,
+    pub state: str,
+    pub successor: bool,
+    pub witness_json: Option<str>,
+}
+
+/// Provider-verified proof for the exact saved native witness and selection.
+pub struct AssessmentWitnessProof {
+    pub witness_json: str,
+    pub selection_json: str,
+}
+
+/// Native witness seam. The production Host layer validates the saved Pi
+/// pre-offer witness, private directory and pinned model/selection; focused
+/// tests use a fake verifier. Returning `.None` blocks replacement.
+pub service AssessmentRecoveryVerifier {
+    fn verify(candidate: AssessmentRecoveryCandidate) -> Option<AssessmentWitnessProof>
+}
+
+/// Public row for workspace recovery discovery in the assessment scope.
+@derive(std.Json)
+pub struct AssessmentRecoveryRow {
+    pub scope: str,
+    pub mission_id: str,
+    pub attempt_id: str,
+    pub title: str,
+    pub state: str,
+    pub reason: Option<str>,
+}
+
+/// Public receipt for one assessment recovery target. `attempt_id` is always
+/// the old attempt selected by the request, including on replay.
+@derive(std.Json)
+pub struct AssessmentRecoveryReceipt {
+    pub scope: str,
+    pub mission_id: str,
+    pub attempt_id: str,
+    pub outcome: str,
+    pub reason: Option<str>,
+}
+
+/// Durable successor launch descriptor returned only when this invocation
+/// committed the successor. Native launch happens after this transaction.
+pub struct AssessmentRecoveryLaunch {
+    pub candidate: AssessmentRecoveryCandidate,
+    pub prior_attempt_id: str,
+    pub proof: AssessmentWitnessProof,
+}
+
+pub struct AssessmentRecoveryResult {
+    pub receipt: AssessmentRecoveryReceipt,
+    pub launch: Option<AssessmentRecoveryLaunch>,
+}
+
+priv const AR_PARENT: str =
+    "The assessment's original parent, approval, evidence or selected runtime is no longer current."
+priv const AR_UNKNOWN: str =
+    "The assessment prompt or a tool may have run. Its partial answer is not a submission."
+priv const AR_PROFILE: str =
+    "The original Pi process, private directory, profile or pinned model cannot be verified."
+priv const AR_STALE: str =
+    "This is not the current interrupted assessment attempt."
+priv const AR_SUCCESSOR_USED: str =
+    "The one explicitly authorized replacement has already run."
+
+priv const AR_LOAD_SQL: str = """
+SELECT s.id,s.parent,s.kind,s.mission,s.seal,s.selection,s.cwd_identity,
+       a.id,a.state,a.previous IS NOT NULL,a.witness
+FROM assessment_sessions s
+JOIN assessment_attempts a ON a.id=s.active AND a.session=s.id
+WHERE s.id=?1
+"""
+
+priv const AR_VISIBLE_IDS_SQL: str = """
+SELECT s.id FROM assessment_sessions s
+JOIN assessment_attempts a ON a.id=s.active AND a.session=s.id
+WHERE a.state IN ('interrupted','unknown')
+ORDER BY s.id
+"""
+
+priv const AR_NO_EFFECTS_SQL: str = """
+SELECT EXISTS(
+    SELECT 1 FROM assessment_attempts
+    WHERE id=?1 AND partial='' AND submission IS NULL
+)
+AND NOT EXISTS(
+    SELECT 1 FROM codemode_runs WHERE turn_id=?1 AND scope='specify'
+)
+AND NOT EXISTS(
+    SELECT 1 FROM conversation_tool_calls WHERE turn_id=?1 AND scope='specify'
+)
+AND NOT EXISTS(
+    SELECT 1 FROM codemode_pending_approvals WHERE turn_id=?1 AND scope='specify'
+)
+"""
+
+priv const AR_REQUEST_TARGETS_SQL: str =
+    "SELECT targets FROM workspace_recovery_requests WHERE request_id=?1"
+
+priv const AR_CACHED_RECEIPT_SQL: str =
+    "SELECT attempt_id,outcome,reason FROM workspace_recovery_results
+     WHERE request_id=?1 AND mission_id=?2"
+
+priv const AR_INSERT_RESULT_SQL: str =
+    "INSERT INTO workspace_recovery_results(request_id,mission_id,attempt_id,outcome,reason)
+     VALUES(?1,?2,?3,?4,?5)"
+
+priv const AR_INSERT_SUCCESSOR_SQL: str =
+    "INSERT INTO assessment_attempts(id,session,previous,state,witness)
+     VALUES(?1,?2,?3,'reserved',?4)"
+
+priv const AR_SET_ACTIVE_SQL: str =
+    "UPDATE assessment_sessions SET active=?1 WHERE id=?2 AND active=?3"
+
+priv fn ar_db_error(error: bsqlite.Error) -> AssessmentRecoveryError {
+    if error is .Constraint { .InvalidRequest } else { .Unavailable }
+}
+
+priv fn ar_open(path: str, writable: bool) -> bsqlite.Database needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { AssessmentRecoveryError } {
+    let db = try {
+        if writable { bsqlite.Database.open_rw(path)? } else { bsqlite.Database.open(path)? }
+    } catch {
+        _ => fail .Unavailable,
+    }
+    db.set_busy_timeout(std.time.millis(500))
+    db
+}
+
+priv fn ar_text(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(row, column) else { return .None }
+    let .Some(text) = cell.as_str() else { return .None }
+    .Some(text.clone())
+}
+
+priv fn ar_optional_text(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(row, column) else { return .None }
+    if cell.is_null() { return .None }
+    let .Some(text) = cell.as_str() else { return .None }
+    .Some(text.clone())
+}
+
+priv fn ar_required_text(
+    rows: bsqlite.RowSet, row: u64, column: u64,
+) -> str fails { AssessmentRecoveryError } {
+    ar_text(rows, row, column) ?? fail .Unavailable
+}
+
+priv fn ar_int(
+    rows: bsqlite.RowSet, row: u64, column: u64,
+) -> i64 fails { AssessmentRecoveryError } {
+    let .Some(cell) = rows.cell(row, column) else { fail .Unavailable }
+    cell.as_i64() ?? fail .Unavailable
+}
+
+priv fn ar_uuid(value: str) -> bool {
+    let parsed = std.Uuid.parse(value) ?? return false
+    std.Uuid.version(parsed) == 4u8 && std.Uuid.text(parsed) == value
+}
+
+priv fn ar_candidate(
+    rows: bsqlite.RowSet,
+) -> Option<AssessmentRecoveryCandidate> fails { AssessmentRecoveryError } {
+    if rows.is_empty() { return .None }
+    .Some(AssessmentRecoveryCandidate {
+        session_id: ar_required_text(rows, 0u64, 0u64)?,
+        parent_id: ar_required_text(rows, 0u64, 1u64)?,
+        kind: ar_required_text(rows, 0u64, 2u64)?,
+        mission_id: ar_required_text(rows, 0u64, 3u64)?,
+        seal: ar_required_text(rows, 0u64, 4u64)?,
+        selection_json: ar_required_text(rows, 0u64, 5u64)?,
+        cwd_identity: ar_required_text(rows, 0u64, 6u64)?,
+        attempt_id: ar_required_text(rows, 0u64, 7u64)?,
+        state: ar_required_text(rows, 0u64, 8u64)?,
+        successor: ar_int(rows, 0u64, 9u64)? == 1i64,
+        witness_json: ar_optional_text(rows, 0u64, 10u64),
+    })
+}
+
+priv fn ar_load_candidate(
+    mut db: bsqlite.Database, session_id: str,
+) -> Option<AssessmentRecoveryCandidate> needs { std.sys.Fs } fails {
+    AssessmentRecoveryError,
+} {
+    if !ar_uuid(session_id.clone()) { return .None }
+    let rows = db.query_params(AR_LOAD_SQL, [
+        bsqlite.OwnedVal.text(session_id),
+    ]) catch { error => fail ar_db_error(error) }
+    ar_candidate(rows)?
+}
+
+priv fn ar_visible_ids(
+    mut db: bsqlite.Database,
+) -> Vec<str> needs { std.sys.Fs } fails { AssessmentRecoveryError } {
+    let rows = db.query(AR_VISIBLE_IDS_SQL) catch { error => fail ar_db_error(error) }
+    let ids: Vec<str> = []
+    for index in 0..rows.len() {
+        let .Some(id) = ar_text(rows, index, 0u64) else { fail .Unavailable }
+        ids.push(id)
+    }
+    ids
+}
+
+priv fn ar_binding(
+    candidate: AssessmentRecoveryCandidate,
+) -> AssessmentBinding fails { AssessmentRecoveryError } {
+    let kind = match candidate.kind {
+        "worker" => AssessmentKind.Worker,
+        "merge" => AssessmentKind.Merge,
+        _ => fail .Unavailable,
+    }
+    AssessmentBinding {
+        kind: kind,
+        session_id: candidate.session_id.clone(),
+        attempt_id: candidate.attempt_id.clone(),
+        parent_id: candidate.parent_id.clone(),
+        mission_id: candidate.mission_id.clone(),
+        seal: candidate.seal.clone(),
+        selection_json: candidate.selection_json.clone(),
+    }
+}
+
+/// Check for durable effects inside the caller’s existing SQLite transaction.
+pub fn assessment_attempt_no_effects_in(
+    mut db: bsqlite.Database, attempt_id: str,
+) -> bool needs { std.sys.Fs } fails { AssessmentRecoveryError } {
+    let rows = db.query_params(AR_NO_EFFECTS_SQL, [
+        bsqlite.OwnedVal.text(attempt_id),
+    ]) catch { error => fail ar_db_error(error) }
+    if rows.is_empty() { fail .Unavailable }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { fail .Unavailable }
+    let flag = cell.as_i64() ?? fail .Unavailable
+    flag != 0i64
+}
+
+/// Check the Rust `no_effects_sqlx` predicate for one physical attempt: no
+/// partial/submission text and no recorded Code Mode runs, tool calls or
+/// pending approvals for its assessment turn.
+pub fn assessment_recovery_no_effects(
+    path: str, attempt_id: str,
+) -> bool needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { AssessmentRecoveryError } {
+    let db = ar_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    assessment_attempt_no_effects_in(mut db, attempt_id)?
+}
+
+/// Durable reason precedence from `recovery.rs`: current owner, one-successor
+/// fence, then interrupted witness plus empty effects.
+priv fn ar_reason(
+    mut tx: bsqlite.Database, candidate: AssessmentRecoveryCandidate,
+) -> Option<str> needs {
+    std.sys.Fs, AssessmentSubmissionOwner,
+} fails { AssessmentRecoveryError } {
+    let binding = ar_binding(candidate.clone())?
+    let owner = AssessmentSubmissionOwner.current(mut tx, binding) catch {
+        _ => fail .Unavailable,
+    }
+    if !owner {
+        return .Some(AR_PARENT.clone())
+    }
+    if candidate.successor && candidate.state == "interrupted" {
+        return .Some(AR_SUCCESSOR_USED.clone())
+    }
+    if candidate.state != "interrupted"
+        || candidate.witness_json.is_none()
+        || !assessment_attempt_no_effects_in(mut tx, candidate.attempt_id.clone())?
+    {
+        return .Some(AR_UNKNOWN.clone())
+    }
+    .None
+}
+
+priv fn ar_proof(
+    candidate: AssessmentRecoveryCandidate,
+) -> Option<AssessmentWitnessProof> needs { AssessmentRecoveryVerifier } {
+    if candidate.state != "interrupted" { return .None }
+    let .Some(witness) = candidate.witness_json.clone() else { return .None }
+    if witness.is_empty() { return .None }
+    let .Some(proof) = AssessmentRecoveryVerifier.verify(candidate.clone()) else { return .None }
+    if proof.witness_json != witness || proof.selection_json != candidate.selection_json {
+        return .None
+    }
+    .Some(proof)
+}
+
+priv fn ar_member(
+    raw: str, request_id: str, mission_id: str, attempt_id: str,
+) -> bool {
+    if !ar_uuid(request_id) || !ar_uuid(mission_id.clone()) || !ar_uuid(attempt_id.clone()) {
+        return false
+    }
+    let targets = match try std.json.decode<Vec<AssessmentRecoveryTarget>>(raw) {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    let count = 0u64
+    let matched = false
+    for item in targets.view_of() {
+        if item.mission_id == mission_id {
+            count += 1u64
+            if item.scope == "assessment"
+                && item.mission_id == mission_id
+                && item.attempt_id == attempt_id
+            {
+                matched = true
+            }
+        }
+    }
+    count == 1u64 && matched
+}
+
+priv fn ar_request_member(
+    mut db: bsqlite.Database, request: AssessmentRecoveryRequest,
+) -> bool needs { std.sys.Fs } fails { AssessmentRecoveryError } {
+    let rows = db.query_params(AR_REQUEST_TARGETS_SQL, [
+        bsqlite.OwnedVal.text(request.request_id.clone()),
+    ]) catch { error => fail ar_db_error(error) }
+    if rows.is_empty() { return false }
+    let raw = ar_required_text(rows, 0u64, 0u64)?
+    ar_member(raw, request.request_id.clone(), request.mission_id.clone(), request.attempt_id.clone())
+}
+
+priv fn ar_cached_receipt(
+    mut db: bsqlite.Database, request: AssessmentRecoveryRequest,
+) -> Option<AssessmentRecoveryReceipt> needs { std.sys.Fs } fails {
+    AssessmentRecoveryError,
+} {
+    let rows = db.query_params(AR_CACHED_RECEIPT_SQL, [
+        bsqlite.OwnedVal.text(request.request_id.clone()),
+        bsqlite.OwnedVal.text(request.mission_id.clone()),
+    ]) catch { error => fail ar_db_error(error) }
+    if rows.is_empty() { return .None }
+    let attempt_id = ar_required_text(rows, 0u64, 0u64)?
+    let outcome = ar_required_text(rows, 0u64, 1u64)?
+    let reason = ar_optional_text(rows, 0u64, 2u64)
+    if attempt_id != request.attempt_id { fail .Unavailable }
+    let valid = if outcome == "resumed" {
+        reason.is_none()
+    } else if outcome == "blocked" || outcome == "stale" {
+        match reason.clone() {
+            .Some(text) => !text.trim().is_empty(),
+            .None => false,
+        }
+    } else {
+        false
+    }
+    if !valid { fail .Unavailable }
+    .Some(AssessmentRecoveryReceipt {
+        scope: "assessment".clone(),
+        mission_id: request.mission_id.clone(),
+        attempt_id: request.attempt_id.clone(),
+        outcome: outcome,
+        reason: reason,
+    })
+}
+
+priv fn ar_store_receipt(
+    mut tx: bsqlite.Database,
+    request: AssessmentRecoveryRequest,
+    outcome: str,
+    reason: Option<str>,
+) -> AssessmentRecoveryReceipt needs { std.sys.Fs } fails { AssessmentRecoveryError } {
+    let reason_bind = match reason.clone() {
+        .Some(text) => bsqlite.OwnedVal.text(text),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let _ = tx.exec_params(AR_INSERT_RESULT_SQL, [
+        bsqlite.OwnedVal.text(request.request_id.clone()),
+        bsqlite.OwnedVal.text(request.mission_id.clone()),
+        bsqlite.OwnedVal.text(request.attempt_id.clone()),
+        bsqlite.OwnedVal.text(outcome.clone()),
+        reason_bind,
+    ]) catch { error => fail ar_db_error(error) }
+    AssessmentRecoveryReceipt {
+        scope: "assessment".clone(),
+        mission_id: request.mission_id.clone(),
+        attempt_id: request.attempt_id.clone(),
+        outcome: outcome.clone(),
+        reason: reason.clone(),
+    }
+}
+
+/// Observe one active assessment session and its current attempt, regardless
+/// of visibility. The UUID check matches Rust's canonical v4 requirement.
+pub fn observe_assessment_recovery_candidate(
+    path: str, session_id: str,
+) -> Option<AssessmentRecoveryCandidate> needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { AssessmentRecoveryError } {
+    if !ar_uuid(session_id.clone()) { return .None }
+    let db = ar_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    ar_load_candidate(mut db, session_id)?
+}
+
+/// Observe every active assessment attempt visible to recovery, ordered by
+/// session id.
+pub fn list_assessment_recovery_candidates(
+    path: str,
+) -> Vec<AssessmentRecoveryCandidate> needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { AssessmentRecoveryError } {
+    let db = ar_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    let ids = ar_visible_ids(mut db)?
+    let out: Vec<AssessmentRecoveryCandidate> = []
+    for id in ids {
+        let .Some(candidate) = ar_load_candidate(mut db, id.clone())? else { continue }
+        if !assessment_recovery_state_visible(candidate.state.clone()) { continue }
+        out.push(candidate)
+    }
+    out
+}
+
+priv fn ar_classify(
+    path: str,
+) -> Vec<(AssessmentRecoveryCandidate, Option<str>)> needs {
+    std.sys.Fs, std.sys.Clock, AssessmentSubmissionOwner,
+} fails { AssessmentRecoveryError } {
+    let db = ar_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    let checks = try {
+        db.transaction(|mut tx: bsqlite.Database| -> Vec<(AssessmentRecoveryCandidate, Option<str>)> {
+            let ids = ar_visible_ids(mut tx)?
+            let out: Vec<(AssessmentRecoveryCandidate, Option<str>)> = []
+            for id in ids {
+                let .Some(candidate) = ar_load_candidate(mut tx, id.clone())? else {
+                    fail AssessmentRecoveryError.Unavailable
+                }
+                if !assessment_recovery_state_visible(candidate.state.clone()) { continue }
+                let reason = ar_reason(mut tx, candidate.clone())?
+                out.push((candidate, reason))
+            }
+            out
+        })?
+    } catch {
+        AssessmentRecoveryError.InvalidRequest => fail .InvalidRequest,
+        AssessmentRecoveryError.Stale => fail .Stale,
+        AssessmentRecoveryError.Unavailable => fail .Unavailable,
+        _ => fail .Unavailable,
+    }
+    checks
+}
+
+/// Classify every visible assessment candidate with Rust's reason precedence.
+/// Native witness verification runs after the SQLite read transaction closes.
+pub fn list_assessment_workspace_recovery(
+    path: str,
+) -> Vec<AssessmentRecoveryRow> needs {
+    std.sys.Fs, std.sys.Clock, AssessmentSubmissionOwner, AssessmentRecoveryVerifier,
+} fails { AssessmentRecoveryError } {
+    let checks = ar_classify(path.clone())?
+    let rows: Vec<AssessmentRecoveryRow> = []
+    for index in 0..checks.len() {
+        let candidate = checks[index].0.clone()
+        let reason = checks[index].1.clone()
+        let final_reason: Option<str> = match reason {
+            .Some(text) => .Some(text),
+            .None => match ar_proof(candidate.clone()) {
+                .Some(_) => .None,
+                .None => .Some(AR_PROFILE.clone()),
+            },
+        }
+        let title = if candidate.kind == "merge" {
+            "Merge repair assessment".clone()
+        } else {
+            "Worker recovery assessment".clone()
+        }
+        rows.push(AssessmentRecoveryRow {
+            scope: "assessment".clone(),
+            mission_id: candidate.session_id.clone(),
+            attempt_id: candidate.attempt_id.clone(),
+            title: title,
+            state: if final_reason.is_some() { "blocked".clone() } else { "resumable".clone() },
+            reason: final_reason,
+        })
+    }
+    rows
+}
+
+priv struct AssessmentRecoveryPreflight {
+    pub cached: bool,
+    pub candidate: Option<AssessmentRecoveryCandidate>,
+}
+
+priv fn ar_preflight(
+    path: str, request: AssessmentRecoveryRequest,
+) -> AssessmentRecoveryPreflight needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { AssessmentRecoveryError } {
+    let db = ar_open(path, false)?
+    defer bsqlite.Database.close(move db)
+    if !ar_request_member(mut db, request.clone())? {
+        fail .InvalidRequest
+    }
+    if ar_cached_receipt(mut db, request.clone())? is .Some(_) {
+        return AssessmentRecoveryPreflight { cached: true, candidate: .None }
+    }
+    let .Some(latest) = ar_load_candidate(mut db, request.mission_id.clone())? else {
+        return AssessmentRecoveryPreflight { cached: false, candidate: .None }
+    }
+    let candidate: Option<AssessmentRecoveryCandidate> = if latest.attempt_id == request.attempt_id && latest.state == "interrupted" {
+        .Some(latest)
+    } else {
+        .None
+    }
+    AssessmentRecoveryPreflight { cached: false, candidate: candidate }
+}
+
+/// Atomically reserve one successor attempt and its aggregate workspace
+/// recovery receipt for the exact old attempt selected by a request.
+///
+/// Preflight validates request membership and runs the injected native witness
+/// verifier outside SQLite. The immediate writer transaction then rechecks
+/// membership, replays any stored receipt without launching, re-observes the
+/// exact active attempt, rechecks owner authority, the one-successor fence and
+/// empty effects, compares the validated witness and selection, reserves one
+/// successor, switches the session active pointer, and stores the receipt in
+/// that same transaction. Only the invocation that committed a successor
+/// receives a launch descriptor.
+pub fn resume_assessment_recovery(
+    path: str, request: AssessmentRecoveryRequest,
+) -> AssessmentRecoveryResult needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    AssessmentSubmissionOwner,
+    AssessmentRecoveryVerifier,
+} fails { AssessmentRecoveryError } {
+    if !ar_uuid(request.request_id.clone())
+        || !ar_uuid(request.mission_id.clone())
+        || !ar_uuid(request.attempt_id.clone())
+    {
+        fail .InvalidRequest
+    }
+    let pre = ar_preflight(path.clone(), request.clone())?
+    let proof: Option<AssessmentWitnessProof> = if pre.cached {
+        .None
+    } else {
+        match pre.candidate.clone() {
+            .Some(candidate) => ar_proof(candidate),
+            .None => .None,
+        }
+    }
+    let db = ar_open(path, true)?
+    defer bsqlite.Database.close(move db)
+    let result = try {
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> AssessmentRecoveryResult {
+            if !ar_request_member(mut tx, request.clone())? {
+                fail AssessmentRecoveryError.InvalidRequest
+            }
+            let saved = ar_cached_receipt(mut tx, request.clone())?
+            if saved is .Some(cached) {
+                return AssessmentRecoveryResult { receipt: cached, launch: .None }
+            }
+            let latest = ar_load_candidate(mut tx, request.mission_id.clone())?
+            let .Some(current) = latest else {
+                let receipt = ar_store_receipt(
+                    mut tx, request.clone(), "stale", .Some(AR_STALE.clone()),
+                )?
+                return AssessmentRecoveryResult { receipt: receipt, launch: .None }
+            }
+            if current.attempt_id != request.attempt_id
+                || !assessment_recovery_state_visible(current.state.clone())
+            {
+                let receipt = ar_store_receipt(
+                    mut tx, request.clone(), "stale", .Some(AR_STALE.clone()),
+                )?
+                return AssessmentRecoveryResult { receipt: receipt, launch: .None }
+            }
+            let blocked = ar_reason(mut tx, current.clone())?
+            if blocked is .Some(reason) {
+                let receipt = ar_store_receipt(
+                    mut tx, request.clone(), "blocked", .Some(reason),
+                )?
+                return AssessmentRecoveryResult { receipt: receipt, launch: .None }
+            }
+            match proof.clone() {
+                .Some(authorization) => {
+                    let current_witness = match current.witness_json.clone() {
+                        .Some(text) => text,
+                        .None => "".clone(),
+                    }
+                    if current_witness.is_empty()
+                        || current_witness != authorization.witness_json
+                        || current.selection_json != authorization.selection_json
+                    {
+                        let receipt = ar_store_receipt(
+                            mut tx, request.clone(), "blocked", .Some(AR_PROFILE.clone()),
+                        )?
+                        return AssessmentRecoveryResult { receipt: receipt, launch: .None }
+                    }
+                    let next_uuid = std.Uuid.v4() ?? fail .Unavailable
+                    let next = std.Uuid.text(next_uuid)
+                    let inserted = tx.exec_params(AR_INSERT_SUCCESSOR_SQL, [
+                        bsqlite.OwnedVal.text(next.clone()),
+                        bsqlite.OwnedVal.text(current.session_id.clone()),
+                        bsqlite.OwnedVal.text(current.attempt_id.clone()),
+                        bsqlite.OwnedVal.text(authorization.witness_json.clone()),
+                    ]) catch { error => fail ar_db_error(error) }
+                    if inserted != 1i64 { fail .Stale }
+                    let updated = tx.exec_params(AR_SET_ACTIVE_SQL, [
+                        bsqlite.OwnedVal.text(next.clone()),
+                        bsqlite.OwnedVal.text(current.session_id.clone()),
+                        bsqlite.OwnedVal.text(current.attempt_id.clone()),
+                    ]) catch { error => fail ar_db_error(error) }
+                    if updated != 1i64 { fail .Stale }
+                    let next_candidate = match ar_load_candidate(
+                        mut tx, current.session_id.clone(),
+                    )? {
+                        .Some(value) => value,
+                        .None => fail .Unavailable,
+                    }
+                    let receipt = ar_store_receipt(
+                        mut tx, request.clone(), "resumed", .None,
+                    )?
+                    AssessmentRecoveryResult {
+                        receipt: receipt,
+                        launch: .Some(AssessmentRecoveryLaunch {
+                            candidate: next_candidate,
+                            prior_attempt_id: current.attempt_id.clone(),
+                            proof: authorization,
+                        }),
+                    }
+                },
+                .None => {
+                    let receipt = ar_store_receipt(
+                        mut tx, request.clone(), "blocked", .Some(AR_PROFILE.clone()),
+                    )?
+                    AssessmentRecoveryResult { receipt: receipt, launch: .None }
+                },
+            }
+        })?
+    } catch {
+        AssessmentRecoveryError.InvalidRequest => fail .InvalidRequest,
+        AssessmentRecoveryError.Stale => fail .Stale,
+        AssessmentRecoveryError.Unavailable => fail .Unavailable,
+        _ => fail .Unavailable,
+    }
+    result
+}

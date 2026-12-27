@@ -1,0 +1,34 @@
+namespace host_blood.toolkits.codemode
+
+/// A malformed or incomplete owner-issued binding never receives a live tool.
+/// Every identity field is part of the durable session/attempt match, so a
+/// blank value cannot be narrowed to a different owner or attempt.
+pub fn assessment_binding_valid(binding: AssessmentBinding) -> bool {
+    if binding.session_id.is_empty() || binding.attempt_id.is_empty() {
+        return false
+    }
+    if binding.parent_id.is_empty() || binding.mission_id.is_empty() {
+        return false
+    }
+    if binding.seal.is_empty() || binding.selection_json.is_empty() {
+        return false
+    }
+    true
+}
+
+/// Assessment turns receive only the submission tool for the owning workflow.
+pub fn assessment_turn_grant(binding: AssessmentBinding, timeout_ms: u64) -> TurnGrant {
+    let scope = RunScope {
+        mission_id: binding.session_id.clone(),
+        attempt_id: binding.attempt_id.clone(),
+    }
+    if !assessment_binding_valid(binding.clone()) {
+        return TurnGrant { scope: scope, tools: [], timeout_ms: timeout_ms, shell_allowed: false }
+    }
+    TurnGrant {
+        scope: scope,
+        tools: [binding.kind.tool_name()],
+        timeout_ms: timeout_ms,
+        shell_allowed: false,
+    }
+}

@@ -1,0 +1,902 @@
+namespace host_blood
+
+// Focused Assessment transport runtime tests. A disposable fake ACP provider
+// exercises the real Worker and Merge owners, pinned private cwd, result
+// dispatcher, settlement and publication boundaries.
+
+priv const AR_W_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const AR_W_BUILD: str = "22222222-2222-4222-8222-222222222222"
+priv const AR_W_PROJECT: str = "33333333-3333-4333-8333-333333333333"
+priv const AR_W_ATTEMPT: str = "44444444-4444-4444-8444-444444444444"
+priv const AR_W_NOTICE: str = "55555555-5555-4555-8555-555555555555"
+priv const AR_W_PROPOSAL: str = "66666666-6666-4666-8666-666666666666"
+priv const AR_W_RUN_OP: str = "77777777-7777-4777-8777-777777777777"
+priv const AR_W_GRAPH_OP: str = "88888888-8888-4888-8888-888888888888"
+priv const AR_W_PRIOR: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const AR_W_SESSION: str = "99999999-9999-4999-8999-999999999999"
+priv const AR_W_SESSION_ATTEMPT: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const AR_W_BASE: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const AR_W_SELECTION: str = "{\"configuration\":{\"agent_id\":\"vibe\",\"model\":null,\"options\":{}},\"profile_id\":null}"
+priv const AR_W_ADVICE: str = "{\"action\":\"ask_user\",\"reason\":\"Review test results.\",\"suggested_direction\":null}"
+
+priv const AR_M_MISSION: str = "12121212-1212-4212-8212-121212121212"
+priv const AR_M_BUILD: str = "23232323-2323-4323-8323-232323232323"
+priv const AR_M_PROJECT: str = "34343434-3434-4434-8434-343434343434"
+priv const AR_M_REVIEW: str = "45454545-4545-4545-8545-454545454545"
+priv const AR_M_OP: str = "56565656-5656-4656-8656-565656565656"
+priv const AR_M_SESSION: str = "67676767-6767-4767-8767-676767676767"
+priv const AR_M_ATTEMPT: str = "78787878-7878-4878-8787-878787878787"
+priv const AR_M_PRIOR: str = "89898989-8989-4989-8989-898989898989"
+priv const AR_M_BASE: str = "0101010101010101010101010101010101010101"
+priv const AR_M_COMMIT: str = "0202020202020202020202020202020202020202"
+priv const AR_M_TARGET: str = "0303030303030303030303030303030303030303"
+priv const AR_M_CONFLICT_TREE: str = "0404040404040404040404040404040404040404"
+priv const AR_M_CANDIDATE: str = "0505050505050505050505050505050505050505"
+priv const AR_M_CANDIDATE_JSON: str = "{\"candidate_commit\":\"0505050505050505050505050505050505050505\"}"
+
+priv const AR_ASSESSMENT_SCHEMA: str = """
+CREATE TABLE assessment_sessions (
+    id TEXT PRIMARY KEY, parent TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL CHECK(kind IN ('worker','merge')), mission TEXT NOT NULL,
+    seal TEXT NOT NULL, selection TEXT NOT NULL CHECK(json_valid(selection)),
+    cwd_identity TEXT NOT NULL, active TEXT NOT NULL UNIQUE
+) STRICT;
+CREATE TABLE assessment_attempts (
+    id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES assessment_sessions(id),
+    previous TEXT UNIQUE REFERENCES assessment_attempts(id),
+    state TEXT NOT NULL CHECK(state IN ('reserved','running','interrupted','unknown','closed','cancelled','completed')),
+    witness TEXT, partial TEXT NOT NULL DEFAULT '',
+    submission TEXT, checkpoint TEXT, position TEXT, continuity TEXT
+) STRICT;
+CREATE TABLE assessment_advisories (
+    parent TEXT PRIMARY KEY REFERENCES assessment_sessions(parent),
+    attempt TEXT NOT NULL UNIQUE REFERENCES assessment_attempts(id),
+    result TEXT NOT NULL CHECK(json_valid(result))
+) STRICT;
+CREATE TABLE codemode_runs (script_id TEXT PRIMARY KEY, scope TEXT NOT NULL, turn_id TEXT NOT NULL) STRICT;
+CREATE TABLE conversation_tool_calls (
+    scope TEXT NOT NULL, turn_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+    PRIMARY KEY(scope,turn_id,ordinal)
+) STRICT;
+CREATE TABLE codemode_pending_approvals (
+    approval_id TEXT PRIMARY KEY, scope TEXT NOT NULL, turn_id TEXT NOT NULL
+) STRICT;
+"""
+
+priv const AR_WORKER_SCHEMA: str = """
+CREATE TABLE projects(project_id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL, common_dir TEXT UNIQUE NOT NULL);
+CREATE TABLE mission_approvals(sequence INTEGER PRIMARY KEY, mission_id TEXT UNIQUE NOT NULL, proposal_id TEXT UNIQUE NOT NULL, revision INTEGER NOT NULL, conversation_id TEXT UNIQUE NOT NULL, brief_json TEXT NOT NULL, selection_json TEXT NOT NULL);
+CREATE TABLE mission_delivery_gate(mission_id TEXT PRIMARY KEY, spec_revision INTEGER NOT NULL, approved_revision INTEGER, build_id TEXT UNIQUE);
+CREATE TABLE mission_members(mission_id TEXT NOT NULL, ordinal INTEGER NOT NULL, project_id TEXT NOT NULL, project_json TEXT NOT NULL, PRIMARY KEY(mission_id,ordinal), UNIQUE(mission_id,project_id));
+CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY, mission_id TEXT NOT NULL, revision INTEGER NOT NULL, specification TEXT NOT NULL, state TEXT NOT NULL);
+CREATE TABLE build_members(build_id TEXT NOT NULL, project_id TEXT NOT NULL, base_branch TEXT NOT NULL, base_commit TEXT NOT NULL, branch TEXT NOT NULL, location TEXT NOT NULL, directory_id TEXT, path TEXT, state TEXT NOT NULL, PRIMARY KEY(build_id,project_id));
+CREATE TABLE specify_revisions(mission_id TEXT NOT NULL, revision INTEGER NOT NULL, origin TEXT NOT NULL, source_turn_id TEXT, content TEXT NOT NULL, PRIMARY KEY(mission_id,revision));
+CREATE TABLE specify_approvals(mission_id TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(mission_id,revision));
+CREATE TABLE specify_revision_references(mission_id TEXT NOT NULL, revision INTEGER NOT NULL, ordinal INTEGER NOT NULL, reference_id TEXT NOT NULL, metadata_json TEXT NOT NULL, content TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY(mission_id,revision,reference_id));
+CREATE TABLE slice_generations(build_id TEXT PRIMARY KEY, operation_id TEXT UNIQUE NOT NULL, state TEXT NOT NULL, graph TEXT);
+CREATE TABLE lifecycle_state(build_id TEXT PRIMARY KEY, phase TEXT NOT NULL, round INTEGER NOT NULL, version INTEGER NOT NULL, review_id TEXT, resume_required INTEGER NOT NULL, blocker TEXT);
+CREATE TABLE lifecycle_worker_attempts(attempt_id TEXT PRIMARY KEY, build_id TEXT NOT NULL, slice_id TEXT NOT NULL, project_id TEXT NOT NULL, base_commit TEXT NOT NULL, branch TEXT NOT NULL, path TEXT NOT NULL, directory_id TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL, permission_mode TEXT NOT NULL, error_code TEXT);
+CREATE TABLE lifecycle_current_workers(build_id TEXT NOT NULL, slice_id TEXT NOT NULL, project_id TEXT NOT NULL, attempt_id TEXT NOT NULL UNIQUE, PRIMARY KEY(build_id,slice_id));
+CREATE TABLE lifecycle_completed_attempts(attempt_id TEXT PRIMARY KEY, result_commit TEXT NOT NULL);
+CREATE TABLE lifecycle_integrations(build_id TEXT NOT NULL, slice_id TEXT NOT NULL, project_id TEXT NOT NULL, attempt_id TEXT NOT NULL UNIQUE, previous_mission_commit TEXT NOT NULL, mission_commit TEXT NOT NULL, PRIMARY KEY(build_id,slice_id));
+CREATE TABLE slice_attempts(build_id TEXT NOT NULL, slice_id TEXT NOT NULL, project_id TEXT NOT NULL, attempt_id TEXT NOT NULL UNIQUE, base_commit TEXT NOT NULL, branch TEXT NOT NULL UNIQUE, path TEXT NOT NULL UNIQUE, directory_id TEXT, state TEXT NOT NULL, error_code TEXT, PRIMARY KEY(build_id,slice_id));
+CREATE TABLE worker_control(attempt_id TEXT PRIMARY KEY, selection_json TEXT NOT NULL, intent TEXT, checkpoint TEXT, permission_id TEXT, safe INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE worker_runs(operation_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, generation INTEGER NOT NULL, dispatch TEXT NOT NULL, reaped INTEGER NOT NULL DEFAULT 0, process_group INTEGER, error_code TEXT, output TEXT NOT NULL DEFAULT '', UNIQUE(attempt_id,generation));
+CREATE TABLE worker_permissions(permission_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, operation_id TEXT NOT NULL UNIQUE, summary TEXT NOT NULL, decision TEXT, applied_by TEXT UNIQUE);
+CREATE TABLE worker_action_requests(permission_id TEXT NOT NULL, attempt_id TEXT NOT NULL, operation_id TEXT NOT NULL, action_sha256 TEXT NOT NULL, context_sha256 TEXT NOT NULL, decision TEXT, disposition TEXT NOT NULL DEFAULT 'open', PRIMARY KEY(permission_id,attempt_id,operation_id,action_sha256,context_sha256,decision));
+CREATE TABLE worker_action_receipts(permission_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, operation_id TEXT NOT NULL, action_sha256 TEXT NOT NULL, context_sha256 TEXT NOT NULL, decision TEXT NOT NULL);
+CREATE TABLE worker_recovery_notices(notice_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL UNIQUE, worker_version INTEGER NOT NULL, phase_version INTEGER NOT NULL, error_code TEXT NOT NULL, state TEXT NOT NULL, advice_json TEXT);
+CREATE TABLE agents_disabled(agent_id TEXT PRIMARY KEY);
+"""
+
+priv const AR_MERGE_SCHEMA: str = """
+CREATE TABLE mission_approvals(sequence INTEGER PRIMARY KEY, mission_id TEXT UNIQUE NOT NULL, proposal_id TEXT UNIQUE NOT NULL, revision INTEGER NOT NULL, conversation_id TEXT UNIQUE NOT NULL, brief_json TEXT NOT NULL, selection_json TEXT NOT NULL);
+CREATE TABLE mission_members(mission_id TEXT NOT NULL, ordinal INTEGER NOT NULL, project_id TEXT NOT NULL, project_json TEXT NOT NULL, PRIMARY KEY(mission_id,ordinal), UNIQUE(mission_id,project_id));
+CREATE TABLE mission_delivery_gate(mission_id TEXT PRIMARY KEY NOT NULL, spec_revision INTEGER NOT NULL, approved_revision INTEGER, build_id TEXT UNIQUE);
+CREATE TABLE specify_revisions(mission_id TEXT NOT NULL, revision INTEGER NOT NULL, origin TEXT NOT NULL, source_turn_id TEXT, content TEXT NOT NULL, PRIMARY KEY(mission_id,revision));
+CREATE TABLE specify_approvals(mission_id TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(mission_id,revision));
+CREATE TABLE specify_revision_references(mission_id TEXT NOT NULL, revision INTEGER NOT NULL, ordinal INTEGER NOT NULL, reference_id TEXT NOT NULL, metadata_json TEXT NOT NULL, content TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY(mission_id,revision,reference_id), UNIQUE(mission_id,revision,ordinal));
+CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY NOT NULL, mission_id TEXT NOT NULL UNIQUE, revision INTEGER NOT NULL, specification TEXT NOT NULL, state TEXT NOT NULL);
+CREATE TABLE build_members(build_id TEXT NOT NULL, project_id TEXT NOT NULL, base_branch TEXT NOT NULL, base_commit TEXT NOT NULL, branch TEXT NOT NULL, location TEXT NOT NULL, directory_id TEXT, path TEXT, state TEXT NOT NULL, error TEXT, PRIMARY KEY(build_id,project_id));
+CREATE TABLE lifecycle_state(build_id TEXT PRIMARY KEY, phase TEXT NOT NULL, round INTEGER NOT NULL, version INTEGER NOT NULL, review_id TEXT, resume_required INTEGER NOT NULL, blocker TEXT);
+CREATE TABLE lifecycle_reviews(review_id TEXT PRIMARY KEY, build_id TEXT NOT NULL, round INTEGER NOT NULL, input_json TEXT NOT NULL, verdict_json TEXT);
+CREATE TABLE lifecycle_merged_projects(build_id TEXT NOT NULL, project_id TEXT NOT NULL, review_id TEXT NOT NULL, target_branch TEXT NOT NULL, reviewed_mission_commit TEXT NOT NULL, merged_commit TEXT NOT NULL, PRIMARY KEY(build_id,project_id));
+CREATE TABLE mission_merge_operations(seq INTEGER PRIMARY KEY, operation_id TEXT NOT NULL UNIQUE, mission_id TEXT NOT NULL, request_id TEXT NOT NULL, build_id TEXT NOT NULL, review_id TEXT NOT NULL, repair_project TEXT, authority TEXT NOT NULL, claimed_version INTEGER NOT NULL, state TEXT NOT NULL, reason TEXT, UNIQUE(mission_id,request_id));
+CREATE TABLE mission_merge_steps(seq INTEGER PRIMARY KEY, operation_id TEXT NOT NULL, project_id TEXT NOT NULL, state TEXT NOT NULL, candidate TEXT, checkout_json TEXT, evidence_json TEXT, error_code TEXT, UNIQUE(operation_id,project_id));
+"""
+
+priv const AR_FAKE_SCRIPT: str = r#"#!/bin/sh
+mode="$1"
+log="$2"
+owner="$3"
+id_of() {
+  printf '%s' "$1" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'
+}
+binding_of() {
+  printf '%s' "$1" | sed -n 's/.*"binding":"\([^"]*\)".*/\1/p'
+}
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$(id_of "$line")" ;;
+    *'"method":"_auth/status"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"authenticated":true,"configError":null}}\n' "$(id_of "$line")" ;;
+    *'"method":"session/new"'*)
+      printf '%s' "$line" > "${log}.session"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fake-session"}}\n' "$(id_of "$line")" ;;
+    *'"method":"session/set_model"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"currentModelId":"fake-model"}}\n' "$(id_of "$line")" ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[]}}\n' "$(id_of "$line")" ;;
+    *'"method":"session/prompt"'*)
+      prompt=$(id_of "$line")
+      binding=$(binding_of "$line")
+      printf '%s' "$$" > "${log}.pid"
+      printf 'x' >> "${log}.launches"
+      if [ "$mode" = "accept" ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Evidence reviewed."}}}}\n'
+        printf '{"jsonrpc":"2.0","id":19,"method":"_sakti/tools/list","params":{"sessionId":"fake-session","binding":"%s"}}\n' "$binding"
+        IFS= read -r list_reply
+        printf '%s' "$list_reply" > "${log}.list"
+        printf '{"jsonrpc":"2.0","id":20,"method":"_sakti/tools/call","params":{"sessionId":"fake-session","binding":"%s","name":"sakti_codemode","arguments":{"code":"valid"}}}\n' "$binding"
+        IFS= read -r call_reply
+        printf '%s' "$call_reply" > "${log}.call"
+      fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt" ;;
+  esac
+done
+"#
+
+priv layer ArtNeverCancel: host_blood.toolkits.codemode.Cancellation {
+    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool { false }
+}
+
+priv layer ArtFileCancel(marker: str): host_blood.toolkits.codemode.Cancellation needs { std.sys.Fs } {
+    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+        match try std.sys.Fs.exists(marker.clone()) {
+            .Ok(value) => value,
+            .Err(_) => true,
+        }
+    }
+}
+
+priv layer ArtNeverEvidence: host_blood.missions.MergeAssessmentEvidence {
+    fn inspect(_member: host_blood.missions.MergeMember, _project: host_blood.missions.MergeReviewedProject, _receipt: Option<str>) -> bool {
+        true
+    }
+}
+
+priv struct ArtEvidenceCell {
+    pub calls: u64,
+    pub fail_on: u64,
+}
+
+priv fn art_evidence_cell(fail_on: u64) -> std.sync.Shared<std.sync.Mutex<ArtEvidenceCell>> {
+    std.sync.Shared.new_mutex(ArtEvidenceCell { calls: 0u64, fail_on: fail_on })
+}
+
+priv layer ArtEvidence(
+    cell: view std.sync.Shared<std.sync.Mutex<ArtEvidenceCell>>,
+): host_blood.missions.MergeAssessmentEvidence {
+    fn inspect(_member: host_blood.missions.MergeMember, _project: host_blood.missions.MergeReviewedProject, _receipt: Option<str>) -> bool {
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.calls += 1u64
+            state.fail_on == 0u64 || state.calls != state.fail_on
+        }
+    }
+}
+
+priv layer ArtMarkingEvidence(marker: str): host_blood.missions.MergeAssessmentEvidence needs { std.sys.Fs } {
+    fn inspect(_member: host_blood.missions.MergeMember, _project: host_blood.missions.MergeReviewedProject, _receipt: Option<str>) -> bool {
+        let _ = std.sys.write_text(marker.clone(), "cancel".clone()) catch { _ => () }
+        true
+    }
+}
+
+priv layer ArtMarkCallEvidence(
+    cell: view std.sync.Shared<std.sync.Mutex<ArtEvidenceCell>>,
+    marker: str,
+): host_blood.missions.MergeAssessmentEvidence needs { std.sys.Fs } {
+    fn inspect(_member: host_blood.missions.MergeMember, _project: host_blood.missions.MergeReviewedProject, _receipt: Option<str>) -> bool {
+        let hit = std.sync.Shared.with_mutex(cell) { mut state =>
+            state.calls += 1u64
+            state.calls == 2u64
+        }
+        if hit {
+            let _ = std.sys.write_text(marker.clone(), "cancel".clone()) catch { _ => () }
+        }
+        true
+    }
+}
+
+priv fn art_fake_args(mode: str, log: str) -> Vec<str> {
+    ["-c", AR_FAKE_SCRIPT.clone(), "sakti-fake-acp", mode.clone(), log.clone()]
+}
+
+priv fn art_install_helper(
+    dir: str, name: str, tool_name: str, args_json: str,
+) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let call = host_blood.toolkits.codemode.tool_call_frame(1u64, tool_name, args_json)
+    let done = host_blood.toolkits.codemode.finished_frame(
+        .Completed, "{\"submitted\":true}".clone(),
+    )
+    let body = "#!/bin/sh\nIFS= read -r eval\nprintf '%s\\n' '${call}'\nIFS= read -r result\nprintf '%s\\n' '${done}'\n"
+    let program = std.path.join(dir, name)
+    std.sys.write_text(program.clone(), body)?
+    let fd = std.sys.Fs.open(program.clone(), .Read)?
+    std.os.fchmod(fd.borrow().raw_fd(), 0o755) catch { _ => () }
+    std.sys.Fs.close(fd)?
+    program
+}
+
+priv fn art_text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { _ => "".clone() }
+}
+
+priv fn art_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn art_text_cell(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
+    match cell.as_str() {
+        .Some(value) => .Some(value.clone()),
+        .None => .None,
+    }
+}
+
+priv fn art_count(path: str, table: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT count(*) FROM ${table}")?
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return 0u64 }
+    let .Some(value) = cell.as_i64() else { return 1u64 }
+    if value < 0i64 { return 0u64 }
+    value.to_u64()
+}
+
+priv struct ArtWorkerFixture {
+    pub path: str,
+    pub root: str,
+    pub helper: str,
+    pub reservation: host_blood.toolkits.codemode.AssessmentReservation,
+}
+
+priv fn art_worker_assignment(path: str) -> Option<host_blood.workers.WorkerAssessmentAssignment> needs {
+    std.sys.Fs,
+} fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> Option<host_blood.workers.WorkerAssessmentAssignment> {
+        host_blood.workers.worker_assessment_assignment(mut tx, AR_W_NOTICE.clone(), true) catch {
+            _ => .None,
+        }
+    })?
+}
+
+priv fn art_worker_fixture(dir: str) -> ArtWorkerFixture needs {
+    std.sys.Fs, std.os.Libc,
+} fails { std.sys.IoError, bsqlite.Error } {
+    let helper = art_install_helper(
+        dir.clone(), "art-worker-helper".clone(),
+        "assessment.submit_worker_recovery_advice".clone(), AR_W_ADVICE.clone(),
+    )?
+    let root = std.path.join(dir, "worker-data")
+    std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+    let root = std.path.resolve(root) ?? root.clone()
+    let path = std.path.join(root.clone(), "host.sqlite3")
+    let db1 = bsqlite.Database.open_rw(path.clone())?
+    defer bsqlite.Database.close(move db1)
+    let _ = db1.exec(AR_ASSESSMENT_SCHEMA)?
+    let _ = db1.exec(AR_WORKER_SCHEMA)?
+    let brief = "{\"title\":\"Fix\",\"objective\":\"Fix it\",\"constraints\":[],\"acceptance_criteria\":[\"works\"],\"exploration_ids\":[]}"
+    let content = "{\"markdown\":\"Spec\",\"projects\":[{\"project_id\":\"${AR_W_PROJECT}\",\"markdown\":\"Appendix\"}]}"
+    let spec = "{\"mission_id\":\"${AR_W_MISSION}\",\"revision\":1,\"origin\":\"leader\",\"source_turn_id\":\"turn-1\",\"content\":${content}}"
+    let project = "{\"project_id\":\"${AR_W_PROJECT}\",\"name\":\"Project\",\"base_branch\":\"refs/heads/main\",\"base_commit\":\"${AR_W_BASE}\"}"
+    let location = "{\"root\":\"/tmp/art-project\",\"common\":\"/tmp/art-project/.git\",\"root_id\":\"1:1\",\"common_id\":\"1:1\"}"
+    let graph = "{\"slices\":[{\"id\":\"slice-1\",\"project_id\":\"${AR_W_PROJECT}\",\"title\":\"Check feature\",\"objective\":\"Do work\",\"depends_on\":[]}]}"
+    let _ = db1.exec("
+INSERT INTO projects(project_id,name,root_path,common_dir) VALUES('${AR_W_PROJECT}','Project','/tmp/art-project','/tmp/art-project/.git');
+INSERT INTO mission_approvals(sequence,mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(1,'${AR_W_MISSION}','${AR_W_PROPOSAL}',1,'conversation-1','${brief}','${AR_W_SELECTION}');
+INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES('${AR_W_MISSION}',0,'${AR_W_PROJECT}','${project}');
+INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES('${AR_W_MISSION}',1,1,'${AR_W_BUILD}');
+INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state) VALUES('${AR_W_BUILD}','${AR_W_MISSION}',1,'${spec}','ready');
+INSERT INTO build_members(build_id,project_id,base_branch,base_commit,branch,location,directory_id,path,state) VALUES('${AR_W_BUILD}','${AR_W_PROJECT}','refs/heads/main','${AR_W_BASE}','sakti/m/${AR_W_MISSION}/${AR_W_PROJECT}','${location}','1:1','/tmp/art-project','ready');
+INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES('${AR_W_MISSION}',1,'leader','turn-1','${content}');
+INSERT INTO specify_approvals(mission_id,revision) VALUES('${AR_W_MISSION}',1);
+INSERT INTO slice_generations(build_id,operation_id,state,graph) VALUES('${AR_W_BUILD}','${AR_W_GRAPH_OP}','ready','${graph}');
+INSERT INTO lifecycle_state(build_id,phase,round,version,review_id,resume_required,blocker) VALUES('${AR_W_BUILD}','build',1,2,NULL,0,NULL);
+INSERT INTO lifecycle_worker_attempts(attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,state,version,permission_mode,error_code) VALUES('${AR_W_ATTEMPT}','${AR_W_BUILD}','slice-1','${AR_W_PROJECT}','${AR_W_BASE}','sakti/w/${AR_W_MISSION}/${AR_W_ATTEMPT}','/tmp/art-attempt','1:1','failed',2,'full_access','dirty_worktree');
+INSERT INTO lifecycle_current_workers(build_id,slice_id,project_id,attempt_id) VALUES('${AR_W_BUILD}','slice-1','${AR_W_PROJECT}','${AR_W_ATTEMPT}');
+INSERT INTO slice_attempts(build_id,slice_id,project_id,attempt_id,base_commit,branch,path,directory_id,state,error_code) VALUES('${AR_W_BUILD}','slice-1','${AR_W_PROJECT}','${AR_W_ATTEMPT}','${AR_W_BASE}','sakti/w/${AR_W_MISSION}/${AR_W_ATTEMPT}','/tmp/art-attempt','1:1','prepared',NULL);
+INSERT INTO worker_control(attempt_id,selection_json,intent,checkpoint,permission_id,safe) VALUES('${AR_W_ATTEMPT}','${AR_W_SELECTION}',NULL,NULL,NULL,1);
+INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch,reaped,process_group,error_code,output) VALUES('${AR_W_RUN_OP}','${AR_W_ATTEMPT}',1,'dispatched',1,4242,'dirty_worktree','The build failed with a dirty worktree.');
+INSERT INTO worker_recovery_notices(notice_id,attempt_id,worker_version,phase_version,error_code,state,advice_json) VALUES('${AR_W_NOTICE}','${AR_W_ATTEMPT}',2,2,'dirty_worktree','unavailable',NULL);
+")?
+    let .Some(assignment) = art_worker_assignment(path.clone())? else { assert false }
+    let seal = host_blood.workers.worker_assessment_assignment_seal(assignment.clone(), AR_W_NOTICE.clone())
+    let selection_json = assignment.selection_json.clone()
+    let base = std.path.join(root.clone(), "leader-cwd")
+    std.sys.Fs.create_dir_mode(base.clone(), 0o700)?
+    let cwd = std.path.join(base, AR_W_SESSION.clone())
+    std.sys.Fs.create_dir_mode(cwd.clone(), 0o700)?
+    let stat = std.sys.Fs.lstat(cwd.clone())?
+    let cwd_identity = "${stat.dev}:${stat.inode}"
+    let db2 = bsqlite.Database.open_rw(path.clone())?
+    defer bsqlite.Database.close(move db2)
+    let _ = db2.exec_params(
+        "INSERT INTO assessment_sessions(id,parent,kind,mission,seal,selection,cwd_identity,active)
+         VALUES(?1,?2,'worker',?3,?4,?5,?6,?7)",
+        [
+            bsqlite.OwnedVal.text(AR_W_SESSION.clone()),
+            bsqlite.OwnedVal.text(AR_W_NOTICE.clone()),
+            bsqlite.OwnedVal.text(AR_W_MISSION.clone()),
+            bsqlite.OwnedVal.text(seal.clone()),
+            bsqlite.OwnedVal.text(selection_json.clone()),
+            bsqlite.OwnedVal.text(cwd_identity.clone()),
+            bsqlite.OwnedVal.text(AR_W_SESSION_ATTEMPT.clone()),
+        ],
+    )?
+    let _ = db2.exec_params(
+        "INSERT INTO assessment_attempts(id,session,previous,state) VALUES(?1,?2,NULL,'interrupted')",
+        [
+            bsqlite.OwnedVal.text(AR_W_PRIOR.clone()),
+            bsqlite.OwnedVal.text(AR_W_SESSION.clone()),
+        ],
+    )?
+    let _ = db2.exec_params(
+        "INSERT INTO assessment_attempts(id,session,previous,state) VALUES(?1,?2,?3,'reserved')",
+        [
+            bsqlite.OwnedVal.text(AR_W_SESSION_ATTEMPT.clone()),
+            bsqlite.OwnedVal.text(AR_W_SESSION.clone()),
+            bsqlite.OwnedVal.text(AR_W_PRIOR.clone()),
+        ],
+    )?
+    let binding = host_blood.toolkits.codemode.AssessmentBinding {
+        kind: .Worker,
+        session_id: AR_W_SESSION.clone(),
+        attempt_id: AR_W_SESSION_ATTEMPT.clone(),
+        parent_id: AR_W_NOTICE.clone(),
+        mission_id: AR_W_MISSION.clone(),
+        seal: seal,
+        selection_json: selection_json,
+    }
+    ArtWorkerFixture {
+        path: path,
+        root: root,
+        helper: helper,
+        reservation: host_blood.toolkits.codemode.AssessmentReservation {
+            binding: binding,
+            cwd_identity: cwd_identity,
+        },
+    }
+}
+
+test "assessment runtime claims once, settles exact Worker result and replays without launch" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("art-worker-runtime")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let fixture = art_worker_fixture(tmp.path())?
+        let log = std.path.join(tmp.path(), "worker-provider")
+        let request = AssessmentRuntimeRequest {
+            path: fixture.path.clone(),
+            root: fixture.root.clone(),
+            reservation: fixture.reservation.clone(),
+            text: "Assess the failed Worker turn.".clone(),
+            acp_program: "/bin/sh".clone(),
+            acp_args: art_fake_args("accept".clone(), log.clone()),
+            code_mode_program: fixture.helper.clone(),
+        }
+        provide { ArtNeverCancel, ArtNeverEvidence } {
+            let first = run_reserved_assessment_attempt(request.clone())
+            let .Some(receipt) = first else { assert false; return }
+            assert receipt.state is .Completed
+            assert receipt.completed
+            assert receipt.advisory_published
+            assert receipt.result_json == .Some(AR_W_ADVICE.clone())
+        }
+        assert art_text_cell(fixture.path.clone(), "SELECT state FROM assessment_attempts WHERE id='${AR_W_SESSION_ATTEMPT}'")? == .Some("completed".clone())
+        assert art_text_cell(fixture.path.clone(), "SELECT submission FROM assessment_attempts WHERE id='${AR_W_SESSION_ATTEMPT}'")? == .Some(AR_W_ADVICE.clone())
+        assert art_text_cell(fixture.path.clone(), "SELECT state FROM worker_recovery_notices WHERE notice_id='${AR_W_NOTICE}'")? == .Some("ready".clone())
+        assert art_text_cell(fixture.path.clone(), "SELECT advice_json FROM worker_recovery_notices WHERE notice_id='${AR_W_NOTICE}'")? == .Some(AR_W_ADVICE.clone())
+        assert art_count(fixture.path.clone(), "assessment_advisories")? == 1u64
+        assert art_text("${log}.launches") == "x".clone()
+        assert art_text("${log}.session").contains(std.path.join(std.path.join(fixture.root.clone(), "leader-cwd"), AR_W_SESSION.clone()))
+        assert art_text("${log}.list").contains("assessment.submit_worker_recovery_advice")
+        assert !art_text("${log}.list").contains("assessment.submit_merge_candidate")
+        assert art_text("${log}.call").contains("\"isError\":false")
+        assert art_text("${log}.call").contains("submitted")
+
+        provide { ArtNeverCancel, ArtNeverEvidence } {
+            let replay = run_reserved_assessment_attempt(request)
+            assert replay.is_none()
+        }
+        assert art_text("${log}.launches") == "x".clone()
+        assert art_count(fixture.path.clone(), "assessment_advisories")? == 1u64
+        assert art_text_cell(fixture.path.clone(), "SELECT state FROM assessment_attempts WHERE id='${AR_W_SESSION_ATTEMPT}'")? == .Some("completed".clone())
+    }
+}
+
+test "assessment runtime refuses stale Worker authority without dispatch" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("art-worker-stale")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let fixture = art_worker_fixture(tmp.path())?
+        art_exec(fixture.path.clone(), "UPDATE worker_recovery_notices SET state='dispatching' WHERE notice_id='${AR_W_NOTICE}'")?
+        let log = std.path.join(tmp.path(), "worker-stale-provider")
+        let request = AssessmentRuntimeRequest {
+            path: fixture.path.clone(),
+            root: fixture.root.clone(),
+            reservation: fixture.reservation,
+            text: "Assess the failed Worker turn.".clone(),
+            acp_program: "/bin/sh".clone(),
+            acp_args: art_fake_args("accept".clone(), log.clone()),
+            code_mode_program: fixture.helper.clone(),
+        }
+        provide { ArtNeverCancel, ArtNeverEvidence } {
+            assert run_reserved_assessment_attempt(request).is_none()
+        }
+        assert !std.sys.Fs.exists("${log}.launches")?
+        assert art_text_cell(fixture.path.clone(), "SELECT state FROM assessment_attempts WHERE id='${AR_W_SESSION_ATTEMPT}'")? == .Some("reserved".clone())
+        assert art_count(fixture.path.clone(), "assessment_advisories")? == 0u64
+    }
+}
+
+test "assessment runtime refuses a mismatched or non-empty private cwd before dispatch" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("art-private-cwd")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let fixture = art_worker_fixture(tmp.path())?
+        let log = std.path.join(tmp.path(), "worker-cwd-provider")
+        let wrong = host_blood.toolkits.codemode.AssessmentReservation {
+            binding: fixture.reservation.binding.clone(),
+            cwd_identity: "0:0".clone(),
+        }
+        let wrong_request = AssessmentRuntimeRequest {
+            path: fixture.path.clone(),
+            root: fixture.root.clone(),
+            reservation: wrong,
+            text: "Assess the failed Worker turn.".clone(),
+            acp_program: "/bin/sh".clone(),
+            acp_args: art_fake_args("accept".clone(), log.clone()),
+            code_mode_program: fixture.helper.clone(),
+        }
+        provide { ArtNeverCancel, ArtNeverEvidence } {
+            assert run_reserved_assessment_attempt(wrong_request).is_none()
+        }
+        let cwd = std.path.join(
+            std.path.join(fixture.root.clone(), "leader-cwd"),
+            AR_W_SESSION.clone(),
+        )
+        std.sys.write_text(std.path.join(cwd, "entry"), "not empty".clone())?
+        let dirty_request = AssessmentRuntimeRequest {
+            path: fixture.path.clone(),
+            root: fixture.root.clone(),
+            reservation: fixture.reservation,
+            text: "Assess the failed Worker turn.".clone(),
+            acp_program: "/bin/sh".clone(),
+            acp_args: art_fake_args("accept".clone(), log.clone()),
+            code_mode_program: fixture.helper.clone(),
+        }
+        provide { ArtNeverCancel, ArtNeverEvidence } {
+            assert run_reserved_assessment_attempt(dirty_request).is_none()
+        }
+        assert !std.sys.Fs.exists("${log}.launches")?
+        assert art_text_cell(fixture.path.clone(), "SELECT state FROM assessment_attempts WHERE id='${AR_W_SESSION_ATTEMPT}'")? == .Some("reserved".clone())
+        assert art_count(fixture.path.clone(), "assessment_advisories")? == 0u64
+    }
+}
+
+priv struct ArtMergeFixture {
+    pub path: str,
+    pub root: str,
+    pub helper: str,
+    pub reservation: host_blood.toolkits.codemode.AssessmentReservation,
+}
+
+priv fn art_merge_fixture(dir: str) -> ArtMergeFixture needs {
+    std.sys.Fs, std.os.Libc,
+} fails { std.sys.IoError, bsqlite.Error } {
+    let helper = art_install_helper(
+        dir.clone(), "art-merge-helper".clone(),
+        "assessment.submit_merge_candidate".clone(), AR_M_CANDIDATE_JSON.clone(),
+    )?
+    let root = std.path.join(dir, "merge-data")
+    std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+    let root = std.path.resolve(root) ?? root.clone()
+    let path = std.path.join(root.clone(), "host.sqlite3")
+    let leader = host_blood.harnesses.providers.vibe.managed_default()
+    let selection_json = std.json.encode(leader.clone())
+    let location = host_blood.missions.MergeLocation {
+        root: "/fixture/art-root".clone(),
+        common: "/fixture/art-root/.git".clone(),
+        root_id: "1:2".clone(),
+        common_id: "1:3".clone(),
+    }
+    let tree = std.path.join(
+        std.path.join(std.path.join(root.clone(), "missions"), AR_M_MISSION.clone()),
+        std.path.join("worktrees", AR_M_PROJECT.clone()),
+    )
+    let branch = "sakti/m/${AR_M_MISSION}/${AR_M_PROJECT}"
+    let review = host_blood.missions.MergeReviewInput {
+        build: host_blood.missions.MergeAssessmentBuildKey {
+            mission_id: AR_M_MISSION.clone(),
+            build_id: AR_M_BUILD.clone(),
+            spec_revision: 1u32,
+        },
+        review_id: AR_M_REVIEW.clone(),
+        round: 1u32,
+        projects: [
+            host_blood.missions.MergeReviewedProject {
+                project_id: AR_M_PROJECT.clone(),
+                mission_commit: AR_M_COMMIT.clone(),
+                target_branch: "refs/heads/main".clone(),
+                target_commit: AR_M_TARGET.clone(),
+                merged_commit: .None,
+                merge_candidate: .None,
+            },
+        ],
+    }
+    let verdict = host_blood.missions.MergeReviewVerdict.Passed { summary: "Reviewed Project".clone() }
+    let authority = host_blood.missions.MergeAuthority {
+        input: review.clone(),
+        verdict: verdict.clone(),
+        members: [
+            host_blood.missions.MergeMember {
+                project: AR_M_PROJECT.clone(),
+                location: location.clone(),
+                base: AR_M_BASE.clone(),
+                branch: branch.clone(),
+                tree: tree.clone(),
+                directory: "10:11".clone(),
+            },
+        ],
+        leader: leader.clone(),
+    }
+    let evidence = host_blood.missions.MergeConflict {
+        conflict_tree: AR_M_CONFLICT_TREE.clone(),
+        paths: ["conflict.txt".clone()],
+    }
+    let db = bsqlite.Database.open_rw(path.clone())?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(AR_ASSESSMENT_SCHEMA)?
+    let _ = db.exec(AR_MERGE_SCHEMA)?
+    let _ = db.exec_params(
+        "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
+         VALUES(?1,'proposal-m',1,'conv-m','{}',?2)",
+        [bsqlite.OwnedVal.text(AR_M_MISSION.clone()), bsqlite.OwnedVal.text(selection_json.clone())],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES(?1,1,1,?2)",
+        [bsqlite.OwnedVal.text(AR_M_MISSION.clone()), bsqlite.OwnedVal.text(AR_M_BUILD.clone())],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
+         VALUES(?1,?2,1,'{}','ready')",
+        [bsqlite.OwnedVal.text(AR_M_BUILD.clone()), bsqlite.OwnedVal.text(AR_M_MISSION.clone())],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content)
+         VALUES(?1,1,'user',NULL,'{}')",
+        [bsqlite.OwnedVal.text(AR_M_MISSION.clone())],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO specify_approvals(mission_id,revision) VALUES(?1,1)",
+        [bsqlite.OwnedVal.text(AR_M_MISSION.clone())],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?1,0,?2,?3)",
+        [
+            bsqlite.OwnedVal.text(AR_M_MISSION.clone()),
+            bsqlite.OwnedVal.text(AR_M_PROJECT.clone()),
+            bsqlite.OwnedVal.text("{\"project_id\":\"${AR_M_PROJECT}\"}".clone()),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO build_members(build_id,project_id,base_branch,base_commit,branch,location,directory_id,path,state)
+         VALUES(?1,?2,'refs/heads/main',?3,?4,?5,'10:11',?6,'ready')",
+        [
+            bsqlite.OwnedVal.text(AR_M_BUILD.clone()),
+            bsqlite.OwnedVal.text(AR_M_PROJECT.clone()),
+            bsqlite.OwnedVal.text(AR_M_BASE.clone()),
+            bsqlite.OwnedVal.text(branch.clone()),
+            bsqlite.OwnedVal.text(std.json.encode(location.clone())),
+            bsqlite.OwnedVal.text(tree.clone()),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO lifecycle_reviews(review_id,build_id,round,input_json,verdict_json) VALUES(?1,?2,1,?3,?4)",
+        [
+            bsqlite.OwnedVal.text(AR_M_REVIEW.clone()),
+            bsqlite.OwnedVal.text(AR_M_BUILD.clone()),
+            bsqlite.OwnedVal.text(std.json.encode(review)),
+            bsqlite.OwnedVal.text(std.json.encode(verdict)),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO lifecycle_state(build_id,phase,round,version,review_id,resume_required,blocker)
+         VALUES(?1,'in_review',1,6,?2,0,NULL)",
+        [bsqlite.OwnedVal.text(AR_M_BUILD.clone()), bsqlite.OwnedVal.text(AR_M_REVIEW.clone())],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_merge_operations(operation_id,mission_id,request_id,build_id,review_id,repair_project,authority,claimed_version,state)
+         VALUES(?1,?2,'request-m',?3,?4,?5,?6,5,'awaiting_approval')",
+        [
+            bsqlite.OwnedVal.text(AR_M_OP.clone()),
+            bsqlite.OwnedVal.text(AR_M_MISSION.clone()),
+            bsqlite.OwnedVal.text(AR_M_BUILD.clone()),
+            bsqlite.OwnedVal.text(AR_M_REVIEW.clone()),
+            bsqlite.OwnedVal.text(AR_M_PROJECT.clone()),
+            bsqlite.OwnedVal.text(std.json.encode(authority)),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_merge_steps(operation_id,project_id,state,evidence_json,error_code) VALUES(?1,?2,'aborted',?3,'assessment_parked')",
+        [
+            bsqlite.OwnedVal.text(AR_M_OP.clone()),
+            bsqlite.OwnedVal.text(AR_M_PROJECT.clone()),
+            bsqlite.OwnedVal.text(std.json.encode(evidence)),
+        ],
+    )?
+    let assignment = host_blood.missions.merge_assessment_assignment(mut db, AR_M_OP.clone(), true) catch {
+        _ => assert false,
+    }
+    let .Some(assignment) = assignment else { assert false }
+    let seal = host_blood.missions.merge_assessment_assignment_seal(assignment.clone(), AR_M_OP.clone())
+    let selection = assignment.selection_json.clone()
+    let base = std.path.join(root.clone(), "proposal-cwd")
+    std.sys.Fs.create_dir_mode(base.clone(), 0o700)?
+    let cwd = std.path.join(base, AR_M_SESSION.clone())
+    std.sys.Fs.create_dir_mode(cwd.clone(), 0o700)?
+    let cwd_stat = std.sys.Fs.lstat(cwd.clone())?
+    let cwd_identity = "${cwd_stat.dev}:${cwd_stat.inode}"
+    let _ = db.exec_params(
+        "INSERT INTO assessment_sessions(id,parent,kind,mission,seal,selection,cwd_identity,active)
+         VALUES(?1,?2,'merge',?3,?4,?5,?6,?7)",
+        [
+            bsqlite.OwnedVal.text(AR_M_SESSION.clone()),
+            bsqlite.OwnedVal.text(AR_M_OP.clone()),
+            bsqlite.OwnedVal.text(AR_M_MISSION.clone()),
+            bsqlite.OwnedVal.text(seal.clone()),
+            bsqlite.OwnedVal.text(selection.clone()),
+            bsqlite.OwnedVal.text(cwd_identity.clone()),
+            bsqlite.OwnedVal.text(AR_M_ATTEMPT.clone()),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO assessment_attempts(id,session,previous,state) VALUES(?1,?2,NULL,'interrupted')",
+        [
+            bsqlite.OwnedVal.text(AR_M_PRIOR.clone()),
+            bsqlite.OwnedVal.text(AR_M_SESSION.clone()),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO assessment_attempts(id,session,previous,state) VALUES(?1,?2,?3,'reserved')",
+        [
+            bsqlite.OwnedVal.text(AR_M_ATTEMPT.clone()),
+            bsqlite.OwnedVal.text(AR_M_SESSION.clone()),
+            bsqlite.OwnedVal.text(AR_M_PRIOR.clone()),
+        ],
+    )?
+    let binding = host_blood.toolkits.codemode.AssessmentBinding {
+        kind: .Merge,
+        session_id: AR_M_SESSION.clone(),
+        attempt_id: AR_M_ATTEMPT.clone(),
+        parent_id: AR_M_OP.clone(),
+        mission_id: AR_M_MISSION.clone(),
+        seal: seal,
+        selection_json: selection,
+    }
+    ArtMergeFixture {
+        path: path,
+        root: root,
+        helper: helper,
+        reservation: host_blood.toolkits.codemode.AssessmentReservation {
+            binding: binding,
+            cwd_identity: cwd_identity,
+        },
+    }
+}
+
+test "assessment runtime refuses stale Merge authority without dispatch" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("art-merge-stale")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.join(tmp.path(), "stale-data")
+        std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+        let fixture = art_merge_fixture(root)?
+        art_exec(fixture.path.clone(), "UPDATE mission_merge_operations SET state='failed' WHERE operation_id='${AR_M_OP}'")?
+        let log = std.path.join(tmp.path(), "merge-stale-provider")
+        let request = AssessmentRuntimeRequest {
+            path: fixture.path.clone(),
+            root: fixture.root.clone(),
+            reservation: fixture.reservation,
+            text: "Assess the recorded merge conflict.".clone(),
+            acp_program: "/bin/sh".clone(),
+            acp_args: art_fake_args("accept".clone(), log.clone()),
+            code_mode_program: fixture.helper.clone(),
+        }
+        provide { ArtNeverCancel, ArtNeverEvidence } {
+            assert run_reserved_assessment_attempt(request).is_none()
+        }
+        assert !std.sys.Fs.exists("${log}.launches")?
+        assert art_text_cell(fixture.path.clone(), "SELECT state FROM assessment_attempts WHERE id='${AR_M_ATTEMPT}'")? == .Some("reserved".clone())
+        assert art_count(fixture.path.clone(), "assessment_advisories")? == 0u64
+    }
+}
+
+test "assessment runtime checks Merge pins before dispatch and before publication" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("art-merge-pins")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.join(tmp.path(), "pin-refuse")
+        std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+        let fixture = art_merge_fixture(root.clone())?
+        let log = std.path.join(tmp.path(), "merge-refuse-provider")
+        let request = AssessmentRuntimeRequest {
+            path: fixture.path.clone(),
+            root: fixture.root.clone(),
+            reservation: fixture.reservation,
+            text: "Assess the recorded merge conflict.".clone(),
+            acp_program: "/bin/sh".clone(),
+            acp_args: art_fake_args("accept".clone(), log.clone()),
+            code_mode_program: fixture.helper.clone(),
+        }
+        let cell = art_evidence_cell(1u64)
+        defer std.sync.Shared.release_mutex(move cell)
+        provide { ArtNeverCancel, ArtEvidence(cell) } {
+            assert run_reserved_assessment_attempt(request).is_none()
+        }
+        assert !std.sys.Fs.exists("${log}.launches")?
+        assert art_text_cell(fixture.path.clone(), "SELECT state FROM assessment_attempts WHERE id='${AR_M_ATTEMPT}'")? == .Some("reserved".clone())
+        assert art_count(fixture.path.clone(), "assessment_advisories")? == 0u64
+
+        // Passing the dispatch pin check but failing the post-turn check
+        // suppresses Completed before publication.
+        let root2 = std.path.join(tmp.path(), "pin-second")
+        std.sys.Fs.create_dir_mode(root2.clone(), 0o700)?
+        let fixture2 = art_merge_fixture(root2)?
+        let log2 = std.path.join(tmp.path(), "merge-second-provider")
+        let request2 = AssessmentRuntimeRequest {
+            path: fixture2.path.clone(),
+            root: fixture2.root.clone(),
+            reservation: fixture2.reservation,
+            text: "Assess the recorded merge conflict.".clone(),
+            acp_program: "/bin/sh".clone(),
+            acp_args: art_fake_args("accept".clone(), log2.clone()),
+            code_mode_program: fixture2.helper.clone(),
+        }
+        let cell2 = art_evidence_cell(2u64)
+        defer std.sync.Shared.release_mutex(move cell2)
+        provide { ArtNeverCancel, ArtEvidence(cell2) } {
+            let outcome = run_reserved_assessment_attempt(request2)
+            let .Some(receipt) = outcome else { assert false; return }
+            assert receipt.state is .Unknown
+            assert !receipt.completed
+            assert !receipt.advisory_published
+            assert receipt.result_json.is_none()
+        }
+        assert art_text("${log2}.launches") == "x".clone()
+        assert art_text_cell(fixture2.path.clone(), "SELECT state FROM assessment_attempts WHERE id='${AR_M_ATTEMPT}'")? == .Some("unknown".clone())
+        assert art_count(fixture2.path.clone(), "assessment_advisories")? == 0u64
+    }
+}
+
+test "assessment runtime completes parked Merge successor and replays without launch" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("art-merge-complete")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.join(tmp.path(), "complete-data")
+        std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+        let fixture = art_merge_fixture(root)?
+        let log = std.path.join(tmp.path(), "merge-accept-provider")
+        let request = AssessmentRuntimeRequest {
+            path: fixture.path.clone(),
+            root: fixture.root.clone(),
+            reservation: fixture.reservation.clone(),
+            text: "Assess the recorded merge conflict.".clone(),
+            acp_program: "/bin/sh".clone(),
+            acp_args: art_fake_args("accept".clone(), log.clone()),
+            code_mode_program: fixture.helper.clone(),
+        }
+        let cell = art_evidence_cell(0u64)
+        defer std.sync.Shared.release_mutex(move cell)
+        provide { ArtNeverCancel, ArtEvidence(cell) } {
+            let first = run_reserved_assessment_attempt(request.clone())
+            let .Some(receipt) = first else { assert false; return }
+            assert receipt.state is .Completed
+            assert receipt.completed
+            assert receipt.advisory_published
+            assert receipt.result_json == .Some(AR_M_CANDIDATE_JSON.clone())
+        }
+        assert art_text_cell(fixture.path.clone(), "SELECT state FROM assessment_attempts WHERE id='${AR_M_ATTEMPT}'")? == .Some("completed".clone())
+        assert art_text_cell(fixture.path.clone(), "SELECT submission FROM assessment_attempts WHERE id='${AR_M_ATTEMPT}'")? == .Some(AR_M_CANDIDATE_JSON.clone())
+        assert art_count(fixture.path.clone(), "assessment_advisories")? == 1u64
+        assert art_text_cell(fixture.path.clone(), "SELECT result FROM assessment_advisories WHERE parent='${AR_M_OP}'")? == .Some(AR_M_CANDIDATE_JSON.clone())
+        assert art_text("${log}.launches") == "x".clone()
+        assert art_text("${log}.session").contains(std.path.join(std.path.join(fixture.root.clone(), "proposal-cwd"), AR_M_SESSION.clone()))
+        assert art_text("${log}.list").contains("assessment.submit_merge_candidate")
+        assert !art_text("${log}.list").contains("assessment.submit_worker_recovery_advice")
+        assert art_text("${log}.call").contains("\"isError\":false")
+        assert art_text("${log}.call").contains("submitted")
+
+        let cell_replay = art_evidence_cell(0u64)
+        defer std.sync.Shared.release_mutex(move cell_replay)
+        provide { ArtNeverCancel, ArtEvidence(cell_replay) } {
+            assert run_reserved_assessment_attempt(request).is_none()
+        }
+        assert art_text("${log}.launches") == "x".clone()
+        assert art_count(fixture.path.clone(), "assessment_advisories")? == 1u64
+    }
+}
+
+test "assessment runtime rechecks cancellation around Merge pin check" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("art-merge-cancel-pin")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.join(tmp.path(), "cancel-data")
+        std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+        let fixture = art_merge_fixture(root)?
+        let log = std.path.join(tmp.path(), "merge-cancel-provider")
+        let marker = std.path.join(tmp.path(), "cancel-marker")
+        let request = AssessmentRuntimeRequest {
+            path: fixture.path.clone(),
+            root: fixture.root.clone(),
+            reservation: fixture.reservation,
+            text: "Assess the recorded merge conflict.".clone(),
+            acp_program: "/bin/sh".clone(),
+            acp_args: art_fake_args("accept".clone(), log.clone()),
+            code_mode_program: fixture.helper.clone(),
+        }
+        provide {
+            ArtFileCancel(marker.clone()),
+            ArtMarkingEvidence(marker),
+        } {
+            assert run_reserved_assessment_attempt(request).is_none()
+        }
+        assert !std.sys.Fs.exists("${log}.launches")?
+        assert art_text_cell(fixture.path.clone(), "SELECT state FROM assessment_attempts WHERE id='${AR_M_ATTEMPT}'")? == .Some("reserved".clone())
+    }
+}
+
+test "assessment runtime rechecks cancellation after the post-turn Merge pin check" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("art-merge-cancel-post")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.path.join(tmp.path(), "cancel-post-data")
+        std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+        let fixture = art_merge_fixture(root)?
+        let log = std.path.join(tmp.path(), "merge-cancel-post-provider")
+        let marker = std.path.join(tmp.path(), "post-cancel-marker")
+        let request = AssessmentRuntimeRequest {
+            path: fixture.path.clone(),
+            root: fixture.root.clone(),
+            reservation: fixture.reservation,
+            text: "Assess the recorded merge conflict.".clone(),
+            acp_program: "/bin/sh".clone(),
+            acp_args: art_fake_args("accept".clone(), log.clone()),
+            code_mode_program: fixture.helper.clone(),
+        }
+        let cell = art_evidence_cell(0u64)
+        defer std.sync.Shared.release_mutex(move cell)
+        provide {
+            ArtFileCancel(marker.clone()),
+            ArtMarkCallEvidence(cell, marker.clone()),
+        } {
+            let outcome = run_reserved_assessment_attempt(request)
+            let .Some(receipt) = outcome else { assert false; return }
+            assert receipt.state is .Cancelled
+            assert !receipt.completed
+            assert !receipt.advisory_published
+            assert receipt.result_json.is_none()
+        }
+        assert art_text("${log}.launches") == "x".clone()
+        assert art_text_cell(fixture.path.clone(), "SELECT state FROM assessment_attempts WHERE id='${AR_M_ATTEMPT}'")? == .Some("cancelled".clone())
+        assert art_count(fixture.path.clone(), "assessment_advisories")? == 0u64
+    }
+}

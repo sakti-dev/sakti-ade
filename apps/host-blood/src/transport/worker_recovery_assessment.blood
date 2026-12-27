@@ -1,0 +1,92 @@
+namespace host_blood
+
+/// Host-provided executables and private data directory for a recovery turn.
+pub struct WorkerRecoveryRunner {
+    pub db_path: str,
+    pub data_root: str,
+    pub acp_program: str,
+    pub code_mode_program: str,
+}
+
+/// The launch path runs the original Assessment attempt. The dispatch cycle
+/// owns publication of the original notice after this call returns.
+priv fn reserve_worker_recovery(
+    runner: WorkerRecoveryRunner,
+    claim: host_blood.workers.WorkerRecoveryClaim,
+) -> Option<AssessmentReservationBundle> needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc,
+} {
+    if !(host_blood.workers.worker_recovery_still_claimed(runner.db_path.clone(), claim.clone()) ?? false) {
+        return .None
+    }
+    let reservation = produce_assessment_reservation(AssessmentReservationRequest {
+        path: runner.db_path.clone(),
+        root: runner.data_root.clone(),
+        kind: .Worker,
+        parent_id: claim.notice.clone(),
+    }) ?? return .None
+    .Some(reservation)
+}
+
+/// The Host owns the dispatcher stop signal through the existing cancellation
+/// service. The empty scope asks for Host shutdown rather than one turn's
+/// durable cancellation, and the same service reaches the Assessment provider
+/// loop for the reserved session scope.
+priv fn worker_recovery_host_stopped() -> bool needs {
+    host_blood.toolkits.codemode.Cancellation,
+} {
+    host_blood.toolkits.codemode.Cancellation.requested(host_blood.toolkits.codemode.RunScope {
+        mission_id: "", attempt_id: "",
+    })
+}
+
+/// Preserve the owner-frozen instructions and prompt in the one text field the
+/// Blood provider adapter accepts.
+priv fn worker_recovery_prompt(bundle: AssessmentReservationBundle) -> str {
+    "${bundle.instructions}\n\n${bundle.prompt}"
+}
+
+/// Bridge one claimed recovery notice to an original Assessment turn. The
+/// returned advice is only the settled Assessment result; publication stays
+/// with the dispatch cycle. No failure path retries the provider.
+pub layer WorkerRecoveryAdviser(
+    runner: WorkerRecoveryRunner,
+): host_blood.workers.WorkerRecoveryAdviser needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc,
+    host_blood.toolkits.codemode.Cancellation,
+    host_blood.missions.MergeAssessmentEvidence,
+} {
+    fn stopped() -> bool {
+        worker_recovery_host_stopped()
+    }
+
+    fn request(
+        claim: host_blood.workers.WorkerRecoveryClaim,
+    ) -> Option<host_blood.toolkits.codemode.WorkerAssessmentAdvice> {
+        if worker_recovery_host_stopped() { return .None }
+        let .Some(bundle) = reserve_worker_recovery(
+            WorkerRecoveryRunner {
+                db_path: runner.db_path.clone(),
+                data_root: runner.data_root.clone(),
+                acp_program: runner.acp_program.clone(),
+                code_mode_program: runner.code_mode_program.clone(),
+            },
+            claim.clone(),
+        ) else { return .None }
+        if worker_recovery_host_stopped() { return .None }
+        let request = AssessmentRuntimeRequest {
+            path: runner.db_path.clone(),
+            root: runner.data_root.clone(),
+            reservation: bundle.reservation.clone(),
+            text: worker_recovery_prompt(bundle),
+            acp_program: runner.acp_program.clone(),
+            acp_args: ["acp"],
+            code_mode_program: runner.code_mode_program.clone(),
+        }
+        let receipt = run_reserved_assessment_attempt(request) ?? return .None
+        if worker_recovery_host_stopped() { return .None }
+        if !receipt.completed { return .None }
+        let .Some(raw) = receipt.result_json else { return .None }
+        host_blood.toolkits.codemode.parse_worker_assessment_advice(raw)
+    }
+}

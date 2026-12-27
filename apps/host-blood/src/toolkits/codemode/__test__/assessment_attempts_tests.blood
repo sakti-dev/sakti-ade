@@ -1,0 +1,286 @@
+namespace host_blood.toolkits.codemode
+
+// Focused reservation and admission tests over the real assessment tables
+// declared in apps/host/reylo/schema.sql. Production owner registration and
+// provider launch stay with the Host integration.
+
+priv const AA_SCHEMA: str = """
+CREATE TABLE assessment_sessions (
+    id TEXT PRIMARY KEY, parent TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL CHECK(kind IN ('worker','merge')), mission TEXT NOT NULL,
+    seal TEXT NOT NULL, selection TEXT NOT NULL CHECK(json_valid(selection)), cwd_identity TEXT NOT NULL,
+    active TEXT NOT NULL UNIQUE
+) STRICT;
+CREATE TABLE assessment_attempts (
+    id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES assessment_sessions(id),
+    previous TEXT UNIQUE REFERENCES assessment_attempts(id),
+    state TEXT NOT NULL CHECK(state IN ('reserved','running','interrupted','unknown','closed','cancelled','completed')),
+    witness TEXT CHECK(witness IS NULL OR json_valid(witness)), partial TEXT NOT NULL DEFAULT '',
+    submission TEXT CHECK(submission IS NULL OR json_valid(submission)),
+    checkpoint TEXT, position TEXT, continuity TEXT
+) STRICT;
+CREATE TABLE assessment_advisories (
+    parent TEXT PRIMARY KEY REFERENCES assessment_sessions(parent),
+    attempt TEXT NOT NULL UNIQUE REFERENCES assessment_attempts(id), result TEXT NOT NULL CHECK(json_valid(result))
+) STRICT;
+CREATE TABLE valid_assessment_parents(parent TEXT PRIMARY KEY);
+"""
+
+priv layer AssessmentAttemptsFixtureOwner: AssessmentSubmissionOwner needs { std.sys.Fs } {
+    fn current(mut tx: bsqlite.Database, binding: AssessmentBinding) -> bool fails { AssessmentSubmissionError } {
+        let rows = tx.query_params(
+            "SELECT 1 FROM valid_assessment_parents WHERE parent=?1",
+            [bsqlite.OwnedVal.text(binding.parent_id)],
+        ) catch { _ => fail .Unavailable }
+        !rows.is_empty()
+    }
+}
+
+priv fn aa_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn aa_schema(path: str, parents: Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    aa_exec(path.clone(), AA_SCHEMA)?
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    for parent in parents.view_of() {
+        let _ = db.exec_params(
+            "INSERT INTO valid_assessment_parents(parent) VALUES(?1)",
+            [bsqlite.OwnedVal.text(parent.clone())],
+        )?
+    }
+}
+
+priv fn aa_text(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+priv fn aa_count(path: str, table: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT count(*) FROM ${table}")?
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return 0u64 }
+    let .Some(value) = cell.as_i64() else { return 0u64 }
+    if value < 0i64 { return 0u64 }
+    value.to_u64()
+}
+
+priv fn aa_binding(
+    kind: AssessmentKind, session_id: str, attempt_id: str, parent_id: str,
+) -> AssessmentBinding {
+    AssessmentBinding {
+        kind: kind,
+        session_id: session_id.clone(),
+        attempt_id: attempt_id.clone(),
+        parent_id: parent_id.clone(),
+        mission_id: "mission".clone(),
+        seal: "seal".clone(),
+        selection_json: "{}".clone(),
+    }
+}
+
+
+test "assessment reservation writes the session and original attempt in one transaction" {
+    provide { std.sys.Host, AssessmentAttemptsFixtureOwner } {
+        let dir = std.test.TempDir.with_prefix("assessment-reserve")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        aa_schema(path.clone(), ["parent-1".clone(), "parent-2".clone(), "parent-3".clone()])?
+
+        let binding = aa_binding(.Worker, "session-1".clone(), "attempt-1".clone(), "parent-1".clone())
+        let reservation = reserve_assessment_attempt(
+            path.clone(), binding.clone(), "1:1".clone(),
+        ) catch { _ => assert false }
+        assert reservation.binding.session_id == "session-1"
+        assert reservation.binding.attempt_id == "attempt-1"
+        assert reservation.cwd_identity == "1:1"
+        assert aa_text(path.clone(), "SELECT active FROM assessment_sessions WHERE id='session-1'")? == .Some("attempt-1")
+        assert aa_text(path.clone(), "SELECT kind FROM assessment_sessions WHERE id='session-1'")? == .Some("worker")
+        assert aa_text(path.clone(), "SELECT cwd_identity FROM assessment_sessions WHERE id='session-1'")? == .Some("1:1")
+        assert aa_text(path.clone(), "SELECT state FROM assessment_attempts WHERE id='attempt-1'")? == .Some("reserved")
+        assert aa_count(path.clone(), "assessment_sessions")? == 1u64
+        assert aa_count(path.clone(), "assessment_attempts")? == 1u64
+
+        // Repeated reservation and a competing parent owner both refuse without writing.
+        let repeated = try {
+            let _ = reserve_assessment_attempt(path.clone(), binding.clone(), "1:1".clone())?
+            false
+        } catch { AssessmentAttemptError.Stale => true, _ => false }
+        assert repeated
+        let competing = try {
+            let _ = reserve_assessment_attempt(
+                path.clone(),
+                aa_binding(.Worker, "session-2".clone(), "attempt-2".clone(), "parent-1".clone()),
+                "2:2".clone(),
+            )?
+            false
+        } catch { AssessmentAttemptError.Stale => true, _ => false }
+        assert competing
+        assert aa_count(path.clone(), "assessment_sessions")? == 1u64
+        assert aa_count(path.clone(), "assessment_attempts")? == 1u64
+
+        // The owner authority is checked before anything is inserted.
+        aa_exec(path.clone(), "DELETE FROM valid_assessment_parents WHERE parent='parent-2'")?
+        let stale = try {
+            let _ = reserve_assessment_attempt(
+                path.clone(),
+                aa_binding(.Merge, "session-2".clone(), "attempt-2".clone(), "parent-2".clone()),
+                "2:2".clone(),
+            )?
+            false
+        } catch { AssessmentAttemptError.Stale => true, _ => false }
+        assert stale
+        assert aa_count(path.clone(), "assessment_sessions")? == 1u64
+
+        // A failure inserting the attempt rolls back the session insert with it.
+        aa_exec(
+            path.clone(),
+            "CREATE TRIGGER aa_reject_attempt BEFORE INSERT ON assessment_attempts
+             WHEN NEW.id='attempt-3' BEGIN SELECT RAISE(ABORT,'forced'); END",
+        )?
+        let failed = try {
+            let _ = reserve_assessment_attempt(
+                path.clone(),
+                aa_binding(.Worker, "session-3".clone(), "attempt-3".clone(), "parent-3".clone()),
+                "3:3".clone(),
+            )?
+            false
+        } catch { AssessmentAttemptError.Unavailable => true, _ => false }
+        assert failed
+        assert aa_count(path.clone(), "assessment_sessions")? == 1u64
+        assert aa_count(path.clone(), "assessment_attempts")? == 1u64
+        assert aa_text(path.clone(), "SELECT state FROM assessment_attempts WHERE id='attempt-1'")? == .Some("reserved")
+    }
+}
+
+test "assessment admission rechecks owner authority, claims once and retains the running attempt" {
+    provide { std.sys.Host, AssessmentAttemptsFixtureOwner } {
+        let dir = std.test.TempDir.with_prefix("assessment-admit")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        aa_schema(path.clone(), ["parent-1".clone()])?
+        let binding = aa_binding(.Worker, "session-1".clone(), "attempt-1".clone(), "parent-1".clone())
+        let reservation = reserve_assessment_attempt(
+            path.clone(), binding.clone(), "1:1".clone(),
+        ) catch { _ => assert false }
+
+        // Exact cwd identity and current parent ownership are required before claiming.
+        let wrong_cwd = AssessmentReservation { binding: binding.clone(), cwd_identity: "1:2".clone() }
+        let refused_cwd = try {
+            let _ = admit_assessment_attempt(path.clone(), wrong_cwd)?
+            false
+        } catch { AssessmentAttemptError.Stale => true, _ => false }
+        assert refused_cwd
+        aa_exec(path.clone(), "DELETE FROM valid_assessment_parents WHERE parent='parent-1'")?
+        let refused_owner = try {
+            let _ = admit_assessment_attempt(path.clone(), reservation.clone())?
+            false
+        } catch { AssessmentAttemptError.Stale => true, _ => false }
+        assert refused_owner
+        assert aa_text(path.clone(), "SELECT state FROM assessment_attempts WHERE id='attempt-1'")? == .Some("reserved")
+
+        aa_exec(path.clone(), "INSERT INTO valid_assessment_parents VALUES('parent-1')")?
+        let admitted = admit_assessment_attempt(path.clone(), reservation.clone()) catch {
+            _ => assert false,
+        }
+        assert admitted == .Claimed
+        assert aa_text(path.clone(), "SELECT state FROM assessment_attempts WHERE id='attempt-1'")? == .Some("running")
+        assert aa_count(path.clone(), "assessment_attempts")? == 1u64
+
+        // Retrying admission keeps the already-claimed attempt instead of creating another.
+        let retried = admit_assessment_attempt(path.clone(), reservation.clone()) catch {
+            _ => assert false,
+        }
+        assert retried == .AlreadyRunning
+        assert aa_count(path.clone(), "assessment_attempts")? == 1u64
+        assert aa_text(path.clone(), "SELECT state FROM assessment_attempts WHERE id='attempt-1'")? == .Some("running")
+
+        // Stale owner authority still refuses even when the attempt is already running.
+        aa_exec(path.clone(), "DELETE FROM valid_assessment_parents WHERE parent='parent-1'")?
+        let refused_running_owner = try {
+            let _ = admit_assessment_attempt(path.clone(), reservation.clone())?
+            false
+        } catch { AssessmentAttemptError.Stale => true, _ => false }
+        assert refused_running_owner
+        assert aa_text(path.clone(), "SELECT state FROM assessment_attempts WHERE id='attempt-1'")? == .Some("running")
+        aa_exec(path.clone(), "INSERT INTO valid_assessment_parents VALUES('parent-1')")?
+
+        // Another active attempt in the same session cannot be overwritten by the old reservation.
+        aa_exec(
+            path.clone(),
+            "INSERT INTO assessment_attempts(id,session,previous,state) VALUES('attempt-2','session-1','attempt-1','reserved');
+             UPDATE assessment_sessions SET active='attempt-2' WHERE id='session-1';",
+        )?
+        let refused_active = try {
+            let _ = admit_assessment_attempt(path.clone(), reservation.clone())?
+            false
+        } catch { AssessmentAttemptError.Stale => true, _ => false }
+        assert refused_active
+        assert aa_text(path.clone(), "SELECT active FROM assessment_sessions WHERE id='session-1'")? == .Some("attempt-2")
+        assert aa_text(path.clone(), "SELECT state FROM assessment_attempts WHERE id='attempt-2'")? == .Some("reserved")
+
+        // Only reserved or running attempts can be admitted.
+        let successor = AssessmentReservation {
+            binding: aa_binding(.Worker, "session-1".clone(), "attempt-2".clone(), "parent-1".clone()),
+            cwd_identity: "1:1".clone(),
+        }
+        aa_exec(path.clone(), "UPDATE assessment_attempts SET state='interrupted' WHERE id='attempt-2'")?
+        let refused_terminal = try {
+            let _ = admit_assessment_attempt(path.clone(), successor)?
+            false
+        } catch { AssessmentAttemptError.Stale => true, _ => false }
+        assert refused_terminal
+        assert aa_text(path.clone(), "SELECT state FROM assessment_attempts WHERE id='attempt-2'")? == .Some("interrupted")
+    }
+}
+
+test "assessment admission refuses a contended writer without claiming and keeps retries consistent" {
+    provide { std.sys.Host, AssessmentAttemptsFixtureOwner } {
+        let dir = std.test.TempDir.with_prefix("assessment-admit-busy")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        aa_schema(path.clone(), ["parent-1".clone()])?
+        let binding = aa_binding(.Worker, "session-1".clone(), "attempt-1".clone(), "parent-1".clone())
+        let reservation = reserve_assessment_attempt(
+            path.clone(), binding.clone(), "1:1".clone(),
+        ) catch { _ => assert false }
+
+        // A competing immediate writer makes admission fail unavailable without a partial claim.
+        let locker = bsqlite.Database.open_rw(path.clone()) catch { _ => assert false }
+        let _ = locker.exec("BEGIN IMMEDIATE") catch { _ => assert false }
+        let contended = try {
+            let _ = admit_assessment_attempt(path.clone(), reservation.clone())?
+            false
+        } catch { AssessmentAttemptError.Unavailable => true, _ => false }
+        assert contended
+        let _ = locker.exec("ROLLBACK") catch { _ => assert false }
+        bsqlite.Database.close(move locker)
+        assert aa_text(path.clone(), "SELECT state FROM assessment_attempts WHERE id='attempt-1'")? == .Some("reserved")
+
+        // A competing reservation also fails cleanly and leaves the original reservation usable.
+        let competing = try {
+            let _ = reserve_assessment_attempt(
+                path.clone(),
+                aa_binding(.Worker, "session-2".clone(), "attempt-2".clone(), "parent-1".clone()),
+                "2:2".clone(),
+            )?
+            false
+        } catch { AssessmentAttemptError.Stale => true, _ => false }
+        assert competing
+        let admitted = admit_assessment_attempt(path.clone(), reservation.clone()) catch {
+            _ => assert false,
+        }
+        assert admitted == .Claimed
+        assert aa_text(path.clone(), "SELECT state FROM assessment_attempts WHERE id='attempt-1'")? == .Some("running")
+        assert aa_count(path.clone(), "assessment_sessions")? == 1u64
+        assert aa_count(path.clone(), "assessment_attempts")? == 1u64
+    }
+}

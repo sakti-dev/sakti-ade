@@ -1,0 +1,381 @@
+namespace host_blood
+
+// Focused Worker recovery Assessment runner tests. The real notice claim,
+// reservation producer, Assessment runtime and fake ACP provider are composed
+// through the WorkerRecoveryAdviser layer. Only the cancellation signal and
+// Merge evidence dependency are local fixtures.
+
+priv const WRA_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const WRA_BUILD: str = "22222222-2222-4222-8222-222222222222"
+priv const WRA_PROJECT: str = "33333333-3333-4333-8333-333333333333"
+priv const WRA_ATTEMPT: str = "44444444-4444-4444-8444-444444444444"
+priv const WRA_PROPOSAL: str = "66666666-6666-4666-8666-666666666666"
+priv const WRA_RUN_OP: str = "77777777-7777-4777-8777-777777777777"
+priv const WRA_GRAPH_OP: str = "88888888-8888-4888-8888-888888888888"
+priv const WRA_BASE: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const WRA_SELECTION: str = "{\"configuration\":{\"agent_id\":\"vibe\",\"model\":null,\"options\":{}},\"profile_id\":null}"
+priv const WRA_ADVICE: str = "{\"action\":\"ask_user\",\"reason\":\"Review test results.\",\"suggested_direction\":null}"
+
+priv const WRA_ASSESSMENT_SCHEMA: str = """
+CREATE TABLE assessment_sessions (
+    id TEXT PRIMARY KEY, parent TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL CHECK(kind IN ('worker','merge')), mission TEXT NOT NULL,
+    seal TEXT NOT NULL, selection TEXT NOT NULL CHECK(json_valid(selection)),
+    cwd_identity TEXT NOT NULL, active TEXT NOT NULL UNIQUE
+) STRICT;
+CREATE TABLE assessment_attempts (
+    id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES assessment_sessions(id),
+    previous TEXT UNIQUE REFERENCES assessment_attempts(id),
+    state TEXT NOT NULL CHECK(state IN ('reserved','running','interrupted','unknown','closed','cancelled','completed')),
+    witness TEXT, partial TEXT NOT NULL DEFAULT '',
+    submission TEXT, checkpoint TEXT, position TEXT, continuity TEXT
+) STRICT;
+CREATE TABLE assessment_advisories (
+    parent TEXT PRIMARY KEY REFERENCES assessment_sessions(parent),
+    attempt TEXT NOT NULL UNIQUE REFERENCES assessment_attempts(id),
+    result TEXT NOT NULL CHECK(json_valid(result))
+) STRICT;
+CREATE TABLE codemode_runs (script_id TEXT PRIMARY KEY, scope TEXT NOT NULL, turn_id TEXT NOT NULL) STRICT;
+CREATE TABLE conversation_tool_calls (
+    scope TEXT NOT NULL, turn_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+    PRIMARY KEY(scope,turn_id,ordinal)
+) STRICT;
+CREATE TABLE codemode_pending_approvals (
+    approval_id TEXT PRIMARY KEY, scope TEXT NOT NULL, turn_id TEXT NOT NULL
+) STRICT;
+"""
+
+priv const WRA_WORKER_SCHEMA: str = """
+CREATE TABLE projects(project_id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL, common_dir TEXT UNIQUE NOT NULL);
+CREATE TABLE mission_approvals(sequence INTEGER PRIMARY KEY, mission_id TEXT UNIQUE NOT NULL, proposal_id TEXT UNIQUE NOT NULL, revision INTEGER NOT NULL, conversation_id TEXT UNIQUE NOT NULL, brief_json TEXT NOT NULL, selection_json TEXT NOT NULL);
+CREATE TABLE mission_delivery_gate(mission_id TEXT PRIMARY KEY, spec_revision INTEGER NOT NULL, approved_revision INTEGER, build_id TEXT UNIQUE);
+CREATE TABLE mission_members(mission_id TEXT NOT NULL, ordinal INTEGER NOT NULL, project_id TEXT NOT NULL, project_json TEXT NOT NULL, PRIMARY KEY(mission_id,ordinal), UNIQUE(mission_id,project_id));
+CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY, mission_id TEXT NOT NULL, revision INTEGER NOT NULL, specification TEXT NOT NULL, state TEXT NOT NULL);
+CREATE TABLE build_members(build_id TEXT NOT NULL, project_id TEXT NOT NULL, base_branch TEXT NOT NULL, base_commit TEXT NOT NULL, branch TEXT NOT NULL, location TEXT NOT NULL, directory_id TEXT, path TEXT, state TEXT NOT NULL, PRIMARY KEY(build_id,project_id));
+CREATE TABLE specify_revisions(mission_id TEXT NOT NULL, revision INTEGER NOT NULL, origin TEXT NOT NULL, source_turn_id TEXT, content TEXT NOT NULL, PRIMARY KEY(mission_id,revision));
+CREATE TABLE specify_approvals(mission_id TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(mission_id,revision));
+CREATE TABLE specify_revision_references(mission_id TEXT NOT NULL, revision INTEGER NOT NULL, ordinal INTEGER NOT NULL, reference_id TEXT NOT NULL, metadata_json TEXT NOT NULL, content TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY(mission_id,revision,reference_id));
+CREATE TABLE slice_generations(build_id TEXT PRIMARY KEY, operation_id TEXT UNIQUE NOT NULL, state TEXT NOT NULL, graph TEXT);
+CREATE TABLE lifecycle_state(build_id TEXT PRIMARY KEY, phase TEXT NOT NULL, round INTEGER NOT NULL, version INTEGER NOT NULL, review_id TEXT, resume_required INTEGER NOT NULL, blocker TEXT);
+CREATE TABLE lifecycle_worker_attempts(attempt_id TEXT PRIMARY KEY, build_id TEXT NOT NULL, slice_id TEXT NOT NULL, project_id TEXT NOT NULL, base_commit TEXT NOT NULL, branch TEXT NOT NULL, path TEXT NOT NULL, directory_id TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL, permission_mode TEXT NOT NULL, error_code TEXT);
+CREATE TABLE lifecycle_current_workers(build_id TEXT NOT NULL, slice_id TEXT NOT NULL, project_id TEXT NOT NULL, attempt_id TEXT NOT NULL UNIQUE, PRIMARY KEY(build_id,slice_id));
+CREATE TABLE lifecycle_completed_attempts(attempt_id TEXT PRIMARY KEY, result_commit TEXT NOT NULL);
+CREATE TABLE lifecycle_integrations(build_id TEXT NOT NULL, slice_id TEXT NOT NULL, project_id TEXT NOT NULL, attempt_id TEXT NOT NULL UNIQUE, previous_mission_commit TEXT NOT NULL, mission_commit TEXT NOT NULL, PRIMARY KEY(build_id,slice_id));
+CREATE TABLE slice_attempts(build_id TEXT NOT NULL, slice_id TEXT NOT NULL, project_id TEXT NOT NULL, attempt_id TEXT NOT NULL UNIQUE, base_commit TEXT NOT NULL, branch TEXT NOT NULL UNIQUE, path TEXT NOT NULL UNIQUE, directory_id TEXT, state TEXT NOT NULL, error_code TEXT, PRIMARY KEY(build_id,slice_id));
+CREATE TABLE worker_control(attempt_id TEXT PRIMARY KEY, selection_json TEXT NOT NULL, intent TEXT, checkpoint TEXT, permission_id TEXT, safe INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE worker_runs(operation_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, generation INTEGER NOT NULL, dispatch TEXT NOT NULL, reaped INTEGER NOT NULL DEFAULT 0, process_group INTEGER, error_code TEXT, output TEXT NOT NULL DEFAULT '', UNIQUE(attempt_id,generation));
+CREATE TABLE worker_permissions(permission_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, operation_id TEXT NOT NULL UNIQUE, summary TEXT NOT NULL, decision TEXT, applied_by TEXT UNIQUE);
+CREATE TABLE worker_action_requests(permission_id TEXT NOT NULL, attempt_id TEXT NOT NULL, operation_id TEXT NOT NULL, action_sha256 TEXT NOT NULL, context_sha256 TEXT NOT NULL, decision TEXT, disposition TEXT NOT NULL DEFAULT 'open', PRIMARY KEY(permission_id,attempt_id,operation_id,action_sha256,context_sha256,decision));
+CREATE TABLE worker_action_receipts(permission_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, operation_id TEXT NOT NULL, action_sha256 TEXT NOT NULL, context_sha256 TEXT NOT NULL, decision TEXT NOT NULL);
+CREATE TABLE worker_recovery_notices(seq INTEGER PRIMARY KEY AUTOINCREMENT, notice_id TEXT NOT NULL UNIQUE, attempt_id TEXT NOT NULL UNIQUE, worker_version INTEGER NOT NULL, phase_version INTEGER NOT NULL, error_code TEXT NOT NULL, state TEXT NOT NULL, advice_json TEXT);
+CREATE TABLE agents_disabled(agent_id TEXT PRIMARY KEY);
+"""
+
+priv const WRA_FAKE_SCRIPT: str = r#"#!/bin/sh
+mode="$1"
+log="$2"
+owner="$3"
+id_of() {
+  printf '%s' "$1" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'
+}
+binding_of() {
+  printf '%s' "$1" | sed -n 's/.*"binding":"\([^"]*\)".*/\1/p'
+}
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$(id_of "$line")" ;;
+    *'"method":"_auth/status"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"authenticated":true,"configError":null}}\n' "$(id_of "$line")" ;;
+    *'"method":"session/new"'*)
+      printf '%s' "$line" > "${log}.session"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fake-session"}}\n' "$(id_of "$line")" ;;
+    *'"method":"session/set_model"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"currentModelId":"fake-model"}}\n' "$(id_of "$line")" ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[]}}\n' "$(id_of "$line")" ;;
+    *'"method":"session/prompt"'*)
+      prompt=$(id_of "$line")
+      binding=$(binding_of "$line")
+      printf '%s' "$$" > "${log}.pid"
+      printf 'x' >> "${log}.launches"
+      printf '%s' "$line" > "${log}.prompt"
+      case "$mode" in
+        accept)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Evidence reviewed."}}}}\n'
+          printf '{"jsonrpc":"2.0","id":19,"method":"_sakti/tools/list","params":{"sessionId":"fake-session","binding":"%s"}}\n' "$binding"
+          IFS= read -r list_reply
+          printf '%s' "$list_reply" > "${log}.list"
+          printf '{"jsonrpc":"2.0","id":20,"method":"_sakti/tools/call","params":{"sessionId":"fake-session","binding":"%s","name":"sakti_codemode","arguments":{"code":"valid"}}}\n' "$binding"
+          IFS= read -r call_reply
+          printf '%s' "$call_reply" > "${log}.call"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt" ;;
+        cancel)
+          : > "${log}.cancelled"
+          sleep 30 ;;
+        *)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt" ;;
+      esac ;;
+  esac
+done
+"#
+
+priv struct WraFixture {
+    pub path: str,
+    pub root: str,
+    pub helper: str,
+}
+
+priv layer WraFileCancellation(marker: str): host_blood.toolkits.codemode.Cancellation needs { std.sys.Fs } {
+    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+        match try std.sys.Fs.exists(marker.clone()) {
+            .Ok(value) => value,
+            .Err(_) => true,
+        }
+    }
+}
+
+priv layer WraNeverEvidence: host_blood.missions.MergeAssessmentEvidence {
+    fn inspect(_member: host_blood.missions.MergeMember, _project: host_blood.missions.MergeReviewedProject, _receipt: Option<str>) -> bool {
+        true
+    }
+}
+
+priv fn wra_install_helper(
+    dir: str, name: str, tool_name: str, args_json: str,
+) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let call = host_blood.toolkits.codemode.tool_call_frame(1u64, tool_name, args_json)
+    let done = host_blood.toolkits.codemode.finished_frame(
+        .Completed, "{\"submitted\":true}".clone(),
+    )
+    let body = "#!/bin/sh\nIFS= read -r eval\nprintf '%s\\n' '${call}'\nIFS= read -r result\nprintf '%s\\n' '${done}'\n"
+    let program = std.path.join(dir, name)
+    std.sys.write_text(program.clone(), body)?
+    let fd = std.sys.Fs.open(program.clone(), .Read)?
+    std.os.fchmod(fd.borrow().raw_fd(), 0o755) catch { _ => () }
+    std.sys.Fs.close(fd)?
+    program
+}
+
+priv fn wra_fake_program(
+    dir: str, name: str, mode: str, log: str,
+) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let script = std.path.join(dir.clone(), "${name}.sh")
+    std.sys.write_text(script.clone(), WRA_FAKE_SCRIPT.clone())?
+    let program = std.path.join(dir, name)
+    let body = "#!/bin/sh\nexec /bin/sh '${script}' '${mode}' '${log}' ''\n"
+    std.sys.write_text(program.clone(), body)?
+    let fd = std.sys.Fs.open(program.clone(), .Read)?
+    std.os.fchmod(fd.borrow().raw_fd(), 0o755) catch { _ => () }
+    std.sys.Fs.close(fd)?
+    program
+}
+
+priv fn wra_text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { _ => "".clone() }
+}
+
+priv fn wra_text_cell(path: str, sql: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    if rows.is_empty() { return .None }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
+    match cell.as_str() {
+        .Some(value) => .Some(value.clone()),
+        .None => .None,
+    }
+}
+
+priv fn wra_count(path: str, table: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT count(*) FROM ${table}")?
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return 0u64 }
+    let .Some(value) = cell.as_i64() else { return 1u64 }
+    if value < 0i64 { return 0u64 }
+    value.to_u64()
+}
+
+priv fn wra_proc_alive(pid: str) -> bool needs { std.sys.Fs } {
+    if pid.is_empty() { return false }
+    match try std.sys.Fs.exists(std.path.join("/proc", pid)) {
+        .Ok(alive) => alive,
+        .Err(_) => false,
+    }
+}
+
+priv fn wra_fixture(dir: str, helper_name: str) -> WraFixture needs {
+    std.sys.Fs, std.os.Libc,
+} fails { std.sys.IoError, bsqlite.Error } {
+    let helper = wra_install_helper(
+        dir.clone(), helper_name,
+        "assessment.submit_worker_recovery_advice".clone(), WRA_ADVICE.clone(),
+    )?
+    let raw_root = std.path.join(dir, "worker-data")
+    std.sys.Fs.create_dir_mode(raw_root.clone(), 0o700)?
+    let root = std.path.resolve(raw_root.clone()) ?? raw_root.clone()
+    let base = std.path.join(root.clone(), "leader-cwd")
+    std.sys.Fs.create_dir_mode(base, 0o700)?
+    let path = std.path.join(root.clone(), "host.sqlite3")
+    let db = bsqlite.Database.open_rw(path.clone())?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(WRA_ASSESSMENT_SCHEMA)?
+    let _ = db.exec(WRA_WORKER_SCHEMA)?
+    let brief = "{\"title\":\"Fix\",\"objective\":\"Fix it\",\"constraints\":[],\"acceptance_criteria\":[\"works\"],\"exploration_ids\":[]}"
+    let content = "{\"markdown\":\"Spec\",\"projects\":[{\"project_id\":\"${WRA_PROJECT}\",\"markdown\":\"Appendix\"}]}"
+    let spec = "{\"mission_id\":\"${WRA_MISSION}\",\"revision\":1,\"origin\":\"leader\",\"source_turn_id\":\"turn-1\",\"content\":${content}}"
+    let project = "{\"project_id\":\"${WRA_PROJECT}\",\"name\":\"Project\",\"base_branch\":\"refs/heads/main\",\"base_commit\":\"${WRA_BASE}\"}"
+    let location = "{\"root\":\"/tmp/wra-project\",\"common\":\"/tmp/wra-project/.git\",\"root_id\":\"1:1\",\"common_id\":\"1:1\"}"
+    let graph = "{\"slices\":[{\"id\":\"slice-1\",\"project_id\":\"${WRA_PROJECT}\",\"title\":\"Check feature\",\"objective\":\"Do work\",\"depends_on\":[]}]}"
+    let _ = db.exec("
+INSERT INTO projects(project_id,name,root_path,common_dir) VALUES('${WRA_PROJECT}','Project','/tmp/wra-project','/tmp/wra-project/.git');
+INSERT INTO mission_approvals(sequence,mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(1,'${WRA_MISSION}','${WRA_PROPOSAL}',1,'conversation-1','${brief}','${WRA_SELECTION}');
+INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES('${WRA_MISSION}',0,'${WRA_PROJECT}','${project}');
+INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES('${WRA_MISSION}',1,1,'${WRA_BUILD}');
+INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state) VALUES('${WRA_BUILD}','${WRA_MISSION}',1,'${spec}','ready');
+INSERT INTO build_members(build_id,project_id,base_branch,base_commit,branch,location,directory_id,path,state) VALUES('${WRA_BUILD}','${WRA_PROJECT}','refs/heads/main','${WRA_BASE}','sakti/m/${WRA_MISSION}/${WRA_PROJECT}','${location}','1:1','/tmp/wra-project','ready');
+INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES('${WRA_MISSION}',1,'leader','turn-1','${content}');
+INSERT INTO specify_approvals(mission_id,revision) VALUES('${WRA_MISSION}',1);
+INSERT INTO slice_generations(build_id,operation_id,state,graph) VALUES('${WRA_BUILD}','${WRA_GRAPH_OP}','ready','${graph}');
+INSERT INTO lifecycle_state(build_id,phase,round,version,review_id,resume_required,blocker) VALUES('${WRA_BUILD}','build',1,2,NULL,0,NULL);
+INSERT INTO lifecycle_worker_attempts(attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,state,version,permission_mode,error_code) VALUES('${WRA_ATTEMPT}','${WRA_BUILD}','slice-1','${WRA_PROJECT}','${WRA_BASE}','sakti/w/${WRA_MISSION}/${WRA_ATTEMPT}','/tmp/wra-attempt','1:1','failed',2,'full_access','dirty_worktree');
+INSERT INTO lifecycle_current_workers(build_id,slice_id,project_id,attempt_id) VALUES('${WRA_BUILD}','slice-1','${WRA_PROJECT}','${WRA_ATTEMPT}');
+INSERT INTO slice_attempts(build_id,slice_id,project_id,attempt_id,base_commit,branch,path,directory_id,state,error_code) VALUES('${WRA_BUILD}','slice-1','${WRA_PROJECT}','${WRA_ATTEMPT}','${WRA_BASE}','sakti/w/${WRA_MISSION}/${WRA_ATTEMPT}','/tmp/wra-attempt','1:1','prepared',NULL);
+INSERT INTO worker_control(attempt_id,selection_json,intent,checkpoint,permission_id,safe) VALUES('${WRA_ATTEMPT}','${WRA_SELECTION}',NULL,NULL,NULL,1);
+INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch,reaped,process_group,error_code,output) VALUES('${WRA_RUN_OP}','${WRA_ATTEMPT}',1,'dispatched',1,4242,'dirty_worktree','The build failed with a dirty worktree.');
+")?
+    WraFixture { path: path, root: root, helper: helper }
+}
+
+priv fn wra_claim(path: str) -> Option<host_blood.workers.WorkerRecoveryClaim> needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    let _ = host_blood.workers.worker_recovery_scan(path.clone(), "".clone()) catch {
+        _ => return .None,
+    }
+    host_blood.workers.worker_recovery_claim(path) catch { _ => .None }
+}
+
+test "worker recovery adviser reserves original assessment and returns settled advice without publishing notice" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("wra-bridge")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let fixture = wra_fixture(tmp.path(), "wra-worker-helper".clone())?
+        let claim = wra_claim(fixture.path.clone())
+        let .Some(claim) = claim else { assert false; return }
+        let log = std.path.join(tmp.path(), "wra-provider")
+        let acp = wra_fake_program(tmp.path(), "wra-fake-acp".clone(), "accept".clone(), log.clone())?
+        let runner = WorkerRecoveryRunner {
+            db_path: fixture.path.clone(),
+            data_root: fixture.root.clone(),
+            acp_program: acp.clone(),
+            code_mode_program: fixture.helper.clone(),
+        }
+        let never = std.path.join(tmp.path(), "wra-never-cancel")
+        provide {
+            WraFileCancellation(never),
+            WraNeverEvidence,
+            WorkerRecoveryAdviser(runner),
+        } {
+            let advice = host_blood.workers.WorkerRecoveryAdviser.request(claim.clone())
+            let .Some(value) = advice else { assert false; return }
+            assert value.action == "ask_user"
+            assert value.reason == "Review test results."
+            assert value.suggested_direction.is_none()
+
+            // A second call against the still-claimed notice cannot reserve or
+            // launch again; the dispatch cycle owns publication after the turn.
+            let replay = host_blood.workers.WorkerRecoveryAdviser.request(claim.clone())
+            assert replay.is_none()
+        }
+        assert wra_text("${log}.launches") == "x".clone()
+        assert wra_count(fixture.path.clone(), "assessment_sessions")? == 1u64
+        assert wra_count(fixture.path.clone(), "assessment_advisories")? == 0u64
+        assert wra_text_cell(fixture.path.clone(), "SELECT state FROM worker_recovery_notices WHERE notice_id='${claim.notice}'")? == .Some("dispatching".clone())
+        assert wra_text_cell(fixture.path.clone(), "SELECT advice_json FROM worker_recovery_notices WHERE notice_id='${claim.notice}'")? == .None
+        let session = wra_text_cell(fixture.path.clone(), "SELECT id FROM assessment_sessions WHERE parent='${claim.notice}'")? ?? ""
+        assert !session.is_empty()
+        assert wra_text_cell(fixture.path.clone(), "SELECT kind FROM assessment_sessions WHERE id='${session}'")? == .Some("worker".clone())
+        assert wra_text_cell(fixture.path.clone(), "SELECT mission FROM assessment_sessions WHERE id='${session}'")? == .Some(WRA_MISSION.clone())
+        assert wra_text_cell(fixture.path.clone(), "SELECT selection FROM assessment_sessions WHERE id='${session}'")? == .Some(WRA_SELECTION.clone())
+        assert wra_text_cell(fixture.path.clone(), "SELECT state FROM assessment_attempts WHERE session='${session}'")? == .Some("completed".clone())
+        assert wra_text_cell(fixture.path.clone(), "SELECT submission FROM assessment_attempts WHERE session='${session}'")? == .Some(WRA_ADVICE.clone())
+        let cwd = std.path.join(std.path.join(fixture.root.clone(), "leader-cwd"), session.clone())
+        assert wra_text("${log}.session").contains(cwd)
+        let prompt_line = wra_text("${log}.prompt")
+        assert prompt_line.contains("Assess the failed Worker attempt")
+        assert prompt_line.contains("dirty_worktree")
+        assert prompt_line.contains("The build failed with a dirty worktree.")
+        assert wra_text("${log}.list").contains("assessment.submit_worker_recovery_advice")
+        assert wra_text("${log}.call").contains("\"isError\":false")
+    }
+}
+
+test "worker recovery adviser stops before reservation when Host cancellation is already requested" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("wra-pre-cancel")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let fixture = wra_fixture(tmp.path(), "wra-worker-helper".clone())?
+        let claim = wra_claim(fixture.path.clone())
+        let .Some(claim) = claim else { assert false; return }
+        let log = std.path.join(tmp.path(), "wra-provider")
+        let acp = wra_fake_program(tmp.path(), "wra-fake-acp".clone(), "accept".clone(), log.clone())?
+        let marker = std.path.join(tmp.path(), "wra-stop")
+        std.sys.write_text(marker.clone(), "stop".clone())?
+        let runner = WorkerRecoveryRunner {
+            db_path: fixture.path.clone(),
+            data_root: fixture.root.clone(),
+            acp_program: acp.clone(),
+            code_mode_program: fixture.helper.clone(),
+        }
+        provide {
+            WraFileCancellation(marker.clone()),
+            WraNeverEvidence,
+            WorkerRecoveryAdviser(runner),
+        } {
+            assert host_blood.workers.WorkerRecoveryAdviser.stopped()
+            assert host_blood.workers.WorkerRecoveryAdviser.request(claim.clone()).is_none()
+        }
+        assert !std.sys.Fs.exists("${log}.launches")?
+        assert wra_count(fixture.path.clone(), "assessment_sessions")? == 0u64
+        assert wra_text_cell(fixture.path.clone(), "SELECT state FROM worker_recovery_notices WHERE notice_id='${claim.notice}'")? == .Some("dispatching".clone())
+        assert wra_text_cell(fixture.path.clone(), "SELECT advice_json FROM worker_recovery_notices WHERE notice_id='${claim.notice}'")? == .None
+    }
+}
+
+test "worker recovery adviser Host cancellation during the turn reaches the provider and keeps notice unpublished" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("wra-turn-cancel")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let fixture = wra_fixture(tmp.path(), "wra-worker-helper".clone())?
+        let claim = wra_claim(fixture.path.clone())
+        let .Some(claim) = claim else { assert false; return }
+        let log = std.path.join(tmp.path(), "wra-provider")
+        let marker = "${log}.cancelled"
+        let acp = wra_fake_program(tmp.path(), "wra-fake-acp".clone(), "cancel".clone(), log.clone())?
+        let runner = WorkerRecoveryRunner {
+            db_path: fixture.path.clone(),
+            data_root: fixture.root.clone(),
+            acp_program: acp.clone(),
+            code_mode_program: fixture.helper.clone(),
+        }
+        provide {
+            WraFileCancellation(marker.clone()),
+            WraNeverEvidence,
+            WorkerRecoveryAdviser(runner),
+        } {
+            assert host_blood.workers.WorkerRecoveryAdviser.request(claim.clone()).is_none()
+        }
+        assert wra_text("${log}.launches") == "x".clone()
+        assert std.sys.Fs.exists(marker)?
+        let pid = wra_text("${log}.pid")
+        assert !pid.is_empty()
+        assert !wra_proc_alive(pid)
+        assert wra_count(fixture.path.clone(), "assessment_sessions")? == 1u64
+        assert wra_count(fixture.path.clone(), "assessment_advisories")? == 0u64
+        assert wra_text_cell(fixture.path.clone(), "SELECT state FROM assessment_attempts WHERE session=(SELECT id FROM assessment_sessions WHERE parent='${claim.notice}')")? == .Some("cancelled".clone())
+        assert wra_text_cell(fixture.path.clone(), "SELECT state FROM worker_recovery_notices WHERE notice_id='${claim.notice}'")? == .Some("dispatching".clone())
+        assert wra_text_cell(fixture.path.clone(), "SELECT advice_json FROM worker_recovery_notices WHERE notice_id='${claim.notice}'")? == .None
+    }
+}

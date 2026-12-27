@@ -1,0 +1,839 @@
+namespace host_blood.toolkits.codemode
+
+// Focused assessment recovery tests over the real assessment and workspace
+// recovery tables. Production owner registration and native launch stay with
+// the Host integration.
+
+priv const ART_SESSION: str = "11111111-1111-4111-8111-111111111111"
+priv const ART_PARENT: str = "22222222-2222-4222-8222-222222222222"
+priv const ART_ATTEMPT: str = "33333333-3333-4333-8333-333333333333"
+priv const ART_OTHER_ATTEMPT: str = "44444444-4444-4444-8444-444444444444"
+priv const ART_REQUEST_A: str = "55555555-5555-4555-8555-555555555555"
+priv const ART_REQUEST_B: str = "66666666-6666-4666-8666-666666666666"
+priv const ART_REQUEST_C: str = "77777777-7777-4777-8777-777777777777"
+priv const ART_REQUEST_D: str = "88888888-8888-4888-8888-888888888888"
+priv const ART_REQUEST_E: str = "99999999-9999-4999-8999-999999999999"
+priv const ART_REQUEST_F: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const ART_SELECTION: str =
+    "{\"configuration\":{\"agent_id\":\"pi\",\"model\":\"fixture-model\",\"options\":{}},\"profile_id\":null}"
+priv const ART_WITNESS: str =
+    "{\"runtime\":\"pi:assessment:v1:test\",\"salt\":\"salt\",\"profile\":\"profile\"}"
+priv const ART_WITNESS_CHANGED: str =
+    "{\"runtime\":\"pi:assessment:v1:changed\",\"salt\":\"salt-2\",\"profile\":\"profile-2\"}"
+
+priv const ART_SCHEMA: str = """
+CREATE TABLE assessment_sessions (
+    id TEXT PRIMARY KEY, parent TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL CHECK(kind IN ('worker','merge')), mission TEXT NOT NULL,
+    seal TEXT NOT NULL, selection TEXT NOT NULL CHECK(json_valid(selection)), cwd_identity TEXT NOT NULL,
+    active TEXT NOT NULL UNIQUE
+) STRICT;
+CREATE TABLE assessment_attempts (
+    id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES assessment_sessions(id),
+    previous TEXT UNIQUE REFERENCES assessment_attempts(id),
+    state TEXT NOT NULL CHECK(state IN ('reserved','running','interrupted','unknown','closed','cancelled','completed')),
+    witness TEXT CHECK(witness IS NULL OR json_valid(witness)), partial TEXT NOT NULL DEFAULT '',
+    submission TEXT CHECK(submission IS NULL OR json_valid(submission)),
+    checkpoint TEXT, position TEXT, continuity TEXT
+) STRICT;
+CREATE TABLE workspace_recovery_requests (
+    request_id TEXT PRIMARY KEY, targets TEXT NOT NULL
+) STRICT;
+CREATE TABLE workspace_recovery_results (
+    request_id TEXT NOT NULL REFERENCES workspace_recovery_requests(request_id),
+    mission_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK(outcome IN ('resumed','stale','blocked')), reason TEXT,
+    PRIMARY KEY(request_id,mission_id)
+) STRICT;
+CREATE TABLE codemode_runs (
+    script_id TEXT PRIMARY KEY, scope TEXT NOT NULL, turn_id TEXT NOT NULL
+) STRICT;
+CREATE TABLE conversation_tool_calls (
+    scope TEXT NOT NULL, turn_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+    PRIMARY KEY(scope,turn_id,ordinal)
+) STRICT;
+CREATE TABLE codemode_pending_approvals (
+    approval_id TEXT PRIMARY KEY, scope TEXT NOT NULL, turn_id TEXT NOT NULL
+) STRICT;
+CREATE TABLE valid_assessment_parents(parent TEXT PRIMARY KEY);
+INSERT INTO valid_assessment_parents VALUES ('${ART_PARENT}');
+"""
+
+priv layer ArFixtureOwner: AssessmentSubmissionOwner needs { std.sys.Fs } {
+    fn current(mut tx: bsqlite.Database, binding: AssessmentBinding) -> bool fails {
+        AssessmentSubmissionError,
+    } {
+        let rows = tx.query_params(
+            "SELECT 1 FROM valid_assessment_parents WHERE parent=?1",
+            [bsqlite.OwnedVal.text(binding.parent_id)],
+        ) catch { _ => fail .Unavailable }
+        !rows.is_empty()
+    }
+}
+
+priv layer ArAcceptVerifier: AssessmentRecoveryVerifier {
+    fn verify(candidate: AssessmentRecoveryCandidate) -> Option<AssessmentWitnessProof> {
+        let .Some(witness) = candidate.witness_json.clone() else { return .None }
+        .Some(AssessmentWitnessProof {
+            witness_json: witness,
+            selection_json: candidate.selection_json.clone(),
+        })
+    }
+}
+
+priv layer ArRejectVerifier: AssessmentRecoveryVerifier {
+    fn verify(_candidate: AssessmentRecoveryCandidate) -> Option<AssessmentWitnessProof> {
+        .None
+    }
+}
+
+priv layer ArMismatchVerifier: AssessmentRecoveryVerifier {
+    fn verify(candidate: AssessmentRecoveryCandidate) -> Option<AssessmentWitnessProof> {
+        let .Some(_witness) = candidate.witness_json.clone() else { return .None }
+        .Some(AssessmentWitnessProof {
+            witness_json: ART_WITNESS_CHANGED.clone(),
+            selection_json: candidate.selection_json.clone(),
+        })
+    }
+}
+
+priv layer ArMutatingVerifier(path: str, sql: str): AssessmentRecoveryVerifier needs {
+    std.sys.Fs,
+} {
+    fn verify(candidate: AssessmentRecoveryCandidate) -> Option<AssessmentWitnessProof> {
+        let db = bsqlite.Database.open_rw(path.clone()) catch { _ => return .None }
+        defer bsqlite.Database.close(move db)
+        match try { db.exec(sql.clone())? } {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        let .Some(witness) = candidate.witness_json.clone() else { return .None }
+        .Some(AssessmentWitnessProof {
+            witness_json: witness,
+            selection_json: candidate.selection_json.clone(),
+        })
+    }
+}
+
+priv fn ar_t_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn ar_t_exec_params(
+    path: str, sql: str, params: [bsqlite.OwnedVal],
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn ar_t_rows(
+    path: str, sql: str, params: [bsqlite.OwnedVal],
+) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    db.query_params(sql, params)?
+}
+
+priv fn ar_t_text(
+    path: str, sql: str, params: [bsqlite.OwnedVal],
+) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = ar_t_rows(path, sql, params)?
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
+    if cell.is_null() { return .None }
+    let .Some(text) = cell.as_str() else { return .None }
+    .Some(text.clone())
+}
+
+priv fn ar_t_int(
+    path: str, sql: str, params: [bsqlite.OwnedVal],
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = ar_t_rows(path, sql, params)?
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return -999999i64 }
+    cell.as_i64() ?? -999999i64
+}
+
+priv fn ar_t_schema(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    ar_t_exec(path, ART_SCHEMA)?
+}
+
+priv fn ar_t_insert_session(
+    path: str, session: str, parent: str, kind: str, active: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    ar_t_exec_params(
+        path,
+        "INSERT INTO assessment_sessions(id,parent,kind,mission,seal,selection,cwd_identity,active)
+         VALUES(?1,?2,?3,'mission-1','seal',?4,'1:1',?5)",
+        [
+            bsqlite.OwnedVal.text(session),
+            bsqlite.OwnedVal.text(parent),
+            bsqlite.OwnedVal.text(kind),
+            bsqlite.OwnedVal.text(ART_SELECTION.clone()),
+            bsqlite.OwnedVal.text(active),
+        ],
+    )?
+}
+
+priv fn ar_t_insert_attempt(
+    path: str,
+    attempt: str,
+    session: str,
+    previous: Option<str>,
+    state: str,
+    witness: Option<str>,
+    partial: str,
+    submission: Option<str>,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let previous_bind = match previous.clone() {
+        .Some(text) => bsqlite.OwnedVal.text(text),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let witness_bind = match witness.clone() {
+        .Some(text) => bsqlite.OwnedVal.text(text),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let submission_bind = match submission.clone() {
+        .Some(text) => bsqlite.OwnedVal.text(text),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    ar_t_exec_params(
+        path,
+        "INSERT INTO assessment_attempts(id,session,previous,state,witness,partial,submission)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        [
+            bsqlite.OwnedVal.text(attempt),
+            bsqlite.OwnedVal.text(session),
+            previous_bind,
+            bsqlite.OwnedVal.text(state),
+            witness_bind,
+            bsqlite.OwnedVal.text(partial),
+            submission_bind,
+        ],
+    )?
+}
+
+priv fn ar_t_seed_default(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    ar_t_schema(path.clone())?
+    ar_t_insert_session(
+        path.clone(), ART_SESSION.clone(), ART_PARENT.clone(), "worker".clone(), ART_ATTEMPT.clone(),
+    )?
+    ar_t_insert_attempt(
+        path,
+        ART_ATTEMPT.clone(),
+        ART_SESSION.clone(),
+        .None,
+        "interrupted".clone(),
+        .Some(ART_WITNESS.clone()),
+        "".clone(),
+        .None,
+    )?
+}
+
+priv fn ar_t_insert_request(
+    path: str, request_id: str, attempt_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let targets = "[{\"scope\":\"assessment\",\"mission_id\":\"${ART_SESSION}\",\"attempt_id\":\"${attempt_id}\"}]"
+    ar_t_exec_params(
+        path,
+        "INSERT INTO workspace_recovery_requests(request_id,targets) VALUES(?1,?2)",
+        [
+            bsqlite.OwnedVal.text(request_id),
+            bsqlite.OwnedVal.text(targets),
+        ],
+    )?
+}
+
+priv fn ar_t_request(request_id: str, attempt_id: str) -> AssessmentRecoveryRequest {
+    AssessmentRecoveryRequest {
+        request_id: request_id.clone(),
+        mission_id: ART_SESSION.clone(),
+        attempt_id: attempt_id.clone(),
+    }
+}
+
+priv fn ar_t_count_attempts(path: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    ar_t_int(
+        path,
+        "SELECT count(*) FROM assessment_attempts",
+        [],
+    )?
+}
+
+priv fn ar_t_count_results(path: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    ar_t_int(
+        path,
+        "SELECT count(*) FROM workspace_recovery_results",
+        [],
+    )?
+}
+
+priv fn ar_t_receipt_outcome(
+    path: str, request_id: str,
+) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ar_t_text(
+        path,
+        "SELECT outcome FROM workspace_recovery_results WHERE request_id=?1 AND mission_id=?2",
+        [
+            bsqlite.OwnedVal.text(request_id),
+            bsqlite.OwnedVal.text(ART_SESSION.clone()),
+        ],
+    )?
+}
+
+priv fn ar_t_receipt_reason(
+    path: str, request_id: str,
+) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ar_t_text(
+        path,
+        "SELECT reason FROM workspace_recovery_results WHERE request_id=?1 AND mission_id=?2",
+        [
+            bsqlite.OwnedVal.text(request_id),
+            bsqlite.OwnedVal.text(ART_SESSION.clone()),
+        ],
+    )?
+}
+
+test "assessment recovery classifies candidates with exact reason precedence" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live,
+        ArFixtureOwner, ArAcceptVerifier,
+    } {
+        let temp = std.test.TempDir.with_prefix("assessment-recovery-list")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("host.sqlite3")?
+        ar_t_seed_default(path.clone())?
+
+        assert assessment_recovery_state_visible("interrupted".clone())
+        assert assessment_recovery_state_visible("unknown".clone())
+        assert !assessment_recovery_state_visible("running".clone())
+        assert !assessment_recovery_state_visible("reserved".clone())
+
+        let .Some(observed) = observe_assessment_recovery_candidate(
+            path.clone(), ART_SESSION.clone(),
+        )? else { assert false; return }
+        assert observed.session_id == ART_SESSION
+        assert observed.parent_id == ART_PARENT
+        assert observed.mission_id == "mission-1"
+        assert observed.kind == "worker"
+        assert observed.seal == "seal"
+        assert observed.selection_json == ART_SELECTION
+        assert observed.cwd_identity == "1:1"
+        assert observed.attempt_id == ART_ATTEMPT
+        assert observed.state == "interrupted"
+        assert !observed.successor
+        assert observed.witness_json == .Some(ART_WITNESS.clone())
+
+        let listed = list_assessment_recovery_candidates(path.clone())?
+        assert listed.len() == 1u64
+        assert listed[0u64].attempt_id == ART_ATTEMPT
+        let rows = list_assessment_workspace_recovery(path.clone())?
+        assert rows.len() == 1u64
+        assert rows[0u64].scope == "assessment"
+        assert rows[0u64].mission_id == ART_SESSION
+        assert rows[0u64].attempt_id == ART_ATTEMPT
+        assert rows[0u64].title == "Worker recovery assessment"
+        assert rows[0u64].state == "resumable"
+        assert rows[0u64].reason is .None
+
+        // Stale parent authority blocks before effects and witness checks.
+        ar_t_exec(path.clone(), "DELETE FROM valid_assessment_parents")?
+        let stale_owner = list_assessment_workspace_recovery(path.clone())?
+        assert stale_owner.len() == 1u64
+        assert stale_owner[0u64].state == "blocked"
+        assert stale_owner[0u64].reason == .Some(
+            "The assessment's original parent, approval, evidence or selected runtime is no longer current.".clone(),
+        )
+        ar_t_exec(
+            path.clone(),
+            "INSERT INTO valid_assessment_parents VALUES ('${ART_PARENT}')",
+        )?
+
+        // Any durable effect is blocked as an unknown outcome.
+        ar_t_exec(
+            path.clone(),
+            "INSERT INTO codemode_runs VALUES ('run-1','specify','${ART_ATTEMPT}')",
+        )?
+        let effect = list_assessment_workspace_recovery(path.clone())?
+        assert effect[0u64].state == "blocked"
+        assert effect[0u64].reason == .Some(
+            "The assessment prompt or a tool may have run. Its partial answer is not a submission.".clone(),
+        )
+        ar_t_exec(path.clone(), "DELETE FROM codemode_runs")?
+
+        ar_t_exec(
+            path.clone(),
+            "UPDATE assessment_attempts SET witness=NULL WHERE id='${ART_ATTEMPT}'",
+        )?
+        let no_witness = list_assessment_workspace_recovery(path.clone())?
+        assert no_witness[0u64].state == "blocked"
+        assert no_witness[0u64].reason == .Some(
+            "The assessment prompt or a tool may have run. Its partial answer is not a submission.".clone(),
+        )
+        ar_t_exec(
+            path.clone(),
+            "UPDATE assessment_attempts SET witness='${ART_WITNESS}' WHERE id='${ART_ATTEMPT}'",
+        )?
+
+        ar_t_exec(
+            path.clone(),
+            "UPDATE assessment_attempts SET state='unknown' WHERE id='${ART_ATTEMPT}'",
+        )?
+        let unknown = list_assessment_workspace_recovery(path.clone())?
+        assert unknown[0u64].state == "blocked"
+        assert unknown[0u64].reason == .Some(
+            "The assessment prompt or a tool may have run. Its partial answer is not a submission.".clone(),
+        )
+
+        // A successor attempt that already interrupted cannot be replaced again.
+        ar_t_exec(
+            path.clone(),
+            "UPDATE assessment_attempts SET state='interrupted' WHERE id='${ART_ATTEMPT}'",
+        )?
+        ar_t_insert_attempt(
+            path.clone(),
+            ART_OTHER_ATTEMPT.clone(),
+            ART_SESSION.clone(),
+            .None,
+            "interrupted".clone(),
+            .Some(ART_WITNESS.clone()),
+            "".clone(),
+            .None,
+        )?
+        ar_t_exec(
+            path.clone(),
+            "UPDATE assessment_attempts SET previous='${ART_OTHER_ATTEMPT}' WHERE id='${ART_ATTEMPT}'",
+        )?
+        let successor_used = list_assessment_workspace_recovery(path.clone())?
+        assert successor_used[0u64].state == "blocked"
+        assert successor_used[0u64].reason == .Some(
+            "The one explicitly authorized replacement has already run.".clone(),
+        )
+    }
+}
+
+test "assessment recovery reserves one successor and replays the durable receipt" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
+        ArFixtureOwner, ArAcceptVerifier,
+    } {
+        let temp = std.test.TempDir.with_prefix("assessment-recovery-resume")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("host.sqlite3")?
+        ar_t_seed_default(path.clone())?
+        ar_t_insert_request(path.clone(), ART_REQUEST_A.clone(), ART_ATTEMPT.clone())?
+
+        let first = resume_assessment_recovery(
+            path.clone(), ar_t_request(ART_REQUEST_A.clone(), ART_ATTEMPT.clone()),
+        ) catch { _ => assert false }
+        assert first.receipt.scope == "assessment"
+        assert first.receipt.mission_id == ART_SESSION
+        assert first.receipt.attempt_id == ART_ATTEMPT
+        assert first.receipt.outcome == "resumed"
+        assert first.receipt.reason is .None
+        let .Some(launch) = first.launch.clone() else { assert false; return }
+        let next_id = launch.candidate.attempt_id.clone()
+        assert next_id != ART_ATTEMPT
+        assert next_id.len() == 36u64
+        assert launch.prior_attempt_id == ART_ATTEMPT
+        assert launch.candidate.session_id == ART_SESSION
+        assert launch.candidate.parent_id == ART_PARENT
+        assert launch.candidate.mission_id == "mission-1"
+        assert launch.candidate.kind == "worker"
+        assert launch.candidate.seal == "seal"
+        assert launch.candidate.selection_json == ART_SELECTION
+        assert launch.candidate.cwd_identity == "1:1"
+        assert launch.candidate.state == "reserved"
+        assert launch.candidate.successor
+        assert launch.candidate.witness_json == .Some(ART_WITNESS.clone())
+        assert launch.proof.witness_json == ART_WITNESS
+        assert launch.proof.selection_json == ART_SELECTION
+
+        assert ar_t_text(
+            path.clone(),
+            "SELECT active FROM assessment_sessions WHERE id='${ART_SESSION}'",
+            [],
+        )? == .Some(next_id.clone())
+        assert ar_t_text(
+            path.clone(),
+            "SELECT previous FROM assessment_attempts WHERE id=?",
+            [bsqlite.OwnedVal.text(next_id.clone())],
+        )? == .Some(ART_ATTEMPT.clone())
+        assert ar_t_text(
+            path.clone(),
+            "SELECT state FROM assessment_attempts WHERE id=?",
+            [bsqlite.OwnedVal.text(next_id.clone())],
+        )? == .Some("reserved".clone())
+        assert ar_t_text(
+            path.clone(),
+            "SELECT witness FROM assessment_attempts WHERE id=?",
+            [bsqlite.OwnedVal.text(next_id.clone())],
+        )? == .Some(ART_WITNESS.clone())
+        assert ar_t_text(
+            path.clone(),
+            "SELECT state FROM assessment_attempts WHERE id='${ART_ATTEMPT}'",
+            [],
+        )? == .Some("interrupted".clone())
+        assert ar_t_count_attempts(path.clone())? == 2i64
+        assert ar_t_receipt_outcome(path.clone(), ART_REQUEST_A.clone())? == .Some("resumed".clone())
+        assert ar_t_receipt_reason(path.clone(), ART_REQUEST_A.clone())? is .None
+        assert ar_t_count_results(path.clone())? == 1i64
+
+        // Replaying the same request returns the stored receipt without launching.
+        let replay = resume_assessment_recovery(
+            path.clone(), ar_t_request(ART_REQUEST_A.clone(), ART_ATTEMPT.clone()),
+        ) catch { _ => assert false }
+        assert replay.receipt.outcome == "resumed"
+        assert replay.receipt.attempt_id == ART_ATTEMPT
+        assert replay.receipt.reason is .None
+        assert replay.launch is .None
+        assert ar_t_count_attempts(path.clone())? == 2i64
+        assert ar_t_count_results(path.clone())? == 1i64
+    }
+}
+
+test "assessment recovery rolls back a reserved successor when the receipt fails" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
+        ArFixtureOwner, ArAcceptVerifier,
+    } {
+        let temp = std.test.TempDir.with_prefix("assessment-recovery-atomic")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("host.sqlite3")?
+        ar_t_seed_default(path.clone())?
+        ar_t_insert_request(path.clone(), ART_REQUEST_A.clone(), ART_ATTEMPT.clone())?
+        ar_t_exec(
+            path.clone(),
+            "CREATE TRIGGER ar_reject_receipt BEFORE INSERT ON workspace_recovery_results
+             WHEN NEW.request_id='${ART_REQUEST_A}' BEGIN SELECT RAISE(ABORT,'forced'); END",
+        )?
+
+        let failed = try {
+            let _ = resume_assessment_recovery(
+                path.clone(), ar_t_request(ART_REQUEST_A.clone(), ART_ATTEMPT.clone()),
+            )?
+            false
+        } catch { _ => true }
+        assert failed
+        assert ar_t_count_attempts(path.clone())? == 1i64
+        assert ar_t_text(
+            path.clone(),
+            "SELECT active FROM assessment_sessions WHERE id='${ART_SESSION}'",
+            [],
+        )? == .Some(ART_ATTEMPT.clone())
+        assert ar_t_count_results(path.clone())? == 0i64
+    }
+}
+
+test "assessment recovery fences one successor and marks superseded attempts stale" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
+        ArFixtureOwner, ArAcceptVerifier,
+    } {
+        let temp = std.test.TempDir.with_prefix("assessment-recovery-fence")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("host.sqlite3")?
+        ar_t_seed_default(path.clone())?
+        ar_t_insert_request(path.clone(), ART_REQUEST_A.clone(), ART_ATTEMPT.clone())?
+        ar_t_insert_request(path.clone(), ART_REQUEST_B.clone(), ART_ATTEMPT.clone())?
+
+        let first = resume_assessment_recovery(
+            path.clone(), ar_t_request(ART_REQUEST_A.clone(), ART_ATTEMPT.clone()),
+        ) catch { _ => assert false }
+        assert first.receipt.outcome == "resumed"
+        let .Some(launch) = first.launch.clone() else { assert false; return }
+        let next_id = launch.candidate.attempt_id.clone()
+
+        // A second request for the same old attempt loses the race and stores stale.
+        let second = resume_assessment_recovery(
+            path.clone(), ar_t_request(ART_REQUEST_B.clone(), ART_ATTEMPT.clone()),
+        ) catch { _ => assert false }
+        assert second.receipt.outcome == "stale"
+        assert second.receipt.attempt_id == ART_ATTEMPT
+        assert second.receipt.reason == .Some(
+            "This is not the current interrupted assessment attempt.".clone(),
+        )
+        assert second.launch is .None
+        assert ar_t_receipt_outcome(path.clone(), ART_REQUEST_B.clone())? == .Some("stale".clone())
+        assert ar_t_count_attempts(path.clone())? == 2i64
+
+        // Replaying the losing request returns its stored stale receipt.
+        let replay = resume_assessment_recovery(
+            path.clone(), ar_t_request(ART_REQUEST_B.clone(), ART_ATTEMPT.clone()),
+        ) catch { _ => assert false }
+        assert replay.receipt.outcome == "stale"
+        assert replay.launch is .None
+        assert ar_t_count_attempts(path.clone())? == 2i64
+        assert ar_t_count_results(path.clone())? == 2i64
+
+        // A target that is not the exact active attempt is stale.
+        ar_t_insert_request(path.clone(), ART_REQUEST_C.clone(), ART_OTHER_ATTEMPT.clone())?
+        let not_active = resume_assessment_recovery(
+            path.clone(), ar_t_request(ART_REQUEST_C.clone(), ART_OTHER_ATTEMPT.clone()),
+        ) catch { _ => assert false }
+        assert not_active.receipt.outcome == "stale"
+        assert not_active.receipt.attempt_id == ART_OTHER_ATTEMPT
+        assert not_active.launch is .None
+        assert ar_t_count_attempts(path.clone())? == 2i64
+
+        // Once the successor itself is interrupted, the one-successor fence blocks it.
+        ar_t_exec_params(
+            path.clone(),
+            "UPDATE assessment_attempts SET state='interrupted' WHERE id=?",
+            [bsqlite.OwnedVal.text(next_id.clone())],
+        )?
+        ar_t_insert_request(path.clone(), ART_REQUEST_D.clone(), next_id.clone())?
+        let exhausted = resume_assessment_recovery(
+            path.clone(), ar_t_request(ART_REQUEST_D.clone(), next_id.clone()),
+        ) catch { _ => assert false }
+        assert exhausted.receipt.outcome == "blocked"
+        assert exhausted.receipt.attempt_id == next_id
+        assert exhausted.receipt.reason == .Some(
+            "The one explicitly authorized replacement has already run.".clone(),
+        )
+        assert exhausted.launch is .None
+        assert ar_t_count_attempts(path.clone())? == 2i64
+    }
+}
+
+test "assessment recovery refuses effects and unknown attempts without launching" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
+        ArFixtureOwner, ArAcceptVerifier,
+    } {
+        let temp = std.test.TempDir.with_prefix("assessment-recovery-effects")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("host.sqlite3")?
+        ar_t_seed_default(path.clone())?
+        let unknown_reason = "The assessment prompt or a tool may have run. Its partial answer is not a submission."
+
+        ar_t_insert_request(path.clone(), ART_REQUEST_A.clone(), ART_ATTEMPT.clone())?
+        ar_t_exec(
+            path.clone(),
+            "INSERT INTO codemode_runs VALUES ('run-1','specify','${ART_ATTEMPT}')",
+        )?
+        let run_blocked = resume_assessment_recovery(
+            path.clone(), ar_t_request(ART_REQUEST_A.clone(), ART_ATTEMPT.clone()),
+        ) catch { _ => assert false }
+        assert run_blocked.receipt.outcome == "blocked"
+        assert run_blocked.receipt.reason == .Some(unknown_reason.clone())
+        assert run_blocked.launch is .None
+        assert ar_t_count_attempts(path.clone())? == 1i64
+        // Removing the effect does not override the stored refusal.
+        ar_t_exec(path.clone(), "DELETE FROM codemode_runs")?
+        let replay = resume_assessment_recovery(
+            path.clone(), ar_t_request(ART_REQUEST_A.clone(), ART_ATTEMPT.clone()),
+        ) catch { _ => assert false }
+        assert replay.receipt.outcome == "blocked"
+        assert replay.launch is .None
+        assert ar_t_count_attempts(path.clone())? == 1i64
+
+        ar_t_insert_request(path.clone(), ART_REQUEST_B.clone(), ART_ATTEMPT.clone())?
+        ar_t_exec(
+            path.clone(),
+            "INSERT INTO conversation_tool_calls VALUES ('specify','${ART_ATTEMPT}',1)",
+        )?
+        let tool_blocked = resume_assessment_recovery(
+            path.clone(), ar_t_request(ART_REQUEST_B.clone(), ART_ATTEMPT.clone()),
+        ) catch { _ => assert false }
+        assert tool_blocked.receipt.outcome == "blocked"
+        assert tool_blocked.receipt.reason == .Some(unknown_reason.clone())
+        assert tool_blocked.launch is .None
+        ar_t_exec(path.clone(), "DELETE FROM conversation_tool_calls")?
+
+        ar_t_insert_request(path.clone(), ART_REQUEST_C.clone(), ART_ATTEMPT.clone())?
+        ar_t_exec(
+            path.clone(),
+            "INSERT INTO codemode_pending_approvals VALUES ('approval-1','specify','${ART_ATTEMPT}')",
+        )?
+        let approval_blocked = resume_assessment_recovery(
+            path.clone(), ar_t_request(ART_REQUEST_C.clone(), ART_ATTEMPT.clone()),
+        ) catch { _ => assert false }
+        assert approval_blocked.receipt.outcome == "blocked"
+        assert approval_blocked.receipt.reason == .Some(unknown_reason.clone())
+        assert approval_blocked.launch is .None
+        ar_t_exec(path.clone(), "DELETE FROM codemode_pending_approvals")?
+
+        ar_t_insert_request(path.clone(), ART_REQUEST_D.clone(), ART_ATTEMPT.clone())?
+        ar_t_exec(
+            path.clone(),
+            "UPDATE assessment_attempts SET partial='partial' WHERE id='${ART_ATTEMPT}'",
+        )?
+        let partial_blocked = resume_assessment_recovery(
+            path.clone(), ar_t_request(ART_REQUEST_D.clone(), ART_ATTEMPT.clone()),
+        ) catch { _ => assert false }
+        assert partial_blocked.receipt.outcome == "blocked"
+        assert partial_blocked.receipt.reason == .Some(unknown_reason.clone())
+        ar_t_exec(
+            path.clone(),
+            "UPDATE assessment_attempts SET partial='' WHERE id='${ART_ATTEMPT}'",
+        )?
+
+        ar_t_insert_request(path.clone(), ART_REQUEST_E.clone(), ART_ATTEMPT.clone())?
+        ar_t_exec(
+            path.clone(),
+            "UPDATE assessment_attempts SET submission='{}' WHERE id='${ART_ATTEMPT}'",
+        )?
+        let submission_blocked = resume_assessment_recovery(
+            path.clone(), ar_t_request(ART_REQUEST_E.clone(), ART_ATTEMPT.clone()),
+        ) catch { _ => assert false }
+        assert submission_blocked.receipt.outcome == "blocked"
+        assert submission_blocked.receipt.reason == .Some(unknown_reason.clone())
+        assert ar_t_count_attempts(path.clone())? == 1i64
+        assert !assessment_recovery_no_effects(path.clone(), ART_ATTEMPT.clone())?
+        ar_t_exec(
+            path.clone(),
+            "UPDATE assessment_attempts SET submission=NULL WHERE id='${ART_ATTEMPT}'",
+        )?
+
+        // With owner, witness and effects clear, a fresh request resumes once.
+        assert assessment_recovery_no_effects(path.clone(), ART_ATTEMPT.clone())?
+        ar_t_insert_request(path.clone(), ART_REQUEST_F.clone(), ART_ATTEMPT.clone())?
+        let resumed = resume_assessment_recovery(
+            path.clone(), ar_t_request(ART_REQUEST_F.clone(), ART_ATTEMPT.clone()),
+        ) catch { _ => assert false }
+        assert resumed.receipt.outcome == "resumed"
+        assert resumed.launch.is_some()
+        assert ar_t_count_attempts(path.clone())? == 2i64
+        assert ar_t_count_results(path.clone())? == 6i64
+    }
+}
+
+test "assessment recovery refuses stale owner and unverified witness proof" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
+        ArFixtureOwner, ArRejectVerifier,
+    } {
+        let temp = std.test.TempDir.with_prefix("assessment-recovery-proof")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("host.sqlite3")?
+        ar_t_seed_default(path.clone())?
+        ar_t_insert_request(path.clone(), ART_REQUEST_A.clone(), ART_ATTEMPT.clone())?
+        let rejected = resume_assessment_recovery(
+            path.clone(), ar_t_request(ART_REQUEST_A.clone(), ART_ATTEMPT.clone()),
+        ) catch { _ => assert false }
+        assert rejected.receipt.outcome == "blocked"
+        assert rejected.receipt.reason == .Some(
+            "The original Pi process, private directory, profile or pinned model cannot be verified.".clone(),
+        )
+        assert rejected.launch is .None
+        assert ar_t_count_attempts(path.clone())? == 1i64
+        assert ar_t_count_results(path.clone())? == 1i64
+    }
+
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
+        ArFixtureOwner, ArMismatchVerifier,
+    } {
+        let temp = std.test.TempDir.with_prefix("assessment-recovery-mismatch")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("host.sqlite3")?
+        ar_t_seed_default(path.clone())?
+        ar_t_insert_request(path.clone(), ART_REQUEST_A.clone(), ART_ATTEMPT.clone())?
+        let mismatch = resume_assessment_recovery(
+            path.clone(), ar_t_request(ART_REQUEST_A.clone(), ART_ATTEMPT.clone()),
+        ) catch { _ => assert false }
+        assert mismatch.receipt.outcome == "blocked"
+        assert mismatch.receipt.reason == .Some(
+            "The original Pi process, private directory, profile or pinned model cannot be verified.".clone(),
+        )
+        assert mismatch.launch is .None
+        assert ar_t_count_attempts(path.clone())? == 1i64
+    }
+
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
+        ArFixtureOwner, ArAcceptVerifier,
+    } {
+        let temp = std.test.TempDir.with_prefix("assessment-recovery-owner")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("host.sqlite3")?
+        ar_t_seed_default(path.clone())?
+        ar_t_insert_request(path.clone(), ART_REQUEST_A.clone(), ART_ATTEMPT.clone())?
+        ar_t_exec(path.clone(), "DELETE FROM valid_assessment_parents")?
+        let stale = resume_assessment_recovery(
+            path.clone(), ar_t_request(ART_REQUEST_A.clone(), ART_ATTEMPT.clone()),
+        ) catch { _ => assert false }
+        assert stale.receipt.outcome == "blocked"
+        assert stale.receipt.reason == .Some(
+            "The assessment's original parent, approval, evidence or selected runtime is no longer current.".clone(),
+        )
+        assert stale.launch is .None
+        assert ar_t_count_attempts(path.clone())? == 1i64
+    }
+}
+
+test "assessment recovery rechecks identity, effects and witness against races" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
+        ArFixtureOwner, ArAcceptVerifier,
+    } {
+        let temp = std.test.TempDir.with_prefix("assessment-recovery-race")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("host.sqlite3")?
+        ar_t_seed_default(path.clone())?
+        ar_t_insert_request(path.clone(), ART_REQUEST_A.clone(), ART_ATTEMPT.clone())?
+        let witness_sql = "UPDATE assessment_attempts SET witness='${ART_WITNESS_CHANGED}' WHERE id='${ART_ATTEMPT}'"
+        provide { ArMutatingVerifier(path.clone(), witness_sql) } {
+            let changed = resume_assessment_recovery(
+                path.clone(), ar_t_request(ART_REQUEST_A.clone(), ART_ATTEMPT.clone()),
+            ) catch { _ => assert false }
+            assert changed.receipt.outcome == "blocked"
+            assert changed.receipt.reason == .Some(
+                "The original Pi process, private directory, profile or pinned model cannot be verified.".clone(),
+            )
+            assert changed.launch is .None
+            assert ar_t_count_attempts(path.clone())? == 1i64
+            assert ar_t_text(
+                path.clone(),
+                "SELECT active FROM assessment_sessions WHERE id='${ART_SESSION}'",
+                [],
+            )? == .Some(ART_ATTEMPT.clone())
+        }
+    }
+}
+
+test "assessment recovery validates request membership and shape" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
+        ArFixtureOwner, ArAcceptVerifier,
+    } {
+        let temp = std.test.TempDir.with_prefix("assessment-recovery-member")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("host.sqlite3")?
+        ar_t_seed_default(path.clone())?
+
+        let missing = try {
+            let _ = resume_assessment_recovery(
+                path.clone(), ar_t_request(ART_REQUEST_A.clone(), ART_ATTEMPT.clone()),
+            )?
+            false
+        } catch { AssessmentRecoveryError.InvalidRequest => true, _ => false }
+        assert missing
+        assert ar_t_count_attempts(path.clone())? == 1i64
+
+        ar_t_insert_request(path.clone(), ART_REQUEST_B.clone(), ART_OTHER_ATTEMPT.clone())?
+        let wrong_target = try {
+            let _ = resume_assessment_recovery(
+                path.clone(), ar_t_request(ART_REQUEST_B.clone(), ART_ATTEMPT.clone()),
+            )?
+            false
+        } catch { AssessmentRecoveryError.InvalidRequest => true, _ => false }
+        assert wrong_target
+
+        let malformed = try {
+            let _ = resume_assessment_recovery(
+                path.clone(),
+                AssessmentRecoveryRequest {
+                    request_id: "not-a-uuid".clone(),
+                    mission_id: ART_SESSION.clone(),
+                    attempt_id: ART_ATTEMPT.clone(),
+                },
+            )?
+            false
+        } catch { AssessmentRecoveryError.InvalidRequest => true, _ => false }
+        assert malformed
+        assert ar_t_count_results(path.clone())? == 0i64
+    }
+}

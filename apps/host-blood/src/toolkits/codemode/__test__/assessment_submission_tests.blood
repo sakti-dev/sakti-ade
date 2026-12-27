@@ -1,0 +1,86 @@
+namespace host_blood.toolkits.codemode
+
+priv layer AssessmentFixtureOwner: AssessmentSubmissionOwner needs { std.sys.Fs } {
+    fn current(mut tx: bsqlite.Database, binding: AssessmentBinding) -> bool fails { AssessmentSubmissionError } {
+        let rows = tx.query_params(
+            "SELECT parent FROM valid_assessment_parents WHERE parent=?1",
+            [bsqlite.OwnedVal.text(binding.parent_id)],
+        ) ?? fail .Unavailable
+        !rows.is_empty()
+    }
+}
+
+priv fn assessment_fixture_sql(path: str, sql: str) needs {
+    std.sys.Fs,
+} fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn assessment_fixture_result(path: str) -> Option<str> needs {
+    std.sys.Fs,
+} fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT submission FROM assessment_attempts WHERE id='attempt'")?
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+test "assessment submission is scoped, validates before writing, and stores one result" {
+    provide { std.sys.Host, NoCancellation, AssessmentFixtureOwner } {
+        let dir = std.test.TempDir.with_prefix("assessment-submit")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("host.sqlite3")?
+        assessment_fixture_sql(path, """
+CREATE TABLE valid_assessment_parents(parent TEXT PRIMARY KEY);
+CREATE TABLE assessment_sessions(id TEXT PRIMARY KEY, active TEXT, parent TEXT, mission TEXT, kind TEXT, seal TEXT, selection TEXT);
+CREATE TABLE assessment_attempts(id TEXT PRIMARY KEY, session TEXT, state TEXT, submission TEXT);
+INSERT INTO assessment_sessions VALUES ('session','attempt','parent','mission','worker','seal','{}');
+INSERT INTO assessment_attempts VALUES ('attempt','session','running',NULL);
+""")?
+        let binding = AssessmentBinding {
+            kind: .Worker, session_id: "session".clone(), attempt_id: "attempt".clone(),
+            parent_id: "parent".clone(), mission_id: "mission".clone(),
+            seal: "seal".clone(), selection_json: "{}".clone(),
+        }
+        let scope = RunScope { mission_id: "session".clone(), attempt_id: "attempt".clone() }
+        let valid = ToolCall {
+            call_id: 1u64, name: binding.kind.tool_name(),
+            args_json: "{\"action\":\"ask_user\",\"reason\":\"Review test results\",\"suggested_direction\":null}".clone(),
+        }
+        provide { AssessmentResultDispatcher(path, binding) } {
+            assert !ToolDispatcher.invoke(scope, valid).ok
+            assert assessment_fixture_result(path)?.is_none()
+            assessment_fixture_sql(path, "INSERT INTO valid_assessment_parents VALUES ('parent')")?
+            let wrong_scope = RunScope { mission_id: "session".clone(), attempt_id: "retired".clone() }
+            assert !ToolDispatcher.invoke(wrong_scope, valid).ok
+            let wrong_tool = ToolCall { call_id: 2u64, name: "assessment.submit_merge_candidate".clone(), args_json: valid.args_json.clone() }
+            assert !ToolDispatcher.invoke(scope, wrong_tool).ok
+            let invalid_args = ToolCall { call_id: 3u64, name: valid.name.clone(), args_json: "{}".clone() }
+            assert !ToolDispatcher.invoke(scope, invalid_args).ok
+            assessment_fixture_sql(path, "UPDATE assessment_sessions SET active='replacement'")?
+            assert !ToolDispatcher.invoke(scope, valid).ok
+            assert assessment_fixture_result(path)?.is_none()
+            assessment_fixture_sql(path, "UPDATE assessment_sessions SET active='attempt'")?
+            let accepted = ToolDispatcher.invoke(scope, valid)
+            assert accepted.ok && accepted.result_json == "{\"submitted\":true}"
+            assert !ToolDispatcher.invoke(scope, valid).ok
+        }
+        assert assessment_fixture_result(path)? == .Some(valid.args_json.clone())
+    }
+}
+
+test "merge assessment submission accepts only a full lowercase object ID" {
+    let sha1: str = "0123456789abcdef0123456789abcdef01234567"
+    let sha256 = "${sha1}89abcdef0123456789abcdef"
+    assert valid_merge_assessment_submission("{\"candidate_commit\":\"$sha1\"}")
+    assert valid_merge_assessment_submission("{\"candidate_commit\":\"$sha256\"}")
+    assert !valid_merge_assessment_submission("{\"candidate_commit\":\"abcdef\"}")
+    assert !valid_merge_assessment_submission("{\"candidate_commit\":\"0123456789abcdef0123456789abcdef0123456F\"}")
+    assert !valid_merge_assessment_submission("{\"candidate_commit\":\"$sha1\",\"extra\":true}")
+    assert !valid_merge_assessment_submission("{\"candidate_commit\":null}")
+    assert !valid_merge_assessment_submission("[\"$sha1\"]")
+}

@@ -287,9 +287,15 @@ async fn standalone(library: Arc<Library>, root: Option<DataRoot>) -> Result<()>
         } else {
             0
         };
+    let stop_worker_recovery = unsafe {
+        library
+            .get::<unsafe extern "C" fn()>(b"sakti_iroh_stop_worker_recovery")
+            .ok()
+    };
     let modes = (0..worker_count)
         .map(|_| 2)
-        .chain(plan_db.as_ref().map(|_| 3));
+        .chain(plan_db.as_ref().map(|_| 3))
+        .chain((plan_db.is_some() && stop_worker_recovery.is_some()).then_some(5));
     let workers: Vec<_> = modes
         .map(|mode| {
             let library = Arc::clone(&library);
@@ -301,7 +307,8 @@ async fn standalone(library: Arc<Library>, root: Option<DataRoot>) -> Result<()>
                         failed.store(true, Ordering::Release);
                         return Err(error);
                     }
-                    std::thread::sleep(Duration::from_millis(150));
+                    let interval = if mode == 5 { 500 } else { 150 };
+                    std::thread::sleep(Duration::from_millis(interval));
                 }
                 Ok(())
             })
@@ -366,6 +373,9 @@ async fn standalone(library: Arc<Library>, root: Option<DataRoot>) -> Result<()>
         }
     };
     stop_plan.store(true, Ordering::Release);
+    if let Some(stop) = stop_worker_recovery {
+        with_blood_thread(&library, || unsafe { stop() })?;
+    }
     stop_subscriptions.send_replace(true);
     endpoint.close().await;
     connections.shutdown().await;
@@ -412,6 +422,7 @@ fn plan_tick(library: &Library, mode: u8) -> Result<()> {
                 (1, -20) => "Subagent recovery",
                 (3, _) => "Captain background scheduler",
                 (4, _) => "Captain background shutdown",
+                (5, _) => "Worker recovery dispatcher",
                 _ => "background dispatch",
             };
             anyhow::bail!("Blood Host {phase} failed (tick {mode}, status {status})");

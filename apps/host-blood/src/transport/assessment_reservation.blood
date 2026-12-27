@@ -1,0 +1,201 @@
+namespace host_blood
+
+/// The owner kind determines the isolated session directory.
+priv fn assessment_reservation_base(root: str, kind: host_blood.toolkits.codemode.AssessmentKind) -> str {
+    let name = match kind {
+        .Merge => "proposal-cwd",
+        .Worker => "leader-cwd",
+    }
+    std.path.join(root, name)
+}
+
+@derive(Copy, Eq)
+pub enum AssessmentReservationError {
+    Stale,
+    Unavailable,
+}
+
+/// Inputs for one Host-issued Assessment reservation. The owner assignment is
+/// loaded from persistent authority; no caller-supplied selection, instructions
+/// or prompt can replace it.
+pub struct AssessmentReservationRequest {
+    pub path: str,
+    pub root: str,
+    pub kind: host_blood.toolkits.codemode.AssessmentKind,
+    pub parent_id: str,
+}
+
+/// The durable reservation plus the exact owner-frozen provider inputs.
+pub struct AssessmentReservationBundle {
+    pub reservation: host_blood.toolkits.codemode.AssessmentReservation,
+    pub instructions: str,
+    pub prompt: str,
+}
+
+priv struct ArpAssignment {
+    pub mission: str,
+    pub selection_json: str,
+    pub seal: str,
+    pub instructions: str,
+    pub prompt: str,
+}
+
+/// Reserve one owner-issued Assessment session and its original attempt.
+/// Mirrors Rust `journal.rs::initial`: load the current live Worker or Merge
+/// assignment, derive its seal, allocate fresh Host IDs, create a private
+/// empty cwd under the matching canonical base, pin that directory identity
+/// and reserve through the owning submission contract. On failure only the
+/// newly created empty directory is removed.
+pub fn produce_assessment_reservation(
+    request: AssessmentReservationRequest,
+) -> AssessmentReservationBundle needs {
+    std.sys.Fs, std.sys.Random, std.os.Libc,
+} fails { AssessmentReservationError } {
+    let loaded = arp_load_assignment(
+        request.path.clone(), request.kind, request.parent_id.clone(),
+    )?
+    let .Some(assignment) = loaded else { fail .Stale }
+    let session_id = std.Uuid.text(std.Uuid.v4() ?? fail .Unavailable)
+    let attempt_id = std.Uuid.text(std.Uuid.v4() ?? fail .Unavailable)
+    let (cwd, identity) = arp_create_private_cwd(
+        request.root.clone(), request.kind, session_id.clone(),
+    )?
+    let binding = host_blood.toolkits.codemode.AssessmentBinding {
+        kind: request.kind,
+        session_id: session_id,
+        attempt_id: attempt_id,
+        parent_id: request.parent_id.clone(),
+        mission_id: assignment.mission.clone(),
+        seal: assignment.seal.clone(),
+        selection_json: assignment.selection_json.clone(),
+    }
+    let reserved = try {
+        match request.kind {
+            .Worker => provide { host_blood.workers.WorkerAssessmentSubmissionOwner } {
+                host_blood.toolkits.codemode.reserve_assessment_attempt(
+                    request.path.clone(), binding.clone(), identity.clone(),
+                )?
+            },
+            .Merge => provide { host_blood.missions.MergeAssessmentSubmissionOwner } {
+                host_blood.toolkits.codemode.reserve_assessment_attempt(
+                    request.path.clone(), binding.clone(), identity.clone(),
+                )?
+            },
+        }
+    } catch {
+        host_blood.toolkits.codemode.AssessmentAttemptError.Stale => {
+            arp_cleanup_created_cwd(cwd.clone(), .Some(identity.clone()))
+            fail .Stale
+        },
+        _ => {
+            arp_cleanup_created_cwd(cwd.clone(), .Some(identity.clone()))
+            fail .Unavailable
+        },
+    }
+    AssessmentReservationBundle {
+        reservation: reserved,
+        instructions: assignment.instructions,
+        prompt: assignment.prompt,
+    }
+}
+
+priv fn arp_load_assignment(
+    path: str,
+    kind: host_blood.toolkits.codemode.AssessmentKind,
+    parent_id: str,
+) -> Option<ArpAssignment> needs { std.sys.Fs } fails { AssessmentReservationError } {
+    let db = bsqlite.Database.open(path) catch { _ => fail .Unavailable }
+    defer bsqlite.Database.close(move db)
+    match kind {
+        .Worker => {
+            let assignment = host_blood.workers.worker_assessment_assignment(
+                mut db, parent_id.clone(), false,
+            ) catch {
+                host_blood.workers.WorkerAssessmentError.Unavailable => fail .Unavailable,
+                _ => return .None,
+            }
+            let .Some(assignment) = assignment else { return .None }
+            let seal = host_blood.workers.worker_assessment_assignment_seal(
+                assignment.clone(), parent_id,
+            )
+            .Some(ArpAssignment {
+                mission: assignment.mission,
+                selection_json: assignment.selection_json,
+                seal: seal,
+                instructions: assignment.instructions,
+                prompt: assignment.prompt,
+            })
+        },
+        .Merge => {
+            let assignment = host_blood.missions.merge_assessment_assignment(
+                mut db, parent_id.clone(), false,
+            ) catch {
+                host_blood.missions.MergeAssessmentError.Unavailable => fail .Unavailable,
+                _ => return .None,
+            }
+            let .Some(assignment) = assignment else { return .None }
+            let seal = host_blood.missions.merge_assessment_assignment_seal(
+                assignment.clone(), parent_id,
+            )
+            .Some(ArpAssignment {
+                mission: assignment.mission,
+                selection_json: assignment.selection_json,
+                seal: seal,
+                instructions: assignment.instructions,
+                prompt: assignment.prompt,
+            })
+        },
+    }
+}
+
+priv fn arp_create_private_cwd(
+    root: str,
+    kind: host_blood.toolkits.codemode.AssessmentKind,
+    session_id: str,
+) -> (str, str) needs {
+    std.sys.Fs, std.os.Libc,
+} fails { AssessmentReservationError } {
+    let base = assessment_reservation_base(root, kind)
+    let resolved = std.path.resolve(base.clone()) ?? fail .Unavailable
+    if resolved != base { fail .Unavailable }
+    let cwd = std.path.join(base, session_id)
+    std.sys.Fs.create_dir_mode(cwd.clone(), 0o700u32) catch { _ => fail .Unavailable }
+    let .Some(identity) = arp_private_directory_identity(cwd.clone()) else {
+        arp_cleanup_created_cwd(cwd.clone(), .None)
+        fail .Unavailable
+    }
+    (cwd, identity)
+}
+
+/// Require a canonical, owner-private, empty directory and return its
+/// device/inode identity. Mirrors `roles::private_empty` and Rust
+/// `journal.rs::directory`.
+priv fn arp_private_directory_identity(
+    path: str,
+) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let stat = std.sys.Fs.lstat(path.clone()) ?? return .None
+    if stat.kind != .Dir || (stat.mode & 0o077u16) != 0u16 { return .None }
+    let info = std.os.lstat(path.clone()) catch { std.os.Errno { .. } => return .None }
+    let .Some(owner) = std.os.current_euid() else { return .None }
+    if std.sys.stat_uid(info) != owner { return .None }
+    let resolved = std.path.resolve(path.clone()) ?? return .None
+    if resolved != path { return .None }
+    let entries = std.sys.Fs.list(path.clone()) ?? return .None
+    if !entries.is_empty() { return .None }
+    let result = "${stat.dev}:${stat.inode}"
+    .Some(result)
+}
+
+/// Remove only the empty private directory created by this reservation. When
+/// an expected identity is known, a replaced or non-empty path is preserved.
+priv fn arp_cleanup_created_cwd(
+    cwd: str,
+    expected: Option<str>,
+) needs { std.sys.Fs, std.os.Libc } {
+    let .Some(identity) = arp_private_directory_identity(cwd.clone()) else { return }
+    match expected {
+        .Some(value) => if identity != value { return },
+        .None => (),
+    }
+    std.os.rmdir(cwd) catch { _ => () }
+}

@@ -1,0 +1,709 @@
+namespace host_blood.missions
+
+// Focused Merge owner checks over inherited Host tables and disposable
+// repositories. No production Merge effect, ref update, or acceptance.
+
+priv const MA_MISSION: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const MA_BUILD: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+priv const MA_REVIEW: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+priv const MA_OP: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+priv const MA_OP_NEWER: str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+priv const MA_PROJECT_A: str = "11111111-1111-4111-8111-111111111111"
+priv const MA_PROJECT_B: str = "22222222-2222-4222-8222-222222222222"
+priv const MA_BASE_A: str = "0101010101010101010101010101010101010101"
+priv const MA_MISSION_A: str = "0202020202020202020202020202020202020202"
+priv const MA_TARGET_A: str = "0303030303030303030303030303030303030303"
+priv const MA_BASE_B: str = "0404040404040404040404040404040404040404"
+priv const MA_MISSION_B: str = "0505050505050505050505050505050505050505"
+priv const MA_TARGET_B: str = "0606060606060606060606060606060606060606"
+priv const MA_RECEIPT: str = "0707070707070707070707070707070707070707"
+priv const MA_CANDIDATE: str = "0808080808080808080808080808080808080808"
+priv const MA_CONFLICT_TREE: str = "0909090909090909090909090909090909090909"
+
+priv const MA_SCHEMA: str = """
+CREATE TABLE mission_approvals (
+    sequence INTEGER PRIMARY KEY, mission_id TEXT UNIQUE NOT NULL, proposal_id TEXT UNIQUE NOT NULL,
+    revision INTEGER NOT NULL, conversation_id TEXT UNIQUE NOT NULL,
+    brief_json TEXT NOT NULL, selection_json TEXT NOT NULL
+);
+CREATE TABLE mission_members (
+    mission_id TEXT NOT NULL, ordinal INTEGER NOT NULL, project_id TEXT NOT NULL,
+    project_json TEXT NOT NULL, PRIMARY KEY(mission_id, ordinal), UNIQUE(mission_id, project_id)
+);
+CREATE TABLE mission_delivery_gate (
+    mission_id TEXT PRIMARY KEY NOT NULL, spec_revision INTEGER NOT NULL,
+    approved_revision INTEGER, build_id TEXT UNIQUE
+);
+CREATE TABLE specify_revisions (
+    mission_id TEXT NOT NULL, revision INTEGER NOT NULL, origin TEXT NOT NULL,
+    source_turn_id TEXT, content TEXT NOT NULL, PRIMARY KEY(mission_id, revision)
+);
+CREATE TABLE specify_approvals (
+    mission_id TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(mission_id, revision)
+);
+CREATE TABLE specify_revision_references (
+    mission_id TEXT NOT NULL, revision INTEGER NOT NULL, ordinal INTEGER NOT NULL,
+    reference_id TEXT NOT NULL, metadata_json TEXT NOT NULL, content TEXT NOT NULL,
+    sha256 TEXT NOT NULL, PRIMARY KEY(mission_id, revision, reference_id),
+    UNIQUE(mission_id, revision, ordinal)
+);
+CREATE TABLE build_authorizations (
+    build_id TEXT PRIMARY KEY NOT NULL, mission_id TEXT NOT NULL UNIQUE,
+    revision INTEGER NOT NULL, specification TEXT NOT NULL, state TEXT NOT NULL
+);
+CREATE TABLE build_members (
+    build_id TEXT NOT NULL, project_id TEXT NOT NULL, base_branch TEXT NOT NULL,
+    base_commit TEXT NOT NULL, branch TEXT NOT NULL, location TEXT NOT NULL,
+    directory_id TEXT, path TEXT, state TEXT NOT NULL, error TEXT,
+    PRIMARY KEY(build_id, project_id)
+);
+CREATE TABLE lifecycle_state (
+    build_id TEXT PRIMARY KEY, phase TEXT NOT NULL, round INTEGER NOT NULL,
+    version INTEGER NOT NULL, review_id TEXT, resume_required INTEGER NOT NULL, blocker TEXT
+);
+CREATE TABLE lifecycle_reviews (
+    review_id TEXT PRIMARY KEY, build_id TEXT NOT NULL, round INTEGER NOT NULL,
+    input_json TEXT NOT NULL, verdict_json TEXT
+);
+CREATE TABLE lifecycle_merged_projects (
+    build_id TEXT NOT NULL, project_id TEXT NOT NULL, review_id TEXT NOT NULL,
+    target_branch TEXT NOT NULL, reviewed_mission_commit TEXT NOT NULL,
+    merged_commit TEXT NOT NULL, PRIMARY KEY(build_id, project_id)
+);
+CREATE TABLE mission_merge_operations (
+    seq INTEGER PRIMARY KEY, operation_id TEXT NOT NULL UNIQUE, mission_id TEXT NOT NULL,
+    request_id TEXT NOT NULL, build_id TEXT NOT NULL, review_id TEXT NOT NULL,
+    repair_project TEXT, authority TEXT NOT NULL, claimed_version INTEGER NOT NULL,
+    state TEXT NOT NULL, reason TEXT, UNIQUE(mission_id, request_id)
+);
+CREATE TABLE mission_merge_steps (
+    seq INTEGER PRIMARY KEY, operation_id TEXT NOT NULL, project_id TEXT NOT NULL,
+    state TEXT NOT NULL, candidate TEXT, checkout_json TEXT, evidence_json TEXT,
+    error_code TEXT, UNIQUE(operation_id, project_id)
+);
+"""
+
+priv struct MatMemberSeed {
+    pub root: str,
+    pub common: str,
+    pub root_id: str,
+    pub common_id: str,
+    pub tree: str,
+    pub directory: str,
+    pub base: str,
+    pub mission: str,
+    pub target: str,
+}
+
+priv struct MatSeed {
+    pub a: MatMemberSeed,
+    pub b: MatMemberSeed,
+}
+
+priv fn mat_fixture_seed(data: str) -> MatSeed {
+    let tree_a = std.path.join(std.path.join(std.path.join(std.path.join(data.clone(), "missions"), MA_MISSION.clone()), "worktrees"), MA_PROJECT_A.clone())
+    let tree_b = std.path.join(std.path.join(std.path.join(std.path.join(data.clone(), "missions"), MA_MISSION.clone()), "worktrees"), MA_PROJECT_B.clone())
+    MatSeed {
+        a: MatMemberSeed {
+            root: "/fixture/root-a", common: "/fixture/root-a/.git",
+            root_id: "1:2", common_id: "1:3", tree: tree_a,
+            directory: "10:11", base: MA_BASE_A.clone(),
+            mission: MA_MISSION_A.clone(), target: MA_TARGET_A.clone(),
+        },
+        b: MatMemberSeed {
+            root: "/fixture/root-b", common: "/fixture/root-b/.git",
+            root_id: "4:5", common_id: "4:6", tree: tree_b,
+            directory: "12:13", base: MA_BASE_B.clone(),
+            mission: MA_MISSION_B.clone(), target: MA_TARGET_B.clone(),
+        },
+    }
+}
+
+priv fn mat_leader() -> host_blood.agents.Selection {
+    host_blood.agents.Selection {
+        configuration: host_blood.agents.Configuration {
+            agent_id: "pi",
+            model: .Some("fixture/a"),
+        },
+    }
+}
+
+priv fn mat_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn mat_exec_params(
+    path: str, sql: str, params: [bsqlite.OwnedVal],
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn mat_seed(path: str, spec: MatSeed) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(MA_SCHEMA)?
+    let leader = mat_leader()
+    let selection_json = std.json.encode(leader.clone())
+    let _ = db.exec_params(
+        "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
+         VALUES(?1,'proposal-a',1,'conv-a','{}',?2)",
+        [bsqlite.OwnedVal.text(MA_MISSION.clone()), bsqlite.OwnedVal.text(selection_json)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES(?1,1,1,?2)",
+        [bsqlite.OwnedVal.text(MA_MISSION.clone()), bsqlite.OwnedVal.text(MA_BUILD.clone())],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
+         VALUES(?1,?2,1,'spec','ready')",
+        [bsqlite.OwnedVal.text(MA_BUILD.clone()), bsqlite.OwnedVal.text(MA_MISSION.clone())],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content)
+         VALUES(?1,1,'user',NULL,'{}')",
+        [bsqlite.OwnedVal.text(MA_MISSION.clone())],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO specify_approvals(mission_id,revision) VALUES(?1,1)",
+        [bsqlite.OwnedVal.text(MA_MISSION.clone())],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?1,0,?2,?3)",
+        [
+            bsqlite.OwnedVal.text(MA_MISSION.clone()),
+            bsqlite.OwnedVal.text(MA_PROJECT_A.clone()),
+            bsqlite.OwnedVal.text("{\"project_id\":\"${MA_PROJECT_A}\"}".clone()),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?1,1,?2,?3)",
+        [
+            bsqlite.OwnedVal.text(MA_MISSION.clone()),
+            bsqlite.OwnedVal.text(MA_PROJECT_B.clone()),
+            bsqlite.OwnedVal.text("{\"project_id\":\"${MA_PROJECT_B}\"}".clone()),
+        ],
+    )?
+    let location_a = MergeLocation {
+        root: spec.a.root.clone(), common: spec.a.common.clone(),
+        root_id: spec.a.root_id.clone(), common_id: spec.a.common_id.clone(),
+    }
+    let location_b = MergeLocation {
+        root: spec.b.root.clone(), common: spec.b.common.clone(),
+        root_id: spec.b.root_id.clone(), common_id: spec.b.common_id.clone(),
+    }
+    let branch_a = "sakti/m/${MA_MISSION}/${MA_PROJECT_A}"
+    let branch_b = "sakti/m/${MA_MISSION}/${MA_PROJECT_B}"
+    let _ = db.exec_params(
+        "INSERT INTO build_members(build_id,project_id,base_branch,base_commit,branch,location,directory_id,path,state)
+         VALUES(?1,?2,'refs/heads/main',?3,?4,?5,?6,?7,'ready')",
+        [
+            bsqlite.OwnedVal.text(MA_BUILD.clone()),
+            bsqlite.OwnedVal.text(MA_PROJECT_A.clone()),
+            bsqlite.OwnedVal.text(spec.a.base.clone()),
+            bsqlite.OwnedVal.text(branch_a.clone()),
+            bsqlite.OwnedVal.text(std.json.encode(location_a.clone())),
+            bsqlite.OwnedVal.text(spec.a.directory.clone()),
+            bsqlite.OwnedVal.text(spec.a.tree.clone()),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO build_members(build_id,project_id,base_branch,base_commit,branch,location,directory_id,path,state)
+         VALUES(?1,?2,'refs/heads/main',?3,?4,?5,?6,?7,'ready')",
+        [
+            bsqlite.OwnedVal.text(MA_BUILD.clone()),
+            bsqlite.OwnedVal.text(MA_PROJECT_B.clone()),
+            bsqlite.OwnedVal.text(spec.b.base.clone()),
+            bsqlite.OwnedVal.text(branch_b.clone()),
+            bsqlite.OwnedVal.text(std.json.encode(location_b.clone())),
+            bsqlite.OwnedVal.text(spec.b.directory.clone()),
+            bsqlite.OwnedVal.text(spec.b.tree.clone()),
+        ],
+    )?
+    let review = MergeReviewInput {
+        build: MergeAssessmentBuildKey {
+            mission_id: MA_MISSION.clone(),
+            build_id: MA_BUILD.clone(),
+            spec_revision: 1u32,
+        },
+        review_id: MA_REVIEW.clone(),
+        round: 1u32,
+        projects: [
+            MergeReviewedProject {
+                project_id: MA_PROJECT_A.clone(),
+                mission_commit: spec.a.mission.clone(),
+                target_branch: "refs/heads/main",
+                target_commit: spec.a.target.clone(),
+                merged_commit: .None,
+                merge_candidate: .None,
+            },
+            MergeReviewedProject {
+                project_id: MA_PROJECT_B.clone(),
+                mission_commit: spec.b.mission.clone(),
+                target_branch: "refs/heads/main",
+                target_commit: spec.b.target.clone(),
+                merged_commit: .None,
+                merge_candidate: .None,
+            },
+        ],
+    }
+    let verdict = MergeReviewVerdict.Passed { summary: "Reviewed two Projects" }
+    let authority = MergeAuthority {
+        input: review.clone(),
+        verdict: verdict.clone(),
+        members: [
+            MergeMember {
+                project: MA_PROJECT_A.clone(), location: location_a.clone(),
+                base: spec.a.base.clone(), branch: branch_a.clone(),
+                tree: spec.a.tree.clone(), directory: spec.a.directory.clone(),
+            },
+            MergeMember {
+                project: MA_PROJECT_B.clone(), location: location_b.clone(),
+                base: spec.b.base.clone(), branch: branch_b.clone(),
+                tree: spec.b.tree.clone(), directory: spec.b.directory.clone(),
+            },
+        ],
+        leader: leader.clone(),
+    }
+    let evidence = MergeConflict { conflict_tree: MA_CONFLICT_TREE.clone(), paths: ["conflict.txt"] }
+    let _ = db.exec_params(
+        "INSERT INTO lifecycle_reviews(review_id,build_id,round,input_json,verdict_json) VALUES(?1,?2,1,?3,?4)",
+        [
+            bsqlite.OwnedVal.text(MA_REVIEW.clone()),
+            bsqlite.OwnedVal.text(MA_BUILD.clone()),
+            bsqlite.OwnedVal.text(std.json.encode(review)),
+            bsqlite.OwnedVal.text(std.json.encode(verdict)),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO lifecycle_state(build_id,phase,round,version,review_id,resume_required,blocker)
+         VALUES(?1,'in_review',1,5,?2,0,'merge_active')",
+        [bsqlite.OwnedVal.text(MA_BUILD.clone()), bsqlite.OwnedVal.text(MA_REVIEW.clone())],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_merge_operations(operation_id,mission_id,request_id,build_id,review_id,repair_project,authority,claimed_version,state)
+         VALUES(?1,?2,'request-live',?3,?4,?5,?6,5,'running')",
+        [
+            bsqlite.OwnedVal.text(MA_OP.clone()),
+            bsqlite.OwnedVal.text(MA_MISSION.clone()),
+            bsqlite.OwnedVal.text(MA_BUILD.clone()),
+            bsqlite.OwnedVal.text(MA_REVIEW.clone()),
+            bsqlite.OwnedVal.text(MA_PROJECT_A.clone()),
+            bsqlite.OwnedVal.text(std.json.encode(authority)),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_merge_steps(operation_id,project_id,state,evidence_json) VALUES(?1,?2,'repairing',?3)",
+        [
+            bsqlite.OwnedVal.text(MA_OP.clone()),
+            bsqlite.OwnedVal.text(MA_PROJECT_A.clone()),
+            bsqlite.OwnedVal.text(std.json.encode(evidence)),
+        ],
+    )?
+}
+
+priv fn mat_park(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    mat_exec(path.clone(), "UPDATE lifecycle_state SET version=6, blocker=NULL")?
+    mat_exec(path, "UPDATE mission_merge_operations SET state='awaiting_approval' WHERE operation_id='${MA_OP}'")?
+    mat_exec(path, "UPDATE mission_merge_steps SET state='aborted', error_code='assessment_parked' WHERE operation_id='${MA_OP}'")?
+}
+
+priv fn mat_add_receipt(
+    path: str,
+    project: str,
+    review_id: str,
+    target_branch: str,
+    reviewed_commit: str,
+    merged_commit: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    mat_exec_params(
+        path,
+        "INSERT INTO lifecycle_merged_projects(build_id,project_id,review_id,target_branch,reviewed_mission_commit,merged_commit)
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        [
+            bsqlite.OwnedVal.text(MA_BUILD.clone()),
+            bsqlite.OwnedVal.text(project),
+            bsqlite.OwnedVal.text(review_id),
+            bsqlite.OwnedVal.text(target_branch),
+            bsqlite.OwnedVal.text(reviewed_commit),
+            bsqlite.OwnedVal.text(merged_commit),
+        ],
+    )?
+}
+
+priv layer MatFakeEvidence(allow: bool): MergeAssessmentEvidence {
+    fn inspect(
+        _member: MergeMember,
+        _project: MergeReviewedProject,
+        _receipt: Option<str>,
+    ) -> bool {
+        allow
+    }
+}
+
+priv fn mat_owner_current(path: str, binding: host_blood.toolkits.codemode.AssessmentBinding) -> bool needs {
+    std.sys.Fs, host_blood.toolkits.codemode.AssessmentSubmissionOwner,
+} {
+    let db = bsqlite.Database.open(path) ?? return false
+    defer bsqlite.Database.close(move db)
+    host_blood.toolkits.codemode.AssessmentSubmissionOwner.current(mut db, binding) ?? false
+}
+
+priv fn mat_owner_publish(
+    path: str,
+    binding: host_blood.toolkits.codemode.AssessmentBinding,
+    result_json: str,
+) -> bool needs {
+    std.sys.Fs, host_blood.toolkits.codemode.AssessmentOwnerPublisher,
+} {
+    let db = bsqlite.Database.open(path) ?? return false
+    defer bsqlite.Database.close(move db)
+    host_blood.toolkits.codemode.AssessmentOwnerPublisher.publish(mut db, binding, result_json) ?? false
+}
+
+priv struct MatGitFixture {
+    pub root: str,
+    pub common: str,
+    pub root_id: str,
+    pub common_id: str,
+    pub tree: str,
+    pub directory: str,
+    pub base: str,
+    pub mission: str,
+}
+
+priv fn mat_git_ok(where: str, args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, where)
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    let out = std.sys.run_bytes(cmd, 4096u64) ?? return false
+    let ok = match out.status { .Code { code } => code == 0, _ => false }
+    ok && !out.timed_out && !out.truncated && out.spawn.is_none()
+}
+
+priv fn mat_git_out(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, where)
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    let out = std.sys.run_bytes(cmd, 4096u64) ?? return ""
+    let text = match try std.text.from_utf8_slice(out.stdout.view_of()) {
+        .Ok(value) => value,
+        .Err(_) => return "",
+    }
+    if text.ends_with("\n") {
+        let end = text.len() - 1
+        return text[0..end].clone()
+    }
+    text
+}
+
+priv fn mat_git_member(
+    repo: str,
+    data: str,
+    project: str,
+    branch: str,
+) -> MatGitFixture needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(repo.clone())?
+    if !mat_git_ok(repo.clone(), ["init", "--quiet", "--initial-branch=main"]) { assert false }
+    if !mat_git_ok(repo.clone(), ["config", "user.name", "Sakti Fixture"]) { assert false }
+    if !mat_git_ok(repo.clone(), ["config", "user.email", "sakti@example.invalid"]) { assert false }
+    if !mat_git_ok(repo.clone(), ["config", "commit.gpgsign", "false"]) { assert false }
+    std.sys.write_text(std.path.join(repo.clone(), "README.md"), "fixture\n")?
+    if !mat_git_ok(repo.clone(), ["add", "README.md"]) { assert false }
+    if !mat_git_ok(repo.clone(), ["commit", "--quiet", "-m", "base"]) { assert false }
+    let base = mat_git_out(repo.clone(), ["rev-parse", "HEAD"])
+    if !mat_git_ok(repo.clone(), ["checkout", "--quiet", "-b", branch.clone()]) { assert false }
+    std.sys.write_text(std.path.join(repo.clone(), "mission.txt"), "mission\n")?
+    if !mat_git_ok(repo.clone(), ["add", "mission.txt"]) { assert false }
+    if !mat_git_ok(repo.clone(), ["commit", "--quiet", "-m", "mission"]) { assert false }
+    let mission = mat_git_out(repo.clone(), ["rev-parse", "HEAD"])
+    if !mat_git_ok(repo.clone(), ["checkout", "--quiet", "main"]) { assert false }
+    let worktrees_dir = std.path.join(std.path.join(std.path.join(data, "missions"), MA_MISSION), "worktrees")
+    std.sys.Fs.make_dir_all(worktrees_dir)?
+    let tree = std.path.join(worktrees_dir, project)
+    if !mat_git_ok(repo.clone(), ["worktree", "add", "--quiet", tree.clone(), branch.clone()]) { assert false }
+    let root = std.path.resolve(repo) ?? assert false
+    let common = std.path.resolve(std.path.join(root.clone(), ".git")) ?? assert false
+    let root_stat = std.sys.Fs.lstat(root.clone())?
+    let common_stat = std.sys.Fs.lstat(common.clone())?
+    let tree_resolved = std.path.resolve(tree.clone()) ?? assert false
+    let tree_stat = std.sys.Fs.lstat(tree_resolved.clone())?
+    MatGitFixture {
+        root: root,
+        common: common,
+        root_id: "${root_stat.dev}:${root_stat.inode}",
+        common_id: "${common_stat.dev}:${common_stat.inode}",
+        tree: tree_resolved,
+        directory: "${tree_stat.dev}:${tree_stat.inode}",
+        base: base,
+        mission: mission,
+    }
+}
+
+test "merge assessment version predicate distinguishes live and parked authority" {
+    assert merge_assessment_version_current(7i64, 7i64, false)
+    assert !merge_assessment_version_current(8i64, 7i64, false)
+    assert merge_assessment_version_current(8i64, 7i64, true)
+    assert !merge_assessment_version_current(7i64, 7i64, true)
+    assert !merge_assessment_version_current(8i64, 9223372036854775807i64, true)
+    assert merge_assessment_version_current(9223372036854775807i64, 9223372036854775807i64, false)
+}
+
+test "merge assessment rebuilds live and parked assignment with exact inputs" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-merge-assessment")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let data = std.path.join(tmp.path(), "data")
+        std.sys.Fs.make_dir_all(data.clone())?
+        let data = std.path.resolve(data) ?? data
+        let path = std.path.join(data.clone(), "host.sqlite3")
+        mat_seed(path.clone(), mat_fixture_seed(data.clone()))?
+
+        let db = bsqlite.Database.open(path.clone())?
+        defer bsqlite.Database.close(move db)
+        let live = merge_assessment_input(mut db, MA_OP.clone(), false) catch { _ => assert false }
+        let .Some(live) = live else { assert false }
+        assert live.repair.operation_id == MA_OP
+        assert live.repair.project_id == MA_PROJECT_A
+        assert live.repair.input.build.mission_id == MA_MISSION
+        assert live.repair.evidence.conflict_tree == MA_CONFLICT_TREE
+        assert live.authority.starts_with("[5,")
+        assert live.authority.ends_with(",{}]")
+
+        let assignment = merge_assessment_assignment(mut db, MA_OP.clone(), false) catch { _ => assert false }
+        let .Some(assignment) = assignment else { assert false }
+        assert assignment.mission == MA_MISSION
+        assert assignment.selection == mat_leader()
+        assert assignment.approved_inputs.len() == 64u64
+        let worker_fingerprint = host_blood.workers.worker_assessment_approved_inputs(mut db, MA_MISSION.clone()) catch { _ => assert false }
+        assert worker_fingerprint == .Some(assignment.approved_inputs.clone())
+        assert assignment.authority == "${assignment.approved_inputs}:${assignment.operation_authority}"
+        assert assignment.repair.leader == mat_leader()
+
+        // A changed approval input changes the approved-input fingerprint.
+        let before = assignment.approved_inputs.clone()
+        mat_exec(path.clone(), "UPDATE mission_approvals SET brief_json='{\"changed\":true}'")?
+        let after = merge_assessment_approved_inputs(mut db, MA_MISSION.clone()) catch { _ => assert false }
+        let .Some(after) = after else { assert false }
+        assert after != before
+        mat_exec(path.clone(), "UPDATE mission_approvals SET brief_json='{}'")?
+
+        // Live requires the exact claimed version; parked accepts only +1.
+        mat_exec(path.clone(), "UPDATE lifecycle_state SET version=6")?
+        let stale_live = merge_assessment_current(mut db, MA_OP.clone(), false) catch { _ => assert false }
+        assert !stale_live
+        let stale_input = merge_assessment_input(mut db, MA_OP.clone(), false) catch { _ => assert false }
+        assert stale_input.is_none()
+        mat_exec(path.clone(), "UPDATE lifecycle_state SET version=5")?
+
+        mat_park(path.clone())?
+        let live_after_park = merge_assessment_input(mut db, MA_OP.clone(), false) catch { _ => assert false }
+        assert live_after_park.is_none()
+        let parked = merge_assessment_input(mut db, MA_OP.clone(), true) catch { _ => assert false }
+        let .Some(parked) = parked else { assert false }
+        assert parked.repair.input.build.mission_id == MA_MISSION
+        assert parked.authority.starts_with("[5,")
+        assert merge_assessment_current(mut db, MA_OP.clone(), true) catch { _ => assert false }
+        let live_current = merge_assessment_current(mut db, MA_OP.clone(), false) catch { _ => assert false }
+        assert !live_current
+        let parked_assignment = merge_assessment_assignment(mut db, MA_OP.clone(), true) catch { _ => assert false }
+        let .Some(parked_assignment) = parked_assignment else { assert false }
+        assert parked_assignment.selection == mat_leader()
+        assert parked_assignment.selection_json == std.json.encode(mat_leader())
+        assert parked_assignment.instructions.contains("Evidence: {\"conflict\":")
+        assert parked_assignment.instructions.contains("\"project_id\":\"${MA_PROJECT_A}\"")
+        assert parked_assignment.instructions.contains("\"review\":{\"build\":{\"mission_id\":\"${MA_MISSION}\"")
+        assert parked_assignment.prompt == "Assess the recorded merge conflict."
+
+        // Publication validates the parked authority and payload without changing Merge.
+        let good = merge_assessment_publish(mut db, MA_OP.clone(), "{\"candidate_commit\":\"${MA_CANDIDATE}\"}") ?? false
+        assert good
+        let bad = merge_assessment_publish(mut db, MA_OP.clone(), "{\"candidate_commit\":\"short\"}") ?? false
+        assert !bad
+
+        // Owner contract: exact selection and parked publisher behavior.
+        let binding = host_blood.toolkits.codemode.AssessmentBinding {
+            kind: .Merge,
+            session_id: "session-1",
+            attempt_id: "attempt-1",
+            parent_id: MA_OP.clone(),
+            mission_id: MA_MISSION.clone(),
+            seal: merge_assessment_assignment_seal(parked_assignment.clone(), MA_OP.clone()),
+            selection_json: std.json.encode(mat_leader()),
+        }
+        provide { MergeAssessmentSubmissionOwner } {
+            assert mat_owner_current(path.clone(), binding.clone())
+            let wrong = host_blood.toolkits.codemode.AssessmentBinding {
+                kind: .Merge, session_id: "session-1", attempt_id: "attempt-1",
+                parent_id: MA_OP.clone(), mission_id: MA_MISSION.clone(), seal: "seal",
+                selection_json: std.json.encode(host_blood.harnesses.providers.vibe.managed_default()),
+            }
+            assert !mat_owner_current(path.clone(), wrong)
+            let worker = host_blood.toolkits.codemode.AssessmentBinding {
+                kind: .Worker, session_id: "session-1", attempt_id: "attempt-1",
+                parent_id: MA_OP.clone(), mission_id: MA_MISSION.clone(), seal: "seal",
+                selection_json: std.json.encode(mat_leader()),
+            }
+            assert !mat_owner_current(path.clone(), worker)
+        }
+        // A changed approved input changes the assignment seal.
+        mat_exec(path.clone(), "UPDATE mission_approvals SET brief_json='{\"changed\":true}'")?
+        provide { MergeAssessmentSubmissionOwner } {
+            assert !mat_owner_current(path.clone(), binding.clone())
+        }
+        mat_exec(path.clone(), "UPDATE mission_approvals SET brief_json='{}'")?
+        provide { MergeAssessmentSubmissionOwner } {
+            assert mat_owner_current(path.clone(), binding.clone())
+        }
+        provide { MergeAssessmentPublisher } {
+            assert mat_owner_publish(path.clone(), binding.clone(), "{\"candidate_commit\":\"${MA_CANDIDATE}\"}")
+            assert !mat_owner_publish(path.clone(), binding.clone(), "{}")
+        }
+
+        // A newer operation on the same Build supersedes the old advisory.
+        mat_exec_params(
+            path.clone(),
+            "INSERT INTO mission_merge_operations(operation_id,mission_id,request_id,build_id,review_id,repair_project,authority,claimed_version,state)
+             VALUES(?1,?2,'request-newer',?3,?4,?5,'{}',7,'done')",
+            [
+                bsqlite.OwnedVal.text(MA_OP_NEWER.clone()), bsqlite.OwnedVal.text(MA_MISSION.clone()),
+                bsqlite.OwnedVal.text(MA_BUILD.clone()), bsqlite.OwnedVal.text(MA_REVIEW.clone()),
+                bsqlite.OwnedVal.text(MA_PROJECT_A.clone()),
+            ],
+        )?
+        let superseded = merge_assessment_current(mut db, MA_OP.clone(), true) catch { _ => assert false }
+        assert !superseded
+        mat_exec(path.clone(), "DELETE FROM mission_merge_operations WHERE operation_id='${MA_OP_NEWER}'")?
+        assert merge_assessment_current(mut db, MA_OP.clone(), true) catch { _ => assert false }
+        // No Merge acceptance or step/phase change happened in any guard.
+        assert mat_db_text(mut db, "SELECT state FROM mission_merge_steps WHERE operation_id='${MA_OP}'") == .Some("aborted")
+        assert mat_db_text(mut db, "SELECT phase FROM lifecycle_state WHERE build_id='${MA_BUILD}'") == .Some("in_review")
+    }
+}
+
+priv fn mat_db_text(mut db: bsqlite.Database, sql: str) -> Option<str> needs { std.sys.Fs } {
+    let rows = db.query(sql) ?? return .None
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+test "merge assessment rejects finished members and changed receipts" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-merge-assessment-receipt")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let data = std.path.join(tmp.path(), "data")
+        std.sys.Fs.make_dir_all(data.clone())?
+        let data = std.path.resolve(data) ?? data
+        let path = std.path.join(data.clone(), "host.sqlite3")
+        mat_seed(path.clone(), mat_fixture_seed(data.clone()))?
+        let db = bsqlite.Database.open(path.clone())?
+        defer bsqlite.Database.close(move db)
+
+        // A current-review receipt on the repair member is a finished member.
+        mat_add_receipt(path.clone(), MA_PROJECT_A.clone(), MA_REVIEW.clone(), "refs/heads/main",
+            MA_MISSION_A.clone(), MA_RECEIPT.clone())?
+        let finished = merge_assessment_input(mut db, MA_OP.clone(), false) catch { _ => assert false }
+        assert finished.is_none()
+        assert !(merge_assessment_current(mut db, MA_OP.clone(), false) ?? false)
+
+        // A valid receipt on another Project is allowed and enters the authority.
+        mat_exec(path.clone(), "DELETE FROM lifecycle_merged_projects")?
+        mat_add_receipt(path.clone(), MA_PROJECT_B.clone(), MA_REVIEW.clone(), "refs/heads/main",
+            MA_MISSION_B.clone(), MA_RECEIPT.clone())?
+        let with_receipt = merge_assessment_input(mut db, MA_OP.clone(), false) catch { _ => assert false }
+        let .Some(with_receipt) = with_receipt else { assert false }
+        assert with_receipt.authority.contains("\"${MA_PROJECT_B}\":\"${MA_RECEIPT}\"")
+
+        // A receipt pinned to another target commit cannot be trusted.
+        mat_exec(path.clone(), "DELETE FROM lifecycle_merged_projects")?
+        mat_add_receipt(path.clone(), MA_PROJECT_B.clone(), MA_REVIEW.clone(), "refs/heads/main",
+            MA_MISSION_A.clone(), MA_RECEIPT.clone())?
+        let changed = merge_assessment_input(mut db, MA_OP.clone(), false) catch { _ => assert false }
+        assert changed.is_none()
+        mat_exec(path.clone(), "DELETE FROM lifecycle_merged_projects")?
+
+        // An earlier review receipt requires the reviewed project to carry that merged commit.
+        mat_add_receipt(path.clone(), MA_PROJECT_B.clone(), "12121212-1212-4212-8212-121212121212",
+            "refs/heads/main", MA_MISSION_B.clone(), MA_RECEIPT.clone())?
+        let prior = merge_assessment_input(mut db, MA_OP.clone(), false) catch { _ => assert false }
+        assert prior.is_none()
+    }
+}
+
+test "merge assessment park seam checks expected worktree and evidence" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-merge-assessment-pins")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let data = std.path.join(tmp.path(), "data")
+        std.sys.Fs.make_dir_all(data.clone())?
+        let data = std.path.resolve(data) ?? data
+        let path = std.path.join(data.clone(), "host.sqlite3")
+        mat_seed(path.clone(), mat_fixture_seed(data.clone()))?
+
+        provide { MatFakeEvidence(true) } {
+            assert merge_assessment_pins(path.clone(), data.clone(), MA_OP.clone(), false)
+        }
+        provide { MatFakeEvidence(false) } {
+            assert !merge_assessment_pins(path.clone(), data.clone(), MA_OP.clone(), false)
+        }
+        // Stale authority refuses before asking the evidence seam.
+        mat_exec(path.clone(), "UPDATE lifecycle_state SET version=6")?
+        provide { MatFakeEvidence(true) } {
+            assert !merge_assessment_pins(path.clone(), data.clone(), MA_OP.clone(), false)
+        }
+        mat_exec(path.clone(), "UPDATE lifecycle_state SET version=5")?
+        // A different expected worktree path is refused even with positive evidence.
+        mat_exec(path.clone(), "UPDATE build_members SET path='/elsewhere/tree' WHERE project_id='${MA_PROJECT_A}'")?
+        provide { MatFakeEvidence(true) } {
+            assert !merge_assessment_pins(path.clone(), data.clone(), MA_OP.clone(), false)
+        }
+    }
+}
+
+test "merge assessment pin seam verifies real checkout and Git evidence read-only" {
+    provide { std.sys.Host, MergeAssessmentEvidence.Git } {
+        let tmp = std.test.TempDir.with_prefix("sakti-merge-assessment-git")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let data = std.path.join(tmp.path(), "data")
+        std.sys.Fs.make_dir_all(data.clone())?
+        let data = std.path.resolve(data) ?? data
+        let repo_a = std.path.join(tmp.path(), "repo-a")
+        let repo_b = std.path.join(tmp.path(), "repo-b")
+        let branch_a = "sakti/m/${MA_MISSION}/${MA_PROJECT_A}"
+        let branch_b = "sakti/m/${MA_MISSION}/${MA_PROJECT_B}"
+        let fix_a = mat_git_member(repo_a, data.clone(), MA_PROJECT_A.clone(), branch_a.clone())?
+        let fix_b = mat_git_member(repo_b, data.clone(), MA_PROJECT_B.clone(), branch_b.clone())?
+        let path = std.path.join(data.clone(), "host.sqlite3")
+        let seed = MatSeed {
+            a: MatMemberSeed {
+                root: fix_a.root.clone(), common: fix_a.common.clone(),
+                root_id: fix_a.root_id.clone(), common_id: fix_a.common_id.clone(),
+                tree: fix_a.tree.clone(), directory: fix_a.directory.clone(),
+                base: fix_a.base.clone(), mission: fix_a.mission.clone(), target: fix_a.base.clone(),
+            },
+            b: MatMemberSeed {
+                root: fix_b.root.clone(), common: fix_b.common.clone(),
+                root_id: fix_b.root_id.clone(), common_id: fix_b.common_id.clone(),
+                tree: fix_b.tree.clone(), directory: fix_b.directory.clone(),
+                base: fix_b.base.clone(), mission: fix_b.mission.clone(), target: fix_b.base.clone(),
+            },
+        }
+        mat_seed(path.clone(), seed)?
+        let before_a = mat_git_out(fix_a.root.clone(), ["rev-parse", "refs/heads/main"])
+        assert merge_assessment_pins(path.clone(), data.clone(), MA_OP.clone(), false)
+        // Read-only pin checks must not create commits, move refs, or dirty trees.
+        assert mat_git_out(fix_a.root.clone(), ["rev-parse", "refs/heads/main"]) == before_a
+        assert mat_git_out(fix_a.tree.clone(), ["status", "--porcelain=v1", "--untracked-files=all"]) == ""
+
+        // Moving the pinned Mission branch is refused without mutating it further.
+        if !mat_git_ok(fix_a.root.clone(), ["update-ref", "refs/heads/${branch_a}", fix_a.base.clone()]) { assert false }
+        assert !merge_assessment_pins(path.clone(), data.clone(), MA_OP.clone(), false)
+        assert mat_git_out(fix_a.root.clone(), ["rev-parse", "refs/heads/${branch_a}"]) == fix_a.base
+    }
+}

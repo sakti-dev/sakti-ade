@@ -176,9 +176,10 @@ priv fn plan_run(request_id: str, context: str) -> i32 needs { host_blood.plan.S
 
 @export("sakti_iroh_plan_tick")
 pub fn iroh_plan_tick(recover: u8) -> i32 {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, host_blood.toolkits.scripts.ScriptBridge } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, host_blood.toolkits.scripts.ScriptBridge, WorkerRecoveryStop } {
         let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return 0
         if recover == 1 {
+            WorkerRecoveryStop.set(0u8)
             host_blood.toolkits.codemode.recover_approval_leases(path) ?? return -17
             let _ = host_blood.toolkits.codemode.interrupt_durable_runs(path, host_blood.plan.now_ms()) ?? return -19
             let _ = host_blood.toolkits.subagents.recover_children(path, host_blood.plan.now_ms()) ?? return -20
@@ -205,6 +206,7 @@ pub fn iroh_plan_tick(recover: u8) -> i32 {
             interrupt_leader_background(path, host_blood.plan.now_ms()) ?? return -20
             return 0
         }
+        if recover == 5 { return dispatch_worker_recovery(path) }
         let multi = multi_tick(path, recover != 0)
         if multi != 0 { return if recover == 1 && multi < 0 { -11 } else { multi } }
         let status = plan_tick(path, recover != 0)

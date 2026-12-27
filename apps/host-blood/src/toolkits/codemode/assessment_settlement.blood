@@ -1,0 +1,223 @@
+namespace host_blood.toolkits.codemode
+
+/// Completing a provider turn and recording a result are independent events.
+@derive(Copy, Eq)
+pub enum AssessmentSettlement {
+    Completed,
+    Cancelled,
+    Interrupted,
+    Unknown,
+}
+
+/// A recovered assessment is safe to interrupt only with an observed
+/// pre-offer witness and an empty durable effects record.
+pub fn assessment_terminal_state(
+    stopped: bool, completed: bool, authorized: bool, replay_safe: bool,
+) -> AssessmentSettlement {
+    if stopped { return .Cancelled }
+    if completed && authorized { return .Completed }
+    if authorized && replay_safe { return .Interrupted }
+    .Unknown
+}
+
+/// The result of one provider turn. Only a directly observed pre-offer stop
+/// can justify interruption; a generic provider error carries no witness.
+pub enum AssessmentProviderOutcome {
+    /// The provider turn finished normally. `result_json` is the exact result
+    /// text recorded by the provider's submission path, when it recorded one.
+    Completed { result_json: Option<str> },
+    /// A generic provider failure. It never establishes pre-offer safety.
+    Failed,
+    /// The provider stopped before any offer and the native adapter captured
+    /// its witness directly. Witness validation remains a provider dependency.
+    PreOfferStopped { witness_json: str },
+}
+
+@derive(Copy, Eq)
+pub enum AssessmentSettlementError {
+    Invalid,
+    Stale,
+    Unavailable,
+}
+
+/// The owning service persists its publication inside the settlement writer
+/// transaction. Returning false or failing rolls back the terminal state and
+/// the successor advisory with the publication.
+pub service AssessmentOwnerPublisher {
+    fn publish(
+        mut tx: bsqlite.Database,
+        binding: AssessmentBinding,
+        result_json: str,
+    ) -> bool fails { AssessmentSettlementError }
+}
+
+pub struct AssessmentSettlementReceipt {
+    pub state: AssessmentSettlement,
+    pub completed: bool,
+    pub advisory_published: bool,
+    /// Exact stored submission released to the original result path only when
+    /// settlement completed. Application remains with the owning service.
+    pub result_json: Option<str>,
+}
+
+priv const SETTLEMENT_ATTEMPT_SQL: str = """
+SELECT a.previous IS NOT NULL, a.submission
+FROM assessment_attempts a
+JOIN assessment_sessions s ON s.id=a.session
+WHERE a.id=?1 AND a.session=?2 AND a.state='running'
+  AND s.active=?1 AND s.parent=?3 AND s.mission=?4
+  AND s.kind=?5 AND s.seal=?6 AND s.selection=?7
+"""
+
+priv const SETTLEMENT_ADVISORY_SQL: str = """
+INSERT INTO assessment_advisories(parent,attempt,result) VALUES(?1,?2,?3)
+"""
+
+priv const SETTLEMENT_UPDATE_SQL: str = """
+UPDATE assessment_attempts SET state=?1, witness=?2
+WHERE id=?3 AND session=?4 AND state='running'
+AND EXISTS(
+    SELECT 1 FROM assessment_sessions WHERE id=?4 AND active=?3
+)
+"""
+
+priv fn settlement_kind_key(kind: AssessmentKind) -> str {
+    match kind {
+        .Worker => "worker",
+        .Merge => "merge",
+    }
+}
+
+priv fn settlement_state_key(state: AssessmentSettlement) -> str {
+    match state {
+        .Completed => "completed",
+        .Cancelled => "cancelled",
+        .Interrupted => "interrupted",
+        .Unknown => "unknown",
+    }
+}
+
+/// Atomically settle one running assessment attempt after its provider turn.
+///
+/// Current parent ownership, the exact active attempt binding, cancellation and
+/// the durable no-effects predicate are rechecked inside one immediate writer
+/// transaction. Completion requires the provider's verified result text to
+/// equal the stored submission exactly. A completed successor inserts its
+/// advisory and calls the owning service publication in that same transaction.
+pub fn settle_assessment_attempt(
+    path: str,
+    binding: AssessmentBinding,
+    outcome: AssessmentProviderOutcome,
+) -> AssessmentSettlementReceipt needs {
+    std.sys.Fs, Cancellation, AssessmentSubmissionOwner, AssessmentOwnerPublisher,
+} fails { AssessmentSettlementError } {
+    let scope = RunScope {
+        mission_id: binding.session_id.clone(),
+        attempt_id: binding.attempt_id.clone(),
+    }
+    let (turn_completed, verified_result, witness): (bool, Option<str>, Option<str>) = match outcome {
+        .Completed { result_json } => (true, result_json.clone(), .None),
+        .Failed => (false, .None, .None),
+        .PreOfferStopped { witness_json } => (false, .None, .Some(witness_json.clone())),
+    }
+    let db = bsqlite.Database.open_rw(path) catch { _ => fail .Unavailable }
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(500))
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> AssessmentSettlementReceipt {
+        let rows = tx.query_params(SETTLEMENT_ATTEMPT_SQL, [
+            bsqlite.OwnedVal.text(binding.attempt_id.clone()),
+            bsqlite.OwnedVal.text(binding.session_id.clone()),
+            bsqlite.OwnedVal.text(binding.parent_id.clone()),
+            bsqlite.OwnedVal.text(binding.mission_id.clone()),
+            bsqlite.OwnedVal.text(settlement_kind_key(binding.kind)),
+            bsqlite.OwnedVal.text(binding.seal.clone()),
+            bsqlite.OwnedVal.text(binding.selection_json.clone()),
+        ]) catch { _ => fail AssessmentSettlementError.Unavailable }
+        if rows.is_empty() {
+            fail AssessmentSettlementError.Stale
+        }
+        let .Some(successor_cell) = rows.cell(0u64, 0u64) else {
+            fail AssessmentSettlementError.Unavailable
+        }
+        let successor = match successor_cell.as_i64() {
+            .Some(value) => value == 1i64,
+            .None => fail AssessmentSettlementError.Unavailable,
+        }
+        let .Some(submission_cell) = rows.cell(0u64, 1u64) else {
+            fail AssessmentSettlementError.Unavailable
+        }
+        let stored_submission: Option<str> = match submission_cell.as_str() {
+            .Some(value) => .Some(value.clone()),
+            .None => .None,
+        }
+        let owner_current = AssessmentSubmissionOwner.current(mut tx, binding.clone()) catch {
+            _ => fail AssessmentSettlementError.Unavailable,
+        }
+        let stopped = Cancellation.requested(scope.clone())
+        let authorized = owner_current && !stopped
+        let completed = authorized && turn_completed
+            && match verified_result.clone() {
+                .Some(result) => match stored_submission.clone() {
+                    .Some(stored) => result == stored,
+                    .None => false,
+                },
+                .None => false,
+            }
+        let replay_safe = authorized && witness.is_some()
+            && stored_submission.is_none()
+            && (assessment_attempt_no_effects_in(mut tx, binding.attempt_id.clone()) catch {
+                _ => fail AssessmentSettlementError.Unavailable,
+            })
+        let state = assessment_terminal_state(stopped, completed, authorized, replay_safe)
+        let advisory_published = false
+        if state is .Completed && successor {
+            let .Some(result) = stored_submission.clone() else {
+                fail AssessmentSettlementError.Invalid
+            }
+            let inserted = tx.exec_params(SETTLEMENT_ADVISORY_SQL, [
+                bsqlite.OwnedVal.text(binding.parent_id.clone()),
+                bsqlite.OwnedVal.text(binding.attempt_id.clone()),
+                bsqlite.OwnedVal.text(result),
+            ]) catch { _ => fail AssessmentSettlementError.Unavailable }
+            if inserted != 1i64 {
+                fail AssessmentSettlementError.Unavailable
+            }
+            let published = AssessmentOwnerPublisher.publish(
+                mut tx, binding.clone(), result,
+            ) catch { _ => fail AssessmentSettlementError.Unavailable }
+            if !published {
+                fail AssessmentSettlementError.Unavailable
+            }
+            advisory_published = true
+        }
+        let witness_value = match state {
+            .Interrupted => match witness.clone() {
+                .Some(value) => bsqlite.OwnedVal.text(value),
+                .None => bsqlite.OwnedVal.Null,
+            },
+            _ => bsqlite.OwnedVal.Null,
+        }
+        let updated = tx.exec_params(SETTLEMENT_UPDATE_SQL, [
+            bsqlite.OwnedVal.text(settlement_state_key(state)),
+            witness_value,
+            bsqlite.OwnedVal.text(binding.attempt_id.clone()),
+            bsqlite.OwnedVal.text(binding.session_id.clone()),
+        ]) catch { _ => fail AssessmentSettlementError.Unavailable }
+        if updated != 1i64 {
+            fail AssessmentSettlementError.Stale
+        }
+        AssessmentSettlementReceipt {
+            state: state,
+            completed: state is .Completed,
+            advisory_published: advisory_published,
+            result_json: match state {
+                .Completed => stored_submission.clone(),
+                _ => .None,
+            },
+        }
+    }) catch {
+        AssessmentSettlementError.Invalid => fail .Invalid,
+        AssessmentSettlementError.Stale => fail .Stale,
+        _ => fail .Unavailable,
+    }
+}

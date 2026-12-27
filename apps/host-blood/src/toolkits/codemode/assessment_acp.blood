@@ -1,0 +1,255 @@
+namespace host_blood.toolkits.codemode
+
+/// How often an assessment turn checks completion, cancellation and durable
+/// ownership while waiting for the provider stream.
+pub const ASSESSMENT_READ_WAIT_MS: u64 = 100u64
+
+/// What the ACP loop observed before handing a provider outcome to the
+/// settlement lane. `Finished` carries the shared [[AssessmentProviderOutcome]]
+/// contract. Cancelled and stale results after admission still need terminal
+/// settlement by the caller that claimed the attempt.
+pub enum AssessmentAcpOutcome {
+    NotStarted,
+    AlreadyRunning,
+    Cancelled,
+    Stale,
+    Unavailable,
+    Finished(AssessmentProviderOutcome),
+}
+
+/// One owner-issued reservation plus the frozen provider inputs for one
+/// assessment turn. Authority is reconstructed from the binding only.
+pub struct AssessmentRunRequest {
+    pub path: str,
+    pub reservation: AssessmentReservation,
+    pub cwd: str,
+    pub text: str,
+    pub binding_token: str,
+    pub history: Vec<host_blood.agents.Exchange> = [],
+    pub timeout_ms: u64 = 30_000u64,
+}
+
+priv const MAX_ASSESSMENT_TURN_MS: u64 = 600_000u64
+
+priv const ASSESSMENT_CURRENT_SQL: str = """
+SELECT 1 FROM assessment_sessions s
+JOIN assessment_attempts a ON a.id=s.active AND a.session=s.id
+WHERE s.id=?1 AND s.active=?2 AND s.parent=?3 AND s.mission=?4
+  AND s.kind=?5 AND s.seal=?6 AND s.selection=?7 AND a.state='running'
+LIMIT 1
+"""
+
+priv const ASSESSMENT_SUBMISSION_SQL: str = """
+SELECT submission FROM assessment_attempts WHERE id=?1 AND session=?2
+"""
+
+priv const ASSESSMENT_APPEND_PARTIAL_SQL: str = """
+UPDATE assessment_attempts SET partial=partial || ?1
+WHERE id=?2 AND session=?3 AND state='running'
+  AND length(CAST(partial AS BLOB)) <= ?4
+  AND EXISTS (SELECT 1 FROM assessment_sessions WHERE id=?3 AND active=?2)
+"""
+
+priv fn assessment_append_partial(
+    path: str, binding: AssessmentBinding, chunk: str,
+) -> bool needs { std.sys.Fs } {
+    if chunk.len() > 32768u64 { return false }
+    let db = bsqlite.Database.open_rw(path) ?? return false
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(500))
+    let updated = db.exec_params(ASSESSMENT_APPEND_PARTIAL_SQL, [
+        bsqlite.OwnedVal.text(chunk.clone()),
+        bsqlite.OwnedVal.text(binding.attempt_id.clone()),
+        bsqlite.OwnedVal.text(binding.session_id.clone()),
+        bsqlite.OwnedVal.Int(32768i64 - chunk.len().to_i64()),
+    ]) ?? return false
+    updated == 1i64
+}
+
+priv fn assessment_acp_kind_key(kind: AssessmentKind) -> str {
+    match kind {
+        .Worker => "worker",
+        .Merge => "merge",
+    }
+}
+
+/// Recheck both the owning service's current assignment and the exact active,
+/// running session/attempt row. Any failure closes the turn instead of
+/// guessing that the provider is still authorized.
+priv fn assessment_binding_current(
+    path: str, binding: AssessmentBinding,
+) -> bool needs { std.sys.Fs, AssessmentSubmissionOwner } {
+    let db = bsqlite.Database.open(path) catch { _ => return false }
+    defer bsqlite.Database.close(move db)
+    let owner = AssessmentSubmissionOwner.current(mut db, binding.clone()) catch { _ => return false }
+    if !owner { return false }
+    let rows = db.query_params(
+        ASSESSMENT_CURRENT_SQL,
+        [
+            bsqlite.OwnedVal.text(binding.session_id.clone()),
+            bsqlite.OwnedVal.text(binding.attempt_id.clone()),
+            bsqlite.OwnedVal.text(binding.parent_id.clone()),
+            bsqlite.OwnedVal.text(binding.mission_id.clone()),
+            bsqlite.OwnedVal.text(assessment_acp_kind_key(binding.kind)),
+            bsqlite.OwnedVal.text(binding.seal.clone()),
+            bsqlite.OwnedVal.text(binding.selection_json.clone()),
+        ],
+    ) catch { _ => return false }
+    !rows.is_empty()
+}
+
+/// The exact stored submission, when the provider's bound tool recorded one.
+/// Outer `None` means the result could not be verified from storage.
+priv fn assessment_stored_submission(
+    path: str, binding: AssessmentBinding,
+) -> Option<Option<str>> needs { std.sys.Fs } {
+    let db = bsqlite.Database.open(path) catch { _ => return .None }
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        ASSESSMENT_SUBMISSION_SQL,
+        [
+            bsqlite.OwnedVal.text(binding.attempt_id.clone()),
+            bsqlite.OwnedVal.text(binding.session_id.clone()),
+        ],
+    ) catch { _ => return .None }
+    if rows.is_empty() { return .None }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return .None }
+    match cell.as_str() {
+        .Some(value) => .Some(.Some(value.clone())),
+        .None => .Some(.None),
+    }
+}
+
+/// Claim the reserved attempt, then drive one Vibe ACP provider turn under the
+/// assessment-only grant. The bound submission tool is reached only through
+/// the normal `_sakti/tools/*` request/reply path. The provider process is
+/// closed and reaped on every exit, including cancellation, stale authority
+/// and ordinary adapter errors.
+///
+/// ACP/provider errors map to `AssessmentProviderOutcome.Failed`; this runner
+/// never manufactures `PreOfferStopped`, because ordinary errors do not prove
+/// the turn stopped before offer.
+pub fn run_assessment_provider(request: AssessmentRunRequest) -> AssessmentAcpOutcome needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    AssessmentSubmissionOwner,
+    host_blood.agents.Adapter,
+    host_blood.agents.AcpReply,
+    host_blood.toolkits.codemode.ProviderCodeMode,
+    host_blood.toolkits.codemode.Cancellation,
+} {
+    let binding = request.reservation.binding.clone()
+    if !assessment_binding_valid(binding.clone()) { return .NotStarted }
+    if request.binding_token.is_empty() || request.text.trim().is_empty() { return .NotStarted }
+    if request.timeout_ms == 0u64 { return .NotStarted }
+    let selection = std.json.decode<host_blood.agents.Selection>(binding.selection_json.clone()) ?? return .NotStarted
+    let scope = RunScope {
+        mission_id: binding.session_id.clone(),
+        attempt_id: binding.attempt_id.clone(),
+    }
+    if Cancellation.requested(scope.clone()) { return .NotStarted }
+    let admission = admit_assessment_attempt(request.path.clone(), request.reservation.clone()) catch {
+        AssessmentAttemptError.Stale => return .NotStarted,
+        _ => return .Unavailable,
+    }
+    match admission {
+        .AlreadyRunning => return .AlreadyRunning,
+        .Claimed => (),
+    }
+    if Cancellation.requested(scope.clone()) { return .Cancelled }
+    if !assessment_binding_current(request.path.clone(), binding.clone()) { return .Stale }
+
+    let budget_ms = std.num.min(request.timeout_ms, MAX_ASSESSMENT_TURN_MS)
+    let budget_ns = budget_ms * 1_000_000u64
+    let run_id = host_blood.agents.Adapter.start(host_blood.agents.RunRequest {
+        request_id: binding.attempt_id.clone(),
+        effective_selection: selection,
+        text: request.text.clone(),
+        history: request.history.clone(),
+        tool_binding: .Some(request.binding_token.clone()),
+    }) catch {
+        error => {
+            let _ = error
+            return .Finished(.Failed)
+        },
+    }
+    defer { host_blood.agents.Adapter.close(run_id) ?? () }
+    let ledger = host_blood.agents.empty_ledger()
+    let start = std.sys.Clock.now()
+    loop {
+        if Cancellation.requested(scope.clone()) { return .Cancelled }
+        if !assessment_binding_current(request.path.clone(), binding.clone()) { return .Stale }
+        let elapsed = std.sys.Clock.now() - start
+        if elapsed >= budget_ns { return .Finished(.Failed) }
+        let update = host_blood.agents.Adapter.next(run_id, ASSESSMENT_READ_WAIT_MS) catch {
+            error => {
+                let _ = error
+                return .Finished(.Failed)
+            },
+        }
+        match update {
+            .Pending => (),
+            .TextDelta(chunk) => {
+                if !assessment_append_partial(request.path.clone(), binding.clone(), chunk) {
+                    return .Finished(.Failed)
+                }
+            },
+            // A bound assessment turn accepts only the negotiated request/reply
+            // transport; the legacy notification cannot carry authority here.
+            .CodeMode(_) => return .Finished(.Failed),
+            .Completed => {
+                if Cancellation.requested(scope.clone()) { return .Cancelled }
+                if !assessment_binding_current(request.path.clone(), binding.clone()) { return .Stale }
+                match assessment_stored_submission(request.path.clone(), binding.clone()) {
+                    .Some(result_json) => return .Finished(.Completed { result_json: result_json }),
+                    .None => return .Finished(.Failed),
+                }
+            },
+            .ProviderCall { session_id, frame } => {
+                if Cancellation.requested(scope.clone()) { return .Cancelled }
+                if !assessment_binding_current(request.path.clone(), binding.clone()) { return .Stale }
+                let elapsed = std.sys.Clock.now() - start
+                if elapsed >= budget_ns { return .Finished(.Failed) }
+                let remaining_ms = (budget_ns - elapsed) / 1_000_000u64
+                let grant = assessment_turn_grant(binding.clone(), remaining_ms)
+                let transport = host_blood.agents.TurnTransport {
+                    session_id: session_id,
+                    binding: request.binding_token.clone(),
+                    version: host_blood.agents.TRANSPORT_VERSION,
+                    list_method: host_blood.agents.LIST_METHOD,
+                    call_method: host_blood.agents.CALL_METHOD,
+                }
+                let answered = host_blood.agents.answer(
+                    transport,
+                    grant,
+                    move ledger,
+                    frame,
+                    std.sys.Clock.now() / 1_000_000u64,
+                )
+                ledger = answered.ledger
+                if !answered.frame.is_empty() {
+                    host_blood.agents.AcpReply.reply(run_id, answered.frame) catch {
+                        _ => return .Finished(.Failed),
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Map one ACP loop result onto the settlement lane's shared outcome contract.
+/// An attempt that was already running, or could not be admitted, never had a
+/// provider turn in this run and returns `.None`. Cancelled and stale runs map
+/// to a generic failure so settlement rechecks cancellation and ownership.
+pub fn assessment_settlement_outcome(
+    move outcome: AssessmentAcpOutcome,
+) -> Option<AssessmentProviderOutcome> {
+    match outcome {
+        .Finished(value) => .Some(value),
+        .Cancelled => .Some(.Failed),
+        .Stale => .Some(.Failed),
+        .Unavailable => .None,
+        .AlreadyRunning => .None,
+        .NotStarted => .None,
+    }
+}

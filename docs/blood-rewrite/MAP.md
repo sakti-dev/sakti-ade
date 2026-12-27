@@ -209,8 +209,10 @@ Scope follow-ups to the exact remaining operation, role, or failure case.
     and overflow cleanup for unreceipted publication files passed.
     Worker recovery notice scan, claim and publication have focused
     coverage. Iroh reads an inherited notice parked at startup and refuses
-    a foreign attempt. Wire scheduling and Assessment launch before
-    closing the Worker recovery flow.
+    a foreign attempt. Live Worker recovery launches one Assessment,
+    publishes advice, and reopens the ready notice after restart without
+    another provider launch. Resuming interrupted Assessments through the
+    workspace dispatcher remains open.
   - [ ] Leader and subagent tools, Worker observation, activity and
     snapshots. Use the production Rust bindings as the wire reference,
     including `mission.list`, `mission.get`, `orchestration.status`,

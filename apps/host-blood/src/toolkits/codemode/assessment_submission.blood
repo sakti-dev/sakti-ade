@@ -1,0 +1,139 @@
+namespace host_blood.toolkits.codemode
+
+@derive(Copy, Eq)
+pub enum AssessmentKind {
+    Worker,
+    Merge,
+}
+
+pub fn AssessmentKind.tool_name(kind: AssessmentKind) -> str {
+    match kind {
+        .Worker => "assessment.submit_worker_recovery_advice",
+        .Merge => "assessment.submit_merge_candidate",
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MergeAssessmentSubmission {
+    candidate_commit: str,
+}
+
+/// Validate the submitted object ID. The Merge owner still checks its
+/// ancestry and pinned checkout before applying the proposal.
+pub fn valid_merge_assessment_submission(args_json: str) -> bool {
+    if !args_json.trim().starts_with("{") { return false }
+    let input = std.json.decode<MergeAssessmentSubmission>(args_json) ?? return false
+    let commit = input.candidate_commit
+    if commit.len() != 40u64 && commit.len() != 64u64 { return false }
+    for byte in std.bytes.of_str(commit).view_of() {
+        if !(byte >= '0' && byte <= '9') && !(byte >= 'a' && byte <= 'f') { return false }
+    }
+    true
+}
+
+priv fn assessment_kind_key(kind: AssessmentKind) -> str {
+    match kind {
+        .Worker => "worker",
+        .Merge => "merge",
+    }
+}
+
+pub struct AssessmentBinding {
+    pub kind: AssessmentKind,
+    pub session_id: str,
+    pub attempt_id: str,
+    pub parent_id: str,
+    pub mission_id: str,
+    pub seal: str,
+    pub selection_json: str,
+}
+
+/// The owning service rechecks the same approved assignment inside the
+/// writer transaction before any receipt can be stored.
+pub service AssessmentSubmissionOwner {
+    fn current(mut tx: bsqlite.Database, binding: AssessmentBinding) -> bool fails { AssessmentSubmissionError }
+}
+
+@derive(Copy, Eq)
+pub enum AssessmentSubmissionError {
+    Invalid,
+    Cancelled,
+    Stale,
+    Unavailable,
+}
+
+priv const ASSESSMENT_SUBMIT_SQL: str = """
+UPDATE assessment_attempts
+SET submission=?1
+WHERE id=?2 AND session=?3 AND state='running' AND submission IS NULL
+AND EXISTS (
+    SELECT 1 FROM assessment_sessions
+    WHERE id=?3 AND active=?2 AND parent=?4 AND mission=?5
+      AND kind=?6 AND seal=?7 AND selection=?8
+)
+"""
+
+pub fn submit_assessment_result(
+    path: str, binding: AssessmentBinding, call: ToolCall,
+) -> () needs {
+    std.sys.Fs, std.sys.Clock, Cancellation, AssessmentSubmissionOwner,
+} fails { AssessmentSubmissionError } {
+    if call.name != binding.kind.tool_name() {
+        fail .Invalid
+    }
+    let scope = RunScope {
+        mission_id: binding.session_id.clone(),
+        attempt_id: binding.attempt_id.clone(),
+    }
+    if Cancellation.requested(scope) { fail .Cancelled }
+    let valid = match binding.kind {
+        .Worker => valid_worker_assessment_advice(call.args_json),
+        .Merge => valid_merge_assessment_submission(call.args_json),
+    }
+    if !valid {
+        fail .Invalid
+    }
+    let db = bsqlite.Database.open_rw(path) ?? fail .Unavailable
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(500))
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> () {
+        if Cancellation.requested(scope) { fail AssessmentSubmissionError.Cancelled }
+        if !AssessmentSubmissionOwner.current(mut tx, binding.clone())? {
+            fail AssessmentSubmissionError.Stale
+        }
+        let updated = tx.exec_params(ASSESSMENT_SUBMIT_SQL, [
+            bsqlite.OwnedVal.text(call.args_json.clone()),
+            bsqlite.OwnedVal.text(binding.attempt_id.clone()),
+            bsqlite.OwnedVal.text(binding.session_id.clone()),
+            bsqlite.OwnedVal.text(binding.parent_id.clone()),
+            bsqlite.OwnedVal.text(binding.mission_id.clone()),
+            bsqlite.OwnedVal.text(assessment_kind_key(binding.kind)),
+            bsqlite.OwnedVal.text(binding.seal.clone()),
+            bsqlite.OwnedVal.text(binding.selection_json.clone()),
+        ]) ?? fail AssessmentSubmissionError.Unavailable
+        if updated != 1i64 { fail AssessmentSubmissionError.Stale }
+    }) catch {
+        AssessmentSubmissionError.Invalid => fail .Invalid,
+        AssessmentSubmissionError.Cancelled => fail .Cancelled,
+        AssessmentSubmissionError.Stale => fail .Stale,
+        _ => fail .Unavailable,
+    }
+}
+
+/// Install only in an Assessment turn, using its owner-issued binding.
+pub layer AssessmentResultDispatcher(
+    path: str, binding: AssessmentBinding,
+): ToolDispatcher needs {
+    std.sys.Fs, std.sys.Clock, Cancellation, AssessmentSubmissionOwner,
+} {
+    fn invoke(scope: RunScope, call: ToolCall) -> ToolReply {
+        if scope.mission_id != binding.session_id || scope.attempt_id != binding.attempt_id {
+            return ToolReply { ok: false, result_json: "{\"code\":\"assessment_submission_rejected\"}" }
+        }
+        submit_assessment_result(path, binding, call) catch {
+            _ => return ToolReply { ok: false, result_json: "{\"code\":\"assessment_submission_rejected\"}" },
+        }
+        ToolReply { ok: true, result_json: "{\"submitted\":true}" }
+    }
+}

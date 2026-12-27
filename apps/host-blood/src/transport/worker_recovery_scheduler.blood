@@ -1,0 +1,43 @@
+namespace host_blood
+
+extern service WorkerRecoveryStop {
+    fn set(value: u8) -> () = "sakti_worker_recovery_set_stopping"
+    fn requested() -> u8 = "sakti_worker_recovery_is_stopping"
+}
+
+@export("sakti_iroh_stop_worker_recovery")
+pub fn stop_worker_recovery() needs { WorkerRecoveryStop } {
+    WorkerRecoveryStop.set(1u8)
+}
+
+priv layer WorkerRecoveryCancellation: host_blood.toolkits.codemode.Cancellation needs { WorkerRecoveryStop } {
+    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+        WorkerRecoveryStop.requested() != 0u8
+    }
+}
+
+/// Drain bounded scan pages and queued notices on the dedicated native
+/// background thread. Return to the scheduler before waiting for new work.
+priv fn dispatch_worker_recovery(path: str) -> i32 needs {
+    WorkerRecoveryStop, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+    std.sys.Random, std.os.Libc,
+} {
+    let root = host_blood.toolkits.codemode.artifacts_data_root() ?? return 0
+    let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? return 0
+    let helper = std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER") ?? return 0
+    if program.is_empty() || helper.is_empty() { return 0 }
+    provide {
+        WorkerRecoveryCancellation,
+        host_blood.missions.MergeAssessmentEvidence.Git,
+        WorkerRecoveryAdviser(WorkerRecoveryRunner {
+            db_path: path.clone(), data_root: root, acp_program: program, code_mode_program: helper,
+        }),
+    } {
+        let cursor: str = ""
+        loop {
+            let tick = host_blood.workers.worker_recovery_tick(path, cursor) ?? return -23
+            if tick.action != .Continue { return 0 }
+            cursor = tick.next_cursor
+        }
+    }
+}
