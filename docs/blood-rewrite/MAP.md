@@ -237,6 +237,8 @@ Scope follow-ups to the exact remaining operation, role, or failure case.
     mapping to one Psychoscript global have focused regression coverage.
     Build Leader takeover over Iroh verifies the declarations for
     `orchestration.status`, `worker.message`, and `work_slice.manage`.
+    Specify over Iroh verifies the Rust `specify.propose` prompt and
+    nested argument fields before staging a proposal.
     Verify remaining namespace and declaration metadata under the actual
     role grants.
 - [ ] Remaining inherited active Rust Worker states. Verify a Rust

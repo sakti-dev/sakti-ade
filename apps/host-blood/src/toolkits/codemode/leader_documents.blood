@@ -3,6 +3,27 @@ namespace host_blood.toolkits.codemode
 pub fn leader_documents() -> Vec<ToolDeclaration> {
     [
         ToolDeclaration {
+            name: "specify.propose", r#namespace: .Some("specify"),
+            summary: """
+            Stage one specification revision: markdown, projects, verification_check, and the reference list. Send the parts that change and omit the rest, since an omitted part keeps its saved value. A proposal that carries projects or verification_check must also carry markdown, so stage the whole revision rather than the field alone. A reference list replaces every saved reference, so include the ones that still apply. The Host saves the revision after the turn succeeds and reports its number. A staged receipt is pending.
+
+            Save deliverables as a complete list of {id, title, project_id, requires, reference_ids}. Use stable short IDs. requires lists IDs of results this deliverable needs. reference_ids identifies the relevant saved or simultaneously staged documents. If the scope or references change, carry forward the deliverables that still apply and update their prerequisites and references. Omit deliverables to retain the current list.
+
+            For a single-Project Max Parallel request, pick a focused shell script that proves the Contract Freeze deliverable. Use {"script":"scripts/check.sh"} when the script already exists at the pinned Build base and covers the contract. Otherwise, write a script in the Mission's Specify worktree and use {"script":"scripts/check.sh","source":"mission_worktree"}. The Host captures the exact file for review and runs the approved bytes against the candidate in its isolated runner. No default-branch commit is needed. Use the existing Project checks as a guide. The check takes no arguments, runs offline, and has 60 seconds to finish.
+
+            Supply the complete Markdown and retained Project sections and explain what the check proves. Use a literal repository-relative path up to 256 characters. Each component starts with an ASCII letter, digit, hyphen, or underscore and can contain dots after that. If the staged file changes before Build approval, send the check explicitly again to capture a new revision. Wait for the Host's saved revision before calling specify.submit.
+
+            """,
+            guidelines: [],
+            examples: [],
+            input_schema: "{\"type\":\"object\",\"properties\":{\"markdown\":{\"type\":\"string\"},\"projects\":{\"type\":\"array\"},\"deliverables\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"id\",\"title\",\"project_id\",\"requires\",\"reference_ids\"],\"properties\":{\"id\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_id\":{\"type\":\"string\"},\"requires\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"reference_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}},\"verification_check\":{\"type\":\"object\",\"required\":[\"script\"],\"additionalProperties\":false,\"properties\":{\"script\":{\"type\":\"string\",\"maxLength\":256},\"source\":{\"enum\":[\"mission_worktree\"]}}},\"references\":{\"type\":\"array\"}},\"required\":[]}",
+            output_schema: "{}",
+            mcp_annotations: .None,
+            is_mcp: false,
+            inline_eligible: false,
+            omit_project_for_single_project: false,
+        },
+        ToolDeclaration {
             name: "orchestration.status", r#namespace: .Some("orchestration"),
             summary: "Read the current approved Build and active slices.",
             input_schema: "{\"type\":\"object\",\"properties\":{},\"required\":[]}",

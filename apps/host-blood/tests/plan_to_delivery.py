@@ -820,6 +820,14 @@ try {{
 }} catch (error) {{ outside = String(error).includes("unknown_project"); }}
 if (!outside) throw Error("ungranted Project was not refused");
 {specify_web}
+const proposalDocs = await tool_search({{query: "specify.propose"}});
+const proposalDoc = proposalDocs.tools.find(tool => tool.name === "specify.propose");
+if (!proposalDoc?.summary.includes("Stage one specification revision")
+    || proposalDoc.namespace !== "specify"
+    || !proposalDoc.inputSchema.properties.deliverables.items.required.includes("reference_ids")
+    || !proposalDoc.inputSchema.properties.verification_check.required.includes("script")) {{
+    throw Error("missing Specify proposal declaration");
+}}
 const markdown = {json.dumps(document)};
 await workspace_write_text({{project: api, path: "SPEC.md", text: markdown}});
 const proposal = await specify_propose({{

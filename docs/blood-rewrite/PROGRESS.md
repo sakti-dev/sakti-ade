@@ -8,6 +8,15 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- Specify Code Mode discovery returns the Rust `specify.propose` prompt
+  and nested argument schema under the active grant. Focused tests verify
+  the complete schema and prompt, search, and omission outside the grant.
+  The package check, all four Specify and Leader declaration tests, and
+  the library build passed. `plan_to_delivery.py --toolkits` passed over
+  Iroh with fake ACP, checking the declaration before staging a real
+  specification revision. Namespace and inline metadata parity remain
+  separate checks.
+
 - Bash capture keeps the spool descriptor and exclusive lease through
   settlement. Recovery skips a live writer and reconciles the committed
   prefix after close. A settlement failure leaves the sealed spool
