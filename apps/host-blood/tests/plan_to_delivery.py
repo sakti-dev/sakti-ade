@@ -2025,7 +2025,7 @@ return {before, workers, child, started, completed, replay, web};
                 outcome = workspace / "leader-takeover.json"
                 deadline = time.monotonic() + 40
                 decisions = {"DENIED.md": "deny", "LEADER.md": "approve_once"}
-                answered = set()
+                answered = {}
                 leader_tree = workspace / "worker-worktrees" / api_attempt
                 while not outcome.exists():
                     conversation = expect(call(payload("GET", f"{prefix}/conversation")), 200)
@@ -2046,9 +2046,29 @@ return {before, workers, child, started, completed, replay, web};
                         expect(call(payload("POST", f"/v1/codemode/approvals/{approval_id}", {
                             "decision": decisions[path],
                         })), 200)
-                        answered.add(path)
+                        answered[path] = approval_id
                     time.sleep(0.08)
-                assert answered == decisions.keys(), answered
+                assert answered.keys() == decisions.keys(), answered
+                activity_path = f"/v1/chat-stream/specify/{mission['mission_id']}"
+                activity = expect(call(payload("GET", activity_path)), 200)
+                approval_events = [
+                    frame for frame in activity["events"]
+                    if frame["turn_id"] == leader["turn_id"]
+                    and frame["event"]["type"] in {"approval_pending", "approval_resolved"}
+                ]
+                approval_events.sort(key=lambda frame: frame["seq"])
+                actual = [
+                    (event["type"], event["approval"]["approval_id"], event["approval"]["status"])
+                    if event["type"] == "approval_pending"
+                    else (event["type"], event["approval_id"], event["status"])
+                    for event in (frame["event"] for frame in approval_events)
+                ]
+                assert actual == [
+                    ("approval_pending", answered["DENIED.md"], "pending"),
+                    ("approval_resolved", answered["DENIED.md"], "denied"),
+                    ("approval_pending", answered["LEADER.md"], "pending"),
+                    ("approval_resolved", answered["LEADER.md"], "approved"),
+                ], approval_events
                 assert not (leader_tree / "DENIED.md").exists()
                 result = json.loads(outcome.read_text())
                 artifact = expect(call(payload("GET", f"/v1/codemode/artifacts/{result['web']['overflow_id']}")), 200)

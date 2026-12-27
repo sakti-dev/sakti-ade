@@ -185,6 +185,50 @@ test "the fixture journal answers with the entry after the cursor" {
     }
 }
 
+/// One pending card and its resolution in sequence order.
+priv const APPROVAL_FIXTURE: str = """
+[{"seq":1,"scope":"plan","id":"captain","turn_id":"turn-one","ts_ms":130,"event":{"type":"approval_pending","approval":{"approval_id":"a","scope":"specify","conversation_id":"mission-1","turn_id":"turn-one","script_id":"s","tool_name":"bash","title":"Run?","summary":"Review","can_switch_mode":true,"can_approve_for_session":false,"status":"pending","created_ms":12},"ordinal":3}},
+ {"seq":2,"scope":"plan","id":"captain","turn_id":"turn-one","ts_ms":140,"event":{"type":"approval_resolved","approval_id":"a","status":"approved"}}]
+"""
+
+test "the fixture journal reads approval pending and resolved events" {
+    let first = fixture_read(APPROVAL_FIXTURE, 0) ?? assert false
+    match first {
+        .Event(entry) => match entry.event {
+            .ApprovalPending { approval, ordinal } => {
+                assert approval.approval_id == "a"
+                assert approval.scope == "specify"
+                assert approval.status == "pending"
+                assert ordinal == 3u32
+                let wire = std.json.encode(event_wire(.ApprovalPending {
+                    approval: approval.clone(),
+                    ordinal: ordinal,
+                }))
+                assert wire.contains("\"type\":\"approval_pending\"")
+                assert wire.contains("\"ordinal\":3")
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let second = fixture_read(APPROVAL_FIXTURE, 1) ?? assert false
+    match second {
+        .Event(entry) => match entry.event {
+            .ApprovalResolved { approval_id, status } => {
+                assert approval_id == "a"
+                assert status == "approved"
+                let wire = std.json.encode(event_wire(.ApprovalResolved {
+                    approval_id: approval_id.clone(),
+                    status: status.clone(),
+                }))
+                assert wire == "{\"type\":\"approval_resolved\",\"approval_id\":\"a\",\"status\":\"approved\"}"
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
 test "the fixture journal refuses malformed input and a sequence that does not line up" {
     assert turns_fixture_refused("not json", 0)
     assert turns_fixture_refused("{\"seq\":1}", 0)

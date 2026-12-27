@@ -141,6 +141,8 @@ priv fn plan_test_event(entry: host_blood.conversations.JournalEntry) -> str {
             .Some(code) => "finished:$status:$code",
             .None => "finished:$status",
         },
+        .ApprovalPending { ordinal, .. } => "approval_pending:$ordinal",
+        .ApprovalResolved { approval_id, status } => "approval_resolved:$approval_id:$status",
     }
 }
 

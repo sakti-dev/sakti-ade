@@ -143,6 +143,8 @@ priv fn cancel_event_text(entry: host_blood.conversations.JournalEntry) -> str {
             .Some(code) => "finished:$status:$code",
             .None => "finished:$status",
         },
+        .ApprovalPending { ordinal, .. } => "approval_pending:$ordinal",
+        .ApprovalResolved { approval_id, status } => "approval_resolved:$approval_id:$status",
     }
 }
 

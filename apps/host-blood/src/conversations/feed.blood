@@ -24,6 +24,14 @@ pub enum Event {
         @std.Json(omit_empty)
         error: Option<str> = .None,
     },
+    ApprovalPending {
+        approval: ApprovalEventCard,
+        ordinal: u32,
+    },
+    ApprovalResolved {
+        approval_id: str,
+        status: str,
+    },
 }
 
 /// One frame of the `plan/captain` activity stream.
@@ -157,6 +165,14 @@ priv fn event_wire(event: JournalEvent) -> Event {
             status: status.clone(),
             error: error.clone(),
         },
+        .ApprovalPending { approval, ordinal } => .ApprovalPending {
+            approval: approval.clone(),
+            ordinal: ordinal,
+        },
+        .ApprovalResolved { approval_id, status } => .ApprovalResolved {
+            approval_id: approval_id.clone(),
+            status: status.clone(),
+        },
     }
 }
 
@@ -168,6 +184,14 @@ priv fn journal_event(event: Event) -> JournalEvent {
         .TurnFinished { status, error } => .TurnFinished {
             status: status.clone(),
             error: error.clone(),
+        },
+        .ApprovalPending { approval, ordinal } => .ApprovalPending {
+            approval: approval.clone(),
+            ordinal: ordinal,
+        },
+        .ApprovalResolved { approval_id, status } => .ApprovalResolved {
+            approval_id: approval_id.clone(),
+            status: status.clone(),
         },
     }
 }

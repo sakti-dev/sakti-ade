@@ -8,6 +8,13 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- Specify activity now journals pending and resolved Build Leader approval
+  events in the same transactions as the approval receipts. The package
+  check, 39 focused tests, and shared library build passed. Leader
+  takeover over Iroh read both pending and resolved events in order for
+  Deny and Approve Once, exactly once per decision. Session-grant identity
+  propagation remains open.
+
 - Onboarding Code Mode reads the active managed draft through `read`,
   `ls`, `find`, and `grep`. The package check, nine Onboarding storage
   tests, shared library build, and Onboarding Iroh scenario passed. The

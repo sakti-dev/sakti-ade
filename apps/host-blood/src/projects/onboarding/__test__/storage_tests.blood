@@ -178,6 +178,8 @@ priv fn storage_event(event: host_blood.conversations.Event) -> str {
         .TurnStarted => "turn_started",
         .TextDelta { .. } => "text_delta",
         .TurnFinished { .. } => "turn_finished",
+        .ApprovalPending { .. } => "approval_pending",
+        .ApprovalResolved { .. } => "approval_resolved",
     }
 }
 

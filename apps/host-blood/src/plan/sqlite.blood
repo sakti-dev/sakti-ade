@@ -56,6 +56,12 @@ priv struct JournalWireEvent {
     pub status: Option<str> = .None,
     @std.Json(omit_empty)
     pub error: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub approval: Option<host_blood.conversations.ApprovalEventCard> = .None,
+    @std.Json(omit_empty)
+    pub ordinal: Option<u32> = .None,
+    @std.Json(omit_empty)
+    pub approval_id: Option<str> = .None,
 }
 
 /// The `plan_turns` columns one terminal outcome writes, plus its Journal error.
@@ -378,6 +384,16 @@ priv fn plan_wire_event(event: host_blood.conversations.JournalEvent) -> Journal
         .TurnStarted => JournalWireEvent { type: "turn_started" },
         .TextDelta(delta) => JournalWireEvent { type: "text_delta", delta: .Some(delta.clone()) },
         .TurnFinished { status, error } => JournalWireEvent { type: "turn_finished", status: .Some(status.clone()), error: error.clone() },
+        .ApprovalPending { approval, ordinal } => JournalWireEvent {
+            type: "approval_pending",
+            approval: .Some(approval.clone()),
+            ordinal: .Some(ordinal),
+        },
+        .ApprovalResolved { approval_id, status } => JournalWireEvent {
+            type: "approval_resolved",
+            approval_id: .Some(approval_id.clone()),
+            status: .Some(status.clone()),
+        },
     }
 }
 
@@ -395,6 +411,16 @@ priv fn plan_decode_entry(envelope: str) -> Option<host_blood.conversations.Jour
         "turn_finished" => {
             let .Some(status) = wire.event.status else { return .None }
             host_blood.conversations.JournalEvent.TurnFinished { status: status, error: wire.event.error }
+        }
+        "approval_pending" => {
+            let .Some(approval) = wire.event.approval else { return .None }
+            let .Some(ordinal) = wire.event.ordinal else { return .None }
+            host_blood.conversations.JournalEvent.ApprovalPending { approval: approval, ordinal: ordinal }
+        }
+        "approval_resolved" => {
+            let .Some(approval_id) = wire.event.approval_id else { return .None }
+            let .Some(status) = wire.event.status else { return .None }
+            host_blood.conversations.JournalEvent.ApprovalResolved { approval_id: approval_id, status: status }
         }
         _ => return .None,
     }

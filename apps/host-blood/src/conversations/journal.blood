@@ -3,10 +3,48 @@ namespace host_blood.conversations
 pub const PLAN_SCOPE: str = "plan"
 pub const CAPTAIN_ID: str = "captain"
 
+/// Approval card shape in the shared conversation journal. Keeping the card
+/// here leaves the journal free of toolkit dependencies; the approval store
+/// fills it from its durable `ApprovalCard`.
+@derive(std.Json)
+pub struct ApprovalEventCard {
+    pub approval_id: str,
+    pub scope: str,
+    pub conversation_id: str,
+    pub turn_id: str,
+    pub script_id: str,
+    pub tool_name: str,
+    pub title: str,
+    pub summary: str,
+    @std.Json(omit_empty)
+    pub project: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub command: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub cwd: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub path: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub diff_preview: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub paused_line: Option<u32> = .None,
+    @std.Json(omit_empty)
+    pub current_mode: Option<str> = .None,
+    pub can_switch_mode: bool,
+    pub can_approve_for_session: bool,
+    pub status: str,
+    pub created_ms: u64,
+}
+
 pub enum JournalEvent {
     TurnStarted,
     TextDelta(str),
     TurnFinished { status: str, error: Option<str> },
+    ApprovalPending {
+        approval: ApprovalEventCard,
+        ordinal: u32,
+    },
+    ApprovalResolved { approval_id: str, status: str },
 }
 
 pub struct JournalEntry {

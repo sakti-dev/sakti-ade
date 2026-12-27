@@ -74,6 +74,15 @@ CREATE TABLE IF NOT EXISTS conversation_tool_calls (
     pending_approval INTEGER CHECK(pending_approval IS NULL OR pending_approval IN (0,1)),
     PRIMARY KEY(scope,turn_id,ordinal)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS chat_stream_events(
+    scope TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    turn TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    envelope TEXT NOT NULL,
+    PRIMARY KEY(scope,conversation,seq)
+);
 """
 
 priv fn cmappr_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -109,6 +118,27 @@ priv fn cmappr_int(path: str, sql: str) -> i64 needs { std.sys.Fs } fails { bsql
     }
     let .Some(cell) = rows.cell(0, 0) else { return -1 }
     cell.as_i64() ?? -1
+}
+
+priv fn cmappr_activity(
+    path: str,
+    seq: i64,
+) -> Option<host_blood.conversations.Activity> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT envelope FROM chat_stream_events WHERE seq=?",
+        [bsqlite.OwnedVal.Int(seq)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let .Some(cell) = rows.cell(0, 0) else { return .None }
+    let .Some(text) = cell.as_str() else { return .None }
+    match try std.json.decode<host_blood.conversations.Activity>(text.clone()) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
 }
 
 priv fn cmappr_seed_run(
@@ -576,6 +606,175 @@ test "approval service binds session grants and narrows modes without executing 
             assert cmappr_opt_text(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${narrow_card.approval_id}'")? == .Some("interrupted")
             assert cmappr_opt_text(path, "SELECT switched_mode FROM codemode_pending_approvals WHERE approval_id='${narrow_card.approval_id}'")? == .Some("accept_edits")
             assert Approvals.resolution("lease-7", narrow_card.approval_id, action7)? is .Interrupted
+        }
+    }
+}
+
+test "Specify approval events commit with receipts and replay once" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let temp = std.test.TempDir.with_prefix("codemode-specify-approval-events")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = cmappr_fixture(temp.path())?
+        cmappr_exec(path, "CREATE TABLE mission_approvals(mission_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL)")?
+        cmappr_exec_params(
+            path,
+            "INSERT INTO mission_approvals(mission_id,conversation_id) VALUES('mission-1','specify-conv')",
+            [],
+        )?
+        let action = cmappr_action(
+            "workspace.write_text",
+            "{\"project\":\"project-1\",\"path\":\"NOTES.md\",\"text\":\"ok\"}",
+        )
+        let lease1 = ApprovalLease {
+            lease_id: "lease-s1",
+            scope: .Specify,
+            conversation_id: "mission-1",
+            turn_id: "turn-1",
+            script_id: "script-1",
+            mission_id: "mission-1",
+            mode: host_blood.missions.delivery.PermissionMode.AskForApproval,
+            can_switch_mode: true,
+            session_id: .None,
+            session_target: .None,
+        }
+        cmappr_seed_run(path, "script-1", "specify", "mission-1", "turn-1")?
+        provide { Approvals.Sqlite(path.clone()) } {
+            assert Approvals.open_lease(lease1)?
+            let card1 = Approvals.stage(cmappr_ticket("lease-s1", action, 1u32))?
+            assert cmappr_int(path, "SELECT count(*) FROM chat_stream_events")? == 1
+            assert cmappr_opt_text(path, "SELECT conversation FROM chat_stream_events WHERE seq=1")? == .Some("specify-conv")
+            assert cmappr_opt_text(path, "SELECT json_extract(envelope,'$.event.type') FROM chat_stream_events WHERE seq=1")? == .Some("approval_pending")
+            assert cmappr_opt_text(path, "SELECT json_extract(envelope,'$.event.status') FROM chat_stream_events WHERE seq=1")? == .None
+            assert cmappr_opt_text(path, "SELECT json_extract(envelope,'$.event.approval.approval_id') FROM chat_stream_events WHERE seq=1")? == .Some(card1.approval_id.clone())
+            assert cmappr_opt_text(path, "SELECT json_extract(envelope,'$.event.approval.conversation_id') FROM chat_stream_events WHERE seq=1")? == .Some("mission-1")
+            assert cmappr_int(path, "SELECT json_extract(envelope,'$.event.ordinal') FROM chat_stream_events WHERE seq=1")? == 1
+            let stored1 = cmappr_activity(path.clone(), 1)?
+            let .Some(frame1) = stored1 else { assert false; return }
+            assert frame1.seq == 1u64
+            assert frame1.scope == "specify"
+            assert frame1.id == "specify-conv"
+            assert frame1.turn_id == "turn-1"
+            match frame1.event {
+                .ApprovalPending { approval, ordinal } => {
+                    assert approval.approval_id == card1.approval_id
+                    assert ordinal == 1u32
+                },
+                _ => assert false,
+            }
+            assert Approvals.decision(card1.approval_id.clone(), cmappr_decision(.ApproveOnce, .None, .None))?.status is .Approved
+            assert cmappr_int(path, "SELECT count(*) FROM chat_stream_events")? == 2
+            assert cmappr_opt_text(path, "SELECT json_extract(envelope,'$.event.type') FROM chat_stream_events WHERE seq=2")? == .Some("approval_resolved")
+            assert cmappr_opt_text(path, "SELECT json_extract(envelope,'$.event.status') FROM chat_stream_events WHERE seq=2")? == .Some("approved")
+            assert cmappr_opt_text(path, "SELECT json_extract(envelope,'$.event.approval_id') FROM chat_stream_events WHERE seq=2")? == .Some(card1.approval_id.clone())
+            let stored2 = cmappr_activity(path.clone(), 2)?
+            let .Some(frame2) = stored2 else { assert false; return }
+            assert frame2.seq == 2u64
+            match frame2.event {
+                .ApprovalResolved { approval_id, status } => {
+                    assert approval_id == card1.approval_id
+                    assert status == "approved"
+                },
+                _ => assert false,
+            }
+            let duplicate = try {
+                let _ = Approvals.decision(card1.approval_id.clone(), cmappr_decision(.Deny, .None, .None))?
+                false
+            } catch {
+                ApprovalError.Conflict => true,
+                ApprovalError.InvalidRequest => false,
+                ApprovalError.NotFound => false,
+                ApprovalError.StoreUnavailable => false,
+            }
+            assert duplicate
+            assert cmappr_int(path, "SELECT count(*) FROM chat_stream_events")? == 2
+
+            let card2 = Approvals.stage(cmappr_ticket("lease-s1", action, 2u32))?
+            assert cmappr_int(path, "SELECT count(*) FROM chat_stream_events")? == 3
+            let switched = provide { ApprovalModeTestWriter } {
+                decide_live_approval(path.clone(), card2.approval_id.clone(), cmappr_decision(.SwitchMode, .None, .Some("accept_edits")))?
+            }
+            assert switched.status is .ModeSwitched
+            assert cmappr_opt_text(path, "SELECT json_extract(envelope,'$.event.type') FROM chat_stream_events WHERE seq=4")? == .Some("approval_resolved")
+            assert cmappr_opt_text(path, "SELECT json_extract(envelope,'$.event.status') FROM chat_stream_events WHERE seq=4")? == .Some("mode_switched")
+        }
+
+        // A narrowing switch and explicit interruption resolve once each.
+        let lease2 = ApprovalLease {
+            lease_id: "lease-s2",
+            scope: .Specify,
+            conversation_id: "mission-1",
+            turn_id: "turn-2",
+            script_id: "script-2",
+            mission_id: "mission-1",
+            mode: host_blood.missions.delivery.PermissionMode.FullAccess,
+            can_switch_mode: true,
+            session_id: .None,
+            session_target: .None,
+        }
+        cmappr_seed_run(path, "script-2", "specify", "mission-1", "turn-2")?
+        provide { Approvals.Sqlite(path.clone()) } {
+            assert Approvals.open_lease(lease2)?
+            let card3 = Approvals.stage(cmappr_ticket("lease-s2", action, 1u32))?
+            let narrowed = provide { ApprovalModeTestWriter } {
+                decide_live_approval(path.clone(), card3.approval_id.clone(), cmappr_decision(.SwitchMode, .None, .Some("accept_edits")))?
+            }
+            assert narrowed.status is .Interrupted
+            assert cmappr_opt_text(path, "SELECT json_extract(envelope,'$.event.status') FROM chat_stream_events WHERE seq=6")? == .Some("interrupted")
+        }
+        let lease3 = ApprovalLease {
+            lease_id: "lease-s3",
+            scope: .Specify,
+            conversation_id: "mission-1",
+            turn_id: "turn-3",
+            script_id: "script-3",
+            mission_id: "mission-1",
+            mode: host_blood.missions.delivery.PermissionMode.AskForApproval,
+            can_switch_mode: true,
+            session_id: .None,
+            session_target: .None,
+        }
+        cmappr_seed_run(path, "script-3", "specify", "mission-1", "turn-3")?
+        provide { Approvals.Sqlite(path.clone()) } {
+            assert Approvals.open_lease(lease3)?
+            let card4 = Approvals.stage(cmappr_ticket("lease-s3", action, 1u32))?
+            assert Approvals.interrupt(card4.approval_id.clone())?
+            assert !Approvals.interrupt(card4.approval_id.clone())?
+            assert cmappr_opt_text(path, "SELECT json_extract(envelope,'$.event.status') FROM chat_stream_events WHERE seq=8")? == .Some("interrupted")
+            assert cmappr_int(path, "SELECT count(*) FROM chat_stream_events")? == 8
+        }
+
+        // Restart recovery closes the live lease and resolves its card exactly once.
+        let lease4 = ApprovalLease {
+            lease_id: "lease-s4",
+            scope: .Specify,
+            conversation_id: "mission-1",
+            turn_id: "turn-4",
+            script_id: "script-4",
+            mission_id: "mission-1",
+            mode: host_blood.missions.delivery.PermissionMode.AskForApproval,
+            can_switch_mode: true,
+            session_id: .None,
+            session_target: .None,
+        }
+        cmappr_seed_run(path, "script-4", "specify", "mission-1", "turn-4")?
+        provide { Approvals.Sqlite(path.clone()) } {
+            assert Approvals.open_lease(lease4)?
+            let _ = Approvals.stage(cmappr_ticket("lease-s4", action, 1u32))?
+        }
+        assert cmappr_int(path, "SELECT count(*) FROM chat_stream_events")? == 9
+        recover_approval_leases(path.clone())?
+        assert cmappr_int(path, "SELECT count(*) FROM chat_stream_events")? == 10
+        assert cmappr_opt_text(path, "SELECT json_extract(envelope,'$.event.status') FROM chat_stream_events WHERE seq=10")? == .Some("interrupted")
+        recover_approval_leases(path.clone())?
+        assert cmappr_int(path, "SELECT count(*) FROM chat_stream_events")? == 10
+        let stored10 = cmappr_activity(path.clone(), 10)?
+        let .Some(frame10) = stored10 else { assert false; return }
+        assert frame10.seq == 10u64
+        match frame10.event {
+            .ApprovalResolved { status, .. } => assert status == "interrupted",
+            _ => assert false,
         }
     }
 }
