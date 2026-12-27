@@ -1,0 +1,651 @@
+namespace host_blood.toolkits.subagents
+
+// Focused dispatch tests: pure grant construction, fake ACP turns through the
+// role-scoped Code Mode grant, background admission/scheduling, replay and
+// parent cancellation. Persistence is an in-memory journal seam here; the
+// journal lane owns SQL behavior.
+
+@derive(std.Json)
+priv struct DtGrant {
+    pub mission_id: str,
+    pub attempt_id: str,
+    pub tools: Vec<str>,
+    pub timeout_ms: u64,
+    pub shell_allowed: bool,
+}
+
+priv struct DtCell {
+    pub admit_calls: u64,
+    pub claim_calls: u64,
+    pub settle_calls: u64,
+    pub admitted: u64,
+    pub claimed: u64,
+    pub settled: u64,
+    pub replay: Option<str>,
+    pub child_id: str,
+    pub attempt_id: str,
+    pub claim_ok: bool,
+    pub last_mounts_json: str,
+    pub last_arguments_json: str,
+    pub last_selection_model: Option<str>,
+    pub last_settle_status: str,
+    pub last_settle_result: str,
+    pub last_settle_turn: str,
+    pub expected_turn: str,
+    pub reject_foreign: bool,
+    pub parent_current: bool,
+    pub stopped: bool,
+    pub background_stopped: bool,
+    pub enabled: bool,
+    pub explicit_calls: u64,
+    pub mode: str,
+    pub at: u64,
+    pub requests: Vec<host_blood.agents.RunRequest>,
+    pub closed: Vec<str>,
+    pub replies: Vec<str>,
+    pub grants: Vec<DtGrant>,
+}
+
+priv fn dt_cell(mode: str) -> std.sync.Shared<std.sync.Mutex<DtCell>> {
+    std.sync.Shared.new_mutex(DtCell {
+        admit_calls: 0u64,
+        claim_calls: 0u64,
+        settle_calls: 0u64,
+        admitted: 0u64,
+        claimed: 0u64,
+        settled: 0u64,
+        replay: .None,
+        child_id: "child-1".clone(),
+        attempt_id: "attempt-1".clone(),
+        claim_ok: true,
+        last_mounts_json: "".clone(),
+        last_arguments_json: "".clone(),
+        last_selection_model: .None,
+        last_settle_status: "".clone(),
+        last_settle_result: "".clone(),
+        last_settle_turn: "".clone(),
+        expected_turn: "turn-1".clone(),
+        reject_foreign: false,
+        parent_current: true,
+        stopped: false,
+        background_stopped: false,
+        enabled: true,
+        explicit_calls: 0u64,
+        mode: mode.clone(),
+        at: 0u64,
+        requests: [],
+        closed: [],
+        replies: [],
+        grants: [],
+    })
+}
+
+priv fn dt_selection(agent: str, model: str) -> host_blood.agents.Selection {
+    host_blood.agents.Selection {
+        configuration: host_blood.agents.Configuration {
+            agent_id: agent.clone(),
+            model: .Some(model.clone()),
+            options: Map.new(),
+        },
+        profile_id: .None,
+    }
+}
+
+priv fn dt_project(project_id: str, root: str, commit: Option<str>) -> ParentProject {
+    ParentProject {
+        project_id: project_id.clone(),
+        worktree_root: root.clone(),
+        pinned_commit: commit.clone(),
+    }
+}
+
+priv fn dt_parent(
+    role: ParentRole,
+    scope: host_blood.toolkits.codemode.OverflowScope,
+    turn: str,
+) -> ParentGrant {
+    ParentGrant {
+        parent: Parent {
+            scope: scope,
+            conversation_id: "captain".clone(),
+            turn_id: turn.clone(),
+            ordinal: .Some(1u64),
+        },
+        role: role,
+        selection: dt_selection("vibe", "parent-model"),
+        projects: [
+            dt_project("alpha", "/repos/alpha", .Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")),
+            dt_project("beta", "/repos/beta", .Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")),
+        ],
+        other_registered_roots: ["/repos/outside".clone()],
+        allowed_external_roots: .None,
+        host_data_dir: .Some("/var/lib/sakti".clone()),
+        home_dir: .Some("/home/fixture".clone()),
+        parent_stamp: "parent-stamp-1".clone(),
+    }
+}
+
+priv fn dt_admit(mut state: DtCell, assignment: Assignment) -> Admission {
+    state.admit_calls += 1u64
+    state.last_mounts_json = assignment.mounts_json.clone()
+    state.last_arguments_json = assignment.arguments_json.clone()
+    state.last_selection_model = assignment.selection.configuration.model.clone()
+    if state.replay is .Some(value) {
+        return .Replay { result_json: value.clone() }
+    }
+    state.admitted += 1u64
+    .Fresh { child_id: state.child_id.clone(), attempt_id: state.attempt_id.clone() }
+}
+
+priv fn dt_claim(mut state: DtCell, parent: Parent) -> bool {
+    state.claim_calls += 1u64
+    if state.reject_foreign && parent.turn_id != state.expected_turn {
+        return false
+    }
+    if !state.claim_ok {
+        return false
+    }
+    state.claimed += 1u64
+    true
+}
+
+priv fn dt_settle(mut state: DtCell, parent: Parent, status: str, result: str) -> bool {
+    state.settle_calls += 1u64
+    state.last_settle_turn = parent.turn_id.clone()
+    state.last_settle_status = status.clone()
+    state.last_settle_result = result.clone()
+    if state.reject_foreign && parent.turn_id != state.expected_turn {
+        return false
+    }
+    state.settled += 1u64
+    true
+}
+
+priv layer DtJournal(cell: view std.sync.Shared<std.sync.Mutex<DtCell>>): SubagentJournal {
+    fn admit(path: str, assignment: Assignment) -> Admission fails { JournalError } {
+        let _ = path
+        std.sync.Shared.with_mutex(cell) { mut state => dt_admit(mut state, assignment) }
+    }
+
+    fn claim(path: str, parent: Parent, child_id: str, attempt_id: str) -> bool fails { JournalError } {
+        let _ = path
+        let _ = child_id
+        let _ = attempt_id
+        std.sync.Shared.with_mutex(cell) { mut state => dt_claim(mut state, parent) }
+    }
+
+    fn settle(
+        path: str,
+        parent: Parent,
+        child_id: str,
+        attempt_id: str,
+        status: str,
+        result_json: str,
+    ) -> bool fails { JournalError } {
+        let _ = path
+        let _ = child_id
+        let _ = attempt_id
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            dt_settle(mut state, parent, status, result_json)
+        }
+    }
+}
+
+priv fn dt_host_current(mut state: DtCell, _stamp: str) -> bool {
+    state.parent_current
+}
+
+priv fn dt_host_stopped(mut state: DtCell) -> bool {
+    state.stopped
+}
+
+priv fn dt_host_background(mut state: DtCell) -> bool {
+    state.background_stopped
+}
+
+priv fn dt_host_explicit(mut state: DtCell, provider: str, model: str) -> host_blood.agents.Selection fails { DispatchError } {
+    state.explicit_calls += 1u64
+    if provider != "vibe" || model == "invalid" {
+        fail .ProviderCatalogUnavailable
+    }
+    host_blood.agents.Selection {
+        configuration: host_blood.agents.Configuration {
+            agent_id: provider.clone(),
+            model: .Some(model.clone()),
+            options: Map.new(),
+        },
+        profile_id: .None,
+    }
+}
+
+priv fn dt_host_enabled(mut state: DtCell) -> bool {
+    state.enabled
+}
+
+priv layer DtHost(cell: view std.sync.Shared<std.sync.Mutex<DtCell>>): SubagentHost {
+    fn parent_current(parent: Parent, parent_stamp: str) -> bool {
+        let _ = parent
+        std.sync.Shared.with_mutex(cell) { mut state => dt_host_current(mut state, parent_stamp) }
+    }
+
+    fn parent_stopped(parent: Parent) -> bool {
+        let _ = parent
+        std.sync.Shared.with_mutex(cell) { mut state => dt_host_stopped(mut state) }
+    }
+
+    fn background_stopped(parent: Parent, child_id: str, attempt_id: str) -> bool {
+        let _ = parent
+        let _ = child_id
+        let _ = attempt_id
+        std.sync.Shared.with_mutex(cell) { mut state => dt_host_background(mut state) }
+    }
+
+    fn explicit_selection(provider: str, model: str) -> host_blood.agents.Selection fails { DispatchError } {
+        std.sync.Shared.with_mutex(cell) { mut state => dt_host_explicit(mut state, provider, model)? }
+    }
+
+    fn runtime_enabled(selection: host_blood.agents.Selection) -> bool {
+        let _ = selection
+        std.sync.Shared.with_mutex(cell) { mut state => dt_host_enabled(mut state) }
+    }
+}
+
+priv fn dt_provider_frame(binding: str) -> str {
+    let quoted = std.json.encode(binding)
+    "{\"jsonrpc\":\"2.0\",\"id\":\"7\",\"method\":\"_sakti/tools/call\",\"params\":{\"sessionId\":\"child-session\",\"binding\":${quoted},\"name\":\"sakti_codemode\",\"arguments\":{\"code\":\"return 1\"}}}"
+}
+
+priv fn dt_adapter_start(mut state: DtCell, request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+    state.requests.push(request.clone())
+    if state.mode == "start_fail" { fail .Failed }
+    "dt-run".clone()
+}
+
+priv fn dt_adapter_next(mut state: DtCell, run_id: str) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+    if run_id != "dt-run" { fail .Failed }
+    let at = state.at
+    state.at += 1u64
+    match state.mode.clone() {
+        "normal" => match at {
+            0u64 => .TextDelta("hello ".clone()),
+            1u64 => .TextDelta("world".clone()),
+            _ => .Completed,
+        },
+        "provider" => match at {
+            0u64 => {
+                let binding = match state.requests.view_of().len() {
+                    0u64 => "".clone(),
+                    n => match state.requests[n - 1u64].tool_binding.clone() {
+                        .Some(value) => value,
+                        .None => "".clone(),
+                    },
+                }
+                .ProviderCall {
+                    session_id: "child-session".clone(),
+                    frame: dt_provider_frame(binding),
+                }
+            },
+            1u64 => .TextDelta("tool-ok".clone()),
+            _ => .Completed,
+        },
+        "cancel" => {
+            if at == 0u64 {
+                state.stopped = true
+                return .TextDelta("half".clone())
+            }
+            .Completed
+        },
+        "empty" => .Completed,
+        "fail" => fail .Failed,
+        _ => .Completed,
+    }
+}
+
+priv fn dt_adapter_close(mut state: DtCell, run_id: str) {
+    state.closed.push(run_id.clone())
+}
+
+priv fn dt_provider_record(mut state: DtCell, grant: host_blood.toolkits.codemode.TurnGrant) {
+    state.grants.push(DtGrant {
+        mission_id: grant.scope.mission_id.clone(),
+        attempt_id: grant.scope.attempt_id.clone(),
+        tools: grant.tools.clone(),
+        timeout_ms: grant.timeout_ms,
+        shell_allowed: grant.shell_allowed,
+    })
+}
+
+priv layer DtAdapter(cell: view std.sync.Shared<std.sync.Mutex<DtCell>>): host_blood.agents.Adapter {
+    fn resolve(selection: host_blood.agents.Selection) -> host_blood.agents.Selection fails { host_blood.agents.AdapterError } {
+        selection.clone()
+    }
+
+    fn start(request: host_blood.agents.RunRequest) -> str fails { host_blood.agents.AdapterError } {
+        std.sync.Shared.with_mutex(cell) { mut state => dt_adapter_start(mut state, request)? }
+    }
+
+    fn next(run_id: str, _wait_ms: u64) -> host_blood.agents.RunUpdate fails { host_blood.agents.AdapterError } {
+        std.sync.Shared.with_mutex(cell) { mut state => dt_adapter_next(mut state, run_id)? }
+    }
+
+    fn close(run_id: str) fails { host_blood.agents.AdapterError } {
+        std.sync.Shared.with_mutex(cell) { mut state => dt_adapter_close(mut state, run_id) }
+    }
+}
+
+priv layer DtAcp(cell: view std.sync.Shared<std.sync.Mutex<DtCell>>): host_blood.agents.AcpReply {
+    fn reply(run_id: str, frame: str) fails { host_blood.agents.AdapterError } {
+        let _ = run_id
+        std.sync.Shared.with_mutex(cell) { mut state =>
+            state.replies.push(frame.clone())
+        }
+    }
+}
+
+priv layer DtProvider(cell: view std.sync.Shared<std.sync.Mutex<DtCell>>): host_blood.toolkits.codemode.ProviderCodeMode {
+    fn catalog(grant: host_blood.toolkits.codemode.TurnGrant) -> host_blood.toolkits.codemode.Catalog {
+        host_blood.toolkits.codemode.Catalog { tools: grant.tools.clone() }
+    }
+
+    fn run(grant: host_blood.toolkits.codemode.TurnGrant, call: host_blood.toolkits.codemode.ProviderScriptCall) -> host_blood.toolkits.codemode.ToolReply {
+        let _ = call
+        std.sync.Shared.with_mutex(cell) { mut state => dt_provider_record(mut state, grant) }
+        host_blood.toolkits.codemode.ToolReply {
+            ok: true,
+            result_json: "{\"ok\":true}".clone(),
+        }
+    }
+}
+
+priv fn dt_fail_is(result: Result<PreparedChild, DispatchError>, expected: DispatchError) -> bool {
+    match result {
+        .Err(error) => error == expected,
+        .Ok(_) => false,
+    }
+}
+
+priv fn dt_dispatch_fail_is(
+    result: Result<DispatchReply, DispatchError>,
+    expected: DispatchError,
+) -> bool {
+    match result {
+        .Err(error) => error == expected,
+        .Ok(_) => false,
+    }
+}
+
+test "dispatch: parse_preset and production child arguments" {
+    assert parse_preset("general") == .Some(.General)
+    assert parse_preset("explore") == .Some(.Explore)
+    assert parse_preset("nested") == .None
+    let valid = parse_child_spec("{\"preset\":\"general\",\"task\":\"inspect the handoff\",\"handoff\":\"context\",\"background\":false}")
+    assert valid is .Some(_)
+    assert parse_child_spec("{\"preset\":\"general\",\"task\":\"\"}") is .None
+    assert parse_child_spec("{\"preset\":\"general\",\"task\":\"x\",\"extra\":1}") is .None
+    assert parse_child_spec("{\"preset\":\"general\",\"task\":\"x\",\"projects\":[\"alpha\"]}") is .None
+    assert parse_child_spec("{\"preset\":\"explore\",\"task\":\"x\",\"paths\":[\"src\"]}") is .Some(_)
+}
+
+test "dispatch: General gets the empty workspace grant" {
+    let cell = dt_cell("normal")
+    defer std.sync.Shared.release_mutex(move cell)
+    let grant = dt_parent(.Captain, .Plan, "turn-1")
+    provide { DtHost(cell), std.sys.SystemFs } {
+        let prepared = prepare_child(grant, "{\"preset\":\"general\",\"task\":\"Answer via handoff\",\"handoff\":\"Use the facts\",\"title\":\"Short title\"}", 100u64)?
+        assert prepared.preset == .General
+        assert prepared.title == "Short title"
+        assert prepared.prompt == "Answer via handoff\n\nContext from parent:\nUse the facts"
+        assert prepared.grant.role == "subagent_general"
+        assert prepared.grant.tools.is_empty()
+        assert !prepared.grant.shell_allowed
+        assert prepared.grant.mounts.is_empty()
+        assert prepared.grant.allowed_external_roots.is_empty()
+        assert prepared.assignment.mounts_json == "[]"
+        assert prepared.assignment.parent_stamp == "parent-stamp-1"
+        assert !prepared.assignment.policy_stamp.is_empty()
+        assert !prepared.assignment.assignment_stamp.is_empty()
+    }
+}
+
+test "dispatch: Explore with selected Project pins and empty external paths" {
+    let cell = dt_cell("normal")
+    defer std.sync.Shared.release_mutex(move cell)
+    let grant = dt_parent(.Captain, .Plan, "turn-1")
+    provide { DtHost(cell), std.sys.SystemFs } {
+        let prepared = prepare_child(grant, "{\"preset\":\"explore\",\"task\":\"Find the parser\",\"projects\":[\"alpha\"]}", 100u64)?
+        assert prepared.preset == .Explore
+        assert prepared.grant.role == "subagent_explore"
+        assert prepared.grant.mounts.len() == 1u64
+        assert prepared.grant.mounts[0u64].project_id == "alpha"
+        assert prepared.grant.mounts[0u64].pinned_commit == .Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        assert prepared.grant.tools == ["read", "ls", "find", "grep", "web_fetch"]
+        assert !prepared.grant.tools.contains("write")
+        assert !prepared.grant.tools.contains("bash")
+        assert !prepared.grant.shell_allowed
+        assert prepared.grant.allowed_external_roots.is_empty()
+        assert prepared.assignment.mounts_json.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        assert !prepared.assignment.mounts_json.contains("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    }
+}
+
+test "dispatch: parent scope, Project, path and background checks refuse widening" {
+    let cell = dt_cell("normal")
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { DtHost(cell), std.sys.SystemFs } {
+        assert dt_fail_is(try { prepare_child(dt_parent(.SubagentExplore, .Plan, "turn-1"), "{\"preset\":\"general\",\"task\":\"x\"}", 1u64)? }, .NestedSubagent)
+        assert dt_fail_is(try { prepare_child(dt_parent(.Captain, .Worker, "turn-1"), "{\"preset\":\"general\",\"task\":\"x\"}", 1u64)? }, .ParentScopeMismatch)
+        assert dt_fail_is(try { prepare_child(dt_parent(.LeaderSpecify, .Onboarding, "turn-1"), "{\"preset\":\"general\",\"task\":\"x\"}", 1u64)? }, .ParentScopeMismatch)
+        assert dt_fail_is(try { prepare_child(dt_parent(.Captain, .Plan, "turn-1"), "{\"preset\":\"explore\",\"task\":\"x\",\"projects\":[\"outside\"]}", 1u64)? }, .ProjectOutsideParentScope)
+        assert dt_fail_is(try { prepare_child(dt_parent(.Captain, .Plan, "turn-1"), "{\"preset\":\"explore\",\"task\":\"x\",\"paths\":[\"/etc/shadow\"]}", 1u64)? }, .ExternalPathDenied)
+        assert dt_fail_is(try { prepare_child(dt_parent(.Captain, .Plan, "turn-1"), "{\"preset\":\"general\",\"task\":\"x\",\"background\":true}", 1u64)? }, .BackgroundNotAllowed)
+        assert dt_fail_is(try { prepare_child(dt_parent(.LeaderSpecify, .Specify, "turn-1"), "{\"preset\":\"explore\",\"task\":\"x\",\"background\":true,\"paths\":[\"/repos/x\"]}", 1u64)? }, .BackgroundExternalPathNotAllowed)
+        assert dt_fail_is(try { prepare_child(dt_parent(.ProjectOnboarding, .Onboarding, "turn-1"), "{\"preset\":\"explore\",\"task\":\"x\",\"background\":true}", 1u64)? }, .BackgroundNotAllowed)
+    }
+}
+
+test "dispatch: Explore accepts an explicit parent-readable external path" {
+    let cell = dt_cell("normal")
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { DtHost(cell), std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = std.test.TempDir.with_prefix("dispatch-external")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let external = std.path.join(temp.path(), "notes")
+        std.sys.Fs.make_dir_all(external.clone())?
+        let canonical = std.path.resolve(external.clone())?
+        let grant = dt_parent(.Captain, .Plan, "turn-1")
+        grant.projects = []
+        grant.projects.push(dt_project("alpha", "/repos/alpha", .Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")))
+        let args = "{\"preset\":\"explore\",\"task\":\"Read the note\",\"projects\":[],\"paths\":[${std.json.encode(canonical.clone())}]}"
+        let prepared = prepare_child(grant, args, 1u64)?
+        assert prepared.grant.mounts.is_empty()
+        assert prepared.grant.allowed_external_roots.len() == 1u64
+        assert prepared.grant.allowed_external_roots[0u64] == canonical
+    }
+}
+
+test "dispatch: General fake ACP turn uses the parent selection and empty catalog" {
+    let cell = dt_cell("normal")
+    defer std.sync.Shared.release_mutex(move cell)
+    let grant = dt_parent(.Captain, .Plan, "turn-1")
+    provide { DtJournal(cell), DtHost(cell), DtAdapter(cell), DtAcp(cell), DtProvider(cell), std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let reply = dispatch("unused.sqlite3", grant, "{\"preset\":\"general\",\"task\":\"Answer via handoff\",\"handoff\":\"Use the facts\"}", 100u64)?
+        match reply {
+            .Completed { result_json } => {
+                assert result_json.contains("\"child_run_id\":\"child-1\"")
+                assert result_json.contains("\"attempt_id\":\"attempt-1\"")
+                assert result_json.contains("\"summary\":\"hello world\"")
+                assert result_json.contains("\"provider\":\"vibe\"")
+                assert !result_json.contains("\"truncated\":true")
+            },
+            _ => assert false,
+        }
+        let state = std.sync.Shared.with_mutex(cell) { state => state.clone() }
+        assert state.admitted == 1u64
+        assert state.claimed == 1u64
+        assert state.settled == 1u64
+        assert state.last_settle_status == "completed"
+        assert state.last_settle_result.contains("hello world")
+        assert state.requests.len() == 1u64
+        assert state.requests[0u64].request_id == "attempt-1"
+        assert state.requests[0u64].tool_binding == .Some("attempt-1")
+        assert state.requests[0u64].effective_selection.configuration.model == .Some("parent-model")
+        assert state.requests[0u64].text == "Answer via handoff\n\nContext from parent:\nUse the facts"
+        assert state.closed == ["dt-run"]
+    }
+}
+
+test "dispatch: Explore fake ACP turn answers Code Mode with pinned read-only grant" {
+    let cell = dt_cell("provider")
+    defer std.sync.Shared.release_mutex(move cell)
+    let grant = dt_parent(.LeaderSpecify, .Specify, "turn-1")
+    provide { DtJournal(cell), DtHost(cell), DtAdapter(cell), DtAcp(cell), DtProvider(cell), std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let reply = dispatch("unused.sqlite3", grant, "{\"preset\":\"explore\",\"task\":\"Find the parser\",\"projects\":[\"alpha\"],\"provider\":\"vibe\",\"model\":\"override-model\"}", 100u64)?
+        match reply {
+            .Completed { result_json } => assert result_json.contains("\"summary\":\"tool-ok\""),
+            _ => assert false,
+        }
+        let state = std.sync.Shared.with_mutex(cell) { state => state.clone() }
+        assert state.claimed == 1u64
+        assert state.settled == 1u64
+        assert state.explicit_calls == 1u64
+        assert state.last_selection_model == .Some("override-model")
+        assert state.last_arguments_json.contains("\"parent_selection_snapshot\"")
+        assert state.last_mounts_json.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        assert state.requests[0u64].effective_selection.configuration.model == .Some("override-model")
+        assert state.replies.len() == 1u64
+        assert state.replies[0u64].contains("\"id\":\"7\"")
+        assert !state.replies[0u64].contains("\"error\"")
+        assert state.grants.len() == 1u64
+        assert state.grants[0u64].mission_id == "child-1"
+        assert state.grants[0u64].attempt_id == "attempt-1"
+        assert state.grants[0u64].tools == ["read", "ls", "find", "grep", "web_fetch"]
+        assert !state.grants[0u64].shell_allowed
+    }
+}
+
+test "dispatch: background Explore returns receipt and runs through the scheduling seam" {
+    let cell = dt_cell("normal")
+    defer std.sync.Shared.release_mutex(move cell)
+    let grant = dt_parent(.Captain, .Plan, "turn-1")
+    provide { DtJournal(cell), DtHost(cell), DtAdapter(cell), DtAcp(cell), DtProvider(cell), std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let reply = dispatch("unused.sqlite3", grant, "{\"preset\":\"explore\",\"task\":\"Investigate\",\"projects\":[\"alpha\"],\"background\":true}", 100u64)?
+        match reply {
+            .Background { receipt_json, job } => {
+                assert receipt_json.contains("\"background\":true")
+                assert receipt_json.contains("\"status\":\"running\"")
+                assert receipt_json.contains("\"child_run_id\":\"child-1\"")
+                let before = std.sync.Shared.with_mutex(cell) { state => state.clone() }
+                assert before.admitted == 1u64
+                assert before.claimed == 0u64
+                assert before.settled == 0u64
+                assert before.requests.is_empty()
+                let outcome = run_background(job)?
+                assert outcome == BackgroundOutcome.Completed
+            },
+            _ => assert false,
+        }
+        let state = std.sync.Shared.with_mutex(cell) { state => state.clone() }
+        assert state.claimed == 1u64
+        assert state.settled == 1u64
+        assert state.last_settle_status == "completed"
+        assert state.last_settle_result.contains("hello world")
+        assert state.requests.len() == 1u64
+    }
+}
+
+test "dispatch: replay returns the stored result without another child turn" {
+    let cell = dt_cell("normal")
+    defer std.sync.Shared.release_mutex(move cell)
+    std.sync.Shared.with_mutex(cell) { mut state =>
+        state.replay = .Some("{\"worker_id\":\"child-1\",\"summary\":\"cached\"}".clone())
+    }
+    let grant = dt_parent(.Captain, .Plan, "turn-1")
+    provide { DtJournal(cell), DtHost(cell), DtAdapter(cell), DtAcp(cell), DtProvider(cell), std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let reply = dispatch("unused.sqlite3", grant, "{\"preset\":\"general\",\"task\":\"replay\"}", 100u64)?
+        match reply {
+            .Replay { result_json } => assert result_json.contains("cached"),
+            _ => assert false,
+        }
+        let state = std.sync.Shared.with_mutex(cell) { state => state.clone() }
+        assert state.admit_calls == 1u64
+        assert state.claimed == 0u64
+        assert state.settled == 0u64
+        assert state.requests.is_empty()
+    }
+}
+
+test "dispatch: foreign parent, stale parent and cancellation are refused" {
+    let cell = dt_cell("cancel")
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { DtJournal(cell), DtHost(cell), DtAdapter(cell), DtAcp(cell), DtProvider(cell), std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let grant = dt_parent(.Captain, .Plan, "turn-1")
+        std.sync.Shared.with_mutex(cell) { mut state => state.parent_current = false }
+        assert dt_dispatch_fail_is(try { dispatch("unused.sqlite3", grant, "{\"preset\":\"general\",\"task\":\"x\"}", 1u64)? }, .ParentRevalidationFailed)
+        let after_current = std.sync.Shared.with_mutex(cell) { state => state.clone() }
+        assert after_current.admit_calls == 0u64
+
+        std.sync.Shared.with_mutex(cell) { mut state => {
+            state.parent_current = true
+            state.reject_foreign = true
+            state.expected_turn = "another-turn".clone()
+        } }
+        assert dt_dispatch_fail_is(try { dispatch("unused.sqlite3", grant, "{\"preset\":\"general\",\"task\":\"x\"}", 1u64)? }, .Interrupted)
+        let after_foreign = std.sync.Shared.with_mutex(cell) { state => state.clone() }
+        assert after_foreign.claimed == 0u64
+        assert after_foreign.settled == 0u64
+        assert after_foreign.settle_calls == 1u64
+        assert after_foreign.last_settle_status == "interrupted"
+
+        std.sync.Shared.with_mutex(cell) { mut state => {
+            state.reject_foreign = false
+            state.expected_turn = "turn-1".clone()
+            state.stopped = false
+            state.admitted = 0u64
+            state.settled = 0u64
+            state.claimed = 0u64
+        } }
+        let cancelled = dt_parent(.Captain, .Plan, "turn-1")
+        assert dt_dispatch_fail_is(try { dispatch("unused.sqlite3", cancelled, "{\"preset\":\"general\",\"task\":\"x\"}", 1u64)? }, .Interrupted)
+        let after_cancel = std.sync.Shared.with_mutex(cell) { state => state.clone() }
+        assert after_cancel.settled == 1u64
+        assert after_cancel.last_settle_status == "interrupted"
+        assert after_cancel.requests.len() == 1u64
+        assert after_cancel.closed == ["dt-run"]
+    }
+}
+
+test "dispatch: explicit provider/model pair and runtime enablement are validated" {
+    let cell = dt_cell("normal")
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { DtHost(cell), std.sys.SystemFs } {
+        assert dt_fail_is(try { prepare_child(dt_parent(.Captain, .Plan, "turn-1"), "{\"preset\":\"general\",\"task\":\"x\",\"provider\":\"vibe\"}", 1u64)? }, .ProviderAndModelRequired)
+        assert dt_fail_is(try { prepare_child(dt_parent(.Captain, .Plan, "turn-1"), "{\"preset\":\"general\",\"task\":\"x\",\"provider\":\"unknown\",\"model\":\"m\"}", 1u64)? }, .ProviderCatalogUnavailable)
+        std.sync.Shared.with_mutex(cell) { mut state => state.enabled = false }
+        assert dt_fail_is(try { prepare_child(dt_parent(.Captain, .Plan, "turn-1"), "{\"preset\":\"general\",\"task\":\"x\"}", 1u64)? }, .ProviderDisabled)
+    }
+}
+
+test "dispatch: external path overlapping an ungranted Project is refused" {
+    let cell = dt_cell("normal")
+    defer std.sync.Shared.release_mutex(move cell)
+    provide { DtHost(cell), std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = std.test.TempDir.with_prefix("dispatch-overlap")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let alpha = std.path.join(temp.path(), "alpha")
+        let beta = std.path.join(temp.path(), "beta")
+        let outer = std.path.join(temp.path(), "outer")
+        std.sys.Fs.make_dir_all(alpha.clone())?
+        std.sys.Fs.make_dir_all(beta.clone())?
+        std.sys.Fs.make_dir_all(outer.clone())?
+        let selected = std.path.join(beta.clone(), "sub")
+        std.sys.Fs.make_dir_all(selected.clone())?
+        let grant = dt_parent(.Captain, .Plan, "turn-1")
+        grant.projects = [
+            dt_project("alpha", alpha, .Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")),
+            dt_project("beta", beta, .Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")),
+        ]
+        grant.other_registered_roots = [outer]
+        let args = "{\"preset\":\"explore\",\"task\":\"x\",\"projects\":[\"alpha\"],\"paths\":[${std.json.encode(selected)}]}"
+        assert dt_fail_is(try { prepare_child(grant, args, 1u64)? }, .PathOverlapsUngrantedProject)
+    }
+}

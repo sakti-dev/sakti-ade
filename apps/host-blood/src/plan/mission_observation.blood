@@ -1,0 +1,372 @@
+namespace host_blood.plan
+
+// Read-only `mission.list` and `mission.get` authority and projection.
+// This mirrors `captain_missions_sqlx` in `apps/host/src/plan/codemode.rs`:
+// the Captain turn must be live, the explicit Project scope must contain only
+// canonical Project IDs, and every visible Mission must have all of its
+// members registered and inside that scope. Tool arguments never provide
+// authority. Queries avoid SQLite aggregate/table-valued functions that the
+// Blood bsqlite engine rejects; member filtering is done in Blood.
+
+const OBS_RESULT_LIMIT: u64 = 32768
+const OBS_MAX_MISSIONS: u64 = 32
+const OBS_MAX_PROJECTS: u64 = 128
+const OBS_MAX_ID: u64 = 64
+
+/// Canonical lowercase UUIDv4, matching `work_slices::store::uuid`.
+pub fn canonical_uuid(value: str) -> bool {
+    if value.len() != 36 {
+        return false
+    }
+    let parsed = std.Uuid.parse(value) ?? return false
+    if std.Uuid.version(parsed) != 4 {
+        return false
+    }
+    let variant = value.byte(19)
+    if variant != 56 && variant != 57 && variant != 65 && variant != 66 && variant != 97 && variant != 98 {
+        return false
+    }
+    std.Uuid.text(parsed) == value
+}
+
+priv fn mo_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
+        [bsqlite.OwnedVal.text(name)],
+    )?
+    !rows.is_empty()
+}
+
+/// Re-prove the live Captain turn and the explicit Project grant.
+/// `None` means the door is closed: a stale parent turn, a Project scope that
+/// is too large or contains a non-canonical ID, or an unsupported role.
+pub fn captain_grant_in_tx(
+    mut db: bsqlite.Database,
+    parent_turn: str,
+    projects: Vec<str>,
+) -> Option<Vec<str>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if parent_turn.is_empty() || parent_turn.len() > OBS_MAX_ID || parent_turn.contains("\0") {
+        return .None
+    }
+    let installed = mo_table_exists(mut db, "captain_attempts")?
+    let live = if installed {
+        let rows = db.query_params(
+            "SELECT CASE WHEN EXISTS(
+                SELECT 1 FROM captain_attempts a JOIN plan_turns t
+                  ON t.request_id=a.logical_id
+                 WHERE a.attempt_id=?1 AND t.status='running')
+             OR EXISTS(
+                SELECT 1 FROM plan_turns
+                 WHERE request_id=?1 AND status='running') THEN 1 ELSE 0 END",
+            [bsqlite.OwnedVal.text(parent_turn.clone())],
+        )?
+        mo_i64_cell(rows, 0, 0) != 0
+    } else {
+        let rows = db.query_params(
+            "SELECT EXISTS(SELECT 1 FROM plan_turns WHERE request_id=? AND status='running')",
+            [bsqlite.OwnedVal.text(parent_turn.clone())],
+        )?
+        mo_i64_cell(rows, 0, 0) != 0
+    }
+    if !live {
+        return .None
+    }
+    if projects.len() > OBS_MAX_PROJECTS {
+        return .None
+    }
+    let allowed: Vec<str> = []
+    for project in projects {
+        if !canonical_uuid(project.clone()) {
+            return .None
+        }
+        allowed.push(project.clone())
+    }
+    .Some(allowed)
+}
+
+/// Every member Project of `mission` is registered and inside `allowed`.
+pub fn mission_authorized_in_tx(
+    mut db: bsqlite.Database,
+    mission: str,
+    allowed: Vec<str>,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let exists = db.query_params(
+        "SELECT 1 FROM mission_approvals WHERE mission_id=?",
+        [bsqlite.OwnedVal.text(mission.clone())],
+    )?
+    if exists.is_empty() {
+        return false
+    }
+    let rows = db.query_params(
+        "SELECT m.project_id,
+                CASE WHEN EXISTS(SELECT 1 FROM projects p WHERE p.project_id=m.project_id)
+                     THEN 1 ELSE 0 END
+         FROM mission_members m WHERE m.mission_id=? ORDER BY m.ordinal",
+        [bsqlite.OwnedVal.text(mission)],
+    )?
+    if rows.is_empty() {
+        return false
+    }
+    for index in 0..rows.len() {
+        let project = mo_opt_text(rows, index, 0) ?? return false
+        if mo_i64_cell(rows, index, 1) == 0 {
+            return false
+        }
+        if !allowed.contains(project) {
+            return false
+        }
+    }
+    true
+}
+
+/// Missions whose every member Project is registered and inside `allowed`.
+/// Newest first and bounded to the Rust limit.
+pub fn visible_missions_in_tx(
+    mut db: bsqlite.Database,
+    allowed: Vec<str>,
+) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let candidates = db.query_params(
+        "SELECT mission_id FROM mission_approvals ORDER BY sequence DESC",
+        [],
+    )?
+    let out: Vec<str> = []
+    for index in 0..candidates.len() {
+        if out.len() >= OBS_MAX_MISSIONS {
+            break
+        }
+        let .Some(mission_id) = mo_opt_text(candidates, index, 0) else { continue }
+        if mission_authorized_in_tx(mut db, mission_id.clone(), allowed.clone())? {
+            out.push(mission_id)
+        }
+    }
+    out
+}
+
+priv struct MissionProjection {
+    pub mission_id: str,
+    pub brief: str,
+    pub phase: str,
+    pub project_ids_json: str,
+}
+
+priv fn mission_projection(
+    mut db: bsqlite.Database,
+    mission_id: str,
+) -> Option<MissionProjection> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT a.mission_id,a.brief_json,coalesce(s.phase,'specify')
+         FROM mission_approvals a LEFT JOIN mission_delivery_gate g USING(mission_id)
+         LEFT JOIN lifecycle_state s USING(build_id)
+         WHERE a.mission_id=?",
+        [bsqlite.OwnedVal.text(mission_id.clone())],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let saved_id = mo_text_cell(rows, 0, 0)
+    let brief = mo_text_cell(rows, 0, 1)
+    let phase = mo_text_cell(rows, 0, 2)
+    let members = db.query_params(
+        "SELECT project_id FROM mission_members WHERE mission_id=? ORDER BY ordinal",
+        [bsqlite.OwnedVal.text(mission_id)],
+    )?
+    let ids = "["
+    for index in 0..members.len() {
+        if index > 0 {
+            ids.push(",")
+        }
+        let project = mo_text_cell(members, index, 0)
+        ids.push("${std.json.encode(project)}")
+    }
+    ids.push("]")
+    .Some(MissionProjection {
+        mission_id: saved_id,
+        brief: brief,
+        phase: phase,
+        project_ids_json: ids,
+    })
+}
+
+/// One read-only transaction for `mission.list` and `mission.get`.
+/// Expected denials and invalid selectors are ordinary result strings;
+/// `Err(sqlite)` means only that the store failed.
+pub fn mission_observe_in_tx(
+    mut tx: bsqlite.Database,
+    scope: str,
+    parent_turn: str,
+    projects: Vec<str>,
+    name: str,
+    args_json: str,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if name != "mission.list" && name != "mission.get" {
+        return "{\"error\":\"invalid_selector\"}"
+    }
+    if !mo_args(name.clone(), args_json.clone()) {
+        return "{\"error\":\"invalid_selector\"}"
+    }
+    let parsed_target = match try mo_target_selector(name.clone(), args_json) {
+        .Ok(value) => value,
+        .Err(_) => return "{\"error\":\"invalid_selector\"}",
+    }
+    if scope != "plan" {
+        return "{\"error\":\"denied\"}"
+    }
+    let allowed = match captain_grant_in_tx(mut tx, parent_turn.clone(), projects.clone())? {
+        .Some(value) => value,
+        .None => return "{\"error\":\"denied\"}",
+    }
+    if parsed_target is .Some(_) {
+        let .Some(mission_id) = parsed_target else { return "{\"error\":\"invalid_selector\"}" }
+        if !mission_authorized_in_tx(mut tx, mission_id.clone(), allowed)? {
+            return "{\"error\":\"denied\"}"
+        }
+        let .Some(mission) = mission_projection(mut tx, mission_id)? else {
+            return "{\"error\":\"denied\"}"
+        }
+        let _ = std.json.decode<std.json.Value>(mission.brief.clone()) ?? {
+            return "{\"error\":\"store_unavailable\"}"
+        }
+        let title = mo_brief_title(mission.brief.clone())
+        let body = "{\"mission_id\":${std.json.encode(mission.mission_id)},\"phase\":${std.json.encode(mission.phase)},\"title\":${title},\"project_ids\":${mission.project_ids_json},\"brief\":${mission.brief}}"
+        if body.len() > OBS_RESULT_LIMIT {
+            return "{\"error\":\"reply_too_large\"}"
+        }
+        return body
+    }
+    let missions = visible_missions_in_tx(mut tx, allowed)?
+    let out = "{\"missions\":["
+    for index in 0..missions.len() {
+        if index > 0 {
+            out.push(",")
+        }
+        let .Some(mission_id) = missions.get_cloned(index) else { continue }
+        let .Some(mission) = mission_projection(mut tx, mission_id)? else { continue }
+        let _ = std.json.decode<std.json.Value>(mission.brief.clone()) ?? {
+            return "{\"error\":\"store_unavailable\"}"
+        }
+        let title = mo_brief_title(mission.brief)
+        out.push("{\"mission_id\":${std.json.encode(mission.mission_id)},\"phase\":${std.json.encode(mission.phase)},\"title\":${title},\"project_ids\":${mission.project_ids_json}}")
+    }
+    out.push("]}")
+    if out.len() > OBS_RESULT_LIMIT {
+        return "{\"error\":\"reply_too_large\"}"
+    }
+    out
+}
+
+priv fn mo_args(name: str, args_json: str) -> bool {
+    if args_json.len() > 4096 {
+        return false
+    }
+    let root = std.json.Cursor.new(std.bytes.of_str(args_json))
+    let kind = root.kind() catch { _ => return false }
+    if kind != .Object {
+        return false
+    }
+    let seen: Set<str> = Set.new()
+    let it = root
+    loop {
+        let next = try { it.next_field()? } catch { _ => return false }
+        match next {
+            .Some(field) => {
+                let key = field.key_str() ?? return false
+                if seen.contains(key.clone()) {
+                    return false
+                }
+                let _ = seen.insert(key.clone())
+                if name == "mission.list" {
+                    return false
+                }
+                if key != "mission_id" {
+                    return false
+                }
+                let value = field.value.as_str() catch { _ => return false }
+                if !mo_label_valid(value) {
+                    return false
+                }
+            },
+            .None => break,
+        }
+    }
+    if name == "mission.get" {
+        seen.contains("mission_id".clone())
+    } else {
+        seen.len() == 0
+    }
+}
+
+priv fn mo_target_selector(name: str, args_json: str) -> Option<str> fails { std.json.Bad } {
+    if name == "mission.list" {
+        return .None
+    }
+    let root = std.json.Cursor.new(std.bytes.of_str(args_json))
+    let value = root.field("mission_id")?
+    let text = value.as_str()?
+    .Some(text)
+}
+
+priv fn mo_label_valid(value: str) -> bool {
+    if value.is_empty() || value.trim().is_empty() {
+        return false
+    }
+    if value.len() > 36 {
+        return false
+    }
+    for index in 0..value.len() {
+        let byte = value.byte(index)
+        if byte < 0x20u8 || byte == 0x7fu8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mo_brief_title(brief_json: str) -> str {
+    let root = std.json.Cursor.new(std.bytes.of_str(brief_json))
+    let field = root.get_field("title") catch { _ => return "null" }
+    let value = match field {
+        .Some(cursor) => cursor,
+        .None => return "null",
+    }
+    let text = value.as_str() catch { _ => return "null" }
+    std.json.encode(text)
+}
+
+priv fn mo_text_cell(
+    rows: bsqlite.RowSet,
+    ordinal: u64,
+    column: u64,
+) -> str {
+    let .Some(cell) = rows.cell(ordinal, column) else {
+        return ""
+    }
+    let .Some(text) = cell.as_str() else {
+        return ""
+    }
+    text.clone()
+}
+
+priv fn mo_opt_text(
+    rows: bsqlite.RowSet,
+    ordinal: u64,
+    column: u64,
+) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else {
+        return .None
+    }
+    let .Some(text) = cell.as_str() else {
+        return .None
+    }
+    .Some(text.clone())
+}
+
+priv fn mo_i64_cell(
+    rows: bsqlite.RowSet,
+    ordinal: u64,
+    column: u64,
+) -> i64 {
+    let .Some(cell) = rows.cell(ordinal, column) else {
+        return -1
+    }
+    cell.as_i64() ?? -1
+}

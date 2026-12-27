@@ -1,0 +1,70 @@
+namespace host_blood
+
+priv fn child_view(
+    pins: [host_blood.plan.EvidencePin], project: Option<str>,
+) -> host_blood.toolkits.workspace.ViewRoot fails { host_blood.toolkits.workspace.Error } {
+    let id = match project {
+        .Some(id) => id,
+        .None => {
+            if pins.len() != 1 { fail .UnknownProject }
+            pins[0].project_id.clone()
+        },
+    }
+    for pin in pins {
+        if pin.project_id == id {
+            return host_blood.toolkits.workspace.ViewRoot {
+                root: pin.root.clone(), common_dir: pin.common_dir.clone(),
+                commit: .Some(pin.commit.clone()),
+            }
+        }
+    }
+    fail .UnknownProject
+}
+
+priv layer PlanChildTools(pins: Vec<host_blood.plan.EvidencePin>): host_blood.toolkits.codemode.ToolDispatcher needs {
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    fn invoke(
+        _scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        let result = child_scan(pins.view_of(), call) catch {
+            error => return host_blood.toolkits.codemode.ToolReply {
+                ok: false, result_json: "{\"code\":${std.json.encode(host_blood.toolkits.workspace.Error.code(error))}}",
+            },
+        }
+        host_blood.toolkits.codemode.ToolReply { ok: true, result_json: result }
+    }
+}
+
+priv fn child_scan(
+    pins: [host_blood.plan.EvidencePin], call: host_blood.toolkits.codemode.ToolCall,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails {
+    host_blood.toolkits.workspace.Error,
+} {
+    match call.name {
+        "read" => {
+            let args = std.json.decode<host_blood.toolkits.workspace.ScanReadRequest>(call.args_json) ?? fail .InvalidPath
+            if args.format.is_some() && args.format != .Some("raw") && args.format != .Some("anchored") { fail .InvalidPath }
+            let tree = child_view(pins, args.project)?
+            std.json.encode(host_blood.toolkits.workspace.pinned_scan_read(tree, args.path, args.offset, args.limit)?)
+        },
+        "ls" => {
+            let args = std.json.decode<host_blood.toolkits.workspace.ScanListRequest>(call.args_json) ?? fail .InvalidPath
+            let tree = child_view(pins, args.project)?
+            std.json.encode(host_blood.toolkits.workspace.pinned_scan_ls(tree, args.path, args.limit)?)
+        },
+        "find" => {
+            let args = std.json.decode<host_blood.toolkits.workspace.ScanFindRequest>(call.args_json) ?? fail .InvalidPath
+            let tree = child_view(pins, args.project)?
+            std.json.encode(host_blood.toolkits.workspace.pinned_scan_find(tree, args.path, args.pattern, args.limit)?)
+        },
+        "grep" => {
+            let args = std.json.decode<host_blood.toolkits.workspace.ScanGrepRequest>(call.args_json) ?? fail .InvalidPath
+            let tree = child_view(pins, args.project)?
+            std.json.encode(host_blood.toolkits.workspace.pinned_scan_grep(
+                tree, args.path, args.pattern, args.glob, args.literal, args.ignore_case, args.context, args.limit,
+            )?)
+        },
+        _ => fail .Forbidden,
+    }
+}

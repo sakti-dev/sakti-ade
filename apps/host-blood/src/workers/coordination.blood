@@ -1,0 +1,749 @@
+namespace host_blood.workers
+
+/// Additive durable state for Leader/Worker coordination tools. Every row is
+/// bound to the Blood Build, slice, current attempt, and control generation;
+/// live authority is always re-read from the canonical `blood_multi_*` rows.
+pub const WORKER_COORDINATION_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS blood_worker_reports (
+    build_id TEXT NOT NULL,
+    slice_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK(generation >= 0),
+    args_json TEXT NOT NULL,
+    checkpoint_ref TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    PRIMARY KEY(build_id, slice_id, attempt_id)
+);
+CREATE TABLE IF NOT EXISTS blood_worker_todos (
+    build_id TEXT NOT NULL,
+    slice_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK(generation >= 0),
+    items_json TEXT NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    PRIMARY KEY(build_id, slice_id, attempt_id)
+);
+CREATE TABLE IF NOT EXISTS blood_worker_leader_notes (
+    seq INTEGER PRIMARY KEY,
+    mission_id TEXT NOT NULL,
+    build_id TEXT NOT NULL,
+    slice_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK(generation >= 0),
+    kind TEXT NOT NULL,
+    text TEXT NOT NULL,
+    turn_id TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK(state IN ('queued','running','completed','blocked','interrupted')),
+    created_ms INTEGER NOT NULL,
+    UNIQUE(build_id, slice_id, attempt_id, generation, kind, text)
+);
+"""
+
+@derive(Copy)
+pub enum CoordinationError {
+    InvalidRequest,
+    StaleAttempt,
+    StoreUnavailable,
+    Conflict,
+    InvalidTodoItems,
+    RequiredTodoCannotBeRemoved,
+}
+
+pub fn CoordinationError.code(error: CoordinationError) -> str {
+    match error {
+        .InvalidRequest => "invalid_request",
+        .StaleAttempt => "stale_attempt",
+        .StoreUnavailable => "store_unavailable",
+        .Conflict => "conflict",
+        .InvalidTodoItems => "invalid_todo_items",
+        .RequiredTodoCannotBeRemoved => "required_todo_cannot_be_removed",
+    }
+}
+
+/// Host-supplied Worker identity. Never accepted from tool arguments.
+@derive(std.Json)
+pub struct CoordinationRun {
+    pub mission_id: str,
+    pub build_id: str,
+    pub slice_id: str,
+    pub project_id: str,
+    pub attempt_id: str,
+    pub generation: u64,
+}
+
+pub enum CheckpointError {
+    StaleAttempt,
+    Failed,
+}
+
+/// A Host-owned checkpoint hook for the current attempt's worktree. Blood has
+/// no production checkout/checkpoint seal yet; integration supplies the layer
+/// and maps its identity checks onto the same attempt guard.
+pub service Checkpoint {
+    fn seal(run: CoordinationRun, ts_ms: u64) -> str fails { CheckpointError }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Done,
+    Skipped,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TodoItem {
+    pub id: str,
+    pub text: str,
+    pub required: bool,
+    pub status: TodoStatus,
+    pub reason: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct HandoffTodo {
+    pub id: str,
+    pub text: str,
+    pub required: bool,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SliceHandoff {
+    pub step_id: str,
+    pub objective: str,
+    pub reference_ids: Vec<str>,
+    pub todos: Vec<HandoffTodo>,
+    pub acceptance_checks: Vec<str>,
+    pub owned_paths: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TodoUpdateArgs {
+    pub todos: Vec<TodoItem>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LegacyTodo {
+    pub text: str,
+    pub done: bool,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LegacyTodoUpdateArgs {
+    pub todos: Vec<LegacyTodo>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MessageLeaderArgs {
+    pub kind: str,
+    pub text: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CheckResult {
+    pub check: str,
+    pub passed: bool,
+    pub evidence: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CompleteArgs {
+    pub report: str,
+    pub checks: Option<Vec<std.json.Value>> = .None,
+}
+
+priv struct CheckOutcome {
+    pub replay: Option<str>,
+    pub blocked: Option<str>,
+}
+
+priv const COORD_MAX_GENERATION: u64 = 9223372036854775807u64
+
+priv fn coord_open(path: str, writable: bool) -> bsqlite.Database needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { CoordinationError } {
+    host_blood.missions.integration.open_delivery(path, writable) catch {
+        _ => fail .StoreUnavailable,
+    }
+}
+
+priv fn coord_table_exists(mut db: bsqlite.Database, name: str) -> bool needs {
+    std.sys.Fs,
+} fails { CoordinationError } {
+    let rows = db.query_params(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
+        [bsqlite.OwnedVal.text(name)],
+    ) catch { _ => fail .StoreUnavailable }
+    if rows.is_empty() { return false }
+    let .Some(cell) = rows.cell(0, 0) else { return false }
+    let .Some(value) = cell.as_i64() else { return false }
+    value > 0i64
+}
+
+priv fn coord_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+priv fn coord_u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<u64> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_i64() else { return .None }
+    if value < 0i64 { return .None }
+    .Some(value.to_u64())
+}
+
+priv fn coord_optional_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    match cell.as_str() {
+        .Some(value) => .Some(value.clone()),
+        .None => .None,
+    }
+}
+
+priv fn coord_valid_run(run: CoordinationRun) -> bool {
+    !run.mission_id.is_empty() && run.mission_id.len() <= 128
+        && !run.build_id.is_empty() && run.build_id.len() <= 128
+        && !run.slice_id.is_empty() && run.slice_id.len() <= 128
+        && !run.project_id.is_empty() && run.project_id.len() <= 128
+        && !run.attempt_id.is_empty() && run.attempt_id.len() <= 128
+        && run.generation <= COORD_MAX_GENERATION
+}
+
+/// The exact live Worker claim, plus the absence of an already recorded final
+/// report. Read inside every mutation transaction.
+priv fn coord_live_worker(mut db: bsqlite.Database, run: CoordinationRun) -> bool needs {
+    std.sys.Fs,
+} fails { CoordinationError } {
+    if !coord_valid_run(run) { return false }
+    let builds = db.query_params(
+        "SELECT 1 FROM blood_multi_builds WHERE build_id=? AND mission_id=?",
+        [
+            bsqlite.OwnedVal.text(run.build_id.clone()),
+            bsqlite.OwnedVal.text(run.mission_id.clone()),
+        ],
+    ) catch { _ => fail .StoreUnavailable }
+    if builds.is_empty() { return false }
+    let slices = db.query_params(
+        "SELECT 1 FROM blood_multi_slices
+         WHERE build_id=? AND slice_id=? AND project_id=? AND attempt_id=?
+           AND state='running' AND coalesce(error_code,'')!='slice_retired'",
+        [
+            bsqlite.OwnedVal.text(run.build_id.clone()),
+            bsqlite.OwnedVal.text(run.slice_id.clone()),
+            bsqlite.OwnedVal.text(run.project_id.clone()),
+            bsqlite.OwnedVal.text(run.attempt_id.clone()),
+        ],
+    ) catch { _ => fail .StoreUnavailable }
+    if slices.is_empty() { return false }
+    let attempts = db.query_params(
+        "SELECT 1 FROM blood_multi_attempts
+         WHERE attempt_id=? AND build_id=? AND slice_id=? AND state='active'",
+        [
+            bsqlite.OwnedVal.text(run.attempt_id.clone()),
+            bsqlite.OwnedVal.text(run.build_id.clone()),
+            bsqlite.OwnedVal.text(run.slice_id.clone()),
+        ],
+    ) catch { _ => fail .StoreUnavailable }
+    if attempts.is_empty() { return false }
+    if coord_table_exists(mut db, "blood_multi_worker_control")? {
+        let controls = db.query_params(
+            "SELECT build_id,slice_id,mission_id,intent,generation
+             FROM blood_multi_worker_control WHERE attempt_id=?",
+            [bsqlite.OwnedVal.text(run.attempt_id.clone())],
+        ) catch { _ => fail .StoreUnavailable }
+        if controls.is_empty() {
+            if run.generation != 0u64 { return false }
+        } else {
+            let .Some(cbuild) = coord_text_cell(controls, 0, 0) else { return false }
+            let .Some(cslice) = coord_text_cell(controls, 0, 1) else { return false }
+            let .Some(cmission) = coord_text_cell(controls, 0, 2) else { return false }
+            let .Some(generation) = coord_u64_cell(controls, 0, 4) else { return false }
+            if cbuild != run.build_id || cslice != run.slice_id
+                || cmission != run.mission_id || generation != run.generation
+            {
+                return false
+            }
+            match coord_optional_text(controls, 0, 3) {
+                .Some(_) => return false,
+                .None => (),
+            }
+        }
+    } else if run.generation != 0u64 {
+        return false
+    }
+    if coord_table_exists(mut db, "blood_worker_reports")? {
+        let reports = db.query_params(
+            "SELECT 1 FROM blood_worker_reports
+             WHERE build_id=? AND slice_id=? AND attempt_id=?",
+            [
+                bsqlite.OwnedVal.text(run.build_id.clone()),
+                bsqlite.OwnedVal.text(run.slice_id.clone()),
+                bsqlite.OwnedVal.text(run.attempt_id.clone()),
+            ],
+        ) catch { _ => fail .StoreUnavailable }
+        if !reports.is_empty() { return false }
+    }
+    true
+}
+
+priv fn coord_handoff_for(mut db: bsqlite.Database, run: CoordinationRun) -> Option<SliceHandoff> needs {
+    std.sys.Fs,
+} fails { CoordinationError } {
+    if !coord_table_exists(mut db, "orchestration_handoffs")? { return .None }
+    let rows = db.query_params(
+        "SELECT payload FROM orchestration_handoffs WHERE build_id=? AND step_id=?",
+        [
+            bsqlite.OwnedVal.text(run.build_id.clone()),
+            bsqlite.OwnedVal.text(run.slice_id.clone()),
+        ],
+    ) catch { _ => fail .StoreUnavailable }
+    if rows.is_empty() { return .None }
+    let .Some(payload) = coord_text_cell(rows, 0, 0) else { fail .StoreUnavailable }
+    let handoff = std.json.decode<SliceHandoff>(payload) ?? fail .StoreUnavailable
+    .Some(handoff)
+}
+
+priv fn coord_read_todos(mut db: bsqlite.Database, run: CoordinationRun) -> Option<Vec<TodoItem>> needs {
+    std.sys.Fs,
+} fails { CoordinationError } {
+    let .Some(handoff) = coord_handoff_for(mut db, run.clone())? else { return .None }
+    let saved = db.query_params(
+        "SELECT items_json,generation FROM blood_worker_todos
+         WHERE build_id=? AND slice_id=? AND attempt_id=?",
+        [
+            bsqlite.OwnedVal.text(run.build_id.clone()),
+            bsqlite.OwnedVal.text(run.slice_id.clone()),
+            bsqlite.OwnedVal.text(run.attempt_id.clone()),
+        ],
+    ) catch { _ => fail .StoreUnavailable }
+    if !saved.is_empty() {
+        let .Some(items_json) = coord_text_cell(saved, 0, 0) else { fail .StoreUnavailable }
+        let items = std.json.decode<Vec<TodoItem>>(items_json) ?? fail .StoreUnavailable
+        return .Some(items)
+    }
+    let seeded: Vec<TodoItem> = []
+    for todo in handoff.todos {
+        seeded.push(TodoItem {
+            id: todo.id,
+            text: todo.text,
+            required: todo.required,
+            status: .Pending,
+            reason: .None,
+        })
+    }
+    .Some(seeded)
+}
+
+priv fn coord_save_todos(
+    mut tx: bsqlite.Database,
+    run: CoordinationRun,
+    items: Vec<TodoItem>,
+    ts_ms: u64,
+) -> () needs { std.sys.Fs } fails { CoordinationError } {
+    let encoded = std.json.encode(items)
+    let _ = tx.exec_params(
+        "INSERT INTO blood_worker_todos(
+            build_id,slice_id,attempt_id,generation,items_json,updated_ms)
+         VALUES(?,?,?,?,?,?)
+         ON CONFLICT(build_id,slice_id,attempt_id) DO UPDATE SET
+            generation=excluded.generation,items_json=excluded.items_json,updated_ms=excluded.updated_ms",
+        [
+            bsqlite.OwnedVal.text(run.build_id),
+            bsqlite.OwnedVal.text(run.slice_id),
+            bsqlite.OwnedVal.text(run.attempt_id),
+            bsqlite.OwnedVal.Int(run.generation.to_i64()),
+            bsqlite.OwnedVal.text(encoded),
+            bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+        ],
+    ) catch { _ => fail .StoreUnavailable }
+    ()
+}
+
+priv fn coord_validate_update(current: Vec<TodoItem>, next: Vec<TodoItem>) -> Option<CoordinationError> {
+    if next.len() > 32u64 { return .Some(.InvalidTodoItems) }
+    let seen: Vec<str> = []
+    for item in next.view_of() {
+        if item.id.trim().is_empty() || item.id.len() > 64 || seen.contains(item.id.clone())
+            || item.text.trim().is_empty() || item.text.len() > 256
+        {
+            return .Some(.InvalidTodoItems)
+        }
+        seen.push(item.id.clone())
+        match item.reason.clone() {
+            .Some(reason) => {
+                if reason.trim().is_empty() || reason.len() > 1024 {
+                    return .Some(.InvalidTodoItems)
+                }
+            },
+            .None => (),
+        }
+        if item.status is .Skipped && item.reason is .None {
+            return .Some(.InvalidTodoItems)
+        }
+    }
+    for required in current.view_of() {
+        if !required.required { continue }
+        let preserved = false
+        for item in next.view_of() {
+            if item.id == required.id && item.text == required.text && item.required {
+                preserved = true
+                break
+            }
+        }
+        if !preserved { return .Some(.RequiredTodoCannotBeRemoved) }
+    }
+    .None
+}
+
+priv fn coord_can_complete(items: Vec<TodoItem>) -> bool {
+    for item in items.view_of() {
+        if item.required && !(item.status is .Done) && !(item.status is .Skipped) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn coord_checks_passed(required: Vec<str>, results: Vec<CheckResult>) -> bool {
+    if results.len() != required.len() { return false }
+    let missing = required.clone()
+    for result in results.view_of() {
+        if !result.passed { return false }
+        if result.evidence.trim().is_empty() || result.evidence.len() > 2048 { return false }
+        let found: u64 = u64.MAX
+        for index in 0..missing.len() {
+            if missing[index] == result.check {
+                found = index
+                break
+            }
+        }
+        if found == u64.MAX { return false }
+        let _ = missing.remove(found) catch { _ => return false }
+    }
+    missing.is_empty()
+}
+
+priv fn coord_field_valid(value: str, max: u64) -> bool {
+    !value.trim().is_empty() && value.len() <= max && !value.contains("\0")
+}
+
+/// Replace the current attempt's checklist. Required items cannot be removed;
+/// a skip needs a reason. Without a launch handoff only the historic boolean
+/// checklist shape is accepted.
+pub fn worker_update_todos(
+    db_path: str,
+    run: CoordinationRun,
+    args_json: str,
+    ts_ms: u64,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { CoordinationError } {
+    if args_json.len() > 32768u64 { fail .InvalidRequest }
+    let db = coord_open(db_path, true)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> str {
+        let _ = tx.exec(WORKER_COORDINATION_SCHEMA)?
+        if !coord_live_worker(mut tx, run.clone())? { fail .StaleAttempt }
+        if coord_read_todos(mut tx, run.clone())? is .Some(current) {
+            let update = std.json.decode<TodoUpdateArgs>(args_json.clone()) ?? fail .InvalidRequest
+            let items = update.todos
+            match coord_validate_update(current, items.clone()) {
+                .Some(error) => fail error,
+                .None => (),
+            }
+            coord_save_todos(mut tx, run.clone(), items.clone(), ts_ms)?
+            return "{\"updated\":true,\"todos\":${std.json.encode(items)}}"
+        }
+        let legacy = std.json.decode<LegacyTodoUpdateArgs>(args_json.clone()) ?? fail .InvalidRequest
+        if legacy.todos.len() > 32u64 { fail .InvalidRequest }
+        for item in legacy.todos.view_of() {
+            if !coord_field_valid(item.text, 256u64) { fail .InvalidRequest }
+        }
+        coord_save_todos(mut tx, run.clone(), [], ts_ms)?
+        "{\"updated\":true}"
+    }) catch {
+        CoordinationError.InvalidTodoItems => fail .InvalidTodoItems,
+        CoordinationError.RequiredTodoCannotBeRemoved => fail .RequiredTodoCannotBeRemoved,
+        CoordinationError.InvalidRequest => fail .InvalidRequest,
+        CoordinationError.StaleAttempt => fail .StaleAttempt,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+/// Queue one note for the Leader from the current attempt. An exact replay of
+/// the same note on the same attempt/generation returns the saved turn ID.
+pub fn worker_message_leader(
+    db_path: str,
+    run: CoordinationRun,
+    args_json: str,
+    ts_ms: u64,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { CoordinationError } {
+    if args_json.len() > 8192u64 { fail .InvalidRequest }
+    let args = std.json.decode<MessageLeaderArgs>(args_json) ?? fail .InvalidRequest
+    if !(args.kind == "progress" || args.kind == "question" || args.kind == "blocker")
+        || !coord_field_valid(args.text.clone(), 4096u64)
+    {
+        fail .InvalidRequest
+    }
+    let db = coord_open(db_path, true)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> str {
+        let _ = tx.exec(WORKER_COORDINATION_SCHEMA)?
+        if !coord_live_worker(mut tx, run.clone())? { fail .StaleAttempt }
+        let existing = tx.query_params(
+            "SELECT turn_id FROM blood_worker_leader_notes
+             WHERE build_id=? AND slice_id=? AND attempt_id=? AND generation=?
+               AND kind=? AND text=?",
+            [
+                bsqlite.OwnedVal.text(run.build_id.clone()),
+                bsqlite.OwnedVal.text(run.slice_id.clone()),
+                bsqlite.OwnedVal.text(run.attempt_id.clone()),
+                bsqlite.OwnedVal.Int(run.generation.to_i64()),
+                bsqlite.OwnedVal.text(args.kind.clone()),
+                bsqlite.OwnedVal.text(args.text.clone()),
+            ],
+        )?
+        if !existing.is_empty() {
+            let .Some(turn_id) = coord_text_cell(existing, 0, 0) else { fail .StoreUnavailable }
+            return "{\"queued\":true,\"delivered\":false,\"turn_id\":${std.json.encode(turn_id)}}"
+        }
+        let seq_rows = tx.query_params(
+            "SELECT coalesce(max(seq),0)+1 FROM blood_worker_leader_notes",
+            [],
+        )?
+        let .Some(seq) = coord_u64_cell(seq_rows, 0, 0) else { fail .StoreUnavailable }
+        let turn_id = "note-${seq}"
+        let _ = tx.exec_params(
+            "INSERT INTO blood_worker_leader_notes(
+                seq,mission_id,build_id,slice_id,attempt_id,generation,kind,text,turn_id,state,created_ms)
+             VALUES(?,?,?,?,?,?,?,?,?,'queued',?)",
+            [
+                bsqlite.OwnedVal.Int(seq.to_i64()),
+                bsqlite.OwnedVal.text(run.mission_id.clone()),
+                bsqlite.OwnedVal.text(run.build_id.clone()),
+                bsqlite.OwnedVal.text(run.slice_id.clone()),
+                bsqlite.OwnedVal.text(run.attempt_id.clone()),
+                bsqlite.OwnedVal.Int(run.generation.to_i64()),
+                bsqlite.OwnedVal.text(args.kind.clone()),
+                bsqlite.OwnedVal.text(args.text.clone()),
+                bsqlite.OwnedVal.text(turn_id.clone()),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            ],
+        )?
+        "{\"queued\":true,\"delivered\":false,\"turn_id\":${std.json.encode(turn_id)}}"
+    }) catch {
+        CoordinationError.InvalidRequest => fail .InvalidRequest,
+        CoordinationError.StaleAttempt => fail .StaleAttempt,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+/// Record one final Worker report after validating the checklist and launch
+/// acceptance checks and sealing the current attempt's worktree checkpoint.
+pub fn worker_complete(
+    db_path: str,
+    run: CoordinationRun,
+    args_json: str,
+    ts_ms: u64,
+) -> str needs {
+    std.sys.Fs, std.sys.Clock, Checkpoint,
+} fails { CoordinationError } {
+    if args_json.len() > 65536u64 { fail .InvalidRequest }
+    let args = std.json.decode<CompleteArgs>(args_json.clone()) ?? fail .InvalidRequest
+    let db = coord_open(db_path, true)?
+    defer bsqlite.Database.close(move db)
+    let decision = db.transaction_immediate(|mut tx: bsqlite.Database| -> CheckOutcome {
+        let _ = tx.exec(WORKER_COORDINATION_SCHEMA)?
+        let existing = tx.query_params(
+            "SELECT args_json,result_json FROM blood_worker_reports
+             WHERE build_id=? AND slice_id=? AND attempt_id=?",
+            [
+                bsqlite.OwnedVal.text(run.build_id.clone()),
+                bsqlite.OwnedVal.text(run.slice_id.clone()),
+                bsqlite.OwnedVal.text(run.attempt_id.clone()),
+            ],
+        )?
+        if !existing.is_empty() {
+            let .Some(saved_args) = coord_text_cell(existing, 0, 0) else { fail .StoreUnavailable }
+            let .Some(saved_result) = coord_text_cell(existing, 0, 1) else { fail .StoreUnavailable }
+            if saved_args == args_json {
+                return CheckOutcome { replay: .Some(saved_result), blocked: .None }
+            }
+            fail .Conflict
+        }
+        if !coord_live_worker(mut tx, run.clone())? { fail .StaleAttempt }
+        if !coord_field_valid(args.report.clone(), 32768u64) {
+            return CheckOutcome {
+                replay: .None,
+                blocked: .Some("{\"code\":\"precondition_failed\",\"reason\":\"A nonempty report of at most 32 KiB is required\"}"),
+            }
+        }
+        let handoff = coord_handoff_for(mut tx, run.clone())?
+        if coord_read_todos(mut tx, run.clone())? is .Some(items) {
+            if !coord_can_complete(items) {
+                return CheckOutcome {
+                    replay: .None,
+                    blocked: .Some("{\"code\":\"precondition_failed\",\"reason\":\"Resolve required todo items before completing\"}"),
+                }
+            }
+        }
+        if handoff is .Some(plan) {
+            let provided = match args.checks.clone() {
+                .Some(values) => {
+                    if values.len() > 16u64 { return CheckOutcome {
+                        replay: .None,
+                        blocked: .Some("{\"code\":\"precondition_failed\",\"reason\":\"Report passing evidence for each assigned acceptance check\"}"),
+                    } }
+                    let checks_json = std.json.encode(values)
+                    let checks = std.json.decode<Vec<CheckResult>>(checks_json) ?? {
+                        return CheckOutcome {
+                            replay: .None,
+                            blocked: .Some("{\"code\":\"precondition_failed\",\"reason\":\"Report passing evidence for each assigned acceptance check\"}"),
+                        }
+                    }
+                    checks
+                },
+                .None => [],
+            }
+            if !coord_checks_passed(plan.acceptance_checks, provided) {
+                return CheckOutcome {
+                    replay: .None,
+                    blocked: .Some("{\"code\":\"precondition_failed\",\"reason\":\"Report passing evidence for each assigned acceptance check\"}"),
+                }
+            }
+        }
+        CheckOutcome { replay: .None, blocked: .None }
+    }) catch {
+        CoordinationError.Conflict => fail .Conflict,
+        CoordinationError.StaleAttempt => fail .StaleAttempt,
+        CoordinationError.InvalidRequest => fail .InvalidRequest,
+        _ => fail .StoreUnavailable,
+    }
+    if decision.replay is .Some(saved) {
+        return saved
+    }
+    if decision.blocked is .Some(reason) {
+        return reason
+    }
+    let sealed = Checkpoint.seal(run.clone(), ts_ms) catch {
+        CheckpointError.StaleAttempt => fail .StaleAttempt,
+        CheckpointError.Failed => return "{\"code\":\"precondition_failed\",\"reason\":\"Workspace checkpoint failed\"}",
+    }
+    let db2 = coord_open(db_path, true)?
+    defer bsqlite.Database.close(move db2)
+    db2.transaction_immediate(|mut tx: bsqlite.Database| -> str {
+        let _ = tx.exec(WORKER_COORDINATION_SCHEMA)?
+        let existing = tx.query_params(
+            "SELECT args_json,result_json FROM blood_worker_reports
+             WHERE build_id=? AND slice_id=? AND attempt_id=?",
+            [
+                bsqlite.OwnedVal.text(run.build_id.clone()),
+                bsqlite.OwnedVal.text(run.slice_id.clone()),
+                bsqlite.OwnedVal.text(run.attempt_id.clone()),
+            ],
+        )?
+        if !existing.is_empty() {
+            let .Some(saved_args) = coord_text_cell(existing, 0, 0) else { fail .StoreUnavailable }
+            let .Some(saved_result) = coord_text_cell(existing, 0, 1) else { fail .StoreUnavailable }
+            if saved_args == args_json {
+                return saved_result
+            }
+            fail .Conflict
+        }
+        if !coord_live_worker(mut tx, run.clone())? { fail .StaleAttempt }
+        let result_json = "{\"recorded\":true,\"verificationRequired\":true}"
+        let _ = tx.exec_params(
+            "INSERT INTO blood_worker_reports(
+                build_id,slice_id,attempt_id,generation,args_json,checkpoint_ref,result_json,created_ms)
+             VALUES(?,?,?,?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(run.build_id.clone()),
+                bsqlite.OwnedVal.text(run.slice_id.clone()),
+                bsqlite.OwnedVal.text(run.attempt_id.clone()),
+                bsqlite.OwnedVal.Int(run.generation.to_i64()),
+                bsqlite.OwnedVal.text(args_json.clone()),
+                bsqlite.OwnedVal.text(sealed.clone()),
+                bsqlite.OwnedVal.text(result_json),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            ],
+        )?
+        result_json
+    }) catch {
+        CoordinationError.Conflict => fail .Conflict,
+        CoordinationError.StaleAttempt => fail .StaleAttempt,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+/// Read the current attempt's saved checklist, or its launch-handoff seed.
+pub fn read_worker_todos(
+    db_path: str,
+    run: CoordinationRun,
+) -> Option<Vec<TodoItem>> needs { std.sys.Fs, std.sys.Clock } fails { CoordinationError } {
+    let db = coord_open(db_path, false)?
+    defer bsqlite.Database.close(move db)
+    if !coord_table_exists(mut db, "blood_worker_todos")? { return .None }
+    db.transaction(|mut tx: bsqlite.Database| -> Option<Vec<TodoItem>> {
+        coord_read_todos(mut tx, run.clone())?
+    }) catch {
+        _ => fail .StoreUnavailable,
+    }
+}
+
+priv fn coord_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply {
+        ok: false,
+        result_json: "{\"code\":${std.json.encode(code)}}",
+    }
+}
+
+priv fn coord_ok(value: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply { ok: true, result_json: value.clone() }
+}
+
+/// Dispatcher for the live Worker-only tools. The Host supplies the exact
+/// attempt identity and the Checkpoint layer; tool arguments cannot widen it.
+pub layer WorkerCoordinationTools(db_path: str, run: CoordinationRun): host_blood.toolkits.codemode.ToolDispatcher needs {
+    Checkpoint, std.sys.Clock, std.sys.Fs,
+} {
+    fn invoke(
+        scope: host_blood.toolkits.codemode.RunScope,
+        call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        if scope.mission_id != run.mission_id || scope.attempt_id != run.attempt_id {
+            return coord_refused("stale_attempt")
+        }
+        let now = host_blood.projects.onboarding.now_ms()
+        match call.name {
+            "worker.update_todos" => {
+                let value = worker_update_todos(db_path.clone(), run.clone(), call.args_json, now) catch {
+                    error => return coord_refused(CoordinationError.code(error)),
+                }
+                coord_ok(value)
+            },
+            "worker.message_leader" => {
+                let value = worker_message_leader(db_path.clone(), run.clone(), call.args_json, now) catch {
+                    error => return coord_refused(CoordinationError.code(error)),
+                }
+                coord_ok(value)
+            },
+            "worker.complete" => {
+                let value = worker_complete(db_path.clone(), run.clone(), call.args_json, now) catch {
+                    error => return coord_refused(CoordinationError.code(error)),
+                }
+                coord_ok(value)
+            },
+            _ => coord_refused("unknown_tool"),
+        }
+    }
+}

@@ -1,0 +1,124 @@
+namespace host_blood
+
+priv layer PlanSubagentAuthority(request_id: str, stamp: str): host_blood.toolkits.subagents.SubagentHost needs {
+    host_blood.plan.Store, host_blood.agents.Adapter,
+} {
+    fn parent_current(parent: host_blood.toolkits.subagents.Parent, parent_stamp: str) -> bool {
+        parent.scope is .Plan && parent.conversation_id == "captain"
+            && parent.turn_id == request_id && parent_stamp == stamp
+            && (host_blood.plan.run_is_active(request_id) ?? false)
+    }
+
+    fn parent_stopped(parent: host_blood.toolkits.subagents.Parent) -> bool {
+        parent.turn_id != request_id || !(host_blood.plan.run_is_active(request_id) ?? false)
+    }
+
+    fn background_stopped(
+        _parent: host_blood.toolkits.subagents.Parent, _child_id: str, _attempt_id: str,
+    ) -> bool {
+        // Captain background dispatch needs a scheduler that owns the child after the turn.
+        true
+    }
+
+    fn explicit_selection(provider: str, model: str) -> host_blood.agents.Selection fails {
+        host_blood.toolkits.subagents.DispatchError,
+    } {
+        host_blood.agents.Adapter.resolve(host_blood.agents.Selection {
+            configuration: host_blood.agents.Configuration {
+                agent_id: provider.clone(), model: .Some(model.clone()), options: Map.new(),
+            },
+            profile_id: .None,
+        }) ?? fail .ProviderCatalogUnavailable
+    }
+
+    fn runtime_enabled(selection: host_blood.agents.Selection) -> bool {
+        (try host_blood.agents.Adapter.resolve(selection)).is_ok()
+    }
+}
+
+priv layer PlanChildCancellation(request_id: str): host_blood.toolkits.codemode.Cancellation needs { host_blood.plan.Store } {
+    fn requested(_scope: host_blood.toolkits.codemode.RunScope) -> bool {
+        !(host_blood.plan.run_is_active(request_id) ?? false)
+    }
+}
+
+priv layer PlanCaptainTools(
+    path: str, request_id: str, helper: str, selection: host_blood.agents.Selection,
+    pins: Vec<host_blood.plan.EvidencePin>, program: str, cwd: str,
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher, host_blood.plan.Store,
+    host_blood.agents.Adapter, host_blood.agents.AcpReply,
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc,
+} {
+    fn invoke(
+        scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        let observation = host_blood.toolkits.worker_observation.parse_operation(call.name).is_some()
+        if !observation && call.name != "subagent.run" {
+            return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+        }
+        if scope.attempt_id != request_id || scope.mission_id != request_id {
+            return captain_tool_error("stale_attempt")
+        }
+        if observation {
+            let project_ids: Vec<str> = []
+            for pin in pins.view_of() { project_ids.push(pin.project_id.clone()) }
+            let result = host_blood.toolkits.worker_observation.observe(
+                path, .Plan, request_id, .None, project_ids, call.name, call.args_json,
+            ) ?? return captain_tool_error("store_unavailable")
+            return host_blood.toolkits.codemode.ToolReply { ok: true, result_json: result }
+        }
+        let .Some(spec) = host_blood.toolkits.subagents.parse_child_spec(call.args_json) else {
+            return captain_tool_error("invalid_child_arguments")
+        }
+        if spec.background { return captain_tool_error("background_unavailable") }
+        let selected: Vec<host_blood.plan.EvidencePin> = []
+        let projects: Vec<host_blood.toolkits.subagents.ParentProject> = []
+        for pin in pins.view_of() {
+            projects.push(host_blood.toolkits.subagents.ParentProject {
+                project_id: pin.project_id.clone(), worktree_root: pin.root.clone(),
+                pinned_commit: .Some(pin.commit.clone()),
+            })
+            if spec.preset == "explore" {
+                let keep = match spec.projects.clone() {
+                    .None => true,
+                    .Some(ids) => ids.contains(pin.project_id.clone()),
+                }
+                if keep { selected.push(pin.clone()) }
+            }
+        }
+        let grant = host_blood.toolkits.subagents.ParentGrant {
+            parent: host_blood.toolkits.subagents.Parent {
+                scope: .Plan, conversation_id: "captain", turn_id: request_id.clone(), ordinal: .None,
+            },
+            role: .Captain, selection: selection.clone(), projects,
+            other_registered_roots: [], allowed_external_roots: .Some([]),
+            parent_stamp: request_id.clone(),
+        }
+        let reply = provide {
+            host_blood.agents.Vibe(program, ["acp"], cwd),
+            PlanSubagentAuthority(request_id, request_id),
+            PlanChildCancellation(request_id),
+            PlanChildTools(selected),
+            host_blood.toolkits.subagents.SubagentJournal.Blood,
+            host_blood.toolkits.codemode.DurableRuntime(helper, path, .Subagent),
+            host_blood.agents.Granted,
+        } {
+            host_blood.toolkits.subagents.dispatch(path, grant, call.args_json, host_blood.plan.now_ms()) catch {
+                error => return captain_tool_error(host_blood.toolkits.subagents.error_code(error)),
+            }
+        }
+        match reply {
+            .Replay { result_json } | .Completed { result_json } => host_blood.toolkits.codemode.ToolReply {
+                ok: true, result_json,
+            },
+            .Background { .. } => captain_tool_error("background_unavailable"),
+        }
+    }
+}
+
+priv fn captain_tool_error(code: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply {
+        ok: false, result_json: "{\"code\":${std.json.encode(code)}}",
+    }
+}

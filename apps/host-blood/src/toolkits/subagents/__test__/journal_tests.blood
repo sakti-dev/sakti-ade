@@ -1,0 +1,723 @@
+namespace host_blood.toolkits.subagents
+
+// Focused durable subagent journal tests over disposable migrated-shape fixtures.
+
+priv const JT_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS subagent_runs (
+    id TEXT PRIMARY KEY,
+    parent_scope TEXT NOT NULL,
+    parent_id TEXT NOT NULL,
+    parent_ordinal INTEGER,
+    preset TEXT NOT NULL,
+    arguments TEXT NOT NULL,
+    title TEXT NOT NULL,
+    task TEXT NOT NULL,
+    reply TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK(status IN ('running','completed','failed','interrupted')),
+    started_ms INTEGER NOT NULL,
+    ended_ms INTEGER,
+    result_json TEXT,
+    UNIQUE(parent_scope,parent_id,preset,arguments),
+    UNIQUE(parent_scope,parent_id,parent_ordinal)
+) STRICT;
+CREATE TABLE IF NOT EXISTS subagent_assignments (
+    child_id TEXT PRIMARY KEY REFERENCES subagent_runs(id),
+    current_attempt TEXT NOT NULL UNIQUE,
+    parent_conversation TEXT NOT NULL,
+    parent_stamp TEXT NOT NULL,
+    assignment_stamp TEXT NOT NULL,
+    policy_stamp TEXT NOT NULL,
+    selection_json TEXT NOT NULL CHECK(json_valid(selection_json)),
+    mounts TEXT NOT NULL CHECK(json_valid(mounts)),
+    cancelled INTEGER NOT NULL DEFAULT 0 CHECK(cancelled IN(0,1))
+) STRICT;
+CREATE TABLE IF NOT EXISTS subagent_attempts (
+    attempt_id TEXT PRIMARY KEY,
+    child_id TEXT NOT NULL REFERENCES subagent_assignments(child_id),
+    prior TEXT UNIQUE REFERENCES subagent_attempts(attempt_id),
+    state TEXT NOT NULL CHECK(state IN ('admitted','executing','pre_offer','ambiguous','cancelled','completed')),
+    reply TEXT NOT NULL DEFAULT '',
+    final_report TEXT,
+    blocker TEXT,
+    witness TEXT CHECK(witness IS NULL OR json_valid(witness)),
+    checkpoint TEXT CHECK(checkpoint IS NULL OR json_valid(checkpoint)),
+    position TEXT CHECK(position IS NULL OR json_valid(position)),
+    continuity TEXT CHECK(continuity IS NULL OR json_valid(continuity))
+) STRICT;
+CREATE INDEX IF NOT EXISTS subagent_attempts_history ON subagent_attempts(child_id);
+"""
+
+priv fn jt_fixture(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let root = std.path.join(base, "data")
+    std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
+    let path = std.path.join(root.clone(), "host.sqlite3")
+    std.sys.write_text(path.clone(), "")?
+    let db = bsqlite.Database.open_rw(path.clone())?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(JT_SCHEMA)?
+    path
+}
+
+priv fn jt_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn jt_exec_params(path: str, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params(sql, params)?
+}
+
+priv fn jt_rows(path: str, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    db.query_params(sql, params)?
+}
+
+priv fn jt_cell_text(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
+    let .Some(cell) = rows.cell(row, column) else { return "" }
+    let .Some(text) = cell.as_str() else { return "" }
+    text.clone()
+}
+
+priv fn jt_cell_int(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 {
+    let .Some(cell) = rows.cell(row, column) else { return -999999i64 }
+    cell.as_i64() ?? -999999i64
+}
+
+priv fn jt_text(path: str, sql: str, params: [bsqlite.OwnedVal]) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = jt_rows(path, sql, params)?
+    if rows.is_empty() { return .None }
+    .Some(jt_cell_text(rows, 0u64, 0u64))
+}
+
+priv fn jt_int(path: str, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = jt_rows(path, sql, params)?
+    if rows.is_empty() { return -999999i64 }
+    jt_cell_int(rows, 0u64, 0u64)
+}
+
+priv fn jt_parent(scope: host_blood.toolkits.codemode.OverflowScope, conv: str, turn: str, ordinal: Option<u64>) -> Parent {
+    Parent {
+        scope: scope,
+        conversation_id: conv.clone(),
+        turn_id: turn.clone(),
+        ordinal: ordinal,
+    }
+}
+
+priv fn jt_selection(agent: str) -> host_blood.agents.Selection {
+    host_blood.agents.Selection {
+        configuration: host_blood.agents.Configuration {
+            agent_id: agent.clone(),
+            model: .Some("fixture-model"),
+            options: Map.new(),
+        },
+        profile_id: .None,
+    }
+}
+
+priv fn jt_assignment_full(
+    parent: Parent,
+    preset: str,
+    task: str,
+    background: bool,
+    selection: host_blood.agents.Selection,
+    parent_stamp: str,
+    policy_stamp: str,
+    assignment_stamp: str,
+    mounts: str,
+) -> Assignment {
+    let bg = if background { "true" } else { "false" }
+    let args = "{\"preset\":\"${preset}\",\"task\":\"${task}\",\"background\":${bg}}"
+    Assignment {
+        parent: Parent {
+            scope: parent.scope,
+            conversation_id: parent.conversation_id.clone(),
+            turn_id: parent.turn_id.clone(),
+            ordinal: parent.ordinal,
+        },
+        spec: ChildSpec {
+            preset: preset.clone(),
+            task: task.clone(),
+            background: background,
+        },
+        selection: selection.clone(),
+        parent_stamp: parent_stamp.clone(),
+        policy_stamp: policy_stamp.clone(),
+        assignment_stamp: assignment_stamp.clone(),
+        arguments_json: args,
+        mounts_json: mounts.clone(),
+        started_ms: 100u64,
+    }
+}
+
+priv fn jt_assignment(parent: Parent, preset: str, task: str, background: bool) -> Assignment {
+    jt_assignment_full(
+        parent,
+        preset,
+        task,
+        background,
+        jt_selection("pi"),
+        "parent-stamp",
+        "policy-stamp",
+        "assignment-stamp",
+        "[]",
+    )
+}
+
+test "journal admission creates a fresh child and exposes its current attempt" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.test.TempDir.with_prefix("subagent-journal-admit")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = jt_fixture(temp.path())?
+        let parent = jt_parent(.Plan, "conv-1", "turn-1", .Some(3u64))
+        let assignment = jt_assignment(parent, "explore", "Trace the API", false)
+        let admission = admit_child(path.clone(), assignment)?
+
+        let child_id = match admission {
+            .Fresh { child_id, attempt_id } => {
+                assert child_id.len() == 36u64
+                assert attempt_id.len() == 36u64
+                assert child_id != attempt_id
+                let run = jt_rows(
+                    path.clone(),
+                    "SELECT parent_scope,parent_id,parent_ordinal,preset,arguments,title,task,status,started_ms FROM subagent_runs WHERE id=?",
+                    [bsqlite.OwnedVal.text(child_id.clone())],
+                )?
+                assert run.len() == 1u64
+                assert jt_cell_text(run, 0u64, 0u64) == "plan"
+                assert jt_cell_text(run, 0u64, 1u64) == "turn-1"
+                assert jt_cell_int(run, 0u64, 2u64) == 3i64
+                assert jt_cell_text(run, 0u64, 3u64) == "explore"
+                assert jt_cell_text(run, 0u64, 4u64) == assignment.arguments_json
+                assert jt_cell_text(run, 0u64, 5u64) == "Trace the API"
+                assert jt_cell_text(run, 0u64, 6u64) == "Trace the API"
+                assert jt_cell_text(run, 0u64, 7u64) == "running"
+                assert jt_cell_int(run, 0u64, 8u64) == 100i64
+
+                let assign = jt_rows(
+                    path.clone(),
+                    "SELECT parent_conversation,parent_stamp,assignment_stamp,policy_stamp,selection_json,mounts,current_attempt,cancelled FROM subagent_assignments WHERE child_id=?",
+                    [bsqlite.OwnedVal.text(child_id.clone())],
+                )?
+                assert assign.len() == 1u64
+                assert jt_cell_text(assign, 0u64, 0u64) == "conv-1"
+                assert jt_cell_text(assign, 0u64, 1u64) == "parent-stamp"
+                assert jt_cell_text(assign, 0u64, 2u64) == "assignment-stamp"
+                assert jt_cell_text(assign, 0u64, 3u64) == "policy-stamp"
+                assert jt_cell_text(assign, 0u64, 4u64) == std.json.encode(jt_selection("pi"))
+                assert jt_cell_text(assign, 0u64, 5u64) == "[]"
+                assert jt_cell_text(assign, 0u64, 6u64) == attempt_id
+                assert jt_cell_int(assign, 0u64, 7u64) == 0i64
+
+                let attempt = jt_rows(
+                    path.clone(),
+                    "SELECT state FROM subagent_attempts WHERE attempt_id=? AND child_id=?",
+                    [
+                        bsqlite.OwnedVal.text(attempt_id.clone()),
+                        bsqlite.OwnedVal.text(child_id.clone()),
+                    ],
+                )?
+                assert attempt.len() == 1u64
+                assert jt_cell_text(attempt, 0u64, 0u64) == "admitted"
+                child_id
+            },
+            .Replay { result_json } => {
+                assert result_json.is_empty()
+                assert false
+                ""
+            },
+        }
+
+        let db = bsqlite.Database.open_rw(path.clone())?
+        defer bsqlite.Database.close(move db)
+        let current = current_attempt(mut db, jt_parent(.Plan, "conv-1", "turn-1", .Some(3u64)), child_id.clone())?
+        let .Some(view) = current else {
+            assert false
+            return
+        }
+        assert view.child_status == "running"
+        assert !view.cancelled
+        assert view.attempt_state == "admitted"
+        assert view.attempt_id.len() == 36u64
+
+        let foreign_db = bsqlite.Database.open_rw(path.clone())?
+        defer bsqlite.Database.close(move foreign_db)
+        let foreign = current_attempt(mut foreign_db, jt_parent(.Plan, "conv-1", "turn-foreign", .Some(3u64)), child_id.clone())?
+        assert foreign is .None
+    }
+}
+
+test "journal admission deduplicates foreground completed runs and background receipts" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.test.TempDir.with_prefix("subagent-journal-dedup")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = jt_fixture(temp.path())?
+        let parent = jt_parent(.Plan, "conv-1", "turn-1", .Some(1u64))
+        let foreground = jt_assignment(parent, "general", "Reason about it", false)
+        let .Fresh { child_id, attempt_id } = admit_child(path.clone(), foreground)? else { assert false; return }
+        assert child_id.len() == 36u64
+
+        let parent_again = jt_parent(.Plan, "conv-1", "turn-1", .Some(1u64))
+        let duplicate_running = try admit_child(path.clone(), jt_assignment(parent_again, "general", "Reason about it", false))
+        assert duplicate_running is .Err(.Stale)
+
+        let claim_parent = jt_parent(.Plan, "conv-1", "turn-1", .Some(1u64))
+        assert claim_child(path.clone(), claim_parent, child_id.clone(), attempt_id.clone())?
+        let settled_result = "{\"child_run_id\":\"${child_id}\",\"summary\":\"done\",\"truncated\":false}"
+        let settle_parent = jt_parent(.Plan, "conv-1", "turn-1", .Some(1u64))
+        assert settle_child(
+            path.clone(), settle_parent, child_id.clone(), attempt_id.clone(), "completed", settled_result.clone(),
+        )?
+
+        let replay_parent = jt_parent(.Plan, "conv-1", "turn-1", .Some(1u64))
+        let replay = admit_child(path.clone(), jt_assignment(replay_parent, "general", "Reason about it", false))?
+        let .Replay { result_json } = replay else {
+            assert false
+            return
+        }
+        assert result_json == settled_result
+
+        let ordinal_parent = jt_parent(.Plan, "conv-1", "turn-1", .Some(2u64))
+        let ordinal_conflict = try admit_child(path.clone(), jt_assignment(ordinal_parent, "general", "Reason about it", false))
+        assert ordinal_conflict is .Err(.Stale)
+
+        let foreign_stamp = jt_assignment_full(
+            jt_parent(.Plan, "conv-1", "turn-1", .Some(1u64)),
+            "general",
+            "Reason about it",
+            false,
+            jt_selection("codex"),
+            "parent-stamp",
+            "policy-stamp",
+            "assignment-stamp",
+            "[]",
+        )
+        let mismatch = try admit_child(path.clone(), foreign_stamp)
+        assert mismatch is .Err(.Stale)
+
+        let bg_parent = jt_parent(.Plan, "conv-1", "turn-bg", .Some(7u64))
+        let .Fresh { child_id: bg_child, attempt_id: bg_attempt } = admit_child(
+            path.clone(), jt_assignment(bg_parent, "general", "Background work", true),
+        )? else { assert false; return }
+        let bg_dup_parent = jt_parent(.Plan, "conv-1", "turn-bg", .None)
+        let bg_replay = admit_child(
+            path.clone(), jt_assignment(bg_dup_parent, "general", "Background work", true),
+        )?
+        let .Replay { result_json: bg_running_json } = bg_replay else {
+            assert false
+            return
+        }
+        assert bg_running_json.contains("\"worker_id\":\"${bg_child}\"")
+        assert bg_running_json.contains("\"child_run_id\":\"${bg_child}\"")
+        assert bg_running_json.contains("\"status\":\"running\"")
+        assert bg_running_json.contains("\"background\":true")
+
+        let bg_claim_parent = jt_parent(.Plan, "conv-1", "turn-bg", .None)
+        assert claim_child(path.clone(), bg_claim_parent, bg_child.clone(), bg_attempt.clone())?
+        let bg_settle_parent = jt_parent(.Plan, "conv-1", "turn-bg", .None)
+        assert settle_child(
+            path.clone(), bg_settle_parent, bg_child.clone(), bg_attempt.clone(), "ambiguous", "",
+        )?
+        let bg_after_parent = jt_parent(.Plan, "conv-1", "turn-bg", .None)
+        let bg_after = admit_child(
+            path.clone(), jt_assignment(bg_after_parent, "general", "Background work", true),
+        )?
+        let .Replay { result_json: bg_ambiguous_json } = bg_after else {
+            assert false
+            return
+        }
+        assert bg_ambiguous_json.contains("\"status\":\"failed\"")
+        assert bg_ambiguous_json.contains("\"background\":true")
+    }
+}
+
+test "journal admission enforces the per-parent child limit" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.test.TempDir.with_prefix("subagent-journal-limit")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = jt_fixture(temp.path())?
+        for ordinal in 0..8u64 {
+            let parent = jt_parent(.Plan, "conv-limit", "turn-limit", .Some(ordinal))
+            let assignment = jt_assignment(parent, "general", "Task ${ordinal}", false)
+            let .Fresh { child_id, attempt_id } = admit_child(path, assignment)? else { assert false; return }
+            assert child_id.len() == 36u64
+            assert attempt_id.len() == 36u64
+        }
+        let ninth = try admit_child(
+            path.clone(),
+            jt_assignment(jt_parent(.Plan, "conv-limit", "turn-limit", .Some(8u64)), "general", "Task 8", false),
+        )
+        assert ninth is .Err(.InvalidRequest)
+        assert jt_int(
+            path.clone(),
+            "SELECT count(*) FROM subagent_runs WHERE parent_id='turn-limit'",
+            [],
+        )? == 8i64
+    }
+}
+
+test "journal claim and settlement fence replaced and foreign attempts" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.test.TempDir.with_prefix("subagent-journal-fence")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = jt_fixture(temp.path())?
+        let .Fresh { child_id, attempt_id } = admit_child(
+            path.clone(),
+            jt_assignment(jt_parent(.Plan, "conv-1", "turn-1", .Some(1u64)), "explore", "Inspect", false),
+        )? else { assert false; return }
+        let parent = jt_parent(.Plan, "conv-1", "turn-1", .Some(1u64))
+        let foreign_turn = jt_parent(.Plan, "conv-1", "turn-other", .Some(1u64))
+        let foreign_turn_same_conversation = jt_parent(.Plan, "conv-1", "turn-1", .Some(2u64))
+
+        assert !claim_child(path.clone(), foreign_turn, child_id.clone(), attempt_id.clone())?
+        assert !settle_child(path.clone(), foreign_turn, child_id.clone(), attempt_id.clone(), "pre_offer", "")?
+
+        assert claim_child(path.clone(), parent, child_id.clone(), attempt_id.clone())?
+        assert !claim_child(path.clone(), parent, child_id.clone(), attempt_id.clone())?
+        assert !claim_child(path.clone(), foreign_turn_same_conversation, child_id.clone(), attempt_id.clone())?
+
+        // Settlement still works from the matching parent after a foreign claim failed.
+        let settle_parent = jt_parent(.Plan, "conv-1", "turn-1", .Some(1u64))
+        assert settle_child(path.clone(), settle_parent, child_id.clone(), attempt_id.clone(), "pre_offer", "")?
+        let pre_offer_rows = jt_rows(
+            path.clone(),
+            "SELECT s.status,x.state,s.ended_ms IS NULL FROM subagent_runs s JOIN subagent_attempts x ON x.child_id=s.id WHERE s.id=? AND x.attempt_id=?",
+            [bsqlite.OwnedVal.text(child_id.clone()), bsqlite.OwnedVal.text(attempt_id.clone())],
+        )?
+        assert jt_cell_text(pre_offer_rows, 0u64, 0u64) == "interrupted"
+        assert jt_cell_text(pre_offer_rows, 0u64, 1u64) == "pre_offer"
+        assert jt_cell_int(pre_offer_rows, 0u64, 2u64) == 0i64
+
+        // Simulate the Rust recovery CAS that installs a replacement attempt.
+        let next_attempt = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        jt_exec_params(
+            path.clone(),
+            "UPDATE subagent_assignments SET current_attempt=? WHERE child_id=? AND current_attempt=? AND cancelled=0",
+            [
+                bsqlite.OwnedVal.text(next_attempt),
+                bsqlite.OwnedVal.text(child_id.clone()),
+                bsqlite.OwnedVal.text(attempt_id.clone()),
+            ],
+        )?
+        jt_exec_params(
+            path.clone(),
+            "INSERT INTO subagent_attempts(attempt_id,child_id,prior,state) VALUES(?,?,?,'admitted')",
+            [
+                bsqlite.OwnedVal.text(next_attempt),
+                bsqlite.OwnedVal.text(child_id.clone()),
+                bsqlite.OwnedVal.text(attempt_id.clone()),
+            ],
+        )?
+        jt_exec_params(
+            path.clone(),
+            "UPDATE subagent_runs SET status='running',ended_ms=NULL WHERE id=? AND status='interrupted' AND result_json IS NULL",
+            [bsqlite.OwnedVal.text(child_id.clone())],
+        )?
+
+        let old_claim_parent = jt_parent(.Plan, "conv-1", "turn-1", .Some(1u64))
+        assert !claim_child(path.clone(), old_claim_parent, child_id.clone(), attempt_id.clone())?
+        let old_settle_parent = jt_parent(.Plan, "conv-1", "turn-1", .Some(1u64))
+        assert !settle_child(
+            path.clone(), old_settle_parent, child_id.clone(), attempt_id.clone(), "completed",
+            "{\"child_run_id\":\"${child_id}\",\"summary\":\"stale\",\"truncated\":false}",
+        )?
+
+        let next_claim_parent = jt_parent(.Plan, "conv-1", "turn-1", .Some(1u64))
+        assert claim_child(path.clone(), next_claim_parent, child_id.clone(), next_attempt)?
+        assert (try settle_child(
+            path.clone(),
+            jt_parent(.Plan, "conv-1", "turn-1", .Some(1u64)),
+            child_id.clone(),
+            next_attempt,
+            "completed",
+            "",
+        )) is .Err(.InvalidRequest)
+        assert (try settle_child(
+            path.clone(),
+            jt_parent(.Plan, "conv-1", "turn-1", .Some(1u64)),
+            child_id.clone(),
+            next_attempt,
+            "unknown",
+            "",
+        )) is .Err(.InvalidRequest)
+
+        let after_errors = jt_rows(
+            path.clone(),
+            "SELECT s.status,x.state FROM subagent_runs s JOIN subagent_attempts x ON x.child_id=s.id WHERE s.id=? AND x.attempt_id=?",
+            [bsqlite.OwnedVal.text(child_id.clone()), bsqlite.OwnedVal.text(next_attempt)],
+        )?
+        assert jt_cell_text(after_errors, 0u64, 0u64) == "running"
+        assert jt_cell_text(after_errors, 0u64, 1u64) == "executing"
+
+        let final_parent = jt_parent(.Plan, "conv-1", "turn-1", .Some(1u64))
+        let result = "{\"child_run_id\":\"${child_id}\",\"summary\":\"fresh\",\"truncated\":false}"
+        assert settle_child(path.clone(), final_parent, child_id.clone(), next_attempt, "completed", result.clone())?
+        assert jt_text(
+            path.clone(),
+            "SELECT status FROM subagent_runs WHERE id=?",
+            [bsqlite.OwnedVal.text(child_id.clone())],
+        )? == .Some("completed")
+        assert jt_text(
+            path.clone(),
+            "SELECT result_json FROM subagent_runs WHERE id=?",
+            [bsqlite.OwnedVal.text(child_id.clone())],
+        )? == .Some(result)
+        assert jt_int(
+            path.clone(),
+            "SELECT count(*) FROM subagent_runs WHERE id=? AND ended_ms >= started_ms",
+            [bsqlite.OwnedVal.text(child_id.clone())],
+        )? == 1i64
+        let duplicate_parent = jt_parent(.Plan, "conv-1", "turn-1", .Some(1u64))
+        assert !settle_child(
+            path.clone(), duplicate_parent, child_id.clone(), next_attempt, "completed", "{\"summary\":\"again\"}",
+        )?
+    }
+}
+
+test "journal settlement records ambiguity and cancellation distinctly and rolls back atomically" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.test.TempDir.with_prefix("subagent-journal-settle")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = jt_fixture(temp.path())?
+
+        let .Fresh { child_id: ambiguous_child, attempt_id: ambiguous_attempt } = admit_child(
+            path.clone(),
+            jt_assignment(jt_parent(.Plan, "conv-1", "turn-a", .Some(1u64)), "general", "Ambiguous", false),
+        )? else { assert false; return }
+        let amb_parent = jt_parent(.Plan, "conv-1", "turn-a", .Some(1u64))
+        assert claim_child(path.clone(), amb_parent, ambiguous_child.clone(), ambiguous_attempt.clone())?
+        assert (try settle_child(
+            path.clone(), jt_parent(.Plan, "conv-1", "turn-a", .Some(1u64)),
+            ambiguous_child.clone(), ambiguous_attempt.clone(), "completed", "",
+        )) is .Err(.InvalidRequest)
+        assert settle_child(
+            path.clone(), jt_parent(.Plan, "conv-1", "turn-a", .Some(1u64)),
+            ambiguous_child.clone(), ambiguous_attempt.clone(), "failed", "",
+        )?
+        let amb = jt_rows(
+            path.clone(),
+            "SELECT s.status,s.result_json IS NULL,x.state FROM subagent_runs s JOIN subagent_attempts x ON x.child_id=s.id WHERE s.id=? AND x.attempt_id=?",
+            [bsqlite.OwnedVal.text(ambiguous_child.clone()), bsqlite.OwnedVal.text(ambiguous_attempt.clone())],
+        )?
+        assert jt_cell_text(amb, 0u64, 0u64) == "failed"
+        assert jt_cell_int(amb, 0u64, 1u64) == 1i64
+        assert jt_cell_text(amb, 0u64, 2u64) == "ambiguous"
+
+        let .Fresh { child_id: cancelled_child, attempt_id: cancelled_attempt } = admit_child(
+            path.clone(),
+            jt_assignment(jt_parent(.Plan, "conv-1", "turn-c", .Some(1u64)), "general", "Cancel", false),
+        )? else { assert false; return }
+        assert claim_child(
+            path.clone(), jt_parent(.Plan, "conv-1", "turn-c", .Some(1u64)), cancelled_child.clone(), cancelled_attempt.clone(),
+        )?
+        assert settle_child(
+            path.clone(), jt_parent(.Plan, "conv-1", "turn-c", .Some(1u64)),
+            cancelled_child.clone(), cancelled_attempt.clone(), "interrupted", "",
+        )?
+        let cancelled = jt_rows(
+            path.clone(),
+            "SELECT s.status,x.state,a.cancelled FROM subagent_runs s JOIN subagent_assignments a ON a.child_id=s.id JOIN subagent_attempts x ON x.child_id=s.id WHERE s.id=? AND x.attempt_id=?",
+            [bsqlite.OwnedVal.text(cancelled_child.clone()), bsqlite.OwnedVal.text(cancelled_attempt.clone())],
+        )?
+        assert jt_cell_text(cancelled, 0u64, 0u64) == "interrupted"
+        assert jt_cell_text(cancelled, 0u64, 1u64) == "cancelled"
+        assert jt_cell_int(cancelled, 0u64, 2u64) == 1i64
+
+        // A failure while settling the run must roll back the earlier attempt update.
+        let .Fresh { child_id: rollback_child, attempt_id: rollback_attempt } = admit_child(
+            path.clone(),
+            jt_assignment(jt_parent(.Plan, "conv-1", "turn-r", .Some(1u64)), "general", "Rollback", false),
+        )? else { assert false; return }
+        assert claim_child(
+            path.clone(), jt_parent(.Plan, "conv-1", "turn-r", .Some(1u64)), rollback_child.clone(), rollback_attempt.clone(),
+        )?
+        jt_exec(
+            path.clone(),
+            "CREATE TRIGGER jt_abort_completion BEFORE UPDATE ON subagent_runs WHEN NEW.status='completed' BEGIN SELECT RAISE(ABORT,'blocked'); END;",
+        )?
+        let failed = try {
+            let _ = settle_child(
+                path.clone(),
+                jt_parent(.Plan, "conv-1", "turn-r", .Some(1u64)),
+                rollback_child.clone(),
+                rollback_attempt.clone(),
+                "completed",
+                "{\"child_run_id\":\"${rollback_child}\",\"summary\":\"rolled\",\"truncated\":false}",
+            )?
+            false
+        } catch {
+            JournalError.InvalidRequest => true,
+            JournalError.Stale => false,
+            JournalError.Unavailable => false,
+        }
+        assert failed
+        let rolled = jt_rows(
+            path.clone(),
+            "SELECT s.status,s.result_json IS NULL,s.ended_ms IS NULL,x.state FROM subagent_runs s JOIN subagent_attempts x ON x.child_id=s.id WHERE s.id=? AND x.attempt_id=?",
+            [bsqlite.OwnedVal.text(rollback_child.clone()), bsqlite.OwnedVal.text(rollback_attempt.clone())],
+        )?
+        assert jt_cell_text(rolled, 0u64, 0u64) == "running"
+        assert jt_cell_int(rolled, 0u64, 1u64) == 1i64
+        assert jt_cell_int(rolled, 0u64, 2u64) == 1i64
+        assert jt_cell_text(rolled, 0u64, 3u64) == "executing"
+
+        // A failed assignment insert must roll back the already-inserted run row.
+        jt_exec(
+            path.clone(),
+            "CREATE TRIGGER jt_abort_assignment BEFORE INSERT ON subagent_assignments BEGIN SELECT RAISE(ABORT,'blocked'); END;",
+        )?
+        let admission_failed = try {
+            let _ = admit_child(
+                path.clone(),
+                jt_assignment(jt_parent(.Plan, "conv-1", "turn-x", .Some(1u64)), "general", "Rollback admit", false),
+            )?
+            false
+        } catch {
+            JournalError.InvalidRequest => true,
+            JournalError.Stale => false,
+            JournalError.Unavailable => false,
+        }
+        assert admission_failed
+        assert jt_int(
+            path.clone(),
+            "SELECT count(*) FROM subagent_runs WHERE parent_id='turn-x'",
+            [],
+        )? == 0i64
+    }
+}
+
+test "journal restart recovery interrupts running children and preserves migrated legacy history" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+        let temp = std.test.TempDir.with_prefix("subagent-journal-recover")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = jt_fixture(temp.path())?
+
+        // Migrated Rust-era row: completed without assignment/attempt rows.
+        jt_exec_params(
+            path.clone(),
+            "INSERT INTO subagent_runs(id,parent_scope,parent_id,preset,arguments,title,task,reply,status,started_ms,ended_ms)
+             VALUES('legacy-worker','plan','legacy-turn','explore','{}','Trace API','Trace API','Saved findings','completed',1,2)",
+            [],
+        )?
+
+        let late_child = "11111111-1111-4111-8111-111111111111"
+        let late_attempt = "22222222-2222-4222-8222-222222222222"
+        let early_child = "33333333-3333-4333-8333-333333333333"
+        let early_attempt = "44444444-4444-4444-8444-444444444444"
+        let done_child = "55555555-5555-4555-8555-555555555555"
+        let done_attempt = "66666666-6666-4666-8666-666666666666"
+
+        jt_exec_params(
+            path.clone(),
+            "INSERT INTO subagent_runs(id,parent_scope,parent_id,preset,arguments,title,task,status,started_ms)
+             VALUES(?,'plan','turn-late','general','{\"task\":\"late\"}','Late','Late','running',100)",
+            [bsqlite.OwnedVal.text(late_child.clone())],
+        )?
+        jt_exec_params(
+            path.clone(),
+            "INSERT INTO subagent_assignments(child_id,current_attempt,parent_conversation,parent_stamp,assignment_stamp,policy_stamp,selection_json,mounts)
+             VALUES(?,?,'conv','p','a','s','{}','[]')",
+            [bsqlite.OwnedVal.text(late_child.clone()), bsqlite.OwnedVal.text(late_attempt.clone())],
+        )?
+        jt_exec_params(
+            path.clone(),
+            "INSERT INTO subagent_attempts(attempt_id,child_id,state) VALUES(?,?,'pre_offer')",
+            [bsqlite.OwnedVal.text(late_attempt.clone()), bsqlite.OwnedVal.text(late_child.clone())],
+        )?
+
+        jt_exec_params(
+            path.clone(),
+            "INSERT INTO subagent_runs(id,parent_scope,parent_id,preset,arguments,title,task,status,started_ms)
+             VALUES(?,'plan','turn-early','general','{\"task\":\"early\"}','Early','Early','running',5)",
+            [bsqlite.OwnedVal.text(early_child.clone())],
+        )?
+        jt_exec_params(
+            path.clone(),
+            "INSERT INTO subagent_assignments(child_id,current_attempt,parent_conversation,parent_stamp,assignment_stamp,policy_stamp,selection_json,mounts)
+             VALUES(?,?,'conv','p','a','s','{}','[]')",
+            [bsqlite.OwnedVal.text(early_child.clone()), bsqlite.OwnedVal.text(early_attempt.clone())],
+        )?
+        jt_exec_params(
+            path.clone(),
+            "INSERT INTO subagent_attempts(attempt_id,child_id,state) VALUES(?,?,'ambiguous')",
+            [bsqlite.OwnedVal.text(early_attempt.clone()), bsqlite.OwnedVal.text(early_child.clone())],
+        )?
+
+        jt_exec_params(
+            path.clone(),
+            "INSERT INTO subagent_runs(id,parent_scope,parent_id,preset,arguments,title,task,reply,status,started_ms,ended_ms,result_json)
+             VALUES(?,'plan','turn-done','general','{\"task\":\"done\"}','Done','Done','ok','completed',3,9,'{\"summary\":\"ok\"}')",
+            [bsqlite.OwnedVal.text(done_child.clone())],
+        )?
+        jt_exec_params(
+            path.clone(),
+            "INSERT INTO subagent_assignments(child_id,current_attempt,parent_conversation,parent_stamp,assignment_stamp,policy_stamp,selection_json,mounts)
+             VALUES(?,?,'conv','p','a','s','{}','[]')",
+            [bsqlite.OwnedVal.text(done_child.clone()), bsqlite.OwnedVal.text(done_attempt.clone())],
+        )?
+        jt_exec_params(
+            path.clone(),
+            "INSERT INTO subagent_attempts(attempt_id,child_id,state) VALUES(?,?,'completed')",
+            [bsqlite.OwnedVal.text(done_attempt.clone()), bsqlite.OwnedVal.text(done_child.clone())],
+        )?
+
+        assert recover_children(path.clone(), 50u64)? == 2u64
+
+        let late = jt_rows(
+            path.clone(),
+            "SELECT s.status,s.ended_ms,x.state FROM subagent_runs s JOIN subagent_attempts x ON x.child_id=s.id WHERE s.id=?",
+            [bsqlite.OwnedVal.text(late_child.clone())],
+        )?
+        assert jt_cell_text(late, 0u64, 0u64) == "interrupted"
+        assert jt_cell_int(late, 0u64, 1u64) == 100i64
+        assert jt_cell_text(late, 0u64, 2u64) == "pre_offer"
+
+        let early = jt_rows(
+            path.clone(),
+            "SELECT s.status,s.ended_ms,x.state FROM subagent_runs s JOIN subagent_attempts x ON x.child_id=s.id WHERE s.id=?",
+            [bsqlite.OwnedVal.text(early_child.clone())],
+        )?
+        assert jt_cell_text(early, 0u64, 0u64) == "interrupted"
+        assert jt_cell_int(early, 0u64, 1u64) == 50i64
+        assert jt_cell_text(early, 0u64, 2u64) == "ambiguous"
+
+        let done = jt_rows(
+            path.clone(),
+            "SELECT status,ended_ms,result_json,reply FROM subagent_runs WHERE id=?",
+            [bsqlite.OwnedVal.text(done_child.clone())],
+        )?
+        assert jt_cell_text(done, 0u64, 0u64) == "completed"
+        assert jt_cell_int(done, 0u64, 1u64) == 9i64
+        assert jt_cell_text(done, 0u64, 2u64) == "{\"summary\":\"ok\"}"
+        assert jt_cell_text(done, 0u64, 3u64) == "ok"
+
+        let legacy = jt_rows(
+            path.clone(),
+            "SELECT status,reply,ended_ms FROM subagent_runs WHERE id='legacy-worker'",
+            [],
+        )?
+        assert jt_cell_text(legacy, 0u64, 0u64) == "completed"
+        assert jt_cell_text(legacy, 0u64, 1u64) == "Saved findings"
+        assert jt_cell_int(legacy, 0u64, 2u64) == 2i64
+        assert jt_int(path.clone(), "SELECT count(*) FROM subagent_assignments WHERE child_id='legacy-worker'", [])? == 0i64
+
+        assert recover_children(path.clone(), 500u64)? == 0u64
+
+        let db = bsqlite.Database.open_rw(path.clone())?
+        defer bsqlite.Database.close(move db)
+        let current = current_attempt(
+            mut db, jt_parent(.Plan, "conv", "turn-late", .None), late_child.clone(),
+        )?
+        let .Some(view) = current else {
+            assert false
+            return
+        }
+        assert view.child_status == "interrupted"
+        assert view.attempt_state == "pre_offer"
+        assert !view.cancelled
+    }
+}

@@ -1,0 +1,1226 @@
+namespace host_blood.toolkits.subagents
+
+/// The preset selected by `subagent.run`. General has no workspace at all;
+/// Explore receives only the parent's pinned Projects and explicit external
+/// paths that the parent may already read.
+@derive(Copy, Eq)
+pub enum Preset {
+    General,
+    Explore,
+}
+
+pub fn parse_preset(name: str) -> Option<Preset> {
+    match name {
+        "general" => .Some(.General),
+        "explore" => .Some(.Explore),
+        _ => .None,
+    }
+}
+
+pub fn preset_key(preset: Preset) -> str {
+    match preset {
+        .General => "general",
+        .Explore => "explore",
+    }
+}
+
+pub fn preset_role_key(preset: Preset) -> str {
+    match preset {
+        .General => "subagent_general",
+        .Explore => "subagent_explore",
+    }
+}
+
+priv fn child_text_valid(value: str, limit: u64) -> bool {
+    !value.trim().is_empty() && value.len() <= limit && !value.contains("\0")
+}
+
+/// Parse the production `subagent.run` arguments. Unknown members are refused
+/// by the struct's JSON derive, and the structural bounds mirror
+/// `apps/host/src/toolkits/subagents.rs` `child_policy`.
+pub fn parse_child_spec(args_json: str) -> Option<ChildSpec> {
+    let spec = std.json.decode<ChildSpec>(args_json) ?? return .None
+    if !child_text_valid(spec.task, 2048) { return .None }
+    if spec.title is .Some(title) && !child_text_valid(title, 128) { return .None }
+    if spec.handoff is .Some(handoff) && !child_text_valid(handoff, 4096) { return .None }
+    let preset = parse_preset(spec.preset) ?? return .None
+    let projects = spec.projects ?? []
+    let paths = spec.paths ?? []
+    if preset is .General && (!projects.is_empty() || !paths.is_empty()) { return .None }
+    if projects.len() > 128 || paths.len() > 16 { return .None }
+    .Some(spec)
+}
+
+/// Parent roles that may spawn a child. `Other` includes Verify, Assessment,
+/// Build Worker and any malformed Host role, all of which lack `allow_subagents`.
+@derive(Copy, Eq)
+pub enum ParentRole {
+    Captain,
+    ProjectOnboarding,
+    LeaderSpecify,
+    LeaderBuild,
+    SubagentExplore,
+    SubagentGeneral,
+    Other,
+}
+
+pub fn parent_allows_subagents(role: ParentRole) -> bool {
+    match role {
+        .Captain | .ProjectOnboarding | .LeaderSpecify | .LeaderBuild => true,
+        _ => false,
+    }
+}
+
+pub fn parent_role_key(role: ParentRole) -> str {
+    match role {
+        .Captain => "captain",
+        .ProjectOnboarding => "project_onboarding",
+        .LeaderSpecify => "leader_specify",
+        .LeaderBuild => "leader_build",
+        .SubagentExplore => "subagent_explore",
+        .SubagentGeneral => "subagent_general",
+        .Other => "other",
+    }
+}
+
+priv fn is_subagent_role(role: ParentRole) -> bool {
+    match role {
+        .SubagentExplore | .SubagentGeneral => true,
+        _ => false,
+    }
+}
+
+/// One Project mount frozen for the parent turn. The child receives only these
+/// pinned identities; raw paths never reach the persistent assignment except
+/// through the mounts/selection fingerprints.
+@derive(std.Json)
+pub struct ParentProject {
+    pub project_id: str,
+    pub worktree_root: str,
+    pub pinned_commit: Option<str> = .None,
+}
+
+/// Host-revalidated current parent turn authority. `parent_stamp` is computed
+/// by the Host against the durable parent row (Rust
+/// `assignment_parent_stamp_sqlx`); dispatch refuses an empty stamp.
+pub struct ParentGrant {
+    pub parent: Parent,
+    pub role: ParentRole,
+    pub selection: host_blood.agents.Selection,
+    pub projects: Vec<ParentProject>,
+    pub other_registered_roots: Vec<str>,
+    pub allowed_external_roots: Option<Vec<str>>,
+    pub host_data_dir: Option<str> = .None,
+    pub home_dir: Option<str> = .None,
+    pub parent_stamp: str,
+}
+
+/// The frozen child workspace grant. General is empty; Explore contains only
+/// the selected parent Projects with their commits plus canonical external
+/// roots. Parent integration binds `workspace.Access`/`ToolDispatcher` from this.
+pub struct ChildGrant {
+    pub preset: Preset,
+    pub role: str,
+    pub tools: Vec<str>,
+    pub shell_allowed: bool,
+    pub mounts: Vec<ParentProject>,
+    pub allowed_external_roots: Vec<str>,
+    pub selection: host_blood.agents.Selection,
+}
+
+/// The validated child request before admission. `assignment` is the exact
+/// value journal `admit_child` persists; `child_id`/`attempt_id` come from the
+/// journal admission result.
+pub struct PreparedChild {
+    pub parent: Parent,
+    pub parent_stamp: str,
+    pub spec: ChildSpec,
+    pub preset: Preset,
+    pub background: bool,
+    pub title: str,
+    pub prompt: str,
+    pub grant: ChildGrant,
+    pub assignment: Assignment,
+}
+
+@derive(Copy, Eq)
+pub enum DispatchError {
+    NestedSubagent,
+    ParentStopped,
+    ParentRevalidationFailed,
+    InvalidChildArguments,
+    InvalidChildTask,
+    BackgroundNotAllowed,
+    BackgroundExternalPathNotAllowed,
+    GeneralHasNoWorkspace,
+    ProjectOutsideParentScope,
+    InvalidExternalScope,
+    ExternalPathDenied,
+    ExternalPathUnavailable,
+    PathOverlapsUngrantedProject,
+    UnknownPreset,
+    ParentScopeMismatch,
+    ProviderAndModelRequired,
+    InvalidProviderOrModel,
+    ProviderCatalogUnavailable,
+    ProviderDisabled,
+    ChildUnavailable,
+    Interrupted,
+    JournalInvalidRequest,
+    JournalStale,
+    JournalUnavailable,
+    ChildStorageUnavailable,
+}
+
+pub fn error_code(error: DispatchError) -> str {
+    match error {
+        .NestedSubagent => "nested_subagent",
+        .ParentStopped => "parent_stopped",
+        .ParentRevalidationFailed => "parent_revalidation_failed",
+        .InvalidChildArguments => "invalid_child_arguments",
+        .InvalidChildTask => "invalid_child_task",
+        .BackgroundNotAllowed => "background_not_allowed",
+        .BackgroundExternalPathNotAllowed => "background_external_path_not_allowed",
+        .GeneralHasNoWorkspace => "general_has_no_workspace",
+        .ProjectOutsideParentScope => "project_outside_parent_scope",
+        .InvalidExternalScope => "invalid_external_scope",
+        .ExternalPathDenied => "external_path_denied",
+        .ExternalPathUnavailable => "external_path_unavailable",
+        .PathOverlapsUngrantedProject => "path_overlaps_ungranted_project",
+        .UnknownPreset => "unknown_preset",
+        .ParentScopeMismatch => "parent_scope_mismatch",
+        .ProviderAndModelRequired => "provider_and_model_required",
+        .InvalidProviderOrModel => "invalid_provider_or_model",
+        .ProviderCatalogUnavailable => "provider_catalog_unavailable",
+        .ProviderDisabled => "provider_disabled",
+        .ChildUnavailable => "subagent_unavailable",
+        .Interrupted => "interrupted",
+        .JournalInvalidRequest => "journal_invalid_request",
+        .JournalStale => "journal_stale",
+        .JournalUnavailable => "journal_unavailable",
+        .ChildStorageUnavailable => "child_storage_unavailable",
+    }
+}
+
+pub fn error_message(error: DispatchError) -> str {
+    match error {
+        .NestedSubagent => "Subagents cannot spawn nested subagents",
+        .ParentStopped => "Parent stopped",
+        .ParentRevalidationFailed => "Parent scope mismatch",
+        .InvalidChildArguments => "Invalid child arguments",
+        .InvalidChildTask => "Invalid child task",
+        .BackgroundNotAllowed => "Background execution is available for Explore from Captain and Leader",
+        .BackgroundExternalPathNotAllowed => "Background Explore requires Project scope. Use foreground Explore for external paths.",
+        .GeneralHasNoWorkspace => "General children have no workspace",
+        .ProjectOutsideParentScope => "Project outside parent scope",
+        .InvalidExternalScope => "Invalid external scope",
+        .ExternalPathDenied => "External path denied",
+        .ExternalPathUnavailable => "External path unavailable",
+        .PathOverlapsUngrantedProject => "Path overlaps ungranted Project",
+        .UnknownPreset => "Unknown subagent preset",
+        .ParentScopeMismatch => "Parent scope mismatch",
+        .ProviderAndModelRequired => "provider_and_model_required",
+        .InvalidProviderOrModel => "invalid_provider_or_model",
+        .ProviderCatalogUnavailable => "provider_catalog_unavailable",
+        .ProviderDisabled => "provider_disabled",
+        .ChildUnavailable => "Child failed; no safe replay",
+        .Interrupted => "Parent stopped before child completion",
+        .JournalInvalidRequest => "Invalid subagent state",
+        .JournalStale => "Stale subagent attempt",
+        .JournalUnavailable => "Child storage unavailable",
+        .ChildStorageUnavailable => "Child storage unavailable",
+    }
+}
+
+/// The persistence interface journal supplies. The parent integration layer
+/// forwards these to `admit_child`, `claim_child` and `settle_child`; dispatch
+/// never copies journal SQL.
+pub service SubagentJournal {
+    fn admit(path: str, assignment: Assignment) -> Admission fails { JournalError }
+    fn claim(path: str, parent: Parent, child_id: str, attempt_id: str) -> bool fails { JournalError }
+    fn settle(
+        path: str,
+        parent: Parent,
+        child_id: str,
+        attempt_id: str,
+        status: str,
+        result_json: str,
+    ) -> bool fails { JournalError }
+}
+
+/// Host authority and cancellation seam. The local default is suitable for
+/// focused tests; the production Host overrides parent revalidation, live
+/// cancellation, explicit provider resolution and runtime enablement.
+pub service SubagentHost {
+    fn parent_current(parent: Parent, parent_stamp: str) -> bool
+    fn parent_stopped(parent: Parent) -> bool
+    fn background_stopped(parent: Parent, child_id: str, attempt_id: str) -> bool
+    fn explicit_selection(provider: str, model: str) -> host_blood.agents.Selection fails { DispatchError }
+    fn runtime_enabled(selection: host_blood.agents.Selection) -> bool
+}
+
+/// Explicit provider/model resolution through the Blood Agent Adapter. The
+/// production provider catalog gate is Host wiring; this resolves only
+/// runtimes the configured Adapter accepts (currently Vibe). Unknown provider
+/// or model pairs fail explicitly as `provider_catalog_unavailable`.
+pub layer SubagentHost.Local: SubagentHost needs { host_blood.agents.Adapter } {
+    fn parent_current(_parent: Parent, _parent_stamp: str) -> bool {
+        true
+    }
+
+    fn parent_stopped(_parent: Parent) -> bool {
+        false
+    }
+
+    fn background_stopped(_parent: Parent, _child_id: str, _attempt_id: str) -> bool {
+        false
+    }
+
+    fn explicit_selection(provider: str, model: str) -> host_blood.agents.Selection fails { DispatchError } {
+        let options: Map<str, str> = Map.new()
+        let selection = host_blood.agents.Selection {
+            configuration: host_blood.agents.Configuration {
+                agent_id: provider.clone(),
+                model: .Some(model.clone()),
+                options: options,
+            },
+            profile_id: .None,
+        }
+        host_blood.agents.Adapter.resolve(selection) catch {
+            _ => fail .ProviderCatalogUnavailable,
+        }
+    }
+
+    fn runtime_enabled(_selection: host_blood.agents.Selection) -> bool {
+        true
+    }
+}
+
+/// Bridge the dispatch persistence seam to the journal lane's APIs.
+pub layer SubagentJournal.Blood: SubagentJournal needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    fn admit(path: str, assignment: Assignment) -> Admission fails { JournalError } {
+        admit_child(path, assignment)?
+    }
+
+    fn claim(path: str, parent: Parent, child_id: str, attempt_id: str) -> bool fails { JournalError } {
+        claim_child(path, parent, child_id, attempt_id)?
+    }
+
+    fn settle(
+        path: str,
+        parent: Parent,
+        child_id: str,
+        attempt_id: str,
+        status: str,
+        result_json: str,
+    ) -> bool fails { JournalError } {
+        settle_child(path, parent, child_id, attempt_id, status, result_json)?
+    }
+}
+
+priv fn parent_copy(parent: Parent) -> Parent {
+    Parent {
+        scope: parent.scope,
+        conversation_id: parent.conversation_id.clone(),
+        turn_id: parent.turn_id.clone(),
+        ordinal: parent.ordinal,
+    }
+}
+
+priv fn preset_explore_tools() -> Vec<str> {
+    ["read", "ls", "find", "grep", "web_fetch"]
+}
+
+priv fn hex_lower(bytes: [u8; 32]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for byte in bytes {
+        std.text.push_scalar(mut out, digits.byte((byte / 16u8).to_u64()).to_u32())
+        std.text.push_scalar(mut out, digits.byte((byte % 16u8).to_u64()).to_u32())
+    }
+    out
+}
+
+priv fn digest_text(material: str) -> str {
+    hex_lower(std.hash.blake3(std.bytes.of_str(material)))
+}
+
+priv fn path_within(root: str, path: str) -> bool {
+    if path == root { return true }
+    if !path.starts_with(root.clone()) { return false }
+    if root.ends_with("/") { return true }
+    path.len() > root.len() && path.byte(root.len()) == '/'
+}
+
+priv fn paths_overlap(a: str, b: str) -> bool {
+    path_within(a.clone(), b.clone()) || path_within(b, a)
+}
+
+priv fn denied_prefix(path: str, prefix: str) -> bool {
+    path == prefix || path_within(prefix, path)
+}
+
+priv fn parent_may_read_external(parent: ParentGrant, raw: str) -> bool needs { std.sys.Fs } {
+    if !std.path.is_abs(raw.clone()) { return false }
+    for part in raw.split("/") {
+        if part == ".." || part == ".git" { return false }
+    }
+    let deny = ["/proc", "/sys", "/dev", "/etc/shadow", "/etc/gshadow"]
+    for prefix in deny {
+        if denied_prefix(raw.clone(), prefix.clone()) { return false }
+    }
+    match parent.host_data_dir.clone() {
+        .Some(path) => if path_within(path, raw.clone()) || paths_overlap(path, raw.clone()) { return false },
+        .None => (),
+    }
+    for root in parent.other_registered_roots.view_of() {
+        if path_within(root.clone(), raw.clone()) || paths_overlap(root.clone(), raw.clone()) { return false }
+    }
+    match parent.home_dir.clone() {
+        .Some(home) => {
+            let private = [
+                ".ssh", ".gnupg", ".aws", ".config/gh", ".kube", ".netrc",
+                ".npmrc", ".pypirc", ".cargo/credentials", ".cargo/credentials.toml",
+                ".docker/config.json",
+            ]
+            for relative in private {
+                let dir = std.path.join(home.clone(), relative.clone())
+                if path_within(dir, raw.clone()) || paths_overlap(dir, raw.clone()) { return false }
+            }
+        },
+        .None => (),
+    }
+    match parent.allowed_external_roots.clone() {
+        .None => parent.role != .SubagentExplore && parent.role != .SubagentGeneral && parent.role != .Other,
+        .Some(roots) => {
+            for root in roots.view_of() {
+                let resolved = std.path.resolve(root.clone()) catch { _ => continue }
+                if path_within(resolved.clone(), raw.clone()) { return true }
+            }
+            false
+        },
+    }
+}
+
+priv fn project_in_parent(parent: ParentGrant, project_id: str) -> bool {
+    for project in parent.projects.view_of() {
+        if project.project_id == project_id { return true }
+    }
+    false
+}
+
+priv fn root_identity(root: str) -> Option<Vec<i64>> needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(root.clone()) {
+        .Ok(stat) => .Some([stat.dev.to_i64(), stat.inode.to_i64()]),
+        .Err(_) => .None,
+    }
+}
+
+@derive(std.Json)
+priv struct StoredMount {
+    pub project_id: str,
+    pub commit: Option<str>,
+    pub root_identity: Option<Vec<i64>>,
+}
+
+priv fn mounts_json(mounts: Vec<ParentProject>) -> str needs { std.sys.Fs } {
+    let rows: Vec<StoredMount> = []
+    for mount in mounts.view_of() {
+        rows.push(StoredMount {
+            project_id: mount.project_id.clone(),
+            commit: mount.pinned_commit.clone(),
+            root_identity: root_identity(mount.worktree_root.clone()),
+        })
+    }
+    std.json.encode(rows)
+}
+
+@derive(std.Json)
+priv struct StoredArguments {
+    pub preset: str,
+    pub task: str,
+    @std.Json(omit_empty) pub projects: Option<Vec<str>> = .None,
+    @std.Json(omit_empty) pub paths: Option<Vec<str>> = .None,
+    @std.Json(omit_empty) pub title: Option<str> = .None,
+    @std.Json(omit_empty) pub handoff: Option<str> = .None,
+    @std.Json(omit_empty) pub provider: Option<str> = .None,
+    @std.Json(omit_empty) pub model: Option<str> = .None,
+    pub background: bool,
+    @std.Json(omit_empty) pub parent_selection_snapshot: Option<host_blood.agents.Selection> = .None,
+}
+
+@derive(std.Json)
+priv struct PolicyFingerprint {
+    pub role: str,
+    pub host_data_dir: Option<str>,
+    pub home_dir: Option<str>,
+    pub projects: Vec<ParentProject>,
+    pub other_registered_roots: Vec<str>,
+    pub allowed_external_roots: Vec<str>,
+}
+
+priv fn policy_stamp(parent: ParentGrant, role: ParentRole, allowed_external_roots: Vec<str>, other_roots: Vec<str>, mounts: Vec<ParentProject>) -> str {
+    let material = PolicyFingerprint {
+        role: parent_role_key(role),
+        host_data_dir: parent.host_data_dir.clone(),
+        home_dir: parent.home_dir.clone(),
+        projects: mounts.clone(),
+        other_registered_roots: other_roots.clone(),
+        allowed_external_roots: allowed_external_roots.clone(),
+    }
+    digest_text(std.json.encode(material))
+}
+
+@derive(std.Json)
+priv struct AssignmentFingerprint {
+    pub parent_scope: str,
+    pub parent_id: str,
+    pub conversation_id: str,
+    pub ordinal: Option<u64>,
+    pub arguments_json: str,
+    pub mounts_json: str,
+    pub selection: host_blood.agents.Selection,
+}
+
+priv fn assignment_stamp(parent: Parent, selection: host_blood.agents.Selection, arguments_json: str, mounts_json: str) -> str {
+    let material = AssignmentFingerprint {
+        parent_scope: host_blood.toolkits.codemode.scope_key(parent.scope),
+        parent_id: parent.turn_id.clone(),
+        conversation_id: parent.conversation_id.clone(),
+        ordinal: parent.ordinal,
+        arguments_json: arguments_json.clone(),
+        mounts_json: mounts_json.clone(),
+        selection: selection.clone(),
+    }
+    digest_text(std.json.encode(material))
+}
+
+priv fn char_count(value: str) -> u64 {
+    let count = 0u64
+    for ch in value.chars() {
+        count += 1u64
+    }
+    count
+}
+
+priv fn first_chars(value: str, limit: u64) -> str {
+    let out = ""
+    let count = 0u64
+    for ch in value.chars() {
+        if count >= limit { break }
+        std.text.push_scalar(mut out, ch)
+        count += 1u64
+    }
+    out
+}
+
+priv fn child_title(spec: ChildSpec) -> str {
+    match spec.title.clone() {
+        .Some(title) => title,
+        .None => first_chars(spec.task.clone(), 96u64),
+    }
+}
+
+priv fn child_prompt(spec: ChildSpec) -> str {
+    match spec.handoff.clone() {
+        .Some(handoff) => "${spec.task.clone()}\n\nContext from parent:\n${handoff}",
+        .None => spec.task.clone(),
+    }
+}
+
+priv fn stored_arguments(spec: ChildSpec, parent_selection: host_blood.agents.Selection, selection: host_blood.agents.Selection) -> str {
+    let snapshot: Option<host_blood.agents.Selection> = if std.json.encode(parent_selection) != std.json.encode(selection) {
+        .Some(parent_selection.clone())
+    } else {
+        .None
+    }
+    std.json.encode(StoredArguments {
+        preset: spec.preset.clone(),
+        task: spec.task.clone(),
+        projects: spec.projects.clone(),
+        paths: spec.paths.clone(),
+        title: spec.title.clone(),
+        handoff: spec.handoff.clone(),
+        provider: spec.provider.clone(),
+        model: spec.model.clone(),
+        background: spec.background,
+        parent_selection_snapshot: snapshot,
+    })
+}
+
+priv fn preset_grant(
+    parent: ParentGrant,
+    spec: ChildSpec,
+    preset: Preset,
+    selection: host_blood.agents.Selection,
+) -> ChildGrant needs { std.sys.Fs } fails { DispatchError } {
+    match preset {
+        .General => {
+            if spec.projects is .Some(projects) && !projects.is_empty() {
+                fail .GeneralHasNoWorkspace
+            }
+            if spec.paths is .Some(paths) && !paths.is_empty() {
+                fail .GeneralHasNoWorkspace
+            }
+            ChildGrant {
+                preset: preset,
+                role: preset_role_key(preset),
+                tools: [],
+                shell_allowed: false,
+                mounts: [],
+                allowed_external_roots: [],
+                selection: selection.clone(),
+            }
+        },
+        .Explore => {
+            let other_roots: Vec<str> = parent.other_registered_roots.clone()
+            let selected: Option<Vec<str>> = spec.projects.clone()
+            if selected is .Some(ids) {
+                for id in ids.view_of() {
+                    if !project_in_parent(parent, id.clone()) { fail .ProjectOutsideParentScope }
+                }
+            }
+            let mounts: Vec<ParentProject> = []
+            for project in parent.projects.view_of() {
+                let keep = match selected.clone() {
+                    .None => true,
+                    .Some(ids) => ids.contains(project.project_id.clone()),
+                }
+                if keep {
+                    mounts.push(project.clone())
+                } else {
+                    other_roots.push(project.worktree_root.clone())
+                }
+            }
+            let roots: Vec<str> = []
+            match spec.paths.clone() {
+                .None => (),
+                .Some(paths) => {
+                    if paths.len() > 16u64 { fail .InvalidExternalScope }
+                    for raw in paths.view_of() {
+                        if !child_text_valid(raw.clone(), 4096u64) { fail .InvalidExternalScope }
+                        if !parent_may_read_external(parent, raw.clone()) { fail .ExternalPathDenied }
+                        let root = std.path.resolve(raw.clone()) catch { _ => fail .ExternalPathUnavailable }
+                        if root != raw.clone() {
+                            // The parent had to be entitled to the exact canonical path too.
+                            if !parent_may_read_external(parent, root.clone()) { fail .ExternalPathDenied }
+                        }
+                        for other in other_roots.view_of() {
+                            if paths_overlap(other.clone(), root.clone()) { fail .PathOverlapsUngrantedProject }
+                        }
+                        if !roots.contains(root.clone()) { roots.push(root) }
+                    }
+                },
+            }
+            ChildGrant {
+                preset: preset,
+                role: preset_role_key(preset),
+                tools: preset_explore_tools(),
+                shell_allowed: false,
+                mounts: mounts,
+                allowed_external_roots: roots,
+                selection: selection.clone(),
+            }
+        },
+    }
+}
+
+priv fn parent_scope_role_valid(parent: ParentGrant) -> bool {
+    match (parent.parent.scope, parent.role) {
+        (.Plan, .Captain) => true,
+        (.Onboarding, .ProjectOnboarding) => true,
+        (.Specify, .LeaderSpecify) => true,
+        (.Specify, .LeaderBuild) => true,
+        _ => false,
+    }
+}
+
+/// Validate one `subagent.run` call against the Host-revalidated parent turn
+/// and build the frozen assignment and role-scoped child grant.
+pub fn prepare_child(
+    parent_grant: ParentGrant,
+    args_json: str,
+    now_ms: u64,
+) -> PreparedChild needs {
+    std.sys.Fs, SubagentHost,
+} fails { DispatchError } {
+    let parent = parent_copy(parent_grant.parent)
+    if is_subagent_role(parent_grant.role) { fail .NestedSubagent }
+    if SubagentHost.parent_stopped(parent_copy(parent)) { fail .ParentStopped }
+    if parent_grant.parent_stamp.trim().is_empty() { fail .ParentRevalidationFailed }
+    let .Some(spec) = parse_child_spec(args_json) else { fail .InvalidChildArguments }
+    let .Some(preset) = parse_preset(spec.preset.clone()) else { fail .UnknownPreset }
+    if spec.preset == "general" && !(preset is .General) { fail .UnknownPreset }
+    if spec.preset == "explore" && !(preset is .Explore) { fail .UnknownPreset }
+    let parent_scope_ok = match parent_grant.parent.scope {
+        .Plan => true,
+        .Specify => true,
+        _ => false,
+    }
+    if spec.background && (preset != .Explore || !parent_scope_ok) {
+        fail .BackgroundNotAllowed
+    }
+    if spec.background && spec.paths is .Some(paths) && !paths.is_empty() {
+        fail .BackgroundExternalPathNotAllowed
+    }
+    if !parent_allows_subagents(parent_grant.role) { fail .NestedSubagent }
+    if !child_text_valid(spec.task.clone(), 2048u64) { fail .InvalidChildTask }
+    match spec.title.clone() {
+        .Some(title) => if !child_text_valid(title, 128u64) { fail .InvalidChildTask },
+        .None => (),
+    }
+    match spec.handoff.clone() {
+        .Some(handoff) => if !child_text_valid(handoff, 4096u64) { fail .InvalidChildTask },
+        .None => (),
+    }
+    if !parent_scope_role_valid(parent_grant) { fail .ParentScopeMismatch }
+
+    let selection: host_blood.agents.Selection = match (spec.provider.clone(), spec.model.clone()) {
+        (.None, .None) => parent_grant.selection.clone(),
+        (.Some(provider), .Some(model)) => {
+            if provider.trim().is_empty() || model.trim().is_empty() { fail .InvalidProviderOrModel }
+            SubagentHost.explicit_selection(provider, model)?
+        },
+        _ => fail .ProviderAndModelRequired,
+    }
+    if !SubagentHost.runtime_enabled(selection.clone()) { fail .ProviderDisabled }
+
+    let grant = preset_grant(parent_grant, spec.clone(), preset, selection.clone())?
+    let title = child_title(spec.clone())
+    let prompt = child_prompt(spec.clone())
+    let arguments_json = stored_arguments(spec.clone(), parent_grant.selection.clone(), selection.clone())
+    let mounts_text = mounts_json(grant.mounts.clone())
+    let policy = policy_stamp(
+        parent_grant,
+        parent_grant.role,
+        grant.allowed_external_roots.clone(),
+        parent_grant.other_registered_roots.clone(),
+        grant.mounts.clone(),
+    )
+    let assignment = Assignment {
+        parent: parent_copy(parent),
+        spec: spec.clone(),
+        selection: selection.clone(),
+        parent_stamp: parent_grant.parent_stamp.clone(),
+        policy_stamp: policy,
+        assignment_stamp: assignment_stamp(parent_copy(parent), selection.clone(), arguments_json.clone(), mounts_text.clone()),
+        arguments_json: arguments_json,
+        mounts_json: mounts_text,
+        started_ms: now_ms,
+    }
+    let background = spec.background
+    PreparedChild {
+        parent: parent,
+        parent_stamp: parent_grant.parent_stamp.clone(),
+        spec: spec,
+        preset: preset,
+        background: background,
+        title: title,
+        prompt: prompt,
+        grant: grant,
+        assignment: assignment,
+    }
+}
+
+const MAX_REPLY_CHARS: u64 = 8192u64
+const CHILD_TURN_BUDGET_NS: u64 = 300_000_000_000u64
+const READ_WAIT_MS: u64 = 100u64
+
+@derive(std.Json)
+priv struct ReceiptReport {
+    pub tool: str,
+    pub worker_id: str,
+    pub attempt_id: str,
+    pub chars: u64,
+    pub bytes: u64,
+}
+
+@derive(std.Json)
+priv struct Receipt {
+    pub summary: str,
+    pub truncated: bool,
+    pub worker_id: str,
+    pub child_run_id: str,
+    pub attempt_id: str,
+    pub provider: str,
+    pub model: Option<str>,
+    @std.Json(omit_empty) pub report: Option<ReceiptReport> = .None,
+}
+
+priv fn receipt_json(
+    child_id: str,
+    attempt_id: str,
+    selection: host_blood.agents.Selection,
+    reply: str,
+    truncated: bool,
+    parent_scope: host_blood.toolkits.codemode.OverflowScope,
+) -> str {
+    let can_read = match parent_scope {
+        .Plan => true,
+        .Specify => true,
+        _ => false,
+    }
+    let report: Option<ReceiptReport> = if truncated && can_read {
+        .Some(ReceiptReport {
+            tool: "worker.read".clone(),
+            worker_id: child_id.clone(),
+            attempt_id: attempt_id.clone(),
+            chars: char_count(reply.clone()),
+            bytes: reply.len(),
+        })
+    } else {
+        .None
+    }
+    std.json.encode(Receipt {
+        summary: reply.clone(),
+        truncated: truncated,
+        worker_id: child_id.clone(),
+        child_run_id: child_id.clone(),
+        attempt_id: attempt_id.clone(),
+        provider: selection.configuration.agent_id.clone(),
+        model: selection.configuration.model.clone(),
+        report: report,
+    })
+}
+
+@derive(std.Json)
+priv struct FailedResult {
+    pub subagent_id: str,
+    pub child_run_id: str,
+    pub attempt_id: str,
+    pub status: str,
+    pub error: str,
+}
+
+priv fn failed_result_json(child_id: str, attempt_id: str, status: str) -> str {
+    std.json.encode(FailedResult {
+        subagent_id: child_id.clone(),
+        child_run_id: child_id.clone(),
+        attempt_id: attempt_id.clone(),
+        status: status.clone(),
+        error: "subagent_unavailable".clone(),
+    })
+}
+
+@derive(std.Json)
+priv struct BackgroundReceipt {
+    pub worker_id: str,
+    pub child_run_id: str,
+    pub status: str,
+    pub background: bool,
+}
+
+pub fn background_receipt_json(child_id: str, status: str) -> str {
+    std.json.encode(BackgroundReceipt {
+        worker_id: child_id.clone(),
+        child_run_id: child_id.clone(),
+        status: status.clone(),
+        background: true,
+    })
+}
+
+
+/// One runnable background child: the parent has already returned its receipt
+/// and may schedule `run_background(job)` on its own background seam.
+pub struct BackgroundJob {
+    pub db_path: str,
+    pub prepared: PreparedChild,
+    pub child_id: str,
+    pub attempt_id: str,
+}
+
+pub enum DispatchReply {
+    Replay { result_json: str },
+    Completed { result_json: str },
+    Background { receipt_json: str, job: BackgroundJob },
+}
+
+@derive(Copy, Eq)
+pub enum BackgroundOutcome {
+    Completed,
+    Failed,
+    Interrupted,
+}
+
+pub fn turn_grant(
+    grant: ChildGrant,
+    child_id: str,
+    attempt_id: str,
+    timeout_ms: u64,
+) -> host_blood.toolkits.codemode.TurnGrant {
+    host_blood.toolkits.codemode.TurnGrant {
+        scope: host_blood.toolkits.codemode.RunScope {
+            mission_id: child_id.clone(),
+            attempt_id: attempt_id.clone(),
+        },
+        tools: grant.tools.clone(),
+        timeout_ms: timeout_ms,
+        shell_allowed: grant.shell_allowed,
+    }
+}
+
+priv fn child_stopped(
+    parent: Parent,
+    parent_stamp: str,
+    background: bool,
+    child_id: str,
+    attempt_id: str,
+) -> bool needs { SubagentHost } {
+    if background {
+        SubagentHost.background_stopped(parent_copy(parent), child_id, attempt_id)
+    } else {
+        !SubagentHost.parent_current(parent_copy(parent), parent_stamp.clone())
+            || SubagentHost.parent_stopped(parent_copy(parent))
+    }
+}
+
+enum TurnStatus {
+    Completed { reply: str, truncated: bool },
+    Failed,
+    Interrupted,
+}
+
+/// Run one admitted attempt through the Blood Agent Adapter with the frozen
+/// role grant. Tool calls are answered by the existing Code Mode bridge under
+/// `(mission_id=child_id, attempt_id=attempt_id)`.
+priv fn run_turn(
+    prepared: PreparedChild,
+    child_id: str,
+    attempt_id: str,
+) -> TurnStatus needs {
+    SubagentHost,
+    host_blood.agents.Adapter,
+    host_blood.agents.AcpReply,
+    host_blood.toolkits.codemode.ProviderCodeMode,
+    std.sys.Clock,
+} {
+    if child_stopped(
+        prepared.parent,
+        prepared.parent_stamp.clone(),
+        prepared.background,
+        child_id.clone(),
+        attempt_id.clone(),
+    ) { return .Interrupted }
+    let request = host_blood.agents.RunRequest {
+        request_id: attempt_id.clone(),
+        effective_selection: prepared.grant.selection.clone(),
+        text: prepared.prompt.clone(),
+        history: [],
+        tool_binding: .Some(attempt_id.clone()),
+    }
+    let run_id = host_blood.agents.Adapter.start(request) catch { _ => return .Failed }
+    defer { host_blood.agents.Adapter.close(run_id) ?? () }
+    let ledger = host_blood.agents.empty_ledger()
+    let start = std.sys.Clock.now()
+    let reply = ""
+    let written = 0u64
+    let truncated = false
+    loop {
+        if child_stopped(
+            prepared.parent,
+            prepared.parent_stamp.clone(),
+            prepared.background,
+            child_id.clone(),
+            attempt_id.clone(),
+        ) { return .Interrupted }
+        let elapsed = std.sys.Clock.now() - start
+        if elapsed >= CHILD_TURN_BUDGET_NS { return .Failed }
+        let update = host_blood.agents.Adapter.next(run_id, READ_WAIT_MS) catch { _ => return .Failed }
+        match update {
+            .Pending => (),
+            .Completed => {
+                if reply.trim().is_empty() { return .Failed }
+                return .Completed { reply: reply, truncated: truncated }
+            },
+            .TextDelta(delta) => {
+                for ch in delta.chars() {
+                    if written >= MAX_REPLY_CHARS {
+                        truncated = true
+                        break
+                    }
+                    std.text.push_scalar(mut reply, ch)
+                    written += 1u64
+                }
+            },
+            .CodeMode(_) => return .Failed,
+            .ProviderCall { session_id, frame } => {
+                let elapsed = std.sys.Clock.now() - start
+                if elapsed >= CHILD_TURN_BUDGET_NS { return .Failed }
+                let remaining_ms = (CHILD_TURN_BUDGET_NS - elapsed) / 1_000_000u64
+                let grant = turn_grant(
+                    prepared.grant.clone(),
+                    child_id.clone(),
+                    attempt_id.clone(),
+                    remaining_ms,
+                )
+                let transport = host_blood.agents.TurnTransport {
+                    session_id: session_id,
+                    binding: attempt_id.clone(),
+                    version: host_blood.agents.TRANSPORT_VERSION,
+                    list_method: host_blood.agents.LIST_METHOD,
+                    call_method: host_blood.agents.CALL_METHOD,
+                }
+                let answered = host_blood.agents.answer(
+                    transport,
+                    grant,
+                    move ledger,
+                    frame,
+                    std.sys.Clock.now() / 1_000_000u64,
+                )
+                ledger = answered.ledger
+                if !answered.frame.is_empty() {
+                    host_blood.agents.AcpReply.reply(run_id, answered.frame) catch { _ => return .Failed }
+                }
+            },
+        }
+    }
+}
+
+priv fn journal_error(error: JournalError) -> DispatchError {
+    match error {
+        .InvalidRequest => .JournalInvalidRequest,
+        .Stale => .JournalStale,
+        .Unavailable => .JournalUnavailable,
+    }
+}
+
+priv fn settle_attempt(
+    path: str,
+    prepared: PreparedChild,
+    child_id: str,
+    attempt_id: str,
+    status: str,
+    result_json: str,
+) -> bool needs { SubagentJournal } {
+    match try SubagentJournal.settle(
+        path,
+        parent_copy(prepared.parent),
+        child_id,
+        attempt_id,
+        status.clone(),
+        result_json,
+    ) {
+        .Ok(settled) => settled,
+        .Err(_) => false,
+    }
+}
+
+/// The production `subagent.run` entry point. Foreground calls admit, claim,
+/// run one fake or real ACP turn, settle and return the receipt. Background
+/// Explore returns its running receipt immediately together with the job the
+/// parent schedules through `run_background`.
+pub fn dispatch(
+    path: str,
+    parent_grant: ParentGrant,
+    args_json: str,
+    now_ms: u64,
+) -> DispatchReply needs {
+    SubagentJournal,
+    SubagentHost,
+    host_blood.agents.Adapter,
+    host_blood.agents.AcpReply,
+    host_blood.toolkits.codemode.ProviderCodeMode,
+    std.sys.Clock,
+    std.sys.Fs,
+} fails { DispatchError } {
+    if !SubagentHost.parent_current(parent_copy(parent_grant.parent), parent_grant.parent_stamp.clone()) {
+        fail .ParentRevalidationFailed
+    }
+    if SubagentHost.parent_stopped(parent_copy(parent_grant.parent)) { fail .ParentStopped }
+    let prepared = prepare_child(parent_grant, args_json, now_ms)?
+    let admission = SubagentJournal.admit(path.clone(), prepared.assignment.clone()) catch {
+        error => fail journal_error(error),
+    }
+    match admission {
+        .Replay { result_json } => .Replay { result_json: result_json },
+        .Fresh { child_id, attempt_id } => {
+            if prepared.background {
+                let receipt = background_receipt_json(child_id.clone(), "running".clone())
+                return .Background {
+                    receipt_json: receipt,
+                    job: BackgroundJob {
+                        db_path: path.clone(),
+                        prepared: prepared,
+                        child_id: child_id,
+                        attempt_id: attempt_id,
+                    },
+                }
+            }
+            if child_stopped(
+                prepared.parent,
+                prepared.parent_stamp.clone(),
+                false,
+                child_id.clone(),
+                attempt_id.clone(),
+            ) {
+                let _ = settle_attempt(
+                    path,
+                    prepared.clone(),
+                    child_id.clone(),
+                    attempt_id.clone(),
+                    "interrupted".clone(),
+                    failed_result_json(child_id, attempt_id, "interrupted".clone()),
+                )
+                fail .Interrupted
+            }
+            let claimed = SubagentJournal.claim(
+                path.clone(),
+                parent_copy(prepared.parent),
+                child_id.clone(),
+                attempt_id.clone(),
+            ) catch {
+                error => fail journal_error(error),
+            }
+            if !claimed {
+                let _ = settle_attempt(
+                    path,
+                    prepared.clone(),
+                    child_id.clone(),
+                    attempt_id.clone(),
+                    "interrupted".clone(),
+                    failed_result_json(child_id, attempt_id, "interrupted".clone()),
+                )
+                fail .Interrupted
+            }
+            match run_turn(prepared.clone(), child_id.clone(), attempt_id.clone()) {
+                .Completed { reply, truncated } => {
+                    let result = receipt_json(
+                        child_id.clone(),
+                        attempt_id.clone(),
+                        prepared.grant.selection.clone(),
+                        reply,
+                        truncated,
+                        prepared.parent.scope,
+                    )
+                    let settled = settle_attempt(
+                        path,
+                        prepared,
+                        child_id.clone(),
+                        attempt_id,
+                        "completed".clone(),
+                        result.clone(),
+                    )
+                    if !settled { fail .JournalStale }
+                    .Completed { result_json: result }
+                },
+                .Interrupted => {
+                    let _ = settle_attempt(
+                        path,
+                        prepared,
+                        child_id.clone(),
+                        attempt_id.clone(),
+                        "interrupted".clone(),
+                        failed_result_json(child_id, attempt_id, "interrupted".clone()),
+                    )
+                    fail .Interrupted
+                },
+                .Failed => {
+                    let _ = settle_attempt(
+                        path,
+                        prepared,
+                        child_id.clone(),
+                        attempt_id.clone(),
+                        "failed".clone(),
+                        failed_result_json(child_id, attempt_id, "failed".clone()),
+                    )
+                    fail .ChildUnavailable
+                },
+            }
+        },
+    }
+}
+
+/// Run a background job on the parent's scheduling seam. The receipt already
+/// returned by `dispatch`; the scheduler owns how this call is placed.
+pub fn run_background(job: BackgroundJob) -> BackgroundOutcome needs {
+    SubagentJournal,
+    SubagentHost,
+    host_blood.agents.Adapter,
+    host_blood.agents.AcpReply,
+    host_blood.toolkits.codemode.ProviderCodeMode,
+    std.sys.Clock,
+} fails { DispatchError } {
+    let prepared = job.prepared
+    if child_stopped(
+        prepared.parent,
+        prepared.parent_stamp.clone(),
+        true,
+        job.child_id.clone(),
+        job.attempt_id.clone(),
+    ) {
+        let _ = settle_attempt(
+            job.db_path,
+            prepared,
+            job.child_id.clone(),
+            job.attempt_id.clone(),
+            "interrupted".clone(),
+            failed_result_json(job.child_id, job.attempt_id, "interrupted".clone()),
+        )
+        return .Interrupted
+    }
+    let claimed = SubagentJournal.claim(
+        job.db_path.clone(),
+        parent_copy(prepared.parent),
+        job.child_id.clone(),
+        job.attempt_id.clone(),
+    ) catch {
+        error => fail journal_error(error),
+    }
+    if !claimed {
+        let _ = settle_attempt(
+            job.db_path,
+            prepared,
+            job.child_id.clone(),
+            job.attempt_id.clone(),
+            "interrupted".clone(),
+            failed_result_json(job.child_id.clone(), job.attempt_id.clone(), "interrupted".clone()),
+        )
+        return .Interrupted
+    }
+    match run_turn(prepared.clone(), job.child_id.clone(), job.attempt_id.clone()) {
+        .Completed { reply, truncated } => {
+            let result = receipt_json(
+                job.child_id.clone(),
+                job.attempt_id.clone(),
+                prepared.grant.selection.clone(),
+                reply,
+                truncated,
+                prepared.parent.scope,
+            )
+            let settled = settle_attempt(
+                job.db_path,
+                prepared,
+                job.child_id,
+                job.attempt_id,
+                "completed".clone(),
+                result,
+            )
+            if !settled { fail .JournalStale }
+            .Completed
+        },
+        .Interrupted => {
+            let _ = settle_attempt(
+                job.db_path,
+                prepared,
+                job.child_id.clone(),
+                job.attempt_id.clone(),
+                "interrupted".clone(),
+                failed_result_json(job.child_id, job.attempt_id, "interrupted".clone()),
+            )
+            .Interrupted
+        },
+        .Failed => {
+            let _ = settle_attempt(
+                job.db_path,
+                prepared,
+                job.child_id.clone(),
+                job.attempt_id.clone(),
+                "failed".clone(),
+                failed_result_json(job.child_id, job.attempt_id, "failed".clone()),
+            )
+            .Failed
+        },
+    }
+}

@@ -160,7 +160,12 @@ entries record their results at the time of the wave.
     `message_leader`, `complete_task`, `update_todos`,
     `get_verify_findings`, `propose_repair_slices`, `explore` and
     `delegate_subagent` against the live grants before adding aliases.
-    Verify role routing and durable continuity.
+    Captain foreground General and Explore and scoped observation are
+    wired. Plan Exploration Iroh covers empty scoped inventory, pinned
+    child reads, foreign-Project refusal, and child receipt recovery.
+    Verify populated observations through the public Host. Wire Leader
+    and Worker dispatch, checkpoint and takeover completion, durable
+    background scheduling, child web fetch, and provider-witness resume.
   - [ ] Existing Blood workspace, scripts and skill-reader tools.
     Compare advertised and callable tools for each role, including
     the Restricted Worker policy, then verify them through normal

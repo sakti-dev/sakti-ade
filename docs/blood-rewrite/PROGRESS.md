@@ -1148,6 +1148,34 @@ in-place starter. The parent owns the integrated E2E.
   verifies the existing structured-edit consent and restart path. Bash
   admission for Restricted Workers and production mode-switch wiring
   remain open.
+
+- The [Leader tools and subagent wave](briefs/leader-subagents/README.md)
+  has four in-place starters and worker briefs. The starter package
+  passed `blood check --all-errors`. The Plan Exploration fixture now
+  has pending General and Explore acceptance checks through fake ACP
+  and Iroh, including durable child receipts after restart. Worker
+  implementation and integration are in progress.
+  The journal lane passed six focused tests in an isolated package. The
+  Host now calls child recovery during startup. The headless fixture
+  seeds an abandoned running child and checks its interruption beside
+  the retained terminal receipts. Shared checks are pending sibling lane
+  integration. Recovery does not yet resume a child from a provider
+  witness or create the replacement attempt.
+  The dispatch lane passed twelve focused fake ACP tests in an isolated
+  package. The shared library and Forge Iroh probe built, and
+  `plan_exploration.py` passed with disposable data and fake ACP. It
+  exercises Captain observation, General and Explore foreground
+  dispatch, a pinned child read, denial of a foreign Project, completed
+  receipts retained across restart and interruption of an abandoned
+  receipt. The first Iroh run exposed Vibe's single-active-run rule.
+  Captain now starts a separate Vibe adapter for each child. Background
+  scheduling, child web fetch wiring, and Leader dispatch remain open.
+  The coordination lane passed nine focused tests for status, messaging,
+  work slice management, checklists and report replay with a fake
+  checkpoint. Its Leader/Worker dispatch is still pending a Host
+  worktree seal and takeover completion.
+  The shared checkout passed `blood check --all-errors` and all 32
+  combined journal, dispatch, observation and coordination tests.
 - Bash startup recovery now drops a writing receipt when its spool
   identity has changed. It preserves the replacement file. Lock or I/O
   failures remain recovery errors and preserve the receipt. `blood check`,

@@ -37,7 +37,10 @@ priv fn drive_exploration(request_id: str, context: str, binding: str) -> i32 ne
     let shell_allowed = host_blood.toolkits.codemode.role_shell_allowed(host_blood.toolkits.codemode.ToolkitRole.Plan)
     let grant = host_blood.toolkits.codemode.TurnGrant {
         scope: host_blood.toolkits.codemode.RunScope { mission_id: request_id.clone(), attempt_id: request_id.clone() },
-        tools: ["workspace.read_text", "workspace.search_text", "read_skill"],
+        tools: [
+            "workspace.read_text", "workspace.search_text", "read_skill", "subagent.run",
+            "mission.list", "mission.get", "worker.list", "worker.status", "worker.read",
+        ],
         timeout_ms: 30_000u64,
         shell_allowed: shell_allowed,
     }
@@ -158,7 +161,7 @@ priv fn run_pinned_plan(path: str, turn: host_blood.plan.Turn) -> i32 needs {
     }
     provide {
         host_blood.projects.GitCheckoutResolver,
-        host_blood.plan.ExplorationEvidence.Git(pins),
+        host_blood.plan.ExplorationEvidence.Git(pins.clone()),
         host_blood.skills.Registry.Sqlite(path),
         host_blood.skills.SkillFs.Host,
         host_blood.skills.PackageSource.Fixture("".clone()),
@@ -171,7 +174,9 @@ priv fn run_pinned_plan(path: str, turn: host_blood.plan.Turn) -> i32 needs {
         let binding = std.Uuid.v4() ?? return plan_pin_failure(request, .HarnessFailed, .None)
         provide {
             host_blood.agents.Vibe(program, ["acp"], cwd),
-            host_blood.plan.ExplorationTools.WithSkills(project_ids.clone()), PlanToolCancellation,
+            host_blood.plan.ExplorationTools.WithSkills(project_ids.clone()),
+            PlanCaptainTools(path, request, runtime, turn.effective_selection, pins, program, cwd),
+            PlanToolCancellation,
             host_blood.toolkits.codemode.DurableRuntime(runtime, path, .Plan),
             host_blood.agents.Granted,
         } {

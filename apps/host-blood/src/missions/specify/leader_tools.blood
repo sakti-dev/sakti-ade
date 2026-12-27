@@ -1,0 +1,1566 @@
+namespace host_blood.missions.specify
+
+/// Additive Leader coordination records. Every mutation is keyed by the Blood
+/// Build and slice; worker messages resolve the live attempt and control
+/// generation inside the same transaction as the durable queue insert.
+pub const LEADER_COORDINATION_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS blood_leader_messages (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT NOT NULL,
+    build_id TEXT NOT NULL,
+    slice_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK(generation >= 0),
+    text TEXT NOT NULL,
+    request_id TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK(state IN ('queued','dispatching','replied','undelivered','failed')),
+    created_ms INTEGER NOT NULL,
+    UNIQUE(build_id, slice_id, attempt_id, generation, text)
+);
+CREATE TABLE IF NOT EXISTS blood_slice_manage_receipts (
+    fingerprint TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL,
+    build_id TEXT NOT NULL,
+    slice_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    attempt_id TEXT,
+    receipt_json TEXT NOT NULL,
+    created_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS blood_work_slice_takeovers (
+    build_id TEXT NOT NULL,
+    slice_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    prior_version INTEGER NOT NULL,
+    fenced_version INTEGER NOT NULL,
+    owner_kind TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('active','completed','cancelled')),
+    summary TEXT,
+    checks_json TEXT,
+    result_commit TEXT,
+    created_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    PRIMARY KEY(build_id, slice_id)
+);
+"""
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LeaderWorkerMessage {
+    pub slice_id: str,
+    pub text: str,
+}
+
+/// The Worker chat dispatcher accepts 1..=8192 bytes, non-blank, no NUL. The
+/// Leader tool's strict object keeps only `slice_id` and `text`.
+pub fn parse_leader_message(args_json: str) -> Option<LeaderWorkerMessage> {
+    if args_json.len() > 16384u64 { return .None }
+    let message = std.json.decode<LeaderWorkerMessage>(args_json) ?? return .None
+    if !host_blood.toolkits.worker_observation.valid_id(message.slice_id) { return .None }
+    if message.text.trim().is_empty() || message.text.len() > 8192u64 || message.text.contains("\0") {
+        return .None
+    }
+    .Some(message)
+}
+
+@derive(Copy)
+pub enum LeaderToolError {
+    InvalidRequest,
+    StaleLeaderTurn,
+    NoActiveAttempt,
+    Conflict,
+    StoreUnavailable,
+}
+
+pub fn LeaderToolError.code(error: LeaderToolError) -> str {
+    match error {
+        .InvalidRequest => "invalid_request",
+        .StaleLeaderTurn => "stale_leader_turn",
+        .NoActiveAttempt => "no_active_attempt",
+        .Conflict => "conflict",
+        .StoreUnavailable => "leader_state_unavailable",
+    }
+}
+
+@derive(std.Json)
+priv struct StatusGate {
+    pub phase: str,
+    pub round: u64,
+    pub version: u64,
+    pub resume_required: bool,
+    pub blocker: Option<str>,
+}
+
+@derive(std.Json)
+priv struct StatusAttempt {
+    pub attempt_id: str,
+    pub base_commit: str,
+    pub branch: str,
+    pub error_code: Option<str>,
+}
+
+@derive(std.Json)
+priv struct StatusTakeover {
+    pub owner_kind: str,
+    pub state: str,
+    pub reason: str,
+    pub attempt_id: str,
+    pub prior_version: u64,
+    pub fenced_version: u64,
+    pub project: str,
+    pub summary: Option<str>,
+    pub result_commit: Option<str>,
+}
+
+@derive(std.Json)
+priv struct StatusSlice {
+    pub id: str,
+    pub title: str,
+    pub project_id: str,
+    pub objective: str,
+    pub depends_on: Vec<str>,
+    pub r#requires: Vec<str>,
+    pub reference_ids: Vec<str>,
+    pub state: str,
+    pub attempt_id: Option<str>,
+    pub attempt: Option<StatusAttempt>,
+    pub worker_state: Option<str>,
+    pub worker_version: Option<u64>,
+    pub worker_intent: Option<str>,
+    pub worker_safe: bool,
+    pub integrated: bool,
+    pub unsettled: bool,
+    pub retired: bool,
+    pub error_code: Option<str>,
+    pub owner_kind: str,
+    pub takeover: Option<StatusTakeover>,
+}
+
+@derive(std.Json)
+priv struct StatusOutput {
+    pub build_id: str,
+    pub graph_state: str,
+    pub error_code: Option<str>,
+    pub gate: Option<StatusGate>,
+    pub slices: Vec<StatusSlice>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManageSlice {
+    pub id: str,
+    pub title: str,
+    pub project_id: str,
+    pub r#requires: Vec<str> = [],
+    pub reference_ids: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManageRequest {
+    pub slice_id: str,
+    pub action: str,
+    pub reason: Option<str> = .None,
+    pub subtasks: Option<Vec<ManageSlice>> = .None,
+    pub summary: Option<str> = .None,
+    pub checks: Option<Vec<std.json.Value>> = .None,
+}
+
+priv struct ManagedSlice {
+    pub id: str,
+    pub project_id: str,
+    pub title: str,
+    pub r#requires: Vec<str>,
+    pub reference_ids: Vec<str>,
+    pub state: str,
+    pub attempt_id: Option<str>,
+    pub base_commit: Option<str>,
+    pub error_code: Option<str>,
+}
+
+priv struct ManageObserved {
+    pub attempt: Option<str>,
+    pub attempt_state: Option<str>,
+    pub state: str,
+    pub error_code: Option<str>,
+    pub generation: u64,
+    pub intent: Option<str>,
+    pub integrated: bool,
+}
+
+priv enum ManageStage {
+    Done { receipt: str },
+    Retry { attempt_id: str, request_id: str, fingerprint: str, receipt: str },
+}
+
+priv const LT_MAX_GENERATION: u64 = 9223372036854775807u64
+
+priv fn lt_leader_open(path: str, writable: bool) -> bsqlite.Database needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { LeaderToolError } {
+    host_blood.missions.integration.open_delivery(path, writable) catch {
+        _ => fail .StoreUnavailable,
+    }
+}
+
+priv fn lt_table_exists(mut db: bsqlite.Database, name: str) -> bool needs {
+    std.sys.Fs,
+} fails { LeaderToolError } {
+    let rows = db.query_params(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
+        [bsqlite.OwnedVal.text(name)],
+    ) catch { _ => fail .StoreUnavailable }
+    if rows.is_empty() { return false }
+    let .Some(cell) = rows.cell(0, 0) else { return false }
+    let .Some(value) = cell.as_i64() else { return false }
+    value > 0i64
+}
+
+priv fn lt_text_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+priv fn lt_u64_cell(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<u64> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_i64() else { return .None }
+    if value < 0i64 { return .None }
+    .Some(value.to_u64())
+}
+
+priv fn lt_optional_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    match cell.as_str() {
+        .Some(value) => .Some(value.clone()),
+        .None => .None,
+    }
+}
+
+priv fn lt_hex_lower(bytes: [u8; 32]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for byte in bytes {
+        std.text.push_scalar(mut out, digits.byte((byte / 16u8).to_u64()).to_u32())
+        std.text.push_scalar(mut out, digits.byte((byte % 16u8).to_u64()).to_u32())
+    }
+    out
+}
+
+priv fn lt_state_uuid(material: str) -> str {
+    let hex = lt_hex_lower(std.hash.blake3(std.bytes.of_str(material)))
+    let out = ""
+    for index in 0..32u64 {
+        if index == 8u64 || index == 12u64 || index == 16u64 || index == 20u64 {
+            std.text.push_scalar(mut out, 45u32)
+        }
+        let code: u32 = if index == 12u64 {
+            52u32
+        } else if index == 16u64 {
+            56u32
+        } else {
+            hex.byte(index).to_u32()
+        }
+        std.text.push_scalar(mut out, code)
+    }
+    out
+}
+
+priv fn lt_decode_strings(value: str) -> Vec<str> needs { std.sys.Fs } fails { LeaderToolError } {
+    let items = std.json.decode<Vec<str>>(value) ?? fail .StoreUnavailable
+    items
+}
+
+/// Observe the authorized Build and its slices, including the live Worker
+/// attempt, control generation/intent, integration state and Leader takeover.
+pub fn orchestration_status(
+    db_path: str,
+    mission_id: str,
+    build_id: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { LeaderToolError } {
+    if mission_id.is_empty() || build_id.is_empty() { return "{\"error\":\"stale\"}" }
+    let db = lt_leader_open(db_path, false)?
+    defer bsqlite.Database.close(move db)
+    db.transaction(|mut tx: bsqlite.Database| -> str {
+        let build_rows = tx.query_params(
+            "SELECT b.graph_json,coalesce(a.state,''),coalesce(a.error,'')
+             FROM blood_multi_builds b
+             LEFT JOIN build_authorizations a USING(build_id)
+             WHERE b.build_id=? AND b.mission_id=?",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(mission_id.clone()),
+            ],
+        )?
+        if build_rows.is_empty() { return "{\"error\":\"stale\"}" }
+        let build_state = lt_text_cell(build_rows, 0, 1) ?? ""
+        let build_error = lt_optional_text(build_rows, 0, 2)
+        let graph_state = if build_state == "ready" || build_state.is_empty() { "ready" } else { build_state.clone() }
+        let gate: Option<StatusGate> = .None
+        if lt_table_exists(mut tx, "lifecycle_state")? {
+            let gates = tx.query_params(
+                "SELECT phase,round,version,resume_required,blocker
+                 FROM lifecycle_state WHERE build_id=?",
+                [bsqlite.OwnedVal.text(build_id.clone())],
+            )?
+            if !gates.is_empty() {
+                gate = .Some(StatusGate {
+                    phase: lt_text_cell(gates, 0, 0) ?? "",
+                    round: lt_u64_cell(gates, 0, 1) ?? 0u64,
+                    version: lt_u64_cell(gates, 0, 2) ?? 0u64,
+                    resume_required: (lt_u64_cell(gates, 0, 3) ?? 0u64) != 0u64,
+                    blocker: lt_optional_text(gates, 0, 4),
+                })
+            }
+        }
+        let rows = tx.query_params(
+            "SELECT s.slice_id,s.project_id,s.title,s.requires_json,s.reference_ids_json,
+                    s.state,s.attempt_id,s.base_commit,s.error_code,
+                    (SELECT a.state FROM blood_multi_attempts a
+                      WHERE a.attempt_id=s.attempt_id AND a.build_id=s.build_id AND a.slice_id=s.slice_id),
+                    (SELECT c.intent FROM blood_multi_worker_control c
+                      WHERE c.attempt_id=s.attempt_id AND c.build_id=s.build_id AND c.slice_id=s.slice_id),
+                    (SELECT c.generation FROM blood_multi_worker_control c
+                      WHERE c.attempt_id=s.attempt_id AND c.build_id=s.build_id AND c.slice_id=s.slice_id),
+                    EXISTS(SELECT 1 FROM blood_multi_integrations i
+                           WHERE i.build_id=s.build_id AND i.slice_id=s.slice_id),
+                    (SELECT i.commit_oid FROM blood_multi_integrations i
+                     WHERE i.build_id=s.build_id AND i.slice_id=s.slice_id)
+             FROM blood_multi_slices s WHERE s.build_id=? ORDER BY s.ordinal",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        )?
+        let slices: Vec<StatusSlice> = []
+        for index in 0..rows.len() {
+            let id = lt_text_cell(rows, index, 0) ?? ""
+            let project_id = lt_text_cell(rows, index, 1) ?? ""
+            let title = lt_text_cell(rows, index, 2) ?? ""
+            let requires_text = lt_text_cell(rows, index, 3) ?? ""
+            let r#requires = lt_decode_strings(requires_text)?
+            let reference_text = lt_text_cell(rows, index, 4) ?? ""
+            let reference_ids = lt_decode_strings(reference_text)?
+            let state = lt_text_cell(rows, index, 5) ?? ""
+            let attempt_id = lt_optional_text(rows, index, 6)
+            let base_commit = lt_optional_text(rows, index, 7)
+            let error_code = lt_optional_text(rows, index, 8)
+            let attempt_state = lt_optional_text(rows, index, 9)
+            let intent = lt_optional_text(rows, index, 10)
+            let generation = lt_u64_cell(rows, index, 11)
+            let integrated = (lt_u64_cell(rows, index, 12) ?? 0u64) != 0u64
+            let integrated_commit = lt_optional_text(rows, index, 13)
+            let retired = match error_code.clone() {
+                .Some(value) => value == "slice_retired",
+                .None => false,
+            }
+            let attempt: Option<StatusAttempt> = if attempt_id is .Some(_) {
+                .Some(StatusAttempt {
+                    attempt_id: attempt_id.clone() ?? "",
+                    base_commit: base_commit.clone() ?? "",
+                    branch: "",
+                    error_code: error_code.clone(),
+                })
+            } else {
+                .None
+            }
+            let takeover: Option<StatusTakeover> = .None
+            let rows_take = tx.query_params(
+                "SELECT owner_kind,state,reason,attempt_id,prior_version,fenced_version,summary,result_commit
+                 FROM blood_work_slice_takeovers WHERE build_id=? AND slice_id=?",
+                [
+                    bsqlite.OwnedVal.text(build_id.clone()),
+                    bsqlite.OwnedVal.text(id.clone()),
+                ],
+            )?
+            if !rows_take.is_empty() {
+                takeover = .Some(StatusTakeover {
+                    owner_kind: lt_text_cell(rows_take, 0, 0) ?? "worker",
+                    state: lt_text_cell(rows_take, 0, 1) ?? "",
+                    reason: lt_text_cell(rows_take, 0, 2) ?? "",
+                    attempt_id: lt_text_cell(rows_take, 0, 3) ?? "",
+                    prior_version: lt_u64_cell(rows_take, 0, 4) ?? 0u64,
+                    fenced_version: lt_u64_cell(rows_take, 0, 5) ?? 0u64,
+                    project: "slice:${id}",
+                    summary: lt_optional_text(rows_take, 0, 6),
+                    result_commit: lt_optional_text(rows_take, 0, 7),
+                })
+            }
+            let owner_kind = match takeover {
+                .Some(_) => "leader",
+                .None => "worker",
+            }
+            let live = state == "running" || attempt_state == .Some("active".clone())
+            let unsettled = live || intent is .Some(_) || state == "awaiting_integration"
+            let _ = integrated_commit
+            slices.push(StatusSlice {
+                id: id,
+                title: title,
+                project_id: project_id,
+                objective: "",
+                depends_on: r#requires.clone(),
+                r#requires: r#requires,
+                reference_ids: reference_ids,
+                state: state,
+                attempt_id: attempt_id,
+                attempt: attempt,
+                worker_state: attempt_state,
+                worker_version: generation,
+                worker_intent: intent,
+                worker_safe: false,
+                integrated: integrated,
+                unsettled: unsettled,
+                retired: retired,
+                error_code: error_code,
+                owner_kind: owner_kind,
+                takeover: takeover,
+            })
+        }
+        let output = StatusOutput {
+            build_id: build_id.clone(),
+            graph_state: graph_state,
+            error_code: build_error,
+            gate: gate,
+            slices: slices,
+        }
+        std.json.encode(output)
+    }) catch {
+        _ => fail .StoreUnavailable,
+    }
+}
+
+/// Queue one Leader message for the active attempt of one slice. An exact
+/// replay of the same text on the same attempt/generation returns the saved
+/// request ID without inserting a second message.
+pub fn leader_worker_message(
+    db_path: str,
+    mission_id: str,
+    build_id: str,
+    message: LeaderWorkerMessage,
+    ts_ms: u64,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { LeaderToolError } {
+    if mission_id.is_empty() || build_id.is_empty() { fail .InvalidRequest }
+    let db = lt_leader_open(db_path, true)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> str {
+        let _ = tx.exec(LEADER_COORDINATION_SCHEMA)?
+        let active = tx.query_params(
+            "SELECT s.attempt_id,s.project_id,coalesce(c.generation,0),coalesce(c.intent,''),
+                    coalesce((SELECT a.state FROM blood_multi_attempts a
+                              WHERE a.attempt_id=s.attempt_id AND a.build_id=s.build_id
+                                AND a.slice_id=s.slice_id),'')
+             FROM blood_multi_slices s
+             JOIN blood_multi_builds b ON b.build_id=s.build_id AND b.mission_id=?
+             LEFT JOIN blood_multi_worker_control c
+               ON c.attempt_id=s.attempt_id AND c.build_id=s.build_id AND c.slice_id=s.slice_id
+             WHERE s.build_id=? AND s.slice_id=? AND s.state='running'
+               AND s.attempt_id IS NOT NULL AND s.error_code IS NOT 'slice_retired'
+             LIMIT 1",
+            [
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(message.slice_id.clone()),
+            ],
+        )?
+        if active.is_empty() { fail .NoActiveAttempt }
+        let .Some(attempt_id) = lt_text_cell(active, 0, 0) else { fail .StoreUnavailable }
+        let .Some(_project_id) = lt_text_cell(active, 0, 1) else { fail .StoreUnavailable }
+        let generation = lt_u64_cell(active, 0, 2) ?? 0u64
+        if generation > LT_MAX_GENERATION { fail .StoreUnavailable }
+        let attempt_state = lt_text_cell(active, 0, 4) ?? ""
+        if attempt_state != "active" { fail .NoActiveAttempt }
+        let intent = lt_optional_text(active, 0, 3)
+        if intent is .Some(value) {
+            if !value.is_empty() { return "{\"error\":\"blocked\",\"reason\":\"attempt_not_eligible\"}" }
+        }
+        let existing = tx.query_params(
+            "SELECT request_id FROM blood_leader_messages
+             WHERE build_id=? AND slice_id=? AND attempt_id=? AND generation=? AND text=?",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(message.slice_id.clone()),
+                bsqlite.OwnedVal.text(attempt_id.clone()),
+                bsqlite.OwnedVal.Int(generation.to_i64()),
+                bsqlite.OwnedVal.text(message.text.clone()),
+            ],
+        )?
+        if !existing.is_empty() {
+            let .Some(request_id) = lt_text_cell(existing, 0, 0) else { fail .StoreUnavailable }
+            return "{\"queued\":true,\"delivered\":false,\"request_id\":${std.json.encode(request_id)},\"reason\":\"next_safe_reply_only\"}"
+        }
+        let queued = tx.query_params(
+            "SELECT count(*) FROM blood_leader_messages
+             WHERE attempt_id=? AND state IN ('queued','dispatching')",
+            [bsqlite.OwnedVal.text(attempt_id.clone())],
+        )?
+        if (lt_u64_cell(queued, 0, 0) ?? 0u64) >= 8u64 {
+            return "{\"error\":\"blocked\",\"reason\":\"queue_full\"}"
+        }
+        let sequence = tx.query_params(
+            "SELECT coalesce(max(sequence),0)+1 FROM blood_leader_messages",
+            [],
+        )?
+        let .Some(seq) = lt_u64_cell(sequence, 0, 0) else { fail .StoreUnavailable }
+        let request_id = "message-${seq}"
+        let _ = tx.exec_params(
+            "INSERT INTO blood_leader_messages(
+                sequence,mission_id,build_id,slice_id,attempt_id,generation,text,request_id,state,created_ms)
+             VALUES(?,?,?,?,?,?,?,?,'queued',?)",
+            [
+                bsqlite.OwnedVal.Int(seq.to_i64()),
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(message.slice_id.clone()),
+                bsqlite.OwnedVal.text(attempt_id),
+                bsqlite.OwnedVal.Int(generation.to_i64()),
+                bsqlite.OwnedVal.text(message.text.clone()),
+                bsqlite.OwnedVal.text(request_id.clone()),
+                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+            ],
+        )?
+        "{\"queued\":true,\"delivered\":false,\"request_id\":${std.json.encode(request_id)},\"reason\":\"next_safe_reply_only\"}"
+    }) catch {
+        LeaderToolError.NoActiveAttempt => fail .NoActiveAttempt,
+        LeaderToolError.InvalidRequest => fail .InvalidRequest,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+/// Parse and queue one strictly-shaped `worker.message` tool call.
+pub fn worker_message(
+    db_path: str,
+    mission_id: str,
+    build_id: str,
+    args_json: str,
+    ts_ms: u64,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { LeaderToolError } {
+    let message = parse_leader_message(args_json) ?? fail .InvalidRequest
+    leader_worker_message(db_path, mission_id, build_id, message, ts_ms)?
+}
+
+priv fn lt_slice_rows(mut tx: bsqlite.Database, build_id: str) -> Vec<ManagedSlice> needs {
+    std.sys.Fs,
+} fails { LeaderToolError } {
+    let rows = tx.query_params(
+        "SELECT slice_id,project_id,title,requires_json,reference_ids_json,
+                state,attempt_id,base_commit,error_code
+         FROM blood_multi_slices WHERE build_id=? ORDER BY ordinal",
+        [bsqlite.OwnedVal.text(build_id)],
+    ) catch { _ => fail .StoreUnavailable }
+    let slices: Vec<ManagedSlice> = []
+    for index in 0..rows.len() {
+        let r#requires = match lt_text_cell(rows, index, 3) {
+            .Some(value) => lt_decode_strings(value)?,
+            .None => [],
+        }
+        let references = match lt_text_cell(rows, index, 4) {
+            .Some(value) => lt_decode_strings(value)?,
+            .None => [],
+        }
+        slices.push(ManagedSlice {
+            id: lt_text_cell(rows, index, 0) ?? "",
+            project_id: lt_text_cell(rows, index, 1) ?? "",
+            title: lt_text_cell(rows, index, 2) ?? "",
+            r#requires: r#requires,
+            reference_ids: references,
+            state: lt_text_cell(rows, index, 5) ?? "",
+            attempt_id: lt_optional_text(rows, index, 6),
+            base_commit: lt_optional_text(rows, index, 7),
+            error_code: lt_optional_text(rows, index, 8),
+        })
+    }
+    slices
+}
+
+priv fn lt_find_slice(slices: Vec<ManagedSlice>, id: str) -> Option<ManagedSlice> {
+    for slice in slices.view_of() {
+        if slice.id == id {
+            return .Some(ManagedSlice {
+                id: slice.id.clone(),
+                project_id: slice.project_id.clone(),
+                title: slice.title.clone(),
+                r#requires: slice.r#requires.clone(),
+                reference_ids: slice.reference_ids.clone(),
+                state: slice.state.clone(),
+                attempt_id: slice.attempt_id.clone(),
+                base_commit: slice.base_commit.clone(),
+                error_code: slice.error_code.clone(),
+            })
+        }
+    }
+    .None
+}
+
+priv fn lt_observe_slice(
+    mut tx: bsqlite.Database,
+    build_id: str,
+    slice: ManagedSlice,
+) -> ManageObserved needs { std.sys.Fs } fails { LeaderToolError, bsqlite.Error } {
+    let attempt = slice.attempt_id.clone()
+    let attempt_state: Option<str> = .None
+    let generation = 0u64
+    let intent: Option<str> = .None
+    match attempt.clone() {
+        .Some(attempt_id) => {
+            let states = tx.query_params(
+                "SELECT state FROM blood_multi_attempts
+                 WHERE attempt_id=? AND build_id=? AND slice_id=?",
+                [
+                    bsqlite.OwnedVal.text(attempt_id.clone()),
+                    bsqlite.OwnedVal.text(build_id.clone()),
+                    bsqlite.OwnedVal.text(slice.id.clone()),
+                ],
+            )?
+            if !states.is_empty() { attempt_state = lt_optional_text(states, 0, 0) }
+            if lt_table_exists(mut tx, "blood_multi_worker_control")? {
+                let controls = tx.query_params(
+                    "SELECT intent,generation FROM blood_multi_worker_control
+                     WHERE attempt_id=? AND build_id=? AND slice_id=?",
+                    [
+                        bsqlite.OwnedVal.text(attempt_id),
+                        bsqlite.OwnedVal.text(build_id.clone()),
+                        bsqlite.OwnedVal.text(slice.id.clone()),
+                    ],
+                )?
+                if !controls.is_empty() {
+                    intent = lt_optional_text(controls, 0, 0)
+                    generation = lt_u64_cell(controls, 0, 1) ?? 0u64
+                }
+            }
+        },
+        .None => (),
+    }
+    let integrated = false
+    if lt_table_exists(mut tx, "blood_multi_integrations")? {
+        let rows = tx.query_params(
+            "SELECT 1 FROM blood_multi_integrations WHERE build_id=? AND slice_id=?",
+            [
+                bsqlite.OwnedVal.text(build_id),
+                bsqlite.OwnedVal.text(slice.id.clone()),
+            ],
+        )?
+        integrated = !rows.is_empty()
+    }
+    ManageObserved {
+        attempt: attempt,
+        attempt_state: attempt_state,
+        state: slice.state.clone(),
+        error_code: slice.error_code.clone(),
+        generation: generation,
+        intent: intent,
+        integrated: integrated,
+    }
+}
+
+priv fn lt_observed_live(observed: ManageObserved) -> bool {
+    observed.state == "running" || observed.attempt_state == .Some("active".clone())
+}
+
+priv fn lt_observed_unsettled(observed: ManageObserved) -> bool {
+    lt_observed_live(observed.clone()) || observed.intent is .Some(_) || observed.state == "awaiting_integration"
+}
+
+priv fn lt_descendants(slices: Vec<ManagedSlice>, id: str) -> Vec<str> {
+    let affected: Vec<str> = [id.clone()]
+    loop {
+        let before = affected.len()
+        for slice in slices.view_of() {
+            if slice.error_code == .Some("slice_retired".clone()) { continue }
+            if affected.contains(slice.id.clone()) { continue }
+            let depends = false
+            for dep in slice.r#requires.view_of() {
+                if affected.contains(dep.clone()) {
+                    depends = true
+                    break
+                }
+            }
+            if depends { affected.push(slice.id.clone()) }
+        }
+        if affected.len() == before { return affected }
+    }
+}
+
+priv fn lt_valid_sha(value: str) -> bool {
+    if value.len() != 40u64 && value.len() != 64u64 { return false }
+    for index in 0..value.len() {
+        let byte = value.byte(index)
+        let digit = byte >= 48u32 && byte <= 57u32
+        let lower = byte >= 97u32 && byte <= 102u32
+        let upper = byte >= 65u32 && byte <= 70u32
+        if !digit && !lower && !upper { return false }
+    }
+    true
+}
+
+priv fn lt_manage_request(args_json: str) -> Option<ManageRequest> {
+    if args_json.len() > 65536u64 { return .None }
+    let request = std.json.decode<ManageRequest>(args_json) ?? return .None
+    if !(request.action == "retry" || request.action == "cancel" || request.action == "split"
+        || request.action == "take_over" || request.action == "complete_takeover")
+    {
+        return .None
+    }
+    match request.reason.clone() {
+        .Some(reason) => {
+            if reason.trim().is_empty() || reason.len() > 1024u64 { return .None }
+        },
+        .None => (),
+    }
+    match request.action.clone() {
+        "take_over" => if request.reason is .None { return .None },
+        "split" => if request.subtasks is .None { return .None },
+        _ => if request.subtasks is .Some(_) { return .None },
+    }
+    if request.action == "complete_takeover" {
+        if request.reason is .Some(_) || request.subtasks is .Some(_) { return .None }
+        let .Some(summary) = request.summary.clone() else { return .None }
+        if summary.trim().is_empty() || summary.len() > 4096u64 { return .None }
+        match request.checks.clone() {
+            .Some(checks) => {
+                let raw = std.json.encode(checks)
+                if raw.len() > 16384u64 { return .None }
+            },
+            .None => (),
+        }
+    } else if request.summary is .Some(_) || request.checks is .Some(_) {
+        return .None
+    }
+    .Some(request)
+}
+
+priv fn lt_receipt_key(mission_id: str, build_id: str, request: ManageRequest, args_json: str) -> str {
+    "${mission_id}|${build_id}|${request.slice_id}|${request.action}|${args_json}"
+}
+
+priv fn lt_load_receipt(
+    mut tx: bsqlite.Database,
+    fingerprint: str,
+    current_attempt: Option<str>,
+    action: str,
+    current_state: str,
+) -> Option<str> needs { std.sys.Fs } fails { LeaderToolError, bsqlite.Error } {
+    let rows = tx.query_params(
+        "SELECT attempt_id,receipt_json FROM blood_slice_manage_receipts WHERE fingerprint=?",
+        [bsqlite.OwnedVal.text(fingerprint.clone())],
+    )?
+    if rows.is_empty() { return .None }
+    let saved_attempt = lt_optional_text(rows, 0, 0)
+    let .Some(saved_receipt) = lt_text_cell(rows, 0, 1) else { return .None }
+    if action == "retry" {
+        if saved_attempt == current_attempt {
+            return .Some(saved_receipt)
+        }
+        if current_attempt is .None && current_state == "queued" {
+            return .Some(saved_receipt)
+        }
+        return .None
+    }
+    if saved_attempt == current_attempt {
+        return .Some(saved_receipt)
+    }
+    .None
+}
+
+priv fn lt_save_receipt(
+    mut tx: bsqlite.Database,
+    fingerprint: str,
+    mission_id: str,
+    build_id: str,
+    slice_id: str,
+    action: str,
+    attempt_id: Option<str>,
+    receipt: str,
+    ts_ms: u64,
+) -> () needs { std.sys.Fs } fails { LeaderToolError } {
+    let _ = tx.exec_params(
+        "INSERT INTO blood_slice_manage_receipts(
+            fingerprint,mission_id,build_id,slice_id,action,attempt_id,receipt_json,created_ms)
+         VALUES(?,?,?,?,?,?,?,?)
+         ON CONFLICT(fingerprint) DO UPDATE SET
+            attempt_id=excluded.attempt_id,receipt_json=excluded.receipt_json,created_ms=excluded.created_ms",
+        [
+            bsqlite.OwnedVal.text(fingerprint),
+            bsqlite.OwnedVal.text(mission_id),
+            bsqlite.OwnedVal.text(build_id),
+            bsqlite.OwnedVal.text(slice_id),
+            bsqlite.OwnedVal.text(action),
+            match attempt_id {
+                .Some(value) => bsqlite.OwnedVal.text(value),
+                .None => bsqlite.OwnedVal.Null,
+            },
+            bsqlite.OwnedVal.text(receipt),
+            bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+        ],
+    ) catch { _ => fail .StoreUnavailable }
+    ()
+}
+
+priv fn lt_json_string_list(values: Vec<str>) -> str {
+    let out = "["
+    for index in 0..values.len() {
+        if index > 0u64 { out.push(",") }
+        out.push(std.json.encode(values[index].clone()))
+    }
+    out.push("]")
+    out
+}
+
+priv fn lt_manage_prepare(
+    db_path: str,
+    mission_id: str,
+    build_id: str,
+    request: ManageRequest,
+    args_json: str,
+    ts_ms: u64,
+) -> ManageStage needs { std.sys.Fs, std.sys.Clock } fails { LeaderToolError } {
+    let db = lt_leader_open(db_path, true)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> ManageStage {
+        let _ = tx.exec(LEADER_COORDINATION_SCHEMA)?
+        let slices = lt_slice_rows(mut tx, build_id.clone())?
+        let .Some(target) = lt_find_slice(slices.clone(), request.slice_id.clone()) else {
+            return ManageStage.Done { receipt: "{\"error\":\"stale\"}" }
+        }
+        let fingerprint = lt_receipt_key(mission_id.clone(), build_id.clone(), request.clone(), args_json)
+        match lt_load_receipt(
+            mut tx,
+            fingerprint.clone(),
+            target.attempt_id.clone(),
+            request.action.clone(),
+            target.state.clone(),
+        )? {
+            .Some(receipt) => return ManageStage.Done { receipt: receipt },
+            .None => (),
+        }
+        if target.error_code == .Some("slice_retired".clone()) {
+            return ManageStage.Done { receipt: "{\"error\":\"stale\"}" }
+        }
+        if request.action == "complete_takeover" {
+            if !lt_table_exists(mut tx, "blood_work_slice_takeovers")? {
+                return ManageStage.Done { receipt: "{\"error\":\"blocked\",\"reason\":\"no_active_takeover\"}" }
+            }
+            let active = tx.query_params(
+                "SELECT 1 FROM blood_work_slice_takeovers
+                 WHERE build_id=? AND slice_id=? AND state='active'",
+                [
+                    bsqlite.OwnedVal.text(build_id.clone()),
+                    bsqlite.OwnedVal.text(request.slice_id.clone()),
+                ],
+            )?
+            if active.is_empty() {
+                return ManageStage.Done { receipt: "{\"error\":\"blocked\",\"reason\":\"no_active_takeover\"}" }
+            }
+            return ManageStage.Done {
+                receipt: "{\"error\":\"blocked\",\"reason\":\"checkpoint_unavailable\"}",
+            }
+        }
+        let observed = lt_observe_slice(mut tx, build_id.clone(), target.clone())?
+        if observed.integrated || observed.state == "awaiting_integration" {
+            return ManageStage.Done {
+                receipt: "{\"error\":\"blocked\",\"reason\":\"result_integrated_or_unsettled\"}",
+            }
+        }
+        let takeover_active = {
+            let rows = tx.query_params(
+                "SELECT 1 FROM blood_work_slice_takeovers
+                 WHERE build_id=? AND slice_id=? AND state='active'",
+                [
+                    bsqlite.OwnedVal.text(build_id.clone()),
+                    bsqlite.OwnedVal.text(request.slice_id.clone()),
+                ],
+            )?
+            !rows.is_empty()
+        }
+        match request.action.clone() {
+            "retry" => {
+                if takeover_active {
+                    return ManageStage.Done {
+                        receipt: "{\"error\":\"blocked\",\"reason\":\"leader_takeover_active\"}",
+                    }
+                }
+                let retryable = !lt_observed_unsettled(observed.clone())
+                    && observed.intent is .None
+                    && (observed.state == "failed"
+                        || (observed.state == "interrupted"
+                            && observed.error_code == .Some("user_cancelled".clone())))
+                if !retryable {
+                    return ManageStage.Done {
+                        receipt: "{\"error\":\"blocked\",\"reason\":\"attempt_not_retryable\"}",
+                    }
+                }
+                let unmet: Vec<str> = []
+                for dep in target.r#requires.view_of() {
+                    let rows = tx.query_params(
+                        "SELECT 1 FROM blood_multi_integrations WHERE build_id=? AND slice_id=?",
+                        [
+                            bsqlite.OwnedVal.text(build_id.clone()),
+                            bsqlite.OwnedVal.text(dep.clone()),
+                        ],
+                    )?
+                    if rows.is_empty() { unmet.push(dep.clone()) }
+                }
+                if !unmet.is_empty() {
+                    return ManageStage.Done {
+                        receipt: "{\"error\":\"blocked\",\"reason\":\"unmet_prerequisites\",\"slice_ids\":${lt_json_string_list(unmet)}}",
+                    }
+                }
+                let .Some(attempt_id) = target.attempt_id.clone() else {
+                    return ManageStage.Done {
+                        receipt: "{\"error\":\"blocked\",\"reason\":\"attempt_not_retryable\"}",
+                    }
+                }
+                let receipt = "{\"queued\":true,\"slice_id\":${std.json.encode(request.slice_id.clone())},\"attempt_id\":${std.json.encode(attempt_id.clone())}}"
+                ManageStage.Retry {
+                    attempt_id: attempt_id,
+                    request_id: lt_state_uuid(fingerprint.clone()),
+                    fingerprint: fingerprint,
+                    receipt: receipt,
+                }
+            },
+            "cancel" => {
+                if lt_observed_live(observed.clone()) && false { () }
+                let affected = lt_descendants(slices.clone(), request.slice_id.clone())
+                let awaiting: Vec<str> = []
+                for id in affected.view_of() {
+                    let .Some(slice) = lt_find_slice(slices.clone(), id.clone()) else {
+                        return ManageStage.Done { receipt: "{\"error\":\"stale\"}" }
+                    }
+                    let item = lt_observe_slice(mut tx, build_id.clone(), slice.clone())?
+                    if item.integrated || item.state == "awaiting_integration" {
+                        return ManageStage.Done {
+                            receipt: "{\"error\":\"blocked\",\"reason\":\"unsettled_slice\",\"slice_id\":${std.json.encode(id.clone())}}",
+                        }
+                    }
+                    if item.state == "running" {
+                        awaiting.push(id.clone())
+                    }
+                }
+                for id in affected.view_of() {
+                    let .Some(slice) = lt_find_slice(slices.clone(), id.clone()) else { continue }
+                    let item = lt_observe_slice(mut tx, build_id.clone(), slice.clone())?
+                    match item.attempt.clone() {
+                        .Some(attempt_id) => {
+                            if item.state == "running" {
+                                let _ = tx.exec_params(
+                                    "UPDATE blood_multi_worker_control SET intent='cancel',updated_ms=?
+                                     WHERE attempt_id=? AND build_id=? AND slice_id=?",
+                                    [
+                                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                                        bsqlite.OwnedVal.text(attempt_id),
+                                        bsqlite.OwnedVal.text(build_id.clone()),
+                                        bsqlite.OwnedVal.text(id.clone()),
+                                    ],
+                                )?
+                            } else if item.state == "interrupted"
+                                && (item.error_code == .Some("user_paused".clone())
+                                    || item.error_code == .Some("host_interrupted".clone()))
+                            {
+                                let _ = tx.exec_params(
+                                    "UPDATE blood_multi_slices SET error_code='user_cancelled',updated_ms=?
+                                     WHERE build_id=? AND slice_id=? AND state='interrupted' AND attempt_id=?
+                                       AND error_code IN ('user_paused','host_interrupted')",
+                                    [
+                                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                                        bsqlite.OwnedVal.text(build_id.clone()),
+                                        bsqlite.OwnedVal.text(id.clone()),
+                                        bsqlite.OwnedVal.text(attempt_id.clone()),
+                                    ],
+                                )?
+                                let _ = tx.exec_params(
+                                    "UPDATE blood_multi_attempts SET state='interrupted',ended_ms=COALESCE(ended_ms,?)
+                                     WHERE attempt_id=? AND state='active'",
+                                    [
+                                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                                        bsqlite.OwnedVal.text(attempt_id.clone()),
+                                    ],
+                                )?
+                                let _ = tx.exec_params(
+                                    "UPDATE blood_multi_worker_control SET intent=NULL,requeued=0,updated_ms=?
+                                     WHERE attempt_id=?",
+                                    [
+                                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                                        bsqlite.OwnedVal.text(attempt_id),
+                                    ],
+                                )?
+                            } else if item.state == "failed" {
+                                let _ = tx.exec_params(
+                                    "UPDATE blood_multi_slices SET state='interrupted',error_code='user_cancelled',updated_ms=?
+                                     WHERE build_id=? AND slice_id=? AND attempt_id=?",
+                                    [
+                                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                                        bsqlite.OwnedVal.text(build_id.clone()),
+                                        bsqlite.OwnedVal.text(id.clone()),
+                                        bsqlite.OwnedVal.text(attempt_id.clone()),
+                                    ],
+                                )?
+                                let _ = tx.exec_params(
+                                    "UPDATE blood_multi_worker_control SET intent=NULL,requeued=0,updated_ms=?
+                                     WHERE attempt_id=?",
+                                    [
+                                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                                        bsqlite.OwnedVal.text(attempt_id),
+                                    ],
+                                )?
+                            }
+                        },
+                        .None => {
+                            if item.state == "queued" || item.state == "failed" {
+                                let _ = tx.exec_params(
+                                    "UPDATE blood_multi_slices SET state='interrupted',error_code='user_cancelled',updated_ms=?
+                                     WHERE build_id=? AND slice_id=? AND attempt_id IS NULL
+                                       AND state IN ('queued','failed')",
+                                    [
+                                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                                        bsqlite.OwnedVal.text(build_id.clone()),
+                                        bsqlite.OwnedVal.text(id.clone()),
+                                    ],
+                                )?
+                            }
+                        },
+                    }
+                    let _ = tx.exec_params(
+                        "UPDATE blood_work_slice_takeovers SET state='cancelled',updated_ms=?
+                         WHERE build_id=? AND slice_id=? AND state='active'",
+                        [
+                            bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                            bsqlite.OwnedVal.text(build_id.clone()),
+                            bsqlite.OwnedVal.text(id.clone()),
+                        ],
+                    )?
+                }
+                let receipt = "{\"affected_slice_ids\":${lt_json_string_list(affected)},\"awaiting_worker_stop\":${lt_json_string_list(awaiting)}}"
+                lt_save_receipt(
+                    mut tx,
+                    fingerprint,
+                    mission_id.clone(),
+                    build_id.clone(),
+                    request.slice_id.clone(),
+                    "cancel".clone(),
+                    target.attempt_id.clone(),
+                    receipt.clone(),
+                    ts_ms,
+                )?
+                ManageStage.Done { receipt: receipt }
+            },
+            "take_over" => {
+                if takeover_active {
+                    return ManageStage.Done {
+                        receipt: "{\"error\":\"blocked\",\"reason\":\"takeover_already_recorded\"}",
+                    }
+                }
+                let stopped = (observed.state == "failed" || observed.state == "interrupted")
+                    && !lt_observed_live(observed.clone()) && observed.intent is .None
+                if !stopped || lt_observed_unsettled(observed.clone()) {
+                    return ManageStage.Done {
+                        receipt: "{\"error\":\"blocked\",\"reason\":\"worker_not_stopped_for_takeover\"}",
+                    }
+                }
+                let .Some(attempt_id) = observed.attempt.clone() else {
+                    return ManageStage.Done {
+                        receipt: "{\"error\":\"blocked\",\"reason\":\"no_worker_attempt\"}",
+                    }
+                }
+                let .Some(base_commit) = target.base_commit.clone() else {
+                    return ManageStage.Done {
+                        receipt: "{\"error\":\"blocked\",\"reason\":\"worktree_unavailable\"}",
+                    }
+                }
+                if base_commit.is_empty() {
+                    return ManageStage.Done {
+                        receipt: "{\"error\":\"blocked\",\"reason\":\"worktree_unavailable\"}",
+                    }
+                }
+                let prior = observed.generation
+                if prior >= LT_MAX_GENERATION {
+                    return ManageStage.Done { receipt: "{\"error\":\"stale\"}" }
+                }
+                let fenced = prior + 1u64
+                let _ = tx.exec_params(
+                    "UPDATE blood_multi_attempts SET state='interrupted',ended_ms=COALESCE(ended_ms,?)
+                     WHERE attempt_id=? AND build_id=? AND slice_id=?",
+                    [
+                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                        bsqlite.OwnedVal.text(attempt_id.clone()),
+                        bsqlite.OwnedVal.text(build_id.clone()),
+                        bsqlite.OwnedVal.text(target.id.clone()),
+                    ],
+                )?
+                let updated = tx.exec_params(
+                    "UPDATE blood_multi_worker_control
+                     SET intent=NULL,requeued=0,generation=?,updated_ms=?
+                     WHERE attempt_id=? AND build_id=? AND slice_id=? AND mission_id=? AND generation=?",
+                    [
+                        bsqlite.OwnedVal.Int(fenced.to_i64()),
+                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                        bsqlite.OwnedVal.text(attempt_id.clone()),
+                        bsqlite.OwnedVal.text(build_id.clone()),
+                        bsqlite.OwnedVal.text(target.id.clone()),
+                        bsqlite.OwnedVal.text(mission_id.clone()),
+                        bsqlite.OwnedVal.Int(prior.to_i64()),
+                    ],
+                )?
+                if updated != 1i64 {
+                    return ManageStage.Done { receipt: "{\"error\":\"stale\"}" }
+                }
+                let _ = tx.exec_params(
+                    "INSERT INTO blood_work_slice_takeovers(
+                        build_id,slice_id,project_id,attempt_id,prior_version,fenced_version,
+                        owner_kind,reason,state,created_ms,updated_ms)
+                     VALUES(?,?,?,?,?,?,'leader',?,'active',?,?)",
+                    [
+                        bsqlite.OwnedVal.text(build_id.clone()),
+                        bsqlite.OwnedVal.text(target.id.clone()),
+                        bsqlite.OwnedVal.text(target.project_id.clone()),
+                        bsqlite.OwnedVal.text(attempt_id.clone()),
+                        bsqlite.OwnedVal.Int(prior.to_i64()),
+                        bsqlite.OwnedVal.Int(fenced.to_i64()),
+                        bsqlite.OwnedVal.text(request.reason.clone() ?? ""),
+                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                    ],
+                )?
+                let receipt = "{\"taken_over\":true,\"slice_id\":${std.json.encode(target.id.clone())},\"project_id\":${std.json.encode(target.project_id.clone())},\"project\":${std.json.encode("slice:${target.id}")},\"attempt_id\":${std.json.encode(attempt_id)},\"branch\":\"\",\"base_commit\":${std.json.encode(base_commit)},\"prior_version\":${prior},\"fenced_version\":${fenced},\"owner_kind\":\"leader\"}"
+                lt_save_receipt(
+                    mut tx,
+                    fingerprint,
+                    mission_id.clone(),
+                    build_id.clone(),
+                    request.slice_id.clone(),
+                    "take_over".clone(),
+                    target.attempt_id.clone(),
+                    receipt.clone(),
+                    ts_ms,
+                )?
+                ManageStage.Done { receipt: receipt }
+            },
+            "split" => {
+                if takeover_active {
+                    return ManageStage.Done {
+                        receipt: "{\"error\":\"blocked\",\"reason\":\"leader_takeover_active\"}",
+                    }
+                }
+                let split_blocked = lt_observed_unsettled(observed.clone())
+                    || observed.intent is .Some(_)
+                    || (target.attempt_id is .Some(_)
+                        && !(observed.state == "failed" || observed.state == "interrupted"))
+                if split_blocked {
+                    return ManageStage.Done {
+                        receipt: "{\"error\":\"blocked\",\"reason\":\"attempt_not_settled\"}",
+                    }
+                }
+                let affected = lt_descendants(slices.clone(), target.id.clone())
+                for other in slices.view_of() {
+                    if other.id != target.id && affected.contains(other.id.clone())
+                        && other.attempt_id is .Some(_)
+                    {
+                        return ManageStage.Done {
+                            receipt: "{\"error\":\"blocked\",\"reason\":\"dependent_already_reserved\",\"slice_id\":${std.json.encode(other.id.clone())}}",
+                        }
+                    }
+                }
+                let .Some(proposed) = request.subtasks.clone() else {
+                    return ManageStage.Done { receipt: "{\"error\":\"invalid\"}" }
+                }
+                if proposed.len() < 1u64 || proposed.len() > 64u64 {
+                    return ManageStage.Done {
+                        receipt: "{\"error\":\"invalid\",\"reason\":\"invalid_replacement_graph\"}",
+                    }
+                }
+                let existing_ids: Vec<str> = []
+                for existing in slices.view_of() {
+                    existing_ids.push(existing.id.clone())
+                }
+                let names: Vec<str> = []
+                let valid = true
+                for replacement in proposed.view_of() {
+                    if names.contains(replacement.id.clone())
+                        || existing_ids.contains(replacement.id.clone())
+                        || !valid_deliverable_id(replacement.id.clone())
+                        || replacement.project_id != target.project_id
+                        || replacement.title.trim().is_empty()
+                        || replacement.title.len() > 128u64
+                        || replacement.r#requires.len() > 32u64
+                        || replacement.reference_ids.len() > 16u64
+                    {
+                        valid = false
+                        break
+                    }
+                    let seen_deps: Vec<str> = []
+                    for dep in replacement.r#requires.view_of() {
+                        if dep.clone() == replacement.id || seen_deps.contains(dep.clone()) {
+                            valid = false
+                            break
+                        }
+                        seen_deps.push(dep.clone())
+                    }
+                    names.push(replacement.id.clone())
+                }
+                if valid {
+                    for replacement in proposed.view_of() {
+                        for dep in replacement.r#requires.view_of() {
+                            if !names.contains(dep.clone()) && !target.r#requires.contains(dep.clone()) {
+                                valid = false
+                                break
+                            }
+                        }
+                        if !valid { break }
+                    }
+                }
+                if !valid {
+                    return ManageStage.Done {
+                        receipt: "{\"error\":\"invalid\",\"reason\":\"invalid_replacement_graph\"}",
+                    }
+                }
+                // Inherit every original prerequisite into each replacement.
+                let final_proposed: Vec<ManageSlice> = []
+                for replacement in proposed.view_of() {
+                    let r#requires = replacement.r#requires.clone()
+                    for dep in target.r#requires.view_of() {
+                        if !r#requires.contains(dep.clone()) { r#requires.push(dep.clone()) }
+                    }
+                    if r#requires.len() > 32u64 {
+                        return ManageStage.Done {
+                            receipt: "{\"error\":\"invalid\",\"reason\":\"invalid_replacement_graph\"}",
+                        }
+                    }
+                    final_proposed.push(ManageSlice {
+                        id: replacement.id.clone(),
+                        title: replacement.title.clone(),
+                        project_id: replacement.project_id.clone(),
+                        r#requires: r#requires,
+                        reference_ids: replacement.reference_ids.clone(),
+                    })
+                }
+                let replacement_ids: Vec<str> = []
+                for replacement in final_proposed.view_of() {
+                    replacement_ids.push(replacement.id.clone())
+                }
+                // Rewire retained dependents to depend on every replacement.
+                let rewired: Vec<ManagedSlice> = []
+                for slice in slices.view_of() {
+                    if slice.id == target.id || slice.error_code == .Some("slice_retired".clone()) {
+                        continue
+                    }
+                    let old_requires = slice.r#requires.clone()
+                    let new_requires: Vec<str> = []
+                    for dep in old_requires.view_of() {
+                        if dep.clone() == target.id {
+                            for rid in replacement_ids.view_of() { new_requires.push(rid.clone()) }
+                        } else {
+                            new_requires.push(dep.clone())
+                        }
+                    }
+                    if new_requires.len() > 32u64 {
+                        return ManageStage.Done {
+                            receipt: "{\"error\":\"invalid\",\"reason\":\"invalid_replacement_graph\"}",
+                        }
+                    }
+                    rewired.push(ManagedSlice {
+                        id: slice.id.clone(),
+                        project_id: slice.project_id.clone(),
+                        title: slice.title.clone(),
+                        r#requires: new_requires,
+                        reference_ids: slice.reference_ids.clone(),
+                        state: slice.state.clone(),
+                        attempt_id: slice.attempt_id.clone(),
+                        base_commit: slice.base_commit.clone(),
+                        error_code: slice.error_code.clone(),
+                    })
+                }
+                // Fence the retired attempt's generation before history remains readable.
+                match target.attempt_id.clone() {
+                    .Some(attempt_id) => {
+                        if lt_table_exists(mut tx, "blood_multi_worker_control")? {
+                            let controls = tx.query_params(
+                                "SELECT generation FROM blood_multi_worker_control
+                                 WHERE attempt_id=? AND build_id=? AND slice_id=?",
+                                [
+                                    bsqlite.OwnedVal.text(attempt_id.clone()),
+                                    bsqlite.OwnedVal.text(build_id.clone()),
+                                    bsqlite.OwnedVal.text(target.id.clone()),
+                                ],
+                            )?
+                            if !controls.is_empty() {
+                                let generation = lt_u64_cell(controls, 0, 0) ?? 0u64
+                                if generation >= LT_MAX_GENERATION {
+                                    return ManageStage.Done { receipt: "{\"error\":\"stale\"}" }
+                                }
+                                let next = generation + 1u64
+                                let _ = tx.exec_params(
+                                    "UPDATE blood_multi_worker_control
+                                     SET requeued=0,generation=?,updated_ms=?
+                                     WHERE attempt_id=? AND build_id=? AND slice_id=? AND generation=?",
+                                    [
+                                        bsqlite.OwnedVal.Int(next.to_i64()),
+                                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                                        bsqlite.OwnedVal.text(attempt_id),
+                                        bsqlite.OwnedVal.text(build_id.clone()),
+                                        bsqlite.OwnedVal.text(target.id.clone()),
+                                        bsqlite.OwnedVal.Int(generation.to_i64()),
+                                    ],
+                                )?
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+                let retired = tx.exec_params(
+                    "UPDATE blood_multi_slices
+                     SET state='interrupted',error_code='slice_retired',updated_ms=?
+                     WHERE build_id=? AND slice_id=? AND coalesce(error_code,'')!='slice_retired'",
+                    [
+                        bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                        bsqlite.OwnedVal.text(build_id.clone()),
+                        bsqlite.OwnedVal.text(target.id.clone()),
+                    ],
+                )?
+                if retired != 1i64 {
+                    return ManageStage.Done { receipt: "{\"error\":\"stale\"}" }
+                }
+                // Persist dependent rewires.
+                for slice in rewired.view_of() {
+                    let changed = false
+                    for existing in slices.view_of() {
+                        if existing.id == slice.id && existing.r#requires != slice.r#requires { changed = true }
+                    }
+                    if changed {
+                        let _ = tx.exec_params(
+                            "UPDATE blood_multi_slices SET requires_json=?,updated_ms=?
+                             WHERE build_id=? AND slice_id=?",
+                            [
+                                bsqlite.OwnedVal.text(std.json.encode(slice.r#requires.clone())),
+                                bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                                bsqlite.OwnedVal.text(build_id.clone()),
+                                bsqlite.OwnedVal.text(slice.id.clone()),
+                            ],
+                        )?
+                    }
+                }
+                let max_rows = tx.query_params(
+                    "SELECT coalesce(max(ordinal), -1) FROM blood_multi_slices WHERE build_id=?",
+                    [bsqlite.OwnedVal.text(build_id.clone())],
+                )?
+                let max_ordinal = lt_tx_optional_i64(max_rows, 0, 0) ?? -1i64
+                let ordinal: u64 = if max_ordinal < 0i64 { 0u64 } else { max_ordinal.to_u64() + 1u64 }
+                for replacement in final_proposed.view_of() {
+                    let _ = tx.exec_params(
+                        "INSERT INTO blood_multi_slices(
+                            build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+                            state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+                         VALUES(?,?,?,?,?,?,?,'queued',NULL,NULL,NULL,NULL,NULL,?,?)",
+                        [
+                            bsqlite.OwnedVal.text(build_id.clone()),
+                            bsqlite.OwnedVal.Int(ordinal.to_i64()),
+                            bsqlite.OwnedVal.text(replacement.id.clone()),
+                            bsqlite.OwnedVal.text(replacement.project_id.clone()),
+                            bsqlite.OwnedVal.text(replacement.title.clone()),
+                            bsqlite.OwnedVal.text(std.json.encode(replacement.r#requires.clone())),
+                            bsqlite.OwnedVal.text(std.json.encode(replacement.reference_ids.clone())),
+                            bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                            bsqlite.OwnedVal.Int(ts_ms.to_i64()),
+                        ],
+                    )?
+                    ordinal += 1u64
+                }
+                // Persist the effective graph for Scheduler.current and review projections.
+                let graph_rows = tx.query_params(
+                    "SELECT graph_json,revision,mission_id FROM blood_multi_builds
+                     WHERE build_id=? AND mission_id=?",
+                    [
+                        bsqlite.OwnedVal.text(build_id.clone()),
+                        bsqlite.OwnedVal.text(mission_id.clone()),
+                    ],
+                )?
+                if graph_rows.is_empty() {
+                    return ManageStage.Done { receipt: "{\"error\":\"stale\"}" }
+                }
+                let .Some(graph_json) = lt_text_cell(graph_rows, 0, 0) else {
+                    return ManageStage.Done { receipt: "{\"error\":\"stale\"}" }
+                }
+                let graph = std.json.decode<host_blood.missions.delivery.Graph>(graph_json) ?? {
+                    return ManageStage.Done { receipt: "{\"error\":\"stale\"}" }
+                }
+                let effective: Vec<Deliverable> = []
+                let inserted = false
+                for slice in slices.view_of() {
+                    if slice.error_code == .Some("slice_retired".clone()) || slice.id == target.id {
+                        if slice.id == target.id && !inserted {
+                            for replacement in final_proposed.view_of() {
+                                effective.push(Deliverable {
+                                    id: replacement.id.clone(),
+                                    title: replacement.title.clone(),
+                                    project_id: replacement.project_id.clone(),
+                                    r#requires: replacement.r#requires.clone(),
+                                    reference_ids: replacement.reference_ids.clone(),
+                                })
+                            }
+                        }
+                        continue
+                    }
+                    let .Some(current_slice) = lt_find_slice(rewired.clone(), slice.id.clone()) else { continue }
+                    effective.push(Deliverable {
+                        id: current_slice.id,
+                        title: current_slice.title,
+                        project_id: current_slice.project_id,
+                        r#requires: current_slice.r#requires,
+                        reference_ids: current_slice.reference_ids,
+                    })
+                }
+                let updated_graph = host_blood.missions.delivery.Graph {
+                    mission_id: graph.mission_id,
+                    build_id: graph.build_id,
+                    revision: graph.revision,
+                    projects: graph.projects,
+                    slices: effective,
+                }
+                let _ = tx.exec_params(
+                    "UPDATE blood_multi_builds SET graph_json=? WHERE build_id=? AND mission_id=?",
+                    [
+                        bsqlite.OwnedVal.text(std.json.encode(updated_graph)),
+                        bsqlite.OwnedVal.text(build_id.clone()),
+                        bsqlite.OwnedVal.text(mission_id.clone()),
+                    ],
+                )?
+                let receipt = "{\"replaced_slice_id\":${std.json.encode(target.id.clone())},\"replacement_slice_ids\":${lt_json_string_list(replacement_ids)}}"
+                lt_save_receipt(
+                    mut tx,
+                    fingerprint,
+                    mission_id.clone(),
+                    build_id.clone(),
+                    request.slice_id.clone(),
+                    "split".clone(),
+                    target.attempt_id.clone(),
+                    receipt.clone(),
+                    ts_ms,
+                )?
+                ManageStage.Done { receipt: receipt }
+            },
+            _ => ManageStage.Done { receipt: "{\"error\":\"invalid\"}" },
+        }
+    }) catch {
+        LeaderToolError.StoreUnavailable => fail .StoreUnavailable,
+        LeaderToolError.StaleLeaderTurn => fail .StaleLeaderTurn,
+        _ => fail .StoreUnavailable,
+    }
+}
+
+priv fn lt_tx_optional_i64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<i64> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    cell.as_i64()
+}
+
+/// Run one `work_slice.manage` call against the Build Build/slice/attempt
+/// identity. Retry is delegated to the canonical Worker recovery command; the
+/// remaining actions commit in one immediate transaction.
+pub fn work_slice_manage(
+    db_path: str,
+    mission_id: str,
+    build_id: str,
+    args_json: str,
+    ts_ms: u64,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { LeaderToolError } {
+    let .Some(request) = lt_manage_request(args_json.clone()) else {
+        return "{\"error\":\"invalid\"}"
+    }
+    let stage = lt_manage_prepare(
+        db_path.clone(), mission_id.clone(), build_id.clone(),
+        request.clone(), args_json.clone(), ts_ms,
+    )?
+    match stage {
+        .Done { receipt } => receipt,
+        .Retry { attempt_id, request_id, fingerprint, receipt } => {
+            let fresh = host_blood.missions.delivery.control_worker(
+                db_path.clone(),
+                mission_id.clone(),
+                attempt_id.clone(),
+                .Retry,
+                host_blood.missions.delivery.WorkerCommandRequest { request_id: request_id },
+                ts_ms,
+            ) catch {
+                host_blood.missions.delivery.Error.StaleAttempt => return "{\"error\":\"blocked\",\"reason\":\"attempt_not_retryable\"}",
+                host_blood.missions.delivery.Error.Busy => return "{\"error\":\"blocked\",\"reason\":\"attempt_not_retryable\"}",
+                host_blood.missions.delivery.Error.UnknownMission => return "{\"error\":\"stale\"}",
+                _ => fail .StoreUnavailable,
+            }
+            let _ = fresh
+            let db = lt_leader_open(db_path, true)?
+            defer bsqlite.Database.close(move db)
+            db.transaction_immediate(|mut tx: bsqlite.Database| -> str {
+                let _ = tx.exec(LEADER_COORDINATION_SCHEMA)?
+                let existing = tx.query_params(
+                    "SELECT receipt_json FROM blood_slice_manage_receipts WHERE fingerprint=?",
+                    [bsqlite.OwnedVal.text(fingerprint.clone())],
+                )?
+                if !existing.is_empty() {
+                    let .Some(saved) = lt_text_cell(existing, 0, 0) else { fail .StoreUnavailable }
+                    return saved
+                }
+                lt_save_receipt(
+                    mut tx,
+                    fingerprint,
+                    mission_id,
+                    build_id,
+                    request.slice_id,
+                    "retry".clone(),
+                    .Some(attempt_id),
+                    receipt.clone(),
+                    ts_ms,
+                )?
+                receipt
+            }) catch {
+                _ => fail .StoreUnavailable,
+            }
+        },
+    }
+}
+
+priv fn lt_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply {
+        ok: false,
+        result_json: "{\"code\":${std.json.encode(code)}}",
+    }
+}
+
+priv fn lt_ok(value: str) -> host_blood.toolkits.codemode.ToolReply {
+    host_blood.toolkits.codemode.ToolReply { ok: true, result_json: value.clone() }
+}
+
+/// Dispatcher for the Leader coordination tools. The Host supplies the current
+/// Mission and Build identity; arguments never choose another Build.
+pub layer LeaderCoordinationTools(
+    db_path: str,
+    mission_id: str,
+    build_id: str,
+): host_blood.toolkits.codemode.ToolDispatcher needs { std.sys.Clock, std.sys.Fs } {
+    fn invoke(
+        scope: host_blood.toolkits.codemode.RunScope,
+        call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        if scope.mission_id != mission_id { return lt_refused("stale_leader_turn") }
+        let now = host_blood.projects.onboarding.now_ms()
+        match call.name {
+            "orchestration.status" => {
+                let value = orchestration_status(db_path.clone(), mission_id.clone(), build_id.clone()) catch {
+                    error => return lt_refused(LeaderToolError.code(error)),
+                }
+                lt_ok(value)
+            },
+            "worker.message" => {
+                let value = worker_message(
+                    db_path.clone(), mission_id.clone(), build_id.clone(), call.args_json, now,
+                ) catch {
+                    error => return lt_refused(LeaderToolError.code(error)),
+                }
+                lt_ok(value)
+            },
+            "work_slice.manage" => {
+                let value = work_slice_manage(
+                    db_path.clone(), mission_id.clone(), build_id.clone(), call.args_json, now,
+                ) catch {
+                    error => return lt_refused(LeaderToolError.code(error)),
+                }
+                lt_ok(value)
+            },
+            _ => lt_refused("unknown_tool"),
+        }
+    }
+}

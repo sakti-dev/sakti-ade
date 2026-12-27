@@ -1,0 +1,36 @@
+namespace host_blood.toolkits.codemode
+
+pub fn leader_documents() -> Vec<ToolDeclaration> {
+    [
+        ToolDeclaration {
+            name: "mission.list", r#namespace: .Some("mission"),
+            summary: "List Missions whose Projects are all in the current grant.",
+            input_schema: "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
+        },
+        ToolDeclaration {
+            name: "mission.get", r#namespace: .Some("mission"),
+            summary: "Read the scoped Mission's phase, Projects, and brief.",
+            input_schema: "{\"type\":\"object\",\"properties\":{\"mission_id\":{\"type\":\"string\"}},\"required\":[\"mission_id\"],\"additionalProperties\":false}",
+        },
+        ToolDeclaration {
+            name: "worker.list", r#namespace: .Some("worker"),
+            summary: "List Workers visible to this conversation. Use the returned cursor to continue.",
+            input_schema: "{\"type\":\"object\",\"properties\":{\"cursor\":{\"type\":\"string\"}},\"additionalProperties\":false}",
+        },
+        ToolDeclaration {
+            name: "worker.status", r#namespace: .Some("worker"),
+            summary: "Read the visible Worker's current execution status.",
+            input_schema: "{\"type\":\"object\",\"properties\":{\"worker_id\":{\"type\":\"string\"}},\"required\":[\"worker_id\"],\"additionalProperties\":false}",
+        },
+        ToolDeclaration {
+            name: "worker.read", r#namespace: .Some("worker"),
+            summary: "Page through a visible Worker's evidence for one attempt.",
+            input_schema: "{\"type\":\"object\",\"properties\":{\"worker_id\":{\"type\":\"string\"},\"attempt_id\":{\"type\":\"string\"},\"cursor\":{\"type\":\"string\"}},\"required\":[\"worker_id\"],\"additionalProperties\":false}",
+        },
+        ToolDeclaration {
+            name: "subagent.run", r#namespace: .Some("subagent"),
+            summary: "Ask a General or Explore child to handle a scoped task.",
+            input_schema: "{\"type\":\"object\",\"properties\":{\"preset\":{\"type\":\"string\",\"enum\":[\"general\",\"explore\"]},\"task\":{\"type\":\"string\"},\"projects\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"title\":{\"type\":\"string\"},\"handoff\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"background\":{\"type\":\"boolean\"}},\"required\":[\"preset\",\"task\"],\"additionalProperties\":false}",
+        },
+    ]
+}

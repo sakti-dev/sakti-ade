@@ -1,0 +1,235 @@
+namespace host_blood.toolkits.worker_observation
+
+// Opaque, tamper-evident paging cursors matching the Rust cursor module.
+// The payload is hex rather than base64url only to avoid an extra dependency;
+// the version, tag, binding digest, length bounds and source digest are the
+// same. Cursors are never authority: every page re-authorizes from scratch.
+
+const CURSOR_VERSION: str = "v1"
+const CURSOR_MAX: u64 = 512
+const CURSOR_CHECK_LEN: u64 = 24
+
+priv fn cu_hex_lower(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for index in 0..bytes.len() {
+        let byte = bytes[index]
+        let high = byte >> 4u8
+        let low = byte & 15u8
+        out.push_byte(if high < 10u8 { 48u8 + high } else { 87u8 + high })
+        out.push_byte(if low < 10u8 { 48u8 + low } else { 87u8 + low })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn cu_hex_value(byte: u8) -> Option<u8> {
+    if byte >= 48u8 && byte <= 57u8 { return .Some(byte - 48u8) }
+    if byte >= 97u8 && byte <= 102u8 { return .Some(byte - 87u8) }
+    .None
+}
+
+priv fn cu_hex_decode(text: str) -> Option<str> {
+    if text.len() % 2u64 != 0 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() / 2u64)
+    let index: u64 = 0
+    while index < text.len() {
+        let high = cu_hex_value(text.byte(index)) ?? return .None
+        let low = cu_hex_value(text.byte(index + 1)) ?? return .None
+        out.push_byte(high * 16u8 + low)
+        index += 2
+    }
+    match try out.to_str() {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+/// First 24 lowercase hex characters of SHA-256 over the exact text.
+pub fn digest(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let full = cu_hex_lower(std.crypto.sha256(bytes.view_of()))
+    full[0..CURSOR_CHECK_LEN].clone()
+}
+
+priv fn cu_check(prefix: str, payload: str) -> str {
+    let input = "${prefix}.${payload}"
+    let bytes = std.bytes.of_str(input)
+    let full = cu_hex_lower(std.crypto.sha256(bytes.view_of()))
+    full[0..CURSOR_CHECK_LEN].clone()
+}
+
+/// Stable binding digest for a role and conversation. Turn IDs are excluded so
+/// a later authorized turn of the same conversation can continue the page.
+pub fn binding(kind: str, conversation: Option<str>) -> str {
+    let conv = match conversation {
+        .Some(value) => value,
+        .None => "",
+    }
+    let raw = "${kind}\0${conv}"
+    let bytes = std.bytes.of_str(raw)
+    let full = cu_hex_lower(std.crypto.sha256(bytes.view_of()))
+    full[0..CURSOR_CHECK_LEN].clone()
+}
+
+pub struct ListCursor {
+    pub scope: str,
+    pub bucket: u32,
+    pub activity: i64,
+    pub worker: str,
+}
+
+pub struct ReadCursor {
+    pub scope: str,
+    pub worker: str,
+    pub attempt: str,
+    pub offset: u64,
+    pub digest: str,
+}
+
+priv fn cu_encode(tag: str, text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let payload = cu_hex_lower(bytes.view_of())
+    let check = cu_check(tag.clone(), payload.clone())
+    "${CURSOR_VERSION}.${tag}.${check}.${payload}"
+}
+
+priv fn cu_parts(raw: str, tag: str) -> Option<str> {
+    if raw.is_empty() || raw.len() > CURSOR_MAX || raw.contains("\0") {
+        return .None
+    }
+    let parts = raw.split(".")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    if parts[0] != CURSOR_VERSION || parts[1] != tag {
+        return .None
+    }
+    let check = parts[2]
+    let payload = parts[3]
+    if check.len() != CURSOR_CHECK_LEN || cu_check(tag, payload.clone()) != check {
+        return .None
+    }
+    cu_hex_decode(payload.clone())
+}
+
+pub fn list_cursor(bind: str, bucket: u32, activity: i64, worker: str) -> str {
+    cu_encode("l", "${bind}|${bucket}|${activity}|${worker}")
+}
+
+pub fn resume_list(bind: str, raw: str) -> Option<ListCursor> {
+    let text = cu_parts(raw, "l".clone()) ?? return .None
+    let parts = text.split("|")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    if parts[0] != bind {
+        return .None
+    }
+    let bucket = std.num.parse_u64(parts[1]) catch { _ => return .None }
+    if bucket > 255u64 {
+        return .None
+    }
+    let activity = std.num.parse_i64(parts[2]) catch { _ => return .None }
+    let worker = parts[3]
+    if worker.len() == 0 || worker.len() > 64u64 {
+        return .None
+    }
+    .Some(ListCursor {
+        scope: bind.clone(),
+        bucket: bucket.to_u32(),
+        activity: activity,
+        worker: worker.clone(),
+    })
+}
+
+pub fn read_cursor(
+    bind: str,
+    worker: str,
+    attempt: str,
+    offset: u64,
+    source_digest: str,
+) -> str {
+    cu_encode("r", "${bind}|${worker}|${attempt}|${offset}|${source_digest}")
+}
+
+pub fn resume_read(bind: str, raw: str) -> Option<ReadCursor> {
+    let text = cu_parts(raw, "r".clone()) ?? return .None
+    let parts = text.split("|")
+    if parts.len() != 5u64 {
+        return .None
+    }
+    if parts[0] != bind {
+        return .None
+    }
+    let worker = parts[1]
+    let attempt = parts[2]
+    let offset = std.num.parse_u64(parts[3]) catch { _ => return .None }
+    let source_digest = parts[4]
+    if worker.len() == 0 || worker.len() > 64u64 {
+        return .None
+    }
+    if attempt.len() == 0 || attempt.len() > 64u64 {
+        return .None
+    }
+    if source_digest.len() != CURSOR_CHECK_LEN {
+        return .None
+    }
+    .Some(ReadCursor {
+        scope: bind.clone(),
+        worker: worker.clone(),
+        attempt: attempt.clone(),
+        offset: offset,
+        digest: source_digest.clone(),
+    })
+}
+
+/// Exclusive end of a page starting at `offset`, on a UTF-8 boundary.
+/// `None` means the offset is past the text or inside a code point.
+pub fn page_end(text: str, offset: u64, target: u64) -> Option<u64> {
+    if offset > text.len() || !text.is_char_boundary(offset) {
+        return .None
+    }
+    if offset == text.len() {
+        return .Some(offset)
+    }
+    let end = offset + target
+    if end > text.len() {
+        end = text.len()
+    }
+    while end > offset && !text.is_char_boundary(end) {
+        end -= 1
+    }
+    if end == offset {
+        // A single character wider than the target still has to make progress.
+        let next = offset + 1u64
+        while next < text.len() && !text.is_char_boundary(next) {
+            next += 1
+        }
+        end = next
+    }
+    .Some(end)
+}
+
+/// Halve a page on a character boundary, never past its start.
+pub fn shrink(text: str, start: u64, end: u64) -> u64 {
+    if end <= start + 1u64 {
+        return end
+    }
+    let next = start + (end - start) / 2u64
+    while next > start && !text.is_char_boundary(next) {
+        next -= 1
+    }
+    if next <= start {
+        return end
+    }
+    next
+}
+
+/// Keep every response inside the Rust Code Mode tool-result budget.
+pub fn measure(json_text: str) -> str {
+    if json_text.len() <= 32768u64 {
+        return json_text.clone()
+    }
+    "{\"error\":\"reply_too_large\"}".clone()
+}

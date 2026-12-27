@@ -1,0 +1,32 @@
+namespace host_blood.toolkits.worker_observation
+
+pub enum Operation {
+    MissionList,
+    MissionGet,
+    List,
+    Status,
+    Read,
+}
+
+pub fn parse_operation(name: str) -> Option<Operation> {
+    match name {
+        "mission.list" => .Some(.MissionList),
+        "mission.get" => .Some(.MissionGet),
+        "worker.list" => .Some(.List),
+        "worker.status" => .Some(.Status),
+        "worker.read" => .Some(.Read),
+        _ => .None,
+    }
+}
+
+pub fn valid_id(value: str) -> bool {
+    if value.is_empty() || value.len() > 64 { return false }
+    let bytes = std.bytes.of_str(value)
+    for byte in bytes.view_of() {
+        let alphanumeric = (byte >= 48u8 && byte <= 57u8)
+            || (byte >= 65u8 && byte <= 90u8)
+            || (byte >= 97u8 && byte <= 122u8)
+        if !alphanumeric && byte != 95u8 && byte != 45u8 { return false }
+    }
+    true
+}

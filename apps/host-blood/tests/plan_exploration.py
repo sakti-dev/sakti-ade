@@ -53,8 +53,15 @@ import os
 from pathlib import Path
 import sys
 import time
+import traceback
 
 root = Path(__file__).parent
+
+def report_error(error_type, error, trace):
+    with (root / "provider-error.log").open("a") as log:
+        traceback.print_exception(error_type, error, trace, file=log)
+
+sys.excepthook = report_error
 
 def send(frame):
     print(json.dumps({"jsonrpc": "2.0", **frame}), flush=True)
@@ -71,7 +78,30 @@ for line in sys.stdin:
     method = message["method"]
     if method == "session/prompt":
         params = message["params"]
-        if "Hold this turn" in json.dumps(params):
+        if "Return the General fixture summary" in json.dumps(params):
+            delta("General child finished")
+        elif "Return the Explore fixture summary" in json.dumps(params):
+            transport = params["_meta"]["saktiTools"]
+            local, foreign = json.loads((root / "projects.json").read_text())
+            code = (
+                "const page=await read({path:'README.md',project:" + json.dumps(local) + "});"
+                "if (!page.content.includes('original API') || page.content.includes('new HEAD'))"
+                "throw Error('Explore lost its Project pin');"
+                "let denied=false;"
+                "try { await read({path:'README.md',project:" + json.dumps(foreign) + "}); }"
+                "catch (_) { denied=true; }"
+                "if (!denied) throw Error('Explore read a foreign Project');"
+                "return true;"
+            )
+            send({"method": transport["call"], "id": 200, "params": {
+                "sessionId": "exploration", "binding": transport["binding"],
+                "name": "sakti_codemode", "arguments": {"code": code},
+            }})
+            reply = json.loads(sys.stdin.readline())
+            assert reply["id"] == 200 and not reply["result"]["isError"], reply
+            assert json.loads(reply["result"]["content"][0]["text"]) is True, reply
+            delta("Explore child finished")
+        elif "Hold this turn" in json.dumps(params):
             (root / "holding.pid").write_text(str(os.getpid()))
             delta("Retained partial findings")
             time.sleep(25)
@@ -97,6 +127,12 @@ for line in sys.stdin:
                 "if (!legacy.content.includes('Legacy body.')) throw Error('legacy skill missing');"
                 "if (!skill.content.includes('Fixture body.')) throw Error('installed skill missing');"
                 "if (!notes.content.includes('Pinned supporting file.')) throw Error('supporting file changed');"
+                "const missions = await mission_list({});"
+                "if (!Array.isArray(missions.missions) || missions.missions.length !== 0)"
+                "throw Error('unexpected Mission inventory');"
+                "const workers = await worker_list({});"
+                "if (!Array.isArray(workers.workers) || workers.workers.length !== 0)"
+                "throw Error('unexpected Worker inventory');"
                 "return {verified:true};"
             )
             send({"method": transport["call"], "id": 100, "params": {
@@ -105,6 +141,22 @@ for line in sys.stdin:
             }})
             reply = json.loads(sys.stdin.readline())
             assert reply["id"] == 100 and not reply["result"]["isError"], reply
+            children = (
+                ("general", "General", {}),
+                ("explore", "Explore", {"projects": [ids[0]]}),
+            )
+            for request_id, (preset, title, scope) in enumerate(children, 101):
+                args = {"preset": preset, "task": f"Return the {title} fixture summary", **scope}
+                child_code = "return await tool_call({name:'subagent.run',arguments:" + json.dumps(args) + "});"
+                send({"method": transport["call"], "id": request_id, "params": {
+                    "sessionId": "exploration", "binding": transport["binding"],
+                    "name": "sakti_codemode", "arguments": {"code": child_code},
+                }})
+                reply = json.loads(sys.stdin.readline())
+                assert reply["id"] == request_id and not reply["result"]["isError"], reply
+                result = json.loads(reply["result"]["content"][0]["text"])
+                assert result["child_run_id"] and f"{title} child finished" in result["summary"], result
+                (root / f"{preset}-child-id").write_text(result["child_run_id"])
             delta("Read both pinned Projects")
     result = {
         "initialize": {"protocolVersion": 1},
@@ -194,7 +246,11 @@ for line in sys.stdin:
             git(home, "add", "README.md", cwd=api)
             git(home, "commit", "-qm", "advance API", cwd=api)
             (workspace / "evidence-go").touch()
-            assert receive()["event"] == {"type": "text_delta", "delta": "Read both pinned Projects"}
+            event = receive()["event"]
+            diagnostic = workspace / "provider-error.log"
+            assert event == {"type": "text_delta", "delta": "Read both pinned Projects"}, (
+                event, diagnostic.read_text() if diagnostic.exists() else "",
+            )
             terminal = receive()
             assert terminal["event"]["status"] == "completed", terminal
         completed = request(call, "GET", path, 200)
@@ -235,6 +291,14 @@ for line in sys.stdin:
         request(call, "GET", "/v1/explorations/invalid", 400)
         request(call, "GET", f"/v1/explorations/{uuid.uuid4()}", 404)
 
+    abandoned_child_id = str(uuid.uuid4())
+    with sqlite3.connect(database) as db:
+        db.execute(
+            "INSERT INTO subagent_runs(id,parent_scope,parent_id,preset,arguments,title,task,status,started_ms)"
+            " VALUES (?,'plan',?,'general','{}','Abandoned child','Fixture task','running',1)",
+            (abandoned_child_id, hold["request_id"]),
+        )
+
     with iroh_host(probe, library, database, plan_env=env) as (call, startup):
         persisted = request(call, "GET", skill_route, 200)["skills"]
         for stable_id, revision in ((legacy_id, 1), (skill_id, 2)):
@@ -245,7 +309,21 @@ for line in sys.stdin:
         assert request(call, "POST", "/v1/plan/turns", 200, body)["exploration_id"] == turn["exploration_id"]
         with delivery_activity(probe, startup, interrupted_event["seq"] - 1) as receive:
             assert receive() == interrupted_event
-    print("Plan Exploration Iroh passed: skills install and adoption, pinned reads, reconnect, cancellation, and restart")
+        children = {preset: (workspace / f"{preset}-child-id").read_text() for preset in ("general", "explore")}
+        with sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True) as db:
+            rows = db.execute(
+                "SELECT preset, id, status FROM subagent_runs WHERE parent_scope='plan' AND parent_id=?",
+                (turn["request_id"],),
+            ).fetchall()
+            recovered = db.execute(
+                "SELECT status, ended_ms FROM subagent_runs WHERE id=?", (abandoned_child_id,),
+            ).fetchone()
+        assert sorted(rows) == [(preset, child_id, "completed") for preset, child_id in sorted(children.items())], rows
+        assert recovered and recovered[0] == "interrupted" and recovered[1] >= 1, recovered
+    print(
+        "Plan Exploration Iroh passed: scoped inventory, General and Explore children, "
+        "pinned reads, restart recovery, skills, reconnect and cancellation"
+    )
 
 
 if __name__ == "__main__":

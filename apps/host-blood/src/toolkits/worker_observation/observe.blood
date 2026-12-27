@@ -1,0 +1,1941 @@
+namespace host_blood.toolkits.worker_observation
+
+// Read-only `mission.list`, `mission.get`, `worker.list`, `worker.status` and
+// `worker.read` dispatcher. Authority is always supplied by the Host and
+// re-proved inside one read transaction; expected denials and stale selectors
+// are ordinary JSON results, while `ObservationError` means the store failed.
+
+const OB_RESULT_LIMIT: u64 = 32768
+const OB_PAGE_TARGET: u64 = 12288
+const OB_LIST_PAGE: u64 = 20
+const OB_MAX_SELECTOR: u64 = 512
+const OB_CAPTAIN_CONVERSATION: str = "captain"
+
+@derive(Copy, Eq)
+pub enum ObserveScope {
+    Plan,
+    Specify,
+}
+
+@derive(Copy, Eq)
+pub enum ObservationError {
+    StoreUnavailable,
+}
+
+@derive(Eq)
+pub struct WorkerArgs {
+    pub worker_id: Option<str>,
+    pub attempt_id: Option<str>,
+    pub cursor: Option<str>,
+}
+
+// --- JSON string assembly ---------------------------------------------------
+
+priv fn ob_jstr(text: str) -> str {
+    std.json.encode(text)
+}
+
+priv fn ob_jopt(value: Option<str>) -> str {
+    match value {
+        .Some(text) => std.json.encode(text),
+        .None => "null".clone(),
+    }
+}
+
+priv fn ob_ji64_opt(value: Option<i64>) -> str {
+    match value {
+        .Some(number) => "${number}",
+        .None => "null".clone(),
+    }
+}
+
+priv fn ob_jbool(value: bool) -> str {
+    if value { "true".clone() } else { "false".clone() }
+}
+
+// --- Cell and table helpers -------------------------------------------------
+
+priv fn ob_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
+        [bsqlite.OwnedVal.text(name)],
+    )?
+    !rows.is_empty()
+}
+
+priv fn ob_opt_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(text) = cell.as_str() else { return .None }
+    .Some(text.clone())
+}
+
+priv fn ob_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> str fails { ObservationError } {
+    let .Some(cell) = rows.cell(ordinal, column) else { fail .StoreUnavailable }
+    let .Some(text) = cell.as_str() else { fail .StoreUnavailable }
+    text.clone()
+}
+
+priv fn ob_opt_i64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<i64> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    cell.as_i64()
+}
+
+priv fn ob_i64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> i64 fails { ObservationError } {
+    let .Some(cell) = rows.cell(ordinal, column) else { fail .StoreUnavailable }
+    cell.as_i64() ?? fail .StoreUnavailable
+}
+
+priv fn ob_score(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> i64 {
+    match rows.cell(ordinal, column) {
+        .Some(cell) => cell.as_i64() ?? 0,
+        .None => 0,
+    }
+}
+
+priv fn ob_now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 { return 0u64 }
+    ns.to_u64() / 1000000u64
+}
+
+// --- Dispatcher -------------------------------------------------------------
+
+/// Host-issued scope is one of `ObserveScope.Plan` (Captain) or
+/// `ObserveScope.Specify` (Build Leader). `mission` is the live Leader Mission
+/// when present; `projects` is the Captain's explicit Project grant. Tool
+/// arguments are parsed only as selectors, never as authority.
+pub fn observe(
+    path: str,
+    scope: ObserveScope,
+    parent_turn: str,
+    mission: Option<str>,
+    projects: Vec<str>,
+    name: str,
+    args_json: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { ObservationError } {
+    let exists = match try std.sys.Fs.exists(path.clone()) {
+        .Ok(value) => value,
+        .Err(_) => fail .StoreUnavailable,
+    }
+    if !exists {
+        fail .StoreUnavailable
+    }
+    let db = bsqlite.Database.open(path) ?? fail .StoreUnavailable
+    defer bsqlite.Database.close(move db)
+    let result = db.transaction(|mut tx: bsqlite.Database| -> str {
+        let op = match parse_operation(name.clone()) {
+            .Some(value) => value,
+            .None => return "{\"error\":\"invalid_selector\"}",
+        }
+        match op {
+            .MissionList => {
+                return host_blood.plan.mission_observe_in_tx(
+                    mut tx,
+                    ob_scope_key(scope),
+                    parent_turn.clone(),
+                    projects.clone(),
+                    name.clone(),
+                    args_json.clone(),
+                ) ?? fail .StoreUnavailable
+            },
+            .MissionGet => {
+                return host_blood.plan.mission_observe_in_tx(
+                    mut tx,
+                    ob_scope_key(scope),
+                    parent_turn.clone(),
+                    projects.clone(),
+                    name.clone(),
+                    args_json.clone(),
+                ) ?? fail .StoreUnavailable
+            },
+            _ => (),
+        }
+        let .Some(args) = parse_worker_args(op, args_json.clone()) else {
+            return "{\"error\":\"invalid_selector\"}"
+        }
+        let viewer = match resolve_viewer(
+            mut tx,
+            scope,
+            parent_turn.clone(),
+            mission.clone(),
+            projects.clone(),
+        )? {
+            .Some(value) => value,
+            .None => return "{\"error\":\"denied\"}",
+        }
+        let bind = binding(viewer.kind.clone(), viewer.conversation.clone())
+        let out = match op {
+            .List => worker_list(mut tx, viewer.clone(), bind.clone(), args)?,
+            .Status => worker_status(mut tx, viewer.clone(), args)?,
+            .Read => worker_read(mut tx, viewer.clone(), bind.clone(), args)?,
+            _ => "{\"error\":\"invalid_selector\"}".clone(),
+        }
+        return out
+    }) catch {
+        _ => fail .StoreUnavailable,
+    }
+    measure(result)
+}
+
+priv fn ob_scope_key(scope: ObserveScope) -> str {
+    match scope {
+        .Plan => "plan".clone(),
+        .Specify => "specify".clone(),
+    }
+}
+
+// --- Selectors and scope ----------------------------------------------------
+
+pub fn parse_worker_args(op: Operation, args_json: str) -> Option<WorkerArgs> {
+    if args_json.len() > 4096 {
+        return .None
+    }
+    let root = std.json.Cursor.new(std.bytes.of_str(args_json))
+    let root_kind = root.kind() catch { _ => return .None }
+    match root_kind {
+        .Object => (),
+        _ => return .None,
+    }
+    let worker_id: Option<str> = .None
+    let attempt_id: Option<str> = .None
+    let cursor: Option<str> = .None
+    let seen: Set<str> = Set.new()
+    let it = root
+    loop {
+        let next = try { it.next_field()? } catch { _ => return .None }
+        match next {
+            .Some(field) => {
+                let key = field.key_str() ?? return .None
+                if seen.contains(key.clone()) { return .None }
+                let _ = seen.insert(key.clone())
+                match op {
+                    .List => {
+                        if key != "cursor" { return .None }
+                        let value = field.value.as_str() catch { _ => return .None }
+                        if value.is_empty() || value.len() > OB_MAX_SELECTOR || value.contains("\0") {
+                            return .None
+                        }
+                        cursor = .Some(value.clone())
+                    },
+                    .Status => {
+                        if key != "worker_id" { return .None }
+                        let value = field.value.as_str() catch { _ => return .None }
+                        if !valid_id(value.clone()) { return .None }
+                        worker_id = .Some(value.clone())
+                    },
+                    .Read => {
+                        if key == "worker_id" {
+                            let value = field.value.as_str() catch { _ => return .None }
+                            if !valid_id(value.clone()) { return .None }
+                            worker_id = .Some(value.clone())
+                        } else if key == "attempt_id" {
+                            let value = field.value.as_str() catch { _ => return .None }
+                            if !valid_id(value.clone()) { return .None }
+                            attempt_id = .Some(value.clone())
+                        } else if key == "cursor" {
+                            let value = field.value.as_str() catch { _ => return .None }
+                            if value.is_empty() || value.len() > OB_MAX_SELECTOR || value.contains("\0") {
+                                return .None
+                            }
+                            cursor = .Some(value.clone())
+                        } else {
+                            return .None
+                        }
+                    },
+                    _ => return .None,
+                }
+            },
+            .None => break,
+        }
+    }
+    match op {
+        .List => .Some(WorkerArgs { worker_id: .None, attempt_id: .None, cursor: cursor }),
+        .Status => {
+            if worker_id is .None { return .None }
+            .Some(WorkerArgs { worker_id: worker_id, attempt_id: .None, cursor: .None })
+        },
+        .Read => {
+            if worker_id is .None { return .None }
+            .Some(WorkerArgs { worker_id: worker_id, attempt_id: attempt_id, cursor: cursor })
+        },
+        _ => .None,
+    }
+}
+
+struct Viewer {
+    pub kind: str,
+    pub parent_scope: str,
+    pub parent: str,
+    pub conversation: Option<str>,
+    pub missions: Vec<str>,
+}
+
+priv fn viewer_all(viewer: Viewer) -> bool {
+    viewer.missions.len() > 0
+}
+
+priv fn viewer_mission(viewer: Viewer) -> Option<str> {
+    if viewer.kind == "leader" {
+        return viewer.missions.get_cloned(0)
+    }
+    .None
+}
+
+priv fn resolve_viewer(
+    mut tx: bsqlite.Database,
+    scope: ObserveScope,
+    parent_turn: str,
+    mission: Option<str>,
+    projects: Vec<str>,
+) -> Option<Viewer> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if parent_turn.is_empty() || parent_turn.len() > 64u64 || parent_turn.contains("\0") {
+        return .None
+    }
+    match scope {
+        .Plan => {
+            let .Some(allowed) = host_blood.plan.captain_grant_in_tx(
+                mut tx,
+                parent_turn.clone(),
+                projects,
+            )? else {
+                return .None
+            }
+            let missions = host_blood.plan.visible_missions_in_tx(mut tx, allowed)?
+            .Some(Viewer {
+                kind: "captain".clone(),
+                parent_scope: "plan".clone(),
+                parent: parent_turn.clone(),
+                conversation: .Some(OB_CAPTAIN_CONVERSATION.clone()),
+                missions: missions,
+            })
+        },
+        .Specify => {
+            let .Some(mission_view) = mission else { return .None }
+            let mission_id = mission_view.clone()
+            if !host_blood.plan.canonical_uuid(mission_id.clone()) {
+                return .None
+            }
+            let rows = tx.query_params(
+                "SELECT a.conversation_id FROM specify_turns t
+                 JOIN mission_approvals a USING(mission_id)
+                 WHERE t.turn_id=?1 AND t.mission_id=?2
+                   AND t.state='running' AND t.cancel_requested=0",
+                [
+                    bsqlite.OwnedVal.text(parent_turn.clone()),
+                    bsqlite.OwnedVal.text(mission_id.clone()),
+                ],
+            )?
+            let .Some(conversation) = ob_opt_text(rows, 0, 0) else { return .None }
+            .Some(Viewer {
+                kind: "leader".clone(),
+                parent_scope: "specify".clone(),
+                parent: parent_turn.clone(),
+                conversation: .Some(conversation),
+                missions: [mission_id],
+            })
+        },
+    }
+}
+
+// --- Build slices and evidence ---------------------------------------------
+
+priv struct BuildSlice {
+    pub worker: str,
+    pub slice: str,
+    pub mission: str,
+    pub build: str,
+    pub project: str,
+    pub title: str,
+    pub slice_state: str,
+    pub reservation: Option<str>,
+    pub reservation_error: Option<str>,
+    pub retired: bool,
+}
+
+@derive(std.Json)
+priv struct GraphDecl {
+    pub id: str,
+    pub project_id: str,
+    pub title: str,
+}
+
+@derive(std.Json)
+priv struct GraphDoc {
+    pub slices: Vec<GraphDecl> = [],
+}
+
+@derive(std.Json)
+priv struct DeliverableDoc {
+    pub id: str = "",
+    pub title: str = "",
+}
+
+priv fn ob_b64url(bytes: [u8]) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let out = std.bytes.Bytes.new()
+    let index: u64 = 0
+    while index + 3u64 <= bytes.len() {
+        let a = bytes[index].to_u64()
+        let b = bytes[index + 1u64].to_u64()
+        let c = bytes[index + 2u64].to_u64()
+        let triple = (a << 16u64) | (b << 8u64) | c
+        out.push_byte(alphabet.byte((triple >> 18u64) & 63u64))
+        out.push_byte(alphabet.byte((triple >> 12u64) & 63u64))
+        out.push_byte(alphabet.byte((triple >> 6u64) & 63u64))
+        out.push_byte(alphabet.byte(triple & 63u64))
+        index += 3u64
+    }
+    let remaining = bytes.len() - index
+    if remaining == 1u64 {
+        let a = bytes[index].to_u64()
+        let triple = a << 16u64
+        out.push_byte(alphabet.byte((triple >> 18u64) & 63u64))
+        out.push_byte(alphabet.byte((triple >> 12u64) & 63u64))
+    } else if remaining == 2u64 {
+        let a = bytes[index].to_u64()
+        let b = bytes[index + 1u64].to_u64()
+        let triple = (a << 16u64) | (b << 8u64)
+        out.push_byte(alphabet.byte((triple >> 18u64) & 63u64))
+        out.push_byte(alphabet.byte((triple >> 12u64) & 63u64))
+        out.push_byte(alphabet.byte((triple >> 6u64) & 63u64))
+    }
+    out.to_str() ?? ""
+}
+
+pub fn worker_id(mission: str, slice: str) -> str {
+    let raw = "sakti-worker\0${mission}\0${slice}"
+    let bytes = std.bytes.of_str(raw)
+    let digest = std.crypto.sha256(bytes.view_of())
+    "w${ob_b64url(digest[0..16])}"
+}
+
+priv fn build_slices_for_missions(
+    mut tx: bsqlite.Database,
+    missions: Vec<str>,
+) -> Vec<BuildSlice> needs { std.sys.Fs } fails { ObservationError } {
+    let out: Vec<BuildSlice> = []
+    for mission in missions {
+        let slices = mission_build_slices(mut tx, mission.clone())?
+        for item in slices {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+priv fn mission_build_slices(
+    mut tx: bsqlite.Database,
+    mission: str,
+) -> Vec<BuildSlice> needs { std.sys.Fs } fails { ObservationError } {
+    let has_multi = ob_table_exists(mut tx, "blood_multi_builds") ?? fail .StoreUnavailable
+    if has_multi {
+        let builds = tx.query_params(
+            "SELECT build_id FROM blood_multi_builds WHERE mission_id=?
+             ORDER BY sequence DESC LIMIT 1",
+            [bsqlite.OwnedVal.text(mission.clone())],
+        ) ?? fail .StoreUnavailable
+        if !builds.is_empty() {
+            let build = ob_text(builds, 0, 0)?
+            let rows = tx.query_params(
+                "SELECT slice_id,project_id,title,state,attempt_id,error_code
+                 FROM blood_multi_slices WHERE build_id=? ORDER BY ordinal",
+                [bsqlite.OwnedVal.text(build.clone())],
+            ) ?? fail .StoreUnavailable
+            let out: Vec<BuildSlice> = []
+            for index in 0..rows.len() {
+                let slice_id = ob_text(rows, index, 0)?
+                let project = ob_text(rows, index, 1)?
+                let title = ob_text(rows, index, 2)?
+                let state = ob_text(rows, index, 3)?
+                let attempt = ob_opt_text(rows, index, 4)
+                let error_code = ob_opt_text(rows, index, 5)
+                let retired = match error_code.clone() {
+                    .Some(value) => value == "slice_retired",
+                    .None => false,
+                }
+                let reservation_error: Option<str> = if retired { .None } else { error_code }
+                out.push(BuildSlice {
+                    worker: worker_id(mission.clone(), slice_id.clone()),
+                    slice: slice_id,
+                    mission: mission.clone(),
+                    build: build.clone(),
+                    project: project,
+                    title: title,
+                    slice_state: state,
+                    reservation: attempt,
+                    reservation_error: reservation_error,
+                    retired: retired,
+                })
+            }
+            return out
+        }
+    }
+    let has_builds = ob_table_exists(mut tx, "build_authorizations") ?? fail .StoreUnavailable
+    if !has_builds {
+        return []
+    }
+    let builds = tx.query_params(
+        "SELECT build_id FROM build_authorizations WHERE mission_id=? LIMIT 1",
+        [bsqlite.OwnedVal.text(mission.clone())],
+    ) ?? fail .StoreUnavailable
+    if builds.is_empty() {
+        return []
+    }
+    let build = ob_text(builds, 0, 0)?
+    let has_generations = ob_table_exists(mut tx, "slice_generations") ?? fail .StoreUnavailable
+    if has_generations {
+        let gen = tx.query_params(
+            "SELECT graph FROM slice_generations WHERE build_id=?",
+            [bsqlite.OwnedVal.text(build.clone())],
+        ) ?? fail .StoreUnavailable
+        if !gen.is_empty() {
+            return rust_build_slices(mut tx, mission.clone(), build.clone(), gen)?
+        }
+    }
+    let has_single = ob_table_exists(mut tx, "work_slices") ?? fail .StoreUnavailable
+    if has_single {
+        let rows = tx.query_params(
+            "SELECT slice_id,project_id,state,attempt_id,error_code
+             FROM work_slices WHERE build_id=? ORDER BY sequence",
+            [bsqlite.OwnedVal.text(build.clone())],
+        ) ?? fail .StoreUnavailable
+        if !rows.is_empty() {
+            let out: Vec<BuildSlice> = []
+            for index in 0..rows.len() {
+                let slice_id = ob_text(rows, index, 0)?
+                let project = ob_text(rows, index, 1)?
+                let state = ob_text(rows, index, 2)?
+                let attempt = ob_opt_text(rows, index, 3)
+                let error_code = ob_opt_text(rows, index, 4)
+                let title = single_slice_title(mut tx, build.clone(), slice_id.clone())?
+                out.push(BuildSlice {
+                    worker: worker_id(mission.clone(), slice_id.clone()),
+                    slice: slice_id,
+                    mission: mission.clone(),
+                    build: build.clone(),
+                    project: project,
+                    title: title,
+                    slice_state: state,
+                    reservation: attempt,
+                    reservation_error: error_code,
+                    retired: false,
+                })
+            }
+            return out
+        }
+    }
+    []
+}
+
+priv fn single_slice_title(
+    mut tx: bsqlite.Database,
+    build: str,
+    slice_id: str,
+) -> str needs { std.sys.Fs } fails { ObservationError } {
+    let has_admissions = ob_table_exists(mut tx, "build_admissions") ?? fail .StoreUnavailable
+    if !has_admissions { return slice_id.clone() }
+    let rows = tx.query_params(
+        "SELECT deliverable FROM build_admissions WHERE build_id=?",
+        [bsqlite.OwnedVal.text(build)],
+    ) ?? fail .StoreUnavailable
+    let .Some(raw) = ob_opt_text(rows, 0, 0) else { return slice_id.clone() }
+    let doc = std.json.decode<DeliverableDoc>(raw) ?? return slice_id.clone()
+    if doc.id == slice_id && !doc.title.is_empty() {
+        return doc.title
+    }
+    slice_id.clone()
+}
+
+priv fn rust_build_slices(
+    mut tx: bsqlite.Database,
+    mission: str,
+    build: str,
+    gen: bsqlite.RowSet,
+) -> Vec<BuildSlice> needs { std.sys.Fs } fails { ObservationError } {
+    let .Some(raw_graph) = ob_opt_text(gen, 0, 0) else { return [] }
+    let doc = std.json.decode<GraphDoc>(raw_graph) ?? return []
+    let decls: Vec<GraphDecl> = []
+    for item in doc.slices {
+        decls.push(item.clone())
+    }
+    let has_rework = (ob_table_exists(mut tx, "lifecycle_state") ?? fail .StoreUnavailable)
+        && (ob_table_exists(mut tx, "lifecycle_rework") ?? fail .StoreUnavailable)
+    if has_rework {
+        let patches = tx.query_params(
+            "SELECT graph_json FROM lifecycle_rework WHERE build_id=? ORDER BY round",
+            [bsqlite.OwnedVal.text(build.clone())],
+        ) ?? fail .StoreUnavailable
+        for index in 0..patches.len() {
+            let patch = ob_text(patches, index, 0)?
+            let extra = std.json.decode<Vec<GraphDecl>>(patch.clone()) ?? []
+            for item in extra {
+                decls.push(item.clone())
+            }
+        }
+    }
+    let out: Vec<BuildSlice> = []
+    let has_attempts = ob_table_exists(mut tx, "slice_attempts") ?? fail .StoreUnavailable
+    for decl in decls {
+        let state = "pending".clone()
+        let attempt: Option<str> = .None
+        let error_code: Option<str> = .None
+        if has_attempts {
+            let rows = tx.query_params(
+                "SELECT project_id,state,attempt_id,error_code FROM slice_attempts
+                 WHERE build_id=? AND slice_id=?",
+                [
+                    bsqlite.OwnedVal.text(build.clone()),
+                    bsqlite.OwnedVal.text(decl.id.clone()),
+                ],
+            ) ?? fail .StoreUnavailable
+            if !rows.is_empty() {
+                if ob_text(rows, 0, 0)? != decl.project_id {
+                    fail .StoreUnavailable
+                }
+                state = ob_text(rows, 0, 1)?
+                attempt = ob_opt_text(rows, 0, 2)
+                error_code = ob_opt_text(rows, 0, 3)
+            }
+        }
+        out.push(BuildSlice {
+            worker: worker_id(mission.clone(), decl.id.clone()),
+            slice: decl.id.clone(),
+            mission: mission.clone(),
+            build: build.clone(),
+            project: decl.project_id.clone(),
+            title: decl.title.clone(),
+            slice_state: state,
+            reservation: attempt,
+            reservation_error: error_code,
+            retired: false,
+        })
+    }
+    out
+}
+
+struct BuildObserved {
+    pub attempt: str,
+    pub state: Option<str>,
+    pub error_code: Option<str>,
+    pub intent: Option<str>,
+    pub safe: bool,
+    pub run_error: Option<str>,
+    pub output: Option<str>,
+    pub integrated: bool,
+    pub takeover: Option<str>,
+    pub started_ms: Option<i64>,
+    pub last_activity_ms: Option<i64>,
+    pub approval_pending: bool,
+    pub notice: Option<str>,
+}
+
+struct RetryData {
+    pub attempt_number: i64,
+    pub not_before_ms: i64,
+    pub state: str,
+    pub failure_code: str,
+}
+
+priv fn build_observed(
+    mut tx: bsqlite.Database,
+    slice: BuildSlice,
+) -> Option<BuildObserved> needs { std.sys.Fs } fails { ObservationError } {
+    let has_current = ob_table_exists(mut tx, "lifecycle_current_workers") ?? fail .StoreUnavailable
+    if !has_current { return .None }
+    let rows = tx.query_params(
+        "SELECT attempt_id,project_id FROM lifecycle_current_workers
+         WHERE build_id=? AND slice_id=?",
+        [
+            bsqlite.OwnedVal.text(slice.build.clone()),
+            bsqlite.OwnedVal.text(slice.slice.clone()),
+        ],
+    ) ?? fail .StoreUnavailable
+    if rows.is_empty() { return .None }
+    let attempt = ob_text(rows, 0, 0)?
+    let project = ob_text(rows, 0, 1)?
+    if project != slice.project {
+        fail .StoreUnavailable
+    }
+    let state: Option<str> = .None
+    let error_code: Option<str> = .None
+    let has_workers = ob_table_exists(mut tx, "lifecycle_worker_attempts") ?? fail .StoreUnavailable
+    if has_workers {
+        let wrows = tx.query_params(
+            "SELECT state,error_code FROM lifecycle_worker_attempts
+             WHERE attempt_id=? AND build_id=? AND slice_id=? AND project_id=?",
+            [
+                bsqlite.OwnedVal.text(attempt.clone()),
+                bsqlite.OwnedVal.text(slice.build.clone()),
+                bsqlite.OwnedVal.text(slice.slice.clone()),
+                bsqlite.OwnedVal.text(slice.project.clone()),
+            ],
+        ) ?? fail .StoreUnavailable
+        if !wrows.is_empty() {
+            state = .Some(ob_text(wrows, 0, 0)?)
+            error_code = ob_opt_text(wrows, 0, 1)
+        }
+    }
+    let intent: Option<str> = .None
+    let safe = true
+    if (ob_table_exists(mut tx, "worker_control") ?? fail .StoreUnavailable) {
+        let crows = tx.query_params(
+            "SELECT intent,safe FROM worker_control WHERE attempt_id=?",
+            [bsqlite.OwnedVal.text(attempt.clone())],
+        ) ?? fail .StoreUnavailable
+        if !crows.is_empty() {
+            intent = ob_opt_text(crows, 0, 0)
+            safe = ob_score(crows, 0, 1) != 0
+        }
+    }
+    let run_error: Option<str> = .None
+    let output: Option<str> = .None
+    if ob_table_exists(mut tx, "worker_runs") ?? fail .StoreUnavailable {
+        let rrows = tx.query_params(
+            "SELECT error_code,output FROM worker_runs
+             WHERE attempt_id=? ORDER BY generation DESC LIMIT 1",
+            [bsqlite.OwnedVal.text(attempt.clone())],
+        ) ?? fail .StoreUnavailable
+        if !rrows.is_empty() {
+            run_error = ob_opt_text(rrows, 0, 0)
+            output = ob_opt_text(rrows, 0, 1)
+        }
+    }
+    let integrated = if ob_table_exists(mut tx, "lifecycle_integrations") ?? fail .StoreUnavailable {
+        let irows = tx.query_params(
+            "SELECT 1 FROM lifecycle_integrations WHERE build_id=? AND slice_id=?",
+            [
+                bsqlite.OwnedVal.text(slice.build.clone()),
+                bsqlite.OwnedVal.text(slice.slice.clone()),
+            ],
+        ) ?? fail .StoreUnavailable
+        !irows.is_empty()
+    } else {
+        false
+    }
+    let takeover: Option<str> = if ob_table_exists(mut tx, "work_slice_takeovers") ?? fail .StoreUnavailable {
+        let trows = tx.query_params(
+            "SELECT state FROM work_slice_takeovers WHERE build_id=? AND slice_id=?",
+            [
+                bsqlite.OwnedVal.text(slice.build.clone()),
+                bsqlite.OwnedVal.text(slice.slice.clone()),
+            ],
+        ) ?? fail .StoreUnavailable
+        ob_opt_text(trows, 0, 0)
+    } else {
+        .None
+    }
+    let started_ms: Option<i64> = .None
+    let last_activity_ms: Option<i64> = .None
+    if (ob_table_exists(mut tx, "worker_activity_runs") ?? fail .StoreUnavailable)
+        && (ob_table_exists(mut tx, "worker_runs") ?? fail .StoreUnavailable)
+    {
+        let arows = tx.query_params(
+            "SELECT min(ar.started_ms),max(coalesce(ar.ended_ms,ar.started_ms))
+             FROM worker_activity_runs ar JOIN worker_runs rr USING(operation_id)
+             WHERE rr.attempt_id=?",
+            [bsqlite.OwnedVal.text(attempt.clone())],
+        ) ?? fail .StoreUnavailable
+        if !arows.is_empty() {
+            started_ms = ob_opt_i64(arows, 0, 0)
+            let ended = ob_opt_i64(arows, 0, 1)
+            last_activity_ms = match ended {
+                .Some(value) => .Some(value),
+                .None => started_ms,
+            }
+        }
+    }
+    let approval_pending = if ob_table_exists(mut tx, "worker_action_requests") ?? fail .StoreUnavailable {
+        let pending = false
+        let prows = tx.query_params(
+            "SELECT EXISTS(SELECT 1 FROM worker_action_requests p
+                 WHERE p.attempt_id=?1 AND p.disposition='open' AND p.decision IS NULL)
+               OR EXISTS(SELECT 1 FROM worker_permissions p
+                 WHERE p.attempt_id=?1 AND p.decision IS NULL)",
+            [bsqlite.OwnedVal.text(attempt.clone())],
+        ) ?? fail .StoreUnavailable
+        pending = ob_score(prows, 0, 0) != 0
+        pending
+    } else {
+        false
+    }
+    let notice: Option<str> = if ob_table_exists(mut tx, "worker_leader_notices") ?? fail .StoreUnavailable {
+        let nrows = tx.query_params(
+            "SELECT kind FROM worker_leader_notices
+             WHERE attempt_id=? AND state IN ('queued','dispatching')
+             ORDER BY sequence DESC LIMIT 1",
+            [bsqlite.OwnedVal.text(attempt.clone())],
+        ) ?? fail .StoreUnavailable
+        ob_opt_text(nrows, 0, 0)
+    } else {
+        .None
+    }
+    .Some(BuildObserved {
+        attempt: attempt,
+        state: state,
+        error_code: error_code,
+        intent: intent,
+        safe: safe,
+        run_error: run_error,
+        output: output,
+        integrated: integrated,
+        takeover: takeover,
+        started_ms: started_ms,
+        last_activity_ms: last_activity_ms,
+        approval_pending: approval_pending,
+        notice: notice,
+    })
+}
+
+priv fn worker_retry(
+    mut tx: bsqlite.Database,
+    attempt: str,
+) -> Option<RetryData> needs { std.sys.Fs } fails { ObservationError } {
+    if !(ob_table_exists(mut tx, "dispatch_retries") ?? fail .StoreUnavailable) {
+        return .None
+    }
+    let rows = tx.query_params(
+        "SELECT attempt_number,not_before_ms,state,failure_code
+         FROM dispatch_retries
+         WHERE scope='worker' AND state IN ('scheduled','claimed','parked')
+           AND conversation=? ORDER BY seq DESC LIMIT 1",
+        [bsqlite.OwnedVal.text(attempt)],
+    ) ?? fail .StoreUnavailable
+    if rows.is_empty() { return .None }
+    .Some(RetryData {
+        attempt_number: ob_score(rows, 0, 0),
+        not_before_ms: ob_score(rows, 0, 1),
+        state: ob_opt_text(rows, 0, 2) ?? "scheduled".clone(),
+        failure_code: ob_opt_text(rows, 0, 3) ?? "".clone(),
+    })
+}
+
+priv fn build_state(
+    slice_state: str,
+    reservation: Option<str>,
+    evidence: Option<BuildObserved>,
+    retry_present: bool,
+) -> str {
+    match evidence {
+        .None => {
+            if slice_state == "needs_attention" { return "blocked".clone() }
+            if slice_state == "preparing" { return "preparing".clone() }
+            if slice_state == "prepared" { return "ready".clone() }
+            if reservation is .None { return "queued".clone() }
+            "ready".clone()
+        },
+        .Some(ev) => {
+            match ev.takeover {
+                .Some(value) if value == "active" => return "leader_takeover".clone(),
+                _ => (),
+            }
+            let .Some(raw_state) = ev.state else {
+                return "unknown".clone()
+            }
+            if raw_state == "completed" { return "completed".clone() }
+            if raw_state == "failed" { return "failed".clone() }
+            if raw_state == "interrupted" { return "interrupted".clone() }
+            if raw_state == "cancelled" { return "cancelled".clone() }
+            if raw_state == "needs_attention" { return "blocked".clone() }
+            if raw_state == "waiting_permission" { return "waiting_for_approval".clone() }
+            if ev.approval_pending { return "waiting_for_approval".clone() }
+            match ev.notice {
+                .Some(value) if value == "worker_help_requested" => return "waiting_for_input".clone(),
+                _ => (),
+            }
+            if retry_present { return "retrying".clone() }
+            match ev.intent {
+                .Some(value) if value == "pause" && ev.safe => return "pausing".clone(),
+                _ => (),
+            }
+            if raw_state == "prepared" { return "ready".clone() }
+            if raw_state == "starting" { return "starting".clone() }
+            if raw_state == "running" { return "running".clone() }
+            if raw_state == "pausing" { return "pausing".clone() }
+            if raw_state == "paused" { return "paused".clone() }
+            "unknown".clone()
+        },
+    }
+}
+
+priv fn build_active(state: str) -> bool {
+    !(state == "completed" || state == "failed" || state == "interrupted" || state == "cancelled")
+}
+
+priv fn known_code(code: str) -> str {
+    let known = [
+        "auth_required", "runtime_unavailable", "index_unavailable",
+        "unsupported_configuration", "policy_unsupported", "protocol_error",
+        "runtime_timeout", "runtime_cancelled", "reply_too_large",
+        "reap_unconfirmed", "host_interrupted", "dispatch_uncertain",
+        "fresh_approval_required", "permission_action_uncertain",
+        "invalid_permission", "unproven_pause", "dirty_worktree",
+        "worktree_changed", "stale_state", "store_unavailable",
+        "user_cancelled", "preparation_failed", "project_unavailable",
+        "needs_attention",
+    ]
+    for item in known {
+        if item == code { return item.clone() }
+    }
+    "needs_attention".clone()
+}
+
+priv fn build_diagnostic(ev: BuildObserved) -> Option<str> {
+    match ev.run_error {
+        .Some(value) => .Some(value.clone()),
+        .None => ev.error_code.clone(),
+    }
+}
+
+priv fn build_blocker_json(
+    slice: BuildSlice,
+    evidence: Option<BuildObserved>,
+    state: str,
+) -> str {
+    if state == "waiting_for_approval" {
+        return "{\"code\":\"approval_required\"}".clone()
+    }
+    match evidence {
+        .Some(ev) => {
+            match ev.notice {
+                .Some(notice) => {
+                    let code = if notice == "worker_help_requested" { "help_requested".clone() } else { "worker_blocked".clone() }
+                    return "{\"code\":${ob_jstr(code)}}"
+                },
+                .None => (),
+            }
+            match build_diagnostic(ev) {
+                .Some(code) => return "{\"code\":${ob_jstr(known_code(code))}}",
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    match slice.reservation_error {
+        .Some(code) => "{\"code\":${ob_jstr(known_code(code))}}",
+        .None => "null".clone(),
+    }
+}
+
+priv fn retry_json(retry: Option<RetryData>) -> str {
+    match retry {
+        .Some(r) => "{\"attempt_number\":${r.attempt_number},\"not_before_ms\":${r.not_before_ms},\"state\":${ob_jstr(r.state)},\"failure_code\":${ob_jstr(r.failure_code)}}",
+        .None => "null".clone(),
+    }
+}
+
+priv fn report_summary_json(text: Option<str>) -> str {
+    match text {
+        .Some(value) => "{\"available\":true,\"bytes\":${value.len()}}",
+        .None => "{\"available\":false,\"bytes\":0}".clone(),
+    }
+}
+
+priv fn build_report(
+    mut tx: bsqlite.Database,
+    attempt: str,
+) -> Option<(str, str)> needs { std.sys.Fs } fails { ObservationError } {
+    if (ob_table_exists(mut tx, "toolkit_worker_reports") ?? fail .StoreUnavailable)
+        && (ob_table_exists(mut tx, "worker_runs") ?? fail .StoreUnavailable)
+    {
+        let rows = tx.query_params(
+            "SELECT f.report FROM toolkit_worker_reports f JOIN worker_runs r USING(operation_id)
+             WHERE r.attempt_id=? ORDER BY r.generation DESC LIMIT 1",
+            [bsqlite.OwnedVal.text(attempt.clone())],
+        ) ?? fail .StoreUnavailable
+        if ob_opt_text(rows, 0, 0) is .Some(raw) {
+            match report_text(raw) {
+                .Some(text) => return .Some((text, "report".clone())),
+                .None => (),
+            }
+        }
+    }
+    if ob_table_exists(mut tx, "worker_runs") ?? fail .StoreUnavailable {
+        let rows = tx.query_params(
+            "SELECT output FROM worker_runs WHERE attempt_id=?
+             ORDER BY generation DESC LIMIT 1",
+            [bsqlite.OwnedVal.text(attempt)],
+        ) ?? fail .StoreUnavailable
+        if ob_opt_text(rows, 0, 0) is .Some(text) {
+            if !text.is_empty() {
+                return .Some((text, "partial_output".clone()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn json_field_opt(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { _ => .None }
+}
+
+priv fn report_text(raw: str) -> Option<str> {
+    let root = std.json.Cursor.new(std.bytes.of_str(raw))
+    let root_kind = root.kind() catch { _ => return .None }
+    match root_kind {
+        .Object => {
+            let field = json_field_opt(root, "report")
+            match field {
+                .Some(cursor) => {
+                    let text = try { cursor.as_str()? } catch { _ => return .None }
+                    if text.is_empty() { return .None }
+                    .Some(text)
+                },
+                .None => .None,
+            }
+        },
+        .Str => {
+            let text = try { root.as_str()? } catch { _ => return .None }
+            if text.is_empty() { return .None }
+            .Some(text)
+        },
+        _ => .None,
+    }
+}
+
+priv fn build_progress_json(
+    mut tx: bsqlite.Database,
+    attempt: str,
+) -> str needs { std.sys.Fs } fails { ObservationError } {
+    if !(ob_table_exists(mut tx, "worker_activity_tools") ?? fail .StoreUnavailable)
+        || !(ob_table_exists(mut tx, "worker_activity_runs") ?? fail .StoreUnavailable)
+        || !(ob_table_exists(mut tx, "worker_runs") ?? fail .StoreUnavailable)
+    {
+        return "null".clone()
+    }
+    let rows = tx.query_params(
+        "SELECT t.kind,t.path,t.status FROM worker_activity_tools t
+         JOIN worker_activity_runs ar USING(operation_id)
+         JOIN worker_runs rr USING(operation_id)
+         WHERE rr.attempt_id=? ORDER BY ar.started_ms DESC,t.ordinal DESC LIMIT 1",
+        [bsqlite.OwnedVal.text(attempt)],
+    ) ?? fail .StoreUnavailable
+    if rows.is_empty() { return "null".clone() }
+    let kind = ob_text(rows, 0, 0)?
+    let status = ob_text(rows, 0, 2)?
+    let path = ob_opt_text(rows, 0, 1)
+    let out = "{\"kind\":${ob_jstr(kind)},\"status\":${ob_jstr(status)}"
+    match path {
+        .Some(value) => {
+            if !value.starts_with("/") && value.len() <= 512u64 {
+                out.push(",\"path\":${ob_jstr(value)}")
+            }
+        },
+        .None => (),
+    }
+    out.push("}")
+    out
+}
+
+priv fn parse_selection(raw: str) -> Option<(str, Option<str>)> {
+    let root = std.json.Cursor.new(std.bytes.of_str(raw))
+    let conf = try { root.field("configuration")? } catch { _ => return .None }
+    let agent = try { conf.field("agent_id")?.as_str()? } catch { _ => return .None }
+    let model: Option<str> = .None
+    let model_field = json_field_opt(conf, "model")
+    match model_field {
+        .Some(cursor) => {
+            let model_kind = cursor.kind() catch { _ => return .None }
+            match model_kind {
+                .Str => {
+                    let text = try { cursor.as_str()? } catch { _ => return .None }
+                    model = .Some(text)
+                },
+                _ => (),
+            }
+        },
+        .None => (),
+    }
+    .Some((agent, model))
+}
+
+priv fn build_selection(
+    mut tx: bsqlite.Database,
+    attempt: str,
+) -> Option<(str, Option<str>)> needs { std.sys.Fs } fails { ObservationError } {
+    if !(ob_table_exists(mut tx, "worker_control") ?? fail .StoreUnavailable) {
+        return .None
+    }
+    let rows = tx.query_params(
+        "SELECT coalesce(
+             (SELECT m.selection FROM worker_runs r
+                LEFT JOIN worker_operation_models m USING(operation_id)
+                WHERE r.attempt_id=?1 AND r.dispatch='dispatched'
+                ORDER BY r.generation DESC LIMIT 1),
+             k.selection_json)
+         FROM worker_control k WHERE k.attempt_id=?1",
+        [bsqlite.OwnedVal.text(attempt)],
+    ) ?? fail .StoreUnavailable
+    let .Some(raw) = ob_opt_text(rows, 0, 0) else { return .None }
+    parse_selection(raw)
+}
+
+priv fn provider_json(provider: Option<(str, Option<str>)>) -> str {
+    match provider {
+        .Some(value) => "{\"agent_id\":${ob_jstr(value.0)},\"model\":${ob_jopt(value.1)}}",
+        .None => "null".clone(),
+    }
+}
+
+// --- Explore runs -----------------------------------------------------------
+
+struct ExploreRun {
+    pub id: str,
+    pub preset: str,
+    pub title: str,
+    pub status: str,
+    pub attempt: str,
+    pub attempt_state: Option<str>,
+    pub blocker_text: Option<str>,
+    pub started_ms: i64,
+    pub ended_ms: Option<i64>,
+    pub selection: Option<str>,
+    pub pinned: bool,
+}
+
+priv fn explore_row_to_run(
+    rows: bsqlite.RowSet,
+    index: u64,
+    pinned: bool,
+) -> ExploreRun fails { ObservationError } {
+    let id = ob_text(rows, index, 0)?
+    let preset = ob_text(rows, index, 1)?
+    let title = ob_text(rows, index, 2)?
+    let status = ob_text(rows, index, 3)?
+    let attempt = ob_text(rows, index, 4)?
+    let attempt_state = ob_opt_text(rows, index, 5)
+    let blocker_text = ob_opt_text(rows, index, 6)
+    let started_ms = ob_score(rows, index, 7)
+    let ended_ms = ob_opt_i64(rows, index, 8)
+    let selection = ob_opt_text(rows, index, 9)
+    ExploreRun {
+        id: id,
+        preset: preset,
+        title: title,
+        status: status,
+        attempt: attempt,
+        attempt_state: attempt_state,
+        blocker_text: blocker_text,
+        started_ms: started_ms,
+        ended_ms: ended_ms,
+        selection: selection,
+        pinned: pinned,
+    }
+}
+
+priv fn explore_runs(
+    mut tx: bsqlite.Database,
+    parent_scope: str,
+    parent: str,
+    conversation: str,
+) -> Vec<ExploreRun> needs { std.sys.Fs } fails { ObservationError } {
+    let rows = tx.query_params(
+        "SELECT r.id,r.preset,r.title,r.status,a.current_attempt,x.state,x.blocker,
+                r.started_ms,r.ended_ms,a.selection_json
+         FROM subagent_runs r JOIN subagent_assignments a ON a.child_id=r.id
+         LEFT JOIN subagent_attempts x ON x.attempt_id=a.current_attempt
+         WHERE r.parent_scope=?1 AND (r.parent_id=?2 OR a.parent_conversation=?3)
+         ORDER BY r.started_ms DESC,r.id LIMIT 128",
+        [
+            bsqlite.OwnedVal.text(parent_scope),
+            bsqlite.OwnedVal.text(parent),
+            bsqlite.OwnedVal.text(conversation),
+        ],
+    ) ?? fail .StoreUnavailable
+    let out: Vec<ExploreRun> = []
+    for index in 0..rows.len() {
+        out.push(explore_row_to_run(rows, index, false)?)
+    }
+    out
+}
+
+priv fn explore_run(
+    mut tx: bsqlite.Database,
+    parent_scope: str,
+    parent: str,
+    conversation: str,
+    worker: str,
+) -> Option<ExploreRun> needs { std.sys.Fs } fails { ObservationError } {
+    let rows = tx.query_params(
+        "SELECT r.id,r.preset,r.title,r.status,a.current_attempt,x.state,x.blocker,
+                r.started_ms,r.ended_ms,a.selection_json
+         FROM subagent_runs r JOIN subagent_assignments a ON a.child_id=r.id
+         LEFT JOIN subagent_attempts x ON x.attempt_id=a.current_attempt
+         WHERE r.id=?4 AND r.parent_scope=?1 AND (r.parent_id=?2 OR a.parent_conversation=?3)",
+        [
+            bsqlite.OwnedVal.text(parent_scope),
+            bsqlite.OwnedVal.text(parent),
+            bsqlite.OwnedVal.text(conversation),
+            bsqlite.OwnedVal.text(worker),
+        ],
+    ) ?? fail .StoreUnavailable
+    if rows.is_empty() { return .None }
+    .Some(explore_row_to_run(rows, 0, false)?)
+}
+
+priv fn linked_runs(
+    mut tx: bsqlite.Database,
+    mission: str,
+) -> Vec<ExploreRun> needs { std.sys.Fs } fails { ObservationError } {
+    if !(ob_table_exists(mut tx, "mission_explore_reports") ?? fail .StoreUnavailable) {
+        return []
+    }
+    let rows = tx.query_params(
+        "SELECT r.id,r.preset,r.title,r.status,e.attempt_id,x.state,x.blocker,
+                r.started_ms,r.ended_ms,a.selection_json
+         FROM mission_explore_reports e
+         JOIN subagent_runs r ON r.id=e.worker_id
+         JOIN subagent_assignments a ON a.child_id=r.id
+         JOIN subagent_attempts x ON x.attempt_id=e.attempt_id AND x.child_id=r.id
+              AND x.state='completed'
+         WHERE e.mission_id=?1 AND r.preset='explore'
+         ORDER BY r.started_ms DESC,r.id LIMIT 128",
+        [bsqlite.OwnedVal.text(mission)],
+    ) ?? fail .StoreUnavailable
+    let out: Vec<ExploreRun> = []
+    for index in 0..rows.len() {
+        out.push(explore_row_to_run(rows, index, true)?)
+    }
+    out
+}
+
+priv fn linked_run(
+    mut tx: bsqlite.Database,
+    mission: str,
+    worker: str,
+) -> Option<ExploreRun> needs { std.sys.Fs } fails { ObservationError } {
+    let runs = linked_runs(mut tx, mission.clone())?
+    for run in runs {
+        if run.id == worker {
+            return .Some(run.clone())
+        }
+    }
+    .None
+}
+
+priv fn explore_state(run: ExploreRun) -> str {
+    let .Some(attempt_state) = run.attempt_state else {
+        return match run.status {
+            "running" => "starting".clone(),
+            "completed" => "completed".clone(),
+            "failed" => "failed".clone(),
+            "interrupted" => "interrupted".clone(),
+            _ => "unknown".clone(),
+        }
+    }
+    if attempt_state == "executing" && run.status == "running" { return "running".clone() }
+    if attempt_state == "admitted" { return "starting".clone() }
+    if attempt_state == "completed" { return "completed".clone() }
+    if attempt_state == "pre_offer" { return "interrupted".clone() }
+    if attempt_state == "ambiguous" { return "failed".clone() }
+    if attempt_state == "cancelled" { return "cancelled".clone() }
+    if attempt_state == "executing" { return "interrupted".clone() }
+    "unknown".clone()
+}
+
+priv fn explore_active(state: str) -> bool {
+    !(state == "completed" || state == "failed" || state == "interrupted" || state == "cancelled")
+}
+
+priv fn clip_text(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let end = text.floor_char_boundary(max)
+    text[0..end].clone()
+}
+
+priv fn explore_blocker_json(run: ExploreRun, state: str) -> str {
+    if state == "failed" { return "{\"code\":\"child_failed\"}".clone() }
+    if state == "interrupted" { return "{\"code\":\"child_interrupted\"}".clone() }
+    if state == "cancelled" { return "{\"code\":\"child_cancelled\"}".clone() }
+    match run.blocker_text {
+        .Some(text) => {
+            if text.trim().is_empty() {
+                return "null".clone()
+            }
+            "{\"code\":\"child_blocked\",\"detail\":${ob_jstr(clip_text(text, 1024u64))}}"
+        },
+        .None => "null".clone(),
+    }
+}
+
+priv fn explore_retry(
+    mut tx: bsqlite.Database,
+    child: str,
+) -> Option<RetryData> needs { std.sys.Fs } fails { ObservationError } {
+    if !(ob_table_exists(mut tx, "dispatch_retries") ?? fail .StoreUnavailable) {
+        return .None
+    }
+    let rows = tx.query_params(
+        "SELECT attempt_number,not_before_ms,state,failure_code
+         FROM dispatch_retries
+         WHERE scope='subagent' AND state IN ('scheduled','claimed','parked')
+           AND conversation=? ORDER BY seq DESC LIMIT 1",
+        [bsqlite.OwnedVal.text(child)],
+    ) ?? fail .StoreUnavailable
+    if rows.is_empty() { return .None }
+    .Some(RetryData {
+        attempt_number: ob_score(rows, 0, 0),
+        not_before_ms: ob_score(rows, 0, 1),
+        state: ob_opt_text(rows, 0, 2) ?? "scheduled".clone(),
+        failure_code: ob_opt_text(rows, 0, 3) ?? "".clone(),
+    })
+}
+
+priv fn explore_progress_json(
+    mut tx: bsqlite.Database,
+    run: ExploreRun,
+) -> str needs { std.sys.Fs } fails { ObservationError } {
+    let rows = tx.query_params(
+        "SELECT reply FROM subagent_attempts WHERE attempt_id=?",
+        [bsqlite.OwnedVal.text(run.attempt.clone())],
+    ) ?? fail .StoreUnavailable
+    let .Some(reply) = ob_opt_text(rows, 0, 0) else { return "null".clone() }
+    if reply.trim().is_empty() { return "null".clone() }
+    let truncated = reply.len() > 1024u64
+    let preview = if truncated {
+        let start = reply.len() - 1024u64
+        let safe = start
+        while safe < reply.len() && !reply.is_char_boundary(safe) {
+            safe += 1u64
+        }
+        reply[safe..].clone()
+    } else {
+        reply
+    }
+    "{\"preview\":${ob_jstr(preview)},\"truncated\":${ob_jbool(truncated)}}"
+}
+
+priv fn explore_report_for(
+    mut tx: bsqlite.Database,
+    child: str,
+    attempt: str,
+) -> Option<(str, str)> needs { std.sys.Fs } fails { ObservationError } {
+    let has_final = ob_table_exists(mut tx, "subagent_attempts") ?? fail .StoreUnavailable
+    if has_final {
+        if true {
+            let rows = tx.query_params(
+                "SELECT final_report FROM subagent_attempts
+                 WHERE attempt_id=? AND child_id=?",
+                [
+                    bsqlite.OwnedVal.text(attempt.clone()),
+                    bsqlite.OwnedVal.text(child.clone()),
+                ],
+            ) ?? fail .StoreUnavailable
+            if ob_opt_text(rows, 0, 0) is .Some(text) {
+                if !text.is_empty() {
+                    return .Some((text, "report".clone()))
+                }
+            }
+        }
+    }
+    let rows = tx.query_params(
+        "SELECT reply FROM subagent_attempts WHERE attempt_id=? AND child_id=?",
+        [
+            bsqlite.OwnedVal.text(attempt),
+            bsqlite.OwnedVal.text(child),
+        ],
+    ) ?? fail .StoreUnavailable
+    if ob_opt_text(rows, 0, 0) is .Some(reply) {
+        if !reply.is_empty() {
+            return .Some((reply, "partial".clone()))
+        }
+    }
+    .None
+}
+
+// --- List -------------------------------------------------------------------
+
+struct ListEntry {
+    pub bucket: u32,
+    pub activity: i64,
+    pub id: str,
+    pub kind: str,
+    pub title: str,
+    pub state: str,
+    pub mission_id: Option<str>,
+    pub slice_id: Option<str>,
+    pub attempt_id: Option<str>,
+    pub started_ms: Option<i64>,
+    pub last_activity_ms: Option<i64>,
+    pub active: bool,
+}
+
+priv fn entry_order(left: ListEntry, right: ListEntry) -> Ordering {
+    if left.bucket < right.bucket { return .Less }
+    if left.bucket > right.bucket { return .Greater }
+    if left.activity < right.activity { return .Less }
+    if left.activity > right.activity { return .Greater }
+    if left.id < right.id { return .Less }
+    if left.id > right.id { return .Greater }
+    .Equal
+}
+
+priv fn new_entry(
+    id: str,
+    kind: str,
+    title: str,
+    state: str,
+    mission_id: Option<str>,
+    slice_id: Option<str>,
+    attempt_id: Option<str>,
+    started_ms: Option<i64>,
+    last_activity_ms: Option<i64>,
+) -> ListEntry {
+    let active = build_active(state.clone())
+    let bucket: u32 = if active { 0u32 } else { 1u32 }
+    let observed = match last_activity_ms {
+        .Some(value) => value,
+        .None => match started_ms {
+            .Some(value) => value,
+            .None => 0i64,
+        },
+    }
+    ListEntry {
+        bucket: bucket,
+        activity: -observed,
+        id: id.clone(),
+        kind: kind.clone(),
+        title: title.clone(),
+        state: state.clone(),
+        mission_id: mission_id.clone(),
+        slice_id: slice_id.clone(),
+        attempt_id: attempt_id.clone(),
+        started_ms: started_ms,
+        last_activity_ms: last_activity_ms,
+        active: active,
+    }
+}
+
+priv fn list_entry_json(entry: ListEntry) -> str {
+    "{\"worker_id\":${ob_jstr(entry.id)},\"kind\":${ob_jstr(entry.kind)},\"title\":${ob_jstr(entry.title)},\"state\":${ob_jstr(entry.state)},\"mission_id\":${ob_jopt(entry.mission_id)},\"slice_id\":${ob_jopt(entry.slice_id)},\"attempt_id\":${ob_jopt(entry.attempt_id)},\"started_ms\":${ob_ji64_opt(entry.started_ms)},\"last_activity_ms\":${ob_ji64_opt(entry.last_activity_ms)},\"active\":${ob_jbool(entry.active)}}"
+}
+
+priv fn collect_build_entries(
+    mut tx: bsqlite.Database,
+    viewer: Viewer,
+) -> Vec<ListEntry> needs { std.sys.Fs } fails { ObservationError } {
+    let out: Vec<ListEntry> = []
+    if !viewer_all(viewer.clone()) {
+        return out
+    }
+    let slices = build_slices_for_missions(mut tx, viewer.missions.clone())?
+    for slice in slices {
+        if slice.retired { continue }
+        let evidence = build_observed(mut tx, slice.clone())?
+        let attempt: Option<str> = match evidence {
+            .Some(ev) => .Some(ev.attempt.clone()),
+            .None => slice.reservation.clone(),
+        }
+        let retry: Option<RetryData> = match attempt.clone() {
+            .Some(value) => worker_retry(mut tx, value)?,
+            .None => .None,
+        }
+        let state = build_state(
+            slice.slice_state.clone(),
+            slice.reservation.clone(),
+            evidence.clone(),
+            retry is .Some(_),
+        )
+        let started: Option<i64> = match evidence.clone() {
+            .Some(ev) => ev.started_ms,
+            .None => .None,
+        }
+        let last: Option<i64> = match evidence {
+            .Some(ev) => ev.last_activity_ms,
+            .None => .None,
+        }
+        out.push(new_entry(
+            slice.worker.clone(),
+            "build".clone(),
+            slice.title.clone(),
+            state,
+            .Some(slice.mission.clone()),
+            .Some(slice.slice.clone()),
+            attempt,
+            started,
+            last,
+        ))
+    }
+    out
+}
+
+priv fn collect_explore_entries(
+    mut tx: bsqlite.Database,
+    viewer: Viewer,
+) -> Vec<ListEntry> needs { std.sys.Fs } fails { ObservationError } {
+    let out: Vec<ListEntry> = []
+    let linked = match viewer_mission(viewer.clone()) {
+        .Some(mission_id) => linked_runs(mut tx, mission_id)?,
+        .None => [],
+    }
+    let linked_ids: Set<str> = Set.new()
+    for run in linked {
+        let _ = linked_ids.insert(run.id.clone())
+    }
+    let runs: Vec<ExploreRun> = []
+    let linked = match viewer_mission(viewer.clone()) {
+        .Some(mission_id) => linked_runs(mut tx, mission_id)?,
+        .None => [],
+    }
+    for run in linked {
+        runs.push(run.clone())
+    }
+    if viewer.conversation is .Some(conversation) {
+        let own = explore_runs(
+            mut tx,
+            viewer.parent_scope.clone(),
+            viewer.parent.clone(),
+            conversation.clone(),
+        )?
+        for item in own {
+            if !linked_ids.contains(item.id.clone()) {
+                runs.push(item.clone())
+            }
+        }
+    }
+    for run in runs {
+        let observed = explore_state(run.clone())
+        let retry: Option<RetryData> = if run.pinned {
+            .None
+        } else {
+            explore_retry(mut tx, run.id.clone())?
+        }
+        let state = if explore_active(observed.clone()) && retry is .Some(_) {
+            "retrying".clone()
+        } else {
+            observed
+        }
+        let mission: Option<str> = if run.pinned { viewer_mission(viewer.clone()) } else { .None }
+        out.push(new_entry(
+            run.id.clone(),
+            run.preset.clone(),
+            run.title.clone(),
+            state,
+            mission,
+            .None,
+            .Some(run.attempt.clone()),
+            .Some(run.started_ms),
+            run.ended_ms,
+        ))
+    }
+    out
+}
+
+priv fn worker_list(
+    mut tx: bsqlite.Database,
+    viewer: Viewer,
+    bind: str,
+    args: WorkerArgs,
+) -> str needs { std.sys.Fs } fails { ObservationError } {
+    let resume_bucket: u32 = 0
+    let resume_activity: i64 = 0
+    let resume_worker = "".clone()
+    let has_resume = false
+    if args.cursor is .Some(raw) {
+        let .Some(resume) = resume_list(bind.clone(), raw) else {
+            return "{\"error\":\"stale_cursor\"}"
+        }
+        resume_bucket = resume.bucket
+        resume_activity = resume.activity
+        resume_worker = resume.worker
+        has_resume = true
+    }
+    let entries: Vec<ListEntry> = []
+    for item in collect_build_entries(mut tx, viewer.clone())? {
+        entries.push(item.clone())
+    }
+    for item in collect_explore_entries(mut tx, viewer.clone())? {
+        entries.push(item.clone())
+    }
+    entries.sort_by { left, right => entry_order(left, right) }
+    let page: Vec<ListEntry> = []
+    let more = false
+    for entry in entries {
+        if has_resume {
+            let ahead = entry.bucket > resume_bucket
+                || (entry.bucket == resume_bucket && entry.activity > resume_activity)
+                || (entry.bucket == resume_bucket && entry.activity == resume_activity && entry.id > resume_worker)
+            if !ahead { continue }
+        }
+        if page.len() == OB_LIST_PAGE {
+            more = true
+            break
+        }
+        page.push(entry.clone())
+    }
+    let next: Option<str> = .None
+    if more && page.len() > 0 {
+        let .Some(last) = page.get_cloned(page.len() - 1u64) else { return "{\"error\":\"reply_too_large\"}" }
+        next = .Some(list_cursor(bind.clone(), last.bucket, last.activity, last.id.clone()))
+    }
+    let out = "{\"workers\":["
+    for index in 0..page.len() {
+        if index > 0 { out.push(",") }
+        let .Some(item) = page.get_cloned(index) else { continue }
+        out.push(list_entry_json(item))
+    }
+    out.push("],\"next_cursor\":${ob_jopt(next)}}")
+    out
+}
+
+// --- Status -----------------------------------------------------------------
+
+enum Source {
+    Build(BuildSlice),
+    Explore(ExploreRun),
+}
+
+priv fn resolve_source(
+    mut tx: bsqlite.Database,
+    viewer: Viewer,
+    selector: str,
+) -> Option<Source> needs { std.sys.Fs } fails { ObservationError } {
+    if selector.is_empty() { return .None }
+    let build: Option<BuildSlice> = .None
+    if viewer_all(viewer.clone()) {
+        let slices = build_slices_for_missions(mut tx, viewer.missions.clone())?
+        for slice in slices {
+            if slice.worker == selector && !slice.retired {
+                build = .Some(slice.clone())
+                break
+            }
+        }
+    }
+    if build is .Some(_) {
+        let .Some(found) = build else { return .None }
+        return .Some(.Build(found))
+    }
+    let linked: Option<ExploreRun> = match viewer_mission(viewer.clone()) {
+        .Some(mission_id) => linked_run(mut tx, mission_id, selector.clone())?,
+        .None => .None,
+    }
+    match linked {
+        .Some(run) => return .Some(.Explore(run)),
+        .None => (),
+    }
+    if viewer.conversation is .Some(conversation) {
+        let own = explore_run(
+            mut tx,
+            viewer.parent_scope.clone(),
+            viewer.parent.clone(),
+            conversation.clone(),
+            selector,
+        )?
+        match own {
+            .Some(run) => return .Some(.Explore(run)),
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+priv fn build_current_attempt(
+    mut tx: bsqlite.Database,
+    slice: BuildSlice,
+) -> Option<str> needs { std.sys.Fs } fails { ObservationError } {
+    if ob_table_exists(mut tx, "lifecycle_current_workers") ?? fail .StoreUnavailable {
+        let rows = tx.query_params(
+            "SELECT attempt_id FROM lifecycle_current_workers
+             WHERE build_id=? AND slice_id=?",
+            [
+                bsqlite.OwnedVal.text(slice.build.clone()),
+                bsqlite.OwnedVal.text(slice.slice.clone()),
+            ],
+        ) ?? fail .StoreUnavailable
+        if ob_opt_text(rows, 0, 0) is .Some(attempt) {
+            return .Some(attempt)
+        }
+    }
+    slice.reservation.clone()
+}
+
+priv fn build_owns_attempt(
+    mut tx: bsqlite.Database,
+    slice: BuildSlice,
+    attempt: str,
+) -> bool needs { std.sys.Fs } fails { ObservationError } {
+    let found = false
+    if ob_table_exists(mut tx, "lifecycle_worker_attempts") ?? fail .StoreUnavailable {
+        let rows = tx.query_params(
+            "SELECT 1 FROM lifecycle_worker_attempts
+             WHERE attempt_id=?1 AND build_id=?2 AND slice_id=?3",
+            [
+                bsqlite.OwnedVal.text(attempt.clone()),
+                bsqlite.OwnedVal.text(slice.build.clone()),
+                bsqlite.OwnedVal.text(slice.slice.clone()),
+            ],
+        ) ?? fail .StoreUnavailable
+        if !rows.is_empty() { found = true }
+    }
+    if !found && (ob_table_exists(mut tx, "slice_attempts") ?? fail .StoreUnavailable) {
+        let rows = tx.query_params(
+            "SELECT 1 FROM slice_attempts
+             WHERE attempt_id=?1 AND build_id=?2 AND slice_id=?3",
+            [
+                bsqlite.OwnedVal.text(attempt),
+                bsqlite.OwnedVal.text(slice.build.clone()),
+                bsqlite.OwnedVal.text(slice.slice.clone()),
+            ],
+        ) ?? fail .StoreUnavailable
+        if !rows.is_empty() { found = true }
+    }
+    found
+}
+
+priv fn child_owns_attempt(
+    mut tx: bsqlite.Database,
+    child: str,
+    attempt: str,
+) -> bool needs { std.sys.Fs } fails { ObservationError } {
+    if !(ob_table_exists(mut tx, "subagent_attempts") ?? fail .StoreUnavailable) {
+        return false
+    }
+    let rows = tx.query_params(
+        "SELECT 1 FROM subagent_attempts WHERE attempt_id=? AND child_id=?",
+        [
+            bsqlite.OwnedVal.text(attempt),
+            bsqlite.OwnedVal.text(child),
+        ],
+    ) ?? fail .StoreUnavailable
+    !rows.is_empty()
+}
+
+priv fn build_status_json(
+    mut tx: bsqlite.Database,
+    slice: BuildSlice,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { ObservationError } {
+    let evidence = build_observed(mut tx, slice.clone())?
+    let attempt: Option<str> = match evidence {
+        .Some(ev) => .Some(ev.attempt.clone()),
+        .None => slice.reservation.clone(),
+    }
+    let retry: Option<RetryData> = match attempt.clone() {
+        .Some(value) => worker_retry(mut tx, value)?,
+        .None => .None,
+    }
+    let state = build_state(
+        slice.slice_state.clone(),
+        slice.reservation.clone(),
+        evidence.clone(),
+        retry is .Some(_),
+    )
+    let provider: Option<(str, Option<str>)> = match attempt.clone() {
+        .Some(value) => build_selection(mut tx, value)?,
+        .None => .None,
+    }
+    let progress = match attempt.clone() {
+        .Some(value) => build_progress_json(mut tx, value)?,
+        .None => "null".clone(),
+    }
+    let text: Option<str> = match attempt.clone() {
+        .Some(value) => match build_report(mut tx, value)? {
+            .Some(pair) => .Some(pair.0),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let started: Option<i64> = match evidence.clone() {
+        .Some(ev) => ev.started_ms,
+        .None => .None,
+    }
+    let last: Option<i64> = match evidence.clone() {
+        .Some(ev) => ev.last_activity_ms,
+        .None => .None,
+    }
+    let blocker = build_blocker_json(slice.clone(), evidence.clone(), state.clone())
+    let integration = match evidence.clone() {
+        .Some(ev) => {
+            if ev.integrated { "\"integrated\"".clone() } else { "\"pending\"".clone() }
+        },
+        .None => "null".clone(),
+    }
+    let takeover = match evidence {
+        .Some(ev) => match ev.takeover {
+            .Some(value) => "{\"owner\":\"leader\",\"state\":${ob_jstr(value)}}",
+            .None => "null".clone(),
+        },
+        .None => "null".clone(),
+    }
+    "{\"worker_id\":${ob_jstr(slice.worker)},\"kind\":\"build\",\"title\":${ob_jstr(slice.title)},\"state\":${ob_jstr(state)},\"active\":${ob_jbool(build_active(state))},\"mission_id\":${ob_jstr(slice.mission)},\"slice_id\":${ob_jstr(slice.slice)},\"project_id\":${ob_jstr(slice.project)},\"attempt_id\":${ob_jopt(attempt)},\"provider\":${provider_json(provider)},\"started_ms\":${ob_ji64_opt(started)},\"last_activity_ms\":${ob_ji64_opt(last)},\"observed_at_ms\":${ob_now_ms()},\"progress\":${progress},\"blocker\":${blocker},\"retry\":${retry_json(retry)},\"integration\":${integration},\"takeover\":${takeover},\"report\":${report_summary_json(text)}}"
+}
+
+priv fn explore_status_json(
+    mut tx: bsqlite.Database,
+    viewer: Viewer,
+    run: ExploreRun,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { ObservationError } {
+    let retry: Option<RetryData> = if run.pinned {
+        .None
+    } else {
+        explore_retry(mut tx, run.id.clone())?
+    }
+    let observed = explore_state(run.clone())
+    let state = if explore_active(observed.clone()) && retry is .Some(_) {
+        "retrying".clone()
+    } else {
+        observed
+    }
+    let mission: Option<str> = if run.pinned { viewer_mission(viewer.clone()) } else { .None }
+    let progress = explore_progress_json(mut tx, run.clone())?
+    let text: Option<str> = match explore_report_for(mut tx, run.id.clone(), run.attempt.clone())? {
+        .Some(pair) => .Some(pair.0),
+        .None => .None,
+    }
+    let provider = match run.selection {
+        .Some(raw) => provider_json(parse_selection(raw)),
+        .None => "null".clone(),
+    }
+    let blocker = explore_blocker_json(run.clone(), state.clone())
+    "{\"worker_id\":${ob_jstr(run.id)},\"kind\":${ob_jstr(run.preset)},\"title\":${ob_jstr(run.title)},\"state\":${ob_jstr(state)},\"active\":${ob_jbool(explore_active(state))},\"mission_id\":${ob_jopt(mission)},\"slice_id\":null,\"project_id\":null,\"attempt_id\":${ob_jstr(run.attempt)},\"provider\":${provider},\"started_ms\":${run.started_ms},\"last_activity_ms\":${ob_ji64_opt(run.ended_ms)},\"observed_at_ms\":${ob_now_ms()},\"progress\":${progress},\"blocker\":${blocker},\"retry\":${retry_json(retry)},\"integration\":null,\"takeover\":null,\"report\":${report_summary_json(text)}}"
+}
+
+priv fn worker_status(
+    mut tx: bsqlite.Database,
+    viewer: Viewer,
+    args: WorkerArgs,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { ObservationError } {
+    let .Some(selector) = args.worker_id else { return "{\"error\":\"invalid_selector\"}" }
+    let source = match resolve_source(mut tx, viewer.clone(), selector)? {
+        .Some(value) => value,
+        .None => return "{\"error\":\"denied\"}",
+    }
+    match source {
+        .Build(slice) => build_status_json(mut tx, slice.clone())?,
+        .Explore(run) => explore_status_json(mut tx, viewer.clone(), run.clone())?,
+    }
+}
+
+// --- Read -------------------------------------------------------------------
+
+priv fn worker_read(
+    mut tx: bsqlite.Database,
+    viewer: Viewer,
+    bind: str,
+    args: WorkerArgs,
+) -> str needs { std.sys.Fs } fails { ObservationError } {
+    let .Some(selector) = args.worker_id else { return "{\"error\":\"invalid_selector\"}" }
+    let resume_attempt: Option<str> = .None
+    let resume_offset: u64 = 0
+    let resume_digest = "".clone()
+    let has_resume = false
+    if args.cursor is .Some(raw) {
+        let .Some(resume) = resume_read(bind.clone(), raw) else {
+            return "{\"error\":\"stale_cursor\"}"
+        }
+        if resume.worker != selector {
+            return "{\"error\":\"stale_cursor\"}"
+        }
+        match args.attempt_id {
+            .Some(value) => {
+                if resume.attempt != value { return "{\"error\":\"stale_cursor\"}" }
+            },
+            .None => (),
+        }
+        resume_attempt = .Some(resume.attempt)
+        resume_offset = resume.offset
+        resume_digest = resume.digest
+        has_resume = true
+    }
+    let source = match resolve_source(mut tx, viewer.clone(), selector)? {
+        .Some(value) => value,
+        .None => return "{\"error\":\"denied\"}",
+    }
+    let worker = "".clone()
+    let attempt = "".clone()
+    let report: Option<(str, str)> = .None
+    let diagnostic = "null".clone()
+    match source {
+        .Build(slice) => {
+            worker = slice.worker.clone()
+            let requested: Option<str> = match resume_attempt {
+                .Some(value) => .Some(value),
+                .None => args.attempt_id,
+            }
+            let found: Option<str> = match requested {
+                .Some(value) => .Some(value.clone()),
+                .None => build_current_attempt(mut tx, slice.clone())?,
+            }
+            let .Some(chosen) = found else {
+                return "{\"error\":\"no_attempt\"}"
+            }
+            if !build_owns_attempt(mut tx, slice.clone(), chosen.clone())? {
+                return "{\"error\":\"stale_cursor\"}"
+            }
+            attempt = chosen.clone()
+            report = build_report(mut tx, chosen.clone())?
+            match report {
+                .Some(pair) => {
+                    if pair.1 == "partial_output" {
+                        match build_observed(mut tx, slice.clone())? {
+                            .Some(ev) => {
+                                if ev.attempt == chosen {
+                                    match build_diagnostic(ev) {
+                                        .Some(code) => diagnostic = "{\"code\":${ob_jstr(known_code(code))}}",
+                                        .None => (),
+                                    }
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                },
+                .None => (),
+            }
+        },
+        .Explore(run) => {
+            worker = run.id.clone()
+            let chosen = if run.pinned {
+                if has_resume && resume_attempt != .Some(run.attempt.clone()) {
+                    return "{\"error\":\"stale_cursor\"}"
+                }
+                run.attempt.clone()
+            } else {
+                match resume_attempt {
+                    .Some(value) => value,
+                    .None => match args.attempt_id {
+                        .Some(value) => value,
+                        .None => run.attempt.clone(),
+                    },
+                }
+            }
+            if !child_owns_attempt(mut tx, run.id.clone(), chosen.clone())? {
+                return "{\"error\":\"stale_cursor\"}"
+            }
+            attempt = chosen.clone()
+            report = explore_report_for(mut tx, run.id.clone(), chosen)?
+        },
+    }
+    let .Some(pair) = report else {
+        return "{\"worker_id\":${ob_jstr(worker)},\"attempt_id\":${ob_jstr(attempt)},\"source\":null,\"text\":\"\",\"truncated\":false,\"next_cursor\":null}"
+    }
+    let text = pair.0
+    let label = pair.1
+    let fingerprint = digest(text.clone())
+    if has_resume && resume_digest != fingerprint {
+        return "{\"error\":\"stale_cursor\"}"
+    }
+    let start = resume_offset
+    let end = page_end(text.clone(), start, OB_PAGE_TARGET) ?? return "{\"error\":\"stale_cursor\"}"
+    loop {
+        if end < start {
+            return "{\"error\":\"stale_cursor\"}"
+        }
+        let more = end < text.len()
+        let next: Option<str> = .None
+        if more {
+            next = .Some(read_cursor(
+                bind.clone(),
+                worker.clone(),
+                attempt.clone(),
+                end,
+                fingerprint.clone(),
+            ))
+        }
+        let slice_text = text[start..end].clone()
+        let value = "{\"worker_id\":${ob_jstr(worker)},\"attempt_id\":${ob_jstr(attempt)},\"source\":${ob_jstr(label)},\"diagnostic\":${diagnostic},\"text\":${ob_jstr(slice_text)},\"truncated\":${ob_jbool(more)},\"next_cursor\":${ob_jopt(next)}}"
+        if value.len() <= OB_RESULT_LIMIT || end <= start + 1u64 {
+            return value
+        }
+        end = shrink(text.clone(), start, end)
+    }
+    "{\"error\":\"stale_cursor\"}".clone()
+}

@@ -1,0 +1,40 @@
+namespace host_blood.toolkits.subagents
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ChildSpec {
+    pub preset: str,
+    pub task: str,
+    pub projects: Option<Vec<str>> = .None,
+    pub paths: Option<Vec<str>> = .None,
+    pub title: Option<str> = .None,
+    pub handoff: Option<str> = .None,
+    pub provider: Option<str> = .None,
+    pub model: Option<str> = .None,
+    pub background: bool = false,
+}
+
+/// Supplied by the Host after resolving the live parent turn.
+pub struct Parent {
+    pub scope: host_blood.toolkits.codemode.OverflowScope,
+    pub conversation_id: str,
+    pub turn_id: str,
+    pub ordinal: Option<u64>,
+}
+
+pub struct Assignment {
+    pub parent: Parent,
+    pub spec: ChildSpec,
+    pub selection: host_blood.agents.Selection,
+    pub parent_stamp: str,
+    pub policy_stamp: str,
+    pub assignment_stamp: str,
+    pub arguments_json: str,
+    pub mounts_json: str,
+    pub started_ms: u64,
+}
+
+pub enum Admission {
+    Fresh { child_id: str, attempt_id: str },
+    Replay { result_json: str },
+}
