@@ -179,7 +179,9 @@ Scope follow-ups to the exact remaining operation, role, or failure case.
     For Bash, verify descriptor-pinned Worktree admission, link preflight,
     and the sanitized read-only Git view. Capture append failure retains
     the process status and saved prefix, marks the receipt truncated, and
-    reports filter failure. Exercise stdout read failure separately.
+    reports filter failure. Focused stdout read fault tests verify
+    interrupted capture and filter receipts, retained prefixed output,
+    and replay of the original saved spool after a filter error.
     The writer holds one descriptor and an exclusive spool lease from
     reservation through settlement. Focused tests cover recovery between
     chunks, recovery after close, eviction under contention, and retry

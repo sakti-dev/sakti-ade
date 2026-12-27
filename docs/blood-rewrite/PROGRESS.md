@@ -8,6 +8,15 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- Bash stdout read faults after a captured prefix now have focused
+  coverage for both saved commands and filters. The receipt reports
+  interruption and truncation with no exit code. The saved command
+  retains the prefix and a filter fault leaves its original spool
+  readable. The package check, all 15 capture/spool tests, library build
+  and the fake ACP `plan_to_delivery.py --toolkits` Iroh regression passed.
+  The read fault is injected in the focused tests. Rust's separate
+  cleanup-unproven result remains open.
+
 - Specify Code Mode discovery returns the Rust `specify.propose` prompt
   and nested argument schema under the active grant. Focused tests verify
   the complete schema and prompt, search, and omission outside the grant.

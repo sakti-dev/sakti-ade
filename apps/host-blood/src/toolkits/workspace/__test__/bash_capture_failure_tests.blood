@@ -99,6 +99,39 @@ priv fn bcf_run(
     }
 }
 
+priv fn bcf_run_read_fault(
+    root: str,
+    state: str,
+    path: str,
+    command: str,
+    timeout_ms: Option<u64>,
+    ordinal: u64,
+    after_chunks: u64,
+    cancel_after: u64,
+) -> (host_blood.toolkits.codemode.BashOutputOwner, str, Receipt) needs {
+    std.sys.Host, std.os.Libc,
+} fails { BashError } {
+    let cell = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move cell)
+    let scope = host_blood.toolkits.codemode.RunScope { mission_id: "mission", attempt_id: "attempt" }
+    provide {
+        host_blood.toolkits.codemode.BashOutputStore.Sqlite(path, state.clone()),
+        BcfAccess(root.clone()),
+        BcfCancelAfter(cell, cancel_after),
+    } {
+        let mount = Access.mount(scope, "project") catch { error => fail lab_error(error) }
+        let auth = authorize(scope, "project", mount, Request {
+            command: command.clone(), cwd: .None, timeout_ms: timeout_ms,
+        }, false) catch { error => fail error }
+        let owner = bcf_owner(root.clone(), auth.root_identity.clone(), ordinal)
+        let (id, receipt) = launch_saved_bash_after_stdout_read_failure(auth, SavedBashCall {
+            scope: .Worker, conversation_id: "mission", turn_id: "attempt",
+            script_id: "script", ordinal: ordinal,
+        }, after_chunks) catch { error => fail error }
+        (owner, id, receipt)
+    }
+}
+
 test "saved Bash capture failure keeps the prefix and original exit without hiding the process outcome" {
     provide { std.sys.Host, std.os.Libc } {
         let temp = std.test.TempDir.with_prefix("sakti-bcf-append")?
@@ -193,5 +226,91 @@ test "saved Bash nonzero exit, timeout and cancellation remain distinct from bro
             host_blood.toolkits.codemode.BashOutputStore.read(owner3, id3)?
         }
         assert saved3.len() <= 6u64
+    }
+}
+
+test "saved Bash stdout read failure keeps the captured prefix and interrupts settlement" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("sakti-bcf-read")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let state = std.path.join(temp.path(), "host")
+        let root = std.path.join(temp.path(), "worktree")
+        let path = std.path.join(state.clone(), "host.sqlite3")
+        std.sys.Fs.create_dir_mode(state.clone(), 0o700)?
+        bcf_prepare(root.clone(), path.clone())?
+        let (owner, id, receipt) = bcf_run_read_fault(
+            root.clone(), state.clone(), path.clone(),
+            "sleep 0.2; printf 'PREFIX'; sleep 5; printf 'TAIL'; exit 7",
+            .Some(5_000u64), 1u64, 1u64, 1_000u64,
+        )?
+        assert receipt.status is .Interrupted
+        assert receipt.exit_code is .None
+        assert receipt.capture_failed
+        assert receipt.truncated
+        assert receipt.output == "PREFIX"
+        let saved = provide { host_blood.toolkits.codemode.BashOutputStore.Sqlite(path.clone(), state.clone()) } {
+            host_blood.toolkits.codemode.BashOutputStore.read(owner.clone(), id.clone())?
+        }
+        assert std.text.from_utf8(saved)? == "PREFIX"
+        let described = provide { host_blood.toolkits.codemode.BashOutputStore.Sqlite(path.clone(), state.clone()) } {
+            host_blood.toolkits.codemode.BashOutputStore.describe(
+                SavedBashCall {
+                    scope: .Worker, conversation_id: "mission", turn_id: "attempt",
+                    script_id: "script", ordinal: 1u64,
+                },
+                Mount { project_id: "project", worktree_root: root, can_write: true },
+                id,
+            )?
+        }
+        assert described.status == "interrupted"
+        assert described.exit_code is .None
+        assert described.truncated
+    }
+}
+
+test "saved Bash stdout read failure interrupts the filter and marks the reply truncated" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("sakti-bcf-filter-read")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let state = std.path.join(temp.path(), "host")
+        let root = std.path.join(temp.path(), "worktree")
+        let path = std.path.join(state.clone(), "host.sqlite3")
+        std.sys.Fs.create_dir_mode(state.clone(), 0o700)?
+        bcf_prepare(root.clone(), path.clone())?
+        let (owner, id, original) = bcf_run(
+            root.clone(), state.clone(), path.clone(), "printf 'SAVED'; exit 0",
+            .Some(5_000u64), 1u64, 1_000u64,
+        )?
+        assert original.status is .Completed
+        assert original.exit_code is .Some(0)
+        assert !original.capture_failed
+
+        let cell = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move cell)
+        let scope = host_blood.toolkits.codemode.RunScope { mission_id: "mission", attempt_id: "attempt" }
+        provide {
+            host_blood.toolkits.codemode.BashOutputStore.Sqlite(path.clone(), state.clone()),
+            BcfAccess(root.clone()),
+            BcfCancelAfter(cell, 1_000u64),
+        } {
+            let mount = Access.mount(scope, "project") catch { error => fail lab_error(error) }
+            let auth = authorize(scope, "project", mount, Request {
+                command: "sleep 0.2; printf 'FILTER'; sleep 5; cat",
+                cwd: .None, timeout_ms: .Some(5_000u64),
+            }, true) catch { error => fail error }
+            let filtered = filter_saved_bash_after_stdout_read_failure(auth, SavedBashCall {
+                scope: .Worker, conversation_id: "mission", turn_id: "attempt",
+                script_id: "filter", ordinal: 1u64,
+            }, id.clone(), 1u64) catch { error => fail error }
+            assert filtered.status is .Interrupted
+            assert filtered.exit_code is .None
+            assert filtered.capture_failed
+            assert filtered.truncated
+            assert filtered.output == "FILTER"
+        }
+        let saved = provide { host_blood.toolkits.codemode.BashOutputStore.Sqlite(path.clone(), state.clone()) } {
+            host_blood.toolkits.codemode.BashOutputStore.read(owner.clone(), id.clone())?
+        }
+        assert std.text.from_utf8(saved)? == "SAVED"
     }
 }

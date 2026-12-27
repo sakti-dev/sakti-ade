@@ -247,7 +247,7 @@ pub layer Bash.Host: Bash needs {
     std.os.Libc,
 } {
     fn launch(authorization: Authorization) -> Receipt fails { BashError } {
-        provide { BashCapture.PreviewOnly } { lab_launch(authorization, .None)? }
+        provide { BashOutputRead.Child, BashCapture.PreviewOnly } { lab_launch(authorization, .None)? }
     }
 }
 
@@ -271,6 +271,36 @@ priv layer BashCapture.Saved(
 } {
     fn append(bytes: [u8]) -> () fails { BashError } {
         host_blood.toolkits.codemode.BashOutputWriter.append(writer, bytes) catch { _ => fail .Unavailable }
+    }
+}
+
+/// Narrow seam over the child stdout read used by the capture loop. Production
+/// delegates directly to the same child read and timeout; focused tests inject
+/// a reader failure after a captured prefix.
+priv service BashOutputRead {
+    fn stdout(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, wait_ns: u64) -> u64 fails { std.sys.IoError }
+}
+
+priv layer BashOutputRead.Child: BashOutputRead {
+    fn stdout(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, wait_ns: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.IoChild.read_stdout_within(mut child, mut into, wait_ns)?
+    }
+}
+
+priv layer BashOutputRead.FailAfterChunk(
+    reads: view std.sync.Shared<std.sync.Mutex<u64>>,
+    after: u64,
+): BashOutputRead needs { BashOutputRead } {
+    fn stdout(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, wait_ns: u64) -> u64 fails { std.sys.IoError } {
+        let seen = std.sync.Shared.with_mutex(reads) { state => state }
+        if seen >= after {
+            fail std.sys.io(.BrokenPipe, "injected stdout read failure")
+        }
+        let count = BashOutputRead.stdout(mut child, mut into, wait_ns)?
+        if count > 0u64 {
+            std.sync.Shared.with_mutex(reads) { mut state => state = state + 1u64 }
+        }
+        count
     }
 }
 
@@ -299,6 +329,14 @@ pub fn launch_saved_bash(authorization: Authorization, call: SavedBashCall) -> (
     Access, host_blood.toolkits.codemode.BashOutputStore, host_blood.toolkits.codemode.Cancellation,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
 } fails { BashError } {
+    provide { BashOutputRead.Child } { lab_launch_saved_bash(authorization, call)? }
+}
+
+priv fn lab_launch_saved_bash(authorization: Authorization, call: SavedBashCall) -> (str, Receipt) needs {
+    Access, BashOutputRead, host_blood.toolkits.codemode.BashOutputStore,
+    host_blood.toolkits.codemode.Cancellation, std.sys.Process, std.sys.Fs, std.sys.Env,
+    std.sys.Clock, std.os.Libc,
+} fails { BashError } {
     let owner = saved_bash_owner(authorization, call)
     let writer = host_blood.toolkits.codemode.BashOutputStore.begin(owner, authorization.command) catch { _ => fail .Unavailable }
     let id = host_blood.toolkits.codemode.BashOutputWriter.id(writer)
@@ -320,6 +358,24 @@ pub fn launch_saved_bash(authorization: Authorization, call: SavedBashCall) -> (
     (id.clone(), receipt)
 }
 
+/// Focused seam for direct stdout read failures. The launch, capture and
+/// settlement path is unchanged; only the child read fails after `after_chunks`
+/// nonempty stdout reads have been captured.
+priv fn launch_saved_bash_after_stdout_read_failure(
+    authorization: Authorization,
+    call: SavedBashCall,
+    after_chunks: u64,
+) -> (str, Receipt) needs {
+    Access, host_blood.toolkits.codemode.BashOutputStore, host_blood.toolkits.codemode.Cancellation,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+} fails { BashError } {
+    let reads = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move reads)
+    provide { BashOutputRead.FailAfterChunk(reads, after_chunks), BashOutputRead.Child } {
+        lab_launch_saved_bash(authorization, call)?
+    }
+}
+
 /// The caller admits the filter command through the same authority as a new
 /// Bash call. The saved spool is copied into the sandbox as read-only stdin.
 pub fn filter_saved_bash(authorization: Authorization, call: SavedBashCall, id: str) -> Receipt needs {
@@ -327,7 +383,26 @@ pub fn filter_saved_bash(authorization: Authorization, call: SavedBashCall, id: 
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
 } fails { BashError } {
     let input = saved_bash_bytes(authorization, call, id)?
-    provide { BashCapture.PreviewOnly } { lab_launch(authorization, .Some(input))? }
+    provide { BashOutputRead.Child, BashCapture.PreviewOnly } { lab_launch(authorization, .Some(input))? }
+}
+
+/// Focused filter seam for the same direct stdout read failure as
+/// [[launch_saved_bash_after_stdout_read_failure]].
+priv fn filter_saved_bash_after_stdout_read_failure(
+    authorization: Authorization,
+    call: SavedBashCall,
+    id: str,
+    after_chunks: u64,
+) -> Receipt needs {
+    Access, host_blood.toolkits.codemode.BashOutputStore, host_blood.toolkits.codemode.Cancellation,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+} fails { BashError } {
+    let input = saved_bash_bytes(authorization, call, id)?
+    let reads = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move reads)
+    provide { BashOutputRead.FailAfterChunk(reads, after_chunks), BashOutputRead.Child, BashCapture.PreviewOnly } {
+        lab_launch(authorization, .Some(input))?
+    }
 }
 
 priv fn saved_bash_bytes(authorization: Authorization, call: SavedBashCall, id: str) -> Vec<u8> needs {
@@ -1163,6 +1238,7 @@ priv fn lab_await_prefix(
 priv fn lab_launch(authorization: Authorization, input: Option<Vec<u8>>) -> Receipt needs {
     Access,
     BashCapture,
+    BashOutputRead,
     host_blood.toolkits.codemode.Cancellation,
     std.sys.Process,
     std.sys.Fs,
@@ -1467,7 +1543,7 @@ priv fn lab_launch(authorization: Authorization, input: Option<Vec<u8>>) -> Rece
         }
         let wait_ns = std.num.min(deadline - now, BASH_POLL_NS)
         chunk.clear()
-        let read = std.sys.IoChild.read_stdout_within(mut child, mut chunk, wait_ns) catch {
+        let read = BashOutputRead.stdout(mut child, mut chunk, wait_ns) catch {
             std.sys.IoError { kind: .TimedOut, .. } => continue,
             std.sys.IoError { .. } => {
                 capture_failed = true
