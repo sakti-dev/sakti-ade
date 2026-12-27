@@ -242,6 +242,80 @@ priv layer SpecifySkillTools(projects: Vec<str>): host_blood.toolkits.codemode.T
     }
 }
 
+@derive(std.Json)
+priv struct LeaderWriteProject {
+    pub project: str,
+}
+
+priv layer ApprovedLeaderWorkspace(
+    db: str,
+    binding: LeaderApprovalBinding,
+): host_blood.toolkits.workspace.Access needs {
+    host_blood.toolkits.codemode.Cancellation,
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    fn mount(
+        scope: host_blood.toolkits.codemode.RunScope, project_id: str,
+    ) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
+        if project_id != binding.project_id || host_blood.toolkits.codemode.Cancellation.requested(scope.clone()) {
+            fail .Forbidden
+        }
+        let live = match leader_approval_verify_grant(db, scope, project_id, binding) {
+            .Ok(value) => value,
+            .Err(_) => fail .Forbidden,
+        }
+        host_blood.toolkits.workspace.Mount {
+            project_id: live.project_id, worktree_root: live.worktree_root, can_write: true,
+        }
+    }
+}
+
+pub layer LeaderWriteTools(
+    db: str,
+    script_id: str,
+    conversation: str,
+    deadline: host_blood.toolkits.codemode.Deadline,
+): host_blood.toolkits.codemode.ToolDispatcher needs {
+    host_blood.toolkits.codemode.ToolDispatcher,
+    host_blood.toolkits.codemode.ApprovalAdmission, host_blood.toolkits.codemode.Cancellation,
+    Specify, host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    fn invoke(
+        scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall,
+    ) -> host_blood.toolkits.codemode.ToolReply {
+        if !leader_approval_workspace_mutation(call.name.clone()) {
+            return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
+        }
+        let input = std.json.decode<LeaderWriteProject>(call.args_json) ?? return refused("invalid_request")
+        let validated = match host_blood.workers.validate_workspace_mutation(input.project.clone(), call) {
+            .Ok(value) => value,
+            .Err(code) => return refused(code),
+        }
+        let grant = match admit_leader_write(db.clone(), LeaderWriteAdmission {
+            scope: scope.clone(), script_id: script_id.clone(), conversation_id: conversation.clone(),
+            lease_id: script_id.clone(), ordinal: validated.call.call_id.to_u32(),
+            timeout_ms: deadline.remaining_ms(), project: input.project, tool: validated.call.name.clone(),
+            normalized_json: validated.action.args_json, path: .Some(validated.action.path),
+        }) {
+            .Granted(binding) => binding,
+            .Refused { code } => return refused(code),
+        }
+        provide { ApprovedLeaderWorkspace(db.clone(), grant), host_blood.toolkits.workspace.Files.Host } {
+            if validated.call.name == "workspace.write_text" {
+                provide { SpecifyTools } {
+                    host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, validated.call)
+                }
+            } else {
+                host_blood.toolkits.workspace.structured_tool(scope, validated.call)
+            }
+        }
+    }
+}
+
 priv layer LeaderTakeoverTools: host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher, Specify, host_blood.toolkits.workspace.Files,
 } {
@@ -667,7 +741,7 @@ priv fn run_leader_job(
         LeaderTakeoverTools,
         host_blood.LeaderSubagentTools(config.db.clone(), job.mission_id.clone(), job.turn_id.clone(),
             config.program.clone(), config.cwd.clone(), config.helper.clone()),
-        SpecifyCancellation, host_blood.RoleWebFetchRuntime(config.helper, config.db, .Specify), host_blood.agents.Granted
+        SpecifyCancellation, host_blood.LeaderWriteRuntime(config.helper, config.db), host_blood.agents.Granted
     } {
         let required: str = ""
         run_agent(job, turn, std.Uuid.text(id), context, required, tools)

@@ -1931,7 +1931,7 @@ if (child.summary !== "Leader child read the pinned Project") throw Error(JSON.s
             assert git(home, "rev-parse", "HEAD", cwd=api) == api_base
             assert git(home, "rev-parse", "HEAD", cwd=desktop) == desktop_base
             if leader_takeover:
-                mode = {"permission_mode": "full_access"}
+                mode = {"permission_mode": "ask_for_approval"}
                 assert expect(call(payload("PUT", f"{prefix}/permission-mode", mode)), 200) == mode
                 (workspace / "leader-takeover.js").write_text("""
 const manage = (args) => tool_call({name: "work_slice.manage", arguments: args});
@@ -1968,6 +1968,13 @@ const started = await manage({slice_id: "api-slice", action: "take_over", reason
 if (!started.taken_over) throw Error(JSON.stringify(started));
 const partial = await workspace_read_text({project: started.project, path: "PARTIAL.md"});
 if (partial.text !== "partial\\n") throw Error("wrong takeover Worktree contents");
+let denied = false;
+try {
+  await workspace_write_text({project: started.project, path: "DENIED.md", text: "denied\\n"});
+} catch (error) {
+  denied = String(error).includes("denied");
+}
+if (!denied) throw Error("Leader write did not respect denial");
 await workspace_write_text({project: started.project, path: "LEADER.md", text: "completed by Leader\\n"});
 const completion = {slice_id: "api-slice", action: "complete_takeover", summary: "Preserved the partial edit"};
 const completed = await manage(completion);
@@ -1983,6 +1990,9 @@ return {before, workers, child, started, completed, replay, web};
                 })), 202)
                 outcome = workspace / "leader-takeover.json"
                 deadline = time.monotonic() + 40
+                decisions = {"DENIED.md": "deny", "LEADER.md": "approve_once"}
+                answered = set()
+                leader_tree = workspace / "worker-worktrees" / api_attempt
                 while not outcome.exists():
                     conversation = expect(call(payload("GET", f"{prefix}/conversation")), 200)
                     turn = next(t for t in conversation["turns"] if t["turn_id"] == leader["turn_id"])
@@ -1991,7 +2001,24 @@ return {before, workers, child, started, completed, replay, web};
                         turn, provider_log.read_text() if provider_log.exists() else "",
                     )
                     assert time.monotonic() < deadline, turn
+                    with sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True) as db:
+                        pending = db.execute(
+                            "SELECT approval_id,path,current_mode FROM codemode_pending_approvals "
+                            "WHERE scope='specify' AND turn_id=? AND status='pending'",
+                            (leader["turn_id"],),
+                        ).fetchall()
+                    for approval_id, path, current_mode in pending:
+                        assert current_mode == "ask_for_approval", pending
+                        assert path in decisions and path not in answered, pending
+                        assert (leader_tree / "PARTIAL.md").read_text() == "partial\n"
+                        assert not (leader_tree / path).exists(), path
+                        expect(call(payload("POST", f"/v1/codemode/approvals/{approval_id}", {
+                            "decision": decisions[path],
+                        })), 200)
+                        answered.add(path)
                     time.sleep(0.08)
+                assert answered == decisions.keys(), answered
+                assert not (leader_tree / "DENIED.md").exists()
                 result = json.loads(outcome.read_text())
                 artifact = expect(call(payload("GET", f"/v1/codemode/artifacts/{result['web']['overflow_id']}")), 200)
                 assert artifact["content"] == "\u03b1" * 300, artifact

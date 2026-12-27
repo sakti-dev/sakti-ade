@@ -1,0 +1,108 @@
+namespace host_blood.missions.specify
+
+/// Workspace mutations covered by the live Build Leader approval gate.
+pub fn leader_approval_workspace_mutation(tool: str) -> bool {
+    tool == "workspace.write_text" || tool == "workspace.edit_text" || tool == "workspace.apply_patch"
+}
+
+/// Host-issued script metadata and the normalized Workspace operation.
+pub struct LeaderWriteAdmission {
+    pub scope: host_blood.toolkits.codemode.RunScope,
+    pub script_id: str,
+    pub conversation_id: str,
+    pub lease_id: str,
+    pub session_id: Option<str> = .None,
+    pub ordinal: u32,
+    pub timeout_ms: u64,
+    pub project: str,
+    pub tool: str,
+    pub normalized_json: str,
+    pub path: Option<str> = .None,
+    pub diff_preview: Option<str> = .None,
+}
+
+/// Why a Build Leader write admission refused its candidate. `code` is the
+/// stable wire label; `LeaderApprovalError` covers the authority refusals.
+pub enum LeaderWriteDecision {
+    Granted(LeaderApprovalBinding),
+    Refused { code: str },
+}
+
+/// The approval ledger could not open, stage or resolve the lease. The lease
+/// names a script row the Host no longer considers running under this exact
+/// conversation and turn, so the write is refused rather than retried.
+pub const LEADER_WRITE_APPROVAL_UNAVAILABLE: str = "approval_unavailable"
+
+/// Admit one exact mutation. The script owner closes the durable lease when
+/// it settles and executes only this operation against the returned binding.
+///
+/// `conversation_id` is the durable `codemode_runs` conversation for
+/// `script_id`. The approval ledger joins the lease to that exact running
+/// script row by scope, conversation, turn and script, so a Leader turn must
+/// pass its real conversation rather than derive one from the Mission.
+pub fn admit_leader_write(db_path: str, request: LeaderWriteAdmission) -> LeaderWriteDecision needs {
+    host_blood.toolkits.codemode.ApprovalAdmission,
+    host_blood.toolkits.codemode.Cancellation,
+    host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    if !leader_approval_workspace_mutation(request.tool) || request.ordinal == 0u32
+        || request.timeout_ms == 0u64 || request.script_id.is_empty()
+        || request.conversation_id.is_empty() || request.lease_id.is_empty() {
+        return .Refused { code: LeaderApprovalError.code(.InvalidRequest) }
+    }
+    if host_blood.toolkits.codemode.Cancellation.requested(request.scope.clone()) {
+        return .Refused { code: "interrupted" }
+    }
+    let granted = match leader_approval_grant(db_path.clone(), request.scope.clone(), request.project.clone()) {
+        .Ok(binding) => binding,
+        .Err(error) => return .Refused { code: LeaderApprovalError.code(error) },
+    }
+    if !leader_approval_tool_needs_approval(granted, request.tool.clone()) {
+        return .Granted(granted)
+    }
+    let generation = match leader_approval_generation(db_path.clone(), request.scope.clone()) {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => return .Refused { code: "stale_leader_turn" },
+        .Err(error) => return .Refused { code: LeaderApprovalError.code(error) },
+    }
+    let decision = host_blood.toolkits.codemode.ApprovalAdmission.wait(host_blood.toolkits.codemode.ApprovalWait {
+        scope: request.scope.clone(), generation: generation, timeout_ms: request.timeout_ms,
+        lease: leader_approval_lease(
+            granted, request.lease_id.clone(), request.conversation_id.clone(),
+            request.script_id.clone(), request.session_id.clone(),
+        ),
+        ticket: host_blood.toolkits.codemode.ApprovalTicket {
+            lease_id: request.lease_id.clone(), ordinal: request.ordinal,
+            action: leader_approval_action(granted, request.tool.clone(), request.normalized_json.clone()),
+            title: "Allow Build Leader write", summary: request.tool.clone(),
+            project: .Some(request.project.clone()), path: request.path.clone(), diff_preview: request.diff_preview.clone(),
+        },
+    }) ?? return .Refused { code: LEADER_WRITE_APPROVAL_UNAVAILABLE }
+    if host_blood.toolkits.codemode.Cancellation.requested(request.scope.clone()) {
+        return .Refused { code: "interrupted" }
+    }
+    match decision {
+        .Approved | .ApprovedForSession => {
+            match leader_approval_verify_grant(db_path, request.scope.clone(), request.project.clone(), granted) {
+                .Ok(binding) => .Granted(binding),
+                .Err(error) => .Refused { code: LeaderApprovalError.code(error) },
+            }
+        },
+        .ModeSwitched { mode } => {
+            let current = match leader_approval_grant(db_path, request.scope.clone(), request.project.clone()) {
+                .Ok(binding) => binding,
+                .Err(error) => return .Refused { code: LeaderApprovalError.code(error) },
+            }
+            if !la_same_identity(current, granted)
+                || host_blood.toolkits.codemode.approval_mode_key(current.mode) != mode
+                || leader_approval_tool_needs_approval(current, request.tool.clone()) {
+                return .Refused { code: "permission_mode_changed" }
+            }
+            .Granted(current)
+        },
+        .Denied { .. } => .Refused { code: "denied" },
+        .Pending | .Interrupted => .Refused { code: "interrupted" },
+    }
+}

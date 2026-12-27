@@ -321,3 +321,301 @@ test "approval route refuses stale leases and closed turns, and reports unavaila
         assert cw_reply("POST", path6, "{\"decision\":\"approve_once\"}") == iroh_error(503, "store_unavailable")
     }
 }
+
+priv const CW_LEADER_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const CW_LEADER_BUILD: str = "22222222-2222-4222-8222-222222222222"
+priv const CW_LEADER_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const CW_LEADER_TURN: str = "33333333-3333-4333-8333-333333333333"
+priv const CW_LEADER_CONVERSATION: str = "cw-leader-conversation"
+priv const CW_LEADER_SCRIPT: str = "cw-leader-script"
+
+priv const CW_LEADER_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS mission_approvals (
+    sequence INTEGER PRIMARY KEY,
+    mission_id TEXT UNIQUE NOT NULL,
+    conversation_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS specify_turns (
+    turn_id TEXT PRIMARY KEY NOT NULL,
+    mission_id TEXT NOT NULL,
+    request_id TEXT NOT NULL UNIQUE,
+    prompt TEXT NOT NULL,
+    selection TEXT NOT NULL,
+    revision_at_submit INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    cancel_requested INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS leader_build_recovery (
+    turn_id TEXT PRIMARY KEY,
+    build_id TEXT NOT NULL,
+    operation_count INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS build_authorizations (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    mission_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    specification TEXT NOT NULL,
+    state TEXT NOT NULL,
+    error TEXT
+);
+CREATE TABLE IF NOT EXISTS mission_delivery_gate (
+    mission_id TEXT PRIMARY KEY NOT NULL,
+    spec_revision INTEGER NOT NULL,
+    approved_revision INTEGER NOT NULL,
+    build_id TEXT
+);
+CREATE TABLE IF NOT EXISTS specify_approvals (
+    mission_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    PRIMARY KEY(mission_id, revision)
+);
+CREATE TABLE IF NOT EXISTS lifecycle_state (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    phase TEXT NOT NULL,
+    round INTEGER NOT NULL,
+    version INTEGER NOT NULL,
+    review_id TEXT,
+    resume_required INTEGER NOT NULL DEFAULT 0,
+    blocker TEXT
+);
+CREATE TABLE IF NOT EXISTS blood_leader_turn_builds (
+    turn_id TEXT PRIMARY KEY,
+    build_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS worker_modes (
+    build_id TEXT PRIMARY KEY NOT NULL,
+    mode TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS build_members (
+    build_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    base_commit TEXT NOT NULL,
+    directory_id TEXT,
+    path TEXT,
+    state TEXT NOT NULL,
+    PRIMARY KEY(build_id, project_id)
+);
+"""
+
+priv fn cw_seed_leader(
+    path: str,
+    tree_root: str,
+    directory_id: str,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    cw_exec(path, CW_LEADER_SCHEMA)?
+    cw_exec_params(
+        path,
+        "INSERT INTO mission_approvals(mission_id,conversation_id) VALUES(?,?)",
+        [
+            bsqlite.OwnedVal.text(CW_LEADER_MISSION),
+            bsqlite.OwnedVal.text(CW_LEADER_CONVERSATION),
+        ],
+    )?
+    cw_exec_params(
+        path,
+        "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state,cancel_requested)
+         VALUES(?,?,?,'Coordinate Build','{}',1,'running',0)",
+        [
+            bsqlite.OwnedVal.text(CW_LEADER_TURN),
+            bsqlite.OwnedVal.text(CW_LEADER_MISSION),
+            bsqlite.OwnedVal.text(CW_LEADER_TURN),
+        ],
+    )?
+    cw_exec_params(
+        path,
+        "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
+         VALUES(?,?,1,'{}','ready')",
+        [
+            bsqlite.OwnedVal.text(CW_LEADER_BUILD),
+            bsqlite.OwnedVal.text(CW_LEADER_MISSION),
+        ],
+    )?
+    cw_exec_params(
+        path,
+        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
+         VALUES(?,1,1,?)",
+        [
+            bsqlite.OwnedVal.text(CW_LEADER_MISSION),
+            bsqlite.OwnedVal.text(CW_LEADER_BUILD),
+        ],
+    )?
+    cw_exec_params(
+        path,
+        "INSERT INTO specify_approvals(mission_id,revision) VALUES(?,1)",
+        [bsqlite.OwnedVal.text(CW_LEADER_MISSION)],
+    )?
+    cw_exec_params(
+        path,
+        "INSERT INTO lifecycle_state(build_id,phase,round,version,review_id,resume_required,blocker)
+         VALUES(?,'build',1,1,NULL,0,NULL)",
+        [bsqlite.OwnedVal.text(CW_LEADER_BUILD)],
+    )?
+    cw_exec_params(
+        path,
+        "INSERT INTO blood_leader_turn_builds(turn_id,build_id) VALUES(?,?)",
+        [
+            bsqlite.OwnedVal.text(CW_LEADER_TURN),
+            bsqlite.OwnedVal.text(CW_LEADER_BUILD),
+        ],
+    )?
+    cw_exec_params(
+        path,
+        "INSERT INTO worker_modes(build_id,mode) VALUES(?,'ask_for_approval')",
+        [bsqlite.OwnedVal.text(CW_LEADER_BUILD)],
+    )?
+    cw_exec_params(
+        path,
+        "INSERT INTO build_members(build_id,project_id,base_commit,directory_id,path,state)
+         VALUES(?,?,'base-commit',?,?,'ready')",
+        [
+            bsqlite.OwnedVal.text(CW_LEADER_BUILD),
+            bsqlite.OwnedVal.text(CW_LEADER_PROJECT),
+            bsqlite.OwnedVal.text(directory_id),
+            bsqlite.OwnedVal.text(tree_root),
+        ],
+    )?
+    cw_exec_params(
+        path,
+        "INSERT INTO codemode_runs(script_id,scope,conversation_id,turn_id,ordinal,code,line_count,status,started_ms)
+         VALUES(?,'specify',?,?,1,'()',1,'running',1)",
+        [
+            bsqlite.OwnedVal.text(CW_LEADER_SCRIPT),
+            bsqlite.OwnedVal.text(CW_LEADER_CONVERSATION),
+            bsqlite.OwnedVal.text(CW_LEADER_TURN),
+        ],
+    )?
+    ()
+}
+
+priv fn cw_leader_binding(
+    tree_root: str,
+    directory_id: str,
+    mode: host_blood.missions.delivery.PermissionMode,
+) -> host_blood.missions.specify.LeaderApprovalBinding {
+    host_blood.missions.specify.LeaderApprovalBinding {
+        mission_id: CW_LEADER_MISSION,
+        turn_id: CW_LEADER_TURN,
+        build_id: CW_LEADER_BUILD,
+        build_version: 1u64,
+        project_id: CW_LEADER_PROJECT,
+        target_project_id: CW_LEADER_PROJECT,
+        worktree_root: tree_root.clone(),
+        directory_id: directory_id.clone(),
+        base_commit: "base-commit",
+        fenced_version: 1u64,
+        worker_attempt_id: "attempt-cw",
+        mode: mode,
+    }
+}
+
+priv fn cw_scalar(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return "" }
+    match cell.as_str() {
+        .Some(value) => value.clone(),
+        .None => "",
+    }
+}
+
+test "approval wire routes Build Leader switch mode and preserves Worker refusal" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let temp = std.test.TempDir.with_prefix("codemode-approval-wire-leader")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = std.path.join(temp.path(), "data")
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        let path = std.path.join(root, "host.sqlite3")
+        std.sys.write_text(path, "")?
+        cw_exec(path, CW_SHARED_SCHEMA)?
+        std.sys.Env.Test.set("SAKTI_BLOOD_DATA_DIR", root)
+        defer std.sys.Env.Test.unset("SAKTI_BLOOD_DATA_DIR")
+        let tree = std.path.join(root, "leader-tree")
+        std.sys.Fs.make_dir_all(tree)?
+        let tree_root = std.path.resolve(tree) ?? tree
+        let tree_stat = std.sys.Fs.lstat(tree_root)?
+        let directory_id = "${tree_stat.dev}:${tree_stat.inode}"
+        cw_seed_leader(path, tree_root, directory_id)?
+
+        // A Build Leader ticket switches through leader_approval_persist_mode_tx.
+        let leader = cw_leader_binding(
+            tree_root, directory_id,
+            host_blood.missions.delivery.PermissionMode.AskForApproval,
+        )
+        let leader_lease = host_blood.missions.specify.leader_approval_lease(
+            leader, "cw-leader-lease", CW_LEADER_CONVERSATION,
+            CW_LEADER_SCRIPT, .None,
+        )
+        assert host_blood.toolkits.codemode.open_approval_lease(path, leader_lease)?
+        let leader_ticket = host_blood.toolkits.codemode.ApprovalTicket {
+            lease_id: leader_lease.lease_id.clone(),
+            action: host_blood.missions.specify.leader_approval_action(
+                leader, "workspace.write_text", "{}",
+            ),
+            ordinal: 1u32,
+            title: "Allow workspace.write_text?",
+            summary: "One write call under Ask For Approval",
+            project: .Some(CW_LEADER_PROJECT),
+            command: .None,
+            cwd: .None,
+            path: .Some("README.md"),
+            diff_preview: .None,
+            paused_line: .None,
+        }
+        let leader_card = host_blood.toolkits.codemode.stage_approval(path, leader_ticket)?
+        let leader_route = "/v1/codemode/approvals/${leader_card.approval_id}"
+        assert cw_reply("POST", leader_route, "{\"decision\":\"switch_mode\",\"mode\":\"accept_edits\"}") == iroh_reply(200, host_blood.toolkits.codemode.ApprovalDecisionResponse {
+            approval_id: leader_card.approval_id.clone(),
+            status: host_blood.toolkits.codemode.ApprovalStatus.ModeSwitched,
+        })
+        assert cw_scalar(path, "SELECT mode FROM worker_modes WHERE build_id='${CW_LEADER_BUILD}'")? == "accept_edits"
+        assert cw_scalar(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${leader_card.approval_id}'")? == "mode_switched"
+
+        // A retired Leader turn refuses the switch and rolls back the receipt.
+        let stale_binding = cw_leader_binding(
+            tree_root, directory_id,
+            host_blood.missions.delivery.PermissionMode.AcceptEdits,
+        )
+        let stale_lease = host_blood.missions.specify.leader_approval_lease(
+            stale_binding, "cw-leader-lease-stale", CW_LEADER_CONVERSATION,
+            CW_LEADER_SCRIPT, .None,
+        )
+        assert host_blood.toolkits.codemode.open_approval_lease(path, stale_lease)?
+        let stale_ticket = host_blood.toolkits.codemode.ApprovalTicket {
+            lease_id: stale_lease.lease_id.clone(),
+            action: host_blood.missions.specify.leader_approval_action(
+                stale_binding, "workspace.write_text", "{}",
+            ),
+            ordinal: 1u32,
+            title: "Allow workspace.write_text?",
+            summary: "One stale write call",
+            project: .Some(CW_LEADER_PROJECT),
+            command: .None,
+            cwd: .None,
+            path: .Some("README.md"),
+            diff_preview: .None,
+            paused_line: .None,
+        }
+        let stale_card = host_blood.toolkits.codemode.stage_approval(path, stale_ticket)?
+        cw_exec(path, "UPDATE specify_turns SET state='cancelled' WHERE turn_id='${CW_LEADER_TURN}'")?
+        let stale_route = "/v1/codemode/approvals/${stale_card.approval_id}"
+        assert cw_reply("POST", stale_route, "{\"decision\":\"switch_mode\",\"mode\":\"full_access\"}") == iroh_error(409, "conflict")
+        assert cw_scalar(path, "SELECT mode FROM worker_modes WHERE build_id='${CW_LEADER_BUILD}'")? == "accept_edits"
+        assert cw_scalar(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${stale_card.approval_id}'")? == "pending"
+
+        // An unrelated Worker receipt keeps the existing mode-switch response.
+        cw_seed_run(path, "script-w-unrelated", "turn-w-unrelated")?
+        assert host_blood.toolkits.codemode.open_approval_lease(
+            path, cw_lease("lease-w-unrelated", "script-w-unrelated", "turn-w-unrelated"),
+        )?
+        let worker_card = host_blood.toolkits.codemode.stage_approval(
+            path, cw_ticket("lease-w-unrelated", cw_action("echo unrelated")),
+        )?
+        let worker_route = "/v1/codemode/approvals/${worker_card.approval_id}"
+        assert cw_reply("POST", worker_route, "{\"decision\":\"switch_mode\",\"mode\":\"full_access\"}") == iroh_error(503, "permission_mode_unavailable")
+        assert cw_scalar(path, "SELECT mode FROM worker_modes WHERE build_id='${CW_LEADER_BUILD}'")? == "accept_edits"
+        assert cw_scalar(path, "SELECT status FROM codemode_pending_approvals WHERE approval_id='${worker_card.approval_id}'")? == "pending"
+    }
+}

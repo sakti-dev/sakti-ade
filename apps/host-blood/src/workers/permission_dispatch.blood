@@ -338,9 +338,22 @@ pub fn validate_guarded_call(
                 write: false,
             })
         },
+        "workspace.write_text" | "workspace.edit_text" | "workspace.apply_patch" => {
+            validate_workspace_mutation(run.project_id, call)
+        },
+        _ => .Err("policy_unsupported"),
+    }
+}
+
+/// Normalize a legacy workspace mutation against an exact Project selector.
+pub fn validate_workspace_mutation(
+    project: str,
+    call: host_blood.toolkits.codemode.ToolCall,
+) -> Result<ValidatedCall, str> {
+    match call.name {
         "workspace.write_text" => {
             let input = std.json.decode<GuardWriteArgs>(call.args_json) ?? return .Err("invalid_request")
-            if input.project != run.project_id
+            if input.project != project
                 || input.text.len() > host_blood.toolkits.workspace.MAX_WRITE_BYTES
                 || input.text.contains("\0") {
                 return .Err("invalid_request")
@@ -360,7 +373,7 @@ pub fn validate_guarded_call(
                 .None => return .Err("invalid_request"),
             }
             let canonical = GuardWriteArgs {
-                project: run.project_id.clone(),
+                project: project.clone(),
                 path: path.clone(),
                 previous: previous,
                 text: input.text.clone(),
@@ -382,7 +395,7 @@ pub fn validate_guarded_call(
         },
         "workspace.edit_text" => {
             let input = std.json.decode<GuardEditArgs>(call.args_json) ?? return .Err("invalid_request")
-            if input.project != run.project_id || input.edits.is_empty() {
+            if input.project != project || input.edits.is_empty() {
                 return .Err("invalid_request")
             }
             let path = match host_blood.toolkits.workspace.relative_path(input.path) {
@@ -399,7 +412,7 @@ pub fn validate_guarded_call(
                 }
             }
             let canonical = GuardEditArgs {
-                project: run.project_id.clone(),
+                project: project.clone(),
                 path: path.clone(),
                 edits: input.edits.clone(),
             }
@@ -420,7 +433,7 @@ pub fn validate_guarded_call(
         },
         "workspace.apply_patch" => {
             let input = std.json.decode<GuardPatchArgs>(call.args_json) ?? return .Err("invalid_request")
-            if input.project != run.project_id {
+            if input.project != project {
                 return .Err("invalid_request")
             }
             let paths = match try host_blood.toolkits.workspace.validate_patch(input.patch.clone()) {
@@ -437,7 +450,7 @@ pub fn validate_guarded_call(
                 return .Err("invalid_request")
             }
             let canonical = GuardPatchArgs {
-                project: run.project_id.clone(),
+                project: project.clone(),
                 patch: input.patch.clone(),
             }
             let args_json = std.json.encode(canonical)

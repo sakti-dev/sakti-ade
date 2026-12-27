@@ -8,6 +8,15 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- Build Leader live Code Mode writes now bind approval to the durable
+  script, exact action and pinned Worktree. The decision route revalidates
+  the lease and applies mode switches transactionally. The package check,
+  library build, and 28 authority, admission, wire and Worker dispatch
+  tests passed. Fake ACP Leader takeover over Iroh verifies Deny and
+  Approve Once before checkpointing and integrating the approved change.
+  The fixture reads the pending approval ID from disposable SQLite.
+  Public approval card delivery and ACP session grants remain open.
+
 - Multi-Project Verify applies the Rust core evidence filter to candidate
   `read`, `ls`, `find`, `grep`, and optional CodeDB replies before returning
   them to the script. Successful pinned evidence unlocks

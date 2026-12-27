@@ -129,3 +129,37 @@ pub layer RoleWebFetchRuntime(program: str, path: str, kind: host_blood.toolkits
         }
     }
 }
+
+/// A live Leader script binds approvals to its durable script owner and ends
+/// the lease after execution, including when the helper fails or times out.
+pub layer LeaderWriteRuntime(program: str, path: str): host_blood.toolkits.codemode.Runtime needs {
+    host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.Cancellation,
+    host_blood.missions.specify.Specify, host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc,
+} {
+    fn execute(
+        script: host_blood.toolkits.codemode.Script,
+    ) -> host_blood.toolkits.codemode.Outcome fails { host_blood.toolkits.codemode.RuntimeError } {
+        let script_id = std.Uuid.text(std.Uuid.v4() ?? fail .Unavailable)
+        let deadline = host_blood.toolkits.codemode.deadline_in(script.timeout_ms)
+        let data_root = host_blood.toolkits.codemode.artifacts_data_root()
+        let root = data_root ?? (std.path.parent(path.clone()) ?? "".clone())
+        let owner = role_web_owner(.Specify, script.scope, script_id.clone())
+        defer {
+            let _ = try host_blood.toolkits.codemode.close_approval_lease(path.clone(), script_id.clone())
+        }
+        provide {
+            host_blood.toolkits.codemode.Approvals.Sqlite(path.clone()),
+            host_blood.missions.specify.LeaderApprovalAuthority(path.clone()),
+            host_blood.toolkits.codemode.ApprovalDecisionWait.Sqlite(path.clone(), 100u64),
+            host_blood.toolkits.codemode.ApprovalAdmission.Live,
+            host_blood.missions.specify.LeaderWriteTools(path.clone(), script_id.clone(), owner.conversation_id, deadline),
+            RoleWebFetchDispatcher(.Specify, path.clone(), root, script_id.clone(), deadline),
+        } {
+            host_blood.toolkits.codemode.execute_durable(
+                program, path, data_root, .Specify, script_id, script,
+            )?
+        }
+    }
+}

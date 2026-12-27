@@ -1,0 +1,1080 @@
+namespace host_blood.missions.specify
+
+/// Bind an approval-bearing turn to the exact original Build.
+pub fn leader_approval_build_matches(active_build: str, granted_build: str) -> bool {
+    !active_build.is_empty() && active_build == granted_build
+}
+
+/// Why a Build Leader approval authority check refused its candidate.
+@derive(Copy, Eq)
+pub enum LeaderApprovalError {
+    InvalidRequest,
+    RetiredOwner,
+    ChangedBuild,
+    ChangedPin,
+    VerifyFence,
+    MergeFence,
+    CompletedMission,
+    ModeChanged,
+    StoreUnavailable,
+}
+
+pub fn LeaderApprovalError.code(error: LeaderApprovalError) -> str {
+    match error {
+        .InvalidRequest => "invalid_request",
+        .RetiredOwner => "stale_leader_turn",
+        .ChangedBuild => "changed_build_authority",
+        .ChangedPin => "replaced_takeover_worktree",
+        .VerifyFence => "verify_fence",
+        .MergeFence => "merge_fence",
+        .CompletedMission => "mission_completed",
+        .ModeChanged => "permission_mode_changed",
+        .StoreUnavailable => "leader_state_unavailable",
+    }
+}
+
+/// The exact Host-issued authority a Build Leader approval is bound to.
+///
+/// The turn and Build version keep an approval from crossing turns or Builds;
+/// the takeover Project/worktree pin keeps it from crossing a replaced
+/// checkout; the effective permission mode keeps it from crossing a mode
+/// change. The JSON encoding is the existing `ApprovalAction.target` /
+/// `ApprovalLease.session_target` binding, so durable approval receipts and
+/// session grants keep their exact identity without a second ledger.
+@derive(std.Json, Eq)
+pub struct LeaderApprovalBinding {
+    pub mission_id: str,
+    pub turn_id: str,
+    pub build_id: str,
+    pub build_version: u64,
+    pub project_id: str,
+    pub target_project_id: str,
+    pub worktree_root: str,
+    pub directory_id: str,
+    pub base_commit: str,
+    pub fenced_version: u64,
+    pub worker_attempt_id: str,
+    pub mode: host_blood.missions.delivery.PermissionMode,
+}
+
+priv struct LaAuthority {
+    pub mission_id: str,
+    pub turn_id: str,
+    pub build_id: str,
+    pub build_version: u64,
+    pub delivery_phase: str,
+}
+
+priv const LA_TAKEOVER_SQL: str =
+    "SELECT t.project_id,t.attempt_id,t.fenced_version,s.base_commit
+     FROM blood_work_slice_takeovers t
+     JOIN blood_multi_builds b ON b.build_id=t.build_id
+     JOIN blood_multi_worker_control c ON c.attempt_id=t.attempt_id
+         AND c.build_id=t.build_id AND c.slice_id=t.slice_id
+     JOIN blood_multi_slices s ON s.attempt_id=t.attempt_id
+         AND s.build_id=t.build_id AND s.slice_id=t.slice_id
+     JOIN blood_multi_attempts a ON a.attempt_id=t.attempt_id
+         AND a.build_id=t.build_id AND a.slice_id=t.slice_id
+     WHERE t.build_id=? AND t.slice_id=? AND b.mission_id=?
+       AND t.owner_kind='leader' AND t.state='active'
+       AND c.generation=t.fenced_version AND c.intent IS NULL
+       AND t.fenced_version=t.prior_version+1
+       AND t.project_id=s.project_id AND s.attempt_id=t.attempt_id
+       AND s.state IN ('failed','interrupted') AND coalesce(s.error_code,'')!='slice_retired'
+       AND a.state!='active' AND c.mission_id=b.mission_id"
+
+priv fn la_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } {
+    let rows = match try db.query_params(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?",
+        [bsqlite.OwnedVal.text(name)],
+    ) {
+        .Ok(rows) => rows,
+        .Err(_) => return false,
+    }
+    if rows.is_empty() { return false }
+    let .Some(cell) = rows.cell(0u64, 0u64) else { return false }
+    let .Some(value) = cell.as_i64() else { return false }
+    value > 0i64
+}
+
+priv fn la_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_str() else { return .None }
+    .Some(value.clone())
+}
+
+priv fn la_u64(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<u64> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    let .Some(value) = cell.as_i64() else { return .None }
+    if value < 0i64 { return .None }
+    .Some(value.to_u64())
+}
+
+priv fn la_optional_text(rows: bsqlite.RowSet, ordinal: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(ordinal, column) else { return .None }
+    match cell.as_str() {
+        .Some(value) => .Some(value.clone()),
+        .None => .None,
+    }
+}
+
+priv fn la_from_capability(
+    mode: host_blood.workers.CapabilityMode,
+) -> host_blood.missions.delivery.PermissionMode {
+    match mode {
+        .AskForApproval => .AskForApproval,
+        .AcceptEdits => .AcceptEdits,
+        .FullAccess => .FullAccess,
+    }
+}
+
+priv fn la_takeover_error(error: TakeoverAccessError) -> LeaderApprovalError {
+    match error {
+        .InvalidSelector => .InvalidRequest,
+        .StaleTurn => .RetiredOwner,
+        .InactiveTakeover => .RetiredOwner,
+        .ReplacedWorktree => .ChangedPin,
+        .Unavailable => .StoreUnavailable,
+    }
+}
+
+/// Match Rust `Stamp` plus `current_sqlx` on an already-open connection:
+/// exact running turn, admitted Build, current gate revisions, Build `ready`
+/// preparation, no review/blocker/Verify fence, no merge fence and no
+/// completed Mission.
+priv fn la_authority_tx(
+    mut db: bsqlite.Database,
+    mission_id: str,
+    turn_id: str,
+) -> Result<LaAuthority, LeaderApprovalError> needs { std.sys.Fs } {
+    if mission_id.is_empty() || turn_id.is_empty() {
+        return .Err(.InvalidRequest)
+    }
+    let turn_rows = match try db.query_params(
+        "SELECT t.state,coalesce(t.cancel_requested,0),coalesce(g.build_id,''),coalesce(r.build_id,'')
+         FROM specify_turns t
+         JOIN mission_approvals a ON a.mission_id=t.mission_id
+         LEFT JOIN mission_delivery_gate g ON g.mission_id=t.mission_id
+         LEFT JOIN leader_build_recovery r ON r.turn_id=t.turn_id
+         WHERE t.turn_id=? AND t.mission_id=?",
+        [
+            bsqlite.OwnedVal.text(turn_id.clone()),
+            bsqlite.OwnedVal.text(mission_id.clone()),
+        ],
+    ) {
+        .Ok(rows) => rows,
+        .Err(_) => return .Err(.StoreUnavailable),
+    }
+    if turn_rows.is_empty() { return .Err(.RetiredOwner) }
+    let .Some(state) = la_text(turn_rows, 0u64, 0u64) else { return .Err(.StoreUnavailable) }
+    let .Some(cancelled) = la_u64(turn_rows, 0u64, 1u64) else { return .Err(.StoreUnavailable) }
+    if state != "running" || cancelled != 0u64 { return .Err(.RetiredOwner) }
+    let .Some(recovery_build) = la_text(turn_rows, 0u64, 3u64) else { return .Err(.StoreUnavailable) }
+    if !recovery_build.is_empty() { return .Err(.RetiredOwner) }
+    let .Some(build_id) = la_text(turn_rows, 0u64, 2u64) else { return .Err(.StoreUnavailable) }
+    if build_id.is_empty() { return .Err(.RetiredOwner) }
+    let admitted_build: Option<str> = if la_table_exists(mut db, "blood_leader_turn_builds") {
+        let admitted = match try db.query_params(
+            "SELECT build_id FROM blood_leader_turn_builds WHERE turn_id=?",
+            [bsqlite.OwnedVal.text(turn_id.clone())],
+        ) {
+            .Ok(rows) => rows,
+            .Err(_) => return .Err(.StoreUnavailable),
+        }
+        la_text(admitted, 0u64, 0u64)
+    } else {
+        .None
+    }
+    let .Some(granted_build) = admitted_build else { return .Err(.RetiredOwner) }
+    if !leader_approval_build_matches(build_id.clone(), granted_build) {
+        return .Err(.RetiredOwner)
+    }
+
+    let stamp = if la_table_exists(mut db, "specify_approvals") {
+        match try db.query_params(
+            "SELECT coalesce(s.phase,'build'),coalesce(s.resume_required,0),coalesce(s.version,1),
+                    coalesce(s.review_id,''),coalesce(s.blocker,''),b.state,b.revision,
+                    g.spec_revision,g.approved_revision
+             FROM build_authorizations b
+             JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
+             JOIN specify_approvals ap ON ap.mission_id=b.mission_id AND ap.revision=b.revision
+             LEFT JOIN lifecycle_state s ON s.build_id=b.build_id
+             WHERE b.build_id=? AND b.mission_id=?",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(mission_id.clone()),
+            ],
+        ) {
+            .Ok(rows) => rows,
+            .Err(_) => return .Err(.StoreUnavailable),
+        }
+    } else {
+        match try db.query_params(
+            "SELECT coalesce(s.phase,'build'),coalesce(s.resume_required,0),coalesce(s.version,1),
+                    coalesce(s.review_id,''),coalesce(s.blocker,''),b.state,b.revision,
+                    g.spec_revision,g.approved_revision
+             FROM build_authorizations b
+             JOIN mission_delivery_gate g ON g.build_id=b.build_id AND g.mission_id=b.mission_id
+             LEFT JOIN lifecycle_state s ON s.build_id=b.build_id
+             WHERE b.build_id=? AND b.mission_id=?",
+            [
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.text(mission_id.clone()),
+            ],
+        ) {
+            .Ok(rows) => rows,
+            .Err(_) => return .Err(.StoreUnavailable),
+        }
+    }
+    if stamp.is_empty() { return .Err(.RetiredOwner) }
+    let .Some(phase) = la_text(stamp, 0u64, 0u64) else { return .Err(.StoreUnavailable) }
+    let .Some(resume_required) = la_u64(stamp, 0u64, 1u64) else { return .Err(.StoreUnavailable) }
+    let .Some(build_version) = la_u64(stamp, 0u64, 2u64) else { return .Err(.StoreUnavailable) }
+    let .Some(review_id) = la_text(stamp, 0u64, 3u64) else { return .Err(.StoreUnavailable) }
+    let .Some(blocker) = la_text(stamp, 0u64, 4u64) else { return .Err(.StoreUnavailable) }
+    let .Some(build_state) = la_text(stamp, 0u64, 5u64) else { return .Err(.StoreUnavailable) }
+    let .Some(revision) = la_u64(stamp, 0u64, 6u64) else { return .Err(.StoreUnavailable) }
+    let .Some(spec_revision) = la_u64(stamp, 0u64, 7u64) else { return .Err(.StoreUnavailable) }
+    let .Some(approved_revision) = la_u64(stamp, 0u64, 8u64) else { return .Err(.StoreUnavailable) }
+
+    if phase == "done" { return .Err(.CompletedMission) }
+    if phase == "verify" || phase == "in_review" { return .Err(.VerifyFence) }
+    if phase != "build" { return .Err(.RetiredOwner) }
+    if build_state != "ready" { return .Err(.RetiredOwner) }
+    if resume_required != 0u64 { return .Err(.RetiredOwner) }
+    if !review_id.is_empty() { return .Err(.VerifyFence) }
+    if !blocker.is_empty() {
+        if blocker.starts_with("merge_") { return .Err(.MergeFence) }
+        return .Err(.RetiredOwner)
+    }
+    if revision != spec_revision || revision != approved_revision {
+        return .Err(.ChangedBuild)
+    }
+
+    if la_table_exists(mut db, "lifecycle_merged_projects") {
+        let merged = match try db.query_params(
+            "SELECT 1 FROM lifecycle_merged_projects WHERE build_id=? LIMIT 1",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        ) {
+            .Ok(rows) => rows,
+            .Err(_) => return .Err(.StoreUnavailable),
+        }
+        if !merged.is_empty() { return .Err(.MergeFence) }
+    }
+    if la_table_exists(mut db, "mission_merge_operations") {
+        let in_flight = match try db.query_params(
+            "SELECT 1 FROM mission_merge_operations
+             WHERE build_id=? AND state IN ('queued','running','recovering') LIMIT 1",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        ) {
+            .Ok(rows) => rows,
+            .Err(_) => return .Err(.StoreUnavailable),
+        }
+        if !in_flight.is_empty() { return .Err(.MergeFence) }
+        if la_table_exists(mut db, "mission_merge_steps") {
+            let steps = match try db.query_params(
+                "SELECT 1 FROM mission_merge_steps m
+                 JOIN mission_merge_operations o USING(operation_id)
+                 WHERE o.build_id=? AND m.state IN ('merging','repairing','uncertain') LIMIT 1",
+                [bsqlite.OwnedVal.text(build_id.clone())],
+            ) {
+                .Ok(rows) => rows,
+                .Err(_) => return .Err(.StoreUnavailable),
+            }
+            if !steps.is_empty() { return .Err(.MergeFence) }
+        }
+    }
+    if la_table_exists(mut db, "blood_multi_merge_operations") {
+        let landed = match try db.query_params(
+            "SELECT 1 FROM blood_multi_merge_operations
+             WHERE mission_id=? AND build_id=? AND revision=? AND phase='done' LIMIT 1",
+            [
+                bsqlite.OwnedVal.text(mission_id.clone()),
+                bsqlite.OwnedVal.text(build_id.clone()),
+                bsqlite.OwnedVal.Int(revision.to_i64()),
+            ],
+        ) {
+            .Ok(rows) => rows,
+            .Err(_) => return .Err(.StoreUnavailable),
+        }
+        if !landed.is_empty() { return .Err(.CompletedMission) }
+    }
+    .Ok(LaAuthority {
+        mission_id: mission_id.clone(),
+        turn_id: turn_id.clone(),
+        build_id: build_id.clone(),
+        build_version: build_version,
+        delivery_phase: phase.clone(),
+    })
+}
+
+priv fn la_authority_path(
+    db_path: str,
+    mission_id: str,
+    turn_id: str,
+) -> Result<LaAuthority, LeaderApprovalError> needs { std.sys.Fs, std.sys.Clock } {
+    let db = host_blood.missions.integration.open_delivery(db_path, false) catch {
+        _ => return .Err(.StoreUnavailable),
+    }
+    defer bsqlite.Database.close(move db)
+    la_authority_tx(mut db, mission_id, turn_id)
+}
+
+/// Effective Build Leader mode, matching Rust `persisted`: `worker_modes` for
+/// the Build, then the canonical Mission override/initial mode, defaulting to
+/// Ask For Approval. Ask For Approval is never silently widened.
+priv fn la_effective_mode_tx(
+    mut db: bsqlite.Database,
+    mission_id: str,
+    build_id: str,
+) -> Result<host_blood.missions.delivery.PermissionMode, LeaderApprovalError> needs { std.sys.Fs } {
+    if la_table_exists(mut db, "worker_modes") {
+        let rows = match try db.query_params(
+            "SELECT mode FROM worker_modes WHERE build_id=?",
+            [bsqlite.OwnedVal.text(build_id.clone())],
+        ) {
+            .Ok(rows) => rows,
+            .Err(_) => return .Err(.StoreUnavailable),
+        }
+        if !rows.is_empty() {
+            let .Some(label) = la_text(rows, 0u64, 0u64) else { return .Err(.StoreUnavailable) }
+            let mode = host_blood.toolkits.codemode.parse_approval_mode(label) ?? .AskForApproval
+            return .Ok(mode)
+        }
+    }
+    let canonical: Option<host_blood.workers.CapabilityMode> =
+        host_blood.missions.approval.effective_mode_in_db(mut db, mission_id) catch { _ => .None }
+    match canonical {
+        .Some(mode) => .Ok(la_from_capability(mode)),
+        .None => .Ok(.AskForApproval),
+    }
+}
+
+priv fn la_active_takeover_slices(
+    db_path: str,
+    mission_id: str,
+    build_id: str,
+) -> Result<Vec<str>, LeaderApprovalError> needs { std.sys.Fs, std.sys.Clock } {
+    let db = host_blood.missions.integration.open_delivery(db_path, false) catch {
+        _ => return .Err(.StoreUnavailable),
+    }
+    defer bsqlite.Database.close(move db)
+    if !la_table_exists(mut db, "blood_work_slice_takeovers")
+        || !la_table_exists(mut db, "blood_multi_builds")
+    {
+        return .Ok([])
+    }
+    let rows = match try db.query_params(
+        "SELECT t.slice_id FROM blood_work_slice_takeovers t
+         JOIN blood_multi_builds b ON b.build_id=t.build_id
+         WHERE t.build_id=? AND b.mission_id=? AND t.owner_kind='leader' AND t.state='active'
+         ORDER BY t.slice_id",
+        [
+            bsqlite.OwnedVal.text(build_id.clone()),
+            bsqlite.OwnedVal.text(mission_id.clone()),
+        ],
+    ) {
+        .Ok(rows) => rows,
+        .Err(_) => return .Err(.StoreUnavailable),
+    }
+    let slices: Vec<str> = []
+    for index in 0..rows.len() {
+        let .Some(slice_id) = la_text(rows, index, 0u64) else { return .Err(.StoreUnavailable) }
+        slices.push(slice_id)
+    }
+    .Ok(slices)
+}
+
+priv fn la_build_member_material(
+    db_path: str,
+    build_id: str,
+) -> Result<str, LeaderApprovalError> needs { std.sys.Fs, std.sys.Clock } {
+    let db = host_blood.missions.integration.open_delivery(db_path, false) catch {
+        _ => return .Err(.StoreUnavailable),
+    }
+    defer bsqlite.Database.close(move db)
+    if !la_table_exists(mut db, "build_members") {
+        return .Ok("".clone())
+    }
+    let rows = match try db.query_params(
+        "SELECT project_id,base_commit,coalesce(directory_id,''),coalesce(path,''),state
+         FROM build_members WHERE build_id=? ORDER BY project_id",
+        [bsqlite.OwnedVal.text(build_id.clone())],
+    ) {
+        .Ok(rows) => rows,
+        .Err(_) => return .Err(.StoreUnavailable),
+    }
+    let material = ""
+    for index in 0..rows.len() {
+        let .Some(project_id) = la_text(rows, index, 0u64) else { return .Err(.StoreUnavailable) }
+        let .Some(base_commit) = la_text(rows, index, 1u64) else { return .Err(.StoreUnavailable) }
+        let .Some(directory_id) = la_text(rows, index, 2u64) else { return .Err(.StoreUnavailable) }
+        let .Some(path) = la_text(rows, index, 3u64) else { return .Err(.StoreUnavailable) }
+        let .Some(state) = la_text(rows, index, 4u64) else { return .Err(.StoreUnavailable) }
+        material.push("|m|${project_id}|${base_commit}|${directory_id}|${path}|${state}")
+    }
+    .Ok(material)
+}
+
+priv fn la_slice_target_project(
+    db_path: str,
+    build_id: str,
+    slice_id: str,
+) -> Result<str, LeaderApprovalError> needs { std.sys.Fs, std.sys.Clock } {
+    let db = host_blood.missions.integration.open_delivery(db_path, false) catch {
+        _ => return .Err(.StoreUnavailable),
+    }
+    defer bsqlite.Database.close(move db)
+    let rows = match try db.query_params(
+        "SELECT project_id FROM blood_work_slice_takeovers WHERE build_id=? AND slice_id=? LIMIT 1",
+        [
+            bsqlite.OwnedVal.text(build_id),
+            bsqlite.OwnedVal.text(slice_id),
+        ],
+    ) {
+        .Ok(rows) => rows,
+        .Err(_) => return .Err(.StoreUnavailable),
+    }
+    if rows.is_empty() { return .Err(.RetiredOwner) }
+    let .Some(project_id) = la_text(rows, 0u64, 0u64) else { return .Err(.StoreUnavailable) }
+    .Ok(project_id)
+}
+
+/// Snapshot the current active Build Leader authority for one Project.
+///
+/// The Project is either an active takeover `slice:<id>` mount (validated and
+/// identity-pinned by the existing takeover access primitive) or a ready
+/// Build member checkout. This is the exact check a caller compares before
+/// staging, approving, switching mode or executing a Build Leader write.
+pub fn leader_approval_grant(
+    db_path: str,
+    scope: host_blood.toolkits.codemode.RunScope,
+    project_id: str,
+) -> Result<LeaderApprovalBinding, LeaderApprovalError> needs {
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review,
+    host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    if project_id.is_empty() || project_id.len() > 256u64 {
+        return .Err(.InvalidRequest)
+    }
+    let before = la_authority_path(
+        db_path.clone(), scope.mission_id.clone(), scope.attempt_id.clone(),
+    )?
+    if takeover_slice_selector(project_id.clone()).is_some() {
+        let mount = match resolve_takeover_mount(db_path.clone(), scope.clone(), project_id.clone()) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(la_takeover_error(error)),
+        }
+        if !leader_approval_build_matches(before.build_id.clone(), mount.build_id.clone())
+            || mount.mission_id != before.mission_id
+        {
+            return .Err(.ChangedBuild)
+        }
+        let after = la_authority_path(
+            db_path.clone(), scope.mission_id.clone(), scope.attempt_id.clone(),
+        )?
+        if !leader_approval_build_matches(before.build_id.clone(), after.build_id.clone())
+            || before.build_version != after.build_version
+        {
+            return .Err(.ChangedBuild)
+        }
+        let slice_id = match takeover_slice_selector(project_id.clone()) {
+            .Some(value) => value,
+            .None => return .Err(.InvalidRequest),
+        }
+        let target_project_id = match la_slice_target_project(
+            db_path.clone(), before.build_id.clone(), slice_id,
+        ) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(error),
+        }
+        return .Ok(LeaderApprovalBinding {
+            mission_id: before.mission_id.clone(),
+            turn_id: before.turn_id.clone(),
+            build_id: before.build_id.clone(),
+            build_version: before.build_version,
+            project_id: project_id.clone(),
+            target_project_id: target_project_id,
+            worktree_root: mount.worktree_root.clone(),
+            directory_id: mount.directory_id.clone(),
+            base_commit: mount.base_commit.clone(),
+            fenced_version: mount.fenced_version,
+            worker_attempt_id: mount.attempt_id.clone(),
+            mode: mount.permission_mode,
+        })
+    }
+
+    let db = host_blood.missions.integration.open_delivery(db_path.clone(), false) catch {
+        _ => return .Err(.StoreUnavailable),
+    }
+    defer bsqlite.Database.close(move db)
+    if !la_table_exists(mut db, "build_members") {
+        return .Err(.InvalidRequest)
+    }
+    if la_table_exists(mut db, "mission_members") {
+        let members = match try db.query_params(
+            "SELECT 1 FROM mission_members WHERE mission_id=? AND project_id=?",
+            [
+                bsqlite.OwnedVal.text(before.mission_id.clone()),
+                bsqlite.OwnedVal.text(project_id.clone()),
+            ],
+        ) {
+            .Ok(rows) => rows,
+            .Err(_) => return .Err(.StoreUnavailable),
+        }
+        if members.is_empty() { return .Err(.InvalidRequest) }
+    }
+    let rows = match try db.query_params(
+        "SELECT base_commit,coalesce(directory_id,''),coalesce(path,''),state
+         FROM build_members WHERE build_id=? AND project_id=?",
+        [
+            bsqlite.OwnedVal.text(before.build_id.clone()),
+            bsqlite.OwnedVal.text(project_id.clone()),
+        ],
+    ) {
+        .Ok(rows) => rows,
+        .Err(_) => return .Err(.StoreUnavailable),
+    }
+    if rows.is_empty() { return .Err(.InvalidRequest) }
+    let .Some(base_commit) = la_text(rows, 0u64, 0u64) else { return .Err(.StoreUnavailable) }
+    let .Some(directory_id) = la_text(rows, 0u64, 1u64) else { return .Err(.StoreUnavailable) }
+    let .Some(path) = la_text(rows, 0u64, 2u64) else { return .Err(.StoreUnavailable) }
+    let .Some(state) = la_text(rows, 0u64, 3u64) else { return .Err(.StoreUnavailable) }
+    if state != "ready" { return .Err(.RetiredOwner) }
+    if base_commit.is_empty() || directory_id.is_empty() || path.is_empty() {
+        return .Err(.ChangedPin)
+    }
+    let stat = match try std.sys.Fs.lstat(path.clone()) {
+        .Ok(value) => value,
+        .Err(_) => return .Err(.ChangedPin),
+    }
+    if "${stat.dev}:${stat.inode}" != directory_id {
+        return .Err(.ChangedPin)
+    }
+    let after = la_authority_path(
+        db_path.clone(), scope.mission_id.clone(), scope.attempt_id.clone(),
+    )?
+    if !leader_approval_build_matches(before.build_id.clone(), after.build_id.clone())
+        || before.build_version != after.build_version
+    {
+        return .Err(.ChangedBuild)
+    }
+    let mode = match effective_takeover_permission_mode(
+        db_path, before.mission_id.clone(), before.build_id.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(la_takeover_error(error)),
+    }
+    .Ok(LeaderApprovalBinding {
+        mission_id: before.mission_id.clone(),
+        turn_id: before.turn_id.clone(),
+        build_id: before.build_id.clone(),
+        build_version: before.build_version,
+        project_id: project_id.clone(),
+        target_project_id: project_id.clone(),
+        worktree_root: path,
+        directory_id: directory_id,
+        base_commit: base_commit,
+        fenced_version: 0u64,
+        worker_attempt_id: "".clone(),
+        mode: mode,
+    })
+}
+
+priv fn la_same_identity(
+    active: LeaderApprovalBinding,
+    granted: LeaderApprovalBinding,
+) -> bool {
+    leader_approval_build_matches(active.build_id.clone(), granted.build_id.clone())
+        && active.mission_id == granted.mission_id
+        && active.turn_id == granted.turn_id
+        && active.build_version == granted.build_version
+        && active.project_id == granted.project_id
+        && active.target_project_id == granted.target_project_id
+        && active.worktree_root == granted.worktree_root
+        && active.directory_id == granted.directory_id
+        && active.base_commit == granted.base_commit
+        && active.fenced_version == granted.fenced_version
+        && active.worker_attempt_id == granted.worker_attempt_id
+}
+
+/// Full equality including the permission mode. An approval or session grant
+/// never crosses to another turn, Build version, takeover worktree or mode.
+pub fn leader_approval_grant_matches(
+    active: LeaderApprovalBinding,
+    granted: LeaderApprovalBinding,
+) -> bool {
+    la_same_identity(active.clone(), granted.clone()) && active.mode == granted.mode
+}
+
+pub fn leader_approval_binding_key(binding: LeaderApprovalBinding) -> str {
+    std.json.encode(binding)
+}
+
+pub fn leader_approval_binding_from_key(
+    key: str,
+) -> Option<LeaderApprovalBinding> {
+    if key.is_empty() || key.len() > 4096u64 { return .None }
+    let parsed = std.json.decode<LeaderApprovalBinding>(key) ?? return .None
+    .Some(parsed)
+}
+
+/// Build the exact `ApprovalLease` for one granted Build Leader authority.
+/// The existing approval ledger persists this lease; the binding key in
+/// `session_target` keeps the grant tied to the exact Build authority.
+pub fn leader_approval_lease(
+    binding: LeaderApprovalBinding,
+    lease_id: str,
+    conversation_id: str,
+    script_id: str,
+    session_id: Option<str>,
+) -> host_blood.toolkits.codemode.ApprovalLease {
+    host_blood.toolkits.codemode.ApprovalLease {
+        lease_id: lease_id.clone(),
+        scope: host_blood.toolkits.codemode.ConversationScope.Specify,
+        conversation_id: conversation_id.clone(),
+        turn_id: binding.turn_id.clone(),
+        script_id: script_id.clone(),
+        mission_id: binding.mission_id.clone(),
+        mode: binding.mode,
+        can_switch_mode: true,
+        session_id: session_id.clone(),
+        session_target: .Some(leader_approval_binding_key(binding)),
+    }
+}
+
+/// Build the exact normalized action for one Build Leader ticket. The action
+/// carries the exact binding key as its target, so receipt resolution and
+/// session grants compare the same Build authority identity.
+pub fn leader_approval_action(
+    binding: LeaderApprovalBinding,
+    tool: str,
+    normalized_json: str,
+) -> host_blood.toolkits.codemode.ApprovalAction {
+    host_blood.toolkits.codemode.ApprovalAction {
+        tool: tool.clone(),
+        normalized_json: normalized_json.clone(),
+        project: .Some(binding.project_id.clone()),
+        target: .Some(leader_approval_binding_key(binding)),
+    }
+}
+
+/// Whether this tool call needs an approval decision under the bound mode.
+/// Mirrors Rust `needs_approval` and maps the Blood Workspace aliases.
+pub fn leader_approval_tool_needs_approval(
+    binding: LeaderApprovalBinding,
+    tool: str,
+) -> bool {
+    let normalized = match tool {
+        "workspace.write_text" => "write".clone(),
+        "workspace.edit_text" => "edit".clone(),
+        "workspace.apply_patch" => "apply_patch".clone(),
+        _ => tool.clone(),
+    }
+    host_blood.workers.needs_approval(binding.mode, normalized)
+}
+
+/// Recheck the exact granted authority after a wait or before executing a
+/// granted write. A retired owner, changed Build version, replaced worktree
+/// pin, Verify/Merge fence, completed Mission or changed mode is refused.
+pub fn leader_approval_verify_grant(
+    db_path: str,
+    scope: host_blood.toolkits.codemode.RunScope,
+    project_id: str,
+    granted: LeaderApprovalBinding,
+) -> Result<LeaderApprovalBinding, LeaderApprovalError> needs {
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review,
+    host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    let current = leader_approval_grant(db_path, scope, project_id)?
+    if current.mission_id != granted.mission_id
+        || current.turn_id != granted.turn_id
+        || current.project_id != granted.project_id
+    {
+        return .Err(.RetiredOwner)
+    }
+    if !leader_approval_build_matches(current.build_id.clone(), granted.build_id.clone())
+        || current.build_version != granted.build_version
+    {
+        return .Err(.ChangedBuild)
+    }
+    if current.worktree_root != granted.worktree_root
+        || current.directory_id != granted.directory_id
+        || current.base_commit != granted.base_commit
+        || current.fenced_version != granted.fenced_version
+        || current.worker_attempt_id != granted.worker_attempt_id
+        || current.target_project_id != granted.target_project_id
+    {
+        return .Err(.ChangedPin)
+    }
+    if current.mode != granted.mode {
+        return .Err(.ModeChanged)
+    }
+    .Ok(current)
+}
+
+/// Check the current Build Leader authority without resolving a Project.
+pub fn leader_approval_authority_current(
+    db_path: str,
+    mission_id: str,
+    turn_id: str,
+) -> Result<(), LeaderApprovalError> needs { std.sys.Fs, std.sys.Clock } {
+    let _ = la_authority_path(db_path, mission_id, turn_id)?
+    .Ok(())
+}
+
+priv fn la_hash_u64(material: str) -> u64 {
+    let bytes = std.hash.blake3(std.bytes.of_str(material))
+    let value = 0u64
+    for index in 0..8u64 {
+        value = value | (bytes[index].to_u64() << (index * 8u64))
+    }
+    value
+}
+
+/// Current Host generation for one Build Leader turn. The fingerprint binds
+/// the turn, Build version, delivery phase, all active takeover pins/worktrees
+/// and ready Build member identities. Any retirement, Build/version change,
+/// pin replacement, Verify/Merge fence or completion changes or removes it.
+pub fn leader_approval_generation(
+    db_path: str,
+    scope: host_blood.toolkits.codemode.RunScope,
+) -> Result<Option<u64>, LeaderApprovalError> needs {
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review,
+    host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    let authority = match la_authority_path(
+        db_path.clone(), scope.mission_id.clone(), scope.attempt_id.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(LeaderApprovalError.StoreUnavailable) => return .Err(.StoreUnavailable),
+        .Err(_) => return .Ok(.None),
+    }
+    let material =
+        "leader-approval-v1|${authority.mission_id}|${authority.turn_id}|${authority.build_id}|${authority.build_version}|${authority.delivery_phase}"
+    let slices = match la_active_takeover_slices(
+        db_path.clone(), scope.mission_id.clone(), authority.build_id.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    for index in 0..slices.len() {
+        let slice_id = slices[index].clone()
+        let project_id = "slice:${slice_id}"
+        let mount = match resolve_takeover_mount(db_path.clone(), scope.clone(), project_id) {
+            .Ok(value) => value,
+            .Err(error) => match error {
+                TakeoverAccessError.Unavailable => return .Err(.StoreUnavailable),
+                _ => return .Ok(.None),
+            },
+        }
+        if !leader_approval_build_matches(authority.build_id.clone(), mount.build_id.clone()) {
+            return .Ok(.None)
+        }
+        material.push("|s|${mount.project_id}|${mount.worktree_root}|${mount.directory_id}|${mount.base_commit}|${mount.fenced_version}|${mount.attempt_id}")
+    }
+    let members = match la_build_member_material(db_path, authority.build_id.clone()) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    material.push(members)
+    .Ok(.Some(la_hash_u64(material)))
+}
+
+/// Parse and validate one live Build Leader lease binding. Used by the
+/// existing `ApprovalAuthority` seam so switch decisions and admission polls
+/// recheck the same exact grant they were staged under.
+priv fn la_lease_binding(
+    lease: host_blood.toolkits.codemode.ApprovalLease,
+) -> Option<LeaderApprovalBinding> {
+    match lease.scope {
+        host_blood.toolkits.codemode.ConversationScope.Specify => (),
+        _ => return .None,
+    }
+    let .Some(target) = lease.session_target.clone() else { return .None }
+    let .Some(bound) = leader_approval_binding_from_key(target) else { return .None }
+    if bound.mission_id != lease.mission_id
+        || bound.turn_id != lease.turn_id
+        || bound.mode != lease.mode
+    {
+        return .None
+    }
+    .Some(bound)
+}
+
+/// The Host-persisted mode for a still-exact Build Leader lease binding.
+/// Identity fields (turn, Build version, takeover pin) are rechecked; the mode
+/// is returned live so an authorized `switch_mode` can be observed by the
+/// existing admission wait as `ModeSwitched`.
+pub fn leader_approval_persisted_mode(
+    db_path: str,
+    lease: host_blood.toolkits.codemode.ApprovalLease,
+) -> Result<Option<str>, LeaderApprovalError> needs {
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review,
+    host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    let .Some(bound) = la_lease_binding(lease) else { return .Ok(.None) }
+    let scope = host_blood.toolkits.codemode.RunScope {
+        mission_id: bound.mission_id.clone(),
+        attempt_id: bound.turn_id.clone(),
+    }
+    let current = match leader_approval_grant(db_path, scope, bound.project_id.clone()) {
+        .Ok(value) => value,
+        .Err(LeaderApprovalError.StoreUnavailable) => return .Err(.StoreUnavailable),
+        .Err(_) => return .Ok(.None),
+    }
+    if !la_same_identity(current.clone(), bound.clone()) {
+        return .Ok(.None)
+    }
+    .Ok(.Some(host_blood.toolkits.codemode.approval_mode_key(current.mode)))
+}
+
+/// Verify the current host binding against a lease inside an open transaction.
+priv fn la_identity_matches_tx(
+    mut tx: bsqlite.Database,
+    bound: LeaderApprovalBinding,
+) -> Result<bool, LeaderApprovalError> needs { std.sys.Fs } {
+    if takeover_slice_selector(bound.project_id.clone()).is_some() {
+        let slice_id = bound.project_id[6..].clone()
+        if !la_table_exists(mut tx, "blood_work_slice_takeovers") {
+            return .Ok(false)
+        }
+        let live = match try tx.query_params(
+            LA_TAKEOVER_SQL,
+            [
+                bsqlite.OwnedVal.text(bound.build_id.clone()),
+                bsqlite.OwnedVal.text(slice_id.clone()),
+                bsqlite.OwnedVal.text(bound.mission_id.clone()),
+            ],
+        ) {
+            .Ok(rows) => rows,
+            .Err(_) => return .Err(.StoreUnavailable),
+        }
+        if live.is_empty() { return .Ok(false) }
+        let .Some(project_id) = la_text(live, 0u64, 0u64) else { return .Err(.StoreUnavailable) }
+        let .Some(attempt_id) = la_text(live, 0u64, 1u64) else { return .Err(.StoreUnavailable) }
+        let .Some(fenced_version) = la_u64(live, 0u64, 2u64) else { return .Err(.StoreUnavailable) }
+        let .Some(base_commit) = la_text(live, 0u64, 3u64) else { return .Err(.StoreUnavailable) }
+        if project_id != bound.target_project_id
+            || attempt_id != bound.worker_attempt_id
+            || fenced_version != bound.fenced_version
+            || base_commit != bound.base_commit
+        {
+            return .Ok(false)
+        }
+        if !la_table_exists(mut tx, "blood_takeover_mount_pins") {
+            return .Ok(false)
+        }
+        let pins = match try tx.query_params(
+            "SELECT project_id,path,directory_id,base_commit
+             FROM blood_takeover_mount_pins
+             WHERE build_id=? AND slice_id=? AND attempt_id=? AND fenced_version=?",
+            [
+                bsqlite.OwnedVal.text(bound.build_id.clone()),
+                bsqlite.OwnedVal.text(slice_id),
+                bsqlite.OwnedVal.text(bound.worker_attempt_id.clone()),
+                bsqlite.OwnedVal.Int(bound.fenced_version.to_i64()),
+            ],
+        ) {
+            .Ok(rows) => rows,
+            .Err(_) => return .Err(.StoreUnavailable),
+        }
+        if pins.is_empty() { return .Ok(false) }
+        let .Some(pin_project) = la_text(pins, 0u64, 0u64) else { return .Err(.StoreUnavailable) }
+        let .Some(pin_path) = la_text(pins, 0u64, 1u64) else { return .Err(.StoreUnavailable) }
+        let .Some(pin_dir) = la_text(pins, 0u64, 2u64) else { return .Err(.StoreUnavailable) }
+        let .Some(pin_base) = la_text(pins, 0u64, 3u64) else { return .Err(.StoreUnavailable) }
+        if pin_project != bound.target_project_id
+            || pin_path != bound.worktree_root
+            || pin_dir != bound.directory_id
+            || pin_base != bound.base_commit
+        {
+            return .Ok(false)
+        }
+    } else {
+        if !la_table_exists(mut tx, "build_members") { return .Ok(false) }
+        let rows = match try tx.query_params(
+            "SELECT base_commit,coalesce(directory_id,''),coalesce(path,''),state
+             FROM build_members WHERE build_id=? AND project_id=?",
+            [
+                bsqlite.OwnedVal.text(bound.build_id.clone()),
+                bsqlite.OwnedVal.text(bound.project_id.clone()),
+            ],
+        ) {
+            .Ok(rows) => rows,
+            .Err(_) => return .Err(.StoreUnavailable),
+        }
+        if rows.is_empty() { return .Ok(false) }
+        let .Some(base_commit) = la_text(rows, 0u64, 0u64) else { return .Err(.StoreUnavailable) }
+        let .Some(directory_id) = la_text(rows, 0u64, 1u64) else { return .Err(.StoreUnavailable) }
+        let .Some(path) = la_text(rows, 0u64, 2u64) else { return .Err(.StoreUnavailable) }
+        let .Some(state) = la_text(rows, 0u64, 3u64) else { return .Err(.StoreUnavailable) }
+        if state != "ready"
+            || base_commit != bound.base_commit
+            || directory_id != bound.directory_id
+            || path != bound.worktree_root
+        {
+            return .Ok(false)
+        }
+    }
+    let stat = match try std.sys.Fs.lstat(bound.worktree_root.clone()) {
+        .Ok(value) => value,
+        .Err(_) => return .Ok(false),
+    }
+    .Ok("${stat.dev}:${stat.inode}" == bound.directory_id)
+}
+
+/// Apply a Build Leader `switch_mode` through the existing approval decision
+/// transaction. The gate Mission/Build must match, the lease must still name
+/// the exact live binding and issued mode, and the new mode is written to
+/// `worker_modes` atomically. A stale/retired/pin-changed/fenced lease or a
+/// mode already changed by another authority returns false.
+pub fn leader_approval_persist_mode_tx(
+    mut tx: bsqlite.Database,
+    lease: host_blood.toolkits.codemode.ApprovalLease,
+    mode: str,
+) -> Result<bool, LeaderApprovalError> needs { std.sys.Fs } {
+    let .Some(bound) = la_lease_binding(lease.clone()) else { return .Ok(false) }
+    let .Some(next) = host_blood.toolkits.codemode.parse_approval_mode(mode.clone()) else {
+        return .Ok(false)
+    }
+    let authority = match la_authority_tx(
+        mut tx, bound.mission_id.clone(), bound.turn_id.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(LeaderApprovalError.StoreUnavailable) => return .Err(.StoreUnavailable),
+        .Err(_) => return .Ok(false),
+    }
+    if !leader_approval_build_matches(authority.build_id.clone(), bound.build_id.clone())
+        || authority.build_version != bound.build_version
+    {
+        return .Ok(false)
+    }
+    let exact = match la_identity_matches_tx(mut tx, bound.clone()) {
+        .Ok(value) => value,
+        .Err(LeaderApprovalError.StoreUnavailable) => return .Err(.StoreUnavailable),
+        .Err(_) => return .Ok(false),
+    }
+    if !exact { return .Ok(false) }
+    let current_mode = match la_effective_mode_tx(
+        mut tx, bound.mission_id.clone(), bound.build_id.clone(),
+    ) {
+        .Ok(value) => value,
+        .Err(LeaderApprovalError.StoreUnavailable) => return .Err(.StoreUnavailable),
+        .Err(_) => return .Ok(false),
+    }
+    if current_mode != bound.mode || current_mode != lease.mode {
+        return .Ok(false)
+    }
+    if !la_table_exists(mut tx, "worker_modes") {
+        return .Ok(false)
+    }
+    let label = host_blood.toolkits.codemode.approval_mode_key(next)
+    let changed = match try tx.exec_params(
+        "INSERT INTO worker_modes(build_id,mode) VALUES(?,?)
+         ON CONFLICT(build_id) DO UPDATE SET mode=excluded.mode",
+        [
+            bsqlite.OwnedVal.text(bound.build_id.clone()),
+            bsqlite.OwnedVal.text(label),
+        ],
+    ) {
+        .Ok(value) => value,
+        .Err(_) => return .Err(.StoreUnavailable),
+    }
+    .Ok(changed == 1i64)
+}
+
+/// Apply one Build Leader approval mode change in its own transaction,
+/// retiring earlier session grants for the Mission exactly as the composer
+/// mode setter does.
+pub fn leader_approval_switch_mode(
+    db_path: str,
+    lease: host_blood.toolkits.codemode.ApprovalLease,
+    mode: str,
+) -> Result<bool, LeaderApprovalError> needs { std.sys.Fs, std.sys.Clock } {
+    let db = host_blood.missions.integration.open_delivery(db_path, true) catch {
+        _ => return .Err(.StoreUnavailable),
+    }
+    defer bsqlite.Database.close(move db)
+    let changed = db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let allowed = match leader_approval_persist_mode_tx(mut tx, lease.clone(), mode.clone()) {
+            .Ok(value) => value,
+            .Err(_) => return false,
+        }
+        if !allowed { return false }
+        if la_table_exists(mut tx, "blood_codemode_approval_session_grants") {
+            let _ = tx.exec_params(
+                "DELETE FROM blood_codemode_approval_session_grants WHERE mission_id=?",
+                [bsqlite.OwnedVal.text(lease.mission_id.clone())],
+            )?
+        }
+        true
+    }) catch {
+        _ => return .Err(.StoreUnavailable),
+    }
+    .Ok(changed)
+}
+
+/// Live `ApprovalAuthority` layer for the existing approval admission seam.
+///
+/// Supply this with the shared `Approvals.Sqlite` ledger and decision wait
+/// during a Build Leader turn. `generation` fences retirement, Build/pin
+/// changes, Verify/Merge fences and completion; `persisted_mode` resolves the
+/// mode after an authorized switch; `persist_mode` commits `switch_mode`
+/// through `leader_approval_persist_mode_tx`.
+pub layer LeaderApprovalAuthority(
+    path: str,
+): host_blood.toolkits.codemode.ApprovalAuthority needs {
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review,
+    host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    fn generation(
+        scope: host_blood.toolkits.codemode.RunScope,
+    ) -> Option<u64> fails { host_blood.toolkits.codemode.ApprovalError } {
+        match leader_approval_generation(path.clone(), scope) {
+            .Ok(value) => value,
+            .Err(LeaderApprovalError.StoreUnavailable) =>
+                fail host_blood.toolkits.codemode.ApprovalError.StoreUnavailable,
+            .Err(_) => .None,
+        }
+    }
+
+    fn persisted_mode(
+        lease: host_blood.toolkits.codemode.ApprovalLease,
+    ) -> Option<str> fails { host_blood.toolkits.codemode.ApprovalError } {
+        match leader_approval_persisted_mode(path.clone(), lease) {
+            .Ok(value) => value.clone(),
+            .Err(LeaderApprovalError.StoreUnavailable) =>
+                fail host_blood.toolkits.codemode.ApprovalError.StoreUnavailable,
+            .Err(_) => .None,
+        }
+    }
+
+    fn persist_mode(
+        mut tx: bsqlite.Database,
+        lease: host_blood.toolkits.codemode.ApprovalLease,
+        mode: str,
+    ) -> bool fails { host_blood.toolkits.codemode.ApprovalError } {
+        match leader_approval_persist_mode_tx(mut tx, lease, mode) {
+            .Ok(value) => value,
+            .Err(LeaderApprovalError.StoreUnavailable) =>
+                fail host_blood.toolkits.codemode.ApprovalError.StoreUnavailable,
+            .Err(_) => false,
+        }
+    }
+}

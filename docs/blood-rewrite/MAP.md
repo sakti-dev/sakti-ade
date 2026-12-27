@@ -105,6 +105,9 @@ Scope follow-ups to the exact remaining operation, role, or failure case.
 - [ ] Plan and Mission composer permission settings and Code Mode
   approval decisions outside Worker tool dispatch. Verify mode
   persistence, role scope, stale approval refusal and exact replay.
+  Build Leader takeover verifies live Deny and Approve Once over Iroh.
+  Pending approval card delivery through the public API and ACP session
+  grants remain open.
 - [ ] Worker chat/handoff and Verify reviewer follow-ups, context
   snapshots and workspace recovery. Audit the Rust command and event
   contracts and distinguish them from existing subscription/lifecycle

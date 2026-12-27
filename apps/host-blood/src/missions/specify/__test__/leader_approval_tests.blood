@@ -1,0 +1,641 @@
+namespace host_blood.missions.specify
+
+// Disposable Git worktree plus the real approval ledger prove the exact Build
+// Leader grant, stale pin/fence refusal and changed-mode refusal.
+
+priv const LAT_MISSION: str = "11111111-1111-4111-8111-111111111111"
+priv const LAT_BUILD: str = "22222222-2222-4222-8222-222222222222"
+priv const LAT_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+priv const LAT_TURN: str = "33333333-3333-4333-8333-333333333333"
+priv const LAT_ATTEMPT: str = "attempt-frozen"
+priv const LAT_SLICE: str = "a"
+priv const LAT_SCRIPT: str = "lat-script"
+priv const LAT_CONVERSATION: str = "lat-conversation"
+
+priv const LAT_APPROVAL_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS codemode_runs (
+    script_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL CHECK(scope IN ('plan','onboarding','specify','worker','verify','subagent')),
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK(ordinal >= 1),
+    code TEXT NOT NULL,
+    line_count INTEGER NOT NULL CHECK(line_count >= 0),
+    status TEXT NOT NULL CHECK(status IN ('running','completed','failed','timed_out','stalled','aborted','interrupted')),
+    console_output TEXT,
+    return_preview TEXT,
+    error_message TEXT,
+    error_line INTEGER CHECK(error_line IS NULL OR error_line >= 1),
+    paused_line INTEGER CHECK(paused_line IS NULL OR paused_line >= 1),
+    overflow_artifact_id TEXT,
+    started_ms INTEGER NOT NULL CHECK(started_ms >= 0),
+    ended_ms INTEGER CHECK(ended_ms IS NULL OR ended_ms >= started_ms)
+) STRICT;
+CREATE TABLE IF NOT EXISTS codemode_pending_approvals (
+    approval_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL CHECK(scope IN ('plan','onboarding','specify','worker','verify','subagent')),
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    script_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    project TEXT,
+    command TEXT,
+    cwd TEXT,
+    path TEXT,
+    diff_preview TEXT,
+    paused_line INTEGER CHECK(paused_line IS NULL OR paused_line >= 1),
+    current_mode TEXT,
+    can_switch_mode INTEGER NOT NULL CHECK(can_switch_mode IN (0,1)),
+    status TEXT NOT NULL CHECK(status IN ('pending','approved','denied','mode_switched','interrupted')),
+    decision_note TEXT,
+    switched_mode TEXT,
+    created_ms INTEGER NOT NULL CHECK(created_ms >= 0),
+    resolved_ms INTEGER CHECK(resolved_ms IS NULL OR resolved_ms >= created_ms)
+) STRICT;
+"""
+
+priv fn lat_git(where: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn lat_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, where)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Sakti Fixture")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=sakti@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgsign=false")
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "failed",
+        std.sys.Nonzero { .. } => return "failed",
+    }
+    out.stdout.trim()
+}
+
+priv fn lat_repo(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(dir)?
+    lat_git(dir, ["init", "--quiet", "--initial-branch=main"])?
+    std.sys.write_text(std.path.join(dir, "README.md"), "fixture\n")?
+    lat_git(dir, ["add", "-A"])?
+    lat_git(dir, ["commit", "--quiet", "-m", "fixture"])?
+}
+
+priv fn lat_worktree(repo: str, data: str, base: str) -> str needs {
+    std.sys.Process, std.sys.Fs,
+} fails { std.sys.IoError, std.sys.Nonzero } {
+    let root = std.path.join(data.clone(), "worker-worktrees")
+    std.sys.Fs.make_dir_all(root.clone())?
+    let path = std.path.join(root, LAT_ATTEMPT)
+    lat_git(repo, ["worktree", "add", "--quiet", "--detach", path.clone(), base.clone()])?
+    path
+}
+
+priv fn lat_seed(path: str, repo: str, base: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE projects(project_id TEXT PRIMARY KEY NOT NULL,name TEXT NOT NULL,root_path TEXT NOT NULL,common_dir TEXT UNIQUE NOT NULL);")?
+    let _ = db.exec(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+    let _ = db.exec(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
+    let _ = db.exec(LEADER_COORDINATION_SCHEMA)?
+    let _ = db.exec("CREATE TABLE mission_approvals(sequence INTEGER PRIMARY KEY,mission_id TEXT UNIQUE NOT NULL,conversation_id TEXT NOT NULL DEFAULT 'lat-conversation');")?
+    let _ = db.exec("CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY NOT NULL,mission_id TEXT NOT NULL,revision INTEGER NOT NULL,specification TEXT NOT NULL,state TEXT NOT NULL,error TEXT);")?
+    let _ = db.exec("CREATE TABLE mission_delivery_gate(mission_id TEXT PRIMARY KEY NOT NULL,spec_revision INTEGER NOT NULL,approved_revision INTEGER NOT NULL,build_id TEXT);")?
+    let _ = db.exec("CREATE TABLE specify_approvals(mission_id TEXT NOT NULL,revision INTEGER NOT NULL,PRIMARY KEY(mission_id,revision));")?
+    let _ = db.exec("CREATE TABLE lifecycle_state(build_id TEXT PRIMARY KEY NOT NULL,phase TEXT NOT NULL,round INTEGER NOT NULL,version INTEGER NOT NULL,review_id TEXT,resume_required INTEGER NOT NULL DEFAULT 0,blocker TEXT);")?
+    let _ = db.exec("CREATE TABLE specify_turns(turn_id TEXT PRIMARY KEY NOT NULL,mission_id TEXT NOT NULL,request_id TEXT NOT NULL UNIQUE,prompt TEXT NOT NULL,selection TEXT NOT NULL,revision_at_submit INTEGER NOT NULL,state TEXT NOT NULL,cancel_requested INTEGER NOT NULL DEFAULT 0);")?
+    let _ = db.exec(LEADER_TURN_BUILD_SCHEMA)?
+    let _ = db.exec(BUILD_RECOVERY_SQLITE_SCHEMA)?
+    let _ = db.exec("CREATE TABLE worker_modes(build_id TEXT PRIMARY KEY NOT NULL,mode TEXT NOT NULL);")?
+    let _ = db.exec("CREATE TABLE lifecycle_merged_projects(build_id TEXT NOT NULL);")?
+    let _ = db.exec("CREATE TABLE mission_merge_operations(operation_id TEXT PRIMARY KEY NOT NULL,build_id TEXT NOT NULL,state TEXT NOT NULL);")?
+    let _ = db.exec("CREATE TABLE mission_merge_steps(operation_id TEXT NOT NULL,state TEXT NOT NULL);")?
+    let _ = db.exec("CREATE TABLE blood_multi_merge_operations(mission_id TEXT NOT NULL,build_id TEXT NOT NULL,revision INTEGER NOT NULL,phase TEXT NOT NULL);")?
+    let _ = db.exec(LAT_APPROVAL_SCHEMA)?
+    let _ = db.exec_params(
+        "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
+        [
+            bsqlite.OwnedVal.text(LAT_PROJECT),
+            bsqlite.OwnedVal.text("Project"),
+            bsqlite.OwnedVal.text(repo.clone()),
+            bsqlite.OwnedVal.text(std.path.join(repo, ".git")),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_approvals(mission_id) VALUES(?)",
+        [bsqlite.OwnedVal.text(LAT_MISSION)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state)
+         VALUES(?,?,1,'{}','ready')",
+        [bsqlite.OwnedVal.text(LAT_BUILD), bsqlite.OwnedVal.text(LAT_MISSION)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
+         VALUES(?,1,1,?)",
+        [bsqlite.OwnedVal.text(LAT_MISSION), bsqlite.OwnedVal.text(LAT_BUILD)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO specify_approvals(mission_id,revision) VALUES(?,1)",
+        [bsqlite.OwnedVal.text(LAT_MISSION)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO lifecycle_state(build_id,phase,round,version,review_id,resume_required,blocker)
+         VALUES(?,'build',1,1,NULL,0,NULL)",
+        [bsqlite.OwnedVal.text(LAT_BUILD)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state,cancel_requested)
+         VALUES(?,?,?,'Coordinate Build','{}',1,'running',0)",
+        [
+            bsqlite.OwnedVal.text(LAT_TURN),
+            bsqlite.OwnedVal.text(LAT_MISSION),
+            bsqlite.OwnedVal.text(LAT_TURN),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms)
+         VALUES(?,?,1,?,'{}',1)",
+        [
+            bsqlite.OwnedVal.text(LAT_BUILD),
+            bsqlite.OwnedVal.text(LAT_MISSION),
+            bsqlite.OwnedVal.text("lat-build-request"),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_leader_turn_builds(turn_id,build_id) VALUES(?,?)",
+        [bsqlite.OwnedVal.text(LAT_TURN), bsqlite.OwnedVal.text(LAT_BUILD)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_slices(
+            build_id,ordinal,slice_id,project_id,title,requires_json,reference_ids_json,
+            state,attempt_id,base_commit,error_code,diff_paths,diff_patch,created_ms,updated_ms)
+         VALUES(?,0,?,?,'Slice','[]','[]','failed',?,?,'worker_failed',NULL,NULL,1,1)",
+        [
+            bsqlite.OwnedVal.text(LAT_BUILD),
+            bsqlite.OwnedVal.text(LAT_SLICE),
+            bsqlite.OwnedVal.text(LAT_PROJECT),
+            bsqlite.OwnedVal.text(LAT_ATTEMPT),
+            bsqlite.OwnedVal.text(base.clone()),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms,ended_ms)
+         VALUES(?,?,?,'interrupted',1,2)",
+        [
+            bsqlite.OwnedVal.text(LAT_ATTEMPT),
+            bsqlite.OwnedVal.text(LAT_BUILD),
+            bsqlite.OwnedVal.text(LAT_SLICE),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_multi_worker_control(
+            attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms)
+         VALUES(?,?,?,?,NULL,1,0,1)",
+        [
+            bsqlite.OwnedVal.text(LAT_ATTEMPT),
+            bsqlite.OwnedVal.text(LAT_BUILD),
+            bsqlite.OwnedVal.text(LAT_SLICE),
+            bsqlite.OwnedVal.text(LAT_MISSION),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO blood_work_slice_takeovers(
+            build_id,slice_id,project_id,attempt_id,prior_version,fenced_version,
+            owner_kind,reason,state,created_ms,updated_ms)
+         VALUES(?,?,?,?,0,1,'leader','Worker stopped','active',1,1)",
+        [
+            bsqlite.OwnedVal.text(LAT_BUILD),
+            bsqlite.OwnedVal.text(LAT_SLICE),
+            bsqlite.OwnedVal.text(LAT_PROJECT),
+            bsqlite.OwnedVal.text(LAT_ATTEMPT),
+        ],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO worker_modes(build_id,mode) VALUES(?,'ask_for_approval')",
+        [bsqlite.OwnedVal.text(LAT_BUILD)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO codemode_runs(script_id,scope,conversation_id,turn_id,ordinal,code,line_count,status,started_ms)
+         VALUES(?,'specify',?,?,1,'()',1,'running',1)",
+        [
+            bsqlite.OwnedVal.text(LAT_SCRIPT),
+            bsqlite.OwnedVal.text(LAT_CONVERSATION),
+            bsqlite.OwnedVal.text(LAT_TURN),
+        ],
+    )?
+    ()
+}
+
+priv fn lat_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+    ()
+}
+
+priv fn lat_text(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query(sql)?
+    let .Some(cell) = rows.cell(0, 0) else { return "".clone() }
+    match cell.as_str() {
+        .Some(value) => value.clone(),
+        .None => "".clone(),
+    }
+}
+
+priv fn lat_scope() -> host_blood.toolkits.codemode.RunScope {
+    host_blood.toolkits.codemode.RunScope {
+        mission_id: LAT_MISSION,
+        attempt_id: LAT_TURN,
+    }
+}
+
+priv fn lat_grant(
+    db: str,
+    data: str,
+    project_id: str,
+) -> Result<LeaderApprovalBinding, LeaderApprovalError> needs {
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review,
+    host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    provide {
+        host_blood.projects.SqliteStore(db.clone()),
+        host_blood.projects.GitCheckoutResolver,
+        host_blood.projects.onboarding.Review.Git,
+        host_blood.workers.WorkerDraftRoot(data.clone()),
+    } {
+        leader_approval_grant(db, lat_scope(), project_id)
+    }
+}
+
+priv fn lat_verify(
+    db: str,
+    data: str,
+    project_id: str,
+    granted: LeaderApprovalBinding,
+) -> Result<LeaderApprovalBinding, LeaderApprovalError> needs {
+    host_blood.projects.Store,
+    host_blood.projects.CheckoutResolver,
+    host_blood.projects.onboarding.Review,
+    host_blood.projects.onboarding.DraftRoot,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+} {
+    provide {
+        host_blood.projects.SqliteStore(db.clone()),
+        host_blood.projects.GitCheckoutResolver,
+        host_blood.projects.onboarding.Review.Git,
+        host_blood.workers.WorkerDraftRoot(data.clone()),
+    } {
+        leader_approval_verify_grant(db, lat_scope(), project_id, granted)
+    }
+}
+
+priv fn lat_ticket(
+    grant: LeaderApprovalBinding,
+    lease: host_blood.toolkits.codemode.ApprovalLease,
+    ordinal: u32,
+) -> host_blood.toolkits.codemode.ApprovalTicket {
+    host_blood.toolkits.codemode.ApprovalTicket {
+        lease_id: lease.lease_id.clone(),
+        action: leader_approval_action(grant.clone(), "workspace.write_text".clone(), "{}".clone()),
+        ordinal: ordinal,
+        title: "Allow workspace.write_text?".clone(),
+        summary: "One write call under Ask For Approval".clone(),
+        project: .Some(grant.project_id.clone()),
+        command: .None,
+        cwd: .None,
+        path: .Some("README.md".clone()),
+        diff_preview: .None,
+        paused_line: .None,
+    }
+}
+
+test "build leader approval grant binds exact turn build version pin and mode" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-leader-approval")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        lat_repo(repo.clone())?
+        let repo_root = std.path.resolve(repo.clone()) ?? repo
+        let base = lat_git_text(repo_root.clone(), ["rev-parse", "HEAD".clone()])
+        let data = std.path.join(tmp.path(), "data")
+        std.sys.Fs.make_dir_all(data.clone())?
+        let data_root = std.path.resolve(data.clone()) ?? data
+        let worktree = lat_worktree(repo_root.clone(), data_root.clone(), base.clone())?
+        let db = std.path.join(tmp.path(), "host.sqlite3")
+        lat_seed(db.clone(), repo_root.clone(), base.clone())?
+        provide {
+            host_blood.projects.SqliteStore(db.clone()),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.onboarding.Review.Git,
+            host_blood.workers.WorkerDraftRoot(data_root.clone()),
+            host_blood.toolkits.codemode.Approvals.Sqlite(db.clone()),
+            LeaderApprovalAuthority(db.clone()),
+        } {
+            let .Ok(grant) = lat_grant(db.clone(), data_root.clone(), "slice:a".clone()) else {
+                assert false
+                return
+            }
+            assert grant.mission_id == LAT_MISSION
+            assert grant.turn_id == LAT_TURN
+            assert grant.build_id == LAT_BUILD
+            assert grant.build_version == 1u64
+            assert grant.project_id == "slice:a"
+            assert grant.target_project_id == LAT_PROJECT
+            assert grant.worktree_root == worktree
+            assert grant.base_commit == base
+            assert grant.fenced_version == 1u64
+            assert grant.worker_attempt_id == LAT_ATTEMPT
+            assert grant.mode is host_blood.missions.delivery.PermissionMode.AskForApproval
+            let stat = std.sys.Fs.lstat(worktree.clone())?
+            assert grant.directory_id == "${stat.dev}:${stat.inode}"
+            assert leader_approval_grant_matches(grant.clone(), grant.clone())
+            assert leader_approval_tool_needs_approval(grant.clone(), "workspace.write_text".clone())
+            assert leader_approval_tool_needs_approval(grant.clone(), "bash".clone())
+            assert !leader_approval_tool_needs_approval(grant.clone(), "workspace.read_text".clone())
+            let .Ok(verified) = lat_verify(db.clone(), data_root.clone(), "slice:a".clone(), grant.clone()) else {
+                assert false
+                return
+            }
+            assert verified.mode is host_blood.missions.delivery.PermissionMode.AskForApproval
+            let lease = leader_approval_lease(
+                grant.clone(), "lat-lease".clone(), LAT_CONVERSATION.clone(), LAT_SCRIPT.clone(), .None,
+            )
+            let action = leader_approval_action(
+                grant.clone(), "workspace.write_text".clone(), "{}".clone(),
+            )
+            assert lease.turn_id == LAT_TURN
+            assert lease.mission_id == LAT_MISSION
+            assert lease.mode is host_blood.missions.delivery.PermissionMode.AskForApproval
+            assert lease.can_switch_mode
+            let target = lease.session_target ?? "".clone()
+            assert target == leader_approval_binding_key(grant.clone())
+            let decoded = leader_approval_binding_from_key(target.clone())
+            assert decoded is .Some(_)
+            let .Some(decoded_binding) = decoded else { assert false; return }
+            assert leader_approval_grant_matches(decoded_binding, grant.clone())
+            assert action.project == .Some("slice:a".clone())
+            assert action.target == .Some(target.clone())
+            let ticket = lat_ticket(grant.clone(), lease.clone(), 1u32)
+            assert host_blood.toolkits.codemode.Approvals.open_lease(lease.clone())?
+            let card = host_blood.toolkits.codemode.Approvals.stage(ticket)?
+            assert card.current_mode == .Some("ask_for_approval".clone())
+            assert card.can_switch_mode
+            let decided = match try host_blood.toolkits.codemode.decide_live_approval(
+                db.clone(),
+                card.approval_id.clone(),
+                host_blood.toolkits.codemode.ApprovalDecisionRequest {
+                    decision: .ApproveOnce, note: .None, mode: .None,
+                },
+            ) {
+                .Ok(value) => value,
+                .Err(_) => { assert false; return },
+            }
+            assert decided.status is .Approved
+            let resolution = host_blood.toolkits.codemode.Approvals.resolution(
+                lease.lease_id.clone(), card.approval_id.clone(), action.clone(),
+            )?
+            assert resolution is .Approved
+            let wrong = leader_approval_action(
+                grant.clone(), "workspace.write_text".clone(), "{\"path\":\"OTHER\"}".clone(),
+            )
+            let refused = try {
+                let _ = host_blood.toolkits.codemode.Approvals.resolution(lease.lease_id.clone(), card.approval_id.clone(), wrong)?
+                false
+            } catch { _ => true }
+            assert refused
+        }
+    }
+}
+
+test "build leader approval switch mode uses exact grant and refuses changed mode" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-leader-approval-mode")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        lat_repo(repo.clone())?
+        let repo_root = std.path.resolve(repo.clone()) ?? repo
+        let base = lat_git_text(repo_root.clone(), ["rev-parse", "HEAD".clone()])
+        let data = std.path.join(tmp.path(), "data")
+        std.sys.Fs.make_dir_all(data.clone())?
+        let data_root = std.path.resolve(data.clone()) ?? data
+        let _ = lat_worktree(repo_root.clone(), data_root.clone(), base.clone())?
+        let db = std.path.join(tmp.path(), "host.sqlite3")
+        lat_seed(db.clone(), repo_root.clone(), base.clone())?
+        provide {
+            host_blood.projects.SqliteStore(db.clone()),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.onboarding.Review.Git,
+            host_blood.workers.WorkerDraftRoot(data_root.clone()),
+            host_blood.toolkits.codemode.Approvals.Sqlite(db.clone()),
+            LeaderApprovalAuthority(db.clone()),
+        } {
+            let .Ok(grant) = lat_grant(db.clone(), data_root.clone(), "slice:a".clone()) else {
+                assert false
+                return
+            }
+            let lease = leader_approval_lease(
+                grant.clone(), "lat-lease-mode".clone(), LAT_CONVERSATION.clone(), LAT_SCRIPT.clone(), .None,
+            )
+            assert host_blood.toolkits.codemode.Approvals.open_lease(lease.clone())?
+            let ticket = lat_ticket(grant.clone(), lease.clone(), 1u32)
+            let card = host_blood.toolkits.codemode.Approvals.stage(ticket)?
+            let switched = match try host_blood.toolkits.codemode.decide_live_approval(
+                db.clone(),
+                card.approval_id.clone(),
+                host_blood.toolkits.codemode.ApprovalDecisionRequest {
+                    decision: .SwitchMode, note: .None, mode: .Some("accept_edits".clone()),
+                },
+            ) {
+                .Ok(value) => value,
+                .Err(_) => { assert false; return },
+            }
+            assert switched.status is .ModeSwitched
+            assert lat_text(db.clone(), "SELECT mode FROM worker_modes WHERE build_id='${LAT_BUILD}'")? == "accept_edits"
+            let persisted = match leader_approval_persisted_mode(db.clone(), lease.clone()) {
+                .Ok(value) => value ?? "".clone(),
+                .Err(_) => "error".clone(),
+            }
+            assert persisted == "accept_edits"
+            let stale = lat_verify(db.clone(), data_root.clone(), "slice:a".clone(), grant.clone())
+            assert stale is .Err(.ModeChanged)
+            let .Ok(updated) = lat_grant(db.clone(), data_root.clone(), "slice:a".clone()) else {
+                assert false
+                return
+            }
+            assert updated.mode is host_blood.missions.delivery.PermissionMode.AcceptEdits
+            assert leader_approval_tool_needs_approval(updated.clone(), "bash".clone())
+            assert !leader_approval_tool_needs_approval(updated.clone(), "workspace.write_text".clone())
+        }
+
+        // A mode changed by another authority makes the pending switch stale.
+        lat_exec(db.clone(), "UPDATE worker_modes SET mode='ask_for_approval' WHERE build_id='${LAT_BUILD}'")?
+        provide {
+            host_blood.projects.SqliteStore(db.clone()),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.onboarding.Review.Git,
+            host_blood.workers.WorkerDraftRoot(data_root.clone()),
+            host_blood.toolkits.codemode.Approvals.Sqlite(db.clone()),
+            LeaderApprovalAuthority(db.clone()),
+        } {
+            let .Ok(grant) = lat_grant(db.clone(), data_root.clone(), "slice:a".clone()) else {
+                assert false
+                return
+            }
+            let lease = leader_approval_lease(
+                grant.clone(), "lat-lease-stale-mode".clone(), LAT_CONVERSATION.clone(), LAT_SCRIPT.clone(), .None,
+            )
+            assert host_blood.toolkits.codemode.Approvals.open_lease(lease.clone())?
+            let ticket = lat_ticket(grant.clone(), lease.clone(), 1u32)
+            let _card = host_blood.toolkits.codemode.Approvals.stage(ticket)?
+            lat_exec(db.clone(), "UPDATE worker_modes SET mode='full_access' WHERE build_id='${LAT_BUILD}'")?
+            let stale = lat_verify(db.clone(), data_root.clone(), "slice:a".clone(), grant.clone())
+            assert stale is .Err(.ModeChanged)
+            let refused = try {
+                let _ = host_blood.toolkits.codemode.decide_live_approval(
+                    db.clone(),
+                    _card.approval_id.clone(),
+                    host_blood.toolkits.codemode.ApprovalDecisionRequest {
+                        decision: .SwitchMode, note: .None, mode: .Some("accept_edits".clone()),
+                    },
+                )?
+                false
+            } catch { _ => true }
+            assert refused
+            assert lat_text(db.clone(), "SELECT mode FROM worker_modes WHERE build_id='${LAT_BUILD}'")? == "full_access"
+            // Full Access keeps its existing write behavior.
+            let .Ok(full) = lat_grant(db.clone(), data_root.clone(), "slice:a".clone()) else {
+                assert false
+                return
+            }
+            assert full.mode is host_blood.missions.delivery.PermissionMode.FullAccess
+            assert !leader_approval_tool_needs_approval(full.clone(), "workspace.write_text".clone())
+            assert !leader_approval_tool_needs_approval(full.clone(), "bash".clone())
+            let .Ok(_) = lat_verify(db.clone(), data_root.clone(), "slice:a".clone(), full.clone()) else {
+                assert false
+                return
+            }
+        }
+    }
+}
+
+test "build leader approval refuses stale owner build pin and fences" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-leader-approval-stale")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        lat_repo(repo.clone())?
+        let repo_root = std.path.resolve(repo.clone()) ?? repo
+        let base = lat_git_text(repo_root.clone(), ["rev-parse", "HEAD".clone()])
+        let data = std.path.join(tmp.path(), "data")
+        std.sys.Fs.make_dir_all(data.clone())?
+        let data_root = std.path.resolve(data.clone()) ?? data
+        let _ = lat_worktree(repo_root.clone(), data_root.clone(), base.clone())?
+        let db = std.path.join(tmp.path(), "host.sqlite3")
+        lat_seed(db.clone(), repo_root.clone(), base.clone())?
+        provide {
+            host_blood.projects.SqliteStore(db.clone()),
+            host_blood.projects.GitCheckoutResolver,
+            host_blood.projects.onboarding.Review.Git,
+            host_blood.workers.WorkerDraftRoot(data_root.clone()),
+            LeaderApprovalAuthority(db.clone()),
+        } {
+            let .Ok(grant) = lat_grant(db.clone(), data_root.clone(), "slice:a".clone()) else {
+                assert false
+                return
+            }
+            let gen_before = host_blood.toolkits.codemode.ApprovalAuthority.generation(lat_scope()) catch { _ => .None }
+            assert gen_before is .Some(_)
+
+            // Retired turn owner.
+            lat_exec(db.clone(), "UPDATE specify_turns SET state='cancelled' WHERE turn_id='${LAT_TURN}'")?
+            assert lat_grant(db.clone(), data_root.clone(), "slice:a".clone()) is .Err(.RetiredOwner)
+            let gen_retired = host_blood.toolkits.codemode.ApprovalAuthority.generation(lat_scope()) catch { _ => .Some(0u64) }
+            assert gen_retired is .None
+            lat_exec(db.clone(), "UPDATE specify_turns SET state='running' WHERE turn_id='${LAT_TURN}'")?
+
+            // Completed takeover and old Worker control generation retire the owner.
+            lat_exec(db.clone(), "UPDATE blood_work_slice_takeovers SET state='completed' WHERE slice_id='${LAT_SLICE}'")?
+            assert lat_grant(db.clone(), data_root.clone(), "slice:a".clone()) is .Err(.RetiredOwner)
+            lat_exec(db.clone(), "UPDATE blood_work_slice_takeovers SET state='active' WHERE slice_id='${LAT_SLICE}'")?
+            lat_exec(db.clone(), "UPDATE blood_multi_worker_control SET generation=2 WHERE attempt_id='${LAT_ATTEMPT}'")?
+            assert lat_grant(db.clone(), data_root.clone(), "slice:a".clone()) is .Err(.RetiredOwner)
+            lat_exec(db.clone(), "UPDATE blood_multi_worker_control SET generation=1 WHERE attempt_id='${LAT_ATTEMPT}'")?
+
+            // Changed Build version.
+            lat_exec(db.clone(), "UPDATE lifecycle_state SET version=2 WHERE build_id='${LAT_BUILD}'")?
+            let stale_build = lat_verify(db.clone(), data_root.clone(), "slice:a".clone(), grant.clone())
+            assert stale_build is .Err(.ChangedBuild)
+            lat_exec(db.clone(), "UPDATE lifecycle_state SET version=1 WHERE build_id='${LAT_BUILD}'")?
+
+            // Replaced pin identity.
+            lat_exec(db.clone(), "UPDATE blood_takeover_mount_pins SET directory_id='999:999' WHERE slice_id='${LAT_SLICE}'")?
+            assert lat_grant(db.clone(), data_root.clone(), "slice:a".clone()) is .Err(.ChangedPin)
+            assert lat_verify(db.clone(), data_root.clone(), "slice:a".clone(), grant.clone()) is .Err(.ChangedPin)
+            // Restore the pin by re-reading the actual worktree identity.
+            let stat = std.sys.Fs.lstat(std.path.join(std.path.join(data_root.clone(), "worker-worktrees"), LAT_ATTEMPT).clone())?
+            lat_exec(db.clone(), "UPDATE blood_takeover_mount_pins SET directory_id='${stat.dev}:${stat.inode}' WHERE slice_id='${LAT_SLICE}'")?
+            let .Ok(_) = lat_grant(db.clone(), data_root.clone(), "slice:a".clone()) else {
+                assert false
+                return
+            }
+
+            // Verify fence.
+            lat_exec(db.clone(), "UPDATE lifecycle_state SET phase='verify' WHERE build_id='${LAT_BUILD}'")?
+            assert lat_grant(db.clone(), data_root.clone(), "slice:a".clone()) is .Err(.VerifyFence)
+            let gen_verify = host_blood.toolkits.codemode.ApprovalAuthority.generation(lat_scope()) catch { _ => .Some(0u64) }
+            assert gen_verify is .None
+            lat_exec(db.clone(), "UPDATE lifecycle_state SET phase='in_review' WHERE build_id='${LAT_BUILD}'")?
+            assert lat_grant(db.clone(), data_root.clone(), "slice:a".clone()) is .Err(.VerifyFence)
+            lat_exec(db.clone(), "UPDATE lifecycle_state SET phase='build' WHERE build_id='${LAT_BUILD}'")?
+
+            // Merge fences.
+            lat_exec(db.clone(), "INSERT INTO lifecycle_merged_projects(build_id) VALUES('${LAT_BUILD}')")?
+            assert lat_grant(db.clone(), data_root.clone(), "slice:a".clone()) is .Err(.MergeFence)
+            lat_exec(db.clone(), "DELETE FROM lifecycle_merged_projects")?
+            lat_exec(db.clone(), "INSERT INTO mission_merge_operations(operation_id,build_id,state) VALUES('op1','${LAT_BUILD}','running')")?
+            assert lat_grant(db.clone(), data_root.clone(), "slice:a".clone()) is .Err(.MergeFence)
+            lat_exec(db.clone(), "DELETE FROM mission_merge_operations")?
+            lat_exec(db.clone(), "INSERT INTO mission_merge_operations(operation_id,build_id,state) VALUES('op2','${LAT_BUILD}','done')")?
+            lat_exec(db.clone(), "INSERT INTO mission_merge_steps(operation_id,state) VALUES('op2','uncertain')")?
+            assert lat_grant(db.clone(), data_root.clone(), "slice:a".clone()) is .Err(.MergeFence)
+            lat_exec(db.clone(), "DELETE FROM mission_merge_steps WHERE operation_id='op2'")?
+            lat_exec(db.clone(), "DELETE FROM mission_merge_operations")?
+
+            // Completed Mission and completed Blood merge receipt.
+            lat_exec(db.clone(), "INSERT INTO blood_multi_merge_operations(mission_id,build_id,revision,phase) VALUES('${LAT_MISSION}','${LAT_BUILD}',1,'done')")?
+            assert lat_grant(db.clone(), data_root.clone(), "slice:a".clone()) is .Err(.CompletedMission)
+            lat_exec(db.clone(), "DELETE FROM blood_multi_merge_operations")?
+            lat_exec(db.clone(), "UPDATE lifecycle_state SET phase='done' WHERE build_id='${LAT_BUILD}'")?
+            assert lat_grant(db.clone(), data_root.clone(), "slice:a".clone()) is .Err(.CompletedMission)
+            lat_exec(db.clone(), "UPDATE lifecycle_state SET phase='build' WHERE build_id='${LAT_BUILD}'")?
+            let .Ok(_) = lat_grant(db.clone(), data_root.clone(), "slice:a".clone()) else {
+                assert false
+                return
+            }
+            assert gen_before != .None
+        }
+    }
+}
