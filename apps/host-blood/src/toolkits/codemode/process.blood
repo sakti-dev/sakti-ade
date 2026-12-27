@@ -17,22 +17,27 @@ pub layer ProcessRuntime(program: str): Runtime needs { ToolDispatcher, Cancella
 pub fn execute_process(program: str, script: Script) -> Outcome needs {
     ToolDispatcher, Cancellation, std.sys.Process, std.sys.Clock,
 } fails { RuntimeError } {
-    let state: StatefulOutcome = execute_inner(program, script, .None)?
+    let state: StatefulOutcome = execute_inner(program, script, .None, .Legacy)?
     state.outcome
 }
 
 /// Runs one script with the Host-issued conversation snapshot and returns
 /// its optional committed store delta. No SQLite access lives here.
 pub fn execute_process_with_store(
-    program: str, script: Script, snapshot: Vec<StoreEntry>,
+    program: str, script: Script, snapshot: Vec<StoreEntry>, kind: OverflowScope,
 ) -> StatefulOutcome needs {
     ToolDispatcher, Cancellation, std.sys.Process, std.sys.Clock,
 } fails { RuntimeError } {
-    execute_inner(program, script, .Some(snapshot.clone()))?
+    let role = match kind {
+        .Plan => SubagentDocumentRole.Captain,
+        .Specify => SubagentDocumentRole.Leader,
+        _ => SubagentDocumentRole.Legacy,
+    }
+    execute_inner(program, script, .Some(snapshot.clone()), role)?
 }
 
 priv fn execute_inner(
-    program: str, script: Script, snapshot: Option<Vec<StoreEntry>>,
+    program: str, script: Script, snapshot: Option<Vec<StoreEntry>>, role: SubagentDocumentRole,
 ) -> StatefulOutcome needs {
     ToolDispatcher, Cancellation, std.sys.Process, std.sys.Clock,
 } fails { RuntimeError } {
@@ -42,7 +47,7 @@ priv fn execute_inner(
         own_group: true, reset_sigpipe: true, detached: false,
     }) ?? fail RuntimeError.Unavailable
     defer std.sys.IoChild.abort(move child)
-    exchange(mut child, script, snapshot)?
+    exchange(mut child, script, snapshot, role)?
 }
 
 priv fn send_frame(mut child: std.sys.IoChild, frame: str) fails { RuntimeError } {
@@ -52,7 +57,7 @@ priv fn send_frame(mut child: std.sys.IoChild, frame: str) fails { RuntimeError 
 }
 
 priv fn exchange(
-    mut child: std.sys.IoChild, script: Script, snapshot: Option<Vec<StoreEntry>>,
+    mut child: std.sys.IoChild, script: Script, snapshot: Option<Vec<StoreEntry>>, role: SubagentDocumentRole,
 ) -> StatefulOutcome needs {
     ToolDispatcher, Cancellation, std.sys.Clock,
 } fails { RuntimeError } {
@@ -107,7 +112,7 @@ priv fn exchange(
                 if call_id != 1u64 || !tool_names.contains(name) { fail .InvalidFrame }
                 // The helper reuses its wire ID for serial calls. Dispatchers
                 // receive the Host-assigned ordinal within this script run.
-                let reply = invoke_granted(catalog, script.scope, ToolCall { call_id: ordinal, name, args_json })
+                let reply = invoke_granted(catalog, script.scope, role, ToolCall { call_id: ordinal, name, args_json })
                 if budget.expired() { fail .TimedOut }
                 send_frame(mut child, tool_result_frame(call_id, reply))?
                 pending.clear()
@@ -116,14 +121,14 @@ priv fn exchange(
     }
 }
 
-priv fn invoke_granted(catalog: Catalog, scope: RunScope, call: ToolCall) -> ToolReply needs { ToolDispatcher } {
+priv fn invoke_granted(catalog: Catalog, scope: RunScope, role: SubagentDocumentRole, call: ToolCall) -> ToolReply needs { ToolDispatcher } {
     let invalid = ToolReply { ok: false, result_json: "{\"code\":\"invalid_request\"}" }
     if call.name == "tool_search" {
         let query = parse_tool_search_args(call.args_json) ?? return invalid
         let declared = documents()
         let workspace = workspace_documents()
         for tool in workspace.view_of() { declared.push(tool.clone()) }
-        let leader = leader_documents()
+        let leader = leader_documents_for(role)
         for tool in leader.view_of() { declared.push(tool.clone()) }
         let matches = search(catalog, declared.view_of(), query) ?? return invalid
         let names: Vec<str> = []

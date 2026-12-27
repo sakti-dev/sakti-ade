@@ -1,0 +1,147 @@
+namespace host_blood.toolkits.codemode
+
+// Focused role-sensitive discovery coverage for subagent.run.
+// Captain and Leader wire metadata must match the Rust declarations separately,
+// while an absent grant still excludes the declaration.
+
+priv const SRD_CAPTAIN_SUMMARY: str = "Delegate a bounded read-only task to an explore or general subagent."
+priv const SRD_CAPTAIN_USAGE: str = "Scope explore to the smallest set of relevant Projects. Use provider.list to find exact IDs. Pass both provider and model to select explicitly, or omit both to inherit the parent selection."
+priv const SRD_CAPTAIN_EXAMPLE: str = "text(await subagent.run(Use background: true with the Explore preset and Project scope when you can continue without the result. The receipt contains a worker_id after the Host accepts the launch. Check worker.status or worker.read when the user asks or a completion appears in chat. Use foreground Explore when the result is needed in this turn or the task uses external paths.\n\n{preset:'explore',task:'Trace request handling',projects:['<project_id>']}\n));"
+priv const SRD_CAPTAIN_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"preset\":{\"type\":\"string\"},\"task\":{\"type\":\"string\"},\"projects\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"title\":{\"type\":\"string\"},\"handoff\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"background\":{\"type\":\"boolean\"}},\"required\":[\"preset\",\"task\"],\"additionalProperties\":false}"
+
+priv const SRD_LEADER_SUMMARY: str = "Delegate a bounded task to explore or general.\n\nUse provider.list to find exact IDs. Pass both provider and model to select explicitly, or omit both to inherit the parent selection.\n\nUse background: true with Explore and Project scope when you can continue without its result. Use the returned worker_id to check worker.status or worker.read when asked or after completion appears in chat. Use foreground Explore when you need the result in this turn or the task uses external paths.\n"
+priv const SRD_LEADER_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"preset\":{\"enum\":[\"explore\",\"general\"]},\"task\":{\"type\":\"string\"},\"projects\":{\"type\":\"array\"},\"paths\":{\"type\":\"array\"},\"title\":{\"type\":\"string\"},\"handoff\":{\"type\":\"string\"},\"provider\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"background\":{\"type\":\"boolean\"}},\"required\":[]}"
+
+test "subagent role discovery: captain grant exposes the exact Captain declaration" {
+    let cat: Catalog = catalog_of(["mission.list", "subagent.run"])?
+    let docs = leader_documents_for(.Captain)
+    validate_declarations(docs.view_of())?
+    let visible: Vec<ToolDeclaration> = discover(cat.clone(), docs.view_of())?
+    assert visible.len() == 2u64
+    let tool = visible[1u64]
+    assert tool.name == "subagent.run"
+    assert tool.r#namespace == .Some("subagent")
+    assert tool.summary == SRD_CAPTAIN_SUMMARY
+    assert tool.summary.len() == 68u64
+    assert tool.guidelines.len() == 1u64
+    assert tool.guidelines[0u64] == SRD_CAPTAIN_USAGE
+    assert tool.examples.len() == 1u64
+    assert tool.examples[0u64] == SRD_CAPTAIN_EXAMPLE
+    assert tool.input_schema == SRD_CAPTAIN_SCHEMA
+    assert tool.output_schema == "{}"
+    assert tool.mcp_annotations is .None
+    assert !tool.is_mcp
+    assert !tool.inline_eligible
+    assert tool.omit_project_for_single_project
+
+    let selected: Vec<ToolDeclaration> = discover_selector(cat.clone(), docs.view_of(), "subagent")?
+    assert selected.len() == 1u64
+    assert selected[0u64].name == "subagent.run"
+    let found: Vec<ToolDeclaration> = search(cat.clone(), docs.view_of(), "bounded read-only")?
+    assert found.len() == 1u64
+    assert found[0u64].name == "subagent.run"
+    let call: ToolCallTarget = parse_tool_call_args(
+        cat.clone(),
+        "{\"name\":\"subagent.run\",\"arguments\":{\"preset\":\"explore\",\"task\":\"Check\"}}",
+    )?
+    assert call.name == "subagent.run"
+
+    let report: str = discovery_json(cat, docs.view_of(), [])?
+    assert report.contains("\"name\":\"subagent.run\",\"binding\":\"subagent_run\"")
+    assert report.contains("\"namespace\":\"subagent\"")
+    assert report.contains(SRD_CAPTAIN_SUMMARY)
+    assert report.contains(SRD_CAPTAIN_SCHEMA)
+}
+
+test "subagent role discovery: leader grant exposes the exact Leader declaration" {
+    let cat: Catalog = catalog_of(["orchestration.status", "worker.list", "subagent.run"])?
+    let docs = leader_documents_for(.Leader)
+    validate_declarations(docs.view_of())?
+    let visible: Vec<ToolDeclaration> = discover(cat.clone(), docs.view_of())?
+    assert visible.len() == 3u64
+    let tool = visible[2u64]
+    assert tool.name == "subagent.run"
+    assert tool.r#namespace == .Some("subagent")
+    assert tool.summary == SRD_LEADER_SUMMARY
+    assert tool.summary.len() == 484u64
+    assert tool.guidelines.is_empty()
+    assert tool.examples.is_empty()
+    assert tool.input_schema == SRD_LEADER_SCHEMA
+    assert tool.output_schema == "{}"
+    assert tool.mcp_annotations is .None
+    assert !tool.is_mcp
+    assert !tool.inline_eligible
+    assert !tool.omit_project_for_single_project
+
+    let selected: Vec<ToolDeclaration> = discover_selector(cat.clone(), docs.view_of(), "subagent.run")?
+    assert selected.len() == 1u64
+    assert selected[0u64].summary == SRD_LEADER_SUMMARY
+    let found: Vec<ToolDeclaration> = search(cat.clone(), docs.view_of(), "subagent")?
+    assert found.len() == 1u64
+    assert found[0u64].name == "subagent.run"
+
+    let report: str = discovery_json(cat, docs.view_of(), [])?
+    assert report.contains("\"name\":\"subagent.run\",\"binding\":\"subagent_run\"")
+    assert report.contains("\"namespace\":\"subagent\"")
+    assert report.contains(SRD_LEADER_SCHEMA)
+    assert report.contains("Delegate a bounded task to explore or general.")
+}
+
+test "subagent role discovery: authoritative scope selects Captain and Leader while onboarding stays legacy" {
+    let minimal: Catalog = catalog_of(["subagent.run"])?
+    let captain_docs = leader_documents_for(.Captain)
+    let captain = discover(minimal.clone(), captain_docs.view_of())?
+    assert captain.len() == 1u64
+    assert captain[0u64].summary == SRD_CAPTAIN_SUMMARY
+    assert captain[0u64].input_schema == SRD_CAPTAIN_SCHEMA
+
+    let leader_docs = leader_documents_for(.Leader)
+    let leader = discover(minimal.clone(), leader_docs.view_of())?
+    assert leader.len() == 1u64
+    assert leader[0u64].summary == SRD_LEADER_SUMMARY
+    assert leader[0u64].input_schema == SRD_LEADER_SCHEMA
+
+    let onboarding_cat: Catalog = catalog_of(["onboarding.ready", "subagent.run"])?
+    let onboarding_docs = leader_documents_for(.Legacy)
+    let onboarding = discover(onboarding_cat, onboarding_docs.view_of())?
+    assert onboarding.len() == 2u64
+    let tool = onboarding[1u64]
+    assert tool.name == "subagent.run"
+    assert tool.summary == "Ask a General or Explore child to handle a scoped task."
+    assert tool.input_schema.contains("\"enum\":[\"general\",\"explore\"]")
+}
+
+test "subagent role discovery: an absent grant excludes the Captain and Leader declarations" {
+    let captain_cat: Catalog = catalog_of(["mission.list"])?
+    let captain_docs = leader_documents_for(.Captain)
+    let captain_visible = discover(captain_cat.clone(), captain_docs.view_of())?
+    assert captain_visible.len() == 1u64
+    assert captain_visible[0u64].name == "mission.list"
+    match try discover_selector(captain_cat.clone(), captain_docs.view_of(), "subagent") {
+        .Err(DiscoveryError.OutsideGrant { name }) => assert name == "subagent",
+        _ => assert false,
+    }
+    match try parse_tool_call_args(
+        captain_cat.clone(),
+        "{\"name\":\"subagent.run\",\"arguments\":{\"preset\":\"explore\",\"task\":\"Check\"}}",
+    ) {
+        .Err(DiscoveryError.OutsideGrant { name }) => assert name == "subagent.run",
+        _ => assert false,
+    }
+    let captain_report: str = discovery_json(captain_cat, captain_docs.view_of(), [])?
+    assert !captain_report.contains("\"name\":\"subagent.run\"")
+
+    let leader_cat: Catalog = catalog_of(["orchestration.status"])?
+    let leader_docs = leader_documents_for(.Leader)
+    let leader_visible = discover(leader_cat.clone(), leader_docs.view_of())?
+    assert leader_visible.len() == 1u64
+    assert leader_visible[0u64].name == "orchestration.status"
+    match try discover_selector(leader_cat.clone(), leader_docs.view_of(), "subagent.run") {
+        .Err(DiscoveryError.OutsideGrant { name }) => assert name == "subagent.run",
+        _ => assert false,
+    }
+    let none: Vec<ToolDeclaration> = search(leader_cat.clone(), leader_docs.view_of(), "subagent")?
+    assert none.is_empty()
+    let leader_report: str = discovery_json(leader_cat, leader_docs.view_of(), [])?
+    assert !leader_report.contains("\"name\":\"subagent.run\"")
+}

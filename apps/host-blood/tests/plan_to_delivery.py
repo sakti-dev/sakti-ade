@@ -1857,6 +1857,12 @@ if (child.summary !== "Leader child read the pinned Project") throw Error(JSON.s
                 assert expect(call(payload("PUT", f"{prefix}/permission-mode", mode)), 200) == mode
                 (workspace / "leader-takeover.js").write_text("""
 const manage = (args) => tool_call({name: "work_slice.manage", arguments: args});
+const subagents = await tool_search({query: "subagent.run"});
+const subagentDoc = subagents.tools.find(tool => tool.name === "subagent.run");
+if (!subagentDoc?.summary.startsWith("Delegate a bounded task to explore or general.")
+    || !subagentDoc.inputSchema.properties.preset.enum.includes("explore")) {
+    throw Error("missing Build Leader subagent declaration");
+}
 for (const [name, property] of [["orchestration.status", null], ["worker.message", "text"],
                                 ["work_slice.manage", "action"]]) {
     const found = await tool_search({query: name});

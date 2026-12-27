@@ -41,7 +41,7 @@ pub fn execute_durable(
     let _ = admit_durable_run(path, owner, script.code, started_ms) ?? fail .Unavailable
     let state = try {
         let snapshot = load_conversation_store(path, kind, owner.conversation_id) ?? fail RuntimeError.Unavailable
-        execute_process_with_store(program, script, snapshot)?
+        execute_process_with_store(program, script, snapshot, kind)?
     } catch {
         error => {
             finish_durable_error(path, owner, error, started_ms)?

@@ -163,7 +163,14 @@ for line in sys.stdin:
             )
             for request_id, (preset, title, scope) in enumerate(children, 101):
                 args = {"preset": preset, "task": f"Return the {title} fixture summary", **scope}
-                child_code = "return await tool_call({name:'subagent.run',arguments:" + json.dumps(args) + "});"
+                child_code = (
+                    "const found = await tool_search({query:'subagent.run'});"
+                    "const doc = found.tools.find(tool => tool.name === 'subagent.run');"
+                    "if (!doc?.summary.includes('bounded read-only task') || "
+                    "doc.inputSchema.properties.preset.type !== 'string') "
+                    "throw Error('missing Captain subagent declaration');"
+                    "return await tool_call({name:'subagent.run',arguments:" + json.dumps(args) + "});"
+                )
                 send({"method": transport["call"], "id": request_id, "params": {
                     "sessionId": "exploration", "binding": transport["binding"],
                     "name": "sakti_codemode", "arguments": {"code": child_code},

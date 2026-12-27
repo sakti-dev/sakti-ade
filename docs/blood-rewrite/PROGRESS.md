@@ -8,6 +8,13 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- Captain and Build Leader discovery now return their Rust `subagent.run`
+  summaries and schemas. The durable script scope selects the declaration,
+  and the active grant still filters visibility. The isolated package
+  check, eight declaration tests, library build, `plan_exploration.py`
+  and `plan_to_delivery.py --leader-takeover` passed over Iroh with fake
+  ACP. Onboarding declaration parity remains open.
+
 - Bash stdout read faults after a captured prefix now have focused
   coverage for both saved commands and filters. The receipt reports
   interruption and truncation with no exit code. The saved command
