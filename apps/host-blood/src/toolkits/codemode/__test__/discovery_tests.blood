@@ -195,6 +195,26 @@ test "discovery: namespaces, schemas and bindings render in stable order" {
     assert onboarding[1u64].name == "onboarding.main_status"
 }
 
+test "discovery: undeclared namespaces keep Rust role-specific metadata" {
+    let cat: Catalog = catalog_of(["read", "script.manage", "worker.complete", "git.status"])?
+    let docs: Vec<ToolDeclaration> = [
+        d_decl("read", .None, "Read a file"),
+        d_decl("script.manage", .Some("script".clone()), "Manage a script"),
+        d_decl("worker.complete", .Some("worker".clone()), "Complete work"),
+        d_decl("git.status", .Some("git".clone()), "Git status"),
+    ]
+    let namespaces: Vec<NamespaceDeclaration> = [
+        NamespaceDeclaration {
+            name: "git".clone(),
+            summary: "Read-only Git evidence".clone(),
+            guide: .None,
+            is_mcp: false,
+        },
+    ]
+    let report: str = discovery_json(cat, docs.view_of(), namespaces.view_of())?
+    assert report.contains("\"namespaces\":[{\"name\":\"script\",\"summary\":\"Role-specific Host bindings.\",\"guide\":\"Use the exact granted signatures.\",\"isMcp\":false},{\"name\":\"worker\",\"summary\":\"Role-specific Host bindings.\",\"guide\":\"Use the exact granted signatures.\",\"isMcp\":false},{\"name\":\"git\",\"summary\":\"Read-only Git evidence\",\"guide\":null,\"isMcp\":false}]")
+}
+
 test "discovery: synthesized declarations cannot introduce colliding globals" {
     let grant = Catalog {
         tools: ["workspace.read_text".clone(), "workspace_read_text".clone()],

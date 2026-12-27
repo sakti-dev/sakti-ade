@@ -1,6 +1,9 @@
 # Toolkit parity
 
-Base `e8c4ed8e`. Read [AGENTS.md](../../../../AGENTS.md) and the
+The initial lanes below started at `e8c4ed8e`. Before assigning a follow-up,
+check the [acceptance evidence](../../TOOLKIT-PARITY.md#acceptance-evidence-for-follow-up-waves)
+and [PROGRESS.md](../../PROGRESS.md) for the operation and role in scope.
+Read [AGENTS.md](../../../../AGENTS.md) and the
 [worker guidance](../README.md). The parent owns shared runtime wiring,
 any migrations, and the E2E run. Use fake ACP and disposable repositories.
 Coordinate shared Blood checks with the parent and use Forge for Rust.

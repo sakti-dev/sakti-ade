@@ -55,6 +55,10 @@ The original Rust route or service is the reference for each item.
 Close an item when its supported behavior works over the normal Blood
 Host entry point and the named headless check passes. Older progress
 entries record their results at the time of the wave.
+Before assigning an unchecked item, read its verified subcases in
+[PROGRESS.md](PROGRESS.md) and the
+[Toolkit acceptance evidence](TOOLKIT-PARITY.md#acceptance-evidence-for-follow-up-waves).
+Scope follow-ups to the exact remaining operation, role, or failure case.
 
 - [x] Mission and proposal inventory, including pagination and board
   projection. Verify empty and populated Iroh pages and cursor scope.
@@ -156,8 +160,9 @@ entries record their results at the time of the wave.
     Worker scan covers Full Access and Restricted modes. Compare Rust's
     scan selectors, allowed paths, and argument defaults. Finish regex
     engine limits, Unicode tables, repeat behavior, and truncation parity.
-    Compare pinned Git exposure with Rust's read-only Bash view and Verify's
-    read-only scan grant. `web_fetch` has bounded transport and overflow
+    Keep verified Full Access Worker Git evidence. Compare remaining role
+    grants and concrete Rust argument and reply differences.
+    `web_fetch` has bounded transport and overflow
     publication for Workers, Captain, Specify, active Build Leader and
     Explore, plus Onboarding through its bound ACP request/reply loop.
     Verify refusal passed over Iroh. Audit the remaining Leader Done grant.
@@ -176,7 +181,9 @@ entries record their results at the time of the wave.
     restart checks pass over Iroh for the integrated flows. Role timeout
     clamps and the enclosing turn budget have focused tests. Match Rust
     operation and review identity, console and paused-line receipts,
-    artifact crash cleanup, and assessment and subagent bindings.
+    overflow artifact cleanup after process death before receipt commit,
+    and assessment and subagent bindings. Bash spool startup
+    reconciliation already passed.
   - [ ] Leader and subagent tools, Worker observation, activity and
     snapshots. Use the production Rust bindings as the wire reference,
     including `mission.list`, `mission.get`, `orchestration.status`,
@@ -208,11 +215,10 @@ entries record their results at the time of the wave.
     the Restricted Worker policy, then verify them through normal
     headless sessions.
   - [ ] Code Mode tool search and discovery. Worker Workspace schemas and
-    active-grant exclusion have headless coverage. Verify the remaining
-    namespaces, declarations and schemas under their actual role grants.
-    Cover alias collisions when distinct names such as
-    `workspace.read_text` and `workspace_read_text` map to one
-    Psychoscript global.
+    active-grant exclusion have headless coverage. Distinct tool names
+    mapping to one Psychoscript global have focused regression coverage.
+    Verify remaining namespace and declaration metadata under the actual
+    role grants.
 - [ ] Remaining inherited active Rust Worker states. Verify a Rust
   Work Slice and Worker attempt written before handoff, including
   generation fencing and idempotent Git replay.

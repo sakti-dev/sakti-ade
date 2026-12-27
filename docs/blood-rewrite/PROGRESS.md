@@ -1,6 +1,10 @@
 # Blood Host rewrite progress
 
 See [MAP.md](MAP.md) for the inventory of Host capabilities to port.
+For Toolkit follow-ups, start with the
+[acceptance evidence](TOOLKIT-PARITY.md#acceptance-evidence-for-follow-up-waves).
+It links verified operations to their fixtures and names the remaining
+cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
@@ -30,6 +34,20 @@ See [MAP.md](MAP.md) for the inventory of Host capabilities to port.
   fixture refused a stale binding, read the turn-owned overflow after
   restart, confirmed and applied the managed review, and exercised the
   legacy helper timeout and process cleanup.
+- Assessment submission now has a transaction boundary for the active
+  attempt and a role-local result dispatcher. The focused storage fixture
+  checks rejection of stale parent authority, foreign turns, invalid
+  payloads and duplicate submissions. Production Worker and Merge owner
+  bindings, launch and settlement remain open.
+- The latest discovery and Git evidence changes passed all ten tests
+  in `discovery_tests.blood` and `git_evidence_tests.blood`.
+  Discovery now supplies Rust's default description and signature guide
+  for undeclared role namespaces. Git evidence derives attributes from
+  HEAD for live reads and from the pinned commit for pinned log/show.
+  The new Git fixture checks an uncommitted binary attribute and a later
+  HEAD that differs from the reviewed commit. The rebuilt library passed
+  `plan_to_delivery.py --toolkits` over Iroh with fake ACP, including
+  the live Worker's `script.manage` search and default namespace metadata.
 
 ## Landed in `11809f28`
 

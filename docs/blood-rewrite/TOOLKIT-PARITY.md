@@ -7,6 +7,32 @@ that an ACP caller can use the same tool. Earlier headless runs are evidence
 only for the operations and roles they exercised. This audit ran no new
 runtime tests.
 
+## Verified behavior and remaining acceptance
+
+| Area | Verified behavior | Remaining acceptance |
+| --- | --- | --- |
+| Git evidence | Status, diff, log, show and branches are implemented. Focused tests cover dirty Worktrees, pinned commits, output bounds and Project refusal. Full Access Worker status and cross-Project refusal passed over Iroh. | Compare reply and argument differences against concrete Rust examples. Check each additional role only where its Rust grant exposes Git evidence. |
+| Artifact and spool recovery | Artifact reads and committed overflow readback passed after restart. Explicit rollback removes staged artifact files. Bash spool startup recovery removes orphan spools and reconciles interrupted writers. | Establish whether a process death between overflow file publication and SQLite commit leaves an orphan and whether the Rust-equivalent lifecycle can remove it safely. |
+| Code Mode discovery | Tool selection follows the active grant. A live Worker searched its grant, used `tool_call`, and was refused access to an ungranted Specify tool. Focused tests cover schema rendering, ordering and alias collisions. | Compare concrete schema and namespace metadata on the remaining live role grants. |
+
+Use these results and [PROGRESS.md](PROGRESS.md) before scheduling work
+from the baseline audit below.
+
+### Acceptance evidence for follow-up waves
+
+The live Worker `script.manage` namespace fallback passed
+`plan_to_delivery.py --toolkits`. The Git attribute-source correction
+passed the focused live diff and pinned show fixture.
+
+| Behavior | Evidence already recorded | Exact follow-up |
+| --- | --- | --- |
+| Git evidence on Full Access Worker | [Focused Git evidence tests](../../apps/host-blood/src/toolkits/workspace/__test__/git_evidence_tests.blood) check pinned versus dirty checkout, Project refusal, and the diff/show output cap. [Toolkit Iroh scenario](../../apps/host-blood/tests/plan_to_delivery.py) calls `git.status` via fake ACP in the granted Worktree and refuses a foreign Project. | To reproduce the current diff gap, add an uncommitted `*.txt binary` attribute while HEAD has no such rule, then diff a changed text file. Rust's HEAD attribute source yields a textual patch. The candidate Blood fix also pins the attribute source for `git.show`. Run the new fixture before closing. Other roles need a specific Rust grant and a role-specific test. |
+| Committed overflow artifact readback | [Artifact Iroh harness](../../apps/host-blood/tests/toolkit_artifacts.py) covers reopen, UTF-8 slicing, invalid IDs and linked-file refusal. [Publisher tests](../../apps/host-blood/src/toolkits/codemode/__test__/artifact_publish_tests.blood) cover committed readback and explicit rollback. | A process exit before the transaction commits can leave file publication ahead of its receipt. Establish reference behavior and use a disposable startup fixture containing a committed artifact, a file without a receipt, and an unrelated file. |
+| Bash spool crash recovery | Commit `bda50a24`. [Bash output tests](../../apps/host-blood/src/toolkits/codemode/__test__/bash_output_tests.blood) cover committed eviction, rollback preservation, interrupted prefix and orphan spool removal. | Reuse these checks if the spool mechanism changes. Overflow artifacts use separate files and receipts. |
+| Code Mode Worker discovery and alias validation | [Toolkit Iroh scenario](../../apps/host-blood/tests/plan_to_delivery.py) covers granted schema visibility, tool invocation and out-of-grant refusal. Commit `b4a03874` adds [collision coverage](../../apps/host-blood/src/toolkits/codemode/__test__/discovery_tests.blood) for synthesized declarations mapping to the same JavaScript global. | Name the specific namespace, role, and Rust response field before changing discovery. Reuse the grant and collision checks as regressions. |
+| Canonical Worker patch | Commit `b4a03874`. The Toolkit Iroh case asserts the exact repeated-line diff on a move, and the focused fixture retains two hunks in 2,200 lines above the old matrix budget. | Check the bounded fallback and additional Rust role bindings separately. |
+| Onboarding Code Mode provider calls | Commit `8d450dcc`. [Onboarding Iroh scenario](../../apps/host-blood/tests/projects_parity.py) exercises discovery, stale binding rejection, managed review, web overflow after reopen and legacy timeout cleanup. | Extend specific Rust-granted tools separately from ACP bring-up. |
+
 ## Workspace tools
 
 | Rust surface | Blood implementation and dispatch | Gap to close |

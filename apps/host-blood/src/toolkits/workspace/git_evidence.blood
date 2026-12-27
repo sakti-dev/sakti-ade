@@ -307,6 +307,10 @@ pub layer GitEvidence.Host: GitEvidence needs {
         let git = GeGit { program: program, started: std.sys.Clock.now() }
         let paths = ge_request_paths([], request.path)?
         let pin = grant.pinned_commit.clone()
+        let attr_source: str = match pin.clone() {
+            .Some(value) => value,
+            .None => "HEAD".clone(),
+        }
         let chosen = match request.rev {
             .Some(rev) => rev,
             .None => match pin {
@@ -330,7 +334,7 @@ pub layer GitEvidence.Host: GitEvidence needs {
         args.push("-${n}")
         args.push(rev)
         ge_paths_after(mut args, paths)
-        let raw = ge_run_strict(git, root, args, GIT_MAX_INVENTORY_BYTES, .None, pin.clone())?
+        let raw = ge_run_strict(git, root, args, GIT_MAX_INVENTORY_BYTES, .None, .Some(attr_source))?
         ge_parse_log(raw, pin)?
     }
 
@@ -341,6 +345,10 @@ pub layer GitEvidence.Host: GitEvidence needs {
         let git = GeGit { program: program, started: std.sys.Clock.now() }
         let paths = ge_request_paths([], request.path)?
         let pin = grant.pinned_commit.clone()
+        let attr_source: str = match pin.clone() {
+            .Some(value) => value,
+            .None => "HEAD".clone(),
+        }
         let chosen = match request.rev {
             .Some(rev) => rev,
             .None => match pin {
@@ -353,7 +361,7 @@ pub layer GitEvidence.Host: GitEvidence needs {
             "show", "-s", "--no-notes", "--no-show-signature",
             "--format=%s%x00%b", rev.clone(), "--",
         ]
-        let info = ge_run_strict(git, root, info_args, GIT_MAX_INVENTORY_BYTES, .None, pin.clone())?
+        let info = ge_run_strict(git, root, info_args, GIT_MAX_INVENTORY_BYTES, .None, .Some(attr_source.clone()))?
         let split = match ge_find_byte(info.view_of(), 0u8) {
             .Some(index) => index,
             .None => fail .Unavailable,
@@ -365,7 +373,7 @@ pub layer GitEvidence.Host: GitEvidence needs {
         let args: Vec<str> = []
         if pin is .Some(_) {
             let empty_args: Vec<str> = ["hash-object", "-t", "tree", "/dev/null"]
-            let empty_raw = ge_run_strict(git, root.clone(), empty_args, 128u64, .None, pin.clone())?
+            let empty_raw = ge_run_strict(git, root.clone(), empty_args, 128u64, .None, .Some(attr_source.clone()))?
             let empty = match ge_trim_newline(ge_lossy(empty_raw)) {
                 .Some(value) => value,
                 .None => fail .Unavailable,
@@ -388,7 +396,7 @@ pub layer GitEvidence.Host: GitEvidence needs {
         ge_paths_after(mut args, paths)
         let used_all = subject.len() + body.len()
         let diff_limit = if used_all >= GIT_MAX_OUTPUT_BYTES { 0u64 } else { GIT_MAX_OUTPUT_BYTES - used_all }
-        let (diff, t3) = ge_preview(git, root, args, diff_limit, .None, pin.clone())?
+        let (diff, t3) = ge_preview(git, root, args, diff_limit, .None, .Some(attr_source))?
         GitShowResult {
             oid: rev, subject: subject, body: ge_trim_end_ascii(body),
             diff: diff, truncated: t1 || t2 || t3,
@@ -438,7 +446,7 @@ priv fn ge_live_status(grant: EvidenceGrant) -> GitStatus needs { std.sys.Env, s
         "status", "--porcelain=v1", "-z", "--untracked-files=all",
         "--no-renames", "--ignore-submodules=all",
     ]
-    let raw = ge_run_strict(live.git, live.root.clone(), args, GIT_MAX_INVENTORY_BYTES, .Some(live.index.clone()), .None)?
+    let raw = ge_run_strict(live.git, live.root.clone(), args, GIT_MAX_INVENTORY_BYTES, .Some(live.index.clone()), .Some("HEAD".clone()))?
     let staged: Vec<str> = []
     let unstaged: Vec<str> = []
     let untracked: Vec<str> = []
@@ -504,12 +512,12 @@ priv fn ge_live_diff(git: GeGit, root: str, request: GitDiffRequest, paths: Vec<
     ge_paths_after(mut stats, paths.clone())
     ge_paths_after(mut args, paths)
     let index: Option<str> = .Some(live.index.clone())
-    let (stat, tr) = ge_preview(live.git, live.root.clone(), stats, GIT_MAX_OUTPUT_BYTES, index.clone(), .None)?
+    let (stat, tr) = ge_preview(live.git, live.root.clone(), stats, GIT_MAX_OUTPUT_BYTES, index.clone(), .Some("HEAD".clone()))?
     let (diff, cut) = if request.stat_only {
         ("", false)
     } else {
         let room = if stat.len() >= GIT_MAX_OUTPUT_BYTES { 0u64 } else { GIT_MAX_OUTPUT_BYTES - stat.len() }
-        ge_preview(live.git, live.root.clone(), args, room, index, .None)?
+        ge_preview(live.git, live.root.clone(), args, room, index, .Some("HEAD".clone()))?
     }
     GitDiffResult { diff: diff, stat: stat, truncated: tr || cut }
 }

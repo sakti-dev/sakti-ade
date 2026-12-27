@@ -274,6 +274,50 @@ test "git evidence: cross-project, aliases, disabled discovery, and flag-like re
     }
 }
 
+test "git evidence: committed attributes govern pinned show and live diff" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sakti-git-attributes")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        ge_test_init(repo.clone())?
+        ge_test_write(repo.clone(), "a.txt", "one\n")?
+        ge_test_commit_all(repo.clone(), "first")?
+        let first = ge_test_git_text(repo.clone(), ["rev-parse", "HEAD"])
+        assert ge_full_oid(first.clone())
+
+        // The worktree attribute marks *.txt binary, but HEAD does not.
+        ge_test_write(repo.clone(), ".gitattributes", "*.txt binary\n")?
+        ge_test_write(repo.clone(), "a.txt", "two\n")?
+        let scope = ge_test_scope()
+        provide {
+            std.sys.Host,
+            GitAccess.GeFixed(scope.clone(), GE_TEST_PROJECT_A, repo.clone(), .None),
+            GitEvidence.Host,
+        } {
+            let diff = GitEvidence.diff(scope.clone(), GE_TEST_PROJECT_A, GitDiffRequest {
+                path: .Some("a.txt".clone()),
+            })?
+            assert diff.diff.contains("-one")
+            assert diff.diff.contains("+two")
+            assert !diff.diff.contains("Binary files")
+            assert diff.stat.contains("a.txt")
+            assert !diff.stat.contains("Bin ")
+        }
+
+        ge_test_commit_all(repo.clone(), "binary attributes")?
+        provide {
+            std.sys.Host,
+            GitAccess.GeFixed(scope.clone(), GE_TEST_PROJECT_A, repo.clone(), .Some(first.clone())),
+            GitEvidence.Host,
+        } {
+            let show = GitEvidence.show(scope.clone(), GE_TEST_PROJECT_A, GitShowRequest {})?
+            assert show.oid == first
+            assert show.diff.contains("+one")
+            assert !show.diff.contains("Binary files")
+        }
+    }
+}
+
 test "git evidence: diff and show keep their output bounds" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("sakti-git-bounds")?

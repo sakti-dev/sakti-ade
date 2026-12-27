@@ -11,6 +11,27 @@ Use the [port map](../../../docs/blood-rewrite/MAP.md),
 Follow [AGENTS.md](../../../AGENTS.md) for implementation authorization,
 Forge, and test layout.
 
+## Read the port map before choosing work
+
+1. Read the current priority and the open checklist in `MAP.md`. An
+   unchecked parent can contain verified children. Identify the exact
+   operation, role, permission mode, Host entry point, and restart or
+   failure case before selecting a lane.
+2. Find that behavior in `PROGRESS.md`, the linked parity audit and prior
+   briefs. Check the cited revision, current source and test assertions.
+   A general green suite is evidence only for the behavior its assertions
+   exercise. A baseline audit can predate more recent verification.
+3. If evidence already covers the current behavior, record the link in
+   `MAP.md` and close the matching checklist item. Run the existing fixture
+   as a regression check when touching its dependencies. If the gap is
+   evidence only, scope the lane to verification. Reopen implementation
+   for a reproduced regression, a concrete contract difference, or a
+   Rust role that still lacks the behavior.
+4. In each follow-up brief, cite the completed behavior and identify the
+   exact remaining difference or missing assertion. Name the test that
+   closes it. If the old brief conflicts with current evidence, use the
+   current evidence and update the brief before dispatch.
+
 ## Before worker dispatch
 
 1. **Define behavior first.** Identify the Rust reference and describe
@@ -125,6 +146,34 @@ result covers the exact files being integrated.
 Follow the
 [blood-rewrite-e2e skill](../blood-rewrite-e2e/SKILL.md) for the combined
 verification after integration.
+
+## Record progress and reconcile the map
+
+Update `PROGRESS.md` and `MAP.md` together after verification. The map
+tracks current acceptance status. The progress log preserves the evidence
+and changes across revisions. For each independently verifiable slice,
+record:
+
+- **Scope and revision.** Name the operation, role, permission mode, entry
+  point, and Rust reference. Record the verified revision or identify the
+  working-tree changes checked before the commit.
+- **Implementation.** Link the production grant and dispatcher or route.
+  Mention migration, prior state, retry, interruption, or restart behavior
+  when the slice changes it.
+- **Verification.** Record the command or named scenario, the result, and
+  the concrete positive and refusal assertions. Distinguish compilation,
+  focused tests, Rust/Blood comparison, and headless acceptance through the
+  normal Host entry point. Record failures or skipped coverage that affect
+  the remaining work.
+- **Map result.** Check off the exact behavior proved. If a parent stays
+  open, record the verified child and name the remaining roles or cases.
+  For each remaining gap, link the reproducer or missing assertion and
+  state the condition that closes it.
+
+For example, a Full Access Worker `git.status` receipt over Iroh with a
+foreign Project refusal closes those cases. A pinned `git.show` result or
+Restricted Worker grant needs separate evidence. Record a regression rerun
+against the existing item, and keep any new behavior in its own item.
 
 ## Refine after a wave
 

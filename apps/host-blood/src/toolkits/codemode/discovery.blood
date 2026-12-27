@@ -261,7 +261,9 @@ pub fn parse_tool_call_args(catalog: Catalog, args_json: str) -> ToolCallTarget 
 }
 
 /// Render the discovery response with namespaces, schemas and preserved JS bindings.
-/// Schemas are inserted as the raw JSON objects the declarations carry.
+/// Schemas are inserted as the raw JSON objects the declarations carry. Namespaces
+/// without an explicit declaration keep the Host's role-specific discovery summary
+/// and guide (`apps/host/src/toolkits/codemode/supervisor.rs`).
 pub fn discovery_json(
     catalog: Catalog,
     declarations: [ToolDeclaration],
@@ -307,8 +309,8 @@ pub fn discovery_json(
             out.push(",")
         }
         first_namespace = false
-        let summary: str = ""
-        let guide: Option<str> = .None
+        let summary: str = "Role-specific Host bindings."
+        let guide: Option<str> = .Some("Use the exact granted signatures.")
         let is_mcp: bool = false
         for declared in namespaces {
             if declared.name == ns {
