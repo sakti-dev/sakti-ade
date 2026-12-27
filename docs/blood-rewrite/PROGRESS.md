@@ -4,10 +4,22 @@ See [MAP.md](MAP.md) for the inventory of Host capabilities to port.
 
 ## Current priority
 
+- Toolkit and Code Mode are the next acceptance targets. Work on native
+  Pi is paused after the JSONL framing starter. Native providers are
+  scheduled for the last implementation wave.
 - Pi runtime identity and witness validation, plus the Vibe ACP adapter,
   live under `src/harnesses/providers/` with their focused tests. The
   common agent catalog, selection and adapter contracts live under
   `src/agents/`.
+- Discovery validates the final granted catalog, including synthesized
+  declarations. All five focused discovery tests passed, including the
+  regression for distinct tool names that map to one JavaScript global.
+- Canonical patch now uses Myers with compact cleanup and replacement
+  ordering. All 16 focused patch and discovery tests passed. The rebuilt
+  Blood Host passed `plan_to_delivery.py --toolkits` over Iroh with fake
+  ACP, including the exact repeated-line diff for a move. The 2,200-line
+  fixture preserves two localized hunks above the former matrix budget.
+  Inputs beyond the new search limits use a bounded replacement fallback.
 
 ## Landed in `11809f28`
 

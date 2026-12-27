@@ -194,3 +194,16 @@ test "discovery: namespaces, schemas and bindings render in stable order" {
     assert onboarding[0u64].name == "onboarding.ready"
     assert onboarding[1u64].name == "onboarding.main_status"
 }
+
+test "discovery: synthesized declarations cannot introduce colliding globals" {
+    let grant = Catalog {
+        tools: ["workspace.read_text".clone(), "workspace_read_text".clone()],
+    }
+    let docs: Vec<ToolDeclaration> = [
+        d_decl("workspace.read_text", .Some("workspace".clone()), "Read"),
+    ]
+    match try discover(grant, docs.view_of()) {
+        .Err(DiscoveryError.AmbiguousBinding { name }) => assert name == "workspace_read_text",
+        _ => assert false,
+    }
+}

@@ -100,6 +100,7 @@ pub fn discover(catalog: Catalog, declarations: [ToolDeclaration]) -> Vec<ToolDe
             .None => out.push(default_declaration(name)),
         }
     }
+    validate_declarations(out.view_of())?
     out
 }
 

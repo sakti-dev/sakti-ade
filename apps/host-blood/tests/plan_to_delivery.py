@@ -303,7 +303,7 @@ for line in sys.stdin:
                     assert all("produced no change" in message for message in refusals[:2]), refusals
                     assert "3 times in a row" in refusals[2], refusals
                     seed_patch = (
-                        "*** Begin Patch\n*** Add File: PATCH-SOURCE.md\n+before\n"
+                        "*** Begin Patch\n*** Add File: PATCH-SOURCE.md\n+a\n"
                         "*** Add File: PATCH-DELETE.md\n+retired\n*** End Patch"
                     )
                     added = hashline_call(75, "return await apply_patch(" + json.dumps({"project": "desktop", "input": seed_patch}) + ");")
@@ -312,12 +312,15 @@ for line in sys.stdin:
                     assert "--- /dev/null\n+++ PATCH-SOURCE.md\n" in added["diff"], added
                     mutate_patch = (
                         "*** Begin Patch\n*** Update File: PATCH-SOURCE.md\n*** Move to: PATCH-MOVED.md\n"
-                        "@@\n-before\n+after\n*** Delete File: PATCH-DELETE.md\n*** End Patch"
+                        "@@\n-a\n+b\n+a\n+a\n*** Delete File: PATCH-DELETE.md\n*** End Patch"
                     )
                     modified = hashline_call(76, "return await apply_patch(" + json.dumps({"input": mutate_patch}) + ");")
                     assert modified["added"] == [] and modified["modified"] == ["PATCH-MOVED.md"], modified
                     assert modified["deleted"] == ["PATCH-DELETE.md"] and not modified["truncated"], modified
-                    assert "--- PATCH-SOURCE.md\n+++ PATCH-MOVED.md\n" in modified["diff"], modified
+                    assert (
+                        "--- PATCH-SOURCE.md\n+++ PATCH-MOVED.md\n@@ -1 +1,3 @@\n+b\n+a\n a\n"
+                        in modified["diff"]
+                    ), modified
                     partial = (
                         "*** Begin Patch\n*** Add File: PATCH-FIRST.md\n+kept\n"
                         "*** Update File: PATCH-MOVED.md\n@@\n-missing context\n+never written\n*** End Patch"
@@ -329,7 +332,7 @@ for line in sys.stdin:
                     ))
                     resulting_file, moved = after_patch["first"], after_patch["moved"]
                     assert resulting_file["content"] == "kept", resulting_file
-                    assert moved["content"] == "after", moved
+                    assert moved["content"] == "b\na\na", moved
                 if deliverable == "api-slice" and toolkit_file.exists():
                     # Group related tool calls so helper startup overhead does not consume the Worker turn.
                     pages = hashline_call(60, (
@@ -1008,7 +1011,7 @@ return {{verified: true}};
             assert (desktop / "RECOVERY.md").read_text() == (
                 "inserted\nheading\ncontext before\nrecovered target\ncontext after\nfooter\n"
             )
-            assert (desktop / "PATCH-MOVED.md").read_text() == "after\n"
+            assert (desktop / "PATCH-MOVED.md").read_text() == "b\na\na\n"
             assert (desktop / "PATCH-FIRST.md").read_text() == "kept\n"
             assert not (desktop / "PATCH-SOURCE.md").exists()
             assert not (desktop / "PATCH-DELETE.md").exists()

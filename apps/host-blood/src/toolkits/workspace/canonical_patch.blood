@@ -800,6 +800,9 @@ priv fn cp_derive_new_contents(original: str, chunks: Vec<CpChunk>) -> str fails
 // Unified diff (matches similar::TextDiff::from_lines with radius 2)
 // ---------------------------------------------------------------------------------------------
 
+priv const CP_DIFF_MAX_V: u64 = 262_144u64
+priv const CP_DIFF_MAX_WORK: u64 = 8_000_000u64
+
 priv struct CpLineOp {
     pub kind: str,
     pub old_start: u64,
@@ -808,14 +811,50 @@ priv struct CpLineOp {
     pub new_len: u64,
 }
 
+priv struct CpDiffBudget {
+    pub remaining: u64,
+}
+
+priv struct CpDiffTask {
+    pub kind: str,
+    pub old_start: u64,
+    pub old_end: u64,
+    pub new_start: u64,
+    pub new_end: u64,
+}
+
+priv struct CpSnake {
+    pub old_start: u64,
+    pub new_start: u64,
+}
+
+priv fn cp_i64_abs(value: i64) -> i64 {
+    if value < 0i64 { -value } else { value }
+}
+
 priv fn cp_tokenize_lines(text: str) -> Vec<str> {
     let out: Vec<str> = []
     let start: u64 = 0u64
     let i: u64 = 0u64
     while i < text.len() {
-        if text.byte(i) == 10u8 {
+        let byte = text.byte(i)
+        if byte == 13u8 {
+            if i + 1u64 < text.len() && text.byte(i + 1u64) == 10u8 {
+                out.push(text[start..i + 2u64].clone())
+                i += 2u64
+                start = i
+                continue
+            }
             out.push(text[start..i + 1u64].clone())
-            start = i + 1u64
+            i += 1u64
+            start = i
+            continue
+        }
+        if byte == 10u8 {
+            out.push(text[start..i + 1u64].clone())
+            i += 1u64
+            start = i
+            continue
         }
         i += 1u64
     }
@@ -825,116 +864,837 @@ priv fn cp_tokenize_lines(text: str) -> Vec<str> {
     out
 }
 
-priv fn cp_diff_ops(old: Vec<str>, new: Vec<str>) -> Vec<CpLineOp> {
-    let n: u64 = old.len()
-    let m: u64 = new.len()
+priv fn cp_common_prefix_len(
+    old: [str], old_start: u64, old_end: u64,
+    new: [str], new_start: u64, new_end: u64,
+) -> u64 {
+    if old_start >= old_end || new_start >= new_end {
+        return 0u64
+    }
+    let limit = std.num.min(old_end - old_start, new_end - new_start)
+    let count: u64 = 0u64
+    while count < limit {
+        if old[old_start + count] != new[new_start + count] {
+            break
+        }
+        count += 1u64
+    }
+    count
+}
+
+priv fn cp_common_suffix_len(
+    old: [str], old_start: u64, old_end: u64,
+    new: [str], new_start: u64, new_end: u64,
+) -> u64 {
+    if old_start >= old_end || new_start >= new_end {
+        return 0u64
+    }
+    let limit = std.num.min(old_end - old_start, new_end - new_start)
+    let count: u64 = 0u64
+    while count < limit {
+        if old[old_end - 1u64 - count] != new[new_end - 1u64 - count] {
+            break
+        }
+        count += 1u64
+    }
+    count
+}
+
+priv fn cp_myers_prefix_len(
+    old: [str], old_start: u64, old_end: u64,
+    new: [str], new_start: u64, new_end: u64,
+    mut budget: CpDiffBudget,
+) -> u64 {
+    if old_start >= old_end || new_start >= new_end {
+        return 0u64
+    }
+    let limit = std.num.min(old_end - old_start, new_end - new_start)
+    let count: u64 = 0u64
+    while count < limit {
+        if budget.remaining == 0u64 {
+            break
+        }
+        budget.remaining -= 1u64
+        if old[old_start + count] != new[new_start + count] {
+            break
+        }
+        count += 1u64
+    }
+    count
+}
+
+priv fn cp_myers_suffix_len(
+    old: [str], old_start: u64, old_end: u64,
+    new: [str], new_start: u64, new_end: u64,
+    mut budget: CpDiffBudget,
+) -> u64 {
+    if old_start >= old_end || new_start >= new_end {
+        return 0u64
+    }
+    let limit = std.num.min(old_end - old_start, new_end - new_start)
+    let count: u64 = 0u64
+    while count < limit {
+        if budget.remaining == 0u64 {
+            break
+        }
+        budget.remaining -= 1u64
+        if old[old_end - 1u64 - count] != new[new_end - 1u64 - count] {
+            break
+        }
+        count += 1u64
+    }
+    count
+}
+
+priv fn cp_op_is_empty(op: CpLineOp) -> bool {
+    op.old_len == 0u64 && op.new_len == 0u64
+}
+
+priv fn cp_op_grow_lengths(op: CpLineOp, amount: u64) -> CpLineOp {
+    let old_len = if op.kind == "equal" || op.kind == "change" || op.kind == "delete" {
+        op.old_len + amount
+    } else {
+        op.old_len
+    }
+    let new_len = if op.kind == "equal" || op.kind == "change" || op.kind == "insert" {
+        op.new_len + amount
+    } else {
+        op.new_len
+    }
+    CpLineOp {
+        kind: op.kind.clone(),
+        old_start: op.old_start, old_len: old_len,
+        new_start: op.new_start, new_len: new_len,
+    }
+}
+
+priv fn cp_op_shrink_lengths(op: CpLineOp, amount: u64) -> CpLineOp {
+    let old_len = if op.kind == "equal" || op.kind == "change" || op.kind == "delete" {
+        op.old_len - amount
+    } else {
+        op.old_len
+    }
+    let new_len = if op.kind == "equal" || op.kind == "change" || op.kind == "insert" {
+        op.new_len - amount
+    } else {
+        op.new_len
+    }
+    CpLineOp {
+        kind: op.kind.clone(),
+        old_start: op.old_start, old_len: old_len,
+        new_start: op.new_start, new_len: new_len,
+    }
+}
+
+priv fn cp_op_shift_left(op: CpLineOp, amount: u64) -> CpLineOp {
+    CpLineOp {
+        kind: op.kind.clone(),
+        old_start: op.old_start - amount, old_len: op.old_len,
+        new_start: op.new_start - amount, new_len: op.new_len,
+    }
+}
+
+priv fn cp_op_shift_right(op: CpLineOp, amount: u64) -> CpLineOp {
+    CpLineOp {
+        kind: op.kind.clone(),
+        old_start: op.old_start + amount, old_len: op.old_len,
+        new_start: op.new_start + amount, new_len: op.new_len,
+    }
+}
+
+priv fn cp_op_grow_left(op: CpLineOp, amount: u64) -> CpLineOp {
+    let old_len = if op.kind == "equal" || op.kind == "change" || op.kind == "delete" {
+        op.old_len + amount
+    } else {
+        op.old_len
+    }
+    let new_len = if op.kind == "equal" || op.kind == "change" || op.kind == "insert" {
+        op.new_len + amount
+    } else {
+        op.new_len
+    }
+    CpLineOp {
+        kind: op.kind.clone(),
+        old_start: op.old_start - amount, old_len: old_len,
+        new_start: op.new_start - amount, new_len: new_len,
+    }
+}
+
+priv fn cp_op_grow_right(op: CpLineOp, amount: u64) -> CpLineOp {
+    cp_op_grow_lengths(op, amount)
+}
+
+priv fn cp_op_shrink_left(op: CpLineOp, amount: u64) -> CpLineOp {
+    cp_op_shrink_lengths(op, amount)
+}
+
+priv fn cp_op_shrink_right(op: CpLineOp, amount: u64) -> CpLineOp {
+    let old_len = if op.kind == "equal" || op.kind == "change" || op.kind == "delete" {
+        op.old_len - amount
+    } else {
+        op.old_len
+    }
+    let new_len = if op.kind == "equal" || op.kind == "change" || op.kind == "insert" {
+        op.new_len - amount
+    } else {
+        op.new_len
+    }
+    CpLineOp {
+        kind: op.kind.clone(),
+        old_start: op.old_start + amount, old_len: old_len,
+        new_start: op.new_start + amount, new_len: new_len,
+    }
+}
+
+priv fn cp_op_insert_at(mut ops: Vec<CpLineOp>, at: u64, move item: CpLineOp) {
+    ops.push(move item)
+    let index = ops.len() - 1u64
+    while index > at {
+        ops.swap(index, index - 1u64)
+        index -= 1u64
+    }
+}
+
+priv fn cp_op_remove_at(mut ops: Vec<CpLineOp>, at: u64) {
+    let _ = ops.try_remove(at)
+}
+
+priv fn cp_shift_diff_ops_up(
+    old: [str], new: [str], mut ops: Vec<CpLineOp>, pointer_in: u64,
+) -> u64 {
+    let pointer = pointer_in
+    while pointer > 0u64 {
+        let prev_op = ops[pointer - 1u64].clone()
+        let this_op = ops[pointer].clone()
+        if this_op.kind == "insert" && prev_op.kind == "equal" {
+            let suffix_len = cp_common_suffix_len(
+                old, prev_op.old_start, prev_op.old_start + prev_op.old_len,
+                new, this_op.new_start, this_op.new_start + this_op.new_len,
+            )
+            if suffix_len > 0u64 {
+                if pointer + 1u64 < ops.len() && ops[pointer + 1u64].kind == "equal" {
+                    let grown = cp_op_grow_left(ops[pointer + 1u64].clone(), suffix_len)
+                    ops[pointer + 1u64] = grown
+                } else {
+                    cp_op_insert_at(mut ops, pointer + 1u64, CpLineOp {
+                        kind: "equal".clone(),
+                        old_start: prev_op.old_start + prev_op.old_len - suffix_len,
+                        old_len: suffix_len,
+                        new_start: this_op.new_start + this_op.new_len - suffix_len,
+                        new_len: suffix_len,
+                    })
+                }
+                let shifted = cp_op_shift_left(ops[pointer].clone(), suffix_len)
+                ops[pointer] = shifted
+                let shrunk = cp_op_shrink_left(ops[pointer - 1u64].clone(), suffix_len)
+                ops[pointer - 1u64] = shrunk
+                if cp_op_is_empty(ops[pointer - 1u64].clone()) {
+                    cp_op_remove_at(mut ops, pointer - 1u64)
+                    pointer -= 1u64
+                }
+            } else if cp_op_is_empty(ops[pointer - 1u64].clone()) {
+                cp_op_remove_at(mut ops, pointer - 1u64)
+                pointer -= 1u64
+            } else {
+                break
+            }
+        } else if this_op.kind == "delete" && prev_op.kind == "equal" {
+            let suffix_len = cp_common_suffix_len(
+                old, prev_op.old_start, prev_op.old_start + prev_op.old_len,
+                new, this_op.new_start, this_op.new_start + this_op.new_len,
+            )
+            if suffix_len != 0u64 {
+                if pointer + 1u64 < ops.len() && ops[pointer + 1u64].kind == "equal" {
+                    let grown = cp_op_grow_left(ops[pointer + 1u64].clone(), suffix_len)
+                    ops[pointer + 1u64] = grown
+                } else {
+                    let dead_len = prev_op.old_len - suffix_len
+                    cp_op_insert_at(mut ops, pointer + 1u64, CpLineOp {
+                        kind: "equal".clone(),
+                        old_start: prev_op.old_start + prev_op.old_len - suffix_len,
+                        old_len: dead_len,
+                        new_start: this_op.new_start + this_op.new_len - suffix_len,
+                        new_len: dead_len,
+                    })
+                }
+                let shifted = cp_op_shift_left(ops[pointer].clone(), suffix_len)
+                ops[pointer] = shifted
+                let shrunk = cp_op_shrink_left(ops[pointer - 1u64].clone(), suffix_len)
+                ops[pointer - 1u64] = shrunk
+                if cp_op_is_empty(ops[pointer - 1u64].clone()) {
+                    cp_op_remove_at(mut ops, pointer - 1u64)
+                    pointer -= 1u64
+                }
+            } else if cp_op_is_empty(ops[pointer - 1u64].clone()) {
+                cp_op_remove_at(mut ops, pointer - 1u64)
+                pointer -= 1u64
+            } else {
+                break
+            }
+        } else if (this_op.kind == "insert" && prev_op.kind == "delete")
+            || (this_op.kind == "delete" && prev_op.kind == "insert") {
+            ops.swap(pointer - 1u64, pointer)
+            pointer -= 1u64
+        } else if this_op.kind == "insert" && prev_op.kind == "insert" {
+            let grown = cp_op_grow_right(ops[pointer - 1u64].clone(), this_op.new_len)
+            ops[pointer - 1u64] = grown
+            cp_op_remove_at(mut ops, pointer)
+            pointer -= 1u64
+        } else if this_op.kind == "delete" && prev_op.kind == "delete" {
+            let grown = cp_op_grow_right(ops[pointer - 1u64].clone(), this_op.old_len)
+            ops[pointer - 1u64] = grown
+            cp_op_remove_at(mut ops, pointer)
+            pointer -= 1u64
+        } else {
+            break
+        }
+    }
+    pointer
+}
+
+priv fn cp_shift_diff_ops_down(
+    old: [str], new: [str], mut ops: Vec<CpLineOp>, pointer_in: u64,
+) -> u64 {
+    let pointer = pointer_in
+    while pointer + 1u64 < ops.len() {
+        let this_op = ops[pointer].clone()
+        let next_op = ops[pointer + 1u64].clone()
+        if this_op.kind == "insert" && next_op.kind == "equal" {
+            let prefix_len = cp_common_prefix_len(
+                old, next_op.old_start, next_op.old_start + next_op.old_len,
+                new, this_op.new_start, this_op.new_start + this_op.new_len,
+            )
+            if prefix_len > 0u64 {
+                if pointer > 0u64 && ops[pointer - 1u64].kind == "equal" {
+                    let grown = cp_op_grow_right(ops[pointer - 1u64].clone(), prefix_len)
+                    ops[pointer - 1u64] = grown
+                } else {
+                    cp_op_insert_at(mut ops, pointer, CpLineOp {
+                        kind: "equal".clone(),
+                        old_start: next_op.old_start,
+                        old_len: prefix_len,
+                        new_start: this_op.new_start,
+                        new_len: prefix_len,
+                    })
+                    pointer += 1u64
+                }
+                let shifted = cp_op_shift_right(ops[pointer].clone(), prefix_len)
+                ops[pointer] = shifted
+                let shrunk = cp_op_shrink_right(ops[pointer + 1u64].clone(), prefix_len)
+                ops[pointer + 1u64] = shrunk
+                if cp_op_is_empty(ops[pointer + 1u64].clone()) {
+                    cp_op_remove_at(mut ops, pointer + 1u64)
+                }
+            } else if cp_op_is_empty(ops[pointer + 1u64].clone()) {
+                cp_op_remove_at(mut ops, pointer + 1u64)
+            } else {
+                break
+            }
+        } else if this_op.kind == "delete" && next_op.kind == "equal" {
+            let prefix_len = cp_common_prefix_len(
+                old, next_op.old_start, next_op.old_start + next_op.old_len,
+                new, this_op.new_start, this_op.new_start + this_op.new_len,
+            )
+            if prefix_len > 0u64 {
+                if pointer > 0u64 && ops[pointer - 1u64].kind == "equal" {
+                    let grown = cp_op_grow_right(ops[pointer - 1u64].clone(), prefix_len)
+                    ops[pointer - 1u64] = grown
+                } else {
+                    cp_op_insert_at(mut ops, pointer, CpLineOp {
+                        kind: "equal".clone(),
+                        old_start: next_op.old_start,
+                        old_len: prefix_len,
+                        new_start: this_op.new_start,
+                        new_len: prefix_len,
+                    })
+                    pointer += 1u64
+                }
+                let shifted = cp_op_shift_right(ops[pointer].clone(), prefix_len)
+                ops[pointer] = shifted
+                let shrunk = cp_op_shrink_right(ops[pointer + 1u64].clone(), prefix_len)
+                ops[pointer + 1u64] = shrunk
+                if cp_op_is_empty(ops[pointer + 1u64].clone()) {
+                    cp_op_remove_at(mut ops, pointer + 1u64)
+                }
+            } else if cp_op_is_empty(ops[pointer + 1u64].clone()) {
+                cp_op_remove_at(mut ops, pointer + 1u64)
+            } else {
+                break
+            }
+        } else if (this_op.kind == "insert" && next_op.kind == "delete")
+            || (this_op.kind == "delete" && next_op.kind == "insert") {
+            ops.swap(pointer, pointer + 1u64)
+            pointer += 1u64
+        } else if this_op.kind == "insert" && next_op.kind == "insert" {
+            let grown = cp_op_grow_right(ops[pointer].clone(), next_op.new_len)
+            ops[pointer] = grown
+            cp_op_remove_at(mut ops, pointer + 1u64)
+        } else if this_op.kind == "delete" && next_op.kind == "delete" {
+            let grown = cp_op_grow_right(ops[pointer].clone(), next_op.old_len)
+            ops[pointer] = grown
+            cp_op_remove_at(mut ops, pointer + 1u64)
+        } else {
+            break
+        }
+    }
+    pointer
+}
+
+priv fn cp_cleanup_diff_ops(
+    old: [str], new: [str], mut ops: Vec<CpLineOp>,
+) {
+    let pointer = 0u64
+    while pointer < ops.len() {
+        if ops[pointer].kind == "delete" {
+            pointer = cp_shift_diff_ops_up(old, new, mut ops, pointer)
+            pointer = cp_shift_diff_ops_down(old, new, mut ops, pointer)
+        }
+        pointer += 1u64
+    }
+    pointer = 0u64
+    while pointer < ops.len() {
+        if ops[pointer].kind == "insert" {
+            pointer = cp_shift_diff_ops_up(old, new, mut ops, pointer)
+            pointer = cp_shift_diff_ops_down(old, new, mut ops, pointer)
+        }
+        pointer += 1u64
+    }
+}
+
+priv fn cp_replace_ops(ops: Vec<CpLineOp>) -> Vec<CpLineOp> {
+    let out: Vec<CpLineOp> = []
+    let has_eq = false
+    let eq_old_start: u64 = 0u64
+    let eq_new_start: u64 = 0u64
+    let eq_len: u64 = 0u64
+    let has_del = false
+    let del_old_start: u64 = 0u64
+    let del_old_len: u64 = 0u64
+    let del_new_start: u64 = 0u64
+    let has_ins = false
+    let ins_old_start: u64 = 0u64
+    let ins_new_start: u64 = 0u64
+    let ins_new_len: u64 = 0u64
+    for op in ops.view_of() {
+        if op.kind == "equal" {
+            if has_del {
+                if has_ins {
+                    out.push(CpLineOp {
+                        kind: "change".clone(),
+                        old_start: del_old_start, old_len: del_old_len,
+                        new_start: ins_new_start, new_len: ins_new_len,
+                    })
+                } else {
+                    out.push(CpLineOp {
+                        kind: "delete".clone(),
+                        old_start: del_old_start, old_len: del_old_len,
+                        new_start: del_new_start, new_len: 0u64,
+                    })
+                }
+                has_del = false
+                has_ins = false
+            } else if has_ins {
+                out.push(CpLineOp {
+                    kind: "insert".clone(),
+                    old_start: ins_old_start, old_len: 0u64,
+                    new_start: ins_new_start, new_len: ins_new_len,
+                })
+                has_ins = false
+            }
+            if has_eq {
+                eq_len += op.old_len
+            } else {
+                has_eq = true
+                eq_old_start = op.old_start
+                eq_new_start = op.new_start
+                eq_len = op.old_len
+            }
+        } else if op.kind == "delete" {
+            if has_eq {
+                out.push(CpLineOp {
+                    kind: "equal".clone(),
+                    old_start: eq_old_start, old_len: eq_len,
+                    new_start: eq_new_start, new_len: eq_len,
+                })
+                has_eq = false
+            }
+            if has_del {
+                del_old_len += op.old_len
+            } else {
+                has_del = true
+                del_old_start = op.old_start
+                del_old_len = op.old_len
+                del_new_start = op.new_start
+            }
+        } else if op.kind == "insert" {
+            if has_eq {
+                out.push(CpLineOp {
+                    kind: "equal".clone(),
+                    old_start: eq_old_start, old_len: eq_len,
+                    new_start: eq_new_start, new_len: eq_len,
+                })
+                has_eq = false
+            }
+            if has_ins {
+                ins_new_len += op.new_len
+            } else {
+                has_ins = true
+                ins_old_start = op.old_start
+                ins_new_start = op.new_start
+                ins_new_len = op.new_len
+            }
+        }
+    }
+    if has_eq {
+        out.push(CpLineOp {
+            kind: "equal".clone(),
+            old_start: eq_old_start, old_len: eq_len,
+            new_start: eq_new_start, new_len: eq_len,
+        })
+    }
+    if has_del {
+        if has_ins {
+            out.push(CpLineOp {
+                kind: "change".clone(),
+                old_start: del_old_start, old_len: del_old_len,
+                new_start: ins_new_start, new_len: ins_new_len,
+            })
+        } else {
+            out.push(CpLineOp {
+                kind: "delete".clone(),
+                old_start: del_old_start, old_len: del_old_len,
+                new_start: del_new_start, new_len: 0u64,
+            })
+        }
+    } else if has_ins {
+        out.push(CpLineOp {
+            kind: "insert".clone(),
+            old_start: ins_old_start, old_len: 0u64,
+            new_start: ins_new_start, new_len: ins_new_len,
+        })
+    }
+    out
+}
+
+priv fn cp_diff_fallback(
+    old: [str], new: [str], mut raw: Vec<CpLineOp>,
+) {
+    let n = old.len()
+    let m = new.len()
+    let prefix = cp_common_prefix_len(old, 0u64, n, new, 0u64, m)
+    let suffix = cp_common_suffix_len(old, prefix, n, new, prefix, m)
+    if prefix > 0u64 {
+        raw.push(CpLineOp {
+            kind: "equal".clone(),
+            old_start: 0u64, old_len: prefix,
+            new_start: 0u64, new_len: prefix,
+        })
+    }
+    let old_mid = n - prefix - suffix
+    let new_mid = m - prefix - suffix
+    if old_mid > 0u64 {
+        raw.push(CpLineOp {
+            kind: "delete".clone(),
+            old_start: prefix, old_len: old_mid,
+            new_start: prefix, new_len: 0u64,
+        })
+    }
+    if new_mid > 0u64 {
+        raw.push(CpLineOp {
+            kind: "insert".clone(),
+            old_start: prefix, old_len: 0u64,
+            new_start: prefix, new_len: new_mid,
+        })
+    }
+    if suffix > 0u64 {
+        raw.push(CpLineOp {
+            kind: "equal".clone(),
+            old_start: n - suffix, old_len: suffix,
+            new_start: m - suffix, new_len: suffix,
+        })
+    }
+}
+
+priv fn cp_find_middle_snake(
+    old: [str], old_start: u64, old_end: u64,
+    new: [str], new_start: u64, new_end: u64,
+    mut vf: Vec<u64>, mut vb: Vec<u64>,
+    max_d: u64,
+    mut budget: CpDiffBudget,
+) -> Option<CpSnake> {
+    let n = old_end - old_start
+    let m = new_end - new_start
+    let delta = n.to_i64() - m.to_i64()
+    let odd = (delta % 2i64) != 0i64
+    let off = max_d.to_i64()
+    vf[(1i64 + off).to_u64()] = 0u64
+    vb[(1i64 + off).to_u64()] = 0u64
+    let d_max = ((n + m + 1u64) / 2u64 + 1u64).to_i64()
+    let d: i64 = 0i64
+    while d < d_max {
+        let k: i64 = d
+        while k >= -d {
+            if budget.remaining == 0u64 {
+                return .None
+            }
+            budget.remaining -= 1u64
+            let idx = (k + off).to_u64()
+            let x: u64 = if k == -d {
+                vf[(k + 1i64 + off).to_u64()]
+            } else {
+                let use_right = if k == d {
+                    false
+                } else {
+                    vf[(k - 1i64 + off).to_u64()] < vf[(k + 1i64 + off).to_u64()]
+                }
+                if use_right {
+                    vf[(k + 1i64 + off).to_u64()]
+                } else {
+                    vf[(k - 1i64 + off).to_u64()] + 1u64
+                }
+            }
+            let y = (x.to_i64() - k).to_u64()
+            let x0 = x
+            let y0 = y
+            if x < n && y < m {
+                while x < n && y < m {
+                    if budget.remaining == 0u64 {
+                        return .None
+                    }
+                    budget.remaining -= 1u64
+                    if old[old_start + x] != new[new_start + y] {
+                        break
+                    }
+                    x += 1u64
+                    y += 1u64
+                }
+            }
+            vf[idx] = x
+            let kd = k - delta
+            if odd && cp_i64_abs(kd) <= d - 1i64 {
+                if vf[idx] + vb[(-kd + off).to_u64()] >= n {
+                    return .Some(CpSnake {
+                        old_start: x0 + old_start,
+                        new_start: y0 + new_start,
+                    })
+                }
+            }
+            k -= 2i64
+        }
+        k = d
+        while k >= -d {
+            if budget.remaining == 0u64 {
+                return .None
+            }
+            budget.remaining -= 1u64
+            let idx = (k + off).to_u64()
+            let x: u64 = if k == -d {
+                vb[(k + 1i64 + off).to_u64()]
+            } else {
+                let use_right = if k == d {
+                    false
+                } else {
+                    vb[(k - 1i64 + off).to_u64()] < vb[(k + 1i64 + off).to_u64()]
+                }
+                if use_right {
+                    vb[(k + 1i64 + off).to_u64()]
+                } else {
+                    vb[(k - 1i64 + off).to_u64()] + 1u64
+                }
+            }
+            let y = (x.to_i64() - k).to_u64()
+            if x < n && y < m {
+                while x < n && y < m {
+                    if budget.remaining == 0u64 {
+                        return .None
+                    }
+                    budget.remaining -= 1u64
+                    if old[old_start + n - 1u64 - x]
+                        != new[new_start + m - 1u64 - y] {
+                        break
+                    }
+                    x += 1u64
+                    y += 1u64
+                }
+            }
+            vb[idx] = x
+            let kd = k - delta
+            if !odd && cp_i64_abs(kd) <= d {
+                if vb[idx] + vf[(-kd + off).to_u64()] >= n {
+                    return .Some(CpSnake {
+                        old_start: n - x + old_start,
+                        new_start: m - y + new_start,
+                    })
+                }
+            }
+            k -= 2i64
+        }
+        d += 1i64
+    }
+    .None
+}
+
+priv fn cp_myers_conquer(
+    old: [str], new: [str],
+    mut raw: Vec<CpLineOp>,
+    mut vf: Vec<u64>, mut vb: Vec<u64>,
+    max_d: u64,
+    mut budget: CpDiffBudget,
+) {
+    let stack: Vec<CpDiffTask> = []
+    stack.push(CpDiffTask {
+        kind: "conquer".clone(),
+        old_start: 0u64, old_end: old.len(),
+        new_start: 0u64, new_end: new.len(),
+    })
+    while !stack.is_empty() {
+        let top = stack.len() - 1u64
+        let task = stack[top].clone()
+        let _ = stack.try_remove(top)
+        if task.kind == "equal" {
+            let length = task.old_end - task.old_start
+            raw.push(CpLineOp {
+                kind: "equal".clone(),
+                old_start: task.old_start, old_len: length,
+                new_start: task.new_start, new_len: length,
+            })
+            continue
+        }
+        let old_start = task.old_start
+        let old_end = task.old_end
+        let new_start = task.new_start
+        let new_end = task.new_end
+        let prefix = cp_myers_prefix_len(
+            old, old_start, old_end, new, new_start, new_end, mut budget,
+        )
+        if prefix > 0u64 {
+            raw.push(CpLineOp {
+                kind: "equal".clone(),
+                old_start: old_start, old_len: prefix,
+                new_start: new_start, new_len: prefix,
+            })
+        }
+        old_start += prefix
+        new_start += prefix
+        let suffix = cp_myers_suffix_len(
+            old, old_start, old_end, new, new_start, new_end, mut budget,
+        )
+        let suffix_old = old_end - suffix
+        let suffix_new = new_end - suffix
+        old_end -= suffix
+        new_end -= suffix
+        if suffix > 0u64 {
+            stack.push(CpDiffTask {
+                kind: "equal".clone(),
+                old_start: suffix_old, old_end: suffix_old + suffix,
+                new_start: suffix_new, new_end: suffix_new + suffix,
+            })
+        }
+        let n = old_end - old_start
+        let m = new_end - new_start
+        if n == 0u64 && m == 0u64 {
+            continue
+        }
+        if m == 0u64 {
+            raw.push(CpLineOp {
+                kind: "delete".clone(),
+                old_start: old_start, old_len: n,
+                new_start: new_start, new_len: 0u64,
+            })
+            continue
+        }
+        if n == 0u64 {
+            raw.push(CpLineOp {
+                kind: "insert".clone(),
+                old_start: old_start, old_len: 0u64,
+                new_start: new_start, new_len: m,
+            })
+            continue
+        }
+        if budget.remaining == 0u64 {
+            raw.push(CpLineOp {
+                kind: "delete".clone(),
+                old_start: old_start, old_len: n,
+                new_start: new_start, new_len: 0u64,
+            })
+            raw.push(CpLineOp {
+                kind: "insert".clone(),
+                old_start: old_start, old_len: 0u64,
+                new_start: new_start, new_len: m,
+            })
+            continue
+        }
+        let found = cp_find_middle_snake(
+            old, old_start, old_end, new, new_start, new_end,
+            mut vf, mut vb, max_d, mut budget,
+        )
+        match found {
+            .Some(snake) => {
+                stack.push(CpDiffTask {
+                    kind: "conquer".clone(),
+                    old_start: snake.old_start, old_end: old_end,
+                    new_start: snake.new_start, new_end: new_end,
+                })
+                stack.push(CpDiffTask {
+                    kind: "conquer".clone(),
+                    old_start: old_start, old_end: snake.old_start,
+                    new_start: new_start, new_end: snake.new_start,
+                })
+            },
+            .None => {
+                raw.push(CpLineOp {
+                    kind: "delete".clone(),
+                    old_start: old_start, old_len: n,
+                    new_start: new_start, new_len: 0u64,
+                })
+                raw.push(CpLineOp {
+                    kind: "insert".clone(),
+                    old_start: old_start, old_len: 0u64,
+                    new_start: new_start, new_len: m,
+                })
+            },
+        }
+    }
+}
+
+/// Port `similar` 2.7.0 Myers + Compact cleanup + Replace ordering. The
+/// divide-and-conquer search keeps O(N+M) working space, trims unchanged
+/// prefix/suffix per split, and falls back to one replacement block only when
+/// the explicit V-array or work budget is exhausted.
+priv fn cp_diff_ops(old: [str], new: [str]) -> Vec<CpLineOp> {
+    let n = old.len()
+    let m = new.len()
     let raw: Vec<CpLineOp> = []
     if n == 0u64 && m == 0u64 {
         return raw
     }
-    if (n + 1u64) * (m + 1u64) <= 4_000_000u64 {
-        let cols: u64 = m + 1u64
-        let dp: Vec<u64> = Vec.filled((n + 1u64) * cols, 0u64)
-        let i = n
-        while i > 0u64 {
-            i -= 1u64
-            let j = m
-            while j > 0u64 {
-                j -= 1u64
-                if old[i] == new[j] {
-                    dp[i * cols + j] = dp[(i + 1u64) * cols + j + 1u64] + 1u64
-                } else {
-                    let down = dp[(i + 1u64) * cols + j]
-                    let right = dp[i * cols + j + 1u64]
-                    dp[i * cols + j] = std.num.max(down, right)
-                }
-            }
-        }
-        let oi: u64 = 0u64
-        let ni: u64 = 0u64
-        while oi < n && ni < m {
-            if old[oi] == new[ni] {
-                raw.push(CpLineOp {
-                    kind: "equal".clone(), old_start: oi, old_len: 1u64,
-                    new_start: ni, new_len: 1u64,
-                })
-                oi += 1u64
-                ni += 1u64
-            } else if dp[(oi + 1u64) * cols + ni] >= dp[oi * cols + ni + 1u64] {
-                raw.push(CpLineOp {
-                    kind: "change".clone(), old_start: oi, old_len: 1u64,
-                    new_start: ni, new_len: 0u64,
-                })
-                oi += 1u64
-            } else {
-                raw.push(CpLineOp {
-                    kind: "change".clone(), old_start: oi, old_len: 0u64,
-                    new_start: ni, new_len: 1u64,
-                })
-                ni += 1u64
-            }
-        }
-        while oi < n {
-            raw.push(CpLineOp {
-                kind: "change".clone(), old_start: oi, old_len: 1u64,
-                new_start: ni, new_len: 0u64,
-            })
-            oi += 1u64
-        }
-        while ni < m {
-            raw.push(CpLineOp {
-                kind: "change".clone(), old_start: oi, old_len: 0u64,
-                new_start: ni, new_len: 1u64,
-            })
-            ni += 1u64
-        }
+    if n == 0u64 {
+        raw.push(CpLineOp {
+            kind: "insert".clone(),
+            old_start: 0u64, old_len: 0u64,
+            new_start: 0u64, new_len: m,
+        })
+        return raw
+    }
+    if m == 0u64 {
+        raw.push(CpLineOp {
+            kind: "delete".clone(),
+            old_start: 0u64, old_len: n,
+            new_start: 0u64, new_len: 0u64,
+        })
+        return raw
+    }
+    let max_d = (n + m + 1u64) / 2u64 + 1u64
+    if max_d > CP_DIFF_MAX_V {
+        cp_diff_fallback(old, new, mut raw)
     } else {
-        let limit = std.num.min(n, m)
-        let prefix = 0u64
-        while prefix < limit && old[prefix] == new[prefix] {
-            prefix += 1u64
-        }
-        let suffix = 0u64
-        while suffix < limit - prefix
-            && old[n - 1u64 - suffix] == new[m - 1u64 - suffix] {
-            suffix += 1u64
-        }
-        if prefix > 0u64 {
-            raw.push(CpLineOp {
-                kind: "equal".clone(), old_start: 0u64, old_len: prefix,
-                new_start: 0u64, new_len: prefix,
-            })
-        }
-        let old_mid = n - prefix - suffix
-        let new_mid = m - prefix - suffix
-        if old_mid > 0u64 || new_mid > 0u64 {
-            raw.push(CpLineOp {
-                kind: "change".clone(), old_start: prefix, old_len: old_mid,
-                new_start: prefix, new_len: new_mid,
-            })
-        }
-        if suffix > 0u64 {
-            raw.push(CpLineOp {
-                kind: "equal".clone(), old_start: n - suffix, old_len: suffix,
-                new_start: m - suffix, new_len: suffix,
-            })
-        }
+        let vf: Vec<u64> = Vec.filled(max_d * 2u64, 0u64)
+        let vb: Vec<u64> = Vec.filled(max_d * 2u64, 0u64)
+        let budget = CpDiffBudget { remaining: CP_DIFF_MAX_WORK }
+        cp_myers_conquer(old, new, mut raw, mut vf, mut vb, max_d, mut budget)
     }
-    let merged: Vec<CpLineOp> = []
-    for op in raw.view_of() {
-        if merged.is_empty() {
-            merged.push(op.clone())
-            continue
-        }
-        let last = merged.len() - 1u64
-        if merged[last].kind == op.kind {
-            merged[last].old_len += op.old_len
-            merged[last].new_len += op.new_len
-        } else {
-            merged.push(op.clone())
-        }
-    }
-    merged
+    cp_cleanup_diff_ops(old, new, mut raw)
+    cp_replace_ops(raw)
 }
 
 priv fn cp_group_ops(ops: Vec<CpLineOp>, radius: u64) -> Vec<Vec<CpLineOp>> {
@@ -997,7 +1757,7 @@ priv fn cp_hunk_range(start: u64, end: u64) -> str {
 priv fn cp_append_change(mut out: str, tag: str, token: str) {
     out.push(tag)
     out.push(token.clone())
-    if !token.ends_with("\n") {
+    if !token.ends_with("\n") && !token.ends_with("\r") {
         out.push("\n\\ No newline at end of file\n")
     }
 }
@@ -1006,7 +1766,7 @@ priv fn cp_unified_diff(before: str, after: str, old_header: str, new_header: st
     if before == after { return "" }
     let old_lines = cp_tokenize_lines(before)
     let new_lines = cp_tokenize_lines(after)
-    let ops = cp_diff_ops(old_lines.clone(), new_lines.clone())
+    let ops = cp_diff_ops(old_lines.view_of(), new_lines.view_of())
     let groups = cp_group_ops(ops, 2u64)
     if groups.is_empty() { return "" }
     let out: str = "--- ${old_header}\n+++ ${new_header}\n"

@@ -47,6 +47,10 @@ The target is a Blood Host with Rust handling Iroh connections and stream I/O th
 
 ## Open acceptance checklist
 
+Finish Toolkit and Code Mode parity first. Use fake ACP for their headless
+acceptance. Keep production native provider adapters and continuation as
+the last implementation wave.
+
 The original Rust route or service is the reference for each item.
 Close an item when its supported behavior works over the normal Blood
 Host entry point and the named headless check passes. Older progress
@@ -145,9 +149,10 @@ entries record their results at the time of the wave.
     write-capable roles. Compare parser normalization, exact diff output,
     and edge cases in anchor relocation and snapshot provenance.
     Extend canonical mutation selectors beyond single-grant Workers and
-    check diff tie-breaking. Finish [canonical apply_patch](briefs/canonical-patch/apply-patch.md)
-    parity for repeated-line diff tie-breaks and large inputs that exceed
-    the Blood diff matrix budget. Verify the remaining Rust role bindings.
+    verify the remaining Rust role bindings. Worker canonical patch now
+    matches the tested repeated-line tie-breaks and keeps localized hunks
+    above the former matrix budget. Verify the fallback when the new
+    search limits are exhausted.
     Worker scan covers Full Access and Restricted modes. Compare Rust's
     scan selectors, allowed paths, and argument defaults. Finish regex
     engine limits, Unicode tables, repeat behavior, and truncation parity.
