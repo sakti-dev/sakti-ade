@@ -7,11 +7,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798203268,
-        "narHash": "sha256-uggLrzGJLuAILSVCq3g2feg3A0IYnknmKWRHZRmKVxs=",
+        "lastModified": 1798364037,
+        "narHash": "sha256-t3n9tYW7bHJ3ZwA9OkbWI+EG/zG1sIAizRPB30V/Keo=",
         "owner": "grisetio",
         "repo": "blood-nix",
-        "rev": "2e691c4cc0c1b98708ba2c08eaf7ccd3b4cfd867",
+        "rev": "ce933903670d402ed4b2dcd1040fa4c2501c8c09",
         "type": "github"
       },
       "original": {

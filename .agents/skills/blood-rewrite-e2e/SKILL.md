@@ -42,6 +42,11 @@ growth. The prune budget did not cover workspace objects or test
 bundles in the observed cache. Build snapshots at new paths can leave
 additional workspace cache buckets.
 
+On Blood 0.0.25, an isolated Host and helper build/test run used 1.2 GiB,
+including 916 MiB of workspace cache. With a 1 GiB budget the prune dry
+run reported 254.5 MiB reclaimable and 22.1 MiB unmanaged. Measure actual
+cache growth separately when testing repeated builds or old buckets.
+
 ## Drive the public flow
 
 ```sh

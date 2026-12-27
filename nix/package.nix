@@ -50,9 +50,9 @@ let
   };
   bsqliteSource = pkgs.fetchgit {
     url = "https://github.com/anomalyco/blood.git";
-    rev = "f3fc22cb0beab5bef698feaf274a7d472deb61af";
+    rev = "427981f4d5a53da52eaa1f70b75170bd23c2de46";
     leaveDotGit = true;
-    sha256 = "sha256-eNxZ25ZoEA/nlnlFVqb4+7qZLi2FkdHhwKRFcJazRBU=";
+    sha256 = "sha256-KNOMWfKguzyN5TCBT3gHhkK7r3Eg3U46SmebPLY/c7o=";
   };
 
   host = pkgs.rustPlatform.buildRustPackage {
@@ -94,7 +94,7 @@ let
       mkdir -p "$HOME" "$BLOOD_PKG_CACHE" "$TMPDIR/official" "$TMPDIR/build"
       cp -R ${bsqliteSource}/. "$TMPDIR/official"
       chmod -R u+w "$TMPDIR/official"
-      git -C "$TMPDIR/official" tag -f v0.0.23 HEAD
+      git -C "$TMPDIR/official" tag -f v0.0.25 HEAD
       export BLOOD_PKG_OFFICIAL_REPO="file://$TMPDIR/official"
       cp -R "$src/." "$TMPDIR/build"
       chmod -R u+w "$TMPDIR/build"

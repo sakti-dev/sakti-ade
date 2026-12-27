@@ -336,8 +336,8 @@ priv fn coord_read_todos(mut db: bsqlite.Database, run: CoordinationRun) -> Opti
     let seeded: Vec<TodoItem> = []
     for todo in handoff.todos {
         seeded.push(TodoItem {
-            id: todo.id,
-            text: todo.text,
+            id: todo.id.clone(),
+            text: todo.text.clone(),
             required: todo.required,
             status: .Pending,
             reason: .None,
