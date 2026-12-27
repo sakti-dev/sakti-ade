@@ -199,12 +199,12 @@ priv fn multi_review(path: str, job: host_blood.missions.delivery.ReviewJob) -> 
     let selections = host_blood.missions.delivery.build_selections(path, job.graph.build_id) ?? return -1
     if !(host_blood.missions.delivery.begin_review(path, job.graph.clone()) ?? return -1) { return 0 }
     let prepared = try host_blood.missions.delivery.Verifier.prepare(job.tips)
-    let (pins, verdict): (Vec<host_blood.missions.delivery.ProjectPin>, host_blood.missions.verify.Verdict) = match prepared {
+    let (pins, outcome): (Vec<host_blood.missions.delivery.ProjectPin>, host_blood.missions.delivery.VerifyOutcome) = match prepared {
         .Ok(projects) => {
             let ids: Vec<str> = []
             for project in projects.view_of() { ids.push(project.project.project_id.clone()) }
             let result = match try host_blood.skills.required_prompt(path, .Verify, ids) {
-                .Err(_) => host_blood.missions.verify.Verdict.Blocked { code: "required_skill_unavailable" },
+                .Err(_) => host_blood.missions.delivery.VerifyOutcome { verdict: .Blocked { code: "required_skill_unavailable" } },
                 .Ok(required) => host_blood.missions.delivery.Verifier.verify(host_blood.missions.delivery.VerifyInput {
                     graph: job.graph.clone(), specification: job.specification.clone(), projects: projects.clone(),
                     selection: .Some(selections.verify), workflow_context: required,
@@ -212,13 +212,13 @@ priv fn multi_review(path: str, job: host_blood.missions.delivery.ReviewJob) -> 
             }
             (projects.clone(), result)
         },
-        .Err(.Conflict) => ([], .Blocked { code: "merge_conflict" }),
-        .Err(.PinChanged) => ([], .Blocked { code: "review_pin_changed" }),
-        .Err(_) => ([], .Blocked { code: "verification_unavailable" }),
+        .Err(.Conflict) => ([], host_blood.missions.delivery.VerifyOutcome { verdict: .Blocked { code: "merge_conflict" } }),
+        .Err(.PinChanged) => ([], host_blood.missions.delivery.VerifyOutcome { verdict: .Blocked { code: "review_pin_changed" } }),
+        .Err(_) => ([], host_blood.missions.delivery.VerifyOutcome { verdict: .Blocked { code: "verification_unavailable" } }),
     }
     host_blood.missions.delivery.save_review(path, host_blood.missions.delivery.Review {
         review_id: std.Uuid.text(id), build_id: job.graph.build_id.clone(),
-        revision: job.graph.revision, projects: pins, verdict,
+        revision: job.graph.revision, projects: pins, verdict: outcome.verdict, verdict_receipt: outcome.receipt,
     }) ?? return -1
     1
 }

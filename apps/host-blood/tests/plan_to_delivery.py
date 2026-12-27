@@ -504,7 +504,8 @@ for line in sys.stdin:
                     },
                 }})
         elif verifying:
-            if (root / "toolkit-skill.json").exists():
+            text_only = (root / "verify-text-only").exists()
+            if (root / "toolkit-skill.json").exists() and not text_only:
                 assert "approved workflow revision one" in prompt, prompt
                 assert "updated workflow revision" not in prompt, prompt
                 if transport:
@@ -527,6 +528,9 @@ for line in sys.stdin:
                         assert symbol in result["text"], result
                     scan_code = (
                         "const project = " + json.dumps(projects[0]) + ";"
+                        "const early = await tool_call({name:'verify.submit_verdict',"
+                        "arguments:{verdict:'passed',summary:'Early result'}});"
+                        "if (early.reason !== 'Inspect a pinned Project first') throw Error('missing evidence gate');"
                         "const docs = await tool_search({query:'verify'});"
                         "if (!docs.tools.some(t => t.name === 'verify.commit' && t.outputSchema.properties.oid)"
                         " || !docs.tools.some(t => t.name === 'verify.diff' && t.inputSchema.properties.path))"
@@ -578,6 +582,23 @@ for line in sys.stdin:
                     (root / "toolkit-verify-scan-ok").touch()
                     if have_codedb:
                         (root / "toolkit-verify-codedb-ok").touch()
+            if transport and not text_only:
+                project = json.loads((root / "projects.json").read_text())[0]
+                verdict = {"verdict": "passed", "summary": "Both Projects meet the specification."}
+                code = (
+                    "const args = " + json.dumps(verdict) + ";"
+                    "const submit = () => tool_call({name:'verify.submit_verdict',arguments:args});"
+                    "await tool_call({name:'verify.commit',arguments:{project:" + json.dumps(project) + "}});"
+                    "if (!(await submit()).submitted) throw Error('verdict refused');"
+                    "if ((await submit()).reason !== 'Verdict already submitted') throw Error('duplicate verdict admitted');"
+                    "return true;"
+                )
+                send({"method": transport["call"], "id": 64, "params": {
+                    "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
+                    "name": "sakti_codemode", "arguments": {"code": code},
+                }})
+                reply = json.loads(sys.stdin.readline())
+                assert reply["id"] == 64 and not reply["result"]["isError"], reply
             log("verify")
             with (root / "review-prompt").open("a") as handle:
                 handle.write(prompt + "\n")
@@ -620,6 +641,7 @@ for line in sys.stdin:
     }
 
     if toolkits:
+        (workspace / "verify-text-only").touch()
         if not os.environ.get("SAKTI_CODEDB_BIN"):
             (workspace / "toolkit-no-codedb").touch()
         env["SAKTI_BLOOD_WEB_FETCH_HELPER"] = write_fixture_web_helper(workspace)
@@ -952,8 +974,21 @@ return {{verified: true}};
             timeout=100 if toolkits else 45,
         )
         provider_log = workspace / "provider-errors.log"
+        if toolkits:
+            assert verified["phase"] == "verify_blocked", verified
+            assert verified["review"]["verdict"]["blocked"]["code"] == "invalid_response", verified
+            assert "verdict_receipt" not in verified["review"], verified
+            (workspace / "verify-text-only").unlink()
+            expect(call(payload("POST", f"{prefix}/verify/retry", {})), 202)
+            verified = wait_for(
+                call, f"{prefix}/verify", {"in_review", "verify_blocked", "changes_requested"},
+                timeout=45,
+            )
         assert verified["phase"] == "in_review", (verified, provider_log.read_text() if provider_log.exists() else "")
         review_view = verified["review"]
+        assert review_view["verdict_receipt"] == {
+            "verdict": "passed", "summary": "Both Projects meet the specification.",
+        }, review_view
         assert [pin["project"]["project_id"] for pin in review_view["projects"]] == canonical_ids
         slices = expect(call(payload("GET", f"{prefix}/work-slices")), 200)
         assert [item["slice"]["state"] for item in slices] == ["integrated"] * 3, slices
@@ -978,16 +1013,19 @@ return {{verified: true}};
         assert (desktop / "RESULT.md").read_text() == "desktop-slice\n"
         assert not (api / "SPEC.md").exists()
         prompts_before_replay = prompt_counts()
+        review_count = 2 if toolkits else 1
         assert prompts_before_replay == Counter({
-            "plan": 1, "specify": 1, "verify": 1,
+            "plan": 1, "specify": 1, "verify": review_count,
             "worker:api-slice": 1, "worker:desktop-slice": 1, "worker:acceptance-slice": 1,
         }), prompts_before_replay
         if agent_configuration:
             models = Counter((workspace / "models.log").read_text().splitlines())
             assert models == {"plan:fixture-primary": 1, "delivery:fixture-primary": 4,
-                              "verify:fixture-review": 1}, models
+                              "verify:fixture-review": review_count}, models
         review_prompts = (workspace / "review-prompt").read_text().splitlines()
-        assert len(review_prompts) == 1 and "api-slice" in review_prompts[0] and "desktop-slice" in review_prompts[0], review_prompts
+        assert len(review_prompts) == review_count and all(
+            "api-slice" in prompt and "desktop-slice" in prompt for prompt in review_prompts
+        ), review_prompts
 
     # Model a receipt left by a process that exited before its helper settled.
     interrupted_script = str(uuid.uuid4())
@@ -1008,7 +1046,9 @@ return {{verified: true}};
                 assert receive() == terminal
         assert expect(call(payload("GET", f"/v1/mission-proposals/{proposal['proposal_id']}")), 200) == proposal
         assert expect(call(payload("GET", f"{prefix}/specification")), 200)["current"] == approved
-        assert expect(call(payload("GET", f"{prefix}/verify")), 200)["phase"] == "done"
+        reopened_review = expect(call(payload("GET", f"{prefix}/verify")), 200)
+        assert reopened_review["phase"] == "done"
+        assert reopened_review["review"]["verdict_receipt"] == review_view["verdict_receipt"]
         assert expect(call(payload("GET", f"{prefix}/merge")), 200) == done
         assert expect(call(payload("GET", f"{prefix}/work-slices")), 200) == slices
         assert expect(call(payload("POST", "/v1/mission-proposals", proposal_body)), 200) == proposal
@@ -1017,7 +1057,7 @@ return {{verified: true}};
         assert expect(call(payload("POST", f"{prefix}/build", build_body)), 200) == graph
         assert expect(call(payload("POST", f"{prefix}/merge", merge_body)), 200) == {"request_id": merge_request}
         assert prompt_counts() == prompts_before_replay
-        assert len((workspace / "review-prompt").read_text().splitlines()) == 1
+        assert len((workspace / "review-prompt").read_text().splitlines()) == review_count
         assert git(home, "rev-parse", "HEAD", cwd=api) != api_base
         assert git(home, "rev-parse", "HEAD", cwd=desktop) != desktop_base
         landing_by_project = {item["project_id"]: item["commit"] for item in done["merged"]}
@@ -1427,15 +1467,28 @@ for line in sys.stdin:
             count = bump("verify")
             with (root / "review-prompt").open("a") as handle:
                 handle.write(prompt + "\n")
-            verdict = (
-                '{"verdict":"changes_requested","findings":[{"summary":"Add the repair marker."}]}'
-                if count == 1
-                else '{"verdict":"passed","summary":"Both Projects pass after repair."}'
-            )
+            project = json.loads((root / "projects.json").read_text())[0]
+            verdict = {"verdict": "findings", "findings": [{
+                "project_id": project, "summary": "Add the repair marker.", "evidence": "The repair marker is missing.",
+            }]} if count == 1 else {"verdict": "passed", "summary": "Both Projects pass after repair."}
+            if transport:
+                code = (
+                    "await tool_call({name:'verify.commit',arguments:{project:" + json.dumps(project) + "}});"
+                    "return await tool_call({name:'verify.submit_verdict',arguments:" + json.dumps(verdict) + "});"
+                )
+                send({"method": transport["call"], "id": 80, "params": {
+                    "sessionId": "mission-recovery-fixture", "binding": transport["binding"],
+                    "name": "sakti_codemode", "arguments": {"code": code},
+                }})
+                reply = json.loads(sys.stdin.readline())
+                assert reply["id"] == 80 and not reply["result"]["isError"], reply
+            elif count == 1:
+                verdict["verdict"] = "changes_requested"
+                verdict["findings"] = [{"summary": "Add the repair marker."}]
             send({"method": "session/update", "params": {
                 "sessionId": "mission-recovery-fixture", "update": {
                     "sessionUpdate": "agent_message_chunk",
-                    "content": {"type": "text", "text": verdict},
+                    "content": {"type": "text", "text": json.dumps(verdict)},
                 },
             }})
         else:
@@ -1643,8 +1696,13 @@ if (child.summary !== "Leader child read the pinned Project") throw Error(JSON.s
                 "id": "retired-slice", "title": "Old follow-up", "project_id": ids[0],
                 "requires": ["acceptance-slice"], "reference_ids": [],
             })
-            save = {"request_id": str(uuid.uuid4()), "expected_revision": revision, "proposal": proposal}
-            saved = expect(call(payload("PUT", f"{prefix}/specification", save)), 200)
+            content = {
+                "markdown": proposal["markdown"],
+                "projects": [{"project_id": project, "markdown": proposal["markdown"]} for project in ids],
+                "deliverables": proposal["deliverables"],
+            }
+            save = {"request_id": str(uuid.uuid4()), "expected_revision": revision, "content": content}
+            saved = expect(call(payload("PUT", f"{prefix}/specification", save)), 201)
             assert saved == expect(call(payload("PUT", f"{prefix}/specification", save)), 200)
             revision = saved["revision"]
             expect(call(payload("POST", f"{prefix}/specification/approval", {"revision": 1})), 409)
@@ -2032,6 +2090,9 @@ return {before, workers, child, started, completed, replay, web};
 
         verified = first_review()
         assert verified["phase"] == "changes_requested", verified
+        assert verified["review"]["verdict_receipt"] == {"verdict": "findings", "findings": [{
+            "project_id": ids[0], "summary": "Add the repair marker.", "evidence": "The repair marker is missing.",
+        }]}, verified
         first_review_id = verified["review"]["review_id"]
         assert uuid_text(first_review_id), verified
         assert prompt_counts() == Counter({
@@ -2097,6 +2158,9 @@ return {before, workers, child, started, completed, replay, web};
         second_review_id = verified["review"]["review_id"]
         assert uuid_text(second_review_id) and second_review_id != first_review_id, verified
         assert "passed" in json.dumps(verified["review"]["verdict"]), verified
+        assert verified["review"]["verdict_receipt"] == {
+            "verdict": "passed", "summary": "Both Projects pass after repair.",
+        }, verified
         slices = wait_slices(lambda items: all(
             items[name]["slice"]["state"] == "integrated"
             for name in ("api-slice", "desktop-slice", "acceptance-slice", "repair-slice")

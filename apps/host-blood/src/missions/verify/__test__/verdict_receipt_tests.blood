@@ -1,0 +1,252 @@
+namespace host_blood.missions.verify
+
+priv const VR_SUMMARY: str = "The patch satisfies the approved specification."
+priv const VR_PASS: str = "{\"verdict\":\"passed\",\"summary\":\"The patch satisfies the approved specification.\"}"
+priv const VR_FINDINGS: str = "{\"verdict\":\"findings\",\"findings\":[{\"project_id\":\"project-a\",\"summary\":\"Fix the handler\",\"evidence\":\"The diff omits the changed branch.\"}]}"
+
+priv fn vr_valid_ids() -> Vec<str> {
+    ["project-a", "project-b"]
+}
+
+priv fn vr_submitted_summary(turn: ReviewVerdictTurn) -> str {
+    match turn.submitted {
+        .Some(.Passed { summary }) => summary.clone(),
+        _ => "<none>",
+    }
+}
+
+test "verdict receipt strictly parses passing and findings shapes" {
+    match parse_review_verdict_receipt(VR_PASS.clone()) {
+        .Some(.Passed { summary }) => assert summary == VR_SUMMARY,
+        _ => assert false,
+    }
+    // serde_json accepts surrounding JSON whitespace.
+    match parse_review_verdict_receipt(" \n\t${VR_PASS}\n ") {
+        .Some(.Passed { summary }) => assert summary == VR_SUMMARY,
+        _ => assert false,
+    }
+    match parse_review_verdict_receipt(VR_FINDINGS.clone()) {
+        .Some(.Findings { findings }) => {
+            assert findings.len() == 1u64
+            assert findings[0u64].project_id == "project-a"
+            assert findings[0u64].summary == "Fix the handler"
+            assert findings[0u64].evidence == "The diff omits the changed branch."
+        },
+        _ => assert false,
+    }
+    let encoded = std.json.encode(ReviewVerdictReceipt.Passed { summary: VR_SUMMARY.clone() })
+    assert parse_review_verdict_receipt(encoded) is .Some(.Passed { .. })
+    assert valid_review_verdict_receipt(
+        ReviewVerdictReceipt.Passed { summary: VR_SUMMARY.clone() },
+        vr_valid_ids(),
+    )
+    assert valid_review_verdict_receipt(
+        ReviewVerdictReceipt.Findings {
+            findings: [ReviewFindingReceipt {
+                project_id: "project-a",
+                summary: "Fix the handler",
+                evidence: "The diff omits the changed branch.",
+            }],
+        },
+        ["project-b", "project-a"],
+    )
+    // Passing receipts do not consult a Project scope.
+    assert valid_review_verdict_receipt(
+        ReviewVerdictReceipt.Passed { summary: VR_SUMMARY.clone() },
+        [],
+    )
+}
+
+test "verdict receipt rejects malformed objects and unknown or duplicate keys" {
+    let too_large = VR_PASS.clone()
+    for _ in 0..32768u64 { too_large.push(" ") }
+    assert parse_review_verdict_receipt("") is .None
+    assert parse_review_verdict_receipt(too_large) is .None
+    assert parse_review_verdict_receipt("{") is .None
+    assert parse_review_verdict_receipt("[]") is .None
+    assert parse_review_verdict_receipt("null") is .None
+    assert parse_review_verdict_receipt("${VR_PASS} trailing") is .None
+    assert parse_review_verdict_receipt("```json\n${VR_PASS}\n```") is .None
+    assert parse_review_verdict_receipt("{\"verdict\":\"passed\",\"summary\":\"ok\",\"extra\":true}") is .None
+    assert parse_review_verdict_receipt("{\"verdict\":\"passed\",\"summary\":\"a\",\"summary\":\"b\"}") is .None
+    assert parse_review_verdict_receipt("{\"verdict\":\"passed\",\"verdict\":\"passed\",\"summary\":\"ok\"}") is .None
+    assert parse_review_verdict_receipt("{\"verdict\":\"passed\"}") is .None
+    assert parse_review_verdict_receipt("{\"verdict\":\"pass\",\"summary\":\"ok\"}") is .None
+    assert parse_review_verdict_receipt("{\"verdict\":1,\"summary\":\"ok\"}") is .None
+    assert parse_review_verdict_receipt("{\"verdict\":\"passed\",\"summary\":null}") is .None
+    assert parse_review_verdict_receipt("{\"verdict\":\"passed\",\"summary\":1}") is .None
+    assert parse_review_verdict_receipt("{\"verdict\":\"passed\",\"summary\":\"ok\",\"findings\":[]}") is .None
+    assert parse_review_verdict_receipt("{\"verdict\":\"findings\",\"findings\":[]}") is .Some(.Findings { .. })
+    assert parse_review_verdict_receipt("{\"verdict\":\"findings\",\"findings\":null}") is .None
+    assert parse_review_verdict_receipt("{\"verdict\":\"findings\",\"findings\":{}}") is .None
+    assert parse_review_verdict_receipt("{\"verdict\":\"findings\",\"summary\":\"ok\",\"findings\":[]}") is .None
+    assert parse_review_verdict_receipt(
+        "{\"verdict\":\"findings\",\"findings\":[{\"project_id\":\"p\",\"summary\":\"s\"}]}",
+    ) is .None
+    assert parse_review_verdict_receipt(
+        "{\"verdict\":\"findings\",\"findings\":[{\"project_id\":\"p\",\"project_id\":\"p\",\"summary\":\"s\",\"evidence\":\"e\"}]}",
+    ) is .None
+    assert parse_review_verdict_receipt(
+        "{\"verdict\":\"findings\",\"findings\":[{\"project_id\":\"p\",\"summary\":\"s\",\"evidence\":\"e\",\"extra\":1}]}",
+    ) is .None
+    assert parse_review_verdict_receipt(
+        "{\"verdict\":\"findings\",\"findings\":[{\"project_id\":1,\"summary\":\"s\",\"evidence\":\"e\"}]}",
+    ) is .None
+    assert parse_review_verdict_receipt(
+        "{\"verdict\":\"findings\",\"findings\":[{\"project_id\":\"p\",\"summary\":\"s\",\"evidence\":null}]}",
+    ) is .None
+}
+
+test "verdict receipt mirrors review safe prose screening" {
+    assert review_verdict_safe("The diff shows `-v1` / `+v2`.")
+    assert review_verdict_safe("The bug appears in src/main.rs.")
+    assert !review_verdict_safe("The diff mentions /tmp/private.")
+    assert !review_verdict_safe("Read ~/notes.txt")
+    assert !review_verdict_safe("See https://example.com/path")
+    assert !review_verdict_safe("Contact https://user@example.com")
+    assert !review_verdict_safe("Authorization: Bearer abc")
+    assert !review_verdict_safe("-----BEGIN KEY-----")
+    assert !review_verdict_safe("api_key=abc")
+    assert !review_verdict_safe("private_key=abc")
+    assert !review_verdict_safe("file:///tmp/x")
+    assert !review_verdict_safe("ghp_123")
+    assert !review_verdict_safe("sk-proj-123")
+    assert !review_verdict_safe("The \"token\" is hidden")
+    assert !review_verdict_safe("sk-live-123")
+    assert !review_verdict_safe("sk-test-123")
+    assert !review_verdict_safe("C:\\Users\\x")
+    assert !review_verdict_safe("escape \\u0041")
+    assert !review_verdict_safe("slash \\/")
+    assert !review_verdict_safe("value\0hidden")
+}
+
+test "verdict receipt validation enforces prose and Project scope" {
+    let ids = vr_valid_ids()
+    assert !valid_review_verdict_receipt(
+        ReviewVerdictReceipt.Passed { summary: "   " },
+        ids.clone(),
+    )
+    let nbsp = std.text.from_scalar(160u32)
+    assert !valid_review_verdict_receipt(
+        ReviewVerdictReceipt.Passed { summary: nbsp.clone() },
+        ids.clone(),
+    )
+    assert !valid_review_verdict_receipt(
+        ReviewVerdictReceipt.Passed { summary: "The /tmp path is hidden" },
+        ids.clone(),
+    )
+    assert !valid_review_verdict_receipt(
+        ReviewVerdictReceipt.Findings { findings: [] },
+        ids.clone(),
+    )
+    assert !valid_review_verdict_receipt(
+        ReviewVerdictReceipt.Findings {
+            findings: [ReviewFindingReceipt {
+                project_id: "project-a",
+                summary: "   ",
+                evidence: "The diff omits the changed branch.",
+            }],
+        },
+        ids.clone(),
+    )
+    assert !valid_review_verdict_receipt(
+        ReviewVerdictReceipt.Findings {
+            findings: [ReviewFindingReceipt {
+                project_id: "project-a",
+                summary: "Fix the handler",
+                evidence: "The diff mentions /tmp/private.",
+            }],
+        },
+        ids.clone(),
+    )
+    assert !valid_review_verdict_receipt(
+        ReviewVerdictReceipt.Findings {
+            findings: [ReviewFindingReceipt {
+                project_id: "project-c",
+                summary: "Fix the handler",
+                evidence: "The diff omits the changed branch.",
+            }],
+        },
+        ids.clone(),
+    )
+    assert !valid_review_verdict_receipt(
+        ReviewVerdictReceipt.Findings {
+            findings: [
+                ReviewFindingReceipt {
+                    project_id: "project-a",
+                    summary: "Fix the handler",
+                    evidence: "The diff omits the changed branch.",
+                },
+                ReviewFindingReceipt {
+                    project_id: "project-foreign",
+                    summary: "Fix the other handler",
+                    evidence: "The diff omits the other branch.",
+                },
+            ],
+        },
+        ids,
+    )
+}
+
+test "verdict turn requires evidence and captures one scoped receipt" {
+    let ids = vr_valid_ids()
+    let turn = ReviewVerdictTurn.new(false)
+    assert turn.submitted is .None
+    assert parse_review_verdict_receipt(VR_FINDINGS.clone()) is .Some(.Findings { .. })
+    let no_evidence = turn.submit(VR_PASS.clone(), ids.clone(), true)
+    assert no_evidence is .EvidenceRequired
+    assert ReviewVerdictSubmitOutcome.reply_json(no_evidence)
+        == .Some("{\"code\":\"precondition_failed\",\"reason\":\"Inspect a pinned Project first\"}")
+    assert turn.submitted is .None
+
+    turn.confirm_evidence()
+    let malformed = turn.submit("{\"verdict\":\"passed\"}", ids.clone(), true)
+    assert malformed is .InvalidSchema
+    assert ReviewVerdictSubmitOutcome.reply_json(malformed)
+        == .Some("{\"code\":\"precondition_failed\",\"reason\":\"Invalid verdict schema\"}")
+    let foreign = turn.submit(
+        "{\"verdict\":\"findings\",\"findings\":[{\"project_id\":\"project-c\",\"summary\":\"Fix\",\"evidence\":\"Evidence\"}]}",
+        ids.clone(),
+        true,
+    )
+    assert foreign is .OutOfScope
+    assert ReviewVerdictSubmitOutcome.reply_json(foreign)
+        == .Some("{\"code\":\"precondition_failed\",\"reason\":\"Invalid or out-of-scope findings\"}")
+    assert turn.submitted is .None
+
+    // Current ownership is checked after schema and scope, before capture.
+    let stopped = turn.submit(VR_PASS.clone(), ids.clone(), false)
+    assert stopped is .Stopped
+    assert ReviewVerdictSubmitOutcome.reply_json(stopped) is .None
+    assert turn.submitted is .None
+    assert turn.submit("{\"verdict\":\"passed\"}", ids.clone(), false) is .InvalidSchema
+    assert turn.submit(VR_PASS.clone(), ids.clone(), false) is .Stopped
+
+    let accepted = turn.submit(VR_PASS.clone(), ids.clone(), true)
+    assert accepted is .Submitted
+    assert ReviewVerdictSubmitOutcome.reply_json(accepted) == .Some("{\"submitted\":true}")
+    assert vr_submitted_summary(turn) == VR_SUMMARY
+
+    let duplicate = turn.submit(VR_FINDINGS.clone(), ids, true)
+    assert duplicate is .AlreadySubmitted
+    assert ReviewVerdictSubmitOutcome.reply_json(duplicate)
+        == .Some("{\"code\":\"precondition_failed\",\"reason\":\"Verdict already submitted\"}")
+    // The first receipt stays captured.
+    assert vr_submitted_summary(turn) == VR_SUMMARY
+    // Ownership is rechecked before reporting the duplicate.
+    assert turn.submit(VR_PASS.clone(), vr_valid_ids(), false) is .Stopped
+}
+
+test "verdict turn accepts findings once for an in-scope Project" {
+    let turn = ReviewVerdictTurn.new(true)
+    let accepted = turn.submit(VR_FINDINGS.clone(), ["project-b", "project-a"], true)
+    assert accepted is .Submitted
+    match turn.submitted {
+        .Some(.Findings { findings }) => {
+            assert findings.len() == 1u64
+            assert findings[0u64].project_id == "project-a"
+        },
+        _ => assert false,
+    }
+    assert turn.submit(VR_FINDINGS.clone(), ["project-b", "project-a"], true) is .AlreadySubmitted
+}

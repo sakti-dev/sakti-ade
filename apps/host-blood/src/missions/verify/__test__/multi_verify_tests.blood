@@ -273,7 +273,7 @@ test "multi verify sends two Project pins and diffs to one reviewer without priv
             projects: pins.clone(),
         }
         let verdict = host_blood.missions.delivery.Verifier.verify(input)
-        assert verdict is .Passed
+        assert verdict.verdict is .Passed
         let requests = mv_requests(adapter)
         assert requests.len() == 1
         assert mv_closes(adapter) == 1
@@ -336,7 +336,7 @@ test "multi verify blocks on an approved check failure on the second Project can
             projects: pins.clone(),
         }
         let verdict = host_blood.missions.delivery.Verifier.verify(input)
-        assert verdict is .Blocked { code: "verification_check_failed" }
+        assert verdict.verdict is .Blocked { code: "verification_check_failed" }
         assert mv_requests(adapter).len() == 0
     }
 }

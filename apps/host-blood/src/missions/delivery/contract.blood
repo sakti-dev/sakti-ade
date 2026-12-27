@@ -119,11 +119,18 @@ pub struct Review {
     pub revision: u64,
     pub projects: Vec<ProjectPin>,
     pub verdict: host_blood.missions.verify.Verdict,
+    @std.Json(omit_empty)
+    pub verdict_receipt: Option<host_blood.missions.verify.ReviewVerdictReceipt> = .None,
+}
+
+pub struct VerifyOutcome {
+    pub verdict: host_blood.missions.verify.Verdict,
+    pub receipt: Option<host_blood.missions.verify.ReviewVerdictReceipt> = .None,
 }
 
 pub service Verifier {
     fn prepare(tips: Vec<ProjectTip>) -> Vec<ProjectPin> fails { Error }
-    fn verify(input: VerifyInput) -> host_blood.missions.verify.Verdict
+    fn verify(input: VerifyInput) -> VerifyOutcome
 }
 
 @derive(std.Json)

@@ -1,0 +1,345 @@
+namespace host_blood.missions.verify
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReviewFindingReceipt {
+    pub project_id: str,
+    pub summary: str,
+    pub evidence: str,
+}
+
+@derive(std.Json)
+@std.Json(tag: "verdict", rename_all: "snake_case", deny_unknown_fields)
+pub enum ReviewVerdictReceipt {
+    Passed { summary: str },
+    Findings { findings: Vec<ReviewFindingReceipt> },
+}
+
+/// Transport limits match the Rust review response boundary.
+priv fn review_verdict_size_allowed(payload: str) -> bool {
+    !payload.is_empty() && payload.len() <= 32_768u64
+}
+
+// --- Strict JSON boundary ----------------------------------------------------
+//
+// Rust `review::parse` accepts only a bounded, complete JSON document whose
+// typed replay equals the decoded value. The Cursor walk below rejects unknown
+// keys, duplicate keys, missing fields, wrong kinds, and trailing documents.
+
+priv fn rv_kind(c: std.json.Cursor) -> Option<std.json.Kind> {
+    match try c.kind() {
+        .Ok(kind) => .Some(kind),
+        .Err(_) => .None,
+    }
+}
+
+priv fn rv_str(c: std.json.Cursor) -> Option<str> {
+    if rv_kind(c) != .Some(.Str) { return .None }
+    match try c.as_str() {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+priv fn rv_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> {
+    match try c.next_field() {
+        .Ok(field) => field,
+        .Err(_) => .None,
+    }
+}
+
+priv fn rv_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
+    match try c.next_elem() {
+        .Ok(elem) => elem,
+        .Err(_) => .None,
+    }
+}
+
+priv fn rv_parse_finding(c: std.json.Cursor) -> Option<ReviewFindingReceipt> {
+    if rv_kind(c) != .Some(.Object) { return .None }
+    let project_id = ""
+    let project_seen = false
+    let summary = ""
+    let summary_seen = false
+    let evidence = ""
+    let evidence_seen = false
+    let it = c
+    loop {
+        match rv_next_field(mut it) {
+            .Some(field) => {
+                if field.key_eq("project_id") {
+                    if project_seen { return .None }
+                    project_seen = true
+                    project_id = rv_str(field.value) ?? return .None
+                } else if field.key_eq("summary") {
+                    if summary_seen { return .None }
+                    summary_seen = true
+                    summary = rv_str(field.value) ?? return .None
+                } else if field.key_eq("evidence") {
+                    if evidence_seen { return .None }
+                    evidence_seen = true
+                    evidence = rv_str(field.value) ?? return .None
+                } else {
+                    return .None
+                }
+            },
+            .None => break,
+        }
+    }
+    if !project_seen || !summary_seen || !evidence_seen { return .None }
+    .Some(ReviewFindingReceipt {
+        project_id: project_id,
+        summary: summary,
+        evidence: evidence,
+    })
+}
+
+priv fn rv_parse_findings(c: std.json.Cursor) -> Option<Vec<ReviewFindingReceipt>> {
+    if rv_kind(c) != .Some(.Array) { return .None }
+    let findings: Vec<ReviewFindingReceipt> = []
+    let it = c
+    loop {
+        match rv_next_elem(mut it) {
+            .Some(elem) => {
+                let maybe = rv_parse_finding(elem)
+                let .Some(finding) = maybe else { return .None }
+                findings.push(finding)
+            },
+            .None => break,
+        }
+    }
+    .Some(findings)
+}
+
+priv fn rv_parse_object(raw: str) -> Option<ReviewVerdictReceipt> {
+    // Validate the whole document and trailing bytes before field lookups.
+    let _ = std.json.decode<std.json.Value>(raw.clone()) ?? return .None
+    let root = std.json.Cursor.new(std.bytes.of_str(raw))
+    if rv_kind(root) != .Some(.Object) { return .None }
+    let verdict = ""
+    let verdict_seen = false
+    let summary = ""
+    let summary_seen = false
+    let findings: Option<Vec<ReviewFindingReceipt>> = .None
+    let findings_seen = false
+    let it = root
+    loop {
+        match rv_next_field(mut it) {
+            .Some(field) => {
+                if field.key_eq("verdict") {
+                    if verdict_seen { return .None }
+                    verdict_seen = true
+                    verdict = rv_str(field.value) ?? return .None
+                } else if field.key_eq("summary") {
+                    if summary_seen { return .None }
+                    summary_seen = true
+                    summary = rv_str(field.value) ?? return .None
+                } else if field.key_eq("findings") {
+                    if findings_seen { return .None }
+                    findings_seen = true
+                    let parsed = rv_parse_findings(field.value) ?? return .None
+                    findings = .Some(parsed)
+                } else {
+                    return .None
+                }
+            },
+            .None => break,
+        }
+    }
+    if !verdict_seen { return .None }
+    if verdict == "passed" {
+        if !summary_seen || findings_seen { return .None }
+        return .Some(.Passed { summary: summary })
+    }
+    if verdict == "findings" {
+        if !findings_seen || summary_seen { return .None }
+        let .Some(list) = findings else { return .None }
+        return .Some(.Findings { findings: list })
+    }
+    .None
+}
+
+/// Strict raw decoder matching Rust `review::parse::<ReviewVerdict>`.
+pub fn parse_review_verdict_receipt(raw: str) -> Option<ReviewVerdictReceipt> {
+    if !review_verdict_size_allowed(raw) { return .None }
+    rv_parse_object(raw)
+}
+
+// --- Prose safety mirrored from Rust review::safe ----------------------------
+
+/// Unicode White_Space, matching Rust `char::is_whitespace`.
+priv fn rv_is_whitespace(scalar: u32) -> bool {
+    if scalar <= 32u32 {
+        scalar == 32u32 || (scalar >= 9u32 && scalar <= 13u32)
+    } else if scalar < 133u32 || scalar > 12288u32 {
+        false
+    } else {
+        scalar == 133u32
+            || scalar == 160u32
+            || scalar == 5760u32
+            || (scalar >= 8192u32 && scalar <= 8202u32)
+            || (scalar >= 8232u32 && scalar <= 8233u32)
+            || scalar == 8239u32
+            || scalar == 8287u32
+            || scalar == 12288u32
+    }
+}
+
+/// Rust `str::trim().is_empty()` uses Unicode whitespace.
+priv fn rv_trimmed_empty(text: str) -> bool {
+    for scalar in text.chars() {
+        if !rv_is_whitespace(scalar) { return false }
+    }
+    true
+}
+
+/// Mirrors the shared evidence filter (`safe_text`): credential markers,
+/// NUL, and URLs carrying userinfo fail closed.
+priv fn rv_evidence_safe(text: str) -> bool {
+    let lower = std.text.lower(text)
+    if lower.contains("\0") { return false }
+    let markers: Vec<str> = [
+        "-----begin ", "authorization:", "bearer ", "api_key=", "api_key:",
+        "password=", "token=", "sk-proj-", "ghp_", "file://", "private_key=",
+    ]
+    for marker in markers.view_of() {
+        if lower.contains(marker) { return false }
+    }
+    let word = ""
+    for scalar in text.chars() {
+        if rv_is_whitespace(scalar) {
+            if word.contains("://") && word.contains("@") { return false }
+            word.clear()
+        } else {
+            std.text.push_scalar(mut word, scalar)
+        }
+    }
+    !(word.contains("://") && word.contains("@"))
+}
+
+priv fn rv_token_allowed(token: str) -> bool {
+    if token.starts_with("/") && token != "/" { return false }
+    if token.starts_with("~/") { return false }
+    if token.contains("://") { return false }
+    true
+}
+
+/// Mirrors Rust `review::safe` for verdict prose.
+pub fn review_verdict_safe(text: str) -> bool {
+    if !rv_evidence_safe(text) { return false }
+    let lower = std.text.ascii_lower_str(text)
+    let markers: Vec<str> = [
+        "\"token\"", "\"password\"", "\"secret\"", "\"api_key\"", "sk-live-", "sk-test-",
+    ]
+    for marker in markers.view_of() {
+        if lower.contains(marker) { return false }
+    }
+    if text.contains(":\\") || text.contains("\\u") || text.contains("\\/") { return false }
+    let token = ""
+    for scalar in text.chars() {
+        let separator = rv_is_whitespace(scalar)
+            || scalar == 34u32
+            || scalar == 39u32
+            || scalar == 61u32
+            || scalar == 40u32
+            || scalar == 58u32
+            || scalar == 91u32
+            || scalar == 123u32
+            || scalar == 44u32
+        if separator {
+            if !rv_token_allowed(token) { return false }
+            token.clear()
+        } else {
+            std.text.push_scalar(mut token, scalar)
+        }
+    }
+    rv_token_allowed(token)
+}
+
+/// Scoped receipt validation matching Rust `review::valid`.
+pub fn valid_review_verdict_receipt(
+    receipt: ReviewVerdictReceipt,
+    project_ids: [str],
+) -> bool {
+    match receipt {
+        .Passed { summary } => {
+            !rv_trimmed_empty(summary) && review_verdict_safe(summary)
+        },
+        .Findings { findings } => {
+            if findings.is_empty() { return false }
+            for finding in findings {
+                if rv_trimmed_empty(finding.summary)
+                    || !review_verdict_safe(finding.summary)
+                    || rv_trimmed_empty(finding.evidence)
+                    || !review_verdict_safe(finding.evidence) {
+                    return false
+                }
+                let allowed = false
+                for id in project_ids {
+                    if id == finding.project_id { allowed = true }
+                }
+                if !allowed { return false }
+            }
+            true
+        },
+    }
+}
+
+// --- Once-only turn state ----------------------------------------------------
+
+/// Turn-local receipt state instantiated by the integration caller. The
+/// caller supplies confirmed evidence and rechecks current review ownership.
+pub struct ReviewVerdictTurn {
+    pub confirmed_evidence: bool,
+    pub submitted: Option<ReviewVerdictReceipt>,
+}
+
+pub fn ReviewVerdictTurn.new(confirmed_evidence: bool) -> ReviewVerdictTurn {
+    ReviewVerdictTurn { confirmed_evidence: confirmed_evidence, submitted: .None }
+}
+
+pub fn ReviewVerdictTurn.confirm_evidence(mut turn: ReviewVerdictTurn) -> () {
+    turn.confirmed_evidence = true
+}
+
+@derive(Copy, Eq)
+pub enum ReviewVerdictSubmitOutcome {
+    Submitted,
+    EvidenceRequired,
+    InvalidSchema,
+    OutOfScope,
+    Stopped,
+    AlreadySubmitted,
+}
+
+/// Mirror the `verify.submit_verdict` precondition order and capture once.
+/// `review_current` is the caller's current ownership fence.
+pub fn ReviewVerdictTurn.submit(
+    mut turn: ReviewVerdictTurn,
+    args_json: str,
+    project_ids: [str],
+    review_current: bool,
+) -> ReviewVerdictSubmitOutcome {
+    if !turn.confirmed_evidence { return .EvidenceRequired }
+    let .Some(receipt) = parse_review_verdict_receipt(args_json) else { return .InvalidSchema }
+    if !valid_review_verdict_receipt(receipt, project_ids) { return .OutOfScope }
+    if !review_current { return .Stopped }
+    if turn.submitted is .Some(_) { return .AlreadySubmitted }
+    turn.submitted = .Some(receipt)
+    .Submitted
+}
+
+/// Exact `verify.submit_verdict` JSON reply for an accepted or refused tool
+/// call. `.Stopped` is the caller's error path (`"Review stopped"`).
+pub fn ReviewVerdictSubmitOutcome.reply_json(
+    outcome: ReviewVerdictSubmitOutcome,
+) -> Option<str> {
+    match outcome {
+        .Submitted => .Some("{\"submitted\":true}"),
+        .EvidenceRequired => .Some("{\"code\":\"precondition_failed\",\"reason\":\"Inspect a pinned Project first\"}"),
+        .InvalidSchema => .Some("{\"code\":\"precondition_failed\",\"reason\":\"Invalid verdict schema\"}"),
+        .OutOfScope => .Some("{\"code\":\"precondition_failed\",\"reason\":\"Invalid or out-of-scope findings\"}"),
+        .AlreadySubmitted => .Some("{\"code\":\"precondition_failed\",\"reason\":\"Verdict already submitted\"}"),
+        .Stopped => .None,
+    }
+}

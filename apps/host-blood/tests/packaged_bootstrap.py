@@ -102,6 +102,18 @@ for line in sys.stdin:
     method = message["method"]
     if method == "session/prompt":
         assert "Verify reviewer" in json.dumps(message["params"]), message
+        transport = (message["params"].get("_meta") or {}).get("saktiTools")
+        if transport:
+            send({"method": transport["call"], "id": 21, "params": {
+                "sessionId": "handoff-review", "binding": transport["binding"],
+                "name": "sakti_codemode", "arguments": {"code":
+                    "await tool_call({name:'verify.commit',arguments:{}});"
+                    "return await tool_call({name:'verify.submit_verdict',"
+                    "arguments:{verdict:'passed',summary:'Handoff verified.'}});"
+                },
+            }})
+            reply = json.loads(sys.stdin.readline())
+            assert reply["id"] == 21 and not reply["result"]["isError"], reply
         send({"method": "session/update", "params": {"sessionId": "handoff-review", "update": {
             "sessionUpdate": "agent_message_chunk",
             "content": {"type": "text", "text": '{"verdict":"passed","summary":"Handoff verified."}'},

@@ -3,6 +3,13 @@ namespace host_blood.toolkits.codemode
 pub fn verify_documents() -> Vec<ToolDeclaration> {
     [
         ToolDeclaration {
+            name: "verify.submit_verdict", r#namespace: .Some("verify"),
+            summary: "Submit one verdict on this inspected review.",
+            guidelines: ["Inspect the pinned commits first."],
+            input_schema: "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"verdict\"],\"properties\":{\"verdict\":{\"enum\":[\"passed\",\"findings\"]},\"summary\":{\"type\":\"string\",\"maxLength\":4096},\"findings\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"project_id\",\"summary\",\"evidence\"],\"properties\":{\"project_id\":{\"type\":\"string\",\"maxLength\":36},\"summary\":{\"type\":\"string\",\"maxLength\":4096},\"evidence\":{\"type\":\"string\",\"maxLength\":4096}}}}}}",
+            inline_eligible: false,
+        },
+        ToolDeclaration {
             name: "verify.commit", r#namespace: .Some("verify"),
             summary: "Inspect the pinned review commit metadata and allowed changed file list.",
             input_schema: "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[],\"properties\":{\"project\":{\"type\":\"string\"}}}",

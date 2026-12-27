@@ -360,7 +360,6 @@ test "verify codedb: reviewer provider binding grants only the Verify role tools
             patch: "--- a/sample.rs\n+++ b/sample.rs\n".clone(),
         },
     ]
-    let roots: Vec<str> = ["/private/verify/root".clone()]
     let scope = vc_scope(VC_BUILD.clone())
     let verdict = provide {
         std.sys.Clock.Fixed,
@@ -369,9 +368,9 @@ test "verify codedb: reviewer provider binding grants only the Verify role tools
         VcRuntime,
         host_blood.toolkits.codemode.NoCancellation,
     } {
-        mv_review_turn_tools(input, diffs, roots, scope, true)
+        mv_review_turn_tools(input, diffs, scope, true)
     }
-    assert verdict is .Passed
+    assert verdict is .None
     let requests = std.sync.Shared.with_mutex(cell) { state => state.requests.clone() }
     let replies = std.sync.Shared.with_mutex(cell) { state => state.replies.clone() }
     assert requests.len() == 1u64
@@ -438,7 +437,6 @@ test "verify codedb: multi reviewer advertises scan-only grant without CodeDB" {
             patch: "--- a/sample.rs\n+++ b/sample.rs\n".clone(),
         },
     ]
-    let roots: Vec<str> = ["/private/verify/root".clone()]
     let scope = vc_scope(VC_BUILD.clone())
     let verdict = provide {
         std.sys.Clock.Fixed,
@@ -447,9 +445,9 @@ test "verify codedb: multi reviewer advertises scan-only grant without CodeDB" {
         VcRuntime,
         host_blood.toolkits.codemode.NoCancellation,
     } {
-        mv_review_turn_tools(input, diffs, roots, scope, false)
+        mv_review_turn_tools(input, diffs, scope, false)
     }
-    assert verdict is .Passed
+    assert verdict is .None
     let requests = std.sync.Shared.with_mutex(cell) { state => state.requests.clone() }
     let replies = std.sync.Shared.with_mutex(cell) { state => state.replies.clone() }
     assert requests.len() == 1u64

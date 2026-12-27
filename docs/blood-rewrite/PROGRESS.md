@@ -8,6 +8,18 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- Multi-Project Verify with Code Mode now requires one valid verdict
+  receipt after pinned Git evidence. The existing review write persists
+  the full receipt, including the summary and scoped finding evidence.
+  Sixteen focused tests, the package check and the library build passed.
+  The Toolkit Iroh fixture rejects text-only output, requires evidence,
+  refuses a duplicate, and reopens the original receipt after restart.
+  Leader takeover passed with a Code Mode verdict. Lifecycle passed after
+  its editor fixture adopted the canonical save request. It checks the
+  saved finding, the fresh passing receipt after repair, and Merge.
+  Legacy text reviews, Single-Project Verify and other evidence tool
+  prerequisites remain open.
+
 - Multi-Project Verify now discovers and calls `verify.commit` and
   `verify.diff` against the reviewed target and candidate. A shared
   48 KiB budget covers these two Git tools for the reviewer turn. The

@@ -2,6 +2,11 @@ namespace host_blood.missions.verify
 
 priv const VERIFY_EVIDENCE_LIMIT: u64 = 48 * 1024
 
+priv struct VerifyEvidenceState {
+    pub used: u64,
+    pub verdict: ReviewVerdictTurn,
+}
+
 @derive(std.Json)
 priv struct VerifyEvidenceArgs {
     pub project: Option<str> = .None,
@@ -18,7 +23,7 @@ priv layer VerifyReviewEvidenceTools(
     expected: host_blood.toolkits.codemode.RunScope,
     pins: Vec<host_blood.missions.delivery.ProjectPin>,
     roots: Vec<str>,
-    budget: view std.sync.Shared<std.sync.Mutex<u64>>,
+    state: view std.sync.Shared<std.sync.Mutex<VerifyEvidenceState>>,
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.Cancellation,
     host_blood.projects.Store, host_blood.projects.CheckoutResolver,
@@ -28,13 +33,12 @@ priv layer VerifyReviewEvidenceTools(
     fn invoke(
         scope: host_blood.toolkits.codemode.RunScope, call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
-        if call.name != "verify.commit" && call.name != "verify.diff" {
+        if call.name != "verify.commit" && call.name != "verify.diff" && call.name != "verify.submit_verdict" {
             return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
         }
         if scope.mission_id != expected.mission_id || scope.attempt_id != expected.attempt_id {
             return evidence_refused("review_pin_changed")
         }
-        let input = std.json.decode<VerifyEvidenceArgs>(call.args_json) ?? return evidence_refused("invalid_request")
         let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return evidence_refused("store_unavailable")
         let current = host_blood.missions.delivery.review_view(path.clone(), expected.attempt_id.clone())
             ?? return evidence_refused("store_unavailable")
@@ -47,6 +51,16 @@ priv layer VerifyReviewEvidenceTools(
         if live.roots != roots || host_blood.toolkits.codemode.Cancellation.requested(scope.clone()) {
             return evidence_refused("review_pin_changed")
         }
+        if call.name == "verify.submit_verdict" {
+            let project_ids: Vec<str> = []
+            for pin in pins.view_of() { project_ids.push(pin.project.project_id.clone()) }
+            let outcome = std.sync.Shared.with_mutex(state) { mut current =>
+                current.verdict.submit(call.args_json.clone(), project_ids.view_of(), true)
+            }
+            let reply = outcome.reply_json() ?? return evidence_refused("review_pin_changed")
+            return host_blood.toolkits.codemode.ToolReply { ok: true, result_json: reply }
+        }
+        let input = std.json.decode<VerifyEvidenceArgs>(call.args_json) ?? return evidence_refused("invalid_request")
         let registered = host_blood.projects.Store.list() ?? return evidence_refused("store_unavailable")
         let evidence_pins: Vec<PinnedReviewEvidence> = []
         for i in 0..pins.len() {
@@ -82,10 +96,11 @@ priv layer VerifyReviewEvidenceTools(
         if review.phase != "verifying" || host_blood.toolkits.codemode.Cancellation.requested(scope) {
             return evidence_refused("review_pin_changed")
         }
-        let charged = std.sync.Shared.with_mutex(budget) { mut used =>
-            if output.bytes > VERIFY_EVIDENCE_LIMIT - used { false }
+        let charged = std.sync.Shared.with_mutex(state) { mut current =>
+            if output.bytes > VERIFY_EVIDENCE_LIMIT - current.used { false }
             else {
-                used += output.bytes
+                current.used += output.bytes
+                current.verdict.confirm_evidence()
                 true
             }
         }
@@ -99,7 +114,7 @@ priv layer VerifyLiveEvidenceRuntime(
     scope: host_blood.toolkits.codemode.RunScope,
     pins: Vec<host_blood.missions.delivery.ProjectPin>,
     roots: Vec<str>,
-    budget: view std.sync.Shared<std.sync.Mutex<u64>>,
+    state: view std.sync.Shared<std.sync.Mutex<VerifyEvidenceState>>,
 ): host_blood.toolkits.codemode.Runtime needs {
     host_blood.toolkits.codemode.CodeDbBackend, host_blood.toolkits.codemode.Cancellation,
     host_blood.projects.Store, host_blood.projects.CheckoutResolver,
@@ -112,7 +127,7 @@ priv layer VerifyLiveEvidenceRuntime(
         provide {
             VerifyCodeDbAccess(scope.clone(), pins.clone()),
             VerifyPinnedToolkitDispatcher(scope.clone(), pins.clone()),
-            VerifyReviewEvidenceTools(scope.clone(), pins.clone(), roots.clone(), budget),
+            VerifyReviewEvidenceTools(scope.clone(), pins.clone(), roots.clone(), state),
         } {
             run_verify_script(helper.clone(), script)?
         }

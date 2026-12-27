@@ -19,15 +19,15 @@ pub layer host_blood.missions.delivery.Verifier.Host: host_blood.missions.delive
         mv_prepare(tips)?
     }
 
-    fn verify(input: host_blood.missions.delivery.VerifyInput) -> host_blood.missions.verify.Verdict {
-        if !mv_valid_graph(input) { return .Blocked { code: "invalid_request" } }
+    fn verify(input: host_blood.missions.delivery.VerifyInput) -> host_blood.missions.delivery.VerifyOutcome {
+        if !mv_valid_graph(input) { return mv_blocked("invalid_request") }
         let check_shape = mv_check_shape(input.specification)
         if check_shape is .Unsupported {
-            return .Blocked { code: "verification_check_unavailable" }
+            return mv_blocked("verification_check_unavailable")
         }
         let live = match mv_inspect(input.graph.build_id, input.projects) {
             .Ok(live) => live,
-            .Err(code) => return .Blocked { code },
+            .Err(code) => return mv_blocked(code),
         }
         if check_shape is .Pinned {
             for i in 0..input.projects.len() {
@@ -56,21 +56,21 @@ pub layer host_blood.missions.delivery.Verifier.Host: host_blood.missions.delive
                     diff: live.diffs[i].clone(),
                 }
                 if check_approved(check_input) is .Some(code) {
-                    return .Blocked { code }
+                    return mv_blocked(code)
                 }
             }
         }
         // Refuse a moved pin before starting a reviewer turn.
         let before = mv_inspect(input.graph.build_id, input.projects)
-        if before is .Err(code) { return .Blocked { code } }
+        if before is .Err(code) { return mv_blocked(code) }
         let verdict = mv_review_turn(input, live.diffs, live.roots)
         // Refuse a pin that changed while the checks or reviewer were running.
         let after = mv_inspect(input.graph.build_id, input.projects)
-        if after is .Err(code) { return .Blocked { code } }
+        if after is .Err(code) { return mv_blocked(code) }
         if mv_leaks_paths(verdict, live.roots) {
-            return .Blocked { code: "invalid_response" }
+            return mv_blocked("invalid_response")
         }
-        verdict
+        host_blood.missions.delivery.VerifyOutcome { verdict: verdict }
     }
 }
 
@@ -95,15 +95,15 @@ pub layer host_blood.missions.delivery.Verifier.ToolsHost(
         mv_prepare(tips)?
     }
 
-    fn verify(input: host_blood.missions.delivery.VerifyInput) -> host_blood.missions.verify.Verdict {
-        if !mv_valid_graph(input) { return .Blocked { code: "invalid_request" } }
+    fn verify(input: host_blood.missions.delivery.VerifyInput) -> host_blood.missions.delivery.VerifyOutcome {
+        if !mv_valid_graph(input) { return mv_blocked("invalid_request") }
         let check_shape = mv_check_shape(input.specification)
         if check_shape is .Unsupported {
-            return .Blocked { code: "verification_check_unavailable" }
+            return mv_blocked("verification_check_unavailable")
         }
         let live = match mv_inspect(input.graph.build_id, input.projects) {
             .Ok(live) => live,
-            .Err(code) => return .Blocked { code },
+            .Err(code) => return mv_blocked(code),
         }
         if check_shape is .Pinned {
             for i in 0..input.projects.len() {
@@ -132,40 +132,64 @@ pub layer host_blood.missions.delivery.Verifier.ToolsHost(
                     diff: live.diffs[i].clone(),
                 }
                 if check_approved(check_input) is .Some(code) {
-                    return .Blocked { code }
+                    return mv_blocked(code)
                 }
             }
         }
         // Refuse a moved pin before starting a reviewer turn.
         let before = mv_inspect(input.graph.build_id, input.projects)
-        if before is .Err(code) { return .Blocked { code } }
-        let verdict = if helper.is_empty() {
-            mv_review_turn(input, live.diffs, live.roots)
-        } else {
+        if before is .Err(code) { return mv_blocked(code) }
+        if helper.is_empty() { return mv_blocked("verification_unavailable") }
+        let outcome = {
             let scope = host_blood.toolkits.codemode.RunScope {
                 mission_id: input.graph.mission_id.clone(),
                 attempt_id: input.graph.build_id.clone(),
             }
             let code_db_available = verify_code_db_available()
-            let budget = std.sync.Shared.new_mutex(0u64)
-            defer std.sync.Shared.release_mutex(move budget)
+            let state = std.sync.Shared.new_mutex(VerifyEvidenceState {
+                used: 0u64, verdict: ReviewVerdictTurn.new(false),
+            })
+            defer std.sync.Shared.release_mutex(move state)
             provide {
                 VerifyCodeDbAccess(scope.clone(), input.projects.clone()),
                 host_blood.toolkits.codemode.CodeDbBackend.Pinned(data_root.clone()),
-                VerifyLiveEvidenceRuntime(helper.clone(), scope.clone(), input.projects.clone(), live.roots.clone(), budget),
+                VerifyLiveEvidenceRuntime(helper.clone(), scope.clone(), input.projects.clone(), live.roots.clone(), state),
                 host_blood.toolkits.codemode.NoCancellation,
                 host_blood.agents.Granted,
             } {
-                mv_review_turn_tools(input, live.diffs, live.roots, scope, code_db_available)
+                let verdict = mv_review_turn_tools(input, live.diffs, scope, code_db_available)
+                if verdict is .Some(code) { return mv_blocked(code) }
+                let receipt = std.sync.Shared.with_mutex(state) { turn => turn.verdict.submitted.clone() }
+                let .Some(receipt) = receipt else { return mv_blocked("invalid_response") }
+                host_blood.missions.delivery.VerifyOutcome {
+                    verdict: mv_receipt_verdict(receipt.clone()), receipt: .Some(receipt),
+                }
             }
         }
         // Refuse a pin that changed while the checks or reviewer were running.
         let after = mv_inspect(input.graph.build_id, input.projects)
-        if after is .Err(code) { return .Blocked { code } }
-        if mv_leaks_paths(verdict, live.roots) {
-            return .Blocked { code: "invalid_response" }
+        if after is .Err(code) { return mv_blocked(code) }
+        if mv_leaks_paths(outcome.verdict, live.roots) {
+            return mv_blocked("invalid_response")
         }
-        verdict
+        outcome
+    }
+}
+
+priv fn mv_blocked(code: str) -> host_blood.missions.delivery.VerifyOutcome {
+    host_blood.missions.delivery.VerifyOutcome { verdict: .Blocked { code: code.clone() } }
+}
+
+priv fn mv_receipt_verdict(receipt: ReviewVerdictReceipt) -> Verdict {
+    match receipt {
+        .Passed { .. } => .Passed,
+        .Findings { findings } => {
+            let results: Vec<Finding> = []
+            for finding in findings.view_of() {
+                results.push(Finding { summary: finding.summary.clone() })
+            }
+            .ChangesRequested { findings: results }
+        },
     }
 }
 
@@ -472,15 +496,15 @@ priv struct MvReviewRequest {
 
 priv const MV_REVIEW_INSTRUCTIONS: str = """
 You are the read-only multi-Project Verify reviewer. Judge every Project's target-relative diff against the approved specification and complete graph. When merged_commit is present, that commit is prior proof already on the Project target. Do not edit files. Do not repeat secrets, credentials, environment values, or absolute host paths.
+"""
 
+priv const MV_REVIEW_TEXT_VERDICT: str = """
 Reply with exactly one JSON object, no prose and no Markdown fence:
 {"verdict":"passed","summary":"why every Project candidate satisfies the specification"}
 or
 {"verdict":"changes_requested","findings":[{"summary":"the required change and where it applies"}]}
 
 A changes_requested verdict needs at least one finding. Anything else is invalid.
-
-Review exactly this request JSON:
 """
 
 priv fn mv_review_turn(
@@ -491,7 +515,7 @@ priv fn mv_review_turn(
     let request = host_blood.agents.RunRequest {
         request_id: input.graph.build_id.clone(),
         effective_selection: input.selection.clone() ?? host_blood.harnesses.providers.vibe.managed_default(),
-        text: "${input.workflow_context}${mv_review_prompt(input, diffs)}${MV_REVIEW_TOOL_FREE_NOTE}",
+        text: "${input.workflow_context}${MV_REVIEW_TEXT_VERDICT}${mv_review_prompt(input, diffs)}${MV_REVIEW_TOOL_FREE_NOTE}",
         history: [],
         tool_binding: .None,
     }
@@ -544,10 +568,9 @@ priv fn mv_review_tools_note(code_db_available: bool) -> str {
 priv fn mv_review_turn_tools(
     input: host_blood.missions.delivery.VerifyInput,
     diffs: Vec<host_blood.missions.work_slices.ResultDiff>,
-    roots: Vec<str>,
     scope: host_blood.toolkits.codemode.RunScope,
     code_db_available: bool,
-) -> host_blood.missions.verify.Verdict needs {
+) -> Option<str> needs {
     host_blood.agents.Adapter,
     host_blood.agents.AcpReply,
     host_blood.toolkits.codemode.ProviderCodeMode,
@@ -565,40 +588,34 @@ priv fn mv_review_turn_tools(
         allow_script_control: false,
         allow_skills: false,
     }
-    let shell_allowed = host_blood.toolkits.codemode.role_shell_allowed(host_blood.toolkits.codemode.ToolkitRole.Verify)
     let grant = host_blood.toolkits.codemode.role_grant_with_code_db(binding, MV_REVIEW_GRANT_TIMEOUT_MS, code_db_available)
     grant.tools.push("verify.commit")
     grant.tools.push("verify.diff")
+    grant.tools.push("verify.submit_verdict")
     let request = host_blood.agents.RunRequest {
         request_id: input.graph.build_id.clone(),
         effective_selection: input.selection.clone() ?? host_blood.harnesses.providers.vibe.managed_default(),
-        text: "${input.workflow_context}${mv_review_prompt(input, diffs)}${mv_review_tools_note(code_db_available)}",
+        text: "${input.workflow_context}${mv_review_prompt(input, diffs)}${mv_review_tools_note(code_db_available)}\nInspect a pinned Project with verify.commit or verify.diff, then call verify.submit_verdict. Submit passed with a summary or findings with Project IDs, summaries and evidence.",
         history: [],
         tool_binding: .Some(scope.attempt_id.clone()),
     }
-    let run_id = host_blood.agents.Adapter.start(request) ?? return .Blocked { code: "harness_failed" }
+    let run_id = host_blood.agents.Adapter.start(request) ?? return .Some("harness_failed")
     defer { host_blood.agents.Adapter.close(run_id) ?? () }
     let ledger = host_blood.agents.empty_ledger()
-    let reply: str = ""
     let start = std.sys.Clock.now()
     loop {
         if std.sys.Clock.now() - start >= REVIEW_BUDGET_NS {
-            return .Blocked { code: "harness_timeout" }
+            return .Some("harness_timeout")
         }
-        let pulled = host_blood.agents.Adapter.next(run_id, READ_WAIT_MS) ?? return .Blocked { code: "harness_failed" }
+        let pulled = host_blood.agents.Adapter.next(run_id, READ_WAIT_MS) ?? return .Some("harness_failed")
         match pulled {
             .Pending => (),
-            .Completed => return judge(reply),
-            .TextDelta(delta) => {
-                if delta.len() > REPLY_LIMIT - reply.len() {
-                    return .Blocked { code: "reply_too_large" }
-                }
-                reply.push(delta)
-            },
-            .CodeMode(_) => return .Blocked { code: "tool_not_permitted" },
+            .Completed => return .None,
+            .TextDelta(_) => (),
+            .CodeMode(_) => return .Some("tool_not_permitted"),
             .ProviderCall { session_id, frame } => {
                 let elapsed = std.sys.Clock.now() - start
-                if elapsed >= REVIEW_BUDGET_NS { return .Blocked { code: "harness_timeout" } }
+                if elapsed >= REVIEW_BUDGET_NS { return .Some("harness_timeout") }
                 let remaining_ms = (REVIEW_BUDGET_NS - elapsed) / 1_000_000u64
                 grant.timeout_ms = remaining_ms
                 let transport = host_blood.agents.TurnTransport {
@@ -620,7 +637,7 @@ priv fn mv_review_turn_tools(
                     let sent = try host_blood.agents.AcpReply.reply(run_id, result.frame)
                     match sent {
                         .Ok(_) => (),
-                        .Err(_) => return .Blocked { code: "harness_failed" },
+                        .Err(_) => return .Some("harness_failed"),
                     }
                 }
             },
@@ -652,7 +669,7 @@ priv fn mv_review_prompt(
         specification: input.specification.clone(),
         projects: projects,
     }
-    "${MV_REVIEW_INSTRUCTIONS}${std.json.encode(request)}"
+    "${MV_REVIEW_INSTRUCTIONS}\nReview exactly this request JSON:\n${std.json.encode(request)}"
 }
 
 priv fn mv_leaks_paths(verdict: host_blood.missions.verify.Verdict, roots: Vec<str>) -> bool {
